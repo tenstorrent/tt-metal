@@ -34,6 +34,15 @@ void kernel_main() {
 #else
     constexpr uint32_t active = up;
 #endif
+#ifdef NEMO_DEFER_STATE
+    auto release_state = [&]() {
+        // Each gate owner releases the eight pairs it serves.
+        for (uint32_t i = 0; i < get_arg_val<uint32_t>(gate_args + 1); ++i) {
+            noc_semaphore_inc(remote(gate_args + 2 + i, get_semaphore(7)), 1);
+        }
+        noc_async_atomic_barrier();
+    };
+#endif
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t x = pass ? 2 : 0, y = pass ? 17 : 16;
         const uint32_t kt = pass ? dk : 96, cols = pass ? down : active;
@@ -53,7 +62,23 @@ void kernel_main() {
         if (!pass) {
             stamps.mark(12);
         }
-#ifdef NEMO_SCATTER_READOUT
+#ifdef NEMO_PULL_READOUT
+        if (pass) {
+            // All 48 state workers acknowledge their collector writes
+            // before the existing second release from the boundary.
+            static_assert(dk == 12 && rows == 8 && groups == 2);
+            noc_semaphore_wait(ready, 2);
+            for (uint32_t i = 0; i < dk; ++i) {
+                const uint32_t tile = (i + slot) % dk;
+                for (uint32_t g = 0; g < groups; ++g) {
+                    const uint32_t p = get_write_ptr(x) + (g * dk + tile) * rows * 64;
+                    noc_async_read_one_packet(remote(first + tile, get_write_ptr(57) + g * rows * 64), p, rows * 64);
+                }
+            }
+            noc_async_read_barrier();
+        }
+#endif
+#if defined(NEMO_SCATTER_READOUT) || defined(NEMO_PULL_READOUT)
         if (!pass) {
 #else
         if (!pass || slot < dk) {
@@ -158,9 +183,8 @@ void kernel_main() {
             }
         }
         auto complete = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
-#ifdef NEMO_SCATTER_READOUT
-        // W2 is written directly by every readout worker. The leader's
-        // second release follows all 48 write barriers.
+#if defined(NEMO_SCATTER_READOUT) || defined(NEMO_PULL_READOUT)
+        // The leader's second release follows all 48 write barriers.
         if (!pass) {
             noc_semaphore_wait_min(complete, peers);
         }
@@ -168,17 +192,12 @@ void kernel_main() {
         noc_semaphore_wait_min(complete, peers + pass * dk);
 #endif
         cb_push_back(x, kt * groups);
-#ifdef NEMO_DEFER_STATE
+#if defined(NEMO_DEFER_STATE) && !defined(NEMO_TAIL_STATE)
         if (pass) {
-            // All 12 collectors have drained their writes before signaling
-            // this worker. Each gate owner releases the eight pairs it serves.
-            for (uint32_t i = 0; i < get_arg_val<uint32_t>(gate_args + 1); ++i) {
-                noc_semaphore_inc(remote(gate_args + 2 + i, get_semaphore(7)), 1);
-            }
-            noc_async_atomic_barrier();
+            release_state();
         }
 #endif
-#if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT)
+#if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT) && !defined(NEMO_PULL_READOUT)
         // Preserve the boundary handshake, overlapping it with W2 startup.
         if (pass) {
             noc_semaphore_wait(ready, 2);
@@ -290,6 +309,9 @@ void kernel_main() {
         noc_semaphore_inc(remote(7, get_semaphore(pass ? 0 : 2)), 1);
         noc_async_atomic_barrier();
     }
+#ifdef NEMO_TAIL_STATE
+    release_state();
+#endif
 #ifdef NEMO_PROFILE
     stamps.write(TensorAccessorArgs<6>(), slot);
 #endif

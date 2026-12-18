@@ -734,3 +734,11 @@ Both jobs used b3e079942f with the static L1 audit. Each case matched 512-row mo
 | 1797606035 | 149774028968525819 | Rolling release, dual scan credits and batched masks | 4045.434 |
 
 Dual credits plus rolling release reduce layer time by 333.526 µs vs the 4381.610 µs of 1797604274, an estimated 85.38 ms across the 256 GDP invocations of a 32K prompt. Adding the batched masks to that path saves just 2.65 µs at the cost of 12288 B per preparation worker. Prefer 5658840892669947 for integration testing.
+
+### 15:03 UTC, B16 collector reads and final state release
+
+In 1797604308 schedule 1 depth four rank 0 input delivery took 23.8 µs and W1 completed at 76.7 µs. The 52.9 µs interval is within 0.7 µs of the maximum bank's 58.37 µs floor minus the startup credit. Both readouts arrived at 89.3/102.8 µs, W2 inputs at 109.7 µs, W2 end at 113.5 µs, full program 139.416 µs. The previous paired convolution saved ~3 µs until second readout but lost the gain during W2.
+
+Schedule bit 4 lets the 32 workers pull the tiny tiles from 12 collectors following the existing all-recurrence handshake. This removes 384 atomic notifications and changes 64 writes per sender to 24 reads per receiver. Each collector's 32768 B requires 0.76 µs at 43.2 GB/s, vs 6.9 µs from second readout to W2 inputs. Schedule bit 5 pairs convolutions and delays state writes until each gate owner has completed its W2 output. The 96 × 32768 B require at least 6.14 µs. The prior writers competed with W2 completion, which preceded program completion by 25.9 µs including the program gap. Test whether enough time remains within TP completion to cover the writes. Target 4–7 µs per program combined, estimate 0.1 h. Reuse CB57 and semaphore 7, so no CB increases.
+
+A host guard randomized 400 arrival orders and lane assignments including inactive and reset users. All 4915200 output half-faces landed at the expected CB2 addresses, all 19200 recurrent workers received one release from their own gate owner, and the set of physical state update addresses was exact.

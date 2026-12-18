@@ -39,10 +39,19 @@ def bind_mixer(layer, b, site, res, out, batch):
     grouped = [("NEMO_GROUPED_UNPACK", "1")] if schedule & 2 else []
     if grouped:
         assert rows == 8
-    defer_state = tiled and getattr(stage, "defer_state", False)
+    pull_readout = bool(schedule & 16)
+    tail_state = bool(schedule & 32)
+    paired_conv = tail_state or getattr(stage, "paired_conv", False)
+    defer_state = tail_state or (tiled and getattr(stage, "defer_state", False))
+    if pull_readout or tail_state:
+        assert tiled and rows == 8 and not scatter
     if defer_state:
-        assert overlap and stage.paired_conv and not scatter and not getattr(stage, "local_input", False)
+        assert overlap and paired_conv and not scatter and not getattr(stage, "local_input", False)
     readout = [("NEMO_TILED_READOUT", str(rows))] if tiled else []
+    if pull_readout:
+        readout.append(("NEMO_PULL_READOUT", "1"))
+    if tail_state:
+        readout.append(("NEMO_TAIL_STATE", "1"))
     if defer_state:
         readout.append(("NEMO_DEFER_STATE", "1"))
     if scatter:
@@ -90,7 +99,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             compact=True,
             head_waves=waves,
             both_gates=both_gates,
-            paired_conv=both_gates and getattr(stage, "paired_conv", False),
+            paired_conv=both_gates and paired_conv,
             round_sources=stage.round_compact,
             short_rows=stage.short_compact and overlap,
             excluded=involved,

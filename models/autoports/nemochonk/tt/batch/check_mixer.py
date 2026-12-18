@@ -185,7 +185,7 @@ def run(
                     ("reader", events[32:80, 1:7]),
                     ("read/history/conv", events[32:80, 7:13]),
                     ("writer", events[80:128, 1:5]),
-                    *([("release", events[80:128, 5:6])] if defer_state else []),
+                    *([("release", events[80:128, 5:6])] if defer_state or schedule & 32 else []),
                 ]:
                     print(f"rank {rank} {phase} max us", (data.amax(0) * 10).round().div(10).tolist())
             layer.stage.batch_profile = None
@@ -216,9 +216,10 @@ def main():
         "--schedule",
         type=int,
         nargs="+",
-        choices=range(16),
+        choices=range(64),
         default=[0],
-        help="B16 BF16 GDP. Bits 0–3 defer W2, combine 8-row groups, rotate state reads and preload states.",
+        help="B16 BF16 GDP. Bits 0–5 defer W2, combine 8-row groups, rotate state reads, preload states, "
+        "pull readout tiles and defer paired state writes until W2 finishes.",
     )
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
@@ -226,7 +227,10 @@ def main():
     if any(a.schedule):
         assert a.batches == [16] and a.control and not a.tile16
         a.rebalance = True
-        if any(s & 12 for s in a.schedule):
+        if any(s & 48 for s in a.schedule):
+            assert not a.scatter_readout
+            a.tiled_readout = True
+        if any(s & 44 for s in a.schedule):
             assert not a.local_input
             a.both_gates = True
     if a.defer_state:
@@ -257,7 +261,8 @@ def main():
     try:
         b = Boundary(mesh)
         for i in a.layers:
-            guard = (False, True) if a.paired_conv and ckpt.config["hybrid_layer_pattern"][i] == "M" else (False,)
+            paired = a.paired_conv or any(s & 32 for s in a.schedule)
+            guard = (False, True) if paired and ckpt.config["hybrid_layer_pattern"][i] == "M" else (False,)
             for depth, gather, mode, schedule, inactive in itertools.product(
                 a.depth, a.gather, a.gdp_readout, a.schedule, guard
             ):

@@ -1,4 +1,4 @@
-Current item: Fuse the exact shortcut mix in the prompt SFPU | Started 2026-12-18T15:05:00Z | Next: Check bitmap decode and directed GDP at model scale | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Select verified long decode and evaluate B16 GDP handoff | Started 2026-12-18T15:05:58Z | Next: Measure integrated directed prefill and pilot variants | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -427,27 +427,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 14:39:38 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 881 completed attempts, including 107 nonzero exits. See entries [1–800](device_jobs.csv), 801–881 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 15:05:58 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 906 completed attempts, including 108 nonzero exits. See entries [1–800](device_jobs.csv), 801–906 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,264.3732 API-equivalent · 2,348,427,600 tokens
+$1,300.2982 API-equivalent · 2,415,588,058 tokens
 
-13.4643 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+13.9032 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2341312820 | 2321508272 | 0 | 4418441 | 2345731261 | 1263.7773 | 67.0629 |
+| gpt-6.3-astra | 2408353954 | 2387978930 | 0 | 4537765 | 2412891719 | 1299.7024 | 69.2886 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2343990379 | 2324112004 | 0 | 4437221 | 2348427600 | 1264.3732 | 13.4643 |
+| Total (elapsed) | 2411031513 | 2390582662 | 0 | 4556545 | 2415588058 | 1300.2982 | 13.9032 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 868566934 | 861646546 | 0 | 1333541 | 869900475 | 453.3634 | 13.4643 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 402588770 | 398948120 | 0 | 863623 | 403452393 | 223.2494 | 13.4143 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 539625027 | 535102102 | 0 | 1081401 | 540706428 | 293.4803 | 13.4519 |
+| main | 896821335 | 889657455 | 0 | 1377703 | 898199038 | 468.2821 | 13.9032 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 409318251 | 405643799 | 0 | 873392 | 410191643 | 226.5888 | 13.8870 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 549385694 | 544786251 | 0 | 1103779 | 550489473 | 298.8612 | 13.8654 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 530532089 | 525811504 | 0 | 1139876 | 531671965 | 293.6843 | 13.3128 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.4196 |
-| Total (elapsed) | 2343990379 | 2324112004 | 0 | 4437221 | 2348427600 | 1264.3732 | 13.4643 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 552828674 | 547891425 | 0 | 1182891 | 554011565 | 305.9702 | 13.7531 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.8799 |
+| Total (elapsed) | 2411031513 | 2390582662 | 0 | 4556545 | 2415588058 | 1300.2982 | 13.9032 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -809,8 +809,22 @@ $1,264.3732 API-equivalent · 2,348,427,600 tokens
 | Compare split exact expert operands against the production B1 layer | 9895104 | 9806015 | 0 | 22838 | 9917942 | 5.5486 | 0.0543 |
 | Test split operands and weight cache reuse at batch 16 | 6986532 | 6890182 | 0 | 14145 | 7000677 | 4.0927 | 0.0359 |
 | Measure bitmap ordering on natural long-context selections | 2136659 | 2117318 | 0 | 6504 | 2143163 | 1.2618 | 0.0143 |
-| Track required expert bytes from the instantiated model | 567882 | 562434 | 0 | 1617 | 569499 | 0.3332 | 0.0038 |
-| Total (elapsed) | 2343990379 | 2324112004 | 0 | 4437221 | 2348427600 | 1264.3732 | 13.4643 |
+| Track required expert bytes from the instantiated model | 4167069 | 4136209 | 0 | 10051 | 4177120 | 2.3034 | 0.0270 |
+| Fuse DSA score mixing and rejection bounds on SFPU | 4673328 | 4640387 | 0 | 8918 | 4682246 | 2.4764 | 0.0260 |
+| Compare split expert operands across five prompt buckets | 3067320 | 3051746 | 0 | 3577 | 3070897 | 1.4884 | 0.0107 |
+| Split B1 expert ranking over both router data movers | 10733224 | 10673380 | 0 | 12059 | 10745283 | 5.2305 | 0.0661 |
+| Shorten local top-k compaction on overloaded Q8 shards | 4864502 | 4795831 | 0 | 7018 | 4871520 | 2.7484 | 0.0467 |
+| Verify paired compact KV conversion in full attention windows | 450324 | 449352 | 0 | 478 | 450802 | 0.2066 | 0.0062 |
+| Estimate the impact of cutoff sampling and histogram precision on real critical shards | 3310446 | 3284119 | 0 | 9019 | 3319465 | 1.8850 | 0.0265 |
+| Measure larger causal samples for the 1M selector | 6431268 | 6388598 | 0 | 8782 | 6440050 | 3.2481 | 0.0276 |
+| Bound an exact two-pass index scan using stored page maxima | 6990868 | 6910592 | 0 | 14130 | 7004998 | 3.9716 | 0.0540 |
+| Compare tiled tagged decoding and larger causal pilots | 1096020 | 1076451 | 0 | 2877 | 1098897 | 0.7022 | 0.0150 |
+| Combine score blending with screening and enable integrated pilot checks | 1073540 | 1051255 | 0 | 3755 | 1077295 | 0.7490 | 0.0172 |
+| Integrate split expert decode, prefill and accuracy probes | 2083570 | 2055374 | 0 | 6101 | 2089671 | 1.2918 | 0.0294 |
+| Measure BFP8_B shared W1 on the active decode path | 2522237 | 2498000 | 0 | 6587 | 2528824 | 1.4566 | 0.0196 |
+| Remove redundant split expert math initialization and measure per-role stalls | 12735259 | 12630524 | 0 | 20953 | 12756212 | 6.7282 | 0.0544 |
+| Fuse the exact shortcut mix in the prompt SFPU | 3410041 | 3391274 | 0 | 6636 | 3416677 | 1.7721 | 0.0162 |
+| Total (elapsed) | 2411031513 | 2390582662 | 0 | 4556545 | 2415588058 | 1300.2982 | 13.9032 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -1210,3 +1224,5 @@ Shared W1 test estimate 0.10 h. A shadow tensor solely for layer testing saves 3
 15:04 UTC. 1797606065 06bcc926b5 rejected the tagged histogram on the C1048576 offline benchmark at table capacity 1049600 as expected, before execution. Kept the limit. 1797606164 e19954dd65 captured layer 30 P811008, exact ordered IDs and attention heads for all four paths. Filter 442.167, digits 398.567, bitmap 345.176, streamed bitmap 344.715 µs. Verify bitmap through the full layer boundaries and the same near-limit route set (0.08 h). 1797605967/6035 directed GDP saves ~0.085 s on 32K assuming the 4048 µs T4096 against 4382 standalone holds. Measure before activating. 1797606010 decode fast-dual follow-up also motivates the prompt fast-dual test at an estimated saving of 171 µs/layer (0.05 h).
 
 T4096 shortcut estimate 0.14 h. Both 16-core groups handle 128 rows × two normalizations before moving to W1 staging. At 1405 µs for this phase on 1797605650, a three-tile shortcut costs about 2470 cycles per tile. One SFPU pass can read three tiles and gamma, apply three scale factors, two additions and both products, and write the two live outputs. Avoiding five unary/binary passes at 75 cycles each saves up to 213 µs/layer before overlap. Keep only on bitwise equality to existing exact normalization on all snapshots. For the split expert prompt trial the relevant test command includes --dual --fast-dual 0 1.
+
+15:06 UTC. 1797606226 e19954dd65 at C1048448 (the largest multiple of 128 below 1M with space for the 40-step replay) returned identical 22400 routed IDs to 1797604692, forward 10.6456 ms vs 10.9933 and sampled 10.6676 vs 11.0113. DRAM 59.368%/59.246%. Activate tp_digits and schedule 2 for B1 large tables up to and including 1048576. Leave the offline over-allocated guard row test on tp_filter_dual until the bitmap path is checked. CPU regression 137 + 7 tests passed. B16 GDP handoff estimate 0.19 h. 1797604308 second readout to W2 end 10.8 µs, 384 atomic notifications plus 768 unicast writes. Pull the 24 tiny tiles each from 12 collectors, try delaying convolution state writeback past W2. Saving bound 4–7 µs/layer after prior 3 µs paired-convolution experiment. 4915200 host half-face mappings verified.

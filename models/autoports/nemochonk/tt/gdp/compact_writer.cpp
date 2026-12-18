@@ -75,7 +75,7 @@ void kernel_main() {
         // The last state's update is independent of its readout. Overlap the
         // update with the down projection and flush it before kernel exit.
         if (u + 1 == rows) {
-#if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT)
+#if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT) && !defined(NEMO_PULL_READOUT)
             noc_semaphore_inc(collector(0, get_semaphore(6)), 1);
             noc_semaphore_inc(collector(1, get_semaphore(6)), 1);
 #endif
