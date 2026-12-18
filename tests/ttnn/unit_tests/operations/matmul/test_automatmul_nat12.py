@@ -31,7 +31,8 @@ TRAIL = {
     "exp": (torch.exp, False), "sqrt": (torch.sqrt, True), "rsqrt": (torch.rsqrt, True),
     "recip": (torch.reciprocal, True), "log": (torch.log, True), "log1p": (torch.log1p, True),
     "log2": (torch.log2, True), "log10": (torch.log10, True), "sin": (torch.sin, False), "cos": (torch.cos, False),
-    "sinh": (torch.sinh, False), "cosh": (torch.cosh, False), "abs": (torch.abs, False), "sign": (torch.sign, False),
+    # (sign: against tt-metal's op only: torch's sign of the unquantized product flips the near-zero outputs, NAT13)
+    "sinh": (torch.sinh, False), "cosh": (torch.cosh, False), "abs": (torch.abs, False), "sign": (None, False),
     "square": (torch.square, False), "xielu": (None, False), "hardmish": (None, False), "mish": (F.mish, False),
     "mish_approx": (F.mish, False),
 }
@@ -103,7 +104,9 @@ def run(device, name, plan_case, odt="bf16", mc=ttnn.DRAM_MEMORY_CONFIG, bias=Fa
     torch.manual_seed(1)
     a_t = torch.randn(1, 1, M, K) * 0.5
     if pos:
-        a_t = a_t.abs()
+        # NAT13 (QB2 292986): rows scaled log-normally, so a positive output spreads over a decade: with |a| |w| alone it
+        # is 16 +- 0.36 and the output's own rounding sets the PCC (sqrt 0.987, log2 0.975 for exact bf16 rounding)
+        a_t = a_t.abs() * torch.exp(torch.randn(1, 1, M, 1))
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((th, 32)))
     b_t = None
     kw = {}
