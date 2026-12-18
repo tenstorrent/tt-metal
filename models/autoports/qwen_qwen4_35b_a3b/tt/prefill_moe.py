@@ -75,6 +75,7 @@ class PrefillMoE:
         self._kern = None
         fid = os.environ.get("QWEN4_PF_FIDELITY", "HiFi3")
         self.fidelity = getattr(ttnn.MathFidelity, fid)
+        self.ablate = int(os.environ.get("QWEN4_PF_MOE_ABLATE", "0"))  # profiling only
 
     def _cbs(self, crs):
         spec = [
@@ -112,7 +113,7 @@ class PrefillMoE:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        named = [(f"cb_{n}", i) for n, i in ids.items()]
+        named = [(f"cb_{n}", i) for n, i in ids.items()] + [("ablate", self.ablate)]
         ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=self.fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
         ccfg.dst_full_sync_en = True
         ukd = UnifiedKernelDescriptor(

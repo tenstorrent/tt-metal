@@ -16,6 +16,7 @@ using namespace q4;
 
 constexpr uint32_t cb_x = NCT("cb_x"), cb_w = NCT("cb_w"), cb_act = NCT("cb_act"), cb_wd = NCT("cb_wd"),
                    cb_out = NCT("cb_out");
+constexpr uint32_t ABLATE = NCT("ablate");  // profiling only: 1 = no math, 2 = no weight reads
 constexpr uint32_t KT = 64;  // hidden 2048 / 32
 constexpr uint32_t NI = 8;   // local intermediate 256 / 32
 constexpr uint32_t KC = 16;  // K tiles per weight chunk (gate/up)
@@ -52,8 +53,10 @@ void kernel_main() {
                 uint32_t a = get_write_ptr(cb_w);
                 for (uint32_t k = 0; k < KC; k++) {
                     const uint32_t p = wbase + (kc * KC + k) * 2 * NI + n;
-                    noc_async_read_tile(p, gw, a);
-                    noc_async_read_tile(p + NI, gw, a + tw);
+                    if constexpr (ABLATE != 2) {
+                        noc_async_read_tile(p, gw, a);
+                        noc_async_read_tile(p + NI, gw, a + tw);
+                    }
                     a += 2 * tw;
                 }
                 noc_async_read_barrier();
@@ -65,8 +68,10 @@ void kernel_main() {
             cb_reserve_back(cb_wd, 2 * NI);
             uint32_t a = get_write_ptr(cb_wd);
             for (uint32_t k = 0; k < NI; k++) {
-                noc_async_read_tile(dbase + k * KT + 2 * ng, gd, a);
-                noc_async_read_tile(dbase + k * KT + 2 * ng + 1, gd, a + twd);
+                if constexpr (ABLATE != 2) {
+                    noc_async_read_tile(dbase + k * KT + 2 * ng, gd, a);
+                    noc_async_read_tile(dbase + k * KT + 2 * ng + 1, gd, a + twd);
+                }
                 a += 2 * twd;
             }
             noc_async_read_barrier();
@@ -103,7 +108,7 @@ void kernel_main() {
             matmul_init(cb_x, cb_w);
             for (uint32_t kc = 0; kc < KT / KC; kc++) {
                 cb_wait_front(cb_w, 2 * KC);
-                for (uint32_t k = 0; k < KC; k++) {
+                for (uint32_t k = 0; k < KC && ABLATE != 1; k++) {
                     for (uint32_t m = 0; m < mt; m++) {
                         matmul_tiles(cb_x, cb_w, m * KT + kc * KC + k, 2 * k, m);
                         matmul_tiles(cb_x, cb_w, m * KT + kc * KC + k, 2 * k + 1, 4 + m);
@@ -135,7 +140,7 @@ void kernel_main() {
             cfg_mm(cb_act, cb_wd, cb_out);
             matmul_init(cb_act, cb_wd);
             cb_wait_front(cb_wd, 2 * NI);
-            for (uint32_t k = 0; k < NI; k++) {
+            for (uint32_t k = 0; k < NI && ABLATE != 1; k++) {
                 for (uint32_t m = 0; m < mt; m++) {
                     matmul_tiles(cb_act, cb_wd, m * NI + k, 2 * k, 2 * m);
                     matmul_tiles(cb_act, cb_wd, m * NI + k, 2 * k + 1, 2 * m + 1);
