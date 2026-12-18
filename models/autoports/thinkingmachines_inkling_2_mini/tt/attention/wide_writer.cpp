@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "wide_dm.hpp"
+
+void kernel_main() {
+    using namespace ink::attn;
+    using namespace ink::attn::wide;
+    constexpr auto a = TensorAccessorArgs<0>();
+    constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
+    constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+    const auto raw = TensorAccessor(a, get_arg_val<uint32_t>(4));
+    const auto kv = TensorAccessor(b, get_arg_val<uint32_t>(5));
+    const auto out = TensorAccessor(c, get_arg_val<uint32_t>(6));
+    auto p = params();
+    DataflowBuffer meta(metadata);
+    meta.wait_front(9);
+    auto state = reinterpret_cast<volatile tt_l1_ptr State*>(meta.get_read_ptr());
+    // Every reader has copied the prefix ring before the first worker may overwrite it.
+    rendezvous(p.worker, 1);
+    for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
+        CacheTask t(p, task);
+        DataflowBuffer cb(kv_output);
+        cb.wait_front(5);
+        auto y = reinterpret_cast<volatile tt_l1_ptr Output*>(cb.get_read_ptr());
+        for (unsigned i = t.first; i < t.last; ++i) {
+            unsigned pos = p.start + t.row(i);
+            unsigned page = state->pages[pos / 128];
+            if (t.row(i) + 3 >= p.length || pos % 128 >= 125) {
+                noc_async_write(
+                    reinterpret_cast<uint32_t>(&y->raw[i][0]), raw.get_noc_addr(state_row(page, t.head, pos)), 256);
+            }
+            for (unsigned j = 0; j < 8; ++j) {
+                unsigned tile = kv_tile(page, t.head, pos) + j / 2;
+                noc_async_write(
+                    reinterpret_cast<uint32_t>(&y->y[i][j * 16]),
+                    kv.get_noc_addr(tile, tile_offset(pos, j % 2) * 2),
+                    32);
+            }
+        }
+        noc_async_write_barrier();
+        cb.pop_front(5);
+    }
+    rendezvous(p.worker, 2);
+    for (unsigned task = p.worker; task < p.q_count(); task += cores) {
+        QueryTask t(p, task);
+        DataflowBuffer cb(gated);
+        cb.wait_front(4);
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned tile = (t.offset / 32) * 24 + t.head * 4 + j;
+            noc_async_write(cb.get_read_ptr() + 2048 * j, out.get_noc_addr(tile), 2048);
+        }
+        noc_async_write_barrier();
+        cb.pop_front(4);
+    }
+    meta.pop_front(9);
+}

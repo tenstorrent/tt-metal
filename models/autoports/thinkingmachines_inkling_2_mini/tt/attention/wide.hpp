@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "shape.hpp"
+
+namespace ink::attn::wide {
+constexpr unsigned cores = 96;
+constexpr unsigned kv_height = 8;
+
+// CB IDs are shared by the DMA kernels, TRISCs and wide.py.
+enum Buffers : unsigned {
+    metadata = 0,
+    kv_input,
+    kv_output,
+    q_input,
+    query,
+    rel_query,
+    profiles,
+    bias,
+    masks,
+    staging,
+    keys,
+    values,
+    ones,
+    scores,
+    max_a,
+    max_b,
+    sum_a,
+    sum_b,
+    acc_a,
+    acc_b,
+    factor,
+    gated
+};
+struct Parameters {
+    unsigned worker, start, length;
+    bool full;
+    unsigned kv_count() const { return 4 * ((length + kv_height - 1) / kv_height); }
+    unsigned q_count() const { return 6 * ((length + 31) / 32); }
+};
+struct CacheTask {
+    unsigned head, offset, first, last;
+    CacheTask(const Parameters& p, unsigned i) :
+        head(i % 4),
+        offset(i / 4 * kv_height),
+        first(offset ? 3 : 0),
+        last(first + (p.length - offset < kv_height ? p.length - offset : kv_height)) {}
+    unsigned row(unsigned i) const { return offset + i - first; }
+};
+struct QueryTask {
+    unsigned head, offset, rows, first, last, masked;
+    QueryTask(const Parameters& p, unsigned i) : head(i % 6) {
+        // Pair early and late rows to balance the causal triangle across processor waves.
+        const auto n = p.q_count() / 6;
+        const auto idx = i / 6;
+        offset = (idx % 2 ? n - 1 - idx / 2 : idx / 2) * 32;
+        rows = p.length - offset < 32 ? p.length - offset : 32;
+        const unsigned pos = p.start + offset;
+        masked = pos < 1024 ? 0 : (pos - 1023) / 128;
+        first = p.full ? 0 : masked;
+        last = (pos + rows - 1) / 128;
+    }
+};
+struct alignas(64) QueryData {
+    float q[4][1024];
+    float gate[4][1024];
+    float rel[1024];
+    float sinks[1024];
+    uint16_t scale[128];
+    uint16_t rel_scale[128];
+    uint32_t tau[32];
+};
+static_assert(sizeof(QueryData) <= 11 * 4096);
+struct alignas(64) State {
+    uint32_t pages[8192];
+    uint16_t previous[4][3][128];
+};
+static_assert(sizeof(State) <= 9 * 4096);
+}  // namespace ink::attn::wide

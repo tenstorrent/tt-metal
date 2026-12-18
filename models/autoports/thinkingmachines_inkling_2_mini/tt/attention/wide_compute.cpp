@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#define EXP_APPROX_MODE false
+#define SDPA_FP32_SCORE_MATH 1
+#define SDPA_FP32_ONLINE_STATE 1
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "wide_vector.hpp"
+
+namespace ink::attn::wide {
+inline void cache(const Parameters& p) {
+    DataflowBuffer in(kv_input), out(kv_output);
+    for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
+        in.wait_front(6);
+        out.reserve_back(5);
+        auto addr = in.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        cache_rows(
+            *reinterpret_cast<Inputs*>(addr),
+            *reinterpret_cast<Output*>(out.get_write_ptr() << 4),
+            p,
+            CacheTask(p, task));
+#endif
+        out.push_back(5);
+        in.pop_front(6);
+    }
+}
+inline void attention(const Parameters& p, const QueryTask& t) {
+    DataflowBuffer data(q_input), q(query), r(rel_query), projected(bias), mask(masks), tmp(staging), result(gated);
+    data.wait_front(11);
+    q.reserve_back(4);
+    r.reserve_back(1);
+    auto addr = data.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto& src = *reinterpret_cast<QueryData*>(addr);
+    normalize(
+        src,
+        reinterpret_cast<uint16_t*>(q.get_write_ptr() << 4),
+        reinterpret_cast<uint16_t*>(r.get_write_ptr() << 4),
+        t);
+#endif
+    r.push_back(1);
+    q.push_back(4);
+    pack_reconfig_data_format(bias);
+    matmul_blocks(rel_query, profiles, bias, 1, 32, 1, 1, 8, 1, 1, 4, true);
+    r.pop_front(1);
+    projected.wait_front(32);
+    auto vectors = projected.get_tile_address(0);
+    mask.reserve_back(40);
+    tmp.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    shift(
+        reinterpret_cast<float*>(vectors),
+        reinterpret_cast<uint16_t*>(mask.get_write_ptr() << 4),
+        reinterpret_cast<uint16_t*>(tmp.get_write_ptr() << 4) + 16,
+        p,
+        t);
+#endif
+    mask.push_back(40);
+    tmp.push_back(1);
+    tmp.wait_front(1);
+    tmp.pop_front(1);
+    projected.pop_front(32);
+    unsigned prev_max = max_a, cur_max = max_b, prev_sum = sum_a, cur_sum = sum_b, prev_acc = acc_a, cur_acc = acc_b;
+    constexpr uint32_t unit = 0x3f800000;
+    for (unsigned page = t.first; page <= t.last; ++page) {
+        pack_reconfig_data_format(scores);
+        matmul_blocks(query, keys, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
+        if (page >= t.masked) {
+            add_mask_block_fp32(scores, masks, 4);
+            mask.pop_front(4);
+        }
+        reduce_max_row_fp32<scores, 1>(cur_max, prev_max, 4, page != t.first);
+        sub_exp_block_bcast_cols_inplace<scores, 1, unit>(cur_max, cur_sum, 4);
+        pack_reconfig_data_format(cur_acc);
+        matmul_blocks(scores, values, cur_acc, 1, 4, 4, 1, 1, 4, 1, 4, false);
+        DataflowBuffer(scores).pop_front(4);
+        if (page != t.first) {
+            reconfig_data_format(prev_max, cur_max);
+            sub_exp_block<unit>(prev_max, cur_max, factor, 1);
+            DataflowBuffer(prev_max).pop_front(1);
+            online_mul_add_fp32<1, 1, true, false>(prev_sum, factor, cur_sum);
+            online_mul_add_fp32<1, 4, true, true>(prev_acc, factor, cur_acc);
+        }
+        std::swap(prev_max, cur_max);
+        std::swap(prev_sum, cur_sum);
+        std::swap(prev_acc, cur_acc);
+    }
+    if (t.last - t.masked + 1 < 10) {
+        mask.pop_front(40 - 4 * (t.last - t.masked + 1));
+    }
+    q.pop_front(4);
+    DataflowBuffer acc(prev_acc), sm(prev_sum), peak(prev_max);
+    acc.wait_front(4);
+    sm.wait_front(1);
+    peak.wait_front(1);
+    auto accumulated = acc.get_tile_address(0);
+    auto denominator = sm.get_tile_address(0);
+    auto maxima = peak.get_tile_address(0);
+    result.reserve_back(4);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    finish(
+        src,
+        t,
+        reinterpret_cast<float*>(accumulated),
+        reinterpret_cast<float*>(denominator),
+        reinterpret_cast<float*>(maxima),
+        reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4));
+#endif
+    result.push_back(4);
+    acc.pop_front(4);
+    sm.pop_front(1);
+    peak.pop_front(1);
+    data.pop_front(11);
+}
+}  // namespace ink::attn::wide
+void kernel_main() {
+    using namespace ink::attn::wide;
+    compute_kernel_hw_startup<SrcOrder::Reverse>(query, keys, scores);
+    Parameters p{
+        get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), bool(get_arg_val<uint32_t>(3))};
+    cache(p);
+    DataflowBuffer unit(ones);
+    unit.wait_front(1);
+    for (unsigned task = p.worker; task < p.q_count(); task += cores) {
+        attention(p, QueryTask(p, task));
+    }
+    unit.pop_front(1);
+}

@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Parallel 32-query by 128-key attention and cache initialization."""
+
+import ttnn
+
+from ..layer import buffer, kernel
+from ..rectangles import cover
+
+
+def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full):
+    coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
+    xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
+    routes = cover(xy)
+    multicast = [xy[0][0] | (xy[0][1] << 8), len(routes), *(int.from_bytes(bytes(r), "little") for r in routes)]
+    cfg = ttnn.ComputeConfigDescriptor(
+        fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
+    )
+    cfg.enable_trisc2_rvv = True
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for cb in range(16, 21):
+        modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    vector = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
+        ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
+    )
+    cfg.unpack_to_dest_mode = vector(modes) if vector else modes
+
+    def stage(name, config, tensors):
+        args = [t.buffer_address() for t in tensors]
+        if name == "writer":
+            args.extend(multicast)
+        runtime = [(c, [i, start, valid, int(full), *args]) for i, c in enumerate(coords)]
+        return kernel(f"../attention/wide_{name}.cpp", cores, tensors, config, runtime)
+
+    f32 = ttnn.float32
+    b16 = ttnn.bfloat16
+    buffers = [
+        (ttnn.uint32, 9),
+        (f32, 12),
+        (b16, 10),
+        (f32, 11),
+        (b16, 4),
+        (b16, 1),
+        (b16, 32),
+        (f32, 32),
+        (b16, 40),
+        (f32, 1),
+        (b16, 32),
+        (b16, 32),
+        (b16, 1),
+        (f32, 4),
+        (f32, 1),
+        (f32, 1),
+        (f32, 1),
+        (f32, 1),
+        (f32, 4),
+        (f32, 4),
+        (f32, 1),
+        (b16, 4),
+    ]
+    desc = ttnn.ProgramDescriptor(
+        kernels=[
+            stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),
+            stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, out]),
+            stage("compute", cfg, []),
+        ],
+        cbs=[buffer(cores, i, dtype, n) for i, (dtype, n) in enumerate(buffers)],
+        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)],
+    )
+    ttnn.generic_op([x, coeff, raw, pages, kv, profiles, out], desc)
+    return out

@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "wide_dm.hpp"
+
+void kernel_main() {
+    using namespace ink::attn;
+    using namespace ink::attn::wide;
+    constexpr auto a = TensorAccessorArgs<0>();
+    constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
+    constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+    constexpr auto d = TensorAccessorArgs<c.next_compile_time_args_offset()>();
+    constexpr auto e = TensorAccessorArgs<d.next_compile_time_args_offset()>();
+    constexpr auto f = TensorAccessorArgs<e.next_compile_time_args_offset()>();
+    const auto x = TensorAccessor(a, get_arg_val<uint32_t>(4));
+    const auto coeff = TensorAccessor(b, get_arg_val<uint32_t>(5));
+    const auto raw = TensorAccessor(c, get_arg_val<uint32_t>(6));
+    const auto pages = TensorAccessor(d, get_arg_val<uint32_t>(7));
+    const auto kv = TensorAccessor(e, get_arg_val<uint32_t>(8));
+    const auto profile = TensorAccessor(f, get_arg_val<uint32_t>(9));
+    const Noc noc;
+    auto p = params();
+    DataflowBuffer meta(metadata);
+    meta.reserve_back(9);
+    auto state = reinterpret_cast<volatile tt_l1_ptr State*>(meta.get_write_ptr());
+    unsigned end = p.start + p.length;
+    unsigned count = (end + 1023) / 1024 * 8;
+    noc_async_read(pages.get_noc_addr(0), meta.get_write_ptr(), count * 4);
+    noc_async_read_barrier();
+    if (p.worker < 4) {
+        for (unsigned lag = 1; lag <= 3; ++lag) {
+            auto dst = reinterpret_cast<uint32_t>(&state->previous[p.worker][lag - 1][0]);
+            if (p.start >= lag) {
+                unsigned pos = p.start - lag;
+                auto page = state->pages[pos / 128];
+                noc_async_read(raw.get_noc_addr(state_row(page, p.worker, pos)), dst, 256);
+            } else {
+                noc.async_write_zeros(CoreLocalMem<uint32_t>(dst), 256);
+            }
+        }
+        noc_async_read_barrier();
+    }
+    meta.push_back(9);
+    for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
+        CacheTask t(p, task);
+        DataflowBuffer cb(kv_input);
+        cb.reserve_back(6);
+        auto src = reinterpret_cast<volatile tt_l1_ptr Inputs*>(cb.get_write_ptr());
+        for (unsigned j = 0; j < 4; ++j) {
+            noc_async_read(
+                coeff.get_noc_addr((12 + t.head) * 4 + j), reinterpret_cast<uint32_t>(&src->scale[j][0]), 256);
+        }
+        for (unsigned i = 0; i < t.last; ++i) {
+            unsigned row = t.row(i);
+            unsigned column = (t.head < 2 ? 52 : 61) + 4 * (t.head % 2);
+            src->positions[i] = p.start + row;
+            src->pages[i][((p.start + row) / 128) % 16] = state->pages[(p.start + row) / 128];
+            for (unsigned j = 0; j < 8; ++j) {
+                unsigned tile = (row / 32) * 70 + column + j / 2;
+                noc_async_read(
+                    x.get_noc_addr(tile, tile_offset(row, j % 2) * 4),
+                    reinterpret_cast<uint32_t>(&src->x[i][j * 16]),
+                    64);
+            }
+            if (p.full) {
+                unsigned tile = (row / 32) * 70 + (t.head < 2 ? 60 : 69);
+                noc_async_read(
+                    x.get_noc_addr(tile, tile_offset(row, 0) * 4), reinterpret_cast<uint32_t>(&src->dynamic[i][0]), 64);
+            }
+            for (unsigned lag = row + 1; lag <= 3; ++lag) {
+                auto addr = reinterpret_cast<uint32_t>(&state->previous[t.head][lag - row - 1][0]);
+                noc_async_read(get_noc_addr(addr), reinterpret_cast<uint32_t>(&src->history[i][lag - 1][0]), 256);
+            }
+        }
+        noc_async_read_barrier();
+        cb.push_back(6);
+    }
+    DataflowBuffer unit(ones);
+    unit.reserve_back(1);
+    auto identity = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(unit.get_write_ptr());
+    for (unsigned j = 0; j < 512; ++j) {
+        identity[j] = 0x3f803f80;
+    }
+    unit.push_back(1);
+    wait_for(2);
+    for (unsigned task = p.worker; task < p.q_count(); task += cores) {
+        QueryTask t(p, task);
+        DataflowBuffer q(q_input);
+        q.reserve_back(11);
+        auto src = reinterpret_cast<volatile tt_l1_ptr QueryData*>(q.get_write_ptr());
+        unsigned base = (t.offset / 32) * 70;
+        for (unsigned j = 0; j < 4; ++j) {
+            noc_async_read(x.get_noc_addr(base + 4 * t.head + j), reinterpret_cast<uint32_t>(&src->q[j][0]), 4096);
+            noc_async_read(
+                x.get_noc_addr(base + 24 + 4 * t.head + j), reinterpret_cast<uint32_t>(&src->gate[j][0]), 4096);
+        }
+        noc_async_read(x.get_noc_addr(base + 48 + t.head / 2), reinterpret_cast<uint32_t>(&src->rel[0]), 4096);
+        noc_async_read(x.get_noc_addr(base + 51), reinterpret_cast<uint32_t>(&src->sinks[0]), 4096);
+        noc_async_read(coeff.get_noc_addr(4 * t.head), reinterpret_cast<uint32_t>(&src->scale[0]), 256);
+        noc_async_read(coeff.get_noc_addr(4 * (t.head + 6)), reinterpret_cast<uint32_t>(&src->rel_scale[0]), 256);
+        for (unsigned j = 0; j < 32; ++j) {
+            src->tau[j] = p.full ? tau_bits(p.start + t.offset + j) : 0x3f800000;
+        }
+        noc_async_read_barrier();
+        q.push_back(11);
+        DataflowBuffer bank(profiles);
+        bank.reserve_back(32);
+        for (unsigned j = 0; j < 32; ++j) {
+            noc_async_read(profile.get_noc_addr(1023 - j * 32), bank.get_write_ptr() + j * 2048, 2048);
+        }
+        noc_async_read_barrier();
+        bank.push_back(32);
+        DataflowBuffer k(keys), v(values);
+        for (unsigned page = t.first; page <= t.last; ++page) {
+            unsigned physical = state->pages[page];
+            unsigned head = t.head / 3;
+            k.reserve_back(16);
+            v.reserve_back(16);
+            for (unsigned j = 0; j < 16; ++j) {
+                noc_async_read(
+                    kv.get_noc_addr(kv_tile(physical, head, 0) + j),
+                    k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
+                    2048);
+                noc_async_read(kv.get_noc_addr(kv_tile(physical, head + 2, 0) + j), v.get_write_ptr() + j * 2048, 2048);
+            }
+            noc_async_read_barrier();
+            // Masking cannot eliminate a NaN already present in a dot product.
+            if (page == end / 128 && end % 128) {
+                for (unsigned j = (end % 128) / 32 * 4; j < 16; ++j) {
+                    for (unsigned half = 0; half < 4; ++half) {
+                        unsigned first = page * 128 + (j / 4) * 32 + (half / 2) * 16;
+                        unsigned n = first >= end ? 0 : end - first;
+                        if (n < 16) {
+                            unsigned offset = half * 512 + n * 32;
+                            noc.async_write_zeros(
+                                CoreLocalMem<uint32_t>(k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048 + offset),
+                                (16 - n) * 32);
+                            noc.async_write_zeros(
+                                CoreLocalMem<uint32_t>(v.get_write_ptr() + j * 2048 + offset), (16 - n) * 32);
+                        }
+                    }
+                }
+                noc.write_zeros_l1_barrier();
+            }
+            k.push_back(16);
+            v.push_back(16);
+        }
+    }
+}

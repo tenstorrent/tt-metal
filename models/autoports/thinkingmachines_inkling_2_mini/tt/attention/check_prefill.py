@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Contiguous prefill test at short, unaligned, and long local-window positions."""
 
+import argparse
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ def host(t):
     return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
 
-def check(mesh, checkpoint, g, visit, start, valid):
+def check(mesh, checkpoint, g, visit, start, valid, wide=False):
     print("wide prefill", visit, start, valid, flush=True)
     full = visit % 6 == 5
     w = checkpoint.layer(visit, experts=None)
@@ -62,7 +63,7 @@ def check(mesh, checkpoint, g, visit, start, valid):
     out = upload(mesh, torch.zeros(rows, 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
 
     def launch():
-        return run(mesh, x, coeff, raw, table, kv, profiles, out, start=start, valid_rows=valid, full=full)
+        return run(mesh, x, coeff, raw, table, kv, profiles, out, start=start, valid_rows=valid, full=full, wide=wide)
 
     launch()
     ttnn.synchronize_device(mesh)
@@ -90,6 +91,9 @@ def check(mesh, checkpoint, g, visit, start, valid):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wide", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(2)
     root = Path(os.environ["TT_METAL_HOME"])
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -102,7 +106,7 @@ def main():
         for visit in (0, 5):
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
             for start, valid in ((0, 128), (125, 47), (1015, 512), (0, 512), (0, 2048)):
-                check(mesh, ckpt, g, visit, start, valid)
+                check(mesh, ckpt, g, visit, start, valid, args.wide)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
