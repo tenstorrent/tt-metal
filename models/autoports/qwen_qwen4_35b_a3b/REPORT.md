@@ -614,3 +614,9 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   L1 that prefill added after the decoders were built is ttnn.all_reduce's internally created global semaphores (one
   set per newly compiled shape); prefill now owns two semaphore sets created at construction (3223115612f, device
   check queued) and its trace check fails on any L1 change after construction.
+- 23:45Z **served decode hang (defect, open)**: deepswe-short #2 (root 8aff7cec027, max-model-len 122880, buckets 1,
+  32) hung after ~10 min of eval in the B=1 decode trace, inside the QSA attention program: every attention core
+  waits on a cross-core flag (att_ncrisc flag_wait) that is never set, at position ~43K, after a cached-prefix restore
+  (xblock) + suffix prefill + a few decode steps. Host fine (waiting for the sampler's tokens). Watchdog triage taken,
+  card reset, harness and containers stopped; no score (infrastructure failure). Assigned to the QSA owner: offline
+  repro at MB 1920 / ~43K, fix before any eval run.
