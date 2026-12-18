@@ -159,6 +159,39 @@ def main():
         yb = run_seq(b, 1, rt=True, bucket=320)
         cmp("RT bucket-padded (T=320) vs legacy 32-padded", yb, ya, 1, 0, exact=False)
 
+        # 3b. padding vs the fp32 golden: the final state after [0, 300) from zero, padded to 320 / 640 / 1280 rows,
+        # legacy (host row mask) and RT (kernels zero g / beta >= n_valid); a padded state worse than the least-padded
+        # one = pad rows reach the recurrence (a defect), no worse = rounding
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "reference"))
+        import model as ref
+
+        R = ref.Reference(threads=12)
+        NH = NC * gd.H_LOCAL
+        chans = torch.cat([gd.local_channels(h) for h in range(NH)])
+
+        def golden(rows):
+            st = R.new_state()
+            R.gdp(0, rows, st, lambda n, t: None)
+            return st.gdp_S[0], st.gdp_conv[0]
+
+        def score(slot, Sg, Cg):
+            Sd, Cd = dec.get_state(slot)
+            return max(rel(Sd[h], Sg[h]) for h in range(NH)), rel(Cd[:, chans], Cg[:, chans])
+
+        for n in (300, 37):
+            Sg, Cg = golden(H[:n])
+            errs = {}
+            for rt in (False, True):
+                for Tp in (pad32(n), 320, 640, 1280):
+                    prefill(H[:n], 0, 3, Tp, rt)
+                    errs[(rt, Tp)] = score(3, Sg, Cg)
+                    print(f"[gdp-rt] info: [0,{n}) {'RT    ' if rt else 'legacy'} T={Tp:5d} vs fp32: state max/head "
+                          f"{errs[(rt, Tp)][0]:.3e} conv {errs[(rt, Tp)][1]:.3e}", flush=True)
+            base = errs[(False, pad32(n))][0]
+            worst = max(e[0] for e in errs.values())
+            check(worst <= 1.1 * base + 1e-5,
+                  f"[0,{n}) padded state no worse than the {pad32(n)}-row state vs fp32 ({worst:.3e} vs {base:.3e})")
+
         # 4. program cache: warm the RT path at T in {32, 64, 128}, then new n_valid / starts / slots
         for Tp in (32, 64, 128):
             prefill(H[:Tp], 0, 2, Tp, True)
