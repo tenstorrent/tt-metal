@@ -166,6 +166,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         ("rawrow", 1024),
         ("hist", 8192),
         ("keys", keys_tiles * 4096),
+        ("cand", keys_tiles * 4096),  # radix candidates (keys matching the current prefix)
+        ("smb", 8 * 1088),  # radix sub-leader mailboxes (RS = 8 members)
         ("pt", ptw),
         ("rmw", 8 * 2048),
     ]:
@@ -237,6 +239,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         ("l", "fp32", 2, ATT),
         ("o", "fp32", 16, ATT),
         ("mloc", "fp32", 1, ATT),
+        ("mst", "fp32", 1, ATT),
         ("M", "fp32", 1, ATT),
         ("ob", "bf16", 9, ATT),
         ("xo", "bf16", xo_tiles, leaders),
@@ -264,6 +267,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         sem_fpt=0,  # attention cores only (ids reused on disjoint cores)
         sem_ftail=1,
         sem_fsel=2,
+        sem_sub=3,
     )
     named = (
         la.named_args()
@@ -368,6 +372,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
             sem_fpt=ATT,
             sem_ftail=ATT,
             sem_fsel=ATT,
+            sem_sub=ATT,
         )
         sem_d = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)

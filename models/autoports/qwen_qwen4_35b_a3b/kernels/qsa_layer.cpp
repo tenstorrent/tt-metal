@@ -48,8 +48,8 @@ constexpr uint32_t cb_qc = NCT("cb_qc"), cb_anw = NCT("cb_anw"), cb_cs = NCT("cb
                    cb_atmp = NCT("cb_atmp"), cb_q = NCT("cb_q"), cb_iq = NCT("cb_iq"), cb_c = NCT("cb_c"),
                    cb_w1 = NCT("cb_w1"), cb_sc = NCT("cb_sc"), cb_k = NCT("cb_k"), cb_b = NCT("cb_b"),
                    cb_v = NCT("cb_v"), cb_p = NCT("cb_p"), cb_al = NCT("cb_al"), cb_m = NCT("cb_m"), cb_l = NCT("cb_l"),
-                   cb_o = NCT("cb_o"), cb_mloc = NCT("cb_mloc"), cb_M = NCT("cb_M"), cb_ob = NCT("cb_ob"),
-                   cb_xo = NCT("cb_xo"), cb_out = NCT("cb_out");
+                   cb_o = NCT("cb_o"), cb_mloc = NCT("cb_mloc"), cb_mst = NCT("cb_mst"), cb_M = NCT("cb_M"),
+                   cb_ob = NCT("cb_ob"), cb_xo = NCT("cb_xo"), cb_out = NCT("cb_out");
 #define DMA(n) (get_write_ptr(cb_dm) + NCT("doff_" n))
 #define DMOFF(n) (NCT("off_dm") + NCT("doff_" n))
 // leader-only mailboxes live behind the fold tiles in cb_xo
@@ -203,6 +203,8 @@ FORCE_INLINE void pull_row(uint32_t n, uint32_t u, uint32_t dst, uint32_t r) {
 
 // NCRISC <-> BRISC flags: program semaphores (reset at launch); data words in cb_flag
 constexpr uint32_t SEM_FPT = NCT("sem_fpt"), SEM_FTAIL = NCT("sem_ftail"), SEM_FSEL = NCT("sem_fsel");
+constexpr uint32_t SEM_SUB = NCT("sem_sub");
+constexpr uint32_t RS = 8;  // radix two-level merge: sub-group size
 enum : uint32_t { F_T = 0, F_ALL = 1, F_ROUNDS = 2 };
 FORCE_INLINE void flag_set(uint32_t id) {
     noc_semaphore_inc(get_noc_addr(get_semaphore(id)), 1);
@@ -712,6 +714,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     const uint32_t pt = DMA("pt");
     uint32_t rounds = 0;
     uint32_t all = 1, T = 0;
+    uint32_t ld_radix = 0, cr_radix = 0;  // radix-select increments of s_ld (leader) / s_cr (all) this step
     if (c.sparse) {
         // scores -> keys (fp32 bits, >= 0 -> order-preserving as uint32); blocks >= nb invalid
         for (uint32_t q = 0; q < c.npairs; q++) {
@@ -741,57 +744,113 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             }
             noc_async_write_barrier();
         }
-        // radix select of the TOPK-th largest key over the group (4 rounds of 8/8/8/7 bits)
-        const uint32_t hist = DMA("hist"), acc = hist + 1024, msg = hist + 2048, rmsg = hist + 4096;
+        // radix select of the TOPK-th largest key over the group (4 rounds of 8/8/8/7 bits). Each core keeps the
+        // keys that still match the prefix in `cand` (compacted while counting), so later rounds scan only those.
+        // Merge of the per-core histograms: G == 1 local (no messages); G <= RS one level (members -> leader);
+        // G > RS two levels (members -> sub-leader j % RS == 0, dense merge -> leader), so that no RISC merges
+        // more than max(RS, G / RS) sparse lists per round.
+        const uint32_t hist = DMA("hist"), acc = hist + 1024, msg = hist + 2048, rmsg = hist + 4096, msg2 = hist + 5120;
         const uint32_t mb = raddr(XOOFF("mb")), res = DMA("res");
-        const uint32_t nkeys = c.nown * 16;
+        const uint32_t smb_l = DMA("smb"), smb_r = raddr(NCT("off_dm") + NCT("doff_smb"));
+        const uint32_t s_sub = get_semaphore(SEM_SUB);
+        uint32_t* const cand = reinterpret_cast<uint32_t*>(DMA("cand"));
+        uint32_t* const hp = reinterpret_cast<uint32_t*>(hist);
+        const bool two = c.G > RS;
+        const uint32_t nsub = (c.G + RS - 1) / RS, q = c.j / RS, sl_j = q * RS;
+        const uint32_t nmem = c.G - sl_j < RS ? c.G - sl_j : RS;
+        const uint32_t sl_a = c.u * c.G + sl_j;
+        const uint32_t nlists = two ? nsub : c.G;  // sparse lists the leader merges per round
+        uint32_t ncand = 0;
         uint32_t prefix = 0, need = TOPK;
         constexpr uint32_t SH[4] = {23, 15, 7, 0}, W[4] = {8, 8, 8, 7};
-        for (uint32_t r = 0; r < 4; r++) {
-            const uint32_t sh = SH[r], w = W[r], hi = sh + w, mask = (1u << w) - 1;
-            for (uint32_t i = 0; i < 256; i++) {
-                p32(hist)[i] = 0;
-            }
-            for (uint32_t i = 0; i < nkeys; i++) {
-                const uint32_t key = p32(keys)[i];
-                if (key != INVALID_KEY && (key >> hi) == prefix) {
-                    p32(hist)[(key >> sh) & mask]++;
-                }
-            }
+        // sparse list (count, (bin << 16) | n ...) of the nonzero bins of dense histogram h (nb bins)
+        auto compress = [](uint32_t h, uint32_t nb, uint32_t m) -> uint32_t {
             uint32_t n = 0;
-            for (uint32_t i = 0; i <= mask; i++) {
-                const uint32_t v = p32(hist)[i];
+            for (uint32_t i = 0; i < nb; i++) {
+                const uint32_t v = p32(h)[i];
                 if (v) {
-                    p32(msg)[1 + n] = (i << 16) | v;
+                    p32(m)[1 + n] = (i << 16) | v;
                     n++;
                 }
             }
-            p32(msg)[0] = n;
-            send_to(msg, ((n + 1) * 4 + 15) / 16 * 16, lx, ly, mb + c.j * 1088, s_ld);
-            stamp<cb_ts>(28 + 4 * r);
-            if (c.leader) {
-                wait_sem(s_ld, c.G * (r + 1));
-                invalidate_l1_cache();
-                stamp<cb_ts>(29 + 4 * r);
-                for (uint32_t i = 0; i < 256; i++) {
-                    p32(acc)[i] = 0;
+            p32(m)[0] = n;
+            return ((n + 1) * 4 + 15) / 16 * 16;
+        };
+        // dense a (nb bins) = sum of nl sparse lists in slots of `stride` bytes at `base`
+        auto merge = [](uint32_t a, uint32_t nb, uint32_t base, uint32_t nl, uint32_t stride) {
+            uint32_t* const ap = reinterpret_cast<uint32_t*>(a);
+            for (uint32_t i = 0; i < nb; i++) {
+                ap[i] = 0;
+            }
+            for (uint32_t sl = 0; sl < nl; sl++) {
+                const uint32_t* const lp = reinterpret_cast<const uint32_t*>(base + sl * stride);
+                const uint32_t ns = lp[0];
+                for (uint32_t e = 0; e < ns; e++) {
+                    const uint32_t v = lp[1 + e];
+                    ap[v >> 16] += v & 0xFFFF;
                 }
-                for (uint32_t s = 0; s < c.G; s++) {
-                    const uint32_t sl = mb + s * 1088;
-                    const uint32_t ns = p32(sl)[0];
-                    for (uint32_t e = 0; e < ns; e++) {
-                        const uint32_t v = p32(sl)[1 + e];
-                        p32(acc)[v >> 16] += v & 0xFFFF;
+            }
+        };
+        for (uint32_t r = 0; r < 4; r++) {
+            const uint32_t sh = SH[r], w = W[r], hi = sh + w, mask = (1u << w) - 1;
+            for (uint32_t i = 0; i <= mask; i++) {
+                hp[i] = 0;
+            }
+            if (r == 0) {
+                const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
+                const uint32_t nkeys = c.nown * 16;
+                for (uint32_t i = 0; i < nkeys; i++) {
+                    const uint32_t key = kp[i];
+                    if (key != INVALID_KEY) {
+                        hp[key >> sh]++;
+                        cand[ncand++] = key;
                     }
                 }
-                uint32_t done = 1, Tn = 0, cum = 0;
+            } else {
+                uint32_t n2 = 0;
+                for (uint32_t i = 0; i < ncand; i++) {
+                    const uint32_t key = cand[i];
+                    if ((key >> hi) == prefix) {
+                        hp[(key >> sh) & mask]++;
+                        cand[n2++] = key;
+                    }
+                }
+                ncand = n2;
+            }
+            uint32_t dn = 1, Tn = 0;
+            uint32_t a_hist = hist;  // dense group histogram on the deciding core (the leader)
+            if (c.G > 1) {
+                const uint32_t nbytes = compress(hist, mask + 1, msg);
+                if (two) {
+                    send_to(msg, nbytes, att_x(sl_a), att_y(sl_a), smb_r + (c.j - sl_j) * 1088, s_sub);
+                    if (c.j == sl_j) {  // sub-leader: dense merge of its members, sparse list -> leader
+                        wait_sem(s_sub, nmem * (r + 1));
+                        invalidate_l1_cache();
+                        merge(acc, mask + 1, smb_l, nmem, 1088);
+                        const uint32_t nb2 = compress(acc, mask + 1, msg2);
+                        send_to(msg2, nb2, lx, ly, mb + q * 1088, s_ld);
+                    }
+                } else {
+                    send_to(msg, nbytes, lx, ly, mb + c.j * 1088, s_ld);
+                }
+                stamp<cb_ts>(28 + 4 * r);
+                if (c.leader) {
+                    wait_sem(s_ld, nlists * (r + 1));
+                    invalidate_l1_cache();
+                    stamp<cb_ts>(29 + 4 * r);
+                    merge(acc, mask + 1, XOA("mb"), nlists, 1088);
+                    a_hist = acc;
+                }
+            }
+            if (c.leader) {
+                uint32_t cum = 0;
                 bool found = false;
                 for (int32_t bin = (int32_t)mask; bin >= 0; bin--) {
-                    const uint32_t cnt = p32(acc)[bin];
+                    const uint32_t cnt = p32(a_hist)[bin];
                     if (cum + cnt >= need) {
                         need -= cum;
                         prefix = (prefix << w) | (uint32_t)bin;
-                        done = (cnt == need || r == 3) ? 1 : 0;
+                        dn = (cnt == need || r == 3) ? 1 : 0;
                         Tn = prefix << sh;
                         found = true;
                         break;
@@ -799,36 +858,45 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     cum += cnt;
                 }
                 if (!found) {
-                    done = 1;
+                    dn = 1;
                     Tn = 0;
                 }
                 stamp<cb_ts>(30 + 4 * r);
-                volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
-                rm[0] = done;
-                rm[1] = Tn;
-                rm[2] = prefix;
-                rm[3] = need;
-                for (uint32_t s = 0; s < c.G; s++) {
-                    const uint32_t a = c.u * c.G + s;
-                    noc_async_write(rmsg, get_noc_addr(att_x(a), att_y(a), res), 16);
+                if (c.G > 1) {
+                    volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
+                    rm[0] = dn;
+                    rm[1] = Tn;
+                    rm[2] = prefix;
+                    rm[3] = need;
+                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                        const uint32_t a = c.u * c.G + s2;
+                        noc_async_write(rmsg, get_noc_addr(att_x(a), att_y(a), res), 16);
+                    }
+                    noc_async_write_barrier();
+                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                        const uint32_t a = c.u * c.G + s2;
+                        noc_semaphore_inc(get_noc_addr(att_x(a), att_y(a), s_cr), 1);
+                    }
+                    noc_async_atomic_barrier();
                 }
-                noc_async_write_barrier();
-                for (uint32_t s = 0; s < c.G; s++) {
-                    const uint32_t a = c.u * c.G + s;
-                    noc_semaphore_inc(get_noc_addr(att_x(a), att_y(a), s_cr), 1);
-                }
-                noc_async_atomic_barrier();
             }
-            wait_sem(s_cr, r + 1);
-            invalidate_l1_cache();
+            if (c.G > 1) {
+                wait_sem(s_cr, r + 1);
+                invalidate_l1_cache();
+                dn = p32(res)[0];
+                Tn = p32(res)[1];
+                prefix = p32(res)[2];
+            }
             stamp<cb_ts>(31 + 4 * r);
             rounds = r + 1;
-            const uint32_t dn = p32(res)[0];
-            T = p32(res)[1];
-            prefix = p32(res)[2];
+            T = Tn;
             if (dn) {
                 break;
             }
+        }
+        if (c.G > 1) {
+            ld_radix = rounds * nlists;
+            cr_radix = rounds;
         }
         all = 0;
         if (c.leader && CA(A_DBGT)) {
@@ -884,7 +952,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     cb_wait_front(cb_mloc, 1);
     send_to(get_read_ptr(cb_mloc), 512, lx, ly, raddr(XOOFF("mg")) + c.j * 512, s_ld);
     if (c.leader) {
-        wait_sem(s_ld, c.G * (rounds + 1));
+        wait_sem(s_ld, ld_radix + c.G);
         invalidate_l1_cache();
         const uint32_t mg = XOA("mg"), out = DMA("hist");
         for (uint32_t h = 0; h < 8; h++) {
@@ -911,7 +979,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         }
         noc_async_atomic_barrier();
     }
-    wait_sem(s_cr, rounds + 1);
+    wait_sem(s_cr, cr_radix + 1);
     cb_reserve_back(cb_M, 1);
     cb_push_back(cb_M, 1);
     stamp<cb_ts>(23);
@@ -932,7 +1000,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     }
     stamp<cb_ts>(24);
     if (c.leader) {
-        wait_sem(s_ld, c.G * (rounds + 2));
+        wait_sem(s_ld, ld_radix + 2 * c.G);
         cb_reserve_back(cb_xo, c.nt * 9);
         cb_push_back(cb_xo, c.nt * 9);
         // final rows (heads in rows, bf16) -> hub of tiles: row h of tile d -> row u of tile h * 8 + d
@@ -1042,7 +1110,9 @@ ALWI void att_trisc(uint32_t eps_bits) {
     }
     cb_wait_front(cb_ctl, 2);
     const uint32_t nch = read_tile_value(cb_ctl, 1, 0);
-    attn(cb_q, cb_k, cb_b, cb_v, cb_qc, cb_w1, cb_p, cb_al, cb_m, cb_l, cb_o, cb_mloc, nch);
+    // running-max staging in its own CB (cb_mst): cb_mloc carries only the final m to BRISC, whose
+    // cb_wait_front(cb_mloc) would otherwise pass on any staged (intermediate) m and send it to the leader
+    attn(cb_q, cb_k, cb_b, cb_v, cb_qc, cb_w1, cb_p, cb_al, cb_m, cb_l, cb_o, cb_mst, nch);
     copy1(cb_m, 0, cb_mloc);
     rescale(cb_m, cb_l, cb_o, cb_M, cb_al, cb_ob);
     if (leader) {
