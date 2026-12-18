@@ -13430,6 +13430,10 @@ ABBA off / on with "2"; `r2d6/vcchg.py` lists the 830 cells each value changes: 
   bf8 P in place) and q27_down_p4k prep 1.20 (500.4 -> 600.3 us, both arms): more reasons for the transposed in-place
   scope. Race (p_race_r2d6.py, 100k producer calls, both consumer NoCs, comparator check 1): clean on Galaxy (the hooked
   transposed R) and on QB2 (the hooked P pick).
+  QB2 race of the transposed in-place program under the default "4" (exabox 295204, p03t06, tree c8806ee04af: dt_dn
+  in place R 3/7/16, AMM_IN1_VCMAP 21760, and its prepared twin): 100k producer calls each, 0 bad words on both consumer
+  NoCs, comparator check 1 (294968 before it failed at ttnn.open_device, the fabric topology mapper on that node: not
+  the op).
 
 
 **A forced gather plan that cannot be built is refused at planning.** `plan="gather:P=2"` keeps the planner's cs, so on
