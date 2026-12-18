@@ -21,6 +21,20 @@ inline void route(Words scores, Words record) {
         const uint32_t bits = scores[128 + i];
         const uint32_t key = bits >> 31 ? ~bits : (bits ^ 0x80000000u);
         if (key > keys[7]) {
+#ifdef INK_MOE_ROUTE
+            // Keep the candidate list in registers and use strict comparisons
+            // in score order. The first ID wins ties, as in the scalar loop.
+#pragma GCC unroll 8
+            for (int pos = 7; pos >= 0; --pos) {
+                if (pos == 0 || key <= keys[pos - 1]) {
+                    keys[pos] = key;
+                    ids[pos] = i;
+                    break;
+                }
+                keys[pos] = keys[pos - 1];
+                ids[pos] = ids[pos - 1];
+            }
+#else
             uint32_t pos = 7;
             while (pos != 0 && key > keys[pos - 1]) {
                 keys[pos] = keys[pos - 1];
@@ -29,6 +43,7 @@ inline void route(Words scores, Words record) {
             }
             keys[pos] = key;
             ids[pos] = i;
+#endif
         }
     }
     // BRISC has no scalar FPU. Align the significands to the largest
@@ -113,6 +128,19 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         noc.write_zeros_l1_barrier();
     }
 #endif
+#ifdef INK_MOE_CAST
+#ifndef INK_MOE_EARLY
+#error "INK_MOE_CAST requires INK_MOE_EARLY for the shared receive buffer"
+#endif
+    // On B1, all receivers must have finished clearing CB47 before
+    // worker 0 releases the schedule. Count these arrivals under routing.
+    if (rows == 1) {
+        arrivals.up(noc, x0, y0, 1);
+    }
+    const uint32_t scheduled = 72 + rows + (rows == 1 ? 72 : 0);
+#else
+    const uint32_t scheduled = 72 + rows;
+#endif
     if (worker == 0) {
         noc.async_write_zeros(scratch, 128 * 32 * 4, {.offset_bytes = 5120});
         noc.write_zeros_l1_barrier();
@@ -158,38 +186,62 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         arrivals.up(noc, x0, y0, 1);
     }
     if (worker == 0) {
-        arrivals.wait_min(72 + rows);
-        uint32_t seen[4] = {};
-        for (uint32_t row = 0; row < rows; ++row) {
-            const auto record = storage + 256 + row * 16;
+        arrivals.wait_min(scheduled);
+#ifdef INK_MOE_ROUTE
+        if (rows == 1) {
+            // The eight top IDs are distinct. Count the smaller IDs to
+            // recover the same ascending order without scanning 128 bits.
+            const auto record = storage + 256;
+            schedule[0] = 1;
+            schedule[129] = 8;
             for (uint32_t k = 0; k < 8; ++k) {
-                const uint32_t e = record[k];
-                seen[e >> 5] |= 1u << (e & 31);
+                const uint32_t expert = record[k];
+                uint32_t slot = 0;
+#pragma GCC unroll 8
+                for (uint32_t j = 0; j < 8; ++j) {
+                    slot += record[j] < expert;
+                }
+                schedule[1 + slot] = expert;
+                matrix[32 * slot] = record[8 + k];
             }
-        }
-        // Sort once for all rows. The last wave may have unused slots.
-        uint32_t count = 0;
-        uint32_t slots[128];
-        for (uint32_t i = 0; i < 128; ++i) {
-            if (seen[i >> 5] & (1u << (i & 31))) {
-                slots[i] = count;
-                schedule[1 + count++] = i;
-            }
-        }
-#ifdef INK_MOE_TRIM
-        schedule[129] = (count - 1) % 8 + 1;
+        } else {
 #endif
-        while (count % 8) {
-            schedule[1 + count++] = 0;
-        }
-        schedule[0] = count / 8;
-        for (uint32_t row = 0; row < rows; ++row) {
-            const auto record = storage + 256 + row * 16;
-            for (uint32_t k = 0; k < 8; ++k) {
-                matrix[slots[record[k]] * 32 + row] = record[8 + k];
+            uint32_t seen[4] = {};
+            for (uint32_t row = 0; row < rows; ++row) {
+                const auto record = storage + 256 + row * 16;
+                for (uint32_t k = 0; k < 8; ++k) {
+                    const uint32_t e = record[k];
+                    seen[e >> 5] |= 1u << (e & 31);
+                }
             }
+            // Sort once for all rows. The last wave may have unused slots.
+            uint32_t count = 0;
+            uint32_t slots[128];
+            for (uint32_t i = 0; i < 128; ++i) {
+                if (seen[i >> 5] & (1u << (i & 31))) {
+                    slots[i] = count;
+                    schedule[1 + count++] = i;
+                }
+            }
+#ifdef INK_MOE_TRIM
+            schedule[129] = (count - 1) % 8 + 1;
+#endif
+            while (count % 8) {
+                schedule[1 + count++] = 0;
+            }
+            schedule[0] = count / 8;
+            for (uint32_t row = 0; row < rows; ++row) {
+                const auto record = storage + 256 + row * 16;
+                for (uint32_t k = 0; k < 8; ++k) {
+                    matrix[slots[record[k]] * 32 + row] = record[8 + k];
+                }
+            }
+#ifdef INK_MOE_ROUTE
         }
+        const uint32_t bytes = 1024 + schedule[0] * 1024;
+#else
         const uint32_t bytes = 1024 + count * 128;
+#endif
         auto broadcast = [&](uint32_t left, uint32_t right, uint32_t peers) {
             noc.async_write_multicast(
                 scratch,
@@ -273,7 +325,43 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         }
 #endif
         mark(6 + wave * 3);
-        barrier(72 + rows + 72 * (wave + 1), 3 + wave);
+#ifdef INK_MOE_CAST
+        if (rows == 1) {
+            // Each worker owns one destination tile. Publish its live face
+            // rows as soon as SiTU finishes. The sole B1 wave has 8 slots.
+#ifdef INK_MOE_LOW_A
+            constexpr uint32_t faces = 4;
+#else
+            constexpr uint32_t faces = 2;
+#endif
+            for (uint32_t face = 0; face < faces; ++face) {
+                auto send = [&](uint32_t left, uint32_t right, uint32_t peers) {
+                    const auto dst = noc_dst_args_mcast_t<DataflowBuffer>{
+                        .noc_x_start = reverse ? right : left,
+                        .noc_y_start = sy,
+                        .noc_x_end = reverse ? left : right,
+                        .noc_y_end = ey,
+                        .offset_bytes = worker * 2048 + face * 512};
+                    if (my_x[0] >= left && my_x[0] <= right) {
+                        noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                            source, gathered, 32, peers, {.offset_bytes = face * 512}, dst);
+                    } else {
+                        noc.async_write_multicast(source, gathered, 32, peers, {.offset_bytes = face * 512}, dst);
+                    }
+                };
+                send(x0, x0 + 6, 56);
+                send(x0 + 9, x0 + 10, 16);
+            }
+            noc.async_write_barrier();
+            mark(7);
+            barrier(scheduled + 72, 3);
+            gathered.push_back(72);
+            mark(8);
+            source.pop_front(1);
+            continue;
+        }
+#endif
+        barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
 #ifdef INK_MOE_LOW_A
         const uint32_t bytes = rows == 1 ? 32 : 2048;
@@ -314,7 +402,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             source.pop_front(1);
         }
     }
-    barrier(72 + rows + 72 * (waves + 1), 3 + waves);
+    barrier(scheduled + 72 * (waves + 1), 3 + waves);
     noc.async_atomic_barrier();
     mark(54);
 }

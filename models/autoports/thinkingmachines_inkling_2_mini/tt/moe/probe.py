@@ -48,7 +48,7 @@ def validate_grid(mesh, root):
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
-def program(tensors, rows, writer_rows=0, early=False, *, precision=None):
+def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagnostic=()):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -73,6 +73,7 @@ def program(tensors, rows, writer_rows=0, early=False, *, precision=None):
         flags.extend(("INK_MOE_LOW_" + term, "1") for term in precision)
     if early and writer_rows:
         flags.append(("INK_MOE_EARLY", "1"))
+    flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
     return ttnn.ProgramDescriptor(

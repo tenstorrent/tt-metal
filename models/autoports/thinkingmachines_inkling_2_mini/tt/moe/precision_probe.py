@@ -26,7 +26,22 @@ def scaled_pack(ckpt, index):
     return [pack(w, r) for r in range(4)], factors
 
 
-def check(mesh, root, ckpt, visit, modes):
+def phase_times(timing):
+    # Each rank has a single clock. Refer to the last worker entering
+    # this stage so the independent upload of X is excluded.
+    delta = ((timing - timing[:, :1, :1] + 2**31) % 2**32 - 2**31).float() / 1350
+    delta -= delta[:, :, 0].amax(1).view(-1, 1, 1)
+    last = delta.amax(1).median(0).values
+    coordinator = delta[:, 0].median(0).values
+    route = coordinator[4] - coordinator[3]
+    print(
+        f"last arrivals us top8 duration {route:.2f} scheduled {last[5]:.2f} W13 {last[65]:.2f}"
+        f" SiTU {last[6]:.2f} W2 {last[66]:.2f} gate ready {last[8]:.2f} result {last[55]:.2f}",
+        flush=True,
+    )
+
+
+def check(mesh, root, ckpt, visit, modes, variants):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
     router, bias = packed[0][:2]
@@ -53,40 +68,62 @@ def check(mesh, root, ckpt, visit, modes):
         scale = scores.gather(1, ids)
         scale = scale / scale.sum(1, keepdim=True) * 8
         expected = cpu_packed(packed, true_x, ids, scale, factors=factors, low_a="A" in mode)
-        prev = None
+        previous = {}
         for rows in (1, 16):
-            print("visit", visit, "mode", mode, "rows", rows, flush=True)
-            desc = program(tensors, rows, 3, precision=mode.replace("S", ""))
-            us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=16)
-            data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
-            partials = data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :rows]
-            records = data[:, 72:].reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 64, 16)
-            record = records[:, 0, 16 : 16 + rows]
-            timing = records.flatten(2).view(torch.int32)[:, :, 768:].long()
-            spent = ((timing[:, :, 55] - timing[:, :, 0]) % 2**32).median().item() / 1350
-            dev_ids = record[:, :, :8].view(torch.int32).long()
-            dev_scale = record[:, :, 8:]
-            delta = float((dev_scale - scale[:rows]).abs().max())
-            result = (partials[0] + partials[1]) + (partials[2] + partials[3])
-            err, gain = stats(result, g["moe"][:rows])
-            rank, _ = stats(partials, expected[:, :rows])
-            print(
-                f"trace {us:.2f} us stage {spent:.2f} us rel {err:.7g} gain {gain:.7g} rank {rank:.7g} route {delta:.7g}",
-                flush=True,
-            )
-            assert torch.equal(dev_ids, ids[:rows].expand_as(dev_ids))
-            assert delta < 0.005
-            assert err < 0.015 and abs(gain - 1) < 0.005 and rank < 0.007
-            if prev is not None:
-                torch.testing.assert_close(prev, result[:1], rtol=0, atol=0)
-            prev = result[:1]
+            baseline = None
+            for version in variants:
+                flags = () if version == "base" else tuple(version.split("+"))
+                print("visit", visit, "mode", mode, "rows", rows, "version", version, flush=True)
+                desc = program(
+                    tensors, rows, 3, early=len(variants) > 1, precision=mode.replace("S", ""), diagnostic=flags
+                )
+                us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=16)
+                data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+                partials = data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :rows]
+                records = data[:, 72:].reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 64, 16)
+                record = records[:, 0, 16 : 16 + rows]
+                timing = records.flatten(2).view(torch.int32)[:, :, 768:].long()
+                spent = ((timing[:, :, 55] - timing[:, :, 0]) % 2**32).median().item() / 1350
+                dev_ids = record[:, :, :8].view(torch.int32).long()
+                dev_scale = record[:, :, 8:]
+                delta = float((dev_scale - scale[:rows]).abs().max())
+                result = (partials[0] + partials[1]) + (partials[2] + partials[3])
+                err, gain = stats(result, g["moe"][:rows])
+                rank, _ = stats(partials, expected[:, :rows])
+                print(
+                    f"trace {us:.2f} us stage {spent:.2f} us rel {err:.7g} gain {gain:.7g} rank {rank:.7g} route {delta:.7g}",
+                    flush=True,
+                )
+                assert torch.equal(dev_ids, ids[:rows].expand_as(dev_ids))
+                assert delta < 0.005
+                assert err < 0.015 and abs(gain - 1) < 0.005 and rank < 0.007
+                if rows == 1:
+                    phase_times(timing)
+                if baseline is None:
+                    baseline = (partials, record)
+                else:
+                    # Compare raw FP32 payloads, including the sign of zeros.
+                    assert torch.equal(partials.view(torch.int32), baseline[0].view(torch.int32))
+                    assert torch.equal(record.view(torch.int32), baseline[1].view(torch.int32))
+                if version in previous:
+                    torch.testing.assert_close(previous[version], result[:1], rtol=0, atol=0)
+                previous[version] = result[:1]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--modes", nargs="+", choices=["S", "A", "X", "XA"], default=["S", "A", "X", "XA"])
+    ap.add_argument(
+        "--compare",
+        nargs="+",
+        default=[],
+        help="Compare + separated diagnostics to the early dual-reader baseline, e.g. CAST CAST+ROUTE",
+    )
     args = ap.parse_args()
+    for version in args.compare:
+        if set(version.split("+")) - {"CAST", "ROUTE", "BLOCK"}:
+            ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -98,7 +135,7 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, golden, ckpt, visit, args.modes)
+            check(mesh, golden, ckpt, visit, args.modes, ["base", *args.compare])
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

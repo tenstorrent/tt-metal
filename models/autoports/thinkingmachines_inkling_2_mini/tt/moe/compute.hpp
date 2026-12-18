@@ -64,10 +64,17 @@ inline void compute(uint32_t worker) {
     DataflowBuffer x(0), count(50), activation(47);
     x.wait_front(72);
     if (worker < 4) {
+#ifdef INK_MOE_BLOCK
+        reconfig_data_format<SrcOrder::Reverse>(0, 48);
+        matmul_block_init(0, 48);
+        tile_regs_acquire();
+        project_into<0, 48, 24>(0);
+#else
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
         matmul_block_init(0, 1);
         tile_regs_acquire();
         project_into<0, 1, 8>(0);
+#endif
 #ifdef INK_MOE_LOW_X
         ink_residual_tile<false>(0);
 #endif

@@ -30,7 +30,12 @@ inline void reader(
         noc.async_read(bias, b, 4096, {.page_id = worker}, {});
         noc.async_read_barrier();
         b.push_back(1);
+#ifdef INK_MOE_BLOCK
+        // Down weights only arrive after the whole router has retired.
+        ink::stream<48, 72, 24>(router, worker * 72);
+#else
         ink::stream<1, 72, 8>(router, worker * 72);
+#endif
     }
     DataflowBuffer meta(50), weights(48);
 #ifdef INK_MOE_OUTER
