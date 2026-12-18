@@ -7,8 +7,8 @@
 // Compile-time args: cb_q, cb_k, cb_v, cb_ctrl, cb_scr, B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, TH,
 //                    ktb, MAXE, RB, then TensorAccessor args: k, v, page_table, pos
 // Runtime args: w, q_addr, k_addr, v_addr, pt_addr, pos_addr, pt_page_bytes, knew_addr, then B user cores (x, y)
-// AT_KV_UPDATE: the worker of the split that holds the current position writes the step's new K row (from the
-// user core's k shard, row = kv head) into its L1 copy of that cache tile before compute sees it, and writes the
+// AT_KV_UPDATE: the worker of the split that holds the current position writes the step's new K row (P1's bfp8
+// copy, pre_attn.kv8_tensors) into its L1 copy of that cache tile before compute sees it, and writes the
 // tile back to DRAM (replaces paged_update_cache for K; the writer does the same for V).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -85,12 +85,6 @@ void kernel_main() {
             noc_async_read(src, qw + d * TH * 64, TH * 32);
             noc_async_read(src + 512, qw + d * TH * 64 + TH * 32, TH * 32);
         }
-#ifdef AT_KV_UPDATE
-        // the step's new K tiles of kv head g (P1's bfp8 copies, row u = this user), 576 B apart
-        for (uint32_t d = 0; d < DHt; ++d) {
-            noc_async_read(k8.get_noc_addr(g * DHt + d), scr + MAXE * 4 + d * 576, 544);
-        }
-#endif
     }
     noc_async_read_barrier();
     const int32_t pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[u];
@@ -100,6 +94,16 @@ void kernel_main() {
     cb_push_back(cb_q, DHt);
     const AtGeom gm = at_geom(pos, WIN, S, CK);
     uint32_t nrd = 0;
+#ifdef AT_KV_UPDATE
+    // only the worker of the split holding the current position updates: it fetches the step's new tiles of its kv
+    // head (P1's bfp8 copies, row u = this user, 576 B apart) now, under its first reads (the chunk barrier covers
+    // them)
+    if (pos >= 0 && gm.nne - 1 >= j0 && gm.nne - 1 < j0 + ipw) {
+        for (uint32_t d = 0; d < DHt; ++d) {
+            noc_async_read(k8.get_noc_addr(g * DHt + d), scr + MAXE * 4 + d * 576, 544);
+        }
+    }
+#endif
 
     volatile tt_l1_ptr int32_t* ent = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
     for (uint32_t i = 0; i < ipw; ++i) {

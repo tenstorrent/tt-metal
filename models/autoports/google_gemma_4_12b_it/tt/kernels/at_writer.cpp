@@ -127,17 +127,19 @@ void kernel_main() {
 
     const uint32_t scr = get_write_ptr(cb_wscr);
     noc_async_read(pos_t.get_noc_addr(0), scr, 64);
-#ifdef AT_KV_UPDATE
-    {
-        const uint32_t gg = (item0 / S) % G;
-        for (uint32_t d = 0; d < DHt; ++d) {
-            noc_async_read(v8.get_noc_addr(gg * DHt + d), scr + MAXE * 4 + d * 576, 544);
-        }
-    }
-#endif
     noc_async_read_barrier();
     const int32_t pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[u];
     const AtGeom gm = at_geom(pos, WIN, S, CK);
+#ifdef AT_KV_UPDATE
+    // only the worker of the split holding the current position updates: it fetches the step's new tiles of its kv
+    // head (P1's bfp8 copies, row u = this user, 576 B apart) now, under its first reads (the chunk barrier covers
+    // them)
+    if (pos >= 0 && gm.nne - 1 >= j0 && gm.nne - 1 < j0 + ipw) {
+        for (uint32_t d = 0; d < DHt; ++d) {
+            noc_async_read(v8.get_noc_addr(((item0 / S) % G) * DHt + d), scr + MAXE * 4 + d * 576, 544);
+        }
+    }
+#endif
 
     // masks (and with AT_V_WRITER the V chunks), in the order compute consumes them
     volatile tt_l1_ptr int32_t* ent = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
