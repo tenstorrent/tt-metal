@@ -115,6 +115,29 @@ def _packed_host(L, li, md):
     return t, dict(hw=p_hw, wp=p_wp, wo=p_wo)
 
 
+def read_chains(md, p0, k=None):
+    """DRAM read chains: per bank, the readers of one blob class (wp: proj cores, wo: HC cores) in k parallel chains;
+    a reader waits for the token of the reader k places before it in its bank's list and passes its own on when its
+    read is in. Keeps ~3 streams per bank instead of ~12-20 (hardware.md: 24-33 readers near the banks reach
+    ~475 GB/s, 110+ ~300-380). Per core: [wait, succ x, succ y] for wp, then for wo (succ x 0xFFFF: none).
+    GDN_CHAINS=0 disables (no waits)."""
+    k = int(os.environ.get("GDN_CHAINS", "3")) if k is None else k
+    out = {i: [0, 0xFFFF, 0] + [0, 0xFFFF, 0] for i in range(110)}
+    if k <= 0:
+        return out
+    for slot, key, cores in ((0, "wp", PROJ), (3, "wo", HC)):
+        per_bank = {}
+        for i in cores:
+            per_bank.setdefault(p0[key][i] % 8, []).append(i)
+        for lst in per_bank.values():
+            for pos, i in enumerate(lst):
+                out[i][slot] = 1 if pos >= k else 0
+                if pos + k < len(lst):
+                    c = md.worker_core_from_logical_core(core(lst[pos + k]))
+                    out[i][slot + 1], out[i][slot + 2] = c.x, c.y
+    return out
+
+
 def build(md, L, li, t, B, p0, par=0):
     """Program for both chips. t: dict of device tensors."""
     la = LayoutAlloc()
@@ -200,6 +223,8 @@ def build(md, L, li, t, B, p0, par=0):
         sem_wr=10,
         sem_go=11,
         sem_og=12,
+        sem_twp=13,  # DRAM read chains (proj weights, out-proj weights)
+        sem_two=14,
     )
     named = la.named_args() + list(sems.items()) + [("emb", 1 if t.get("emb_table") is not None else 0)]
     named += [("ba_core", 92 if BA_BF16 else 255)]
@@ -256,6 +281,7 @@ def build(md, L, li, t, B, p0, par=0):
     for i in RED:
         c = noc(i)
         common += [c.x, c.y]
+    chains = read_chains(md, p0)
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -272,7 +298,8 @@ def build(md, L, li, t, B, p0, par=0):
                     p0["hw"][i] if i in HC else 0,
                     p0["wp"][i] if i in PROJ else 0,
                     p0["wo"][i] if i in HC else 0,
-                ],
+                ]
+                + chains[i],
             )
         )
     trt = [(core(i), [i]) for i in allc]
@@ -328,6 +355,8 @@ def build(md, L, li, t, B, p0, par=0):
             sem_wr=[HUB],
             sem_go=nohub,
             sem_og=[HUB],
+            sem_twp=PROJ,
+            sem_two=HC,
         )
         sem_d = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)

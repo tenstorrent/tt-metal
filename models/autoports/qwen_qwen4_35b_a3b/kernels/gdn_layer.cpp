@@ -64,7 +64,9 @@ constexpr uint32_t cb_gx = NCT("cb_gx"), cb_cst = NCT("cb_cst"), cb_adt = NCT("c
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_GX = NCT("sem_gx"), SEM_CS = NCT("sem_cs"), SEM_OF = NCT("sem_of"),
                    SEM_G = NCT("sem_g"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"), SEM_GO = NCT("sem_go"),
-                   SEM_OG = NCT("sem_og");
+                   SEM_OG = NCT("sem_og"), SEM_TWP = NCT("sem_twp"), SEM_TWO = NCT("sem_two");
+// per-core DM args: idx, lead x y, sib x y, p0 hw, p0 wp, p0 wo, then the DRAM read chains (wp, wo): wait, succ x y
+constexpr uint32_t P_CWP = 8, P_CWO = 11, NPA = 14;
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
 constexpr uint32_t NPT = 193;   // projection N tiles (6176 / 32)
@@ -285,6 +287,30 @@ FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, u
     }
 }
 
+// DRAM read chain (k concurrent readers per bank, tools: gdn_layer.py read_chains): wait for the predecessor's
+// token, issue, poll until this RISC's reads are in, pass the token on. ~24-33 concurrent readers near the banks
+// stream ~475 GB/s, 110+ only ~300-380 (hardware.md).
+template <typename Issue>
+FORCE_INLINE void chain_read(uint32_t sem_id, uint32_t a, MixPoll* mp, Issue issue) {
+    if (get_arg_val<uint32_t>(a)) {
+        while (!MixPoll::ge(sem_id, 1)) {
+            if (mp) {
+                mp->poll();
+            }
+        }
+    }
+    issue();
+    while (!ncrisc_dynamic_noc_reads_flushed(noc_index)) {
+        if (mp) {
+            mp->poll();
+        }
+    }
+    const uint32_t sx = get_arg_val<uint32_t>(a + 1), sy = get_arg_val<uint32_t>(a + 2);
+    if (sx != 0xFFFF) {
+        noc_semaphore_inc(get_noc_addr(sx, sy, get_semaphore(sem_id)), 1);
+    }
+}
+
 // read_pages with a poll every 4 tiles
 FORCE_INLINE void read_pages_poll(
     uint32_t base_addr, uint32_t cb, uint32_t slot0, uint32_t p0, uint32_t n, uint32_t stride, MixPoll& mp) {
@@ -486,9 +512,11 @@ void kernel_main() {
             mp.poll();
         }
         cb_reserve_back(cb_wp, proj_nw(idx) * 64);
-        read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(6), proj_nw(idx) * 64, mp);
+        chain_read(SEM_TWP, P_CWP, &mp, [&] {
+            read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(6), proj_nw(idx) * 64, mp);
+        });
         cb_reserve_back(cb_wo, 64);
-        read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(7), 64, mp);
+        chain_read(SEM_TWO, P_CWO, &mp, [&] { read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(7), 64, mp); });
         while (!mp.done()) {
             mp.poll();
         }
@@ -517,7 +545,9 @@ void kernel_main() {
     }
     if constexpr (Role::proj && !Role::hc) {
         cb_reserve_back(cb_wp, proj_nw(idx) * 64);
-        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), proj_nw(idx) * 64);
+        chain_read(SEM_TWP, P_CWP, nullptr, [&] {
+            read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), proj_nw(idx) * 64);
+        });
         if (idx == BA_CORE) {
             cb_reserve_back(cb_wba, 64);
             read_pages(CA(A_WBA), cb_wba, 0, 0, 64, 1);
@@ -580,7 +610,7 @@ void kernel_main() {
     if constexpr (Role::hub) {
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(1);
-        ar::fabric_send_packed(B, 0, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), 8);
+        ar::fabric_send_packed(B, 0, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), NPA);
         stamp<cb_ts>(2);
     }
     if constexpr (Role::red) {  // HC-mix down reducer n = idx - RED0: 64 fp32 partials from the HC cores (before the
@@ -599,8 +629,23 @@ void kernel_main() {
     if constexpr (Role::gdn) {
         const uint32_t h = idx - GDN0;
         wait_sem(get_semaphore(SEM_GO), 1);
-        cb_reserve_back(cb_cst, 76);
-        read_pages(CA(A_CST), cb_cst, 0, 0, 108, 1);
+        cb_reserve_back(cb_cst, 108);
+        if (h == 0) {  // the 108 const tiles (216 KB): one DRAM read, multicast to the other 15 GDN cores
+            read_pages(CA(A_CST), cb_cst, 0, 0, 108, 1);
+            noc_async_read_barrier();
+            const uint32_t a = get_write_ptr(cb_cst), sz = 108 * get_tile_size(cb_cst), s_cs = get_semaphore(SEM_CS);
+            // GDN cores 94..98 (row 8) and 99..108 (row 9)
+            const uint32_t r1x0 = CA(A_GDNT + 2), r1y = CA(A_GDNT + 3), r1x1 = CA(A_GDNT + 10);
+            const uint32_t r2x0 = CA(A_GDNT + 12), r2y = CA(A_GDNT + 13), r2x1 = CA(A_GDNT + 30);
+            noc_async_write_multicast(a, mc_addr(r1x0, r1y, r1x1, r1y, a), sz, 5);
+            noc_async_write_multicast(a, mc_addr(r2x0, r2y, r2x1, r2y, a), sz, 10);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(r1x0, r1y, r1x1, r1y, s_cs), 1, 5);
+            noc_semaphore_inc_multicast(mc_addr(r2x0, r2y, r2x1, r2y, s_cs), 1, 10);
+            noc_async_atomic_barrier();
+        } else {
+            wait_sem(get_semaphore(SEM_CS), 1);
+        }
         cb_reserve_back(cb_adt, 2);
         read_pages(CA(A_ADT), cb_adt, 0, 0, 2, 1);
         cb_reserve_back(cb_gnw, 4);
@@ -712,7 +757,7 @@ void kernel_main() {
         }
         stamp<cb_ts>(4);
         wait_sem(s_g, 64);
-        ar::fabric_send_packed(B, 1, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), 8);
+        ar::fabric_send_packed(B, 1, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), NPA);
         stamp<cb_ts>(2);
     }
     if constexpr (Role::proj) {
