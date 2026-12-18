@@ -594,6 +594,9 @@ FORCE_INLINE void read_barrier_both() {
 }
 
 // attention core, NCRISC: context, constants, row gathers, tail cache writes, indexer scan reads, K chunks
+#ifndef QSA_GQZERO
+#define QSA_GQZERO 1  // 0: pre-fix behaviour (experiment / regression evidence only)
+#endif
 FORCE_INLINE void att_ncrisc(uint32_t idx) {
     // pos page -> cb_pos (offset 0)
     const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
@@ -656,7 +659,9 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     // q / k / gate tiles get one row per head (rows 0..7) pulled; rows 8..31 must be zero, not stale L1: the
     // running max reduces the whole m tile row, whose columns 8..31 carry the (transposed) score rows 8..31, so stale
     // q rows leaked into m of the real heads (a large stale value -> exp underflow -> wrong output; core-dependent)
+#if QSA_GQZERO
     qsa::zero_l1(gq, (c.tail ? 20 : 12) * 4096 + (c.leader ? 8 * 4096 : 0));
+#endif
     qsa::zero_l1(get_write_ptr(cb_raw4), 4 * 2048);
     qsa::zero_l1(get_write_ptr(cb_b), 3 * 2048);
     if (c.leader) {  // fold slots of absent group members

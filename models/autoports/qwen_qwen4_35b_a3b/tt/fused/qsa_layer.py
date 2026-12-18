@@ -403,6 +403,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                 + [
                     ("QSA_OPT", "2"),
                     ("QSA_TAILZERO", os.environ.get("QSA_TAILZERO", "1")),
+                    ("QSA_GQZERO", os.environ.get("QSA_GQZERO", "1")),  # 0 = pre-fix read-before-write (evidence)
                     ("QSA_ATTN_FID", os.environ.get("QSA_ATTN_FID", "4")),  # q.K and P.V matmul fidelity (exp.)
                     ("QSA_FOLD_FID", os.environ.get("QSA_FOLD_FID", "4")),  # fold matmul fidelity (exp.)
                     ("QSA_KV_SPLIT", os.environ.get("QSA_KV_SPLIT", "0")),  # K/V row reads on both NOCs (exp.)
