@@ -36,7 +36,7 @@ class Prompt:
     share_tiles = False
     paired_shared = False
     overlap_sum = True
-    half_sum = False
+    half_sum = None  # choose the panel length from the physical prompt bucket
     stream_tail = True
     stream_plan = True
     window = 128
@@ -56,6 +56,17 @@ class Prompt:
         # 16 helpers x 16 rows x 32 KiB, with one fabric barrier per
         # window before a sender may reuse another rank's receive slots.
         self.partitioned = Pipeline.partition and (rows > 512 or (rows >= 128 and bool(Pipeline.small_groups)))
+        if self.half_sum is None:
+            self.half_sum = (
+                self.partitioned
+                and rows <= 512
+                and Pipeline.small_groups == 32
+                and self.overlap_sum
+                and self.stream_tail
+                and not self.pair_tail
+            )
+            if self.half_sum:
+                self.window = 64
         self.panels = rows > 256 or self.partitioned
         self.prefetch = self.projection_ahead and self.partitioned
         self.helpers = other[1:17] if self.panels else other[1 : 1 + rows]

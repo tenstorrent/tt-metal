@@ -1,4 +1,4 @@
-Current item: Time exact signed-word sampling on the faster B16 trajectory | Started 2026-12-18T09:10:47Z | Next: Check prefix reuse and prefill timings, then repeat short evaluations | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Enable short prompt windows and validate dynamic panel selection | Started 2026-12-18T09:12:09Z | Next: Assess grouped expert scaling, then close the 4K and 32K TTFT gaps | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1071,3 +1071,7 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 | Isolated sampling | 0.000000 | 0.671215 | +0.671215 | — |
 | Unassigned difference | 0.000000 | 0.170045 | +0.170045 | — |
 | Uninterrupted | 16.521218 | 26.759600 | +10.238382 | 61.74% |
+
+09:12 UTC. 1797585041 at 9cb91a80d6, panel control, 64-row reduction alone, then 64-row reduction and 64-row expansion. All pairs bit-identical across ranks and all measured fields, static CB audit passed. At T128 L5 2186.8/2069.8/2039.4 and L27 1543.7/1472.3/1421.1 µs. T512 L5 3426.8/3373.6/3335.9, L27 2990.5/2919.9/2883.9. T513 L5 3465.1/3389.5/3356.6, L27 3079.9/2948.7/2906.4. T2048 L5 7506.5/7499.7/7562.3, L27 7489.3/7486.2/7561.0. Use 64 rows only in the 128/512 buckets (estimated T128 3.78 ms gain) and keep 128 at T2048. Estimate 0.05 h to exercise all new physical bucket selections. 1797585098 GDP L0 B16 tiled + rotated gather at 157.14, paired gather at 153.46 and paired + direct tile 152.19 µs. 1797584988 exact four-row index screen at C1M 37.99 vs 38.70 µs/token, score consumption 18.39→6.88 but key wait 0.36→10.37. Test together with multicast.
+
+09:12 UTC. 1797585111 8c1e4d53b1 output exact at 2/3/4/5/6 lanes with identical routes, 5990/4511/4816/4888/5345 µs. All moves beyond 3 regress, so no four-lane conversion on this layout. Saved the 0.8 h integration estimate. Continue the 16-worker shared experiment separately because of its lower memory traffic.
