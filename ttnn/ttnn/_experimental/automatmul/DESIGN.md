@@ -12528,7 +12528,7 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   on de0028b8b32: nat5_diag4 (QB2 291539) found it correct in all 504 cells (weights bf8 / bf4 / bf16 / fp32, M 16 ..
   256, K 1024 .. 4096, forced plans P1c1k1 / P1c1k2 / P1c2k1, LoFi / HiFi2 / HiFi4, fp32 Dst on / off); the 290011
   failures (tree 04d922977c1) did not recur. nat5_diag5 replays 290011's call sequence in both orders (round 6: QB2
-  292062 / Galaxy 292063) to rule out a call-order dependence: DIAG5_RESULT. test_nat5_fp32_tiny_tiles: 162 cells
+  292062 / Galaxy 292063) to rule out a call-order dependence: the order dependence was ttnn.typecast overwriting a (next bullets: NAT11). test_nat5_fp32_tiny_tiles: 162 cells
   (bf8 / bf4 / bf16 weights x M 16 .. 256 x K 1024 .. 4096 x plans None / P1c1k1 / P1c1k2), each against torch and
   ttnn.matmul. Still refused: 8x32 (the 8-row K-split bug, TINY) and 16x32 above 256 rows (R3: c242c7cc246 replaced the
   retile, wrong on BH, diag4 PCC 0.05 at M 288, by a refusal; NAT7's tiny-tile 1D / 2D serve them next).
@@ -12537,13 +12537,28 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   fp32 16x32 input (no transpose_a) to matmul() as it is at any row count (the condition of NAT7's TINY12D hook, made
   the default for fp32; bf16 16x32 above 256 rows stays TINY's, R2). The planner (Planner::plan with th 16) keeps BANDS
   up to 256 rows where it has a plan and takes NAT7's 2D (or 1D, Mt <= 16 th-row tiles) above or where it has none
-  (tiny2d_ok: fp32 activation, bf16 / fp32 output; a block-float output is packed bf16 and converted, as on BANDS's
-  tiny tiles; a bias is added after). The tt in0 sender reads the 2048 B pages through its TensorAccessor into a Float32
+  (tiny2d_ok: fp32 activation, bf16 / fp32 output; a block-float output has no tiny 1D / 2D plan and is refused, never
+  converted (NAT11); a bias is added after). The tt in0 sender reads the 2048 B pages through its TensorAccessor into a Float32
   CB 0 of 16 x 32 tiles, SrcB tf32 as on 32-row fp32; no kernel change beyond NAT7's. Output in 16 x 32 tiles, as
   tt-metal's 1D / 2D. Still refused: a transposed fp32 16x32 input (tt-metal refuses tiny-tile transpose_a; no correct
   fp32 retile). Tests: test_nat9_fp32_16x32_above_256_rows (M 288 .. 2048 x K 1024 / 2048 x bf8 / bf4 / bf16 in-place
   weights, vs torch and ttnn.matmul), test_nat9_fp32_16x32_plans_batches (forced 2D / 1D, fp32 output, batches 2 x 160 /
   12 x 48 folded). Device: R3_RESULT.
+- **The wrong native reads were ttnn.typecast writing past its buffer (NAT11, 2026-12-18; SUPPORT_MATRIX defect
+  T-1).** ttnn::typecast of a th x 32-tile tensor allocates its output in 32x32 tiles (ceil(M / 32) x Kt pages) but
+  writes one 32x32 page per input tile (M / th x Kt pages): 32 / th times its buffer. The extra pages land on whatever
+  DRAM buffer follows. In the diag sequence (typecast(a) -> automatmul on its output -> ...) the allocator placed the
+  typecast's output in a hole right below a, so the overrun rewrote a itself; the native call that followed read the
+  corrupted a. nat11_diag8 (QB2 292896): a changed in 32 / 448 / 192 of its pages at 16x32 M 48 / 16x32 M 256 / 8x32
+  M 32, all inside the overrun's span (64 / 512 / 192 extra 32x32 bf16 pages written past the output, less the free gap
+  between the output and a), and the wrong output rows are exactly those pages' rows; every single-step variant in a fresh process (typecast, automatmul on its output,
+  the bf16 plan, a tt op, a 32x32 call before, the program cache cleared) gives 0.99999. So the native fp32 tiny read
+  is right (no sticky unpacker / packer state, no stale program). Consequence for automatmul itself: matmul_io's only
+  tiny-tile typecast, a bf8 / bf4 output from 8x32 input (packed bf16, then ttnn::typecast), would have corrupted the
+  buffer after the output (4x). Hotfix: any dtype conversion of a tiny-tile result is refused before the matmul runs
+  (test_io_tiny_typecast_out_refused, with a sentinel); TINY2 (R10) packs those outputs in the kernels instead. Every
+  other ttnn::typecast in the op sees 32x32 tiles (matmul_io's bias-after route runs on 32x32 tiles: tiny tiles with a
+  bias that cannot fuse are retiled or refused first; ccl_ops' reduce-scatter route takes 32x32-tile x only).
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
