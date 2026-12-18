@@ -161,7 +161,9 @@ L1sChoice l1s_choice(
     // was read from the wrong place, and its DRAM fence read was 32 B off its landing. These calls take the conversion
     // route (the input to interleaved, BANDS / the interleaved planner's pick, the output back) until the kernel fix
     // (tcheda/automatmul-nat15h) is device-checked; a forced gather plan is refused
-    if (p && p->mode == "BANDS" && th < 32 && (epi.odt == Dt::BF8 || epi.odt == Dt::BF4)) {
+    // (debug hook GATHER_BFP=1: GATHER for them as before, for the kernel fix's device check / A / B only)
+    if (p && p->mode == "BANDS" && th < 32 && (epi.odt == Dt::BF8 || epi.odt == Dt::BF4) &&
+        debug::get_or("GATHER_BFP", "") != "1") {
         if (gather_asked) {
             throw std::invalid_argument(
                 "automatmul: a gather plan with a bfloat8_b / bfloat4_b output in tiles below 32 rows is disabled "
