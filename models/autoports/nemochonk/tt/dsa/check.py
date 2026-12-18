@@ -134,9 +134,9 @@ def replay_index(mesh, ckpt, options):
     for source in options.replay_index:
         files.extend(sorted(source.glob("capture_*.pt")) if source.is_dir() else [source])
     assert files
-    modes = list(dict.fromkeys(["dual_prefix", *options.replay_modes]))
-    if options.index_mode:
-        modes = list(dict.fromkeys(["dual_prefix", options.index_mode]))
+    variants = [options.index_mode] if options.index_mode else options.replay_modes
+    control = "tp_filter_dual" if variants and all(m.startswith("tp_") for m in variants) else "dual_prefix"
+    modes = list(dict.fromkeys([control, *variants]))
     for file in files:
         data = torch.load(file, map_location="cpu", weights_only=True, mmap=True)
         layer = int(data["layer"])
@@ -411,6 +411,8 @@ def main():
             "tp_filter_dual",
             "tp_digits",
             "tp_stream",
+            "tp_bitmap",
+            "tp_stream_bitmap",
             "owners",
         ),
     )

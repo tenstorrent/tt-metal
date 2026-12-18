@@ -99,6 +99,9 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    bitmap = index_mode in ("tp_bitmap", "tp_stream_bitmap")
+    if bitmap:
+        index_mode = "tp_digits" if index_mode == "tp_bitmap" else "tp_stream"
     stream = index_mode in ("all_stream", "tp_stream")
     if index_mode == "all_stream":
         index_mode = "all_digits"
@@ -174,6 +177,9 @@ def bind(
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
+    if bitmap:
+        assert tp_digits and table.shape[-1] * block_size <= 1048576
+        cache_options.append(("TP_BITMAP", "1"))
     if digits:
         assert not cache.TILED_INDEX
         cache_options.append(("DIGIT_LOOKUP", "1"))

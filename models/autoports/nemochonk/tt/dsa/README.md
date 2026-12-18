@@ -1749,3 +1749,31 @@ address-only test does not model the packer's arithmetic, which
 still needs the device bitwise window comparison. Enable with
 --expand-compact. When used with --resident-compact, the latter
 takes over after 10752 positions.
+
+### Order long B1 TP candidates by local position
+
+Estimate 0.16 h. For 128 projected queries from all eight captured
+layers of 1797603235, CPU emulation at P811008 found up to 889 of
+2048 rank-local winners in one worker, compared with a balanced 32.
+Across layers, the median busiest-worker chronological ordering took
+1811–3862 comparisons and 716–1274 shifts. Assuming nine issue cycles
+per comparison, seven per shift and twelve per output pair, this costs
+18–36 µs before writing the packets. A 4096-element stripe has a
+128-word presence bitmap and needs 16 KiB of score storage indexed
+by position. At 32 cycles per winner plus 1520 cycles per full bitmap
+this could save 11–23 µs on the busiest worker at 1.35 GHz. The lower
+bound at 889 winners for just two stores and two loads is 2.63 µs at
+one per cycle. Reuse the idle 32 KiB KV queue until the global prefix
+barrier, keeping the small-list path and output packet order unchanged.
+Do not use this direct mapping for the rank merge, whose explicit
+positions can span the whole prompt.
+
+Implementation and CPU validation took 0.03 h. The 64-thread
+selector mock checked 9668605 synthetic scores, including 1M identical
+keys, and 6488064 emulated scores from the first captured row at
+P811008 in all eight layers. The ordered packets yielded identical
+final IDs in every rank relative to the control, and their contents
+matched a separate stable CPU top-k. The tp_bitmap mode uses the
+existing synchronous reads and tp_stream_bitmap adds the two-page
+pipeline. When every replay variant uses TP, compare against
+tp_filter_dual to preserve the original chronological output order.

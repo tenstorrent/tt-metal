@@ -1,4 +1,4 @@
-Current item: Test split operands and weight cache reuse at batch 16 | Started 2026-12-18T14:36:23Z | Next: Bound compact precision losses on real trajectories | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Measure bitmap ordering on natural long-context selections | Started 2026-12-18T14:38:32Z | Next: Account for compact expert bytes in full benchmarks | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -8,7 +8,7 @@ Validation is in progress on all four chips. These checkpoints span different co
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 7.648/7.840 ms (69.35/69.11%) at 4c69bf3067. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 23.636/24.732 ms (65.46/65.69%) at 6d64bc89f6 with farthest-use eviction. | Close residual gaps, particularly long attention. |
+| Sampled decode on seeded KV | B1 4096/32768 took 7.648/7.840 ms (69.35/69.11%) at 4c69bf3067. B1 at 1048576 took 11.025 ms (57.33%) at 46cfabe7b1. B16 4096/32768 took 23.636/24.732 ms (65.46/65.69%) at 6d64bc89f6 with farthest-use eviction. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | 3bf5a1fc48 BF16 KV with 4096 rows, T128/4096/32768 in 0.06134/0.56993/4.92490 s (3.96/13.87/13.03% FPU). 3a7444a89e compact KV with 2048 rows completed T1048576 in 395.859 s (2648.86 tokens/s, 7.00% FPU). | Close 32K and long attention gaps. |
 | Served | 508e335423, 128 tokens out at B1 after 128/4096/32768, 131.54/128.02/124.23 tokens/s and TTFT 0.06832/0.55573/4.76553 s. Zero of 762 decode steps on host. At 16 users on f98efb14b5 with 128 in/out, 41.98 tokens/s/user and 574.92 aggregate. | Close 166 ms at 32K. Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
@@ -1153,3 +1153,5 @@ Correction to the 14:18 bound. HiFi4 has 64 peak cycles/tile, 256 for all four m
 14:36 UTC. 1797604442 7faf51c75c. New T4096 shared W1 staging, packed W2 and two-link embedding, standard pool. Cold T128/4096/32768 0.060110/0.556197/4.822136 s, FPU 4.04/14.21/13.31%. Saved 102.76 ms at 32K with 89.06 ms from MoE and 14.73 ms from embedding (estimated ~97 + 14 ms). 1797604400 B1 worker timeline average latest scores/decision 36.1/49.8 µs from entry, W1/W2 transfer ends 83.9/90.6 µs, last activation 92.6 µs, expansion done 101.6 µs.
 
 14:36 UTC. Split operand cache at B16, estimate 0.18 h. At 120.84 unique experts the theoretical reduction in required read time is 1.95 ms. Two transposed multiplies and reconfigurations per expert, 17.65% fewer bytes per cache miss. Reuse the high stream for initial projection weights and low stream for initial activations so cache lifetimes match. Measured projection schedule 1 ahead of schedule 0 twice, 1797604308 schedule 1/5/9/13 139.416/140.758/140.917/139.310 µs at depth 4, 164–168 µs at depth 8. Prefer 1 at B16 with BF16 state and rebalancing.
+
+14:38 UTC. 1797604561 46cfabe7b1 B1 C1048576 forward 10.9872, feedback 11.0247 ms with BFP8_B vocabulary and filter, DRAM shares 57.524/57.328%, down 1.16 ms sampled from 78a7ef7c41. Pinned histogram trial bound on P811008 (estimate 0.15 h). A busy worker holds up to 889 selected tokens, median busiest worker needs 1811–3862 comparisons and 716–1274 shifts depending on layer. Bitmaps could save 11–23 µs/layer of chronological ordering. 1797604413 passed full ties at 1M with 166.06 µs in distribution. Cross-check against exact ordering on saved projections.

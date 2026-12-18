@@ -225,7 +225,8 @@ inline void distribute(
     uint32_t take,
     uint32_t count,
     bool share,
-    bool ordered_output) {
+    bool ordered_output,
+    [[maybe_unused]] uint32_t origin) {
     words(buf)[0] = wins;
     words(buf)[1] = tied;
     const uint32_t counts = buf + 1024;
@@ -311,12 +312,52 @@ inline void distribute(
         // worker receives exactly 32 of its chip's local winners.
         const auto block = get_write_ptr(TP_BUFFER);
         const auto staging = block + 4096 + (offset % 8) * 8;
-        for (uint32_t i = 0; i < n; ++i) {
-            const auto key = i < wins ? words(block + 22528)[i] : words(buf + 24576)[2 * (i - wins)];
-            words(staging)[2 * i] = key;
-            words(staging)[2 * i + 1] = winner(i);
+        auto score = [&](uint32_t i) {
+            return i < wins ? words(block + 22528)[i] : words(buf + 24576)[2 * (i - wins)];
+        };
+#ifdef TP_BITMAP
+        if (wins && n > 48) {
+            // The descriptor bounds the TP4 stripe at 4096 positions.
+            // Neither the packed nor the BF16 reader can publish KV_RM
+            // until the global merge has produced the selected IDs.
+            constexpr uint32_t capacity = 4096;
+            static_assert(N == 64 && capacity + capacity / 32 <= 16 * 2048 / 4);
+            const auto first = origin + stripe_start(count, id);
+            const auto pages = stripe_tiles(count, id);
+            auto keys = words(get_read_ptr(KV_RM));
+            auto bits = keys + capacity;
+            for (uint32_t j = 0; j < pages; ++j) {
+                bits[j] = 0;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto pos = winner(i) - first;
+                keys[pos] = score(i);
+                bits[pos / 32] = bits[pos / 32] | (1u << (pos % 32));
+            }
+            auto out = words(staging);
+            for (uint32_t j = 0; j < pages; ++j) {
+                for (uint32_t mask = bits[j]; mask; mask &= mask - 1) {
+                    const auto pos = j * 32 + __builtin_ctz(mask);
+                    out[0] = keys[pos];
+                    out[1] = first + pos;
+                    out += 2;
+                }
+            }
+        } else
+#endif
+        {
+            for (uint32_t i = 0; i < n; ++i) {
+                words(staging)[2 * i] = score(i);
+                words(staging)[2 * i + 1] = winner(i);
+            }
+            // The stable prefix of exact ties is already chronological.
+#ifdef TP_BITMAP
+            if (wins)
+#endif
+            {
+                chronological<2>(staging, n);
+            }
         }
-        chronological<2>(staging, n);
         for (uint32_t i = 0; i < n;) {
             const auto j = offset + i;
             const uint32_t chunk = n - i < 32 - j % 32 ? n - i : 32 - j % 32;
@@ -522,7 +563,7 @@ inline void refine(
         epoch.refine_time += accepted - refine_start;
 #endif
         if (done) {
-            distribute(id, buf, epoch, wins, keep, take, count, share, ordered_output);
+            distribute(id, buf, epoch, wins, keep, take, count, share, ordered_output, origin);
 #if (defined(DSA_OWNER_HEADS) || defined(ROW_PREFIX)) && defined(INDEX_TIMING)
             epoch.distribute_time += index_clock() - accepted;
 #endif
