@@ -159,7 +159,7 @@ struct Epilogue {
     // NAT: a fused bias (one bf16 tile row [N], added to the fp32 result before the activation; BANDS / GATHER)
     bool bias = false;
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB format and tile bytes)
-    // GCL5 (C9, DESIGN.md 2.61): tt-metal's fused addcmul after the bias, out = a + s (y + bias) b: a [M, N] (the
+    // GCL5 (C9, DESIGN.md 2.64): tt-metal's fused addcmul after the bias, out = a + s (y + bias) b: a [M, N] (the
     // output's shape), b [M, N] or one row [1, N] (tern_brow); their dtypes (CB formats); s as fp32 bits. 2D only.
     bool tern = false, tern_brow = false;
     Dt tadt = Dt::BF16, tbdt = Dt::BF16;

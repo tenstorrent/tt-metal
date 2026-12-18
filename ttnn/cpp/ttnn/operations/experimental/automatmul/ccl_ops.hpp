@@ -82,7 +82,7 @@ struct CclOpts {
     std::optional<Tensor> output;  // persistent output: written in place (its dtype, TILE, interleaved)
     std::optional<Tensor> gather_buffer;  // AG: the gathered x (tt-metal's persistent_output_buffer)
     std::optional<Tensor> w_tensor;       // a natural weight's tensor for this call (wrap_*_weight)
-    // GCL5 (C9, DESIGN.md 2.61): AG: tt-metal's fused addcmul, y = a + s (x W + bias) b per die: a [..., S, N'] (the
+    // GCL5 (C9, DESIGN.md 2.64): AG: tt-metal's fused addcmul, y = a + s (x W + bias) b per die: a [..., S, N'] (the
     // output's shape), b that or one row [..., 1, N'] (every other dim 1); the 2D programs apply it in their kernels
     std::optional<Tensor> tern_a, tern_b;
     float tern_s = 1.0f;

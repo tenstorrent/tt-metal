@@ -413,7 +413,7 @@ bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) 
     return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d) || m == "ROWS";  // NAT5: ROWS too
 }
 
-// GCL5 (C9, DESIGN.md 2.61): the plans that apply a fused addcmul in their kernels: 2D (the planner offers only
+// GCL5 (C9, DESIGN.md 2.64): the plans that apply a fused addcmul in their kernels: 2D (the planner offers only
 // automatmul's in0 sender and one output block per core with it); every other plan's caller adds it after (matmul_io)
 bool tern_fusable(const Entry& e) { return !e.l1s && e.call.plan.mode == "2D"; }
 

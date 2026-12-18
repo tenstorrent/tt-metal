@@ -863,8 +863,10 @@ bool owl1_enabled() {
 // R2D (DESIGN §2.49): debug hook 2D_RXLAW ("1": MC_RX_S / MC_COL_RX replaced by FIT2's receiver-port law, a
 // multicast whose receivers also take another flow's packets lands at 1 + 0.5 f of its data time; default off until
 // its pick moves are measured). Read once per debug::set generation, per thread.
-// R2D2 (DESIGN §2.56, R2D-1): debug hook 2D_I0RT ("1": the tt in0 senders' shard reads of an L1-sharded input priced on
-// their routes, in0_l1_link_cycles). Read once per debug::set generation, per thread.
+// R2D2 (DESIGN §2.56, R2D-1): the tt in0 senders' shard reads of an L1-sharded input priced on their routes
+// (in0_l1_link_cycles). R2D4 (DESIGN §2.63): default off again: its QB2 move (bs_rm_m1024 4/6/8 -> tr 3/8/8) measured
+// 0.966 in place but 1.022 prepared (exabox 291599); debug hook 2D_I0RT ("1": on; A / B only). Read once per
+// debug::set generation, per thread.
 bool i0rt_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = false;
@@ -1563,7 +1565,7 @@ double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t 
 // an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
 // kernel's pass not measured; DESIGN §2.24 NAT]
 double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
-// GCL5 (C9, DESIGN.md 2.61): one subblock's addcmul pass in mm2d_compute (AMM_TERN), from the same pieces: per tile the
+// GCL5 (C9, DESIGN.md 2.64): one subblock's addcmul pass in mm2d_compute (AMM_TERN), from the same pieces: per tile the
 // pack of the sum to the scratch CB (43.3), the x b pass (a copy pass 59 with its second operand's unpack 16), a's
 // unpack in the dest-reuse add (16), with s != 1 one SFPU pass over the tile (HARDTANH's 210 [M]: a one-op SFPU pass,
 // load / op / store per row, act_ab), per pass the configuration switches and the matmul re-init (370) [A: BANDS-
@@ -1613,7 +1615,7 @@ struct Blk {
     R1Conc r1;  // W32B I1CONC: rd1 at a read concurrency (untransposed strips; else full = rd1)
     double ra0 = 0;  // W32B RA0: the read-ahead block 0's extra read (us at f; 0 for the stock sender)
     double bias_lat = 0;  // PLN2 (PLN-2): the in1 sender's bias read, credits, multicast and flag after its K loop (us)
-    // GCL5 (C9, DESIGN.md 2.61): the fused addcmul's reads in in0 pages (atb bytes): the row's per piece (after each K
+    // GCL5 (C9, DESIGN.md 2.64): the fused addcmul's reads in in0 pages (atb bytes): the row's per piece (after each K
     // block but the last) and one core's last piece; the pass's cycles per subblock; the operands' DRAM bytes
     double tern_pg = 0, tern_core_pg = 0, tern_cyc = 0, tern_bytes = 0;
 };
@@ -1684,7 +1686,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.dtype = dtype;
     const bool tr = cfg.tr;
     b.tr = tr;
-    // GCL5 (C9, DESIGN.md 2.61): every core's in0 RISC reads its block of a and b (or b's row) in nb - 1 pieces (one
+    // GCL5 (C9, DESIGN.md 2.64): every core's in0 RISC reads its block of a and b (or b's row) in nb - 1 pieces (one
     // after each K block but the last; all after the only one when nb = 1) into the DRAM channels the in0 rows read
     // from: per piece the row's bytes are more of the row's stream (in in0 pages, priced at the stream's page time);
     // one core's last piece is read before the last block's passes. The pass itself per subblock (tern_sub_cycles).

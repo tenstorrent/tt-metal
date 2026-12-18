@@ -631,7 +631,7 @@ Mm2dProgram build_mm2d_program(
              nbx, nby);
     const uint32_t num_blocks = Kt / ibw;
     TT_FATAL(!bias || (nobt == 1 && !pair), "automatmul 2D: a fused bias needs one output block per core and no SwiGLU");
-    // GCL5 (C9, DESIGN.md 2.61): the fused addcmul (amm_tern.h): automatmul's in0 sender (its in0 RISC reads the
+    // GCL5 (C9, DESIGN.md 2.64): the fused addcmul (amm_tern.h): automatmul's in0 sender (its in0 RISC reads the
     // operands), one output block per core, no activation (tt-metal refuses one with the ternary), DRAM / L1 operands
     // through their accessors
     const bool tern = epi.tern;

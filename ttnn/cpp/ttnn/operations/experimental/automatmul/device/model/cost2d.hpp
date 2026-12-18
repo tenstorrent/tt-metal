@@ -73,7 +73,7 @@ struct Cfg {
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
-    // GCL5 (C9, DESIGN.md 2.61): the fused addcmul (0 none; 1 b [M, N]; 2 b one row [1, N]): its operands' CBs, the in0
+    // GCL5 (C9, DESIGN.md 2.64): the fused addcmul (0 none; 1 b [M, N]; 2 b one row [1, N]): its operands' CBs, the in0
     // RISCs' reads (each core's a block and b block / row, in pieces after K blocks 0 .. nb - 2) and the last block's
     // pass; ta_tb / tbb the operands' tile bytes; tern_s1: s = 1 (no SFPU multiply)
     uint32_t tern = 0, ta_tb = 2048, tbb = 2048;

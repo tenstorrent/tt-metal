@@ -99,7 +99,7 @@ struct CostEpi {
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
     bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
-    // GCL5 (C9, DESIGN.md 2.61): tt-metal's fused addcmul out = a + s (y + bias) b (0 none; 1 b [M, N]; 2 b one row):
+    // GCL5 (C9, DESIGN.md 2.64): tt-metal's fused addcmul out = a + s (y + bias) b (0 none; 1 b [M, N]; 2 b one row):
     // the 2D plan applies it in its kernels; every other plan adds it after (tern_add_us); the operands' dtypes; s = 1
     uint32_t tern = 0;
     Dt tadt = Dt::BF16, tbdt = Dt::BF16;
@@ -151,6 +151,7 @@ struct Plan {
     std::vector<AGroup> agroups;
     uint32_t Ga = 1, nchunk = 1, ks = 1, P = 1, cs = 1, th = 32, m_r = 1, kb = 1, NB = 1, Da = 1, act_tb = 0, M = 0;
     bool in_l1 = false, out_l1 = false, spill = false, compact = false;
+    bool gather_in = false;  // R2D3: BuildArgs::gather_in (the GATHER program over an L1-sharded input)
     std::string act = "onerect";
     std::vector<Core> bbox;
     // carried between clock iterations
@@ -187,6 +188,9 @@ struct BuildArgs {
     std::string act = "onerect";
     bool compact = false;
     std::optional<uint32_t> l1b_kb, cb_room;
+    // R2D3 (DESIGN.md 2.62): an L1-sharded input, i.e. the GATHER program (bands_program's gather variant,
+    // l1s_astream.cpp): its own sender rule (no four-sender L1 split outside bank-major strips)
+    bool gather_in = false;
 };
 
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a);

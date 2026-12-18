@@ -1562,7 +1562,11 @@ void Sim::closed() {
             }
         }
         uint32_t nis = 0;
-        for (uint32_t ci = 0; ci < nchunk && nis < C::ACT_AHEAD; ci += S, ++nis) {
+        // R2D4 (DESIGN.md 2.63): GATHER's sender (l1s_astream.cpp) issues up to GATHER_AHEAD of its chunks before its
+        // first barrier (a ring: only chunks whose slots are free, (ci + 1) Ga <= Da); astream_out ACT_AHEAD
+        const uint32_t ahead = pl.gather_in ? C::GATHER_AHEAD : C::ACT_AHEAD;
+        for (uint32_t ci = 0; ci < nchunk && nis < ahead && (nis == 0 || !pl.gather_in || NB <= Da || (ci + 1) * Ga <= Da);
+             ci += S, ++nis) {
             const auto q = chunk(ci, s0);
             const double t1 = t + q[0];
             if (ci == 0) {
@@ -1603,6 +1607,12 @@ void Sim::closed() {
                 lam = std::max(lam, res_load[rk] * double(nj) / double(std::min(Ga, NB)));  // its shared resource
             }
             lam = std::max(lam, q[2] / double(S));  // the senders' page landing
+            // R2D3 (DESIGN.md 2.62): GATHER's lone sender (S = 1): the next chunk's pages come from the band's own
+            // shard cores, inside the rectangles its multicast covers on the same NoC, so they land on links the
+            // multicast holds (one flit a cycle each): each chunk's landing and multicast run one after the other
+            if (pl.gather_in && S == 1) {
+                lam = std::max(lam, mc + q[2]);
+            }
             if (S == 1) {  // the sender's loop: issue return, loop top, the next chunk's issue, pre
                 lam = std::max(lam, riss + us(C::C_RING_TOP) + q[0] +
                                         us(ring_c.has_value() ? C::C_RING_PRE : C::C_RES_PRE));

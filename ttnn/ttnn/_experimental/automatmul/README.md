@@ -500,7 +500,7 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   with ValueError, see Refused), `fuse_swiglu`, `chunks` / `chunk_sizes` (converted: one ttnn.slice per chunk after) and
   the addcmul ternary (`scalar`, `addcmul_input_tensor1` / `2`: y = a + s (x W + bias) b; a [.., S, N'], b that or one
   row [.., 1, N']; no activation with it, as tt-metal). The all-gather applies the addcmul in its 2D programs (the fused
-  path, the split path's 2D plan; DESIGN 2.61); a split call that picks another plan runs one ttnn.addcmul after it
+  path, the split path's 2D plan; DESIGN 2.64); a split call that picks another plan runs one ttnn.addcmul after it
   (in `last_info()["io"]`). The reduce-scatter's addcmul (on the RS output) runs in the RS's last step on a closed ring (tt-metal's ring
   strided RS program, where its MMRS applies it); off a ring, one ttnn.addcmul after the RS.
   `all_gather_matmul` takes the same three keywords.
