@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "prompt.hpp"
 #include "../projection/sync.hpp"
 
 void kernel_main() {
@@ -11,8 +12,9 @@ void kernel_main() {
     const auto projected = TensorAccessor(xa, get_arg_val<uint32_t>(2), 1568);
     const auto out = TensorAccessor(ya, get_arg_val<uint32_t>(3), 128);
     uint32_t head = get_arg_val<uint32_t>(4), rows = get_arg_val<uint32_t>(5);
-    const uint32_t slot = get_arg_val<uint32_t>(7) * 6 + head;
-    const bool fresh = get_arg_val<uint32_t>(8) == 0;
+    const auto meta = read_prompt<42, 7>(head, rows);
+    const uint32_t slot = meta.slot;
+    const bool fresh = meta.fresh;
     if (get_arg_val<uint32_t>(6)) {
         auto dbg = TensorAccessor(sa, get_arg_val<uint32_t>(6), 4096);
         cb_wait_front(35, 7);
@@ -38,6 +40,10 @@ void kernel_main() {
     signal_next(9);
 #endif
     cb_wait_front(26, 8);
+    if (!meta.count) {
+        cb_pop_front(26, 8);
+        return;
+    }
     for (uint32_t i = 0; i < 8; ++i) {
         noc_async_write(get_read_ptr(26) + 4096 * i, state.get_noc_addr(slot * 8 + i), 4096);
     }
@@ -45,14 +51,14 @@ void kernel_main() {
     cb_reserve_back(34, 3);
     uint32_t temp = get_write_ptr(34);
     for (uint32_t t = 0; t < 3; ++t) {
-        if (fresh && rows + t < 3) {
+        if (fresh && meta.count + t < 3) {
             for (uint32_t j = 0; j < 1408; j += 64) {
                 noc_async_read(get_noc_addr(MEM_ZEROS_BASE), temp + t * 1408 + j, 64);
             }
             continue;
         }
-        auto src = rows + t < 3 ? hist.get_noc_addr(slot) + (rows + t) * 1408
-                                : projected.get_noc_addr((rows + t - 3) * 6 + head);
+        auto src = meta.count + t < 3 ? hist.get_noc_addr(slot) + (meta.count + t) * 1408
+                                      : projected.get_noc_addr((meta.count + t - 3) * 6 + head);
         noc_async_read(src, temp + t * 1408, 1408);
     }
     noc_async_read_barrier();

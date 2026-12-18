@@ -46,9 +46,12 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     const uint32_t start = words(get_write_ptr(INFO))[0];
+    const auto live = valid_rows(get_write_ptr(INFO));
     cb_push_back(INFO, 1);
-    const uint32_t needed = (((start + TOKENS - 1) / block + 1) * 4 + 63) & ~63u;
-    noc_async_read(table.get_noc_addr(0), pt, needed < TABLE_BYTES ? needed : TABLE_BYTES);
+    const uint32_t needed = live ? (((start + live - 1) / block + 1) * 4 + 63) & ~63u : 0;
+    if (needed) {
+        noc_async_read(table.get_noc_addr(0), pt, needed < TABLE_BYTES ? needed : TABLE_BYTES);
+    }
     for (uint32_t f = 0; f < 4; ++f) {
         for (uint32_t c = 0; c < 8; ++c) {
             words(get_write_ptr(ONES))[f * 128 + c] = 0x3f803f80;
@@ -66,7 +69,7 @@ void kernel_main() {
 
     // Populate only this chunk's physical slots. Every subsequent read is
     // bounded by the query's absolute position, including the indexer.
-    for (uint32_t i = id; i < TOKENS; i += WORKERS) {
+    for (uint32_t i = id; i < live; i += WORKERS) {
         const auto src = x.get_noc_addr(i);
         const auto dst = slot(start + i);
         noc_async_read(src + 2048, tmp, 1024);
@@ -98,7 +101,7 @@ void kernel_main() {
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto first = epoch + id * GROUP;
         const auto i = first + rank * QUERIES;
-        const auto nr = rows(i);
+        const auto nr = rows(i, QUERIES, live);
         const auto end = start + i + nr;
         const bool sparse = RANKS > 1 || (nr && end > TOP);
         if (nr && end > TOP) {
@@ -151,7 +154,7 @@ void kernel_main() {
             cb_wait_front(IDS, 4 * GROUP);
             invalidate_l1_cache();
         }
-        for (uint32_t r = 0; r < rows(first, GROUP); ++r) {
+        for (uint32_t r = 0; r < rows(first, GROUP, live); ++r) {
             const uint32_t count = start + first + r + 1;
             const auto valid = length(count);
             const auto cut = valid % 32;

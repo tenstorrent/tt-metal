@@ -41,12 +41,18 @@ def projections(x, w):
 def pack_cache(kv):
     """Pair adjacent slots and encode the raw BFP8_B tile without a permutation."""
     rows = kv.shape[0]
+    if rows > 16384:
+        return torch.cat([pack_cache(x) for x in kv.split(16384)])
     vals = kv.float().nan_to_num().reshape(-1, 16)
     maximum = vals.abs().amax(1)
     exponent = torch.frexp(maximum).exponent - 1
     shared = torch.where(maximum == 0, 0, exponent + 127).to(torch.uint8).reshape(rows // 2, 64)
-    quantized = torch.ldexp(vals, 6 - exponent[:, None]).round().clamp(-127, 127)
-    signed = (quantized.abs().to(torch.uint8) | ((quantized < 0).to(torch.uint8) << 7)).reshape(rows // 2, 1024)
+    # The precise Blackhole packer resolves halfway cases away from zero,
+    # as in the Metal LLK Hadamard golden. The host encoder uses ties to even.
+    units = torch.ldexp(vals.abs(), 6 - exponent[:, None])
+    quantized = (units + 0.5).floor().clamp_max(127).to(torch.uint8)
+    negative = (vals < 0) & (quantized != 0)
+    signed = (quantized | (negative.to(torch.uint8) << 7)).reshape(rows // 2, 1024)
     return torch.cat((shared, signed), 1).view(torch.int32)
 
 
@@ -122,13 +128,14 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False,
     out = flat(mesh, batch)
 
     def upload(x):
-        return ttnn.from_torch(
+        host = ttnn.from_torch(
             x,
-            device=mesh,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.int32 if x.dtype == torch.int32 else ttnn.bfloat16,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
+
+        return ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     state = list(map(upload, (pos, table, pack_cache(cache) if compressed else cache, keys)))
     selected = upload(torch.full((batch, 2048), -1, dtype=torch.int32))

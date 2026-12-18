@@ -228,13 +228,19 @@ void kernel_main() {
     UNPACK(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    uint32_t live = TOKENS;
+#ifdef DYNAMIC_ROWS
+    UNPACK(live = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(live = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(live = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#endif
     const auto id = get_arg_val<uint32_t>(0);
     cb_wait_front(ONES, 1);
     using Norm = index_norm::LayerNorm<24, 1>;
     if constexpr (KEY_NORM) {
         Norm::parameters();
     }
-    for (uint32_t i = id; i < TOKENS; i += WORKERS) {
+    for (uint32_t i = id; i < live; i += WORKERS) {
 #ifdef BFP8_CACHE
         packed_kv::convert<45, 46, 1>();
 #endif
@@ -245,10 +251,10 @@ void kernel_main() {
     const auto rank = get_arg_val<uint32_t>(1);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = epoch + id * GROUP;
-        const auto nr = rows(i, GROUP);
+        const auto nr = rows(i, GROUP, live);
         const auto mine = i + rank * QUERIES;
-        const auto end = start + mine + rows(mine);
-        if (mine < TOKENS && end > TOP) {
+        const auto end = start + mine + rows(mine, QUERIES, live);
+        if (mine < live && end > TOP) {
             rank_scores(end);
         }
         for (uint32_t r = 0; r < nr; ++r) {

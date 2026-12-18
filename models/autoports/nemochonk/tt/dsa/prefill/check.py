@@ -15,7 +15,7 @@ from ..check import compare, extend, pack_cache, projections
 from . import bind
 
 
-def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, queries, fabric, compressed):
+def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, queries, fabric, compressed, pad_to):
     q, kv, iq, ik, mix = data
     end = prefix + tokens
     kv = extend(kv, end)
@@ -32,12 +32,16 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, q
         ],
         -1,
     )
-    host = host.transpose(0, 1).reshape(4 * tokens, 2304).contiguous().bfloat16()
+    capacity = pad_to or tokens
+    assert capacity >= tokens
+    host = F.pad(host, (0, 0, 0, 0, 0, capacity - tokens), value=torch.nan)
+    host = host.transpose(0, 1).reshape(4 * capacity, 2304).contiguous().bfloat16()
     n = -(-end // block)
     permutation = torch.randperm(n)
     slots = (permutation[:, None] * block + torch.arange(block)).flatten()
-    pos = torch.zeros(1, 16, dtype=torch.int32)
+    pos = torch.zeros(1, 32, dtype=torch.int32)
     pos[0, 0] = prefix
+    pos[0, 2] = tokens
     table = F.pad(permutation, (0, -n % 16)).int()[None]
     cache = torch.full((n * block, 512), torch.nan, dtype=torch.bfloat16)
     keys = torch.full((n * block, 128), torch.nan, dtype=torch.bfloat16)
@@ -45,19 +49,20 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, q
     keys[slots[:prefix]] = ik[:prefix].bfloat16()
 
     def upload(x, shard=False):
-        return ttnn.from_torch(
+        host = ttnn.from_torch(
             x,
-            device=mesh,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             dtype=ttnn.bfloat16 if x.dtype == torch.bfloat16 else ttnn.int32,
             mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh),
         )
 
+        return ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
     inputs = upload(host, True)
-    out = upload(torch.full((tokens, 1024), torch.nan, dtype=torch.bfloat16))
+    out = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
     state = [upload(x) for x in (pos, table, pack_cache(cache) if compressed else cache, keys)]
-    selected = upload(torch.full((tokens, 2048), -1, dtype=torch.int32))
-    timing = upload(torch.zeros(tokens, 16, dtype=torch.int32)) if profile else None
+    selected = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
+    timing = upload(torch.zeros(capacity, 16, dtype=torch.int32)) if profile else None
     op = bind(
         mesh,
         inputs,
@@ -69,11 +74,14 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, q
         worker_limit=workers,
         queries=queries,
         fabric=fabric,
+        metadata=state[0] if pad_to else None,
     )
     op()
 
     def read():
-        return torch.cat([ttnn.to_torch(t).float().reshape(tokens, 4, 256) for t in ttnn.get_device_tensors(out)], 1)
+        y = torch.cat([ttnn.to_torch(t).float().reshape(capacity, 4, 256) for t in ttnn.get_device_tensors(out)], 1)
+        assert torch.count_nonzero(y[tokens:]) == 0
+        return y[:tokens]
 
     got = read()
     if profile:
@@ -149,6 +157,7 @@ def main():
     parser.add_argument("--queries", type=int, default=4)
     parser.add_argument("--fabric", action="store_true")
     parser.add_argument("--compressed", action="store_true")
+    parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(30)
@@ -177,6 +186,7 @@ def main():
                 a.queries,
                 a.fabric,
                 a.compressed,
+                a.pad_to,
             )
     finally:
         ttnn.close_mesh_device(mesh)

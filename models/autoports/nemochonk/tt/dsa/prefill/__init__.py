@@ -26,8 +26,12 @@ def bind(
     worker_limit=110,
     queries=4,
     fabric=False,
+    metadata=None,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
+    if metadata is not None:
+        assert metadata.shape[-1] >= 3 and metadata.dtype == ttnn.int32
+        pos = metadata
     tokens = projected.shape[-2] if tokens is None else tokens
     assert 0 < tokens <= min(projected.shape[-2], out.shape[-2])
     assert projected.shape[-1] == 2304 and out.shape[-1] == 1024
@@ -103,6 +107,8 @@ def bind(
         cbs.extend(cb(i, 1, 28 <= i <= 31) for i in range(24, 33))
     cache_options = cache.configure(kv, cores, cbs, 16)
     tensors = [projected, pos, table, kv, ik_cache, out]
+    if metadata is not None:
+        cache_options.append(("DYNAMIC_ROWS", "1"))
     ct = [
         tokens,
         n,
@@ -132,7 +138,7 @@ def bind(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest_acc_en=True,
         math_approx_mode=False,
-        bfp8_pack_precise=bool(cache_options),
+        bfp8_pack_precise=kv.shape[-1] == 272,
     )
 
     def build(rank):

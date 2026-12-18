@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "prompt.hpp"
 #include "../projection/sync.hpp"
 
 namespace {
@@ -22,8 +23,9 @@ void kernel_main() {
     uint32_t head = get_arg_val<uint32_t>(4);
     uint32_t first = get_arg_val<uint32_t>(5);
     uint32_t rows = get_arg_val<uint32_t>(6);
-    const uint32_t slot = get_arg_val<uint32_t>(7) * 6 + head;
-    const bool fresh = get_arg_val<uint32_t>(8) == 0;
+    const auto meta = read_prompt<41, 7>(head, rows);
+    const uint32_t slot = meta.slot;
+    const bool fresh = meta.fresh;
     cb_reserve_back(23, 3);
     cb_reserve_back(24, 4);
     cb_reserve_back(29, 10);
@@ -59,7 +61,8 @@ void kernel_main() {
     await_input(9);
 #endif
     for (uint32_t start = first * 8; start < rows; start += groups * 8) {
-        uint32_t valid = rows - start < 8 ? rows - start : 8;
+        const uint32_t left = meta.count > start ? meta.count - start : 0;
+        const uint32_t valid = left < 8 ? left : 8;
         cb_reserve_back(25, 11);
         cb_reserve_back(27, 8);
         cb_reserve_back(28, 5);

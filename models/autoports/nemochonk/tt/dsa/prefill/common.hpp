@@ -16,8 +16,8 @@ constexpr uint32_t SCORES = 16, MAXIMUM = 17, PROBS = 18, INV = 19, SUMS = 20, O
                    CUTOFF = 33;
 
 constexpr uint32_t length(uint32_t n) { return n < TOP ? n : TOP; }
-constexpr uint32_t rows(uint32_t t, uint32_t size = QUERIES) {
-    return t >= TOKENS ? 0 : (TOKENS - t < size ? TOKENS - t : size);
+constexpr uint32_t rows(uint32_t t, uint32_t size, uint32_t valid) {
+    return t >= valid ? 0 : (valid - t < size ? valid - t : size);
 }
 constexpr uint32_t RANK_ARG = 10 + WORKERS;
 constexpr uint32_t SENDER_ARG = 11 + WORKERS;

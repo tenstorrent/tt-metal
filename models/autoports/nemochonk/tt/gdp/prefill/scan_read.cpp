@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "prompt.hpp"
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -9,8 +10,9 @@ void kernel_main() {
     const auto state = TensorAccessor(sa, get_arg_val<uint32_t>(1), 4096);
     uint32_t head = get_arg_val<uint32_t>(2);
     uint32_t chunks = get_arg_val<uint32_t>(3);
-    const uint32_t slot = get_arg_val<uint32_t>(4) * 6 + head;
-    const bool fresh = get_arg_val<uint32_t>(5) == 0;
+    const auto meta = read_prompt<41, 4>(head, chunks * 8);
+    const uint32_t slot = meta.slot;
+    const bool fresh = meta.fresh;
     cb_reserve_back(22, 8);
     cb_reserve_back(23, 8);
     cb_reserve_back(27, 2);

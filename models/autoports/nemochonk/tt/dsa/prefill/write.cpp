@@ -133,8 +133,7 @@ inline void select(
     }
 }
 
-inline void index(uint32_t start, uint32_t query, uint32_t positions, Counters& perf) {
-    const auto nr = rows(query);
+inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t positions, Counters& perf) {
     const uint32_t end = start + query + nr;
     constexpr uint32_t bytes = (CHUNK + TOP) * 4;
     static_assert(QUERIES * 8192 + TOP * 8 + bytes <= 64 * 4096);
@@ -217,23 +216,38 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, start);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, start);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, start);
+    const auto live = valid_rows(get_read_ptr(INFO));
+#ifdef DYNAMIC_ROWS
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, live);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, live);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, live);
+#endif
     cb_reserve_back(SORT, 1);
     cb_reserve_back(CUTOFF, 1);
     cb_reserve_back(FLAT, 1);
     const auto flat = get_write_ptr(FLAT);
+    if (live < TOKENS) {
+        zero(flat, 2048);
+        noc_async_read_barrier();
+        for (uint32_t row = live + id; row < TOKENS; row += WORKERS) {
+            noc_async_write(flat, dst.get_noc_addr(row), 2048);
+        }
+        noc_async_write_barrier();
+    }
     const auto rank = get_arg_val<uint32_t>(RANK_ARG);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = epoch + id * GROUP;
-        const auto nr = rows(i, GROUP);
+        const auto nr = rows(i, GROUP, live);
         const auto mine = i + rank * QUERIES;
-        const bool sparse = mine < TOKENS && start + mine + rows(mine) > TOP;
+        const auto owned = rows(mine, QUERIES, live);
+        const bool sparse = owned && start + mine + owned > TOP;
         Counters perf;
         perf.entry = stamp();
         if (RANKS > 1 || sparse) {
             cb_reserve_back(IDS, 4 * GROUP);
             const auto dst_id = get_write_ptr(IDS);
             if (sparse) {
-                index(start, mine, dst_id + rank * QUERIES * TOP * 4, perf);
+                index(start, mine, owned, dst_id + rank * QUERIES * TOP * 4, perf);
             }
             if constexpr (RANKS > 1) {
                 share();

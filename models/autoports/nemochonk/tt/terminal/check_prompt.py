@@ -64,6 +64,7 @@ def check_head(mesh, ckpt, goldens, positions):
     def gather(logits):
         return torch.cat([ttnn.to_torch(t).reshape(1, 65536) for t in ttnn.get_device_tensors(logits)], dim=1)
 
+    saved = {}
     for p in positions:
         print("prompt projection offset", p, flush=True)
         project, output = head.bind(prompt, offset=p)
@@ -71,6 +72,7 @@ def check_head(mesh, ckpt, goldens, positions):
         project()
         decode()
         actual = gather(output)
+        saved[p] = actual
         assert torch.equal(actual, gather(single)), "prompt and decode logits diverge"
         ref = teacher["logits"][p : p + 1]
         assert compare("logits", actual, ref)
@@ -80,6 +82,25 @@ def check_head(mesh, ckpt, goldens, positions):
         us = traced_us(mesh, project, group=4)
         assert torch.equal(actual, gather(output))
         print(f"prompt head {p} KL={kl:.7f} {us:.3f} us, identical to decode and replay", flush=True)
+
+    rt = Runtime(mesh, sampler=False)
+    metadata = rt.zeros(1, 32)
+    dynamic, timed_output = head.bind(prompt, metadata=metadata)
+    dynamic()
+    rt.sync()
+    trace = rt.capture(dynamic)
+
+    try:
+        for p, actual in saved.items():
+            for length in [0, 1] if p == 0 else [p + 1]:
+                words = torch.zeros(1, 32, dtype=torch.int32)
+                words[0, :3] = torch.tensor([170000, 7, length])
+                rt.put(metadata, words)
+                rt.replay(trace)
+                assert torch.equal(actual, gather(timed_output)), "trace chose the wrong prompt row"
+        print("metadata-selected projection exact", list(saved), flush=True)
+    finally:
+        rt.release(trace)
 
 
 def main():

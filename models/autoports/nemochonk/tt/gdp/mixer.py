@@ -5,7 +5,9 @@ import math
 
 import ttnn
 
+from ..attention import Attention
 from ..dense import BF16, coords, stream
+from ..dsa.prefill.stage import DSA
 from . import prefill_op
 from .op import HERE
 from .prefill_op import cb, core_set
@@ -66,7 +68,9 @@ class ProjectionPair:
     def __init__(self, decode, stage=None, groups=8, mode=0):
         self.mode = mode
         self.mesh = decode.mesh_device
-        self.stage = decode.stage if stage is None else stage
+        if stage is None:
+            stage = DSA.from_decode(decode.stage) if isinstance(decode.stage, Attention) else decode.stage
+        self.stage = stage
         self.decode = decode
         self.groups = groups
         self.dsa = hasattr(self.stage, "normalized_cols")
@@ -118,7 +122,11 @@ class ProjectionPair:
                 runtime_args=rt,
                 config=config,
                 defines=(
-                    [(flag, "1") for bit, flag in [(1, "ROW_MOP"), (2, "FAST_TILIZE")] if self.mode & bit]
+                    [
+                        (flag, "1")
+                        for bit, flag in [(1, "NEMO_GDP_ROW_MOP"), (2, "NEMO_GDP_FAST_TILIZE")]
+                        if self.mode & bit
+                    ]
                     if name == "compute"
                     else []
                 ),
@@ -137,18 +145,39 @@ class ProjectionPair:
         ]
         return kernels, cbs, [], [pair.weights]
 
-    def bind_wide(self, exchange, res, out, rows, *, lane=0, start=0):
-        """Read and write [3*rows,3072] wide residuals in a single GDP plan or three DSA plans."""
-        x = allocate(self.mesh, rows, 3072)
-        update = allocate(self.mesh, rows, 3072)
-        run, _, _, _ = self.bind(x, rows, lane=lane, start=start, wide=(exchange, res, update, out))
+    def bind_wide(self, exchange, res, out, rows, *, lane=0, start=0, metadata=None, cache=None, table=None):
+        """Bind a capacity to a sequential queue, returning the op and two shared scratch tensors.
+
+        Metadata is replicated int32 [1,32] with start position, state slot
+        and valid token count in the first three words. Residual tensors are
+        BF16 [3*capacity,3072] or larger. For DSA, pass the decode page table
+        and layer cache. For GDP the cache holds (history, state).
+        """
+        x = exchange.scratch("mixer_input", rows, 3072)
+        update = exchange.scratch("mixer_update", rows, 3072)
+        run, _, _, _ = self.bind(
+            x,
+            rows,
+            lane=lane,
+            start=start,
+            wide=(exchange, res, update, out),
+            metadata=metadata,
+            cache=cache,
+            table=table,
+        )
         return run, x, update
 
-    def bind(self, x, rows, *, lane=0, start=0, wide=None):
+    def bind(self, x, rows, *, lane=0, start=0, wide=None, metadata=None, cache=None, table=None):
         stage = self.stage
-        projected = allocate(self.mesh, rows * self.pages, stage.in_width // self.pages)
-        mixed = allocate(self.mesh, rows * self.pages, 32 * stage.out_k // self.pages)
-        partial = allocate(self.mesh, rows, 3072)
+
+        def temp(tag, width, pages=1):
+            if wide is not None:
+                return wide[0].scratch(tag, rows, width, pages)
+            return allocate(self.mesh, rows * pages, width)
+
+        projected = temp("projected", stage.in_width // self.pages, self.pages)
+        mixed = temp("mixed", 32 * stage.out_k // self.pages, self.pages)
+        partial = temp("mixer_partial", 3072)
         args = x, projected, mixed, partial, rows
         sync = Sync(self.mesh)
         grid = self.layout.cores
@@ -156,7 +185,10 @@ class ProjectionPair:
             exchange, res, update, out = wide
             weights = self.decode.wide
         if self.dsa:
-            stage.allocate(rows)
+            if cache is not None:
+                assert metadata is not None and table is not None
+                stage.cache = (metadata, table, *cache)
+            stage.normalized_x = temp("indexer_input", 3072)
             norm = [ttnn.CoreCoord(*xy) for xy in stage.norm_cores]
             sync.link("qnorm", norm, "up", self.workers, 0)
             blank = Sync(self.mesh)
@@ -169,7 +201,7 @@ class ProjectionPair:
                 )
             parts = [stage.qnorm(x, rows, sync), self.fragment(*args, 0, 1, sync)]
             up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])
-            body = stage.bind(projected, mixed, rows)
+            body = stage.bind(projected, mixed, rows, metadata=metadata)
             parts = [self.fragment(*args, 1, 2, blank)]
             down = exit.bind(parts, [mixed]) if wide is not None else assembled(parts, blank, [mixed, partial])
 
@@ -194,7 +226,8 @@ class ProjectionPair:
                     last=("down", self.workers),
                 )
                 grid = grid.merge(edge.reserved)
-            state = [stage.packed, stage.history, stage.state]
+            history, memory = (stage.history, stage.state) if cache is None else cache
+            state = [stage.packed, history, memory]
             body = prefill_op.stage(
                 self.mesh,
                 *state,
@@ -208,7 +241,10 @@ class ProjectionPair:
                 workers=self.workers,
                 lane=lane,
                 start=start,
+                metadata=metadata,
             )
+            if metadata is not None:
+                state.append(metadata)
             parts = [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync)]
             run = (
                 edge.bind(parts, [projected, mixed])

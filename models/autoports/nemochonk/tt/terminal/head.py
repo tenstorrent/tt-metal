@@ -41,10 +41,12 @@ class _Readout:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, res, x, peers, batch, rows, offset):
+    def program(self, res, x, peers, batch, rows, offset, metadata):
         cb = self._cb
+        mode = 2 if metadata is not None else int(offset is not None)
+        source = metadata.buffer_address() if metadata is not None else offset or 0
         cbs = [
-            cb(3, batch * 9 * 2048, tensor=res if offset is None else None),
+            cb(3, batch * 9 * 2048, tensor=None if mode else res),
             cb(5, 3 * 2048),
             cb(6, 2048),
             cb(7, 3 * 2048),
@@ -60,11 +62,11 @@ class _Readout:
                 len(peers),
                 batch,
                 rows,
-                int(offset is not None),
+                mode,
                 *ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args(),
             ],
             runtime_args=args(
-                self.core, [self.gamma.buffer_address(), x.buffer_address(), *peers, res.buffer_address(), offset or 0]
+                self.core, [self.gamma.buffer_address(), x.buffer_address(), *peers, res.buffer_address(), source]
             ),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
@@ -98,16 +100,26 @@ class Head(stream._BankStreamOp):
             )
             self.weights.append(ttnn.to_device(host, mesh, memory_config=memory))
 
-    def bind(self, res, batch=1, *, scratch=None, offset=None):
+    def bind(self, res, batch=1, *, scratch=None, offset=None, metadata=None):
         """Return (run, logits) with 64 pages of 1,024 FP32 values per row per rank.
 
         An offset selects one token (three residual rows) from interleaved
-        prompt DRAM. Without an offset the source is the decode L1 buffer.
+        prompt DRAM. Alternatively a metadata page selects the final valid
+        row at replay time. The source defaults to the flat decode L1 buffer.
         """
-        run, logits, _ = self.bind_with_readout(res, batch, scratch=scratch, offset=offset)
+        run, logits, _ = self.bind_with_readout(res, batch, scratch=scratch, offset=offset, metadata=metadata)
         return run, logits
 
-    def bind_with_readout(self, res, batch=1, *, scratch=None, offset=None):
+    def bind_with_readout(self, res, batch=1, *, scratch=None, offset=None, metadata=None):
+        if metadata is not None:
+            if (
+                offset is not None
+                or metadata.dtype != ttnn.int32
+                or metadata.layout != ttnn.ROW_MAJOR_LAYOUT
+                or tuple(metadata.shape) != (1, 32)
+            ):
+                raise ValueError("Use one INT32 [1,32] metadata page instead of a static offset")
+            offset = 0
         if offset is not None:
             if (
                 batch != 1
@@ -153,7 +165,7 @@ class Head(stream._BankStreamOp):
                 (bank * self.readers + r) * cols,
             ]
 
-        cbs, kernels = self.readout.program(res, x, self.peers, batch, rows, offset)
+        cbs, kernels = self.readout.program(res, x, self.peers, batch, rows, offset, metadata)
         # Four 32-tile windows leave room for the persistent batched residuals.
         chunk, depth = 32, 4
         cbs += [
@@ -184,5 +196,5 @@ class Head(stream._BankStreamOp):
         )
         sem = ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, self.cores.merge(self.readout.cores), 0)
         program = ttnn.ProgramDescriptor(kernels=[reader, writer, project, *kernels], semaphores=[sem], cbs=cbs)
-        tensors = [res, *self.weights, self.readout.gamma, x, logits]
+        tensors = [res, *self.weights, self.readout.gamma, x, *([] if metadata is None else [metadata]), logits]
         return lambda: ttnn.generic_op(tensors, program), logits, x

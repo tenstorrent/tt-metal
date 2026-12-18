@@ -42,12 +42,21 @@ class DSA:
         )
         self.normalized_x = None
 
+    @classmethod
+    def from_decode(cls, attention):
+        stage = cls.__new__(cls)
+        stage.mesh = attention.mesh
+        stage.params = attention.params
+        stage.cache = attention.cache
+        stage.normalized_x = None
+        return stage
+
     def allocate(self, rows):
         self.normalized_x = allocate(self.mesh, rows, 3072)
 
-    def bind(self, projected, mixed, rows):
+    def bind(self, projected, mixed, rows, metadata=None):
         assert self.cache is not None
-        return bind(self.mesh, projected, mixed, *self.cache, tokens=rows, params=self.params)
+        return bind(self.mesh, projected, mixed, *self.cache, tokens=rows, params=self.params, metadata=metadata)
 
     def qnorm(self, x, rows, sync):
         cores = [ttnn.CoreCoord(*xy) for xy in self.norm_cores]

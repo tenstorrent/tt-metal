@@ -12,7 +12,14 @@ void kernel_main() {
     cb_reserve_back(3, 9 * batch);
     if constexpr (prompt) {
         const auto res = TensorAccessor(args, get_arg_val<uint32_t>(2 + workers), 6144);
-        const auto row = get_arg_val<uint32_t>(3 + workers);
+        uint32_t row = get_arg_val<uint32_t>(3 + workers);
+        if constexpr (prompt == 2) {
+            const auto meta = TensorAccessor(args, row, 128);
+            noc_async_read(meta.get_noc_addr(0), get_write_ptr(3), 128);
+            noc_async_read_barrier();
+            const auto count = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(3))[2];
+            row = count > 0 ? count - 1 : 0;
+        }
         for (uint32_t i = 0; i < 3; ++i) {
             noc_async_read(res.get_noc_addr(3 * row + i), get_write_ptr(3) + 6144 * i, 6144);
         }

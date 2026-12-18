@@ -15,7 +15,7 @@ void kernel_main() {
         const uint32_t kt = pass ? k_down : 96;
         const uint32_t cols = pass ? down : up;
         for (uint32_t start = 0; start < get_arg_val<uint32_t>(0); start += m * 32) {
-#ifdef FAST_TILIZE
+#ifdef NEMO_GDP_FAST_TILIZE
             fast_tilize_init<true>(0, kt, 2);
 #else
             tilize_init<true>(0, kt, 2);
@@ -23,7 +23,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < m; ++i) {
                 cb_wait_front(0, kt);
                 cb_reserve_back(2, kt);
-#ifdef FAST_TILIZE
+#ifdef NEMO_GDP_FAST_TILIZE
                 fast_tilize_block<true>(0, kt, 2);
 #else
                 tilize_block<true>(0, kt, 2);
@@ -31,13 +31,13 @@ void kernel_main() {
                 cb_push_back(2, kt);
                 cb_pop_front(0, kt);
             }
-#ifdef FAST_TILIZE
+#ifdef NEMO_GDP_FAST_TILIZE
             fast_tilize_uninit<true>(0, 2, kt);
 #else
             tilize_uninit(0, 2);
 #endif
             cb_wait_front(2, m * kt);
-#ifdef ROW_MOP
+#ifdef NEMO_GDP_ROW_MOP
             matmul_block_init<true>(2, 1, 0, 1, m, kt);
 #else
             matmul_init(2, 1);
@@ -46,7 +46,7 @@ void kernel_main() {
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < kt; k += chunk) {
                     cb_wait_front(1, chunk);
-#ifdef ROW_MOP
+#ifdef NEMO_GDP_ROW_MOP
                     matmul_block_k<true>(2, 1, k, 0, 0, 0, 1, m, kt, chunk, 1);
 #else
                     for (uint32_t n = 0; n < chunk; ++n) {

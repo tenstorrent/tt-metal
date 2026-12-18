@@ -5,7 +5,7 @@ import ttnn
 
 from ..dense import BF16, coords
 from ..dense import ring as fabric
-from .mixer import Sync
+from .mixer import Sync, allocate
 from .op import FP32, HERE
 from .prefill_op import cb, core_set
 
@@ -35,6 +35,22 @@ class Exchange:
         self.barrier = ttnn.create_global_semaphore(mesh, self.cores, 0)
         self.chunk = min(6144, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 2048 * 2048)
         assert self.chunk > 0
+        self.capacity = 0
+        self._scratch = {}
+
+    def reserve(self, rows):
+        """Call before binding any length to share scratch across prompt buckets."""
+        assert 1 <= rows <= 1024
+        self.capacity = max(self.capacity, rows)
+        return self
+
+    def scratch(self, role, rows, width, pages=1):
+        """One row-major workspace per role, reused sequentially on CQ0."""
+        key = (role, width, pages)
+        size = max(self.capacity, rows) * pages
+        if key not in self._scratch or self._scratch[key].shape[-2] < size:
+            self._scratch[key] = allocate(self.mesh_device, size, width)
+        return self._scratch[key]
 
     def plan(self, wide, res, x, partial, update, out, rows, excluded, sync, *, first=None, last=None, workers=32):
         """Attach to an optional producer and consumer within the program.

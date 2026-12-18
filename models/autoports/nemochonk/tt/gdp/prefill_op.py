@@ -64,6 +64,7 @@ def stage(
     workers=None,
     lane=0,
     start=0,
+    metadata=None,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -124,6 +125,11 @@ def stage(
         cb(sg, [35], 7),
     ]
 
+    if metadata is not None:
+        assert tuple(metadata.shape) == (1, 32) and metadata.dtype == ttnn.int32
+        cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
+        lane = metadata.buffer_address()
+
     def kernel(name, config, tensors, extra):
         is_prep = name.startswith("prepare")
         cta = [groups]
@@ -136,13 +142,16 @@ def stage(
                 tag = "prepare" if is_prep else "scan"
                 values.extend(sync(c, tag))
             rt[c.x][c.y] = values
+        flags = [("FUSED_PROJ", "1")] if sync is not None else []
+        if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):
+            flags.append(("DYNAMIC_PROMPT", "1"))
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / "prefill" / (name + ".cpp")),
             core_ranges=pg if is_prep else sg,
             compile_time_args=cta,
             runtime_args=rt,
             config=config,
-            defines=[("FUSED_PROJ", "1")] if sync is not None else [],
+            defines=flags,
         )
 
     def xy(core):
