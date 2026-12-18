@@ -41,10 +41,13 @@ class History:
 class PrefixCache:
     """The scheduler, vLLM TT runner and this model share the UniProc EngineCore."""
 
-    def __init__(self, store, *, tail=False, generated=False):
+    def __init__(self, store, *, tail=False, generated=False, retire=False):
         self.store = store
         self.tail = tail
         self.generated = generated
+        self.retire = retire
+        self.retired = 0
+        self.contested = set()
         self.histories = {}
         self.generated_saved = self.deferred_dropped = 0
         self.free = list(range(store.capacity))
@@ -68,12 +71,23 @@ class PrefixCache:
         raw = array.array("i", ids[: max(map(len, candidates)) // 4]).tobytes()
         for key in sorted(candidates, key=len, reverse=True):
             if raw.startswith(key):
+                slot = self.slots[key]
+                if self.retire:
+                    readers = [owner for owner, pinned in self.pins.items() if pinned == slot]
                 try:
-                    self.pins[ids] = self.slots[key]
+                    self.pins[ids] = slot
                 except TypeError:
                     # Without a weak-referenceable request owner we cannot
                     # safely pin a pending hit. Let vLLM budget a cold prefill.
                     return 0
+                if self.retire:
+                    # Forget contention only at a fresh first reader.
+                    # Cancellation can leave a single owner whose request
+                    # cannot be identified from the restore lane alone.
+                    if not readers:
+                        self.contested.discard(slot)
+                    elif any(owner is not ids for owner in readers):
+                        self.contested.add(slot)
                 self.slots.move_to_end(key)
                 return len(key) // 4
         return 0
@@ -85,7 +99,7 @@ class PrefixCache:
             raise RuntimeError("Cannot restore recurrent state for this cached token prefix")
         slot = self.slots[key]
         self.store.copy(lane, slot, save=False)
-        if self.generated:
+        if self.generated or (self.retire and slot not in self.contested):
             # UniProc submits the restore synchronously on CQ0 before
             # another request can be scheduled. A single owner is the
             # unique reader. With multiple pins the runner cannot identify
@@ -93,6 +107,8 @@ class PrefixCache:
             readers = [ids for ids, pinned in self.pins.items() if pinned == slot]
             if len(readers) == 1:
                 del self.pins[readers[0]]
+                if self.retire:
+                    self.retired += 1
                 self.secondary.discard(key)
                 self.latest[lane] = key
         self.slots.move_to_end(key)

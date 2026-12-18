@@ -112,11 +112,24 @@ class Publication(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(flags)
 
+    def test_retirement_flags(self):
+        base = ["--prefix-slots", "16", "--prefix-retire"]
+        for n in range(12, 17):
+            self.assertTrue(options([*base, "--users", str(n)]).prefix_retire)
+        for flags in (
+            ["--prefix-retire"],
+            [*base, "--users", "11"],
+            [*base, "--prefix-generated"],
+            [*base, "--dev-mode", "--audit-prefix-pages", "log", "--no-prefix-prompt-only"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(flags)
+
     def test_http_launch(self):
         class Captured(Exception):
             pass
 
-        for extra in ([], ["--negative-control"]):
+        for extra in ([], ["--negative-control"], ["--users", "16", "--prefix-retire"]):
             with (
                 patch("sys.argv", ["check_prompt_kv", "--load-log", "source", *extra]),
                 patch.object(check_prompt_kv, "load_turns", return_value=[{}, {}, {}]),
@@ -125,7 +138,11 @@ class Publication(unittest.TestCase):
             ):
                 check_prompt_kv.main()
             args = options(server.call_args.args[0])
-            self.assertEqual((args.prefix_slots, args.prefix_prompt_only, args.pack_prefill), (16, not extra, 0))
+            self.assertEqual(
+                (args.prefix_slots, args.prefix_prompt_only, args.pack_prefill),
+                (16, "--negative-control" not in extra, 0),
+            )
+            self.assertEqual(args.prefix_retire, "--prefix-retire" in extra)
             self.assertFalse(args.prefix_generated)
             self.assertTrue(args.dev_mode)
             self.assertIsNotNone(args.audit_prefix_pages)

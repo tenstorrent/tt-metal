@@ -142,6 +142,11 @@ are published for reuse. The next request computes any previous actions
 and tool observations as part of its prompt. This keeps the recurrent
 snapshot and attention cache on the same numerical path.
 
+With 12–16 users and prompt-only caching, `--prefix-retire` experimentally
+allows a newer prompt to replace an uncontested snapshot as soon as
+the device restore is queued. Shared snapshots stay pinned while their
+request owners live. Compare `retired_pins`, `skipped` and `reused` in
+server step logs before using this policy for long sessions.
 Keep the experimental `--prefix-generated` and `--prefix-tail` off for
 exact replay. The former allows generated pages and can change logits
 and selected tokens. The latter tries a shorter aligned prompt boundary.

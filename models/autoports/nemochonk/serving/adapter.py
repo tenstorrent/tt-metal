@@ -101,7 +101,10 @@ class NemoChonkForCausalLM:
 
             store = StateStore(self.generator.runtime.mesh, self.cache, self.prefix_slots)
             self.generator.prefix = PrefixCache(
-                store, tail=os.getenv("NEMO_PREFIX_TAIL") == "1", generated=os.getenv("NEMO_PREFIX_GENERATED") == "1"
+                store,
+                tail=os.getenv("NEMO_PREFIX_TAIL") == "1",
+                generated=os.getenv("NEMO_PREFIX_GENERATED") == "1",
+                retire=os.getenv("NEMO_PREFIX_RETIRE") == "1",
             )
             vllm_tt_plugin.prefix_hit_clip = self.generator.prefix.clip
             prompt_only = os.getenv("NEMO_PREFIX_PROMPT_ONLY") == "1"
@@ -176,6 +179,7 @@ class NemoChonkForCausalLM:
         chunks = [tokens[i, s:e] for i, (s, e) in enumerate(zip(starts, ends))]
         prefix = getattr(self.generator, "prefix", None)
         before = (prefix.reused, prefix.saved, prefix.skipped) if prefix else (0, 0, 0)
+        retired = getattr(prefix, "retired", 0)
         extra = {"history": tokens} if prefix else {}
         groups = getattr(self.generator, "packed_groups", 0)
         rows = getattr(self.generator, "packed_rows", 0)
@@ -193,6 +197,8 @@ class NemoChonkForCausalLM:
             counts = dict(
                 reused=prefix.reused - before[0], saved=prefix.saved - before[1], skipped=prefix.skipped - before[2]
             )
+            if getattr(prefix, "retired", 0) > retired:
+                counts["retired_pins"] = prefix.retired - retired
         packed_groups = getattr(self.generator, "packed_groups", 0) - groups
         if packed_groups:
             counts["packed_groups"] = packed_groups

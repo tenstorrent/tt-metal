@@ -30,12 +30,12 @@ class Store:
             raise AssertionError((state, self.saved[slot]))
 
 
-def replay(turns, users, slots, *, generated, chunk=2048, delay=2):
+def replay(turns, users, slots, *, generated, chunk=2048, delay=2, retire=False, tail=True):
     """Synchronous turn arrivals and resident decode. Assume KV blocks are available."""
     if not 1 <= users <= 16 or not 1 <= slots <= 32 or delay < 0 or chunk < 32 or chunk % 32:
         raise ValueError("Expected 1–16 lanes, 1–32 slots, whole-page chunks and a nonnegative readback delay")
     store = Store(users, slots)
-    cache = PrefixCache(store, generated=generated, tail=True)
+    cache = PrefixCache(store, generated=generated, tail=tail, retire=retire)
     previous = []
     ideal = 0
     for turn in turns:
@@ -84,6 +84,9 @@ def replay(turns, users, slots, *, generated, chunk=2048, delay=2):
         users=users,
         slots=slots,
         generated=generated,
+        tail=tail,
+        retire=retire,
+        retired=cache.retired,
         per_chip_mib=slots * SNAPSHOT_BYTES / 2**20,
         restored_per_user=cache.reused / users,
         shared_per_user=ideal,
@@ -101,13 +104,23 @@ def main():
     p.add_argument("--slots", type=int, nargs="+", default=[16, 32])
     p.add_argument("--delay", type=int, default=2)
     p.add_argument("--chunk", type=int, default=2048)
+    p.add_argument("--retire", action="store_true", help="Compare pin lifetimes with prompt-only KV and default tails")
     args = p.parse_args()
     torch.set_num_threads(1)
     turns = load_turns(args.job, args.task_id, count=0)
     for n in args.users:
         for size in args.slots:
             for active in (False, True):
-                row = replay(turns, n, size, generated=active, chunk=args.chunk, delay=args.delay)
+                row = replay(
+                    turns,
+                    n,
+                    size,
+                    generated=active and not args.retire,
+                    chunk=args.chunk,
+                    delay=args.delay,
+                    retire=active and args.retire,
+                    tail=not args.retire,
+                )
                 print(json.dumps(row), flush=True)
 
 

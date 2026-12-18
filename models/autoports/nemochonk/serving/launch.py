@@ -75,6 +75,8 @@ def options(argv=None):
     # A generated diagnostic explicitly opts into the original publication
     # policy. Otherwise every enabled snapshot must come from prefill KV.
     args.prefix_prompt_only = bool(args.prefix_slots and not args.prefix_generated and not args.no_prefix_prompt_only)
+    if args.prefix_retire and (args.users < 12 or not args.prefix_prompt_only):
+        parser.error("Single-reader retirement requires 12 to 16 users and prompt-only snapshot caching")
     if args.device_penalties and args.standin:
         parser.error("Device penalties require the full model")
     if args.prefix_slots and args.standin:
@@ -111,6 +113,7 @@ def command(args, directory):
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
+        "NEMO_PREFIX_RETIRE": str(int(args.prefix_retire)),
         "NEMO_PREFIX_TAIL": str(int(args.prefix_tail)),
         "NEMO_PREFIX_PROMPT_ONLY": str(int(args.prefix_prompt_only)),
         "NEMO_PREFIX_AUDIT": str(args.audit_prefix_pages.resolve()) if args.audit_prefix_pages else "",

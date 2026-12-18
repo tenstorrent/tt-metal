@@ -297,3 +297,45 @@ matched that job's cold controls. Compare within each job because the
 builds differed. EngineCore closed all devices before the API client's
 shutdown-side EngineDeadError and the server reported exit status 0.
 The resolution changes and 36 CPU checks took 0.05 active agent h.
+
+### Single-reader retirement under concurrent prompt pressure
+
+Estimated 0.15 agent h at 09:02 UTC for opt-in bookkeeping and CPU
+pressure tests. At 16 users with 16 slots, scheduled hits can leave
+no unpinned slot for a newer prompt until a request exits. Retirement
+on the host adds no TT programs, buffers or copies. The possible saving
+is the cost of refilling prompt prefixes displaced by skipped saves.
+
+The optional `--prefix-retire` setting requires 12–16 users and
+prompt-only KV. It keeps a unique request's slot pinned until the
+restore copy returns successfully. CQ0 orders all restores before
+saves, including between consecutive batches. The cache then prefers
+that lane's own slot when saving a longer prompt. Multiple distinct
+owners prevent early release for the entire lifetime of those pins,
+even if cancellation leaves only one reader. A new first reader resets
+this guard. Invalid keys, non-weakref owners, failed copies and
+simultaneous duplicates are covered by CPU checks. The launcher rejects
+combining retirement with generated state or the unsafe page control.
+
+Replayed the 15 psf__requests-1142 turns from job 1797567445 using
+`serving.prefix_sizing <job> --retire`. Active time 0.08 agent h,
+40 CPU tests passed. The pressure model uses synchronous arrivals,
+distinct first tokens across lanes, whole 2,048-token chunks, zero
+generated snapshots, ordinary tails and sufficient KV. All figures are
+modeled tokens restored per user across 15 turns. A shared 524,288-token
+pool has only 32,768 tokens per user at 16 users, so real long sessions
+can have lower hit rates and preemptions.
+
+| Users | Slots | Retain pins | Retire one reader | Released pins |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 16 | 430,944 | 430,944 | 56 |
+| 8 | 16 | 430,944 | 430,944 | 112 |
+| 12 | 16 | 154,400 | 430,944 | 168 |
+| 16 | 16 | 16,128 | 430,944 | 224 |
+| 16 | 32 | 430,944 | 430,944 | 224 |
+
+The CPU model includes smaller capacities as controls. At B16 with 16
+slots all 3,712 skipped saves disappeared. At B12, baseline saves
+evicted older unpinned states of other lanes. With retirement the lane
+overwrites its own snapshot. The served policy remains opt-in pending
+hardware checks of actual cache pressure and exact cold comparisons.

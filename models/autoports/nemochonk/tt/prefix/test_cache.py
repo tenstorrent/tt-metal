@@ -2,9 +2,11 @@
 """CPU prefix scheduling tests with the same lane and sampler management as serving."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from ...serving.prefix_sizing import replay
 from ...serving.test_adapter import decode, prefill
 from ..test_generator import engine
 from .cache import PrefixCache
@@ -36,9 +38,9 @@ class Bank:
             self.backend.state[lane] = self.states[slot]
 
 
-def setup(capacity=2):
+def setup(capacity=2, *, retire=False):
     model, gen, runtime, backend = engine(4)
-    gen.prefix = PrefixCache(Bank(backend, capacity))
+    gen.prefix = PrefixCache(Bank(backend, capacity), retire=retire)
     return model, gen.prefix, backend
 
 
@@ -88,6 +90,62 @@ class TestCache(unittest.TestCase):
         self.assertEqual(cache.clip(Tokens(key[0] + 7), 32), 32)
         with self.assertRaises(RuntimeError):
             cache.restore(0, key[0, :32])
+
+    def test_unique_retirement_waits_for_successful_copy(self):
+        model, cache, _ = setup(1, retire=True)
+        prompt = torch.arange(36)
+        prefill(model, prompt[None], torch.tensor([[1, 2]]))
+        model.release_request(0)
+        req = Tokens(prompt)
+        for _ in range(2):
+            self.assertEqual(cache.clip(req, 32), 32)
+        with patch.object(cache.store, "copy", side_effect=RuntimeError("submission failed")):
+            with self.assertRaisesRegex(RuntimeError, "submission failed"):
+                cache.restore(1, prompt[:32])
+        self.assertIn(req, cache.pins)
+        self.assertEqual(cache.retired, 0)
+        cache.restore(1, prompt[:32])
+        self.assertNotIn(req, cache.pins)
+        self.assertEqual(cache.retired, 1)
+        cache.save(1, prompt[:32] + 1)
+        self.assertEqual(cache.skipped, 0)
+        self.assertEqual(cache.clip(req, 32), 0)
+        self.assertEqual(cache.clip(Tokens(prompt + 1), 32), 32)
+
+    def test_cancelled_duplicate_retains_other_reader(self):
+        model, cache, _ = setup(1, retire=True)
+        prompt = torch.arange(36)
+        prefill(model, prompt[None], torch.tensor([[1, 2]]))
+        model.release_request(0)
+        self.assertEqual(cache.clip(prompt.tolist(), 32), 0)
+        a, b = Tokens(prompt), Tokens(prompt)
+        for req in (a, b):
+            self.assertEqual(cache.clip(req, 32), 32)
+        del req, a
+        self.assertEqual(cache.clip(b, 32), 32)
+        cache.restore(1, prompt[:32])
+        self.assertIn(b, cache.pins)
+        self.assertEqual(cache.retired, 0)
+        cache.save(1, prompt[:32] + 1)
+        self.assertEqual(cache.skipped, 1)
+        del b
+        c = Tokens(prompt)
+        self.assertEqual(cache.clip(c, 32), 32)
+        cache.restore(2, prompt[:32])
+        self.assertNotIn(c, cache.pins)
+        self.assertEqual(cache.retired, 1)
+        cache.save(2, prompt[:32] + 1)
+        self.assertEqual(cache.skipped, 1)
+
+    def test_snapshot_pressure(self):
+        turns = [dict(prompt=list(range(n)), output=[1]) for n in (65, 129, 193, 257)]
+        for n in (12, 16):
+            baseline = replay(turns, n, n, generated=False, chunk=64, tail=False)
+            self.assertGreater(baseline["skipped"], 0)
+            row = replay(turns, n, n, generated=False, chunk=64, tail=False, retire=True)
+            self.assertEqual(row["restored_per_user"], 64 + 128 + 192)
+            self.assertEqual(row["retired"], n * 3)
+            self.assertEqual(row["skipped"], 0)
 
     def test_ragged_continuation(self):
         model, cache, backend = setup()

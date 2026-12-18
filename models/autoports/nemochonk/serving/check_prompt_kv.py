@@ -118,6 +118,7 @@ def main():
     p.add_argument("--task-id")
     p.add_argument("--tokens", type=int, default=256)
     p.add_argument("--timeout", type=int, default=600)
+    p.add_argument("--prefix-retire", action="store_true")
     compare = p.add_mutually_exclusive_group()
     compare.add_argument(
         "--paired", action="store_true", help="Run the negative control then the default on the same build"
@@ -127,6 +128,8 @@ def main():
         "--recorded", action="store_true", help="Use all three recorded inputs without substituting generated actions"
     )
     args = p.parse_args()
+    if args.prefix_retire and (args.users < 12 or args.negative_control or args.paired):
+        p.error("Retirement requires 12 to 16 users and prompt-only snapshots")
     turns = load_turns(args.load_log, args.task_id, 3)
     if len(turns) != 3 or args.tokens < 64:
         p.error("Need three turns and enough generated tokens to finish a page")
@@ -135,6 +138,8 @@ def main():
         args.negative_control = control
         audit = Path(label + "page-audit.jsonl")
         extra = ["--no-prefix-prompt-only"] if control else []
+        if args.prefix_retire:
+            extra.append("--prefix-retire")
         opts = [*flags(args), "--dev-mode", "--prefix-slots", "16", "--audit-prefix-pages", str(audit), *extra]
         with server(opts, ready_timeout=args.ready_timeout, stats=Path(label + "steps.jsonl")) as base:
             probe(base, args, turns, audit, Path(label + "page-replay.json"))
