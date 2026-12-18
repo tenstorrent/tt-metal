@@ -4172,7 +4172,8 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         kw.ocb = hw::out_tile_bytes(th, epi.odt);
         kw.oscale = osc * double(th) / 32.0;
         kw.mmb = true;
-        kw.bias = false;
+        kw.bias = epi.bias && !hw::is_pair(epi.act);  // TINY2 (NAT7-3): the bias fused in th-row tiles
+        kw.bias_tb = hw::dt_tile_bytes(epi.bdt, th);
         kw.in0s = {false};
         kw.ded = false;
     }

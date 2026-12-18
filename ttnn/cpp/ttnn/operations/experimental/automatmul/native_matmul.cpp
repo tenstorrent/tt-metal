@@ -428,14 +428,8 @@ bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) 
     if (prim::debug::get_or("BIAS_NOFUSE", "") == "1") {
         return false;
     }
-    if (e.l1s) {  // GATHER / native 2D / 1D fuse it (NAT7: not on tiny tiles); the conversion route's interleaved call does (NAT6)
-        if (!e.l1s_choice.gather && e.l1s_choice.native2d && e.l1s_choice.interleaved) {
-            return e.l1s_choice.interleaved->tile_h == 32;
-        }
-        return true;
-    }
-    if (e.call.plan.tile_h != 32 && e.call.plan.mode != "BANDS") {
-        return false;  // NAT7: tiny-tile 2D / 1D
+    if (e.l1s) {  // GATHER / native 2D / 1D fuse it (TINY2: on tiny tiles too); the conversion route's interleaved call does (NAT6)
+        return true;  // (TINY2, NAT7-3: the tiny-tile 2D / 1D fuse it too)
     }
     const auto& m = e.call.plan.mode;
     return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d) || m == "ROWS";  // NAT5: ROWS too

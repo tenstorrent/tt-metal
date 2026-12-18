@@ -118,9 +118,7 @@ L1sChoice l1s_choice(
                 }
             }
         }
-        if (pn && th != 32 && epi.bias) {
-            pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
-        }
+        // (TINY2, NAT7-3: a bias on tiny tiles is fused by the 1D / 2D plans, no add after)
         return pn;
     };
     // NAT7 (R8): the conversion route, the last resort where no native plan fits (and plan "1D" / "ROWS"): the
