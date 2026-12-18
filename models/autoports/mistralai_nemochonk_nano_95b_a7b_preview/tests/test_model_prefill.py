@@ -47,12 +47,12 @@ def main():
               f"GiB (weights {(free0 - free1) / 2**30:.2f} GiB/chip)", flush=True)
         if mode == "prep":
             return
-        m.allocate_caches(num_kv_blocks=64, block_size=64)
+        m.allocate_caches(num_kv_blocks=64, block_size=128)
         print(f"DRAM free/chip after caches {dram_free_bytes(mesh) / 2**30:.2f} GiB", flush=True)
         t = tok()
         ids = torch.tensor(t.encode(TEXT, bos=True, eos=False))
         T = len(ids)
-        pt = torch.arange(64, dtype=torch.int32)
+        pt = torch.arange(32, dtype=torch.int32)
         pt1 = torch.arange(32, 64, dtype=torch.int32)
         # full prefill, slot 0, pages 0..
         t1 = time.time()

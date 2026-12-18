@@ -44,7 +44,7 @@ START=$(date -u +%FT%TZ)
 echo "[devjob] start $NAME at $START commit $COMMIT lane $LANE log $LOG" >&2
 # never start on busy boards (someone else's process)
 # holders of the device nodes: lsof takes minutes on this host (k3s/weka mounts), a /proc scan takes ~0.1 s
-holders() { local pat; for n in $NODES; do pat="$pat -o -lname $n"; done
+holders() { local pat=""; for n in $NODES; do pat="$pat -o -lname $n"; done
   find /proc/[0-9]*/fd -maxdepth 1 \( ${pat# -o } \) 2>/dev/null | cut -d/ -f3 | sort -u; }
 if [ -n "$(holders)" ]; then
   echo "[devjob] boards busy:" >&2; for p in $(holders); do ps -o pid,user,args -p $p | tail -1 >&2; done
