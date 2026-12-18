@@ -14,12 +14,44 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import requests
 
 from .grafana import telemetry_dashboard_url
 
 log = logging.getLogger(__name__)
+
+TICKET_LABEL = "fabric-health-check"
+
+# A ticket from one of these tiers can fail on a check a daily pass never runs,
+# so only a pass of a tier listed against it closes it. A ticket without a tier
+# label closes on any pass. full is weekly with every GDDR ACT controller, so it
+# covers weekly; nothing but full covers full.
+_CLOSED_BY = {"weekly": {"weekly", "full"}, "full": {"full"}}
+# tiers.DEPRECATED_TIER_ALIASES; the runner does not import tiers.py.
+_TIER_ALIASES = {"light": "daily", "medium": "daily", "deploy": "weekly", "pre_reboot": "pre_bmc_reboot"}
+
+
+class OpenTicket(NamedTuple):
+    key: str
+    labels: frozenset[str]
+
+
+def canonical_tier(tier: str) -> str:
+    return _TIER_ALIASES.get(tier, tier)
+
+
+def tier_label(tier: str) -> str | None:
+    """The label a ticket from this tier carries, None for tiers any pass covers."""
+    tier = canonical_tier(tier)
+    return f"{TICKET_LABEL}-{tier}" if tier in _CLOSED_BY else None
+
+
+def can_close(ticket: OpenTicket, tier: str) -> bool:
+    """Whether a pass of ``tier`` covers every tier this ticket failed on."""
+    tier = canonical_tier(tier)
+    return all(tier in closers for t, closers in _CLOSED_BY.items() if tier_label(t) in ticket.labels)
 
 
 def _telemetry_section(telemetry_summary: str) -> str:
@@ -45,6 +77,10 @@ def _attachment_section(attachment_names: list[str] | None) -> str:
     return f"\n*Attachments:*\n{links}\n"
 
 
+def _tier_line(tier: str) -> str:
+    return f"*Tier:* {canonical_tier(tier)}\n" if tier else ""
+
+
 def build_failure_body(
     *,
     node: str,
@@ -57,6 +93,7 @@ def build_failure_body(
     restart_count: int = 0,
     reboot_failure: str | None = None,
     grafana_base_url: str = "",
+    tier: str = "",
 ) -> str:
     """Build the shared failure detail block used by both a new ticket's
     description and a recurring-failure comment, so the two never drift."""
@@ -80,6 +117,7 @@ def build_failure_body(
         f"*Node:* {node}\n"
         f"*Date:* {fail_date}\n"
         f"*Slurm Job ID:* {slurm_job_id}\n"
+        f"{_tier_line(tier)}"
         f"*Exit Code:* {exit_code}\n"
         f"{reboot_line}"
         f"{reboot_failure_line}"
@@ -104,6 +142,7 @@ def build_recovery_body(
     attachment_names: list[str] | None = None,
     restart_count: int = 0,
     grafana_base_url: str = "",
+    tier: str = "",
 ) -> str:
     """Detail block for the auto-close comment when a node recovers.
 
@@ -123,6 +162,7 @@ def build_recovery_body(
         f"*Node:* {node}\n"
         f"*Date:* {pass_date}\n"
         f"*Slurm Job ID:* {slurm_job_id}\n"
+        f"{_tier_line(tier)}"
         f"*Result:* PASS\n"
         f"{recovery_line}"
         f"*TT-SMI Version:* {versions['tt_smi']}\n"
@@ -142,8 +182,8 @@ def find_open_ticket_for_node(
     jira_base_url: str,
     jira_project_key: str,
     jira_bearer_token: str,
-) -> str | None:
-    """Return the key of the most recent OPEN JIRA ticket for this node, or None.
+) -> OpenTicket | None:
+    """Return the most recent OPEN JIRA ticket for this node, or None.
 
     Subsequent failures append to this ticket instead of spawning duplicates.
     The JQL narrows on the failure-ticket summary phrase and open status; the
@@ -155,7 +195,7 @@ def find_open_ticket_for_node(
     expected_summary = f"[Fabric Health Check] Test failed on {node}"
     jql = (
         f"project = {jira_project_key} "
-        f'AND labels = "fabric-health-check" '
+        f'AND labels = "{TICKET_LABEL}" '
         f'AND summary ~ "\\"Test failed on {node}\\"" '
         f"AND statusCategory != Done "
         f"ORDER BY created DESC"
@@ -168,7 +208,7 @@ def find_open_ticket_for_node(
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    payload = {"jql": jql, "fields": ["summary"], "maxResults": 20}
+    payload = {"jql": jql, "fields": ["summary", "labels"], "maxResults": 20}
 
     log.info("Searching for an open JIRA ticket for %s ...", node)
     try:
@@ -180,10 +220,11 @@ def find_open_ticket_for_node(
         return None
 
     for issue in issues:
-        if issue.get("fields", {}).get("summary", "") == expected_summary:
-            key = issue.get("key")
-            log.info("Found open ticket %s for %s", key, node)
-            return key
+        fields = issue.get("fields", {})
+        if fields.get("summary", "") == expected_summary:
+            ticket = OpenTicket(issue.get("key"), frozenset(fields.get("labels") or ()))
+            log.info("Found open ticket %s (labels %s) for %s", ticket.key, sorted(ticket.labels), node)
+            return ticket
     log.info("No open ticket found for %s", node)
     return None
 
@@ -238,9 +279,11 @@ def update_jira_versions(
     versions: dict[str, str],
     jira_base_url: str,
     jira_bearer_token: str,
+    add_label: str | None = None,
 ) -> bool:
     """Refresh the mandatory version fields on an existing ticket so they reflect
-    the latest run's firmware/tt-smi/kmd versions. Returns True on success."""
+    the latest run's firmware/tt-smi/kmd versions, and add ``add_label`` if given.
+    Returns True on success."""
     url = f"{jira_base_url}/rest/api/2/issue/{ticket_key}"
     headers = {
         "Authorization": f"Bearer {jira_bearer_token}",
@@ -249,7 +292,10 @@ def update_jira_versions(
 
     log.info("Updating version fields on %s ...", ticket_key)
     try:
-        resp = requests.put(url, headers=headers, json={"fields": _version_fields(versions)}, timeout=30)
+        body = {"fields": _version_fields(versions)}
+        if add_label:
+            body["update"] = {"labels": [{"add": add_label}]}
+        resp = requests.put(url, headers=headers, json=body, timeout=30)
     except requests.RequestException as exc:
         log.warning("Failed to update version fields on %s: %s", ticket_key, exc)
         return False
@@ -284,6 +330,7 @@ def create_jira_ticket(
     restart_count: int = 0,
     reboot_failure: str | None = None,
     grafana_base_url: str = "",
+    tier: str = "",
 ) -> str | None:
     """Create a JIRA ticket for a failed health check. Returns ticket key or None."""
 
@@ -298,7 +345,11 @@ def create_jira_ticket(
         restart_count=restart_count,
         reboot_failure=reboot_failure,
         grafana_base_url=grafana_base_url,
+        tier=tier,
     )
+    labels = [TICKET_LABEL]
+    if label := tier_label(tier):
+        labels.append(label)
 
     payload = {
         "fields": {
@@ -306,7 +357,7 @@ def create_jira_ticket(
             "summary": f"[Fabric Health Check] Test failed on {node}",
             "description": description,
             "issuetype": {"name": jira_issue_type},
-            "labels": ["fabric-health-check"],
+            "labels": labels,
             "customfield_13389": {"id": "17418"},
             **_version_fields(versions),
         }

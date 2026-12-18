@@ -55,11 +55,10 @@ extern "C" __attribute__((noinline, used)) void run_runtime_count(const std::uin
     replay::run(replay::BufferRange {5, count});
 }
 
-// lltt::replay issues the word through the instruction buffer like TT_REPLAY,
-// in the same operation order as the HAL.
+// TT_REPLAY issues the word through the instruction buffer, in the same operation order as the HAL.
 extern "C" __attribute__((noinline, used)) void reference_run_runtime_count(const std::uint32_t count)
 {
-    lltt::replay(5 /*start*/, count);
+    TT_REPLAY(5 /*start*/, count, 0 /*execute_while_loading*/, 0 /*load_mode*/);
 }
 
 // A runtime start index is encoded in a register and issued through the instruction buffer.
@@ -70,7 +69,7 @@ extern "C" __attribute__((noinline, used)) void run_runtime_start(const std::uin
 
 extern "C" __attribute__((noinline, used)) void reference_run_runtime_start(const std::uint32_t start)
 {
-    lltt::replay(start, 5 /*count*/);
+    TT_REPLAY(start, 5 /*count*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_operation_max_count()
@@ -125,7 +124,7 @@ extern "C" __attribute__((noinline, used)) void program_mop_with_replay()
 //   7    | Loop0Last
 //   8    | Loop1Last
 //
-// EndOp1 is written only with end ops, and words 5-8 only with a nonzero inner count.
+// EndOp1 is written only with end ops; every other word is always written.
 extern "C" __attribute__((noinline, used)) void reference_program_mop_with_replay()
 {
     constexpr std::uint32_t replay_op = TT_OP_REPLAY(16 /*start_idx*/, 2 /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);

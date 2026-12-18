@@ -22,7 +22,57 @@
 #include "api/compute/eltwise_unary/exp.h"
 #endif
 
+#ifdef FP32_SFPU_PRE_EXP
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#endif
+
 namespace ckl = compute_kernel_lib;
+
+#ifdef FP32_SFPU_PRE_EXP
+// Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
+constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+#ifdef FP32_SFPU_POST_EXP
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
+#endif
+
+template <typename DFB>
+ALWI void copy_to_aux(DFB& dfb_obj, std::uint32_t tile) {
+    reconfig_data_format_srca(dfb_obj.get_id());
+    copy_init(dfb_obj.get_id());
+    copy_tile(dfb_obj.get_id(), tile, aux_dst);
+}
+
+// Tiles 0..len-1 of a row already in dfb_in go to Dest in groups; op(n, first tile) transforms each group before it
+// is pushed to dfb_out. dfb_in is neither waited nor popped here.
+template <typename InDFB, typename OutDFB, typename Op>
+void sfpu_row_pass(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t len, Op op) {
+    const std::uint32_t dfb_in = dfb_in_obj.get_id();
+    const std::uint32_t dfb_out = dfb_out_obj.get_id();
+    pack_reconfig_data_format(dfb_out);
+    for (std::uint32_t t = 0; t < len; t += aux_dst) {
+        const std::uint32_t n = (t + aux_dst > len) ? (len - t) : aux_dst;
+        tile_regs_acquire();
+        reconfig_data_format_srca(dfb_in);
+        copy_init(dfb_in);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            copy_tile(dfb_in, t + i, i);
+        }
+        op(n, t);
+        tile_regs_commit();
+        dfb_out_obj.reserve_back(static_cast<uint16_t>(n));
+        tile_regs_wait();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, dfb_out);
+        }
+        tile_regs_release();
+        dfb_out_obj.push_back(static_cast<uint16_t>(n));
+    }
+}
+#endif
 
 template <
     std::uint32_t block_w,
@@ -94,7 +144,11 @@ void kernel_main() {
     compute_kernel_hw_startup(dfb::in0, dfb::max_scaler, dfb::exps);
 
     DataflowBuffer dfb_exps_obj(dfb::exps);
+#ifdef NUMERIC_STABLE
     DataflowBuffer dfb_x_obj(dfb_x_id);
+#else
+    auto& dfb_x_obj = dfb_exps_obj;
+#endif
     DataflowBuffer dfb_max_scaler_obj(dfb::max_scaler);
     DataflowBuffer dfb_sum_scaler_obj(dfb::sum_scaler);
     // in0 and out0 are the borrowed input / output shards and this kernel is the only producer and consumer of
@@ -138,7 +192,6 @@ void kernel_main() {
     constexpr auto mask_bcast = causal_mask ? ckl::BroadcastDim::None : ckl::BroadcastDim::Row;
     constexpr auto mask_wait = sharded_causal_mask ? ckl::WaitPolicy::None : ckl::WaitPolicy::Upfront;
     constexpr auto mask_pop = causal_mask ? ckl::PopPolicy::AtEnd : ckl::PopPolicy::None;
-#ifdef ARCH_QUASAR
     if constexpr (sharded_causal_mask) {
         // The sharded-resident causal mask borrows the mask shard and, like in0, has no producer: the
         // reader never touches it and the per-row chains below wait nothing and pop block_w each row.
@@ -149,7 +202,6 @@ void kernel_main() {
         dfb_fused_attn_obj.push_back(block_h * block_w);
         dfb_fused_attn_obj.wait_front(block_h * block_w);
     }
-#endif
 #endif
 
 #if defined(ROWS_PER_PASS) && !defined(FUSED_SCALE_MASK) && defined(MASK_PADDED_DATA) && defined(NUMERIC_STABLE)
@@ -259,6 +311,9 @@ void kernel_main() {
             dfb::sum_scaler,
             dfb::recip_sum_exps,
             compute_kernel_lib::ReduceInputPolicy::NoWaitNoPop>(
+            dfb_exps_obj,
+            dfb_sum_scaler_obj,
+            dfb_recip_sum_exps_obj,
             compute_kernel_lib::ReduceInputBlockShape::of(shk, block_w),
             compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
             compute_kernel_lib::NoAccumulation{},
@@ -297,6 +352,143 @@ void kernel_main() {
         dfb_out0_obj.wait_front(block_w * shk);
         dummy_unpack(dfb::out0);
         dfb_out0_obj.pop_front(block_w * shk);
+    }
+#elif defined(FP32_SFPU_PRE_EXP)
+#if defined(NUMERIC_STABLE) && (defined(FUSED_SCALE_MASK) || defined(MASK_PADDED_DATA))
+    // Scale, masks and padding are applied into x; the max and exp then read x.
+    static constexpr auto dfb_src_id = dfb::x;
+    DataflowBuffer& dfb_src_obj = dfb_x_obj;
+#elif defined(NUMERIC_STABLE)
+    static constexpr auto dfb_src_id = dfb::in0;
+    DataflowBuffer& dfb_src_obj = dfb_in0_obj;
+#endif
+    for (std::uint32_t i = 0; i < block_h; i++) {
+        dfb_in0_obj.reserve_back(block_w);
+        dummy_pack(dfb::in0);
+        dfb_in0_obj.push_back(block_w);
+        dfb_in0_obj.wait_front(block_w);
+#if defined(FUSED_SCALE_MASK) || defined(MASK_PADDED_DATA) || !defined(NUMERIC_STABLE)
+#ifdef FUSED_SCALE_MASK
+        dfb_fused_scale_obj.wait_front(1);
+        if constexpr (!sharded_causal_mask) {
+            dfb_fused_attn_obj.wait_front(block_w);
+        }
+#endif
+#ifdef MASK_PADDED_DATA
+        dfb_mask_padded_obj.wait_front(1);
+#endif
+        // Without NUMERIC_STABLE dfb_x is dfb_exps: exp here, with no max to subtract.
+        sfpu_row_pass(dfb_in0_obj, dfb_x_obj, block_w, [&](std::uint32_t n, std::uint32_t t) {
+#ifdef FUSED_SCALE_MASK
+            // The parked scale does not outlive later SFPU inits, so it is loaded again for every group.
+            copy_to_aux(dfb_fused_scale_obj, 0);
+            sfpu_bcast_scalar_init();
+            sfpu_bcast_scalar_load(aux_dst);
+            for (std::uint32_t j = 0; j < n; ++j) {
+                sfpu_mul_bcast_scalar(j);
+            }
+            for (std::uint32_t j = 0; j < n; ++j) {
+                copy_to_aux(dfb_fused_attn_obj, t + j);
+                if constexpr (causal_mask) {
+                    add_binary_tile_init();
+                    add_binary_tile(j, aux_dst, j);
+                } else {
+                    sfpu_bcast_row_init();
+                    sfpu_add_bcast_row(j, aux_dst);
+                }
+            }
+#endif
+#ifdef MASK_PADDED_DATA
+            // The user mask does not cover the tile padding, so the last tile also gets the -inf padding mask.
+            if (t + n == block_w) {
+                copy_to_aux(dfb_mask_padded_obj, 0);
+                sfpu_bcast_row_init();
+                sfpu_add_bcast_row(n - 1, aux_dst);
+            }
+#endif
+            if constexpr (!numeric_stable) {
+                exp_tile_init<EXP_APPROX>();
+                for (std::uint32_t j = 0; j < n; ++j) {
+                    exp_tile<EXP_APPROX>(j);
+                }
+            }
+        });
+        dfb_in0_obj.pop_front(block_w);
+#ifdef FUSED_SCALE_MASK
+        if constexpr (causal_mask) {
+            dfb_fused_attn_obj.pop_front(block_w);
+        }
+#endif
+#endif
+#ifdef NUMERIC_STABLE
+        compute_kernel_lib::reduce<
+            PoolType::MAX,
+            ReduceDim::REDUCE_ROW,
+            dfb_src_id,
+            dfb::max_scaler,
+            dfb::max,
+            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
+            compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+            ReduceFp32Mode::Accurate>(
+            dfb_src_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(block_w));
+        dfb_max_obj.wait_front(1);
+        sfpu_row_pass(dfb_src_obj, dfb_exps_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
+            copy_to_aux(dfb_max_obj, 0);
+            sfpu_bcast_col_init();
+            for (std::uint32_t j = 0; j < n; ++j) {
+                sfpu_sub_bcast_col(j, aux_dst);
+            }
+            exp_tile_init<EXP_APPROX>();
+            for (std::uint32_t j = 0; j < n; ++j) {
+                exp_tile<EXP_APPROX>(j);
+            }
+        });
+        dfb_src_obj.pop_front(block_w);
+        dfb_max_obj.pop_front(1);
+#endif
+        compute_kernel_lib::reduce<
+            PoolType::SUM,
+            ReduceDim::REDUCE_ROW,
+            dfb::exps,
+            dfb::sum_scaler,
+            dfb::recip_sum_exps,
+            compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
+            compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+            sum_fp32_mode>(
+            dfb_exps_obj,
+            dfb_sum_scaler_obj,
+            dfb_recip_sum_exps_obj,
+            compute_kernel_lib::ReduceInputBlockShape::row(block_w),
+            compute_kernel_lib::ReduceInputMemoryLayout::contiguous(),
+            compute_kernel_lib::NoAccumulation{},
+            [](std::uint32_t dst_idx) {
+                recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
+                recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(dst_idx);
+            });
+#ifdef FP32_SFPU_POST_EXP
+        dfb_recip_sum_exps_obj.wait_front(1);
+        sfpu_row_pass(dfb_exps_obj, dfb_out0_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
+            copy_to_aux(dfb_recip_sum_exps_obj, 0);
+            sfpu_bcast_col_init();
+            for (std::uint32_t j = 0; j < n; ++j) {
+                sfpu_mul_bcast_col(j, aux_dst);
+            }
+        });
+        dfb_exps_obj.pop_front(block_w);
+        dfb_recip_sum_exps_obj.pop_front(1);
+#else
+        ckl::mul<
+            ckl::input(dfb::exps, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
+            ckl::input(dfb::recip_sum_exps, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd),
+            ckl::output(dfb::out0, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd)>(
+            ckl::IterationShape::tiles(block_w).block_size(subblock_w),
+            dfb_exps_obj,
+            dfb_recip_sum_exps_obj,
+            dfb_out0_obj);
+#endif
+        dfb_out0_obj.wait_front(block_w);
+        dummy_unpack(dfb::out0);
+        dfb_out0_obj.pop_front(block_w);
     }
 #else
     for (std::uint32_t i = 0; i < block_h; i++) {
@@ -557,7 +749,7 @@ void kernel_main() {
     // gated its reductions, so the buffers are left balanced.
 #ifdef NUMERIC_STABLE
     dfb_max_scaler_obj.pop_front(1);
-#elif defined(ARCH_QUASAR)
+#else
     // The reader pushes the max scaler whether or not this build reduces with it; without the pop the
     // reader's kernel-scope DataflowBuffer never drains at kernel exit. dummy_unpack is the UNPACR the
     // TEN-4746 guard wants between the wait and the pop (nothing else unpacks it here).
