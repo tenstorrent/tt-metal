@@ -940,9 +940,30 @@ class Qwen4ForCausalLM:
                 self.P.prefill(toks[:1], slot, n)  # continuation path (T=1 at an unaligned position = scaffold decode)
             what = f"lengths {lens} + T=1 continuation"
         self.ttnn.synchronize_device(self.mesh)
-        self.hist[slot] = None
-        self.state.ple_ctx.pop(slot, None)
-        log.info("prefill warmup (%s) %.1f s", what, time.time() - t0)
+        t1 = time.time()
+        n0 = self.mesh.num_program_cache_entries()
+        # the slot-state ops (snapshot / restore / remap gather / decoder slot load) compile per slot index: run them
+        # for every slot now, before the decode capture (no live state yet: their effect on the junk state is moot)
+        for s_ in range(SLOTS):
+            snap = self.slots.snapshot(s_)
+            self.slots.restore(s_, snap)
+            self.slots.free(snap)
+            self.backend.after_prefill(s_, BLOCK + 3)
+        rev = list(range(SLOTS))[::-1]
+        for _ in range(2):
+            self.slots.gather(rev)
+            self.backend.remap(rev)
+        self.ttnn.synchronize_device(self.mesh)
+        for s_ in range(SLOTS):
+            self.hist[s_] = None
+            self.state.ple_ctx.pop(s_, None)
+        log.info(
+            "prefill warmup (%s) %.1f s; slot-state ops %.1f s, %d programs",
+            what,
+            time.time() - t0,
+            time.time() - t1,
+            self.mesh.num_program_cache_entries() - n0,
+        )
 
     def warmup_model_decode(
         self,
