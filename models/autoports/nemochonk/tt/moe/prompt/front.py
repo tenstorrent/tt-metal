@@ -34,6 +34,7 @@ class Prompt:
     pull_rows = 8
     gate_panels = True
     share_tiles = False
+    paired_shared = False
     overlap_sum = True
     half_sum = False
     stream_tail = True
@@ -67,6 +68,9 @@ class Prompt:
         self.side = self.side_shortcut and self.l1
         if self.side:
             assert self.precise_read and not self.share_tiles and Pipeline.shared_network < 2
+        if self.paired_shared:
+            assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)
+            self.shared = self.shared[::2]
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
         names = (
             "x",
@@ -105,7 +109,11 @@ class Prompt:
         grid = ranges(self.shared)
         rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(self.shared):
-            rd[c.x][c.y] = [*divmod(i, 4), *[0] * 8, self.layer.dense[0].buffer_address()]
+            rd[c.x][c.y] = [
+                *divmod(i * (2 if self.paired_shared else 1), 4),
+                *[0] * 8,
+                self.layer.dense[0].buffer_address(),
+            ]
             wr[c.x][c.y] = [i, *[0] * 35, *self.io_args(i, 0)]
             if self.side:
                 router = self.layer.router
@@ -150,6 +158,8 @@ class Prompt:
                     if Pipeline.shared_network == 3:
                         k.defines = [*k.defines, ("NEMO_SHARED_CAST", "1")]
             return ks, [*buffers(grid, 0, l1=True), cb(grid, [30], 12, BF16)]
+        if self.paired_shared:
+            return ks, [cb(grid, [idx], n, BF16) for idx, n in ((25, 32), (26, 192), (27, 96), (28, 4))]
         return ks, buffers(grid, 0)
 
     def wide_kernels(self):
@@ -236,7 +246,7 @@ class Prompt:
                 j,
                 self.links,
                 6,
-                32 if self.stream_tail and self.panels else 32 + self.h,
+                len(self.shared) if self.stream_tail and self.panels else len(self.shared) + self.h,
             ]
         ks.append(
             kernel(
@@ -281,6 +291,16 @@ class Prompt:
         for k in ks:
             if role(k) in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
                 k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
+        if self.paired_shared:
+            for k in ks:
+                if role(k) in {
+                    "shared_reader.cpp",
+                    "shared_io.cpp",
+                    "shared_compute.cpp",
+                    "exchange.cpp",
+                    "wide_io.cpp",
+                }:
+                    k.defines = [*k.defines, ("NEMO_PAIRED_SHARED", "1")]
         if self.fast_projection or self.l1:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]

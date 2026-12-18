@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/dataflow/dataflow_api.h"
+#include "shared_width.hpp"
 #include "events.hpp"
 namespace projection {
 constexpr uint32_t role = get_compile_time_arg_val(0);
 constexpr uint32_t batch = get_compile_time_arg_val(2);
 constexpr uint32_t helpers = get_compile_time_arg_val(3);
 constexpr uint32_t links = get_compile_time_arg_val(4);
-constexpr uint32_t blocks = role == 0 ? 2 : 1;
+constexpr uint32_t blocks = role == 0 ? 2 / shared_pairs : 1;
 constexpr auto accessor = TensorAccessorArgs<5>();
 // After the 36 expert arguments: x, intermediate, partial, normalized,
 // expanded, followed by the row helpers, senders and shared workers.
@@ -37,7 +38,7 @@ void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
 }
 #endif
 #ifdef NEMO_L1_PROJECTION
-constexpr uint32_t tilers = shared + 32;
+constexpr uint32_t tilers = shared + shared_workers;
 // On the 16 tilers, one acknowledgement byte per panel prevents a
 // later read by a fast peer from retiring a slow peer's earlier panel.
 // The 40 consumers use these semaphore numbers for ready flags instead.
@@ -122,7 +123,7 @@ void run() {
     }
     for (uint32_t pass = 0; pass < (role == 0 ? 3 : 1); ++pass) {
         const uint32_t stripes = pass == 0 ? 3 : 1;
-        const uint32_t cols = pass == 0 ? 1 : 3;
+        const uint32_t cols = (role == 0 ? shared_pairs : 1) * (pass == 0 ? 1 : 3);
         const uint32_t offset = pass == 2 ? 39 : 36 + pass;
         const uint32_t page = role == 24 ? 2048 : (role == 32 ? 1536 : (pass == 0 ? 2048 : (pass == 1 ? 8192 : 6144)));
         constexpr uint32_t half = role == 24 ? 64 : 32;
@@ -136,7 +137,8 @@ void run() {
         if (pass != 2) {
 #endif
             noc_semaphore_wait(
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), pass == 1 ? 32 : helpers);
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)),
+                pass == 1 ? shared_workers : helpers);
         }
 #endif
 #ifdef NEMO_PROJECTION_AHEAD
@@ -201,7 +203,7 @@ void run() {
             // The previous slot is safe to overwrite because publication
             // of panel p also acknowledges all reads of panel p-1. CB30
             // has two slots. Workers publish after tilization on every pass.
-            signal(shared, 32, 1);
+            signal(shared, shared_workers, 1);
             const uint32_t epoch = pass * ((batch + 63) / 64) + start / 64 + 1;
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), epoch * 32);
             cb_reserve_back(27, 32 * width);
@@ -218,7 +220,7 @@ void run() {
                 a >> 16, a & 65535, b >> 16, b & 65535, get_write_ptr(27) + index * width * 2048);
             noc_async_write_multicast_loopback_src(get_read_ptr(30), target, width * 2048, 32);
             noc_async_write_barrier();
-            signal(shared, 32, 2);
+            signal(shared, shared_workers, 2);
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), epoch * 32);
 #else
             for (uint32_t j = 0; j < 32; ++j) {
@@ -271,7 +273,7 @@ void run() {
                 // consumers. The score writes above have already drained.
                 if ((start + 32) % 224 == 0 || start + 32 >= batch) {
                     const uint32_t p = start / 224;
-                    signal(shared + 32, 56, 4 + p / 4, 1u << (8 * (3 - p % 4)));
+                    signal(shared + shared_workers, 56, 4 + p / 4, 1u << (8 * (3 - p % 4)));
                 }
             }
 #endif
@@ -301,7 +303,7 @@ void run() {
 #ifdef NEMO_PARALLEL_ROUTE
         if constexpr (role == 24) {
 #ifndef NEMO_GATE_PANELS
-            signal(shared + 32, 56, 4);
+            signal(shared + shared_workers, 56, 4);
 #endif
         } else if constexpr (role == 32) {
             // Consumers reorder their own latent column after this returns.
@@ -310,7 +312,7 @@ void run() {
             signal(workers, helpers, 4);
 #endif
         } else if (pass == 0) {
-            signal(shared, 32, 4);
+            signal(shared, shared_workers, 4);
         } else if (pass == 1) {
             signal(fabric, links, 6);
         }

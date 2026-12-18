@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "shared_width.hpp"
 #include "events.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -79,7 +80,7 @@ void kernel_main() {
 #ifdef NEMO_SHARED_PANELS
             if (pass == 1 && (row % 128 + helpers >= 128 || row + helpers >= rows)) {
                 const uint32_t p = row / 128;
-                notify(shared, 32, 8 + p / 4, 1u << (8 * (3 - p % 4)));
+                notify(shared, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));
             }
 #endif
 #ifdef NEMO_SHORTCUT_PANELS
@@ -88,7 +89,7 @@ void kernel_main() {
             if (pass == 0 && (row % 128 + helpers >= 128 || row + helpers >= rows)) {
                 uint32_t panel = row / 128;
 #ifdef NEMO_L1_PROJECTION
-                notify(shared + 32, 16, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+                notify(shared + shared_workers, 16, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
 #else
                 notify(gated, 40, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
 #endif
@@ -102,7 +103,7 @@ void kernel_main() {
 #endif
         } else {
 #ifndef NEMO_SHARED_PANELS
-            notify(shared, 32, 0);
+            notify(shared, shared_workers, 0);
 #endif
         }
     }
@@ -209,9 +210,9 @@ void kernel_main() {
             }
         }
 #ifdef NEMO_PAIR_TAIL
-        notify(shared, 32, 6 + slot);
+        notify(shared, shared_workers, 6 + slot);
 #else
-        notify(shared, 32, 6);
+        notify(shared, shared_workers, 6);
 #endif
         if (base == 0) {
             events::stamp(last + 3);
@@ -221,9 +222,9 @@ void kernel_main() {
         const uint32_t end = base + panel < rows ? base + panel : rows;
 #ifdef NEMO_PAIR_TAIL
         const uint32_t slot = base % 256 / panel;
-        wait(7 - slot, 32 * (1 + base / 256));
+        wait(7 - slot, shared_workers * (1 + base / 256));
 #else
-        wait(7, 32 * (1 + base / panel));
+        wait(7, shared_workers * (1 + base / panel));
 #endif
         auto load = [&](uint32_t row) {
             cb_reserve_back(14, 3);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/compute/tilize.h"
+#include "shared_width.hpp"
 #include "activation.hpp"
 #include "api/compute/reconfig_data_format.h"
 #ifdef NEMO_FAST_PROMPT_PROJECTION
@@ -10,7 +11,7 @@
 namespace projection {
 constexpr uint32_t kind = get_compile_time_arg_val(0);
 constexpr uint32_t batch = get_compile_time_arg_val(2);
-constexpr uint32_t blocks = kind == 0 ? 2 : 1;
+constexpr uint32_t blocks = kind == 0 ? 2 / shared_pairs : 1;
 constexpr uint32_t input = 25, weights = 26, tilized = 27, result = 28;
 
 void run() {
@@ -32,9 +33,9 @@ void run() {
     compute_kernel_hw_startup(input, weights, tilized);
     for (uint32_t pass = 0; pass < (kind == 0 ? 3 : 1); ++pass) {
         const uint32_t stripes = pass == 0 ? 3 : 1;
-        const uint32_t cols = pass == 0 ? 1 : 3;
+        const uint32_t cols = (kind == 0 ? shared_pairs : 1) * (pass == 0 ? 1 : 3);
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);
-        cb_wait_front(weights, 96);
+        cb_wait_front(weights, 96 * shared_pairs);
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
 #ifdef NEMO_SHARED_TILES
             // Each shared worker prepares only its 1/32 of the panel.
@@ -86,6 +87,12 @@ void run() {
 #endif
 #endif
             for (uint32_t c = 0; c < cols; ++c) {
+#ifdef NEMO_PAIRED_SHARED
+                // W1 activates each logical column before packing it.
+                if (pass == 0 && c) {
+                    matmul_block_init<true>(tilized, weights, 0, 1, blocks, 32 * stripes);
+                }
+#endif
                 tile_regs_acquire();
                 for (uint32_t off = 0; off < kt; off += 8) {
 #ifdef NEMO_FAST_PROMPT_PROJECTION
@@ -141,7 +148,7 @@ void run() {
 #endif
             cb_pop_front(tilized, 32 * stripes * blocks);
         }
-        cb_pop_front(weights, 96);
+        cb_pop_front(weights, 96 * shared_pairs);
     }
 }
 }  // namespace projection
