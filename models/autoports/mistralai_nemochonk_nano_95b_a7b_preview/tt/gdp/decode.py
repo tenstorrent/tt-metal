@@ -1,0 +1,303 @@
+"""GDP mixer decode stage (per chip, TP=4 -> 6 local heads): one core per (user, head) item, one program.
+
+Layouts (README.md has the full interface):
+  proj   [1, 1, 32, 4640] bf16 TILE per chip, row = user. Head h (local 0..5) owns tiles 24h..24h+23:
+         q (4) | k0 k1 k2 (4 each) | v0 v1 v2 (2 each) | z (2); tile 144 = gates: col h = decay logit,
+         col 8 + 3h + j = beta logit j. (`decode_projection_weight` builds the [3072, 4640] weight in this order.)
+  conv   [slots * 6 * 3 * 32, 32] bf16 TILE: per (slot, head) 3 item tiles x_{t-3}, x_{t-2}, x_{t-1}.
+  state  [slots * 6 * 128, 64] fp32 TILE: per (slot, head) S^T [128 k, 64 v] (= ARCH's S[h] transposed).
+  slots  [1, 32] uint32 ROW_MAJOR: state slot of each batch row.
+  out    [1, 1, 32, 384] bf16 TILE: p of local head h in columns 64h..64h+63, row = user.
+"""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+import ttnn
+
+from .. import ckpt
+
+H_LOCAL, TP, H_ALL = 6, 4, 24
+K, V, U = 128, 64, 3
+CH = K + U * K + U * V  # 704 conv channels per head
+HEAD_TILES = 24
+PROJ_W = (H_LOCAL * HEAD_TILES + 1) * 32  # 4640
+GATE_COL0 = H_LOCAL * HEAD_TILES * 32  # 4608
+STATE_TILES = 8
+
+KDIR = Path(__file__).resolve().parent / "kernels"
+REPO = Path(__file__).resolve().parents[6]
+_rel = lambda f: str((KDIR / f).relative_to(REPO))  # noqa: E731
+
+BF16, FP32 = ttnn.bfloat16, ttnn.float32
+TB = {BF16: 2048, FP32: 4096}
+# (ids, dtype, pages); ids sharing an entry share the L1 allocation; must match gdp_cbs.h
+CBS = [
+    ((0,), BF16, 1), ((1,), BF16, 3), ((2,), BF16, 6), ((3,), FP32, 2), ((4,), BF16, 2), ((5,), BF16, 3),
+    ((6, 7), FP32, 8), ((8,), BF16, 14), ((9,), FP32, 2), ((10,), FP32, 1), ((11,), FP32, 1), ((12,), FP32, 1),
+    ((13,), FP32, 1), ((14,), FP32, 1), ((15,), FP32, 4), ((16,), FP32, 2), ((17,), FP32, 4), ((18,), FP32, 4),
+    ((19,), FP32, 2), ((20,), FP32, 1), ((21,), FP32, 1), ((22,), FP32, 1), ((23,), FP32, 1), ((24,), FP32, 2),
+    ((25, 26), FP32, 2), ((27,), FP32, 2), ((28,), FP32, 2), ((29,), BF16, 2), ((30,), FP32, 8),
+]
+CB_PRJ, PRJ_BYTES = 31, 25 * 2048 + 256
+COPY_FP32_CBS = (3, 7, 9, 10, 18, 20, 26, 27)
+
+
+# ----------------------------------------------------------------------------- host-side constants
+def const_tiles_bf16() -> torch.Tensor:
+    """[14*32, 32]: J, Gm, Esel0-3, Fsel0-1, EselT0-3, Lneg, I4."""
+    t = torch.zeros(14, 32, 32)
+    t[0] = 1.0
+    for r in range(16):
+        for r2 in range(16):
+            if r // 4 == r2 // 4:
+                t[1, r, r2] = 1.0
+    for kt in range(4):
+        for j in range(3):
+            t[2 + kt, j, 4 + 4 * j + kt] = 1.0
+            t[8 + kt, 4 + 4 * j + kt, j] = 1.0
+        t[2 + kt, 3, kt] = 1.0
+    for vt in range(2):
+        for j in range(3):
+            t[6 + vt, j, 16 + 2 * j + vt] = 1.0
+    for j in range(4):
+        for i in range(j):
+            t[12, j, i] = -1.0
+        t[13, j, j] = 1.0
+    return t.reshape(14 * 32, 32)
+
+
+def const_tiles_fp32() -> torch.Tensor:
+    """[2*32, 32]: per-row scale after rsqrt (q: 128^-0.5, k: 1, else 0) and per-row add (v rows: 1)."""
+    t = torch.zeros(2, 32, 32)
+    t[0, 0:4] = K**-0.5
+    t[0, 4:16] = 1.0
+    t[1, 16:22] = 1.0
+    return t.reshape(64, 32)
+
+
+def local_channels(H: int) -> torch.Tensor:
+    """Global qkv conv-channel index (in the [q 3072 | k 9216 | v 4608] concatenation) of head H's 704 local channels."""
+    q = H * K + torch.arange(K)
+    k = torch.cat([3072 + (H * U + j) * K + torch.arange(K) for j in range(U)])
+    v = torch.cat([3072 + 9216 + (H * U + j) * V + torch.arange(V) for j in range(U)])
+    return torch.cat([q, k, v])
+
+
+class GdpWeights:
+    """fp32 host copies of one GDP block's weights (ARCH §2 names)."""
+
+    def __init__(self, block: ckpt.Block):
+        A = ckpt.sub(block, "mixer") + "attention."
+        self.block = block
+        self.wqkv = torch.cat([ckpt.linear(A + n) for n in ("wq", "wk", "wv")])  # [16896, 3072]
+        self.wgate = ckpt.linear(A + "wo_gate")
+        self.wdecay = ckpt.linear(A + "w_decay")
+        self.wbeta = ckpt.linear(A + "w_beta")
+        self.conv = torch.cat([ckpt.vec(A + f"{n}_conv1d.weight") for n in "qkv"])  # [16896, 4]
+        self.A_log = ckpt.vec(A + "decay.A_log")
+        self.dt_bias = ckpt.vec(A + "decay.dt_bias")
+        self.o_norm = ckpt.vec(A + "o_norm.weight")
+        self.wo = ckpt.linear(A + "wo")
+
+
+def decode_projection_weight(w: GdpWeights, chip: int) -> torch.Tensor:
+    """[3072, 4640] fp32: the chip's fused decode projection in the stage's column order (proj = h @ W)."""
+    W = torch.zeros(PROJ_W, 3072)
+    for h in range(H_LOCAL):
+        H = chip * H_LOCAL + h
+        c0 = h * HEAD_TILES * 32
+        W[c0 : c0 + CH] = w.wqkv[local_channels(H)]
+        W[c0 + CH : c0 + CH + V] = w.wgate[H * V : (H + 1) * V]
+        W[GATE_COL0 + h] = w.wdecay[H]
+        for j in range(U):
+            W[GATE_COL0 + 8 + 3 * h + j] = w.wbeta[H * U + j]
+    return W.T.contiguous()
+
+
+def head_consts(w: GdpWeights, chip: int):
+    """bf16 [6*6*32, 32] (taps w0..w3 in item-tile layout, -o_norm at row 3 x2) and fp32 [6*2*32, 32] (dt_bias,
+    -exp(A_log) everywhere) for the chip's 6 heads."""
+    hb = torch.zeros(H_LOCAL, 6, 32, 32)
+    hf = torch.zeros(H_LOCAL, 2, 32, 32)
+    for h in range(H_LOCAL):
+        H = chip * H_LOCAL + h
+        taps = w.conv[local_channels(H)]  # [704, 4]
+        for i in range(4):
+            hb[h, i].view(-1)[:CH] = taps[:, i]
+        on = -w.o_norm[H * V : (H + 1) * V]
+        hb[h, 4, 3] = on[:32]
+        hb[h, 5, 3] = on[32:]
+        hf[h, 0] = w.dt_bias[H]
+        hf[h, 1] = -torch.exp(w.A_log[H].double()).float()
+    return hb.reshape(-1, 32), hf.reshape(-1, 32)
+
+
+# ----------------------------------------------------------------------------- fp64 reference of the stage
+def reference_step(proj_row, conv_hist, S, w: GdpWeights, chip: int, h: int, dtype=torch.float64):
+    """One user's step for local head h of `chip`: proj_row [4640] (bf16 values), conv_hist [3, 704] (oldest first),
+    S [64, 128] (ARCH layout). Returns p [64], new conv_hist, new S, o [64]."""
+    H = chip * H_LOCAL + h
+    d = dtype
+    c0 = h * HEAD_TILES * 32
+    x = proj_row[c0 : c0 + CH].to(d)
+    z = proj_row[c0 + CH : c0 + CH + V].to(d)
+    dlog = proj_row[GATE_COL0 + h].to(d)
+    blog = proj_row[GATE_COL0 + 8 + 3 * h : GATE_COL0 + 11 + 3 * h].to(d)
+    taps = w.conv[local_channels(H)].to(d)
+    hist = torch.cat([conv_hist.to(d), x[None]])
+    c = F.silu(sum(hist[i] * taps[:, i] for i in range(4)))
+    q = c[:K]
+    k = c[K : K + U * K].view(U, K)
+    v = c[K + U * K :].view(U, V)
+    q = q / torch.sqrt(q.pow(2).sum() + 1e-6) * K**-0.5
+    k = k / torch.sqrt(k.pow(2).sum(-1, keepdim=True) + 1e-6)
+    sp = dlog + w.dt_bias[H].to(d)
+    sp = torch.where(sp <= 20, torch.log1p(torch.exp(sp)), sp)
+    g = torch.exp(-torch.exp(w.A_log[H].to(d)) * sp)
+    beta = torch.sigmoid(blog)
+    S = S.to(d) * g
+    for j in range(U):
+        S = S + beta[j] * (v[j] - S @ k[j])[:, None] * k[j][None, :]
+    o = S @ q
+    p = o * F.silu(z)
+    p = p * torch.rsqrt(p.pow(2).mean() + 1e-5) * w.o_norm[H * V : (H + 1) * V].to(d)
+    return p, hist[1:], S, o
+
+
+# ----------------------------------------------------------------------------- device
+def _shard0(mesh, per_chip, dtype, layout=ttnn.TILE_LAYOUT, mem=ttnn.DRAM_MEMORY_CONFIG):
+    host = torch.cat(per_chip, 0)
+    t = ttnn.from_torch(host, dtype=dtype, layout=layout, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+    return ttnn.to_device(t, mesh, memory_config=mem)
+
+
+def _accessor(t):
+    return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+
+class GdpDecode:
+    """Device tensors and the standalone program for one GDP block (weights of `w`) on a 1x4 mesh."""
+
+    def __init__(self, mesh, w: GdpWeights, slots: int):
+        self.mesh, self.slots = mesh, slots
+        hb, hf = zip(*(head_consts(w, c) for c in range(TP)))
+        self.hcb = _shard0(mesh, list(hb), BF16)
+        self.hcf = _shard0(mesh, list(hf), FP32)
+        self.ccb = _shard0(mesh, [const_tiles_bf16()] * TP, BF16)
+        self.ccf = _shard0(mesh, [const_tiles_fp32()] * TP, FP32)
+        self.conv = _shard0(mesh, [torch.zeros(slots * H_LOCAL * 3 * 32, 32)] * TP, BF16)
+        self.state = _shard0(mesh, [torch.zeros(slots * H_LOCAL * K, V)] * TP, FP32)
+        self.out = ttnn.from_torch(
+            torch.zeros(1, 1, 32, H_LOCAL * V), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh,
+            memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        self._prog = {}
+
+    # host <-> device state (ARCH layouts) for tests and the prefill hand-off
+    def set_state(self, slot, S, conv_hist):
+        """S [24, 64, 128] fp32, conv_hist [3, 16896] (raw qkv rows, oldest first) of one sequence -> slot."""
+        st = ttnn.to_torch(self.state, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        cv = ttnn.to_torch(self.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        st = st.view(TP, self.slots, H_LOCAL, K, V)
+        cv = cv.view(TP, self.slots, H_LOCAL, 3, 32 * 32)
+        for c in range(TP):
+            for h in range(H_LOCAL):
+                H = c * H_LOCAL + h
+                st[c, slot, h] = S[H].T
+                cv[c, slot, h, :, :CH] = conv_hist[:, local_channels(H)]
+        self.state = _shard0(self.mesh, [st[c].reshape(-1, V) for c in range(TP)], FP32)
+        self.conv = _shard0(self.mesh, [cv[c].reshape(-1, 32) for c in range(TP)], BF16)
+
+    def get_state(self, slot):
+        st = ttnn.to_torch(self.state, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        cv = ttnn.to_torch(self.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        st = st.view(TP, self.slots, H_LOCAL, K, V)
+        cv = cv.view(TP, self.slots, H_LOCAL, 3, 32 * 32)
+        S = torch.zeros(H_ALL, V, K)
+        conv = torch.zeros(3, 16896)
+        for c in range(TP):
+            for h in range(H_LOCAL):
+                H = c * H_LOCAL + h
+                S[H] = st[c, slot, h].T
+                conv[:, local_channels(H)] = cv[c, slot, h, :, :CH]
+        return S, conv
+
+    def program(self, proj, slot_tab, batch):
+        mesh = self.mesh
+        gx = mesh.compute_with_storage_grid_size().x
+        items = [(u, h) for u in range(batch) for h in range(H_LOCAL)]
+        cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(len(items))]
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        cbs = []
+        for ids, dt, pages in CBS:
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=pages * TB[dt],
+                    core_ranges=crs,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=TB[dt]) for i in ids
+                    ],
+                )
+            )
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=PRJ_BYTES,
+                core_ranges=crs,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_PRJ, data_format=BF16, page_size=PRJ_BYTES)],
+            )
+        )
+        rd_t = [proj, self.conv, self.state, self.hcb, self.hcf, self.ccb, self.ccf, slot_tab]
+        rd_cta = sum((_accessor(t) for t in rd_t), [])
+        rd_addr = [t.buffer_address() for t in rd_t]
+        wr_t = [self.out, self.state, slot_tab]
+        wr_cta = sum((_accessor(t) for t in wr_t), [])
+        wr_addr = [t.buffer_address() for t in wr_t]
+        reader = ttnn.KernelDescriptor(
+            kernel_source=_rel("reader.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=crs, compile_time_args=rd_cta,
+            runtime_args=[(c, [*rd_addr, 1, *it]) for c, it in zip(cores, items)],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        writer = ttnn.KernelDescriptor(
+            kernel_source=_rel("writer.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=crs, compile_time_args=wr_cta,
+            runtime_args=[(c, [*wr_addr, 1, *it]) for c, it in zip(cores, items)],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        cc = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True,
+            dst_full_sync_en=False,
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in COPY_FP32_CBS:
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        vec = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
+            ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
+        )
+        cc.unpack_to_dest_mode = vec(modes) if vec else modes
+        compute = ttnn.KernelDescriptor(
+            kernel_source=_rel("compute.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=crs, compile_time_args=[], runtime_args=[(c, [1]) for c in cores], config=cc,
+        )
+        return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+
+    def __call__(self, proj, slot_tab, batch):
+        """proj: device [1,1,32,4640] bf16 (per chip), slot_tab: device [1,32] uint32. Returns self.out."""
+        desc = self.program(proj, slot_tab, batch)
+        ttnn.generic_op([proj, self.conv, self.state, self.hcb, self.hcf, self.ccb, self.ccf, slot_tab, self.out], desc)
+        return self.out
+
+
+def slot_table(mesh, slots_of_rows):
+    t = torch.zeros(1, 32, dtype=torch.int32)
+    t[0, : len(slots_of_rows)] = torch.tensor(slots_of_rows, dtype=torch.int32)
+    return ttnn.from_torch(
+        t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )

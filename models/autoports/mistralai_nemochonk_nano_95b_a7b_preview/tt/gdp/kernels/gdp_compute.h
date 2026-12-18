@@ -1,0 +1,460 @@
+// GDP decode stage, compute side: one (user, head) item from the projection outputs to p, then the state update.
+//
+// Math (doc/ARCH.md §2, per head; S^T is the state transposed, [128 k, 64 v], fp32):
+//   c   = silu(w0 x_{t-3} + w1 x_{t-2} + w2 x_{t-1} + w3 x_t)            dense "item tile", row = 32 channels
+//   q', k_j = l2norm (q also * 128^-0.5); v_j unchanged                  per-row scale from group sums (matmuls)
+//   g = exp(-exp(A_log) softplus(dlog + dt_bias)),  b = (beta0, beta1, beta2, 1)
+//   K4 = [k0;k1;k2;q'] (rows),  R = K4 S^T,  G = K4 [k0 k1 k2]  (4x3 Gram)
+//   NA = -diag(b) strict_lower(G),  Winv = (I - NA)^-1 = I + NA (I + NA (I + NA))   (NA nilpotent, 4x4)
+//   U4 = Winv diag(b) Vr - Winv diag(b g) R    -> rows 0..2 = the delta-rule updates u_j, row 3 = -o
+//   p = rmsnorm_64(o * silu(z)) * o_norm      (computed from row 3 with -o_norm)
+//   S^T <- g S^T + [k0 k1 k2] U4[0:3]                                    (after p is out: off the critical path)
+// This is the 3 sequential Householder delta-rule steps of ARCH §2.5 in WY form (exact algebra), so S is read once
+// and written once. FPU operands are tf32 (19 bit), accumulation and every SFPU op fp32.
+#pragma once
+
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/matmul.h"
+#include "api/compute/transpose.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/softplus.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "gdp_cbs.h"
+
+namespace gdp {
+
+constexpr uint32_t F_EPS_L2 = 0x358637BD;    // 1e-6
+constexpr uint32_t F_EPS_RMS = 0x3727C5AC;   // 1e-5
+constexpr uint32_t F_INV64 = 0x3C800000;     // 1/64
+constexpr uint32_t F_ONE = 0x3F800000;       // 1.0
+constexpr uint32_t F_TWENTY = 0x41A00000;    // 20.0
+constexpr uint32_t F_MINUS1 = 0xBF800000;    // -1.0
+
+ALWI void cp(uint32_t cb, uint32_t tile, uint32_t dst) {
+    reconfig_data_format_srca(cb);
+    copy_init(cb);
+    copy_tile(cb, tile, dst);
+}
+
+ALWI void mm_init(uint32_t in0, uint32_t in1) {
+    reconfig_data_format<SrcOrder::Reverse>(in0, in1);
+    matmul_init(in0, in1);
+}
+
+ALWI void pack_to(uint32_t dst, uint32_t cb) {
+    pack_reconfig_data_format(cb);
+    pack_tile(dst, cb);
+}
+
+ALWI void begin() { tile_regs_acquire(); }
+ALWI void to_pack() {
+    tile_regs_commit();
+    tile_regs_wait();
+}
+ALWI void end() { tile_regs_release(); }
+
+// Waits once for the constant CBs (call before the first item).
+ALWI void wait_constants() {
+    cb_wait_front(cb_cb, n_const_bf16);
+    cb_wait_front(cb_cf, 2);
+}
+
+// Conv + SiLU -> cb_c; squares -> cb_c2; l2 norms -> cb_n; transpose -> cb_nt; row extraction -> cb_k4, cb_v, cb_k3.
+ALWI void dense_stage() {
+    cb_wait_front(cb_h, 3);
+    cb_wait_front(cb_hc, 6);
+    cb_wait_front(cb_x, 1);
+    // c = silu(sum_i w_i x_i): FPU products accumulate in fp32 DST (bf16 x bf16 products are exact)
+    begin();
+    reconfig_data_format(cb_h, cb_hc);
+    mul_init(cb_h, cb_hc, true);
+    mul_tiles(cb_h, cb_hc, 0, 0, 0);
+    mul_tiles(cb_h, cb_hc, 1, 1, 0);
+    mul_tiles(cb_h, cb_hc, 2, 2, 0);
+    reconfig_data_format(cb_x, cb_hc);
+    mul_init(cb_x, cb_hc, true);
+    mul_tiles(cb_x, cb_hc, 0, 3, 0);
+    silu_tile_init();
+    silu_tile(0);
+    to_pack();
+    cb_reserve_back(cb_c, 1);
+    pack_to(0, cb_c);
+    cb_push_back(cb_c, 1);
+    end();
+    cb_pop_front(cb_h, 3);
+    cb_pop_front(cb_x, 1);
+
+    // c^2 (SFPU, fp32)
+    cb_wait_front(cb_c, 1);
+    begin();
+    cp(cb_c, 0, 0);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 0, 0);
+    to_pack();
+    cb_reserve_back(cb_c2, 1);
+    pack_to(0, cb_c2);
+    cb_push_back(cb_c2, 1);
+    end();
+
+    // t1 = Gm @ c^2 (sums the 4 rows of each q/k vector; v rows -> 0)
+    cb_wait_front(cb_c2, 1);
+    begin();
+    mm_init(cb_cb, cb_c2);
+    matmul_tiles(cb_cb, cb_c2, c_GM, 0, 0);
+    to_pack();
+    cb_reserve_back(cb_t1, 1);
+    pack_to(0, cb_t1);
+    cb_push_back(cb_t1, 1);
+    end();
+    cb_pop_front(cb_c2, 1);
+
+    // s = t1 @ J (row sums, every column); scale = rsqrt(s + eps) * rowsc + rowadd; n = c * scale
+    cb_wait_front(cb_t1, 1);
+    begin();
+    mm_init(cb_t1, cb_cb);
+    matmul_tiles(cb_t1, cb_cb, 0, c_J, 0);
+    binop_with_scalar_tile_init();
+    add_unary_tile(0, F_EPS_L2);
+    rsqrt_tile_init();
+    rsqrt_tile(0);
+    cp(cb_cf, 0, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    cp(cb_cf, 1, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    cp(cb_c, 0, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(1, 0, 1);
+    to_pack();
+    cb_reserve_back(cb_n, 1);
+    pack_to(1, cb_n);
+    cb_push_back(cb_n, 1);
+    end();
+    cb_pop_front(cb_t1, 1);
+    cb_pop_front(cb_c, 1);
+
+    // n^T
+    cb_wait_front(cb_n, 1);
+    begin();
+    reconfig_data_format_srca(cb_n);
+    transpose_init(cb_n);
+    transpose_tile(cb_n, 0, 0);
+    to_pack();
+    cb_reserve_back(cb_nt, 1);
+    pack_to(0, cb_nt);
+    cb_push_back(cb_nt, 1);
+    end();
+
+    // K4_kt = Esel_kt @ n ; Vr_vt = Fsel_vt @ n
+    begin();
+    mm_init(cb_cb, cb_n);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        matmul_tiles(cb_cb, cb_n, c_ESEL + kt, 0, kt);
+    }
+    to_pack();
+    cb_reserve_back(cb_k4, 4);
+    pack_reconfig_data_format(cb_k4);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        pack_tile(kt, cb_k4);
+    }
+    cb_push_back(cb_k4, 4);
+    end();
+    begin();
+    matmul_tiles(cb_cb, cb_n, c_FSEL + 0, 0, 0);
+    matmul_tiles(cb_cb, cb_n, c_FSEL + 1, 0, 1);
+    to_pack();
+    cb_reserve_back(cb_v, 2);
+    pack_reconfig_data_format(cb_v);
+    pack_tile(0, cb_v);
+    pack_tile(1, cb_v);
+    cb_push_back(cb_v, 2);
+    end();
+    cb_pop_front(cb_n, 1);
+
+    // K3_kt = n^T @ EselT_kt (columns k0, k1, k2 of chunk kt)
+    cb_wait_front(cb_nt, 1);
+    begin();
+    mm_init(cb_nt, cb_cb);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        matmul_tiles(cb_nt, cb_cb, 0, c_ESELT + kt, kt);
+    }
+    to_pack();
+    cb_reserve_back(cb_k3, 4);
+    pack_reconfig_data_format(cb_k3);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        pack_tile(kt, cb_k3);
+    }
+    cb_push_back(cb_k3, 4);
+    end();
+    cb_pop_front(cb_nt, 1);
+}
+
+// g, Bc, -Bc*g, Br -> cb_gb (SFPU fp32)
+ALWI void gate_stage() {
+    cb_wait_front(cb_gt, 3);
+    cb_wait_front(cb_hf, 2);
+    begin();
+    cp(cb_gt, 0, 0);
+    cp(cb_hf, 0, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    softplus_tile_init();
+    softplus_tile(0, F_ONE, F_ONE, F_TWENTY);
+    cp(cb_hf, 1, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    exp_tile_init<false>();
+    exp_tile<false>(0);
+    cp(cb_gt, 1, 1);
+    sigmoid_tile_init<false>();
+    sigmoid_tile<VectorMode::RC, false>(1);
+    mul_binary_tile_init();
+    mul_binary_tile(1, 0, 2);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(2, F_MINUS1);
+    cp(cb_gt, 2, 3);
+    sigmoid_tile_init<false>();
+    sigmoid_tile<VectorMode::RC, false>(3);
+    to_pack();
+    cb_reserve_back(cb_gb, 4);
+    pack_reconfig_data_format(cb_gb);
+    for (uint32_t i = 0; i < 4; ++i) {
+        pack_tile(i, cb_gb);
+    }
+    cb_push_back(cb_gb, 4);
+    end();
+    cb_pop_front(cb_gt, 3);
+    cb_pop_front(cb_hf, 2);
+}
+
+// R = K4 S^T, G = K4 K3, NA, Winv, M, U4 -> cb_u / cb_uc
+ALWI void recurrence_read() {
+    cb_wait_front(cb_k4, 4);
+    cb_wait_front(cb_k3, 4);
+    cb_wait_front(cb_s, state_tiles);
+    begin();
+    mm_init(cb_k4, cb_s);
+    for (uint32_t vt = 0; vt < 2; ++vt) {
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            matmul_tiles(cb_k4, cb_s, kt, kt * 2 + vt, vt);
+        }
+    }
+    mm_init(cb_k4, cb_k3);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        matmul_tiles(cb_k4, cb_k3, kt, kt, 2);
+    }
+    to_pack();
+    cb_reserve_back(cb_r, 2);
+    pack_reconfig_data_format(cb_r);
+    pack_tile(0, cb_r);
+    pack_tile(1, cb_r);
+    cb_push_back(cb_r, 2);
+    cb_reserve_back(cb_g, 1);
+    pack_tile(2, cb_g);
+    cb_push_back(cb_g, 1);
+    end();
+    cb_pop_front(cb_k4, 4);
+
+    // NA = (G * Lneg) * Br
+    cb_wait_front(cb_g, 1);
+    cb_wait_front(cb_gb, 4);
+    begin();
+    cp(cb_g, 0, 0);
+    cp(cb_cb, c_LNEG, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    cp(cb_gb, 3, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    to_pack();
+    cb_reserve_back(cb_na, 1);
+    pack_to(0, cb_na);
+    cb_push_back(cb_na, 1);
+    end();
+    cb_pop_front(cb_g, 1);
+
+    // Horner: X1 = I + NA @ I; X2 = I + NA @ X1; Winv = I + NA @ X2
+    cb_wait_front(cb_na, 1);
+    begin();
+    cp(cb_cb, c_I4, 0);
+    mm_init(cb_na, cb_cb);
+    matmul_tiles(cb_na, cb_cb, 0, c_I4, 0);
+    to_pack();
+    cb_reserve_back(cb_x1, 1);
+    pack_to(0, cb_x1);
+    cb_push_back(cb_x1, 1);
+    end();
+    cb_wait_front(cb_x1, 1);
+    begin();
+    cp(cb_cb, c_I4, 0);
+    mm_init(cb_na, cb_x1);
+    matmul_tiles(cb_na, cb_x1, 0, 0, 0);
+    to_pack();
+    cb_reserve_back(cb_x2, 1);
+    pack_to(0, cb_x2);
+    cb_push_back(cb_x2, 1);
+    end();
+    cb_pop_front(cb_x1, 1);
+    cb_wait_front(cb_x2, 1);
+    begin();
+    cp(cb_cb, c_I4, 0);
+    mm_init(cb_na, cb_x2);
+    matmul_tiles(cb_na, cb_x2, 0, 0, 0);
+    // M1 = Winv * Bc ; M2 = Winv * (-Bc g)
+    cp(cb_gb, 1, 1);
+    cp(cb_gb, 2, 2);
+    mul_binary_tile_init();
+    mul_binary_tile(1, 0, 1);
+    mul_binary_tile(2, 0, 2);
+    to_pack();
+    cb_reserve_back(cb_m, 2);
+    pack_reconfig_data_format(cb_m);
+    pack_tile(1, cb_m);
+    pack_tile(2, cb_m);
+    cb_push_back(cb_m, 2);
+    end();
+    cb_pop_front(cb_x2, 1);
+    cb_pop_front(cb_na, 1);
+
+    // U4 = M1 @ Vr + M2 @ R
+    cb_wait_front(cb_m, 2);
+    cb_wait_front(cb_v, 2);
+    cb_wait_front(cb_r, 2);
+    begin();
+    mm_init(cb_m, cb_v);
+    matmul_tiles(cb_m, cb_v, 0, 0, 0);
+    matmul_tiles(cb_m, cb_v, 0, 1, 1);
+    mm_init(cb_m, cb_r);
+    matmul_tiles(cb_m, cb_r, 1, 0, 0);
+    matmul_tiles(cb_m, cb_r, 1, 1, 1);
+    to_pack();
+    cb_reserve_back(cb_u, 2);
+    cb_reserve_back(cb_uc, 2);
+    pack_reconfig_data_format(cb_u);
+    pack_tile(0, cb_u);
+    pack_tile(1, cb_u);
+    cb_push_back(cb_u, 2);
+    cb_push_back(cb_uc, 2);
+    end();
+    cb_pop_front(cb_m, 2);
+    cb_pop_front(cb_v, 2);
+    cb_pop_front(cb_r, 2);
+}
+
+// p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles)
+ALWI void output_stage() {
+    cb_wait_front(cb_uc, 2);
+    cb_wait_front(cb_z, 2);
+    begin();
+    cp(cb_uc, 0, 0);
+    cp(cb_z, 0, 1);
+    cp(cb_uc, 1, 2);
+    cp(cb_z, 1, 3);
+    silu_tile_init();
+    silu_tile(1);
+    silu_tile(3);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    mul_binary_tile(2, 3, 2);
+    mul_binary_tile(0, 0, 1);
+    mul_binary_tile(2, 2, 3);
+    to_pack();
+    cb_reserve_back(cb_p, 2);
+    pack_reconfig_data_format(cb_p);
+    pack_tile(0, cb_p);
+    pack_tile(2, cb_p);
+    cb_push_back(cb_p, 2);
+    cb_reserve_back(cb_p2, 2);
+    pack_tile(1, cb_p2);
+    pack_tile(3, cb_p2);
+    cb_push_back(cb_p2, 2);
+    end();
+    cb_pop_front(cb_uc, 2);
+    cb_pop_front(cb_z, 2);
+
+    cb_wait_front(cb_p, 2);
+    cb_wait_front(cb_p2, 2);
+    begin();
+    mm_init(cb_p2, cb_cb);
+    matmul_tiles(cb_p2, cb_cb, 0, c_J, 0);
+    matmul_tiles(cb_p2, cb_cb, 1, c_J, 0);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, F_INV64);
+    add_unary_tile(0, F_EPS_RMS);
+    rsqrt_tile_init();
+    rsqrt_tile(0);
+    cp(cb_p, 0, 1);
+    cp(cb_hc, 4, 2);
+    mul_binary_tile_init();
+    mul_binary_tile(1, 0, 1);
+    mul_binary_tile(1, 2, 1);
+    cp(cb_p, 1, 2);
+    cp(cb_hc, 5, 3);
+    mul_binary_tile_init();
+    mul_binary_tile(2, 0, 2);
+    mul_binary_tile(2, 3, 2);
+    to_pack();
+    cb_reserve_back(cb_out, 2);
+    pack_reconfig_data_format(cb_out);
+    pack_tile(1, cb_out);
+    pack_tile(2, cb_out);
+    cb_push_back(cb_out, 2);
+    end();
+    cb_pop_front(cb_p, 2);
+    cb_pop_front(cb_p2, 2);
+}
+
+// S^T <- g S^T + K3 @ U  -> cb_sn
+ALWI void state_update() {
+    cb_wait_front(cb_sc, state_tiles);
+    cb_wait_front(cb_u, 2);
+    cb_reserve_back(cb_sn, state_tiles);
+    for (uint32_t t0 = 0; t0 < state_tiles; t0 += 3) {
+        const uint32_t n = (state_tiles - t0) < 3 ? (state_tiles - t0) : 3;
+        begin();
+        cp(cb_gb, 0, 3);
+        for (uint32_t i = 0; i < n; ++i) {
+            cp(cb_sc, t0 + i, i);
+        }
+        mul_binary_tile_init();
+        for (uint32_t i = 0; i < n; ++i) {
+            mul_binary_tile(i, 3, i);
+        }
+        mm_init(cb_k3, cb_u);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t t = t0 + i;
+            matmul_tiles(cb_k3, cb_u, t >> 1, t & 1, i);
+        }
+        to_pack();
+        pack_reconfig_data_format(cb_sn);
+        for (uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, cb_sn);
+        }
+        end();
+    }
+    cb_push_back(cb_sn, state_tiles);
+    cb_pop_front(cb_s, state_tiles);
+    cb_pop_front(cb_sc, state_tiles);
+    cb_pop_front(cb_u, 2);
+    cb_pop_front(cb_k3, 4);
+    cb_pop_front(cb_gb, 4);
+    cb_pop_front(cb_hc, 6);
+}
+
+// One item, in critical-path order.
+ALWI void item() {
+    dense_stage();
+    gate_stage();
+    recurrence_read();
+    output_stage();
+    state_update();
+}
+
+}  // namespace gdp
