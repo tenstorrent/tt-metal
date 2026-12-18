@@ -87,8 +87,10 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
     cb_reserve_back(C::x, C::NX);
     cb_push_back(C::x, C::NX);
     if constexpr (C::do_read) {
-        fill_f32_tile(C::j, C::R, true);
-        fill_f32_tile(C::p, C::R, false);
+        cb_reserve_back(C::j, 1);  // resident constant tiles (ResidualState.consts)
+        cb_push_back(C::j, 1);
+        cb_reserve_back(C::p, 1);
+        cb_push_back(C::p, 1);
         cb_reserve_back(C::gamma, C::NA);
         uint32_t dst = get_write_ptr(C::gamma);
         for (uint32_t q = 0; q < C::NA; ++q) {
@@ -98,6 +100,7 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
         }
         noc_async_read_barrier();
         cb_push_back(C::gamma, C::NA);
+        tr.mark(0x13);
     }
     if constexpr (C::head_write) {
         cb_reserve_back(C::z, C::NZ);

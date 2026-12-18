@@ -97,6 +97,15 @@ class ResidualState:
                                 layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         for z in self.z:
             ttnn.copy_host_to_device_tensor(zeros, z)
+        # the stats constants (fp32 tiles): J = ones (row sums), P[i, j] = (i % R == j % R) (sums over the R-row
+        # groups of the flat layout); resident, so no program fills them (an NCRISC fill took ~7 us per tile)
+        i = torch.arange(32)
+        consts = {"j": torch.ones(32, 32), "p": ((i[:, None] % p.R) == (i[None, :] % p.R)).float()}
+        tmc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                                ttnn.ShardSpec(cores, [32, 32], ttnn.ShardOrientation.ROW_MAJOR))
+        self.consts = {k: ttnn.from_torch(v.repeat(p.H, 1), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                          memory_config=tmc, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+                       for k, v in consts.items()}
         grid = mesh.compute_with_storage_grid_size()
         allc = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
         self.zsem_handles = [ttnn.create_global_semaphore(mesh, allc, 0) for _ in range(2)]
@@ -198,8 +207,10 @@ class Hub:
         self.cb_sq = dc("sq", p.RT * p.F)
         self.cb_part = dc("part", p.RT)
         self.cb_parts = dc("parts", p.H * p.RT)
-        self.cb_j = dc("j", 1)
-        self.cb_p = dc("p", 1)
+        self.cb_j = c("hub.j", hc, ttnn.float32, 1, tensor=state.consts["j"])
+        self.cb_p = c("hub.p", hc, ttnn.float32, 1, tensor=state.consts["p"])
+        if dump:
+            self.dumps["j"], self.dumps["p"] = (state.consts["j"], 1), (state.consts["p"], 1)
         self.cb_rs = dc("rs", p.RT)
         self.cb_act = c("hub.act", hc, ttnn.bfloat16, p.RT * p.F)
         self.s_parts = prog.sem("hub.parts", hc)

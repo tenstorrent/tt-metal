@@ -97,7 +97,7 @@ def default_layout(mesh, B, upc, per_bank=4, hubs=None):
 class GdpMixer:
     def __init__(self, mesh, state: ResidualState, landings: Landings, gdp_resident, consts, slot_tab, weights, *,
                  gamma, read_logits, write_logits, retention_logits, placement, ccl_core, relay_core,
-                 users_per_core=1, parity=0, block_tiles=8, ring_blocks=12, max_inflight=2, trace=True,
+                 users_per_core=1, parity=0, block_tiles=12, ring_blocks=8, max_inflight=2, trace=True,
                  weight_tensor=None, wdtype=ttnn.bfloat8_b):
         """weights: tt/gdp/decode.py GdpWeights of the block (host fp32); consts: its GdpDecode (head constants +
         the layer's GdpState); gdp_resident: tt/gdp/role.py GdpResident (placement map, landing, constants);
