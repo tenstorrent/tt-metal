@@ -215,11 +215,15 @@ void kernel_main() {
             const uint32_t n = (NEMO_TIMING_MASK & 32) && g >= ring ? 0 : entry[1];
             for (uint32_t i = 0; i < n; ++i) {
                 auto addr = out.get_noc_addr(entry[2 + i]) + 192 * bank;
+#if MOE_PACK_ROWS
+                noc_async_write_one_packet(get_read_ptr(17) + 192 * i, addr, 192);
+#else
                 uint32_t src = get_read_ptr(17) + row_offset(i);
                 for (uint32_t j = 0; j < 3; ++j) {
                     noc_async_write_one_packet(src + j * bytes, addr + 64 * j, 32);
                     noc_async_write_one_packet(src + j * bytes + 512, addr + 64 * j + 32, 32);
                 }
+#endif
             }
             noc_async_write_barrier();
             cb_pop_front(17, 3);

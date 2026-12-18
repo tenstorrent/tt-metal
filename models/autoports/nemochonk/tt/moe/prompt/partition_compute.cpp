@@ -7,6 +7,7 @@
 #include "api/compute/eltwise_unary/relu.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/pack_untilize.h"
 
 #ifdef MOE_PAYLOAD
 #include "projection.hpp"
@@ -40,6 +41,11 @@ void kernel_main() {
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     matmul_init(0, 1);
+    constexpr bool pack_rows = MOE_PACK_ROWS && k == 32;
+    if constexpr (pack_rows) {
+        static_assert(!pack_rows || MOE_GROUP == 32);
+        pack_untilize_dest_init<3>(y);
+    }
     for (uint32_t g = 0; g < count; ++g) {
         cb_wait_front(0, k);
         cb_wait_front(1, 96);
@@ -76,13 +82,20 @@ void kernel_main() {
         tile_regs_commit();
         cb_reserve_back(y, cols);
         tile_regs_wait();
-        for (uint32_t j = 0; j < cols; ++j) {
-            pack_tile(j, y);
+        if constexpr (pack_rows) {
+            pack_untilize_dest<3>(y);
+        } else {
+            for (uint32_t j = 0; j < cols; ++j) {
+                pack_tile(j, y);
+            }
         }
         tile_regs_release();
         cb_push_back(y, cols);
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
             matmul_init(0, 1);
         }
+    }
+    if constexpr (pack_rows) {
+        pack_untilize_uninit(y);
     }
 }

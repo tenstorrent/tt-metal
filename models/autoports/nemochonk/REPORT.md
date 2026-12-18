@@ -1,4 +1,4 @@
-Current item: Combine faster bit-identical GDP and MoE decode schedules for a full-step comparison | Started 2026-12-18T06:29:48Z | Next: Validate precise prompting and protected GDP against FP32 and the served server | B1 32768 decode DRAM utilization: 58.806% forward, 58.458% with sampling (seeded KV)
+Current item: Pack W2 prompt outputs as one network packet per routed row and bank | Started 2026-12-18T06:33:10Z | Next: Check combined defaults, long attention windows and measured prompt boundaries | B1 32768 decode DRAM utilization: 58.806% forward, 58.458% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -625,3 +625,5 @@ Estimate 0.2 h to qualify integrated bit-preserving decode candidates. GDP 17975
 06:31 UTC. The B16 four-byte-per-counter row pipeline has been timed in layer tests but remained off in Model.bind_batch. Include it for B8 and B16 in the next opt-in run with the previously estimated 50–120 µs ceiling before reuse. Also record every batch-one expert ID in the untimed pass. The previous floor counted exactly ten experts per layer in that case, which is invariant by construction. Verify range and uniqueness directly in every case.
 
 06:32 UTC. 76cbb3c929 1797575374 full 1048608-slot compressed KV adapter, 31989760 trace bytes, remaining DRAM 199387136 bytes per chip, largest free 23876992 B/bank. Two cold prompts each at T128/T4096 averaged 0.091299/0.964325 s, FPU 2.66/8.19%. 4634 CB audit instances in 23 layouts. 1797575446 alternating GDP 999419 exact 3516.349 µs at T2048 (+97 vs 475131). 1797575463 integrated split merge failed on 176 B excess in TT's stock 69 KiB dispatch ring. Update component tests to use the 133 KiB production ring and correspondingly smaller worker L1. No gate changes. Expected fix and test 0.05 h.
+
+06:33 UTC. Estimate 0.12 h. T2048 W2 currently scatters 20480 rows × 8 banks × six 32-byte packets per destination. Use the hardware packer to untilize three adjacent columns together on output. This reduces 983040 packets to 163840, same 31.5 MB of data. No additional workspace. Timing mask 32 in 1797573532 bounds the gain at ~548 µs. Expect 250–400 µs at T2048, conditional on no pack stall. Verify bitwise, including padded tiles.

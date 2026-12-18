@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 class Pipeline:
     partition = True
     stages = 0
+    pack_rows = False
     group_rows = 32
     multicast = False
     ahead = 8
@@ -68,6 +69,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_AHEAD", str(Pipeline.ahead)),
                 ("MOE_ROTATE", str(Pipeline.rotate)),
                 ("MOE_ISSUE", str(Pipeline.issue)),
+                ("MOE_PACK_ROWS", str(int(Pipeline.pack_rows))),
                 ("MOE_STAGES", str(Pipeline.stages)),
                 ("MOE_MCAST", str(int(Pipeline.multicast))),
             ]
