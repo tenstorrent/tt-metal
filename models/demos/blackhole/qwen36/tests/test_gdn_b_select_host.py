@@ -5,8 +5,8 @@ _select_b, _project_qkvzab, forward_prefill; QWEN36_PREFILL_GDN_GLUE).
 
 * The one-hot of _build_b_select returns b = ab[..., Nv:2*Nv] bit for bit under fp32 accumulation; only a -0.0 may come
   back +0.0, which the sigmoid maps to the same value. An [a | b] block wider than one tile gets no one-hot.
-* _project_qkvzab(select_b=True) takes b with _select_b; select_b=False (decode, verify, batched prefill) and a missing
-  one-hot keep the slice. forward_prefill asks for select_b.
+* _project_qkvzab(select_b=True) takes b with _select_b; select_b=False (decode, verify) and a missing one-hot keep the
+  slice. forward_prefill and forward_prefill_group ask for select_b.
 * QWEN36_PREFILL_GDN_GLUE defaults to 0.
 """
 
@@ -134,3 +134,20 @@ def test_the_one_hot_is_off_by_default(monkeypatch):
     assert not tpc.prefill_gdn_b_select_enabled()
     monkeypatch.setenv(tpc.PREFILL_GDN_GLUE_ENV, "1")
     assert tpc.prefill_gdn_b_select_enabled()
+
+
+def test_forward_prefill_group_asks_for_select_b(monkeypatch, expect_error):
+    from models.demos.blackhole.qwen36.tt.gdn import fused_chunk
+
+    monkeypatch.setattr(fused_chunk, "fused_chunk_enabled", lambda: True)
+    gdn = TPGatedDeltaNet.__new__(TPGatedDeltaNet)
+    gdn.tw, gdn.Nk, gdn.Nv, gdn.Dk, gdn.Dv = {}, 2, 6, 128, 128
+    gdn._gdn_l1, gdn._gdn_kda_conv, gdn.qkv_dim_tp, gdn.key_dim_tp = True, True, 640, 256
+
+    def project(x, S, **kw):
+        raise _Projected(S, kw)
+
+    gdn._project_qkvzab = project
+    with expect_error(_Projected, "select_b") as e:
+        gdn.forward_prefill_group(FT((1, 128, 640), "x"), 1, 128, masks={}, scratch=SimpleNamespace(Bg=1), init={})
+    assert e.value.args[0] == 128 and e.value.args[1]["select_b"] is True

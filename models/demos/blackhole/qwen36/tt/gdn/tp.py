@@ -1033,7 +1033,9 @@ class TPGatedDeltaNet:
     def _select_b(self, ab, out_mc):
         """b = ab[..., Nv:2*Nv] by a one-hot matmul. b starts mid-tile, so ttnn.slice untilizes, slices and re-tilizes
         the whole [S, 2*Nv] block. HiFi4 with fp32 accumulation and one nonzero term per output element return every
-        bf16 value unchanged, except that -0.0 may come back as +0.0 (b only feeds a sigmoid)."""
+        bf16 value unchanged, except that -0.0 may come back as +0.0 (b only feeds a sigmoid). Every column of ``ab``
+        enters each dot product, so a non-finite a or padding value would make that row's b NaN where the slice keeps
+        it; the projection's activations and zero-padded weights are finite."""
         return ttnn.matmul(
             ab,
             self._b_select,
@@ -1521,7 +1523,9 @@ class TPGatedDeltaNet:
         assert M == Bg * Tb, (M, Bg, Tb)
 
         # Projection (DRAM outputs; L1 under prefill_options.gdn_l1).
-        qkv_f, z, a, b = self._project_qkvzab(x, M, out_mc=ttnn.L1_MEMORY_CONFIG if self._gdn_l1 else None)
+        qkv_f, z, a, b = self._project_qkvzab(
+            x, M, out_mc=ttnn.L1_MEMORY_CONFIG if self._gdn_l1 else None, select_b=True
+        )
         qkv = ttnn.reshape(qkv_f, (Bg, Tb, C))
         # the conv op takes the row's 3-row history directly ([1, K-1, C] ROW_MAJOR, this chip's channels)
         self._ensure_kda_consts()
