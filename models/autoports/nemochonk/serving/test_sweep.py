@@ -61,7 +61,16 @@ class TestSweep(unittest.TestCase):
             async def receiver(message):
                 received.append(message["body"])
 
+            parts = iter((b"req", b"uest"))
+
+            async def client():
+                return dict(type="http.request", body=next(parts))
+
             async def producer(scope, receive, send):
+                for expected in (b"req", b"uest"):
+                    self.assertEqual((await receive())["body"], expected)
+                (payload,) = list(Path(temp).glob("*.request"))
+                self.assertEqual(payload.read_bytes(), b"request")
                 for data in (b"partial", b" next", b""):
                     await send({"type": "http.response.body", "body": data})
                     self.assertEqual(received[-1], data)
@@ -69,4 +78,4 @@ class TestSweep(unittest.TestCase):
                     self.assertEqual(capture.read_bytes(), b"".join(received))
 
             scope = dict(type="http", path="/v1/chat/completions")
-            asyncio.run(ReplyLog(producer)(scope, None, receiver))
+            asyncio.run(ReplyLog(producer)(scope, client, receiver))

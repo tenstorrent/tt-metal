@@ -30,7 +30,12 @@ void kernel_main() {
         const uint32_t event = 1 + pass * 6;
 #ifdef NEMO_GDP_PANELS
         static_assert(m == 2);
-        if (pass) {
+#ifdef NEMO_GDP_EDGES
+        constexpr bool pipeline_both = true;
+#else
+        constexpr bool pipeline_both = false;
+#endif
+        if (pass || pipeline_both) {
             await_panel(sync, 1);
         } else
 #endif
@@ -40,7 +45,7 @@ void kernel_main() {
         stamps.mark(event);
         for (uint32_t start = 0; start < rows; start += m * 32) {
 #ifdef NEMO_GDP_PANELS
-            if (pass && start) {
+            if ((pass || pipeline_both) && start) {
                 await_panel(sync, 1 + start / 64);
             }
 #endif
@@ -109,7 +114,10 @@ void kernel_main() {
             if (!start) {
                 stamps.mark(event + 3);
             }
-#ifdef NEMO_GDP_PANELS
+#ifdef NEMO_GDP_EDGES
+            // The same workers and semaphore span both projections.
+            publish_panel(sync, pass * ((rows + 63) / 64) + 1 + start / 64);
+#elif defined(NEMO_GDP_PANELS)
             if (!pass) {
                 publish_panel(sync, 1 + start / 64);
             }
@@ -117,7 +125,7 @@ void kernel_main() {
         }
         stamps.mark(event + 4);
 #ifdef NEMO_GDP_PANELS
-        if (!pass) {
+        if (!pass || pipeline_both) {
             const uint32_t peers = peer_args(sync);
             sync = peers + 2 + get_arg_val<uint32_t>(peers + 1);
             stamps.mark(event + 5);

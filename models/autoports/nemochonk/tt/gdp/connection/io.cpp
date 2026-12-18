@@ -43,7 +43,7 @@ void kernel_main() {
         cb_push_back(6, 1);
         noc_async_read_barrier();
         cb_push_back(5, 3);
-        for (uint32_t i = first; i < rows; i += workers) {
+        auto emit = [&](uint32_t i) {
             read_res(i);
             cb_wait_front(10, 3);
             noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
@@ -64,11 +64,24 @@ void kernel_main() {
 #endif
             noc_async_write_barrier();
             cb_pop_front(10, 3);
+        };
+#ifdef NEMO_GDP_PANELS
+        static_assert(workers == 32);
+        for (uint32_t start = 0; start < rows; start += 64) {
+            for (uint32_t i = start + first; i < start + 64 && i < rows; i += workers) {
+                emit(i);
+            }
+            publish_panel(8 + links, 1 + start / 64);
+        }
+#else
+        for (uint32_t i = first; i < rows; i += workers) {
+            emit(i);
         }
 #ifdef NEMO_TILED_X
         signal_next(9 + links);
 #else
         signal_next(8 + links);
+#endif
 #endif
     }
     stamps.mark(1);

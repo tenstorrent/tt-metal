@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from ..eval.common import dump
+from .api_evidence import evidence, replay
 from .check_server import server
 from .launch import NAME
 from .sweep import flags, settings, step_counts
@@ -34,8 +35,7 @@ def suite_command(home, base, output):
         f"{base}/v1/chat/completions",
         "--model-name",
         NAME,
-        "--output-path",
-        str(output),
+        f"--output-path={output}",
         "--task-name",
         TASK,
         "--chat-template-kwargs",
@@ -48,9 +48,14 @@ def main():
     settings(p, users=16, context=4096)
     p.add_argument("home", type=Path, help="Absolute path to eval/_local containing api-venv and tt-inference-server")
     p.add_argument("--collect", action="store_true", help="Only collect tests on CPU")
+    p.add_argument(
+        "--diagnostics",
+        action="store_true",
+        help="After the suite, replay failed short echo and seed checks with room for reasoning",
+    )
     args = p.parse_args()
     home = args.home.resolve()
-    suite = home / "tt-inference-server"
+    suite = (home / "tt-inference-server").resolve()
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=suite, text=True).strip()
     if rev != SUITE:
         raise RuntimeError(f"Expected suite {SUITE}, found {rev}")
@@ -75,6 +80,10 @@ def main():
         total = sum(map(len, report["results"].values()))
         if total != 22:
             raise RuntimeError(f"Expected 22 test results, found {total}")
+        groups = evidence(output, report)
+        dump(output / "api-evidence.json", groups)
+        if args.diagnostics:
+            replay(output, base, groups)
     raise SystemExit(status.returncode)
 
 

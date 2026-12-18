@@ -12,8 +12,15 @@ void kernel_main() {
     const auto partial = TensorAccessor(a, get_arg_val<uint32_t>(0), payload_bytes);
     uint32_t rows = get_arg_val<uint32_t>(1);
     uint32_t link = get_arg_val<uint32_t>(2), links = get_arg_val<uint32_t>(3);
+#ifndef NEMO_GDP_PANELS
     await_input(4);
+#endif
     for (uint32_t i = link; i < rows; i += links) {
+#ifdef NEMO_GDP_PANELS
+        if (i % 64 < links) {
+            await_panel(4, 1 + i / 64);
+        }
+#endif
         cb_reserve_back(15, payload_pages);
         noc_async_read(partial.get_noc_addr(i), get_write_ptr(15), payload_bytes);
         noc_async_read_barrier();

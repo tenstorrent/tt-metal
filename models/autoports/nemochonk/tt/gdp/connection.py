@@ -86,6 +86,7 @@ class Boundary:
         self.tiled = tiled
         self.profile = None
         self.local_x = None
+        self.panels = False
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -133,6 +134,7 @@ class Boundary:
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
+        panel_flags = [("NEMO_GDP_PANELS", "1")] if self.panels else []
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(HERE / "connection" / "io.cpp"),
@@ -140,6 +142,7 @@ class Boundary:
                 compile_time_args=ct + ttnn.TensorAccessorArgs(self.io[0]).get_compile_time_args(),
                 runtime_args=rt,
                 defines=([("NEMO_TILED_X", "1")] if self.tiled is not None else [])
+                + panel_flags
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
                 config=ttnn.ReaderConfigDescriptor(),
@@ -175,6 +178,7 @@ class Boundary:
                     core_ranges=self.sender_grid,
                     compile_time_args=ttnn.TensorAccessorArgs(self.partial).get_compile_time_args(),
                     runtime_args=ts,
+                    defines=panel_flags,
                     config=ttnn.ReaderConfigDescriptor(),
                 )
             )

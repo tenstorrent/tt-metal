@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Force reference token IDs through the plugin's actual TT prefill and decode entry points."""
+
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+import ttnn
+
+from ..reference.fp32 import snapshot_path
+from ..reference.score import score
+from .adapter import NemoChonkForCausalLM
+
+
+def load(directory, key):
+    return torch.load(directory / (key + ".pt"), map_location="cpu", mmap=True, weights_only=True)
+
+
+def initialize(mesh, capacity, context, cache_dir, pool=None):
+    os.environ["NEMO_MODEL_PATH"] = str(snapshot_path())
+    if cache_dir is not None:
+        os.environ["NEMO_CACHE_DIR"] = str(cache_dir)
+    hf = SimpleNamespace(max_position_embeddings=1048576, vocab_size=262144)
+    model = NemoChonkForCausalLM.initialize_vllm_model(hf, mesh, capacity, context)
+    blocks = (context + 31) // 32
+    pool = pool or blocks
+    assert pool >= blocks and pool >= capacity
+    cache = model.allocate_kv_cache((1 + pool, 1, 32, 256), torch.bfloat16, 8)
+    model.warmup_model_prefill(cache, False, False)
+    for capture in (False, True):
+        print("decode warmup", model.buckets, "capture", capture, flush=True)
+        model.warmup_model_decode(cache, capacity, blocks, True, capture)
+    return model
+
+
+def admit(model, tokens, table, start, end, final=True):
+    return model.prefill_forward(
+        tokens=tokens[:end][None],
+        start_pos=[start],
+        prompt_lens=[end],
+        page_table=table,
+        kv_cache=model.cache,
+        enable_trace=False,
+        prefill_sampling_mask=[final],
+        empty_slots=[0],
+    )[0, 0]
+
+
+def decode(model, tokens, table, pos):
+    return model.decode_forward(
+        tokens=tokens[pos : pos + 1].reshape(1, 1),
+        start_pos=[pos],
+        page_table=table,
+        kv_cache=model.cache,
+        enable_trace=True,
+        read_from_device=True,
+        reload_inputs=True,
+        reload_page_table=False,
+        reload_sampling_params=False,
+        reset_sampling_state=False,
+    )[0, 0]
+
+
+def run(model, directory, chunk, limit, prefix=None):
+    ref = load(directory, "logits")
+    data = load(directory, "tokens")
+    tokens = data["input_ids"]
+    positions = ref["positions"]
+    first = int(positions[0])
+    start = first if prefix is None else prefix
+    stop = min(start + limit, first + len(positions))
+    assert first <= start < stop and torch.equal(positions, torch.arange(first, first + len(positions)))
+    table = (
+        1 + torch.randperm(model.generator.pages - 1, generator=torch.Generator().manual_seed(173), dtype=torch.int32)
+    )[None]
+    wall = time.monotonic()
+    t0 = wall
+    if start:
+        for i in range(0, start, chunk):
+            end = min(i + chunk, start)
+            admit(model, tokens, table, i, end, False)
+            if end % 4096 == 0:
+                model.generator.runtime.sync()
+                print("prefix", end, time.monotonic() - t0, flush=True)
+    model.generator.runtime.sync()
+    print("prefilled", start, time.monotonic() - wall, flush=True)
+    measured = torch.empty(stop - start, 262144, dtype=torch.float32)
+    for i in range(start, stop):
+        # Admit the first prompt token through the prefill API. Every
+        # subsequent forced token reloads the trace with the teacher ID.
+        measured[i - start] = admit(model, tokens, table, 0, 1) if i == 0 else decode(model, tokens, table, i)
+        if (i + 1 - start) % 128 == 0:
+            print("read", i + 1, round(time.monotonic() - t0, 3), flush=True)
+    model.release_request(0)
+    reference = {k: ref[k][start - first : stop - first] for k in ("positions", "logits")}
+    candidate = {"positions": torch.arange(start, stop), "logits": measured}
+    metrics = score(reference, candidate, data["score_mask"])
+    print("accuracy", directory.name, start, json.dumps(metrics), flush=True)
+    torch.save(candidate, f"teacher_{directory.name}_{start}.pt")
+    return metrics
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("directories", type=Path, nargs="+")
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--capacity", type=int, default=16)
+    p.add_argument("--context", type=int, default=33792)
+    p.add_argument("--limit", type=int, default=512)
+    p.add_argument("--chunk", type=int, default=128)
+    p.add_argument("--trace-bytes", type=int, default=256000000)
+    a = p.parse_args()
+    torch.set_num_threads(5)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=a.trace_bytes, l1_small_size=24576)
+    try:
+        model = initialize(mesh, a.capacity, a.context, a.cache)
+        try:
+            for directory in a.directories:
+                run(model, directory, a.chunk, a.limit)
+                if directory.name == "short":
+                    run(model, directory, a.chunk, a.limit, prefix=128)
+        finally:
+            model.release_persistent_capture()
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

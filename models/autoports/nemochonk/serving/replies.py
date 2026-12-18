@@ -18,7 +18,14 @@ class ReplyLog:
             return await self.app(scope, receive, send)
 
         path = self.directory / f"{time.time_ns()}-{uuid.uuid4().hex}.body"
-        with path.open("xb") as capture:
+        with path.open("xb") as capture, path.with_suffix(".request").open("xb") as request:
+
+            async def incoming():
+                message = await receive()
+                if message["type"] == "http.request":
+                    request.write(message.get("body", b""))
+                    request.flush()
+                return message
 
             async def record(message):
                 if message["type"] == "http.response.body":
@@ -26,4 +33,4 @@ class ReplyLog:
                     capture.flush()
                 await send(message)
 
-            await self.app(scope, receive, record)
+            await self.app(scope, incoming, record)

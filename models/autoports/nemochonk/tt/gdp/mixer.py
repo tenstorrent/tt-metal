@@ -35,12 +35,16 @@ class Sync:
 
     def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
-        if panels:
-            self.peers[source] = producers[0], coords(self.mesh, producers)
-            self.cores.setdefault(6, {}).update({(c.x, c.y): c for c in producers})
-        self.needs[target] = [slot, 1 if panels else len(producers)]
+        self.needs[target] = [slot, len(producers)]
         self.signals[source] = [slot, len(consumers), *coords(self.mesh, consumers)]
         self.cores.setdefault(slot, {}).update({(c.x, c.y): c for c in producers + consumers})
+        if panels:
+            self.pipeline(source, producers, target)
+
+    def pipeline(self, source, producers, target):
+        self.needs[target][1] = 1
+        self.peers[source] = producers[0], coords(self.mesh, producers)
+        self.cores.setdefault(6, {}).update({(c.x, c.y): c for c in producers})
 
     def __call__(self, core, tag):
         deps = self.needs.get(tag, [0, 0]) + self.signals.get(tag, [0, 0])
@@ -159,6 +163,7 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name == "io" else [])
+                + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
@@ -250,6 +255,7 @@ class ProjectionPair:
         else:
             tiled = None
             helpers = None
+            panels = bool(self.mode & 32) and rows > 64 and not self.mode & 4
             if wide is not None:
                 if self.mode & 4:
                     tiled = exchange.scratch("tiled_norm", math.ceil(max(rows, exchange.capacity) / 128) * 128, 3072)
@@ -268,6 +274,10 @@ class ProjectionPair:
                     last=("down", self.workers),
                 )
                 edge.profile = self.profile
+                if panels and self.mode & 64 and len(edge.helpers) == 32:
+                    edge.panels = True
+                    sync.pipeline("entry", edge.helpers, "up")
+                    sync.pipeline("down", self.workers, "publish")
                 if self.mode & 8:
                     assert tiled is None
                     if rows <= 512:
@@ -291,7 +301,7 @@ class ProjectionPair:
                 start=start,
                 metadata=metadata,
                 profile=self.profile,
-                panels=bool(self.mode & 32) and rows > 64 and tiled is None,
+                panels=panels,
             )
             if metadata is not None:
                 state.append(metadata)
