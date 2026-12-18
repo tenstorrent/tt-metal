@@ -28,7 +28,7 @@ constexpr uint32_t LAND_W_BWD = 14;
 constexpr uint32_t K_PARTIAL = 15;
 constexpr uint32_t W_PARTIAL = 16;
 constexpr uint32_t KW_SEND = 17;
-constexpr uint32_t SYNC = 18;  // an exchange CB: the call's counters, kSync* below
+constexpr uint32_t SYNC = 18;           // an exchange CB: the call's counters, kSync* below
 constexpr uint32_t FP32_SRCA_FMT = 20;  // never pushed: a plain fp32 format for DEST -> SrcA (see the planner)
 constexpr uint32_t K_CACHE = 21;
 constexpr uint32_t WEIGHTS_OUT = 22;
@@ -48,7 +48,9 @@ constexpr uint32_t A_ROT_EXT = 35;
 constexpr uint32_t A_ROPE_IN = 36;
 constexpr uint32_t K_NORM = 37;
 constexpr uint32_t RELAY_ACC = 38;
-constexpr uint32_t MAX_ID = RELAY_ACC;
+constexpr uint32_t PROJECTED_Q = 39;
+constexpr uint32_t Q_SCALE = 40;
+constexpr uint32_t MAX_ID = Q_SCALE;
 }  // namespace cb
 
 // ---- Geometry shared by the host and the kernels ----
@@ -176,12 +178,13 @@ enum : uint32_t {
     CB_TRANS,
     ROPE_ROWS,  // q_out_rows
     COL_STRIDE,
+    SSMAX,
     ROW_BLOCKS,
     COUNT
 };
 }
 namespace q_reader_common {
-enum : uint32_t { WQB_ADDR, COUNT };
+enum : uint32_t { WQB_ADDR, PROJECTED_Q_ADDR, COUNT };
 }
 // Per-core args of the Q reader and the Q writer.
 namespace q_core_rt {
@@ -208,6 +211,7 @@ enum : uint32_t {
     CB_ROT_EXT,
     CB_ROPE_IN,
     ROPE_ROWS,
+    SSMAX,
     ROW_BLOCKS,
     COUNT
 };
@@ -232,7 +236,7 @@ enum : uint32_t {
     WK_TILE_BYTES,
     WP_TILE_BYTES,
     DEPTH_WK,
-    ROPE,
+    CONST_ROUNDS,
     CB_ROT,
     CB_TRANS,
     ROPE_TILE_BYTES,
@@ -274,6 +278,7 @@ enum : uint32_t {
     CB_ROT,
     CB_TRANS,
     ROPE_TILE_BYTES,
+    CONST_ROUNDS,
     ROW_BLOCKS,
     COUNT
 };
@@ -320,6 +325,7 @@ enum : uint32_t {
     CB_ROPE_IN,
     CB_K_NORM,
     CB_RELAY_ACC,
+    KEY_ROTATION_ONLY,
     ROW_BLOCKS,
     COUNT
 };

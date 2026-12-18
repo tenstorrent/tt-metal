@@ -24,7 +24,10 @@
 namespace ttnn::operations::experimental::moe_block {
 
 enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
-// Softmax: scores exp(logits), so the top-k weights (score / their sum) are the softmax over the top-k
+// The router's score of a logit. Softmax: the scores are exp(logits) - the top-K's weights, each score over the picks'
+// sum, are then the softmax over all experts renormalized over the picks, and its top-K the logits' (the softmax's
+// own denominator cancels). The exp is not shifted by the token's largest logit: the weights are the softmax's only
+// while a token's top-K logits stay inside fp32 exp's range, (-87.3, 88.7) - above it a score is inf, below it 0.
 enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax };
 
 struct ExpertActivation {
