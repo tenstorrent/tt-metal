@@ -13323,8 +13323,10 @@ weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts
   (add_tiles_bcast_rows) runs on 2-face tiles; bias_tb and the scratch priced at [32, 16] bytes; (c) an
   activation in 16x32 / 8x32 tiles (the 1D / 2D programs read 32-row tiles; no retile: ttnn's untilize of tiny tiles
   is wrong on BH); (d) an L1-sharded input or output (the L1S / GATHER programs are 32x32; no reshard);
-  (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH). What tt-metal does on each: see the
-  probe below.
+  (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH); (f) transpose_a and (g) a float32
+  activation with a bfloat4_b output: both came out wrong on device with 32x16 weight tiles (exabox 292611 QB2: PCC
+  -0.005 / 0.009; every other activation / output dtype pair right, bf4 outputs at tt-metal's own 0.984), cause not
+  found (§4 NAT8-3). What tt-metal does on each: see the probe below.
 - **Block-float outputs in [32, 16] tiles: a writer fix.** exabox 292041 (Galaxy) gave PCC nan / 0.00 for bf8 / bf4
   outputs on the 1D plan: 1D's DRAM writer (amm_out_r1.h, the in0 RISC on NoC1) addressed page p at bank offset
   (p / 8) x tile bytes, but a [32, 16] bf8 / bf4 page is 544 / 288 B and the buffer's page stride is DRAM-aligned
@@ -15649,6 +15651,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.69).** Native in the 1D / 2D programs (output in [32, 16] tiles).
   Left: the configurations §2.69 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
   batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+- **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles (refused, §2.69 (f) / (g)).** Wrong
+  data on device (292611). Suspects: the in0 transpose pass's unpacker / packer reconfiguration back to 2-face tiles
+  (transpose_init / pack_reconfig_data_format on the 4-face in0 CB), and the bf4 pack after a tf32 SrcB. Not probed on
+  tt-metal yet.
 - **NAT8-1: the pack, reload and c_blk of [32, 16] tiles are priced at their 32x32 values (bounds, §2.69).** A
   one-core stamp of the pack section and the partials reload with 2-face tiles (act_probe / CMO's AMM_SKIP_MM probe)
   would replace them; they bind only at small K blocks (pack-bound subblocks) and in the last block's reload.

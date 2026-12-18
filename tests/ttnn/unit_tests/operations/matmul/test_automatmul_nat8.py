@@ -145,9 +145,13 @@ def test_w16_io_dtypes(device, idt, odt):
     pages at the DRAM-aligned 576 / 320 B stride in the banks, amm_out_r1.h PS; exabox 292041 before: wrong)"""
     w, wq = w16(device, 1024, 1024, "bf16")
     a, aq = act_in(device, (1, 1, 96, 1024), dt=idt)
+    if idt == ttnn.float32 and odt == ttnn.bfloat4_b:  # wrong on device (exabox 292611): refused, DESIGN.md 2.69
+        with pytest.raises(ValueError):
+            amm.matmul(a, w, dtype=odt)
+        return
     y = amm.matmul(a, w, dtype=odt)
     assert y.dtype == odt
-    floor = 0.99 if odt == ttnn.bfloat4_b else 0.999
+    floor = 0.98 if odt == ttnn.bfloat4_b else 0.999  # (bf4 rounding: tt-metal's own result 0.9844, 292611)
     check16(f"io_{idt}_{odt}", y, aq @ wq, w, floor)
 
 
@@ -184,12 +188,13 @@ def test_w16_output_tensor_in_place(device):
 
 
 def test_w16_batch_fold_transpose_a_coff(device):
-    """input batches folded into M; transpose_a (the tt in0 sender's swapped strides); in0_column_offset"""
+    """input batches folded into M; in0_column_offset; transpose_a refused (DESIGN.md 2.69)"""
     w, wq = w16(device, 512, 768, "bf16")
     a, aq = act_in(device, (3, 64, 512))
     check16("fold", amm.matmul(a, w), aq @ wq, w, 0.9995)
     at, atq = act_in(device, (1, 1, 512, 96))
-    check16("tra", amm.matmul(at, w, transpose_a=True), atq.transpose(-1, -2) @ wq, w, 0.9995)
+    with pytest.raises(ValueError):  # transpose_a: wrong on device with 32x16 weight tiles (292611), refused
+        amm.matmul(at, w, transpose_a=True)
     ac, acq = act_in(device, (1, 1, 64, 512 + 256))
     check16("coff", amm.linear(ac, w, in0_column_offset=128), acq[..., 128:640] @ wq, w, 0.9995)
 
@@ -226,7 +231,7 @@ def test_w16_bfp_out_forced(device, plan, odt):
     w, wq = w16(device, 2048, 1040, "bf8")
     a, aq = act_in(device, (1, 1, 128, 2048))
     y = amm.matmul(a, w, dtype=odt, plan=plan)
-    check16(f"bfp_{plan}_{odt}", y, aq @ wq, w, 0.99 if odt == ttnn.bfloat4_b else 0.999, modes=(plan,))
+    check16(f"bfp_{plan}_{odt}", y, aq @ wq, w, 0.98 if odt == ttnn.bfloat4_b else 0.999, modes=(plan,))
 
 
 def test_w16_planning(device):

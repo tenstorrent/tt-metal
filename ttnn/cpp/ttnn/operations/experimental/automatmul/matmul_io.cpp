@@ -269,6 +269,14 @@ Tensor io_impl(
     // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
     if (layout->tw != 32) {
         const auto t = a_in.tensor_spec().tile();
+        // exabox 292611 (QB2): transpose_a (its in0 transpose pass) and a float32 activation with a bfloat4_b output came
+        // out wrong with 32x16 weight tiles (PCC -0.005 / 0.009; every other combination right): refused (DESIGN 2.69)
+        if (transpose_a) {
+            refuse("transpose_a with a weight in 32x16 tiles is not supported (DESIGN 2.69)");
+        }
+        if (a_in.dtype() == DataType::FLOAT32 && out_dt == DataType::BFLOAT4_B) {
+            refuse("a float32 activation with a bfloat4_b output and a weight in 32x16 tiles is not supported (DESIGN 2.69)");
+        }
         const MemoryConfig wmc =
             output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
         if (bias.has_value()) {
