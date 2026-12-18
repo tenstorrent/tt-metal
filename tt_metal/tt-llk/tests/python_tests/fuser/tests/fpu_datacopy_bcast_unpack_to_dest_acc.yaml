@@ -1,6 +1,7 @@
 # Broadcast datacopy with unpack_to_dest set into a 32-bit Dst. A Float32 operand unpacks to Dst; a 16-bit one takes
 # the SrcB broadcast path, so _llk_unpack_A_ must give its L1 address to unpacker B.
-# ROW is in fpu_datacopy_row_bcast_unpack_to_dest_acc.yaml: Wormhole row broadcast into a 32-bit Dst has a separate known bug.
+# ROW is in fpu_datacopy_row_bcast_unpack_to_dest_acc.yaml: Wormhole row broadcast into a 32-bit Dst has a separate known bug:
+# https://github.com/tenstorrent/tt-llk/issues/1680
 supported_archs: ["wormhole", "blackhole"]
 dest_acc: true
 
