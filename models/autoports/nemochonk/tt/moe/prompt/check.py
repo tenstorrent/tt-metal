@@ -192,7 +192,7 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
-    p.add_argument("--stage-mix", type=int, nargs="+", choices=range(4), default=[Prompt.stage_mix])
+    p.add_argument("--stage-mix", type=int, nargs="+", choices=range(8), default=[Prompt.stage_mix])
     p.add_argument("--networks", type=int, nargs="+", choices=range(4), default=[Pipeline.networks])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])

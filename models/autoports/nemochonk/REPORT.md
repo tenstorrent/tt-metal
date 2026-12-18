@@ -1,4 +1,4 @@
-Current item: Qualify native early attention with long tables and four-user cold prompt packing | Started 2026-12-18T07:24:39Z | Next: Validate all expert layers and measure fused schedules | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Overlap the final shared and routed residual transfers across rows | Started 2026-12-18T07:26:16Z | Next: Compare prefill and compact rounded recurrence on all three accuracy texts | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -757,3 +757,5 @@ Next estimate 0.18 h. 1797577250 at T128 averages 234 distinct experts per layer
 07:24 UTC. 1797578438 short 0.002787/0.004817/98.76%, after 128 0.001188/0.003410/98.87%, agent 0.002050/0.008139/98.83% on the same 1M table as 32K above. 1797578565 all five prefixes from 0 through 131072 including 31744 exact updates, residuals and caches vs sixteen 128-row controls. Enable native early attention at all capacities. This clears the 32K mean defect. 1797578602 measured 39.05 µs per token at a synthetic 1048064 prefix with 25.54 score, 6.18 ID and refinement, 5.06 attention. Probe score prefetch tags and fast refinement, aiming for 2–4 µs savings (0.25 h).
 
 B16 T128 adapter admission serialized 1.188 seconds with the full cold launch in 5.11 s. Estimate 0.7–1.2 agent h for [four-slot packing](tt/packed.md) to save 0.27–0.47 s while preserving caches, recurrence and logits. Add strict dependency checks to local verifier image preparation, no change to grading.
+
+07:26 UTC. Correction to 07:22, 3.32 ms for the first routed sum panel was L27. At L5 it was 4.35 ms with first receive at 4.96 ms. 1797578363 L5 combine finishes 68–79 µs after expansion for each 128-row window. 24 KiB read plus 24 KiB write per helper row, 6.29 MB / 512 GB/s per panel = 12.3 µs transfer minimum. Overlap both with computation using two slots. Target 12–18 µs × 16 ~200–290 µs per layer when the shared branch dominates. Estimate 0.10 h. Per-layer controls include final and intermediate outputs. Compact nearest source rounding 1797578644 passed state checks L0/32/70, state relative error 0.001137/0.001086/0.001453 → 0.000921/0.000956/0.001312.

@@ -154,7 +154,7 @@ class Prompt:
         fp32 = (7, 8, 9, 11) if b.precise else (8, 9, 11)
         recv = cb(both, [4], min(16, ceil(n / self.h)) * 16, BF16)
         sizes = [
-            (3, 18 if self.stage_mix & 2 else 9),
+            (3, 18 if self.stage_mix & 6 else 9),
             (5, 3),
             (6, 1),
             (7, 3),
@@ -162,9 +162,9 @@ class Prompt:
             (9, 1),
             (10, 3),
             (11, 3),
-            (12, 9),
-            (13, 3),
-            (14, 3),
+            (12, 18 if self.stage_mix & 4 else 9),
+            (13, 6 if self.stage_mix & 4 else 3),
+            (14, 6 if self.stage_mix & 4 else 3),
             (15, 1),
             (16, 1),
             (17, 1),
@@ -244,6 +244,10 @@ class Prompt:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_SHARED_PANELS", "1")]
+        if self.stage_mix & 4:
+            for k in ks:
+                if role(k) == "wide_io.cpp":
+                    k.defines = [*k.defines, ("NEMO_COMBINE_PIPELINE", "1")]
         if self.stage_mix & 2:
             for k in ks:
                 if role(k) == "wide_io.cpp":

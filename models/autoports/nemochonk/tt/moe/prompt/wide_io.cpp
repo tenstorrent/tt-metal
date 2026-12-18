@@ -220,13 +220,30 @@ void kernel_main() {
 #else
         wait(7, 32 * (1 + base / panel));
 #endif
-        for (uint32_t row = base + first; row < end; row += helpers) {
+        auto load = [&](uint32_t row) {
             cb_reserve_back(14, 3);
             noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
             read_res(get_arg_val<uint32_t>(2), row);
             cb_push_back(14, 3);
+        };
+        for (uint32_t row = base + first; row < end; row += helpers) {
+#ifdef NEMO_COMBINE_PIPELINE
+            // At most two expanded inputs have been published. Thus
+            // combine cannot overwrite either UPDATE slot before we
+            // finish reading it. Keep slot phase across short panels.
+            if (row == base + first) {
+                load(row);
+            }
+            if (row + helpers < end) {
+                load(row + helpers);
+            }
+            const uint32_t offset = 6144 * ((row / helpers) & 1);
+#else
+            load(row);
+            constexpr uint32_t offset = 0;
+#endif
             cb_wait_front(12, 9);
-            noc_async_write(get_write_ptr(13), update.get_noc_addr(row), 6144);
+            noc_async_write(get_write_ptr(13) + offset, update.get_noc_addr(row), 6144);
             for (uint32_t j = 0; j < 3; ++j) {
                 noc_async_write(get_read_ptr(12) + 6144 * j, out.get_noc_addr(row * 3 + j), 6144);
             }

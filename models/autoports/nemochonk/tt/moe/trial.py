@@ -38,7 +38,7 @@ def main():
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--small-groups", type=int, choices=(0, 16, 32), default=Pipeline.small_groups)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
-    p.add_argument("--stage-mix", type=int, choices=range(4), default=Prompt.stage_mix)
+    p.add_argument("--stage-mix", type=int, choices=range(8), default=Prompt.stage_mix)
     p.add_argument("--networks", type=int, choices=range(4), default=Pipeline.networks)
     p.add_argument("--block", type=int, choices=range(4), default=Pipeline.block)
     p.add_argument("--long-layout", action=argparse.BooleanOptionalAction, default=Prefill.long_layout)
