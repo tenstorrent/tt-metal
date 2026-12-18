@@ -1653,7 +1653,7 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
         // the operands in p's dtype, into an interleaved output (DRAM / L1, as asked). A sharded memory_config: written
         // interleaved, then one to_memory_config (beyond tt-metal: its strided RS writer does not build with a sharded
         // output, defect T-8). Off a closed ring (tt-metal's MMRS: Ring only) the RS as below, then one ttnn.addcmul
-        // (beyond tt-metal). Operands in another dtype: the same (tt-metal returns wrong data there, T-7; DESIGN.md 2.75)
+        // (beyond tt-metal). Operands in another dtype: the same (tt-metal returns wrong data there, T-9; DESIGN.md 2.75)
         const bool conv = place.convert_to.has_value() && !user_out;
         const auto omc = place.mc;
         if (ring.geo.ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype()) {
