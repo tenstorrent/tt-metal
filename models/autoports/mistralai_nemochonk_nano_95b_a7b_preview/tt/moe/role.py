@@ -137,19 +137,28 @@ class MoEDecodeWeights:
         pre = ckpt.sub(block, "ffn")
         self.bias = ckpt.vec(pre + "router_biases").float()
         self.gamma = ckpt.vec(pre + "routed_expert_norm.weight").float()
-        EPC, S = L.E // TP, 24 // TP
-        self.gamma_off = EPC * 4
-        n = EPC + S * 32
-        n = (n + 15) // 16 * 16
-        rows = []
-        for c in range(TP):
-            v = torch.zeros(n)
-            v[:EPC] = self.bias[c * EPC:(c + 1) * EPC]
-            v[EPC:EPC + S * 32] = self.gamma[c * S * 32:(c + 1) * S * 32]
-            rows.append(v.reshape(1, n))
-        self.consts = ttnn.from_torch(torch.cat(rows), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
-                                      memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                                      mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+        self.mesh, self.TP = mesh, TP
+        self._consts = {}
+
+    def consts(self, R):
+        """Per-chip DRAM page of the decode constants, pre-expanded to [R,32] fp32 tiles (rows equal):
+        router bias of the chip's EPC experts (EPC/32 tiles) | routed_expert_norm gamma slice (S tiles at gamma_off(R))."""
+        if R not in self._consts:
+            TP = self.TP
+            EPC, S = L.E // TP, 24 // TP
+
+            def tiles(v):  # [n*32] -> n [R,32] tiles, element (r, c) at (c >> 4) * R * 16 + r * 16 + (c & 15)
+                t = v.reshape(-1, 2, 1, 16).expand(-1, 2, R, 16)
+                return t.reshape(-1)
+            rows = [torch.cat([tiles(self.bias[c * EPC:(c + 1) * EPC]),
+                               tiles(self.gamma[c * S * 32:(c + 1) * S * 32])]).reshape(1, -1) for c in range(TP)]
+            self._consts[R] = ttnn.from_torch(torch.cat(rows), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                              device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                              mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))
+        return self._consts[R]
+
+    def gamma_off(self, R):
+        return (L.E // self.TP) * R * 4
 
 
 def rect_dests(mesh, cores, addr, sem):
@@ -221,6 +230,7 @@ class MoEDecode:
         self.sem_x = s_x_red = prog.sem(f"{n}.x_red", [red])
         s_x = prog.sem(f"{n}.x", ebox)
         s_part = prog.sem(f"{n}.part", cc)
+        s_rlead = prog.sem(f"{n}.rlead", cc[:1])  # + 1 per router route record on the lead combine core
         s_acc_local = prog.sem(f"{n}.acc_local", [red])
         s_accout = prog.sem(f"{n}.accout", [red])
 
@@ -239,7 +249,7 @@ class MoEDecode:
         cb_a = prog.cb(f"{n}.a", ex, bf16, 2 * 2 * RT, tile=T)
         cb_y = prog.cb(f"{n}.y", ex, f32, RT * 24, tile=T)
         cb_ctl = prog.cb(f"{n}.ctl", ex, u32, 4, page=128)
-        cb_escr = prog.cb(f"{n}.escr", ex, u32, 1, page=4096)
+        cb_escr = prog.cb(f"{n}.escr", ex, u32, 1, page=8192)
         cb_out = prog.cb(f"{n}.cout", cc, f32, RT * 3, tile=T)
         cb_accout = prog.cb(f"{n}.accout", [red] + cc, f32, TP * RT * S, tile=T)
         cb_acc = prog.cb(f"{n}.acc", [red], f32, TP * RT * S, tile=T, tensor=res.t["acc"])
@@ -252,9 +262,10 @@ class MoEDecode:
         cb_rn = prog.cb(f"{n}.rn", [red], bf16, RT * S, tile=T)
         cb_go = prog.cb(f"{n}.go", [red], u32, 1, page=128)
         cb_dscr = prog.cb(f"{n}.dscr", [red], u32, 1, page=8192)
-        prog.io_tensors += [w.experts, w.consts]
+        cw = w.consts(R)
+        prog.io_tensors += [w.experts, cw]
 
-        consts = w.consts.buffer_address()
+        consts = cw.buffer_address()
         routes = res.addr("routes")
 
         # ---- ROUTER
@@ -264,14 +275,15 @@ class MoEDecode:
         def r_brisc(chip, core):
             t = self._tok(core)
             rank = chip[1]
-            d = bbox_dest(mesh, ex, routes, s_routes, core)
-            return [t, pos_addr, rank * EPC, res.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 1] + d.words()
+            lx, ly = noc_xy(mesh, cc[0])
+            return [t, pos_addr, rank * EPC, res.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 0,
+                    lx, ly, s_rlead]
 
         prog.add_role(Role(
             f"{n}.router", f"{KDIR}/moe_router_role.cpp",
             {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_cb_logit": cb_logit,
              "moe_cb_bias": cb_bias, "moe_cb_p": cb_p, "moe_cb_key": cb_key, "moe_cb_scr": cb_rscr},
-            [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias),
+            [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias), dst_full_sync=True,
             per_core={"ncrisc": r_ncrisc, "brisc": r_brisc, "trisc": lambda chip, core: [self._tok(core) // R]}))
 
         # ---- EXPERT workers
@@ -317,7 +329,10 @@ class MoEDecode:
                 dst, sem = res.addr("acc") + ((rank * RT) * S + off) * tb32, s_acc_local
             else:
                 dst, sem = cb_addr(cb_accout, ((owner * RT) * S + off) * tb32), s_accout
-            return [dst, S * tb32, rx, ry, sem]
+            lead = []
+            if k == 0:
+                lead = [B, s_rlead, routes, B * ROUTE] + bbox_dest(mesh, ex, routes, s_routes, core).words()
+            return ([B] + lead[1:] if lead else [0]) + [dst, S * tb32, rx, ry, sem]
 
         prog.add_role(Role(
             f"{n}.combine", f"{KDIR}/moe_combine_role.cpp",
@@ -374,7 +389,7 @@ class MoEDecode:
             hop = lambda c: abs(c - rank)  # noqa: E731
             ops = []
             if not fwd:
-                ops += [OP_CONST, consts, w.gamma_off]
+                ops += [OP_CONST, consts, w.gamma_off(R)]
             ops += [OP_WAIT, s_cand_red, B]
             if rng:
                 ops += send_op(cand, g["cand"], mc, rng)

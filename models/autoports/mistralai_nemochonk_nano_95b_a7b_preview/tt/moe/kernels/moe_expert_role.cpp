@@ -10,7 +10,7 @@
 //           = the expert's routing weight for token rt*R + r, 0 if not routed); at the end sends y's 3-tile column
 //           slices to the combine cores' part landing (+ their semaphore).
 //   TRISC   per expert, per row tile in the mask:  h = x W1^T (2 tiles), a = relu(16 tanh(h/16))^2 * w, rounded to
-//           1+6 bits -> cb_a (bf16);  y += a W2^T (custom_mm, packer L1 accumulation, fp32)
+//           1+6 bits (one SFPU pass, moe_sfpu.h act_w_round) -> cb_a (bf16);  y += a W2^T (custom_mm, packer L1 accumulation, fp32)
 #include "../../fused/kernels/fused_common.hpp"
 #include "expert_stage.hpp"
 
@@ -81,7 +81,7 @@ void kernel_main() {
     const uint32_t w_base = a.next();
     const uint32_t unit_off = a.next();
     const uint32_t stride = a.next();
-    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), B);
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), 1);  // lead combine core relay
     invalidate_l1_cache();
     tr.mark(0x101);
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr));
@@ -145,7 +145,7 @@ void kernel_main() {
             y[i] = 0;
         }
     }
-    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), B);
+    noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_routes)), 1);  // lead combine core relay
     invalidate_l1_cache();
     volatile tt_l1_ptr uint32_t* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routes);
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr) + 2048);
@@ -157,32 +157,56 @@ void kernel_main() {
     cb_reserve_back(cb_x, RT * K);
     cb_push_back(cb_x, RT * K);
     tr.mark(0x201);
+    // weight tiles: the cb_wt ring (2 RT pages) is zeroed once; per expert only the 3 row positions of each token
+    // are written (w or 0). Token records sorted by id once, so each expert needs one compare per token.
+    {
+        volatile tt_l1_ptr uint32_t* wt0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wt));
+        cb_reserve_back(cb_wt, 2 * RT);
+        for (uint32_t i = 0; i < 2 * RT * 1024; ++i) {
+            wt0[i] = 0;
+        }
+    }
+    volatile tt_l1_ptr uint32_t* sid = list + E_MAX;  // [B][16]: ids ascending | [B][16] matching weights after
+    uint32_t cur[B];
+    for (uint32_t t = 0; t < B; ++t) {
+        const uint32_t n = rec[t * 32 + 15];
+        volatile tt_l1_ptr uint32_t* ids = sid + t * 32;
+        for (uint32_t s = 0; s < n; ++s) {
+            const uint32_t id = rec[t * 32 + s], w = rec[t * 32 + 16 + s];
+            uint32_t j = s;
+            while (j > 0 && ids[j - 1] > id) {
+                ids[j] = ids[j - 1];
+                ids[16 + j] = ids[16 + j - 1];
+                --j;
+            }
+            ids[j] = id;
+            ids[16 + j] = w;
+        }
+        ids[n] = 0xFFFFFFFFu;
+        cur[t] = 0;
+    }
     for (uint32_t k = 0; k < nu; ++k) {
         const uint32_t e = list[k];
         cb_reserve_back(cb_wt, RT);
         cb_reserve_back(cb_ctl, 1);
         volatile tt_l1_ptr uint32_t* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wt));
-        for (uint32_t i = 0; i < RT * 1024; ++i) {
-            wt[i] = 0;
-        }
         uint32_t mask = 0;
         for (uint32_t t = 0; t < B; ++t) {
-            const uint32_t n = rec[t * 32 + 15];
-            for (uint32_t s = 0; s < n; ++s) {
-                if (rec[t * 32 + s] == e) {
-                    const uint32_t w = rec[t * 32 + 16 + s];
-                    const uint32_t rt = t / R, r = t % R;
-                    mask |= 1u << rt;
-                    // 32x32 fp32 tile: faces of 16x16, face f at f*256. The [R,32] data in DEST is either face-aligned
-                    // (face1 at rows 16..) or compact (face1 at rows R..): fill both (face0 rows r and R + r, face1
-                    // row r), R <= 8.
-                    volatile tt_l1_ptr uint32_t* tl = wt + rt * 1024;
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        tl[r * 16 + c] = w;
-                        tl[(R + r) * 16 + c] = w;
-                        tl[256 + r * 16 + c] = w;
-                    }
-                }
+            volatile tt_l1_ptr uint32_t* ids = sid + t * 32;
+            uint32_t w = 0;
+            if (ids[cur[t]] == e) {
+                w = ids[16 + cur[t]];
+                ++cur[t];
+                mask |= 1u << (t / R);
+            }
+            // 32x32 fp32 tile: faces of 16x16, face f at f*256. The [R,32] data in DEST is either face-aligned
+            // (face1 at rows 16..) or compact (face1 at rows R..): fill both (face0 rows r and R + r, face1 row r).
+            const uint32_t r = t % R;
+            volatile tt_l1_ptr uint32_t* tl = wt + (t / R) * 1024;
+            for (uint32_t c = 0; c < 16; ++c) {
+                tl[r * 16 + c] = w;
+                tl[(R + r) * 16 + c] = w;
+                tl[256 + r * 16 + c] = w;
             }
         }
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl))[0] = mask;
@@ -250,15 +274,7 @@ void kernel_main() {
             copy_tile(cb_wt, rt, U);
             MATH(SFPU_UNARY_INIT(softcap));
             for (uint32_t u = 0; u < U; ++u) {
-                MATH(moe_sfpu::act_tile(u));
-            }
-            mul_binary_tile_init();
-            for (uint32_t u = 0; u < U; ++u) {
-                mul_binary_tile(u, U, u);
-            }
-            MATH(moe_sfpu::init());
-            for (uint32_t u = 0; u < U; ++u) {
-                MATH(moe_sfpu::round_tile(u));
+                MATH(moe_sfpu::act_w_round(u, U));
             }
             tile_regs_commit();
             tile_regs_wait();

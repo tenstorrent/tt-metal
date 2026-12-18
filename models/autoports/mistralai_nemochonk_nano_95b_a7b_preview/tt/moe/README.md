@@ -218,20 +218,25 @@ weights, which isolates the arithmetic; "fp32 routing" includes tokens whose top
 (The 0.6% of tokens whose 10th/11th expert swap against fp32 are near-ties in the router; the shared expert at
 HiFi4 has gain 1.0016, rel 6.7e-3 with bfp8 weights, 4.9e-3 with bf16 weights.)
 
-Time per MoE layer (host, synced per stage; ms):
+Time per MoE layer (host, synced per stage; ms; moe_prefill9, commit b96091f1b09):
 
 | stage | T=128 | T=1024 | T=8192 |
 |---|---|---|---|
-| latent_x (down, split + all-gather) | 0.12 | 0.17 | 0.58 |
-| router_logits (gate, split + all-gather) | 0.11 | 0.16 | 0.53 |
-| router_topk_bucket | 0.54 | 0.65 | 1.78 |
-| experts | 3.11 | 3.86 | 7.26 |
-| slot_sum | 0.16 | 0.27 | 0.87 |
-| all_reduce_latent | 0.08 | 0.15 | 0.49 |
-| norm_up | 0.11 | 0.16 | 0.66 |
-| shared (HiFi4) | 0.21 | 0.51 | 3.29 |
-| add | 0.05 | 0.09 | 0.42 |
-| moe_prefill end to end (unsynced) | 3.71 | 5.06 | 13.93 |
+| latent_x (down, split + all-gather) | 0.14 | 0.19 | 0.56 |
+| router_logits (gate, split + all-gather) | 0.12 | 0.16 | 0.50 |
+| router_topk_bucket (rows split over cores, top-k split over both DM cores) | 0.32 | 0.51 | 1.28 |
+| experts (touched experts balanced over the cores) | 3.29 | 4.00 | 7.36 |
+| slot_sum | 0.22 | 0.28 | 0.93 |
+| all_reduce_latent | 0.10 | 0.15 | 0.50 |
+| norm_up | 0.14 | 0.16 | 0.57 |
+| shared (HiFi4, packer L1 accumulation) | 0.27 | 0.33 | 1.73 |
+| add | 0.05 | 0.09 | 0.41 |
+| moe_prefill end to end (unsynced) | 3.44 | 4.74 | 11.87 |
+
+History at T=8192: 13.93 ms (first v2) -> 13.47 (router rows split + balanced experts: router 1.78 -> 1.31 ms) ->
+11.87 (packer L1 accumulation in the gate / latent / up / shared linears: shared 3.29 -> 1.73 ms, same accuracy:
+rel 6.73e-3, gain 1.0016 either way). Tried and rejected: experts at LoFi (routed rel 1.06e-2 instead of 5.3e-3, no
+speedup: 3.07 / 7.25 ms); shared expert with bf16 DEST accumulation (rel 2.2e-2, gain 1.006, no speedup).
 
 Floors per chip: routed expert weights of the touched experts (379 / 480 / 503 of 512) at 512 GB/s = 1.24 / 1.57 /
 1.64 ms; FPU at T=8192 (HiFi2 experts 258 GFLOP + HiFi4 shared 103 GFLOP) ~1.6 ms. Before the slot-sum kernel the

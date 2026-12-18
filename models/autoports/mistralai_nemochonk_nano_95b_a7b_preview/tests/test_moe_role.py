@@ -206,6 +206,14 @@ def main():
             print(f"RES B={B} rn vs fp64 golden (device inputs, device routing): {stats(rn_d[act], rn_g[act])}; "
                   f"vs fp32 path: {stats(rn_d[act], rn32[act])}; inactive rows max |rn| "
                   f"{rn_d[~active].abs().max().item() if (~active).any() else 0.0:.3e}", flush=True)
+            # pre-norm latent: the red core's acc landing (TP source partials of this chip's slice)
+            accs = []
+            for c, b in enumerate(res.read("acc", red)):
+                nb = RT * S * res.tb32
+                accs.append(sum(from_rtiles(b[q * nb:(q + 1) * nb].contiguous(), B, S * 32, R, RT, torch.float32)
+                                for q in range(TP)))
+            acc_d = torch.cat(accs, dim=1)
+            print(f"RES B={B} routed latent acc (pre-norm) vs fp64 golden: {stats(acc_d[act], acc[act])}", flush=True)
             # ---- timing
             tr = prog.read_trace()
             for chip, cores in tr.items():
@@ -242,7 +250,7 @@ def main():
                         print("  expert0 ncrisc", last(moe.expert_cores[0], "ncrisc"), "brisc",
                               last(moe.expert_cores[0], "brisc"), "trisc", last(moe.expert_cores[0], "trisc0"),
                               flush=True)
-                        print("  combine0 brisc", last(ccores[0], "brisc"), flush=True)
+                        print("  combine0 ncrisc", last(ccores[0], "ncrisc"), "trisc", last(ccores[0], "trisc0"), "brisc", last(ccores[0], "brisc"), flush=True)
                         print("  red ncrisc", last(red, "ncrisc"), flush=True)
                         print("  red brisc", last(red, "brisc"), "trisc", last(red, "trisc0"), flush=True)
             ttnn.synchronize_device(mesh)

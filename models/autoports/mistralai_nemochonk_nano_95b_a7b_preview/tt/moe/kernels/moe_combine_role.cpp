@@ -11,6 +11,9 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack.h"
+#ifdef TRISC_MATH
+#include "moe_sfpu.h"
+#endif
 #endif
 
 namespace {
@@ -36,21 +39,20 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_part, cb_part, cb_out);
     cb_wait_front(cb_part, NW * RT * 3);
     cb_reserve_back(cb_out, RT * 3);
-    // full-sync DEST (8 fp32 tiles): accumulator in 0, up to 7 partials per round in 1..7 (few inits)
+    // full-sync DEST (8 fp32 tiles): partials copied into 0..7 (0 = running sum), one SFPU sum pass per round
     for (uint32_t i = 0; i < RT * 3; ++i) {  // i = rt * 3 + j
         tile_regs_acquire();
-        copy_init(cb_part);
-        copy_tile(cb_part, i, 0);
-        for (uint32_t w0 = 1; w0 < NW; w0 += 7) {
-            const uint32_t nw = NW - w0 < 7 ? NW - w0 : 7;
+        uint32_t w = 0;
+        while (w < NW) {
+            const uint32_t first = w == 0 ? 0 : 1;
+            const uint32_t nw = NW - w < 8 - first ? NW - w : 8 - first;
             copy_init(cb_part);
             for (uint32_t q = 0; q < nw; ++q) {
-                copy_tile(cb_part, (w0 + q) * RT * 3 + i, 1 + q);
+                copy_tile(cb_part, (w + q) * RT * 3 + i, first + q);
             }
-            add_binary_tile_init();
-            for (uint32_t q = 0; q < nw; ++q) {
-                add_binary_tile(0, 1 + q, 0);
-            }
+            MATH(moe_sfpu::init());
+            MATH(moe_sfpu::sum(0, first + nw));
+            w += nw;
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -61,6 +63,19 @@ void kernel_main() {
     tr.mark(0x301);
 #elif defined(COMPILE_FOR_BRISC)
     ncf::ArgCursor a{0, false};
+    const uint32_t lead = a.next();  // combine core 0 relays the routers' route records to the experts (1 multicast)
+    if (lead) {
+        const uint32_t s_rlead = a.next();
+        const uint32_t routes = a.next();
+        const uint32_t nbytes = a.next();
+        ncf::Dest d;
+        d.load(a);
+        noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_rlead)), lead);
+        tr.mark(0x200);
+        d.write(routes, 0, nbytes);
+        d.signal();
+        tr.mark(0x202);
+    }
     const uint32_t dst = ncf::resolve_addr(a.next());  // first tile of row tile 0 on the red core
     const uint32_t rstride = a.next();                 // bytes between row tiles there
     const uint32_t red_x = a.next();

@@ -10,7 +10,8 @@
 //   DEST  src rows row_bytes n [Dest] x n        NoC write of `rows` rows (row r at src + r*row_bytes, to Dest offset
 //                              r*row_stride, rows filtered by the Dest's rt mask), then the Dest's semaphore
 //   PUSH  cb n / WAITCB cb n   CB push (tensor-backed landings) / wait front
-//   CONST dram off             (NCRISC) gamma slice [S*32] fp32 at consts+off -> cb_gamma; J (ones) -> cb_j
+//   CONST dram off             (NCRISC) gamma tiles (S x [R,32] fp32, host-expanded) at consts+off -> cb_gamma;
+//                              J (ones) -> cb_j
 // Per-core arg header: index of the fabric connection args (0 = none), red x, red y.
 //
 // TRISC (named CBs): s = sum over source chips of the acc landing [TP][RT][S] (fp32); sq = round(s^2) (1+6 bits:
@@ -35,7 +36,6 @@
 #include "api/compute/experimental/custom_mm.h"
 #ifdef TRISC_MATH
 #include "moe_sfpu.h"
-#include "../../fused/kernels/sfpu_hub.h"
 #endif
 #endif
 
@@ -127,9 +127,9 @@ FORCE_INLINE void run_ops(ncf::ArgCursor& a, ncf::Tracer& tr, uint32_t rx, uint3
         } else if (op == OP_CONST) {
             const uint32_t dram = a.next();
             const uint32_t off = a.next();
-            const uint32_t scr = get_write_ptr(cb_scr);
-            // the page is read whole from its start (64 B aligned DRAM reads), gamma at + off
-            noc_async_read(get_noc_addr_from_bank_id<true>(0, dram), scr, off + S * 32 * 4);
+            // gamma: S [R,32] fp32 tiles, pre-expanded on the host (consts page at + off)
+            cb_reserve_back(cb_gamma, S);
+            noc_async_read(get_noc_addr_from_bank_id<true>(0, dram) + off, get_write_ptr(cb_gamma), S * R * 128);
             cb_reserve_back(cb_j, 1);
             volatile tt_l1_ptr uint32_t* j = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_j));
             for (uint32_t i = 0; i < 512; ++i) {
@@ -137,17 +137,6 @@ FORCE_INLINE void run_ops(ncf::ArgCursor& a, ncf::Tracer& tr, uint32_t rx, uint3
             }
             cb_push_back(cb_j, 1);
             noc_async_read_barrier();
-            volatile tt_l1_ptr uint32_t* g = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr + off);
-            cb_reserve_back(cb_gamma, S);
-            volatile tt_l1_ptr uint32_t* gt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_gamma));
-            for (uint32_t t = 0; t < S; ++t) {
-                for (uint32_t c = 0; c < 32; ++c) {
-                    const uint32_t v = g[t * 32 + c];
-                    for (uint32_t r = 0; r < R; ++r) {
-                        gt[t * R * 32 + (c >> 4) * R * 16 + r * 16 + (c & 15)] = v;
-                    }
-                }
-            }
             cb_push_back(cb_gamma, S);
         }
     }
@@ -188,21 +177,15 @@ void kernel_main() {
     tr.mark(0x301);
     cb_reserve_back(cb_s, NS);
     cb_reserve_back(cb_sq, NS);
-    // full-sync DEST: tile i of the TP sources in 0..TP-1, summed into 0; round(s^2) in 7
+    // full-sync DEST: tile i of the TP sources in 0..TP-1 -> s in 0, round(s^2) in 7 (one SFPU pass)
     for (uint32_t i = 0; i < NS; ++i) {
         tile_regs_acquire();
         copy_init(cb_acc);
         for (uint32_t q = 0; q < TP; ++q) {
             copy_tile(cb_acc, q * NS + i, q);
         }
-        if constexpr (TP > 1) {
-            add_binary_tile_init();
-            for (uint32_t q = 1; q < TP; ++q) {
-                add_binary_tile(0, q, 0);
-            }
-        }
         MATH(moe_sfpu::init());
-        MATH(moe_sfpu::sq_round_tile(0, 7));
+        MATH(moe_sfpu::sum_sq(0, TP, 7));
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_s);
@@ -245,14 +228,8 @@ void kernel_main() {
         for (uint32_t q = 0; q < TP; ++q) {
             copy_tile(cb_stats, q * RT + rt, q);
         }
-        if constexpr (TP > 1) {
-            add_binary_tile_init();
-            for (uint32_t q = 1; q < TP; ++q) {
-                add_binary_tile(0, q, 0);
-            }
-        }
-        MATH(ncf_sfpu::rms_init());
-        MATH(ncf_sfpu::rms(inv_n, eps));
+        MATH(moe_sfpu::rms_init());
+        MATH(moe_sfpu::sum_rms(0, TP, inv_n, eps));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(0, cb_rs, rt);
@@ -279,7 +256,7 @@ void kernel_main() {
                 copy_tile(cb_gamma, j0 + q, 4 + q);
             }
             MATH(moe_sfpu::init());
-            MATH(moe_sfpu::norm3_tile(0));
+            MATH(moe_sfpu::norm3(0));
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t q = 0; q < 3; ++q) {

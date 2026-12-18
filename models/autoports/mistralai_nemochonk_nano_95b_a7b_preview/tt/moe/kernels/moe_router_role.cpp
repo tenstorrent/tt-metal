@@ -17,6 +17,9 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#ifdef TRISC_MATH
+#include "moe_sfpu.h"
+#endif
 #endif
 
 namespace {
@@ -35,8 +38,6 @@ constexpr uint32_t ROUTE_BYTES = 128;
 }  // namespace
 
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
-// element (r, c) of an [R,32] fp32 tile: two faces of R x 16
-FORCE_INLINE uint32_t tix(uint32_t r, uint32_t c) { return (c >> 4) * R * 16 + r * 16 + (c & 15); }
 #endif
 
 void kernel_main() {
@@ -48,21 +49,10 @@ void kernel_main() {
     const uint32_t s_logit = a.next();
     const uint32_t n_logit = a.next();
     const uint32_t consts = a.next();  // DRAM, one page: bias[EPC] fp32 | gamma ...
-    // bias -> LT tiles
+    // bias: LT [R,32] fp32 tiles, pre-expanded on the host (consts page start)
     cb_reserve_back(cb_bias, LT);
-    const uint32_t scr = get_write_ptr(cb_scr) + 1024;
-    noc_async_read(get_noc_addr_from_bank_id<true>(0, consts), scr, LT * 32 * 4);
+    noc_async_read(get_noc_addr_from_bank_id<true>(0, consts), get_write_ptr(cb_bias), LT * R * 128);
     noc_async_read_barrier();
-    volatile tt_l1_ptr uint32_t* bsrc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
-    volatile tt_l1_ptr uint32_t* bt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_bias));
-    for (uint32_t j = 0; j < LT; ++j) {
-        for (uint32_t c = 0; c < 32; ++c) {
-            const uint32_t v = bsrc[j * 32 + c];
-            for (uint32_t r = 0; r < R; ++r) {
-                bt[j * R * 32 + tix(r, c)] = v;
-            }
-        }
-    }
     cb_push_back(cb_bias, LT);
     tr.mark(0x101);
     noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_logit)), n_logit);
@@ -77,20 +67,32 @@ void kernel_main() {
     tr.mark(0x301);
     cb_reserve_back(cb_p, LT);
     cb_reserve_back(cb_key, LT);
-    for (uint32_t j = 0; j < LT; ++j) {
+    // full-sync DEST: up to 4 logit tiles in 0..3, their bias tiles in 4..7 -> p in 0..3, key = p + bias in 4..7
+    for (uint32_t j0 = 0; j0 < LT; j0 += 4) {
+        const uint32_t nj = LT - j0 < 4 ? LT - j0 : 4;
         tile_regs_acquire();
         copy_init(cb_logit);
-        copy_tile(cb_logit, rt * LT + j, 0);
-        sigmoid_tile_init<false>();
-        sigmoid_tile<VectorMode::RC, false>(0);
+        for (uint32_t q = 0; q < nj; ++q) {
+            copy_tile(cb_logit, rt * LT + j0 + q, q);
+        }
         copy_init(cb_bias);
-        copy_tile(cb_bias, j, 1);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 1);
+        for (uint32_t q = 0; q < nj; ++q) {
+            copy_tile(cb_bias, j0 + q, 4 + q);
+        }
+        sigmoid_tile_init<false>();
+        for (uint32_t q = 0; q < nj; ++q) {
+            sigmoid_tile<VectorMode::R, false>(q);
+        }
+        MATH(moe_sfpu::init());
+        for (uint32_t q = 0; q < nj; ++q) {
+            MATH(moe_sfpu::add_to(q, 4 + q));
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile<true>(0, cb_p, j);
-        pack_tile<true>(1, cb_key, j);
+        for (uint32_t q = 0; q < nj; ++q) {
+            pack_tile<true>(q, cb_p, j0 + q);
+            pack_tile<true>(4 + q, cb_key, j0 + q);
+        }
         tile_regs_release();
     }
     cb_push_back(cb_p, LT);
@@ -197,12 +199,15 @@ void kernel_main() {
         route[15] = tk.cnt;
     }
     tr.mark(0x204);
-    for (uint32_t d = 0; d < ndest; ++d) {
-        ncf::Dest dst;
-        dst.load(a);
-        dst.write(scr + 256, t * ROUTE_BYTES, ROUTE_BYTES);
-        dst.signal();
+    // route record -> the lead combine core's routes landing slot t (it multicasts all B records once)
+    {
+        const uint32_t lx = a.next(), ly = a.next(), s_rlead = a.next();
+        noc_async_write(scr + 256, get_noc_addr(lx, ly, routes + t * ROUTE_BYTES), ROUTE_BYTES);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(lx, ly, ncf::resolve_sem(s_rlead)), 1);
+        noc_async_atomic_barrier();
     }
+    (void)ndest;
     (void)routes;
     tr.mark(0x205);
 #endif
