@@ -49,16 +49,16 @@ struct L1sChoice {
     uint32_t P = 1, cs = 1, ks = 1;
     BandsVariant variant;
     std::optional<uint32_t> s_force;   // plan="gather:S=n": activation senders per band
-    std::optional<PlanC> interleaved;  // the native 2D plan (native2d); empty when no native plan fits
+    std::optional<PlanC> interleaved;  // the native 2D plan (native2d), or the conversion route's interleaved plan
     // NAT: interleaved is a 2D plan run on the sharded tensors as they are (the tt in0 sender's / the writers'
-    // TensorAccessor address the shards): no conversion. NAT7 (R8, DESIGN.md): the conversion route is gone; gather
-    // false and native2d false = no native plan fits (the call is refused with its L1 room)
+    // TensorAccessor address the shards): no conversion. false: the conversion route, NAT7 (R8, DESIGN.md) the last
+    // resort only (no native plan fits, or plan "1D" / "ROWS"); its price includes the copies (conversion_us)
     bool native2d = false;
 };
 // force: the call's plan when it is not a "gather" plan (nullopt: priced); ov: a gather plan's overrides
 // ("gather:P=..,cs=..,ks=..,S=.."; empty for a plain "gather" or none); gather_asked: a "gather" plan was given.
 // FIX-2: unforced (no plan, no gather) above BANDS_MAX_M, GATHER is not priced (the native 2D plan runs). NAT7: force
-// "1D" / "ROWS" throws std::invalid_argument (those programs read / write interleaved tensors only)
+// "1D" / "ROWS" (interleaved-only programs) takes the conversion route
 L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
     bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force = std::nullopt,

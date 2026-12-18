@@ -109,21 +109,40 @@ L1sChoice l1s_choice(
         }
         return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
     };
+    // NAT7 (R8): the conversion route, the last resort where no native plan fits (and plan "1D" / "ROWS"): the
+    // interleaved plan on an L1 (or DRAM) copy of the input, the output converted back; priced with the copies
+    auto route = [&]() -> std::optional<PlanC> {
+        try {
+            Force fr = std::monostate{};
+            if (force.has_value() && (*force == "1D" || *force == "ROWS" || *force == "2D")) {
+                fr = *force;
+            }
+            auto pi = pl.plan(M, th, fr, in_sharded || in_l1, out_sharded || out_l1).first;
+            const uint32_t out_N = hw::is_pair(epi.act) ? w.n_half : w.N;
+            const double ib = double(hw::dt_tile_bytes(epi.idt, 32)) / 1024.0, ob = double(hw::dt_tile_bytes(epi.odt, 32)) / 1024.0;
+            pi.t_us += conversion_us(in_sharded ? double(uint64_t(M) * w.K) * ib : 0.0,
+                                     out_sharded ? double(uint64_t(M) * out_N) * ob : 0.0);
+            return pi;
+        } catch (const std::invalid_argument&) {
+            return std::nullopt;
+        }
+    };
     if (force_2d) {
         if (auto pn = native2d()) {
             out.interleaved = pn;
             out.native2d = true;
+        } else {
+            out.interleaved = route();  // NAT7 (R8 iv): no 2D plan on the shards fits: the route's 2D
         }
-        return out;  // NAT7 (R8 iv): no 2D plan fits: none (launch refuses; no conversion route)
+        return out;
     }
     Force f = std::string("BANDS");  // _l1s.matmul: w.plan(M, force=plan if plan is not None else "BANDS")
     if (force.has_value()) {
-        // NAT7 (R8 iv): ROWS / 1D read and write interleaved tensors only: an L1-sharded call runs GATHER (a BANDS
-        // plan reading the shards) or the 2D program on the shards; the earlier conversion route for them is gone
+        // NAT7 (R8 iv): ROWS / 1D read and write interleaved tensors only: served through the conversion route
+        // (coordinator 2026-12-18: no refusal), priced
         if (*force == "1D" || *force == "ROWS") {
-            throw std::invalid_argument("plan '" + *force +
-                                        "' reads and writes interleaved tensors only; an L1-sharded input or output "
-                                        "runs 'gather' (or a BANDS plan string) or '2D' on the shards as they are");
+            out.interleaved = route();
+            return out;
         }
         f = std::all_of(force->begin(), force->end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
                     !force->empty()
@@ -142,8 +161,7 @@ L1sChoice l1s_choice(
         }
     }
     // NAT: the native 2D plan against GATHER (above one row tile, for a weight read tile by tile at any M); NAT7 (R8):
-    // also wherever GATHER does not fit (M <= 32 included). No conversion route: where neither fits, none (launch
-    // refuses the call with the L1 room it was planned in)
+    // also wherever GATHER does not fit (M <= 32 included). The conversion route only where neither fits
     if (!force.has_value() && ov.empty() && (M > 32 || tiles_only || !p)) {
         if (auto pn = native2d()) {
             if (epi.bias && hw::is_pair(epi.act)) {  // NAT: the 2D plan adds a bias after the call only with SwiGLU
@@ -157,7 +175,8 @@ L1sChoice l1s_choice(
         }
     }
     if (!p || p->mode != "BANDS") {
-        out.gather = false;  // NAT7: no native plan fits (interleaved empty, native2d false)
+        out.gather = false;  // NAT7: no native plan fits: the route (last resort; empty: nothing fits at all)
+        out.interleaved = route();
         return out;
     }
     out.gather = true;

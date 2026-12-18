@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 """NAT7 (DESIGN.md "L1-sharded calls without a conversion route; transpose_a on sharded and batched inputs"):
-- R8: an L1-sharded input / output is always read / written in place (GATHER or the 2D program on the shards); no
-  call records a "route:" conversion, plan="1D" / "ROWS" on sharded io are refused (ValueError);
+- R8: an L1-sharded input / output is read / written in place (GATHER or the 2D program on the shards) wherever a
+  native plan fits (no "route:" conversion); plan="1D" / "ROWS" on sharded io run through the conversion route;
 - R5: transpose_a with an L1-sharded [K, M] input, a sharded output, or a batched weight's batched input is read in
   place (no ttnn.transpose before the call), PCC vs torch."""
 import math
@@ -82,15 +82,18 @@ def test_nat7_sharded_no_route(device, M, inp, out):
 
 
 @pytest.mark.parametrize("plan", ["1D", "ROWS"])
-def test_nat7_forced_interleaved_plan_refused(device, plan):
-    """R8 (iv): the interleaved-only programs are refused for sharded io (they used to run on converted copies)"""
+def test_nat7_forced_interleaved_plan_routed(device, plan):
+    """R8 (iv): the interleaved-only programs forced on sharded io run through the conversion route (recorded)"""
     K, N, M = 2048, 2048, 512
     torch.manual_seed(0)
-    w = amm.prepare_weight(device, torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
-    a = ttnn.from_torch(torch.randn(1, 1, M, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
                         memory_config=in_mc(device, "ws8", M, K))
-    with pytest.raises(ValueError, match="interleaved tensors only"):
-        amm.matmul(a, w, memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, plan=plan)
+    y = amm.matmul(a, w, memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, plan=plan)
+    assert any(s.startswith("route:") for s in w.last_info["io"]), w.last_info["io"]
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
 
 
 @pytest.mark.parametrize("plan", ["2D", "gather"])

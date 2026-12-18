@@ -475,14 +475,59 @@ Tensor launch(
             return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
                                  out, arg_tables, bias, tra);
         }
-        // NAT7 (R8, DESIGN.md): no conversion route. Neither GATHER nor the 2D program on the shards fits the L1 room
-        // the call was planned in (the caller's L1 tensors take the rest), or a forced plan has none
-        throw std::invalid_argument(
-            "automatmul: no plan reads this L1-sharded call in place" +
-            (force ? " under plan '" + *force + "'" : std::string()) + " in the L1 room left (" +
-            (e.cb_room ? std::to_string(*e.cb_room / 1024) + " KB" : std::string("full")) +
-            " of circular buffers per core); free L1 (or pass the input interleaved) and call again" +
-            (force ? ", or pass plan=None" : std::string()));
+        // NAT7 (R8, coordinator 2026-12-18: no new refusals): the conversion route, the last resort only where no native
+        // plan fits yet (DESIGN.md NAT7 lists those cases as open) and for plan="1D" / "ROWS": the input converted to
+        // interleaved, the interleaved plan, the output converted back. Priced (l1s_choice: + conversion_us), in io
+        Tensor ai = a;
+        if (sharded(a.memory_config())) {
+            try {
+                ai = ttnn::to_memory_config(a, ttnn::L1_MEMORY_CONFIG);
+            } catch (const std::exception&) {  // the shards leave no room for an L1 copy (1 MB per core): via DRAM
+                ai = ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG);
+            }
+        }
+        Tensor yi = matmul(ai, w, layout, activation, odt,
+                           sharded(omc) ? std::optional(ttnn::L1_MEMORY_CONFIG) : std::optional(omc), std::nullopt,
+                           force && (*force == "2D" || *force == "1D" || *force == "ROWS") ? force : std::nullopt,
+                           kernel_dir, arg_tables, std::nullopt, tra);
+        const bool ai_l1 = ai.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
+        if (sharded(a.memory_config())) {
+            ai.deallocate(true);
+        }
+        {  // the conversion route's copies, for last_info()["io"] (the inner call recorded itself as the last call)
+            auto& cache = cache_of(*layout);
+            std::lock_guard<std::mutex> lock(cache.mu);
+            if (cache.last) {
+                if (sharded(a.memory_config())) {
+                    cache.last->io.push_back("route: in0 sharded -> " +
+                                             std::string(ai_l1 ? "L1" : "DRAM") +
+                                             " interleaved (to_memory_config; the planner's conversion route)");
+                }
+                if (sharded(omc)) {
+                    cache.last->io.push_back("route: out L1 interleaved -> sharded (to_memory_config)");
+                }
+            }
+        }
+        if (sharded(omc)) {
+            const uint32_t Mt = (a.logical_shape()[-2] + th - 1) / th;
+            const uint32_t out_Nt = prim::hw::is_pair(prim::hw::act_key(activation)) ? layout->Nt / 2 : layout->Nt;
+            const auto mc = prim::l1s::default_out_mc(a_mc_for_out(a, tra), omc, layout->Kt, out_Nt, Mt, th, layout->gx,
+                                                      layout->gy);
+            Tensor y = ttnn::to_memory_config(yi, mc);
+            yi.deallocate(true);
+            if (output.has_value()) {  // a preallocated output: one more copy
+                ttnn::copy(y, *output);
+                y.deallocate(true);
+                return *output;
+            }
+            return y;
+        }
+        if (output.has_value()) {
+            ttnn::copy(yi, *output);
+            yi.deallocate(true);
+            return *output;
+        }
+        return yi;
     }
     const auto& p = e.call.plan;
     if (p.mode == "BANDS") {
@@ -936,7 +981,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         bands(bands_cfg(c.P, c.cs, c.ks, L->th, c.variant));
         return ci;
     }
-    if (e.l1s) {  // the native 2D plan (NAT; NAT7: no converted fallback any more)
+    if (e.l1s) {  // the native 2D plan (NAT), or the converted last resort (whose inner call records itself)
         ci.mode = e.l1s_choice.interleaved ? e.l1s_choice.interleaved->mode : "2D";
         if (e.l1s_choice.native2d && e.l1s_choice.interleaved) {
             ci.t_us = e.l1s_choice.interleaved->t_us;
