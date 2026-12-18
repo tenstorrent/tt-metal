@@ -74,7 +74,7 @@ parameters = {
         + gen_shapes([1, 1, 32, 8192], [1, 1, 64, 65536], [1, 1, 32, 8192], 6)
         # Routed-envelope ceiling is 2^19: the value-recovery gather parks a
         # full W * 2 B input row-stick in L1, so wider rows fall back to the
-        # stock single-core factory (seconds-to-minutes per vector here).
+        # stock H-split factory (seconds-to-minutes per vector here).
         + gen_shapes([1, 1, 4, 262144], [1, 1, 8, 524288], [1, 1, 4, 262144], 4),
         "dim": [-1],
         "largest": [True],
@@ -129,7 +129,7 @@ def invalidate_vector(test_vector) -> Tuple[bool, Optional[str]]:
         # schedules every regular module on the wormhole-n150 lane
         # (compute_sweep_matrix.py: compute_standard_matrix) and has no
         # Blackhole lane, so these vectors are pre-staged as INVALID: on WH
-        # the stock single-core factory takes seconds-to-minutes per vector
+        # the stock H-split factory takes seconds-to-minutes per vector
         # (recorded as hangs, triggering device resets). Routed-path CI
         # coverage lives in tests/ttnn/unit_tests/operations/reduce/
         # test_topk.py (Blackhole-gated). Flip this to arch-conditional
@@ -171,7 +171,7 @@ def run(
     if k > 64:
         # The large_k suite exists to cover the Blackhole routed path
         # (ttnn.experimental.topk_large_indices). Elsewhere these vectors land
-        # on the stock linear single-core factory (seconds-to-minutes per
+        # on the stock linear H-split factory (seconds-to-minutes per
         # vector against the 30s timeout, recorded as hangs). Generation-time
         # invalidation cannot see the target arch (the generator is offline),
         # so fail fast here instead.
