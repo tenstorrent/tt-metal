@@ -828,3 +828,11 @@ A CPU test used all 512 short positions on all 40 attention layers. In the new t
 ### 16:41 UTC, pacing protected B1 outputs
 
 1797611822 at 56f443107c, L2/70 matched all eight snapshots and took 75.320/76.281 µs. The W1 completion marks arrived at 47.45–48.66 µs and TP by 66.86 µs. Pacing W2 thus saves ~2 µs vs 1797610659, or 0.064 ms per step over 31 mixed layers. Against 1797587870 BF16 at 78.75 µs to TP, the indicated combined saving is ~0.37 ms. Expose --pace-output in tt.gdp.precision for measurement with protected BF16 value stripes. Keep B16 pacing under the separate schedule hook. Estimate 0.02 h.
+
+### 16:43 UTC, B1 TP reduction and retained MoE gains
+
+1797612117 at 6f232d3d6d matched all eight B1 GDP snapshots at L0/70. Mode 4 completed in 85.425/86.136 µs and TP receipt to residual measured 4.710/4.716 µs vs 6.148 on 1797587870. Across 44 dense and attention layers the gain could reach 63 µs. Expose the same gain step on B1 MoE mode 5 after the existing full-sync early sum and routed combine. At a similar saving per layer this could save another 40 µs across 28 expert layers.
+
+Mode 6 for non-MoE also combines the four rank inputs on each tile in one SFPU pass, keeping (rank0 + rank1) + (rank2 + rank3). Over three tiles, removing six pass setups at 75 cycles each and two redundant stores per vector (192 in total) could save another ~0.48 µs per layer or ~21 µs per step. No additional L1 for either mode. Estimate 0.07 h. Compare all compact bytes on GDP, and original ids, mixtures and residuals against mode 3 on expert layers.
+
+The CPU check reproduced 132,120,576 post-FFN elements across 28 saved expert layers with the new gain and pack order. A second guard preserved 3,145,728 FP32 sums from synthetic BF16 rank outputs, including nine cases sensitive to serial addition instead of the pairwise tree.

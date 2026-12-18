@@ -7,11 +7,15 @@
 #define NEMO_RESIDUAL_DST
 #endif
 
-#if defined(MOE) && defined(NEMO_RETAIN) && NEMO_RETAIN == 3
+#if defined(MOE) && defined(NEMO_RETAIN) && (NEMO_RETAIN == 3 || NEMO_RETAIN == 5)
 #define NEMO_EARLY_REDUCTION
 #endif
 
-#if defined(NEMO_RETAIN) && NEMO_RETAIN == 4
+#if defined(NEMO_RETAIN) && NEMO_RETAIN == 6
+#include "four_sum.hpp"
+#endif
+
+#if defined(NEMO_RETAIN) && NEMO_RETAIN >= 4
 #define NEMO_RESIDUAL_GAINS
 #ifdef TRISC_MATH
 inline void residual_gains(uint32_t a, uint32_t b, uint32_t c) {
@@ -206,10 +210,14 @@ void kernel_main() {
         for (uint32_t r = 0; r < slots; ++r) {
             copy_tile(cb_recv, r * stride + t, r);
         }
+#if defined(NEMO_RETAIN) && NEMO_RETAIN == 6
+        four_sum();
+#else
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
         add_binary_tile(2, 3, 2);
         add_binary_tile(0, 2, 0);
+#endif
 #ifdef MOE
         copy_init(14);
         copy_tile(14, t, 1);

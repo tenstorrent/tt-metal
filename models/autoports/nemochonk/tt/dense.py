@@ -85,8 +85,8 @@ class Wide:
             exact.append(18)
         config = compute_config(exact)
         # Mode 2 holds the sum, three scaled copies, and three residuals.
-        # Mode 3 holds three partial reductions and three scratch tiles.
-        config.dst_full_sync_en = retain in (2, 3)
+        # Modes 3 and 5 hold three partial reductions and three scratch tiles.
+        config.dst_full_sync_en = retain in (2, 3, 5)
         return config
 
     def formats(self, res, out):

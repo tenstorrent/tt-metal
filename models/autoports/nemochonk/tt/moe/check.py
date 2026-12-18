@@ -135,7 +135,7 @@ def main():
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
-    p.add_argument("--retain", type=int, nargs="+", choices=(0, 1, 2, 3), default=[None])
+    p.add_argument("--retain", type=int, nargs="+", choices=(0, 1, 2, 3, 5), default=[None])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     a = p.parse_args()

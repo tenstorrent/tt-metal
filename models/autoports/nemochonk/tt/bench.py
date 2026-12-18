@@ -396,7 +396,7 @@ def main():
         ),
         help="Override DSA query ownership",
     )
-    p.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4), help="B1 residual update schedule")
+    p.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4, 6), help="B1 residual update schedule")
     p.add_argument("--defer-w2", action="store_true", help="Delay B1 GDP W2 reads until W1 completes per bank")
     p.add_argument("--gdp-readout", type=int, choices=range(4), help="B1 compact readout mode")
     p.add_argument("--batch-readout", type=int, choices=range(4), help="Batched compact readout mode")

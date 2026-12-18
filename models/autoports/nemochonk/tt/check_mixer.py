@@ -40,7 +40,7 @@ def main():
     parser.add_argument("--readers", type=int, default=4)
     parser.add_argument("--depth", type=int, default=4)
     parser.add_argument("--wide-fp32", action="store_true")
-    parser.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4), default=0)
+    parser.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4, 6), default=0)
     parser.add_argument("--defer-w2", action="store_true")
     parser.add_argument("--gdp-readout", type=int, choices=range(4), default=0)
     parser.add_argument("--compact", action="store_true")
