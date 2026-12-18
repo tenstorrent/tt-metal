@@ -266,22 +266,27 @@ def _taps(runtime, caches, monkeypatch):
     return saved
 
 
+def _step(mesh, rt, caches, sink, slot: int, start: int, ids: list[int]) -> None:
+    end = start + len(ids)
+    data = ids + [0] * (CHUNK - len(ids))
+    sink.layers.clear()
+    rt.prefill_chunk(
+        rt.make_chunk_input(rotate_chunk_tokens(data, start, mesh.shape[0])),
+        caches,
+        None,
+        None,
+        None,
+        metadata_msg=_record(rt, slot, start, end),
+    )
+    ttnn.synchronize_device(mesh)
+    assert sink.layers == list(range(LAYERS)), sink.layers
+
+
 def _exercise(mesh, rt, caches, sink, outputs, copy):
     tokens = torch.randint(0, 32000, (2, 2 * CHUNK), generator=torch.Generator().manual_seed(11)).tolist()
 
     def step(slot, start, end, pattern=0):
-        data = tokens[pattern][start:end] + [0] * (CHUNK - (end - start))
-        sink.layers.clear()
-        rt.prefill_chunk(
-            rt.make_chunk_input(rotate_chunk_tokens(data, start, mesh.shape[0])),
-            caches,
-            None,
-            None,
-            None,
-            metadata_msg=_record(rt, slot, start, end),
-        )
-        ttnn.synchronize_device(mesh)
-        assert sink.layers == list(range(LAYERS)), sink.layers
+        _step(mesh, rt, caches, sink, slot, start, tokens[pattern][start:end])
 
     def prefill(slot, cut, pattern):
         for pos in range(0, cut, CHUNK):
@@ -346,7 +351,7 @@ def _exercise(mesh, rt, caches, sink, outputs, copy):
             print("negative control detected corruption of layer 54 alone in pass-2 output", flush=True)
 
 
-@pytest.mark.parametrize(
+_mesh = pytest.mark.parametrize(
     "mesh_device,device_params",
     [
         pytest.param(
@@ -362,9 +367,11 @@ def _exercise(mesh, rt, caches, sink, outputs, copy):
     ],
     indirect=True,
 )
-@pytest.mark.timeout(0)
-def test_glm54_slot_migration(mesh_device, device_params, monkeypatch, tmp_path):
-    """One full model. Both passes use the same destination Bank A."""
+
+
+@pytest.fixture
+def migration(mesh_device, monkeypatch, tmp_path):
+    """Real TT-DGen manager with the traced two-slot trunk and both output taps."""
     mesh_device.enable_program_cache()
     adapter, config, params = _model(mesh_device, monkeypatch)
     rt = adapter.build_runtime(mesh_device=mesh_device, hf_config=config, params=params)
@@ -377,7 +384,85 @@ def test_glm54_slot_migration(mesh_device, device_params, monkeypatch, tmp_path)
         paths = _export(mesh_device, rt, caches, tmp_path, monkeypatch)
         rt.capture_trace(caches)
         with _manager(tmp_path, *paths) as copy:
-            _exercise(mesh_device, rt, caches, sink, outputs, copy)
+            yield rt, caches, sink, outputs, copy
     finally:
         rt.release_trace()
         rt.model.release_sub_device_managers()
+
+
+@_mesh
+@pytest.mark.timeout(0)
+def test_glm54_slot_migration(mesh_device, device_params, migration) -> None:
+    """One full model. Both passes use the same destination Bank A."""
+    _exercise(mesh_device, *migration)
+
+
+@_mesh
+@pytest.mark.timeout(0)
+def test_glm54_generation_after_migration(mesh_device, device_params, migration) -> None:
+    """Greedy decode via prefill. Only the migrated prefix reveals which country was asked about.
+
+    The adapter currently pairs a GLM-5.3 checkpoint with synthetic loop gates. Use the matching
+    tokenizer and CPU output head, leaving the traced 106-pass device path unchanged.
+    """
+    from tokenizers import Tokenizer
+
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import load_tensors
+
+    rt, caches, sink, outputs, copy = migration
+    checkpoint = Path(GLM54Adapter().hf_model_path)
+    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
+    weights = load_tensors(checkpoint, {"norm": "model.norm.weight", "head": "lm_head.weight"})
+    norm, head = weights["norm"].float(), weights["head"].float()
+
+    # With this tokenizer the country ends exactly at the 128-token handoff. Both examples
+    # have the same one-token tail. Neither answer appears in the examples.
+    examples = """[gMASK]<sop>World capitals:
+The capital of Spain is Madrid.
+The capital of Portugal is Lisbon.
+The capital of Germany is Berlin.
+The capital of Japan is Tokyo.
+The capital of Canada is Ottawa.
+The capital of Norway is Oslo.
+The capital of Poland is Warsaw.
+The capital of Austria is Vienna.
+The capital of Denmark is Copenhagen.
+The capital of Greece is Athens.
+The capital of Sweden is Stockholm.
+The capital of China is Beijing.
+The capital of Ireland is Dublin.
+The capital of Finland is Helsinki.
+The capital of Egypt is Cairo.
+The capital of Australia is Canberra.
+The capital of Hungary is Budapest.
+The capital of """
+    cut = 128
+    prompts = [tokenizer.encode(examples + country + " is").ids for country in ("France", "Italy")]
+    assert all(len(ids) == cut + 1 for ids in prompts)
+    assert prompts[0][cut:] == prompts[1][cut:] and prompts[0][:cut] != prompts[1][:cut]
+
+    def generate(slot: int, start: int, tail: list[int]) -> list[int]:
+        generated = []
+        for _ in range(2):
+            # Replay from the fixed boundary. At the second step only the oldest of the
+            # 128 history rows has been replaced, outside the first query's 127 prior keys.
+            ids = tail + generated
+            _step(mesh_device, rt, caches, sink, slot, start, ids)
+            # Both short tails fit in the first SP shard, even at start=128.
+            row = _token_rows(mesh_device, _raw(outputs["hidden"]))[len(ids) - 1]
+            hidden = torch.nn.functional.rms_norm(row, norm.shape, norm, rt.hf_config.rms_norm_eps)
+            logits = head @ hidden
+            assert torch.isfinite(logits).all()
+            generated.append(int(logits.argmax()))
+        return generated
+
+    for ids, other, answer in [(prompts[0], prompts[1], "Paris"), (prompts[1], prompts[0], "Rome")]:
+        direct = generate(0, 0, ids)
+        _step(mesh_device, rt, caches, sink, 0, 0, ids[:cut])
+        copy(0, 1, cut)
+        _step(mesh_device, rt, caches, sink, 0, 0, other[:cut])
+        resumed = generate(1, cut, ids[cut:])
+        text = tokenizer.decode(resumed)
+        print(f"prefix={cut} direct={tokenizer.decode(direct)!r} migrated={text!r} ids={resumed}", flush=True)
+        assert resumed == direct
+        assert text.strip() == answer + "."
