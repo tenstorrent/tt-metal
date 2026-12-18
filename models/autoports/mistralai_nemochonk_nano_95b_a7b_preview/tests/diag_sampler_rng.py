@@ -58,10 +58,26 @@ def run(h, mode, steps=200, flat=False, min_p=0.0, k=32):
           f"P(next draw == this draw)={same_next:.4f} (iid {exp_same:.4f})", flush=True)
 
 
+def raw_p(h):
+    """Harness.set_params maps top_p >= 1 to 2.0 (as tt/generator.py); --raw-p sends p unchanged to TTSampling, to check
+    TTSampling.reset_params' own mapping (TT_SAMPLING_TOP_P_ONE_NO_CUT)."""
+    s = h.s
+    orig = s.reset_params
+
+    def reset_params(k, p, temp, **kw):
+        return orig(k=k, p=torch.where(torch.as_tensor(p) == 2.0, 1.0, torch.as_tensor(p)), temp=temp, **kw)
+
+    s.reset_params = reset_params
+
+
 def main():
+    import sys
+
     mesh = open_mesh()
     try:
         h = Harness(mesh, cand=32)
+        if "--raw-p" in sys.argv:
+            raw_p(h)
         run(h, "random")
         run(h, "random", min_p=0.005)
         run(h, "random", min_p=0.005, k=V)

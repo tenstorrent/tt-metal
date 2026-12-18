@@ -1051,8 +1051,10 @@ class TTSampling(LightweightModule):
             # top_p >= 1 means "no nucleus cut" (vLLM). ttnn.sampling cuts at "cumulative bf16 probability > p", and
             # the bf16 probabilities of the kept candidates can sum past 1.0 before the k-th one, which then is never
             # drawn (k=32, 48 finite candidates, p=1.0: the 32nd drawn 0 times in 6400, 24.7 expected). Send 2.0.
-            p = torch.as_tensor(p, dtype=torch.float32)
-            p = torch.where(p >= 1.0, 2.0, p)
+            # Opt-in until its device check passes (TT_SAMPLING_TOP_P_ONE_NO_CUT=1).
+            if os.environ.get("TT_SAMPLING_TOP_P_ONE_NO_CUT", "0") == "1":
+                p = torch.as_tensor(p, dtype=torch.float32)
+                p = torch.where(p >= 1.0, 2.0, p)
             # When _sampling_dp > 1, create multi-device host tensors so
             # copy_host_to_device_tensor writes per-row shards correctly.
             if self._sampling_dp > 1:
