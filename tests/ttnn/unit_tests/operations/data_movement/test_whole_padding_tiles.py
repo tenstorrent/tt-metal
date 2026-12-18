@@ -67,9 +67,14 @@ def test_whole_padding_tiles(device, op, logical_shape, padded_shape):
     assert_equal(expected, result)
 
 
-# Padding tiles that all come after the data tiles in page order: extra tile rows of a single batch, and extra
-# entries in the outermost dim.
-_TRAILING_SHAPES = [([1, 1, 64, 96], [1, 1, 128, 96]), ([1, 2, 64, 64], [2, 2, 64, 64])]
+# Padding tiles that all come after the data tiles in page order: extra tile rows of a single batch, extra entries in
+# the outermost dim, a single data tile padded in both tile dims, and extra tile rows below a single tile row.
+_TRAILING_SHAPES = [
+    ([1, 1, 64, 96], [1, 1, 128, 96]),
+    ([1, 2, 64, 64], [2, 2, 64, 64]),
+    ([1, 1, 32, 32], [1, 1, 64, 64]),
+    ([1, 1, 32, 96], [1, 1, 64, 96]),
+]
 
 
 @pytest.mark.parametrize(
