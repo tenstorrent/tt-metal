@@ -132,6 +132,9 @@ void kernel_main() {
                 cb_reserve_back(cb_x, KT);
                 if (m < mt) {
                     cb_wait_front(cb_xrm, KT);
+                    // the previous item left srcA = bfp8 (down weights): set bf16 for the tilize unpack
+                    reconfig_data_format(cb_xrm, cb_xrm);
+                    pack_reconfig_data_format(cb_x);
                     tilize_init(cb_xrm, KT, cb_x);
                     tilize_block(cb_xrm, KT, cb_x);
                     tilize_uninit(cb_xrm, cb_x);
