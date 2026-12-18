@@ -295,14 +295,24 @@ void kernel_main() {
         // fp32 copy of x for the exact combine (separate CB: unpack-to-dest fp32 mode; cb_x feeds the FPU)
         cb_reserve_back(cb_xc, 4);
         noc_async_read(get_noc_addr(get_read_ptr(cb_x)), get_write_ptr(cb_xc), 4 * get_tile_size(cb_x));
-        // (the HC weight blob is read by BRISC from program start, in parallel with x)
+        // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank (moe_layer.hc_banks)
+        const uint32_t p0 = get_arg_val<uint32_t>(3);
+        const InterleavedAddrGenFast<true> g{
+            .bank_base_address = CA(A_HW), .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
+        cb_reserve_back(cb_wd, 36);
+        noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
+        cb_reserve_back(cb_wu, 32);
+        noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
         // const tiles: multicast by the mix hub (one DRAM read instead of 64 on the same pages); sem_r count 1
         wait_sem(get_semaphore(SEM_R), 1);
         cb_reserve_back(cb_hcst, 12);
         cb_push_back(cb_hcst, 12);
         noc_async_read_barrier();
+        cb_push_back(cb_wd, 36);
+        cb_push_back(cb_wu, 32);
         cb_push_back(cb_xc, 4);
         stamp<cb_ts>(1);
+        noc_semaphore_inc(get_noc_addr(mhub_x, mhub_y, get_semaphore(SEM_WR)), 1);
     }
     if constexpr (Role::mhub) {
         cb_reserve_back(cb_hcst, 12);
@@ -562,16 +572,6 @@ void kernel_main() {
     if constexpr (Role::hc) {
         const uint32_t j = idx;
         const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
-        // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank (pack.near_banks: a bank near the core),
-        // issued at program start; NCRISC reads x / nw at the same time on the other NOC
-        const uint32_t p0 = get_arg_val<uint32_t>(3);
-        const InterleavedAddrGenFast<true> g{
-            .bank_base_address = CA(A_HW), .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
-        cb_reserve_back(cb_wd, 36);
-        constexpr uint8_t bn = NCT("blob_noc");  // dynamic NOC mode: either NOC from BRISC
-        noc_async_read(g.get_noc_addr(p0, 0, bn), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd), bn);
-        cb_reserve_back(cb_wu, 32);
-        noc_async_read(g.get_noc_addr(p0 + 36 * 8, 0, bn), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu), bn);
         cb_wait_front(cb_ss, 1);
         send_rows(get_read_ptr(cb_ss), 1, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss, B);
         stamp<cb_ts>(10);
@@ -579,11 +579,6 @@ void kernel_main() {
             cb_wait_front(cb_ssl, 1);
             send_rows(get_read_ptr(cb_ssl), 1, mhub_x, mhub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss, B);
         }
-        noc_async_read_barrier(bn);
-        cb_push_back(cb_wd, 36);
-        cb_push_back(cb_wu, 32);
-        stamp<cb_ts>(4);
-        noc_semaphore_inc(get_noc_addr(mhub_x, mhub_y, get_semaphore(SEM_WR)), 1);
     }
     // ------------------------------------------------------------------ shared expert gate/up prefetch (r == 0)
     if constexpr (Role::exp) {

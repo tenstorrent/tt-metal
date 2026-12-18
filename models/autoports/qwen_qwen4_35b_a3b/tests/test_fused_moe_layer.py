@@ -219,7 +219,7 @@ def main():
                     return (min(v) - t0c) * TICK_US if v else float("nan")
 
                 d = dict(
-                    hc_w_in=mx(HC, 1, 4),
+                    hc_w_in=mx(HC, 0, 1),
                     go=mx([MHUB], 0, 14),
                     hc_h=mx(HC, 0, 13),
                     bin_sent=mx(HC, 1, 1),
