@@ -1,4 +1,4 @@
-Current item: Correct unaligned latent reads in the expert pair trial | Started 2026-12-18T07:03:02Z | Next: Compare aligned local copies and hardware tilization | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Measure short and 32K divergence using million-token KV precision | Started 2026-12-18T07:04:04Z | Next: Retune expert kernels and B16 serving admissions | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 06:45:17 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 432 completed attempts, including 74 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 07:04:04 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 461 completed attempts, including 77 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$543.0210 API-equivalent · 996,255,100 tokens
+$568.0232 API-equivalent · 1,041,383,359 tokens
 
-5.5584 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+5.8715 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 991540505 | 982977516 | 0 | 2018256 | 993558761 | 542.4252 | 27.5055 |
+| gpt-6.3-astra | 1036571052 | 1027602596 | 0 | 2115968 | 1038687020 | 567.4274 | 29.1454 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 994218064 | 985581248 | 0 | 2037036 | 996255100 | 543.0210 | 5.5584 |
+| Total (elapsed) | 1039248611 | 1030206328 | 0 | 2134748 | 1041383359 | 568.0232 | 5.8715 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 328623091 | 325950643 | 0 | 523342 | 329146433 | 172.6935 | 5.5584 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 217698349 | 215755533 | 0 | 517947 | 218216296 | 122.5626 | 5.5483 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 230317415 | 228115830 | 0 | 515467 | 230832882 | 129.4777 | 5.5195 |
+| main | 344305089 | 341484978 | 0 | 557967 | 344863056 | 181.4736 | 5.8715 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 228948236 | 226940131 | 0 | 540911 | 229489147 | 128.4773 | 5.8618 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 239314111 | 237013006 | 0 | 539869 | 239853980 | 134.8088 | 5.8596 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 214901650 | 213155510 | 0 | 461500 | 215363150 | 117.6913 | 5.3706 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.5087 |
-| Total (elapsed) | 994218064 | 985581248 | 0 | 2037036 | 996255100 | 543.0210 | 5.5584 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 224003616 | 222164481 | 0 | 477221 | 224480837 | 122.6677 | 5.7206 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.8319 |
+| Total (elapsed) | 1039248611 | 1030206328 | 0 | 2134748 | 1041383359 | 568.0232 | 5.8715 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -461,7 +461,16 @@ $543.0210 API-equivalent · 996,255,100 tokens
 | Test grouped GDP precision and mixed vocabulary weights with the faster decode schedule | 10295218 | 10237583 | 0 | 15608 | 10310826 | 5.1804 | 0.0515 |
 | Batch the fabric sender reads in each prompt expert layer | 4577707 | 4545551 | 0 | 7140 | 4584847 | 2.3611 | 0.0342 |
 | Compare projection placements and dense prompt readers | 849830 | 825378 | 0 | 3215 | 853045 | 0.6544 | 0.0156 |
-| Total (elapsed) | 994218064 | 985581248 | 0 | 2037036 | 996255100 | 543.0210 | 5.5584 |
+| Integrate exact decoder and prompt schedules | 4171725 | 4140941 | 0 | 7458 | 4179183 | 2.2010 | 0.0266 |
+| Pipeline prompt latent normalization with the next window | 3795984 | 3766921 | 0 | 7811 | 3803795 | 2.0517 | 0.0333 |
+| Measure packed prompt projections and eight-row fabric reads through vLLM | 2395067 | 2379323 | 0 | 2669 | 2397736 | 1.1844 | 0.0144 |
+| Profile per-lane stalls in the fused prompt expert program | 5738628 | 5693112 | 0 | 13987 | 5752615 | 3.2009 | 0.0401 |
+| Test one producer and consumer per expert group instead of eight | 11624690 | 11516919 | 0 | 24923 | 11649613 | 6.4659 | 0.0881 |
+| Feed full latent rows into the paired expert kernels | 2510410 | 2492249 | 0 | 5439 | 2515849 | 1.3597 | 0.0174 |
+| Balance assignment across the three prompt expert pipelines | 5201026 | 5161462 | 0 | 10559 | 5211585 | 2.8035 | 0.0374 |
+| Integrate six-shard long context attention and verify full KV capacity | 6089638 | 5998559 | 0 | 14155 | 6103793 | 3.6943 | 0.0386 |
+| Correct unaligned latent reads in the expert pair trial | 3503379 | 3475594 | 0 | 10711 | 3514090 | 2.0410 | 0.0172 |
+| Total (elapsed) | 1039248611 | 1030206328 | 0 | 2134748 | 1041383359 | 568.0232 | 5.8715 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -699,3 +708,7 @@ At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94
 07:03 UTC. 1797577311 reproduced pair error. CPU diff of 5130 expert inputs showed 82050/164160 BF16 elements wrong at W1 entry. Even rows repeated the first 16-element half over the second and odd rows selected the other half. Two 32-byte reads from a DRAM line had differing 64-byte source/destination offsets. Read 1536 bytes per routed token with matching offsets. Permute using local SRAM (trial 1) or the unpacker (trial 2). Diagnostic padding writes omitted from timing. Keep both original comparisons untouched.
 
 1797577250 at 35c6ffc750 recorded exact traced vs layer-by-layer logits on the six 128/2048 prompts, geometry and KV match 1797576757. Single-user TTFT floors 31.702/47.865/84.694/164.436/647.631 ms (34.37/13.07/11.24/10.81/10.01%) at 128/2048/4096/8192/32768. Decode floors 5.625/5.664/5.672/5.688/5.787 ms (67.41/66.21/66.13/66.06/64.76%). 128/128 COMPLETE, 63.71% of parameter-based decode ceiling and 1.0854× the tier's TTFT reference.
+
+07:04 UTC. 1797577323 2eb7f7dc11 million-context compact KV T128 0.08744 s, T4096 0.77183 s, T32768 7.28567 s (8.81% FPU), top tokens identical across repeated and synchronized passes. Free 202401792 B per chip after trace capture. T32K synchronized M 1.55248 s vs 0.21251 floor, DSA 2.26218 vs 0.05515, dense 0.14866 vs 0.03254, E 3.61555 vs 0.34165. Budget 0.09 h for compact-KV adapter KL on the same short and 32K corpora, before CPU 1M reference completion.
+
+1797577408 weighted lane assignment K=0/6/7/8 exact, 7608/7603/7604/7598 µs L5, 7584/7598/7624/7592 L27. Latest W2 arrival improved by 110 µs but end-to-end was flat. Keep equal assignment. Effort ~0.10 h. The next attention trial uses two outstanding reads in index scoring during concurrent logits production. Expect at most 0.12 s at T32768 and ~40 s at T1048576 from halving key stalls (0.20 h).

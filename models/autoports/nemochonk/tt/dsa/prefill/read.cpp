@@ -214,7 +214,18 @@ void kernel_main() {
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
             // Paired matmul waits for both keys before either score
             // becomes available. Keep that many reads ahead of consume.
-#if defined(PAIRED_SCORES) || defined(INDEX_BURST)
+#ifdef INDEX_LOOKAHEAD
+            // Allow a complete next set of key pages to reach TRISC
+            // before consuming scores. Both LOGITS aliases have four
+            // slots and IK_RM holds two sets, including burst mode.
+#if defined(INDEX_BURST)
+            constexpr uint32_t delay = 128;
+#elif defined(PAIRED_SCORES)
+            constexpr uint32_t delay = 96;
+#else
+            constexpr uint32_t delay = 64;
+#endif
+#elif defined(PAIRED_SCORES) || defined(INDEX_BURST)
             constexpr uint32_t delay = 64;
 #else
             constexpr uint32_t delay = 32;

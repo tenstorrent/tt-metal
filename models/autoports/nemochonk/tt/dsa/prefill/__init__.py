@@ -36,6 +36,7 @@ def bind(
     canonical=False,
     paired=False,
     burst=False,
+    lookahead=False,
     full_stripe=False,
     direct=False,
     short_direct=False,
@@ -233,6 +234,9 @@ def bind(
     if burst:
         assert own_queries
         cache_options.append(("INDEX_BURST", "1"))
+    if lookahead:
+        assert (split_direct or (split_index and prefetch_index)) and own_queries
+        cache_options.append(("INDEX_LOOKAHEAD", "1"))
     if paired:
         assert n // shards * cluster >= tokens
         cache_options.append(("PAIRED_SCORES", "1"))

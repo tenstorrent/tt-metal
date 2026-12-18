@@ -39,6 +39,7 @@ def run(
     canonical,
     paired,
     burst,
+    lookahead,
     preload_scores,
     full_stripe,
     direct,
@@ -128,6 +129,7 @@ def run(
         own_queries=own_queries,
         paired=paired,
         burst=burst,
+        lookahead=lookahead,
         preload_scores=preload_scores,
         full_stripe=full_stripe,
         direct=direct,
@@ -317,6 +319,7 @@ def main():
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--burst", action="store_true")
+    parser.add_argument("--lookahead", action="store_true")
     parser.add_argument("--preload-scores", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
@@ -363,6 +366,7 @@ def main():
                 a.canonical,
                 a.paired,
                 a.burst,
+                a.lookahead,
                 a.preload_scores,
                 a.full_stripe,
                 a.direct,
