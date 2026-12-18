@@ -100,7 +100,7 @@ CASES = [
                 "shape": [1, 1, 2, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
+                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": {"shape": [32, 32], "cores": 1}},
             },
             {
                 "k": "t",
@@ -124,10 +124,14 @@ CASES = [
                 "shape": [1, 1, 2, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
+                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": {"shape": [32, 32], "cores": 1}},
             }
         ],
-        "notes": (" | shrink: no smaller config found that preserves the key; kept original (fits 8" "x4)"),
+        "notes": (
+            " | fix: nlp_create_qkv_heads_decode default HEIGHT shard spelled out ([round_up("
+            "heads,32), head_dim] per batch row) | shrink: no smaller config found that prese"
+            "rves the key; kept original (fits 8x4)"
+        ),
         "id": "01_1x1x2x32_bf16_hs-l1_11743e",
         "kernel_key": ["RotaryEmbeddingHfMultiCoreSharded", "inSh", "outSh"],
         "covers": {

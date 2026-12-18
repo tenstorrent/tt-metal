@@ -3,38 +3,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Tile-row permutation TILE reshape reader: stages each batch's plan page and its distinct source tiles once.
-// Every batch reserves all in_slots (only n_in are filled) so batches never straddle the wrap of the CB, which holds
+// Every batch reserves all in_slots (only n_in are filled) so batches never straddle the wrap of the DFB, which holds
 // one or two batches.
 #include <cstdint>
 
 #include "api/core_local_mem.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/debug/assert.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t plan_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t start_batch = get_arg_val<uint32_t>(0);
-    const uint32_t end_batch = get_arg_val<uint32_t>(1);
+    const uint32_t start_batch = get_arg(args::start_batch);
+    const uint32_t end_batch = get_arg(args::end_batch);
 
-    constexpr uint32_t plan_page_bytes = get_named_compile_time_arg_val("plan_page_bytes");
-    constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("tile_bytes");
-    constexpr uint32_t plan_cb = get_named_compile_time_arg_val("plan_cb");
-    constexpr uint32_t input_cb = get_named_compile_time_arg_val("input_cb");
-    constexpr uint32_t in_slots = get_named_compile_time_arg_val("in_slots");
-    constexpr uint32_t header_words = get_named_compile_time_arg_val("header_words");
-    constexpr auto plan_args = TensorAccessorArgs<0>();
-    constexpr auto input_args = TensorAccessorArgs<plan_args.next_compile_time_args_offset()>();
+    constexpr uint32_t plan_page_bytes = get_arg(args::plan_page_bytes);
+    constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
+    constexpr uint32_t in_slots = get_arg(args::in_slots);
+    constexpr uint32_t header_words = get_arg(args::header_words);
     static_assert(in_slots > 0, "a batch reads at least one source tile");
     static_assert((header_words + in_slots) * sizeof(uint32_t) <= plan_page_bytes, "plan page holds the slot list");
 
-    const auto input_accessor = TensorAccessor(input_args, input_addr);
-    const auto plan_accessor = TensorAccessor(plan_args, plan_addr);
+    const auto input_accessor = TensorAccessor(tensor::input);
+    const auto plan_accessor = TensorAccessor(tensor::plan);
     Noc noc;
-    CircularBuffer plan_buffer(plan_cb);
-    CircularBuffer input_buffer(input_cb);
+    DataflowBuffer plan_buffer(dfb::plan);
+    DataflowBuffer input_buffer(dfb::input);
 
     for (uint32_t batch = start_batch; batch < end_batch; ++batch) {
         plan_buffer.reserve_back(1);

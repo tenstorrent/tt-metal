@@ -16,6 +16,15 @@ void HCSumReduceDeviceOperation::validate_on_program_cache_miss(
     using namespace tt::constants;
     const auto& input_tensor_a = tensor_args.input;
     TT_FATAL((input_tensor_a.layout() == Layout::TILE), "Inputs to ssm_1d_sum_reduce must be tilized");
+    // The kernels size and index every input tile as 32x32.
+    const auto tile_shape = input_tensor_a.tensor_spec().tile().get_tile_shape();
+    TT_FATAL(
+        tile_shape[0] == TILE_HEIGHT && tile_shape[1] == TILE_WIDTH,
+        "ssm_1d_sum_reduce supports only {}x{} tiles, but the input has a {}x{} tile",
+        TILE_HEIGHT,
+        TILE_WIDTH,
+        tile_shape[0],
+        tile_shape[1]);
 
     // TODO: Uplift to support mixed precision
     TT_FATAL(

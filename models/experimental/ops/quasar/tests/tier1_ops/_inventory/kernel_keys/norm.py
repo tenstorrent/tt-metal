@@ -1299,7 +1299,31 @@ def _dit_fused_key(rec):
     )
 
 
+def _dit_mesh_shrink(rec):
+    """DiT fused norms (rms / layer / group) on a TP axis > 2, or a 2-D mesh -> mesh [1, 2], ring 2, cluster_axis 1. The ring size
+    and Ring/Linear topology are numeric CT / runtime args (rmsnorm program_factory.cpp:636-653, 1324-1337); only
+    ring == 1 vs > 1 picks a code path (is_tp_1 / GN_DISTRIBUTED_AG), and both are kept. Per-device shapes are
+    unchanged. The cluster axis is rewritten by name: normalize_mesh_orientation does not flip a positional one."""
+    if not rec.get("multi_device"):
+        return
+    ax = _lit(_get(rec, "cluster_axis"), None)
+    c = rec.get("ccl") or {}
+    m = (rec.get("mesh") or {}).get("shape") or [1, 1]
+    ring = c.get("ring_size")
+    if ring is None and ax in (0, 1):
+        ring = m[ax]
+    if ax is None or not ring or (int(ring) <= 2 and m[0] * m[1] <= 2):
+        return  # already [1, 2] (a ring of 2 on a 2-D mesh still drops the unused axis)
+    old = list(m)
+    rec.setdefault("mesh", {})["shape"] = [1, 2]
+    _set(rec, "cluster_axis", {"k": "lit", "v": 1})
+    if rec.get("ccl") is not None:
+        rec["ccl"].update(ring_size=2, cluster_axis=1, wraps=False)
+    _note(rec, "shrink: mesh %s -> [1, 2], ring %s -> 2 (ring size is a numeric CT arg)" % (old, ring))
+
+
 def _dit_fused_shrink(rec):
+    _dit_mesh_shrink(rec)
     a = _get(rec, "input_tensor")
     kw = rec.get("kwargs") or {}
     key = _dit_fused_key(rec)
@@ -1585,6 +1609,7 @@ def _dgn_resize(rec, rows, nc, ng):
 
 def _dgn_shrink(rec):
     key = _dgn_key(rec)
+    _dit_mesh_shrink(rec)
     a = _get(rec, "input_tensor")
     g = int(_lit(_get(rec, "num_groups")))
     nc, ng = _dgn_pick(a["shape"][-1], g)

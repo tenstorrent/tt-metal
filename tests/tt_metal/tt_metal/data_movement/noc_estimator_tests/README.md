@@ -44,7 +44,7 @@ All tests use **fast dispatch** via `UnitMeshFastDispatchFixture`.
 | NocEstimatorDRAMInterleavedOneToAll  | 816 | Interleaved | 1 core    | Single core writes, cycling through all DRAM banks. |
 | NocEstimatorDRAMInterleavedAllToAll  | 817 | Interleaved | Full grid | Every core writes, each cycling through all banks.  |
 
-DRAM read and write tests run in isolation (one kernel per core) to avoid L1 contention. All DRAM tests sweep both NOC_0 and NOC_1.
+DRAM read and write tests run in isolation (one kernel per core) to avoid L1 contention. All DRAM tests sweep each of the device's NOCs (NOC_0 and NOC_1; Quasar has one).
 
 ## Sweep Parameters
 
@@ -80,6 +80,8 @@ Each kernel logs structured metadata via `DeviceTimestampedData` for post-proces
 | DRAM Writer  | `kernels/dram_writer.cpp`  | RISCV_0   | Writes from L1 to DRAM; interleaved or sharded.                          |
 | Log Helpers  | `kernels/log_helpers.hpp`  | --        | Shared constants and `log_estimator_metadata` helper.                    |
 | Barrier Sync | `kernels/barrier_sync.hpp` | --        | Global barrier synchronization for multi-core DRAM tests.                |
+
+Quasar has no legacy kernels, so there the same kernels run as a Metal 2.0 program: `kernels/*_2_0.cpp`, with named arguments. The DRAM kernels reach the buffer through a tensor binding, and their barrier (`kernels/barrier_sync_2_0.hpp`) is on bound semaphores.
 
 ## Running Tests
 

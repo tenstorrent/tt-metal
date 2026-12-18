@@ -21,13 +21,13 @@ enum class SparseKvDispatchPart : uint32_t {
 
 // The KV rows every chip's top-k needs, sent over sparse_dispatch_2d-style trees into `output_tensor`, the compact
 // buffer (sparse_kv_dispatch_create_output_buffer), at the pages sparse_kv_plan's compact indices address. `table`
-// and `rank_table` (none with natural_landing) are this chip's sparse_kv_plan outputs; `inbox` holds one slot per chip.
-// The four semaphores are persistent words on the core grid, zero between calls.
+// and `rank_table` are this chip's sparse_kv_plan outputs; `inbox` holds one slot per chip. The four semaphores are
+// persistent words on the core grid, zero between calls.
 Tensor sparse_kv_dispatch(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const Tensor& table,
-    const std::optional<Tensor>& rank_table,
+    const Tensor& rank_table,
     const Tensor& inbox,
     uint32_t stripe_chunk,
     uint32_t max_rows,
@@ -47,10 +47,7 @@ Tensor sparse_kv_dispatch(
     uint32_t replay = 0,
     const std::optional<Tensor>& replay_buffer = std::nullopt,
     uint32_t replay_generation = 0,
-    bool single_program = false,
-    const std::optional<Tensor>& chunk_start_tensor = std::nullopt,
-    uint32_t active_from = 0,
-    bool natural_landing = false);
+    bool single_program = false);
 
 // Whether sparse_kv_dispatch (and the plan it reads) can serve a cache of `max_rows` rows in blocks of `stripe_chunk`
 // rows on `mesh_device` with `num_links` links: a 2D fabric (FABRIC_2D or a torus on either or both axes) on a local 2D

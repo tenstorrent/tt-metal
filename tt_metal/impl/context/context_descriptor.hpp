@@ -10,7 +10,7 @@
 
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include "context/metal_env_accessor.hpp"
 #include "context/metal_env_impl.hpp"
 
