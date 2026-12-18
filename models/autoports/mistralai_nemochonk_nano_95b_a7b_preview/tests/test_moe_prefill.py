@@ -154,6 +154,31 @@ def main():
                 print(f"RES T={T} shared expert {name}: {stats(shs, sh_ref)}; {ms:.3f} ms", flush=True)
             if a.pad and a.impl == "v2":
                 nv = T - a.pad
+                # padding off: the same rows run unpadded (T0 = nv rounded up to 32) vs inside the padded chunk T;
+                # valid rows should not depend on the chunk length (whole-model KL 1.1e-2 at 1100 tokens, 1280 vs 1120)
+                T0 = -(-nv // 32) * 32
+                if T0 < T:
+                    u0 = ttnn.from_torch(u[:T0].reshape(1, 1, T0, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                         device=mesh, mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    g0 = ttnn.from_torch(g[:T0].reshape(1, 1, T0, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                         device=mesh, mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    z0, d0 = P.moe_prefill(w, g0, u0, return_debug=True)
+                    zs0 = sum(ttnn.to_torch(t).float().reshape(T0, -1) for t in ttnn.get_device_tensors(z0))
+                    r0 = sum(ttnn.to_torch(t).float().reshape(T0, -1) for t in ttnn.get_device_tensors(d0["routed"]))
+                    rn0 = ttnn.to_torch(ttnn.get_device_tensors(d0["rn"])[0]).float().reshape(T0, -1)
+
+                    def rd(x, y):
+                        d = (x[:nv] - y[:nv]).abs()
+                        return (f"max|d| {d.max().item():.3e} (max rel to row max "
+                                f"{(d.max(1).values / y[:nv].abs().max(1).values.clamp_min(1e-30)).max().item():.3e}), "
+                                f"rows differing {int((d.max(1).values > 0).sum())}/{nv}")
+                    same_ids = bool((d0["ids"][:nv] == dbg["ids"][:nv]).all())
+                    same_w = bool((d0["wts"][:nv] == dbg["wts"][:nv]).all())
+                    print(f"RES T={T} pad off, valid rows {nv}: chunk {T} vs {T0}: logits {rd(dbg['logits'], d0['logits'])}; "
+                          f"ids equal {same_ids} wts equal {same_w}; rn {rd(rn_dev, rn0)}; routed {rd(routed_dev, r0)}; "
+                          f"z {rd(zs, zs0)}", flush=True)
+                    for t in (z0, d0["routed"], d0["rn"], u0, g0):
+                        ttnn.deallocate(t)
                 P.PAD_SKIP = True
                 z2, dbg2 = P.moe_prefill(w, g_t, u_t, return_debug=True, n_valid=nv)
                 P.PAD_SKIP = False
