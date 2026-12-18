@@ -398,7 +398,7 @@ class Streamers:
         b = self.placement[ci][0]
         tb = tile_bytes(self.wdtype)
         segs = []
-        off = self.core_offset[ci]
+        off = self.core_offset.get(ci, 0)
         for j in self.jobs:
             kt, nt, _, _ = self._job_shape(j, ci)
             blocks = kt * nt // self.block_tiles
