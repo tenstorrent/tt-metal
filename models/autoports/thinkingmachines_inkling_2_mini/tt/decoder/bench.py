@@ -99,6 +99,10 @@ def point(net, cache, ids, batch, contexts):
             for plan in plans:
                 plan.update(ids[128 : 128 + batch], torch.full((batch,), context), table)
                 if i == 0:
+                    plan.eager()
+            # The profiled program also needs its cache entry before either trace.
+            for plan in plans:
+                if i == 0:
                     plan.capture()
                 plan.execute()
                 ttnn.synchronize_device(net.mesh)
