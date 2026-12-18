@@ -19,6 +19,9 @@
 #ifndef PF_ROUND
 #define PF_ROUND 0  // 1: H rounded to 1+6 mantissa bits (LoFi experts; x comes rounded from latent_x)
 #endif
+#ifndef PF_ABL_NOMATH
+#define PF_ABL_NOMATH 0  // timing ablation only (wrong results): no expert matmuls
+#endif
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_tanh.h"
 #include "sfpu/ckernel_sfpu_converter.h"
@@ -97,7 +100,9 @@ void kernel_main() {
                 // one block call: rt = mb row tiles x ct = 1 (this unit), 24 k steps (in0 row-major [mb][24])
                 matmul_block_init(cb_x, cb_w1, 1, 1, mb, 24);
                 tile_regs_acquire();
+#if !PF_ABL_NOMATH
                 matmul_block_k(cb_x, cb_w1, m0 * 24, 0, 0, 1, 1, mb, 24, 24, 1);
+#endif
 #else
                 matmul_init(cb_x, cb_w1, 1);
                 tile_regs_acquire();
@@ -136,7 +141,9 @@ void kernel_main() {
                 // rt = 1 x ct = 4 latent tiles, 32 k steps (in1 row-major [h][4])
                 matmul_block_init(cb_h, cb_w2, 1, 4, 1, 32);
                 tile_regs_acquire();
+#if !PF_ABL_NOMATH
                 matmul_block_k(cb_h, cb_w2, m * 32, 0, 0, 1, 4, 1, 32, 32, 4);
+#endif
 #else
                 matmul_init(cb_h, cb_w2, 1);
                 tile_regs_acquire();

@@ -420,7 +420,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_reader.cpp"), core_ranges=crs,
                               compile_time_args=[CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, tb, MT2, list_cap, G,
                                                  CB_CNT, capr, CB_PLAN, TE] + _tacc(bcnt) + _tacc(blist) + _tacc(x_rm),
-                              runtime_args=rr,
+                              defines=_abl("noread") + _abl("nox"), runtime_args=rr,
                               config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1,
                                                                        noc=ttnn.NOC.NOC_1)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_writer.cpp"), core_ranges=crs,
@@ -429,7 +429,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
                                                                        noc=ttnn.NOC.NOC_0)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_compute.cpp"), core_ranges=crs,
                               compile_time_args=[CB_CTL, CB_XRM, CB_X2, CB_WT, CB_W1, CB_W2, CB_H2, CB_YRM, MT2, CB_TK],
-                              defines=[("PF_ROUND", "1")] if _round_acts(w) else [], runtime_args=cr,
+                              defines=([("PF_ROUND", "1")] if _round_acts(w) else []) + _abl("nomath"), runtime_args=cr,
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=SEM_IN, core_ranges=crs, initial_value=0),
@@ -570,6 +570,11 @@ def router_logits(w: MoEWeights, u):
     out = all_gather(lc, dim=3)
     ttnn.deallocate(lc)
     return out
+
+
+def _abl(kind):
+    """NEMO_MOE_ABL=noread|nomath|nox: timing ablations of the experts program (results are wrong; tests only)."""
+    return [(f"PF_ABL_{kind.upper()}", "1")] if os.environ.get("NEMO_MOE_ABL", "") == kind else []
 
 
 def _round_acts(w):

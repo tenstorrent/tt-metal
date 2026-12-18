@@ -31,6 +31,12 @@ void kernel_main() {
     constexpr uint32_t G = get_compile_time_arg_val(9);
     constexpr uint32_t cb_cnt = get_compile_time_arg_val(10);
     constexpr uint32_t CAPR = get_compile_time_arg_val(11);  // max entries of one router bucket page
+#ifndef PF_ABL_NOREAD
+#define PF_ABL_NOREAD 0  // timing ablation only (wrong results): no expert weight reads
+#endif
+#ifndef PF_ABL_NOX
+#define PF_ABL_NOX 0  // timing ablation only (wrong results): no x row gather
+#endif
 #ifndef PF_W1_EARLY
 #define PF_W1_EARLY 1  // W1 units 0 and 1 issued before the chunk's x gather
 #endif
@@ -361,8 +367,10 @@ void kernel_main() {
                 const uint64_t src = get_noc_addr_from_bank_id<true>(h >> 2, ebase + (h & 3) * unit_bytes);
                 noc_async_read_one_packet_set_state<true>(src, PKT);
                 noc_async_read_set_trid(trid);
+#if !PF_ABL_NOREAD
                 noc_async_read_one_packet_with_state_with_trid((uint32_t)src, 0, w1_wr, trid);
                 noc_async_read_one_packet_with_state_with_trid((uint32_t)src, PKT, w1_wr + PKT, trid);
+#endif
                 noc_async_read_set_trid(0);
                 w1_wr += 24 * tb;
                 if (w1_wr >= w1_end) {
@@ -381,7 +389,7 @@ void kernel_main() {
                 const uint32_t xp = get_write_ptr(cb_xrm);
                 for (uint32_t r = 0; r < 32; ++r) {
                     const uint32_t j = m * 32 + r;
-                    if (j < rows) {
+                    if (j < rows && !PF_ABL_NOX) {
                         noc_async_read(xs.get_noc_addr(ent[2 * j] >> 4), xp + r * XROW, XROW);
                     }
                 }
@@ -437,8 +445,10 @@ void kernel_main() {
                 tk[5] += t2 - t1;
                 uint32_t d = get_write_ptr(cb_w2);
                 for (uint32_t h = 0; h < 32; ++h, d += 4 * tb) {
+#if !PF_ABL_NOREAD
                     noc_async_read(get_noc_addr_from_bank_id<true>(
                                        h >> 2, ebase + (h & 3) * unit_bytes + (24 + 4 * nb) * tb), d, 4 * tb);
+#endif
                 }
                 if (r0 + MT_MAX * 32 >= c_hi && next_e != 0xFFFFFFFF && next_e != e) {
                     // the current item's list is consumed (list page, x rows, weights tiles): prefetch the next one
