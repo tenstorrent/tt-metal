@@ -17,7 +17,7 @@
 #include "norm_input.hpp"
 
 namespace pf {
-inline void cache_barrier(uint32_t id) {
+inline void cache_barrier(uint32_t id, uint32_t phase = 1) {
     auto signal = [](uint32_t i, uint32_t sem) {
         const auto xy = get_arg_val<uint32_t>(9 + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1);
@@ -25,13 +25,13 @@ inline void cache_barrier(uint32_t id) {
     signal(0, 0);
     noc_async_atomic_barrier();
     if (id == 0) {
-        noc_semaphore_wait(words(get_semaphore(0)), WORKERS);
+        noc_semaphore_wait(words(get_semaphore(0)), WORKERS * phase);
         for (uint32_t i = 1; i < WORKERS; ++i) {
             signal(i, 1);
         }
         noc_async_atomic_barrier();
     } else {
-        noc_semaphore_wait(words(get_semaphore(1)), 1);
+        noc_semaphore_wait(words(get_semaphore(1)), phase);
     }
 }
 }  // namespace pf
@@ -147,6 +147,22 @@ void kernel_main() {
         }
         noc_async_read_barrier();
     }
+#endif
+#ifdef LOCAL_INDEX
+    const auto history = shared_pages(start, live);
+    const auto index_scratch = get_read_ptr(CUTOFF);
+    for (uint32_t stripe = 0; stripe * LANES < history; ++stripe) {
+        const auto page = index_page(id, stripe);
+        if (page < history) {
+            const auto bank = (id % SLICES) * (8 / SLICES);
+            const auto physical = slot(page * 32) + bank;
+            const auto target = index_scratch + index_slot(page);
+            for (uint32_t j = 0; j < 8 / SLICES; ++j) {
+                noc_async_read(ik.get_noc_addr(physical + j), target + j * 1024, 1024);
+            }
+        }
+    }
+    noc_async_read_barrier();
 #endif
     cache_barrier(id);
 #ifdef SPLIT_KV
@@ -336,6 +352,19 @@ void kernel_main() {
 #endif
 #endif
             auto fetch_page = [&](uint32_t k, uint32_t dst) {
+#ifdef LOCAL_INDEX
+                if (k / 32 < history) {
+                    const auto page = k / 32;
+                    const auto src = index_scratch + index_slot(page);
+                    const auto base = index_owner(page, 0);
+                    for (uint32_t j = 0; j < SLICES; ++j) {
+                        const auto part = (j + id) % SLICES;
+                        const auto xy = get_arg_val<uint32_t>(9 + base + part);
+                        noc_async_read(get_noc_addr(xy >> 16, xy & 65535, src), dst + part * SLICE_BYTES, SLICE_BYTES);
+                    }
+                    return;
+                }
+#endif
                 const auto n = k + 32 <= end ? 32 : end - k;
 #ifdef TILED_INDEX_CACHE
                 index_cache::read_page(ik, slot(k), n, dst, id);
@@ -537,6 +566,14 @@ void kernel_main() {
                 for (; next < hi; next += 32) {
                     consume_odd(next);
                 }
+#ifdef LOCAL_INDEX
+                // Every full-history page has passed its read barrier. Do
+                // not release either selector until all remote readers
+                // have returned the shared range in CUTOFF.
+                if (history) {
+                    cache_barrier(id, 2);
+                }
+#endif
                 const auto gate = words(get_semaphore(4));
                 noc_semaphore_set(gate, 1);
 #ifdef PARALLEL_SELECT

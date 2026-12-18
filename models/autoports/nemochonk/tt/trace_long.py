@@ -51,7 +51,11 @@ def run(model, args):
     data = load(args.directory, "tokens")["input_ids"]
     start = int(load(args.directory, "logits")["positions"][0])
     table = (1 + torch.randperm(g.pages - 1, generator=torch.Generator().manual_seed(173), dtype=torch.int32))[None]
-    assert start > 0 and max(args.offsets) + start < len(data)
+    if args.from_start:
+        assert start == 0 and min(args.offsets) > 0 and args.control is not None
+    else:
+        assert start > 0
+    assert max(args.offsets) + start < len(data)
     for chunk in args.chunks:
         for i in range(0, start, chunk):
             admit(model, data, table, i, min(i + chunk, start), False)
@@ -59,7 +63,11 @@ def run(model, args):
                 g.runtime.sync()
                 print("prefilled", chunk, i + chunk, flush=True)
         saved = {}
-        for j in range(max(args.offsets) + 1):
+        if args.from_start:
+            first = admit(model, data, table, 0, 1)
+            baseline = load(args.control, f"teacher_{args.directory.name}_0")
+            assert torch.equal(first, baseline["logits"][0])
+        for j in range(int(args.from_start), max(args.offsets) + 1):
             n = j + start
             if j not in args.offsets:
                 decode(model, data, table, n)
@@ -90,6 +98,7 @@ def main():
     p.add_argument("--offsets", nargs="+", type=int, default=[0, 1, 12, 29, 30, 31, 32, 63])
     p.add_argument("--cache", type=Path, required=True)
     p.add_argument("--context", type=int, default=33792)
+    p.add_argument("--from-start", action="store_true", help="Reproduce teacher admission at position 0")
     p.add_argument("--control", type=Path)
     args = p.parse_args()
     torch.set_num_threads(5)

@@ -19,6 +19,7 @@ def main():
     projections.add_argument("--l1-qnorm", action="store_true")
     p.add_argument("--long-shards", type=int, choices=(4, 6))
     p.add_argument("--multicast-after", type=int, default=DSA.multicast_after)
+    p.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=DSA.local_index)
     p.add_argument("--detach-at", type=int, default=DSA.detach_at)
     p.add_argument("--kv-ties-even", action=argparse.BooleanOptionalAction, default=cache.TIES_EVEN)
     p.add_argument("--tiled-index-cache", action=argparse.BooleanOptionalAction, default=cache.TILED_INDEX)
@@ -110,6 +111,7 @@ def main():
         DSA.norm_cores = norm_strip(a.qnorm_workers)
     DSA.multicast_after = a.multicast_after
     DSA.detach_at = a.detach_at
+    DSA.local_index = a.local_index
     if a.split_merge and not a.long_shards:
         p.error("--split-merge requires --long-shards")
     if a.long_shards:

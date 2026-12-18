@@ -55,6 +55,7 @@ class DSA:
     fast_scatter = False
     share_short = False
     local_kv = False
+    local_index = 0
     half_index = False
     half_attention = False
     shared_strips = False
@@ -227,6 +228,7 @@ class DSA:
                 fast_scatter=self.fast_scatter and parallel,
                 share_short=self.share_short and parallel,
                 local_kv=self.local_kv and parallel,
+                local_index=self.local_index if parallel else 0,
                 half_index=self.half_index and parallel,
                 half_attention=self.half_attention and parallel,
                 short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),

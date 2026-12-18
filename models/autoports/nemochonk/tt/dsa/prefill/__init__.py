@@ -109,6 +109,7 @@ def bind(
     fast_scatter=False,
     share_short=False,
     local_kv=False,
+    local_index=0,
     half_index=False,
     half_attention=False,
     row_max=False,
@@ -372,6 +373,12 @@ def bind(
             cache_options.append(("HALF_INDEX", "1"))
         if half_attention:
             cache_options.append(("HALF_ATTENTION", "1"))
+    if local_index:
+        assert local_index in (1, 2, 4, 8)
+        assert not (cache.TILED_INDEX or peer_index or multicast_index or paired or burst or tagged_index)
+        assert block_size % 32 == 0 and tokens == 384 and n == 96 and own_queries
+        assert parallel_select and split_direct and short_direct and queries == shards == 4
+        cache_options.append(("LOCAL_INDEX", str(local_index)))
     if local_kv:
         assert split_kv and short_direct and queries == shards == 4 and n == 96 and tokens == 384
         assert not paired and kv.shape[-1] == 512 and pt_bytes <= 32768

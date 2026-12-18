@@ -81,6 +81,7 @@ def run(
     fast_scatter,
     share_short,
     local_kv,
+    local_index,
     half_index,
     half_attention,
     row_max,
@@ -252,6 +253,7 @@ def run(
         fast_scatter=fast_scatter,
         share_short=share_short,
         local_kv=local_kv,
+        local_index=local_index,
         half_index=half_index,
         half_attention=half_attention,
         row_max=row_max,
@@ -442,6 +444,7 @@ def run(
             or fast_scatter
             or share_short
             or local_kv
+            or local_index
             or half_index
             or half_attention
             or multicast_index
@@ -634,6 +637,7 @@ def check_case(mesh, args, ckpt, path):
                 a.fast_scatter,
                 a.share_short,
                 a.local_kv,
+                a.local_index,
                 a.half_index,
                 a.half_attention,
                 a.row_max,
@@ -694,6 +698,7 @@ def main():
     parser.add_argument("--fast-scatter", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
+    parser.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=0)
     parser.add_argument("--half-index", action="store_true")
     parser.add_argument("--half-attention", action="store_true")
     parser.add_argument("--row-max", action="store_true")

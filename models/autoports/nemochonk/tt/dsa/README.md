@@ -1391,3 +1391,42 @@ address map and four boundary patterns in every 11-bit interval,
 including both zero encodings. Use `dual_digits` with direct reads,
 `group_digits` with grouped reads, `tag_digits` with tagged histograms,
 or `all_digits` with both optimizations.
+
+### Stage index keys before 384-row prompt scoring
+
+Job 1797598608 took 4.925 s at length 32768 with 4096-row prompt
+chunks. With per-layer synchronization the eight DSA layers cost
+1.07153 s, vs a 0.05515 s useful matrix floor. The per-query costs
+for each chunk in order were 2.68, 3.41, 3.72, 4.00, 4.29, 4.59, 4.91
+and 5.10 µs per layer. Interpolating the short window medians in
+1797594172 and the faster scatter from 1797590552 suggests 0.218 s
+for index scores, 0.094 s selection, 0.168 s KV and attention math,
+0.059 s return, leaving 0.533 s for projections, residuals, dispatch,
+dense prefix and work outside those timers. These are estimates from
+different synthetic profiles.
+
+Estimate 0.17 h. At each full 384-row sparse window, 24 groups read
+the same prior index pages. Loading each page once lowers the average
+index read floor from ~0.134 s to ~0.006 s through 32K, excluding
+recent pages and the shorter 256-row windows. During scoring the
+selector needs only 32 KiB of its 256 KiB scratch. Stage historical
+index keys in the unused region, then read aligned fragments via NoC.
+Only pages strictly before the new window are shared. A second
+rendezvous returns this storage to the selector before it overwrites
+any scores. Keep independent loads on mixed dense/sparse windows,
+partial windows and the long fallback. No additional L1 or semaphores.
+Target 0.05–0.08 s saved at 32768 including the second rendezvous.
+
+Implementation and CPU checks took 0.03 h. The C++ guard and scan
+agreed for 11,649,408 release participants for each of the 1, 2, 4
+and 8-way slice layouts. Each layout matched 4,084,496 packet
+addresses with randomized page tables, including all 949 historical
+page counts. The affected 1–8 KiB local transfers are aligned and
+within the unused selector range. Use `--local-index 4` alongside
+`--parallel-select --fast-scatter --dual-sender --local-kv`.
+
+Job 1797599288 passed all fused checks on 2047, 2048, 32768 and
+65535 prior keys. Combining grouped query reads and phase tags took
+96.99/109.61/143.29/177.11 µs, compared with 97.01/113.92/148.41/184.33
+for the original selector. At 32768 the median histogram duration
+fell from 13.19 to 7.87 µs.

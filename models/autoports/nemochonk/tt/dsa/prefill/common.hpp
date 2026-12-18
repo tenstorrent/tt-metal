@@ -59,6 +59,27 @@ constexpr uint32_t SORT = 8, IDS = 9, Q_RM = 10, Q = 11, DATA = 12, TILES = 13, 
 constexpr uint32_t SCORES = 16, MAXIMUM = 17, PROBS = 18, INV = 19, SUMS = 20, OUT = 21, FLAT = 22, K_T = 23,
                    CUTOFF = 33;
 
+#ifdef LOCAL_INDEX
+// One epoch at most. Share pages from the previous window only,
+// and use all 96 readers for both the publish and release barriers.
+static_assert(WORKERS == 96 && TOKENS == EPOCH && TOKENS == 384 && QUERIES == SHARDS && QUERIES == 4);
+constexpr uint32_t SLICES = LOCAL_INDEX, SLICE_BYTES = 8192 / SLICES, LANES = WORKERS / SLICES;
+static_assert(SLICES && 8 % SLICES == 0 && WORKERS % SLICES == 0);
+constexpr uint32_t INDEX_BASE = 4 * 8192;
+static_assert(INDEX_BASE + ((1024 + LANES - 1) / LANES) * SLICE_BYTES <= 262144);
+constexpr uint32_t shared_pages(uint32_t start, uint32_t live) {
+    return start >= TOP && start <= 32768 - TOKENS && live == TOKENS ? start / 32 : 0;
+}
+constexpr uint32_t index_owner(uint32_t page, uint32_t slice) {
+    // Rotate ownership to avoid aligning the starts of all four shards.
+    return (page + 7 * (page / LANES)) % LANES * SLICES + slice;
+}
+constexpr uint32_t index_page(uint32_t worker, uint32_t stripe) {
+    return stripe * LANES + (worker / SLICES + LANES - (7 * stripe) % LANES) % LANES;
+}
+constexpr uint32_t index_slot(uint32_t page) { return INDEX_BASE + (page / LANES) * SLICE_BYTES; }
+#endif
+
 constexpr uint32_t length(uint32_t n) { return n < TOP ? n : TOP; }
 constexpr uint32_t rows(uint32_t t, uint32_t size, uint32_t valid) {
     return t >= valid ? 0 : (valid - t < size ? valid - t : size);
