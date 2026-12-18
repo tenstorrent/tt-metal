@@ -239,20 +239,24 @@ class DecodeStep:
     def timeline(self, chip=0):
         """After a step ran with NEMO_STEP_TRACE=1: per program (name, first mark, last mark) in us from the step's
         first mark, on one chip (wall clock at 1.35 GHz)."""
-        rows = []
+        marks = []
         for fp in self._traced:
             tr = fp.read_trace()[chip]
-            ts = [t for core in tr.values() for ev in core.values() for _, t in ev if t]
-            rows.append((fp.name, min(ts) if ts else None, max(ts) if ts else None))
-        # t0: the first sublayer program's first mark (a role without Tracer.init leaves stale words in its slot:
-        # any program whose marks lie outside [t0, t0 + 1 s) is reported without times)
-        t0 = rows[1][1] if len(rows) > 1 and rows[1][1] is not None else rows[0][1]
-        rel = lambda t: ((t - t0) & 0xFFFFFFFF) / 1350.0  # noqa: E731
-        out = []
-        for n, a, b in rows:
-            ok = a is not None and rel(a) < 1e6 and rel(b) < 1e6
-            out.append((n, rel(a) if ok else None, rel(b) if ok else None))
-        return out
+            marks.append([t for core in tr.values() for ev in core.values() for _, t in ev if t])
+        # the last replay's marks cluster within one step; stale words (roles without Tracer.init, earlier runs) lie
+        # far from them: keep marks within 100 ms of the median mark (signed, 32-bit wrap-safe), per program
+        allm = sorted(t for m in marks for t in m)
+        if not allm:
+            return [(fp.name, None, None) for fp in self._traced]
+        med = allm[len(allm) // 2]
+        d = lambda t: ((((t - med) + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)) / 1350.0  # noqa: E731
+        rows = []
+        for fp, m in zip(self._traced, marks):
+            kept = [d(t) for t in m if abs(d(t)) < 100e3]
+            rows.append((fp.name, min(kept) if kept else None, max(kept) if kept else None))
+        # origin: the first sublayer program's first mark (else the earliest kept mark)
+        t0 = rows[1][1] if len(rows) > 1 and rows[1][1] is not None else min(r[1] for r in rows if r[1] is not None)
+        return [(n, a - t0 if a is not None else None, b - t0 if b is not None else None) for n, a, b in rows]
 
     def _check_l1(self, progs):
         """L1 contract (doc/DESIGN.md): every decode resident (hub state, landings, shared staging, prefetch rings,

@@ -160,7 +160,8 @@ def main():
             for k, v in kinds.items():
                 print(f"RES kind {k}: n={len(v)} total {sum(v) / 1000:.3f} ms mean {sum(v) / len(v):.1f} us",
                       flush=True)
-            print(f"RES timeline last mark {tl[-1][2]:.1f} us (from the first sublayer's first mark)", flush=True)
+            last = max((r[2] for r in tl if r[2] is not None), default=0.0)
+            print(f"RES timeline last mark {last:.1f} us (from the first sublayer's first mark)", flush=True)
     finally:
         close_mesh(mesh)
 
