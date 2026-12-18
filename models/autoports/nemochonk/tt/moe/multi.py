@@ -66,7 +66,7 @@ class Group:
                 b.routed.buffer_address(),
                 *row_xy,
                 *peers,
-                *(self.peers if striped else []) + ([("NEMO_GATE_CORRECTION", "1")] if correction else []),
+                *(self.peers if striped else []),
             ]
 
         correction = layer.correction and role == GATE

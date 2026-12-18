@@ -35,6 +35,7 @@ def main():
         choices=(
             "tt.bench",
             "tt.bench_prompt",
+            "tt.check_chunks",
             "tt.teacher",
             "tt.moe.check",
             "tt.trace_long",

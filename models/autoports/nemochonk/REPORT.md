@@ -1,4 +1,4 @@
-Current item: Extend corrected gate inputs to batched decode | Started 2026-12-18T05:15:29Z | Next: All-layer routing test and 32K teacher | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Correct the batched gate argument list and rerun route capture | Started 2026-12-18T05:18:55Z | Next: Compare the 32K residual trace | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -479,3 +479,7 @@ At 6ef4e255c8, 1797570626 streaming both planner and tail passed at 512, 513 and
 05:15 UTC. 3bb604febe 1797570872 precise shortcut mix, residuals and gate correction matched all 12 sets on layers 27, 5, 14 including the three failures. Layer 27 row 511 relative error after low correction 0.000818, margin 0.00008371, maximum sigmoid error 0.00005859. Extend to batched striped and direct readers (estimate 0.18 h). Each active gate worker reads another 6 KiB per row and reuses the same 96 tiles, adding 96 HiFi4 matmuls per M8 and no DRAM. Upper bandwidth cost on 16 independent readers is ~3.1 µs for each row at 32 GB/s per core, ~3.1 µs per B16 per core with 16-way striping before distribution. No extra latent matmuls.
 
 1797570820 and 0837 verified exact T2048 state and residual in modes 16379 and 81915 against 128 mode 2043, 3212.429 and 2364.281 µs. 1797570856 streamed MoE tail alone passed 512, 513 and 2048 at 4.119, 4.174 and 11.668 ms.
+
+05:17 UTC. 1797570887 3bb604febe value-protected GDP, short mean/p95 KL 0.002134/0.006261 and top1 98.34%. 128 prefilling gave 0.001034/0.004113 and 98.87%. Long mean/p95 0.003744/0.006178 and 97.93% top1 (first 128 mean 0.010972). Reject for now. The previous 128-only long baseline used GDP mode 27. Compare the same 512 teacher tokens layer by layer in mode 27 vs 2043 while holding 128 rows, then change only the physical chunk, then only the combined schedule. Estimate 0.15 h. The short score with 128 prefilled rows changed despite the same number of rows, so measure at that position too.
+
+05:18 UTC. a6dcac1402 broke construction of multirow routes. In 1797571027 and 1797571075 the Python argument list evaluated a compile flag before it was defined. Remove this unintended expression, leave the flag on kernel descriptors. Repair estimate 0.03 h plus device tests.
