@@ -38,7 +38,6 @@
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
-#include "ttnn/operations/eltwise/ternary/ternary.hpp"  // GCL5 (C9): ttnn::addcmul (a plan that does not fuse it)
 #include "ttnn/operations/experimental/reshape/view.hpp"
 
 namespace ttnn::experimental::automatmul {
@@ -503,10 +502,10 @@ Tensor io_impl(
                    "same way); pass the bias in 32x32 tiles or row-major");
         }
     }
-    // GCL5 (C9): an addcmul the 2D plan can apply (matmul() reports whether it did; else ttnn.addcmul after, below):
-    // 32x32 tiles, no batched weight, interleaved input (not an L1S route), the bias fused too when there is one (tt's
-    // order: the bias before the ternary), operands in 32x32 tiles of a float dtype; a [.., M, N] as the output, b that
-    // or one row [1, N] (every leading dim 1)
+    // GCL5 (C9): an addcmul the 2D plan applies (else refused: no ttnn.addcmul after the call): 32x32 tiles, no
+    // batched weight, interleaved input, the bias fused too when there is one (tt's order: the bias before the
+    // ternary), operands in 32x32 tiles of a float dtype; a [.., M, N] as the output, b that or one row [1, N] (every
+    // leading dim 1)
     bool tern_try = false;
     if (tern.has_value()) {
         auto ok_op = [&](const Tensor& t, bool row_ok) {
@@ -518,19 +517,21 @@ Tensor io_impl(
         };
         tern_try = th == 32 && !pair && layout->batch == 1 && (!bias.has_value() || bias_try) && !tra_native &&
                    !sharded(a.memory_config()) && ok_op(tern->a, false) && ok_op(tern->b, true);
+        if (!tern_try) {  // (the native bar: no ttnn.addcmul after the call; none of these is a tt-metal-accepted call)
+            refuse("the fused addcmul is applied by the 2D program only: 32x32-tile interleaved input, no batched "
+                   "weight or transpose_a, a fused bias, operands [..., M, N] (b: or [1, N]) in 32x32 tiles");
+        }
     }
     // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; 8-row
     // block-float outputs stay bf16 + typecast)
     const DataType core_dt =
-        (bfp_out && (th == 8 || (bias.has_value() && !bias_try) || (tern.has_value() && !tern_try))) ? DataType::BFLOAT16
-                                                                                                       : out_dt;
+        (bfp_out && (th == 8 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // (with a bias the matmul writes interleaved: the add then runs on interleaved operands, and a sharded result is
     // made by one to_memory_config after it)
     const bool mc_native = (layout->batch > 1 ? (!sharded(want_mc) || want_mc.buffer_type() == BufferType::L1)
                                                : out_native(want_mc, Mt, out_Nt, th)) &&
-                           !(bias.has_value() && !bias_try && sharded(want_mc)) &&
-                           !(tern.has_value() && !tern_try && sharded(want_mc));  // (GCL5: as the bias)
+                           !(bias.has_value() && !bias_try && sharded(want_mc));
     // a preallocated output matmul() writes in place: the default output's shape, dtype, tile and a native placement
     bool out_inplace = false;
     if (output.has_value()) {
@@ -556,7 +557,7 @@ Tensor io_impl(
         const auto ot = output->tensor_spec().tile();
         // NAT6 (R12a): with a bias the kernels fuse (bias_try: every plan family fuses a row bias) the call writes in
         // place too; a bias added after (not fusable) is added into output_tensor in place (below)
-        out_inplace = (!bias.has_value() || bias_try) && (!tern.has_value() || tern_try) &&  // (GCL5: as the bias)
+        out_inplace = (!bias.has_value() || bias_try) &&
                       output->layout() == Layout::TILE && output->dtype() == core_dt &&
                       ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
     }
@@ -621,10 +622,10 @@ Tensor io_impl(
     Tensor y = *yc;
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
-    // GCL5 (C9): the addcmul still to apply (none when the kernels applied it)
-    const bool tern_after = tern.has_value() && !(tern_try && last_tern_fused(*layout));
-    const bool post = post0 || bias_after || tern_after;
-    if (out_inplace && !tern_after) {  // (GCL5: an addcmul applied after goes through the copy below)
+    // GCL5 (C9): the kernels applied the addcmul (the planners offer only the 2D plans that do; checked)
+    TT_FATAL(!tern.has_value() || last_tern_fused(*layout), "automatmul: internal: the fused addcmul was not applied");
+    const bool post = post0 || bias_after;
+    if (out_inplace) {
         for (auto& t : temps) {
             t.deallocate(true);
         }
@@ -666,22 +667,6 @@ Tensor io_impl(
         }
         y = yb;
         io.push_back(std::string("bias: added after the matmul (add") + (acts.empty() ? ")" : " with the activation)"));
-    }
-    if (tern_after) {  // GCL5 (C9): a + s y b after a plan that does not apply it (on an interleaved copy if sharded)
-        const bool y_sh = sharded(y.memory_config());
-        Tensor yi = y_sh ? ttnn::to_memory_config(y, interleaved(y.memory_config().buffer_type())) : y;
-        Tensor yt = ttnn::addcmul(tern->a, yi, tern->b, tern->s, yi.memory_config());
-        if (y_sh) {
-            Tensor ys = ttnn::to_memory_config(yt, y.memory_config());
-            yt.deallocate(true);
-            yi.deallocate(true);
-            yt = ys;
-        }
-        if (!out_inplace) {
-            y.deallocate(true);
-        }
-        y = yt;
-        io.push_back("addcmul: applied after the matmul (ttnn.addcmul; the plan does not fuse it)");
     }
     Tensor out = y;
     if (output.has_value()) {

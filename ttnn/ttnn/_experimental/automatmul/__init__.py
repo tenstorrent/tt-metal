@@ -1442,8 +1442,8 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
     x's dtype, DRAM interleaved (tt-metal's persistent_output_buffer; default: the op's own).
     addcmul_input_tensor1 / 2, scalar (GCL5, C9): tt-metal's fused addcmul, y = a + scalar * (gather(x) @ W_r + bias_r)
     * b per die: a [..., S, N'] (the output's shape), b that or one row [..., 1, N']; no activation with it (as
-    tt-metal). The 2D programs (the fused path, the split path's 2D plan) apply it in their kernels; another split plan
-    runs ttnn.addcmul after (recorded in last_info()["io"]).
+    tt-metal). The 2D programs (the fused path, the split path's 2D plan) apply it in their kernels; with it the split
+    path's planner offers 2D plans only (never a ttnn.addcmul after).
     path: None (priced), "fused" or "split"."""
     if (addcmul_input_tensor1 is None) != (addcmul_input_tensor2 is None):
         raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")

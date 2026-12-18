@@ -98,8 +98,9 @@ Tensor matmul_reduce_scatter(
 
 // GCL2: tt-metal's reduce_scatter_minimal_async of a matmul output p [..., S, N] over the weight's groups
 // GCL5 (C9): with addcmul a / b (and s) the RS output is a + s RS(p) b, applied in the reduce-scatter's last step
-// (rs_tern: tt-metal's ring strided reduce-scatter program, as tt-metal's MMRS applies it); off a ring, or with operands
-// it does not take, one ttnn.addcmul after the RS (in the weight's last_info()["io"])
+// (rs_tern: tt-metal's ring strided reduce-scatter program, as tt-metal's MMRS applies it); off a closed ring (beyond
+// tt-metal's Ring-only MMRS), or operands not in p's dtype (DESIGN.md 2.70), one ttnn.addcmul after the RS (in the
+// weight's last_info()["io"])
 Tensor ccl_tt_rs(const Tensor& p, CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
                  const std::optional<Tensor>& output, const std::optional<Tensor>& tern_a = std::nullopt,
                  const std::optional<Tensor>& tern_b = std::nullopt, float tern_s = 1.0f);

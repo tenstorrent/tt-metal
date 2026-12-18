@@ -109,6 +109,17 @@ L1sChoice l1s_choice(
         }
         return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
     };
+    // GCL5 (C9, DESIGN.md 2.70): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
+    if (epi.tern) {
+        auto pn = native2d();
+        if (!pn || in_sharded || (force.has_value() && *force != "2D") || !ov.empty()) {
+            throw std::invalid_argument("the fused addcmul runs in the native 2D plan only (interleaved input, "
+                                        "32-row tiles; no other plan forced)");
+        }
+        out.interleaved = pn;
+        out.native2d = true;
+        return out;
+    }
     if (force_2d) {
         if (auto pn = native2d()) {
             out.interleaved = pn;

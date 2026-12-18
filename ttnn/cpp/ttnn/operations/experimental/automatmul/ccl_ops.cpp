@@ -1044,7 +1044,7 @@ Tensor all_gather_matmul(
         check_bias(*o.bias, L.N);
     }
     // GCL5 (C9, DESIGN.md 2.70): tt-metal's fused addcmul (no activation with it, as tt-metal's op): the 2D programs
-    // (FusedAG, the split path's 2D plan) apply it in their kernels; any other split plan runs ttnn.addcmul after
+    // (FusedAG, the split path's 2D plan) apply it in their kernels; with one the split path's planner offers 2D only
     if (o.tern_a.has_value() != o.tern_b.has_value()) {
         throw std::invalid_argument("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together");
     }
@@ -1080,7 +1080,7 @@ Tensor all_gather_matmul(
     const auto place = out_place(o);
     const bool out_l1 = place.mc.buffer_type() == BufferType::L1;
     auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(), o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
-    if (tern) {  // GCL5 (C9): priced in both paths (the 2D programs' pass and reads; ttnn.addcmul after another plan)
+    if (tern) {  // GCL5 (C9): priced in both paths (the 2D programs' pass and operand reads)
         epi.tern = tern_row ? 2 : 1;
         epi.tadt = dt_of(tern->a.dtype());
         epi.tbdt = dt_of(tern->b.dtype());
@@ -1507,11 +1507,12 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
         bool row = false;
         const Tensor ta = check_tern(*tern_a, f.M, Nr, false, "addcmul_input_tensor1");
         const Tensor tb = check_tern(*tern_b, f.M, Nr, true, "addcmul_input_tensor2", &row);
-        // native: the ring strided RS with its fused addcmul (rs_tern) on a closed ring, an interleaved output and the
-        // operands in p's dtype; else the RS as below, then one ttnn.addcmul
+        // native: the ring strided RS with its fused addcmul (rs_tern, tt-metal's MMRS RS step) on a closed ring with
+        // the operands in p's dtype, the output placed as asked (the RS writer's accessor; as tt-metal's MMRS). Off a
+        // closed ring (tt-metal's MMRS: Ring only) the RS as below, then one ttnn.addcmul (beyond tt-metal). Operands
+        // in another dtype: see DESIGN.md 2.70 (tt-metal's RS step reads them in p's format and page size)
         const auto omc = place.convert_to.value_or(place.mc);
-        if (ring.geo.ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype() &&
-            omc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+        if (ring.geo.ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype()) {
             auto& st = g_rs_sems[mesh->id()];
             if (st.rs.empty()) {
                 const auto g = mesh->compute_with_storage_grid_size();
@@ -1554,7 +1555,8 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
         Tensor z = ttnn::addcmul(ta, yv, tb, tern_s, yv.memory_config(), user_out);
         y0.deallocate(true);
         add_io(*w.layout, "rs addcmul: ttnn.addcmul after the reduce-scatter (" +
-                              std::string(!ring.geo.ring ? "not a closed ring" : "operands not in p's dtype / sharded output") +
+                              std::string(!ring.geo.ring ? "not a closed ring: beyond tt-metal's Ring-only MMRS"
+                                                         : "operands not in p's dtype") +
                               ")");
         if (user_out) {
             return *output;

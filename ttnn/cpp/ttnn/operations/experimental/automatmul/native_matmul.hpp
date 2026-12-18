@@ -28,7 +28,8 @@ namespace ttnn::experimental::automatmul {
 
 // GCL5 (C9, DESIGN.md 2.70): tt-metal's fused addcmul after the matmul and its bias, out = a + s (x W + bias) b: a
 // [..., M, N] (the output's shape), b [..., M, N] or one row [1, N] (every leading dim 1); TILE 32x32, bf16 / bf8_b /
-// bf4_b / fp32. The 2D plan applies it in its kernels (last_tern_fused); matmul_io runs ttnn.addcmul after any other.
+// bf4_b / fp32. Only the 2D plans apply it (in their kernels); with one the planners offer 2D plans only (never a
+// ttnn.addcmul after the call)
 struct Tern {
     Tensor a, b;
     float s = 1.0f;
@@ -74,7 +75,7 @@ Tensor matmul(
     bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
     std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: a's K columns from this one (read in place)
     const std::optional<Tern>& tern = std::nullopt);           // GCL5 (C9): applied by a 2D plan only
-// GCL5 (C9): whether the weight's last matmul() applied its addcmul in the kernels (false: the caller adds it after)
+// GCL5 (C9): whether the weight's last matmul() applied its addcmul in the kernels (always, when it had one: checked)
 bool last_tern_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
@@ -125,7 +126,7 @@ Tensor matmul_io(
     bool arg_tables = true,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,
     std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: read in place
-    const std::optional<Tern>& tern = std::nullopt);           // GCL5 (C9): fused by a 2D plan, else ttnn.addcmul after
+    const std::optional<Tern>& tern = std::nullopt);           // GCL5 (C9): applied by a 2D plan only
 
 // records the conversions matmul_io ran on the weight's last call (last_info().io)
 void set_last_io(

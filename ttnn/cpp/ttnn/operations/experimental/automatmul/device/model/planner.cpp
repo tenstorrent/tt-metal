@@ -135,13 +135,6 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
 
 // _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
 // epilogue (plan2d_kw and NWT R1's plan_sparse)
-double Planner::tern_after_us(uint32_t M) const {
-    if (!epi_.tern) {
-        return 0.0;
-    }
-    return tern_add_us(M, hw::is_pair(epi_.act) ? w_.n_half : w_.N, epi_.odt, epi_.tern, epi_.tadt, epi_.tbdt);
-}
-
 cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
     // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
@@ -380,12 +373,6 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             }
         }
     }
-    // GCL5 (C9): only 2D applies the fused addcmul in its kernels; every other family runs ttnn.addcmul after it
-    for (auto& p : out) {
-        if (p.mode != "2D") {
-            p.t_us += tern_after_us(M);
-        }
-    }
     return out;
 }
 
@@ -408,6 +395,19 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     }
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
+    }
+    // GCL5 (C9, DESIGN.md 2.70): the fused addcmul is applied by the 2D program's kernels only, and the native bar
+    // allows no ttnn.addcmul after another family's call: with one, the 2D plan is the only candidate (priced as
+    // usual); no 2D plan (or another family forced) refuses the call
+    if (epi_.tern) {
+        if (!(fnone || (fs && *fs == "2D"))) {
+            throw std::invalid_argument("the fused addcmul runs in the 2D plans only (another plan family was forced)");
+        }
+        auto p = (th && *th != 32) ? std::nullopt : plan2d(M, in_l1, out_l1, std::nullopt);
+        if (!p) {
+            throw std::invalid_argument("no 2D plan fits this call with the fused addcmul (its operands' CBs)");
+        }
+        return {*p, {*p}};
     }
     if (fs && *fs == "1D") {
         auto p = plan1d(M, in_l1, out_l1, std::nullopt);
@@ -541,11 +541,10 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
             }
             others = false;
         }
-        if (j.lb + tern_after_us(M) >= best * (1 + TIE)) {  // (GCL5: + the addcmul after a BANDS plan)
+        if (j.lb >= best * (1 + TIE)) {
             break;
         }
         auto [t, det] = estimate_plan(w_, epi_, j.pl);
-        t += tern_after_us(M);  // GCL5 (C9): BANDS runs the fused addcmul after the call (0 without one)
         // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
         TT_ASSERT(j.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", j.lb, t);
         const auto key = std::make_tuple(j.P, j.cs, j.ks);

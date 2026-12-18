@@ -12964,11 +12964,15 @@ reach the C++ op (`all_gather_matmul(addcmul_input_tensor1 / 2, scalar)`, `CclOp
   bias pass's CB 8; + the bias row and packed again with a bias), then Dst = scratch x b (`mul_tiles_bcast_rows` /
   `mul_tiles`), x s (SFPU `mul_unary_tile`; none for s = 1), + a (`add_reuse_dest_tiles<DEST_TO_SRCA>`), packed to the
   output; the matmul's configuration is restored for the next subblock (as the bias pass).
-- Scope: the 2D program with automatmul's in0 sender, one output block per core, no activation (the planner offers
-  only those 2D candidates with it: `CandKw::tern`). FusedAG is the 2D program, so both AG paths apply it in the kernels
-  when the split's plan is 2D. Any other split plan (ROWS, BANDS, 1D, an L1S route) runs `ttnn.addcmul` after its
-  matmul inside `matmul_io` (`tern_after`; recorded in `last_info()["io"]`), on a bf16 core result for a block-float
-  output (rounded once, as the bias route).
+- Scope: the 2D program with automatmul's in0 sender, one output block per core, no activation (the 2D planner offers
+  only those candidates with it: `CandKw::tern`). FusedAG is the 2D program. The native bar allows no ttnn op after
+  ours, so with an addcmul the split path's planners offer 2D plans only (coordinator, 2026-12-18): `Planner::plan`
+  returns the 2D plan as the only candidate (priced as usual; the fused-vs-split choice prices it against FusedAG), and
+  `l1s_choice` the native 2D plan for an L1-sharded output (the writers' TensorAccessor; launched with the operands
+  too). No ROWS / BANDS / 1D / GATHER / conversion route with one: a forced one, or no 2D plan, is refused
+  (ValueError), and `matmul_io` refuses a call no 2D plan can apply it to (none of those is a tt-accepted AG call: the
+  AG's gathered input is automatmul's DRAM buffer, its weight is not batched, its bias is a fused row). The launch
+  checks it (TT_FATAL: a plan that does not apply it is an internal error, never a ttnn.addcmul after).
 - io: a / b are io 12 / 13 (`kIoTern` = GCL4's `kIoAfterChunks`: after the bias 3, the sparsity 4 and C8's output
   chunks 5..11), patched per call (arg tables / core slots), so a new a / b address never rebuilds a program; their
   specs, the form, the dtypes and s are in the program key / the collective's call key.
@@ -12979,9 +12983,8 @@ allocates); (2) the reads: each row's pieces are more bytes on the row's DRAM st
 in in0-page equivalents, every block but the last), and one core's last piece lands before the first pass (tern_rdy in
 the writer's tail, as the bias's b_rdy); (3) the pass: `tern_sub_cycles` per subblock from the bias pass's pieces (pack
 43.3, x b pass 59 + 16, a's unpack 16, s != 1 one SFPU pass 210 [M: HARDTANH's act_ab], 370 per pass [A]); (4) the
-operands' DRAM bytes in the clock activity. Every plan that does not apply it pays `tern_add_us` (one eltwise op over the
-output, a and b at the conversion rate [A, as bias_add_us]) in the planner's candidates (BANDS jobs and their bound
-too), so the planner weighs a native 2D against another family plus the route. Planning: <= 57 ms cold on the 24 native
+operands' DRAM bytes in the clock activity. The planners offer nothing but 2D with an addcmul (above), so no route is
+priced (the earlier `tern_add_us` / `tern_after_us` are gone). Planning: <= 57 ms cold on the 24 native
 cases (offline, krn PLANTIME).
 
 **RS: in the reduce-scatter's last step (where tt-metal applies it).** `minimal_matmul_strided_reduce_scatter_async`'s
@@ -12991,8 +12994,14 @@ program (`build_ring_strided_reduce_scatter_async_program_artifacts` with `fused
 / 2`: FUSE_RS_ADDCMUL in its reduction kernel, a / b read by its reader), the program tt-metal's fused MMRS runs, as a
 standalone device operation on automatmul's p (tt's standalone `strided_reduce_scatter_async` passes no ternary). Its
 unit block (the strided order; MMRS passes its matmul's blocks) is up to 8 x 8 tiles, N a divisor of the slice. Served
-natively on a closed ring (tt-metal's MMRS is Ring only), an interleaved output, a / b in p's dtype (the RS's CBs are
-p's format, as in tt's); otherwise the RS as before then one ttnn.addcmul (in the RS weight's `last_info()["io"]`). The
+natively on a closed ring with a / b in p's dtype, the output placed as asked (interleaved or sharded: the RS writer's
+accessor, as tt-metal's MMRS; the interleaved-only condition is gone). Off a closed ring: the RS as before then one
+ttnn.addcmul (in the RS weight's `last_info()["io"]`), beyond tt-metal (its MMRS refuses every topology but Ring).
+Operands in another dtype than p: tt-metal's MMRS accepts them (its validation checks each dtype alone) but its RS
+step reads them with p's page size into CBs of p's format (`strided_reduce_scatter_async_program.cpp` CBs c_in5 / c_in6
+`df` = the input's; the reader's `page_size`), so its result is wrong there; automatmul keeps the RS + ttnn.addcmul
+(correct) for them and has reported this case to the coordinator for a decision (a native variant would need the RS
+program's operand CBs in their own formats). The
 RS split path is not priced against anything (the tt signatures always run it), and its programs are tt-metal's
 (outside automatmul's DRAM audit table, as `reduce_scatter_minimal_async` is).
 
@@ -13004,8 +13013,7 @@ and Galaxy rings / lines): 32 runs, 118 programs, doors OK, RVL SAFE, fabric off
 planning <= 57 ms. Mock JIT (sandbox, mock Blackhole Galaxy / 4 x P150, kernels built, results not checked):
 mm2d_compute with AMM_TERN 1 / 2 and s 1 / 0.5 / 0.75, the in0 readers, the fused AG and the split 2D calls ran; the RS
 addcmul built tt-metal's strided RS kernels with FUSE_RS_ADDCMUL on the 4-chip ring and took the route on the
-Galaxy mock's line axis. Device: exabox 291966 (QB2) / 291967 (Galaxy), tree 257c030acf8 (this code on head
-2e4a73651ec), queued; results to be added.
+Galaxy mock's line axis. Device: exabox 291966 (QB2) / 291967 (Galaxy), queued; results to be added.
 
 ### 2.64 The DRAM prefetcher's global circular buffer, served natively (GCB, 2026-12-17)
 

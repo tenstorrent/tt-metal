@@ -419,9 +419,11 @@ bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) 
     return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d) || m == "ROWS";  // NAT5: ROWS too
 }
 
-// GCL5 (C9, DESIGN.md 2.70): the plans that apply a fused addcmul in their kernels: 2D (the planner offers only
-// automatmul's in0 sender and one output block per core with it); every other plan's caller adds it after (matmul_io)
-bool tern_fusable(const Entry& e) { return !e.l1s && e.call.plan.mode == "2D"; }
+// GCL5 (C9, DESIGN.md 2.70): the plans that apply a fused addcmul in their kernels: the 2D program (automatmul's in0
+// sender, one output block per core), interleaved or the L1S native 2D; the planners offer nothing else with one
+bool tern_fusable(const Entry& e) {
+    return e.l1s ? (e.l1s_choice.native2d && e.l1s_choice.interleaved.has_value()) : e.call.plan.mode == "2D";
+}
 
 Tensor launch(
     const Entry& e, const Tensor& a, const Tensor& w, const std::shared_ptr<const prim::WeightLayout>& layout,
@@ -468,8 +470,14 @@ Tensor launch(
                                                                                mc)),
                     a.device());
             }
+            // GCL5 (C9): the fused addcmul's operands and s (fp32 bits) to the 2D program
+            uint32_t sc = 0x3f800000u;
+            if (tern) {
+                std::memcpy(&sc, &tern->s, sizeof(sc));
+            }
             return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
-                                 out, arg_tables, bias);
+                                 out, arg_tables, bias, false, 0, 0, tern ? std::optional<Tensor>(tern->a) : std::nullopt,
+                                 tern ? std::optional<Tensor>(tern->b) : std::nullopt, sc);
         }
         // prefill-sized M: the interleaved path on a converted input, the output converted back (_l1s.matmul)
         Tensor ai = a;
@@ -703,7 +711,7 @@ Tensor matmul(
     epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     epi.tra = tra;  // NAT-4
     epi.coff = ktf != 0;  // NAT5
-    if (tern.has_value()) {  // GCL5 (C9): priced (2D in its kernels, every other plan + ttnn.addcmul after) and keyed
+    if (tern.has_value()) {  // GCL5 (C9): priced (2D plans only, which apply it in their kernels) and keyed
         epi.tern = tern->brow() ? 2 : 1;
         epi.tadt = dt_of(tern->a.dtype());
         epi.tbdt = dt_of(tern->b.dtype());
@@ -808,6 +816,9 @@ Tensor matmul(
         TT_FATAL(!bias.has_value() || bias_fusable(en, activation) || amm_bias_after_depth > 0,
                  "automatmul: internal: plan {} does not fuse the bias and the caller does not add it after (only "
                  "matmul_io may pass matmul() a bias its plan cannot fuse; route the call through matmul_io)",
+                 en.l1s ? std::string("L1S") : en.call.plan.mode);
+        // GCL5 (C9): an addcmul only on a plan that applies it (the planners offer no other: never a ttnn.addcmul after)
+        TT_FATAL(!tern.has_value() || tern_fusable(en), "automatmul: internal: plan {} does not apply the fused addcmul",
                  en.l1s ? std::string("L1S") : en.call.plan.mode);
         Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
                           koff, ktf, tern);
