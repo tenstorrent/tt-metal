@@ -125,6 +125,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         self._rollout_fn = rollout_fn
 
         self._step: int = 0
+        self._batches_left: int = self._num_batches
+        self._prompt_cursor: int = 0
         self._pushed_version: Optional[int] = None
         self._queue: "queue.Queue[Optional[ScoredRolloutBatch]]" = queue.Queue(maxsize=int(rollout_queue_capacity))
         self._stop_event = threading.Event()
@@ -136,6 +138,25 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         self._sync_error: Optional[BaseException] = None
         self.sync_history: List[DGenAsyncSyncStats] = []
         self._closed = False
+
+    def get_state_dict(self) -> Dict[str, Any]:
+        return {
+            "batches_left": int(self._batches_left),
+            "prompt_cursor": int(self._prompt_cursor),
+            "step": int(self._step),
+        }
+
+    def set_state_dict(self, state: Dict[str, Any]) -> None:
+        batches_left = int(state["batches_left"])
+        if not (0 <= batches_left <= self._num_batches):
+            raise ValueError(
+                f"DGenAsyncRolloutBatchSource: batches_left {batches_left} out of range [0, {self._num_batches}]"
+            )
+        self._batches_left = batches_left
+        self._prompt_cursor = int(state.get("prompt_cursor", 0))
+        self._step = int(state.get("step", 0))
+        # Always push restored weights to a fresh remote rollout worker on resume.
+        self._pushed_version = None
 
     def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
         if self.agent_orchestrator_url is not None:
@@ -225,7 +246,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         if num_prompts == 0 or n <= 0:
             self._queue.put(None)
             return
-        cursor = 0
+        cursor = int(self._prompt_cursor) % num_prompts
         warned_full = False
         try:
             while not self._stop_event.is_set():
@@ -234,6 +255,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
                 if start + n > num_prompts:
                     start = 0
                     cursor = n % num_prompts
+                self._prompt_cursor = cursor
                 prompts = [list(p) for p in self._prompts[start : start + n]]
                 extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
 
@@ -394,10 +416,11 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         else:
             transfer_stats = self.weight_sender.send_weights(weights, dst_slot=landing_slot)
 
+        init_version = int(self._step)
         t0 = time.perf_counter()
         _http_json(
             f"{self.control_url}/commit_weights",
-            {"slot": landing_slot, "weight_version": 0},
+            {"slot": landing_slot, "weight_version": init_version},
             method="POST",
             timeout_s=self._request_timeout_s,
         )
@@ -423,9 +446,9 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         resume_s = time.perf_counter() - t0
 
         total_s = time.perf_counter() - t_all
-        self._pushed_version = 0
+        self._pushed_version = init_version
         stats = DGenAsyncSyncStats(
-            version=0,
+            version=init_version,
             dst_slot=landing_slot,
             pause_s=pause_s,
             transfer=transfer_stats,
@@ -546,10 +569,9 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
 
     def __iter__(self) -> Iterator[ScoredRolloutBatch]:
         self._start_producer_if_needed()
-        remaining = self._num_batches
-        while remaining > 0:
+        while self._batches_left > 0:
             scored, dropped = self._pop_fresh()
-            remaining -= 1
+            self._batches_left -= 1
             scored.rollouts_dropped = dropped
             yield scored
 
