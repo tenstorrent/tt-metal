@@ -25,7 +25,7 @@ import torch
 import ttnn
 
 from ..moe import role as MR
-from .ccl import LineAllGather
+from .ccl import LineAllGather, all_gather
 from .hub import D, Hub, ResidualState
 from .program import KERNEL_DIR, FusedProgram, Role, Variant, tile_bytes
 from .streamer import EPI_CLAMPED_SQ_RELU, EPI_ROUND, Dest, Job, Streamers, dram_bank_cores, noc_xy
@@ -170,7 +170,8 @@ class MoEFFN:
                              pre_read_logits=w.read_sc.tolist())
         hub.act_via_relay(relay, lambda off: a_u + off, s_relay, pre=True)
         hub.act_via_relay(relay, lambda off: a_g + off, s_relay)
-        self.ccl = cc = LineAllGather(prog, ccl, hub)
+        # one link: the MoE red role holds the other (moe_link) for the program
+        self.ccl = cc = all_gather(prog, ccl, hub)
 
         # ---- options (default off until their device checks pass): NCF_W2UP_STAGE=1 w2up accumulates the W2s K part
         # before rn lands (kmajor + stage); NCF_GATE_KSPLIT=1 J_gate split over K on 2 x ng cores (partial planes
@@ -246,7 +247,6 @@ class MoEFFN:
             return [Dest(0, lx, ly, lx, ly, a_2 + st.n0(j1, ci) * tb, s_relay, 1, 0, 0, split_1[ci], K2 * tb)]
 
         hx = [noc_xy(mesh, c) for c in p.cores]
-        cx = noc_xy(mesh, ccl)
         PH = p.rtiles_per_hub
         local_entries = [0] * H
         ccl_entries = 0
@@ -270,7 +270,8 @@ class MoEFFN:
                 m = lo - h * PH
                 out.append(Dest(0, *hx[h], *hx[h], hub.z_slot_addr(rank) + m * tb32, hub.zsem, 1, 0, lo - lo0, hi - lo,
                                 p.F * 4096))
-                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb32, cc.sem, 1, 0, lo - lo0, hi - lo, p.F * 4096))
+                out.append(Dest(0, *cc.xy(h), *cc.xy(h), cc.buf_addr(h) + m * tb32, cc.sem_of(h), 1, 0, lo - lo0, hi - lo,
+                                p.F * 4096))
             return out
 
         from .program import NO_SEM
@@ -305,7 +306,7 @@ class MoEFFN:
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
 
         hub.zcount = list(zcount_prev) if zcount_prev is not None else [0] * H
-        cc.ready_count = ccl_entries
+        cc.set_ready(local_entries)
         self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(H)]
         if weight_tensor is not None:
             st.weight_tensor, st.core_offset = weight_tensor

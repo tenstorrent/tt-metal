@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import time
 
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.ccl import ccl_cores
 import torch
 import ttnn
 
@@ -102,7 +103,7 @@ def main():
         hub_cores = [ttnn.CoreCoord(x, y) for x, y in rect_of(free, H, grid)]
         lay = moe_layout(mesh, B, hub_cores, a.per_bank, a.nc)
         print("RES layout hub", [(c.x, c.y) for c in hub_cores], "routers", [(c.x, c.y) for c in lay["routers"]],
-              "red", (lay["red"].x, lay["red"].y), "ccl", (lay["ccl"].x, lay["ccl"].y), "relay",
+              "red", (lay["red"].x, lay["red"].y), "ccl", [(c.x, c.y) for c in ccl_cores(lay["ccl"])], "relay",
               (lay["relay"].x, lay["relay"].y), "combine", len(lay["combine"]), flush=True)
         plan = HubPlan(mesh, B, hub_cores)
         state = ResidualState(plan)

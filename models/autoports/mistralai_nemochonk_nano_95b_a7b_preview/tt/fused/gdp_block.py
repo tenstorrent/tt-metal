@@ -17,7 +17,7 @@ from __future__ import annotations
 import torch
 import ttnn
 
-from .ccl import LineAllGather
+from .ccl import LineAllGather, all_gather, ccl_cores, second_ccl
 from .hub import D, Hub, ResidualState, hub_count, rows_for
 from .program import KERNEL_DIR, NO_SEM, FusedProgram, Role, Variant, crs, tile_bytes
 from .resident import Landings, grid_cores
@@ -107,12 +107,13 @@ def default_layout(mesh, B, upc, per_bank=4, hubs=None):
                 taken = taken0 | set(run)
                 free = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
                 ccl, relay = free[0], free[1]
+                ccl2 = second_ccl(free[2:])  # NCF_CCL_LINKS=2
                 try:
-                    gmap = gdp_placement(mesh, B, upc, taken | {ccl, relay})
+                    gmap = gdp_placement(mesh, B, upc, taken | {ccl, relay} | ({ccl2} if ccl2 else set()))
                 except RuntimeError:
                     continue
                 cc = lambda c: ttnn.CoreCoord(*c)  # noqa: E731
-                return placement, [cc(c) for c in run], cc(ccl), cc(relay), gmap
+                return placement, [cc(c) for c in run], [cc(ccl), cc(ccl2)] if ccl2 else cc(ccl), cc(relay), gmap
     raise RuntimeError(f"no layout for B={B} upc={upc} per_bank={per_bank} hubs={hubs}")
 
 
@@ -162,7 +163,8 @@ class GdpMixer:
             from .streamer import dram_bank_cores
 
             taken = ({(c.x, c.y) for c in scores} | {(c.x, c.y) for c in p.cores}
-                     | {(c.x, c.y) for c in gdp_resident.cores} | {(ccl_core.x, ccl_core.y), (relay_core.x, relay_core.y)})
+                     | {(c.x, c.y) for c in gdp_resident.cores} | {(c.x, c.y) for c in ccl_cores(ccl_core)}
+                     | {(relay_core.x, relay_core.y)})
             try:
                 extra = next(((b, c) for b, c in dram_bank_cores(mesh, 5) if (c.x, c.y) not in taken
                               and (rc is None or (c.x, c.y) in rc)), None)
@@ -330,10 +332,9 @@ class GdpMixer:
             hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=list(head[0]),
                       retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
         self.hub = hub
-        self.ccl = cc = LineAllGather(prog, ccl_core, hub)
+        self.ccl = cc = all_gather(prog, ccl_core, hub)
         P = p.rtiles_per_hub
         hx = [noc_xy(mesh, c) for c in p.cores]
-        cx = noc_xy(mesh, ccl_core)
 
         def split_h(ci):
             lo0, hi0 = n0w[ci], n0w[ci] + split_w[ci]
@@ -356,7 +357,7 @@ class GdpMixer:
                 m = lo - h * P
                 out.append(Dest(0, *hx[h], *hx[h], hub.z_slot_addr(rank) + m * tb_out, hub.zsem, 1, 0,
                                 lo - lo0, hi - lo, p.F * 4096))
-                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb_out, cc.sem, 1, 0, lo - lo0, hi - lo,
+                out.append(Dest(0, *cc.xy(h), *cc.xy(h), cc.buf_addr(h) + m * tb_out, cc.sem_of(h), 1, 0, lo - lo0, hi - lo,
                                 p.F * 4096))
             return out
 
@@ -386,7 +387,7 @@ class GdpMixer:
             hub.zcount = [0] * p.H
         else:
             hub.zcount = list(head[2]) if head[2] is not None else [0] * p.H
-        cc.ready_count = ccl_entries
+        cc.set_ready(local_entries)
 
         if weight_tensor is not None:  # (tensor, core_offset) of the other parity's program
             st.weight_tensor, st.core_offset = weight_tensor

@@ -18,6 +18,9 @@ import os
 
 # packet headers per CCL sender used in turn (kernels/ccl.hpp NHDR): 1 flushes before every packet (one in flight)
 CCL_HDRS = int(os.environ.get("NCF_CCL_HDRS", "1"))
+# fabric links per sublayer all-gather (opt-in 2: SplitAllGather, one CCL core per link, each sending half the hub
+# slices; one link moved 192 KB in 7.46 us = 25.7 GB/s at B=16, link-bound: job hub_red2)
+CCL_LINKS = int(os.environ.get("NCF_CCL_LINKS", "1"))
 
 
 _STAGING = {}
@@ -52,7 +55,8 @@ class LineAllGather:
     """One CCL core per chip sending this chip's partial (an L1 buffer on the CCL core, laid out like the hub slots,
     [h][rt][f] flat fp32 tiles) to the hub cores of the other chips."""
 
-    def __init__(self, prog, core, hub, *, link=0):
+    def __init__(self, prog, core, hub, *, link=0, hubs=None):
+        """hubs: the hub core indices whose slices this CCL core sends (SplitAllGather); default all."""
         self.prog = prog
         self.mesh = prog.mesh
         self.core = core
@@ -60,10 +64,12 @@ class LineAllGather:
         self.link = link
         p = hub.plan
         self.plan = p
+        self.hubs = list(range(p.H)) if hubs is None else list(hubs)
+        self.slot = {h: i for i, h in enumerate(self.hubs)}
         self.slot_bytes = p.RT * p.F * 4096  # one hub core's share of the partial
         # this chip's partial, on the CCL core: written by this chip's producers, read by the CCL core, inside this
         # program only (remote chips write their partials to the hub Z resident, not here) -> a program landing
-        nb = p.H * p.RT * p.F * 4096
+        nb = len(self.hubs) * p.RT * p.F * 4096
         if LANDING_MODE == "cb" and LOCAL_LANDINGS:  # one-core landing on the CCL core (resolved at first use)
             self._local = prog.local_landing(f"ccl.stage.{core.x}.{core.y}", core, nb)
             self._buf_base = None
@@ -86,14 +92,25 @@ class LineAllGather:
         return self._buf_base
 
     def buf_addr(self, h, rt=0, byte_off=0):
-        return self.buf_base + h * self.slot_bytes + rt * self.plan.F * 4096 + byte_off
+        return self.buf_base + self.slot[h] * self.slot_bytes + rt * self.plan.F * 4096 + byte_off
+
+    def xy(self, h):
+        """NOC coordinates of the CCL core holding hub slice h."""
+        return noc_xy(self.mesh, self.core)
+
+    def sem_of(self, h):
+        return self.sem
+
+    def set_ready(self, entries):
+        """entries[h]: producer signals into hub slice h's CCL buffer."""
+        self.ready_count = sum(entries[h] for h in self.hubs)
 
     def packets(self, rank):
         """[(src, bytes, x, y, dst, sem)] for this chip: every hub core's share, chunked by the payload limit."""
         p = self.plan
         out = []
-        for h, hc in enumerate(p.cores):
-            x, y = noc_xy(self.mesh, hc)
+        for h in self.hubs:
+            x, y = noc_xy(self.mesh, p.cores[h])
             base_src = self.buf_addr(h)
             base_dst = self.hub.z_slot_addr(rank)
             nt = p.RT * p.F
@@ -142,3 +159,56 @@ class LineAllGather:
             fabric=fabric,
         )
         return self.prog.add_role(role)
+
+
+class SplitAllGather:
+    """The sublayer all-gather over two fabric links: CCL core k (link k) sends the slices of hub cores
+    [k H/2, (k+1) H/2). Same interface as LineAllGather for the block builders (buf_addr, xy, sem_of, set_ready,
+    packets_per_hub, role)."""
+
+    def __init__(self, prog, cores, hub):
+        p = hub.plan
+        half = (p.H + 1) // 2
+        groups = [list(range(0, half)), list(range(half, p.H))]
+        self.parts = [LineAllGather(prog, c, hub, link=k, hubs=g) for k, (c, g) in enumerate(zip(cores, groups)) if g]
+        self.of = {h: part for part in self.parts for h in part.hubs}
+        self.hub = hub
+
+    def buf_addr(self, h, rt=0, byte_off=0):
+        return self.of[h].buf_addr(h, rt, byte_off)
+
+    def xy(self, h):
+        return self.of[h].xy(h)
+
+    def sem_of(self, h):
+        return self.of[h].sem
+
+    def set_ready(self, entries):
+        for part in self.parts:
+            part.set_ready(entries)
+
+    def packets_per_hub(self):
+        return self.parts[0].packets_per_hub()
+
+    def role(self):
+        for part in self.parts:
+            part.role()
+
+
+def all_gather(prog, core, hub, *, link=0):
+    """The block's sublayer all-gather: `core` a CCL core, or [core, core2] (layouts with NCF_CCL_LINKS=2): two
+    links (SplitAllGather) when the line has them, else core[0] alone."""
+    cores = list(core) if isinstance(core, (list, tuple)) else [core]
+    if len(cores) > 1 and line(prog.mesh).links > 1:
+        return SplitAllGather(prog, cores[:2], hub)
+    return LineAllGather(prog, cores[0], hub, link=link)
+
+
+def ccl_cores(core):
+    """[core] or the layout's [core, core2]."""
+    return list(core) if isinstance(core, (list, tuple)) else [core]
+
+
+def second_ccl(free):
+    """Layouts: the second CCL core (NCF_CCL_LINKS=2) from the free cores, else None."""
+    return free[0] if CCL_LINKS > 1 and free else None

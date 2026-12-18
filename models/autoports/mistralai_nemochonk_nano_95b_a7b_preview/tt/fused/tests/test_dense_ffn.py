@@ -8,6 +8,7 @@ import sys
 import time
 import traceback
 
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.ccl import ccl_cores
 import torch
 import ttnn
 
@@ -105,7 +106,7 @@ def time_pair(mesh, progs, reps=10, iters=10):
 def run_config(mesh, B, W, Wq, X0, per_bank, H, tune, check=True, trace_summary=True):
     placement, hub_cores, ccl, relay = default_cores(mesh, per_bank, H)
     print("RES cores streamers", [(b, c.x, c.y) for b, c in placement], "hub", [(c.x, c.y) for c in hub_cores],
-          "ccl", (ccl.x, ccl.y), "relay", (relay.x, relay.y), flush=True)
+          "ccl", [(c.x, c.y) for c in ccl_cores(ccl)], "relay", (relay.x, relay.y), flush=True)
     plan = HubPlan(mesh, B, hub_cores)
     state = ResidualState(plan)
     kw = dict(gamma=W["gamma"], read_logits=W["read"].tolist(), write_logits=W["write"].tolist(),

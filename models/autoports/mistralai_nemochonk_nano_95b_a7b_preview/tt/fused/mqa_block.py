@@ -18,7 +18,7 @@ import torch
 
 import ttnn
 
-from .ccl import LineAllGather
+from .ccl import LineAllGather, all_gather, ccl_cores
 from .hub import D, Hub, ResidualState
 from .program import KERNEL_DIR, NO_SEM, FusedProgram, Role, Variant, tile_bytes
 from .streamer import Dest, Job, Streamers, dram_tiles_dest, noc_xy
@@ -171,7 +171,7 @@ class MqaMixer:
         s_act3 = p3.sem("mqa.act3", box3)
         s_done = p3.sem("mqa.done", [relay_core])
         out_z = p3.cb("mqa.z", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
-        cc = self.ccl = LineAllGather(p3, ccl_core, hub3)
+        cc = self.ccl = all_gather(p3, ccl_core, hub3)
         st3 = self.st3 = Streamers(p3, "mqa_wo", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
                                    ring_blocks=ring_blocks, ring_tensor=ring_tensors[1])
         wo_c = [w["wo"][:, c * 1024:(c + 1) * 1024].contiguous() for c in range(TP)]
@@ -181,7 +181,6 @@ class MqaMixer:
         n0z = [sum(split_z[:i]) for i in range(S)]
         PH = p.rtiles_per_hub
         hx = [noc_xy(mesh, c) for c in p.cores]
-        cx = noc_xy(mesh, ccl_core)
 
         def zsplit(ci):
             lo0, hi0 = n0z[ci], n0z[ci] + split_z[ci]
@@ -203,7 +202,8 @@ class MqaMixer:
                 m = lo - h * PH
                 out.append(Dest(0, *hx[h], *hx[h], hub3.z_slot_addr(chip[1]) + m * tb32, hub3.zsem, 1, 0, lo - lo0,
                                 hi - lo, p.F * 4096))
-                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb32, cc.sem, 1, 0, lo - lo0, hi - lo, p.F * 4096))
+                out.append(Dest(0, *cc.xy(h), *cc.xy(h), cc.buf_addr(h) + m * tb32, cc.sem_of(h), 1, 0, lo - lo0, hi - lo,
+                                p.F * 4096))
             return out
 
         st3.add_job(Job("wo", wo_c, cb_o, s_act3, 1, out_z, dests=d_z, split=split_z))
@@ -219,7 +219,7 @@ class MqaMixer:
         else:
             st3.build_weights(cache_name and cache_name + "_wo")
         st3.role()
-        cc.ready_count = ccl_entries
+        cc.set_ready(local_entries)
         cc.role()
         if trace:
             p3.enable_trace()
@@ -383,6 +383,7 @@ class MqaMixerFused:
                       retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
             hub.zcount = list(head[2]) if head[2] is not None else [0] * H
         self.hub = hub
+        ccl_core = ccl_cores(ccl_core)[0]  # one link: the MQA role's CCL holds link 0 for the whole program
         taken = {(c.x, c.y) for c in scores + list(p.cores) + [relay_core, ccl_core]}
         rects_u, mccl = mqa if mqa is not None else mqa_placement(mesh.compute_with_storage_grid_size(), B, taken,
                                                                      rows=MQA_ROWS)

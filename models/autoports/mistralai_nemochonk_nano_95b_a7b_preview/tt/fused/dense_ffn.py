@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ttnn
 
-from .ccl import LineAllGather
+from .ccl import LineAllGather, all_gather, ccl_cores, second_ccl
 from .hub import D, Hub, HubPlan, ResidualState
 from .program import KERNEL_DIR, FusedProgram, NO_SEM, Role, Variant, cb_addr, tile_bytes
 from .streamer import EPI_CLAMPED_SQ_RELU, EPI_ROUND, Dest, Job, Streamers, dram_bank_cores, noc_xy
@@ -37,7 +37,8 @@ def default_cores(mesh, per_bank, hubs):
                     taken |= set(run)
                     free = [ttnn.CoreCoord(xx, yy) for yy in range(grid.y) for xx in range(grid.x)
                             if (xx, yy) not in taken]
-                    return placement, hub, free[0], free[1]
+                    c2 = second_ccl(free[2:])  # NCF_CCL_LINKS=2
+                    return placement, hub, [free[0], c2] if c2 else free[0], free[1]
     raise RuntimeError("no room for the hub")
 
 
@@ -61,7 +62,7 @@ class DenseFFN:
         self.ccl_core = ccl
         scores = [c for _, c in placement]
         S = len(scores)
-        allc = scores + list(p.cores) + [ccl, relay_core]
+        allc = scores + list(p.cores) + ccl_cores(ccl) + [relay_core]
         xs, ys = [c.x for c in allc], [c.y for c in allc]
         box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
         bx0, by0 = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
@@ -98,7 +99,7 @@ class DenseFFN:
             hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=list(head[0]),
                       retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
         self.hub = hub
-        self.ccl = cc = LineAllGather(prog, ccl, hub)
+        self.ccl = cc = all_gather(prog, ccl, hub)
         P = p.rtiles_per_hub  # [R,32] tiles of a row tile per hub core
         ct2 = 1
 
@@ -111,7 +112,6 @@ class DenseFFN:
             return [Dest(0, rx, ry, rx, ry, cb_addr(act2, ci * nt1 * tb_act), s_relay, 1, 0, 0, nt1, kt2 * tb_act)]
 
         hx = [noc_xy(mesh, c) for c in p.cores]
-        cx = noc_xy(mesh, ccl)
         local_entries = [0] * p.H
         ccl_entries = 0
 
@@ -134,7 +134,7 @@ class DenseFFN:
                 m = lo - h * P
                 out.append(Dest(0, *hx[h], *hx[h], hub.z_slot_addr(rank) + m * tb_out2, hub.zsem, 1, 0,
                                 lo - lo0, hi - lo, p.F * 4096))
-                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb_out2, cc.sem, 1, 0, lo - lo0, hi - lo,
+                out.append(Dest(0, *cc.xy(h), *cc.xy(h), cc.buf_addr(h) + m * tb_out2, cc.sem_of(h), 1, 0, lo - lo0, hi - lo,
                                 p.F * 4096))
             return out
 
@@ -156,7 +156,7 @@ class DenseFFN:
             hub.zcount = [0] * p.H
         else:
             hub.zcount = list(head[2]) if head[2] is not None else [0] * p.H
-        cc.ready_count = ccl_entries
+        cc.set_ready(local_entries)
         if weight_tensor is not None:  # (tensor, core_offset) of another parity's program over the same weights
             st.weight_tensor, st.core_offset = weight_tensor
             prog.io_tensors.append(st.weight_tensor)

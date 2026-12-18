@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import time
 
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.ccl import ccl_cores
 import torch
 import ttnn
 
@@ -108,7 +109,7 @@ def main():
         print(f"RES host prep {time.time() - t0:.1f}s", flush=True)
         placement, hub, ccl, relay, gmap = default_layout(mesh, B, upc, a.per_bank)
         print("RES layout streamers", [(c.x, c.y) for _, c in placement], "hub", [(c.x, c.y) for c in hub],
-              "ccl", (ccl.x, ccl.y), "relay", (relay.x, relay.y),
+              "ccl", [(c.x, c.y) for c in ccl_cores(ccl)], "relay", (relay.x, relay.y),
               "gdp", sorted((k, (c.x, c.y)) for k, c in gmap.items()), flush=True)
         plan = HubPlan(mesh, B, hub)
         state = ResidualState(plan)

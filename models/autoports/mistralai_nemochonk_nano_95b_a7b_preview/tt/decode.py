@@ -20,6 +20,7 @@ from . import ckpt
 from .fused.dense_ffn import FF, DenseFFN
 from .fused.embed import Embed, SlotTable
 from .fused.gdp_block import GdpMixer, gdp_placement
+from .fused.ccl import second_ccl
 from .fused.hub import HubPlan, ResidualState, hub_count, rows_for
 from .fused.lm_head import LMHead
 from .fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_layout
@@ -68,8 +69,10 @@ def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa=Fa
         taken = st_taken | set(run)
         free = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
         ccl, relay = free[0], free[1]
+        ccl2 = second_ccl(free[2:])  # NCF_CCL_LINKS=2: the second link's CCL core (SplitAllGather)
+        cl = {ccl, relay} | ({ccl2} if ccl2 else set())
         try:
-            gmap = gdp_placement(mesh, B, upc, taken | {ccl, relay})
+            gmap = gdp_placement(mesh, B, upc, taken | cl)
             moe = moe_layout(mesh, B, hub, moe_per_bank)
         except RuntimeError:
             continue
@@ -78,10 +81,10 @@ def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa=Fa
         mq = None
         if mqa:
             try:
-                mq = mqa_placement(grid, B, st_cores | set(run) | {ccl, relay}, rows=rows)
+                mq = mqa_placement(grid, B, st_cores | set(run) | cl, rows=rows)
             except RuntimeError:
                 continue
-        return dict(hub=hub, stream=stream, ccl=cc(ccl), relay=cc(relay), gdp_map=gmap, moe=moe, mqa=mq,
+        return dict(hub=hub, stream=stream, ccl=[cc(ccl), cc(ccl2)] if ccl2 else cc(ccl), relay=cc(relay), gdp_map=gmap, moe=moe, mqa=mq,
                     mqa_rows=bool(rows))
     raise RuntimeError(f"no decode layout for B={B}")
 
