@@ -8,6 +8,7 @@ the blocks of the last window (the rest the null block 0). KV contents are zeros
 """
 import argparse
 import json
+import os
 import time
 
 import torch
@@ -88,6 +89,9 @@ def main():
             ttnn.synchronize_device(dev)
             dt = (time.time() - t0) / args.iters
             ttnn.release_trace(dev, tid)
+            if os.environ.get("GEMMA4_TS"):
+                T = torch.stack([ttnn.to_torch(core.ts_tensor(i)).to(torch.int64) & 0xFFFFFFFF for i in range(48)])
+                torch.save(T, f"/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/ts_chain_b{B}_c{ctx}.pt")
             lg = ttnn.to_torch(out).float()[0, 0, :B]
             kvb = B * kv_read_bytes(ctx)
             floor = (wbytes + kvb) / BW

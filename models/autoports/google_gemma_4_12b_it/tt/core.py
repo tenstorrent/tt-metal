@@ -160,6 +160,17 @@ class Gemma4Core:
             )
         return self.wv[key]
 
+    def ts_tensor(self, i):
+        key = ("ts", i)
+        if key not in self.wv:
+            self.wv[key] = ttnn.from_torch(
+                torch.zeros(16, 512, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.dev,
+            )
+        return self.wv[key]
+
     def _build(self, th, out):
         eng = self._engine(th)
         progs = []
@@ -170,6 +181,8 @@ class Gemma4Core:
                 x_dram=self.w.embed if i == 0 else None,
                 tokens=self.inputs["tokens"] if i == 0 else None,
             )
+            if os.environ.get("GEMMA4_TS"):  # per-layer wall-clock stamps of the M cores (profiling only)
+                kw["ts"] = self.ts_tensor(i)
             if self.attn_mode == "dram":
                 kern, cbs, sems = eng.build(
                     L,
