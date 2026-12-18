@@ -179,6 +179,40 @@ def probe_rope(mesh):
     print("ROPE_HF pcc", pcc(back(o, mesh)[:1], ref), flush=True)
 
 
+def probe_ar_links(mesh):
+    """all_reduce time by num_links (None = op default) at the prefill payloads, traced (no dispatch)."""
+    for S in (256, 4096):
+        x = torch.randn(2, 1, S, 3840)
+        xt = ttnn.from_torch(
+            x,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        )
+        for nl in (None, 1, 2, 3, 4):
+            try:
+                f = lambda: ttnn.all_reduce(xt, cluster_axis=1, topology=ttnn.Topology.Linear, num_links=nl)
+                o = back(f(), mesh)
+                ok = min(pcc(o[0], x.sum(0)), pcc(o[1], x.sum(0)))
+                ttnn.synchronize_device(mesh)
+                it = 20
+                tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+                for _ in range(it):
+                    y = f()
+                    ttnn.deallocate(y)
+                ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                t = time.perf_counter()
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                dt = (time.perf_counter() - t) / it
+                ttnn.release_trace(mesh, tid)
+                mb = S * 3840 * 2 / 1e6
+                print(f"AR S={S} ({mb:.1f} MB) num_links={nl}: pcc {ok:.5f} traced {dt*1e6:.1f} us", flush=True)
+            except Exception as e:
+                print(f"AR S={S} num_links={nl}: FAIL {str(e)[:200]}", flush=True)
+
+
 def probe_ar(mesh):
     for S in (128, 1024, 4096):
         x = torch.randn(2, 1, S, 3840)
@@ -202,7 +236,7 @@ def probe_ar(mesh):
 
 def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576, trace_region_size=32 << 20)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576, trace_region_size=128 << 20)
     try:
         print("grid", mesh.compute_with_storage_grid_size(), flush=True)
         what = sys.argv[1:] or ["mm", "sdpa", "fill", "rope", "ar"]
@@ -212,6 +246,8 @@ def main():
             probe_rope(mesh)
         if "ar" in what:
             probe_ar(mesh)
+        if "arl" in what:
+            probe_ar_links(mesh)
         if "sdpa" in what:
             for qc, kc in [(128, 128), (256, 256), (64, 128)]:
                 probe_sdpa(mesh, "sliding", 0, 2048, qc, kc)
