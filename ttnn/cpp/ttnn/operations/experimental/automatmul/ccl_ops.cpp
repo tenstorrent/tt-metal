@@ -1193,7 +1193,7 @@ Tensor all_gather_matmul(
         try {
             const auto mc = o.memory_config;
             Tensor y0 = matmul(G, W, w.layout, activation, odt, mc, std::nullopt, split_mm_plan(), kernel_dir, true,
-                               o.bias, false, &oc);
+                               o.bias, false, std::nullopt, &oc);
             (void)y0;
             if (own_g) {
                 G.deallocate(true);

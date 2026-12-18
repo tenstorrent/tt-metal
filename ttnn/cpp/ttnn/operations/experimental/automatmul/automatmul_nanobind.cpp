@@ -41,6 +41,9 @@
 #include "device/arg_tables.hpp"
 #include <nanobind/stl/map.h>
 #include "device/automatmul_program_factory.hpp"
+#include "device/gcb/gcb_device_operation.hpp"
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <nanobind/stl/pair.h>
 
@@ -978,17 +981,19 @@ void bind_automatmul(nb::module_& mod) {
         "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32 / bfloat8_b / bfloat4_b; plan: None, "2D", "BANDS", "1D", "ROWS",
         "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]". Inputs and outputs the kernels do not read or
         write as given are converted (one ttnn op each) or refused: SUPPORT_MATRIX.md. dtype None = the input's dtype;
-        bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), added by one ttnn
-        op after the call otherwise (ROWS, SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
+        bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D, ROWS; NAT / NAT5), added by
+        one ttnn op after the call otherwise (SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
         interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
-        plan and programs on that sub-device's worker rectangle (NAT-4). A call signature first seen inside a trace
+        plan and programs on that sub-device's worker rectangle (NAT-4); in0_column_offset: a's K columns start at this
+        tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place (NAT5). A call signature first seen inside a trace
         capture raises ValueError (warm it up first: tt-metal cannot load a new program while capturing; USE). The
         plan is cached per weight on whole input tiles (M 33 and M 64 share one), at most PLAN_CACHE_MAX signatures
         per weight (least recently used dropped).)doc",
         &ops::automatmul_matmul, nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("activation") = nb::none(),
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
-        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none());
+        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none(),
+        nb::arg("in0_column_offset") = nb::none());
     ttnn::bind_function<"automatmul_sparse_matmul", "ttnn.experimental.">(
         mod,
         R"doc(NWT R1 / SPM: ttnn.sparse_matmul's semantics, native (b-sparse, a-sparse, both, indexed; the expanded
@@ -1144,6 +1149,47 @@ void bind_automatmul(nb::module_& mod) {
             return amm::ccl_choose(w, S, activation);
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    // GCB (DESIGN.md 2.64): tt-metal's gather_in0 + global_cb call (the DRAM prefetcher's weight), automatmul's program
+    mod.def(
+        "automatmul_gcb_matmul",
+        [](const Tensor& a, const Tensor& w, const tt::tt_metal::experimental::GlobalCircularBuffer& global_cb,
+           const std::optional<std::string>& activation, const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& output_tensor,
+           const std::string& fidelity, bool dst_fp32, bool act_exact, const std::string& kernel_dir,
+           std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
+            namespace g = ttnn::experimental::prim::automatmul::gcb;
+            g::GcbInfo info;
+            Tensor y = g::gcb_matmul(a, w, global_cb, activation, dtype, memory_config, output_tensor, fidelity,
+                                     dst_fp32, act_exact, kernel_dir, sub_device_id, &info);
+            nb::dict d;
+            d["mode"] = "GCB";
+            d["R"] = info.shape.R;
+            d["MR"] = info.shape.MR;
+            d["KB"] = info.shape.KB;
+            d["KV"] = info.shape.KV;
+            d["W"] = info.shape.W;
+            d["gcb_pages"] = info.shape.gcb_pages;
+            d["rpb"] = info.shape.rpb;
+            d["spill"] = info.plan.spill;
+            d["sbh"] = info.plan.sbh;
+            d["sbw"] = info.plan.sbw;
+            d["kcb"] = info.plan.kcb;
+            d["ahead"] = info.plan.ahead;
+            d["f_ghz"] = info.plan.f_ghz;
+            d["t_gather_us"] = info.plan.t_gather_us;
+            d["t_compute_us"] = info.plan.t_compute_us;
+            d["t_resident_us"] = info.plan.t_resident_us;
+            d["t_stream_us"] = info.plan.t_stream_us;
+            d["t_us"] = info.plan.price_us;
+            return nb::make_tuple(y, d);
+        },
+        nb::arg("a"), nb::arg("w"), nb::arg("global_cb"), nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
+        nb::arg("fidelity") = "HiFi2", nb::arg("dst_fp32") = true, nb::arg("act_exact") = false,
+        nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(),
+        R"doc(y = act(a @ W) for tt-metal's gather_in0 + global_cb call: the activation L1 width-sharded on the ring
+        cores (the global CB's receivers), the weight delivered into the global CB by ttnn.dram_prefetcher, the output L1
+        width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.64).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
     mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
 }

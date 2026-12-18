@@ -317,8 +317,8 @@ def test_io_k_padded(device, K, N, wmc):
 @pytest.mark.parametrize("M", [32, 256])
 def test_io_bias(device, bshape, activation, M):
     """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER / 2D /
-    1D (added to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a ROWS plan, adds it
-    after the call (ttnn::add, the activation as its post-op)."""
+    1D / ROWS (NAT5) (added to the fp32 result in the kernels, before the activation); a full [M, N] bias adds it after
+    the call (ttnn::add, the activation as its post-op)."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0))
     torch.manual_seed(5)
@@ -328,7 +328,7 @@ def test_io_bias(device, bshape, activation, M):
     y = amm.linear(a, w, bias=b, activation=activation)
     f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
     ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
-    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D")
+    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D", "ROWS")
     assert any(s.startswith("bias:") for s in w.last_info["io"]) == (not fused), (w.last_info["mode"], w.last_info["io"])
     if bshape != "1x1xMxN" and M == 32:
         assert fused, w.last_info  # decode: BANDS, the fused bias
@@ -851,30 +851,6 @@ def test_io_sub_device(device, rect, M, w_kind):
         device.remove_sub_device_manager(mgr)
 
 
-@pytest.mark.parametrize("rect", [(0, 0, 7, 3), (2, 2, 9, 7)])
-@pytest.mark.parametrize("K, N", [(2048, 2048), (K0, N0)])
-@pytest.mark.parametrize("forced", [False, True])
-def test_io_sub_device_no_rows(device, monkeypatch, rect, K, N, forced):
-    """FIT2-5 (DESIGN.md 2.48 / 4): a sub-device call never plans the 1D rows placement (a forced rows plan on
-    [2,2]-[9,7] hung the device, exabox 290810). Forced: AMM_1D_PLACE=rows, the experiment switch that reached it, now
-    plans another mode or placement instead (the build_1d_program refusal is the second guard)."""
-    if forced:
-        monkeypatch.setenv("AMM_1D_PLACE", "rows")
-    w_t, w = weight(device, K, N)
-    a, a_q = act(device, (1, 1, 32, K))
-    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(*rect)])], 0)
-    device.load_sub_device_manager(mgr)
-    try:
-        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0))
-        li = w.last_info
-        assert not (li.get("mode") == "1D" and li.get("place") == "rows"), li
-        cell = f"sub_device_no_rows:{rect}:{K}x{N}:forced{int(forced)}"
-        check(cell, w, y, a_q.reshape(32, K) @ w_t, shape=[1, 1, 32, N])
-    finally:
-        device.clear_loaded_sub_device_manager()
-        device.remove_sub_device_manager(mgr)
-
-
 @pytest.mark.parametrize("B, M, K, N, trb", [(16, 32, 128, 512, False), (16, 32, 512, 128, False),
                                            (4, 32, 1024, 2048, False), (8, 128, 256, 384, False),
                                            (16, 32, 128, 512, True)])
@@ -1220,3 +1196,49 @@ def test_io_mesh(mesh_device):
     p = pcc(got, ref)
     assert p >= 0.997
     log_cell("mesh:1x4 bf8 batched+bias+bf8 out", w, p)
+
+
+@pytest.mark.parametrize("rect, K, N, pcn", [((2, 2, 9, 7), 2048, 2048, 8), ((2, 2, 9, 7), 2048, 1024, 4),
+                                             ((0, 0, 7, 5), 2048, 1024, 8), ((1, 1, 10, 8), 2048, 2048, 2)])
+@pytest.mark.parametrize("M", [32, 128])
+def test_io_sub_device_rows(device, monkeypatch, rect, K, N, pcn, M):
+    """HANG1 (DESIGN.md §4 FIT2-5): the 1D rows placement on a sub-device. Each bank's slices go to its die row taken
+    in the view (- the origin row), clamped into it, banks sharing a clamped row sharing its cores (one slice per core).
+    exabox 290810 hung on [2,2]-[9,7] with two banks' slices on the same cores (31 in0 credits awaited from 23 cores);
+    [2,2]-[9,7] pcn 8 puts banks 0 and 2 in view row 5 (the shared-row path)."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", str(pcn))
+    w_t, w = weight(device, K, N)
+    a, a_q = act(device, (1, 1, M, K))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(*rect)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        y = amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert li.get("mode") == "1D" and str(li.get("place")) == "rows" and int(li.get("pcn")) == pcn, li
+        check(f"sub_device_rows:{rect}:{K}x{N}:pcn{pcn}:M{M}", w, y, a_q.reshape(M, K) @ w_t, shape=[1, 1, M, N])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)
+
+
+def test_io_sub_device_rows_refused(device, monkeypatch):
+    """HANG1: 290810's forced plan (sub86o prep, [2,2]-[9,7], 1D rows pcn 2) has no rows layout once a core holds one
+    slice (banks 0 / 2 share view row 5's 4 west cores with 8 slices): the forced 1D plan is refused, the unforced
+    call plans something else."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", "2")
+    w_t, w = weight(device, 2048, 2048)
+    a, a_q = act(device, (1, 1, 32, 2048))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(2, 2, 9, 7)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        with pytest.raises(Exception):
+            amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert not (li.get("mode") == "1D" and str(li.get("place")) == "rows"), li
+        check("sub_device_rows_refused", w, y, a_q.reshape(32, 2048) @ w_t, shape=[1, 1, 32, 2048])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)

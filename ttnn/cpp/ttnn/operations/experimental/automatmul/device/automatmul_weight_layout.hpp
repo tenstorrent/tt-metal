@@ -170,8 +170,11 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
+    // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
+    uint32_t koff = 0, ktf = 0;
     // GCL4 (C8): the output is written as equal column chunks of ochunk tiles, each its own tensor (tt-metal's
-    // chunks): chunk c of a 2D program at io 2 (c = 0) or 4 + c; 0: one output
+    // chunks): chunk c of a 2D program at io_of_chunk(c); 0: one output
     uint32_t ochunk = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };

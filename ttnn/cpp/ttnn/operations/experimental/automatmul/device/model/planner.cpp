@@ -31,13 +31,15 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr double INF = std::numeric_limits<double>::infinity();
-// R2D (DESIGN 2.49): debug hook 2D_NATW ("1": plan an in-place interleaved weight's natural-order read beside its
-// strips for an L1-sharded output; default off). Read once per debug::set generation, per thread.
+// R2D (DESIGN 2.49): an in-place interleaved weight's natural-order read planned beside its strips for an L1-sharded
+// output. R2D3 (DESIGN 2.62): on by default (no pick of the 830 runs moves: the strips' price has no output-link term,
+// so the il read wins only with 2D_OWL1); debug hook 2D_NATW ("0": off, A / B only). Read once per debug::set
+// generation, per thread.
 bool natw_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
-    thread_local bool on = false;
+    thread_local bool on = true;
     if (const uint64_t g = debug::generation(); g != gen) {
-        on = debug::get_or("2D_NATW", "") == "1";
+        on = debug::get_or("2D_NATW", "") != "0";
         gen = g;
     }
     return on;
@@ -260,10 +262,10 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         }
         auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
                               {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kw);
-        // R2D (DESIGN 2.49): debug hook 2D_NATW=1: an in-place interleaved weight (out_perm) with an L1-sharded output
-        // is also planned read in natural column order (the il read: one request per tile over the 8 banks, no
-        // permutation, so a writer's columns are consecutive output columns on one or two shard cores); the cheaper
-        // plan wins, a tie keeps the strips
+        // R2D (DESIGN 2.49; default on since R2D3, 2.60; 2D_NATW=0: off): an in-place interleaved weight (out_perm)
+        // with an L1-sharded output is also planned read in natural column order (the il read: one request per tile
+        // over the 8 banks, no permutation, so a writer's columns are consecutive output columns on one or two shard
+        // cores); the cheaper plan wins, a tie keeps the strips
         if (out_sg && w_.out_perm && !w_.il && !w_.trb && natw_enabled()) {
             cost2d::CandKw kn = kw;
             kn.il = true;
@@ -380,18 +382,19 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*p1);
         }
     }
-    if ((!th || *th == 32) && !(w_.il || epi_.tra || w_.subdev)) {  // (NAT-4: not with transpose_a / a sub-device)
+    // (NAT-4: not with transpose_a / a sub-device; NAT5: in0_column_offset only on a natural-K-order weight)
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev)) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
         }
     }
     // bias_add_us: the separate add priced as a conversion of the output's bytes; assumed [A] (DESIGN §2.24 NAT).
-    if (epi_.bias) {  // NAT: ROWS adds a bias after the call (BANDS / GATHER / 2D / 1D fuse it; not with SwiGLU)
+    if (epi_.bias) {  // NAT: every family fuses a row bias (NAT5: ROWS too) except with SwiGLU, where it is added after
         const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
         const bool fuses = !hw::is_pair(epi_.act);
         for (auto& p : out) {
-            if (!((p.mode == "2D" || p.mode == "1D") && fuses)) {
+            if (!((p.mode == "2D" || p.mode == "1D" || p.mode == "ROWS") && fuses)) {
                 p.t_us += bias_add_us(M, out_N, epi_.odt);
             }
         }
@@ -404,12 +407,17 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const std::string* fs = std::get_if<std::string>(&force);
     const uint32_t* fP = std::get_if<uint32_t>(&force);
     const bool fnone = std::holds_alternative<std::monostate>(force);
+    // R2D3 (DESIGN.md 2.62): an L1-sharded input (in_sg, set by l1s_choice) is read by the GATHER program: its BANDS
+    // plans are priced with that program's senders
+    bp_.set_gather_in(in_sg != 0 && in_l1, uint32_t((in_sg >> 16) & 0xffff));  // (R2D5: the shard width)
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
-    const bool tiles_only = w_.il || epi_.tra || w_.subdev;
+    // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
+    // weight; a bank-major one (kt8) keeps 1D / 2D)
+    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
-                                          : "transpose_a / a sub-device: 1D / 2D plans only");
+                                          : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");
     }
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
@@ -511,6 +519,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
                         a.compact = v.compact;
                         a.l1b_kb = v.l1b;
                         a.cb_room = cb_room_;
+                        a.gather_in = bp_.gather_in() && in_l1;  // R2D3
+                        a.s_force = a.gather_in ? v.snd : 0;      // R2D5
+                        a.in_kw = a.gather_in ? uint32_t((in_sg >> 16) & 0xffff) : 0;
                         auto pl = build(w_, epi_, a);
                         if (pl && !guard::bands_ok(w_, *pl)) {  // GRD: K6 (DESIGN.md §1.2), as BandsPlanner::build5
                             pl.reset();
