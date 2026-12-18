@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    constexpr uint32_t rows = get_compile_time_arg_val(0);
+    constexpr auto args = TensorAccessorArgs<1>();
+    const auto states = TensorAccessor(args, get_arg_val<uint32_t>(1), 4096);
+    uint32_t head = get_arg_val<uint32_t>(0);
+    uint32_t x = get_arg_val<uint32_t>(3), y = get_arg_val<uint32_t>(4);
+    auto result = get_noc_addr(x, y, get_arg_val<uint32_t>(2));
+    for (uint32_t u = 0; u < rows; ++u) {
+        uint32_t item = 6 * u + head;
+        cb_wait_front(30, 16);
+        for (uint32_t i = 0; i < 8; ++i) {
+            noc_async_write(get_read_ptr(30) + (i + 8) * 4096, states.get_noc_addr(item * 8 + i), 4096);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(30, 16);
+        cb_wait_front(38, 2);
+        for (uint32_t i = 0; i < 4; ++i) {
+            noc_async_write(get_read_ptr(38) + (i / 2) * 2048 + (i % 2) * 512, result + item * 128 + i * 32, 32);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(38, 2);
+    }
+    noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(4)), 1);
+    noc_async_atomic_barrier();
+}

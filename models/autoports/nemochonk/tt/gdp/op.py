@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Program descriptors for the GDP recurrence inside the fused decode layer."""
+
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+HERE = Path(__file__).resolve().parent
+WORKERS = tuple((3, y) for y in range(3, 9))
+READY, DONE = 3, 4
+BF16, FP32 = ttnn.bfloat16, ttnn.float32
+
+
+def dram(mesh, ranks, dtype):
+    """Each rank contributes [pages, page_width] elements."""
+    return ttnn.from_torch(
+        torch.cat(ranks, 0).contiguous(),
+        dtype=dtype,
+        device=mesh,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+    )
+
+
+def address(tensor):
+    return tensor if isinstance(tensor, int) else tensor.buffer_address()
+
+
+def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0, 1)):
+    """Return (kernels, cbs, semaphores) for merging with a projection program."""
+    assert 1 <= rows <= 16
+    workers = [ttnn.CoreCoord(*xy) for xy in WORKERS]
+    grid = ttnn.CoreRangeSet([ttnn.CoreRange(workers[0], workers[-1])])
+    source = ttnn.CoreCoord(*source_xy)
+    all_cores = grid.merge(ttnn.CoreRangeSet([ttnn.CoreRange(source, source)]))
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in (READY, DONE)]
+    phys = mesh.worker_core_from_logical_core(source)
+
+    def cb(ids, pages, dtype=FP32):
+        size = 4096 if dtype == FP32 else 2048
+        return ttnn.CBDescriptor(
+            total_size=pages * size,
+            core_ranges=grid,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size) for i in ids
+            ],
+        )
+
+    cbs = [
+        cb([20], 3, BF16),
+        cb([21], 4, BF16),
+        cb([22], 4, BF16),
+        cb([23], 1),
+        cb([24, 39], 26),
+        cb([25], 6, BF16),
+        cb([26], 4),
+        cb([27], 8),
+        cb([28, 29, 30], 16),
+        cb([31], 4),
+        cb([32], 4),
+        cb([33], 2),
+        cb([34], 1),
+        cb([35], 1),
+        cb([36], 1, BF16),
+        cb([37], 2),
+        cb([38], 2, BF16),
+    ]
+
+    def kernel(name, config, tensors, extras=()):
+        cta = [rows]
+        for tensor in tensors:
+            cta.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+        rt = ttnn.RuntimeArgs()
+        for head, c in enumerate(workers):
+            rt[c.x][c.y] = [head, *[address(t) for t in tensors], *extras]
+        return ttnn.KernelDescriptor(
+            kernel_source=str(HERE / (name + ".cpp")),
+            core_ranges=grid,
+            compile_time_args=cta,
+            runtime_args=rt,
+            config=config,
+        )
+
+    compute = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for idx in (24, 26, 27, 29):
+        modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    vector = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
+        ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
+    )
+    compute.unpack_to_dest_mode = vector(modes) if vector else modes
+    kernels = [
+        kernel("reader", ttnn.ReaderConfigDescriptor(), [packed, history, state], [address(projected), phys.x, phys.y]),
+        kernel("compute", compute, []),
+        kernel("writer", ttnn.WriterConfigDescriptor(), [state], [address(result), phys.x, phys.y]),
+    ]
+    return kernels, cbs, sems

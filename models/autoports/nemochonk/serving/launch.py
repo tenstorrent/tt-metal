@@ -102,6 +102,8 @@ def command(args, directory):
         str(args.chunk),
         "--block-size",
         "32",
+        "--shutdown-timeout",
+        "45",
         "--enable-chunked-prefill",
         "--no-enable-prefix-caching",
         "--enable-prompt-tokens-details",

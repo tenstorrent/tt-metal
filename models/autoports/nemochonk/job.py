@@ -73,7 +73,9 @@ def main():
             idle()
         data = log.read_text(errors="replace")
         print(data[-2400:])
-        if proc.returncode < 0 or any(term in data for term in ("TT_FATAL", "TT_THROW", "TT_ASSERT")):
+        if proc.returncode < 0 or any(
+            term in data for term in ("TT_FATAL", "TT_THROW", "TT_ASSERT", "force killing remaining process EngineCore")
+        ):
             print(now(), "unclean exit, resetting QB2", file=jobs)
             sp.run([Path.home() / ".tenstorrent-venv/bin/tt-smi", "-r"], timeout=120, check=True)
             time.sleep(60)

@@ -7,8 +7,8 @@ All times UTC on 2026-12-18. All CPU runs disable the TT platform entry point. P
 | Inspect contract and pinned stack | 0.10 | 01:12:30 | 0.03 |
 | CPU config, tokenizer, registration and launch command | 0.25 | 01:14:02 | 0.07 |
 | CPU random backend and protocol tests | 0.25 | 01:18:10 | 0.04 |
-| Full vocabulary min_p routing in plugin and host tests | 0.30 | 01:20:35 | in progress |
-| Full vocabulary sampler kernels, CPU and device probes | 2.5 | pending | pending |
+| Full vocabulary min_p routing in plugin and host tests | 0.30 | 01:20:35 | 0.044 |
+| Full vocabulary sampler kernels, CPU and device probes | 2.5 | 01:23:14 | in progress |
 
 Only token KV is visible to vLLM. The GDP recurrent and convolution states must move with the request, including host-sampling transitions. Keep prefix caching off until the model can restore a matching snapshot. Use preserve_prefill_state_slots, decode reload protocol v1, asynchronous decode and one attention KV group.
 
@@ -37,3 +37,17 @@ python -m models.autoports.nemochonk.serving.probe_standin
 ```
 
 The --stats file appends one JSON object per forward. Filter step=decode and average host for the host sampling fraction. end_ns - start_ns is CPU call time, which excludes deferred device work. For prefill, sum ends minus starts to obtain actual processed token count.
+
+## Full vocabulary sampling
+
+Plugin commit 40de5ec0aedd42e04a43142c5f3d6008f605cce7. Opt-in via the existing device_sampler_full_vocab flag. During decode it snapshots min_p by row from vLLM's processor after batch changes. It keeps host routing for other processors, bounded stochastic top_k or top_p, logprobs and unsupported penalties. All existing in-tree models lacked the flag. No extra plugin setting. Seven files changed under the plugin, including src/vllm_tt_plugin/{async_decode,input_batch,model_input,model_runner}.py, docs/MODEL_{CAPABILITIES,EXECUTION}.md and tests/test_decode_reload_contract.py.
+
+Host tests used the plugin tests/host-stubs path. Pre-commit passed. 175 passed in decode reload, top-k routing, lane model runner, unbounded sampling, host temperature and seeded policy tests. An earlier overlapping run with test_model_runner.py saw 151 pass and 3 failures. All three structured decode lane tests fail at test_model_runner.py:631. Commit d542ea0 already calls TTLaneInputBatch(kernel_block_sizes=...) there but its input_batch.py:905 signature omits this argument. No changes made to those tests.
+
+Parent-run serving.check_server validation at 0b4275bf3c (.work/1797557065-0b4275bf3c/output.log) passed all stand-in probes with 10 simultaneous users, page changes, 128-token chunking and async overlap. Registration appeared in API and EngineCore. Stats record 27 prefill calls and 372 decode calls of which 188 used the vLLM host sampler. The rest exercised the random model's CPU simulation of device feedback, not physical TT sampling. vLLM's default shutdown_timeout=0 force killed EngineCore. Set --shutdown-timeout 45 for clean teardown in future runs.
+
+### Sampler design and bound
+
+The device sampler removes a full vocabulary readback of 1,048,576 bytes per user per step, a CPU softmax, random sampling and input reload. Its isolated cost must be smaller than that gap. For a standalone sampler reading one FP32 logit per token from DRAM, TP4, the DRAM floor is 65,536 × 4 B / 512 GB/s = 0.512 µs per user (8.192 µs at B16), excluding small control reads. If LM-head output resides in L1 there is no logits DRAM term. Two global maxima are required when min_p is active. Exchanging two payloads of 8 bytes per row rounded up to 64-byte boundaries gives 128–256 B per source per step. The generic collective floor from the kit is approximately 6 µs per invocation, so try the in-program GPT-OSS sender approach to overlap connection setup and logits scans. No matmul work. Measure the residual synchronization and arithmetic via the replay probe, in particular when min_p keeps most logits.
+
+Plan a single program with 64 workers each retaining 1,024 FP32 logits per row in L1. A separate reducer gathers the local argmax, sends it over the ring, then broadcasts the threshold via NoC. Every retained token gets an independent Philox2x32-10 draw keyed by request seed, absolute device position and global token ID. Maximize logit + temperature × Gumbel(draw). A second ring exchange merges winners and retires the first exchange's receive slots. Greedy requests bypass random draws. Ties choose the lowest global ID. The reducer writes persistent token slots and increments each live position, which serves as the counter. No host RNG on steady steps.

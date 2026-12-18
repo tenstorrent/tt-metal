@@ -1,11 +1,11 @@
-Current item: dense FFN fusion | Started 2026-12-18T01:17:36Z | Next: fp32 layer check then GDP | B1 32768 decode DRAM utilization: unmeasured
+Current item: GDP recurrence and fused projection | Started 2026-12-18T01:25:51Z | Next: DSA then shortcut MoE | B1 32768 decode DRAM utilization: unmeasured
 
 # NemoChonk Nano 95B A7B on QB2
 
 ## Environment and decisions
 
 - Host qb2-120-p04t08, 4 Blackhole chips on p300c, firmware 19.8.1.0. Initial available memory 226.6 GiB and local disk free 2.0 TiB. Empty device holder list. Standalone systemd job, slurmd disabled and dead, no running daemon or allocation. A stale Slurm configuration lists the host but scontrol fails loading select/graph. The watcher restarted at 01:13:08 UTC without reboot.
-- Codex gpt-6.3-astra. See [frozen spec](run_spec.json) for upstream and bringup-base commits. vLLM wheel 0.32.0+empty reports no commit ID. No stack changes.
+- Codex gpt-6.3-astra. See [frozen spec](run_spec.json) for upstream and bringup-base commits. vLLM wheel 0.32.0+empty reports no commit ID. Plugin change listed below.
 - Source study (0.05 h planned, 0.041 h elapsed). DeepSeek V3 B1 decoder_block uses role-specialized RISCs, L1 gather, multicast and per-rank fabric setup within a MeshProgramDescriptor. Gemma4 custom_ops provides the simpler single-program descriptors. This model has 32 GDP and 8 DSA mixers, 4 dense FFNs and 28 shortcut MoEs. Each shortcut reads the pre-mixer streams and its shared expert uses post-mixer streams. The 72-sublayer pattern stores E parameters under the preceding mixer key.
 - Probe (0.2 h planned). Measure 96 MiB per rank (196.608 us nominal), varying reader count and barrier interval before committing to a projection layout. Empty program replays bound dispatch cost.
 
@@ -20,3 +20,15 @@ Probe result (0.054 h elapsed including recovery, overlapped dense design). 8ab4
 - f82552ca55, 0.01 h expected / 0.005 h observed. GPT-OSS residual helper splits width across 30 cores, which fails for 3072. Kept its flat exchange and replaced the shape-specific allocator.
 - d4bf5dff36, 0.01 h expected / 0.058 h observed through reset and cooldown. Hang. Triage showed CB 7 had the mixed input, CB 5 had no gamma and BRISC had one extra NoC 0 response. Both DM RISCs were on NoC 0. Moved the reader to NoC 1 and mapped receive slots directly.
 - 91d7815660, 0.02 h expected / 0.0022 h device job. First token, layer 1, all ranks identical. Normalized input PCC 0.9999965, update PCC 0.9999179 but gain 0.959321, output relative L2 error 0.042396. Failed. custom_mm is LoFi only even when the descriptor requests HiFi4. Replace it with standard matmul at HiFi4, 9.1 µs useful compute floor at 1350 MHz versus 73.7 µs DRAM per layer. Estimate 0.08 h for this precision fix.
+- 09a2427de96 passed dense layer checks on all ranks at positions 0, 17, 235 and 511. Output minimum PCC 0.9999938, max relative L2 0.004016, gain range 1.000028–1.001824. Traced times for layers 1, 3, 69, 71 were 94.703, 94.525, 95.240, 94.697 µs (77.85%, 78.00%, 77.41%, 77.86% DRAM, including the two projections in the numerator). The fix took 0.015 h with a 9 s device job. No full-model timing or KL is implied.
+
+## Parallel work
+
+- CPU fp32 [notes](reference/notes.md). 512-token goldens complete. Long reference underway.
+- Stand-in 0b4275bf3c4, plugin 40de5ec0aedd42e04a43142c5f3d6008f605cce7. Live pinned vLLM TT plugin registered the adapter on P300x2. Greedy tokens matched the stand-in offline at ten staggered users, chunk 128. Seeded 60-bit repeats and unseeded variation passed. The 45 s check exited 0, but vLLM logged a forced EngineCore shutdown. The next dense check closed cleanly before this was identified. Added explicit detection for the subprocess event.
+- Plugin changes outside this folder are gated by device_sampler_full_vocab. Extended decode parameter forwarding for min_p in input_batch, model_input, model_runner and async_decode, with tests and documentation. See [serving log](serving/notes.md).
+- Evaluation [setup and source checks](eval/notes.md). No matching GPQA Diamond or SWE-bench Verified score found on the pinned card. Neither eval has run.
+
+## GDP
+
+Estimate 1.5 h for projection integration alongside the [recurrent stage](tt/gdp/notes.md). Per chip, a normalized 3072-vector feeds six heads (4632 useful output channels with gate, beta and decay), then convolution and three sequential state updates, then a 384-to-3072 projection and the same TP4 reduction as dense. Input and output projection floors are 55.584 and 4.608 µs per layer. Place the 6 recurrence workers separately and stream output weights during recurrence. Expected saving up to 4.608 µs plus two dispatches per layer. Independent dense and state checks precede full-layer validation.
