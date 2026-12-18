@@ -80,6 +80,7 @@ class QW:
 
 DBG = int(os.environ.get("DBG", "0"))
 GQ = int(os.environ.get("GQ", "0"))
+XDEV = int(os.environ.get("XDEV", "0"))
 RANDCTX = int(os.environ.get("RANDCTX", "0"))  # random context (for 1M)
 DEVQ = int(
     os.environ.get("DEVQ", "1")
@@ -266,10 +267,13 @@ def hc_mix(L, li, h):
     return xa, inj
 
 
-def golden(L, li, W, h, B, pos, ctx):
+def golden(L, li, W, h, B, pos, ctx, xa_dev=None):
+    """xa_dev: mixed x from the device (XDEV=1: checks the attention half alone, without the HC mix error)."""
     """fp32 reference (Qwen4Ref.qsa math, one decode token per user, cache contents as stored)."""
     K, V, R, C = ctx
     xa, inj = hc_mix(L, li, h)
+    if xa_dev is not None:
+        xa = xa_dev
     y = torch.zeros(32, 2048)
     o_ch = [torch.zeros(32, 2048), torch.zeros(32, 2048)]
     sel, scores, kn_new, comp_new, inter = {}, {}, {}, {}, {}
@@ -447,6 +451,9 @@ def main():
 
         hout = back(t["hout"], md).float().view(2, 32, 8192)
         dbgx = back(t["dbgx"], md).float().view(2, 32, 2048)
+        if XDEV:
+            gold = golden(L, li, W, h, B, pos, ctx, xa_dev=dbgx[0])
+            print("golden recomputed from the device's mixed x (XDEV=1)")
         dbgo = back(t["dbgo"], md).float().view(2, 32, 2048)
         ok = True
         for c in range(2):
