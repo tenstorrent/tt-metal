@@ -6246,8 +6246,9 @@ std::optional<std::pair<double, Chunk>> plan_batched(
 // Startup before the first weight read, serial on each core: the mask's pages (T / E reads of E x 2 B, issued
 // together: one page latency + their bytes on the link) and the scan (amm_sparse.h mask_items: SP_SCAN cycles per
 // visited entry; without zero fill a zero word, two inactive entries, SP_ZW).
-// Per item: as plan_batched (its K blocks at the slowest of in1 / in0 / compute, then the last block's compute, the
-// activation and the output write). DRAM (SPM): only the active items' expert weights, each item its expert's Kt Nt
+// Per item (SPM7, DESIGN 2.73): its K blocks at the slowest of in1 / in0 / compute, or its own path: the blocks at the
+// reader's loop plus the item boundary (the last block's reload and the writer's hold on the pushes), then the
+// activation. DRAM (SPM): only the active items' expert weights, each item its expert's Kt Nt
 // pages once over the s column parts; the mask is runtime data, so the busiest bank is bounded per expert: an
 // interleaved expert's Kt Nt pages rotate over the 8 banks (at most ceil(Kt Nt / 8) on one), an expert of a weight
 // height-sharded by batch (NAT-14, bpb experts per bank) lives on one bank, so up to min(A, bpb) active experts on one
@@ -6287,6 +6288,13 @@ double sp_rt_cyc(double page_bytes, double f_ghz) {
 // cycles at 4 tiles and 796 at 16, i.e. 136 + 41.25 a tile; SP_RSV 47; the rest of the loop (the barrier's poll exit,
 // push, item bookkeeping) 112): 295 + 41.25 t [M]
 constexpr double SP_LOOP_TILE = 41.25, SP_LOOP_BLK = 295.0;
+// SPM7 (DESIGN 2.73): a posted output page's time at a door that is serving the weight reads: the page's own write time
+// (noc::wr_door_cyc; N14: 45.8 cycles a 2 KB page alone) plus the GDDR bus's read / write turnaround the write forces
+// between reads, SP_WR_TURN a written page. Measured: Galaxy 293319, glm_dn 8:4:1 (64 cores; the doors read-saturated:
+// 227.4 us with an L1 output = 9088 weight pages a door x 33.8 cycles at 1.35 GHz, the priced door time) against the
+// same plan with the DRAM output, 297.6 us: +94.8 k cycles for the 1152 written 2 KB pages a door, 82.3 a page, less
+// N14's 45.8. [M]
+constexpr double SP_WR_TURN = 36.5;
 // SPM5 (DESIGN 2.73): the share of a door's one-stream page rate it keeps when it serves reads of several far streams
 // (GDDR 291878 case F, one saturated door: 8 experts read at once, 484 / 320 pages apart, against one expert read in
 // order: 34.1-35.9 vs 46.6-46.9 B/clk at 1088 B, 29.3-30.1 vs 31.9-32.0 at 576 B; the closed-page controller re-opens a
@@ -6305,9 +6313,11 @@ double sp_alias_share(double page_bytes) {
 // in the cycle as a delay, and bounds the period by itself. Exact MVA over n = 1 .. N (one queue, one delay); the
 // reader's period S / X(N), at least its loop. (SPM5's MVA also queued the loop as an exponential station: glm 4:3:8 at
 // 2516 cycles a block against 1592 measured, QB2 291827.)
-double sp_door_period(double S, double a, double tpb, double dt, double rt, double loop) {
+// SPM7: wd, the door's time per block for the reader's posted output pages (they queue at the same door); zx, the
+// reader's item boundary per block (the writer's phase, in the cycle as a delay, as the loop).
+double sp_door_period(double S, double a, double tpb, double dt, double rt, double loop, double wd = 0.0, double zx = 0.0) {
     const int64_t N = std::max<int64_t>(1, int64_t(std::llround(S * a)));
-    const double D = tpb * dt, Z = std::max(0.0, rt - dt) + loop;
+    const double D = tpb * dt + wd, Z = std::max(0.0, rt - dt) + loop + zx;
     double q = 0.0, X = 0.0;
     for (int64_t n = 1; n <= N; ++n) {
         const double r = D * (1.0 + q);
@@ -6475,6 +6485,8 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     // B / door_read_cycles(B, f, 1)), 46.6-47.1 B/clk at 1088 B, 31.7-32.2 at 576) and a lone read's round trip
     const double sp_dt = noc::door_read_cycles(double(w_tb), fk / 1e3, 1) / sp_alias_share(double(w_tb));
     const double sp_rt = sp_rt_cyc(double(w_tb), fk / 1e3);
+    // SPM7: a posted output page's door time among the weight reads (its write and the bus turnaround, SP_WR_TURN)
+    const double sp_wdt = noc::wr_door_cyc(ocb) + SP_WR_TURN;
     std::optional<std::pair<double, Chunk>> best;
     // SPM: the resident activation (amm_sparse AMM_SP_RES): items that share an in0 batch (b-sparse: the experts of one
     // activation row block, sp.in0_rows rows) read it once; the in0 CB holds the whole row block (nb slots, one per K
@@ -6594,7 +6606,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         double iss = 0.0, blk = 0.0, first = 0.0;  // us: the reader's period, with the link, the first block
                         double dt = 0.0;                           // cycles: the slowest door's page time (SPM6)
                     };
-                    auto in1_at = [&](int64_t Av) {
+                    auto in1_at = [&](int64_t Av, double zx, double wpb) {
                         In1 r;
                         if (kw.l1b) {
                             r.iss = (C::C_ISS1_BLK + nreq1 * C::C_PG_L1) / fk;
@@ -6612,7 +6624,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                 }
                                 const double S = pat.parts[size_t(b)] * double(conc);
                                 const double dt = sp_dt / sp_door_share(b, ahead * pat.blk[size_t(b)], b == 0 ? p4 : p0);
-                                iss = std::max(iss, sp_door_period(S, ahead, pat.blk[size_t(b)], dt, sp_rt, loop1));
+                                iss = std::max(iss, sp_door_period(S, ahead, pat.blk[size_t(b)], dt, sp_rt, loop1, wpb * sp_wdt, zx));
                                 first = std::max(first, sp_rt + (pat.blk[size_t(b)] - 1.0) * S * dt);
                                 r.dt = std::max(r.dt, dt);
                             }
@@ -6646,6 +6658,24 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     const double tail = comp_us + act_us + out_us + bias_us;
                     const double lat0 =
                         mask_us + std::max(io.din ? L_DRAM : L_L1, kw.l1b ? L_L1 : L_IN1);
+                    // SPM7 (DESIGN 2.73): the item boundary (Galaxy 293319 zones, glm_dn). amm_sp_in1rw.cpp writes item j's
+                    // output after it pushes item j + 1's first weight block, and pushes no block while it writes. The
+                    // compute's last K block of an item reloads the partials (reload_cycles, as the dense model) and packs
+                    // the output subblock by subblock; the writer writes and flushes each subblock as it lands (C_WPG a
+                    // page, posted or L1). From the push of item j's last block, the next push (item j + 1's second block)
+                    // comes after the last block's compute, its reload and the subblocks' writes, chained (max(the last
+                    // pack + one write, the first pack + nsub writes)), then one reader loop. So an item takes nb - 1
+                    // normal blocks plus that chain: x = chain - one normal block beyond nb normal blocks. That is the
+                    // reader's own path; at a door-bound period the door serves the other readers meanwhile (x is in the
+                    // MVA's cycle as a delay, per block).
+                    const double tc = comp_us * fk;
+                    const double rl_c = nb >= 2 ? reload_cycles(int64_t(Mt) * pcn, kw.dst16) : 0.0;
+                    const int64_t nsub = (int64_t(Mt) / sh) * (pcn / sw);
+                    const double wsub = C::C_WPG * double(sh * sw) * ocb / 2048.0;
+                    const double chain = std::max(tc + rl_c + wsub, (tc + rl_c) / double(nsub) + double(nsub) * wsub);
+                    const double loop_c = kw.l1b ? C::C_ISS1_BLK + nreq1 * C::C_PG_L1 : loop1;
+                    const double own_c = std::max({loop_c, in0_us * fk, tc}), own_rep_c = std::max(loop_c, tc);
+                    const double xb = std::max(0.0, chain - own_c), xb_rep = std::max(0.0, chain - own_rep_c);
                     // amm_sp_in1rw.cpp writes the zero tiles while it would wait (a read barrier, the next output
                     // subblock): the fill costs nothing until it outgrows those waits; then the writer's own work
                     // bounds the core: its outgoing link (every output and zero tile) plus its weight reads' issue
@@ -6653,19 +6683,24 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     // read per bank written
                     // the price at Av active items (the rest zero-filled when the output is expanded)
                     auto price = [&](int64_t Av) {
-                        const In1 i1 = in1_at(Av);
-                        const double blk = std::max({i1.blk, in0_us, comp_us});
-                        const double blk_rep = std::max(i1.blk, comp_us);  // a replayed activation block: no read
                         const int64_t Zv = sp.zero_fill ? T - Av : 0;
                         const int64_t qv = (Av + G - 1) / G, zqv = (Zv + G - 1) / G;
+                        // SPM7: the core's posted output pages per K block at its busiest bank (zeros included)
+                        const double wpb = io.dout && qv > 0 ? double((qv + zqv) * Mt * pcn) * sp.out_share / double(qv * nb) : 0.0;
+                        const In1 i1 = in1_at(Av, xb / double(nb), wpb);
+                        const double blk = std::max({i1.blk, in0_us, comp_us});
+                        const double blk_rep = std::max(i1.blk, comp_us);  // a replayed activation block: no read
+                        // SPM7: an item at its door-bound blocks or its own path (nb normal blocks + the boundary x)
+                        const double item = std::max(double(nb) * blk, (double(nb) * own_c + xb) / fk);
+                        const double item_rep = std::max(double(nb) * blk_rep, (double(nb) * own_rep_c + xb_rep) / fk);
                         const int64_t rv = res ? std::min<int64_t>(qv, sp.in0_rows) : qv;
                         const double wtiles = double((qv + zqv) * Mt * pcn);
                         const double fen = posted_out(io, io.dout) && wtiles > 0
                                                ? noc::fence_cyc(int(std::min(8.0, wtiles))) / fk
                                                : 0.0;
                         // (SPM5: plus the first block's landing, once per core: the reader's pipeline fill)
-                        const double core = std::max({lat0 + double(nb) * (double(rv) * blk + double(qv - rv) * blk_rep) +
-                                                          double(qv) * tail,
+                        const double core = std::max({lat0 + double(rv) * item + double(qv - rv) * item_rep +
+                                                          double(qv) * (act_us + bias_us),
                                                       lat0 + double(qv + zqv) * out_us + double(qv * nb) * i1.iss}) +
                                             (qv > 0 ? i1.first : 0.0) + fen;
                         // the activation rows read: every item's on each of the s column parts, or (resident) each
@@ -6681,8 +6716,14 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         // (SPM2: the output's pages at its busiest bank's share, sp.out_share: 1 / 8 interleaved)
                         const double out_b = io.dout ? double(Av + Zv) * Mt * Nt * ocb : 0.0;
                         // (SPM5: the weight pages at the door's page time, sp_dt; the rest at the channel's rate)
-                        const double dram_us = wbank * std::max(sp_dt, i1.dt) / fk +
-                                               ((dram_b - out_b) / 8.0 + out_b * sp.out_share) / (C::CH_PG_GBPS * 1e3);
+                        // SPM7 (DESIGN 2.73): the busiest bank's NoC0 door serves its weight pages and the output's posted
+                        // pages (sp_wdt each: the write and the bus turnaround among the reads); its channel carries every
+                        // byte of the bank (the weight, the output, the activation reads through the NoC1 door) at the
+                        // channel's rate. The two overlap: the bank's time is the larger (Galaxy 293319 glm_dn 8:4:1 with
+                        // an L1 output: 227.4 us measured, the door's 228 priced, the channel's 225).
+                        const double door_us = (wbank * std::max(sp_dt, i1.dt) + out_b / ocb * sp.out_share * sp_wdt) / fk;
+                        const double chan_us = (wbank * double(w_tb) + (dram_b - out_b) / 8.0 + out_b * sp.out_share) / (C::CH_PG_GBPS * 1e3);
+                        const double dram_us = std::max(door_us, chan_us);
                         // an L1 weight's banks serve its pages one read at a time (plan_batched's serve_w_us); SPM2:
                         // sharded over cores, the busiest shard core's active experts' tiles
                         const double svc = (double(noc::T_SVC_L1) + double(noc::flits(double(w_tb)))) / fk;
