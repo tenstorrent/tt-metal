@@ -146,6 +146,28 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 // cycles / kernel cycles; piecewise linear in d, extrapolated with the end segments, floored at 0.5 (clock.cpp: the
 // tables and their sources). DESIGN §1.8 "Power per busy cycle", §2.10 CLK, §2.28 ACT, §2.30 NTP.
 double duty_k(const std::string& dtype, const std::string& fid, double d, bool il = false);
+// CAL2 (DESIGN §2.60): the activation format's FPU power. The contour kernel (calibrate.cpp's probe) multiplies a bf16
+// activation; the multiplier's switching power per busy cycle depends on the operands' live mantissa bits, so a plan's
+// compute busy cycles count at in0_k of its activation's format: 1 at bf16, below 1 at bf8 / bf4, above 1 at fp32.
+// act_bpd: the activation's bytes per datum in its tiles (hw::dt_tile_bytes / (th x 32): fp32 4, bf16 2, bf8 34 / 32,
+// bf4 18 / 32). Measured (class M): CAL-1's role probe "in0:<fmt>" against its bf16 twin, same die and session, QB2 and
+// Galaxy (clock.cpp: the points).
+double in0_k(double act_bpd);
+// CAL2 (DESIGN §2.60): busy core-cycle equivalents per DRAM byte (read or written) and per NoC-only byte (an L1-to-L1
+// transfer or a multicast, counted once), relative to the contour kernel's busy FPU cycle. Measured (class M): the role
+// probes "dram_tile:<b>" / "dram_strip:<b>" (DRAM) and "noc_far:<b>" (an L1 read ~11 hops away, a multicast row's
+// path) against the contour kernel on the same die and session (clock.cpp: the points). Every cost model's TDP
+// activity (cost1d / cost2d / cost_bands / cost_rows / ccl_model) takes its byte terms from these (k_dram_b / k_noc_b).
+inline constexpr double K_DRAM_B = 0.0124;  // CAL2_PENDING
+inline constexpr double K_NOC_B = 0.0117;   // CAL2_PENDING
+// the form before CAL2 (MEAS_cp s3: AICLK -1.2 % per 100 GB/s of paced DRAM reads on the bf8 LoFi contour), for the
+// debug hook CAL2=0 only
+inline constexpr double K_DRAM_B_CPS3 = 0.022, K_NOC_B_CPS3 = 0.011;
+// debug hook CAL2 (_debug.py; A / B only): "0" prices the TDP activity as before CAL2 (in0_k = 1, the CP s3 per-byte
+// constants); default on
+bool cal2_roles();
+double k_dram_b();  // K_DRAM_B (CAL2=0: K_DRAM_B_CPS3)
+double k_noc_b();   // K_NOC_B (CAL2=0: K_NOC_B_CPS3)
 // PSF: the duties at which u * duty_k(c / u) (busy cycles at u core cycles) can change slope: the table's points and
 // where a segment crosses the 0.5 floor (a lower bound of busy over u >= u0 is its least at u0 and these knots)
 std::vector<double> duty_k_knots(const std::string& dtype, const std::string& fid, bool il = false);
