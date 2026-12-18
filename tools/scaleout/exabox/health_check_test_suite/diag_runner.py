@@ -771,6 +771,7 @@ def run_diag(
                     dry_run,
                     max_rounds=1 if smoke else None,
                     cable_layouts=cfg.get("cable_layouts"),
+                    descriptor=qsfp_descriptor,
                 ),
             )
         _finish(report, links_phase, t0, summary=True)

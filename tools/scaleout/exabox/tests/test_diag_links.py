@@ -30,6 +30,8 @@ from diag.links import (
     LINKS_SWEEP,
     SweepSkipped,
     cable_check,
+    layout,
+    load_cabling,
     pair_test,
     pairs,
     run_links,
@@ -224,6 +226,164 @@ class TestCableCheck(unittest.TestCase):
                     fake_sys([]), lambda _: cable_disc(self.ALL), cable_layouts=layouts,
                 )  # fmt: skip
             self.assertEqual([c.name for c in phase.checks], names)
+
+
+class LoggedRun(PairRun):
+    """A PairRun whose pairs leave the (empty) log a real run leaves."""
+
+    def start(self, d, lab, idx, seconds, tt_metal):
+        (d / f"{lab}.log").write_text("")
+        return super().start(d, lab, idx, seconds, tt_metal)
+
+
+def galaxy(trace_pairs=((1, 2), (13, 14)), skip=(), cables=(), trays=(1, 2, 3, 4)) -> dict:
+    """Galaxy trays of 8 chips whose built-in links are the TRACE port pairs *trace_pairs* on every tray (but not the
+    (tray, first port) of *skip*) and whose QSFP-DD cables are *cables*, a list of (port, tray, tray)."""
+    ids = {(t, a): i for i, (t, a) in enumerate((t, a) for t in trays for a in range(1, 9))}
+    links: dict = {i: {} for i in ids.values()}
+
+    def join(t1, l1, t2, l2):
+        (a1, c1), (a2, c2) = l1, l2
+        links[ids[t1, a1]][c1], links[ids[t2, a2]][c2] = [ids[t2, a2], c2], [ids[t1, a1], c1]
+
+    for t in trays:
+        for p, q in trace_pairs:
+            if (t, p) not in skip:
+                for l1, l2 in zip(UBB_ETH_PORTS["TRACE", p], UBB_ETH_PORTS["TRACE", q]):
+                    join(t, l1, t, l2)
+    for port, a, b in cables:
+        for lane in UBB_ETH_PORTS["QSFP_DD", port]:
+            join(a, lane, b, lane)
+    return {"bdfs": {i: expected_bdf(t, a) for (t, a), i in ids.items()}, "links": links}
+
+
+class TestLayoutJudgement(unittest.TestCase):
+    """What a failed pair is judged as follows the port it is wired to; the layout is read from the trained links."""
+
+    def run_pairs(self, d, rcs=None, **kw):
+        phase = Phase(name="links")
+        with LoggedRun(rcs) as run:
+            failed = pair_test(
+                phase, Path(tempfile.mkdtemp()), LINKS_PAIR, 10, d, Path("/tt"), sys_root=fake_sys(list(d["bdfs"].values())), **kw
+            )  # fmt: skip
+        return phase.checks[0], failed, run
+
+    ALL_FAIL = {f"{t}3:00.0-{t}7:00.0": 1 for t in "0 4 c 8".split()}  # the TRACE P14 pair of each tray
+
+    def test_a_full_layout_tests_every_pair_and_says_which_layout_it_found(self):
+        c, failed, run = self.run_pairs(galaxy())
+        self.assertEqual((c.status, failed, len(run.started)), (PASS, False, 4 * 2))  # 2 chip pairs per tray
+        self.assertIn("layout: trays 1,2,3,4, 16 built-in links", c.data["layout_line"])
+        self.assertNotIn("TRACE P14", c.data["layout"]["unused"])
+        self.assertEqual(c.data["layout"]["absent"], [])
+
+    def test_a_layout_without_a_pair_does_not_test_it_and_names_it_as_not_cabled(self):
+        c, failed, run = self.run_pairs(galaxy(trace_pairs=((1, 2),)))
+        self.assertEqual((c.status, len(run.started)), (PASS, 4))
+        self.assertIn("TRACE P13", c.data["layout"]["unused"])
+        self.assertIn("TRACE P14", c.data["layout"]["unused"])
+        self.assertEqual(c.data["layout"]["absent"], [])  # absent on every tray: a layout note, not a fault
+        self.assertIn("not cabled in this layout (no partner on any tray)", c.data["layout_line"])
+        self.assertIn("TRACE P14", c.data["layout_line"])
+
+    def test_a_pair_one_tray_lacks_and_the_others_have_is_a_fail_naming_that_tray(self):
+        c, failed, _ = self.run_pairs(galaxy(skip={(2, 13)}))
+        self.assertEqual((c.status, failed), (FAIL, True))
+        self.assertIn("TRACE P14 U3 ch6,7 up on the other trays, not on tray 2", c.details)
+        self.assertIn("that tray's board", c.details)
+        self.assertEqual({m["trays"][0] for m in c.data["layout"]["absent"]}, {2})
+
+    def test_the_same_pair_failing_on_every_tray_is_one_layout_or_setup_cause_not_four_boards(self):
+        c, failed, _ = self.run_pairs(galaxy(), self.ALL_FAIL)
+        self.assertEqual((c.status, failed), (FAIL, True))  # a cabled in-box link that fails under load still FAILs
+        self.assertIn("fails alike on every tray", c.details)
+        self.assertIn("layout or test-setup cause", c.details)
+        self.assertNotIn("point at the tray board", c.details)
+        self.assertEqual(len(c.data["failed"]), 4)
+
+    def test_a_built_in_pair_failing_on_one_tray_blames_that_trays_board(self):
+        c, failed, _ = self.run_pairs(galaxy(), {"43:00.0-47:00.0": 1})
+        self.assertEqual((c.status, failed), (FAIL, True))
+        self.assertIn("FAIL 43:00.0-47:00.0 (channels 6,7): rc 1", c.details)
+        self.assertIn("TRACE P14 - TRACE P13, tray 2: that tray's board", c.details)
+        self.assertNotIn("alike", c.details)
+
+    def test_a_qsfp_pair_failing_without_a_descriptor_is_a_warn_saying_so(self):
+        c, failed, _ = self.run_pairs(galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1})
+        self.assertEqual((c.status, failed), (WARN, True))
+        self.assertIn("WARN 03:00.0-c3:00.0", c.details)
+        self.assertIn("no cabling descriptor given", c.details)
+        self.assertNotIn("FAIL", c.details)
+
+    def test_a_qsfp_pair_failing_that_the_descriptor_cables_is_a_fail(self):
+        for lane in UBB_ETH_PORTS["QSFP_DD", 9]:
+            cab = frozenset({frozenset({(1, lane[0], lane[1]), (3, lane[0], lane[1])})})
+            c, failed, _ = self.run_pairs(galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1}, cabling=(cab, "cabling descriptor x"))
+            self.assertEqual(c.status, FAIL if lane[0] == 3 else WARN, lane)
+
+    def test_a_qsfp_pair_the_descriptor_does_not_list_is_a_warn_naming_the_descriptor(self):
+        c, _, _ = self.run_pairs(galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1}, cabling=(frozenset(), "cabling descriptor x"))
+        self.assertEqual(c.status, WARN)
+        self.assertIn("not cabled in cabling descriptor x", c.details)
+
+    def test_a_pair_with_a_built_in_link_and_a_cable_is_a_fail_even_without_a_descriptor(self):
+        d = galaxy(cables=[(9, 1, 3)])
+        self.assertEqual(layout(d)["qsfp"], [9])
+        c, _, _ = self.run_pairs(d, {"03:00.0-07:00.0": 1})
+        self.assertEqual(c.status, FAIL)
+
+
+FSD = """
+hosts { hostname: "other-box" }
+hosts { hostname: "box1.example" }
+eth_connections {
+  connection {
+    endpoint_a { host_id: 1 tray_id: 1 asic_location: 3 chan_id: 8 }
+    endpoint_b { host_id: 1 tray_id: 3 asic_location: 3 chan_id: 8 }
+  }
+  connection {
+    endpoint_a { host_id: 1 tray_id: 1 asic_location: 3 chan_id: 9 }
+    endpoint_b { host_id: 0 tray_id: 1 asic_location: 3 chan_id: 9 }
+  }
+}
+"""
+
+
+class TestLoadCabling(unittest.TestCase):
+    def fsd(self, text=FSD) -> Path:
+        d = Path(tempfile.mkdtemp()) / "fsd.textproto"
+        d.write_text(text)
+        return d
+
+    def test_the_in_host_connections_of_this_host_are_the_cabled_links(self):
+        cabled, note = load_cabling(self.fsd(), "box1")
+        self.assertEqual(cabled, frozenset({frozenset({(1, 3, 8), (3, 3, 8)})}))  # the one to another host is off-box
+        self.assertEqual(note, "cabling descriptor fsd.textproto")
+
+    def test_no_descriptor_a_host_it_lacks_or_junk_is_none_given_with_a_note(self):
+        self.assertEqual(load_cabling(None), (None, links.NO_DESCRIPTOR))
+        self.assertIn("has no host box2", load_cabling(self.fsd(), "box2")[1])
+        cabled, note = load_cabling(self.fsd("hosts { hostname: "), "box1")
+        self.assertIsNone(cabled)
+        self.assertIn("unreadable", note)
+        self.assertIsNone(load_cabling(Path("/nonexistent/x.textproto"), "box1")[0])
+
+    def test_run_links_passes_the_descriptor_to_the_pair_test_where_a_listed_cable_fails(self):
+        d = galaxy(cables=[(9, 1, 3)])
+        f = self.fsd().with_name("fsd2.textproto")
+        f.write_text(FSD.replace("box1.example", socket_name()))
+        for desc, status in ((None, WARN), (f, FAIL)):
+            phase = Phase(name="links")
+            with LoggedRun({"03:00.0-c3:00.0": 1}):
+                run_links(Path("/tt"), phase, Path(tempfile.mkdtemp()), 10, 0, False, lambda: [], False,
+                          fake_sys(list(d["bdfs"].values())), lambda _: d, descriptor=desc)  # fmt: skip
+            self.assertEqual(phase.checks[0].status, status, desc)
+
+
+def socket_name() -> str:
+    import socket
+
+    return socket.gethostname().split(".")[0]
 
 
 class TestUmdIndex(unittest.TestCase):
@@ -501,9 +661,13 @@ class TestRunnerWiring(unittest.TestCase):
                 phase.add(c)
 
         def links_stage(
-            tt_metal, phase, out, pair_s, sweep_s, link_fault, reset, dry_run, max_rounds=None, cable_layouts=None
-        ):
-            seen.update(link_fault=link_fault, pair_s=pair_s, max_rounds=max_rounds, cable_layouts=cable_layouts)
+            tt_metal, phase, out, pair_s, sweep_s, link_fault, reset, dry_run, max_rounds=None, cable_layouts=None,
+            descriptor=None,
+        ):  # fmt: skip
+            seen.update(
+                link_fault=link_fault, pair_s=pair_s, max_rounds=max_rounds, cable_layouts=cable_layouts,
+                descriptor=descriptor,
+            )  # fmt: skip
             try:  # the stage's own call, while the fakes are in place
                 seen["missing"] = reset()
             except SweepSkipped as e:
