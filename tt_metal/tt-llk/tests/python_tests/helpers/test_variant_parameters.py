@@ -695,6 +695,8 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
     """Quasar: run exp / square / float ADD through ``calculate_exponential`` / ``calculate_square`` /
     ``calculate_sfpu_binary``, the kernels ``exp_tile`` / ``square_tile`` / ``add_binary_tile`` call
     (HW-implied Dest format), not the op types. Every perf id sets it.
+    Sigmoid and silu go through the init-function overload of ``llk_math_eltwise_unary_sfpu_init``
+    (``sigmoid_init`` as ``init_func``) and ``calculate_sigmoid`` / ``calculate_silu``.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE.
     """
@@ -859,6 +861,23 @@ class SFPU_DROPOUT_PARAMS(TemplateParameter):
                 f"#define SFPU_DROPOUT_SEED {self.dropout_seed:#010x}u",
                 f"#define SFPU_DROPOUT_SCALE_BITS {scale_bits:#010x}u",
             )
+        )
+
+
+@dataclass
+class UNPACK_TILIZE_REINIT_PER_BLOCK(TemplateParameter):
+    """Unpack tilize: run unpack init, one block row and unpack uninit in TILE_LOOP per block row.
+
+    Unpack side of kernels that call tilize_init / tilize_block / tilize_uninit per block (layernorm
+    on row-major input); the math datacopy and pack re-init of those calls are not included. The perf
+    ``reinit_per_block`` column is True when the TILE_LOOP times that per-block unpack init/uninit.
+    """
+
+    reinit_per_block: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr bool REINIT_PER_BLOCK = {str(self.reinit_per_block).lower()};"
         )
 
 

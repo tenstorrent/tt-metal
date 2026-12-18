@@ -177,20 +177,6 @@ case "${MODEL}" in
   llama31)
     source "${TT_METAL_HOME}/models/demos/llama_3p1_8b_d_p/scripts/ci/runner_config.sh"
     ;;
-  kimi27)
-    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/prefill_runner_kv}"
-    MANIFEST="${MANIFEST_DIR}/kimi27.json"
-    PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/stable/deepseek-prefill-cache/golden/structured_traces/vllm-kimi-k27-codedebug-256000-last5120;"
-    REQUEST_LEN=256000
-    if [ "${VARIANT}" = _dflash ]; then
-      DFLASH=1
-      MANIFEST="${MANIFEST_DIR}/kimi27_dflash.json"
-      VARIANT_MAX_SEQ_LEN=286720
-      DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
-      PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
-      TABLE_WAIT_DEFAULT=7200
-    fi
-    ;;
   glm53)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm53_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/glm53.json"

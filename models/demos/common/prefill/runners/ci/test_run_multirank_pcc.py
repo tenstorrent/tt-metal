@@ -330,10 +330,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # real manifests; only their presence and the sc1 override path are under test here.
         manifest_dir = metal / "models/demos/deepseek_v3_d_p/tt/runners/manifests"
         manifest_dir.mkdir(parents=True)
-        for model_key, max_seq_len, num_users in (
-            ("kimi27", 256000, 86),
-            ("mistral4", 61440, 1),
-        ):
+        for model_key, max_seq_len, num_users in (("mistral4", 61440, 1),):
             (manifest_dir / f"{model_key}.json").write_text(
                 json.dumps({"env": {"PREFILL_MAX_SEQ_LEN": max_seq_len, "PREFILL_NUM_USERS": num_users}})
             )
@@ -496,7 +493,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # Every other leg resolves no bars, so its producer and its gate (whose PASS line is unchanged) gate PCC alone.
         for model, config, hosts in (
             ("mistral4", None, None),
-            ("kimi27", "sc4", None),
             ("glm53", "sc4", None),
             ("glm53", "sc1_4x4", self.SC4_HOSTS[:1]),
             ("kimi_k3", "sc1", self.SC4_HOSTS[:1]),
@@ -552,7 +548,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertIn(reason, output)
 
     def test_existing_models_use_discovery_and_four_hosts(self):
-        for model, config in (("kimi27", "sc4"), ("glm53", "sc4")):
+        for model, config in (("glm53", "sc4"),):
             with self.subTest(model=model):
                 result, records = self.run_harness(model, config=config)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -563,16 +559,15 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertFalse([record for record in records if record["kind"] == "probe"])
                 producer = self.one_record(records, "producer")["env"]
                 self.assertEqual(producer["TEST_MPI_HOST"], "worker0:1,worker1:1,worker2:1,worker3:1")
-                expected_length = 256000 if model == "kimi27" else 1064960
+                expected_length = 1064960
                 self.assertEqual(producer["PREFILL_MAX_SEQ_LEN"], str(expected_length))
                 # The request can be shorter than the window: GLM-5.3 sends 1044480 of its 1064960.
-                request_len = {"kimi27": 256000, "glm53": 1044480}[model]
+                request_len = 1044480
                 self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(request_len // prefill_chunk_tokens()))
 
     def test_sc1_windows_preserve_model_defaults(self):
         for model, config, expected_length in (
             ("mistral4", "sc1", 61440),
-            ("kimi27", "sc1", 256000),
             ("glm53", "sc1", 1064960),
         ):
             with self.subTest(model=model):
@@ -1348,8 +1343,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
 
     def test_only_kimi_k3s_have_the_8x4_configs_and_only_glm53_the_4x4_configs(self):
         for model, config in (
-            ("kimi27", "sc4_8x4"),
-            ("kimi27", "sc4_4x4"),
             ("kimi_k3", "sc4_4x4"),
             ("kimi_k3_1", "sc4_4x4"),
             ("glm53", "sc4_8x4"),

@@ -2825,7 +2825,10 @@ void update_circular_buffer_configs(ProgramCommandSequence& cached_program_comma
     }
 }
 
-void update_program_dispatch_commands(
+namespace {
+
+template <bool RecordMetadata>
+void update_program_dispatch_commands_impl(
     ProgramImpl& program,
     ProgramCommandSequence& cached_program_command_sequence,
     uint32_t multicast_cores_launch_message_wptr,
@@ -2875,7 +2878,9 @@ void update_program_dispatch_commands(
     cached_program_command_sequence.preamble_command_sequence.update_cmd_sequence(
         program_host_id_offset, &runtime_id, sizeof(runtime_id));
 
-    RecordProgramMetadata(program.get_context_id(), program);
+    if constexpr (RecordMetadata) {
+        RecordProgramMetadata(program.get_context_id(), program);
+    }
 
     if (hal.get_programmable_core_type_count() >= 2) {
         cached_program_command_sequence.preamble_command_sequence.update_cmd_sequence(
@@ -2982,6 +2987,40 @@ void update_program_dispatch_commands(
     // Update go signal to reflect the new launch_msg slot and wait count
     cached_program_command_sequence.mcast_go_signal_cmd_ptr->go_ring_slot = multicast_cores_launch_message_wptr;
     cached_program_command_sequence.mcast_go_signal_cmd_ptr->wait_count = expected_num_workers_completed;
+}
+
+}  // namespace
+
+void update_program_dispatch_commands(
+    ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status) {
+    update_program_dispatch_commands_impl<true>(
+        program,
+        cached_program_command_sequence,
+        multicast_cores_launch_message_wptr,
+        expected_num_workers_completed,
+        dispatch_md,
+        program_binary_status);
+}
+
+void update_program_dispatch_commands_without_metadata(
+    ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status) {
+    update_program_dispatch_commands_impl<false>(
+        program,
+        cached_program_command_sequence,
+        multicast_cores_launch_message_wptr,
+        expected_num_workers_completed,
+        dispatch_md,
+        program_binary_status);
 }
 
 void update_traced_program_dispatch_commands(
