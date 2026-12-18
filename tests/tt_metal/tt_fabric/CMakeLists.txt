@@ -84,6 +84,23 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# Fabric decode's device-free tests. Like capture's, they take tt_metal's include directories from test_common_libs.
+add_executable(fabric_decode_unit_tests ${FABRIC_DECODE_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_decode_unit_tests
+    PRIVATE
+        fabric_decode_core
+        test_common_libs
+)
+
+set_target_properties(
+    fabric_decode_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 add_executable(fabric_manifest_unit_tests ${FABRIC_MANIFEST_UNIT_TESTS_SRC})
 
 target_link_libraries(
