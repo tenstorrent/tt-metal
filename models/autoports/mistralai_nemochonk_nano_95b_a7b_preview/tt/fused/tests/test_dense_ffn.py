@@ -71,6 +71,17 @@ def weights(block):
     )
 
 
+def tuning():
+    import os
+
+    t = {}
+    for env, key, cast in (("NCF_BLOCK", "block_tiles", int), ("NCF_RING", "ring_blocks", int),
+                           ("NCF_INFLIGHT", "max_inflight", int), ("NCF_NOC1", "noc1_share", float)):
+        if env in os.environ:
+            t[key] = cast(os.environ[env])
+    return t
+
+
 def time_pair(mesh, progs, reps=10, iters=10):
     ds = [p.descriptor() for p in progs]
     tid = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -106,7 +117,8 @@ def main():
         plan = HubPlan(mesh, B, hub_cores)
         state = ResidualState(plan)
         kw = dict(gamma=W["gamma"], read_logits=W["read"].tolist(), write_logits=W["write"].tolist(),
-                  retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl)
+                  retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl, **tuning())
+        print("RES tuning", tuning(), flush=True)
         f0 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=0, **kw)
         f1 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=1, weight_tensor=f0.weights, **kw)
         wb = f0.floor_bytes
