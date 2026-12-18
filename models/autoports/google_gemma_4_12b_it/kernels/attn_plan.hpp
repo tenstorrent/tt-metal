@@ -7,17 +7,18 @@
 //
 // Batch invariance: the chunks of a segment form npc = ceil(nch/ps) pieces of ps = max(PSMIN, ceil(nch/NPU)) chunks
 // (the last may be shorter). Each piece is one partial softmax (on one core, its chunks in order). A reducer
-// combines a user's pieces as stack rows 0..npc-1 of the user's own 32-slot blocks (the reducer's matmul sums a
-// block's rows in aligned groups of 8, so a user's rows must start at a block's row 0), and the blocks of all users
-// are summed in a fixed order into rows that never mix users. All of this depends only on the user's position and
-// the layer kind, never on the other users or on which core computes which piece.
+// combines a user's pieces as consecutive rows of its stack of 32-row blocks. The reducer's matmul sums a block's
+// rows in aligned groups (8, then 16, then 32: tests/probe_mm_position.py), so a user with <= 16 pieces takes a
+// 16-row half block (rows 0..15 or 16..31 give the same sums) and a larger user starts at a block's row 0; rows of
+// other users add exact zeros. The blocks are summed in a fixed order into rows that never mix users. All of this
+// depends only on the user's position and the layer kind, never on the other users or on which core computes what.
 //
 // Which core computes which piece is free. Pieces are numbered n user-major (user, group, piece) and dealt to the
 // cores in rounds of M = min(MROUND, total) pieces: core c takes [r*M + m(c), r*M + m(c+1)) of round r, with
 // m(c) = floor(c*M/N), or floor(M*cw[c]/65536) with a cumulative weight table cw[0..N] (cw[N] = 65536) when there
 // are >= WMIN_UNITS * N pieces. Each core works through its pieces in order, so users complete one after another:
-// the reducer stack is a ring of RB blocks (users' blocks in user order); a chunk core writes a piece of a block only
-// after every reducer has freed that ring slot's previous block (semaphore SEM_FREE, counts freed blocks).
+// the reducer stack is a ring of RB blocks (users' rows in user order); a chunk core writes a piece of a block only
+// after every reducer has freed that ring slot's previous block (each reducer's freed-block counter).
 #pragma once
 #include <cstdint>
 
@@ -35,7 +36,7 @@ struct Plan {
     int32_t pos[BMAX];
     uint32_t lo[BMAX], t0[BMAX], nt[BMAX], nch[BMAX], ps[BMAX], npc[BMAX];
     uint32_t nbase[BMAX + 1];  // first piece number of user b
-    uint32_t bq[BMAX];         // first stack block of user b (ring position bq % RB)
+    uint32_t hq[BMAX];         // first stack row of user b / 16 (half blocks; block hq / 2, ring slot block % RB)
 
     void init(
         const volatile int32_t* p,
@@ -55,10 +56,10 @@ struct Plan {
         psmin = psmin_;
         sliding = sliding_;
         ntot = 0;
-        nblk = 0;
+        uint32_t h = 0;  // next free half block
         for (uint32_t b = 0; b < BMAX; ++b) {
             nbase[b] = ntot;
-            bq[b] = nblk;
+            hq[b] = h;
             int32_t pp_ = b < B ? p[b] : -1;
             pos[b] = pp_;
             if (pp_ < 0) {
@@ -75,9 +76,16 @@ struct Plan {
             ps[b] = s > psmin ? s : psmin;
             npc[b] = (nch[b] + ps[b] - 1) / ps[b];
             ntot += G * npc[b];
-            nblk += (npc[b] + 31) / 32;
+            if (npc[b] <= 16) {
+                h += 1;
+            } else {
+                h = (h + 1) & ~1u;  // from a block's row 0
+                hq[b] = h;
+                h += 2 * ((npc[b] + 31) / 32);
+            }
         }
         nbase[BMAX] = ntot;
+        nblk = (h + 1) / 2;
         // even split: rounds of N pieces, one per core (a round of 128 gave the same 38 cores 2 pieces every round:
         // 16 vs 8 chunks per core at b16); weighted split: rounds of MROUND
         const uint32_t mr = cw_ != nullptr && cw_[N] == 65536 ? MROUND : N;
@@ -92,22 +100,21 @@ struct Plan {
         return (c * M) / N;
     }
     uint32_t npieces(uint32_t b) const { return npc[b]; }
+    uint32_t row(uint32_t b, uint32_t i) const { return hq[b] * 16 + i; }  // stack row of piece i of user b
+    uint32_t first_block(uint32_t b) const { return hq[b] / 2; }
+    uint32_t last_block(uint32_t b) const { return (hq[b] * 16 + npc[b] - 1) / 32; }  // active users only
     // stack blocks every reducer must have freed before piece i of user b may be written (ring of rb blocks)
     uint32_t need(uint32_t b, uint32_t i, uint32_t rb) const {
-        const uint32_t blk = bq[b] + i / 32;
+        const uint32_t blk = row(b, i) / 32;
         return blk >= rb ? blk - rb + 1 : 0;
     }
-    // users to hand to the reducer after a piece with need `nd`: users from `next` on whose first block is < nd;
-    // returns their blocks and advances `next`
-    uint32_t users_before(uint32_t nd, uint32_t& next) const {
-        uint32_t blocks = 0;
-        while (next < BMAX && (npc[next] == 0 || bq[next] < nd)) {
-            blocks += nblocks(next);
-            ++next;
-        }
-        return blocks;
+    // blocks to hand to the reducer after a piece with need `nd`: blocks [next, nd); advances `next`
+    uint32_t blocks_before(uint32_t nd, uint32_t& next) const {
+        const uint32_t e = nd < nblk ? nd : nblk;
+        const uint32_t n = e > next ? e - next : 0;
+        next += n;
+        return n;
     }
-    uint32_t nblocks(uint32_t b) const { return (npc[b] + 31) / 32; }  // 0 for an inactive user
     // chunk needs a mask: first chunk when lo is not tile aligned, last chunk when it runs past pos
     bool mask_first(uint32_t b) const { return (lo[b] & 31) != 0; }
     bool mask_last(uint32_t b) const { return ((t0[b] + nch[b] * KB) << 5) - 1 > (uint32_t)pos[b]; }
@@ -115,7 +122,7 @@ struct Plan {
 
 struct Piece {
     uint32_t b, g, k0, k1;  // chunks [k0, k1) of segment (b, g)
-    uint32_t i;             // piece index within the segment: stack block bq[b] + i/32, row i%32
+    uint32_t i;             // piece index within the segment: stack row P.row(b, i)
 };
 
 // Pieces of core c, in order. Returns count (<= maxp).

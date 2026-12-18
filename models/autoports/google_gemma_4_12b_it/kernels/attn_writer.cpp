@@ -153,62 +153,81 @@ void kernel_main() {
     }
 
     // ---------------- reducer: helpers (its blocks are taken between this core's chunk pieces) ----------------
-    // Users in order: wait for all of the user's pieces, Mref = their max m, then its blocks (rows, Mref column,
-    // Sel) to compute; once compute has consumed them, free their ring slots on every chunk core (SEM_FREE).
+    // Blocks in order: wait for all pieces of the block's users, Mref of each user = max m over all its pieces, then
+    // the block (rows, Mref column, Sel) to compute; once compute has consumed it, free its ring slot (counter).
     // Schedule (deadlock free): before this core sends a piece that needs ring blocks [0, nd) freed, it has handed
-    // compute every user whose first block is < nd (P.users_before, the same schedule the reader gives compute:
-    // those blocks right after the previous piece).
+    // compute every block < nd (P.blocks_before, the same schedule the reader gives compute: those blocks right after
+    // the previous piece).
     const bool is_red = ROLE_R && red != NONE;
     const uint32_t ostk = get_arg_val<uint32_t>(RA_OSTK);
     volatile uint32_t* cn = reinterpret_cast<volatile uint32_t*>(cnt);
     uint32_t red_next = 0, red_pushed = 0, red_freed = 0;
     bool red_first = true;
+    uint16_t mref_of[BMAX];
+    uint32_t mref_done = 0;                               // bit b: Mref of user b known
     auto tidx = [](uint32_t r, uint32_t c) -> uint32_t {  // element index in a 32x32 tile
         return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15);
     };
+    auto ring_row = [&](uint32_t srow) -> uint32_t { return ((srow / 32) % RB) * 32 + (srow & 31); };
     auto mptr = [&](uint32_t row) -> volatile uint16_t* {
         return reinterpret_cast<volatile uint16_t*>(ostk + row * RBR + (HDTR + 1) * 64);
     };
-    auto push_user = [&](uint32_t b) {
-        const uint32_t n = P.npieces(b);
-        while (cn[b] < n) {
-            invalidate_l1_cache();
-        }
-        if (red_first) {
-            stamp(dbg, DBG_W_RIN);
-            red_first = false;
-        }
-        const uint32_t nb = P.nblocks(b);
-        uint16_t best = *mptr((P.bq[b] % RB) * 32);
-        for (uint32_t i = 1; i < n; ++i) {
-            const uint16_t v = *mptr(((P.bq[b] + i / 32) % RB) * 32 + (i & 31));
-            if (bf16_key(v) > bf16_key(best)) {
-                best = v;
+    auto push_block = [&](uint32_t k) {
+        cb_reserve_back(CB_MREF, 1);
+        cb_reserve_back(CB_SEL, 1);
+        const uint32_t wm = get_write_ptr(CB_MREF), wsel = get_write_ptr(CB_SEL);
+        zero_l1(wm, BF_TILE);
+        zero_l1(wsel, BF_TILE);
+        volatile uint16_t* mref = reinterpret_cast<volatile uint16_t*>(wm);
+        volatile uint16_t* sel = reinterpret_cast<volatile uint16_t*>(wsel);
+        uint32_t used = 0;  // bit r: row r of the block holds a piece
+        for (uint32_t b = 0; b < BMAX; ++b) {
+            if (P.npc[b] == 0 || P.first_block(b) > k || P.last_block(b) < k) {
+                continue;
+            }
+            const uint32_t n = P.npieces(b);
+            if (!(mref_done & (1u << b))) {
+                while (cn[b] < n) {
+                    invalidate_l1_cache();
+                }
+                if (red_first) {
+                    stamp(dbg, DBG_W_RIN);
+                    red_first = false;
+                }
+                uint16_t best = *mptr(ring_row(P.row(b, 0)));
+                for (uint32_t i = 1; i < n; ++i) {
+                    const uint16_t v = *mptr(ring_row(P.row(b, i)));
+                    if (bf16_key(v) > bf16_key(best)) {
+                        best = v;
+                    }
+                }
+                mref_of[b] = best;
+                mref_done |= 1u << b;
+            }
+            const uint32_t r0 = P.row(b, 0), r1 = P.row(b, n - 1);
+            const uint32_t a0 = r0 > k * 32 ? r0 - k * 32 : 0, a1 = r1 < k * 32 + 31 ? r1 - k * 32 : 31;
+            for (uint32_t r = a0; r <= a1; ++r) {
+                mref[tidx(r, 0)] = mref_of[b];
+                sel[tidx(b, r)] = 0x3F80;
+                used |= 1u << r;
             }
         }
-        for (uint32_t j = 0; j < nb; ++j) {
-            const uint32_t r0 = ((P.bq[b] + j) % RB) * 32;
-            const uint32_t used = n - j * 32 < 32 ? n - j * 32 : 32;
-            if (used < 32) {  // rows of no piece: finite (zero), weight 0
-                zero_l1(ostk + (r0 + used) * RBR, (32 - used) * RBR);
+        const uint32_t base = (k % RB) * 32;
+        for (uint32_t r = 0; r < 32; ++r) {  // rows of no piece: finite (zero), weight 0
+            if (!(used & (1u << r))) {
+                uint32_t e = r;
+                while (e + 1 < 32 && !(used & (1u << (e + 1)))) {
+                    ++e;
+                }
+                zero_l1(ostk + (base + r) * RBR, (e - r + 1) * RBR);
+                r = e;
             }
-            cb_reserve_back(CB_MREF, 1);
-            cb_reserve_back(CB_SEL, 1);
-            const uint32_t wm = get_write_ptr(CB_MREF), wsel = get_write_ptr(CB_SEL);
-            zero_l1(wm, BF_TILE);
-            zero_l1(wsel, BF_TILE);
-            volatile uint16_t* mref = reinterpret_cast<volatile uint16_t*>(wm);
-            volatile uint16_t* sel = reinterpret_cast<volatile uint16_t*>(wsel);
-            for (uint32_t i = 0; i < used; ++i) {
-                mref[tidx(i, 0)] = best;
-                sel[tidx(b, i)] = 0x3F80;
-            }
-            cb_push_back(CB_MREF, 1);
-            cb_push_back(CB_SEL, 1);
-            cb_reserve_back(CB_OSTK, HDTR + 2);
-            cb_push_back(CB_OSTK, HDTR + 2);
         }
-        red_pushed += nb;
+        cb_push_back(CB_MREF, 1);
+        cb_push_back(CB_SEL, 1);
+        cb_reserve_back(CB_OSTK, HDTR + 2);
+        cb_push_back(CB_OSTK, HDTR + 2);
+        ++red_pushed;
     };
     // only blocks whose slot a later block reuses are freed (blocks < nblk - RBS)
     const uint32_t nfree = P.nblk > RBS ? P.nblk - RBS : 0;
@@ -220,13 +239,11 @@ void kernel_main() {
             cn[BMAX] = upto;  // chunk cores poll it (wait_freed)
         }
     };
-    auto push_users_before = [&](uint32_t nd) {
-        while (red_next < BMAX && (P.npc[red_next] == 0 || P.bq[red_next] < nd)) {
-            if (P.npc[red_next] != 0) {
-                free_pushed();  // this user's pieces may need blocks pushed earlier in this batch
-                push_user(red_next);
-            }
-            ++red_next;
+    auto push_blocks_before = [&](uint32_t nd) {
+        const uint32_t e = nd < P.nblk ? nd : P.nblk;
+        for (; red_next < e; ++red_next) {
+            free_pushed();  // this block's users may need blocks pushed earlier in this batch
+            push_block(red_next);
         }
     };
 
@@ -308,7 +325,7 @@ void kernel_main() {
                 if (nd > 0) {
                     wait_freed(p.g, nd);
                 }
-                const uint32_t row = ((P.bq[p.b] + p.i / 32) % RB) * 32 + (p.i & 31);
+                const uint32_t row = ring_row(P.row(p.b, p.i));
                 for (uint32_t hl = 0; hl < NQ; ++hl) {
                     for (uint32_t part = 0; part < RPH; ++part) {
                         const uint32_t rc = xy_of(rb + (p.g * NQ + hl) * RPH + part);
@@ -324,7 +341,7 @@ void kernel_main() {
                 cb_pop_front(CB_ORM, HDT + 2 * RPH);
             }
             if (i < np && is_red) {  // compute takes these after piece i
-                push_users_before(P.need(pcs[i].b, pcs[i].i, RBS));
+                push_blocks_before(P.need(pcs[i].b, pcs[i].i, RBS));
             }
         }
         stamp(dbg, DBG_W_PART);
@@ -333,12 +350,7 @@ void kernel_main() {
     // ---------------- reducer role: the remaining users, then the output ----------------
     if (is_red) {
         const uint32_t head = red / RPH, part = red % RPH;
-        for (; red_next < BMAX; ++red_next) {
-            if (P.npc[red_next] != 0) {
-                free_pushed();
-                push_user(red_next);
-            }
-        }
+        push_blocks_before(P.nblk);
         free_pushed();
         if (P.nblk == 0) {  // no active user: one zero block (zero output)
             zero_l1(ostk, 32 * RBR);
