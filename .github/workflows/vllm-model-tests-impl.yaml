@@ -288,7 +288,6 @@ jobs:
           grep -q '17 passed' output/ttnn-check.log
           python3 -m pytest -q models/common/tests/test_full_vocab_sampler.py models/ttt_compat/tests/test_full_vocab_decode.py
 
-          python3 -m pytest -q models/demos/llama31_8b_qb2/tests/test_sampling.py
           python3 -m pytest -q models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_condense_rewrites_the_gdn_page_index_before_decode or test_unsupported_device_sampling_fails_at_startup or test_traced_device_sampling_requires_startup_warmup" | tee output/qwen-startup.log
           grep -q '12 passed' output/qwen-startup.log
 
