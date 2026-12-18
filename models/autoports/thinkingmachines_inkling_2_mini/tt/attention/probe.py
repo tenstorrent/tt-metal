@@ -465,10 +465,16 @@ def long_latency(mesh, checkpoint, directory):
     """Compare global B1 timing at 32K separately allocated tokens and a repeated prefix at 1M-128."""
     shared = ("INK_NEW_PARTIAL", "INK_COMBINE_FOUR", "INK_CONTEXT_RNE", "INK_EARLY_PAD")
     dense = ("INK_HALF_RNE", "INK_DENSE_DECODE")
+    failures = []
     for pos, aliased in ((32768, False), (128, True)):
         control = None
         for mode in (
             (),
+            ("INK_BURST_KV",),
+            ("INK_ROTATE_KV",),
+            ("INK_ROTATE_KV", "INK_BURST_KV"),
+            ("INK_DENSE_DECODE",),
+            ("INK_HALF_RNE",),
             dense,
             dense + ("INK_ROTATE_KV",),
             dense + ("INK_BURST_KV",),
@@ -502,9 +508,17 @@ def long_latency(mesh, checkpoint, directory):
             if control is None:
                 control = observed
             else:
-                for value, golden in zip(observed, control, strict=True):
-                    torch.testing.assert_close(value, golden, rtol=0, atol=0)
-        print("identical global schedules", pos, aliased, flush=True)
+                try:
+                    for value, golden in zip(observed, control, strict=True):
+                        torch.testing.assert_close(value, golden, rtol=0, atol=0)
+                    print("exact global schedule", pos, aliased, mode, flush=True)
+                except AssertionError as error:
+                    print("global difference", pos, aliased, mode, str(error), flush=True)
+                    failures.append((pos, aliased, mode, str(error)))
+        if not any(prefix == pos for prefix, *_ in failures):
+            print("identical global schedules", pos, aliased, flush=True)
+    if failures:
+        raise AssertionError(failures)
 
 
 def deterministic(

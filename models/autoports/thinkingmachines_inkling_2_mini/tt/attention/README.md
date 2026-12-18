@@ -259,3 +259,7 @@ Three additional wide options are independent experiments.
 | Stable PV path | 0.10 | 0.04 | Offline SFPU and RVV checks passed. Bitwise hardware checks pending for all three experiments. |
 
 The first combined probe at 1d8ca2bc80e failed on 4096 local tokens before reaching the long global cases, with relative error .778. The measurement took .006 device h against .02 h estimated. The standalone `tt.attention.stages` diagnostic runs independent shared read, masked SFPU, accumulation and resident score comparisons. It reports each failed assertion and fails the run if any occurred. Estimate .08 h, implementation .04 h.
+
+At b98140b7419 all ten 159-row isolated comparisons passed bitwise in .011 device h. Only the first wave of 96 workers was used. With tiled PV, unpack could release the gate and sink as soon as the PV writes were visible, even while pack was reading them during final reduction. A second fence now protects these inputs across query waves. The isolation test uses 671 rows so some workers must process two blocks.
+
+The initial global B1 comparison at 1d8ca2bc80e took .008 device h. At position 32768 the baseline took 132.72 µs and the variant with dense decode and vnclipu took 134.99 µs. The strict comparison reported 17 differing gated values out of 3072, max absolute difference 9.54e-7. The extended comparison includes each variant independently. It retains each exact assertion and reports any failures together after both prefix lengths. Isolation and fence estimate .10 h, actual .05 h plus queue time.

@@ -17,7 +17,7 @@ def compare(mesh, checkpoint, data, visit, failures):
     # Unaligned starts include one straddled query tile, skip trace timing,
     # and exercise a previous update to each stripe on the global visit.
     start = 1281 if visit == 0 else 4609
-    rows = 159
+    rows = 671  # Force reuse of the same gate and sink slot on a second task.
     print("stage baseline", visit, start, flush=True)
     common = dict(
         wide=True,

@@ -305,7 +305,12 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     combine_ordered(p, t, context, src, reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4));
 #endif
     result.push_back(output_tiles);
-#ifndef INKLING_SFPU_ACCUM
+#ifdef INKLING_SFPU_ACCUM
+    // The CB24 push above fences the tiled PV writes before combine.
+    // Keep this task's gate and sink alive until RVV has read the last
+    // row. Otherwise unpack releases q_input for the next query early.
+    finish_vectors();
+#else
     storage.push_back(ordered_pages);
     storage.wait_front(ordered_pages);
 #endif
