@@ -341,7 +341,7 @@ def main():
         "--experiments",
         nargs="+",
         default=["base"],
-        help="Resident P M X A T U C D V G R B I, or short XA F L Z Q without --resident",
+        help="Resident P M X A T U C D V G R B I J K, or short XA F L Z Q without --resident",
     )
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):

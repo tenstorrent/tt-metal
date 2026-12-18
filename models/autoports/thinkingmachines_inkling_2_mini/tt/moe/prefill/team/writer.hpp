@@ -3,6 +3,9 @@
 #pragma once
 
 #include "dispatch.hpp"
+#if defined(INK_MOE_RESTORE_DM) || defined(INK_MOE_SCATTER_DM)
+#include "exchange.hpp"
+#endif
 
 namespace ink::moe::prefill::resident {
 template <typename Input>
@@ -184,6 +187,9 @@ inline uint32_t write(
         activation.push_back(36);
 #ifdef INK_MOE_TIMES
         elapsed += get_timestamp_32b() - begin;
+#endif
+#if defined(INK_MOE_RESTORE_DM) || defined(INK_MOE_SCATTER_DM)
+        exchange(plan, part, group, count);
 #endif
     }
     mark(12);

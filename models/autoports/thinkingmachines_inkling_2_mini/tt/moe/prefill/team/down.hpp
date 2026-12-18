@@ -92,6 +92,7 @@ inline void project_pair(
     auto* plan = reinterpret_cast<const volatile Compact*>(addr);
     auto* high = reinterpret_cast<float*>(result.get_write_ptr() << 4);
     auto* low = reinterpret_cast<float*>(residual.get_write_ptr() << 4);
+#ifndef INK_MOE_RESTORE_DM
     auto prepare = [&](uint32_t first, uint32_t n) {
         lap<4>();
         prior.reserve_back(2 * n);
@@ -100,6 +101,13 @@ inline void project_pair(
         lap<5>();
     };
     bool pending = false;
+#endif
+#endif
+#if defined(INK_MOE_SCATTER_DM) || defined(INK_MOE_RESTORE_DM)
+    DataflowBuffer done(55);
+#endif
+#ifdef INK_MOE_SCATTER_DM
+    uint32_t in_flight = 0;
 #endif
     bool load = true;
     for (uint32_t g = 0; g < count; g += 4) {
@@ -110,7 +118,7 @@ inline void project_pair(
             // Keep each pair aligned to an even index to avoid CB wrapping.
             const uint32_t n = (j % 2 == 0 && (retire & (1u << j)) == 0) ? 2 : 1;
             const uint32_t pages = 2 * n;
-#ifdef TRISC_PACK
+#if defined(TRISC_PACK) && !defined(INK_MOE_RESTORE_DM)
             if (!pending) {
                 prepare(g + j, n);
             }
@@ -147,8 +155,12 @@ inline void project_pair(
                 weights.pop_front(18);
             }
             tile_regs_commit();
-#if defined(INK_MOE_PRIOR) && defined(TRISC_PACK)
+#if defined(INK_MOE_PRIOR) && defined(TRISC_PACK) && !defined(INK_MOE_RESTORE_DM)
+#ifdef INK_MOE_SCATTER_DM
+            if (!load && in_flight == 0 && j + n < 4) {
+#else
             if (!load) {
+#endif
                 const uint32_t next = g + j + n;
                 const auto* list = plan->list[part];
                 const bool pair =
@@ -170,6 +182,20 @@ inline void project_pair(
             }
             tile_regs_release();
             partial.push_back(pages);
+#ifdef INK_MOE_SCATTER_DM
+            lap<8>();
+            ++in_flight;
+            if (load || in_flight == 2 || j + n == 4) {
+                // UNPACK relays each BRISC completion to MATH and PACK.
+                // PACK must wait before restoring any dependent rows.
+                do {
+                    done.wait_front(1);
+                    (void)done.get_tile_address(0);
+                    done.pop_front(1);
+                } while (--in_flight);
+            }
+            lap<9>();
+#else
             partial.wait_front(pages);
             [[maybe_unused]] const uint32_t ptr = partial.get_tile_address(0);
 #ifdef TRISC_PACK
@@ -178,6 +204,11 @@ inline void project_pair(
 #endif
             lap<9>();
             partial.pop_front(pages);
+#ifdef INK_MOE_RESTORE_DM
+            done.reserve_back(1);
+            done.push_back(1);
+#endif
+#endif
             j += n;
         }
         activation.pop_front(36);

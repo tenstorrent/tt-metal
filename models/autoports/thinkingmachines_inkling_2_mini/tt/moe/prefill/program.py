@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def resident_buffers(cores, times, team=False):
+def resident_buffers(cores, times, team=False, transfer=False):
     """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
 
     def shared(kib, *, bf=(), fp=()):
@@ -28,7 +28,7 @@ def resident_buffers(cores, times, team=False):
         buffer(cores, 42, ttnn.float32, 1),
         # In the 108-worker path the partial overwrites the prior in exactly
         # the same slot after it has been loaded into the destination.
-        shared(4, fp=(43, 45)) if team else shared(16, fp=(43, 45, 49)),
+        shared(4, fp=(43, 45, 55) if transfer else (43, 45)) if team else shared(16, fp=(43, 45, 49)),
         shared(32, bf=(46,), fp=(44, 51, 49) if team else (44, 51)),
         buffer(cores, 47, ttnn.bfloat16, 116 if team else 144),
         buffer(cores, 52, ttnn.float32, 1),
@@ -75,6 +75,9 @@ def program(
         if tuple(factor.shape) != (32, 32) or factor.dtype != ttnn.float32 or factor.layout != ttnn.TILE_LAYOUT:
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
     team = "T" in experiment
+    transfer = bool(set("JK").intersection(experiment))
+    if transfer and (not team or "V" not in experiment or {"J", "K"}.issubset(experiment)):
+        raise ValueError("Choose one of J or K with the TV prefill experiment")
     routes = []
     if team:
         from .grid import extended_grid
@@ -104,11 +107,13 @@ def program(
         "R": "ROTATE",
         "B": "BALANCE",
         "I": "PHASES",
+        "J": "SCATTER_DM",
+        "K": "RESTORE_DM",
     }
     short_flags = {"F": "COUNT8", "L": "LOOKAHEAD", "Z": "PAD_LAST", "Q": "ROUTE_QUARTERS"}
     quarters = "Q" in experiment
     if resident and set(experiment) - test_flags.keys():
-        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I")
+        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K")
     if experiment and not resident:
         if set(experiment) - short_flags.keys():
             raise ValueError("Expected short XA diagnostics F, L, Z or Q")
@@ -234,7 +239,7 @@ def program(
             ),
         ],
         cbs=(
-            resident_buffers(cores, times, team)
+            resident_buffers(cores, times, team, transfer)
             if resident
             else [
                 buffer(cores, 0, ttnn.bfloat16, 72),

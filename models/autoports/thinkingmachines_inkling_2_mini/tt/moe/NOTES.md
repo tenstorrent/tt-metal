@@ -65,6 +65,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 20:38 | Two-stage B16 activation exchange | 0.16 | 0.05 | Six native builds and 3243 simulated waves passed. |
 | 20:41 | Overlap short prefill and parallelize router columns | 0.22 | 0.11 | 712 schedule cases, 792 launch descriptor checks, five native builds at both one and eight planes. |
 | 21:36 | Balance resident prefill and measure PACK | 0.32 | 0.14 | Three native flag combinations, 548 Python schedules and 16384 native host cases passed. |
+| 21:44 | Offload one W2 copy using local NoC | 0.25 | 0.10 | Compiled J and K for all five processors. Simulated 266240 row copies and 16380 batch sequences. |
 
 ### Device results on 8f3296e606b
 
@@ -374,3 +375,11 @@ The direct mode 5 choice corresponds to the instrumented TMXACD schedule at 2048
 - I measures PACK along the critical path. Its intervals include waiting for data, UNPACK and MATH. It separately tracks the two RVV copies, destination wait and output packing. Timings use the spare words after the per-wave records.
 
 The target is 0.1 ms less dispatch time, 0.2–0.4 ms less gate/up and 0.3–0.5 ms less down projection at 2048. All five native instruction streams were unchanged for TMXACD with these options disabled. The CPU scheduler tests cover both contiguous and cyclic partitions, four synthetic patterns for every length through 2048 in the compiled C++ assignment routine, and 548 Python checks including all short visits and both saved long prefixes. Use tt.moe.prefill.team_check --spans, adding --contiguous and --long as needed. Device results pending.
+
+### Down projection copy experiments
+
+At 2048 tokens the down projection restores and saves 301989888 bytes per chip in each direction. Every token visits eight experts and carries two FP32 accumulators over 2304 channels. Copying both sets between local buffers on PACK requires 1.208 GB of L1 reads and writes per chip. The J and K options test whether moving one direction to BRISC reduces PACK stalls.
+
+Use J with TV to scatter the newly packed partials through the local NoC, or K with TV to restore them before the next projection. The copies preserve the exact FP32 bits. Each uses four 64-byte transfers per token and stripe, about 43691 packets per worker at 2048 tokens. At 32 bytes per cycle and 1350 MHz the bus floor for the payload is 65 µs per worker, before issue overhead. At an estimated ten cycles per packet the issue cost is 324 µs. The target is 0.2–0.4 ms less time in the down projection if this work overlaps another batch.
+
+CB55 shares retired scale storage and signals completion of a batch. No more than two dependent buffers are active at once. Two batches need at most eight tiles in the CB49/51 ring. They can overlap only within one expert, so their tokens are disjoint. Both paths consume every signal before switching experts or advancing to another group. A native host test used the same address and batching functions as the device with emulated local transfers. It checked all token addresses for one to 64 tile rows and all patterns of expert boundaries through twelve activation blocks. Both options passed for cyclic and contiguous partitions. Hardware timing and validation remain pending.
