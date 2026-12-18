@@ -429,7 +429,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
                                                                        noc=ttnn.NOC.NOC_0)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_compute.cpp"), core_ranges=crs,
                               compile_time_args=[CB_CTL, CB_XRM, CB_X2, CB_WT, CB_W1, CB_W2, CB_H2, CB_YRM, MT2, CB_TK],
-                              defines=[("PF_ROUND", "1")] if w.fidelity == "lofi" else [], runtime_args=cr,
+                              defines=[("PF_ROUND", "1")] if _round_acts(w) else [], runtime_args=cr,
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=SEM_IN, core_ranges=crs, initial_value=0),
@@ -572,6 +572,12 @@ def router_logits(w: MoEWeights, u):
     return out
 
 
+def _round_acts(w):
+    """Experts' activations (x, H) rounded to 1+6 mantissa bits: on with LoFi experts; NEMO_MOE_ROUND=0/1 forces."""
+    f = os.environ.get("NEMO_MOE_ROUND", "")
+    return f == "1" if f in ("0", "1") else w.fidelity == "lofi"
+
+
 def round_program(xin, xout, cores):
     """xout (bf16 TILE) = xin (fp32 TILE) rounded to 1+6 mantissa bits (exact LoFi srcB operand); same shape."""
     n = math.prod(xin.shape) // 1024  # tiles (T * 6 / 32 per chip: even)
@@ -606,7 +612,7 @@ def round_program(xin, xout, cores):
 def latent_x(w: MoEWeights, u):
     """latent x = W_down u [1,1,T,768] bf16, replicated: each chip its 192 columns, then all-gather. With LoFi experts
     the fp32 result is rounded to 1+6 mantissa bits first (exact srcB operand of the experts' first matmul)."""
-    lofi = w.fidelity == "lofi"
+    lofi = _round_acts(w)
     xc = ttnn.linear(u, w.down_t, dtype=ttnn.float32 if lofi else ttnn.bfloat16,
                      compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
     if lofi:
