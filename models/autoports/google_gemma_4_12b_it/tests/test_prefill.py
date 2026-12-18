@@ -66,6 +66,13 @@ def selfref_text(n):
 
 
 def load_gold(name, keys):
+    if name.startswith("selfref"):
+        from safetensors import safe_open
+
+        with safe_open(f"{OUT}/{name}.safetensors", "pt") as f:
+            out = {k: f.get_tensor(k) for k in keys}
+        out["role"] = None
+        return out
     from accuracy import load_golden
 
     return load_golden(name, keys=keys)
