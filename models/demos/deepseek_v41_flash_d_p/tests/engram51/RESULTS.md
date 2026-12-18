@@ -1,6 +1,8 @@
+[Latest split reader results and utilization](FLOW.md)
+
 See [trace replay and prioritized speedup experiments](TRACE.md) for the follow-up.
 
-[Latest pipeline measurements and reproduction instructions](PIPELINE.md)
+[Earlier pipeline measurements and reproduction instructions](PIPELINE.md)
 
 # Flash 1017 Engram prefill results
 

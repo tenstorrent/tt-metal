@@ -1162,13 +1162,9 @@ void kernel_main() {
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
         }
 #endif
-        // The first wave has three tile rows. Give each processor one
-        // complete row and half of the third, with disjoint DRAM writes.
-        const bool shared = SPLIT && tr == 2;
-        const uint32_t begin = shared ? 16 * LANE : 0;
-        const uint32_t finish = shared ? begin + 16 : 32;
+        // Both processors consume both wakeups, then pack disjoint tile rows.
         if constexpr (PIPELINE) {
-            if (!shared && (tr & 1u) != LANE) continue;
+            if ((tr & 1u) != LANE) continue;
         }
         const uint32_t t0 = my_q * Q + tr * 32;  // the tile row's first token (chunk offset)
         const uint32_t live = valid <= t0 ? 0 : ((valid - t0) < 32 ? (valid - t0) : 32);
@@ -1185,7 +1181,7 @@ void kernel_main() {
             noc_async_read_barrier();
         }
         volatile tt_l1_ptr uint32_t* pv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptrs);
-        for (uint32_t i = begin; i < live && i < finish; ++i) {
+        for (uint32_t i = 0; i < live; ++i) {
             const uint32_t pw = pv[(PARALLEL && !DIRECT ? tr * 32 : 0) + i];
             const uint32_t src = pw >> 20, j = (pw >> 2) & 0x3FFFF;
             delta[i] = (pw & 3u) * 16;
@@ -1199,7 +1195,7 @@ void kernel_main() {
 #if SPLIT
         // Read a row once, placing both faces at the same time. All eight output
         // tiles are already resident here, so keep the row address in a register.
-        for (uint32_t i = begin; i < finish; ++i) {
+        for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t rb = rows + i * STAGE_BYTES + (i < live ? delta[i] : 0);
             const uint32_t er = (i / 16) * 32 + i % 16;
             const uint32_t dr = (i / 16) * 512 + (i % 16) * 16 + 64;
@@ -1276,16 +1272,6 @@ void kernel_main() {
             }
 #endif
             const uint32_t page = tr * TCOLS + slot * 8 + k;
-#if SPLIT
-            if (shared) {
-                const uint64_t dst = l ? O1.get_noc_addr(page) : O0.get_noc_addr(page);
-                const uint32_t exp = LANE * 32;
-                const uint32_t data = 64 + LANE * 512;
-                noc_async_write(tb + exp, dst + exp, 32);
-                noc_async_write(tb + data, dst + data, 512);
-                continue;
-            }
-#endif
             noc_async_write(tb, l ? O1.get_noc_addr(page) : O0.get_noc_addr(page), 1088);
         }
         noc_async_write_barrier();
