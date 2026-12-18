@@ -155,6 +155,7 @@ L1 top - 320 KB; a ttnn stand-in, no device) and the offline kernel compile.
 | mcomb | mesh combine distributed over the combiners (each copies the leader's landing, combines and writes its d tiles); landing mode: min(G, 8) output increments per user (`MQADecode.out_incs`, caller's `land['out_incs']`) | -5..-6 us | mqa_flags: accuracy = default path (no new fails); mqa_times b1/32K land 108.5 -> 106.4 us (-2.1 us). Not default: the fused block's relay must count `out_incs` first. All six flags together (mask,ksplit,spec,outw,fasth,mcomb) HANG (mqa_flags run2 at b4 [-1,3000,-1,40] G=16: leader waits s_merged, combiners the mcomb go; mqa_times b1/32K land): bisect queued (mqa_hb1..3) |
 | nsplit | (d): pass-1 keys and the round-1 histogram split between BRISC (key columns 0..15 of every group) and NCRISC (16..31); NCRISC reads the score tiles in place between its key-tile pushes, BRISC pops each after NCRISC's count (semaphore s_nsp, only with the flag) and merges NCRISC's histogram (X_SEND); matters at B=16 (4096 keys per core at 32K) | -3 us b1, more at B=16 | queued |
 | dbgo | diagnosis only (debug runs, t < 512): core 0 dumps its partial tiles O~_0, l~ and its combiner output o_0 into the debug page; the test prints per-head gains per stage | - | queued |
+| r7even | mesh-combine output rounded to 1+6 bits via the nearest bf16, ties to even (mqa_sfpu::round_r7_even): fixes the small-t gain defect | accuracy (defect fix) | opt-in for the RC (the defect needs t < 32, which served prompts pass via the chat template); default right after the RC snapshot once mqa_r7e passes |
 
 
 Selection margins at large thresholds (mqa_g2dbg, r_b16g2 at b404fa16f8f): u15 t=14660 (DRAM form = the interim path's
@@ -216,3 +217,23 @@ op incl. init 0.3-0.8 K, BRISC L1 load ~10 ticks), and the measured time at 452c
 So 30 us per layer is the floor of this phase chain, not a reachable target: every phase would have to run at its
 primitive cost. A design under 30 us needs fewer cross-chip rounds (today: q exchange, 2 histogram all-gathers,
 partials), e.g. a per-chip top-2048 candidate set merged in one exchange.
+
+
+### Small-t gain defect (t < 32): root cause and evidence
+
+- Symptom: gain 0.99732 at t=5 (b1 and every G and B), fails at t=5..16 in the b16 sweep. Per-head gains are always
+  near -0.28% or +0.30%, e.g. u3 t=8 0.9975 0.9970 1.0024 1.0033 1.0032 1.0032 0.9973 1.0030. Large t passes.
+- Stage dumps (NEMO_MQA_EXP=dbgo, debug runs):
+  - mqa_g2dbg at b404fa16f8f: the core-0 partial O~/l~ and the combiner output o match fp32 per head (1.000 +- 2e-3),
+    while the final out shows the pattern.
+  - mqa_meshdbg at 9775fb74c6d: the leader's inputs are exact. U = diag(l_c) (bf16), the empty chip's w is 0, and the
+    stack rows equal the combiner o. Yet out / ((U o)/(U 1)) per head is 0.9983 0.9954 0.9990 0.9969.
+- Cause: with one chip holding all keys, out = o x w x tf32(1/w) = o (1 +- 2^-11) for bf16 o. Half of the bf16 values
+  sit exactly on a 1+6-bit tie (their last bf16 bit). The rounding adds half an ulp and truncates (ties away) straight
+  from fp32, so the per-head sign of w x tf32(1/w) - 1 sends every tie of that head the same way. With several chips
+  mixed, the values are off the ties, so large t is unaffected.
+- CPU emulation of the device sequence (scratchpad emu_tie.py) reproduces the per-head pattern: u0 t=5 emulated
+  0.9971 1.0028 0.9970 0.9973 1.0029 0.9975 0.9971 0.9974, device 0.9993 0.9969 0.9974 0.9965 0.9969 0.9976 0.9972 0.9974.
+  The magnitudes match; per-head signs follow the device's recip rounding. Snapped to bf16 and rounded ties-to-even,
+  the emulation gives 1.000 +- 6e-4 per head.
+- Fix: r7even (mqa_sfpu::round_r7_even, 7cf5cf7f6ee). Device check mqa_r7e is queued.
