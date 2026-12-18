@@ -162,12 +162,14 @@ ALWI void wait_constants() {
 // cb_x): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
 // GDP_CONV_ROWS (role.py, NEMO_GDP_CONV_ROWS=1): the SFPU part (3 adds, silu, tf32 round: ~1.5 us on a full fp32
 // tile) only on the rows a caller reads. ROWS: CONV_ALL (every row), CONV_QK (rows 0..15 = faces 0, 1: the q / k
-// channels, wave 1), CONV_V (rows 16..21 = rows 0..5 of faces 2, 3: the v channels, wave 2), CONV_QKV (rows 0..21).
+// channels, wave 1), CONV_V (rows 16..23 = rows 0..7 of faces 2, 3: the v channels 16..21, wave 2), CONV_QKV (rows 0..21).
 // Rows outside keep the finite FPU product w0 x_{t-3}: every reader of the tile selects with exact zeros there
 // (Esel / Fsel / M1 Fsel), so the result is bit-identical.
 constexpr uint32_t CONV_ALL = 0, CONV_QK = 1, CONV_V = 2, CONV_QKV = 3;
-constexpr int V_ITER = 3;  // SFPU iterations (2 rows each) per face for rows 0..5 of faces 2, 3
-// sfpu_func over rows 0 .. 2 * ITER - 1 of faces 2 and 3 of the tile set up by start (dst_index; 0 for binary ops,
+// SFPU iterations per face for rows 0..5 of faces 2, 3: one iteration is 4 rows x 8 (even or odd) columns, so
+// rows 0..7 take 4 (3 left the odd columns of rows 4, 5 = v2 out: gdp_convrows, update rel err 2e-2)
+constexpr int V_ITER = 4;
+// sfpu_func over its ITER iterations of faces 2 and 3 of the tile set up by start (dst_index; 0 for binary ops,
 // which address their operands themselves). Math thread only: call through MATH(()). Compiled only with
 // GDP_CONV_ROWS (the default path's code is unchanged without it).
 #if defined(TRISC_MATH) && defined(GDP_CONV_ROWS)
