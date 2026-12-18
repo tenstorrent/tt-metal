@@ -845,13 +845,11 @@ def open_mesh(cfg, trace_region_size=None):
         cfg["fabric_config"],
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
     ]
+    fabric_options = {"fabric_manager_mode": ttnn.FabricManagerMode.DEFAULT}
     if cfg["fabric_router_config_payload"] is not None:
-        fabric_kwargs.append(create_fabric_router_config(cfg["fabric_router_config_payload"]))
-    ttnn.set_fabric_config(*fabric_kwargs)
+        fabric_options["router_config"] = create_fabric_router_config(cfg["fabric_router_config_payload"])
+    ttnn.set_fabric_config(*fabric_kwargs, **fabric_options)
 
     rows, cols = cfg["mesh_shape"]
     device_kwargs = {}

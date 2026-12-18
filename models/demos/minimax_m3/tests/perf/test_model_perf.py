@@ -136,10 +136,8 @@ def test_model_fwd():
         ttnn.FabricConfig.FABRIC_1D,
         ttnn.FabricReliabilityMode.RELAXED_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        create_fabric_router_config(max_payload_size=fabric_payload_size),
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+        router_config=create_fabric_router_config(max_payload_size=fabric_payload_size),
     )
     trace_region = int(os.getenv("TRACE_REGION", "300000000"))  # bump for 62-layer real run
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(4, 8), trace_region_size=trace_region)

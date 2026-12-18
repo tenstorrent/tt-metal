@@ -201,12 +201,10 @@ def ttnn_mesh_device(request):
             else:
                 fabric_config = ttnn.FabricConfig.FABRIC_1D
         # set all other input arguments to default values by top-level conftest.py
-        ttnn.set_fabric_config(
-            fabric_config, ttnn.FabricReliabilityMode.STRICT_INIT, None, ttnn.FabricTensixConfig.DISABLED
-        )
+        ttnn.set_fabric_config(fabric_config, ttnn.FabricReliabilityMode.STRICT_INIT, None)
 
     # config dispatch core to default values by conftest.py
-    updated_params["dispatch_core_config"] = ttnn.DispatchCoreConfig(type=None, axis=None, fabric_tensix_config=None)
+    updated_params["dispatch_core_config"] = ttnn.DispatchCoreConfig(type=None, axis=None)
 
     # If a test requests a submesh of a larger system mesh (e.g. request 2x4 on a 8x4 system),
     # fabric cannot be initialized on only the subset of devices. In that case, open the full

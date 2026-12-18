@@ -43,7 +43,6 @@ DEVICE_PARAMS = {
     "num_command_queues": 2,
     "fabric_config": FABRIC_CONFIG["config"],
     "reliability_mode": FABRIC_CONFIG["reliability_mode"],
-    "fabric_tensix_config": FABRIC_CONFIG["fabric_tensix_config"],
     "trace_region_size": 0,
 }
 
