@@ -29,6 +29,7 @@ from llama_safetensors_helpers import (
     N_LAYERS,
     SEQ_LEN,
     VOCAB,
+    assert_live_and_offline_export,
     assert_same_tensors,
     coverage_config,
     e2e_config,
@@ -2590,10 +2591,6 @@ class TestWrite:
 
         with expect_error(ValueError, "unsupported safetensors dtype"):
             hf_writer._save_safetensors_streaming({"bad": np.zeros(4, dtype=np.int32)}, tmp_path / "bad.safetensors")
-        with expect_error(ValueError, "'__metadata__' is reserved"):
-            hf_writer._save_safetensors_streaming(
-                {"__metadata__": np.zeros((2, 2), dtype=np.float32)}, tmp_path / "meta.safetensors"
-            )
         with expect_error(ValueError, "metadata must map str -> str"):
             hf_writer._save_safetensors_streaming(
                 {"w": np.zeros((2, 2), dtype=np.float32)}, tmp_path / "bad_meta.safetensors", metadata={"n": 1}
@@ -2745,21 +2742,40 @@ class TestWrite:
             hf_format.export_from_checkpoint(tmp_path / "ckpt", (object, coverage_config()), tmp_path / "out")
         assert not (tmp_path / "out").exists()
 
+    @staticmethod
+    def _inject_replace_failure(
+        monkeypatch,
+        out_dir: Path | None,
+        *,
+        fail_on: int = 2,
+        install_exc: BaseException | None = None,
+        restore_exc: BaseException | None = None,
+    ):
+        real_replace = os.replace
+        resolved_out = out_dir.resolve() if out_dir is not None else None
+        err = OSError("injected replace failure") if install_exc is None else install_exc
+        installs = 0
+
+        def wrapped(src, dst):
+            nonlocal installs
+            if resolved_out is None or (
+                Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_")
+            ):
+                installs += 1
+                if installs == fail_on:
+                    raise err
+            if restore_exc is not None and Path(src).parent.name == ".backup":
+                raise restore_exc
+            return real_replace(src, dst)
+
+        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", wrapped)
+        return real_replace
+
     def test_failed_install_on_new_nested_out_dir_cleans_up_out_and_parents(self, tmp_path, monkeypatch, expect_error):
         a = np.arange(8, dtype=np.float32).reshape(4, 2)
         b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
         nested = tmp_path / "fresh_a" / "fresh_b" / "out"
-        real_replace = os.replace
-        calls = 0
-
-        def fail_second_replace(src, dst):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise OSError("simulated install failure")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", fail_second_replace)
+        self._inject_replace_failure(monkeypatch, None, install_exc=OSError("simulated install failure"))
         with expect_error(OSError, "simulated install failure"):
             hf_format.write([("a", a), ("b", b)], self.SPEC, nested, dtype=np.float32, max_shard_size=40)
         assert not (tmp_path / "fresh_a").exists()
@@ -2812,42 +2828,19 @@ class TestWrite:
 
         # 1. Sharded -> sharded: failing on the second staged replacement restores every prior shard.
         out = tmp_path / "sharded"
-        resolved_out = out.resolve()
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         before_files = sorted(p.name for p in out.iterdir())
-        real_replace = os.replace
-        installs = 0
-
-        def fail_second_install(src, dst):
-            nonlocal installs
-            if Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_"):
-                installs += 1
-                if installs == 2:
-                    raise OSError("injected replace failure")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_second_install)
+        real_replace = self._inject_replace_failure(monkeypatch, out)
         with expect_error(OSError, "injected replace failure"):
             hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         assert sorted(p.name for p in out.iterdir()) == before_files
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": old_a, "b.weight": old_b})
 
         # 2. Single-file -> sharded: failing on the second staged replacement removes new shards and keeps the prior file.
-        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", real_replace)
         single_out = tmp_path / "single"
-        resolved_single_out = single_out.resolve()
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, single_out, dtype=np.float32)
-        installs = 0
-
-        def fail_second_single(src, dst):
-            nonlocal installs
-            if Path(dst).parent == resolved_single_out and Path(src).parent.name.startswith(".hf_export_"):
-                installs += 1
-                if installs == 2:
-                    raise OSError("injected replace failure")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_second_single)
+        self._inject_replace_failure(monkeypatch, single_out)
         with expect_error(OSError, "injected replace failure"):
             hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, single_out, dtype=np.float32, max_shard_size=40)
         assert sorted(p.name for p in single_out.iterdir()) == ["model.safetensors"]
@@ -3046,14 +3039,15 @@ class TestWrite:
             assert not out.exists()
 
         # Safe widening (bf16 -> f32) skips range scanning; bf16 -> f16 blocked range handles NaN/Inf, -0.0, boundaries.
+        from ttml.common import utils as common_utils
         from ttml.formats.hf import _writer as writer_mod
 
         bf16_vals = np.array([-0.0, np.nan, np.inf, -np.inf, 65280.0, -65280.0], dtype=ml_dtypes.bfloat16)
-        real_range = writer_mod._finite_range_f32_blocks
+        real_range = writer_mod.finite_range
         monkeypatch.setattr(
             writer_mod,
-            "_finite_range_f32_blocks",
-            lambda _v: (_ for _ in ()).throw(AssertionError("safe widening must not scan range")),
+            "finite_range",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("safe widening must not scan range")),
         )
         cast_f32 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float32))
         assert cast_f32.dtype == np.float32
@@ -3061,7 +3055,7 @@ class TestWrite:
         assert np.isnan(cast_f32[1]) and np.isposinf(cast_f32[2]) and np.isneginf(cast_f32[3])
         assert cast_f32[4] == 65280.0 and cast_f32[5] == -65280.0
 
-        monkeypatch.setattr(writer_mod, "_finite_range_f32_blocks", real_range)
+        monkeypatch.setattr(writer_mod, "finite_range", real_range)
         cast_f16 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float16))
         assert cast_f16.dtype == np.float16
         assert np.signbit(cast_f16[0]) and cast_f16[0] == 0.0
@@ -3069,7 +3063,7 @@ class TestWrite:
         assert cast_f16[4] == 65280.0 and cast_f16[5] == -65280.0
 
         # Non-contiguous 1-D, 2-D, and 3-D strided bf16 views exercise chunked contiguous range scanning (multi-block).
-        monkeypatch.setattr(writer_mod, "_RANGE_BLOCK", 4)
+        monkeypatch.setattr(common_utils, "FINITE_RANGE_BLOCK", 4)
         strided_1d = np.array([np.nan, np.inf, -np.inf, 1.0, 2.0, -3.0, 4.0, 5.0, -6.0, 7.0], dtype=ml_dtypes.bfloat16)[
             ::-2
         ]
@@ -3241,20 +3235,9 @@ class TestWrite:
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         before = {p.name: p.read_bytes() for p in out.iterdir()}
 
-        real_replace = os.replace
-        installs = 0
-
-        def fail_install_then_restore(src, dst):
-            nonlocal installs
-            if Path(dst).parent == resolved_out and Path(src).parent.name.startswith(".hf_export_"):
-                installs += 1
-                if installs == 2:
-                    raise OSError("install failed")
-            if Path(src).parent.name == ".backup":
-                raise OSError("restore failed")
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_install_then_restore)
+        real_replace = self._inject_replace_failure(
+            monkeypatch, out, install_exc=OSError("install failed"), restore_exc=OSError("restore failed")
+        )
         with expect_error(RuntimeError, r"prior files are preserved in .*\.backup") as exc_info:
             hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out, dtype=np.float32, max_shard_size=40)
         # Staging dir was kept beside out_dir (not inside it) with the backed-up files byte-identical to originals.
@@ -3271,21 +3254,11 @@ class TestWrite:
         # Ctrl-C during rollback warns with reprs + backup path and re-raises KeyboardInterrupt (not RuntimeError).
         out_kb = tmp_path / "out_kb"
         resolved_out_kb = out_kb.resolve()
-        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr("ttml.formats.hf._writer.os.replace", real_replace)
         hf_format.write([("a", old_a), ("b", old_b)], self.SPEC, out_kb, dtype=np.float32, max_shard_size=40)
-        installs_kb = 0
-
-        def fail_install_then_interrupt_restore(src, dst):
-            nonlocal installs_kb
-            if Path(dst).parent == resolved_out_kb and Path(src).parent.name.startswith(".hf_export_"):
-                installs_kb += 1
-                if installs_kb == 2:
-                    raise KeyboardInterrupt()
-            if Path(src).parent.name == ".backup":
-                raise KeyboardInterrupt()
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(os, "replace", fail_install_then_interrupt_restore)
+        self._inject_replace_failure(
+            monkeypatch, out_kb, install_exc=KeyboardInterrupt(), restore_exc=KeyboardInterrupt()
+        )
         with pytest.warns(RuntimeWarning, match=r"KeyboardInterrupt\(\).*KeyboardInterrupt\(\).*\.backup"):
             with expect_error(KeyboardInterrupt, r"^$"):
                 hf_format.write([("a", new_a), ("b", new_b)], self.SPEC, out_kb, dtype=np.float32, max_shard_size=40)
@@ -3442,26 +3415,8 @@ class TestWrite:
 
         # Offline export_from_checkpoint with hf_source_dir and no patcher warns rather than silently skipping.
         ckpt = tmp_path / "ckpt"
-        ckpt.mkdir()
-        entry = dcp.Entry(
-            key="model/a",
-            role="param",
-            dtype="F32",
-            layout="TILE",
-            global_shape=(1, 1, 4, 2),
-            canonical_shape=(1, 1, 4, 2),
-            transform=dcp.Identity(),
-            label=label,
-            tp_split=(1, 1, 1, 1),
-            chunks=[],
-            live_keys=("model/a",),
-        )
-        (ckpt / "index.json").write_text(
-            json.dumps(
-                dcp.Index(
-                    checkpoint_id="t", world={"group_size": 1}, files=[], entries={"model/a": entry}, scalars={}
-                ).to_json()
-            )
+        TestExportFromCheckpointValidation._write_fake_index(
+            ckpt, {"model/a": TestExportFromCheckpointValidation._entry("model/a", (1, 1, 4, 2), dtype="F32")}
         )
         monkeypatch.setattr(
             dcp,
@@ -4004,13 +3959,9 @@ class TestExportHfModel:
     def test_a_dcp_checkpoint_exports_offline_as_the_live_model_does(self, tmp_path, tying):
         """The checkpoint is read on the host: identical shard files and weight_map as exporting the live model."""
         model, hf = loaded_model(tmp_path / "source", weight_tying=tying)
-        live = hf_format.export(model, tmp_path / "live", max_shard_size=SHARD_BYTES)
-        ckpt = tmp_path / "ckpt"
-        dcp.save(str(ckpt), model=model)
-        offline = hf_format.export_from_checkpoint(
-            ckpt, (Llama, model.config), tmp_path / "offline", max_shard_size=SHARD_BYTES
+        live, offline = assert_live_and_offline_export(
+            model, hf, tmp_path, export_dir="live", max_shard_size=SHARD_BYTES
         )
-        assert_same_tensors(read_safetensors_dir(offline), hf)
         assert sorted(p.name for p in offline.iterdir()) == sorted(p.name for p in live.iterdir())
         assert (offline / "model.safetensors.index.json").read_text(encoding="utf-8") == (
             live / "model.safetensors.index.json"

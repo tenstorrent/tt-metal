@@ -19,6 +19,7 @@ import ttnn
 from llama_safetensors_helpers import (
     SEQ_LEN,
     VOCAB,
+    assert_live_and_offline_export,
     assert_same_tensors,
     coverage_config,
     hf_tensors,
@@ -65,12 +66,7 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
         block.reshard()
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.SHARDED
 
-    export = hf.export(model, tmp_path / "export")
-    assert_same_tensors(read_safetensors_dir(export), hf_expected)
-
-    dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = hf.export_from_checkpoint(tmp_path / "ckpt", (Llama, model.config), tmp_path / "offline")
-    assert_same_tensors(read_safetensors_dir(offline), hf_expected)
+    assert_live_and_offline_export(model, hf_expected, tmp_path)
 
 
 def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
@@ -82,11 +78,7 @@ def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
     ttml.fsdp.fully_shard(model)
     assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
 
-    assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_expected)
-
-    dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = hf.export_from_checkpoint(tmp_path / "ckpt", (Llama, model.config), tmp_path / "offline")
-    assert_same_tensors(read_safetensors_dir(offline), hf_expected)
+    assert_live_and_offline_export(model, hf_expected, tmp_path)
 
 
 @pytest.mark.parametrize(

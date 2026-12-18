@@ -130,3 +130,30 @@ def assert_same_tensors(got: dict[str, np.ndarray], expected: dict[str, np.ndarr
     for name, value in expected.items():
         assert (got[name].dtype, got[name].shape) == (value.dtype, value.shape), name
         assert got[name].tobytes() == value.tobytes(), f"{name}: other values than the checkpoint's"
+
+
+def assert_live_and_offline_export(
+    model,
+    expected: dict[str, np.ndarray],
+    tmp_path,
+    *,
+    export_dir: str = "export",
+    ckpt_dir: str = "ckpt",
+    offline_dir: str = "offline",
+    max_shard_size: int | str = "5GB",
+):
+    """Export *model* live and offline via a DCP checkpoint, asserting both match *expected* bit for bit."""
+    import ttml.distributed_checkpointing as dcp
+    from ttml.formats import hf
+    from ttml.models.llama import Llama
+
+    live = hf.export(model, tmp_path / export_dir, max_shard_size=max_shard_size)
+    assert_same_tensors(read_safetensors_dir(live), expected)
+
+    ckpt = tmp_path / ckpt_dir
+    dcp.save(str(ckpt), model=model)
+    offline = hf.export_from_checkpoint(
+        ckpt, (Llama, model.config), tmp_path / offline_dir, max_shard_size=max_shard_size
+    )
+    assert_same_tensors(read_safetensors_dir(offline), expected)
+    return live, offline

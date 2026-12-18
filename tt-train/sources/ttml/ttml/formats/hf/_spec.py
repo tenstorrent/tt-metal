@@ -11,10 +11,10 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
-import ml_dtypes
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
+from ttml.common.utils import BF16_DTYPE as _BF16, has_rope_scaling
 from ttml.formats import (
     AddOffset,
     FormatSpec,
@@ -29,8 +29,6 @@ from ttml.formats import (
 if TYPE_CHECKING:
     from ._reader import HfCheckpoint
 
-_BF16 = np.dtype(ml_dtypes.bfloat16)
-
 # Float dtypes supported in HuggingFace safetensors checkpoints and exports.
 HF_FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
     {
@@ -39,13 +37,7 @@ HF_FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
         "F16": np.dtype(np.float16),
     }
 )
-HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType(
-    {
-        np.dtype(np.float32): "float32",
-        _BF16: "bfloat16",
-        np.dtype(np.float16): "float16",
-    }
-)
+HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType({dt: dt.name for dt in HF_FLOAT_DTYPES.values()})
 
 # Mutate a copied HF config.json dict in place (return value is ignored).
 ConfigPatcher = Callable[[dict[str, Any]], Any]
@@ -238,8 +230,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
     """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
     ``transformers`` v4 and v5 schemas."""
     rs = getattr(config, "rope_scaling", None)
-    has_llama3 = rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0
-    llama3 = _llama3_fields(rs) if has_llama3 else None
+    llama3 = _llama3_fields(rs) if has_rope_scaling(rs) else None
     if isinstance(hf_config.get("rope_parameters"), dict):
         cur = hf_config["rope_parameters"]
         if llama3 is not None:
@@ -297,25 +288,41 @@ def _reject_class_spec(spec: type) -> None:
     raise TypeError(f"{_SPEC_KIND_ERROR}class {spec.__name__}")
 
 
-def check_spec_kind(model: Any | None, spec: HfSpecLike | None) -> None:
-    """Fail fast on invalid *spec* or a model class lacking ``hf_spec`` before touching device state."""
+def _checked_hf_spec(result: Any, source: str) -> HfSpec:
+    if not isinstance(result, HfSpec):
+        raise TypeError(f"{source} must return an HfSpec, got {type(result).__name__}")
+    return result
+
+
+def _validate_spec_source(
+    model: Any | None,
+    spec: HfSpecLike | None,
+) -> Callable[[tuple[str, ...]], HfSpec]:
+    """Validate *spec* (or *model*'s ``hf_spec``) and return a resolver ``parameter_names -> HfSpec``."""
     if spec is None:
         if model is None:
             raise TypeError("spec is required when no live model is provided")
-        _check_model_cls_has_hf_spec(type(model))
+        model_cls = type(model)
+        spec_fn = _check_model_cls_has_hf_spec(model_cls)
         if not hasattr(model, "config"):
-            raise TypeError(f"{type(model).__name__} has no .config attribute; pass spec explicitly")
-        return
+            raise TypeError(f"{model_cls.__name__} has no .config attribute; pass spec explicitly")
+        return lambda names: _checked_hf_spec(spec_fn(model.config, names), f"{model_cls.__name__}.hf_spec()")
     if isinstance(spec, HfSpec):
-        return
+        return lambda _names: spec
     if _is_model_config_pair(spec):
-        _check_model_cls_has_hf_spec(spec[0])
-        return
+        model_cls, config = spec
+        spec_fn = _check_model_cls_has_hf_spec(model_cls)
+        return lambda names: _checked_hf_spec(spec_fn(config, names), f"{model_cls.__name__}.hf_spec()")
     if isinstance(spec, type):
         _reject_class_spec(spec)
     if callable(spec):
-        return
+        return lambda names: _checked_hf_spec(spec(names), "spec callable")
     raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
+
+
+def check_spec_kind(model: Any | None, spec: HfSpecLike | None) -> None:
+    """Fail fast on invalid *spec* or a model class lacking ``hf_spec`` before touching device state."""
+    _validate_spec_source(model, spec)
 
 
 def resolve_spec(
@@ -329,34 +336,7 @@ def resolve_spec(
     Fail-closed: raises ``TypeError`` if the model class does not define ``hf_spec`` or if *spec* does not return an
     :class:`HfSpec`.
     """
-    if spec is None:
-        if model is None:
-            raise TypeError("spec is required when no live model is provided")
-        model_cls = type(model)
-        spec_fn = _check_model_cls_has_hf_spec(model_cls)
-        if not hasattr(model, "config"):
-            raise TypeError(f"{model_cls.__name__} has no .config attribute; pass spec explicitly")
-        result = spec_fn(model.config, parameter_names)
-        if not isinstance(result, HfSpec):
-            raise TypeError(f"{model_cls.__name__}.hf_spec() must return an HfSpec, got {type(result).__name__}")
-        return result
-    if isinstance(spec, HfSpec):
-        return spec
-    if _is_model_config_pair(spec):
-        model_cls, config = spec
-        spec_fn = _check_model_cls_has_hf_spec(model_cls)
-        result = spec_fn(config, parameter_names)
-        if not isinstance(result, HfSpec):
-            raise TypeError(f"{model_cls.__name__}.hf_spec() must return an HfSpec, got {type(result).__name__}")
-        return result
-    if isinstance(spec, type):
-        _reject_class_spec(spec)
-    if callable(spec):
-        result = spec(parameter_names)
-        if not isinstance(result, HfSpec):
-            raise TypeError(f"spec callable must return an HfSpec, got {type(result).__name__}")
-        return result
-    raise TypeError(f"{_SPEC_KIND_ERROR}{type(spec).__name__}")
+    return _validate_spec_source(model, spec)(parameter_names)
 
 
 def resolve_rule_primaries(
