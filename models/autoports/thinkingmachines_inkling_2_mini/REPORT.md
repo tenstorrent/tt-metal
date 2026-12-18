@@ -1,4 +1,4 @@
-Current item: limit truncation before expert selection on narrow and wide paths | started 2026-12-18 22:54:46 UTC | next: measure local input products and separate visit-dependent precision | latest B1 32768 DRAM utilization: 50.92% real text at a92f48f87c6
+Current item: combine local QKV masks with four independent accumulators | started 2026-12-18 22:57:14 UTC | next: verify staged TP and diagnose remaining route drift | latest B1 32768 DRAM utilization: 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,7 +25,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 293 completed jobs through 2026-12-18 22:48:54 UTC. Total 6.6678 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 299 completed jobs through 2026-12-18 22:56:57 UTC. Total 6.7728 device hours.
 
 <!-- measured-costs -->
 
@@ -2365,3 +2365,21 @@ At 7c6557bab65 the 11 s standalone projection stopped on the first expanded-weig
 | 48 | 0 | 0.0000049 | 0.0000174 | 100.00 | 100.00 | 100.00 |
 
 CPU three-term operands gave mean KL 1.31 × 10⁻¹⁰, p95 1.54 × 10⁻¹⁰, all top choices retained, in .122 h to visit 47. The device router has only four output tiles per chip and currently accumulates all 576 weight tiles for each in one FP32 register tile. Reduce the accumulation length per destination by four, then pay three FP32 tile adds per visit. Expected extra cost below 0.05 ms per B1 step. Use the same common projection in prefill and decode. Estimate .035 h integration, .05 h device.
+
+### Joint prefill and local masking
+
+e41aad9ecf3 (0.0304 h) passed cold and mixed, randomly leased pages poisoned before use. The 16-request mixed test resumed the eighth row after 128 tokens and compared against sixteen full independent prompts. All logits and 17 pages per group across all visits and ranks matched exactly. All seven cold trials included three autoregressive feedback checks. Time in seconds for independent vs joint prompt ingestion, including last logits.
+
+| Requests | Total aligned length | Independent s | Joint s |
+|---:|---:|---:|---:|
+| 2 | 256 | 0.208744 | 0.154831 |
+| 16 | 2048 | 1.644913 | 0.615553 |
+| 4 | 512 | 0.358938 | 0.226003 |
+| 3 | 1024 | 0.515183 | 0.345715 |
+| 3 | 2048 | 0.977542 | 0.700383 |
+| 7 | 1024 | 0.811177 | 0.346289 |
+| 16 | 2048 | 1.655929 | 0.61435 |
+
+7a51c055251 passed the eight-plane input, output and controller validation on visits 0, 18, 23 and 47. a4228656915 (.0076 h) failed the separate unmasked half GEMM limit. All masked attention tests in the same job passed serial vs wide, B1 vs B16 and cached history. Mean gated result error vs FP32 was 2.77–3.03 × 10⁻⁶ at 128 and 512 rows with the higher precision path. The two-term WO input conversion alone is about 2.44 × 10⁻⁶. Keep the aligned mask checks. The single accumulation of 576 tiles earlier raised the output error above the local test threshold. Use four FP32 partials for the fused local version as well. Process 18 K tiles per partial, with both input terms co-resident. Allocate eight destinations using full synchronization in wide programs. During decode use the lower half of each tile for the second input term. This keeps the reduction order identical. Six offline compute builds passed. Time against the streamed diagnostic on the same fixtures and require exact cross-schedule equality before considering this for serving.
+
+a693c35a228, third WO run, 0.0044 h, 32 identical comparisons. With sharing added to the blocked strategy the 2048 projections on visits 0 and 5 took 1073.95 and 1104.29 µs vs 1049.02 and 1100.61 µs without either. Both switches stay off.

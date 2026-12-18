@@ -134,7 +134,7 @@ class Workspace:
                 or (bool(prior) and not mlp and "qkv_planes" not in w)
                 or (mlp and self.rows >= 512 and len(inputs) >= 3)
             )
-            if share and not (prior and "ctrl_planes" in w):
+            if share and not (prior and "ctrl_planes" in w) and (mlp or "INK_LOCAL_QKV" not in self.variant):
                 variant = self.variant if "INK_WIDE_PIPE" in self.variant else (*self.variant, "INK_WIDE_PIPE")
                 if plain and "INK_ROW_PULL" not in variant:
                     variant = (*variant, "INK_ROW_PULL")
@@ -229,6 +229,7 @@ class Workspace:
             precise_situ="INK_MOE_SITU" in self.variant,
             precise_norm="INK_MOE_NORM" in self.variant,
             team_mesh=self.mesh,
+            **({"fine_a": True} if "INK_MOE_FINE_A" in self.variant else {}),
             **({"route_sum": True} if "INK_ROUTE_SUM" in self.variant else {}),
             **({"planes": 8} if "INK_MOE_PLANES" in self.variant else {}),
             fast=(

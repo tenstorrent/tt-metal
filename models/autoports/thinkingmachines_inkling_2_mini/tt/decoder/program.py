@@ -219,6 +219,10 @@ def descriptor(
         early = {"INK_CTRL_STAGE", "INK_CTRL_BALANCE", "INK_CTRL_PRIORITY", "INK_CTRL_AHEAD"}
         compute_flags = [(k, v) for k, v in compute_flags if k not in early]
         compute_flags.append(controller_flag(w, variant))
+    if "INK_LOCAL_QKV" in variant and ("qkv_planes" in w or "INK_LOW_QKV" not in variant):
+        raise ValueError("Local K masks require ordinary weights and corrected input stripes")
+    if not expert_planes and {"INK_MOE_FINE_A", "INK_MOE_CACHE"}.intersection(variant):
+        raise ValueError("Packed activation tails and mask reuse require the split expert path")
     if "qkv_planes" in w:
         n = validate_qkv(w, visit, "INK_LOW_QKV" in variant)
         compute_flags.append(("INK_QKV_PLANES", str(n)))
@@ -283,7 +287,7 @@ def descriptor(
             paired=paired,
             float_ring=float_ring,
             tiny=tiny,
-            expert_planes=expert_planes,
+            expert_planes=expert_planes or "INK_LOCAL_QKV" in variant,
         ),
         sem,
         extra_semaphores=semaphores(cores),

@@ -71,6 +71,13 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         )
         cargs.append((c, args))
     flags = [(flag, "1") for flag in variant if not (flag == "INK_LOW_QKV" and mlp)]
+    local_qkv = "INK_LOCAL_QKV" in variant and not mlp
+    if local_qkv:
+        compute.dst_full_sync_en = True
+    if mlp:
+        flags = [f for f in flags if f[0] != "INK_LOCAL_QKV"]
+    if local_qkv and (not split or "qkv_planes" in w):
+        raise ValueError("Local K masks require ordinary weights and paired inputs")
     if not share:
         flags = [f for f in flags if f[0] != "INK_WIDE_SHARE_W"]
     if controlled and "ctrl_planes" in w:
@@ -104,6 +111,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
             *([buffer(cores, 18, ttnn.float32, 2)] if split else []),
             buffer(cores, 1, ttnn.bfloat16, 216),
             *strips,
+            *([buffer(cores, 60, ttnn.bfloat16, 16)] if local_qkv else []),
             *([buffer(cores, 39, ttnn.uint32, 1)] if metrics else []),
             *([buffer(cores, 19, ttnn.bfloat16, 2)] if pipe else []),
             buffer(cores, 16, ttnn.float32, 1),

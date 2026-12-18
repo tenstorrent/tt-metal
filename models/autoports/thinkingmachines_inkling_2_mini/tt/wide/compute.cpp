@@ -3,6 +3,9 @@
 #include "../stripe/compute.hpp"
 #include "shape.hpp"
 #include "planes.hpp"
+#ifdef INK_LOCAL_QKV
+#include "../decoder/local.hpp"
+#endif
 void kernel_main() {
     const ink::wide::Job p;
     if (p.first >= p.tasks()) {
@@ -10,6 +13,9 @@ void kernel_main() {
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 17);
     DataflowBuffer x(0), w(1), out(17);
+#ifdef INK_LOCAL_QKV
+    bool init_masks = true;
+#endif
     if (!p.mlp) {
 #if !defined(INK_QKV_PLANES) && !defined(INK_WIDE_HIDE_W)
         w.wait_front(216);
@@ -41,7 +47,10 @@ void kernel_main() {
 #else
         pack_reconfig_data_format(17);
 #endif
-#if defined(INK_WIDE_BLOCK_K) && defined(INK_LOW_QKV) && !defined(INK_QKV_PLANES)
+#ifdef INK_LOCAL_QKV
+        reconfig_data_format<SrcOrder::Reverse>(0, 60);
+        matmul_block_init(0, 60);
+#elif defined(INK_WIDE_BLOCK_K) && defined(INK_LOW_QKV) && !defined(INK_QKV_PLANES)
         matmul_block_init<true>(0, 1, 0, 1, 2, 72);
 #else
         matmul_block_init(0, 1);
@@ -52,7 +61,10 @@ void kernel_main() {
             }
             out.reserve_back(1);
             tile_regs_acquire();
-#ifdef INK_QKV_PLANES
+#ifdef INK_LOCAL_QKV
+            ink::local::resident(slot, init_masks);
+            init_masks = false;
+#elif defined(INK_QKV_PLANES)
             for (unsigned pass = 0; pass < INK_QKV_PLANES; ++pass) {
                 for (unsigned k = 0; k < 72; k += 24) {
                     w.wait_front(24);

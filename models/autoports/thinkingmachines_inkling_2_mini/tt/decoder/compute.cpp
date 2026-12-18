@@ -10,6 +10,9 @@
 #include "../kernels/fabric_worker.h"
 #include "../moe/compute.hpp"
 #include "args.hpp"
+#ifdef INK_LOCAL_QKV
+#include "local.hpp"
+#endif
 #ifdef INK_STRIPE_ROWS
 #include "../stripe/partition.hpp"
 #endif
@@ -107,7 +110,10 @@ void kernel_main() {
         reconfig_data_format<SrcOrder::Reverse>(0, 48);
 #ifdef INK_LOW_QKV
         pack_reconfig_data_format(17);
-#ifdef INK_QKV_PLANES
+#ifdef INK_LOCAL_QKV
+        local::streamed();
+        moe::store_tiles<17>();
+#elif defined(INK_QKV_PLANES)
         DataflowBuffer(0).wait_front(72);
         matmul_block_init(0, 48);
         tile_regs_acquire();
