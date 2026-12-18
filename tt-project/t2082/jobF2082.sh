@@ -13,7 +13,7 @@ START=$(date +%s)
 PHASE=${1:?name of the job folder}; BUDGET=${2:?budget}; CLIPS=${3:?clips arm:seed,...}
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "jobF2082: budget 150..570, got $BUDGET"; exit 2; }
 for c in ${CLIPS//,/ }; do
-  [[ $c =~ ^(J|K|P|L|V|E|Kp|Kl|Ke):[0-9]+$ ]] || { echo "jobF2082: clip $c is not arm:seed of J K P L V E Kp Kl Ke"; exit 2; }
+  [[ $c =~ ^(J|K|P|L|V|E|Kp|Kl|Ke|Q[1-5]):[0-9]+$ ]] || { echo "jobF2082: clip $c is not arm:seed of J K P L V E Kp Kl Ke Q1-Q5"; exit 2; }
 done
 Q=/home/smarton/fasth3/data/t2082; D=$Q/kit; O=$Q/out/$PHASE
 PYBIN=/home/smarton/fasth3/tt-metal/python_env/bin; MP=/home/smarton/models/minimax-h3; F=/home/smarton/fasth3/data/flash

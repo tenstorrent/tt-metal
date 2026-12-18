@@ -37,7 +37,9 @@ def take(text, start, end):  # text[start mark : end mark) of driveS2082.py
 # ---- from driveS2082.py: the arm table, the sound writer, the wav block of its _save -------------------------------
 arms = take(hf, "J432 = dict(", "# a clip is (arm, seed)")
 assert all(f'    "{a}": (' in arms for a in ("J", "K", "P", "L", "V", "E", "Kp", "Kl", "Ke")), arms
-assert arms.count('": (') == 9, arms.count('": (')
+# arm N (no voice) is HyperFlow 8's only: the Flash driver always passes the voice reference
+arms = "".join(line + "\n" for line in arms.splitlines() if '"N": (' not in line and "update of 16:56 PST" not in line)
+assert arms.count('": (') == 14 and '"N"' not in arms, arms.count('": (')
 pcm = take(hf, "def _pcm(audio):", "def _name(seed):")
 wav = take(hf, '        (OUT / "sound").mkdir(exist_ok=True)\n', "    else:\n        files[\"sound\"]")
 assert all(line.startswith("        ") for line in wav.splitlines()), wav

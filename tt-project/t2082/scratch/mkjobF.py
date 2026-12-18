@@ -48,7 +48,7 @@ cut(
     "case $PHASE in\n",
     "Q=/home/smarton/fasth3/data/t2080;",
     """for c in ${CLIPS//,/ }; do
-  [[ $c =~ ^(J|K|P|L|V|E|Kp|Kl|Ke):[0-9]+$ ]] || { echo "jobF2082: clip $c is not arm:seed of J K P L V E Kp Kl Ke"; exit 2; }
+  [[ $c =~ ^(J|K|P|L|V|E|Kp|Kl|Ke|Q[1-5]):[0-9]+$ ]] || { echo "jobF2082: clip $c is not arm:seed of J K P L V E Kp Kl Ke Q1-Q5"; exit 2; }
 done
 """,
 )

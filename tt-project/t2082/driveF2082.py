@@ -60,6 +60,12 @@ ARMS = {  # one request input changed at a time, from each side
     "Kp": ({**K1785, "prompt": J432["prompt"]}, "task 1785's request, only the prompt swapped to job 432's (two speakers)"),
     "Kl": ({**K1785, "voice": J432["voice"]}, "task 1785's request, only the voice swapped to job 432's voice.wav"),
     "Ke": ({**K1785, **_PICS_432}, "task 1785's request, only the two pictures swapped to job 432's encode"),
+    # spare job: what in the two-speaker prompt loses the voice (scratch/mkprompts.py); pictures and voice are job 432's
+    "Q1": ({**J432, "prompt": IN / "prompt-432-hedgehog-only.txt"}, "job 432's request, its prompt with only the hedgehog's line (one speaker)"),
+    "Q2": ({**J432, "prompt": IN / "prompt-432-rabbit-only.txt"}, "job 432's request, its prompt with only the rabbit's line (one speaker)"),
+    "Q3": ({**J432, "prompt": IN / "prompt-432-calm.txt"}, "job 432's request, its prompt with both lines said 'clearly, in a calm voice'"),
+    "Q4": ({**J432, "prompt": IN / "prompt-1785-two.txt"}, "job 432's request, task 1785's prompt with a second speaker added"),
+    "Q5": ({**J432, "prompt": IN / "prompt-1785-cheerful.txt"}, "job 432's request, task 1785's prompt said 'cheerfully'"),
 }
 # a clip is (arm, seed); T2082_CLIPS = "J:42,P:42,..."
 CLIPS = [(c.split(":")[0], int(c.split(":")[1])) for c in os.environ.get("T2082_CLIPS", "J:42").split(",") if c]

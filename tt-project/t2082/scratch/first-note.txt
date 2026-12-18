@@ -1,0 +1,13 @@
+FIRST: The prompt is the request input that loses the reference voice on HyperFlow 8. With job 432's two-speaker prompt the likeness to the reference voice is 0.04-0.08; with the one-speaker prompt of [task #1785](http://127.0.0.1:18701/#task=1785) it is 0.75-0.78, whatever the pictures and the voice level are. Nobody listened: these are measured rows, and a recognizer's text judges no word. Box blx04, job 489, one model load, seed 42, 8 forwards, the start noise of job 478.
+Rows: likeness to the reference voice | pitch | lines read | loudness | samples at full scale | left against right.
+- K, task 1785's request as it was: 0.76 | 106 Hz | its line 11 of 11 words | -23.3 LUFS | 0 | 0.98. Its frames equal task 1785's clip byte for byte: the tree and the route did not change.
+- P, job 432's request with only the prompt swapped to the one-speaker prompt: 0.75 | 113 Hz | 11 of 11 | -17.1 LUFS | 0 | 0.97. The voice is back.
+- L, only the voice 6.4 dB lower: 0.05 | 299 Hz | both lines whole | -16.9 LUFS | 0 | 0.99. No.
+- E, only the two pictures in task 1785's encode: 0.08 | 296 Hz | both lines whole | -13.1 LUFS | 0 | 0.99. No.
+- V, only task 1785's voice file: 0.06 | 302 Hz | both lines whole | -16.5 LUFS | 0 | 0.99. No.
+- J, job 432's request unchanged (control, frames equal job 478's): 0.04 | 296 Hz | both lines whole | -13.2 LUFS | 0 | 0.99.
+- From the other side, task 1785's request with one input swapped to job 432's: the prompt 0.07 | 296 Hz (voice lost); the voice 0.75 | 115 Hz; the pictures 0.78 | 112 Hz.
+Not isolated yet: what in the prompt does it. Job 432's prompt has two speakers with two lines ("says cheerfully", "asks in a curious way"); task 1785's has one speaker, one line, "in a calm voice".
+Does the 17-frame step fall with the input that brings the voice back? No. The raw frames of every arm show it alike, P as J: rail 13-14 peaks of 14 on 17k, lag-17 0.94-0.96, 2nd difference 2.2 at 17k against 0.97 elsewhere; reel 12-13 of 14, 0.85-0.91, 3.2-3.4 against 1.4-1.5. Arm N (job 432's request with the voice removed, first + last pictures only): rail 13 of 14, 0.942, 2.213 / 0.966; reel 9 of 14, 0.414, 3.340 / 1.555. So our tree shows the step without the voice too; the voice does not cause it.
+Frames looked at (frames 0, 17, 120, 242 of all 16 clips): scene, start and last picture held in every arm; the known defects of the baseline are in all of them (the sign's text reads "Home & Ganden" from frame 0, the 17-frame step).
+Next: the Flash job with the prompt swap on seeds 42-44 is on blx04 now (job 491); seeds 43 and 44 of P, L, E on HyperFlow 8 are being read.
