@@ -28,6 +28,8 @@ def open_mesh(trace_region_size: int = 400_000_000, l1_small_size: int = 0, work
     from ..common import open_mesh as _open
 
     if worker_l1_size is None and os.environ.get("NCF_KCFG_EXTRA_KB"):
+        # alias of the model's NEMOCHONK_KCFG_EXTRA_KB, which the GDP role reads too (O3 vs Os build)
+        os.environ["NEMOCHONK_KCFG_EXTRA_KB"] = os.environ["NCF_KCFG_EXTRA_KB"]
         worker_l1_size = worker_l1_for(int(os.environ["NCF_KCFG_EXTRA_KB"]))
 
     return _open(trace_region_size=trace_region_size, l1_small_size=l1_small_size, worker_l1_size=worker_l1_size)
