@@ -250,30 +250,28 @@ bool chunked_kv_chains_enabled() {
     const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS");
     return v != nullptr && std::string_view(v) == "1";
 }
-// TTNN_SDPA_CHUNKED_KV_CHAINS_POOL=1 / 0: always / never pool the Q heads of a KV head into one chain set (unset: the
-// unchunked rule, from kMinQTilesToPool Q tiles per chunk).
-std::optional<bool> chunked_kv_chains_pool() {
-    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_POOL");
-    if (v == nullptr || *v == 0) {
-        return std::nullopt;
+// Chunked chains run their own configuration: the reader forwards (mode 2) at every Q chunk size up to 4 tiles, one
+// chain set per Q head (no pooling across the Q heads of a KV head), every Q chunk forwarded (behind a prefix the light
+// zigzag chunks read about as much K/V as the heavy ones). Blackhole, 16 Q heads x 1 KV head x 512, bf16 paged K/V,
+// fp32 accumulation, k128, against no chains: q64 512@32768 23.0 -> 10.0 ms (pooled 16.3), q128 4096@28672 86.8 ->
+// 61.1 ms (writer forwarding 95.9, pooled 68.9, heavy chunks only 80.8), q128 4096@0 6.3 -> 4.8 ms.
+// TTNN_SDPA_CHUNKED_KV_CHAINS_MODE=3: forward in the writer at 4 Q tiles (the unchunked rule) instead.
+uint32_t chunked_kv_chains_mode(uint32_t mode) {
+    if (mode < 2) {
+        return mode;
     }
-    return std::string_view(v) == "1";
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_MODE");
+    return v != nullptr && std::string_view(v) == "3" && mode == 3 ? 3u : 2u;
 }
-// TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ=0: forward only the heavy zigzag Q chunks as unchunked calls do (default: every Q
-// chunk, since behind a long prefix the light chunks read about as much K/V as the heavy ones).
+// TTNN_SDPA_CHUNKED_KV_CHAINS_POOL=1: pool the Q heads of a KV head into one chain set.
+bool chunked_kv_chains_pool() {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_POOL");
+    return v != nullptr && std::string_view(v) == "1";
+}
+// TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ=0: forward only the heavy zigzag Q chunks, as unchunked calls do.
 bool chunked_kv_chains_all_q() {
     const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ");
     return v == nullptr || std::string_view(v) != "0";
-}
-// TTNN_SDPA_CHUNKED_KV_CHAINS_MODE=2 / 3: forward in the reader / the writer at every Q chunk size up to 4 tiles
-// (unset: the unchunked rule, reader up to 2 Q tiles, writer at 4).
-uint32_t chunked_kv_chains_mode(uint32_t mode) {
-    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_MODE");
-    if (mode < 2 || v == nullptr) {
-        return mode;
-    }
-    const std::string_view m(v);
-    return m == "2" ? 2u : m == "3" ? 3u : mode;
 }
 
 uint32_t kv_chain_mode_for(
@@ -1529,12 +1527,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             tt::tile_size(fp32_dest_intermediate_dataformat(fp32_dest_acc_en)) +
         Sq_chunk_t * vDHt * tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype())) +
         (mask_tiles + 3 * Sq_chunk_t + 8) * fp32_tile_bytes;
-    const char* chunked_slots_env = chunked_kv_chains ? sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_SLOTS") : nullptr;
     const uint32_t kv_slots =
-        chunked_slots_env != nullptr && std::string_view(chunked_slots_env) == "3" && kv_chain_mode >= 2 &&
-                other_cb_bytes_bound + 3 * kv_chunk_bytes <= l1_budget_bytes
-            ? 3u
-            : kv_chain_slots(kv_chain_mode, Sk_chunk_t, kv_chunk_bytes, other_cb_bytes_bound, l1_budget_bytes);
+        kv_chain_slots(kv_chain_mode, Sk_chunk_t, kv_chunk_bytes, other_cb_bytes_bound, l1_budget_bytes);
     // These tile capacity counts for CBs need to match the number of tiles expected by the kernel (softmax.cpp)
     uint32_t q_tiles = Sq_chunk_t * DHt * q_buffer_factor;
     uint32_t k_tiles = Sk_chunk_t * DHt * kv_slots;
@@ -2106,8 +2100,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             k_num_chunks,
             kv_retain != 0,
             use_causal_kernel,
-            chunked_kv_chains ? chunked_kv_chains_pool().value_or(Sq_chunk_t >= kMinQTilesToPool)
-                              : Sq_chunk_t >= kMinQTilesToPool,
+            chunked_kv_chains ? chunked_kv_chains_pool() : Sq_chunk_t >= kMinQTilesToPool,
             global_q_range_for_core);
         {
             std::string lengths;
