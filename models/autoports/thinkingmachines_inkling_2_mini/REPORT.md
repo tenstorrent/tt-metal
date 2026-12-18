@@ -1,4 +1,4 @@
-Current item: multicast activation completion and specialize one-row packing | started 2026-12-18 17:47:48 UTC | next: verify wide and narrow projection corrections | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
+Current item: send normalized controller pairs directly in matmul tile order | started 2026-12-18 17:50:34 UTC | next: inspect hybrid long-prompt results | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
 
 # Inkling 2 Mini on QB2
 
@@ -550,3 +550,17 @@ At 6d8bbd7f48f, the first eager pass stopped after JIT. get_tile_address uses ma
 ### Activation completion
 
 Estimate 0.045 h. The barrier before MLP measured 126.5 μs for 48 fan-outs. Two front releases per step use the same 72 individual NoC increments and are bounded by ~0.25 ms. Keep staggered data delivery. Send only the four-byte ready word by multicast using the translated worker rectangles. At one row remove the dynamic row loop in the contiguous-to-tiled copy (0.13 ms total MLP layout span, including rendezvous). Expect 0.15–0.23 ms saved at B1. Check exactness versus the previous implementation for each of five layers at B1 and B16.
+
+### Harbor task selection
+
+Estimate 0.08 h. Harbor 0.29.0 resolved all 101 distinct SWE tasks (two smoke tasks, one overlapping SWE-100) in the 500-record revision 2 manifest b934b0cc3dc800fe945eaf9f1623329db97ee3133c706d20644524c7759fb341. All nine Terminal-Bench 2.1 short tasks occur in the 89-task revision 2 manifest 906d044a944e6d35044701250f6140d764192e17772b8d35f72937c7d1ef68e2. Resolve only the selected short tasks for inspection. These preflight operations do not score the model.
+
+The 6d8bbd7f48f run stopped under the watchdog at 17:48:10 UTC (0.0556 device h). Collected triage and started the runner's automatic reset and cooldown.
+
+Both SWE-short tasks specify a 3000 s agent timeout, Internet enabled and a Dockerfile FROM image. Registry downloads completed. Both images report 2026-08-13 creation dates. All nine selected Terminal-Bench 2.1 tasks specify 900 s, network enabled and alexgshaw task images tagged 20251031.
+- 2026-08-13T02:46:45.479960307Z 2673598544 [swebench/sweb.eval.x86_64.psf_1776_requests-1142@sha256:b2733e57feb4cfaeac24ab5ec496d4cb89a37db53bd0ca72eaededdb2ce19d1c]
+- 2026-08-13T04:34:19.804114216Z 5102313841 [swebench/sweb.eval.x86_64.pydata_1776_xarray-3993@sha256:701fb2a4aa664b5762bb554652e7557c637bcb498462065688d7d86dfb6aaa2b]
+
+### Direct controller input tiles
+
+Estimate 0.08 h. On visit 18, 0eac198c05 spent 22.23 μs of the 16-row QKV critical path after distributing the pair of controller inputs and before the down projection completed. For B1 the same span takes ~5 μs. It includes converting 36 tiles with two 16-element vector copies per row per tile. Pack both normalized inputs directly into the upper and lower faces of three scratch tiles per stripe. Route the corresponding face rows to the eight down workers. Save the repeated conversion and reduce the B16 sender from 64 messages to 12 at unchanged payload. With 24 controlled visits and two such phases, a 15 μs saving is 0.72 ms B16. At 2048 rows the controlled layers execute 96 + 32 sequential half-groups each, projecting 46 ms saved. At B1 the increased message count can offset the saved conversion. Test separately for all shapes.

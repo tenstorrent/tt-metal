@@ -101,7 +101,7 @@ static __attribute__((noinline)) void normalize(
             if (!controlled) {
                 y = mul(y, read(src + 9 * width + j));
             }
-            save_activation(dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y, low, tile);
+            save_activation(dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j), y, low, tile);
         }
     }
 }
@@ -198,19 +198,35 @@ inline void compute(
     if (controlled) {
         scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
+#ifdef INK_TILED_PAIR
+        constexpr bool pair_tile = true;
+#else
+        constexpr bool pair_tile = false;
+#endif
 #ifdef INK_STRIPE_VECTOR
         if (count > 1) {
-            finish_rows(input, rows, scratch.get_write_ptr() << 4, true, count, false);
+            finish_rows(input, rows, scratch.get_write_ptr() << 4, true, count, pair_tile);
         } else
 #endif
             for (unsigned r = 0; r < count; ++r) {
                 normalize(
-                    input + r * 3840, rows + r * 64, (scratch.get_write_ptr() << 4) + r * 384, true, false, count);
+                    input + r * 3840,
+                    rows + r * 64,
+                    (scratch.get_write_ptr() << 4) + r * (pair_tile ? 32 : 384),
+                    true,
+                    false,
+                    count,
+                    pair_tile);
             }
 #endif
         scratch.push_back(1);
         norms.pop_front(6);
         if (local < 8) {
+#ifdef INK_TILED_PAIR
+            reconfig_data_format<SrcOrder::Reverse>(9, 15);
+            pack_reconfig_data_format(16);
+            project<9, 15, 16, 36, 6>();
+#else
             x.wait_front(36);
             tiled.reserve_back(36);
             auto src = x.get_tile_address(0);
@@ -222,6 +238,7 @@ inline void compute(
             reconfig_data_format<SrcOrder::Reverse>(13, 15);
             pack_reconfig_data_format(16);
             project<13, 15, 16, 36, 6>();
+#endif
         }
         gather.wait_front(8);
         auto parts = gather.get_tile_address(0);

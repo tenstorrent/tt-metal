@@ -134,9 +134,24 @@ inline void writer(
     stamp(6);
     for (unsigned k = 0; k < 4; ++k) {
         auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
+#ifdef INK_TILED_PAIR
+        // The two normalized rows occupy disjoint 16-row halves.
+        // Each output worker receives one input from twelve stripes.
+        for (unsigned j = 0; j < 3; ++j) {
+            auto from = j * 2048 + (k / 2) * 1024;
+            auto to = x.get_write_ptr() + (local % 12 * 3 + j) * 2048;
+            if (count == 16) {
+                group.send(scratch, from, peer, to, 1024);
+            } else {
+                group.send(scratch, from, peer, to, count * 32);
+                group.send(scratch, from + 512, peer, to + 512, count * 32);
+            }
+        }
+#else
         for (unsigned r = 0; r < count; ++r) {
             group.send(scratch, r * 384 + (k / 2) * 192, peer, x.get_write_ptr() + r * 2304 + local % 12 * 192, 192);
         }
+#endif
     }
     noc.async_write_barrier();
     for (unsigned k = 0; k < 4; ++k) {

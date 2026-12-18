@@ -58,7 +58,8 @@ static __attribute__((noinline)) void finish_rows(
                 if (!controlled) {
                     y = mul(y, read(src + 9 * width + j));
                 }
-                save_activation(out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y, low, tile);
+                save_activation(
+                    out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j), y, low, tile);
             }
         }
     }
