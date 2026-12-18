@@ -1,4 +1,4 @@
-Current item: Reuse repeated expert weights within a decode batch | Started 2026-12-18T04:07:48Z | Next: Speed and KL with mixed projections and concurrent traces | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Overlap expert tile exchange with the next group and measure projections | Started 2026-12-18T04:10:52Z | Next: API classifications, 2048-row integration and SWE | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -269,3 +269,7 @@ Experimental shortcut change (0.15 h). Of 14336 layer-positions, BF16 inputs alo
 ### In-batch reuse plan
 
 Estimate 0.3 h for a bounded weight cache in each reader. The B16 32K forward and sampled trajectories in 1797566435 have 67.43 and 112.22 distinct experts per layer out of 160. At 13 down / 17 up weight slots per reader, reserving three exclusively for prefetch and retaining experts used within the next 64 routes, tt.moe.reuse predicts 91.36/79.38 DRAM loads for fixed input, 126.66/123.81 for sampled. Potential savings 6.82/3.18 ms at 512 GB/s. Pass slot offsets to UNPACK, keep accumulation order exact. Verify on all ranks vs existing schedule. Model-wide timing only after startup overhead and cache probes.
+
+### Expert prompt pipeline
+
+Estimate 0.2 h. At T2048 the 56-worker expert region is 9.96 ms for 852 teacher groups with M32. Weight floor 2.78 ms allowing repeated reads, 1.51 ms unique. Up and down columns each exchange ~1.34 GB per rank over NoC. Current protocol waits after every four groups and alternates sender direction. Produce several bursts ahead while down accumulates the previous group. Perfect overlap between up and down phases of similar duration would save ~5 ms per layer. The BF16 projection control measured scores ready at 3.58 ms. Try fast tilize, row blocks and 128-row panel release to cover 0.7 ms of normalization as well.

@@ -186,6 +186,20 @@ def replay(source, chat, cap, effort, output):
         if group == "test_non_uniform_seeding":
             with ThreadPoolExecutor(max_workers=32) as pool:
                 results = list(pool.map(run, tasks))
+        elif group == "test_penalties" and tasks:
+            # The pinned test uses a worker per seed. Within that worker
+            # the penalty request follows its baseline. Preserve request
+            # order in the saved report even when workers finish out of order.
+            pairs = {}
+            for index, task in enumerate(tasks):
+                pairs.setdefault(task[1].get("seed"), []).append((index, task))
+
+            def pair(rows):
+                return [(index, run(task)) for index, task in rows]
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                finished = dict(item for batch in pool.map(pair, pairs.values()) for item in batch)
+            results = [finished[i] for i in range(len(tasks))]
         else:
             results = list(map(run, tasks))
         info = dict(

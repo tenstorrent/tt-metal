@@ -128,7 +128,9 @@ def main():
     p.add_argument("--profile", action="store_true")
     p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
     p.add_argument("--fast-projection", action="store_true", default=Prompt.fast_projection)
+    p.add_argument("--panel-projection", action="store_true", default=Prompt.panel_projection)
     a = p.parse_args()
+    Prompt.panel_projection = a.panel_projection
     Prompt.fast_projection = a.fast_projection
     Prompt.parallel = a.parallel
     torch.set_num_threads(4)

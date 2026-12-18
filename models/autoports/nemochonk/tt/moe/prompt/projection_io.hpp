@@ -39,11 +39,26 @@ void run() {
         auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(offset), stripes * 2048);
         auto y = TensorAccessor(accessor, get_arg_val<uint32_t>(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
+#ifndef NEMO_SHORTCUT_PANELS
         if (pass != 2) {
             noc_semaphore_wait(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), pass == 1 ? 32 : helpers);
         }
+#endif
         for (uint32_t start = 0; start < batch; start += blocks * 32) {
+#ifdef NEMO_SHORTCUT_PANELS
+            static_assert(role != 0 && batch <= 2048);
+            if (start % 128 == 0) {
+                const uint32_t panel = start / 128;
+                const uint32_t shift = 8 * (3 - panel % 4);
+                const uint32_t active = batch - start < helpers ? batch - start : helpers;
+                // Earlier bytes must be complete and later counts cannot
+                // carry into this byte. All earlier groups were consumed.
+                const uint32_t needed = helpers * (0x01010101u & (~0u << shift)) - ((helpers - active) << shift);
+                auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + panel / 4));
+                noc_semaphore_wait_min(ready, needed);
+            }
+#endif
             if (pass == 2 && start % 256 == 0) {
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), (1 + start / 256) * helpers);

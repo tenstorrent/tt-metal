@@ -25,6 +25,7 @@ def buffers(grid, k):
 class Prompt:
     parallel = False
     fast_projection = False
+    panel_projection = False
 
     def __init__(self, layer, b, old, res, out, rows):
         assert 1 <= rows <= 2048
@@ -173,6 +174,11 @@ class Prompt:
         if self.fast_projection:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]
+        panels = self.panel_projection and self.rows > 256
+        if panels:
+            for k in ks:
+                if Path(k.kernel_source).name in {"wide_io.cpp", "exchange.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_SHORTCUT_PANELS", "1")]
         if self.parallel:
             for k in ks:
                 if Path(k.kernel_source).name in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
@@ -183,6 +189,9 @@ class Prompt:
                 if Path(k.kernel_source).name in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
+        if panels:
+            participants = ranges(self.up + self.down + self.helpers)
+            sems.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0) for i in range(8, 12))
         program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
             pos = ttnn.MeshCoordinate(0, rank)

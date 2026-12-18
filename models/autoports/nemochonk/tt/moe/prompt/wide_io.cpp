@@ -16,9 +16,9 @@ uint64_t peer(uint32_t index, uint32_t ptr) {
     uint32_t xy = get_arg_val<uint32_t>(index);
     return get_noc_addr(xy >> 16, xy & 65535, ptr);
 }
-void notify(uint32_t base, uint32_t n, uint32_t sem) {
+void notify(uint32_t base, uint32_t n, uint32_t sem, uint32_t amount = 1) {
     for (uint32_t j = 0; j < n; ++j) {
-        noc_semaphore_inc(peer(base + j, get_semaphore(sem)), 1);
+        noc_semaphore_inc(peer(base + j, get_semaphore(sem)), amount);
     }
     noc_async_atomic_barrier();
 }
@@ -59,10 +59,20 @@ void kernel_main() {
             noc_async_write(get_read_ptr(10), x.get_noc_addr(row), 6144);
             noc_async_write_barrier();
             cb_pop_front(10, 3);
+#ifdef NEMO_SHORTCUT_PANELS
+            // The final producer for a partial panel need not have index
+            // helpers-1. Notify once per helper whose stripe is nonempty.
+            if (pass == 0 && (row % 128 + helpers >= 128 || row + helpers >= rows)) {
+                uint32_t panel = row / 128;
+                notify(gated, 40, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+            }
+#endif
         }
         events::stamp(1 + pass);
         if (pass == 0) {
+#ifndef NEMO_SHORTCUT_PANELS
             notify(gated, 40, 0);
+#endif
         } else {
             notify(shared, 32, 0);
         }

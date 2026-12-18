@@ -92,3 +92,35 @@ class TestDiagnostics(unittest.TestCase):
             self.assertEqual(result["counts"]["varied"]["unique"], 16)
             self.assertEqual(json.loads((d / "replies" / "one.request").read_text()), body)
             self.assertEqual(json.loads((d / "api-evidence.json").read_text()), dict(original=group))
+
+    def test_pairs(self):
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "replies").mkdir()
+            jobs = []
+            order = (1, 2, 3, 4, 5, 2, 4, 3, 5, 1)
+            for i, seed in enumerate(order):
+                body = dict(model=NAME, messages=[], seed=seed, max_tokens=1024)
+                if i >= 5:
+                    body["presence_penalty"] = 1.2
+                path = d / "replies" / f"{i}.request"
+                path.write_text(json.dumps(body))
+                jobs.append(dict(file=path.name))
+            group = dict(status="failed", group="test_penalties", requests=jobs)
+            (d / "api-evidence.json").write_text(json.dumps(dict(case=group)))
+            seen = set()
+
+            def chat(payload):
+                self.assertEqual(payload["max_tokens"], 2048)
+                seed = payload["seed"]
+                if "presence_penalty" in payload:
+                    self.assertIn(seed, seen)
+                    seen.remove(seed)
+                else:
+                    seen.add(seed)
+                choice = dict(finish_reason="stop", message=dict(content=str(seed)))
+                return dict(id="synthetic", choices=[choice])
+
+            result = replay(d, chat, 2048, "default", d / "pairs.json")
+            self.assertEqual(tuple(row["seed"] for row in result["case"]["results"]), order)
+            self.assertFalse(seen)
