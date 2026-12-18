@@ -121,6 +121,9 @@ def main():
     ap.add_argument("--warmup", action="store_true")
     ap.add_argument("--max-ctx", type=int, default=4096)
     ap.add_argument("--trace-check", action="store_true")
+    ap.add_argument(
+        "--pool", type=int, default=0, help="KV blocks in all (0: 4 slots x max_ctx); slots' pages wrap modulo it"
+    )
     a = ap.parse_args()
     if a.trace_check:
         assert a.warmup, "--trace-check needs --warmup"
@@ -136,9 +139,10 @@ def main():
         W = Qwen4Weights(mesh)
         W.load_all(verbose=False)
         mb = -(-a.max_ctx // 64)
-        st = Qwen4State(mesh, W.cfg, num_blocks=4 * mb + 8, max_blocks_per_user=mb)
-        for s in range(4):
-            st.page_table[s] = np.arange(s * mb, (s + 1) * mb)
+        nb = a.pool or 4 * mb + 8
+        st = Qwen4State(mesh, W.cfg, num_blocks=nb, max_blocks_per_user=mb)
+        for s in range(4):  # with --pool the slots share blocks (compile and allocation checks only)
+            st.page_table[s] = np.arange(s * mb, (s + 1) * mb) % (nb - 8)
         P = Qwen4Prefill(mesh, W, st, max_chunk=4096)
         STATE["mesh"] = mesh
         STATE["l1"] = a.trace_check
