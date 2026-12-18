@@ -730,6 +730,315 @@ GDP_STAGE void state_update() {
     cb_pop_front(cb_hc, 6);
 }
 
+#if defined(GDP_ILV) && GDP_WAVES == 2
+// GDP_ILV (role.py, NEMO_GDP_ILV=1; two waves only): the items of a core run section by section in turn (item 0's
+// section, item 1's, then the next section), so one item's math overlaps the other's pack / unpack instead of each
+// section waiting on the previous one of its own chain. Same math as item_wave1 / item_wave2 (bit-identical). CBs
+// written by one section and read by the next hold a page set per item (role.py PER_ITEM_ILV); indices below follow
+// the FIFO order of that schedule (pages are popped by the consumer of each item in item order).
+namespace ilv {
+GDP_STAGE void conv1(uint32_t k) { conv_silu<CONV_W1>(3 * k, cb_n); }
+// K4_kt = Esel_kt @ n (item k) -> cb_k4 (4 pages per item)
+GDP_STAGE void sel(uint32_t k) {
+    cb_wait_front(cb_n, k + 1);
+    begin();
+    mm_init(cb_cb, cb_n);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        matmul_tiles(cb_cb, cb_n, c_ESEL + kt, k, kt);
+    }
+    to_pack();
+    cb_reserve_back(cb_k4, 4);
+    pack_reconfig_data_format(cb_k4);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        pack_tile(kt, cb_k4);
+    }
+    cb_push_back(cb_k4, 4);
+    end();
+}
+// recurrence_read<false> in sections r1 .. r5 (r4 and r5 of one item back to back: cb_m holds M2, M1F_0, M1F_1 per item)
+GDP_STAGE void r1(uint32_t k) {  // Rraw, Graw, D (cb_k4 of item k at the front)
+    const uint32_t sb = k * state_tiles, gb = k * 4;
+    cb_wait_front(cb_k4, 4);
+    cb_wait_front(cb_s, sb + state_tiles);
+    cb_wait_front(cb_gb, gb + 4);
+    begin();
+    mm_init(cb_k4, cb_s);
+    for (uint32_t vt = 0; vt < 2; ++vt) {
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            matmul_tiles(cb_k4, cb_s, kt, sb + kt * 2 + vt, vt);
+        }
+    }
+    mm_init(cb_k4, cb_k4, 1);
+    for (uint32_t kt = 0; kt < 4; ++kt) {
+        matmul_tiles(cb_k4, cb_k4, kt, kt, 2);
+    }
+    cp(cb_cb, c_I4, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(3, 2, 3);
+    rnd_init();
+    rnd_only<VectorMode::R, 2>(0);
+    rnd_only<VectorMode::R, 2>(1);
+    rnd_only<VectorMode::None, 2>(3);
+    to_pack();
+    cb_reserve_back(cb_r, 2);
+    pack_reconfig_data_format(cb_r);
+    pack_tile(0, cb_r);
+    pack_tile(1, cb_r);
+    cb_push_back(cb_r, 2);
+    cb_reserve_back(cb_c, 1);
+    pack_to(2, cb_c);
+    cb_push_back(cb_c, 1);
+    cb_reserve_back(cb_c2, 1);
+    pack_to(3, cb_c2);
+    cb_push_back(cb_c2, 1);
+    end();
+    cb_pop_front(cb_k4, 4);
+}
+GDP_STAGE void r2(uint32_t k) {  // rr, rc, NA (cb_c / cb_c2 of item k at the front)
+    const uint32_t gb = k * 4;
+    cb_wait_front(cb_c, 1);
+    cb_wait_front(cb_c2, 1);
+    begin();
+    mm_init(cb_c2, cb_cb);
+    matmul_tiles(cb_c2, cb_cb, 0, c_J, 0);
+    mm_init(cb_cb, cb_c2);
+    matmul_tiles(cb_cb, cb_c2, c_J, 0, 1);
+    binop_with_scalar_tile_init();
+    add_s<VectorMode::R, 2>(0, F_EPS_L2);
+    add_s<VectorMode::None, 2>(1, F_EPS_L2);
+    rsqrt_tile_init();
+    rsqrt_v<VectorMode::R, 2>(0);
+    rsqrt_v<VectorMode::None, 2>(1);
+    cp(cb_cf, c_QCOL, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(1, 2, 1);
+    cp(cb_c, 0, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 0, 2);
+    mul_b<VectorMode::None, 2>(2, 1, 2);
+    cp(cb_cf, c_LQ, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 3, 2);
+    cp(cb_gb, gb + 3, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 3, 2);
+    to_pack();
+    cb_reserve_back(cb_na, 1);
+    pack_to(2, cb_na);
+    cb_push_back(cb_na, 1);
+    cb_reserve_back(cb_t1, 2);
+    pack_reconfig_data_format(cb_t1);
+    pack_tile(0, cb_t1);
+    pack_tile(1, cb_t1);
+    cb_push_back(cb_t1, 2);
+    end();
+    cb_pop_front(cb_c, 1);
+    cb_pop_front(cb_c2, 1);
+}
+GDP_STAGE void r3(uint32_t k) {  // X1 = I + NA, X2 = NA^2 (every item's NA still in cb_na: item k at index k)
+    cb_wait_front(cb_na, k + 1);
+    begin();
+    cp(cb_cb, c_I4, 0);
+    mm_init(cb_na, cb_cb);
+    matmul_tiles(cb_na, cb_cb, k, c_I4, 0);
+    mm_init(cb_na, cb_na);
+    matmul_tiles(cb_na, cb_na, k, k, 1);
+    to_pack();
+    cb_reserve_back(cb_x1, 1);
+    pack_to(0, cb_x1);
+    cb_push_back(cb_x1, 1);
+    cb_reserve_back(cb_x2, 1);
+    pack_to(1, cb_x2);
+    cb_push_back(cb_x2, 1);
+    end();
+}
+GDP_STAGE void r4(uint32_t k) {  // Winv, M1 -> cb_c2, M2 -> cb_m (item k's NA / X1 / X2 at the front)
+    const uint32_t gb = k * 4;
+    cb_wait_front(cb_na, 1);
+    cb_wait_front(cb_x1, 1);
+    cb_wait_front(cb_x2, 1);
+    begin();
+    cp(cb_cb, c_I4, 0);
+    mm_init(cb_na, cb_cb);
+    matmul_tiles(cb_na, cb_cb, 0, c_I4, 0);
+    mm_init(cb_x1, cb_x2);
+    matmul_tiles(cb_x1, cb_x2, 0, 0, 0);
+    cb_wait_front(cb_t1, 2 * k + 2);
+    cp(cb_gb, gb + 1, 1);
+    cp(cb_gb, gb + 2, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(1, 0, 1);
+    mul_b<VectorMode::None, 2>(2, 0, 2);
+    cp(cb_t1, 2 * k + 1, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 3, 2);
+    to_pack();
+    cb_reserve_back(cb_c2, 1);
+    pack_to(1, cb_c2);
+    cb_push_back(cb_c2, 1);
+    cb_reserve_back(cb_m, 1);
+    pack_to(2, cb_m);
+    cb_push_back(cb_m, 1);
+    end();
+    cb_pop_front(cb_x1, 1);
+    cb_pop_front(cb_x2, 1);
+    cb_pop_front(cb_na, 1);
+}
+GDP_STAGE void r5() {  // M1F_vt = M1 @ Fsel_vt -> cb_m
+    cb_wait_front(cb_c2, 1);
+    begin();
+    mm_init(cb_c2, cb_cb);
+    matmul_tiles(cb_c2, cb_cb, 0, c_FSEL + 0, 0);
+    matmul_tiles(cb_c2, cb_cb, 0, c_FSEL + 1, 1);
+    to_pack();
+    cb_reserve_back(cb_m, 2);
+    pack_reconfig_data_format(cb_m);
+    pack_tile(0, cb_m);
+    pack_tile(1, cb_m);
+    cb_push_back(cb_m, 2);
+    end();
+    cb_pop_front(cb_c2, 1);
+}
+GDP_STAGE void vconv() {  // the wave-2 x tile of the item at the front -> cb_nt (2 pages)
+    conv_silu<CONV_W2>(0, cb_nt);
+    cb_pop_front(cb_h, 3);
+}
+GDP_STAGE void u4() {  // U4_vt = M1F_vt @ n + M2 @ R_vt (the item at the front of cb_m, cb_nt, cb_r)
+    cb_wait_front(cb_m, 3);
+    cb_wait_front(cb_nt, 1);
+    cb_wait_front(cb_r, 2);
+    begin();
+    mm_init(cb_m, cb_nt);
+    matmul_tiles(cb_m, cb_nt, 1, 0, 0);
+    matmul_tiles(cb_m, cb_nt, 2, 0, 1);
+    mm_init(cb_m, cb_r);
+    matmul_tiles(cb_m, cb_r, 0, 0, 0);
+    matmul_tiles(cb_m, cb_r, 0, 1, 1);
+    to_pack();
+    cb_reserve_back(cb_u, 2);
+    cb_reserve_back(cb_uc, 2);
+    pack_reconfig_data_format(cb_u);
+    pack_tile(0, cb_u);
+    pack_tile(1, cb_u);
+    cb_push_back(cb_u, 2);
+    cb_push_back(cb_uc, 2);
+    end();
+    cb_pop_front(cb_m, 3);
+    cb_pop_front(cb_nt, 1);
+    cb_pop_front(cb_r, 2);
+}
+GDP_STAGE void o1(uint32_t k) {  // -o * silu(z) -> cb_p, its square -> cb_p2 (2 pages per item each)
+    cb_wait_front(cb_uc, 2 * k + 2);
+    cb_wait_front(cb_z, 2);
+    begin();
+    cp(cb_uc, 2 * k, 0);
+    cp(cb_z, 0, 1);
+    cp(cb_uc, 2 * k + 1, 2);
+    cp(cb_z, 1, 3);
+    silu_tile_init();
+    silu_v<VectorMode::R, 2>(1);
+    silu_v<VectorMode::R, 2>(3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::R, 2>(0, 1, 0);
+    mul_b<VectorMode::R, 2>(2, 3, 2);
+    mul_b<VectorMode::R, 2>(0, 0, 1);
+    mul_b<VectorMode::R, 2>(2, 2, 3);
+    to_pack();
+    cb_reserve_back(cb_p, 2);
+    pack_reconfig_data_format(cb_p);
+    pack_tile(0, cb_p);
+    pack_tile(2, cb_p);
+    cb_push_back(cb_p, 2);
+    cb_reserve_back(cb_p2, 2);
+    pack_tile(1, cb_p2);
+    pack_tile(3, cb_p2);
+    cb_push_back(cb_p2, 2);
+    end();
+    cb_pop_front(cb_z, 2);
+}
+GDP_STAGE void o2() {  // RMSNorm, o_norm, srcB rounding -> cb_out (the item at the front of cb_p / cb_p2)
+    cb_wait_front(cb_p, 2);
+    cb_wait_front(cb_p2, 2);
+    begin();
+    mm_init(cb_p2, cb_cb);
+    matmul_tiles(cb_p2, cb_cb, 0, c_J, 0);
+    matmul_tiles(cb_p2, cb_cb, 1, c_J, 0);
+    binop_with_scalar_tile_init();
+    mul_s<VectorMode::R, 2>(0, F_INV64);
+    add_s<VectorMode::R, 2>(0, F_EPS_RMS);
+    rsqrt_tile_init();
+    rsqrt_v<VectorMode::R, 2>(0);
+    cp(cb_p, 0, 1);
+    cp(cb_hc, 4, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::R, 2>(1, 0, 1);
+    mul_b<VectorMode::R, 2>(1, 2, 1);
+    cp(cb_p, 1, 2);
+    cp(cb_hc, 5, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::R, 2>(2, 0, 2);
+    mul_b<VectorMode::R, 2>(2, 3, 2);
+#ifdef GDP_ROUND_SRCB
+    MATH((ncf_sfpu::round_srcb_init()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ncf_sfpu::calculate_round_srcb<2>, 1, VectorMode::R)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ncf_sfpu::calculate_round_srcb<2>, 2, VectorMode::R)));
+#endif
+    to_pack();
+    cb_reserve_back(cb_out, 2);
+    pack_reconfig_data_format(cb_out);
+    pack_tile(1, cb_out);
+    pack_tile(2, cb_out);
+    cb_push_back(cb_out, 2);
+    end();
+    cb_pop_front(cb_p, 2);
+    cb_pop_front(cb_p2, 2);
+}
+}  // namespace ilv
+// every item's p of a core, interleaved: trace 0x640 + 8k + stage end as in item_wave1 / item_wave2
+template <class Tr>
+ALWI void items_ilv(Tr& tr, uint32_t n) {
+    for (uint32_t k = 0; k < n; ++k) {
+        gate_stage();
+        tr.mark(0x641 + 8 * k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::conv1(k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::sel(k);
+        tr.mark(0x640 + 8 * k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::r1(k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::r2(k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::r3(k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::r4(k);
+        ilv::r5();
+        tr.mark(0x642 + 8 * k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::vconv();
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::u4();
+        tr.mark(0x645 + 8 * k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::o1(k);
+    }
+    for (uint32_t k = 0; k < n; ++k) {
+        ilv::o2();
+        tr.mark(0x643 + 8 * k);
+    }
+}
+#endif
+
 // One item, in critical-path order. Trace (fused programs): 0x640 + 8k + stage end (1 gate + silu(z), 0 dense,
 // 2 recurrence, 3 output, 4 state update; in that order).
 struct NoTrace {

@@ -266,7 +266,9 @@ void kernel_main() {
     tr.mark(0x620);
     // every item's p first; the state updates (off the p path) after them. Two waves: every item's wave-1 part (q, k,
     // gates) before any wave-2 part (v, z)
-#if GDP_WAVES == 2
+#if GDP_WAVES == 2 && defined(GDP_ILV)
+    gdp::items_ilv(tr, NI);  // the items' sections interleaved (gdp_compute.h items_ilv)
+#elif GDP_WAVES == 2
     for (uint32_t it = 0; it < NI; ++it) {
         gdp::item_wave1(tr, it);
     }

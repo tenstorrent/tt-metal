@@ -40,6 +40,10 @@ OS_MASK = int(os.environ.get("NEMO_GDP_OS", "0" if _RING_EXTRA_KB > 0 else "7"))
 # (wave 1: q / k rows 0..15, wave 2: v rows 16..23; gdp_compute.h conv_sfpu). Results bit-identical to 0; two waves
 # B=1 50.40 -> 49.20, B=16 upc2 112.09 -> 106.15 us/program; one wave 56.76 -> 56.39, 112.7 -> 112.1
 CONV_ROWS = os.environ.get("NEMO_GDP_CONV_ROWS", "1") == "1"
+# NEMO_GDP_ILV=1 (opt-in until its device check; two waves only): a core's items run section by section in turn
+# (gdp_compute.h items_ilv) so one item's math overlaps the other's pack / unpack; expected B=16 upc2 GDP compute
+# 25.3 -> ~18 us. The section-to-section CBs (PER_ITEM_ILV) hold a page set per item.
+ILV = os.environ.get("NEMO_GDP_ILV", "0") == "1"
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
 # the two landing waves in projection tiles (gdp_role.cpp): the role runs every item's gate, conv, K4 and the
 # recurrence up to M on wave 1 while wave 2 streams; v enters only at U4 = M1 Vr + M2 R, z at the output
@@ -187,6 +191,9 @@ class GdpRole:
     # two waves: also 19 R, 24 M (kept from an item's wave-1 part until its wave-2 part; every item's wave 1 first)
     PER_ITEM_2W = {**PER_ITEM, 19: 2, 24: 2}
     PAGES_2W = {24: 3}  # cb_m: M2, M1F_0, M1F_1 per item (gdp_compute.h v_u4_stage)
+    # ILV: also 10 c, 11 c2, 14 nt, 15 k4, 21 na, 22 x1, 23 x2, 27 p, 28 p2, 29 out: +60 KB per extra item (upc 2:
+    # 359 -> 419 KB of CBs per core, below the ~1230 KB under the 320 KB resident share)
+    PER_ITEM_ILV = {**PER_ITEM_2W, 10: 1, 11: 1, 14: 1, 15: 4, 21: 1, 22: 1, 23: 1, 27: 2, 28: 2, 29: 2}
 
     def __init__(self, prog, consts: "gd.GdpDecode", slot_tab, *, batch: int, origin=(0, 0), users_per_core=1,
                  placement: dict | None = None,
@@ -232,13 +239,15 @@ class GdpRole:
         self.two_wave = land_count2 is not None
         self.land_sem = prog.sem(f"{name}.land", self.cores)
         self.land_sem2 = prog.sem(f"{name}.land2", self.cores) if self.two_wave else self.land_sem
+        self.ilv = ILV and self.two_wave
 
         # CBs (ids gdp_cbs.h + cb_base), item-scaled pages for the reader-filled inputs and the state
         resident_cb = {8: self.res.ccb_at, 9: self.res.ccf_at}  # gdp_cbs.h cb_cb, cb_cf: (tensor, offset)
         for ids, dt, pages in gd.CBS:
             if self.two_wave:
                 pages = self.PAGES_2W.get(ids[0], pages)
-            pages = pages * (self.upc if ids[0] in (self.PER_ITEM_2W if self.two_wave else self.PER_ITEM) else 1)
+            scaled = (self.PER_ITEM_ILV if self.ilv else self.PER_ITEM_2W) if self.two_wave else self.PER_ITEM
+            pages = pages * (self.upc if ids[0] in scaled else 1)
             cname = f"{name}.cb{ids[0]}"
             if ids[0] in resident_cb:
                 t, off = resident_cb[ids[0]]
@@ -278,7 +287,7 @@ class GdpRole:
             fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False,
             unpack_fp32_cbs=tuple(i + cb_base for i in gd.COPY_FP32_CBS),
             defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB", ("GDP_OS", str(OS_MASK)),
-                     ("GDP_WAVES", "2" if self.two_wave else "1")] + (["GDP_CONV_ROWS"] if CONV_ROWS else []),
+                     ("GDP_WAVES", "2" if self.two_wave else "1")] + (["GDP_CONV_ROWS"] if CONV_ROWS else []) + (["GDP_ILV"] if self.ilv else []),
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )
         prog.add_role(self.role)
