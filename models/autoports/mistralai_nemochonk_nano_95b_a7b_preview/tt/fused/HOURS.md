@@ -52,3 +52,6 @@ always in us.
 | 42 | StepTrace timeline: median-window mark filter (32-bit wall clock wraps), None-safe printing | 0.2 | 0.2 | | decode_mqaf32k2 fused B=1 32K: 6.216 ms, KL 5.06e-4, greedy 4/4 | |
 | 43 | fused MQA by default where decode_layout places it (interim fallback, logged; NEMO_DECODE_MQA forces; _report decode_mqa) | 0.2 | 0.2 | | (decode_mqadefault) | |
 | 44 | one-core landings (CCL staging, GDP gather) behind NCF_LOCAL_LANDINGS=1 | 0.4 | 0.4 | B=16 GDP landings 464 -> ~120 KB | (locland2, decode_loc) | flip default |
+| 45 | B=16 fused MQA placement: decode_layout mqa=True, mqa_placement (free cores, 64/B then 32/B per user, <= MAXR rects, CCL near centre); B=16: G=2 (G=4 needs 65 of 63 free) | 0.6 | 0.6 | MQA fused at B=16 | (r_b16g2 by the MQA agent; decode_mqaf_b16g2) | flip auto choice after both pass |
+| 46 | streamer Job kmajor / stage / k_range (JOB_WORDS 12); moe_ffn opt-in NCF_W2UP_STAGE (W2s before rn) and NCF_GATE_KSPLIT (gate over K, router gate_parts=2) | 0.8 | 0.9 | -2 / -1.5 us per MoE program (B=1, MoE agent's bound) | (moe_w2gate) | flip defaults after it and a whole step pass |
+| 47 | hub u latency (MoE agent's marks: norm stages 1.1 -> 5.1 us, fixed latency at F=1); relay-free multicast rejected (H serialised multicasts); H=1 at B=1 probe | 0.3 | 0.3 | | (hub_h1) | rms on one face |
