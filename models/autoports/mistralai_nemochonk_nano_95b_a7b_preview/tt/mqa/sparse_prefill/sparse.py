@@ -292,6 +292,7 @@ class Attention:
         pc = _per_core_lists(self.lists, cores)
         P.add_role(Role(name="attn", source=f"{KDIR}/attn_unit.cpp", named=named, variants=[Variant(cores)],
                         fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True,
+                        unpack_fp32_cbs=(cb["cb_o"], cb["cb_l"], cb["cb_corr"]),  # exact fp32 rescale (attn_unit.cpp)
                         common={"ncrisc": common, "brisc": common, "trisc": common},
                         per_core={"ncrisc": pc, "brisc": pc, "trisc": pc}))
         P.run(extra_tensors=[self.cache.kv, self.pt, q16, rec, cnt, ac, o, m, lt])

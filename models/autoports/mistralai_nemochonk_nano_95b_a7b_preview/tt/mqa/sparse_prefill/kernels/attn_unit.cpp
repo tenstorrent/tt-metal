@@ -194,6 +194,23 @@ void kernel_main() {
 
 #elif defined(COMPILE_FOR_TRISC)
     // ============================================================ TRISC: flash attention per unit
+    // DST[0] += acc[t] * corr (column broadcast), all fp32: acc (cb_o / cb_l) and corr are unpacked to DEST
+    // (UnpackToDestFp32), multiplied and added on the SFPU. The FPU path (mul_tiles_bcast_cols with acc_to_dest) read
+    // the fp32 accumulators through SrcA as tf32 on every update: O and l lost ~3.5e-4 each per update, unequally
+    // (sp_t11: l x0.975 after 68 updates, O/l gain up to 1.009 per unit). O and l now take the same multiplier.
+    auto rescale = [&](uint32_t acc_cb, uint32_t t) {
+        reconfig_data_format_srca(acc_cb);
+        copy_init(acc_cb);
+        copy_tile(acc_cb, t, 1);
+        reconfig_data_format_srca(cb_corr);
+        unary_bcast_init<BroadcastType::COL>(cb_corr);
+        unary_bcast<BroadcastType::COL>(cb_corr, 0, 2);
+        unary_bcast_uninit<BroadcastType::COL>(cb_corr);
+        mul_binary_tile_init();
+        mul_binary_tile(1, 2, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+    };
     compute_kernel_hw_startup(cb_q, cb_kv, cb_s);
     cb_wait_front(cb_const, N_CONST);
     for (uint32_t ui = 0; ui < nu; ++ui) {
@@ -346,11 +363,9 @@ void kernel_main() {
                 for (uint32_t i = 0; i < nc; ++i) {
                     matmul_tiles(cb_p, cb_const, i, K_ONES, 0);
                 }
-                if (!first) {
+                if (!first) {  // l = P x ONES + l_old * corr, in fp32 on the SFPU (see rescale())
                     cb_wait_front(cb_corr, 1);
-                    reconfig_data_format(cb_l, cb_corr);
-                    mul_bcast_cols_init(cb_l, cb_corr, true);
-                    mul_tiles_bcast_cols(cb_l, cb_corr, 0, 0, 0);
+                    rescale(cb_l, 0);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -367,6 +382,7 @@ void kernel_main() {
                 matmul_init(cb_p, cb_kv, 0);
                 for (uint32_t d = 0; d < 8; ++d) {
                     if (!first && d) {
+                        reconfig_data_format(cb_kv, cb_p);
                         matmul_init(cb_p, cb_kv, 0);
                     }
                     tile_regs_acquire();
@@ -374,9 +390,7 @@ void kernel_main() {
                         matmul_tiles(cb_p, cb_kv, i, 16 * i + 8 + d, 0);
                     }
                     if (!first) {
-                        reconfig_data_format(cb_o, cb_corr);
-                        mul_bcast_cols_init(cb_o, cb_corr, true);
-                        mul_tiles_bcast_cols(cb_o, cb_corr, d, 0, 0);
+                        rescale(cb_o, d);
                         reconfig_data_format(cb_kv, cb_p);
                     }
                     tile_regs_commit();
