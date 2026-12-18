@@ -15515,6 +15515,17 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   trb_m1024, ttt8_qkv_p2k; QB2 (every die) dt_dn_bf16_bf16 / bf16_bf4 / bf8_bf8 / fp32_bf16 m1024, dt_up_bf16_bf4 m1024,
   il_q27_inproj_m128 prep, l70_wo_p1k, q27_down_p4k, q27_o_p512, q27_qkvg_p2k prep, sub84_m1024, t5120_m128 prep,
   tra_m128_k4096 prep, ws_p512. Each needs its ABBA (both platforms) at the joint landing.
+  **Joint ABBA (2026-12-18): BLKMAX fails the bar; held.** 2D_BLKMAX on vs off, in place with 2D_I1VC (the planner's picks,
+  FIT4 probe E: QB2 293690 d0 / Galaxy 293691 die 10, tree dcd75cd2ca6; R2D6's forced arms in 292220 / 293569; new / old
+  sustained, ABBA means). Faster: Galaxy dt_dn_bf16_bf8 0.960 / 0.967 and dt_dn_bf8_bf8 prep 0.969 (ibw 16 -> 8),
+  dt_up_bf16_bf4 0.993 / 0.997; QB2 dt_dn_bf16_bf8 0.995 / 0.991, dt_dn_bf16_bf4 prep 0.993, q27_o in place 0.985.
+  Slower: QB2 q27_down_p4k in place 1.100 (chunk 0 tt -> amm sender), l70_wo in place 1.047, dt_dn_fp32_bf16 in place
+  1.025, q27_qkvg prep 1.011; Galaxy bs_cm prep / in place 1.124 / 1.054 (-> 4/6/8 tt), trb_m1024 1.089 (ibw 16 -> 8),
+  notra_m128_k4096 1.058 (BANDS -> 2D), notra_m1024 1.048, bias in place 1.021, q27_o prep 1.019, q27_qkvg prep 1.018.
+  The compute's block period is the pairs alone (piece 2's evidence stands), but the removed per-block constants stood in
+  for per-block costs on the sender chains at smaller ibw (the tt in0 sender's read-then-multicast, the per-block
+  multicast and credit round trips) and in 2D vs BANDS. Next: zones of trb_m1024 in place Galaxy ibw 16 vs 8 (4/4 1 x 4
+  tt) to price the per-block sender terms; BLKMAX is re-tested with them.
 - **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.58):
   two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32
