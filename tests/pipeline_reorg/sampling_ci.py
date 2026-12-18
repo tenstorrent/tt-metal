@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import random
-import re
 from statistics import median
 import sys
 import time
@@ -17,6 +16,15 @@ import aiohttp
 
 def observe():
     """Add passive route logging to the ephemeral CI checkout."""
+    generator = Path("models/demos/llama31_8b_qb2/tt/generator.py")
+    source = generator.read_text()
+    start = '        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal())'
+    assert source.count(start)==1
+    log = """
+        wide = getattr(self.sampler, "full_vocab", None)
+        used_k = wide.k if wide is not None else self.sampler._normalize_device_params(k, temp)[0].tolist()
+        print("QB2_K", max(k.tolist()), max(used_k), flush=True)"""
+    generator.write_text(source.replace(start,start+log))
     directory = Path(os.environ["PLUGIN_DIR"]) / "src/vllm_tt_plugin"
     for filename, anchor, code in (
         (
@@ -84,10 +92,12 @@ async def request(client, model, rng, tokens, params):
 
 
 def audit(log, n, tokens, expected_k, device):
-    # The API and the model worker share stdout. Access lines can begin
-    # immediately after a complete route record and before its newline.
-    prefills = [tuple(map(int, row)) for row in re.findall(r"PATHB_PREFILL ([01]) (\d+)", log)]
-    decodes = [tuple(map(int, row)) for row in re.findall(r"PATHB_DECODE ([01]) (\d+) (-?\d+) (-?\d+)", log)]
+    prefills, decodes = [], []
+    for line in log.splitlines():
+        if "PATHB_PREFILL " in line:
+            prefills.append(list(map(int, line.split("PATHB_PREFILL ")[1].split())))
+        if "PATHB_DECODE " in line:
+            decodes.append(list(map(int, line.split("PATHB_DECODE ")[1].split())))
     assert sum(count for _, count in prefills) == n and all(route == 0 for route, _ in prefills), prefills
     assert sum(count for _, count, _, _ in decodes) == n * (tokens - 1), decodes
     for route, count, lo, hi in decodes:
@@ -123,7 +133,7 @@ async def exercise(model, default, mode):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as client:
         for case, params in cases:
             expected_k = params.get("top_k", default) if case != "greedy" else None
-            device = case != "min_p" and (mode == "wide" or expected_k is None or 1 <= expected_k <= 32)
+            device = case != "min_p" and (mode in ("stock","wide") or expected_k is None or 1 <= expected_k <= 32)
             for rep, tokens in enumerate((4,) + (32,) * 5):
                 start = server_log.stat().st_size
                 t0 = time.monotonic()
@@ -131,7 +141,11 @@ async def exercise(model, default, mode):
                 elapsed = time.monotonic() - t0
                 with server_log.open("rb") as f:
                     f.seek(start)
-                    observed = audit(f.read().decode(errors="replace"), n, tokens, expected_k, device)
+                    lines = f.read().decode(errors="replace")
+                    observed = audit(lines, n, tokens, expected_k, device)
+                    if case=="k65":
+                        assert "QB2_K 65 32" in lines
+                        print("VERIFIED_QB2_K 65 32",flush=True)
                 if rep:
                     result = dict(
                         model=model,
