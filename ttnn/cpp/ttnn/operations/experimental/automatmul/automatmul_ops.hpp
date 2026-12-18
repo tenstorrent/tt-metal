@@ -62,7 +62,8 @@ Tensor automatmul_matmul(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     bool transpose_a,
-    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);  // NAT-4
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,  // NAT-4
+    std::optional<uint32_t> in0_column_offset = std::nullopt);              // NAT5: read in place
 // NWT R1: ttnn.sparse_matmul's semantics (native_matmul.hpp sparse_matmul)
 Tensor automatmul_sparse_matmul(
     const Tensor& a,

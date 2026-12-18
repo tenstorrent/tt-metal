@@ -89,7 +89,9 @@ Tensor automatmul_bands(
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
     bool arg_tables = true,
-    const std::optional<Tensor>& bias = std::nullopt);  // NAT: a fused bias (io 3)
+    const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
+    uint32_t koff = 0,                                 // NAT5: in0_column_offset in tiles, of a ktf-tile-wide input
+    uint32_t ktf = 0);
 
 // A 2D multicast call: its chunks (consecutive programs, one output) built by the C++ factory.
 Tensor automatmul_2d(
@@ -105,7 +107,9 @@ Tensor automatmul_2d(
     const std::optional<Tensor>& output = std::nullopt,
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
-    bool transpose_a = false);  // NAT-4: a is [..., K, M] (the output [..., M, N])
+    bool transpose_a = false,   // NAT-4: a is [..., K, M] (the output [..., M, N])
+    uint32_t koff = 0,          // NAT5: in0_column_offset in tiles, of an activation ktf tiles wide (0: none)
+    uint32_t ktf = 0);
 
 // A ROWS call built by the C++ factory.
 Tensor automatmul_rows(
@@ -119,7 +123,10 @@ Tensor automatmul_rows(
     std::optional<uint32_t> cb_room,
     const std::string& kernel_dir,
     const std::optional<Tensor>& output = std::nullopt,
-    bool arg_tables = true);
+    bool arg_tables = true,
+    const std::optional<Tensor>& bias = std::nullopt,  // NAT5: a fused row bias (wdist / compute.cpp AMM_BIAS)
+    uint32_t koff = 0,                                 // NAT5: in0_column_offset in tiles, of a ktf-tile-wide input
+    uint32_t ktf = 0);
 
 // An L1S GATHER call (sharded L1 input and / or sharded output) built by the C++ factory. A sharded output config
 // without a shard spec gets tt-metal's DRAM-sharded matmul output layout (l1s::default_out_mc).
@@ -151,7 +158,9 @@ Tensor automatmul_1d(
     const std::optional<Tensor>& output = std::nullopt,
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
-    bool transpose_a = false);  // NAT-4: a is [..., K, M] (the output [..., M, N])
+    bool transpose_a = false,   // NAT-4: a is [..., K, M] (the output [..., M, N])
+    uint32_t koff = 0,          // NAT5: in0_column_offset in tiles, of an activation ktf tiles wide (0: none)
+    uint32_t ktf = 0);
 
 // The fused decode MLP (gate / up with SwiGLU, then down; _mlp._run_fused) built by the C++ factory: one program, the
 // hidden activation in L1 for the call only.
