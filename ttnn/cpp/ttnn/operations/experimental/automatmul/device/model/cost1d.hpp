@@ -54,7 +54,8 @@ inline int64_t mt_min(const WeightLayout& w, bool no_bands) { return (w.il || no
 inline constexpr uint32_t L1_CB_BUDGET = 1400 * 1024;
 // CH_SHARED_BCLK: B per AICLK cycle of a channel whose responses share a physical link with another's. FITTED: the
 // median (28-42) of 26 placement-blind / near configurations (w2_rd1d, NOC-27 ~32; register class COMP). Since N14 only
-// strip_hol_cyc's piece time reads it (DESIGN §2.18 N14 "Landed together").
+// strip_hol_cyc's piece time reads it (DESIGN §2.18 N14 "Landed together"). FIT2 piece 6 (§2.48): its shared-link
+// replacement moved the same blind sub-device picks as RD1_GBPS's (measured slower on a 7-west die): kept (F, open).
 inline constexpr double CH_SHARED_BCLK = 34.8;
 // tt-metal's in0 sender, cycles per L1 page (TensorAccessor divide over 110 L1 banks). Measured: N14 stamps on p04t03
 // (lmh_odd M=256 L1 tt: 3.31 k = L_PAGE_L1 + 64 x 44.7), DESIGN §2.18 N14

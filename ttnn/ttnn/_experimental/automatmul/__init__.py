@@ -63,7 +63,10 @@ if _N is not None and _debug._CUR:
 __all__ = ["prepare_weight", "matmul", "linear", "AutoMatmulWeight", "input_tile_height", "prepare_mlp", "mlp",
            "MLPWeight", "prepare_ag_weight", "prepare_rs_weight", "all_gather_matmul", "matmul_reduce_scatter",
            "CollectiveWeight", "warmup", "reserve", "release", "stats", "last_info", "set_clock", "clock",
-           "export_plans", "import_plans", "sparse_matmul"]
+           "calibrate", "export_plans", "import_plans", "sparse_matmul",
+           # GCL2 (DESIGN.md §2.52): the fused collectives at tt-metal's signatures (REL: were missing from __all__)
+           "all_gather_minimal_matmul_async", "all_gather_matmul_async", "minimal_matmul_strided_reduce_scatter_async",
+           "matmul_reduce_scatter_async"]
 
 KDIR = os.environ.get("AMM_KERNEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 _DTYPES = (ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b)
@@ -584,9 +587,28 @@ _FB_LOGGED = set()  # (reason, shapes) logged once
 _LAST_RAW = collections.OrderedDict()  # raw weight (device, address) -> what its last call ran (last_info(tensor))
 
 
+_ENV_FALSE = ("", "0", "false", "no", "off")
+_ENV_TRUE = ("1", "true", "yes", "on")
+
+
+def _env_bool(name, default=False):
+    """REL (DESIGN.md §2.40): a boolean environment switch. Unset: default; "", 0, false, no, off (any case): False;
+    1, true, yes, on: True; anything else raises ValueError naming the variable (AMM_FALLBACK=false used to turn the
+    fallback on: every value but "" / "0" did)."""
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    t = v.strip().lower()
+    if t in _ENV_FALSE:
+        return False
+    if t in _ENV_TRUE:
+        return True
+    raise ValueError(f"automatmul: {name}={v!r} is not a boolean (use 1 / true / yes / on or 0 / false / no / off)")
+
+
 def _fallback_on(fallback):
     if fallback is None:
-        return os.environ.get(FALLBACK_ENV, "0") not in ("", "0")
+        return _env_bool(FALLBACK_ENV)
     return bool(fallback)
 
 
@@ -1137,16 +1159,36 @@ def set_clock(device, mhz):
     pin. For a model run with the clock forced (e.g. prefill under tt_umd's arc_msg 0x33): the planner prices every
     candidate at that clock instead of the TDP contour's (DESIGN.md §2.47). Precedence: this call, then the
     AMM_AICLK_MHZ environment variable (read when the device is first seen), then the contour. Plans re-derive (the pin
-    is part of the plan-cache key). It does not change the device's clock."""
+    is part of the plan-cache key). CAL (§2.57): this device's plans only (every die of the mesh), never another
+    device's. It does not change the device's clock."""
     _op().automatmul_set_clock(device, None if mhz is None else float(mhz))
 
 
 def clock(device):
-    """CLK: the clock the planner uses for this device: {"pin_mhz": MHz or None, "source": "amm.set_clock" |
-    "AMM_AICLK_MHZ" | "contour", "model_pin_mhz": the process model's pin (the lowest over the devices seen),
-    "model_all_pinned": every seen device pinned (else the pin caps the contour: the slowest die)}."""
+    """CLK / CAL: the clock model the planner uses for this device (each MeshDevice has its own, DESIGN.md §2.57):
+    {"pin_mhz": MHz or None, "source": "amm.set_clock" | "AMM_AICLK_MHZ" | "contour", "contour": where the contour came
+    from (AMM_DIE_CONTOUR, the mesh's cache record, or the measured record for its TDP cap), "measured": a measured
+    contour (not the 125 W default), "tdp_w": the lowest chip TDP cap over the mesh's dies (W, hwmon power1_max; None
+    if not read), "tdps_w": every die's, "key": the cache key (the dies' chip ids), "contour_id",
+    "model_pin_mhz" / "model_all_pinned": as pin_mhz (kept from CLK)}."""
     _op().automatmul_new_device(device)
     return dict(_op().automatmul_clock(device))
+
+
+def calibrate(device, *, precisions=None, cores=None, write=True, install=True, verbose=False):
+    """CAL (DESIGN.md §2.57): measure this device's TDP contour (AICLK against activity, per precision) with
+    automatmul's own L1-resident compute probe, telemetry-free, and write it to the mesh's cache record
+    (~/.cache/automatmul/contour_<chip ids>.json, or AMM_CACHE_DIR), which later processes read for this mesh (checked
+    against the firmware bundle and the TDP cap). install=True also prices this device's later plans on it (no other
+    device's). Opt-in and never run on its own: run it with the device otherwise idle (~1 s per point on a QB2, ~4 s on
+    a Galaxy chip; 12 precisions x up to 9 core counts by default). precisions: [(dtype, fidelity)], dtype "bf16" |
+    "bf8" | "bf4", fidelity "LoFi" | "HiFi2" | "HiFi4" (+ "|d16" for the bf16-Dst probe); cores: a subset of
+    16, 32, 55, 66, 77, 88, 99, 110, 120. A later call merges its precisions into the record. -> the record (dict)."""
+    import json
+
+    rec = _op().automatmul_calibrate(device, KDIR, [tuple(p) for p in (precisions or [])], list(cores or []),
+                                     bool(write), True, bool(install), 2.0, bool(verbose))
+    return json.loads(rec)
 
 
 def export_plans(path, device):
@@ -1177,8 +1219,9 @@ def import_plans(path, device):
     first call, so warm up before a trace capture as usual. ValueError, reading nothing, when the file's format version
     or any identity field (tree, firmware, grid, Galaxy settings, clock contour, debug hooks, AMM_* switches) differs
     from this process's on `device`: plans made under another identity are not this process's plans. Import after
-    opening every device the model uses: a debug hook, a newly seen die or a pinned clock afterwards drops the imported
-    plans (planned again). Signatures not in the file are planned as usual. -> plans read."""
+    opening every device the model uses: a debug hook afterwards drops the imported plans (planned again); a pinned
+    clock or another contour on a device (CAL: the clock model is per device, in the call key) plans that device's
+    calls again. Signatures not in the file are planned as usual. -> plans read."""
     with open(path) as f:
         text = f.read()
     return _op().automatmul_import_plans(device, text)

@@ -196,7 +196,8 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (
 Every static-weight configuration the surveyed models pass to ttnn.linear / ttnn.matmul is accepted with no tuning,
 batched DRAM weights (interleaved, or height-sharded by batch), batched L1-interleaved operands and sub_device_id
 included, except: core_grid (refused, see Arguments), global_cb / a non-empty prefetcher_pipes (the prefetcher), and the
-call sites listed under "Not yet a drop-in" (a second operand L1-sharded by batch, sparse_matmul). The fused
+call sites listed under "Not yet a drop-in" (a second operand L1-sharded by batch and sparse_matmul are native since
+PV / SPM: see items below). The fused
 collectives have their own entry points.
 `test_io_model_calls` replays 12 of them through `amm.linear` with ttnn.linear's arguments (the core_grid case through
 the fallback).
@@ -322,7 +323,8 @@ the fallback).
 | all_gather_matmul / matmul_reduce_scatter: x [1, 1, S, K'] bf16 TILE 32x32, S % 32 == 0 | **native** | x not DRAM interleaved is copied to DRAM (FIX-1) | FusedAG / FusedRS / split | - | native | 10 | `test_automatmul_ccl.py` |
 | collectives on a Galaxy (any group of either axis of the 8 x 4 mesh, ring or line; GCL, DESIGN §2.23) | **native** | own signatures and torch-prepared weights | FusedAG / FusedRS / split | - | refused | 10 | `test_automatmul_glxmesh.py` |
 | collectives (GCL2, DESIGN §2.52): tt-metal's signatures (all_gather_minimal_matmul_async, all_gather_matmul_async, minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async); ttnn weights read in place (bf16 / bf8_b / bf4_b / fp32, DRAM interleaved or width-sharded, fuse_swiglu tile pairs); bf8 / bf4 x gathered natively; batch-folded x; output dtype; DRAM / L1 interleaved output; bias; persistent output; the gather buffer | **native** | AG: natural G + the in1 K map (fused), natural G + matmul (split); RS: split for any non-X8 call | FusedAG / split | - | refused | 10 | `test_automatmul_ccl_io.py` |
-| collectives: fp32 x; a 2D fabric config (GCL-6); a sharded output memory_config; chunks / chunk_sizes; addcmul | **converted** | fp32 x / 2D fabric: ttnn.all_gather then automatmul's matmul (a ttnn weight); sharded output: one to_memory_config; chunks: one ttnn.slice each; addcmul: one ttnn.addcmul | split | one ttnn op | refused | - | `test_automatmul_ccl_io.py` |
+| collectives (GCL3, DESIGN §2.55): fp32 x gathered natively in 1-tile packets, either weight kind; bf8_b / bf4_b x in 4-tile packets | **native** | automatmul's gather (fused or split, priced) | FusedAG / split | - | converted | - | `test_automatmul_ccl_io.py::test_ag_x_dtype` |
+| collectives: a 2D fabric config (GCL-6); fp32 x under the CCL_MC debug hook; a sharded output memory_config; chunks / chunk_sizes; addcmul | **converted** | 2D fabric: ttnn.all_gather then automatmul's matmul (a ttnn weight); sharded output: one to_memory_config; chunks: one ttnn.slice each; addcmul: one ttnn.addcmul | split | one ttnn op | refused | - | `test_automatmul_ccl_io.py` |
 | collectives: S % 32 != 0 (tt-metal refuses it too), FSDP, transpose_a / b, sub-devices, SwiGLU with a bias, a two-tensor RS input | **refused** | ValueError | - | - | refused | - | `test_automatmul_ccl_io.py` |
 
 #### Serving mode by placement, M = 32 (1024 x 1024 bf8 HiFi2; +conv: converted by matmul_io; NAT tree 8a333705693, QB2 qb2-120-p04t03, 2026-12-04)
@@ -542,8 +544,9 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    memory_config, bias, persistent output and gather buffer; 2D fabric configs by composition (GCL-6). Still open: a
    line reduce-scatter is split only (GCL-3); FusedRSD misses the Qwen TP8 widths (GCL-4).
 9. **Mesh semantics.** Only conversions of row-major / height-sharded / ND / odd-tile device weights are single-device.
-   A mesh runs one SPMD program planned and priced on die 0's harvested columns, with the pointwise minimum contour
-   of every device opened in the process; there is no per-die map or DRAM-table check (audit item 14).
+   A mesh runs one SPMD program planned and priced on die 0's harvested columns. CAL (DESIGN §2.57): each MeshDevice
+   has its own clock model (no process-wide minimum, no plan-cache clear when another device or a submesh opens), and
+   every die's translated worker map and DRAM bank table are checked against die 0's at first sight (ValueError).
 10. **program_config's tuning ignored; a smaller grid and core_grid refused.** Apart from fused_activation and
     untilize_out, automatmul plans its own blocking and grid: whole-grid programs unless a rectangular sub_device_id is
     passed. USE (user decision 2026-12-16): a program_config grid smaller than the device's worker grid and core_grid
@@ -558,11 +561,14 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
 12. **Documentation and discoverability.** automatmul is ttnn.experimental.automatmul with its own README /
     SUPPORT_MATRIX, not in the ttnn docs site; ttnn.linear does not dispatch to it, so each call site is edited
     (amm.linear has ttnn.linear's signature). README "Migrating from ttnn.linear" is the bring-up guide (USE).
-13. **Hang safety on fabric-enabled meshes (in progress).** Every automatmul DRAM write is posted with a read-back
-    fence and every built program passes the launch check (doors, response-VC lock, fence; KRN, DESIGN §2.41), so a
-    single die or a mesh with fabric off is safe by construction. With fabric enabled, tt-metal's routers write DRAM
-    acked on NoC1, so every NoC1 DRAM read must be <= 1 KiB: the collectives do this; plain matmul / linear programs
-    do not yet (the scoped split is being priced, DESIGN §2.41 item 4).
-14. **Clock model coverage.** The contour comes from AMM_DIE_CONTOUR, else a matching cache file (nothing writes it
-    today), else the 75 W Galaxy record, else the QB2 125 W default. Galaxies at 130-190 W and QB2s at a lowered TDP are
-    priced on the QB2 default, pinned clocks are not modelled, and which source is in use is not logged.
+13. **Hang safety on fabric-enabled meshes.** Every automatmul DRAM write is posted with a read-back fence and every
+    built program passes the launch check (doors, response-VC lock, fence; KRN, DESIGN §2.41), so a single die or a
+    mesh with fabric off is safe by construction. With fabric enabled, tt-metal's routers write DRAM acked on NoC1, so
+    every NoC1 DRAM read is <= 1 KiB per command: the collectives and, under the fabric bit (in the plan and program
+    keys), plain matmul / linear / sparse_matmul programs (FAB, DESIGN §2.41 item 4). Not covered: tt-metal's own
+    dispatcher writes with two command queues (DESIGN §4 REL-1).
+14. **Clock model coverage.** The contour comes from AMM_DIE_CONTOUR, else the mesh's cache record (written by
+    `amm.calibrate(device)`, CAL), else the measured record with the largest cap at or below the lowest chip TDP cap of
+    the mesh's dies (75 W Galaxy, 125 W QB2). Galaxies at 130-190 W are priced on the 125 W record and a QB2 under a
+    lowered cap on the 75 W one (margin, not a model of the cap: DESIGN §2.57) until calibrated. Pinned clocks
+    (amm.set_clock / AMM_AICLK_MHZ) and the source / cap log line: done (CLK, CAL).
