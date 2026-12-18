@@ -1,4 +1,4 @@
-Current item: DSA projections and indexer normalization | Started 2026-12-18T01:30:11Z | Next: shortcut MoE | B1 32768 decode DRAM utilization: unmeasured
+Current item: shortcut MoE program | Started 2026-12-18T01:37:05Z | Next: full stack teacher forcing | B1 32768 decode DRAM utilization: unmeasured
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -38,3 +38,15 @@ Estimate 1.5 h for projection integration alongside the [recurrent stage](tt/gdp
 ## DSA
 
 First full-layer attempt estimated 1 h. f599d97db1 attention-only tests passed positions 0, 17, 32, 235 and 511, and six mixed rows including one inactive slot. Uses separate projection workers and 64 attention workers. Each rank projects four Q heads and one K and V pair plus replicated indexer (512 Q, 128 K and four mixing scores). Two extra cores normalize the indexer input and key. Their work can overlap the remaining projections. BF16 input weight floor 26.16 µs, output 12.288 µs, B1 indexer key sweep 16.384 µs per layer at 32768, selected prior KV up to 4.094 µs. Aim to hide the output weights behind attention, up to 12.288 µs. Estimate based on per-rank matrix sizes.
+
+19053e563d integrated DSA on all eight layers at 0, 17, 235 and 511. All ranks matched, minimum residual PCC 0.9999420 and 114.496–114.988 µs at 511, including the indexer projections. Integration took 0.087 h through this check. Sparse stage test 923e0f38e9 failed at 4096 (projected relative L2 0.1461). Alternating histogram buffers did not fix it. Score diagnostics isolated a missing odd-column transform. b7a51ff9b4 applied the blend to both halves. Extended synthetic cache tests (no score dump) at 2048/4096/32768 scored 2048/2047/2048 matches out of 2048 selected tokens and took 59.639/64.463/140.238 µs. Max projected relative L2 0.00479. Mixed ties including one inactive row passed. See [attention details](tt/dsa/README.md).
+
+4ef7ba5845 fixed ddd3475377's attempt to use a runtime count as constexpr. Compact GDP standalone B1 30.256–30.498 µs, B16 user groups 58.588–58.615 µs in 19053e563d. Recheck full logits before keeping. de780ca994 passed the stand-in tests again, including clean shutdown. f71700b4f1 sampler standalone on synthetic inputs, greedy B1/B16 27.943/271.756 µs, min_p B1/B16 43.625/500.984 µs.
+
+## Shortcut MoE design
+
+Estimate 3.5 h first integrated layer. B1 each rank reads BF16 shared 12.583 MB, replicated router 3.146 MB and two latent projections 9.437 MB. TP4 BFP8_B expert weights 10 × 1.671 MB, including exponents. Combined floor ~81.8 µs. Use one 8 KiB rank exchange for the shared output and 768-wide expert partials, then a replicated final projection. This adds 3.54 MB (6.912 µs) compared with sharding the final projection but avoids a second dependent exchange. Test measured time before tuning. Stages on separate cores allow shared computation during routing, prefetch of the latent output weights before expert IDs exist, and pipelined per-expert activation delivery.
+
+- 32 workers compute shared 3072→1024→3072, each owning 1 then 3 columns.
+- 40 workers independently project the normalized shortcut into 512 gate logits and 768 latent values. 32 also stream routed weights for ten 768→1024 projections, with 24 consumers for the ten weighted 1024→768 products. Hold and reuse weights by DRAM bank.
+- The remaining workers produce the routed output, mix and normalize each input, route and reduce. A single sender broadcasts both partials, waiting for the 32 shared and 24 routed producers. Sum at fixed rank order, RMS normalize latent, expand to 3072, then add to shared and update all three residuals.

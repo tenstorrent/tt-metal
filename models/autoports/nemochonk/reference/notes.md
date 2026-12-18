@@ -5,8 +5,37 @@ The reference uses the snapshot named in the run spec. No Transformers model imp
 |Attempt on Dec 18 UTC|Estimate (agent h)|Actual (agent h)|Result|
 |---|---:|---:|---|
 |01:12:20 inspect checkpoint, reconcile equations|0.15|0.04|72 sublayers with three residual streams. GDP uses 3 updates after each decay. Shortcut MoE reads the block input. DSA selects up to 2048 causal tokens.|
-|01:14:50 implement CPU reference, validate and generate short data|0.6|pending|Using 8 CPU threads.|
+|01:14:50 implement CPU reference, validate and generate short data|0.6|0.05|Using 8 CPU threads.|
 
 Short generation finished at 01:17:41 in 20.18 s (0.0056 h CPU wall, implementation plus generation 0.05 agent h). Native helpers vs direct PyTorch were bit-identical on E2M1 unpacking and within 1.2e-7 max absolute difference on a 100-token GDP state. The short logits predict 65.90% of the 481 available non-tool observed next tokens, NLL 2.016 nats per token. This is a smoke test against a fixed text, not a TT accuracy measurement.
 
 Estimated 32768 + 512-token fp32 generation is 0.3 h CPU wall (roughly 400 TFLOP projection work at 0.6 TFLOP/s, plus irregular indexing and recurrence). Trace capture is disabled to avoid writing ~240 GiB. Started 01:17:55 UTC.
+
+## Reproduce the reference
+
+From this directory using the checkout's Python environment and HF_HOME:
+
+```bash
+mkdir -p _local
+g++ -O3 -march=native -fopenmp -shared -fPIC native.cpp -o _local/native.so
+export MKL_NUM_THREADS=8 OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1
+python fp32.py
+python check.py --short
+nice -n 10 python fp32.py --prefix-length 32768
+nice -n 10 python stream.py --bench
+nice -n 10 python stream.py
+```
+
+Each output directory must be new. Use --output to choose a different one. The native helpers are optional for short tests. The longest run streams 16384 tokens at a time, reusing one 36 GiB tensor of wide residuals, carrying three causal-convolution inputs and the recurrent state between chunks, or concatenating the sparse-attention keys, values and index keys. It saves one restart point at the end of each expensive sparse block. Use --resume to continue an interrupted run at the last completed sparse block, keeping the same code, checkpoint and text.
+
+The short directory contains tokens.pt with input_ids, score_mask and layer_NN.pt for each mixer index NN in params.json. The latter contains input, post_attention and output (tokens × 3 × 3072), normalized inputs, raw outputs and routing information where applicable. For GDP, state has shape [24,64,128]. Long directories omit those large per-layer traces. Each logits.pt contains positions (0-based after consuming the input at that index) and logits (512 × 262144). The default 1M test puts the 512 rows at the end of the 1048576-token limit.
+
+Collect full pre-sampling served logits with positions on these exact input_ids into a torch file with matching positions and logits plus input_ids. Run `python score.py _local/short candidate.pt` or use _local/long_32768 or _local/long_1048064. The mask excludes logits predicting tool-result tokens, leaving 482 scorable positions in all three cases. KL uses natural logarithms, fp32 reference distribution first. The short self-comparison produced zero KL and 100% top-1 across 482 positions. Masking and KL orientation passed a two-class unit test. The long context prefix includes source excerpts pinned to bringup-base. The teacher-forced conversation is synthetic reasoning and code with one tool call. It is independent of any evaluation question.
+
+## Long positions
+
+32768 + 512 ran in 865.80 s (0.241 h), completing around 01:32:25 UTC. Against observed non-tool tokens, the reference had top-1 hit rate 67.36% and NLL 1.8896 over 481 positions with a known target. The complete 512-position logits and mask are ready for TT comparisons.
+
+Planning the 1M stream and the short-score utility took approximately 0.09 agent h across 01:18–01:33 UTC, excluding overlapping GDP kernel work. Compared with the corresponding unchunked short goldens, chunks of 1, 2 and 62 positions through mixers 0, 5 and 7 yielded maximum relative L2 error 2.36e-7. The DSA path on 2181 tokens split into [1048,951,122,60] produced matching sparse index sets and relative L2 error 1.18e-7. A validation invocation during pre-commit temporarily saw the previous version of fp32.py and lacked the Carry class. Validation passed after the commit hook restored the working copy.
+
+At half the full context length, a probe of 512 query rows took 1.812, 1.764 and 1.696 s for indexer groups of 64, 128 and 256. At group size 256 that projects to 7.72 h for the eight sparse layers. The sparse MQA step took 0.480 s for those query rows, projecting to 2.19 h. Including the GDP blocks and feed-forwards, estimated total is ~16 h wall. The 1M run started 01:33:26 UTC on eight CPU threads at nice 10 with a 48 GiB headroom check per chunk.
