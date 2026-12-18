@@ -4,8 +4,9 @@ position, and the same output and caches as the default path.
 Per case "p0+n": the prefix [0, p0) is filled by the default path; a warm-up continuation at another start p0w with
 the same buckets (chunk rows, key bucket, shift family) runs with the flag on; then the measured continuation (p0, n):
   (a) flag on: program-cache entries added must be 0;
-  (b) padded == unpadded: y (per-chip partials summed) and the caches of [0, p0 + n) vs the flag-off call
-      (y PCC >= 0.9999; caches max|diff| within test_mqa_prefill's chunked-vs-one bounds);
+  (b) padded == unpadded: the caches of [0, p0 + n) vs the flag-off call (within test_mqa_prefill's chunked-vs-one
+      bounds); y (per-chip partials summed) vs the fp32 reference (golden): PCC no lower than the flag-off call's
+      - 1e-4, |gain - 1| <= max(1e-3, the flag-off call's); the PCC between the two calls is printed;
   timing: the flag-on call (warm) vs the flag-off call run twice (first = compile, second = warm), per layer.
 Run: python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_p0_buckets
      [cases...]  (LANE=card snapjob; default cases are the lead's served-turn list plus unaligned ones)
@@ -32,6 +33,23 @@ FLAG = "NEMOCHONK_PREFILL_P0_BUCKETS"
 def pcc(a, b):
     a, b = a.flatten().double(), b.flatten().double()
     return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+
+
+def gain(d, r):
+    d, r = d.double().flatten(), r.double().flatten()
+    return float((d * r).sum() / (r * r).sum())
+
+
+def ref_y(W, Pr, p0, n):
+    """fp32 reference output of rows p0 .. p0 + n - 1 (golden.mqa_forward on precomputed projections)."""
+    K, V, kI = Pr["K"][: p0 + n], Pr["V"][: p0 + n], Pr["kI"][: p0 + n]
+    out = torch.empty(n, G.A_H, G.A_D)
+    for c0 in range(0, n, 256):
+        c1 = min(n, c0 + 256)
+        r = slice(p0 + c0, p0 + c1)
+        m = G.select(G.index_scores(Pr["qI"][r], Pr["wI"][r], kI), torch.arange(p0 + c0, p0 + c1))
+        out[c0:c1] = G.attend(Pr["Q"][r], K, V, m)
+    return out.reshape(n, -1) @ W["wo"].T
 
 
 def entries(mesh):
@@ -84,6 +102,8 @@ def main():
         caches = C.allocate(mesh, nb)
         pt_row = torch.randperm(nb, generator=torch.Generator().manual_seed(5))[: (total + B - 1) // B].tolist()
         h_all = G.synthetic_h(W, total, seed=11).bfloat16()
+        with torch.no_grad():
+            Pr = G.projections(W, h_all.float())  # fp32 reference inputs of every position
 
         def run(p0, n, flag):
             os.environ[FLAG] = flag
@@ -135,16 +155,23 @@ def main():
             p_ = pcc(y1, y0)
             r_ = float((y1 - y0).norm() / y0.norm())
             dkv, dki = float((c1[0] - c0[0]).abs().max()), float((c1[1] - c0[1]).abs().max())
+            yr = ref_y(W, Pr, p0, n)
+            acc1, acc0 = (pcc(y1, yr), gain(y1, yr)), (pcc(y0, yr), gain(y0, yr))
             fam = family(p0, n, nd)
             print(f"RES {tag} (warm-up at {q}; T0 {fam[0]} T {fam[2]} Lb {fam[3]}): new programs {e1 - e0}; "
-                  f"y pcc {p_:.6f} rel {r_:.2e}; caches max|diff| kv {dkv:.3g} kI {dki:.3g}", flush=True)
+                  f"y pcc {p_:.6f} rel {r_:.2e}; caches max|diff| kv {dkv:.3g} kI {dki:.3g}; vs fp32: stable pcc "
+                  f"{acc1[0]:.6f} gain {acc1[1]:.5f} | default pcc {acc0[0]:.6f} gain {acc0[1]:.5f}", flush=True)
             print(f"TIME {tag}: per layer stable {t1:.1f} ms | default warm {t0:.1f} ms, first call {t0c:.1f} ms",
                   flush=True)
             if e1 - e0 != 0:
                 fails.append(f"{tag} new programs {e1 - e0}")
             # caches: as test_mqa_prefill's chunked-vs-one bound (matmul blocking may differ with the row count)
-            if not (p_ >= 0.9999) or dkv > 0.01 * float(c0[0].abs().max()) or dki > 0.05:
-                fails.append(f"{tag} pcc {p_:.6f} dkv {dkv} dki {dki}")
+            # y: the padded path is as accurate as the unpadded one vs fp32 (the two differ by reduction order: SDPA
+            # key chunk 256 vs 32 when p0 + Tp is not a multiple of 256, as chunked-vs-one in test_mqa_prefill)
+            if dkv > 0.01 * float(c0[0].abs().max()) or dki > 0.05:
+                fails.append(f"{tag} caches dkv {dkv} dki {dki}")
+            if acc1[0] < acc0[0] - 1e-4 or abs(acc1[1] - 1) > max(1e-3, abs(acc0[1] - 1)):
+                fails.append(f"{tag} vs fp32 pcc {acc1[0]:.6f} (default {acc0[0]:.6f}) gain {acc1[1]:.5f}")
     finally:
         os.environ[FLAG] = "0"
         CM.close_mesh(mesh)

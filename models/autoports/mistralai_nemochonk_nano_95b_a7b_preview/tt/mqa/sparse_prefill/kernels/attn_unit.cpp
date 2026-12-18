@@ -33,6 +33,7 @@
 
 #define NAMED(x) get_named_compile_time_arg_val(x)
 constexpr uint32_t CAP = NAMED("CAP");
+constexpr uint32_t KPU = NAMED("KPU");  // key tiles per online-softmax update (1 or 2)
 constexpr uint32_t cb_const = NAMED("cb_const");
 constexpr uint32_t cb_q = NAMED("cb_q");
 constexpr uint32_t cb_kvrm = NAMED("cb_kvrm");
@@ -130,11 +131,11 @@ void kernel_main() {
                     z[k] = 0;
                 }
             }
-            if (kt % 2 == 0) {  // mask tiles in pairs (TRISC pops 2 per update: no index past the CB end)
+            if (KPU == 1 || kt % 2 == 0) {  // mask tiles in pairs (TRISC pops 2 per update: no index past the CB end)
                 cb_reserve_back(cb_bm, 2);
             }
-            volatile tt_l1_ptr uint16_t* b =
-                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_bm) + (kt % 2) * BF16_TILE);
+            volatile tt_l1_ptr uint16_t* b = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
+                get_write_ptr(cb_bm) + (KPU == 1 ? 0 : (kt % 2) * BF16_TILE));
             for (uint32_t c = 0; c < 32; ++c) {
                 const uint32_t qb = c < nr ? rw[2 * (r0 + c) + 1] : 0;
                 for (uint32_t q = 0; q < 16; ++q) {
@@ -143,7 +144,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(cb_kvrm, 16);
-            if (kt % 2 == 1 || kt + 1 == nkt) {
+            if (KPU == 1 || kt % 2 == 1 || kt + 1 == nkt) {
                 cb_push_back(cb_bm, 2);
             }
         }
@@ -204,9 +205,9 @@ void kernel_main() {
         }
         const uint32_t nkt = (n + 31) / 32;
         cb_wait_front(cb_q, 64);
-        for (uint32_t c0 = 0; c0 < nkt; c0 += 2) {
+        for (uint32_t c0 = 0; c0 < nkt; c0 += KPU) {
             const bool first = (c0 == 0);
-            const uint32_t nc = (nkt - c0) < 2 ? (nkt - c0) : 2;
+            const uint32_t nc = (nkt - c0) < KPU ? (nkt - c0) : KPU;
             // tilize [32 rows x 512] per key tile i -> K tiles 16 i + 0..7, V tiles 16 i + 8..15
             reconfig_data_format_srca(cb_kvrm);
             pack_reconfig_data_format(cb_kv);

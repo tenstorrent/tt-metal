@@ -284,7 +284,7 @@ class Attention:
         cb["cb_pt"] = P.cb("pt", cores, u32, 1, page=(pt_bytes + 63) // 64 * 64)
         cb["cb_rec"] = P.cb("rec", cores, u32, 1, page=2048 + 64)
         cb["cb_bs"] = P.cb("bs", cores, u32, 1, page=8192 + 64)
-        named = dict(CAP=CAP, **cb)
+        named = dict(CAP=CAP, KPU=int(os.environ.get("NEMOCHONK_SP_KPU", "2")), **cb)  # debug knob: 1 or 2
         ac = attn_consts(mesh)
         common = [self.cache.kv.buffer_address(), self.pt.buffer_address(), pt_bytes, q16.buffer_address(),
                   rec.buffer_address(), cnt.buffer_address(), ac.buffer_address(), o.buffer_address(),

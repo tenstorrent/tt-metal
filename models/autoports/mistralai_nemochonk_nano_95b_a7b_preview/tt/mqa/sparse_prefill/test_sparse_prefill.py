@@ -9,6 +9,8 @@ Checks per valid query row:
              least-squares gain within 1e-3 (on o and through wo).
 Run (card): python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_sparse_prefill
 """
+import functools
+import operator
 import os
 import sys
 import time
@@ -78,6 +80,8 @@ def run_case(mesh, W, name, L, start, seed):
     nb = (L + B - 1) // B + 2
     cache = C.allocate(mesh, nb)
     pt_row = torch.randperm(nb, generator=torch.Generator().manual_seed(seed))[: (L + B - 1) // B].tolist()
+    if os.environ.get("SP_TEST_PT") == "ident":  # debug: identity page table
+        pt_row = list(range((L + B - 1) // B))
     pt = C.page_table_tensor(mesh, pt_row)
     L32 = (L + 31) // 32 * 32
     kv = torch.zeros(L32, 512)
@@ -126,6 +130,20 @@ def run_case(mesh, W, name, L, start, seed):
             print(f"   nonfinite rows {len(badr)} of {len(ld_)}; units {us[:12]} (counts {[int(cn_[u]) for u in us[:12]]});"
                   f" first rows {badr[:6].tolist()} m {md_[badr[:6]].tolist()} l {ld_[badr[:6]].tolist()};"
                   f" all-unit counts {cn_.tolist()[:16]}", flush=True)
+            u0 = us[0]  # first failing unit: row tiles, queries, records
+            rows_ = torch.arange(u0 * 256, u0 * 256 + 256)
+            fin_ = (torch.isfinite(od_[rows_]).all(-1) & torch.isfinite(ld_[rows_]))
+            rec_ = ttnn.to_torch(ttnn.get_device_tensors(keep["rec"])[c]).to(torch.int64) & 0xFFFFFFFF
+            k_ = int(cn_[u0])
+            Lr = rec_[u0, 0:2 * k_:2]
+            qb_ = rec_[u0, 1:2 * k_:2]
+            print(f"   unit {u0}: finite per row tile {[bool(fin_[32 * t:32 * t + 32].all()) for t in range(8)]} "
+                  f"finite rows per query {[int(fin_[16 * qq:16 * qq + 16].sum()) for qq in range(16)]}; "
+                  f"m per query {[round(float(md_[u0 * 256 + 16 * qq]), 3) for qq in range(16)]}; "
+                  f"records {k_}: L {Lr[:8].tolist()}..{Lr[-8:].tolist()} sorted {bool((Lr[1:] > Lr[:-1]).all())} "
+                  f"blocks {sorted(set((Lr // 32).tolist()))[:20]} pages {[pt_row[b] for b in sorted(set((Lr // 32).tolist()))][:20]} "
+                  f"qmask per kt {[hex(functools.reduce(operator.or_, qb_[i:i + 32].tolist(), 0)) for i in range(0, k_, 32)][:8]} "
+                  f"query bits {[int(((qb_ >> qq) & 1).sum()) for qq in range(16)]}", flush=True)
     # debug: candidate keys (v2 lists) vs the host keys of the fp32 scores, for the last row
     if "lst" in keep:
         r = a + nv - 1
