@@ -518,6 +518,10 @@ class PrefillModel:
                         f"{sorted(eager_names ^ self._touched)} differ from the captured chunk's"
                     )
                 self.traces[key] = tid
+                if (
+                    os.environ.get("GEMMA4_TRACE_PROBE") == "1"
+                ):  # size probe: each capture's cost via the overflow message
+                    print(f"[prefill trace] captured {key} ({len(self.traces)})", flush=True)
         return len(self.traces)
 
     def _free_ctx(self, ctx):

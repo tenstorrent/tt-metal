@@ -38,7 +38,9 @@ def main():
     ids = f.get_tensor("ids")
     ref = f.get_tensor("logits")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 2), trace_region_size=int(os.environ.get("AD_TRACE_MB", "256")) << 20
+    )
     try:
         t0 = time.time()
         M = Gemma4ForCausalLM.initialize_vllm_model(None, mesh, 2, 8192)
@@ -135,6 +137,22 @@ def main():
             f"after capture: chunked vs at-once prefill (rows 2,3) KL {kc[0].tolist()} top1 {kc[1].tolist()}",
             flush=True,
         )
+        # 5. time a 128-token prefill (device-sampled first token, as TTFT) and a 900-token suffix on a cached prefix
+        for label, (s5, e5) in (("prefill 128", (0, 128)), ("suffix 128 at 448", (448, 576))):
+            ts = []
+            for _ in range(5):
+                t5 = time.time()
+                M.prefill_forward(
+                    tok,
+                    kv_cache=cache,
+                    prompt_lens=[e5],
+                    start_pos=[s5],
+                    empty_slots=[2],
+                    page_tables_per_layer=tables([2]),
+                    sampling_params=params(1),
+                )
+                ts.append(time.time() - t5)
+            print(f"{label}: {1e3*min(ts):.1f} ms min, {1e3*sorted(ts)[2]:.1f} ms median", flush=True)
         # 3. resident greedy decode, 2 slots with the same request (re-prefill slot 1 from the same prompt)
         M.prefill_forward(
             tok,
