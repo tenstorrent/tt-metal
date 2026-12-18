@@ -313,3 +313,38 @@ The balanced map saves only 0.15 ms of the 1.01 ms. Most of the cost is not clas
 (LI=23 FAIL baseline: the same numbers at 9ed65ee9e1a. One non-tie golden routing mismatch (TIE 3e-3), so hyper delta pcc is 0.99508 against the 0.999 bound. Not new.)
 
 (LI=23 is FAIL with both settings, see above.)
+
+## Active-slot mask (`active=`, job 11)
+
+`MoeLayer(..., active=mask)` takes `tt.fused.common.active_tensor` (the decoder passes it through `with_active`). The mask page goes in as common arg A_ACT = 215, and routers and the MoE hub read it at the start.
+
+For an inactive slot b:
+- **Routers:** no top-k candidates for row b.
+- **Hub:** no merge for row b. Its ido is set to 0..7 and its logits to 0, so the W scatter stays in range. Nothing goes into the union: no expert reads or work for it.
+- **Output:** its hout row is don't-care.
+
+Forced routes (`route_merge`) also leave inactive rows out of the union.
+
+Unit test (`ACT=1,2,4,8`, B=32, RES_SELF; logs/job15.log). Program end in us, chip0. Active rows were bit-identical to the all-active run in every case: with the inactive rows' inputs copied from row 0 (a subset of the routes), and with their own inputs.
+
+| active rows | union U (LI=0 / LI=8) | LI=0 end | LI=8 end |
+|---|---|---|---|
+| 32 (mask all ones = no mask, bit-identical) | | 625.5 | 658.7 |
+| 1 | 8 / 8 | 114.7 | 109.8 |
+| 2 | 16 / 16 | 137.8 | 143.7 |
+| 4 | 31 / 30 | 195.9 | 191.3 |
+| 8 | 56 / 60 | 287.9 | 311.6 |
+
+Whole model (tests/run_res.py ACTIVE=n, B=32 trace, CTX 4096; logs/job15.log, job16.log):
+
+| ACTIVE | traced step | HOST=300 loop |
+|---|---|---|
+| 32 | 41.18 ms | 37.54 ms |
+| 8 | 33.89 ms | 32.90 ms |
+| 4 | 31.48 ms | 31.17 ms |
+| 2 | 29.41 ms | 29.50 ms |
+| 1 | 28.24 ms | 28.65 ms |
+
+- All HOST=300 loops ran OK.
+- With `MOE_RT_STATIC=1`, the active rows' final hyper state and tokens are bit-identical to ACTIVE=32 for n = 1 and 2, after 30 traced + 300 host steps.
+- With the default map the trajectories diverge. The union changes which expert core sums which expert, which is the batch dependence described above, and argmax amplifies it over the steps. So the mask itself is exact; batched equals solo only with the static map.
