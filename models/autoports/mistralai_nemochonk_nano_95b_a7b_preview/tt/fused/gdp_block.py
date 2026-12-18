@@ -120,7 +120,8 @@ class GdpMixer:
     def __init__(self, mesh, state: ResidualState, landings: Landings, gdp_resident, consts, slot_tab, weights, *,
                  gamma, read_logits, write_logits, retention_logits, placement, ccl_core, relay_core,
                  users_per_core=1, parity=0, block_tiles=12, ring_blocks=16, max_inflight=2, trace=True,
-                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None, gather=None, ring_tensor=None):
+                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None, gather=None, ring_tensor=None,
+                 ring_cores=None):
         """weights: tt/gdp/decode.py GdpWeights of the block (host fp32); consts: its GdpDecode (head constants +
         the layer's GdpState); gdp_resident: tt/gdp/role.py GdpResident (placement map, landing, constants);
         slot_tab: the [1, 32] uint32 slot table (row -> state slot).
@@ -153,14 +154,18 @@ class GdpMixer:
         # head's GDP core). A 33rd reader (a free core next to a bank) takes the gate tile: that bank reads 13 tiles
         # instead of 12 (NEMO_GDP_EXTRA_READER=0: off)
         extra = None
-        if two and ring_tensor is None and gdp_resident is not None and 97 % S == 1 \
+        # ring_tensor (resident ring, cross-program prefetch): the extra reader needs its core in the ring's cores
+        # (ring_cores; DecodeStep allocates it on every bank core candidate)
+        rc = None if ring_tensor is None else {(c.x, c.y) for c in (ring_cores or ())}
+        if two and gdp_resident is not None and 97 % S == 1 \
                 and os.environ.get("NEMO_GDP_EXTRA_READER", "1") == "1":
             from .streamer import dram_bank_cores
 
             taken = ({(c.x, c.y) for c in scores} | {(c.x, c.y) for c in p.cores}
                      | {(c.x, c.y) for c in gdp_resident.cores} | {(ccl_core.x, ccl_core.y), (relay_core.x, relay_core.y)})
             try:
-                extra = next(((b, c) for b, c in dram_bank_cores(mesh, 5) if (c.x, c.y) not in taken), None)
+                extra = next(((b, c) for b, c in dram_bank_cores(mesh, 5) if (c.x, c.y) not in taken
+                              and (rc is None or (c.x, c.y) in rc)), None)
             except RuntimeError:
                 extra = None
         self.extra_reader = extra

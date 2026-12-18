@@ -81,7 +81,7 @@ class Rings:
     """Two resident weight rings on the streamer cores (cross-program prefetch: a program streams from one and fills
     the next program's first blocks into the other). `nbytes` per core: the largest ring of the programs using them."""
 
-    def __init__(self, mesh, cores, nbytes):
+    def __init__(self, mesh, cores, nbytes, n=2):
         import torch
 
         from .program import crs
@@ -92,10 +92,10 @@ class Rings:
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
         self.t = [ttnn.from_torch(torch.zeros(len(self.cores), self.nbytes // 2), dtype=ttnn.bfloat16,
                                   layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=mc,
-                                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)) for _ in range(2)]
+                                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)) for _ in range(n)]
 
     def __getitem__(self, i):
-        return self.t[i % 2]
+        return self.t[i % len(self.t)]
 
 
 _ENTRY = {}

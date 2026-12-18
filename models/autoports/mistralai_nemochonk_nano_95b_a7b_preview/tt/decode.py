@@ -128,6 +128,12 @@ class DecodeStep:
         self.mqa_choice = f"{self.mqa} ({why})"
         print(f"[decode] decode MQA: {self.mqa_choice}", flush=True)
         self.prefetch = int(os.environ.get("NEMO_DECODE_PREFETCH", "0")) if prefetch is None else prefetch
+        # MoE -> GDP prefetch (opt-in until checked): NEMO_DECODE_PF_MOE="pre:ring[:delay_cycles]" GDP blocks (12
+        # tiles, 13 KB): every GDP mixer streams from one resident ring of `ring` blocks; each MoE FFN program loads
+        # the next GDP's first `pre` blocks per core into it on the GDP streamer cores it leaves free
+        pf = os.environ.get("NEMO_DECODE_PF_MOE", "")
+        self.pf_moe = tuple(int(v) for v in pf.split(":")) if pf else None
+        assert not (self.pf_moe and self.prefetch), "NEMO_DECODE_PF_MOE and NEMO_DECODE_PREFETCH are exclusive"
         self.record_routes = bool(os.environ.get("NEMO_ROUTES_DUMP"))
         self.routes = []  # per recorded call: int array [MoE layers, B, 10] of expert ids
         self.lay = decode_layout(mesh, batch, upc=self.upc, mqa=self.mqa == "fused")
@@ -170,6 +176,18 @@ class DecodeStep:
             rings = Rings(mesh, [c for _, c in lay["stream"]], 8 * 24 * 1088)
             self._keep.append(rings)
 
+        gring, gring_cores, gkw = None, None, {}
+        if self.pf_moe:
+            from .fused.resident import Rings
+
+            try:  # stream cores + the GDP extra-reader candidates (a resident reserves its range on every core)
+                gring_cores = [c for _, c in dram_bank_cores(mesh, 5)]
+            except RuntimeError:
+                gring_cores = [c for _, c in lay["stream"]]
+            gring = Rings(mesh, gring_cores, self.pf_moe[1] * 12 * 1088, n=1)
+            self._keep.append(gring)
+            gkw = dict(ring_tensor=gring[0], ring_blocks=self.pf_moe[1], ring_cores=gring_cores)
+
         def ring():
             if rings is None:
                 return None
@@ -190,7 +208,8 @@ class DecodeStep:
                                 read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
                                 write_logits=None, retention_logits=None, placement=lay["stream"],
                                 ccl_core=lay["ccl"], relay_core=lay["relay"], users_per_core=self.upc, parity=parity,
-                                head=head, cache_name=f"b{b.idx}_gdp", trace=False, ring_tensor=ring())
+                                head=head, cache_name=f"b{b.idx}_gdp", trace=False,
+                                **(gkw or dict(ring_tensor=ring())))
                 self._keep.append(consts)
             elif self.mqa == "fused":
                 from .mqa import golden as mg
@@ -253,6 +272,16 @@ class DecodeStep:
                 sa, sb = getattr(a, "streamers", None), getattr(b, "streamers", None)
                 if sa is not None and sb is not None and sa.ring_tensor is not None and sb.ring_tensor is not None:
                     sa.prefetch_into(sb, self.prefetch)
+        if gring is not None:
+            from .fused.streamer import prefetch_role
+
+            delay = self.pf_moe[2] if len(self.pf_moe) > 2 else 0
+            npf = 0
+            for a, b in zip(progs, progs[1:]):
+                if isinstance(a, MoEFFN) and isinstance(b, GdpMixer):
+                    npf += prefetch_role(a.prog, b.streamers, self.pf_moe[0], delay=delay) is not None
+            print(f"[decode] MoE -> GDP prefetch: {npf} programs, {self.pf_moe[0]} of {self.pf_moe[1]} ring blocks "
+                  f"({self.pf_moe[1] * 12 * 1088 // 1024} KB resident ring), delay {delay} cycles", flush=True)
         self.step_trace = None
         if os.environ.get("NEMO_STEP_TRACE"):  # profiling: every program's Tracer marks into one shared tensor
             from .fused.program import StepTrace

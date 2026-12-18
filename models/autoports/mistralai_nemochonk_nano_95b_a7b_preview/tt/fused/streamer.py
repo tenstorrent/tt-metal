@@ -187,7 +187,8 @@ class Streamers:
         self.jobs: list[Job] = []
         self.ring_tensor = ring_tensor
         self.w_cb = prog.cb(f"{name}.ring", self.cores, wdtype, block_tiles * ring_blocks, tensor=ring_tensor)
-        self.pre = 0  # blocks of this ring filled by the previous program (prefetch_into)
+        self.pre = 0  # blocks of this ring filled by the previous program (prefetch_into, prefetch_role)
+        self.pre_cores = None  # cores whose ring the previous program filled (None: all; prefetch_role: a subset)
         self.pf = None  # (next Streamers, blocks): this program's reader fills the next ring's first blocks
         self.weight_tensor = None
         self.core_offset = None
@@ -388,30 +389,17 @@ class Streamers:
         if self.pf is None:
             return [0]
         nxt, blocks = self.pf
-        if not hasattr(nxt, "_cidx"):
-            nxt._cidx = {(c.x, c.y): i for i, c in enumerate(nxt.cores)}
-        if (core.x, core.y) not in nxt._cidx:
-            return [0]
-        bb = nxt.block_tiles * tile_bytes(nxt.wdtype)
-        out, left, dst = [], blocks, nxt.ring_tensor.buffer_address()
-        for addr, bank, n, sem, _, _ in nxt._raw_segments(chip, core):
-            if left == 0 or sem != NO_SEM:
-                break
-            k = min(n, left)
-            out.append([addr, bank, k, bb, dst])
-            dst += k * bb
-            left -= k
-        assert left == 0, f"{nxt.name}: fewer than {blocks} static blocks on core {core}"
-        words = [len(out)]
-        for o in out:
-            words += o
-        return words
+        return _pf_section(nxt, blocks, chip, core)
+
+    def _pre(self, core):
+        return self.pre if self.pre_cores is None or (core.x, core.y) in self.pre_cores else 0
 
     def _segments(self, chip, core):
         """Reader args: the segments (after the `pre` blocks the previous program loaded), then the prefetch
         section (kernels/streamer.hpp)."""
         segs = self._raw_segments(chip, core)
-        left = self.pre
+        pre = self._pre(core)
+        left = pre
         bb = self.block_tiles * tile_bytes(self.wdtype)
         while left:
             sg = segs[0]
@@ -425,7 +413,7 @@ class Streamers:
         words = [len(segs)]
         for sg in segs:
             words += sg
-        return words + [self.pre] + self._pf_words(chip, core)
+        return words + [pre] + self._pf_words(chip, core)
 
     def _raw_segments(self, chip, core):
         """Reader segments: consecutive static jobs merge into one; each expert job is its own indexed segment."""
@@ -499,6 +487,54 @@ class Streamers:
             per_core={"ncrisc": self._segments, "brisc": brisc, "trisc": table},
         )
         return self.prog.add_role(role)
+
+
+def _pf_section(nxt: Streamers, blocks, chip, core):
+    """Prefetch section of a reader's args on `core`: `[n] + n x (addr, bank, blocks, block_bytes, dst)` loading the
+    first `blocks` static blocks of nxt's stream on that core into nxt's resident ring ([0]: core not in nxt)."""
+    if not hasattr(nxt, "_cidx"):
+        nxt._cidx = {(c.x, c.y): i for i, c in enumerate(nxt.cores)}
+    if (core.x, core.y) not in nxt._cidx:
+        return [0]
+    bb = nxt.block_tiles * tile_bytes(nxt.wdtype)
+    out, left, dst = [], blocks, nxt.ring_tensor.buffer_address()
+    for addr, bank, n, sem, _, _ in nxt._raw_segments(chip, core):
+        if left == 0 or sem != NO_SEM:
+            break
+        k = min(n, left)
+        out.append([addr, bank, k, bb, dst])
+        dst += k * bb
+        left -= k
+    assert left == 0, f"{nxt.name}: fewer than {blocks} static blocks on core {core}"
+    words = [len(out)]
+    for o in out:
+        words += o
+    return words
+
+
+def prefetch_role(prog, nxt: Streamers, blocks: int, *, delay=0, gate_sem=NO_SEM, gate_count=0):
+    """Cross-program prefetch from a program whose roles do not use nxt's streamer cores (e.g. the MoE FFN before a
+    GDP mixer: the GDP / dense streamer cores idle during it): a PREFETCH role (kernels/prefetch_role.cpp, reader
+    only) on those of nxt's cores that `prog` leaves free loads the first `blocks` blocks of nxt's stream into nxt's
+    resident ring; nxt starts with them pushed on those cores (pre_cores). delay: wall-clock cycles before the
+    reads; gate_sem / gate_count: a semaphore of `prog` to wait for first (NO_SEM: none). Returns the Role (None:
+    no free core)."""
+    assert nxt.ring_tensor is not None, "the next program's ring must be a resident tensor"
+    used = {(c.x, c.y) for r in prog.roles for c in r.cores}
+    cores = [c for c in nxt.cores if (c.x, c.y) not in used]
+    if not cores or blocks <= 0:
+        return None
+    blocks = min(blocks, nxt.ring_blocks)
+    nxt.pre, nxt.pre_cores = blocks, {(c.x, c.y) for c in cores}
+    role = Role(
+        name=f"pf_{nxt.name}",
+        source=f"{KERNEL_DIR}/prefetch_role.cpp",
+        named={},
+        variants=[Variant(cores=cores, ncrisc_noc=ttnn.NOC.NOC_0)],
+        per_core={"ncrisc": lambda chip, core: [delay, gate_sem, gate_count] + _pf_section(nxt, blocks, chip, core)},
+    )
+    prog.io_tensors += [nxt.ring_tensor, nxt.weight_tensor]
+    return prog.add_role(role)
 
 
 def prime_program(nxt: Streamers, other_ring, blocks: int):
