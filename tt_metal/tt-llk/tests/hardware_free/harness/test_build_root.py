@@ -13,7 +13,7 @@ import stat
 
 import pytest
 from helpers.chip_architecture import ChipArchitecture
-from helpers.test_config import TestConfig
+from helpers.test_config import PRIVATE_DIR_MODE, TestConfig
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ def test_the_default_root_is_per_user():
 
 def test_the_default_root_is_private(default_root):
     assert TestConfig.resolve_artefacts_path() == default_root
-    assert stat.S_IMODE(default_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(default_root.stat().st_mode) == PRIVATE_DIR_MODE
 
 
 def test_an_open_default_root_is_made_private(default_root):
@@ -65,7 +65,7 @@ def test_an_open_default_root_is_made_private(default_root):
 
     TestConfig.resolve_artefacts_path()
 
-    assert stat.S_IMODE(default_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(default_root.stat().st_mode) == PRIVATE_DIR_MODE
 
 
 def test_a_default_root_owned_by_another_user_is_refused(default_root, monkeypatch):

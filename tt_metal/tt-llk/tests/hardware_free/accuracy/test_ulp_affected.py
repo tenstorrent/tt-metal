@@ -98,6 +98,14 @@ def test_debug_info_does_not_count_and_loaded_bytes_do(tmp_path):
     assert a == debug and len({a, text, bss}) == 3
 
 
+def test_missing_shared_elf_is_an_error(tmp_path):
+    """No shared ELF means the shared directory name drifted; it must not drop out of the digest."""
+    _build(tmp_path, debug=b"/head")
+    (tmp_path / f"shared-{get_chip_architecture()}/elf/brisc.elf").unlink()
+    with pytest.raises(ValueError, match="shared ELF"):
+        ulp_affected.build_digest(tmp_path, CELL.build)
+
+
 ARCH_ROW = Row(input=F16B, output=F16B, arch=measured_arch(), measured=0)
 NOTED = {ABS: (Row(input=F16B, output=F16B, measured=1, note="a note"),)}
 

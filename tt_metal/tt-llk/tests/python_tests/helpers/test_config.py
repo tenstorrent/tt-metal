@@ -106,6 +106,9 @@ from .utils import create_directories, run_shell_command
 
 TEMP_DIR = Path(tempfile.gettempdir())
 
+# Mode of the per-user build root: readable by its owner only.
+PRIVATE_DIR_MODE = 0o700
+
 
 class ProfilerBuild(Enum):
     Yes = "true"
@@ -553,14 +556,14 @@ class TestConfig:
             f"{root} is not a directory owned by this user; set TMPDIR or RUNNER_TEMP to a private directory."
         )
         try:
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            root.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
         except FileExistsError as error:  # a file, or a dangling symlink
             raise refused from error
         info = root.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise refused
-        if stat.S_IMODE(info.st_mode) != 0o700:
-            root.chmod(0o700)
+        if stat.S_IMODE(info.st_mode) != PRIVATE_DIR_MODE:
+            root.chmod(PRIVATE_DIR_MODE)
         return root
 
     @staticmethod
@@ -674,7 +677,8 @@ class TestConfig:
         if TestConfig._BUILD_DIRS_CREATED:
             return
 
-        # Before the plain makedirs below, which would give a default root deleted by setup_mode umask permissions.
+        # setup_mode may have deleted the default root: recreate it 0700 and owner-checked here,
+        # since the plain makedirs in create_directories would use umask permissions.
         if TestConfig.ARTEFACTS_DIR.is_relative_to(TestConfig.DEFAULT_ARTEFACTS_PATH):
             TestConfig.private_build_root(TestConfig.DEFAULT_ARTEFACTS_PATH)
         create_directories(

@@ -108,6 +108,11 @@ def build_digest(root: Path, build: str) -> str | None:
     if not own:
         return None
     shared = sorted((root / f"shared-{get_chip_architecture()}" / "elf").glob("*.elf"))
+    if not shared:
+        raise ValueError(
+            f"{root} has no shared ELF under shared-{get_chip_architecture()}: "
+            "the directory name has drifted from TestConfig.SHARED_DIR"
+        )
     parts = "".join(f"{elf.name}:{loaded_digest(elf)}\n" for elf in own + shared)
     return hashlib.sha256(parts.encode()).hexdigest()
 
