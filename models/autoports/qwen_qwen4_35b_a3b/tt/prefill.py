@@ -761,7 +761,12 @@ class Qwen4Prefill:
             )  # [1,1,Tp,2048] bf16 TILE
             self.T("moe_post")
             return ttnn.add(ttnn.typecast(routed, FP32), sh)
-        # gather each token's 8 expert rows back (bf16), then the routing-weighted sum in fp32
+        return self._combine(dn, pos_of, wts, T, Tp, R, sh)
+
+    def _combine(self, dn, pos_of, wts, T, Tp, R, sh):
+        """Each token's K expert rows gathered back (bf16), routing-weighted sum in fp32 (3 programs)."""
+        c = self.cfg
+        K = c.topk
         dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
         inv = np.zeros((K, Tp), dtype=np.int64)
         inv[:, :T] = pos_of.reshape(T, K).T
@@ -771,12 +776,10 @@ class Qwen4Prefill:
         wk[:, 0, :T, 0] = wts.T
         wkd = self.up(torch.as_tensor(wk), FP32)
         self.T("moe_e_sum")
-        routed = None
-        for k in range(K):
-            gk = ttnn.slice(g, [k, 0, 0, 0], [k + 1, 1, Tp, c.hidden])
-            wkk = ttnn.slice(wkd, [k, 0, 0, 0], [k + 1, 1, Tp, 1])
-            term = ttnn.multiply(ttnn.typecast(gk, FP32), wkk)
-            routed = term if routed is None else ttnn.add(routed, term)
+        prod = ttnn.multiply(ttnn.typecast(g, FP32), wkd)
+        routed = ttnn.sum(prod, dim=0, keepdim=True, compute_kernel_config=self.cc_norm)
+        for t in (dn_rm, g, prod):
+            ttnn.deallocate(t)
         self.T("moe_post")
         return ttnn.add(routed, sh)
 
@@ -792,6 +795,8 @@ class Qwen4Prefill:
         self.T("moe_e_kernel")
         dn = self.moek.run(xs, m["Wegu"], m["Wed"], items, R)
         self.T("moe_e_weight_gather")
+        if os.environ.get("QWEN4_PF_PCR", "0") != "1":
+            return self._combine(dn, pos_of, wts, T, Tp, R, sh)
         dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
         inv_tk = np.zeros((Tp, K), dtype=np.int64)
         inv_tk[:T] = pos_of.reshape(T, K)
