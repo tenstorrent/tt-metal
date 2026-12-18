@@ -220,6 +220,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
             ("gu_split", int(os.environ.get("MOE_GU_SPLIT", "0"))),
             ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
             ("gu_chain", int(os.environ.get("MOE_GU_CHAIN", "0"))),
+            ("tk_split", int(os.environ.get("MOE_TK_SPLIT", "1"))),
         ]
     )
     allc = list(range(110))
@@ -293,6 +294,10 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         if i in inv_exp:  # gu_chain successor: the next core (r + 1) % R of the same bank
             q = noc(lin(*exp[(b_, (r_ + 1) % R)]))
             a += [q.x, q.y]
+        elif i in inv_rt and ridx % 4 == 0:  # tk_split: routers q = 1..3 of this logit tile
+            for q_ in range(1, 4):
+                q = noc(lin(*router[ridx + q_]))
+                a += [q.x, q.y]
         rt_args.append((core(i), a))
         tr_args.append((core(i), [ridx, r_, i]))
     cfg = ttnn.ComputeConfigDescriptor(

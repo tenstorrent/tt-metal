@@ -68,7 +68,11 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
                    SEM_XF = NCT("sem_xf"), SEM_GO = NCT("sem_go"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"),
                    SEM_G = NCT("sem_g"), SEM_RP = NCT("sem_rp"), SEM_RL = NCT("sem_rl"), SEM_RW = NCT("sem_rw"),
                    SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0"),
-                   SEM_CHAIN = NCT("sem_chain"), SEM_RQ = NCT("sem_rq"), SEM_TK = NCT("sem_tk");
+                   SEM_CHAIN = NCT("sem_chain"),
+                   SEM_RT =
+                       NCT("sem_chain"),  // id 14: experts / routers SEM_RQ = NCT("sem_rq"), SEM_TK = NCT("sem_tk");
+    constexpr bool TK_SPLIT = NCT("tk_split") != 0;  // top-k rows over the 4 router cores of a logit tile
+constexpr uint32_t TK_STEP = TK_SPLIT ? 8 : 2;
 constexpr uint32_t KB = NCT("gu_kb");
 constexpr uint32_t GU_NBLK = NCT("gu_nblk");
 constexpr uint32_t GU_DEPTH = NCT("gu_depth");
@@ -440,8 +444,26 @@ void kernel_main() {
                     hub_x,
                     hub_y,
                     raddr(NCT("off_tk")),
-                    s_tk);
+                    s_tk,
+                    TK_STEP);
             }
+        } else if (TK_SPLIT && !forced && ridx / 4 < 8) {
+            // tk_split: router q of tile n takes rows 2q + 1 (+ 8k) of the final logit tile q=0 forwards
+            const uint32_t q = ridx % 4;
+            if (2 * q + 1 < B) {
+                wait_sem(get_semaphore(SEM_RT), 1);
+            }
+            moe::topk_tile_send(
+                get_write_ptr(C::cb_rpo),
+                ridx / 4,
+                2 * q + 1,
+                B,
+                get_write_ptr(C::cb_tks),
+                hub_x,
+                hub_y,
+                raddr(NCT("off_tk")),
+                s_tk,
+                TK_STEP);
         }
     }
     if constexpr (Role::hub) {
@@ -453,7 +475,7 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* bm =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_ido) + 264 * 4);
             if (!forced) {
-                wait_sem(s_tk, 16);
+                wait_sem(s_tk, TK_SPLIT ? 64 : 16);
                 cb_wait_front(C::cb_sel, 1);
                 moe::topk_merge_rows(
                     1, B, get_write_ptr(C::cb_tk), get_read_ptr(C::cb_sel), get_write_ptr(C::cb_ido), bm);
@@ -655,6 +677,20 @@ void kernel_main() {
         if (ridx % 4 == 0) {
             send_tiles(C::cb_rpo, 0, 1, hub_x, hub_y, C::cb_lg, ridx / 4, s_rp);
             if (!forced && ridx / 4 < 8) {  // even rows of the distributed top-k
+                if (TK_SPLIT && B > 2) {    // the final tile to routers q = 1..3 of this tile (same CB address)
+                    const uint32_t a = get_read_ptr(C::cb_rpo), s_rt = get_semaphore(SEM_RT);
+                    for (uint32_t q = 0; q < 3; q++) {
+                        const uint32_t qx = get_arg_val<uint32_t>(NPA + 2 * q),
+                                       qy = get_arg_val<uint32_t>(NPA + 2 * q + 1);
+                        noc_async_write(a, get_noc_addr(qx, qy, a), 4096);
+                    }
+                    noc_async_write_barrier();
+                    for (uint32_t q = 0; q < 3; q++) {
+                        const uint32_t qx = get_arg_val<uint32_t>(NPA + 2 * q),
+                                       qy = get_arg_val<uint32_t>(NPA + 2 * q + 1);
+                        noc_semaphore_inc(get_noc_addr(qx, qy, s_rt), 1);
+                    }
+                }
                 moe::topk_tile_send(
                     get_read_ptr(C::cb_rpo),
                     ridx / 4,
@@ -664,10 +700,29 @@ void kernel_main() {
                     hub_x,
                     hub_y,
                     raddr(NCT("off_tk")),
-                    s_tk);
+                    s_tk,
+                    TK_STEP);
             }
         } else {
             send_tiles(C::cb_rpo, 0, 1, peer[0], peer[1], C::cb_rq, ridx % 4 - 1, s_rq);
+            if (TK_SPLIT && !forced && ridx / 4 < 8) {
+                const uint32_t q = ridx % 4;
+                noc_async_atomic_barrier();
+                if (2 * q < B) {
+                    wait_sem(get_semaphore(SEM_RT), 1);
+                }
+                moe::topk_tile_send(
+                    get_write_ptr(C::cb_rpo),
+                    ridx / 4,
+                    2 * q,
+                    B,
+                    get_write_ptr(C::cb_tks),
+                    hub_x,
+                    hub_y,
+                    raddr(NCT("off_tk")),
+                    s_tk,
+                    TK_STEP);
+            }
         }
         stamp<cb_ts>(20);
     }
@@ -681,7 +736,7 @@ void kernel_main() {
         const uint32_t a_ido = get_write_ptr(C::cb_ido);
         cb_wait_front(C::cb_sel, 1);
         if (!forced) {
-            wait_sem(s_tk, 16);
+            wait_sem(s_tk, TK_SPLIT ? 64 : 16);
             moe::topk_merge_rows(
                 0,
                 B,

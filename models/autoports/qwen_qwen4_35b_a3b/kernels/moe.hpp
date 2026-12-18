@@ -235,7 +235,8 @@ FORCE_INLINE void topk_tile_row(const uint32_t* t, uint32_t n, uint32_t b, volat
         o[8 + i] = ids[i];
     }
 }
-// rows b = b0, b0 + 2, ... < B of logit tile n (at a_t) -> hub cb_tk (address a_tk there), then one increment of sem
+// rows b = b0, b0 + step, ... < B of logit tile n (at a_t) -> hub cb_tk (address a_tk there), then one increment of
+// sem
 FORCE_INLINE void topk_tile_send(
     uint32_t a_t,
     uint32_t n,
@@ -245,11 +246,12 @@ FORCE_INLINE void topk_tile_send(
     uint32_t hx,
     uint32_t hy,
     uint32_t a_tk,
-    uint32_t sem) {
+    uint32_t sem,
+    uint32_t step = 2) {
     invalidate_l1_cache();
     const uint32_t* t = reinterpret_cast<const uint32_t*>(a_t);
     volatile tt_l1_ptr uint32_t* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_scr);
-    for (uint32_t b = b0; b < B; b += 2) {
+    for (uint32_t b = b0; b < B; b += step) {
         topk_tile_row(t, n, b, scr + b * 16);
         noc_async_write(a_scr + b * 64, get_noc_addr(hx, hy, a_tk + (n * 32 + b) * 64), 64);
     }
@@ -266,18 +268,24 @@ FORCE_INLINE void topk_merge_rows(
     volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido);
     uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint32_t b = b0; b < B; b += 2) {
-        uint32_t pos[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        // list heads kept in registers: one L1 load per consumed entry instead of 8 per output (RISC L1 loads are
+        // slow: the merge of 16 rows took ~20 us at B=32)
+        uint32_t pos[8], head[8];
+        for (uint32_t n = 0; n < 8; n++) {
+            pos[n] = 0;
+            head[n] = tk[(n * 32 + b) * 16];
+        }
         for (uint32_t i = 0; i < TOPK; i++) {
             uint32_t best = 0, bk = 0;
             for (uint32_t n = 0; n < 8; n++) {  // equal keys: the lower n (lower ids) wins
-                const uint32_t k = pos[n] < TOPK ? tk[(n * 32 + b) * 16 + pos[n]] : 0;
-                if (k > bk) {
-                    bk = k;
+                if (head[n] > bk) {
+                    bk = head[n];
                     best = n;
                 }
             }
             const uint32_t e = tk[(best * 32 + b) * 16 + 8 + pos[best]];
             pos[best]++;
+            head[best] = pos[best] < TOPK ? tk[(best * 32 + b) * 16 + pos[best]] : 0;
             ido[b * TOPK + i] = e;
             sel[f32_off(b, i)] = unkey(bk);
             bm[e >> 5] |= 1u << (e & 31);
