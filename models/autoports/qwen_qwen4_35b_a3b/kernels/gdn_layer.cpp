@@ -46,7 +46,7 @@ constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_r
                    cb_yi = NCT("cb_yi"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
 // projection
 constexpr uint32_t cb_wp = NCT("cb_wp"), cb_po = NCT("cb_po"), cb_pcs = NCT("cb_pcs"), cb_pcw = NCT("cb_pcw"),
-                   cb_py = NCT("cb_py"), cb_gy = NCT("cb_gy"), cb_pf = NCT("cb_pf");
+                   cb_py = NCT("cb_py"), cb_gy = NCT("cb_gy"), cb_pf = NCT("cb_pf"), cb_wba = NCT("cb_wba");
 // GDN core
 constexpr uint32_t cb_gx = NCT("cb_gx"), cb_cst = NCT("cb_cst"), cb_adt = NCT("cb_adt"), cb_gnw = NCT("cb_gnw"),
                    cb_gsq = NCT("cb_gsq"), cb_rn = NCT("cb_rn"), cb_qk = NCT("cb_qk"), cb_t = NCT("cb_t"),
@@ -64,6 +64,12 @@ constexpr uint32_t NPROJ = 93;  // projection cores 0..92
 constexpr uint32_t NPT = 193;   // projection N tiles (6176 / 32)
 constexpr uint32_t GDN0 = 93;   // first GDN core
 constexpr uint32_t VOCAB = 248320;
+// Projection tiles 0..191 (q k v z) use bfp8 weights (packed blobs). Tile 192 (b|a) keeps bf16 weights: bfp8 W_a
+// moves the decay enough to cost state accuracy (tools/gdn_quant_study.py); it is the 3rd tile of proj-only core 92.
+constexpr uint32_t BA_CORE = 92, NBF8 = 192;
+constexpr uint32_t proj_nw(uint32_t idx) { return idx < NBF8 - 2 * NPROJ ? 3 : 2; }
+constexpr uint32_t proj_nt(uint32_t idx) { return proj_nw(idx) + (idx == BA_CORE ? 1 : 0); }
+constexpr uint32_t proj_n(uint32_t idx, uint32_t i) { return (idx == BA_CORE && i == 2) ? NBF8 : proj_n(idx, i); }
 
 // common args (DM)
 enum : uint32_t {
@@ -94,6 +100,7 @@ enum : uint32_t {
     A_ALLR = 191,  // whole grid rect noc x0 y0 x1 y1, n
     A_TOK = 196,   // EMB: token ids [1, 32] int32 row-major (one 128 B page)
     A_EMB = 197,   // EMB: embedding table [vocab, 2048] bf16 row-major (4 KB pages)
+    A_WBA = 198,   // b|a projection weights [2048, 32] bf16 tiles (64 pages, K-major), per chip
 };
 constexpr bool EMB = NCT("emb") != 0;  // layer 0: hyper state = 4 copies of embed(token), built in L1
 #define CA(i) get_common_arg_val<uint32_t>(i)
@@ -120,7 +127,7 @@ FORCE_INLINE void read_blob(uint32_t base_addr, uint32_t cb, uint32_t slot0, uin
 FORCE_INLINE uint32_t read_conv_inputs(uint32_t idx, uint32_t nt) {
     uint32_t ci = 0;
     for (uint32_t i = 0; i < nt; i++) {
-        const uint32_t n = idx + NPROJ * i;
+        const uint32_t n = proj_n(idx, i);
         if (n < 128) {
             for (uint32_t t = 0; t < 3; t++) {
                 read_pages(CA(A_CS), cb_pcs, ci * 3 + t, t * 128 + n, 1, 1);
@@ -322,7 +329,7 @@ ALWI void conv1(uint32_t xi, uint32_t ci) {
 // projection core: matmul each N tile (-> cb_po, bf16); q/k/v tiles also get conv + silu (-> cb_py, fp32)
 ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
     cb_wait_front(cb_xf, 64);
-    cb_wait_front(cb_wp, nt * 64);
+    cb_wait_front(cb_wp, proj_nw(idx) * 64);
     if (nconv) {
         cb_wait_front(cb_pcs, 3 * nconv);
         cb_wait_front(cb_pcw, 4 * nconv);
@@ -330,11 +337,21 @@ ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
     uint32_t ci = 0;
     for (uint32_t i = 0; i < nt; i++) {
         cb_reserve_back(cb_po, 1);
-        cfg_mm(cb_xf, cb_wp, cb_po);
-        matmul_init(cb_xf, cb_wp);
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < 64; k++) {
-            matmul_tiles(cb_xf, cb_wp, k, i * 64 + k, 0);
+        if (proj_n(idx, i) == NBF8) {
+            cb_wait_front(cb_wba, 64);
+            cfg_mm(cb_xf, cb_wba, cb_po);
+            matmul_init(cb_xf, cb_wba);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < 64; k++) {
+                matmul_tiles(cb_xf, cb_wba, k, k, 0);
+            }
+        } else {
+            cfg_mm(cb_xf, cb_wp, cb_po);
+            matmul_init(cb_xf, cb_wp);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < 64; k++) {
+                matmul_tiles(cb_xf, cb_wp, k, i * 64 + k, 0);
+            }
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -345,7 +362,7 @@ ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
         tile_regs_release();
         cb_push_back(cb_po, 1);
         cb_push_back(cb_pf, 1);
-        if (idx + NPROJ * i < 128) {
+        if (proj_n(idx, i) < 128) {
             cb_wait_front(cb_pf, i + 1);
             conv1(i, ci++);
         }
@@ -411,7 +428,7 @@ void kernel_main() {
             p[192 + i] = get_write_ptr(i);
         }
     }
-    const uint32_t nt = Role::proj ? (idx < NPT - 2 * NPROJ ? 3 : 2) : 0;
+    const uint32_t nt = Role::proj ? proj_nt(idx) : 0;
     uint32_t nconv = 0;
     if constexpr (Role::hc) {
         const uint32_t j = idx;
@@ -442,8 +459,8 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_WR)), 1);
         wait_sem(get_semaphore(SEM_GO), 1);
         MixPoll mp;
-        cb_reserve_back(cb_wp, nt * 64);
-        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), nt * 64);
+        cb_reserve_back(cb_wp, proj_nw(idx) * 64);
+        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), proj_nw(idx) * 64);
         cb_reserve_back(cb_wo, 64);
         read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(7), 64);
         while (!mp.done()) {
@@ -462,8 +479,12 @@ void kernel_main() {
         wait_sem(get_semaphore(SEM_GO), 1);
     }
     if constexpr (Role::proj && !Role::hc) {
-        cb_reserve_back(cb_wp, nt * 64);
-        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), nt * 64);
+        cb_reserve_back(cb_wp, proj_nw(idx) * 64);
+        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), proj_nw(idx) * 64);
+        if (idx == BA_CORE) {
+            cb_reserve_back(cb_wba, 64);
+            read_pages(CA(A_WBA), cb_wba, 0, 0, 64, 1);
+        }
         cb_reserve_back(cb_pcs, 9);
         cb_reserve_back(cb_pcw, 12);
         nconv = read_conv_inputs(idx, nt);
@@ -494,7 +515,10 @@ void kernel_main() {
             cb_push_back(cb_wo, 64);
         }
         if constexpr (Role::proj) {
-            cb_push_back(cb_wp, nt * 64);
+            cb_push_back(cb_wp, proj_nw(idx) * 64);
+            if (idx == BA_CORE) {
+                cb_push_back(cb_wba, 64);
+            }
             cb_push_back(cb_pcs, 3 * nconv);
             cb_push_back(cb_pcw, 4 * nconv);
         }
@@ -637,11 +661,11 @@ void kernel_main() {
         stamp<cb_ts>(2);
     }
     if constexpr (Role::proj) {
-        const uint32_t nt = idx < NPT - 2 * NPROJ ? 3 : 2;
+        const uint32_t nt = proj_nt(idx);
         const uint32_t gx_off = NCT("off_gx");
         uint32_t ci = 0;
         for (uint32_t i = 0; i < nt; i++) {
-            const uint32_t n = idx + NPROJ * i;
+            const uint32_t n = proj_n(idx, i);
             uint32_t src, dst0, tsz;
             if (n < 128) {
                 cb_wait_front(cb_py, ci + 1);
@@ -770,10 +794,10 @@ void kernel_main() {
         hc::hc_up_gate<cb_h, cb_wu, cb_g, cb_xn, cb_bin>();
     }
     if constexpr (Role::proj) {
-        const uint32_t nt = idx < NPT - 2 * NPROJ ? 3 : 2;
+        const uint32_t nt = proj_nt(idx);
         uint32_t nconv = 0;
         for (uint32_t i = 0; i < nt; i++) {
-            nconv += (idx + NPROJ * i < 128) ? 1 : 0;
+            nconv += (proj_n(idx, i) < 128) ? 1 : 0;
         }
         proj(idx, nt, nconv);
     }

@@ -71,7 +71,7 @@ def _packed_host(L, li, md):
     wb = L.raw(pf + "in_proj_b.weight").float()
     wa = L.raw(pf + "in_proj_a.weight").float()
     wout = L.raw(pf + "out_proj.weight").float()
-    wps, wos = [], []
+    wps, wos, wbas = [], [], []
     for ch in range(2):
         qi = torch.arange(1024 * ch, 1024 * ch + 1024)
         idx = torch.cat([qi, 2048 + qi, 4096 + torch.arange(2048 * ch, 2048 * ch + 2048)])
@@ -81,7 +81,7 @@ def _packed_host(L, li, md):
         tp = tiles_of(wch.T.contiguous())  # [64, 193]
         pb = []
         for p in PROJ:
-            ns = [p + 93 * i for i in range(3) if p + 93 * i < 193]
+            ns = [p + 93 * i for i in range(3) if p + 93 * i < 192]  # tile 192 (b|a): bf16, separate (wba)
             pb.append(torch.cat([tp[:, n] for n in ns]))
         if ch == 0:
             bk_p = balanced_banks([x.shape[0] for x in pb])
@@ -92,10 +92,14 @@ def _packed_host(L, li, md):
             bk_o = balanced_banks([x.shape[0] for x in ob])
         wo, p_wo = pack_blobs(ob, bk_o)
         wps.append(wp)
+        wbas.append(wch[-32:].T.contiguous())  # [2048, 32]: b (16) | a (16)
         wos.append(wo)
     t = dict(
         hw=ttnn.from_torch(
             hw, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
+        ),
+        wba=ttnn.from_torch(
+            torch.cat(wbas), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0)
         ),
         wp=ttnn.from_torch(
             torch.cat(wps), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0)
@@ -147,6 +151,7 @@ def build(md, L, li, t, B, p0, par=0):
         ("pcw", "bf16", 12, PROJ),
         ("py", "fp32", 3, PROJ),
         ("pf", "fp32", 3, PROJ),
+        ("wba", "bf16", 64, [92]),
         ("gx", "bf16", 17, GDN),
         ("cst", "bf16", 108, GDN),
         ("adt", "fp32", 2, GDN),
@@ -230,6 +235,7 @@ def build(md, L, li, t, B, p0, par=0):
     common += [a0.x, a0.y, a1.x, a1.y, 110]
     emb = t.get("emb_table") is not None
     common += [t["tokens"].buffer_address(), t["emb_table"].buffer_address()] if emb else [0, 0]
+    common += [t["wba"].buffer_address()]
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -326,11 +332,11 @@ def packed_weights(L, li, md):
         hosts, m = _packed_host(L, li, md)
         return None, m
 
-    keys = {k: f"L{li}.gdn_attn.{k}" for k in ("hw", "wp", "wo")}
+    keys = {k: f"L{li}.gdn_attn2.{k}" for k in ("hw", "wp", "wo", "wba")}
     if all(os.path.exists(os.path.join(PACK_CACHE, keys[k] + ".tensorbin")) for k in keys) and os.path.exists(
-        os.path.join(PACK_CACHE, f"L{li}.gdn_attn.meta.pt")
+        os.path.join(PACK_CACHE, f"L{li}.gdn_attn2.meta.pt")
     ):
-        meta = torch.load(os.path.join(PACK_CACHE, f"L{li}.gdn_attn.meta.pt"))
+        meta = torch.load(os.path.join(PACK_CACHE, f"L{li}.gdn_attn2.meta.pt"))
         for k in keys:
             out[k] = ttnn.to_device(
                 ttnn.load_tensor(os.path.join(PACK_CACHE, keys[k] + ".tensorbin")),
@@ -345,7 +351,7 @@ def packed_weights(L, li, md):
         ttnn.dump_tensor(p + ".tmp.tensorbin", hosts[k])
         os.replace(p + ".tmp.tensorbin", p)
         out[k] = ttnn.to_device(hosts[k], md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    torch.save(meta, os.path.join(PACK_CACHE, f"L{li}.gdn_attn.meta.pt"))
+    torch.save(meta, os.path.join(PACK_CACHE, f"L{li}.gdn_attn2.meta.pt"))
     return out, meta
 
 
@@ -399,6 +405,7 @@ class GdnAttnLayer:
             hwu=pw["hw"],
             wp=pw["wp"],
             wo=pw["wo"],
+            wba=pw["wba"],
             cs=cs,
             cw=gw["dec_cw"],
             adt=gw["dec_adt"],
