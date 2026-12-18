@@ -261,7 +261,10 @@ def main():
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+")
-    p.add_argument("--dual", action="store_true", help="split BFP4_B + BFP2_B routed weights on 32-row groups")
+    p.add_argument(
+        "--dual", action="store_true", default=MoE.dual, help="split BFP4_B + BFP2_B routed weights on 32-row groups"
+    )
+    p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(Pipeline.fast_dual)])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--read-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.read_mode])
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
@@ -291,6 +294,7 @@ def main():
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
     p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
+    p.add_argument("--fused-mix", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.fused_mix)])
     p.add_argument("--stage-mix", type=int, nargs="+", choices=range(8), default=[Prompt.stage_mix])
     p.add_argument(
         "--prompt-activation", type=int, nargs="+", choices=(0, 1, 2), default=[int(Pipeline.prompt_activation)]
@@ -317,6 +321,8 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
+    if any(a.fast_dual) and not a.dual:
+        p.error("--fast-dual 1 requires --dual")
     if a.rows is None:
         a.rows = [128] if a.dual else [16, 128]
     if a.dual:
@@ -391,6 +397,8 @@ def main():
                     column_reads,
                     lane_pairing,
                     move_readers,
+                    fast_dual,
+                    fused_mix,
                 ) in product(
                     modes,
                     a.projection_ahead,
@@ -424,7 +432,14 @@ def main():
                     a.column_reads,
                     a.lane_pairing,
                     a.move_readers,
+                    a.fast_dual,
+                    a.fused_mix,
                 ):
+                    Prompt.fused_mix = bool(fused_mix)
+                    print("fused mix", fused_mix, flush=True)
+                    if a.dual:
+                        Pipeline.fast_dual = bool(fast_dual)
+                        print("fast dual", fast_dual, flush=True)
                     Prompt.paired_shared = paired_shared
                     print("paired shared", paired_shared, flush=True)
                     Pipeline.block = block

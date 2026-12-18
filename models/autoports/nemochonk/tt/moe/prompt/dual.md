@@ -73,3 +73,20 @@ checks are still needed before using this mode by default.
 
 Estimated 0.20–0.30 agent hours. Implementation, static checks and CPU
 validation took 0.15 agent hours, excluding queued device validation.
+
+## Source-only format switch
+
+The prompt check accepts `--dual --fast-dual 0 1` for a paired
+comparison. Mode zero retains both format updates and matmul init calls.
+Mode one only refreshes the transposed weights on srcA. Blackhole
+`llk_unpack_reconfig_data_format_srca` obtains the new FIFO page size
+from the CB. Both operands map four full 16×16 faces to the same
+exponent family with no transition to integer data. W1 retains its
+post-activation matmul initialization. W2 only changes the source.
+
+A reduction of 200 cycles per format transition would save at most
+0.171 ms across the busiest lane over 578 groups before overlap.
+The CPU compute mock checked 513 groups and 128 projection panels
+per role in both modes, including accumulation order and activation
+placement. CLI checks covered default, paired and invalid options.
+Estimated 0.05 agent h, actual 0.03 through CPU checks.

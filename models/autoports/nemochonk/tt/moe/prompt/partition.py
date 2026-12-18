@@ -325,5 +325,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         )
         if layer.dual:
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_EXPERT", "1")]
+            if Pipeline.fast_dual:
+                kernels[-1].defines = [*kernels[-1].defines, ("NEMO_FAST_DUAL", "1")]
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 5]]
     return kernels, cbs, sems, [ids, latent, *layer.up, *layer.down, out]

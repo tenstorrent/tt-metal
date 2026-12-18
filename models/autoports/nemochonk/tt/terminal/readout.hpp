@@ -43,6 +43,26 @@ ALWI void rsqrt_scalar(uint32_t idst) {
         VectorMode::R));
 }
 
+#if defined(NEMO_FUSED_MIX) && defined(TRISC_MATH)
+inline void shortcut_face(uint32_t a, uint32_t b, uint32_t c) {
+    // Full fp32 destination, three residuals plus gamma. Keep the
+    // square in tile zero and the normalized numerator in tile one.
+    const auto x = sfpi::vFloat(__builtin_bit_cast(float, a));
+    const auto y = sfpi::vFloat(__builtin_bit_cast(float, b));
+    const auto z = sfpi::vFloat(__builtin_bit_cast(float, c));
+#pragma GCC unroll 2
+    for (uint32_t i = 0; i < 8; ++i) {
+        auto l = sfpi::vFloat(sfpi::dst_reg[0]) * x;
+        auto m = sfpi::vFloat(sfpi::dst_reg[32]) * y;
+        auto r = sfpi::vFloat(sfpi::dst_reg[64]) * z;
+        auto v = (l + m) + r;
+        sfpi::dst_reg[32] = v * sfpi::vFloat(sfpi::dst_reg[96]);
+        sfpi::dst_reg[0] = v * v;
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
 // Prompt helpers call once per row, keeping gamma and the scalar for
 // later rows. A router read can use a second set of residual scalars.
 template <uint32_t batch, bool retain, uint32_t base = 0, bool reuse = false, uint32_t offset = 0>
@@ -70,6 +90,18 @@ ALWI void normalize_residual() {
             for (uint32_t j = 0; j < 3; ++j) {
                 copy_tile(cb_res, j * tiles + t, j);
             }
+#ifdef NEMO_FUSED_MIX
+            static_assert(reuse && tiles == 3);
+            copy_tile(cb_gamma, t, 3);
+            binop_with_scalar_tile_init();
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                shortcut_face,
+                0,
+                VectorMode::RC,
+                get_arg_val<uint32_t>(base),
+                get_arg_val<uint32_t>(base + 1),
+                get_arg_val<uint32_t>(base + 2))));
+#else
             binop_with_scalar_tile_init();
             for (uint32_t j = 0; j < 3; ++j) {
                 mul_unary_tile(j, get_arg_val<uint32_t>(base + j));
@@ -88,6 +120,7 @@ ALWI void normalize_residual() {
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 1);
             mul_binary_tile(0, 0, 0);
+#endif
 #endif
             tile_regs_commit();
             tile_regs_wait();

@@ -141,8 +141,14 @@ void kernel_main() {
         // low products contribute before activation or BF16 packing.
         cb_pop_front(1, 128);
         cb_wait_front(2, 96);
+#ifdef NEMO_FAST_DUAL
+        // Transposed matmul routes the weight operand through srcA.
+        // Both streams have four 16x16 faces and BF16 exponent range.
+        reconfig_data_format_srca_skip_int8(2);
+#else
         reconfig_data_format<SrcOrder::Reverse>(x, 2);
         matmul_init(x, 2, 1);
+#endif
         for (uint32_t j = 0; j < cols; ++j) {
             for (uint32_t i = 0; i < k; ++i) {
                 matmul_tiles(x, 2, i, j * k + i, j);
@@ -199,7 +205,13 @@ void kernel_main() {
         }
         tile_regs_release();
         cb_push_back(y, cols);
-#ifdef NEMO_DUAL_EXPERT
+#ifdef NEMO_FAST_DUAL
+        reconfig_data_format_srca_skip_int8(1);
+        if constexpr (k == 24) {
+            // W1 must restore matmul after its SFPU activation.
+            init(x);
+        }
+#elif defined(NEMO_DUAL_EXPERT)
         reconfig_data_format<SrcOrder::Reverse>(x, 1);
         init(x);
 #else
