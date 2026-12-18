@@ -89,7 +89,9 @@ class Harness:
         W = Qwen4Weights(md)
         W.load_all(verbose=False)
         self.W, self.cfg = W, W.cfg
-        nb = 32  # 2048 positions per slot
+        # pages for every position a slot reaches: qsa_pos advances on device every step, also for slots past the
+        # end of the text in a lockstep B > 1 run (start <= 624 + 1478 steps < 3072)
+        nb = 32 if B == 1 else 48
         self.B = B
         self.st = Qwen4State(md, W.cfg, num_blocks=nb * B, max_blocks_per_user=nb)
         for s in range(B):  # slot s: blocks in a slot-specific scrambled order
@@ -183,7 +185,7 @@ class Harness:
         )
         return out
 
-    def run_batch(self, toks, routing, p0s, gl, routes=None):
+    def run_batch(self, toks, routing, p0s, gl, routes=None, steps=None):
         """B slots in lockstep, slot s prefilled to p0s[s], then teacher-forced; KL / top-1 computed per step on the
         host (all 32 logits rows of the LM head). Returns {slot: (kl [T], agree [T], scored [T])}."""
         ttnn = self.ttnn
@@ -199,7 +201,7 @@ class Harness:
         kl = torch.full((B, T), float("nan"))
         agree = torch.zeros(B, T, dtype=torch.bool)
         scored = torch.zeros(B, T, dtype=torch.bool)
-        nsteps = T - 1 - min(p0s)
+        nsteps = T - 1 - min(p0s) if steps is None else min(steps, T - 1 - min(p0s))
         t0 = time.time()
         for i in range(nsteps):
             ps = [min(p0s[s] + i, T - 1) for s in range(B)]  # finished slots keep decoding the last token (unscored)
@@ -216,6 +218,8 @@ class Harness:
             lg = ttnn.to_torch(self.lm.lg, mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=0))
             lg = torch.cat([lg[:B], lg[32 : 32 + B]], dim=1).double()
             live = [s for s in range(B) if p0s[s] + i < T - 1]
+            if not live:
+                continue
             ref = gl[torch.as_tensor([ps[s] for s in live])].double()
             lp, lq = torch.log_softmax(ref, -1), torch.log_softmax(lg[live], -1)
             k = (lp.exp() * (lp - lq)).sum(-1)
@@ -263,7 +267,7 @@ def main():
         if a.B > 1:
             routing, p0 = runs[0]
             p0s = [p0 + s * a.stride for s in range(a.B)]
-            kl, agree, scored = H.run_batch(toks, routing, p0s, gl, routes)
+            kl, agree, scored = H.run_batch(toks, routing, p0s, gl, routes, a.steps)
             per = []
             for s in range(a.B):
                 r = role.clone()
@@ -274,8 +278,10 @@ def main():
                 nout = sum(not b["ok"] for b in per[-1]["bounds"])
                 print(
                     f"[{routing}:B{a.B} slot {s} P={p0s[s]}] headline KL {h['kl_mean']:.4f} p95 {h['kl_p95']:.4f} "
-                    f"top1 {h['top1']:.4f} n={h['n']} | b512p {st['b512p']['kl_mean']:.4f} assistant "
-                    f"{st['assistant']['kl_mean']:.4f}/{100 * st['assistant']['top1']:.1f}% | out of bounds: {nout}",
+                    f"top1 {h['top1']:.4f} n={h['n']} | assistant "
+                    f"{st['assistant']['kl_mean']:.4f}/{100 * st['assistant']['top1']:.1f}% | out of bounds: {nout} | "
+                    "KL per 50 steps "
+                    + " ".join(f"{float(x):.3f}" for x in kl[s][scored[s]].split(50)[:12] for x in [x.mean()]),
                     flush=True,
                 )
             # pooled over slots (every (slot, position) pair once)
