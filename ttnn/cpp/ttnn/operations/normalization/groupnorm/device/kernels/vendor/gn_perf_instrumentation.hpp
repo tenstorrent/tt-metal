@@ -11,7 +11,7 @@
 // without PROFILE_KERNEL), so there is no runtime cost in production builds.
 //
 // Reading the numbers: a zone times whatever is inside its braces, including a helper's internal
-// cb_wait_front / cb_reserve_back - a zone around a helper call is OCCUPANCY (wait + work), not payload.
+// wait_front / reserve_back - a zone around a helper call is OCCUPANCY (wait + work), not payload.
 // Put waits in their own zones before ranking stages, and confirm a dominant stage with a payload ablation.
 // Budget: ~125 zone executions per RISC-V processor per dispatch; exhaustion is SILENT (later zones vanish),
 // so keep zones at block granularity, never per tile.
