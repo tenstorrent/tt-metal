@@ -1,0 +1,75 @@
+{
+  "target": {
+    "name": "qb2",
+    "chips": 4,
+    "mesh": [
+      1,
+      4
+    ],
+    "mesh_device": "P300x2"
+  },
+  "budget_hours": 60.0,
+  "batch_sizes": [
+    1,
+    16
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    1048576
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.4,
+    "batch": 1,
+    "context": 32768
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-short"
+  ],
+  "long_evals": [
+    "gpqa198",
+    "swe100"
+  ],
+  "reference_scores": {
+    "gpqa198": "card",
+    "swe100": "card",
+    "terminal-bench-4.1": [
+      {
+        "score": 32.8,
+        "source": "model card, table \"Artificial Analysis Intelligence Index v5.0.2\": https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/README.md",
+        "setup": "Artificial Analysis run, reasoning effort Max; harness not named in the card"
+      },
+      {
+        "score": 25.8,
+        "source": "model card, table \"Artificial Analysis Coding Agent Index v2.1\": https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/README.md",
+        "setup": "Artificial Analysis run, reasoning effort Max, Mistral Vibe coding-agent harness"
+      }
+    ],
+    "swe-atlas-qna-aa": {
+      "score": 48.4,
+      "source": "model card, table \"Artificial Analysis Coding Agent Index v2.1\": https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/README.md",
+      "setup": "Artificial Analysis run, reasoning effort Max, Mistral Vibe coding-agent harness"
+    }
+  },
+  "started_at": "2026-12-18T02:20:57Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@d1ec68c6b15cb2d3775f3e7facd8c3b7533bbc8e",
+    "tt_metal": "37178622051a06321789c9962d1c4b9b753a8131",
+    "tt_metal_patches": 21,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 11,
+    "vllm": "0.32.0",
+    "tt_metal_base": "46e245aa09508f7ad4a684acc7fee56232a3aabb",
+    "vllm_tt_plugin_checkout": "/home/ttuser/bringup-nemochonk-claude/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "67e1fac9e105412fde938762eb0699c5b14ff0d0"
+  }
+}
