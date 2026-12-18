@@ -241,7 +241,13 @@ def main():
     full = os.environ.get("P4_FULL", "1") == "1"
     batches = [int(b) for b in os.environ.get("P4_B", "1,16").split(",")]
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20)
+    # P4_MODEL_L1=1: open the device as the model is served (worker_l1_size, model_config.WORKER_L1_SIZE)
+    kw = {}
+    if os.environ.get("P4_MODEL_L1") == "1":
+        from models.autoports.google_gemma_4_12b_it.tt.model_config import WORKER_L1_SIZE
+
+        kw = {"worker_l1_size": WORKER_L1_SIZE}
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20, **kw)
     try:
         cfg = Gemma4Config()
         ready = ttnn.create_global_semaphore(mesh, crs([pa.F_CORE]), 0)
