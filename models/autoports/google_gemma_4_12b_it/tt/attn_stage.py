@@ -418,6 +418,24 @@ class AttnStage:
     def cb_bytes(self, cbs):
         return sum(d.total_size for d in cbs)
 
+    def shard_order(self):
+        """Chunk-core index of each shard of the persistent tensors (host readback order), from dbg word 15."""
+        t = ttnn.to_torch(self.dbg).reshape(self.N, DBG_WORDS).to(torch.int64) & 0xFFFFFFFF
+        pos = {xy: i for i, xy in enumerate(self.xy)}
+        return [pos.get(int(v), -1) for v in t[:, 15]]
+
+    def shard(self, tensor, i):
+        """Raw bytes (uint8) of chunk core i's shard of a persistent row-major tensor."""
+        t = ttnn.to_torch(tensor)
+        rows = t.shape[0] // self.N
+        k = self.shard_order().index(i)
+        return t[k * rows : (k + 1) * rows].contiguous().view(torch.uint8).reshape(-1)
+
     def read_dbg(self):
-        t = ttnn.to_torch(self.dbg).reshape(self.N, DBG_WORDS)
-        return t.to(torch.int64) & 0xFFFFFFFF
+        t = ttnn.to_torch(self.dbg).reshape(self.N, DBG_WORDS).to(torch.int64) & 0xFFFFFFFF
+        order = self.shard_order()
+        out = torch.zeros_like(t)
+        for k, i in enumerate(order):
+            if i >= 0:
+                out[i] = t[k]
+        return out

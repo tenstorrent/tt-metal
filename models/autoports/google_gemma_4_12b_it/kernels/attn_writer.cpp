@@ -31,6 +31,9 @@ void kernel_main() {
     const uint32_t dbg = get_arg_val<uint32_t>(RA_DBG);
     const uint32_t nrect = get_arg_val<uint32_t>(RA_NRECT);
     stamp(dbg, DBG_W_START);
+    if (dbg) {
+        reinterpret_cast<volatile uint32_t*>(dbg)[15] = myxy;
+    }
 
     cb_reserve_back(CB_WSCR, 1);
     const uint32_t scr = get_write_ptr(CB_WSCR);

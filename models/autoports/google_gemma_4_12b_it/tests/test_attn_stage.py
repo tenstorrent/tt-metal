@@ -163,6 +163,44 @@ class Harness:
         return out
 
 
+def bfp8_decode(u8):
+    """One bfp8_b 32x32 tile (1088 bytes) -> [32, 32] float."""
+    u8 = u8.to(torch.int64)
+    e = u8[:64].reshape(4, 16, 1)
+    m = u8[64:1088].reshape(4, 16, 16)
+    v = (m & 0x7F).double() * torch.pow(2.0, (e - 127 - 6).double())
+    v = torch.where((m & 0x80) != 0, -v, v).float()
+    t = torch.zeros(32, 32)
+    t[:16, :16], t[:16, 16:], t[16:, :16], t[16:, 16:] = v[0], v[1], v[2], v[3]
+    return t
+
+
+def dump(H, full, raw, qf, new_k, new_v, rows):
+    st = H.st
+    q, k, v, red = st.roles(full)
+    hd = st.geom(full)["hd"]
+    hin = st.shard(st.h_in, q[0])[:1024].view(torch.bfloat16).float()
+    log("dump h_in q0 tile0 maxdiff", (unface(hin) - raw["q"][:, :32].bfloat16().float()).abs().max().item())
+    qr = st.shard(st.q_rows, q[0]).view(torch.bfloat16).float().reshape(32, 512)
+    for b in rows[:2]:
+        log(
+            f"dump q_rows b={b}",
+            qr[b, :6].tolist(),
+            "exp",
+            qf[b][0, :6].tolist(),
+            "maxdiff",
+            (qr[b, :hd] - qf[b][0]).abs().max().item(),
+        )
+    kv = st.shard(st.kvp, k[0])
+    kt = bfp8_decode(kv[:1088])
+    vv = st.shard(st.kvp, v[0])
+    vt = bfp8_decode(vv[16 * 1088 : 17 * 1088])
+    for b in rows[:2]:
+        log(f"dump K b={b}", kt[b, :6].tolist(), "exp", new_k[b][0, :6].tolist())
+        log(f"dump V b={b}", vt[b, :6].tolist(), "exp", new_v[b][0, :6].tolist())
+    log("dump K raw exps", kv[:16].tolist(), "mant", kv[64:80].tolist())
+
+
 def make_cache(nblocks, kvh, bs, hd):
     return torch.zeros(nblocks, kvh, bs, hd)
 
@@ -263,6 +301,8 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     pos_dev = ttnn.from_torch(torch.tensor(pos + [-1] * 16, dtype=torch.int32), dtype=ttnn.int32, **kw)
     lat, times, cd, sent = H.run(full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, iters=iters)
     out, _ = H.attn_tiles(16 * hd // 32)
+    if os.environ.get("ATTN_DUMP"):
+        dump(H, full, raw, qf, new_k, new_v, sorted(hist_k))
     res = dict(lat_us=round(lat, 1), host_ms=round(min(times) * 1e3, 2), phases=H.phases(cd, sent))
     if not check:
         return res
