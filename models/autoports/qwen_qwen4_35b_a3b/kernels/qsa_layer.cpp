@@ -95,13 +95,14 @@ enum : uint32_t {
     A_DBGS,
     A_DBGT,
     A_DBGSW,
-    A_HCR = 27,   // HC rect noc x0 y0 x1 y1, n (cores 0..65)
-    A_XFR = 32,   // XF rect (cores 0..65)
-    A_HUB = 37,   // hub noc x y
-    A_ATR = 39,   // attention rect (cores 66..109, includes the hub)
-    A_ALLR = 44,  // whole grid rect
-    A_CT = 49,    // 109 x (x | y << 16): noc coordinates of cores 0..108
-    A_END = 158,
+    A_HCR = 27,    // HC rect noc x0 y0 x1 y1, n (cores 0..65)
+    A_XFR = 32,    // XF rect (cores 0..65)
+    A_HUB = 37,    // hub noc x y
+    A_ATR = 39,    // attention rect (cores 66..109, includes the hub)
+    A_ALLR = 44,   // whole grid rect
+    A_CT = 49,     // 109 x (x | y << 16): noc coordinates of cores 0..108
+    A_DBGA = 158,  // debug: L1 dump of attention-core CBs (0 = off)
+    A_END = 159,
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 #if defined(DM)
@@ -648,6 +649,40 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
 #if defined(COMPILE_FOR_BRISC)
 // attention core, BRISC: scores -> keys, radix select (core side + leader side), V chunks, max exchange, partials,
 // leader output rows to the hub
+// debug: attention-core CB contents after the step (4 KB slot per tile; order must match DUMP in the test)
+FORCE_INLINE void att_dump(uint32_t a) {
+    if (!CA(A_DBGA)) {
+        return;
+    }
+    const InterleavedAddrGen<true> g{.bank_base_address = CA(A_DBGA), .page_size = 4096};
+    uint32_t i = a * 208;
+    auto put = [&](uint32_t off, uint32_t n, uint32_t bytes) {
+        for (uint32_t t = 0; t < n; t++) {
+            noc_async_write(base() + off + t * bytes, g.get_noc_addr(i++), bytes);
+        }
+    };
+    put(NCT("off_gq"), 28, 4096);
+    put(NCT("off_q"), 8, 4096);
+    put(NCT("off_iq"), 4, 4096);
+    put(NCT("off_k"), 24, 2048);
+    put(NCT("off_v"), 24, 2048);
+    put(NCT("off_b"), 3, 2048);
+    put(NCT("off_cs"), 8, 4096);
+    put(NCT("off_ctl"), 2, 2048);
+    put(NCT("off_m"), 2, 4096);
+    put(NCT("off_l"), 2, 4096);
+    put(NCT("off_o"), 16, 4096);
+    put(NCT("off_mloc"), 1, 4096);
+    put(NCT("off_M"), 1, 4096);
+    put(NCT("off_ob"), 9, 2048);
+    put(NCT("off_out"), 8, 2048);
+    put(NCT("off_anw"), 24, 2048);
+    put(NCT("off_sc"), 4, 4096);
+    put(NCT("off_c"), 32, 2048);
+    put(NCT("off_kn"), 8, 2048);
+    noc_async_write_barrier();
+}
+
 FORCE_INLINE void att_brisc(uint32_t idx) {
     const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
     const uint32_t pl1 = DMA("pos") + 128;
@@ -901,6 +936,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         noc_async_atomic_barrier();
         stamp<cb_ts>(25);
     }
+    att_dump(c.a);
 }
 #endif
 

@@ -85,6 +85,94 @@ class QW:
         self.iqn, self.ikn = r("indexer.q_layernorm.weight"), r("indexer.k_layernorm.weight")
 
 
+DBG = int(os.environ.get("DBG", "0"))
+# attention-core dump layout (kernel att_dump): (name, tiles, fp32?)
+DUMP = [
+    ("gq", 28, 1),
+    ("q", 8, 1),
+    ("iq", 4, 1),
+    ("k", 24, 0),
+    ("v", 24, 0),
+    ("b", 3, 0),
+    ("cs", 8, 1),
+    ("ctl", 2, 0),
+    ("m", 2, 1),
+    ("l", 2, 1),
+    ("o", 16, 1),
+    ("mloc", 1, 1),
+    ("M", 1, 1),
+    ("ob", 9, 0),
+    ("out", 8, 0),
+    ("anw", 24, 0),
+    ("sc", 4, 1),
+    ("c", 32, 0),
+    ("kn", 8, 0),
+]
+DUMP_N = sum(n for _, n, _ in DUMP)
+assert DUMP_N == 208
+
+
+def untile(raw, fp32):
+    """one dumped tile slot (1024 fp32 words) -> [32, 32] float."""
+    if fp32:
+        v = raw.view(4, 16, 16)
+    else:
+        v = raw.view(torch.int32)[:512]
+        lo = (v & 0xFFFF).to(torch.int32) << 16
+        hi = v & ~0xFFFF
+        v = torch.stack([lo, hi], -1).flatten().view(torch.float32).view(4, 16, 16)
+    out = torch.zeros(32, 32)
+    for f in range(4):
+        out[(f // 2) * 16 : (f // 2) * 16 + 16, (f % 2) * 16 : (f % 2) * 16 + 16] = v[f]
+    return out
+
+
+def dump_core(d):
+    """d: [DUMP_N, 1024] -> {name: [n, 32, 32]}"""
+    r, i = {}, 0
+    for name, n, f in DUMP:
+        r[name] = torch.stack([untile(d[i + k], f) for k in range(n)])
+        i += n
+    return r
+
+
+def rows_of(tiles, nrow):
+    """[n, 32, 32] tiles -> [nrow, n*32] (row r of each tile, tiles side by side)"""
+    return torch.cat([tiles[k, :nrow] for k in range(tiles.shape[0])], 1)
+
+
+def debug_dump(D, gold, B, G, pos):
+    for c in range(2):
+        for u in range(min(B, 2)):
+            gi = gold["inter"][u]
+            lead = u * G + G - 1
+            dl = dump_core(D[c, lead])
+            p = int(pos[u])
+            tail = u * G + (p // 64) % G
+            print(f"--- chip {c} user {u}: leader core {lead}, tail core {tail}")
+            print(f"  q raw   pcc {pcc(rows_of(dl['gq'][0:8], 8), gi['q_raw'][c]):.6f}")
+            print(f"  iq raw  pcc {pcc(rows_of(dl['gq'][8:12], 4), gi['iq_raw']):.6f}")
+            print(
+                f"  q normed/roped pcc {pcc(rows_of(dl['q'], 8), gi['qn'][c]):.6f}  "
+                f"dev {rows_of(dl['q'], 8)[0, :4].tolist()} ref {gi['qn'][c][0, :4].tolist()}"
+            )
+            print(f"  iq normed/roped pcc {pcc(rows_of(dl['iq'], 4), gi['iqn']):.6f}")
+            ng = 12 + (8 if lead == tail else 0)
+            print(f"  gate pcc {pcc(rows_of(dl['gq'][ng:ng + 8], 8), gi['gate'][c]):.6f}")
+            print(f"  out pcc {pcc(rows_of(dl['out'], 8).reshape(-1), gold['o'][c][u]):.6f}")
+            print(
+                f"  cs diag cos {[dl['cs'][0][e, e].item() for e in range(3)]} sin {[dl['cs'][1][e, e].item() for e in range(3)]}"
+            )
+            dt = dump_core(D[c, tail])
+            kn, vn = gold["kv"][u][c]
+            print(f"  tail: k new pcc {pcc(rows_of(dt['kn'], 1), kn):.6f}  ctl0 {dt['ctl'][0][0, :8].tolist()}")
+            ms = torch.stack([dump_core(D[c, u * G + j])["mloc"][0][:8, 0] for j in range(G)])
+            Ms = dl["M"][0][:8, 0]
+            print(f"  m per core (head0) {ms[:6, 0].tolist()} ... M {Ms[:4].tolist()}")
+            lsum = torch.stack([dump_core(D[c, u * G + j])["ob"][8][:8, 0] for j in range(G)]).sum(0)
+            print(f"  sum of rescaled l (head 0..3) {lsum[:4].tolist()}")
+
+
 def make_context(W, Lc, seed=1):
     """Synthetic context of Lc tokens: per chip K (normed+roped) / V, raw indexer keys, compressed keys (bf16)."""
     g = torch.Generator().manual_seed(seed)
@@ -129,7 +217,7 @@ def golden(L, li, W, h, B, pos, ctx):
     xa, inj = hc_mix(L, li, h)
     y = torch.zeros(32, 2048)
     o_ch = [torch.zeros(32, 2048), torch.zeros(32, 2048)]
-    sel, scores, kn_new, comp_new = {}, {}, {}, {}
+    sel, scores, kn_new, comp_new, inter = {}, {}, {}, {}, {}
     for u in range(B):
         p = int(pos[u])
         x = xa[u : u + 1]
@@ -165,6 +253,10 @@ def golden(L, li, W, h, B, pos, ctx):
             v = x @ W.wv[256 * c : 256 * c + 256].T
             if c == 0:
                 kn_new[u] = [None, None]
+                inter[u] = dict(iq_raw=iqk[0, :512].view(4, 128), iqn=iq / math.sqrt(128), q_raw=[], qn=[], gate=[])
+            inter[u]["q_raw"].append(qg[:, :256])
+            inter[u]["qn"].append(q / 16.0)
+            inter[u]["gate"].append(gate)
             kn_new[u][c] = (k[0], v[0])
             Kc = torch.cat([K[c, :p].float(), k], 0)
             Vc = torch.cat([V[c, :p].float(), v], 0)
@@ -175,7 +267,7 @@ def golden(L, li, W, h, B, pos, ctx):
             o_ch[c][u] = o
             y[u] += o @ W.wo[:, 2048 * c : 2048 * c + 2048].T
     hn = (h.view(32, 4, 2048) + y[:, None, :] * inj[:, :, None]).reshape(32, 8192)
-    return dict(xa=xa, inj=inj, o=o_ch, y=y, hn=hn, sel=sel, scores=scores, kv=kn_new, comp=comp_new)
+    return dict(xa=xa, inj=inj, o=o_ch, y=y, hn=hn, sel=sel, scores=scores, kv=kn_new, comp=comp_new, inter=inter)
 
 
 def packed_weights(L, li, W, md):
@@ -377,6 +469,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         c = noc(i)
         common.append(c.x | (c.y << 16))
     assert len(common) == 158
+    common.append(t["dbga"].buffer_address() if "dbga" in t else 0)
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -560,6 +653,8 @@ def main():
             dbgt=dev(torch.zeros(32, 16, dtype=torch.int32), md, ttnn.int32, layout=RM),
             dbgsw=nbmax * 4,
         )
+        if DBG:
+            t["dbga"] = dev(torch.zeros(NATT * DUMP_N, 1024), md, ttnn.float32, shard=False, layout=RM)
         rb_cfg = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
@@ -635,7 +730,7 @@ def main():
         # cache writes
         kc = back(t["kc"], md).float().view(2, nblk * 64, 256)
         vcb = back(t["vc"], md).float().view(2, nblk * 64, 256)
-        ccb = back(t["cc"], md).float().view(2, nblk, 32, 128)[:, :, :16].reshape(2, nblk * 16, 128)
+        ccb = back(t["cc"], md).float().view(2, nblk * 16, 128)
         rawb = back(t["raw"], md).float().view(2, 32, 4, 128)
         kerr = verr = cerr = rerr = 0.0
         for u in range(B):
@@ -679,6 +774,8 @@ def main():
         print(f"selection: {nmis} non-tie differences, {nties} near-tie differences (both chips)")
         ok &= nmis == 0
         print("PASS" if ok and same == 0 else "FAIL")
+        if DBG:
+            debug_dump(back(t["dbga"], md).view(2, NATT, DUMP_N, 1024), gold, B, G, pos)
 
         if nrep:
             t0 = time.time()
