@@ -548,8 +548,8 @@ class AttnStage:
             int(os.environ.get("ATTN_RING_SCHED", RING)),
             int(kvdt == ttnn.bfloat16),
             int(O_FP32),
-            int(os.environ.get("ATTN_EAGER", "1") == "1"),
-            int(os.environ.get("ATTN_SNAKE", "1") == "1"),
+            int(os.environ.get("ATTN_EAGER", "0") == "1"),
+            int(os.environ.get("ATTN_SNAKE", "0") == "1"),
             int(os.environ.get("ATTN_DYN", "0") == "1"),
         ]
         src = lambda n: os.path.join(KDIR, n)
