@@ -42,6 +42,43 @@ CASES = {
     "gdn_like": (8, 3072, 60, 60),
     "fused_like": (14, 5600, 64, 120),
     "rows_one_range": (0, 0, 1, 1),
+    "gdn_roles": ("gdn", 3072, 60, 1),
+    "gdn_roles_rect": ("gdn_rect", 3072, 60, 1),
+    "g2_rect_halves": (-2, 0, 1, 1),
+    "fused_rows": (-10, 5600, 60, 1),
+    "half_rows": (-10, 2800, 60, 1),
+}
+
+
+def rects(idx):
+    """Linear core indices -> CoreRangeSet of maximal row runs merged across rows into rectangles."""
+    rows = {}
+    for i in sorted(set(idx)):
+        rows.setdefault(i // 11, []).append(i % 11)
+    runs = []
+    for y, xs in sorted(rows.items()):
+        a = xs[0]
+        for k in range(1, len(xs) + 1):
+            if k == len(xs) or xs[k] != xs[k - 1] + 1:
+                runs.append([a, xs[k - 1], y, y])
+                if k < len(xs):
+                    a = xs[k]
+    out = []
+    for r in runs:
+        if out and out[-1][0] == r[0] and out[-1][1] == r[1] and out[-1][3] == r[2] - 1:
+            out[-1][3] = r[3]
+        else:
+            out.append(r)
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(a, y0), ttnn.CoreCoord(b, y1)) for a, b, y0, y1 in out])
+
+
+GDN_ROLES = {
+    "is_hc": list(range(64)),
+    "is_leader": list(range(0, 64, 8)),
+    "is_hub": [109],
+    "is_proj": list(range(93)),
+    "is_gdn": list(range(93, 109)),
+    "is_red": list(range(99, 108)),
 }
 
 
@@ -56,7 +93,12 @@ def build(md, t_ts, groups, padw, ncb, nrta, salt):
     for i in range(ncb - 1):
         cb.add(f"x{i}", "bf16", 2)
     named = [("cb_ts", 0), ("padw", padw), ("salt", salt)]
-    if groups < 0:  # -n: n groups of whole rows, each one rectangle
+    if groups in ("gdn", "gdn_rect"):
+        mk = rects if groups == "gdn_rect" else (lambda ix: crs([core(i) for i in ix]))
+        if groups == "gdn_rect":
+            cr = rects(range(110))
+        grp_d = [UnifiedCompileTimeCoreDescriptor(k, mk(v), 1, 0) for k, v in GDN_ROLES.items()]
+    elif groups < 0:  # -n: n groups of whole rows, each one rectangle
         groups = -groups
         grp_d = [
             UnifiedCompileTimeCoreDescriptor(
@@ -74,6 +116,7 @@ def build(md, t_ts, groups, padw, ncb, nrta, salt):
         ]
     if groups == 1:
         grp_d = [UnifiedCompileTimeCoreDescriptor("grp", crs(cores[:1]), 0, 0)]
+    named = named + [("grp", 0)] if isinstance(groups, str) else named
     rt = [(c, [i] + [0] * (nrta - 1)) for i, c in enumerate(cores)]
     common = [t_ts.buffer_address(), 0, 0]
     ukd = UnifiedKernelDescriptor(
@@ -121,6 +164,9 @@ def main():
         io = [t_ts, t_ts]
         for name in os.environ.get("CASES", ",".join(CASES)).split(","):
             g, p, c, r = CASES[name]
+            if r > 1:
+                print(f"CASE {name}: skipped (per-core RTA count probe needs a fixed-size arg map)", flush=True)
+                continue
             a = build(md, t_ts, g, p, c, r, 0)
             b = build(md, t_ts, g, p, c, r, 1)
             fa = lambda: ttnn.generic_op(io, a)
@@ -137,7 +183,7 @@ def main():
             same = timed(md, [fa], nrep)
             alt = timed(md, [fa, fb], nrep)
             print(
-                f"CASE {name:10s} groups={g:3d} pad={p*4//1024:2d}KB/RISC cbs={c:2d} rta={r:3d}: same {same:6.2f} us/prog, "
+                f"CASE {name:14s} groups={g!s:>8} pad={p*4//1024:2d}KB/RISC cbs={c:2d} rta={r:3d}: same {same:6.2f} us/prog, "
                 f"alternating {alt:6.2f} us/prog, device span chip0 {spans[0]:.2f} chip1 {spans[1]:.2f} us",
                 flush=True,
             )
