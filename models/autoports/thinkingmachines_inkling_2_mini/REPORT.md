@@ -1,4 +1,4 @@
-Current item: compare precision at 32K with prompt reuse and serial teacher forcing | started 2026-12-18 23:03:36 UTC | next: tune the dominant stage on a full corrected trace | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: bound precision by visit on reasoning and SWE texts | started 2026-12-18 23:04:53 UTC | next: evaluate the short and long errors of the first accurate schedule | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2418,3 +2418,23 @@ At 62e24eef764 (.00375 h on device), all five four-way partial sum cases passed 
 | 47 | 50.478 | 233.625 | 83.121 | 1.387 | -0.123 | 1.382 |
 
 The ordinary half GEMM limit in a4228656915 remains a failure. ce7f0611bd7 passed the separate masked microtest at 6.1 × 10⁻⁸ relative for eight terms and 1.7 × 10⁻⁷ for 32 terms. Expert trials at f7b2cd68287 (.0193 h) matched all tested routes and partial outputs in the optimized probe vs its control. Reusing masks, pairing gate and up, and overlapping producer work brought 2048 rows from 56.17/56.77 ms to 25.40/25.69 ms at visits 0/5. At visit 0 the same sequence improved 128 rows from 11.95 to 5.53 ms. Estimate about 1.46 s reduction per 2048 rows for the full model relative to uncached precision masks. Validate all 32K teacher-forced scores, exact suffix and resume, using these options with local QKV. Estimated .024 h integration and .07 h device. This is an offline precision control.
+
+### Bound how long high precision is needed
+
+The isolation measurement improves to 98.97% after using FP32 through visit 30 in the earlier paired input control at 6849cf90c25 and to 100% in the all-product control at 7c6557bab65. This suggests a direct speed test. Keep whole blocks of six visits in the higher precision arithmetic, then use the faster arithmetic for the rest. Choose the same visits for all rows and prompts, retaining all branches, convolution taps and messages. Do not alter token-dependent routing or the scoring mask. Evaluate 0/18/24/30/36/42/48 as diagnostic endpoints before changing any serving code. At 30 visits the maximum reduction in extra cache storage for 9232 pages is 3.38 GiB. Replacing the final 18 corrected expert projections at 2048 rows with the ordinary path could save roughly 0.37 s per chunk (25.4−4.8 ms per visit). The attention work saved will depend on global positions. Estimate .10 h tooling and .06 h device.
+
+At 52eaec8459c (.0398 h device) the router partials alone left 4641 changed sets and the same single isolated flip at visit 22 position 692. The earliest changed set in the full run was still at visit 9. Retain this as a controlled variable for the local projection comparison. Isolate the decline in late visits by switching physical banks and attention cache together. Each independent cold replay uses real teacher-forced IDs. Require every earlier choice to match the most precise schedule bitwise, and every choice and logit on full restoration. Timings here are eager and exclude the head, for diagnosis only.
+
+| FP32 through first N visits | Changed sets after N | Mean KL | KL p95 | Top-1 % | Prompt top-1 % | Generated top-1 % |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 4641 | 0.1265053 | 0.3982929 | 92.40 | 91.89 | 100.00 |
+| 1 | 4651 | 0.1265081 | 0.3981861 | 92.31 | 91.79 | 100.00 |
+| 3 | 4631 | 0.1323448 | 0.4035296 | 92.40 | 91.89 | 100.00 |
+| 6 | 2992 | 0.0742498 | 0.2022270 | 94.37 | 93.99 | 100.00 |
+| 12 | 2719 | 0.0703215 | 0.1776150 | 95.87 | 95.60 | 100.00 |
+| 18 | 80 | 0.0006567 | 0.0000612 | 99.62 | 99.60 | 100.00 |
+| 24 | 387 | 0.0033618 | 0.0060458 | 99.16 | 99.10 | 100.00 |
+| 30 | 0 | 0.0000048 | 0.0000175 | 100.00 | 100.00 | 100.00 |
+| 36 | 0 | 0.0000048 | 0.0000176 | 100.00 | 100.00 | 100.00 |
+| 42 | 0 | 0.0000048 | 0.0000172 | 100.00 | 100.00 | 100.00 |
+| 48 | 0 | 0.0000049 | 0.0000174 | 100.00 | 100.00 | 100.00 |
