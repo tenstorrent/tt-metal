@@ -87,8 +87,49 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr));
     const uint32_t nu = build_union(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routes), list);
     tr.mark(0x102);
-    nemo_moe::expert_reader<cb_w, 1088, 12, W_RING, U>(bank, w_base, unit_off, stride, list, nu);
+    // expert units -> cb_w ring (2 experts in flight on transaction ids 1/2); counts the cycles spent waiting for
+    // ring room (compute-bound) for the trace
+    constexpr uint32_t TBW = 1088, PKT = 12 * TBW, NPK = BLK / 12, UB = BLK * TBW;
+    uint32_t stall = 0;
+    {
+        const uint64_t bank_noc = get_noc_addr_from_bank_id<true>(bank, w_base);
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+        noc_async_read_one_packet_set_state<true>(bank_noc, PKT, 0);
+        cb_reserve_back(cb_w, BLK);
+        const uint32_t base = get_write_ptr(cb_w);
+        const uint32_t end = base + W_RING * TBW;
+        uint32_t wr = base;
+        for (uint32_t i = 0; i < nu; ++i) {
+            const uint32_t trid = (i & 1) + 1;
+            if (i > 0) {
+                const uint32_t t0 = ncf::wall_clock_lo();
+                cb_reserve_back(cb_w, 2 * BLK);
+                stall += ncf::wall_clock_lo() - t0;
+            }
+            uint32_t src = list[i] * stride + unit_off;
+            noc_async_read_set_trid(trid);
+            uint32_t dst = wr;
+            for (uint32_t p = 0; p < NPK; ++p) {
+                noc_async_read_one_packet_with_state_with_trid((uint32_t)bank_noc, src, dst, trid);
+                src += PKT;
+                dst += PKT;
+            }
+            wr += UB;
+            if (wr >= end) {
+                wr = base;
+            }
+            if (i > 0) {
+                noc_async_read_barrier_with_trid(((i - 1) & 1) + 1);
+                cb_push_back(cb_w, BLK);
+            }
+        }
+        if (nu > 0) {
+            noc_async_read_barrier_with_trid(((nu - 1) & 1) + 1);
+            cb_push_back(cb_w, BLK);
+        }
+    }
     tr.mark(0x103);
+    tr.mark(0x10000000u | (stall >> 4));  // value record: ring-room wait, 16-cycle units
 #elif defined(COMPILE_FOR_BRISC)
     ncf::ArgCursor a{0, false};
     const uint32_t routes = a.next();
@@ -180,12 +221,17 @@ void kernel_main() {
     cb_wait_front(cb_x, RT * K);
     cb_reserve_back(cb_y, RT * K);
     tr.mark(0x301);
+    uint32_t wwait = 0;
     for (uint32_t k = 0; k < nu; ++k) {
         cb_wait_front(cb_ctl, 1);
         const uint32_t mask = read_tile_value(cb_ctl, 0, 0);
         cb_pop_front(cb_ctl, 1);
         cb_wait_front(cb_wt, RT);
-        cb_wait_front(cb_w, BLK);
+        {
+            const uint32_t t0 = ncf::wall_clock_lo();
+            cb_wait_front(cb_w, BLK);
+            wwait += ncf::wall_clock_lo() - t0;
+        }
         // ---- a = act(x W1^T) * w  (per row tile, both units)
         cb_reserve_back(cb_a, U * RT);
         pack_reconfig_data_format(cb_a);
@@ -253,5 +299,6 @@ void kernel_main() {
     }
     cb_push_back(cb_y, RT * K);
     tr.mark(0x302);
+    tr.mark(0x10000000u | (wwait >> 4));  // value record: weight wait, 16-cycle units
 #endif
 }

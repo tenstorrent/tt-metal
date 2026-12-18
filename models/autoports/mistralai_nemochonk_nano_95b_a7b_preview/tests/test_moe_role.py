@@ -217,8 +217,28 @@ def main():
                     if chip == 0:
                         def last(core, risc):
                             v = cores.get((core.x, core.y), {}).get(risc, [])
-                            return [(hex(e), round((t - t0d) / 1350, 1)) for e, t in v]
+                            return [(hex(e), round((t - t0d) / 1350, 1)) if e < 0x10000000 else
+                                    ("val", round((e & 0xFFFFFFF) * 16 / 1350, 1)) for e, t in v]
+                        print("  router0 ncrisc", last(rcores[0], "ncrisc"), "trisc", last(rcores[0], "trisc0"),
+                              flush=True)
                         print("  router0 brisc", last(rcores[0], "brisc"), flush=True)
+                        print(f"  router{B - 1} brisc", last(rcores[-1], "brisc"), flush=True)
+                        # experts: routes arrival, reads end, ring-room stall, compute weight wait, compute end
+                        rows = []
+                        for c in moe.expert_cores:
+                            nc_ = cores.get((c.x, c.y), {})
+                            ev = {e: (t - t0d) / 1350 for e, t in nc_.get("ncrisc", []) if e < 0x10000000}
+                            st = [(e & 0xFFFFFFF) * 16 / 1350 for e, t in nc_.get("ncrisc", []) if e >= 0x10000000]
+                            evt = {e: (t - t0d) / 1350 for e, t in nc_.get("trisc0", []) if e < 0x10000000}
+                            ww = [(e & 0xFFFFFFF) * 16 / 1350 for e, t in nc_.get("trisc0", []) if e >= 0x10000000]
+                            rows.append((ev.get(0x101, -1), ev.get(0x103, -1), st[0] if st else -1,
+                                         ww[0] if ww else -1, evt.get(0x302, -1)))
+                        import statistics as _st
+                        cols = list(zip(*rows))
+                        names = ["routes", "reads end", "ring stall", "w wait", "compute end"]
+                        print("  experts (min/med/max us): " + "; ".join(
+                            f"{nm} {min(v):.1f}/{_st.median(v):.1f}/{max(v):.1f}" for nm, v in zip(names, cols)),
+                              flush=True)
                         print("  expert0 ncrisc", last(moe.expert_cores[0], "ncrisc"), "brisc",
                               last(moe.expert_cores[0], "brisc"), "trisc", last(moe.expert_cores[0], "trisc0"),
                               flush=True)

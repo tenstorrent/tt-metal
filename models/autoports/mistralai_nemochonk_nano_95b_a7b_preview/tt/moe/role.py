@@ -163,6 +163,25 @@ def rect_dests(mesh, cores, addr, sem):
     return out
 
 
+def bbox_cores(cores):
+    xs, ys = [c.x for c in cores], [c.y for c in cores]
+    return [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
+
+
+def bbox_dest(mesh, cores, addr, sem, src):
+    """ONE multicast over the bounding box of `cores` (the landing is a grid tensor and `sem` must be allocated on the
+    whole box), with loopback when the source core `src` lies inside it."""
+    box = bbox_cores(cores)
+    x0, y0 = min(c.x for c in box), min(c.y for c in box)
+    x1, y1 = max(c.x for c in box), max(c.y for c in box)
+    ax, ay = noc_xy(mesh, ttnn.CoreCoord(x0, y0))
+    bx, by = noc_xy(mesh, ttnn.CoreCoord(x1, y1))
+    inside = x0 <= src.x <= x1 and y0 <= src.y <= y1
+    if len(box) == 1:
+        return Dest(0, ax, ay, ax, ay, addr, sem, 1)
+    return Dest(1, ax, ay, bx, by, addr, sem, len(box), 1 if inside else 0)
+
+
 OP_END, OP_WAIT, OP_GWAIT, OP_SEND, OP_DEST, OP_PUSH, OP_WAITCB, OP_CONST = range(8)
 
 
@@ -197,9 +216,10 @@ class MoEDecode:
         self.sem_logits = s_logits = prog.sem(f"{n}.logits", rt_c)
         s_cand = prog.sem(f"{n}.cand", rt_c)
         s_cand_red = prog.sem(f"{n}.cand_red", [red])
-        s_routes = prog.sem(f"{n}.routes", ex)
+        ebox = bbox_cores(ex)  # routes and x reach the experts as one multicast over their bounding box
+        s_routes = prog.sem(f"{n}.routes", ebox)
         self.sem_x = s_x_red = prog.sem(f"{n}.x_red", [red])
-        s_x = prog.sem(f"{n}.x", ex)
+        s_x = prog.sem(f"{n}.x", ebox)
         s_part = prog.sem(f"{n}.part", cc)
         s_acc_local = prog.sem(f"{n}.acc_local", [red])
         s_accout = prog.sem(f"{n}.accout", [red])
@@ -236,7 +256,6 @@ class MoEDecode:
 
         consts = w.consts.buffer_address()
         routes = res.addr("routes")
-        route_dests = rect_dests(mesh, ex, routes, s_routes)
 
         # ---- ROUTER
         def r_ncrisc(chip, core):
@@ -245,11 +264,8 @@ class MoEDecode:
         def r_brisc(chip, core):
             t = self._tok(core)
             rank = chip[1]
-            a = [t, pos_addr, rank * EPC, res.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes,
-                 len(route_dests)]
-            for d in route_dests:
-                a += d.words()
-            return a
+            d = bbox_dest(mesh, ex, routes, s_routes, core)
+            return [t, pos_addr, rank * EPC, res.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 1] + d.words()
 
         prog.add_role(Role(
             f"{n}.router", f"{KDIR}/moe_router_role.cpp",
@@ -306,7 +322,7 @@ class MoEDecode:
         prog.add_role(Role(
             f"{n}.combine", f"{KDIR}/moe_combine_role.cpp",
             {"moe_R": R, "moe_RT": RT, "moe_NW": NW, "moe_cb_part": cb_part, "moe_cb_out": cb_out},
-            [Variant(cc)], unpack_fp32_cbs=(cb_part,),
+            [Variant(cc)], unpack_fp32_cbs=(cb_part,), dst_full_sync=True,
             per_core={"ncrisc": lambda chip, core: [s_part], "brisc": c_brisc}))
 
         # ---- RED
@@ -375,7 +391,7 @@ class MoEDecode:
             if not fwd:
                 if TP > 1:
                     ops += [OP_GWAIT, g["x"], (TP - 1) * n_x]
-                ds = rect_dests(mesh, ex, res.addr("x"), s_x)
+                ds = [bbox_dest(mesh, ex, res.addr("x"), s_x, red)]
                 ops += [OP_DEST, res.addr("x"), 1, RT * 24 * tb16, len(ds)]
                 for d in ds:
                     ops += d.words()
@@ -426,7 +442,7 @@ class MoEDecode:
             {"moe_R": R, "moe_RT": RT, "moe_TP": TP, "moe_S": S, "moe_cb_acc": cb_acc, "moe_cb_stats": cb_stats,
              "moe_cb_gamma": cb_gamma, "moe_cb_j": cb_j, "moe_cb_s": cb_s, "moe_cb_sq": cb_sq, "moe_cb_rs": cb_rs,
              "moe_cb_rn": cb_rn, "moe_cb_go": cb_go, "moe_cb_scr": cb_dscr},
-            [Variant([red])], unpack_fp32_cbs=(cb_acc, cb_stats, cb_s, cb_rs, cb_gamma),
+            [Variant([red])], unpack_fp32_cbs=(cb_acc, cb_stats, cb_s, cb_rs, cb_gamma), dst_full_sync=True,
             per_core={"ncrisc": lambda chip, core: red_ops(chip, "ncrisc"),
                       "brisc": lambda chip, core: red_ops(chip, "brisc"),
                       "trisc": lambda chip, core: [chip[1], f32_bits(1.0 / L.LATENT), f32_bits(ckpt.EPS)]},

@@ -43,6 +43,7 @@ void kernel_main() {
     ncf::Tracer tr;
     tr.init(get_named_compile_time_arg_val("trace_addr"));
 #if defined(COMPILE_FOR_NCRISC)
+    tr.mark(0x100);
     ncf::ArgCursor a{0, false};
     const uint32_t s_logit = a.next();
     const uint32_t n_logit = a.next();
@@ -73,6 +74,7 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_logit, cb_bias, cb_p);
     cb_wait_front(cb_bias, LT);
     cb_wait_front(cb_logit, RT * LT);
+    tr.mark(0x301);
     cb_reserve_back(cb_p, LT);
     cb_reserve_back(cb_key, LT);
     for (uint32_t j = 0; j < LT; ++j) {
@@ -93,6 +95,7 @@ void kernel_main() {
     }
     cb_push_back(cb_p, LT);
     cb_push_back(cb_key, LT);
+    tr.mark(0x302);
 #elif defined(COMPILE_FOR_BRISC)
     ncf::ArgCursor a{0, false};
     const uint32_t t = a.next();
@@ -107,6 +110,7 @@ void kernel_main() {
     const uint32_t routes = a.next();      // routes landing (expert cores)
     const uint32_t ndest = a.next();
     const uint32_t r = t % R;
+    tr.mark(0x200);
 
     const uint32_t scr = get_write_ptr(cb_scr);
     volatile tt_l1_ptr uint32_t* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);

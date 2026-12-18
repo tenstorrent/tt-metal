@@ -36,15 +36,21 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_part, cb_part, cb_out);
     cb_wait_front(cb_part, NW * RT * 3);
     cb_reserve_back(cb_out, RT * 3);
+    // full-sync DEST (8 fp32 tiles): accumulator in 0, up to 7 partials per round in 1..7 (few inits)
     for (uint32_t i = 0; i < RT * 3; ++i) {  // i = rt * 3 + j
         tile_regs_acquire();
         copy_init(cb_part);
         copy_tile(cb_part, i, 0);
-        for (uint32_t w = 1; w < NW; ++w) {
+        for (uint32_t w0 = 1; w0 < NW; w0 += 7) {
+            const uint32_t nw = NW - w0 < 7 ? NW - w0 : 7;
             copy_init(cb_part);
-            copy_tile(cb_part, w * RT * 3 + i, 1);
+            for (uint32_t q = 0; q < nw; ++q) {
+                copy_tile(cb_part, (w0 + q) * RT * 3 + i, 1 + q);
+            }
             add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            for (uint32_t q = 0; q < nw; ++q) {
+                add_binary_tile(0, 1 + q, 0);
+            }
         }
         tile_regs_commit();
         tile_regs_wait();

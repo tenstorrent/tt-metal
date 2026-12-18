@@ -188,24 +188,27 @@ void kernel_main() {
     tr.mark(0x301);
     cb_reserve_back(cb_s, NS);
     cb_reserve_back(cb_sq, NS);
+    // full-sync DEST: tile i of the TP sources in 0..TP-1, summed into 0; round(s^2) in 7
     for (uint32_t i = 0; i < NS; ++i) {
         tile_regs_acquire();
         copy_init(cb_acc);
-        copy_tile(cb_acc, i, 0);
-        for (uint32_t q = 1; q < TP; ++q) {
-            copy_init(cb_acc);
-            copy_tile(cb_acc, q * NS + i, 1);
+        for (uint32_t q = 0; q < TP; ++q) {
+            copy_tile(cb_acc, q * NS + i, q);
+        }
+        if constexpr (TP > 1) {
             add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            for (uint32_t q = 1; q < TP; ++q) {
+                add_binary_tile(0, q, 0);
+            }
         }
         MATH(moe_sfpu::init());
-        MATH(moe_sfpu::sq_round_tile(0, 1));
+        MATH(moe_sfpu::sq_round_tile(0, 7));
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_s);
         pack_tile<true>(0, cb_s, i);
         pack_reconfig_data_format(cb_sq);
-        pack_tile<true>(1, cb_sq, i);
+        pack_tile<true>(7, cb_sq, i);
         tile_regs_release();
     }
     cb_push_back(cb_s, NS);
@@ -239,12 +242,14 @@ void kernel_main() {
     for (uint32_t rt = 0; rt < RT; ++rt) {
         tile_regs_acquire();
         copy_init(cb_stats);
-        copy_tile(cb_stats, rt, 0);
-        for (uint32_t q = 1; q < TP; ++q) {
-            copy_init(cb_stats);
-            copy_tile(cb_stats, q * RT + rt, 1);
+        for (uint32_t q = 0; q < TP; ++q) {
+            copy_tile(cb_stats, q * RT + rt, q);
+        }
+        if constexpr (TP > 1) {
             add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            for (uint32_t q = 1; q < TP; ++q) {
+                add_binary_tile(0, q, 0);
+            }
         }
         MATH(ncf_sfpu::rms_init());
         MATH(ncf_sfpu::rms(inv_n, eps));
@@ -259,20 +264,27 @@ void kernel_main() {
     cb_wait_front(cb_s, NS);
     cb_reserve_back(cb_rn, NS);
     pack_reconfig_data_format(cb_rn);
+    // 3 tiles per pass (full-sync DEST): s in 0..2, rs in 3, gamma in 4..6 -> rn in 0..2
     for (uint32_t rt = 0; rt < RT; ++rt) {
-        for (uint32_t j = 0; j < S; ++j) {
+        for (uint32_t j0 = 0; j0 < S; j0 += 3) {
             tile_regs_acquire();
             copy_init(cb_s);
-            copy_tile(cb_s, rt * S + j, 0);
+            for (uint32_t q = 0; q < 3; ++q) {
+                copy_tile(cb_s, rt * S + j0 + q, q);
+            }
             copy_init(cb_rs);
-            copy_tile(cb_rs, rt, 1);
+            copy_tile(cb_rs, rt, 3);
             copy_init(cb_gamma);
-            copy_tile(cb_gamma, j, 2);
-            MATH(ncf_sfpu::hub_sfpu_init());
-            MATH(ncf_sfpu::scale2());
+            for (uint32_t q = 0; q < 3; ++q) {
+                copy_tile(cb_gamma, j0 + q, 4 + q);
+            }
+            MATH(moe_sfpu::init());
+            MATH(moe_sfpu::norm3_tile(0));
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile<true>(0, cb_rn, rt * S + j);
+            for (uint32_t q = 0; q < 3; ++q) {
+                pack_tile<true>(q, cb_rn, rt * S + j0 + q);
+            }
             tile_regs_release();
         }
     }
