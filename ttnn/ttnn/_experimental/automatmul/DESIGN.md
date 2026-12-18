@@ -13345,6 +13345,46 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
 - **Race hooks**: PIPE_SWAP=1 (activation reads on NoC0, the pipe consumer on NoC1), PIPE_PLANT=1 (compute.cpp
   AMM_PIPE_PLANT: every weight block popped, so its entry handed back, before the unpacker reads it).
 
+**Native epilogue, untilize_out, large M (GCB4, 2026-12-18; release bar: no ttnn op before or after the program).**
+- **Any ttnn unary activation is fused.** tt-metal's matmul fuses only the KernelActivation set (program_config
+  fused_activation; any other op is TT_THROWn), and ttnn.linear(activation=...) without a core_grid runs *every*
+  activation as a separate ttnn.unary_chain after its matmul (matmul.cpp trailing_activation). GCB3 did the same
+  (unary_chain after the call). Now the pipe programs run it inside compute: the package turns a ttnn.UnaryWithParam
+  automatmul's own epilogue does not implement into the key KEY:UNARY (p0 = UnaryOpType | parameter count << 16, p1 /
+  p2 = the parameters' fp32 bits; Python `_unary_key`); hw::unary_act_defines (device/amm_unary.cpp) takes tt-metal's own
+  SFPU defines for it (unary_op_utils get_defines, id ACTIVATION, idst i_, the output dtype) plus AMM_MATH_ACT;
+  kernels/amm_epi.h (shared with NAT12's main-path work) runs SFPU_OP_INIT_ACTIVATION after the hw startup and after the
+  copy / bcast inits that precede the final tiles, and SFPU_OP_FUNC_ACTIVATION on the math thread over the final Dst
+  tiles before their commit (after the fused bias), as minimal_matmul's fused activation. The activation is applied to
+  the fp32 Dst before rounding (tt-metal applies it to the rounded bf16 output: ours is as accurate or more). Not
+  priced from first principles yet (hw::act_cycles' default; no plan choice depends on it on the pipe path: one program
+  shape). program_config.fused_activation with such an op (tt-metal refuses it) runs the same way.
+- **untilize_out natively.** tt-metal's 1D config takes untilize_out (bf16 / fp32 output, validate_matmul_untilize_out).
+  GCB3 converted after the call (ttnn.to_layout). Now: compute packs the tilized result (epilogue applied) into an L1
+  staging DFB `tl`, then amm_epi::untilize_rows<UB, W> copies each tile row back into Dst UB tiles at a time (UB: the
+  largest divisor of W <= 4) and pack_untilize_dest<UB, W> writes 32 rows of W x 32 datums into `out` (reserve / push W
+  tiles' bytes per tile row), as tt-metal's reblock_and_untilize. Sharded output: `out` is the row-major shard in place.
+  Interleaved output: pipe_in1.cpp AMM_OUT_RM writes one page per row (this worker's W x 32 datums at byte col0 x 32 x
+  datum bytes of the row; rows past the output's pages, tile padding, are not written), DRAM rows posted through the
+  NoC0 MRISC door + amm_ow_fence.h's fence (writes >= 64 B: W x 64 B for bf16), as the tile pages. A batched
+  interleaved output with M % 32 != 0 is refused (its padded tile rows would interleave batches' rows). Priced: the
+  untilize pass (a copy and a pack per tile, a pass per tile row) and one write per row.
+- **Large M (mcast_in0).** Every worker holds all of M x K resident (no multicast, no credits). When that plus the
+  program's other CBs does not fit the L1 the device leaves (cost::cb_room_from_allocator), the activation streams:
+  pipe_in0.cpp STREAM, a two-block in0 ring, every worker reads every block itself in K order (MODE 0: the owners' L1
+  runs; MODE 1: the tile pages from the banks, AMM_RD1-split under the fabric bit), compute pops each block (A_RES 0).
+  R x the activation's bytes are read (priced: the reader's NIU, DRAM: the R workers' reads share the 8 channels).
+  Hook PIPE_STREAM=1 forces it at any size (the tests). gather_in0's ring needs every shard resident (tt-metal's ring
+  holds them in L1 too): refused with the sizes when it does not fit.
+- **A caller that queues a producer layer and then calls an op that refuses hangs the pipes** (Galaxy 292361, 2026-12-18):
+  test_pipe_tp_mix queued a tensor-prefetcher request, then tt-metal's own linear refused its config on the host
+  (out_subblock_w 6 x h 1 > 4 with an fp32 Dst) before enqueueing anything; the DRAM senders waited for credits of a
+  layer no consumer took, and stop_tensor_prefetcher (the session's teardown: "waits for the kernels to exit") never
+  returned. Nothing of automatmul's was in flight (the amm run before it had finished and been checked). tt-metal's
+  consumer behaves the same; a consumer cannot pre-empt the producer (no safe device-side timeout). automatmul's
+  guarantee: every refusal is raised before anything is enqueued, and no refusal where tt-metal accepts. The tests drain a
+  queued layer with the other consumer when one raises (test_automatmul_pipe `_prefetch_and_linear`).
+
 **Validation** (to be filled from the device jobs).
 
 

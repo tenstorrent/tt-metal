@@ -478,6 +478,12 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"bias"}, .accessor_name = "bias",
                                                      .endpoint_type = DFBEndpointType::CONSUMER});
             }
+            if (s.untilize) {  // GCB4: compute produces and consumes the tilized staging DFB (the untilize pass)
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"tl"}, .accessor_name = "tl",
+                                                     .endpoint_type = DFBEndpointType::PRODUCER});
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"tl"}, .accessor_name = "tl",
+                                                     .endpoint_type = DFBEndpointType::CONSUMER});
+            }
             if (spill) {
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"part"}, .accessor_name = "part",
                                                      .endpoint_type = DFBEndpointType::PRODUCER});
