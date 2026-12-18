@@ -286,10 +286,8 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // Fused kernels: used whenever their row-sized rings fit (see fused_fits).
         const uint64_t fused_fixed_bytes = fused_fixed_bytes_for(C, Wt, stream_window);
         const bool fused = fused_fits(C, Wt);
-        // A row whose rings do not fit even with one compute unit per node would take the per-stage kernel
-        // (layernorm_welford.cpp) with its two-block window. That path has no test behind it and did not
-        // complete on the simulator for such rows, so it is rejected until it has one. (Split-row mode was only
-        // chosen when the main plan's rings fit, and its work units all use that plan.)
+        // Rows this wide would take the per-stage kernel (layernorm_welford.cpp), which has no test for them.
+        // Split-row mode was only chosen when the rings of the main plan fit, and its work units all use that plan.
         TT_FATAL(
             fused,
             "Quasar layer_norm: a row of {} tiles is too wide: with this gamma / beta its row-sized rings do not "

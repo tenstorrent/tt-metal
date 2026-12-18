@@ -46,9 +46,8 @@ inline void welfords_exchange_store_var_slot() {
  * @note Leaves rstd = rsqrt(var + eps) in the mean slot of tile 0 and shift = mean * rstd in the mean slot of
  *       tile 1. Tiles 2 and 3 are scratch, whatever C is.
  * @note Call @ref rsqrt_init with the matching approximation mode first.
- * @note Quasar's scoreboard does not cover a Dest reload in the instruction right after a store to the same
- *       slot (tenstorrent/tt-metal#51345): the two parked values are stored so that the one reloaded first
- *       was stored first.
+ * @note On Quasar the scoreboard does not cover a Dest reload in the instruction right after a store to the
+ *       same slot: the two parked values are stored so that the one reloaded first was stored first.
  */
 template <std::uint32_t C, bool ACCURATE_RSQRT>
 inline void welfords_exchange_combine(const std::uint32_t eps_bits) {
