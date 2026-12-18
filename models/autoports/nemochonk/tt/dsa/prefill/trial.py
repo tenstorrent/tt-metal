@@ -99,6 +99,7 @@ def main():
         "handoff_tail",
         "local_pilot",
         "aligned_loaders",
+        "isolated_loaders",
         "key_masks",
         "pipeline_ready",
         "multicast_tiles",

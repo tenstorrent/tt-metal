@@ -164,6 +164,7 @@ def bind(
     balance_tail=False,
     local_pilot=False,
     aligned_loaders=False,
+    isolated_loaders=False,
     key_masks=False,
     pipeline_ready=False,
     multicast_tiles=False,
@@ -241,6 +242,8 @@ def bind(
         assert block_size % 32 == 0 and pt_bytes <= 131200
     if aligned_loaders:
         assert striped_tail
+    if isolated_loaders:
+        assert aligned_loaders and ring_pairs and not (dual_ring or relay_ring or share_short)
     if key_masks:
         assert sample_threshold == 4 and pilot_carry and pilot_tail and blend_and_screen and screen_bands
         assert align_cutoff and global_cutoff and split_index and prefetch_index and lookahead
@@ -324,7 +327,21 @@ def bind(
         if striped_tail:
             # Keep the same physical assignment for the first six
             # sources so their relay and multicast runs are comparable.
-            if loader_column != 10:
+            if isolated_loaders:
+                from ...scan_layout import strips
+
+                rectangles, locations = strips([mapping[x, 0].x for x in range(11)])
+                groups = [[ttnn.CoreCoord(x, y) for x, y in group] for group in rectangles]
+                loaders = [ttnn.CoreCoord(x, y) for x, y in locations]
+                workers = [group[g] for g in range(lanes) for group in groups]
+                destinations = []
+                for j, group in enumerate(groups[:5]):
+                    source = map_worker(loaders[j])
+                    physical = [(c.x, c.y) for c in map(map_worker, group)]
+                    direction = -1 if j % 2 else 1
+                    assert all(direction * (x - source.x) >= 0 and direction * (y - source.y) > 0 for x, y in physical)
+                    destinations.append(_destinations(physical))
+            elif loader_column != 10:
                 loaders = [ttnn.CoreCoord(loader_column, c.y) if c.x == 10 and c.y < 8 else c for c in loaders]
             assert len(loaders) == 12 and len({(c.x, c.y) for c in workers + loaders}) == n + 12
             if relay_ring:

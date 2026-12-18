@@ -109,6 +109,7 @@ class DSA:
     handoff_tail = False
     local_pilot = False
     aligned_loaders = False
+    isolated_loaders = False
     key_masks = False
     pipeline_ready = False
     multicast_tiles = False
@@ -302,6 +303,7 @@ class DSA:
                     handoff_tail=self.handoff_tail,
                     local_pilot=self.local_pilot,
                     aligned_loaders=self.aligned_loaders,
+                    isolated_loaders=self.isolated_loaders,
                     key_masks=self.key_masks,
                     pipeline_ready=self.pipeline_ready,
                     multicast_tiles=self.multicast_tiles,
