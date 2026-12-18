@@ -171,6 +171,23 @@ def main():
                     check_h(f"{name}/{n}", chips(o), golden_read(Xg, f, g[n]), T)
                 if w is not None:
                     check_x(name, st.xs, Xg, T)
+                if T > 64 and T <= 128 and reads:  # row invariance: rows 64.. as their own (chunked) call
+                    lo = 64
+                    xs3 = [replicate(mesh, x[lo:].reshape(1, 1, T - lo, D), dtype=ttnn.float32) for x in X]
+                    ut3 = (replicate(mesh, u[lo:].reshape(1, 1, T - lo, D), dtype=ttnn.bfloat16)
+                           if w is not None else None)
+                    st3 = Streams(xs3, backend="fused")
+                    outs3 = st3.write_read(w, ut3, rd) if w is not None else st3.reads(rd)
+                    same = all(torch.equal(chips(o3)[0].reshape(-1, D)[: T - lo], chips(o)[0].reshape(-1, D)[lo:T])
+                               for o, o3 in zip(outs, outs3))
+                    if w is not None:
+                        same = same and all(torch.equal(chips(a)[0].reshape(-1, D)[: T - lo],
+                                                        chips(b_)[0].reshape(-1, D)[lo:T])
+                                            for a, b_ in zip(st3.xs, st.xs))
+                    check(f"{name} chunk", same, f"rows {lo}..{T} computed alone == the same rows of the T={T} call "
+                          "(bitwise; chunked prefill sees the same residual math)")
+                    for t in st3.xs + outs3 + ([ut3] if ut3 is not None else []):
+                        ttnn.deallocate(t)
                 if with_ttnn and T <= 128:  # the op-by-op path on the same inputs, same metrics (reference only)
                     xs2 = [replicate(mesh, x.reshape(1, 1, T, D), dtype=ttnn.float32) for x in X]
                     st2 = Streams(xs2, backend="ttnn")
