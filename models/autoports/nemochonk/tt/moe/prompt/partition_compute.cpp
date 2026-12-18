@@ -30,7 +30,9 @@
 // only in routed matmuls. Gate and latent projections keep HiFi4.
 #ifdef NEMO_EXPERT_PHASES
 static_assert(NEMO_INPUT_GROUPS && !MOE_BLOCK);
-#ifdef TRISC_MATH
+#ifdef NEMO_DUAL_EXPERT
+#include "dual_math.hpp"
+#elif defined(TRISC_MATH)
 constexpr auto expert_fidelity = NEMO_EXPERT_PHASES == 3 ? MathFidelity::HiFi3 : MathFidelity::HiFi2;
 #endif
 #endif
@@ -70,7 +72,9 @@ void kernel_main() {
             matmul_block_init<true>(activation, 1, NEMO_INPUT_GROUPS, 1, 1, k);
         } else {
             matmul_init(activation, 1, NEMO_INPUT_GROUPS);
-#ifdef NEMO_EXPERT_PHASES
+#if defined(NEMO_EXPERT_PHASES) && defined(NEMO_DUAL_EXPERT)
+            dual_math::init<NEMO_EXPERT_PHASES>(activation, 1);
+#elif defined(NEMO_EXPERT_PHASES)
             MATH((llk_math_matmul_init<expert_fidelity, MM_THROTTLE>(activation, 1, NEMO_INPUT_GROUPS)));
 #endif
         }
@@ -124,7 +128,9 @@ void kernel_main() {
                 }
             } else {
                 for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {
-#ifdef NEMO_EXPERT_PHASES
+#if defined(NEMO_EXPERT_PHASES) && defined(NEMO_DUAL_EXPERT)
+                    dual_math::tile<NEMO_EXPERT_PHASES>(x, 1, i, w_offset + i, j);
+#elif defined(NEMO_EXPERT_PHASES)
                     UNPACK((llk_unpack_AB_matmul(x, 1, i, w_offset + i)));
                     MATH((llk_math_matmul<expert_fidelity, MM_THROTTLE>(j)));
 #else
@@ -148,10 +154,17 @@ void kernel_main() {
 #else
         reconfig_data_format<SrcOrder::Reverse>(x, 2);
         matmul_init(x, 2, 1);
+#ifdef NEMO_EXPERT_PHASES
+        dual_math::init<NEMO_EXPERT_PHASES>(x, 2);
+#endif
 #endif
         for (uint32_t j = 0; j < cols; ++j) {
             for (uint32_t i = 0; i < k; ++i) {
+#ifdef NEMO_EXPERT_PHASES
+                dual_math::tile<NEMO_EXPERT_PHASES>(x, 2, i, j * k + i, j);
+#else
                 matmul_tiles(x, 2, i, j * k + i, j);
+#endif
             }
         }
         cb_pop_front(2, 96);

@@ -90,3 +90,44 @@ The CPU compute mock checked 513 groups and 128 projection panels
 per role in both modes, including accumulation order and activation
 placement. CLI checks covered default, paired and invalid options.
 Estimated 0.05 agent h, actual 0.03 through CPU checks.
+
+## Full prompt measurements and reduced phase probes
+
+Job 1797606350 passed the FP32, route and traced replay checks at
+all five sizes. Measured elapsed times below are µs per fused program.
+
+| Layer | 128 | 512 | 1024 | 2048 | 4096 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5 | 2630.027 | 3750.134 | 4552.879 | 7168.867 | 12319.600 |
+| 27 | 1526.414 | 3094.639 | 4295.574 | 7172.095 | 12596.953 |
+
+Actual group counts at 4096 were 1517 and 1542. Final output relative
+error was 0.00234 and 0.00578. The elapsed increase relative to the
+fastest prior 1797602934 schedules averaged 2.21 ms, projecting to
+about 0.49 s per 32768 tokens at 28 MoEs. For layer 27 the planner
+finished in 1.790 ms compared to 1.796, while W1 finished in 11.865 ms
+compared to 9.636.
+
+The matmul consumes weights on SrcA and activations on SrcB. Only the
+upper SrcA portion is significant. Straight HiFi2 uses phases 0 and 1,
+losing the last activation bit. In a CPU product test across all 16 E2M1
+codes and 256 signed normalized BF16 significands, 1792 of 4096 products
+changed. For 128 teacher shortcuts projected to BF16, masking this bit
+changed 49094 and 49107 of 98304 activations at layers 5 and 27. The
+first 1024 outputs of W1 for first-token experts 220 and 289 showed
+relative errors of 0.00408 and 0.00387 in FP32 matrix products.
+
+HiFi3 takes phases 0, 1, 2. The custom two-pass mode uses phases 0 and 2
+by setting the fidelity increment in ADDR_MOD_5 to two. Both preserve
+all 4096 products in that CPU test. The measured busiest lane at layer
+27 has a math floor of 5.26 ms with four passes, 3.95 with three, and
+2.63 with two. Both reduced floors fall below 4.15 ms of weight DRAM.
+The custom mode keeps the ordinary Blackhole non-row matmul resets
+from `llk_math_matmul.h`. The phase changes leave projection, activation
+and packing untouched.
+
+Use `--dual --phases 4 3 2` with the full check above. Four must run
+first to supply the control snapshots. Repeating this comparison with
+`--fast-dual 1` tests the same passes with source-only switching. The
+CPU mocks checked both combinations, each routed matrix and 513 groups
+per role. Estimated 0.07 agent h, actual 0.06 through CPU checks.

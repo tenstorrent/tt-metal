@@ -265,6 +265,14 @@ def main():
         "--dual", action="store_true", default=MoE.dual, help="split BFP4_B + BFP2_B routed weights on 32-row groups"
     )
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(Pipeline.fast_dual)])
+    p.add_argument(
+        "--phases",
+        nargs="+",
+        type=int,
+        choices=(4, 3, 2),
+        default=[4],
+        help="Split expert matmul passes. Start with 4 as control. Two passes use phases 0 and 2.",
+    )
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--read-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.read_mode])
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
@@ -321,6 +329,8 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
+    if a.phases[0] != 4 or (min(a.phases) < 4 and not a.dual):
+        p.error("Use --dual --phases 4 3 2 for paired checks against HiFi4")
     if any(a.fast_dual) and not a.dual:
         p.error("--fast-dual 1 requires --dual")
     if a.rows is None:
@@ -398,6 +408,7 @@ def main():
                     lane_pairing,
                     move_readers,
                     fast_dual,
+                    phases,
                     fused_mix,
                 ) in product(
                     modes,
@@ -433,13 +444,15 @@ def main():
                     a.lane_pairing,
                     a.move_readers,
                     a.fast_dual,
+                    a.phases,
                     a.fused_mix,
                 ):
                     Prompt.fused_mix = bool(fused_mix)
                     print("fused mix", fused_mix, flush=True)
                     if a.dual:
                         Pipeline.fast_dual = bool(fast_dual)
-                        print("fast dual", fast_dual, flush=True)
+                        Pipeline.phases = phases
+                        print("fast dual", fast_dual, "phases", phases, flush=True)
                     Prompt.paired_shared = paired_shared
                     print("paired shared", paired_shared, flush=True)
                     Pipeline.block = block
@@ -532,7 +545,9 @@ def main():
                     else:
                         assert control.keys() == output.keys()
                         for key in control:
-                            assert torch.equal(control[key], output[key]), (i, n, burst, key)
+                            assert torch.equal(control[key], output[key]), (i, n, burst, key, fast_dual, phases)
+                        if a.dual:
+                            print("dual snapshots exact", i, n, fast_dual, phases, flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 

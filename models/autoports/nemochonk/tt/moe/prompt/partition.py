@@ -27,7 +27,7 @@ def dual_weights(workers, projection):
 def parts(layer, rows, ids, latent, out, m, full=None):
     assert m in (16, 32) and (not Pipeline.packed(m) or m == 32)
     if layer.dual:
-        assert m == 32 and Pipeline.phases == 4
+        assert m == 32 and Pipeline.phases in (2, 3, 4)
         assert not (Pipeline.read_mode or Pipeline.column_reads or Pipeline.pairs or Pipeline.block)
         assert full is None or full.projection_ahead == 4
     if Pipeline.w1_lag:
