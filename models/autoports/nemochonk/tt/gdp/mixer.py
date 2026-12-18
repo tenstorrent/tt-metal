@@ -60,6 +60,7 @@ class Sync:
         self.peers = {}
         self.weight_cache = []
         self.direct_groups = 0
+        self.head_ready = False
 
     def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
@@ -234,7 +235,10 @@ class ProjectionPair:
             assert share == 2 and not rotate and not sync.counters
         directed = (self.mode >> 52) & 3 if share else 0
         joint = (self.mode >> 54) & 3 if share else 0
-        if directed or joint:
+        head_ready = sync.head_ready and stop == 1
+        if head_ready:
+            assert len(layout.assignments) == 38 and up_cols == 4 and rows <= 4096
+        if directed or joint or head_ready:
             assert share == 2 and ahead and not self.mode & (1 << 42)
         if share:
             assert self.mode & 524288 and not self.mode & 33554432
@@ -424,6 +428,7 @@ class ProjectionPair:
                 + ([("NEMO_W1_REMOTE", "1")] if cache_xy and name == "block_read" else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + ([("NEMO_DIRECTED_X", "1")] if directed and name == "io" else [])
+                + ([("NEMO_HEAD_READY", "1")] if head_ready and name == "io" else [])
                 + ([("NEMO_JOINT_X", str(joint))] if joint and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
                 + ([("NEMO_AHEAD_X", "1")] if ahead and name in ("io", "ordered") else [])
@@ -729,6 +734,7 @@ class ProjectionPair:
             state = [stage.packed, history, memory]
             local_gate = [] if helpers and len(helpers) == 32 and self.mode & 128 else None
             direct = streaming and bool(self.mode & (1 << 43))
+            sync.head_ready = direct and bool(self.mode & (1 << 56))
             if direct:
                 assert self.mode & 16777216 and self.mode & 262144 and helper_outputs and not self.decode.bfp8
             body = prefill_op.stage(

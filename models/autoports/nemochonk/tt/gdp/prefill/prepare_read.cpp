@@ -74,7 +74,9 @@ void kernel_main() {
 #endif
     Markers stamps;
     for (uint32_t start = first * 8; start < rows; start += groups * 8) {
-#ifdef NEMO_GDP_PANELS
+#ifdef NEMO_HEAD_READY
+        await_head(start / 128);
+#elif defined(NEMO_GDP_PANELS)
         await_panel(9, 1 + start / 64);
 #endif
         // Reader records the first seven slots. The writer records the

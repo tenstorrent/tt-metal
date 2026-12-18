@@ -280,3 +280,16 @@ The standard `serving.spec_sweep` selects these settings automatically.
 Pass `--pack-prefill 4 --no-prefill-4096 --chunk 2048` for the earlier
 four-lane configuration. The 1M profile continues with no packing,
 a 64 MB trace arena and 2,048-token scheduler slices.
+
+Width eight passed the offline check in 1797600373. The serial and
+width-four controls had zero differing logits, cache or state entries
+against width eight on all four groups. The B8 trace used 102,924,288
+of 128,057,344 bytes per chip. Medians below include two trials.
+This option remains outside automatic launch settings.
+
+| Active requests | Four lanes, ms | Eight lanes, ms |
+| --- | ---: | ---: |
+| 8 × 128 | 286.33 | 255.85 |
+| 7 × 128 | 284.79 | 246.64 |
+| 6 × 128 | 267.78 | 246.69 |
+| 6 ragged | 259.00 | 248.47 |

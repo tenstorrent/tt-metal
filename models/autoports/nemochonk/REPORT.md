@@ -1,4 +1,4 @@
-Current item: Reconstruct served tier, prompt unions, and first-token and decode floors | Started 2026-12-18T13:26:47Z | Next: Diagnose dense and sparse projection timings and early shared releases | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Measure T4096 mover and per-head release timing | Started 2026-12-18T13:31:15Z | Next: Profile expansion weight reuse and B1 distributed selection | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -945,3 +945,5 @@ Estimate 0.12 h for a B1 MoE tail alternative. Instead of a second fabric public
 13:27 UTC. Recovered at 13:26:02, ties passed on 1797600362. No earlier jobs resumed after the forced exit. GDP rolling T4096 queued separately following the failed shared schedule. Two-NoC dense input trial (estimate 0.14 h), currently 128.5 ms at 32K vs ~55.9 ms adjusted to 64 active workers. Target 100–112 ms by splitting 24 activation tiles across both processors once weights have loaded. Estimate 0.12 h to join measured HTTP steps, prompt hashes, recorded route unions and the tier calculation on CPU.
 
 13:28 UTC. Rejoined raw timestamps and step counts for all 7 points across the two featured HTTP jobs. All 124 CPU tests including hash and wrong-usage checks passed plus 7 SWE tests. 1797600373 width 8 exact incl ragged, 286.33→255.85 ms at B8 vs width 4. Keep as an option pending direct serving evidence. Neither B16 nor the B8 agent setup with prompt snapshots draws from the B8-only configuration.
+
+13:31 UTC. Served audit complete in 0.08 h, including prompt digest verification in 31487cf86de. In 1797600512 (5d3bcdfbbd) T4096 B16 width 16 with both packing policies reproduced all serial and concurrent IDs. B16 T128 3 repeats averaged 509.85 ms to first token, 22.8838 ms/step in second configuration. 1797600475 local index copies exact but no benefit, 2.643/3.214/4.080/5.398 versus 2.622/3.208/4.082/5.372 at four windows, drop. Per-head GDP release bound and 0.14 h estimate in tt/gdp/notes.md. Test T4096 ~4.338 ms control, aiming to expose 4–7 µs additional early work per 128 tokens.

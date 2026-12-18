@@ -50,12 +50,22 @@ void kernel_main() {
 #ifdef NEMO_DIRECTED_X
     const uint32_t target = get_arg_val<uint32_t>(sync++);
     const uint64_t notify = get_noc_addr(target >> 16, target & 65535, arrival);
+#else
+    const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
+#endif
+#ifdef NEMO_HEAD_READY
+    // Without a global barrier, even the last cached slice must remain
+    // available to the successor. Keep that credit separate from arrivals.
+    const uint32_t retired = get_semaphore(6);
+    auto released = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(retired);
+    const uint64_t ack = get_noc_addr(peer >> 16, peer & 65535, retired);
+    constexpr uint32_t posted = 1;
+#elif defined(NEMO_DIRECTED_X)
     const uint64_t ack = get_noc_addr(peer >> 16, peer & 65535, arrival);
     // An acknowledgment from the successor can arrive before the last
     // predecessor payload. It must not count as a published slice.
     constexpr uint32_t posted = 2;
 #else
-    const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
     [[maybe_unused]] const uint64_t ack = notify;
     constexpr uint32_t posted = 1;
 #endif
@@ -69,7 +79,7 @@ void kernel_main() {
     const auto entry_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_arg_val<uint32_t>(sync)));
 #endif
 #endif
-#if defined(NEMO_ROTATE_W1) || defined(NEMO_AHEAD_X)
+#if defined(NEMO_ROTATE_W1) || (defined(NEMO_AHEAD_X) && !defined(NEMO_HEAD_READY))
     constexpr uint32_t notifications = 4 * posted + 1;  // four X blocks and a final read acknowledgment
 #else
     [[maybe_unused]] constexpr uint32_t notifications = 4;
@@ -182,7 +192,11 @@ void kernel_main() {
                 };
 #ifdef NEMO_NEIGHBOR_X
                 const auto cache_tail = get_write_ptr(18);
-#ifdef NEMO_ROTATE_W1
+#ifdef NEMO_HEAD_READY
+                if (start) {
+                    W1_TIMER(2, noc_semaphore_wait_min(released, start / 128));
+                }
+#elif defined(NEMO_ROTATE_W1)
                 if (start) {
                     noc_semaphore_wait_min(peer_ready, start / 128 * notifications);
                 }
@@ -287,7 +301,12 @@ void kernel_main() {
                             });
                             cb_push_back(cb, 3 * slices);
 #ifdef NEMO_AHEAD_X
-                            if (block < 2 && col + columns_per_slice >= up) {
+#ifdef NEMO_HEAD_READY
+                            const bool release = block >= 6;
+#else
+                            const bool release = block < 2;
+#endif
+                            if (release && col + columns_per_slice >= up) {
                                 noc_semaphore_inc(ack, 1);
                                 noc_async_atomic_barrier();
                             }
@@ -354,7 +373,12 @@ void kernel_main() {
                     cb_push_back(2, 3 * slices);
                 }
 #else
-                if (next < rows && *entry_ready >= required && *peer_ready >= next / 128 * notifications) {
+#ifdef NEMO_HEAD_READY
+                auto reuse_ready = [&]() { return *released >= next / 128; };
+#else
+                auto reuse_ready = [&]() { return *peer_ready >= next / 128 * notifications; };
+#endif
+                if (next < rows && *entry_ready >= required && reuse_ready()) {
                     // The peer has finished all reads of the first slot. Its
                     // owner pops it directly after the final local multiply.
                     W1_TIMER(0, cb_reserve_back(52, 3 * slices));
@@ -550,7 +574,10 @@ void kernel_main() {
 #ifdef NEMO_PANEL_DETAIL
             stamps.mark(80 + panel);
 #endif
-#ifdef NEMO_PAIR_PUBLISH
+#ifdef NEMO_HEAD_READY
+            static_assert(up == 4 && groups == 6 && first == 0 && stop == 1);
+            publish_head(sync, start / 128, page, span < bytes);
+#elif defined(NEMO_PAIR_PUBLISH)
             const uint32_t units = start + 64 < rows ? 2 : 1;
 #ifdef NEMO_ROTATE_W1
             publish_rotating(sync, index, start / 128, units, start + 128 < rows);
