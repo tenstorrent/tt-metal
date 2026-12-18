@@ -38,8 +38,16 @@ from ttml.distributed_checkpointing._index import staging_dir
 from ttml.distributed_checkpointing._layouts import Pad, fused_segments
 from ttml.distributed_checkpointing._state_dict import collect_model
 from ttml.fsdp import _ShardedState
-from ttml.modules import AbstractModuleBase, Buffer, ColumnParallelLinear, LinearLayer, ModuleList, Parameter
-from ttml.modules.lora import LoraColumnParallelLinear, LoraConfig, LoraLinear
+from ttml.modules import (
+    AbstractModuleBase,
+    Buffer,
+    ColumnParallelLinear,
+    LinearLayer,
+    ModuleList,
+    Parameter,
+    RowParallelLinear,
+)
+from ttml.modules.lora import LoraColumnParallelLinear, LoraConfig, LoraLinear, LoraRowParallelLinear
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
 
@@ -290,6 +298,16 @@ class _LoraHeads(AbstractModuleBase):
         self.head = LoraLinear(head, LoraConfig(rank=8))
 
 
+class _LoraOut(AbstractModuleBase):
+    """LoRA on a row-parallel layer whose input columns are fused segments, as MiniMax-M3.1's o_proj under TP."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        base = RowParallelLinear(2 * dim, dim, has_bias=False)
+        base.weight.checkpoint_layout = {"fused": (3, (dim, dim))}
+        self.o_proj = LoraRowParallelLinear(base, LoraConfig(rank=8))
+
+
 def test_lora_declares_the_rows_it_adds_to(tp_mesh, tmp_path, expect_error):
     infos = {lt.key.rsplit("/", 1)[-1]: lt.info for lt in collect_model(_LoraQKV(DIM))}
     segments = (DIM, DIM // 2, DIM // 2)
@@ -309,6 +327,13 @@ def test_lora_declares_the_rows_it_adds_to(tp_mesh, tmp_path, expect_error):
         with expect_error(dcp.LayoutError, message):
             dcp.save(str(tmp_path / "bad"), model=layer)
         assert not (tmp_path / "bad").exists()
+
+
+def test_row_parallel_lora_declares_the_columns_it_reads(tp_mesh):
+    """Under row parallelism lora_A's columns are split like the base weight's, so it reshards like them."""
+    infos = {lt.key.rsplit("/", 1)[-1]: lt.info for lt in collect_model(_LoraOut(DIM))}
+    assert infos["weight"].transform == fused_segments(3, (DIM, DIM), 2)
+    assert infos["lora_A"].transform == fused_segments(3, (DIM, DIM), 2), "lora_A follows the base's per-shard columns"
 
 
 def test_save_refuses_bad_state_before_writing_and_leaks_nothing(tp_mesh, tmp_path, monkeypatch, expect_error):

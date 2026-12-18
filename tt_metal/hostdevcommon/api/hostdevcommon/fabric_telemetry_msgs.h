@@ -122,14 +122,15 @@ struct InterDomainRouterControl {
     uint32_t peer_domain_id;
     uint32_t peer_vc2_receiver_addr;
     uint32_t peer_vc2_receiver_slots;
-    uint32_t peer_max_packet_size_bytes;
+    uint32_t peer_max_packet_size_bytes;  // a peer slot: header and payload (may differ from this router's)
     uint32_t connect_failures;
     uint32_t drained_packets;
     uint32_t connects;
     // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
     // which the host sets when the aux router connects and clears before it disconnects
     uint32_t split_enabled;
-    uint32_t padding0[1];
+    // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
+    uint32_t oversized_drops;
     uint32_t peer_marker;
     uint32_t padding1[3];
     uint32_t marker[4];

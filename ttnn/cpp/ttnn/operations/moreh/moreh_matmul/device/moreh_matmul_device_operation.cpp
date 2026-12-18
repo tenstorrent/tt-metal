@@ -174,6 +174,8 @@ ttnn::operations::moreh::moreh_matmul::MorehMatmulOperation::tensor_return_value
     const std::optional<MemoryConfig>& output_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_matmul::MorehMatmulOperation;
+    operations::check_tensor_on_device(input, "moreh_matmul", "input");
+    operations::check_tensor_on_device(other, "moreh_matmul", "other");
     auto operation_attributes = OperationType::operation_attributes_t{
         transpose_input,
         transpose_other,

@@ -181,7 +181,7 @@ class GemmaAttention(Module):
         self.o_proj = ColParallelLinear(self.num_heads * self.head_dim, self.hidden_size, **o_proj_kwargs)
         # The fused CCL-matmul ops are a ring-write scheme (4x8 FABRIC_1D_RING); on Linear (2x4)
         # they trip a worker-partitioning assert, so gate them on Ring and fall back to explicit CCL.
-        self._tp_ring = ccl_manager.topology == ttnn.Topology.Ring
+        self._tp_ring = ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring
 
         self.input_layernorm = GemmaRMSNorm(config, mesh_device)
         # Gemma-3: post-attn norm applied to attn output before residual add

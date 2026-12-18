@@ -8,6 +8,7 @@ import struct
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import ClassVar
 
 from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
@@ -33,6 +34,7 @@ from .llk_params import (
     MathFidelity,
     MathOperation,
     NarrowTile,
+    PackBlockMethod,
     PackerReluType,
     PackL1AccDst,
     PackReconfig,
@@ -136,12 +138,22 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 @dataclass
 class CONFIGURE_REMAP(TemplateParameter):
-    """Blackhole fast untilize: False selects the skip-remap math init (Dest remap already configured)."""
+    """Blackhole fast untilize / fast tilize: False selects the skip-remap math init (Dest remap already configured)."""
 
     configure_remap: bool = True
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool CONFIGURE_REMAP = {str(self.configure_remap).lower()};"
+
+
+@dataclass
+class REINIT_PER_ROW(TemplateParameter):
+    """Fast tilize: run init, one tile row and uninit inside TILE_LOOP for every row, as pool2d does."""
+
+    reinit_per_row: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool REINIT_PER_ROW = {str(self.reinit_per_row).lower()};"
 
 
 @dataclass
@@ -211,6 +223,47 @@ class SFPU_BCAST_DIM(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr auto BCAST_DIM = ckernel::BroadcastType::{self.sfpu_bcast_dim.value};"
+
+
+class BcastKernel(IntEnum):
+    """The entry points of ``ckernel_sfpu_binary_bcast.h``, in the order of the
+    ``BCAST_KERNEL_*`` constants in ``quasar/sfpu_binary_bcast_quasar_test.cpp``.
+
+    One source of truth for the Python side: :class:`SFPU_BCAST_KERNEL` and the test's
+    ``KERNELS`` table both name members here instead of repeating the bare index. Keep the
+    values in step with that C++ list; its ``static_assert`` only checks the upper bound, so a
+    wrong index runs a different kernel without failing.
+    """
+
+    COL_FULL = 0
+    COL_ROWS_0_15 = 1
+    COL_BAND = 2
+    NORMALIZE_COL = 3
+    NORMALIZE_COL_TWO_TILES = 4
+    RESIDUAL_NORMALIZE_COL = 5
+    NORMALIZE_SCALAR = 6
+
+
+@dataclass
+class SFPU_BCAST_KERNEL(TemplateParameter):
+    """Which entry point of ``ckernel_sfpu_binary_bcast.h`` the Quasar
+    ``sfpu_binary_bcast_quasar_test.cpp`` kernel calls, and the band indices the 4-row
+    column-broadcast form takes. ``kernel`` is a :class:`BcastKernel`; the binop comes from :class:`MATH_OP` as ``SFPU_BINARY_OPERATION``.
+    """
+
+    kernel: BcastKernel = BcastKernel.COL_FULL
+    data_band: int = 0
+    bcast_band: int = 0
+
+    def convert_to_cpp(self) -> str:
+        # int() not the member: an IntEnum renders as its name, not its value, before Python 3.11.
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_KERNEL = {int(self.kernel)};",
+                f"constexpr std::uint32_t SFPU_BCAST_DATA_BAND = {self.data_band};",
+                f"constexpr std::uint32_t SFPU_BCAST_BCAST_BAND = {self.bcast_band};",
+            ]
+        )
 
 
 @dataclass
@@ -705,6 +758,37 @@ class SFPU_SHIFT_AMOUNT(TemplateParameter):
 
 
 @dataclass
+class SFPU_SCAN_CHAIN(TemplateParameter):
+    """cumsum / cumprod chain mode for the unary harness.
+
+    False: every tile starts its own column chain (first = true). True: the tiles of a Dest
+    block form one chain, each continuing the previous Dest tile's last row, so every tile
+    but block tile 0 runs first = false. A macro because sfpu_operations.h, which every
+    unary test includes, defaults it with ``#ifndef``.
+    """
+
+    scan_chain: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_SCAN_CHAIN {int(self.scan_chain)}"
+
+
+@dataclass
+class SFPU_CUMSUM_COMPENSATED(TemplateParameter):
+    """cumsum's CumsumMode for the unary harness.
+
+    False: Default (calculate_cumsum). True: Compensated (calculate_cumsum_compensated), the
+    Kahan sum ttnn.cumsum runs for Float32 input and output. A macro for the same reason as
+    :class:`SFPU_SCAN_CHAIN`.
+    """
+
+    cumsum_compensated: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_CUMSUM_COMPENSATED {int(self.cumsum_compensated)}"
+
+
+@dataclass
 class SFPU_POLYGAMMA_ORDER(TemplateParameter):
     """Order n for polygamma, emitted as the (n, scale) fp32 bit patterns ttnn passes.
 
@@ -1149,14 +1233,17 @@ class BCAST_DEST_REUSE(TemplateParameter):
 
 
 @dataclass
-class REDUCE_BLOCK_CT_DIM(TemplateParameter):
-    """Compile-time block width (in tiles) for the block-based reduce_block_max_row LLKs.
+class REDUCE_BLOCK_CT_DIM(TemplateParameter, RuntimeParameter):
+    """Block width (in tiles) for the block-based reduce_block_max_row LLKs.
+
+    Passed in ``templates`` it is a constexpr (Wormhole/Blackhole); in ``runtimes`` a
+    RuntimeParams field (Quasar, whose LLK takes the width at runtime).
 
     A standalone one-line constant, deliberately *not* routed through the matmul-centric
     ``INPUT_DIMENSIONS`` bundle: this pure block-reduce test has no use for that bundle's
     other fields (``FULL_RT_DIM`` / ``FULL_CT_DIM`` / ``BLOCK_RT_DIM``) or its
-    ``generate_input_dim`` tile-shape validation, and it needs only a plain compile-time
-    block width. The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
+    ``generate_input_dim`` tile-shape validation, and it needs only a plain block width.
+    The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
     preempts a redefinition clash if ``INPUT_DIMENSIONS`` — the sole emitter of
     ``BLOCK_CT_DIM`` — is ever added to this test: the header generator concatenates every
     param's ``convert_to_cpp()`` with no de-dup, so two same-named ``constexpr`` lines would
@@ -1169,6 +1256,9 @@ class REDUCE_BLOCK_CT_DIM(TemplateParameter):
         return (
             f"constexpr std::uint32_t REDUCE_BLOCK_CT_DIM = {self.reduce_block_ct_dim};"
         )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t REDUCE_BLOCK_CT_DIM;", "I"
 
 
 @dataclass
@@ -2614,6 +2704,30 @@ class PACK_RECONFIG(TemplateParameter):
             f"enum class PackReconfig {{ {members} }};\n"
             f"constexpr PackReconfig PACK_RECONFIG = PackReconfig::{self.pack_reconfig.name};"
         )
+
+
+@dataclass
+class PACK_BLOCK_METHOD(TemplateParameter):
+    """Tiny-tile block pack: one _llk_pack_block_contiguous_ call or the per-tile _llk_pack_ baseline."""
+
+    pack_block_method: PackBlockMethod = PackBlockMethod.BlockContiguous
+
+    def convert_to_cpp(self) -> str:
+        members = ", ".join(member.name for member in PackBlockMethod)
+        return (
+            f"enum class PackBlockMethod {{ {members} }};\n"
+            f"constexpr PackBlockMethod PACK_BLOCK_METHOD = PackBlockMethod::{self.pack_block_method.name};"
+        )
+
+
+@dataclass
+class BFP_OUTPUT(TemplateParameter):
+    """The pack output is a block floating point format: picks the BFP path of the block-contiguous pack at compile time, as metal does."""
+
+    bfp_output: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool BFP_OUTPUT = {str(self.bfp_output).lower()};"
 
 
 @dataclass
