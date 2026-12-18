@@ -233,11 +233,11 @@ def bank_rows(md, R, noc):
 class Plan:
     def __init__(self, md, R, W, NBUF, rnoc):
         self.R, self.W, self.NBUF, self.rnoc = R, W, NBUF, rnoc
-        self.dfl = int(os.environ.get("DFL", "2"))
+        self.dfl = int(os.environ.get("DFL", "4"))
         self.gate = int(os.environ.get("GATE", "1"))
         if not os.environ.get("BANKROWS"):
             os.environ["BANKROWS"] = "0:2,4:5"
-        self.kc = int(os.environ.get("KC", "16"))
+        self.kc = int(os.environ.get("KC", "8"))
         nbank = md.dram_grid_size().x
         assert NT % nbank == 0
         self.nbank, self.cpb = nbank, NT // nbank
@@ -383,7 +383,7 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0):
             snd += [n.x, n.y]
         pc[c][9:23] = snd
     for li, (x, y, bank, c0, ncol) in enumerate(plan.lm):
-        rnb = dict(tuple(int(v) for v in kv.split(":")) for kv in filter(None, os.environ.get("RNB", "").split(",")))
+        rnb = dict(tuple(int(v) for v in kv.split(":")) for kv in filter(None, os.environ.get("RNB", "0:1").split(",")))
         pc[(x, y)][4:10] = [bank, c0, ncol, li, 0xFFFFFFFF, rnb.get(bank, plan.rnoc)]
         tr[(x, y)] = [ncol]
     for r, c in enumerate(plan.mergers):
