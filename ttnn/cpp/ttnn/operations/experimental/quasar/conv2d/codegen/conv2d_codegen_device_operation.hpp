@@ -22,6 +22,7 @@ struct Conv2dCodegenDeviceOperation {
     using program_factory_t = std::variant<
         Conv2dCodegenProgramFactory,
         Conv2dCodegenPadgridProgramFactory,
+        Conv2dCodegenPadgridRowPassProgramFactory,
         Conv2dCodegenPlanesProgramFactory,
         Conv2dCodegenNeoChannelsProgramFactory,
         Conv2dCodegenKsplitProgramFactory>;
@@ -31,7 +32,8 @@ struct Conv2dCodegenDeviceOperation {
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
     // The plan (every field the program reads), the compute configuration, the activation and the tensors' specs:
-    // every runtime argument is a function of these, so a cache hit only rebinds the tensors.
+    // every runtime argument is a function of these, so a cache hit only rebinds the tensors (and, for a program
+    // whose kernels tell this launch's words in L1 from an earlier launch's, renews the launch's nonce).
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 

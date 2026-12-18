@@ -186,6 +186,7 @@ void bind_conv2d_route(nb::module_& mod) {
                         }
                         const auto regimes = cg::pad_regimes_of_call(call, plan);
                         result["head_wave"] = regimes.head_wave;
+                        result["row_pass"] = plan.geo.in_untilize;
                     }
                     if (plan.kind == cg::PlanKind::Planes) {
                         const bool head = plan.planes_head();

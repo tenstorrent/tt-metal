@@ -48,15 +48,23 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/pack_untilize.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
+#ifdef CONV2D_PADGRID_ROW_PASS
+#include "api/tensor/local_tensor_accessor.h"
+#ifdef TRISC_PACK
+#include "risc_common.h"
+#endif
+#endif
 #include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/experimental/unpack_wait_stream.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_l1.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_padgrid_stair.hpp"
 
 constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;
@@ -277,18 +285,114 @@ void kernel_main() {
     const uint32_t s_wt = weight.get_consumer_stride_tiles();
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight, dfb::cb_out_tiles);
-    if constexpr (activation == ACT_RELU) {
-        pack_relu_config(ReluConfig::zero());  // the ReLU by the packer: every pack of this kernel is an output tile
-    }
-    // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between two
-    // passes changes it (the bias broadcast runs under it). The row pitch is one stick of the band (C_in_t tiles wide).
-    mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
-#ifdef CONV2D_HAS_BIAS
-    mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
+#ifdef CONV2D_PADGRID_ROW_PASS
+    // --- the row pass: the input came in tile layout (the host's Geometry::in_untilize). Before anything reads the
+    // cluster's shard of it, NEO t untilizes the shard's tile-rows t, t + C, .. IN PLACE, row_pass_section_tiles tiles
+    // a DEST section: the math thread lends the section to the unpacker, which unpacks the tile-rows' tiles straight
+    // into it; the loan's return waits for those writes; the packer then packs each tile-row untilized over the bytes
+    // its tiles came from (a tile-row's tiles and its 32 sticks are the same bytes of the shard). The next section is
+    // unpacked into the other half of DEST under the packs. No dataflow buffer takes part: both descriptors are
+    // programmed on the shard by its address in L1.
+    // Then the NEO says so: its word of the cluster's ready block (the entry behind the band in cb_band's ring, which
+    // the band reader's hart reaches too) takes the launch's nonce. The PACK thread stores it, behind its own sync
+    // and the packer's idle: everything it issued has run, and the packer has written the NEO's last tile-row. (The
+    // block's address comes from the unpack thread, the one of the three that knows cb_band.)
+    // The band readers (conv2d_padgrid_band_reader.cpp) hand nothing of this shard on before the CLUSTER's word holds
+    // the nonce: the first word of the block, which every NEO's pack thread stores once it has seen all four NEOs'
+    // words (bytes 16 to 31) hold it.
+    // The product's set-up below writes configuration, which waits for the unpacks and packs queued here: it comes
+    // behind the passes' table, so that the math and unpack threads work their tables out under the pass. ---
+    {
+        constexpr uint32_t section_tiles = get_arg(args::row_pass_section_tiles);
+        static_assert(C_in_t <= section_tiles, "a tile-row of the input is whole in one DEST section");
+        static_assert(section_tiles <= compute_kernel_lib::DEST_AUTO_LIMIT, "a section is half of DEST at most");
+        static_assert(!DST_ACCUM_MODE, "the pass moves 16-bit tiles through a 16-bit DEST");
+        constexpr uint32_t batch = section_tiles / C_in_t;                   // tile-rows a section
+        const uint32_t shard_tile_rows = get_arg(args::row_pass_tile_rows);  // of this cluster's shard; 0: no shard
+#ifdef TRISC_UNPACK
+        ckernel::mailbox_write(
+            ckernel::ThreadId::PackThreadId,
+            (get_local_dfb_interface(get_operand_id(dfb::cb_band)).tc_slots[0].base_addr << 4) +
+                band_entries * 32 * 32 * sizeof(uint16_t));
 #endif
-    // The packer is set up once too: every pack of the kernel is a tile of cb_out_tiles.
-    pack_reconfig_data_format(dfb::cb_out_tiles);
-    pack_init(dfb::cb_out_tiles);
+        // LLK direct, missing: unpack and pack on an L1 region that is no dataflow buffer (here a tensor's shard).
+        UNPACK((ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            static_cast<uint32_t>(
+                local_mem::detail::AddressAccess::address(LocalTensorAccessor<uint32_t>(tensor::input).local_mem())) >>
+                4,
+            static_cast<uint32_t>(unpack_src_format[get_operand_id(dfb::cb_weight)]))));
+        // LLK direct, missing: an unpack straight to DEST in a kernel whose other unpacks go to SrcA / SrcB (the
+        // compute API lends DEST to the unpacker only where the whole kernel unpacks to DEST).
+        UNPACK((_llk_unpack_dest_init_()));
+        UNPACK((_llk_unpack_unary_operand_to_dest_init_(ckernel::trisc::BFD_ID_UNP0)));
+        // LLK direct, missing: an untilizing pack into the tensor's shard, over the tiles just unpacked (in place).
+        pack_untilize_dest_init<C_in_t, C_in_t>(dfb::cb_out_tiles);
+        PACK((ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            static_cast<uint32_t>(
+                local_mem::detail::AddressAccess::address(LocalTensorAccessor<uint32_t>(tensor::input).local_mem())) >>
+                4,
+            static_cast<uint32_t>(pack_dst_format[get_output_id(dfb::cb_out_tiles)]))));
+        for (uint32_t y0 = neo; y0 < shard_tile_rows; y0 += C * batch) {
+            MATH((llk_math_wait_for_dest_available()));
+            _llk_tile_regs_borrow_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+            for (uint32_t b = 0; b < batch; ++b) {
+                const uint32_t y = y0 + b * C;
+                if (y < shard_tile_rows) {
+                    for (uint32_t c = 0; c < C_in_t; ++c) {
+                        UNPACK((_llk_unpack_unary_operand_to_dest_tile_(y * C_in_t + c, b * C_in_t + c)));
+                    }
+                }
+            }
+            _llk_tile_regs_return_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+            MATH((llk_math_dest_section_done<DST_ACCUM_MODE>()));
+            PACK((llk_packer_wait_for_math_done()));
+            for (uint32_t b = 0; b < batch; ++b) {
+                const uint32_t y = y0 + b * C;
+                if (y < shard_tile_rows) {
+                    // the tile-row's first stick, in rows one tile wide from the shard's start
+                    PACK((_llk_pack_untilize_(b * C_in_t, y * 32 * C_in_t, ckernel::DEFAULT_TENSOR_SHAPE)));
+                }
+            }
+            PACK((llk_pack_dest_section_done<DST_ACCUM_MODE>()));
+        }
+#ifdef TRISC_PACK
+        {
+            conv2d_l1::wait_packed();
+            const uint32_t ready_at = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+            volatile uint32_t* const ready = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(ready_at));
+            const uint32_t nonce = get_arg(args::row_pass_nonce);
+            ready[C + neo] = nonce;
+            // The cluster's word, once every NEO's word holds the nonce (each NEO stores it: the same value). The
+            // other NEOs' pack threads store those words: every load of one follows a fence (conv2d_l1::wait_word).
+            for (uint32_t t = 0; t < C; ++t) {
+                conv2d_l1::wait_word(ready_at + (C + t) * sizeof(uint32_t), nonce);
+            }
+            ready[0] = nonce;
+        }
+#endif
+    }
+#endif
+    auto product_setup = [&]() __attribute__((always_inline)) {
+        if constexpr (activation == ACT_RELU) {
+            pack_relu_config(
+                ReluConfig::zero());  // the ReLU by the packer: every pack of this kernel is an output tile
+        }
+        // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between
+        // two passes changes it (the bias broadcast runs under it). The row pitch is one stick of the band (C_in_t
+        // tiles wide).
+        mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
+#ifdef CONV2D_HAS_BIAS
+        mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
+#endif
+        // The packer is set up once too: every pack of the kernel is a tile of cb_out_tiles.
+        pack_reconfig_data_format(dfb::cb_out_tiles);
+        pack_init(dfb::cb_out_tiles);
+    };
+#ifndef CONV2D_PADGRID_ROW_PASS
+    product_setup();
+#endif
 
     // Padded tile-row p's first padded input stick. Its image is found by steps from the image of the tile-row asked
     // for before it (a NEO's tile-rows follow one another closely), not by a division, which costs a thread more.
@@ -430,6 +534,9 @@ void kernel_main() {
             }
         }
     }
+#endif
+#ifdef CONV2D_PADGRID_ROW_PASS
+    product_setup();
 #endif
 
 #ifndef CONV2D_PADGRID_ROWWAIT

@@ -147,21 +147,24 @@ def height_sharded_l1_over(shards, rows, width, device):
     return _height_shards(shards, -(-rows // shards), width, device)
 
 
-def height_sharded_l1_by(shard_rows, rows, width, device):
-    """The same in shards of `shard_rows` rows, on as many cores as that takes."""
-    return _height_shards(-(-rows // shard_rows), shard_rows, width, device)
+def height_sharded_l1_by(shard_rows, rows, width, device, cores=None):
+    """The same in shards of `shard_rows` rows, on as many cores as that takes, or on `cores` cores, the last of which
+    then hold no rows."""
+    return _height_shards(cores or -(-rows // shard_rows), shard_rows, width, device)
 
 
 def put(x, where, device, layout=ttnn.ROW_MAJOR_LAYOUT):
     """The bfloat16 tensor of `x` where a test wants its input: "host" (a host tensor), "DRAM" or "L1"
     (interleaved), "L1/height" (height-sharded in L1 as `height_sharded_l1` sizes it) or "L1/<n>" (height-sharded
-    in L1 over n cores, a row-major tensor of rank 4) or "L1/rows=<r>" (the same in shards of r rows)."""
+    in L1 over n cores, a row-major tensor of rank 4), "L1/rows=<r>" (the same in shards of r rows) or
+    "L1/rows=<r>/<n>" (in shards of r rows on n cores, more than the rows fill)."""
     if where == "host":
         return ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout)
     if where == "L1/height":
         config = height_sharded_l1(tuple(x.shape), layout, device)
     elif where.startswith("L1/rows="):
-        config = height_sharded_l1_by(int(where.split("=")[1]), x.shape[2], x.shape[3], device)
+        shard_rows, *cores = (int(v) for v in where.split("=")[1].split("/"))
+        config = height_sharded_l1_by(shard_rows, x.shape[2], x.shape[3], device, *cores)
     elif where.startswith("L1/"):
         config = height_sharded_l1_over(int(where.split("/")[1]), x.shape[2], x.shape[3], device)
     else:
@@ -272,6 +275,7 @@ def resnet_call(
     n=16,
     *,
     layout=ttnn.ROW_MAJOR_LAYOUT,
+    where="L1/height",
     weight_scale=1.0,
     seed=0,
     **config,
@@ -280,9 +284,10 @@ def resnet_call(
     16): a bfloat16 input `[1, 1, N*H*W, C_in]` height-sharded in L1, bfloat16 weight and bias on the host, the
     model's `Conv2dConfig` (with a ReLU for the convolutions inside a block, without one for a downsample or the
     1x1 that widens a block) and its compute config (LoFi, approximation on, a 16-bit accumulator).
-    `config` overrides fields of the `Conv2dConfig`; `weight_scale` scales the weight's values (the bias stays
-    standard normal). Returns `(arguments, input, weight, bias)`, the last three as torch tensors. The call frees its
-    input (`deallocate_activation`): build it anew for every call."""
+    `layout` and `where` (as `put` takes it) place the input otherwise; `config` overrides fields of the
+    `Conv2dConfig`; `weight_scale` scales the weight's values (the bias stays standard normal). Returns
+    `(arguments, input, weight, bias)`, the last three as torch tensors. The call frees its input
+    (`deallocate_activation`) unless `config` says otherwise: build it anew for every call."""
     x, weight, bias = random_values(n, h, w, c_in, c_out, kernel, weight_scale=weight_scale, seed=seed)
     fields = dict(
         weights_dtype=ttnn.bfloat16,
@@ -296,7 +301,7 @@ def resnet_call(
     fields.update(config)
     arguments = call_arguments(
         device,
-        put(x, "L1/height", device, layout),
+        put(x, where, device, layout),
         weight,
         bias,
         n,
@@ -412,6 +417,15 @@ def _planes(h, w, c_in, c_out, **fields):
 N_GROUPS_WEIGHT_SCALE = 1.0 / 16.0
 
 
+def _model_input(shard_rows, cores=None, **fields):
+    """Where ResNet-50's graph puts the input of a block's convolution at batch 16 once the convolution before it runs
+    on the codegen path: in tile layout, in that convolution's output shards of `shard_rows` rows (on `cores` cores
+    where those are more than the rows fill). With the field of the model's `Conv2dConfig` that differs from the op
+    tests' (no resharding) and `fields`."""
+    where = f"L1/rows={shard_rows}" + (f"/{cores}" if cores else "")
+    return dict(layout=ttnn.TILE_LAYOUT, where=where, reshard_if_not_optimal=False, **fields)
+
+
 # The models' calls: (builder, the design the route's planner gives them).
 CASES = {
     "resnet50_layer2_conv2_full": (
@@ -445,6 +459,17 @@ CASES = {
     "resnet50_layer3_conv1_b16": (_resnet(14, 14, 1024, 256, (1, 1)), "NeoChannels"),
     "resnet50_layer1_conv3_b16": (_resnet(56, 56, 64, 256, (1, 1), activation=None), "NeoChannels"),
     "resnet50_layer2_conv3_b16": (_resnet(28, 28, 128, 512, (1, 1), activation=None), "NeoChannels"),
+    "resnet50_layer3_conv2_b16_model": (_resnet(14, 14, 256, 256, (3, 3), (1, 1), (1, 1), **_model_input(128)), "Pad"),
+    # Layers 1 and 2 with the input in the native op's shards (32 of 49 tile-rows; 31 of 13, the last of them holding
+    # 2), where the model's graph has it: every convolution returns those. Layer 3's (25 of 4) are the native op's too.
+    "resnet50_layer1_conv2_b16_model_32x49": (
+        _resnet(56, 56, 64, 64, (3, 3), (1, 1), (1, 1), **_model_input(1568)),
+        "Pad",
+    ),
+    "resnet50_layer2_conv2_b16_model_31x13": (
+        _resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), **_model_input(416)),
+        "Pad",
+    ),
     "yolov8l_3x3_256_256_80": (_yolo(80, 256, 256, 3), "Planes"),
     "yolov8l_3x3_256_64_80": (_yolo(80, 256, 64, 3), "Planes"),
     "yolov8l_3x3_256_256_40": (_yolo(40, 256, 256, 3), "Planes"),
@@ -489,6 +514,12 @@ GRID_CASES = {
     "resnet50_layer1_conv2_lofi": (_resnet(56, 56, 64, 64, (3, 3), (1, 1), (1, 1), n=1), "Pad"),
     "resnet50_layer2_conv2_lofi": (
         _resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), n=1, act_block_h_override=0),
+        "Pad",
+    ),
+    # PADGRID's row pass on two clusters: the input in tile layout in the native op's two shards of 13 tile-rows (the
+    # second holds 12). A NEO converts three or four of them in place, two a section.
+    "resnet50_layer2_conv2_lofi_tiled": (
+        _resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), n=1, **_model_input(416, act_block_h_override=0)),
         "Pad",
     ),
     "resnet50_layer3_downsample_lofi": (_resnet(28, 28, 512, 1024, (1, 1), (2, 2), activation=None, n=1), "Base"),
@@ -612,6 +643,12 @@ SHAPE_CASES = {
     # STAIR with M groups of eleven tile-rows, the last one of three: passes that cross between two strips of two, and
     # NEOs without a pass in the last group.
     "stair_3x3_32_256_28": (_resnet(28, 28, 32, 256, (3, 3), (1, 1), (1, 1), n=6), "Pad"),
+    # The row pass on a grid that goes on past the shards with rows: the native op's shards of 13 tile-rows on 32
+    # cores, the last of them empty (a cluster with nothing to untilize, an output grid with an empty shard).
+    "row_pass_3x3_128_128_28_b16_32x13": (
+        _resnet(28, 28, 128, 128, (3, 3), (1, 1), (1, 1), **_model_input(416, cores=32)),
+        "Pad",
+    ),
     # The slots of whole rounds, one round a group: with the head-first wave, and with clusters that are not one
     # rectangle of the grid (the wave through the pipe).
     "slots_3x3_32_256_28": (_resnet(28, 28, 32, 256, (3, 3), (1, 1), (1, 1), n=2), "Pad"),
@@ -917,6 +954,8 @@ CACHE_CASES = [
     "neo_channels_one_pass_6_rows",  # the band in place: the ring is the new input's shard, the last cluster's too
     "yolov8l_3x3_512_64_20",
     "yolov8l_1x1_1280_512_40",
+    "resnet50_layer2_conv2_b16_model_31x13",
+    "resnet50_layer3_conv2_b16_model",
 ]
 
 
@@ -937,6 +976,52 @@ def test_cache_hit_binds_the_new_tensors(device, name):
     assert_convolution(name, ttnn.to_torch(out).double().reshape(expected.shape), expected)
     for t in (first, *first_prepared, out, *prepared):
         ttnn.deallocate(t)
+
+
+# PADGRID with the row pass: the 3x3 convolutions of a block in the model's form, and two on other shards (an input
+# in shards that are not the output's; a grid that goes on past the shards with rows).
+ROW_PASS_CASES = [
+    "resnet50_layer3_conv2_b16_model",
+    "resnet50_layer1_conv2_b16_model_32x49",
+    "resnet50_layer2_conv2_b16_model_31x13",
+    "row_pass_3x3_128_128_28_b16_32x13",
+    "resnet50_layer2_conv2_lofi_tiled",  # (the merge gate's)
+]
+
+
+@quasar_only
+@pytest.mark.parametrize("name", ROW_PASS_CASES)
+def test_row_pass_takes_an_input_at_another_address(device, name):
+    """The row pass converts the shards of the input it is called with: a second call on the cached program, with
+    other values and with its input at another address in L1 than the first call's, gives its own convolution. Its
+    clusters pack the output into the native op's shards."""
+    skip_unless_device_of(name)
+    first_arguments, *_ = build(name, device)
+    held = [first_arguments["input_tensor"]]
+    try:
+        route = codegen_route(**query_arguments(first_arguments))
+        assert route["row_pass"], route
+        first_address = first_arguments["input_tensor"].buffer_address()
+        first, _, first_prepared = ttnn.experimental.quasar.conv2d(**first_arguments)
+        held += [first, *first_prepared]
+        entries = device.num_program_cache_entries()
+        # A tensor like the input, allocated first: it takes the place the allocator would give the second input (the
+        # hole the first one left, where L1 holds nothing else), which then lies elsewhere.
+        parked = build(name, device, seed=2)[0]["input_tensor"]
+        held.append(parked)
+        arguments, x, weight, bias = build(name, device, seed=1)
+        held.append(arguments["input_tensor"])
+        assert arguments["input_tensor"].buffer_address() != first_address
+        out, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        held += [out, *prepared]
+        assert device.num_program_cache_entries() == entries
+        expected = expected_of(arguments, x, weight, bias)
+        assert_convolution(name, ttnn.to_torch(out).double().reshape(expected.shape), expected)
+    finally:
+        # (nothing of the two calls stays allocated behind the test, whatever it finds)
+        for t in held:
+            if t.is_allocated():
+                ttnn.deallocate(t)
 
 
 @quasar_only
@@ -1009,6 +1094,7 @@ def test_returned_weights_and_bias_round_trip(device, name):
 # A model passes its own weight and bias on its first forward: float32 on the host, with a `Conv2dConfig` that has
 # them prepared in bfloat16. One case of each design the model's calls take, with its input as the model places it.
 FLOAT32_CASES = [
+    "resnet50_layer2_conv2_b16_model_31x13",  # PADGRID with the row pass
     "resnet50_layer3_conv2_full",  # the base design
 ]
 
@@ -1702,6 +1788,86 @@ EXPECTED_PLANS = {
             (6, 3),
         ],
     },
+    "resnet50_layer3_conv2_b16_model": {
+        "design": "PadPlan",
+        "g_m": 16,
+        "g_n": 2,
+        "rounds_per_group": 1,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 128,
+        "wp": 16,
+        "grid_cores": 32,
+        "group_rows": 7,
+        "stair": True,
+        "stair_len": 7,
+        "stair_passes": 1,
+        "head_wave": True,
+        "row_pass": True,
+    },
+    "resnet50_layer1_conv2_b16_model_32x49": {
+        "design": "PadPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 7,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1568,
+        "wp": 60,
+        "grid_cores": 32,
+        "group_rows": 53,
+        "stair": True,
+        "stair_len": 7,
+        "stair_passes": 4,
+        "head_wave": True,
+        "row_pass": True,
+    },
+    "resnet50_layer2_conv2_b16_model_31x13": {
+        "design": "PadPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 416,
+        "wp": 32,
+        "grid_cores": 32,
+        "group_rows": 14,
+        "stair": True,
+        "stair_len": 7,
+        "stair_passes": 2,
+        "head_wave": True,
+        "row_pass": True,
+    },
+    "row_pass_3x3_128_128_28_b16_32x13": {
+        "design": "PadPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 416,
+        "wp": 32,
+        "grid_cores": 32,
+        "group_rows": 14,
+        "stair": True,
+        "stair_len": 7,
+        "stair_passes": 2,
+        "head_wave": True,
+        "row_pass": True,
+    },
     "yolov8l_3x3_256_256_80": {
         "design": "PlanesPlan",
         "g_m": 8,
@@ -2196,6 +2362,26 @@ EXPECTED_PLANS = {
         "stair_len": 7,
         "stair_passes": 2,
         "head_wave": False,
+    },
+    "resnet50_layer2_conv2_lofi_tiled": {
+        "design": "PadPlan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 416,
+        "wp": 32,
+        "grid_cores": 2,
+        "group_rows": 14,
+        "stair": True,
+        "stair_len": 7,
+        "stair_passes": 2,
+        "head_wave": False,
+        "row_pass": True,
     },
     "stair_3x3_32_96_28": {
         "design": "PadPlan",

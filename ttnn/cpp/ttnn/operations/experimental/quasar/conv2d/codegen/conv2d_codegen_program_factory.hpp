@@ -50,6 +50,21 @@ struct Conv2dCodegenPadgridProgramFactory {
         const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);
 };
 
+// The PadPlan program of a call whose input came in tile layout (Geometry::in_untilize): the same kernels with the row
+// pass in front, in which every cluster's NEOs untilize their own shard of the input in place and say so with the
+// launch's nonce in the cluster's ready block (an entry behind the band in its ring); the band readers ask a shard's
+// cluster before they hand over what they read from it. The nonce is a runtime argument that every launch renews, on a
+// cache hit too: a cached program's ready blocks still hold the words of its last launch.
+struct Conv2dCodegenPadgridRowPassProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const Conv2dCodegenParams& params,
+        const Conv2dCodegenInputs& inputs,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
 // The Metal 2.0 program of a PlanesPlan call (regime PLANES: the input uploaded as tap planes): its
 // kernels, arguments, buffers, semaphores and cores (conv2d_codegen_planes.cpp).
 struct Conv2dCodegenPlanesProgramFactory {
