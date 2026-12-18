@@ -94,13 +94,15 @@ def _sdpa_cfg(mesh, q_rows, L):
                                   exp_approx_mode=False)
 
 
-def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, *, n_valid: int | None = None,
+def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, n_valid: int | None = None, *,
                 reduced: bool = False, max_rows_per_chip: int = 1024):
     """One prefill chunk of one sequence.
 
     h: replicated bf16 TILE [1, 1, T, 3072] (T % 32 == 0), rows = positions start_pos .. start_pos+T-1 (rows past
     n_valid are padding). start_pos % 32 == 0 and a multiple of the cache block size. Writes the chunk's K/V and
-    indexer keys into `caches` at those positions. Returns the per-chip partial [1, 1, T, 3072] (chip c holds its
+    indexer keys of the n_valid real rows into `caches` (K/V rows exactly; the indexer cache is tiled by 32
+    positions, so the rows of the last partial tile past n_valid are written as zeros: positions no token holds yet,
+    which the next decode append overwrites). Returns the per-chip partial [1, 1, T, 3072] (chip c holds its
     own query rows, zeros elsewhere; the caller all-reduces), or with reduced=True the replicated output.
     """
     mesh = h.device()
@@ -120,6 +122,9 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
     kv = ttnn.linear(hp, w["wkv"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,Tp,512]
     kI = ttnn.linear(hp, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
     kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
+    if n_valid < Tp:  # zero the padding rows (the cache gets whole 32-row tiles)
+        kI = ttnn.pad(ttnn.slice(kI, [0, 0, 0, 0], [1, 1, n_valid, G.I_D]), [(0, 0), (0, 0), (0, Tp - n_valid), (0, 0)],
+                      0.0)
     kI8 = ttnn.typecast(kI, ttnn.bfloat8_b)
     kv_rm = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
     C.fill_kv(mesh, caches, kv_rm, pt, start_pos, n_valid)

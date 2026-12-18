@@ -149,3 +149,8 @@ def gather_idx(mesh, cache: MQACache, pt, n_rows: int):
     page_copy(mesh, cache.idx, out, pt, page_bytes=IDX_TILE_BYTES, ppb=cache.block_size // 32 * 4, logical_start=0,
               count=n_rows // 32 * 4, direction=1)
     return out
+
+
+def allocate_mqa_caches(mesh, mqa_blocks, num_kv_blocks: int, block_size: int = 64) -> dict:
+    """{block.idx: MQACache} for the model's MQA blocks; block ids of vLLM's block tables index every one of them."""
+    return {b.idx: allocate(mesh, num_kv_blocks, block_size) for b in mqa_blocks}

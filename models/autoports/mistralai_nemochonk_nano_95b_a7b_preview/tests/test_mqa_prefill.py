@@ -44,18 +44,26 @@ def main():
         caches = C.allocate(mesh, nb, B)
         g = torch.Generator().manual_seed(1)
         perm = torch.randperm(nb, generator=g)
-        cases = [("fresh256", [(0, 256)]), ("fresh2560", [(0, 2560)]), ("chunked1536+1024", [(0, 1536), (1536, 1024)])]
+        cases = [("fresh256", [(0, 256)]), ("fresh2560", [(0, 2560)]), ("chunked1536+1024", [(0, 1536), (1536, 1024)]),
+                 ("padded200", [(0, 200)])]
         for name, chunks in cases:
             total = sum(n for _, n in chunks)
             h_all = G.synthetic_h(W, total, seed=7).bfloat16().float()
             ref_cache = G.Cache()
             pt_row = perm[: (total + B - 1) // B].tolist()
+            before = None
+            if total % 32:  # rows past n_valid must not reach the K/V cache
+                ptt = C.page_table_tensor(mesh, pt_row)
+                before = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, caches, ptt, 256))[0]).float()
             for p0, n in chunks:
-                hd = ttnn.from_torch(h_all[p0:p0 + n].reshape(1, 1, n, 3072), dtype=ttnn.bfloat16,
+                n32 = (n + 31) // 32 * 32
+                hp = torch.zeros(n32, 3072)
+                hp[:n] = h_all[p0:p0 + n]
+                hd = ttnn.from_torch(hp.reshape(1, 1, n32, 3072), dtype=ttnn.bfloat16,
                                      layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
                 t0 = time.time()
-                y = P.mqa_prefill(w, hd, caches, pt_row, p0)
-                yt = chip_sum(y).reshape(n, 3072)
+                y = P.mqa_prefill(w, hd, caches, pt_row, p0, n)
+                yt = chip_sum(y).reshape(n32, 3072)[:n]
                 dt = time.time() - t0
                 yr, Pr = G.mqa_forward(W, h_all[p0:p0 + n], ref_cache, keep=True)
                 p_, r_ = pcc(yt, yr), rel(yt, yr)
@@ -70,6 +78,14 @@ def main():
             pk, pv, pi = pcc(kv[:, :256], ref_cache.K), pcc(kv[:, 256:], ref_cache.V), pcc(kI, ref_cache.kI)
             print(f"RES {name} cache: K pcc={pk:.5f} V pcc={pv:.5f} kI pcc={pi:.5f} kI rel={rel(kI, ref_cache.kI):.4f}",
                   flush=True)
+            if before is not None:
+                after = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, caches, ptt, 256))[0]).float()
+                kept = bool((after[total:] == before[total:]).all())
+                ki_pad = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, caches, ptt, ntile))[0]).float()
+                zpad = float(ki_pad[0, 0, total:].abs().max())
+                print(f"RES {name} padding: kv rows past n_valid untouched={kept}, idx pad rows max={zpad}", flush=True)
+                if not kept or zpad != 0:
+                    fails.append(f"{name} padding")
             if min(pk, pv, pi) < 0.999:
                 fails.append(f"{name} cache {pk} {pv} {pi}")
     finally:
