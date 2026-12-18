@@ -2813,7 +2813,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);
     const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb);
     // a block: Mt x pcn x ibw tile pairs at cyc each (cost2d eff_pair_cycles) + c_blk / handshake + C_NOCW (FITTED, C)
-    const double t_blk = (double(Mt * pcn * ibw) * cyc + cblk + C::C_NOCW +
+    // FIT4 (1D_BLKMAX=1, held): the 2D form's twin (mm2d_compute): the fixed work in the unpack thread's slack
+    const double t_blk = (c2::blk_compute_cycles(dtype, Mt * pcn * ibw, cyc, sh, sw, fid, uint32_t(w_tb), ibw, cfg.dst16,
+                                                 cfg.mmb, cblk + C::C_NOCW, debug::get_or("1D_BLKMAX", "") == "1") +
                           (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     // the last block's partials reload (L1 accumulation, nb >= 2): cost2d reload_cycles, paid once
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;

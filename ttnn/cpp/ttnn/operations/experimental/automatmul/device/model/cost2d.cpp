@@ -319,6 +319,36 @@ double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w
     return std::max(un, mv) + hw::C_MMB_PAIR + call;
 }
 
+// FIT4 (DESIGN.md 2.48, FIT2-2): the unpack thread's cycles per pair (mm_pair_cycles' un: the weight tile's unpack, + 9
+// re-unpacking the activation for one-column subblocks; matmul_block with sw < sh 16 + 9 / sh)
+double unpack_pair_cycles(int64_t sh, int64_t sw, uint32_t w_tb, bool mmb) {
+    const double ua = w_tb >= 2048 ? 17.0 : 16.0;
+    if (sw >= sh) {
+        return ua + (sw == 1 ? 9.0 : 0.0);
+    }
+    return mmb ? 16.0 + 9.0 / double(sh) : ua;
+}
+// HELD (coordinator, 2026-12-18): default off; debug hook 2D_BLKMAX=1 opts in (A / B). It lands jointly with the misses
+// the old constants carried (DESIGN.md section 4 FIT4-1)
+bool blkmax_enabled() { return debug::get_or("2D_BLKMAX", "") == "1"; }
+bool cmo_enabled();
+double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
+                   bool mmb);
+// FIT4: a K block's compute. The per-block fixed work (c_blk: FASTBLK's boundary pops and waits; C_NOCW: the landing NoC
+// writes on the L1 port) is the unpack and pack threads'; the math thread runs its pairs back to back while the unpacker,
+// faster per pair, absorbs it in its slack. So where the math binds the block is max(the math chain, the unpack chain +
+// that work); where the pack binds (CMO) the sum as before. 291308 zones: the block period 12.42 k (P, 384 pairs at
+// 32.33) / 10.85 k (R, 336 at 32.29) = the pairs alone; c_blk + C_NOCW (175-202) not visible
+double blk_compute_cycles(const std::string& dtype, int64_t pairs, double cyc, int64_t sh, int64_t sw, const std::string& fid,
+                          uint32_t w_tb, int64_t kdepth, bool dst16, bool mmb, double fixed, bool on) {
+    const double math = double(pairs) * cyc;
+    if (!on || (cmo_enabled() && pack_sub_cycles(sh * sw, dst16) >
+                                                   double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, mmb))) {
+        return math + fixed;
+    }
+    return std::max(math, double(pairs) * unpack_pair_cycles(sh, sw, w_tb, mmb) + fixed);
+}
+
 // 1x1 subblocks: the 1x4 pair cost + the measured in-place extra of a 1x1 over a 1x4 subblock per (dtype, fid)
 // (Measured: MEAS_cp s2 MB-1a), with the per-block cost moved out of that difference over MB-1a's 32 x kdepth pairs
 // (register: the normalisation, [D]). Other shapes: mm_pair_cycles.
@@ -1788,7 +1818,8 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // (multicore) + transpose_a's pass, SUMMED: one compute pipeline per core does them in turn (DESIGN §2.32)
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
     b.cyc = cyc;
-    p.blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+    p.blk_cyc = blk_compute_cycles(dtype, pcm * pcn * ibw, cyc, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb,
+                                   c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0), blkmax_enabled()) +
                 (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
     p.tra_cyc = cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0;
     b.nsub = n_subblocks(cfg);
@@ -3950,7 +3981,8 @@ struct LbGrid {
         c.rem = cfg.rem;
         LbSub s{sh, sw, int64_t(cfg.rem), ibw, 0, 0, 0, 0, 0};
         s.cyc = cfg_pair_cycles(dtype, c, *fid, w_tb, ibw);
-        s.blk_cyc = double(pcm * pcn * ibw) * s.cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+        s.blk_cyc = blk_compute_cycles(dtype, pcm * pcn * ibw, s.cyc, sh, sw, *fid, w_tb, ibw, g.dst16, g.mmb,
+                                       c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0), blkmax_enabled()) +
                     (g.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
         s.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, g.dst16) : 0.0;
         const int64_t nsub = n_subblocks(c);
@@ -4477,11 +4509,12 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     b.din = io.din;
     const int64_t nb_lo = Kt / ibw_max;
     b.nb_lo = nb_lo;
-    const double nocw = cores > 1 ? C::C_NOCW : 0.0;
+    const double nocw = blkmax_enabled() ? 0.0 : (cores > 1 ? C::C_NOCW : 0.0);  // (FIT4: may hide in the unpack's slack)
+    const double fbm = blkmax_enabled() ? 0.0 : cblk_fb_min();
     const double tra = kw.tra ? tra_pass_cycles(double(pcm)) : 0.0;
     const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16) : 0.0;
-    b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (cblk_fb_min() + nocw + tra) + rl);
-    b.blk = double(pcm * pcn) * cyc + cblk_fb_min() + nocw + tra;
+    b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (fbm + nocw + tra) + rl);
+    b.blk = double(pcm * pcn) * cyc + fbm + nocw + tra;
     b.atb = double(kw.atb);
     b.L0 = io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
     b.cap0 = in0_cap_bclk(nby, G.tr);

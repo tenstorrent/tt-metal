@@ -11515,6 +11515,21 @@ ibw 8). d1 154.57 / 154.20 / 170.91, d2 157.00 / 158.14 / 174.90, d3 153.99 / 15
 / +0.08 % (a tie; the a and b arms differ by 2-5 us with the sustained clock, 1.03 -> 1.01 GHz new, 0.89 -> 0.86 old),
 0.90 of tt on every die. Kept.
 
+**FIT4 piece 2 (2026-12-18): a K block's compute is max(the math chain, the unpack chain + the per-block fixed work) where
+the math binds: HELD (debug hooks 2D_BLKMAX=1 / 1D_BLKMAX=1, default off; bit-identical to the head with both off).**
+Evidence (291308 zones, QB2 d0 at 1.35 GHz, dt_dn_bf8_bf8_m1024 in place): the K-block period is the pairs at the pair
+cost alone: P (pcm 4 pcn 6 1 x 3) 384 x 32.33 = 12416 cycles against 12.42 k measured, R (pcm 3 pcn 7 1 x 4 + rem 3)
+336 x 32.29 = 10848 against 10.85 k; the price adds c_blk + C_NOCW (202 / 175 cycles) and R's C_REM_SWITCH (60 x 3). R2D5's
+QB2 decomposition agrees (about 50 a block, pair 32.3). Mechanism (the kernel's threads, K): the fixed work per block
+(FASTBLK's pops and waits, the landing NoC writes on the L1 port) is the unpack and pack threads'; at HiFi2 bf8 the
+unpacker takes 16 cycles a pair against MVMUL's 32, so it absorbs that work in its slack and the math runs its pairs back
+to back. blk_compute_cycles: max(pairs x cyc, pairs x unpack_pair_cycles + fixed) where the math binds, the sum where
+the pack binds (CMO). With 2D_BLKMAX=1 the dt_dn m1024 pair orders right on both platforms (QB2 P 111.35 < R 111.58;
+Galaxy R 128.35 < P 139.56). Not landed alone: with both hooks 41 of 332 and 60 of 498 picks move and the 551 set
+worsens (stamped -0.0112 / 0.0658 -> -0.0177 / 0.0687; solved +0.0026 / 0.0556 -> -0.0030 / 0.0565; 2D alone -0.0167 /
+0.0683): the removed constants carried other misses. Each is listed with its owner in §4 FIT4-1; the term turns on in
+one joint landing with them, ABBA on every moved pick (coordinator, 2026-12-18).
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
@@ -14983,6 +14998,23 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the other way (pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1), priced 13.75 / 13.55. Next (FIT2): zone stamps of both
   configs on QB2 d0 and the Galaxy (the reader's per-block issue and landing, the compute's in1 waits, the first block's
   fill) to find which 1D cycle term flips with the platform.
+- **FIT4-1 (2026-12-18, §2.48 FIT4 piece 2): the misses 2D_BLKMAX / 1D_BLKMAX expose.** Column model, both hooks on,
+  against the head with them off; 551 cells whose |stamped error| grows by more than 0.003, grouped by the missing
+  mechanism, and the picks that move.
+
+  | cells (551 error, off -> on) | missing mechanism | owner |
+  |---|---|---|
+  | ws_p512 in place / prep (QB2 -0.41 -> -0.43, -0.12 -> -0.14; Galaxy -0.37 -> -0.39, -0.14 -> -0.17) | the L1-sharded output's write links (2D_OWL1; with OWL1 + CAL2 the pair orders either way) | R2D5 (OWL1) |
+  | bs_cm / bs_rm m1024 (QB2 -0.06 .. -0.19 -> -0.09 .. -0.21; Galaxy tr 3/7 -0.03 .. -0.07 -> -0.05 .. -0.08), bs_* m256 (-0.06 .. -0.15, -0.01 more) | the sharded input's transient and the 2D read starvation (R2D-1, il_starve) | R2D5 |
+  | tra_m128_k4096 in place (Galaxy -0.02 -> -0.08, QB2 -0.01 -> -0.06) and prep (-0.03 more) | transpose_a's pass, C_TR_TILE / C_TR_BLK [A], unstamped on a pack-bound shape; with FIT4 piece 1 the pass overlaps the in1 wait | FIT4 |
+  | the m1024 / p512-p4k 2D cells (dt_dn / dt_up, notra, wl1, bias, trb, g31, l8, l70, q27, ttt8: -0.5 .. -2 % more, about the removed block work) | (a) the hidden block work's power (the clock: BLKMAX gives QB2 dt_dn 0.922 / 0.913 GHz vs 0.931 / 0.876 measured; CAL2's blk:<ibw> probe 27ca4754f77); (b) the fills: the slowest in1 reader's block 0 (R: 10.5 k vs 7.07 k priced) | (a) CAL2; (b) FIT4 (FIT2-2) |
+  | 1D cells with 1D_BLKMAX (il_q27_inproj m128, wl1ws_m32, sub84_m32, tra_m32, notra_m128, trb_m32, t5120_m128: 0.3-3 % more under) | the strip / il door rates and late readers (PLN3-1, PLN-4) and the il tail (FIT-2) | PLN3 (PLN3-1); FIT4 (FIT-2) |
+
+  Moved picks (both hooks): Galaxy bias_m1024, bs_cm / bs_rm m1024 (in place, prep), dt_dn_bf16_bf8 / bf8_bf8 m1024,
+  dt_up_bf16_bf4 m1024, g31_up_p1k prep, il_q27_inproj_m128 prep, l70_wo_p1k, notra_m1024, q27_o_p512, q27_qkvg_p2k prep,
+  trb_m1024, ttt8_qkv_p2k; QB2 (every die) dt_dn_bf16_bf16 / bf16_bf4 / bf8_bf8 / fp32_bf16 m1024, dt_up_bf16_bf4 m1024,
+  il_q27_inproj_m128 prep, l70_wo_p1k, q27_down_p4k, q27_o_p512, q27_qkvg_p2k prep, sub84_m1024, t5120_m128 prep,
+  tra_m128_k4096 prep, ws_p512. Each needs its ABBA (both platforms) at the joint landing.
 - **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.58):
   two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32
