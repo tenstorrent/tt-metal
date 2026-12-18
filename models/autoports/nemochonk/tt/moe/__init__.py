@@ -229,6 +229,7 @@ class Router:
 
 class MoE:
     input_groups = False
+    emulate_shared = None
 
     def __init__(self, mesh, ckpt, index, cache=None):
         self.mesh = mesh
@@ -239,7 +240,18 @@ class MoE:
             return ckpt(prefix + k)
 
         def raw(k):
-            return ckpt.raw(prefix + k)
+            weight = ckpt.raw(prefix + k)
+            if self.emulate_shared:
+                projections = ["shared_experts.w1.weight"]
+                if self.emulate_shared != "w1":
+                    projections.append("shared_experts.w2.weight")
+                if self.emulate_shared == "all":
+                    projections.append("routed_expert_up_proj.weight")
+                if k in projections:
+                    from ...reference.bfp import rounded
+
+                    return rounded(weight.float()).bfloat16()
+            return weight
 
         self.wide = Wide(mesh, w, "ffn")
         self.router = Router(mesh, w)

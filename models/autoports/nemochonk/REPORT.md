@@ -1,4 +1,4 @@
-Current item: Validate four-piece W1 and packed shared output on 4K and 32K prompts | Started 2026-12-18T14:12:22Z | Next: Compare reduced precision against layer and end-to-end baselines | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
+Current item: Emulate BFP8_B shared projections on the served accuracy path | Started 2026-12-18T14:14:40Z | Next: Choose a stored format only after all four windows pass | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -425,27 +425,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 13:46:38 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 839 completed attempts, including 104 nonzero exits. See entries [1–800](device_jobs.csv), 801–839 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 14:14:40 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 861 completed attempts, including 107 nonzero exits. See entries [1–800](device_jobs.csv), 801–861 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,192.1442 API-equivalent · 2,212,866,066 tokens
+$1,231.6863 API-equivalent · 2,289,003,553 tokens
 
-12.5811 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+13.0482 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2205983561 | 2187337727 | 0 | 4186166 | 2210169727 | 1191.5484 | 62.6540 |
+| gpt-6.3-astra | 2282000670 | 2262786403 | 0 | 4306544 | 2286307214 | 1231.0905 | 64.9375 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2208661120 | 2189941459 | 0 | 4204946 | 2212866066 | 1192.1442 | 12.5811 |
+| Total (elapsed) | 2284678229 | 2265390135 | 0 | 4325324 | 2289003553 | 1231.6863 | 13.0482 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 813183162 | 806743205 | 0 | 1243793 | 814426955 | 423.9687 | 12.5811 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 393759661 | 390170930 | 0 | 850735 | 394610396 | 218.8076 | 12.5708 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 507930665 | 503724950 | 0 | 1023952 | 508954617 | 276.0938 | 12.5433 |
+| main | 842926036 | 836241103 | 0 | 1290552 | 844216588 | 439.5980 | 13.0482 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 398629121 | 395006162 | 0 | 857268 | 399486389 | 221.2769 | 12.9337 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 530684989 | 526270001 | 0 | 1068208 | 531753197 | 288.5562 | 13.0344 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 491110073 | 486698642 | 0 | 1067686 | 492177759 | 272.6783 | 12.4295 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.5294 |
-| Total (elapsed) | 2208661120 | 2189941459 | 0 | 4204946 | 2212866066 | 1192.1442 | 12.5811 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 509760524 | 505269137 | 0 | 1090516 | 510851040 | 281.6594 | 12.8961 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 13.0251 |
+| Total (elapsed) | 2284678229 | 2265390135 | 0 | 4325324 | 2289003553 | 1231.6863 | 13.0482 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -777,8 +777,25 @@ $1,192.1442 API-equivalent · 2,212,866,066 tokens
 | Repair fast tilize dual-producer credits and bound compressed conversion savings | 2165071 | 2153915 | 0 | 3737 | 2168808 | 1.1003 | 0.0116 |
 | Test clipped histogram cutoff and T1024 suffix | 3162303 | 3141088 | 0 | 6572 | 3168875 | 1.6890 | 0.0154 |
 | Compare BF16 tilizers after compact KV expansion | 1969038 | 1958617 | 0 | 2493 | 1971531 | 0.9665 | 0.0136 |
-| Check million-token stage profile and suffix DRAM bounds | 1760207 | 1752215 | 0 | 3623 | 1763830 | 0.9097 | 0.0113 |
-| Total (elapsed) | 2208661120 | 2189941459 | 0 | 4204946 | 2212866066 | 1192.1442 | 12.5811 |
+| Check million-token stage profile and suffix DRAM bounds | 2565272 | 2528115 | 0 | 4512 | 2569784 | 1.4890 | 0.0163 |
+| Check server parameter suite and reconcile long-prompt bottlenecks | 3700876 | 3659529 | 0 | 6304 | 3707180 | 2.0467 | 0.0217 |
+| Stage T1024 prefix replay and paired index matmul | 2441771 | 2414679 | 0 | 5534 | 2447305 | 1.4040 | 0.0163 |
+| Verify API failure classes against response IDs and independent controls | 11316537 | 11233297 | 0 | 23788 | 11340325 | 6.1108 | 0.0687 |
+| Bound exact two-format expert reads and validate CPU reconstruction | 13020261 | 12953028 | 0 | 20821 | 13041082 | 6.5519 | 0.0659 |
+| Build a traced 56-worker dual-format expert probe | 7735627 | 7661060 | 0 | 10510 | 7746137 | 4.0814 | 0.0832 |
+| Check exact HTTP IDs under skip-inactive routing | 2179257 | 2156958 | 0 | 3697 | 2182954 | 1.1891 | 0.0095 |
+| Measure BFP4 plus BFP2 on 56 workers | 5472956 | 5438531 | 0 | 7031 | 5479987 | 2.7321 | 0.0196 |
+| Bound routes and padded expert tile costs for 4096-row prompts | 3198721 | 3155592 | 0 | 8516 | 3207237 | 1.9479 | 0.0291 |
+| Distribute early B16 state reads and isolate congested prompt banks | 1815064 | 1803354 | 0 | 2576 | 1817640 | 0.9181 | 0.0133 |
+| Profile individual DRAM reader swaps in the fused MoE layer | 1255100 | 1245945 | 0 | 3596 | 1258696 | 0.7155 | 0.0082 |
+| Attribute expert cutoff changes to residual, normalization or gate errors | 7492380 | 7439878 | 0 | 8962 | 7501342 | 3.7544 | 0.0388 |
+| Adopt the verified short-context attention schedule and confirm served logits | 1650535 | 1642035 | 0 | 2403 | 1652938 | 0.8209 | 0.0089 |
+| Trace per-bank B1 work and verify post-change accuracy | 3476728 | 3456993 | 0 | 4530 | 3481258 | 1.7219 | 0.0205 |
+| Bound accuracy impact of lower-bandwidth shared weights using fp32 layer inputs | 1881976 | 1871453 | 0 | 3550 | 1885526 | 0.9748 | 0.0203 |
+| Validate four-piece W1 and packed shared output on 4K and 32K prompts | 2011361 | 2003157 | 0 | 2165 | 2013526 | 0.9535 | 0.0121 |
+| Pair 1M seeded decode controls with exact route checks | 6400086 | 6375162 | 0 | 4804 | 6404890 | 2.9416 | 0.0262 |
+| Emulate BFP8_B shared projections on the served accuracy path | 162808 | 162125 | 0 | 702 | 163510 | 0.0984 | 0.0000 |
+| Total (elapsed) | 2284678229 | 2265390135 | 0 | 4325324 | 2289003553 | 1231.6863 | 13.0482 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -1092,3 +1109,9 @@ Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free
 14:11 UTC. BFP8_B for three shared-reader matrices reduces per-layer reads from 32 × 264 × 2048 to 32 × 264 × 1088. DRAM floor saving 15.84 µs/layer or 0.444 ms/step. At most 0.161 ms for either shared expert projection separately, ~0.121 ms for the routed output expansion. Quantization changes token paths. Measure isolated update and residual error on the full short set before any device work. Estimate 0.08 h CPU, 0.5 h integrated trial if justified.
 
 14:12 UTC. 1797602934 769ffd6c06 all 48 schedule/size/layer cases passed, verified static high water 729408 B. L5/27 T2048 baseline 6007/5997 µs, two W1 pieces plus W2 packing 5875/5874, four plus packing 5819/5836. T4096 baseline 10687/10684, two plus packing 10245/10344, four plus packing 10197/10305. T512 improvement small, keep the existing path. Choose four with packing for staged T2048/4096 and measure combined effect, ~97 ms expected at 32K. Budget 0.08 h analysis and application. CPU shared_sensitivity.py across 28 layers produced RMS relative update/residual errors W1 .00431/.00181, W2 .00616/.00263, expansion .00620/.00249, all .00974/.00405. Evaluate W1 alone and all on end-to-end CPU with all other operations in fp32. The worst single layer 45 shows .00748 residual error from all three. Estimate 0.08 h for CPU tests and analysis. Long-run GPQA preflight now checks the full prompt length against context before opening devices. Native template requires 68367 positions for the longest of 198. Keep 73728.
+
+14:13 UTC. 1797603113 e9f942af8c, all eight long-cache layer checks pass. TP digit lookup vs dual filter 476.28→429.87 µs at C1048575 and 157.69→141.89 at C32768 using projection schedule 2. Predict ≥0.37 ms across eight layers at C1048576 with the projection saving. Time both configurations with BFP8_B head keeping the same sampled trajectories, estimate 0.05 h. Do not compare old sampled IDs with different vocabulary precision.
+
+14:15 UTC. 1797603142 e9f942af8c T4096 with compact KV and 1M capacity passed profile equality and all 26 CB layouts. Cold 128/4096/32768 65.35 ms/615.58 ms/5.479 s. 32K sparse attention 1.669 s vs 1.072 s in the BF16 pool. Traces 56,434,688 bytes, 85,854,208 free per chip with 128 MB reserve. Keep T2048 on compact pending direct comparison. CPU W1-only reduced weights yielded 0.001696 mean/0.002619 p95 KL, 99.17% top-1 at short with everything else fp32. Estimate 0.09 h to emulate joint effects by rounding identical matrices in the adapter's normal BF16 buffers. No bandwidth or speed claims from a rounding-only run.
+
+The offline C1048576 benchmark allocates 56 extra tokens to continue stepping, rounding the table to 1049600. That exceeds the tagged histogram limit. Leave the bound and use the dual filter for this exact benchmark, compare tagged lookup at C1048448 with the served 1M allocation. Already queued beyond-capacity trial is expected to reject.

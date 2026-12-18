@@ -48,6 +48,11 @@ def main():
     p.add_argument("--bank-mode", type=int, choices=range(10), default=MoE.bank_mode)
     p.add_argument("--tagged-reads", type=int, choices=range(4), default=MoE.tagged_reads)
     p.add_argument("--half-row", action=argparse.BooleanOptionalAction, default=MoE.half_row)
+    p.add_argument(
+        "--emulate-shared",
+        choices=("w1", "shared", "all"),
+        help="Round weights before BF16 upload in this accuracy study only",
+    )
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--small-groups", type=int, choices=(0, 16, 32), default=Pipeline.small_groups)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
@@ -123,6 +128,11 @@ def main():
     MoE.reader_mode = a.reader_mode
     Pipeline.reader_mode = a.prompt_readers
     MoE.half_row = a.half_row
+    if a.emulate_shared:
+        if a.check != "serving.accuracy":
+            p.error("Weight emulation is reserved for accuracy runs")
+        MoE.emulate_shared = a.emulate_shared
+        print("BFP8_B shared-weight emulation in BF16 buffers", a.emulate_shared, flush=True)
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline
     MoE.parallel_shortcut = a.parallel_shortcut
