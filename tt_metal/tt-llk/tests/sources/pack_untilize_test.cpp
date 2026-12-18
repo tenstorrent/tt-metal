@@ -94,12 +94,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 // Stand in for unpack's half of the unpack-to-Dest handshake:
                 // accept math's Dest index and release one tile without reading L1.
-                for (std::uint32_t tile = 0; tile < LOOP_FACTOR * TILE_CNT; ++tile)
-                {
-                    (void)mailbox_read(ThreadId::MathThreadId);
-                    wait_for_dest_available();
-                    t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-                }
+                _perf_unpack_to_dest_handshakes(LOOP_FACTOR * TILE_CNT);
             }
             else
             {

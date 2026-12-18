@@ -926,6 +926,12 @@ def _local_host_name(multi_host_stages: bool):
     return host_name_of_tag(_host_tag_int()) if multi_host_stages else None
 
 
+def _local_group_nodes(table, group_index, local_host):
+    """A seam rank's device map can include the peer's chips. Use the same host filter for probes and reads."""
+    nodes = table.get_device_group(group_index).fabric_node_ids
+    return [node for node in nodes if local_host is None or table.get_host(node) == local_host]
+
+
 def _read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None) -> list:
     """Raw bytes of the chunk at each position of one layer, from a single batched read. ``local_host``: the
     table's name for this host; a chunk whose chips the table places on another host comes back as None, and
@@ -935,9 +941,7 @@ def _read_chunks(table, device_map, config_id, layer, slot_id, positions, local_
     for loc in locs:
         if loc.device_group_index in unique_ids:
             continue
-        nodes = list(table.get_device_group(loc.device_group_index).fabric_node_ids)
-        if local_host is not None:
-            nodes = [node for node in nodes if table.get_host(node) == local_host]
+        nodes = _local_group_nodes(table, loc.device_group_index, local_host)
         unique_ids[loc.device_group_index] = _resolve_unique_id(nodes, device_map) if nodes else None
     present = [loc for loc in locs if unique_ids[loc.device_group_index] is not None]
     sizes = [loc.size_bytes for loc in present]
@@ -1753,27 +1757,74 @@ def _write_pcc_verdict(
 def _dflash_caches_are_local(kv_table, device_map: dict, *, slot_id: int) -> bool:
     """Whether this host owns the DFlash drafter caches the table describes.
 
-    The drafter is built on ONE rank (the KV tail), so its caches live on ONE host, but every rank sees
-    its configs because the table is shared. ``read_dram_umd`` is local-PCIe only, so a rank elsewhere
+    The KV tail may span two hosts. Sharded caches can publish rows on both hosts, while a snapshot
+    publishes a single replica. ``read_dram_umd`` is local-PCIe only, so a rank elsewhere
     would resolve a chip it cannot read and abort inside umd_dram_reader
     (``TT_FATAL: it != uid_to_chip.end()``) rather than skip. Probing one config is enough: all of them
-    describe the same two caches on the same host.
+    describe the drafter's caches (K and V, or the one MLA latent) on the same stage.
 
     The KVPE reader has the equivalent behaviour inline (``except KeyError: continue`` per layer); the
     drafter needs it hoisted because its reader checks every (layer, head) as one unit.
     """
-    from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import dflash_config_name
-
-    try:
-        config_id = kv_table.config_id_of(dflash_config_name("k", 0))
-        # Last row, not layer 0: the drafter's configs span the merged table's global layer axis and only
-        # its tail is populated. An unpopulated row reads back zeroed, and device_group_index 0 is a real
-        # group, so probing layer 0 would resolve some other cache's host and answer True anywhere.
-        loc = kv_table.lookup(kv_table.config(config_id).num_layers - 1, 0, slot_id, config_id)
-        _resolve_unique_id(kv_table.get_device_group(loc.device_group_index).fabric_node_ids, device_map)
-    except KeyError:
+    # Any drafter config will do: GQA's dflash_k_h00 or MLA's single dflash_latent.
+    names = sorted(name for name in _config_names(kv_table) if name.startswith("dflash_"))
+    if not names:
         return False
-    return True
+    config_id = kv_table.config_id_of(names[0])
+    cfg = kv_table.config(config_id)
+    last_layer = cfg.num_layers - 1
+    # Probe across the first chunk's positions: on a two-host seam stage (sc4_rr), each host holds a
+    # subset of the stage's chips (and thus a subset of positions within each chunk).
+    step = max(int(cfg.chunk_n_tokens), 1)
+    probe_end = min(int(cfg.max_sequence_length), max(CHUNK_SIZE, step))
+    local_host = _local_host_name(_MULTI_HOST_STAGES)
+    for pos in range(0, probe_end, step):
+        try:
+            loc = kv_table.lookup(last_layer, pos, slot_id, config_id)
+            nodes = _local_group_nodes(kv_table, loc.device_group_index, local_host)
+            if not nodes:
+                continue
+            _resolve_unique_id(nodes, device_map)
+            return True
+        except KeyError:
+            continue
+    return False
+
+
+def _dflash_snapshot_probe(table) -> tuple[int, int] | None:
+    """Optional untimed prompt for CI. Its slot must survive the measured request until all ranks read it."""
+    tokens = int(os.environ.get("PREFILL_DFLASH_PCC_TOKENS", "0"))
+    if not tokens or table is None:
+        return None
+    cfg = table.config(table.config_id_of("dflash_latent"))
+    if cfg.tensor_type != ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot:
+        return None
+    if not 0 < tokens <= MAX_SEQ_LEN:
+        raise ValueError(f"Invalid PREFILL_DFLASH_PCC_TOKENS={tokens} for max sequence length {MAX_SEQ_LEN}")
+    return int(cfg.num_slots) - 1, tokens
+
+
+def _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace) -> list[ChunkPush]:
+    """Preserve a snapshot in a spare slot when the timed request will evict the golden rows."""
+    warmup_chunks = int(os.environ.get("PREFILL_PRODUCER_WARMUP_CHUNKS", "0"))
+    warmup = [
+        ChunkPush(0, cidx, cidx * CHUNK_SIZE, (cidx + 1) * CHUNK_SIZE, warmup_chunks * CHUNK_SIZE)
+        for cidx in range(warmup_chunks)
+    ]
+    probe = _dflash_snapshot_probe(kv_table)
+    if probe is not None:
+        slot, tokens = probe
+        if slot < cfg.num_users or FORWARD_CHUNKS != 1:
+            raise ValueError("DFlash snapshot PCC requires a spare slot and one chunk per forward")
+        slot_traces[slot] = slot_traces[0]
+        if len(pools_by_trace[slot_traces[slot]]) < tokens:
+            raise ValueError("DFlash snapshot PCC prompt exceeds the loaded token pool")
+        logger.info(f"[producer] preserving DFlash snapshot for {tokens} tokens on slot {slot}")
+        warmup.extend(
+            ChunkPush(slot, idx, start, min(start + CHUNK_SIZE, tokens), tokens)
+            for idx, start in enumerate(range(0, tokens, CHUNK_SIZE))
+        )
+    return warmup
 
 
 def _verify_resident_slots(
@@ -1809,9 +1860,15 @@ def _verify_resident_slots(
                 kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
             )
 
+        def read_dflash_slice_masked(config_id, layer, slot_id, read_len, head_dim):
+            return _read_kv_slice_masked(
+                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
+            )
+
     min_pcc_overall = 1.0
     per_cache = {}
     min_dflash_overall = None
+    probe = _dflash_snapshot_probe(kv_table) if check_dflash else None
     checked = 0
     failures = []
     dflash_failures = []
@@ -1834,12 +1891,14 @@ def _verify_resident_slots(
         }
         if below:
             failures.append((slot_id, real_len, min(below.values())))
-        if check_dflash:
+        if check_dflash and (probe is None or slot_id == 0):
+            draft_slot, draft_len = probe or (slot_id, real_len)
             dflash_pcc = dflash_kv_table_pcc_check(
                 kv_table,
-                slot_id,
-                real_len,
+                draft_slot,
+                draft_len,
                 read_config_slice=read_dflash_slice,
+                read_config_slice_masked=read_dflash_slice_masked,
                 golden_dir=os.environ.get("PREFILL_DFLASH_GOLDEN_KV_DIR") or ADAPTER.dflash_golden_default,
                 threshold=dflash_threshold,
                 rope_convention=ADAPTER.dflash_rope_convention,
@@ -1847,7 +1906,7 @@ def _verify_resident_slots(
             if dflash_pcc is not None:
                 min_dflash_overall = dflash_pcc if min_dflash_overall is None else min(min_dflash_overall, dflash_pcc)
                 if dflash_pcc < dflash_threshold:
-                    dflash_failures.append((slot_id, real_len, dflash_pcc))
+                    dflash_failures.append((draft_slot, draft_len, dflash_pcc))
 
     dflash_field = "" if min_dflash_overall is None else f" min_dflash_pcc={min_dflash_overall:.6f}"
     per_cache_field = "".join(f" {cache}_pcc={value:.6f}" for cache, value in per_cache.items())
@@ -2132,18 +2191,14 @@ def main() -> None:
         on_chunk_complete=lambda key, cov: retire_clock.on_retire(key, time.perf_counter()),
     )
     try:
-        warmup_chunks = int(os.environ.get("PREFILL_PRODUCER_WARMUP_CHUNKS", "0"))
-        if warmup_chunks > 0:
-            logger.info(f"[producer] warmup: {warmup_chunks} throwaway chunk(s) on slot 0 (not timed, not verified)")
+        warmup = _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace)
+        if warmup:
+            logger.info(f"[producer] warmup: {len(warmup)} untimed chunk(s)")
             retire_clock.warmup = True
-            warmup = [
-                ChunkPush(0, cidx, cidx * CHUNK_SIZE, (cidx + 1) * CHUNK_SIZE, warmup_chunks * CHUNK_SIZE)
-                for cidx in range(warmup_chunks)
-            ]
-            for i in range(0, warmup_chunks, FORWARD_CHUNKS):
+            for i in range(0, len(warmup), FORWARD_CHUNKS):
                 push_forward(warmup[i : i + FORWARD_CHUNKS])
             service.barrier()
-            wait_for_layer_completions(drain, chunk_layers * warmup_chunks)
+            wait_for_layer_completions(drain, chunk_layers * len(warmup))
             retire_clock.warmup = False
             logger.info("[producer] warmup complete; starting the measured request")
 
@@ -2151,7 +2206,7 @@ def main() -> None:
         service.barrier()
         # One completion per layer per chunk; chunk_layers is what the runner emits (KV-writing layers plus
         # MTP/DFlash extras), not NUM_LAYERS. The count is cumulative, so it includes the warm-up.
-        expected_completions = chunk_layers * (max(warmup_chunks, 0) + stats.total_chunks)
+        expected_completions = chunk_layers * (len(warmup) + stats.total_chunks)
         received_completions = wait_for_layer_completions(drain, expected_completions)
     finally:
         if drain is not None:

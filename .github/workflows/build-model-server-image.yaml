@@ -207,25 +207,52 @@ jobs:
             df -h /var/lib/containerd || true
           fi
 
-      - name: Build and push the image
-        working-directory: tt-inference-server
-        env:
-          IMAGE: ${{ steps.reference.outputs.image }}
+      # docker-publish needs a buildx builder with attestation support (not the plain docker
+      # driver). The self-hosted runners have no direct egress: the daemon has a proxy but
+      # BuildKit runs as its own container and inherits none of it. Emits nothing on runners
+      # that need no proxy.
+      - name: Proxy settings for BuildKit
+        id: buildkit
         run: |
           set -euo pipefail
-          docker build --pull --no-cache \
-            --build-arg "TT_METAL_COMMIT_SHA_OR_TAG=$GITHUB_SHA" \
-            --tag "$IMAGE" --file tt-media-server/Dockerfile .
-          docker image ls "$IMAGE"
-          for attempt in 1 2 3; do
-            if docker push "$IMAGE"; then
-              exit 0
+          {
+            echo 'driver-opts<<DRIVEROPTS'
+            if [ -n "${http_proxy:-}" ]; then
+              echo "env.http_proxy=${http_proxy}"
+              echo "env.https_proxy=${https_proxy:-${http_proxy}}"
             fi
-            echo "docker push failed, attempt $attempt of 3"
-            sleep 30
-          done
-          echo "::error::docker push failed 3 times"
-          exit 1
+            echo DRIVEROPTS
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          driver-opts: ${{ steps.buildkit.outputs.driver-opts }}
+
+      # Gates the image (OCI labels, Trivy) before anything is pushed, then attaches the SBOM
+      # and tags it. The docker-publish action does not retry the push.
+      - name: Build and push the image
+        uses: tenstorrent/.github/actions/docker-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
+        with:
+          context: tt-inference-server
+          file: tt-inference-server/tt-media-server/Dockerfile
+          tags: ${{ steps.reference.outputs.image }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          build-args: TT_METAL_COMMIT_SHA_OR_TAG=${{ github.sha }}
+          pull: "true"
+          no-cache: "true"
+          image-output-options: compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true
+          # Signing needs id-token/attestations permissions on this job. Off until granted.
+          attest-sbom: "false"
+          # CPython's test suite (lib/python3.X/test/) and Python packages
+          # (future, tornado, ...) ship TLS test fixtures that the crypto scan
+          # reports as private keys. The first glob covers both, since * also
+          # matches /. Keys anywhere else still fail the gate.
+          trivy-allowed-private-keys: |
+            */lib/python3*/test/*
+            */site-packages/*/tests/*
+            # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
+            */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
 
   build-kernels:
     needs: build-image
