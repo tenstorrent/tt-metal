@@ -98,6 +98,7 @@ struct CostEpi {
     bool bias = false;  // NAT: a fused bias (BANDS / GATHER native; other modes add it after: bias_add_us)
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
+    bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
 };
@@ -182,7 +183,7 @@ struct BuildArgs {
     std::string act = "onerect";
     bool compact = false;
     std::optional<uint32_t> l1b_kb, cb_room;
-    // R2D3 (DESIGN.md 2.57): an L1-sharded input, i.e. the GATHER program (bands_program's gather variant,
+    // R2D3 (DESIGN.md 2.60): an L1-sharded input, i.e. the GATHER program (bands_program's gather variant,
     // l1s_astream.cpp): its own sender rule (no four-sender L1 split outside bank-major strips)
     bool gather_in = false;
 };

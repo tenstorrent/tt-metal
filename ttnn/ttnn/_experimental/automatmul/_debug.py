@@ -104,13 +104,13 @@ ones this package applies (the ops' arguments):
                       it over-prices the read-ahead fill against the device)
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output
-                      permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.57; A / B)
+                      permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
   2D_I0RT=0           C++: the 2D tt in0 senders' reads of an L1-sharded input priced at the shard core's port alone,
                       as before R2D3 (default on: the busiest link or port of every sender's shard pages of a K block
-                      bounds the block's read; DESIGN.md 2.56 R2D2, 2.57 R2D3; A / B only)
+                      bounds the block's read; DESIGN.md 2.56 R2D2, 2.60 R2D3; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -118,7 +118,7 @@ ones this package applies (the ops' arguments):
   BANDS_SIM=1         C++: the BANDS estimate by the block simulation instead of the closed form (DESIGN.md 2.38; A / B only)
   BANDS_GSND=1        C++: a BANDS plan over an L1-sharded input (GATHER) priced with the GATHER program's own senders
                       (one per band at P <= 2, 32-row tiles) and that sender's chunk landing serial with its multicast
-                      (DESIGN.md 2.57 R2D3; held off: it moves GATHER variants on L1-sharded decode calls, unmeasured)
+                      (DESIGN.md 2.60 R2D3; held off: it moves GATHER variants on L1-sharded decode calls, unmeasured)
   IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
                       kernel) instead of polling it through block k's read barrier and the receivers' wait (the default
                       since INT4; DESIGN.md 2.37; A / B only)
@@ -141,7 +141,7 @@ and call reset_caches() after changing one in a running process (a newly prepare
 """
 import os
 
-KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
+KNOWN = frozenset({"ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",

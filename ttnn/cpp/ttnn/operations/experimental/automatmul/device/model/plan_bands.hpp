@@ -65,7 +65,7 @@ public:
     // (M <= 32 or a forced BANDS plan): -> (pick index, candidates in the planner's order)
     std::pair<int, std::vector<BandsCand>> plan_bands(
         uint32_t M, std::optional<uint32_t> th, std::optional<uint32_t> force_P, bool in_l1, bool out_l1);
-    // R2D3 (DESIGN.md 2.57): the call's input is L1-sharded, so a BANDS plan over it is the GATHER program
+    // R2D3 (DESIGN.md 2.60): the call's input is L1-sharded, so a BANDS plan over it is the GATHER program
     // (BuildArgs::gather_in); clears the variant cache when it changes
     void set_gather_in(bool on) {
         if (on != gather_in_) {

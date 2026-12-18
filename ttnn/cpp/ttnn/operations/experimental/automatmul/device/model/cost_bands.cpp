@@ -52,7 +52,7 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 
-// R2D3 (DESIGN.md 2.57): debug hook BANDS_GSND (_debug.py): "1" prices a BANDS plan over an L1-sharded input as the
+// R2D3 (DESIGN.md 2.60): debug hook BANDS_GSND (_debug.py): "1" prices a BANDS plan over an L1-sharded input as the
 // GATHER program runs it (BuildArgs::gather_in: its sender rule, one sender per band at P <= 2 with 32-row tiles, and
 // that lone sender's chunk landing serial with its multicast); default off: priced as the interleaved L1 input (four
 // senders), held until its moves (GATHER variants on L1-sharded decode calls) are measured. Read once per
@@ -441,7 +441,7 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     const double strip_b = double(uint64_t(wmax) * sh.Kt * w.tb);
     const double ratio = strip_b / double(uint64_t(sh.NB) * sh.m_r * sh.kb * sh.act_tb);
     uint32_t acap = ratio < 0.6 ? (sh.th < 32 ? 131072 : 65536) : (ratio <= 1.5 ? 65536 : 32768);
-    // R2D3 (DESIGN.md 2.57): the GATHER program (a.gather_in) splits the chunks over four senders only for bank-major
+    // R2D3 (DESIGN.md 2.60): the GATHER program (a.gather_in) splits the chunks over four senders only for bank-major
     // strips over a long K (bands_program.cpp program_gather's l1_par; w.kt8 > 0 never holds while K is read in natural
     // order, DESIGN §2.7), else one sender per band at P <= 2 with 32-row tiles; the interleaved L1 input (astream_out)
     // splits at P <= 2, NB >= 8 (program5)
