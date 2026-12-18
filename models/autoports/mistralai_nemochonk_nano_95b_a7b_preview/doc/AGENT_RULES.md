@@ -48,3 +48,5 @@ prefill static CBs stay below. Program landings are program CBs; one-core landin
   reached every served commit for an hour.
 - Never edit a job script while a job that runs it is queued: bash reads scripts lazily. Give each queued job its
   own frozen copy (or put the commands inline in the snapjob call).
+- Report commit hashes only after reading them back (`git log --oneline -1`), never from memory or before the
+  commit returns.
