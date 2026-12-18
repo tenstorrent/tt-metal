@@ -615,12 +615,19 @@ class Qwen4Prefill:
         k_top = c.idx_budget // R
         vals, _ = ttnn.topk(sblk, k_top, dim=-1, largest=True, sorted=True)
         thr = ttnn.to_layout(self.cols(ttnn.to_layout(vals, RM), k_top - 1, k_top), TILE)  # [1,1,Sq,1]
-        # token-level scores: compressed keys repeated per token, ratio 1 (same dot products per complete group)
-        ktok = ttnn.to_layout(ttnn.repeat_interleave(allc, R, dim=2), TILE)  # [1,1,Lv,128]
-        stok = ttnn.to_layout(
-            ttnn.experimental.indexer_score_dsa(iqb, ktok, wts, chunk_start_idx=a0, key_compression_ratio=1), TILE
-        )
-        sel = ttnn.ge(stok, thr)  # [1,1,Sq,Lv] 1/0
+        if os.environ.get("QWEN4_PF_MASK2", "0") == "1" or os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
+            # block-level selection expanded to tokens (each complete group's 4 tokens share its score); groups
+            # past a query's complete groups are -inf in sblk and covered by the tail term below
+            sel2 = ttnn.repeat_interleave(ttnn.ge(sblk, thr), R, dim=3)  # [1,1,Sq,Lv] 1/0
+        if os.environ.get("QWEN4_PF_MASK2", "0") != "1":
+            # token-level scores: compressed keys repeated per token, ratio 1 (same dot products per complete group)
+            ktok = ttnn.to_layout(ttnn.repeat_interleave(allc, R, dim=2), TILE)  # [1,1,Lv,128]
+            stok = ttnn.to_layout(
+                ttnn.experimental.indexer_score_dsa(iqb, ktok, wts, chunk_start_idx=a0, key_compression_ratio=1), TILE
+            )
+            sel = ttnn.ge(stok, thr)  # [1,1,Sq,Lv] 1/0
+        else:
+            sel = sel2
         ik = ("iota", Lv)
         if ik not in ctx:
             ctx[ik] = self.up(torch.arange(Lv, dtype=torch.float32).reshape(1, 1, 1, Lv), FP32)
@@ -628,6 +635,10 @@ class Qwen4Prefill:
         ts = (torch.floor((p + 1) / R) * R).float()
         tail = ttnn.ge(ctx[ik], self.up(ts.reshape(1, 1, Sq, 1), FP32))
         allowed = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel, FP32), tail), FP32)
+        if os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
+            al2 = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel2, FP32), tail), FP32)
+            d = float(ttnn.to_torch(ttnn.get_device_tensors(ttnn.subtract(allowed, al2))[0]).abs().max())
+            print(f"[mask check L{li}] a0={a0} Sq={Sq} Lv={Lv}: max |allowed - allowed2| = {d}", flush=True)
         return ttnn.typecast(ttnn.multiply(ttnn.rsub(allowed, 1.0), NEG), BF16)
 
     # -- MoE -------------------------------------------------------------------------------------------------------
@@ -679,9 +690,10 @@ class Qwen4Prefill:
         sh = self.mm(ttnn.typecast(sh, BF16), m["Wsd"], dtype=FP32)
         sh = ttnn.multiply(sh, sg)
         self.T("moe_route_host")
-        # host grouping: one readback of the top-8 ids and weights
-        ids = self.chip0(idx).reshape(-1, K)[:T].long().numpy()
-        wts = self.chip0(vals).reshape(-1, K)[:T].float().numpy()
+        # host grouping: one readback of the top-8 ids (exact in fp32) and weights
+        iv = self.chip0(ttnn.concat([ttnn.typecast(idx, FP32), vals], dim=-1)).reshape(-1, 2 * K)[:T].float()
+        ids = iv[:, :K].long().numpy()
+        wts = iv[:, K:].numpy()
         if self.dbg is not None:
             self.dbg.setdefault("moe_ids", {})[li] = ids
         if self.moek is not None:
