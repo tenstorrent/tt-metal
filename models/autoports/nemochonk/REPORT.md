@@ -1,4 +1,4 @@
-Current item: Measure protected split-expert decode and bound stripe unpack | Started 2026-12-18T19:27:50Z | Next: Compare grouped cold attention and head against serial | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Match seeded decode benchmark to server weights and verify index prefetch | Started 2026-12-18T19:30:06Z | Next: Profile long prompt attention and launch settings | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1896,3 +1896,11 @@ Bound and design 0.05 h estimated, 0.029 h elapsed. B16 HTTP 1797619490 averaged
 19:28 UTC. Estimate 0.14 h engineering and 0.05 device. 1797621945 12c1e392b8 protected W1, shadow V, retained sums, pull keys C4096/32768 sampled 6.6688/6.8826 ms. C32768 forward 68.224%, feedback 68.190%. MoE 97.0 µs at C4096. Splitting the ten routed records saves 192 bytes per tile × (24 + 32) × 24 or more workers × 10, at least 5.04 µs/layer at peak bandwidth. At two passes, W2 consumes 640 tile pairs per worker in 10 experts. Replacing per-pair software pointer updates by a stripe unpack saves at most the exposed time over the 640 × 16 / 1350 = 7.59 µs math floor, assuming two passes with a single activation face row. At just four saved cycles per pair the projection can gain 1.90 µs, or 53 µs over 28 layers. Test full split generator and kernel independently. Require exact IDs, weights, residual and fp32 gate.
 
 1797621868 T4096 four-row gathers cost 9780/9869 vs 9624/9645 µs on L5/27. Drop. 1797621920 first stripe modes 0/1/3/5 L5 B16 554.0/552.9/553.3/551.9 and L27 558.2/551.7/548.6/548.4. All active and padded exact, test mode 5 with stripe unpack if that wins.
+
+19:30 UTC. Stripe prototype 0.025 h. fcb1715a15 shares a single stripe implementation, with compile-time specialization on activation geometry. 1797622039 C1048575 network 0/2/4/5, single wave 424.47/378.84/365.29/382.58 µs, two waves 425.60/381.61/379.05/382.92 and four 436.58/398.90/398.59/385.33. Keep single wave. All checks passed.
+
+### Seeded generator and serving weights
+
+Estimate 0.11 h plus 0.10 h device. The MoE trial CLI can request BFP8_B W1 for B1 alone, retaining rounded BF16 for larger batches. The server also provides native BFP8_B reads at B16. Resolve the standalone generator through the same launcher and verify the layout on loaded layers. Hold the benchmark's original time series, independently seeded KV plus guard and replay-step storage, and serve separately. At B16 32768 the prior L5 7.69 µs index prefetch win would save 61.5 µs over eight layers. Compare the full model and saved expert IDs.
+
+19:31 UTC. Offline decode implementation 0.019 h. 188 CPU checks and seven image tests passed, the B16 launch plan resolves with native W1, protection, split expert layout and mixed GDP. Reserve one guard per user as in HTTP and verify the dimensions, storage and count of every split and attention layer. Keep the existing unmodified single guard for direct diagnostic commands.

@@ -39,7 +39,13 @@ def run(mesh, args):
     size = max(args.contexts) + args.trials * args.steps + 16
     ckpt = Checkpoint(snapshot_path())
     batch = args.batch
+    if args.server_weights:
+        from ..serving import adapter
+
+        adapter.configure_weights()
     model = Model(mesh, ckpt, batch, size, cache_dir=args.cache)
+    if args.server_weights:
+        adapter.verify_weights(model)
     for kind, layer in zip(model.pattern, model.layers):
         if kind == "E" and args.moe_retain is not None:
             layer.wide.moe_retain_mode = args.moe_retain
@@ -59,6 +65,8 @@ def run(mesh, args):
                 layer.stage.log_key_vc = True
             layer.stage.key_vc = args.key_vc
             layer.stage.key_network = args.key_network
+            if args.prefetch_keys is not None:
+                layer.stage.prefetch_keys = args.prefetch_keys
             if args.key_wave is not None:
                 assert batch == 1
                 layer.stage.key_wave = args.key_wave
@@ -126,7 +134,12 @@ def run(mesh, args):
         mem.largest_contiguous_bytes_free_per_bank,
     )
     pages = (size + 31) // 32
-    cache = model.allocate_kv_cache(pages * batch + 1, 32)
+    cache = model.allocate_kv_cache(pages * batch + (batch if args.server_weights else 1), 32)
+    if args.server_weights and expert_bytes == 896:
+        from .cache_size import CacheSize
+
+        arena = CacheSize(pages * batch * 32, batch, bf16_million=model.bf16_million)
+        adapter.verify_split(model, cache, arena, (pages + 1) * batch * 32)
     compressed = cache[model.pattern.index("*")][0].shape[-1] == 272
     if args.profile:
         timeline = flat(mesh, 2)
@@ -388,6 +401,9 @@ def main():
     p.add_argument(
         "--key-vc", type=int, choices=range(6), help="Set B1 index read VC 0..3 or vary by worker (4) or group (5)"
     )
+    p.add_argument("--server-weights", action="store_true", help="Apply and verify the HTTP worker's weight settings")
+    p.add_argument("--trace-bytes", type=int, default=128000000)
+    p.add_argument("--prefetch-keys", type=int, choices=range(17), help="B16 heads_bins index prefetch")
     p.add_argument("--key-wave", type=int, choices=(1, 2, 4))
     p.add_argument("--key-network", type=int, choices=range(8), default=0)
     p.add_argument(
@@ -459,6 +475,8 @@ def main():
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])
     ring_option(p)
     a = p.parse_args()
+    if a.prefetch_keys is not None and (a.batch != 16 or a.index_mode not in (None, "heads_bins")):
+        p.error("Index key prefetch requires --batch 16 and heads_bins")
     if a.dsa_timing and not a.profile:
         p.error("DSA timing requires --profile")
     if a.batch != 1 and a.moe_retain is not None:
@@ -473,7 +491,7 @@ def main():
     worker = worker_l1_size(a.ring_kib)
     print("worker L1", worker, "config KiB", a.ring_kib, flush=True)
     mesh = ttnn.open_mesh_device(
-        ttnn.MeshShape(1, 4), trace_region_size=128000000, l1_small_size=24576, worker_l1_size=worker
+        ttnn.MeshShape(1, 4), trace_region_size=a.trace_bytes, l1_small_size=24576, worker_l1_size=worker
     )
     try:
         run(mesh, a)

@@ -45,6 +45,21 @@ class Offline(unittest.TestCase):
             self.assertEqual(args[args.index("--kv-tokens") + 1], str(settings.kv_tokens))
             self.assertEqual(args[args.index("--chunk") + 1], str(settings.chunk))
 
+    def test_decode(self):
+        opt, args = offline.resolve(
+            "decode --users 16 --context 32896 --shared-w1 2 --dual --protect-shared --shadow-v "
+            "-- data --contexts 4096 32768 --prefetch-keys 8".split()
+        )
+        self.assertEqual(args[:6], ["tt.bench", "data", "--contexts", "4096", "32768", "--prefetch-keys"])
+        self.assertIn("--server-weights", args)
+        self.assertEqual(args[args.index("--batch") + 1], "16")
+        self.assertEqual(args[args.index("--trace-bytes") + 1], str(opt.trace_bytes))
+        self.assertNotIn("--kv-tokens", args)
+        self.assertNotIn("--chunk", args)
+        self.assertEqual(launch.weight_environment(opt)["NEMO_BFP8_W1"], "2")
+        with self.assertRaisesRegex(ValueError, "physical batch"):
+            offline.resolve("decode --users 3 -- data".split())
+
     def test_no_overrides(self):
         for argument in offline.RESERVED:
             with self.assertRaises(ValueError):

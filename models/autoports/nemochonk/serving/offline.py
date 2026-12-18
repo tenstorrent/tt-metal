@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run a cold adapter measurement with the launcher's resolved model settings.
+"""Run a cold adapter measurement or seeded decode with the launcher's resolved model settings.
 
-Use job.py serving.offline {prompt,accuracy,routes} SERVER_FLAGS -- INPUTS MEASUREMENT_FLAGS.
+Use job.py serving.offline {prompt,accuracy,routes,decode} SERVER_FLAGS -- INPUTS MEASUREMENT_FLAGS.
 A dry run is CPU-only. The model and physical traces are configured before
 importing any worker code, just as they are on the HTTP path.
 """
@@ -14,8 +14,15 @@ from pathlib import Path
 
 from . import launch
 
-MODULES = {"prompt": "tt.bench_prompt", "accuracy": "serving.accuracy", "routes": "serving.routes"}
+MODULES = {
+    "decode": "tt.bench",
+    "prompt": "tt.bench_prompt",
+    "accuracy": "serving.accuracy",
+    "routes": "serving.routes",
+}
 RESERVED = {
+    "--batch",
+    "--server-weights",
     "--capacity",
     "--context",
     "--kv-tokens",
@@ -56,6 +63,15 @@ def resolve(argv):
         trace_bytes=opt.trace_bytes,
         ring_kib=opt.ring_kib,
     )
+    if kind == "decode":
+        if striped or opt.users not in (1, 2, 4, 8, 16):
+            raise ValueError("Seeded decode uses one physical batch and no long prompt options")
+        # The generator reserves enough seeded KV for the measured
+        # contexts, replay steps and guard. No prompt or prefix slots.
+        flags = dict(batch=opt.users, trace_bytes=opt.trace_bytes, ring_kib=opt.ring_kib)
+        rest.append("--server-weights")
+        if opt.page_order:
+            flags["page_order"] = opt.page_order
     if opt.cache:
         flags["cache"] = opt.cache.resolve()
     for k, v in flags.items():
