@@ -232,7 +232,7 @@ def test_io_row_major_input(device, M, mc, idt):
                                              ((8, 32), 256, "refused"),
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
-    """8-row tiles are native up to 128 rows (TINY, DESIGN 2.57), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
+    """8-row tiles are native up to 128 rows (TINY, DESIGN 2.60), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
     plans, one band). 16x32 tiles above are converted to 32x32 through row-major (to_layout x 2). 8x32 above 128 rows
     and tile widths other than 32 are refused: ttnn's device untilize
     returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
@@ -319,8 +319,8 @@ def test_io_k_padded(device, K, N, wmc):
 @pytest.mark.parametrize("M", [32, 256])
 def test_io_bias(device, bshape, activation, M):
     """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER / 2D /
-    1D (added to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a ROWS plan, adds it
-    after the call (ttnn::add, the activation as its post-op)."""
+    1D / ROWS (NAT5) (added to the fp32 result in the kernels, before the activation); a full [M, N] bias adds it after
+    the call (ttnn::add, the activation as its post-op)."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0))
     torch.manual_seed(5)
@@ -330,7 +330,7 @@ def test_io_bias(device, bshape, activation, M):
     y = amm.linear(a, w, bias=b, activation=activation)
     f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
     ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
-    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D")
+    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D", "ROWS")
     assert any(s.startswith("bias:") for s in w.last_info["io"]) == (not fused), (w.last_info["mode"], w.last_info["io"])
     if bshape != "1x1xMxN" and M == 32:
         assert fused, w.last_info  # decode: BANDS, the fused bias

@@ -348,18 +348,19 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             out.push_back(*p1);
         }
     }
-    if ((!th || *th == 32) && !(w_.il || epi_.tra || w_.subdev)) {  // (NAT-4: not with transpose_a / a sub-device)
+    // (NAT-4: not with transpose_a / a sub-device; NAT5: in0_column_offset only on a natural-K-order weight)
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev)) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
         }
     }
     // bias_add_us: the separate add priced as a conversion of the output's bytes; assumed [A] (DESIGN §2.24 NAT).
-    if (epi_.bias) {  // NAT: ROWS adds a bias after the call (BANDS / GATHER / 2D / 1D fuse it; not with SwiGLU)
+    if (epi_.bias) {  // NAT: every family fuses a row bias (NAT5: ROWS too) except with SwiGLU, where it is added after
         const uint32_t out_N = hw::is_pair(epi_.act) ? w_.n_half : w_.N;
         const bool fuses = !hw::is_pair(epi_.act);
         for (auto& p : out) {
-            if (!((p.mode == "2D" || p.mode == "1D") && fuses)) {
+            if (!((p.mode == "2D" || p.mode == "1D" || p.mode == "ROWS") && fuses)) {
                 p.t_us += bias_add_us(M, out_N, epi_.odt);
             }
         }
@@ -374,10 +375,12 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const bool fnone = std::holds_alternative<std::monostate>(force);
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
-    const bool tiles_only = w_.il || epi_.tra || w_.subdev;
+    // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
+    // weight; a bank-major one (kt8) keeps 1D / 2D)
+    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
-                                          : "transpose_a / a sub-device: 1D / 2D plans only");
+                                          : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");
     }
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
@@ -393,7 +396,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         throw std::invalid_argument("unsupported activation tile height");
     }
     // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M. TINY
-    // (DESIGN.md 2.57): 8-row tiles in one band of up to 16 tile rows too (M <= 128), now that their spill and K split
+    // (DESIGN.md 2.60): 8-row tiles in one band of up to 16 tile rows too (M <= 128), now that their spill and K split
     // run on the 8-row tiles themselves; before, only M <= 32 without a spill)
     if (th && ((*th == 8 && M > TINY8_MAX_M) || (*th == 16 && M > BANDS_MAX_M))) {
         throw std::invalid_argument("tiny tiles above M = 128 (8-row) / 256 (16-row)");

@@ -364,7 +364,7 @@ std::optional<Shape5> shape5(
     for (const auto& s : G) {
         wmax = std::max(wmax, s.w);
     }
-    // TINY (DESIGN.md 2.57): a given tile height is the input's own (the activation reader reads its pages, the CBs
+    // TINY (DESIGN.md 2.60): a given tile height is the input's own (the activation reader reads its pages, the CBs
     // and the output carry its tile shape), so it is never changed here. The 16-row promotion of a spilling 8-row
     // shape is kept only for the offline call without a tile height (tile_h_for's choice): applied to an 8x32-tile
     // input it built a 16-row program over 8-row pages (PCC 0.03-0.13, NAT5's diag3, QB2 291068). Debug hook

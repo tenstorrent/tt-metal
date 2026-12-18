@@ -478,9 +478,11 @@ std::string key_of(const std::string& kind, uint32_t S, const std::optional<std:
 // programs, as _ccl's key (..., _debug.key()))
 std::string call_key(const std::string& kind, uint32_t S, const std::optional<std::string>& act,
                      const std::optional<std::string>& path, const Tensor& x) {
-    // CLK (DESIGN §2.47): + the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ)
+    // CLK (DESIGN §2.47): + the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ); CAL: + the mesh's
+    // contour id (the caller's clk::ModelScope)
     const auto pin = prim::clk::pin();
-    const std::string pk = pin ? ":clk" + std::to_string(pin->f) + (pin->all ? "a" : "m") : "";
+    const std::string pk = (pin ? ":clk" + std::to_string(pin->f) + (pin->all ? "a" : "m") : "") + ":c" +
+                           std::to_string(prim::clk::model().cid);
     return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key() + pk;
 }
 
@@ -736,6 +738,8 @@ CollectiveWeightPtr prepare_rs_weight(
 // ------------------------------------------------------------------------------------------------ prices
 std::vector<std::pair<std::string, double>> ccl_prices(
     CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
         return {{"split", 0.0}};
@@ -985,6 +989,8 @@ Tensor all_gather_matmul(
                                     std::to_string(w.Ktl * 32));
     }
     MeshDevice* mesh = live_mesh(w, x);
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
     auto& ring = ring_of(mesh, w.axis, w.force_line);
@@ -1190,6 +1196,8 @@ Tensor matmul_reduce_scatter(
     const Tensor& x = f.x;
     const uint32_t S = f.M;
     MeshDevice* mesh = live_mesh(w, x);
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
     if (f.K != L.K) {
@@ -1368,6 +1376,8 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
 
 // ------------------------------------------------------------------------------------------------ introspection
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     if (ring.geo.L == 0) {  // GCL2: a 2D fabric config

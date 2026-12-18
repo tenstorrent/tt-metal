@@ -31,6 +31,9 @@
 // AMM_BIAS (define, = cb_bias; NAT 2026-12-04): a fused bias. Runtime arg 34 is the bias tensor's address, its
 //   TensorAccessor args follow the K-split args; an output core (has_out == 1) reads its w bias tiles (output columns
 //   c0 .. c0 + w - 1, through AMM_OCOL) into cb_bias before the stream; the compute adds them after all of K.
+// AMM_IN_KOFF (define, = koff; NAT5 in0_column_offset): the activation is a K-column window of a wider tensor: compile
+//   arg 2 (Kt_in) is that tensor's width in tiles and row r's K tile k is page r Kt_in + koff + k (natural K order only:
+//   the host never sets it with KT8 > 0).
 // AMM_OUT_WVC (define; DRAM output written on NoC1): pages of banks 4-7 (NoC1 doors at x = 9) go on static VC 3, banks
 //   0-3 (x = 0) on NOC_UNICAST_WRITE_VC (1), as amm_out_r1.h: a door row's two NoC1 doors share its westbound links,
 //   and on one VC a page blocked at one door holds the other door's pages behind it (wormhole; DESIGN.md 2.18 N15,
@@ -76,6 +79,9 @@ void kernel_main() {
     // 8, so a K-block of a row is one contiguous run per bank: one request instead of one per tile.
     constexpr uint32_t KT8 = get_compile_time_arg_val(10);
     constexpr uint32_t KR = get_compile_time_arg_val(11);  // run length: positions r*KR .. r*KR+KR-1 share bank r % 8
+#ifdef AMM_IN_KOFF
+    static_assert(KT8 == 0, "AMM_IN_KOFF (NAT5): the column window is read in natural K order only");
+#endif
 #ifndef ACT_RA
 // own chunks read ahead before a chunk's barrier (ROWS sets it: _rowsmode.act_ra, DESIGN.md 2.18 L1). 2 since R1
 // (DESIGN.md 2.18 R1): the RISC issues every read-ahead chunk before the first barrier, so with 4 a resident activation's
@@ -270,7 +276,11 @@ void kernel_main() {
                         // ROWS in 16-row units: unit u = 32-row tile row u / 2, top or bottom half (faces 0-1 or 2-3: the
                         // 1 KB at offset (u % 2) * 1024 of the 2 KB page) read as one 16-row tile
                         const uint32_t u = mt0 + m;
+#ifdef AMM_IN_KOFF
+                        const uint32_t page = (u >> 1) * Kt_in + AMM_IN_KOFF + (b + boff) * kb;  // NAT5
+#else
                         const uint32_t page = (u >> 1) * Kt_in + (b + boff) * kb;
+#endif
                         uint32_t bank = page % IN_NBANKS;
                         uint32_t off = in_addr + (page / IN_NBANKS) * 2048 + (u & 1) * 1024;
                         for (uint32_t k = 0; k < kb; ++k) {
@@ -286,7 +296,11 @@ void kernel_main() {
                             }
                         }
 #else
+#ifdef AMM_IN_KOFF
+                        const uint32_t page = (mt0 + m) * Kt_in + AMM_IN_KOFF + (b + boff) * kb;  // NAT5
+#else
                         const uint32_t page = (mt0 + m) * Kt_in + (b + boff) * kb;
+#endif
                         uint32_t bank = page % IN_NBANKS;
                         uint32_t off = in_addr + (page / IN_NBANKS) * a_ps;
                         for (uint32_t k = 0; k < kb; ++k) {

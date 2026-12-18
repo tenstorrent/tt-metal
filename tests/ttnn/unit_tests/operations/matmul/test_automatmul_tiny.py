@@ -1,4 +1,4 @@
-"""TINY (DESIGN.md 2.57): tt-metal's tiny activation tiles (8x32, 16x32) through every BANDS plan the op can build.
+"""TINY (DESIGN.md 2.60): tt-metal's tiny activation tiles (8x32, 16x32) through every BANDS plan the op can build.
 
 The bug (NAT5's diag3, QB2 291068): bands::shape5 turned a given 8-row tile height into 16 whenever the shape spilled
 its Dst (m_r x the widest strip > 8 tiles) or split K, so forced plan strings (P<P>c<cs>k<ks>) and the fused MLP built a

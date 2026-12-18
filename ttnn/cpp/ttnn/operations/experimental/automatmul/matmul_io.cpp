@@ -29,6 +29,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #endif
 
+#include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -234,7 +235,8 @@ Tensor io_impl(
     const std::string& kernel_dir,
     bool arg_tables,
     std::vector<std::string> io,  // the conversions this call ran (last_info()["io"])
-    bool allow_tiny) {
+    bool allow_tiny,
+    std::optional<uint32_t> coff = std::nullopt) {  // NAT5: in0_column_offset (read in place)
     std::vector<Tensor> temps;    // converted copies, freed after the call
     auto keep = [&](const Tensor& t) {
         if (t.buffer() != a_in.buffer()) {  // (an op that returned its input as it was owns nothing new)
@@ -267,6 +269,10 @@ Tensor io_impl(
     if (bias.has_value() && pair) {
         refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
     }
+    if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {
+        // NAT5: as tt-metal's validate_matmul_in0_column_window (an interleaved TILE input, no transpose_a)
+        refuse("in0_column_offset needs an interleaved TILE input and no transpose_a (as ttnn.linear)");
+    }
     // ---- output dtype: as ttnn.matmul, the input's dtype when none is given
     const DataType out_dt = dtype.value_or(output.has_value() ? output->dtype() : a_in.dtype());
     if (!is_float(out_dt)) {
@@ -275,7 +281,6 @@ Tensor io_impl(
 
     // ---- input: layout, tile, dtype, transpose, placement, leading dims
     Tensor a = a_in;
-    const DataType a_dt0 = a.dtype();
     if (a.layout() == Layout::ROW_MAJOR) {
         if (sharded(a.memory_config())) {
             a = keep(ttnn::to_memory_config(a, interleaved(a.memory_config().buffer_type())));
@@ -294,7 +299,7 @@ Tensor io_impl(
         }
         // tiny tiles serve M <= 32 of one batch only (the planner's tiny-tile plans); other tiles go through row-major
         // (NAT-4: 16-row tiles up to 256 rows, batches folded: one BANDS band reads them; TINY: 8-row tiles 128 rows)
-        // TINY (DESIGN.md 2.57): 8-row tiles likewise up to 128 rows, batches folded (one band of 16 tile rows)
+        // TINY (DESIGN.md 2.60): 8-row tiles likewise up to 128 rows, batches folded (one band of 16 tile rows)
         uint32_t rows_t = 0;
         if (th == 16 || th == 8) {
             uint32_t Bl = 1;
@@ -316,7 +321,14 @@ Tensor io_impl(
                                  : std::string("(tile width must be 32)")) +
                        "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
             }
-            if (a.dtype() != DataType::BFLOAT16 && a.dtype() != DataType::FLOAT32) {
+            // (NAT5 R3: ttnn's untilize of fp32 16x32 tiles is wrong on Blackhole from the second tile row on, so an fp32
+            // retile is not correct either: refused with the other fp32 tiny tiles below, DESIGN 2.59)
+            if (a.dtype() == DataType::FLOAT32) {
+                refuse("a float32 activation in " + std::to_string(th) + "x32 tiles above 256 rows is not served yet "
+                       "(open, DESIGN 2.59: ttnn's untilize of fp32 tiny tiles is wrong on Blackhole, so no retile is "
+                       "correct); pass 32x32 tiles, or fallback=True (ttnn.matmul)");
+            }
+            if (a.dtype() != DataType::BFLOAT16) {
                 // (NAT round 3: ttnn::typecast of block-float tiny tiles returns wrong data on Blackhole)
                 refuse(std::string("a ") + dt_name(a.dtype()) + " activation in " + std::to_string(th) +
                        "x32 tiles is read natively only by the decode plans (M <= 32, one batch); its retile through "
@@ -335,11 +347,19 @@ Tensor io_impl(
                " activation in 8x32 tiles is not supported (tt-metal refuses it too); pass 16x32 / 32x32 tiles or bfloat16");
     }
     // NAT-4 (NAT-5): block-float activations in 16x32 tiles are read as they are by the tiny-tile BANDS plans (the
-    // pages at the buffer's aligned page size); fp32 tiny tiles are typecast to bf16 (the tiny-tile plans' CB formats)
-    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32) {
-        a = keep(ttnn::typecast(a, DataType::BFLOAT16));
-        io.push_back(std::string("in0: ") + dt_name(a_dt0) + " in " + std::to_string(a.tensor_spec().tile().get_height()) +
-                     "x32 tiles -> bfloat16 (typecast; the tiny-tile plans read bf16)");
+    // pages at the buffer's aligned page size).
+    // NAT5 (DESIGN 2.59): fp32 tiny tiles are refused until the native read is right. The route before NAT5
+    // (ttnn::typecast to bf16) is wrong on Blackhole: typecast of fp32 16x32 / 8x32 tiles corrupts every tile row but
+    // the first (8x32: all of them); ttnn's untilize of fp32 16x32 tiles too (no retile is correct); and the tiny-tile
+    // plans' native fp32 read was wrong on some plans (QB2 290011, 2048 x 2048: M 48 / 256 16x32, M 32 8x32).
+    // tt-metal's matmul reads them correctly (Galaxy 290751), so this is an open item, not a tt-metal limit. Debug
+    // hook FP32_TINY=native keeps the native read (diagnosis only).
+    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32 &&
+        prim::debug::get_or("FP32_TINY", "") != "native") {
+        refuse("a float32 activation in " + std::to_string(a.tensor_spec().tile().get_height()) +
+               "x32 tiles is not served yet (open, DESIGN 2.59: ttnn's typecast / untilize of these tiles is wrong on "
+               "Blackhole, and the native read is not validated); pass 32x32 tiles, or fallback=True (ttnn.matmul "
+               "reads them correctly)");
     }
     // NAT-4: transpose_a is read in place by the 1D / 2D programs (the tt in0 sender's swapped tile strides, the tiles
     // transposed in compute, as tt-metal's 1D / 2D) for an interleaved [K, M] input in 32x32 tiles, one batch, an
@@ -367,7 +387,8 @@ Tensor io_impl(
     const ttnn::Shape lshape = a.logical_shape(), pshape = a.padded_shape();
     const size_t rank = lshape.rank();
     const uint32_t th = a.tensor_spec().tile().get_height();
-    const uint32_t a_K = tra_native ? lshape[-2] : lshape[-1];
+    // NAT5: with in0_column_offset a is wider than K; matmul() checks the window (tile-aligned, inside a's width)
+    const uint32_t a_K = coff.has_value() ? layout->K : (tra_native ? lshape[-2] : lshape[-1]);
     // NWT: K is compared in whole tiles, as tt-metal's matmul (validate_matmul_matrix_dimensions: Kt of the padded
     // shapes): a logical K that is not a multiple of 32 (gemma4-26B's MoE combine, K = 8) runs on the padded tile, whose
     // padding is zero in both operands as tt-metal assumes. layout->K is the weight's padded K.
@@ -506,7 +527,7 @@ Tensor io_impl(
     std::optional<Tensor> yc;
     try {
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
-                    bias_try ? bias : std::nullopt, tra_native);
+                    bias_try ? bias : std::nullopt, tra_native, coff);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
@@ -525,7 +546,7 @@ Tensor io_impl(
         }
         io.push_back("in0: " + std::to_string(th) + "x32 tiles without a tiny-tile plan -> 32x32 (to_layout x2)");
         Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, bias, false, force, kernel_dir,
-                           arg_tables, io, false);
+                           arg_tables, io, false, coff);
         a32.deallocate(true);
         return r;
     }
@@ -621,14 +642,15 @@ Tensor matmul_io(
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
     bool arg_tables,
-    std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
+    std::optional<uint32_t> in0_column_offset) {
     auto lay = layout;
     if (sub_device_id.has_value()) {  // NAT-4: plan and run on the sub-device's worker rectangle
         const auto cores = a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
         lay = io_detail::sub_view(layout, cores);
     }
     Tensor y = io_detail::io_impl(a, w, lay, activation, dtype, memory_config, output, bias, transpose_a, force,
-                                  kernel_dir, arg_tables, {}, true);
+                                  kernel_dir, arg_tables, {}, true, in0_column_offset);
     if (lay != layout) {
         share_last(*lay, *layout);
     }
