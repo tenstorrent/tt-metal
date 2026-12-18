@@ -177,6 +177,7 @@ void kernel_main() {
         cb_pop_front(cb_x, CW);
         if constexpr (MODE == 0) {
             // h = x2 * rinv(x2), on the bf16 x2 that is also the residual output
+            DeviceZoneScopedN("PN-PH2");
             partial_sumsq(cb_x2c);
             rinv_from_parts();
             cb_wait_front(cb_rinv, 1);

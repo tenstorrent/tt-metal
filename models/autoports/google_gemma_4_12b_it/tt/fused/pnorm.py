@@ -105,9 +105,11 @@ class PNorm:
         cp_ct += [CW, NG, MODE, f32_bits(1.0 / self.H), f32_bits(self.eps), f32_bits(scalar)]
 
         rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        # every core gets the same argument count (the program is cached by a hash that does not see which cores are
+        # idle: a later call with more active cores would overflow the cached argument buffers)
         for xx, yy in self.cores[RG * NG :]:
-            rd_rt[xx][yy] = [0]
-            wr_rt[xx][yy] = [0]
+            rd_rt[xx][yy] = [0] * 7
+            wr_rt[xx][yy] = [0] * (7 + 2 * NG)
             cp_rt[xx][yy] = [0]
         for rg in range(RG):
             grp = self.cores[rg * NG : (rg + 1) * NG]
