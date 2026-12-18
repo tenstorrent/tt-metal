@@ -27,6 +27,8 @@ constexpr uint32_t LOG_PAGE = get_named_compile_time_arg_val("log_page");  // lo
 
 static uint32_t own;
 static uint32_t owner_xy[N_OWNERS];
+// the two M columns: virtual x, y range (NOC1 order: start = larger y), core count, and whether this core is in it
+static uint32_t mc_x[2], mc_ys[2], mc_ye[2], mc_n[2], own_col;
 
 inline uint64_t owner_addr(uint32_t o, uint32_t addr) {
     return get_noc_addr(owner_xy[o] >> 16, owner_xy[o] & 0xFFFF, addr);
@@ -48,6 +50,25 @@ static void all_gather(uint32_t l1, uint32_t dst_base, uint32_t bytes, uint32_t 
 static void wait_sem(uint32_t sem_id, uint32_t count) {
     volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_id));
     noc_semaphore_wait_min(s, count);
+}
+
+// Send `bytes` at local l1 to the same-offset slot of every core of both M columns by two multicasts (the 4 A cores
+// in those columns get a copy in a range reserved for this on them), then increment `sem` on every owner.
+static void all_gather_mc(uint32_t l1, uint32_t dst_base, uint32_t bytes, uint32_t sem_id) {
+    const uint32_t dst = dst_base + own * bytes;
+    for (uint32_t c = 0; c < 2; ++c) {
+        const uint64_t mc = get_noc_multicast_addr(mc_x[c], mc_ys[c], mc_x[c], mc_ye[c], dst);
+        if (c == own_col) {
+            noc_async_write_multicast_loopback_src(l1, mc, bytes, mc_n[c]);
+        } else {
+            noc_async_write_multicast(l1, mc, bytes, mc_n[c]);
+        }
+    }
+    noc_async_write_barrier();
+    const uint32_t sem = get_semaphore(sem_id);
+    for (uint32_t o = 0; o < N_OWNERS; ++o) {
+        noc_semaphore_inc(owner_addr(o, sem), 1);
+    }
 }
 
 // own partial (CB_PART) -> parts CB of every owner; then make the gathered parts visible to compute
@@ -88,7 +109,7 @@ static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
 static void gather_slice(uint32_t src_cb, uint32_t n, uint32_t dst_base, uint32_t sem_id) {
     cb_wait_front(src_cb, n);
     TSNEXT();
-    all_gather(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);
+    all_gather_mc(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);
     cb_pop_front(src_cb, n);
     wait_sem(sem_id, N_OWNERS);
     TSNEXT();
@@ -100,6 +121,13 @@ void kernel_main() {
     for (uint32_t o = 0; o < N_OWNERS; ++o) {
         owner_xy[o] = get_arg_val<uint32_t>(a++);
     }
+    for (uint32_t c = 0; c < 2; ++c) {
+        mc_x[c] = get_arg_val<uint32_t>(a++);
+        mc_ys[c] = get_arg_val<uint32_t>(a++);
+        mc_ye[c] = get_arg_val<uint32_t>(a++);
+        mc_n[c] = get_arg_val<uint32_t>(a++);
+    }
+    own_col = get_arg_val<uint32_t>(a++);
     const uint32_t in_base = get_arg_val<uint32_t>(a++);   // CB_IN backing tensor address (owner-major xn/hn)
     const uint32_t act_base = get_arg_val<uint32_t>(a++);  // CB_ACT / CB_ATTN backing tensor address
     const uint32_t x_base = get_arg_val<uint32_t>(a++);    // CB_X backing tensor address

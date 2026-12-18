@@ -109,6 +109,17 @@ class DecodeLayerM:
         for c in self.cores:
             v = dev.worker_core_from_logical_core(c)
             self.xy.append((v.x << 16) | v.y)
+        # multicast rectangles of the two M columns (virtual coords; writer is on NOC1: start = larger y)
+        cols = sorted({c.x for c in self.cores})
+        assert len(cols) == 2
+        g = dev.compute_with_storage_grid_size()
+        self.mc = []
+        for cx in cols:
+            vs = [dev.worker_core_from_logical_core(ttnn.CoreCoord(cx, y)) for y in range(g.y)]
+            vys = sorted(v.y for v in vs)
+            assert len({v.x for v in vs}) == 1 and vys == list(range(vys[0], vys[0] + g.y)), vys
+            self.mc += [vs[0].x, vys[-1], vys[0], g.y]
+        self.col_of = [cols.index(c.x) for c in self.cores]
         self.ring_tiles = ring_tiles or int(os.environ.get("GEMMA4_RING_TILES", "432"))
         # constant tiles in DRAM
         self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
@@ -214,6 +225,8 @@ class DecodeLayerM:
             wr[c.x][c.y] = (
                 [o]
                 + self.xy
+                + self.mc
+                + [self.col_of[o]]
                 + [
                     self.bufs.xn.buffer_address(),
                     self.bufs.big.buffer_address(),
@@ -252,7 +265,12 @@ class DecodeLayerM:
             cp[c.x][c.y] = [8, 0, 0, 1] + s
             pages = [bank + 8 * (half * per + j) for j in range(per)]
             wr[c.x][c.y] = (
-                [o] + self.xy + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), 0, per] + pages
+                [o]
+                + self.xy
+                + self.mc
+                + [self.col_of[o]]
+                + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), 0, per]
+                + pages
             )
         return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity, lmhead=True)
 
