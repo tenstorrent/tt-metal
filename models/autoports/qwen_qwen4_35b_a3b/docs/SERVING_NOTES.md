@@ -587,3 +587,41 @@ Prefill rewrites gdn_rec, gdn_conv, ple_conv and the K/V and indexer pages; the 
 
 Owner: decoder / adapter jointly. Next run: probe with `run2_vs_solo`, and a run with a reset of the decoder-only per-slot state in
 `after_prefill`, once that state's list is known.
+
+#### 7.2.2 Classified (17:10Z): no state leak. Batch-composition numerics in the MoE, then divergence at near-ties
+This supersedes the hypothesis in 7.2.1.
+
+**Bit-exactness under slot reuse** (`tests/test_slot_leak.py`, logs/slot_leak1.log, adapter + fused decoder, untraced, 48
+host-sampled steps after each prefill, identical prefill shapes). Rows are logit steps that are bit-identical, out of 49:
+
+| comparison | bit-identical | greedy tokens agree |
+|---|---|---|
+| B=1 slot 0: X first after warm-up (a) vs X after Y used the slot (c) | 49/49 | 49/49 |
+| B=1 slot 0: c vs d (repeat) | 49/49 | 49/49 |
+| B=32 slot 5: X first (e) vs X after Y (g) | 49/49 | 49/49 |
+| B=32 slot 5: e alone vs h, with Z decoding in slot 2 | 1/49 (max\|d\| 0.86 at step 1, 22.2 later) | 11/49 |
+| B=1 slot 0 (c) vs B=32 slot 5 (e): different programs | 1/49 (max\|d\| 2.0 at step 1) | 11/49 |
+
+- Warm-up junk and a previous request's state do not reach a new request; prefill plus `after_prefill` reset every per-slot tensor.
+- The test's FAIL is the `e~h` pass condition, which I had set to bit-identical: **a row's result depends on which other rows are in the batch.**
+- Top-1 minus top-2 logit margin at the first token divergence:
+  - e vs h: 0.073 and 0.199;
+  - c vs e: 0.227 and 0.073.
+  - All are near-ties, below 0.5.
+
+**Where the batch dependence enters** (`tests/test_batch_dep.py`, logs/batch_dep2.log): one B=32 step, run program by program, comparing slot 5's rows of both hyper buffers.
+- Alone, repeated (A vs A2): identical through all 80 programs, and the MoE expert ids are identical.
+- With slot 2 active (B vs A):
+  - identical through `L8.attn`;
+  - first difference after **`L8.moe`, 1.5e-8** (fp32 last-bit size);
+  - flat until L17, then grows: L17.moe 1.6e-4, L23.moe 0.017, L27.moe 0.065, L35 0.15;
+  - slot 5's **top-8 expert ids flip in 13 of 40 MoE layers** (23, 26, 27, 29–36, 38, 39).
+- So the fused MoE's output for one row depends on what the other active rows route to. The cause is probably accumulation or reduction order when rows share an expert. The attention, GDN and PLE programs are batch-invariant here.
+- Owner: the MoE layer (main agent). Batch invariance is not required for correctness; it costs reproducibility.
+
+**Served differences explained:**
+- Run-to-run and batched-vs-solo differences come from batch composition per step (arrival timing), plus prefill chunking, which the plugin sets by timing. Both move the numerics at the last bit; the drift grows through the MoE layers and flips a token at the next near-tie.
+- This is consistent with the first differences at varied indices (16–267) and with FORCE_B32 not changing them.
+- Session warm vs cold is the same effect. The warm run starts from the restored snapshot, prefilled with a different chunking.
+- I did not log the served first-divergence margins: logprobs would put the steps on the host sampler, a different path. The offline margins above are all below 0.5.
+- **Class: numerics, not a defect.** To make served output reproducible, the MoE would need batch-invariant accumulation.
