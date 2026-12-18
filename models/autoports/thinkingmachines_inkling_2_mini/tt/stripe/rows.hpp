@@ -92,6 +92,12 @@ static __attribute__((noinline)) void finish_rows(
                     y = mul(y, read(src + 9 * width + j));
 #endif
                 }
+#ifdef INK_CORRECT_CTRL
+                if (controlled) {
+                    save_activation(out + z * 3072 + j / 32 * 1024 + j % 32 / 16 * 256, y, true, true);
+                    continue;
+                }
+#endif
                 save_activation(
                     out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j), y, low, tile);
             }

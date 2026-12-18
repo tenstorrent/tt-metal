@@ -4,6 +4,9 @@
 #include "../controller/compute.hpp"
 
 namespace ink::stripe {
+#if defined(INK_CORRECT_CTRL) && !defined(INK_TILED_PAIR)
+#error "Controller corrections require tiled inputs"
+#endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 using namespace ink::rv;
 constexpr unsigned width = 96;
@@ -82,7 +85,7 @@ static inline Vec combine(uint32_t addr, unsigned count) {
 }
 inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
     bf16_store(ptr, v);
-#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
+#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV) || defined(INK_CORRECT_CTRL)
     if (low) {
         // Row zero is contiguous on the single-user path. Put its
         // residual after 96 BF16 values for a second 192-byte DMA.
@@ -91,7 +94,7 @@ inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
 #endif
 }
 inline unsigned stripe_bytes(bool low, unsigned stride) {
-#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
+#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV) || defined(INK_CORRECT_CTRL)
     if (low) {
         return 384;
     }
@@ -142,6 +145,13 @@ static __attribute__((noinline)) void normalize(
             if (!controlled) {
                 y = mul(y, read(src + 9 * width + j));
             }
+#ifdef INK_CORRECT_CTRL
+            if (controlled) {
+                // Separate groups of three tiles for state and message.
+                save_activation(dst + z * 3072 + j / 32 * 1024 + j % 32 / 16 * 256, y, true, true);
+                continue;
+            }
+#endif
             save_activation(dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j), y, low, tile);
         }
     }
@@ -153,7 +163,14 @@ static __attribute__((noinline)) void reduce_low(uint32_t input, uint32_t output
         unsigned k = (j / 2) * 1024 + (j % 2) * 256;
         auto a = add(read(src + k), read(src + k + 2048));
         auto b = add(read(src + k + 4096), read(src + k + 6144));
+#ifdef INK_CORRECT_CTRL
+        auto hi = add(a, b);
+        auto c = add(read(src + k + 512), read(src + k + 2560));
+        auto d = add(read(src + k + 4608), read(src + k + 6656));
+        save_activation(dst + k, add(hi, add(c, d)), true, true);
+#else
         bf16_store(dst + k, add(a, b));
+#endif
     }
 }
 static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_t target) {
@@ -161,10 +178,15 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
     auto gates = reinterpret_cast<const float*>(up);
     for (unsigned j = 0; j < 12; ++j) {
         unsigned pos = j % 6 * lanes;
+        auto addr = gates + (j / 2) * 1024 + (j % 2) * 256;
+        auto value = read(addr);
+#ifdef INK_CORRECT_CTRL
+        value = add(value, read(addr + 512));
+#endif
 #ifdef INK_STRIPE_RATIONAL
-        auto v = gate_tanh(read(gates + (j / 2) * 1024 + (j % 2) * 256));
+        auto v = gate_tanh(value);
 #else
-        auto v = control::soft_sign(read(gates + (j / 2) * 1024 + (j % 2) * 256));
+        auto v = control::soft_sign(value);
 #endif
         auto y = src + 7 * width + pos;
         if (j < 6) {
@@ -248,7 +270,15 @@ inline void compute(
         rows = norms.get_tile_address(0);
     }
     if (controlled) {
-        scratch.reserve_back(1);
+#ifdef INK_CORRECT_CTRL
+        // CB13 is available because each lane writes the final tile layout.
+        constexpr unsigned pages = 6;
+        DataflowBuffer& pair = tiled;
+#else
+        constexpr unsigned pages = 1;
+        DataflowBuffer& pair = scratch;
+#endif
+        pair.reserve_back(pages);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_TILED_PAIR
         constexpr bool pair_tile = true;
@@ -257,21 +287,21 @@ inline void compute(
 #endif
 #ifdef INK_STRIPE_VECTOR
         if (count > 1) {
-            finish_rows(input, rows, scratch.get_write_ptr() << 4, true, count, pair_tile);
+            finish_rows(input, rows, pair.get_write_ptr() << 4, true, count, pair_tile);
         } else
 #endif
             for (unsigned r = 0; r < count; ++r) {
                 normalize(
                     input + r * 3840,
                     rows + r * 64,
-                    (scratch.get_write_ptr() << 4) + r * (pair_tile ? 32 : 384),
+                    (pair.get_write_ptr() << 4) + r * (pair_tile ? 32 : 384),
                     true,
                     false,
                     count,
                     pair_tile);
             }
 #endif
-        scratch.push_back(1);
+        pair.push_back(pages);
         norms.pop_front(6);
         if (local < 8) {
 #ifdef INK_TILED_PAIR

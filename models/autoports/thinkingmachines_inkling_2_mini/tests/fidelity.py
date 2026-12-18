@@ -21,6 +21,7 @@ from ..tt.decoder.variants import VARIANTS
 from ..tt.roofline import VISITS
 
 PLANES = {
+    "C": "INK_CORRECT_CTRL",
     "G": "INKLING_LOW_GATE",
     "Q": "INK_LOW_QKV",
     "O": "INKLING_LOW_WO",

@@ -1,4 +1,4 @@
-Current item: pull normalized stripes from producer L1 in one-row decode | started 2026-12-18 18:26:45 UTC | next: compare end-to-end history precision at short and long positions | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
+Current item: track error through the down and up projections of the message controllers | started 2026-12-18 18:28:14 UTC | next: compare 32K runs for both history formats and choose the hybrid server precision | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -908,3 +908,32 @@ QOGXA with FP16 attention, repeated-page benchmark. Stage cells in µs give meas
 ### One-row remote reads
 
 Estimate 0.065 h and 0.01 device h. Where all 72 projection cores need the same input, the 24 producers issue 72 writes each per plane, up to 144 writes. Change to 24 reads per consumer per plane. Source data stays in separate QKV and MLP regions of the existing CB7 through program retirement. With 72 × 192 B at 32 B/cycle, the producer injection floor falls from 0.32 to 0.11 µs per plane before command overhead. The observed B1 plain-MLP span of 15.5 µs includes ~8 µs of stripe arithmetic and exchanges in isolation. Two front phases × 48 visits bound the potential gain near 0.7 ms per step. Test alongside the single-row packing and ready signal specialization.
+
+### History and controller precision
+
+At b808f171748, 0.0186 device h, unfolding the identity and using nine fraction bits for three rows of history reduced the first 128 changed expert sets by 317 on QOGXA. Short mean KL improved by 0.00309, p95 by 0.01710 and top-1 by 1.09 percentage points for another 61 µs at batch 1, 32K. The corresponding QOG trade was worse, with mean KL up by 0.00288 and top-1 down by 1.63 points.
+
+| Build | KL mean | KL p95 | Top-1 % | 0–127 mean | 0–127 p95 | 0–127 top-1 % | First 128 changed sets |
+|:---|---:|---:|---:|---:|---:|---:|---:|
+| QOGXA | 0.01022 | 0.03066 | 96.75 | 0.02985 | 0.15328 | 92.19 | 1189 |
+| QOG | 0.01300 | 0.03351 | 96.75 | 0.03908 | 0.15284 | 94.53 | 1428 |
+| S | 0.01858 | 0.04730 | 96.56 | 0.06192 | 0.21297 | 93.75 | 1587 |
+| O | 0.01264 | 0.03260 | 97.29 | 0.03868 | 0.09208 | 95.31 | 1533 |
+
+QOGXA, repeated-page measurements. Stage cells in µs give measured / DRAM floor / excess.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.8375 | 5.0086 | 42.31% |
+| 1 | 32,768 | 12.9097 | 5.6024 | 43.40% |
+| 16 | 128 | 47.8941 | 15.9205 | 33.24% |
+| 16 | 32,768 | 61.8957 | 25.4452 | 41.11% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3742 / 1157 / 2585 | 1929 / 354 / 1574 | 1104 / 6 / 1098 | 4376 / 3041 / 1334 | 687 / 450 / 237 |
+| 1 | 32,768 | 3748 / 1157 / 2591 | 2967 / 948 / 2018 | 1078 / 6 / 1072 | 4388 / 3041 / 1346 | 730 / 450 / 280 |
+| 16 | 128 | 14784 / 1157 / 13627 | 3696 / 539 / 3157 | 4583 / 88 / 4495 | 23813 / 13687 / 10127 | 1018 / 450 / 568 |
+| 16 | 32,768 | 14795 / 1157 / 13638 | 17726 / 10040 / 7685 | 4677 / 88 / 4590 | 23565 / 13710 / 9855 | 1132 / 450 / 682 |
+
+Estimate 0.10 h plus 0.03 device h to test controller corrections. The controller-only BF16 rounding simulation produced KL 0.00473. Use two BF16 terms in the two 16-row halves of an otherwise half-empty projection tile. Reduce both terms in FP32 before decomposing the low-rank intermediate. This adds no DRAM weight bytes, projection tiles or L1 allocation. At most eight workers send an extra 2 KiB each to 24 peers during the down reduction, 49 KiB / (32 B × 1350 MHz) = 1.14 µs per sender at 16 rows. Routers still make discrete choices after these projections. Measure on the unchanged masks.

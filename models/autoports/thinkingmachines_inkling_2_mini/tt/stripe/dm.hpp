@@ -150,11 +150,28 @@ inline void writer(
     if (local < 8) {
         x.reserve_back(36);
     }
+#ifdef INK_CORRECT_CTRL
+    DataflowBuffer pair(13);
+    pair.wait_front(6);
+#else
     scratch.wait_front(1);
+#endif
     stamp(6);
     for (unsigned k = 0; k < 4; ++k) {
         auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
-#ifdef INK_TILED_PAIR
+#ifdef INK_CORRECT_CTRL
+        for (unsigned j = 0; j < 3; ++j) {
+            auto from = (k / 2 * 3 + j) * 2048;
+            auto to = x.get_write_ptr() + (local % 12 * 3 + j) * 2048;
+            if (count == 16) {
+                group.send(pair, from, peer, to, 2048);
+            } else {
+                for (unsigned off = 0; off < 2048; off += 512) {
+                    group.send(pair, from + off, peer, to + off, count * 32);
+                }
+            }
+        }
+#elif defined(INK_TILED_PAIR)
         // The two normalized rows occupy disjoint 16-row halves.
         // Each output worker receives one input from twelve stripes.
         for (unsigned j = 0; j < 3; ++j) {
@@ -179,7 +196,11 @@ inline void writer(
         Semaphore<>(5).up(noc, xy & 255, xy >> 8, 1);
     }
     noc.async_atomic_barrier();
+#ifdef INK_CORRECT_CTRL
+    pair.pop_front(6);
+#else
     scratch.pop_front(1);
+#endif
     gather.reserve_back(8);
     if (local < 8) {
         group.await(5, 12);
@@ -188,7 +209,15 @@ inline void writer(
         down.wait_front(1);
         stamp(8);
         for (unsigned p = 0; p < 24; ++p) {
+#ifdef INK_CORRECT_CTRL
+            if (count == 16) {
+                group.send(down, 0, p, gather.get_write_ptr() + local * 4096, 4096);
+                continue;
+            }
+            for (unsigned off : {0u, 1024u, 2048u, 3072u}) {
+#else
             for (unsigned off : {0u, 1024u}) {
+#endif
                 group.send(down, off, p, gather.get_write_ptr() + local * 4096 + off, count * 64);
             }
         }

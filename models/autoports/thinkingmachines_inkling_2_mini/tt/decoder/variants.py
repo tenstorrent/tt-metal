@@ -6,6 +6,7 @@ VARIANTS = (
     "INK_WIDE_PARALLEL",
     "INK_STRIPE",
     "INK_TILED_PAIR",
+    "INK_CORRECT_CTRL",
     "INK_LOW_QKV",
     "INKLING_LOW_WO",
     "INK_TP_CONV",
