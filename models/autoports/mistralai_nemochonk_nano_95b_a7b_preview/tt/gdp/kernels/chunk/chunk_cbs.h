@@ -12,8 +12,8 @@ constexpr uint32_t cb_c = 4;      // fp32 12: constants (chunk_compute.h C_*)
 constexpr uint32_t cb_g = 6;      // fp32 7: Gamma_i (0..2), ratn_i = -exp(G_L - G) (3..5), GLI (6) (p3: Gamma_t)
 constexpr uint32_t cb_b = 7;      // fp32 3 (reader, p1): beta by row, tf32-rounded
 constexpr uint32_t cb_d = 8;      // fp32 6: p1 F = b * exp(G_r - G_r') * (r' < r) per lower tile; p3 E_s (3)
-constexpr uint32_t cb_kn = 9;     // fp32 12: normalized K (p3)
-constexpr uint32_t cb_kt = 10;    // fp32 12: transposed tiles (Kn^T, then K~^T)
+constexpr uint32_t cb_kn = 9;     // (unused: K norms enter as row / column factors)
+constexpr uint32_t cb_kt = 10;    // fp32 12 (p1): K~neg^T
 constexpr uint32_t cb_n = 11;     // fp32 6: N per lower tile (p3: S hi 8)
 constexpr uint32_t cb_inv = 12;   // fp32 6: the diagonal tiles of T = (I + N)^-1 (queue of 2 x 3) (p3: S lo 8)
 constexpr uint32_t cb_toff = 13;  // fp32 3: T (1,0), (2,1), (2,0) (p3: U 6)
