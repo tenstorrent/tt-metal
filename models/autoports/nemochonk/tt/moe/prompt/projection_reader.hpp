@@ -12,6 +12,9 @@ void read_projection() {
     const auto base =
         get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(10)) + r * (role == 0 ? 264 : 96) * 2048;
     for (uint32_t pass = 0; pass < (role == 0 ? 3 : 1); ++pass) {
+        if (!owns_projection(pass)) {
+            continue;
+        }
         uint32_t width = pass == 2 ? 72 : 96;
         cb_reserve_back(26, 96 * columns);
         const auto start = base + pass * 96 * 2048;

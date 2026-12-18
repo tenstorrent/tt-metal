@@ -173,6 +173,9 @@ void run() {
         index = index / 4 * 2 + index % 4;
     }
     for (uint32_t pass = 0; pass < (role == 0 ? 3 : 1); ++pass) {
+        if (!owns_projection(pass)) {
+            continue;
+        }
         const uint32_t cols = (role == 0 ? shared_pairs : 1) * (pass == 0 ? 1 : 3);
         const uint32_t offset = pass == 2 ? 39 : 36 + pass;
         const uint32_t page = role == 24 ? 2048 : (role == 32 ? 1536 : (pass == 0 ? 2048 : (pass == 1 ? 8192 : 6144)));
@@ -183,7 +186,7 @@ void run() {
 #endif
         auto y = TensorAccessor(accessor, arg(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
-#ifndef NEMO_SHORTCUT_PANELS
+#if !defined(NEMO_SHORTCUT_PANELS) && NEMO_SPLIT_SHARED != 2
 #ifdef NEMO_SHARED_PANELS
         if (pass == 1) {
 #else
@@ -221,6 +224,15 @@ void run() {
 #else
                 await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
 #endif
+            }
+#endif
+#if NEMO_SPLIT_SHARED == 2
+            constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
+            if (start % panel_rows == 0) {
+                const uint32_t p = start / panel_rows;
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4)),
+                    0x10101010u & (~0u << (8 * (3 - p % 4))));
             }
 #endif
 #ifdef NEMO_SHARED_PANELS
@@ -359,6 +371,15 @@ void run() {
                 noc_async_write_barrier();
                 cb_pop_front(28, blocks);
             }
+#if NEMO_SPLIT_SHARED == 1
+            // The 16 down workers can consume a panel once every W1
+            // stripe has reached DRAM, independent of other panels.
+            constexpr uint32_t panel_rows = batch > 2048 ? 256 : 128;
+            if (!pass && ((start + 32) % panel_rows == 0 || start + 32 >= batch)) {
+                const uint32_t p = start / panel_rows;
+                signal(shared + shared_workers, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));
+            }
+#endif
 #ifdef NEMO_GATE_PANELS
             if constexpr (role == 24) {
                 // Release each newly complete slice. A partial final tile
@@ -424,14 +445,18 @@ void run() {
             signal(workers, helpers, 4);
 #endif
         } else if (pass == 0) {
+#if NEMO_SPLIT_SHARED != 1
             signal(shared, shared_workers, 4);
+#endif
         } else if (pass == 1) {
             signal(fabric, links, 6);
         }
     }
     if constexpr (role == 0) {
         if (index == 0) {
+#if NEMO_SPLIT_SHARED != 2
             events::flush(4);
+#endif
         }
     }
 }

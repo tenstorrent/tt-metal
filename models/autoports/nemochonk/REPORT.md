@@ -1,4 +1,4 @@
-Current item: Evaluate lossless MXFP4 orientation against existing precision | Started 2026-12-18T12:02:36Z | Next: Compare real prompt tiling and expert scheduling | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Overlap the second shared projection with the first during prefill | Started 2026-12-18T12:04:25Z | Next: Validate 4096 footprints and served preemption recovery | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -630,3 +630,5 @@ Try an independent use of those workers after shortcut readout, estimate 0.24 h.
 12:03 UTC. 1797595097 B16 BF16 KV 73728, exact grouped MXFP4 weights. On short / after-128 / 32K / agent, KL means 0.001528 / 0.001147 / 0.002300 / 0.001596, p95 0.004316 / 0.004582 / 0.006877 / 0.007198, top-1 98.34 / 99.15 / 98.34 / 98.63%. All full windows pass. Higher mean and p95 after 32K than v1, notably the first descriptive 128-token slice at 0.005539 and 0.018664. The 32K prefill was 5.591 s vs 5.570. Check step speed for the hardware transpose before choosing. Estimate 0.05 h, no weight bandwidth change, transposition can impact unpack timing in the ~1 ms routed gap.
 
 1797595300 fanout probe. The eight W1 captains relaying on each bank (schedule 129040391) improve 116.650/116.581/117.058 to 116.196/116.216/116.058 µs on layers 5/27/61. Potentially 17 µs/step. Estimate 0.04 h for direct full route comparison. 1797595269 multicast delayed to 131072 improved 19.840 to 19.276 µs/token at 262144, eight recorded sparse layers passed. Still testing overlap with detached attention.
+
+12:04 UTC. Parallel shared W2 estimate 0.22 h. At T2048 in 1797594392 L27 shared W1/W2 completed around 2.42/3.42 ms. The first exchange starts after W2 but has its first weighted sums available near 2.58 ms. With W2 on the 16 former shortcut workers and firing every 128 rows, the whole 0.84 ms could disappear. W2 HiFi4 math ~583 µs per worker, versus W1 interval 1.52 ms. First bound the version that retains one end barrier before the exchange. Target 0.2–0.5 ms per block after DRAM and compute overlap with experts, at most 0.38 s for 32768.

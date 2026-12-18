@@ -32,6 +32,9 @@ void run() {
     }
     compute_kernel_hw_startup(input, weights, tilized);
     for (uint32_t pass = 0; pass < (kind == 0 ? 3 : 1); ++pass) {
+        if (!owns_projection(pass)) {
+            continue;
+        }
         const uint32_t stripes = pass == 0 ? 3 : 1;
         const uint32_t cols = (kind == 0 ? shared_pairs : 1) * (pass == 0 ? 1 : 3);
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);

@@ -36,6 +36,7 @@ class Prompt:
     gate_panels = True
     planner = None
     feed = 0
+    split_shared = False
     stage_shared = False
     gate_readers = None
     routing = 0
@@ -111,6 +112,10 @@ class Prompt:
                 self.spares = self.shared[1::2]
                 assert len(self.spares) == self.h
             self.shared = self.shared[::2]
+        if self.split_shared:
+            assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
+            assert not (self.feed or self.share_tiles or self.stage_mix & 1 or self.stage_shared or self.side)
+            assert not Pipeline.shared_network and self.l1 and len(self.spares) == self.h == 16
         if self.stage_shared:
             assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
             assert not (self.feed or self.share_tiles or self.stage_mix & 1)
@@ -156,21 +161,23 @@ class Prompt:
             rt.extend(coords(self.mesh, self.tilers + self.gate + self.down))
             if self.feed and k == 24:
                 rt.extend(coords(self.mesh, self.spares[:12]))
-        if not k and self.stage_shared:
+        if not k and (self.stage_shared or self.split_shared):
             rt.extend(coords(self.mesh, self.spares))
         return rt
 
-    def shared_kernels(self):
-        grid = ranges(self.shared)
+    def shared_kernels(self, down=False):
+        workers = self.spares if down else self.shared
+        side = self.side or down
+        grid = ranges(workers)
         rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for i, c in enumerate(self.shared):
+        for i, c in enumerate(workers):
             rd[c.x][c.y] = [
                 *divmod(i * (2 if self.paired_shared else 1), 4),
                 *[0] * 8,
                 self.layer.dense[0].buffer_address(),
             ]
             wr[c.x][c.y] = [i, *[0] * 35, *self.io_args(i, 0)]
-            if self.side:
+            if side:
                 router = self.layer.router
                 wr[c.x][c.y] = [
                     i,
@@ -181,7 +188,7 @@ class Prompt:
                     self.mem["shortcut"].buffer_address(),
                     *coords(self.mesh, self.tilers),
                 ]
-                cm[c.x][c.y] = [1, *router.scalars, ceil((self.rows - i) / 32)]
+                cm[c.x][c.y] = [1, *router.scalars, ceil((self.rows - i) / len(workers))]
             else:
                 cm[c.x][c.y] = [1]
         ct = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
@@ -191,18 +198,28 @@ class Prompt:
             kernel(
                 "shared_compute.cpp",
                 grid,
-                compute_config([7, 8, 11] if self.precise_stat else [7, 11]) if self.side else compute(),
+                compute_config([7, 8, 11] if self.precise_stat else [7, 11]) if side else compute(),
                 ct,
                 cm,
             ),
         ]
-        if self.side:
+        if self.split_shared:
+            for k in ks:
+                k.defines = [*k.defines, ("NEMO_SPLIT_SHARED", "2" if down else "1")]
+                if down:
+                    k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
+        if side:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
             # CBs 25–28 hold the shared expert projection. CBs 3–11
             # implement the same precise shortcut read as on the helpers.
             sizes = ((3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
+            projection = (
+                [cb(grid, [i], n, BF16) for i, n in ((25, 32), (26, 192), (27, 32), (28, 4))]
+                if down
+                else buffers(grid, 0)
+            )
             return ks, [
-                *buffers(grid, 0),
+                *projection,
                 *[cb(grid, [i], n, ttnn.float32 if i in (7, 8, 9, 11) else BF16) for i, n in sizes],
             ]
         if (self.share_tiles or Pipeline.shared_network >= 2) and self.panels:
@@ -378,7 +395,7 @@ class Prompt:
             ks.extend(extra)
             cbs.extend(buf)
         if self.spares:
-            extra, buf = self.wide_kernels(shortcut=True)
+            extra, buf = self.shared_kernels(down=True) if self.split_shared else self.wide_kernels(shortcut=True)
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.spares + self.senders + [self.plan])
