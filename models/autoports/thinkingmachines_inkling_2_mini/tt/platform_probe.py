@@ -37,6 +37,9 @@ def probe(mesh):
     weights = ttnn.allocate_tensor_on_device(
         ttnn.Shape([16384, 2048]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
+    result = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([110 * 32, 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
     for n in (8, 24, 32, 48, 72, 110):
         coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
@@ -52,14 +55,16 @@ def probe(mesh):
                     kernel_source=str(Path(__file__).with_name("kernels") / "read.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=cores,
-                    compile_time_args=list(ttnn.TensorAccessorArgs(weights).get_compile_time_args()),
+                    compile_time_args=list(ttnn.TensorAccessorArgs(weights).get_compile_time_args())
+                    + list(ttnn.TensorAccessorArgs(result).get_compile_time_args()),
                     config=cfg(),
                     runtime_args=[
-                        (c, [weights.buffer_address(), i * pages + i % 8, pages, batch]) for i, c in enumerate(coords)
+                        (c, [weights.buffer_address(), i * pages + i % 8, pages, batch, result.buffer_address(), i])
+                        for i, c in enumerate(coords)
                     ],
                 )
                 program = ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb], semaphores=[])
-                us = traced_us(mesh, lambda: ttnn.generic_op([weights], program))
+                us = traced_us(mesh, lambda: ttnn.generic_op([weights, result], program))
                 clocks = [p.read_text().strip() for p in Path("/sys/class/tenstorrent").glob("*/tt_aiclk")]
                 print(
                     n, batch, cfg.__name__, round(us, 2), "us", round(n * pages * 2048 / us / 1000, 2), "GB/s", clocks

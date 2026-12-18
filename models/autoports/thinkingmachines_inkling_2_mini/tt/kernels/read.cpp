@@ -22,4 +22,11 @@ void kernel_main() {
         }
         noc.async_read_barrier();
     }
+    constexpr auto out_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
+    const auto out = TensorAccessor(out_args, get_arg_val<uint32_t>(4));
+    buf.push_back(16);
+    buf.wait_front(16);
+    noc.async_write(buf, out, 32, {.offset_bytes = 0}, {.page_id = get_arg_val<uint32_t>(5)});
+    noc.async_write_barrier();
+    buf.pop_front(16);
 }
