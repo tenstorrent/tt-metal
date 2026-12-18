@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-MODES = ("keys", "batch", "single", "ahead", "late", "networks", "mixer", "instrumentation")
+MODES = ("keys", "batch", "single", "ahead", "late", "networks", "mixer", "joint", "instrumentation")
 
 
 def plan(mode, batch, contexts):
@@ -60,6 +60,17 @@ def plan(mode, batch, contexts):
             ("digits", {"E.batch_unpack": 3, "*.batch_digits": 1}),
             ("bins", {"E.batch_unpack": 3, "*.histogram": 1}),
             ("compact", {"E.batch_unpack": 3, "*.batch_digits": 1, "*.histogram": 1}),
+        ]
+    if mode == "joint":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Joint mixer and expert schedules require a single standard user")
+        row = {"M.single_row": True, "M.single_state_vc": 5}
+        return [
+            ("control", {}),
+            ("row_state", row),
+            *((f"row{t}_{p}", {**row, "E.ahead": (t * 1000, p, 2)}) for t in (57, 60, 62, 64, 67) for p in (64, 80)),
+            *((f"row{t}_48", {**row, "E.ahead": (t * 1000, 48, 2)}) for t in (62, 65, 68)),
+            ("row72_64", {**row, "E.ahead": (72000, 64, 2)}),
         ]
     if mode == "mixer":
         if batch != 1 or max(contexts) > 73728:

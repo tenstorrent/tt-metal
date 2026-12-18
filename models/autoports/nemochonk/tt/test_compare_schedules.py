@@ -23,6 +23,7 @@ class Compare(unittest.TestCase):
             ("ahead", 1, 32768),
             ("late", 1, 32768),
             ("mixer", 1, 32768),
+            ("joint", 1, 32768),
         ]:
             stages = [
                 SimpleNamespace(key_network=0, pull_exchange=None, projection_vc=0, histogram=0, batch_digits=0)
