@@ -11546,8 +11546,18 @@ scratchpad/gcb/scripts_gcb, jobs scratchpad/gcb/jobs.txt).
 - Race (gcb_race.py: two weights alternating in the prefetcher's address list, one-slice GCB, posted prefetcher, a
   trace of 500 calls each copied out, replayed after each push): Galaxy 100k calls as built 0 bad, 100k with GCB_SWAP
   (consumer NoC1, gather NoC0) 0 bad; GCB_PLANT 4990 / 5000 bad, its bad calls' K blocks fitted to the other weight's
-  (alpha 0 per block, least squares), the planted race as designed. QB2: the first runs were void (the harness let
-  weight 1 be freed; tt-metal's consumer showed the same 50 % bad calls); the fixed harness's rerun is job 291403.
+  (alpha 0 per block, least squares), the planted race as designed. QB2 291403 (p03t06, tree 30d22efacb3): 100k as built
+  0 bad, 100k GCB_SWAP 0 bad, GCB_PLANT 4990 / 5000 bad (pcc vs its own weight 0.73, the other's 0.27). Its 5000-call
+  arms (as built, tt-metal's consumer, prefetcher non-posted, all pages acked at the end, a wait after each credit) all 0
+  bad. (The first QB2 runs, 290141 / 290776, were void: the harness let weight 1 be freed, and tt-metal's consumer showed
+  the same 50 % bad calls.) test_automatmul_gcb 23 / 23 on QB2 in the same job.
+- REL F10 / F11 (2026-12-18). F10 (`global_cb=` refused) is gone: every global_cb call tt-metal accepts (gather_in0 with
+  its worker-sender global CB; mcast_in0 + global_cb needs a DRAM sender, which tt-metal refuses) is served natively.
+  F11 (non-empty `prefetcher_pipes`) is still refused. tt-metal has the transport on Blackhole (PrefetcherPipe: worker-
+  and DRAM-sender pipes, ttnn.dram_prefetcher(prefetcher_pipes=...), the tensor prefetcher; its BH tests
+  test_prefetcher_worker_pipes*.py / test_prefetcher_BH_tensor_large.py); no model passes it. Its device check on QB2
+  (job 291771: tt-metal's own pipe tests) is pending. Serving it means a new consumer (the pipe's entry window,
+  prefetcher_pipe_in1_window.hpp), so it is a follow-up item (GCB-2), not part of this SHA.
 - io: test_automatmul_io 610 passed, 2 skipped on QB2 (290141) and Galaxy (290777).
 
 
