@@ -184,10 +184,11 @@
 #error "Packet header pool base and size must be 16-byte aligned"
 #endif
 
-// Per-hart NoC-atomic return slots (EXTERNAL down()'s CAS readback): R_SRC_ADDR is per-hart, so each
-// hart gets a private word. Written only by NoC responses and read after the atomic barrier.
+// Per-hart NoC-atomic return slots: R_SRC_ADDR is per-hart, so each hart gets a private word. The first half
+// holds EXTERNAL down()'s CAS readback, read after the atomic barrier. The second half holds the watcher assert
+// claim's, which can run while a down() CAS is still outstanding.
 #define MEM_NOC_CAS_RET_BASE (((MEM_PACKET_HEADER_POOL_BASE + MEM_PACKET_HEADER_POOL_SIZE) + 63) & ~63)
-#define MEM_NOC_CAS_RET_SIZE 64
+#define MEM_NOC_CAS_RET_SIZE (2 * NUM_DM_CORES * 4)
 
 // Per-semaphore EXTERNAL down() lock words, one per 16B row so the NoC-CAS always addresses
 // the first 4-byte word. Grow with NUM_SEMAPHORES.
@@ -307,6 +308,7 @@
 #define MEM_SEM_CACHED_LOCK_BASE MEM_DM_CACHED_SEM_LOCK_BASE
 #endif
 #define MEM_SEM_CAS_RET_SIZE MEM_NOC_CAS_RET_SIZE
+#define MEM_WATCHER_CAS_RET_BASE (MEM_SEM_CAS_RET_BASE + MEM_SEM_CAS_RET_SIZE / 2)
 #define MEM_SEM_LOCK_SIZE MEM_NOC_SEM_LOCK_SIZE
 #define MEM_SEM_CACHED_POOL_ROW MEM_DM_CACHED_SEM_ROW
 #define MEM_SEM_CACHED_POOL_SIZE MEM_DM_CACHED_SEM_SIZE

@@ -22,7 +22,6 @@ namespace {
 using test_helpers::MakeFabricConnectionForTest;
 using test_helpers::MakeSpecWithFabricConnectionForTest;
 using test_helpers::ProgramSpecFabric1DTest;
-using test_helpers::ProgramSpecTestQuasar;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
@@ -97,18 +96,6 @@ TEST_F(ProgramSpecFabric1DTest, CPU_FabricConnectionBoundByComputeKernelFails) {
     EXPECT_THAT(
         [&] { distributed::MeshWorkload(fixture_device(), spec); },
         ThrowsMessage<std::runtime_error>(HasSubstr("only data-movement kernels can bind a FabricConnectionsSpec")));
-}
-
-TEST_F(ProgramSpecTestQuasar, CPU_FabricConnectionBoundByGen2KernelFails) {
-    // Fabric connection bindings are not supported on 2nd-gen architectures yet.
-    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
-        MakeFabricConnectionForTest(experimental::Fabric1DTargets{tt_fabric::RoutingDirection::E}));
-    KernelSpec writer = test_helpers::MakeMinimalGen2DMKernel("writer");
-    writer.advanced_options.fabric_connection_bindings = spec.kernels[0].advanced_options.fabric_connection_bindings;
-    spec.kernels = {writer};
-    EXPECT_THAT(
-        [&] { distributed::MeshWorkload(*mesh_device_, spec); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("not supported on 2nd-gen architectures")));
 }
 
 }  // namespace

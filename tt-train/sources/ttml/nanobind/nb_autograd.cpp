@@ -109,7 +109,10 @@ void py_module(nb::module_& m) {
         py_tensor.def("get_shape", &Tensor::get_shape, "Get shape");
         py_tensor.def("get_rank", &Tensor::get_rank, "Get rank");
         py_tensor.def(
-            "backward", &Tensor::backward, nb::arg("retain_graph"), "Call gradient function on graph nodes in reverse");
+            "backward",
+            &Tensor::backward,
+            nb::arg("retain_graph") = false,
+            "Call gradient function on graph nodes in reverse");
 
         py_tensor.def("is_grad_initialized", &Tensor::is_grad_initialized, "Check if gradient is initialized");
         py_tensor.def(
@@ -318,11 +321,8 @@ void py_module(nb::module_& m) {
             "Initialize distributed context");
         py_auto_context.def(
             "get_distributed_context",
-            [](AutoContext& self) -> tt::tt_metal::distributed::multihost::DistributedContext* {
-                return self.get_distributed_context().get();
-            },
-            nb::rv_policy::reference,
-            "Get distributed context");
+            &AutoContext::get_distributed_context,
+            "Get the current distributed context (raises if not initialized)");
         py_auto_context.def("get_profiler", &AutoContext::get_profiler, nb::rv_policy::reference, "Get profiler");
         py_auto_context.def("close_profiler", &AutoContext::close_profiler, "Close profiler");
         py_auto_context.def("get_ccl_resources", &AutoContext::get_ccl_resources, "Get CCL resources");
@@ -430,9 +430,7 @@ void py_module(nb::module_& m) {
         py_cp_config.def_rw("sharding", &ContextParallelConfig::sharding, "How the sequence is split over the CP axis");
         m.def(
             "read_cp_config",
-            [](nb::dict device_config) {
-                return read_cp_config(ttml::nanobind::util::obj_to_yaml(device_config));
-            },
+            [](nb::dict device_config) { return read_cp_config(ttml::nanobind::util::obj_to_yaml(device_config)); },
             nb::arg("device_config"),
             "Context-parallel options from a device_config dict (enable_cp, cp_sharding, cp_reuse_forward_kv); "
             "None when CP is off");

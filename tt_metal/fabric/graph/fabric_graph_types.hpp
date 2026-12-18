@@ -67,6 +67,7 @@ struct LogicalChannel {
     uint32_t vc = 0;
     ChannelKind kind = ChannelKind::Sender;
     bool injection = false;
+    bool host_rdma = false;             // injection sender fed by the host_rdma service, VC0's last sender
     std::optional<PortDirection> from;  // forwarding sender: where its traffic came in
 };
 
@@ -106,7 +107,7 @@ struct LogicalGraph {
 // "m<mesh>.c<chip>.<direction>.p<plane>"
 std::string router_id(const FabricNodeId& node, PortDirection direction, uint32_t plane);
 
-// "rx", "worker", or the direction its traffic came in on (a relay sender: its own)
+// "rx", "worker", "host_rdma", or the direction its traffic came in on (a relay sender: its own)
 std::string channel_name(const LogicalChannel& channel);
 
 // A perimeter router's relay sender: it takes what a same-side router on another plane relays, so its traffic comes

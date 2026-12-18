@@ -64,7 +64,7 @@ registry filename and the corresponding workflow file you edit.
 
 ### Which tier should I assign to my model?
 
-The tier (1, 2, or 3) is a product/leadership decision, set by the model
+The tier (1, 2, 3, or `deprecated`) is a product/leadership decision, set by the model
 lead. See [Tier assignment](#tier-assignment) below for the criteria.
 
 ---
@@ -138,6 +138,11 @@ of record — decides the tier. Considerations:
   failure does not block a release.
 - **Tier 3** if the model is "kept alive" — we do not want it to
   silently rot, but it is not a primary focus.
+- **Deprecated** if the model no longer needs CI coverage. Set
+  `tier: deprecated` on its SKU entries. The entries stay in the
+  registry YAMLs, but no pipeline runs them, the changed-test gate
+  skips them, and their timeouts are not charged to the time budget. Move the model to the Deprecated table in
+  `models/model_ci_tiers.md`.
 
 Once decided, record it in:
 - `models/model_ci_tiers.md` (under the matching tier table).

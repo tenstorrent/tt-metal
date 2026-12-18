@@ -31,7 +31,7 @@
 #include <utility>
 
 #include "tt_metal/fabric/control_plane.hpp"
-#include <experimental/fabric/mesh_graph.hpp>
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
