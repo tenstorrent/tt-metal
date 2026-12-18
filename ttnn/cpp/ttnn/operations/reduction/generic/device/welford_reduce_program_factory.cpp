@@ -486,7 +486,9 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_program_artifa
             {"two_pass_variance_reciprocal", two_pass_variance_reciprocal},
         };
         compute_kernel = reduce_w
-                             ? "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_w.cpp"
+                             ? (num_cores > 1
+                                  ? "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_w_parallel.cpp"
+                                  : "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_w.cpp")
                              : "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/welford_reduce_h.cpp";
         compute_rta_name = reduce_w ? "NCHt" : "NCWt";
     }
