@@ -355,13 +355,18 @@ void run() {
 #else
             const auto output_row = start;
 #endif
-            for (uint32_t c = 0; c < cols; ++c) {
-                cb_wait_front(28, blocks);
+#ifdef NEMO_PACK_SHARED
+            const uint32_t packed = pass ? 3 : 1;
+#else
+            constexpr uint32_t packed = 1;
+#endif
+            for (uint32_t c = 0; c < cols; c += packed) {
+                cb_wait_front(28, blocks * packed);
                 uint32_t tile = get_read_ptr(28);
                 for (uint32_t r = 0; r < blocks * 32 && start + r < batch; ++r) {
                     auto dst = y.get_noc_addr(output_row + r) + (index * cols + c) * 2 * half;
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-                    noc_async_write_one_packet(tile + r * 2 * half, dst, 2 * half);
+                    noc_async_write_one_packet(tile + r * 2 * half * packed, dst, 2 * half * packed);
 #else
                     uint32_t src = tile + ((r / 16) * 32 + r % 16) * half;
                     noc_async_write_one_packet(src, dst, half);
@@ -369,7 +374,7 @@ void run() {
 #endif
                 }
                 noc_async_write_barrier();
-                cb_pop_front(28, blocks);
+                cb_pop_front(28, blocks * packed);
             }
 #if NEMO_SPLIT_SHARED == 1
             // The 16 down workers can consume a panel once every W1

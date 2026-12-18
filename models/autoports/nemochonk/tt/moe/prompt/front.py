@@ -36,6 +36,7 @@ class Prompt:
     gate_panels = True
     planner = None
     feed = 0
+    packed_shared = False
     split_shared = False
     stage_shared = False
     gate_readers = None
@@ -116,6 +117,8 @@ class Prompt:
                 self.spares = self.shared[1::2]
                 assert len(self.spares) == self.h
             self.shared = self.shared[::2]
+        if self.packed_shared:
+            assert self.l1 and self.paired_shared and not self.share_tiles and not Pipeline.shared_network
         if self.split_shared:
             assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
             assert not (self.feed or self.share_tiles or self.stage_mix & 1 or self.stage_shared or self.side)
@@ -207,6 +210,10 @@ class Prompt:
                 cm,
             ),
         ]
+        result_slots = 6 if self.packed_shared else 4
+        if self.packed_shared:
+            for k in ks:
+                k.defines = [*k.defines, ("NEMO_PACK_SHARED", "1")]
         if self.split_shared:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_SPLIT_SHARED", "2" if down else "1")]
@@ -218,7 +225,7 @@ class Prompt:
             # implement the same precise shortcut read as on the helpers.
             sizes = ((3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
             projection = (
-                [cb(grid, [i], n, BF16) for i, n in ((25, 32), (26, 192), (27, 32), (28, 4))]
+                [cb(grid, [i], n, BF16) for i, n in ((25, 32), (26, 192), (27, 32), (28, result_slots))]
                 if down
                 else buffers(grid, 0)
             )
@@ -235,7 +242,7 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_SHARED_CAST", "1")]
             return ks, [*buffers(grid, 0, l1=True), cb(grid, [30], 12, BF16)]
         if self.paired_shared:
-            return ks, [cb(grid, [idx], n, BF16) for idx, n in ((25, 32), (26, 192), (27, 96), (28, 4))]
+            return ks, [cb(grid, [idx], n, BF16) for idx, n in ((25, 32), (26, 192), (27, 96), (28, result_slots))]
         return ks, buffers(grid, 0)
 
     def wide_kernels(self, shortcut=False):

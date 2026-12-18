@@ -1,4 +1,4 @@
-Current item: Reprice earlier shared expert startup after halving the number of readers | Started 2026-12-18T12:21:05Z | Next: Compare dynamic traces at B1 and B16 | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Promote per-bank expert selection broadcast and check packed shared outputs | Started 2026-12-18T12:23:34Z | Next: Compare lossless weight timing and teacher metrics | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -8,7 +8,7 @@ Validation is in progress on all four chips. These checkpoints span different co
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 7.793/8.048 ms (68.06/67.32%) at 589b63e6aa. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.156/25.296 ms (64.06/64.23%) at 3e53171bcc. | Close residual gaps, particularly long attention. |
+| Sampled decode on seeded KV | B1 4096/32768 took 7.739/7.986 ms (68.53/67.85%) at 03f0c61f7a. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.156/25.296 ms (64.06/64.23%) at 3e53171bcc. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | a447febe31 T128/4096/32768 in 0.06074/0.63959/5.50049 s (4.00/12.36/11.67% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
@@ -683,3 +683,9 @@ On all 3556 layer-steps of HTTP 1797594523, level 4 W2 (19) cache at horizons 80
 12:19 UTC. 1797596241 intentionally disabled the resume cap. Single eviction twice, then two evictions twice, same first discrepancy on generated index 180 all four times. Replayed [448,545) on single vs [352,545) with the cap. Keep cap on. 1797596343 failed to compile the optional staged W1 path following a successful baseline. Two panel constants in one scope. Board wrapper initiated its post-unclean-exit reset. Rename only the staging constant and retest, estimate 0.03 h.
 
 12:21 UTC. Reprice the previously slower early-panel and read-ahead mixes after replacing 32 shared readers with 16. In 1797578847 the 32-worker schedule regressed T2048 7632→7712 µs under competing traffic. For 16, W1 input traffic falls by 201 MB. A 128-row release at 55 µs instead of after the last row at 900 µs could hide 845 µs of 1520. 1797596074 first sum at T4096 L5 4833 µs, exchange waits to 7028 for shared W2 and exposed last panel gap down to 684 µs. Test T513 and T2048 before introducing a 4096-row path. Estimate 0.06 h. Guarded CPU test command passed 108 model/serving checks and seven image manifest checks.
+
+12:23 UTC. 1797596495, dual gate readers passed L5 and L61 T512/2047/4096. T4096 L5 planner 2616→2078 µs, full layer 11675→11588, L61 full 11672→11578. Most of the benefit is hidden pending shared W2 and sum completion.
+
+Estimate 0.16 h for packing triples on shared W2 and expansion. L5 T4096 shared W2 1.84 ms, expansion 4.29 ms including waits. Six columns × 4096 writes × 16 workers × 2 projections = 786432 64-byte packets per chip. Packing in 96-channel groups cuts 524288 packets and 1024 write barriers per worker. At the exposed ~12–18 µs per group of 32 rows in these projections, math floors are 9.10/6.83 µs. Estimate 0.25–0.60 ms per layer before competing routed work.
+
+12:23 UTC. 1797596548 03f0c61f7a B1 schedule 129040391 passes 44800/44800 route comparisons. Forward/feedback 7.7165/7.7391 at C4096 (68.73/68.53%), 7.9678/7.9859 at C32768 (68.00/67.85%). Sampled gains 53.5/62.3 µs vs estimated 17. Adopt per-bank W1 selection relay. The speed sweep will check HTTP impact.

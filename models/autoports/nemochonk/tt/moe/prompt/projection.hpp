@@ -89,6 +89,31 @@ void run() {
 #endif
             cb_wait_front(tilized, 32 * stripes * blocks);
             matmul_block_init<true>(tilized, weights, 0, 1, blocks, 32 * stripes);
+#ifdef NEMO_PACK_SHARED
+            // W2 and the latent expansion each own two 96-channel
+            // groups. Preserve the original dot order within each tile.
+            static_assert(kind == 0 && shared_pairs == 2 && blocks == 1);
+            if (pass) {
+                pack_untilize_dest_init<3>(result);
+                for (uint32_t c = 0; c < cols; c += 3) {
+                    tile_regs_acquire();
+                    for (uint32_t j = 0; j < 3; ++j) {
+                        for (uint32_t off = 0; off < kt; off += 8) {
+                            matmul_block_k<true>(tilized, weights, off, (c + j) * kt + off, j, 0, 1, 1, 32, 8, 1);
+                        }
+                    }
+                    tile_regs_commit();
+                    cb_reserve_back(result, 3);
+                    tile_regs_wait();
+                    pack_untilize_dest<3>(result);
+                    tile_regs_release();
+                    cb_push_back(result, 3);
+                }
+                pack_untilize_uninit(result);
+                cb_pop_front(tilized, 32);
+                continue;
+            }
+#endif
             pack_untilize_dest_init<1>(result);
 #else
             tilize_uninit(input, tilized);
