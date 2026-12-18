@@ -362,6 +362,7 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
             p = pos[b]
             if p < 0:
                 continue
+            g = torch.Generator().manual_seed(seed * 1000003 + p)  # a user's data depends only on its position
             raw["q"][b] = torch.randn(16 * hd, generator=g) * 2
             raw["k"][b] = torch.randn(G * hd, generator=g) * 2
             raw["v"][b] = torch.randn(G * hd, generator=g) * 2
@@ -433,6 +434,7 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
         phases=H.phases(cd, sent),
         cb_kb=round(H.cb_peak / 1024, 1),
     )
+    res["_out"] = out
     if not check:
         return res
     # reference on the dequantized cache, new row in fp32
@@ -579,12 +581,54 @@ def main():
                 if "pcc_gold" in r:
                     good = good and r["pcc_gold"] > 0.995
                 ok &= good
+                r.pop("_out", None)
                 log(("PASS" if good else "FAIL"), r)
+        if args.cases in ("invariance", "all"):
+            # batch invariance: a user's output is bitwise the same alone and with 1, 4 and 15 other active users
+            for li in args.layers:
+                for P in [3000, 20000] if cfg.is_full(li) else [3000]:
+                    others = [
+                        5,
+                        30000 if cfg.is_full(li) else 1500,
+                        64,
+                        1100,
+                        7000,
+                        33,
+                        2047,
+                        400,
+                        9000,
+                        1,
+                        700,
+                        4096,
+                        260,
+                        1535,
+                        12,
+                    ]
+                    runs = [
+                        (1, [P], 0),
+                        (2, [others[0], P], 1),
+                        (5, [others[1], others[2], P, others[3], others[4]], 2),
+                        (16, others[5:12] + [P] + others[12:15] + others[0:5], 7),
+                    ]
+                    base = None
+                    for B, pos, slot in runs:
+                        r = run_case(H, li, B, pos, "random", check=False)
+                        o = r.pop("_out")[slot]
+                        if base is None:
+                            base = o
+                        same = torch.equal(o, base)
+                        nd = int((o != base).sum().item())
+                        ok &= same
+                        log(
+                            ("PASS" if same else "FAIL"),
+                            f"invariance layer {li} P={P} B={B} slot {slot}: bitwise {same} ({nd} differ, max {(o - base).abs().max().item():.3g}) lat {r['lat_us']}",
+                        )
         if args.cases == "b16perf":
             for li in args.layers:
                 bl = [(16, [4095] * 16)] + ([(16, [32767] * 16)] if cfg.is_full(li) else [])
                 for B, pos in bl:
                     r = run_case(H, li, B, pos, "random", iters=3, check=False)
+                    r.pop("_out", None)
                     log(f"BENCH layer {li} B={B} pos={pos[0]}: {r}")
         if args.cases in ("bench", "all"):
             for li in args.layers:
@@ -593,6 +637,7 @@ def main():
                     bl.append((16, [32767] * 16))
                 for B, pos in bl:
                     r = run_case(H, li, B, pos, "random", iters=5, check=False)
+                    r.pop("_out", None)
                     log(f"BENCH layer {li} B={B} pos={pos[0]}: {r}")
     finally:
         ttnn.close_device(dev)

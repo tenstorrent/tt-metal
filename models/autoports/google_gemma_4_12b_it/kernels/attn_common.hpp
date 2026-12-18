@@ -31,6 +31,8 @@ constexpr uint32_t CT_PMAX = 8;     // reducer stack rows
 constexpr uint32_t CT_NKVH = 9;     // kv H cores (k and v H cores signalling the hub)
 constexpr uint32_t CT_RPH = 10;     // reducers per q head (each owns HDT / RPH output tiles)
 constexpr uint32_t CT_TH = 11;      // M activation tile height (2/4/8/16): q/k/v in and attn out are [TH, 32] tiles
+constexpr uint32_t CT_NPU =
+    12;  // most pieces (partial softmaxes) per user and kv group: fixes the batch-invariant split
 
 // runtime args (per core); common runtime args: virtual xy (x<<16|y) of every chunk core, by chunk index
 constexpr uint32_t RA_C = 0;
@@ -139,7 +141,7 @@ constexpr uint32_t CB_NEG = 44;
 constexpr uint32_t PL_NPIECES = 0;
 constexpr uint32_t PL_NBLK = 1;
 constexpr uint32_t PL_PIECES = 2;  // 3 words per piece: nch, mask_first, mask_last
-constexpr uint32_t MAXP = 20;
+constexpr uint32_t MAXP = 48;
 
 // debug timestamps (words in the per-core dbg buffer)
 constexpr uint32_t DBG_W_START = 0, DBG_W_HIN = 1, DBG_W_HOUT = 2, DBG_W_Q = 3, DBG_W_PART = 4, DBG_W_RIN = 5,

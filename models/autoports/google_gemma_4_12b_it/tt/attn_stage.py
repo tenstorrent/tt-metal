@@ -91,7 +91,11 @@ SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT = 8, 9, 10, 11, 12
 SEM_ATTN = 0
 KV_TILE = 1088
 VOFF = 16 * KV_TILE
-PMAX = 128  # reducer stack rows
+PMAX = 128  # reducer stack rows (arena space: PMAX x RB_MAX bytes)
+BMAXU = 16  # users per batch (plan tables)
+# most pieces (partial softmaxes) per user and kv group: the split of a user's keys into pieces depends only on its
+# position (batch invariance), and a reducer stacks the pieces of all users, so BMAXU * NPU rows must fit
+NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ.get("ATTN_NPU_FULL", "8"))}
 # persistent L1 arena of the chunk cores (byte offsets; the arena is bufs.big's range on the non-column cores)
 OFF_HIN = 0  # 16 x 2 KB slots: raw [TH,32] head tiles from the M cores
 OFF_QROWS = OFF_HIN + 32768  # q rows [32 users, hd] bf16
@@ -422,6 +426,9 @@ class AttnStage:
         HDTR = HDT // RPH
         assert th in (2, 4, 8, 16) and 1 <= B <= th
         assert (HDT // RPH + 2) * 64 <= RB_MAX
+        npu = NPU[full]
+        pmax = -(-BMAXU * npu // 32) * 32  # stack rows: every user at its most pieces
+        assert pmax * (HDT // RPH + 2) * 64 <= PMAX * RB_MAX, (npu, pmax)
         qmax = int(os.environ.get("ATTN_QALL_B", str(QALL_B)))
         # measured: full b1 4K 42 -> 38 us; sliding (2 q heads per core) 22.7 -> 23.5 us, so full layers only
         qall = self.arena.buffer_address() + OFF_QALL if (not full_q_only_skip(full)) and B <= min(qmax, QALL_B) else 0
@@ -496,7 +503,7 @@ class AttnStage:
             a += [self.xy[hub], 1 if i == hub else 0, qall]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
-        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, nplan, PMAX, NKVH, RPH, th]
+        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, nplan, pmax, NKVH, RPH, th, npu]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
         role = ["R" if rid[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
@@ -604,7 +611,7 @@ class AttnStage:
         CT = KB * HDT
         W = HDTR + 2  # reducer stack tiles per 32-slot block
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
-        nblk = (PMAX + 31) // 32
+        nblk = pmax // 32
         cbs = [
             _cb(CB_PLAN, crs, 1),
             # K/V chunk buffers live in the arena (not in the static CB region)
