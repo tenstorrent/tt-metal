@@ -444,7 +444,8 @@ void kernel_main() {
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
         cb_reserve_back(cb_xe, 4);
-        noc_async_read(get_noc_addr(my_x[0], my_y[0], get_read_ptr(cb_x)), get_write_ptr(cb_xe), 4 * 4096);
+        noc_async_read(
+            get_noc_addr(my_x[0], my_y[0], get_read_ptr(cb_x)), get_write_ptr(cb_xe), 4 * get_tile_size(cb_x));
         noc_async_read_barrier();
         cb_push_back(cb_xe, 4);
         // packed blob per HC core: wd (36 tiles) then wu (32 tiles)

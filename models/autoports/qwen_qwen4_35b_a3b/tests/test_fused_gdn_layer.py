@@ -133,8 +133,9 @@ def main():
             )
         gold = golden(L, li, h, conv_state, rec, B)
         sh = GdnShared(md)
-        hin = dev(torch.cat([h, h]), md, ttnn.float32, shard=True)
-        hout = dev(torch.zeros(64, 8192), md, ttnn.float32, shard=True)
+        HXT = ttnn.float32 if os.environ.get("QWEN4_HX_FP32", "1") == "1" else ttnn.bfloat16
+        hin = dev(torch.cat([h, h]), md, HXT, shard=True)
+        hout = dev(torch.zeros(64, 8192), md, HXT, shard=True)
         S = dev(rec.reshape(2 * 32 * 16 * 128, 128), md, ttnn.float32, shard=True)
         cs = dev(conv_state.reshape(2 * 96, 4096), md, shard=True)
         lay = GdnAttnLayer(sh, L, li, B, S, cs, hin, hout, **emb_kw)

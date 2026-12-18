@@ -27,6 +27,7 @@ PROJ = list(range(93))
 GDN = list(range(93, 109))
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(99))  # rectangle (0,0)-(10,8)
+HXF = "fp32" if os.environ.get("QWEN4_HX_FP32", "1") == "1" else "bf16"  # hyper state format (bisect switch)
 BA_BF16 = os.environ.get("QWEN4_BA_BF16", "1") == "1"  # b|a projection tile with bf16 weights on core 92
 NBF8 = 192 if BA_BF16 else 193
 PACK_CACHE = os.environ.get("QWEN4_PACK_CACHE", "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_tt/packed_v1")
@@ -124,8 +125,8 @@ def build(md, L, li, t, B, p0, par=0):
         ("h", "bf16", 8, HCR + [HUB]),
         ("inj", "bf16", 4, HCR + [HUB]),
         ("hcst", "bf16", 12, hcp),
-        ("x", "fp32", 4, HC),
-        ("xe", "fp32", 4, HC),
+        ("x", HXF, 4, HC),
+        ("xe", HXF, 4, HC),
         ("nw", "bf16", 4, HC),
         ("wd", "bfp8", 36, HC),
         ("wu", "bfp8", 32, HC),
@@ -140,7 +141,7 @@ def build(md, L, li, t, B, p0, par=0):
         ("yp", "bf16", 1, HC),
         ("rr", "bf16", 1, HC),
         ("ys", "fp32", 1, HC),
-        ("hn", "fp32", 4, HC),
+        ("hn", HXF, 4, HC),
         ("ssr", "fp32", 8, LEAD + [HUB]),
         ("dpr", "fp32", 72, LEAD + [HUB]),
         ("ssl", "fp32", 1, LEAD),
