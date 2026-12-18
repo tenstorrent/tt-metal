@@ -696,3 +696,31 @@ staged FP32 words appeared once in their original order, without
 touching a cutoff packet or inbound query slot. A progression check
 passed 81,568 schedules over both four-way and sixteen-way groups and
 every start position through 1M.
+
+### Sharing pre-tiled pages and narrowing row summaries
+
+The four-reader schedule at 1797586590 passed all exact comparisons,
+taking 21.47/34.64 µs per token at 524288/1048064. At 1048064 it cut
+the median score time to 18.13 µs but the slowest scan took 27.14 µs.
+The slowest cutoff took 13.08 µs, versus 4.88 µs for the median.
+
+Estimate 0.25 h for source tilization with eight or sixteen readers plus
+an independent single-value summary per row. An eight-reader source
+group uses one NoC per source and has a 2.048 µs per-token DRAM floor.
+Instead of repeating the tilization of each 8 KiB key page on every
+worker, have each loader produce two pages per step. The upper bound
+on gains from measured scoring stalls alone is 1.75 µs per token.
+Combining all four SFPU registers before the lane maximum cuts four
+reader loads per query down to one. Across 5462 tiles and four query
+rows that is 65544 fewer loads per worker. At four cycles per skipped
+load and two fewer logic operations, the ceiling is another 0.57 µs
+per token. Keep scoring order and thresholds unchanged. Validate every
+selected ID and every output with and without delayed sharing.
+
+Source tilization, controls and host validation took 0.07 h including
+the initial 0.04 h prototype. The host checks covered 35,323,904 BF16
+words, 6,439,472 score comparisons, 3000 worker layouts and 40,784
+eight-reader schedules. Only the loader cores reserve two additional
+32 KiB queues. The four-reader variant uses both load processors and
+cannot run the single-source tilizer. The raw-score probe additionally
+checks all 16 lanes of each row against its maximum.

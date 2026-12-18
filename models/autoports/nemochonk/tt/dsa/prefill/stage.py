@@ -46,6 +46,9 @@ class DSA:
     multicast_index = False
     multicast_quarters = False
     align_cutoff = False
+    row_max = False
+    multicast_halves = False
+    multicast_tiles = False
     multicast_after = 0
     screen_rows = False
     paired = False
@@ -160,6 +163,9 @@ class DSA:
                     multicast_index=self.multicast_index,
                     multicast_quarters=self.multicast_quarters,
                     align_cutoff=self.align_cutoff,
+                    row_max=self.row_max,
+                    multicast_halves=self.multicast_halves,
+                    multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,
                     four_head_refine=self.four_head_refine,
                     local_refine=self.local_refine,

@@ -71,6 +71,9 @@ def run(
     multicast_index,
     multicast_quarters,
     align_cutoff,
+    row_max,
+    multicast_halves,
+    multicast_tiles,
     multicast_after,
     check_transport,
     screen_rows,
@@ -181,6 +184,9 @@ def run(
         multicast_index=multicast_index,
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
+        row_max=row_max,
+        multicast_halves=multicast_halves,
+        multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
         screen_rows=screen_rows,
         **options,
@@ -263,6 +269,8 @@ def run(
                     tiles = raw[: (p + 32) // 32]
                     summary = tiles[:, 1, [0, 1, 8, 9]].amax(1)
                     assert torch.equal(summary, tiles[:, 0].amax(1))
+                    if row_max:
+                        assert torch.equal(tiles[:, 1, :16], summary[:, None].expand(-1, 16))
                     print("verified score maxima", len(tiles))
                 if block % 32 == 0 and not kv_format.TILED_INDEX:
                     packed = (prefix + min(tokens, (i // queries + 1) * queries)) // 32
@@ -318,7 +326,14 @@ def run(
         torch.testing.assert_close(read(), got, rtol=0, atol=0)
     if check_transport:
         assert (
-            local_refine or four_head_refine or multicast_index or multicast_quarters or multicast_after or screen_rows
+            local_refine
+            or four_head_refine
+            or multicast_index
+            or multicast_quarters
+            or multicast_halves
+            or multicast_tiles
+            or multicast_after
+            or screen_rows
         )
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
         control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
@@ -377,6 +392,9 @@ def main():
     parser.add_argument("--multicast-index", action="store_true")
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
+    parser.add_argument("--row-max", action="store_true")
+    parser.add_argument("--multicast-halves", action="store_true")
+    parser.add_argument("--multicast-tiles", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)
     parser.add_argument("--screen-rows", action="store_true")
     parser.add_argument("--check-transport", action="store_true")
@@ -493,6 +511,9 @@ def main():
                 a.multicast_index,
                 a.multicast_quarters,
                 a.align_cutoff,
+                a.row_max,
+                a.multicast_halves,
+                a.multicast_tiles,
                 a.multicast_after,
                 a.check_transport,
                 a.screen_rows,

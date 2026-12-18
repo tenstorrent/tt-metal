@@ -86,7 +86,7 @@ ALWI void pack_result() {
 #ifdef TRISC_MATH
 template <uint32_t W>
 inline void blend() {
-    // Two rows per SFPU register. With eight queries the last two
+    // Four rows per SFPU register pair. With eight queries the last two
     // index heads occupy the bottom two faces of each tile.
     constexpr uint32_t second = PITCH / 2;
     constexpr uint32_t third = QUERIES == 8 ? 16 : 4;
@@ -115,6 +115,22 @@ inline sfpi::vFloat compare_shift(sfpi::vFloat a) {
     return sfpi::max(a, b);
 }
 inline void score_maxima() {
+#ifdef ROW_MAX
+    // Combine both registers of each face, then reduce all eight
+    // SFPU instances. All lanes of this row now carry its maximum.
+#pragma GCC unroll 2
+    for (uint32_t r = 0; r < PITCH / 4; ++r) {
+        auto a = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), sfpi::vFloat(sfpi::dst_reg[8]));
+        auto b = sfpi::max(sfpi::vFloat(sfpi::dst_reg[1]), sfpi::vFloat(sfpi::dst_reg[9]));
+        auto m = compare_shift<1>(sfpi::max(a, b));
+        m = compare_shift<2>(m);
+        m = compare_shift<4>(m);
+        sfpi::dst_reg[PITCH / 2] = m;
+        sfpi::dst_reg[PITCH / 2 + 1] = m;
+        sfpi::dst_reg++;
+        sfpi::dst_reg++;
+    }
+#else
 #pragma GCC unroll 4
     for (uint32_t r = 0; r < PITCH / 2; ++r) {
         auto m = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), sfpi::vFloat(sfpi::dst_reg[8]));
@@ -123,11 +139,13 @@ inline void score_maxima() {
         sfpi::dst_reg[PITCH / 2] = compare_shift<4>(m);
         sfpi::dst_reg++;
     }
+#endif
 }
 #endif
 #endif
 
-ALWI void rank_scores(uint32_t count, bool both) {
+ALWI void rank_scores(
+    uint32_t count, bool both, [[maybe_unused]] uint32_t shared_lo = 0, [[maybe_unused]] uint32_t shared_hi = 0) {
     tilize_rows<IQ_RM, IQ, 4>();
     cb_wait_front(WEIGHTS, 1);
     uint32_t k = 0;
@@ -163,7 +181,14 @@ ALWI void rank_scores(uint32_t count, bool both) {
     }
 #endif
     for (; k < count; k += 32) {
-#ifdef TILED_INDEX_CACHE
+#ifdef MULTICAST_TILES
+        const auto source = shared_lo <= k && k < shared_hi ? IK_RM : IK;
+        if (source == IK_RM) {
+            cb_wait_front(IK_RM, 4);
+        } else {
+            tilize_rows<IK_RM, IK, 4>();
+        }
+#elif defined(TILED_INDEX_CACHE)
         constexpr uint32_t source = IK_RM;
         cb_wait_front(source, 4);
 #else
@@ -400,7 +425,13 @@ void kernel_main() {
         const auto s = scan(id, i + rank * QUERIES, start, live);
         const auto end = start + s.mine + s.count;
         if (s.count && end > TOP) {
+#ifdef MULTICAST_TILES
+            const auto lo = shared_begin(start, id % SHARDS);
+            const auto hi = shared_end(start, live, id % SHARDS);
+            rank_scores(s.hi - s.lo, true, lo - s.lo, hi - s.lo);
+#else
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count));
+#endif
         }
         for (uint32_t r = 0; r < nr; ++r) {
             const auto row = dense ? id * 8 + packed - 1 : query_row(i, id, r, rank);

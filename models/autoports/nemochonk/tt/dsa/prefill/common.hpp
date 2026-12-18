@@ -100,6 +100,7 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
     return index == SHARDS ? count : ((count + 31) / 32) * index / SHARDS * 32;
 }
 #ifdef MULTICAST_INDEX
+constexpr uint32_t SOURCE_RM = 39, SOURCE_TILES = 40;
 constexpr uint32_t CREDIT = 8, ARRIVED = 11, REGISTER = 12;
 // Each loader reserves 0–4 for its second stream and 5 for metadata.
 // The reader cores keep using their own 0–7 for the original stages.
@@ -109,7 +110,11 @@ constexpr uint32_t PAIRS = 3, PAIR_BYTES = 16384;
 constexpr uint32_t READERS = 4;
 constexpr bool other_stream(uint32_t id) { return id >= WORKERS / 2; }
 #else
+#ifdef MULTICAST_HALVES
+constexpr uint32_t READERS = 8;
+#else
 constexpr uint32_t READERS = 16;
+#endif
 constexpr bool other_stream(uint32_t) { return false; }
 #endif
 constexpr uint32_t credit_base(bool other) { return other ? 0 : CREDIT; }

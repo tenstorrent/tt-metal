@@ -357,10 +357,15 @@ inline uint32_t screen(uint32_t input, const uint32_t* threshold) {
 #pragma GCC unroll 4
     for (uint32_t j = 0; j < 4; ++j) {
         auto p = words(input) + (PITCH + First + j) * 16;
+#ifdef ROW_MAX
+        const int32_t floor = threshold[j] ^ 0x80000000u;
+        const auto any = uint32_t(floor < 0) | uint32_t(static_cast<int32_t>(p[0]) > floor);
+#else
         const int32_t a = p[0], b = p[1], c = p[8], d = p[9];
         const int32_t floor = threshold[j] ^ 0x80000000u;
         const auto any =
             uint32_t(floor < 0) | uint32_t(a > floor) | uint32_t(b > floor) | uint32_t(c > floor) | uint32_t(d > floor);
+#endif
         rows |= any << j;
     }
     return rows;

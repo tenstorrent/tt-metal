@@ -13,7 +13,7 @@ KERNELS = Path(__file__).resolve().parent
 def _destinations(points):
     """Cover exact physical NoC targets without crossing holes in the worker grid."""
     pending = set(points)
-    assert len(pending) == len(points) and len(points) in (4, 16)
+    assert len(pending) == len(points) and len(points) in (4, 8, 16)
     packets = []
     while pending:
         # Starting at the lower left, grow the largest complete rectangle.
@@ -100,6 +100,9 @@ def bind(
     multicast_index=False,
     multicast_quarters=False,
     align_cutoff=False,
+    row_max=False,
+    multicast_halves=False,
+    multicast_tiles=False,
     multicast_after=0,
     screen_rows=False,
 ):
@@ -135,7 +138,8 @@ def bind(
     if own_queries:
         assert fabric and n // shards * cluster == tokens
         assert tokens <= 512
-    multicast_index |= multicast_quarters
+    assert not (multicast_quarters and (multicast_halves or multicast_tiles))
+    multicast_index |= multicast_quarters or multicast_halves or multicast_tiles
     if multicast_after:
         assert 0 < multicast_after <= 131072 and multicast_after % 64 == 0
         multicast_index = True
@@ -149,7 +153,7 @@ def bind(
         shape = [[(x, y) for y in (2 * s, 2 * s + 1) for x in range(8)] for s in range(5)]
         shape.append([(x, y) for y in range(8) for x in (8, 9)])
 
-        readers = 4 if multicast_quarters else 16
+        readers = 4 if multicast_quarters else 8 if multicast_halves else 16
 
         def plan(transpose):
             destinations = []
@@ -169,7 +173,7 @@ def bind(
         _, groups, destinations = min((plan(False), plan(True)), key=lambda layout: layout[0])
         workers = [group[g] for g in range(16) for group in groups]
         loaders = [ttnn.CoreCoord(10, 2 * s) for s in range(5)] + [ttnn.CoreCoord(8, 8)]
-        if multicast_quarters:
+        if multicast_quarters or multicast_halves:
             loaders.extend([ttnn.CoreCoord(10, 2 * s + 1) for s in range(4)])
             loaders.extend([ttnn.CoreCoord(8, 9), ttnn.CoreCoord(9, 8)])
         loader_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in loaders])
@@ -270,6 +274,8 @@ def bind(
                 )
             )
         target = shared if index == 9 else staging if index in (0, 1, 20) else cores
+        if multicast_tiles and index in (39, 40):
+            target = loader_cores
         return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=target, format_descriptors=formats)
 
     stripe = {1: 30720, 2: 26624, 4: 14336, 8: 6144}[queries]
@@ -321,6 +327,14 @@ def bind(
         cache_options.extend([("MULTICAST_INDEX", "1"), ("MULTICAST_AFTER", str(multicast_after))])
     if multicast_quarters:
         cache_options.append(("MULTICAST_QUARTERS", "1"))
+    if multicast_halves:
+        cache_options.append(("MULTICAST_HALVES", "1"))
+    if multicast_tiles:
+        cache_options.append(("MULTICAST_TILES", "1"))
+        cbs.extend([cb(39, 16), cb(40, 16)])
+    if row_max:
+        assert screen_rows
+        cache_options.append(("ROW_MAX", "1"))
     if align_cutoff:
         assert multicast_index and screen_rows and share_cutoff
         cache_options.append(("ALIGN_CUTOFF", "1"))
@@ -506,6 +520,9 @@ def bind(
                         len(packets),
                         *(v for packet in packets for v in packet),
                     ]
+                if multicast_tiles:
+                    kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, loader_cores))
+                    config = ttnn.WriterConfigDescriptor()
                 kernels.append(kernel("multicast.cpp", loader_rt, config, loader_cores))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 

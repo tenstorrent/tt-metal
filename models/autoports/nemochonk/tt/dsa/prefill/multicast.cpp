@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef MULTICAST_TILES
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#endif
 
 // Each stream sends pairs of 32-key pages to a single index shard. Its
 // consumers use the normal read path on both edges of the shared range.
@@ -62,35 +66,77 @@ void kernel_main() {
     const auto start = words(meta)[0] + offset;
     const auto lo = shared_begin(start, shard);
     const auto hi = shared_end(start, valid_rows(meta), shard);
+    const auto count_pairs = (hi - lo) / 64;
+#ifdef MULTICAST_TILES
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, count_pairs);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_pairs);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_pairs);
+#endif
     if (lo == hi) {
         return;
     }
     const auto target = get_write_ptr(SUMS);
+#ifndef MULTICAST_TILES
     const auto base = target + other * PAIR_BYTES;
+#endif
     // Each source has a separate signal word, both aligned like ARRIVED.
     const auto ready = get_semaphore(other ? 3 : ARRIVED);
     const auto arrived = get_semaphore(ARRIVED);
     noc_semaphore_wait(words(get_semaphore(registered(other))), READERS);
-    for (uint32_t pair = 0; pair < (hi - lo) / 64; ++pair) {
-        const auto slot = pair % PAIRS;
+    auto load = [&](uint32_t pair) {
+#ifdef MULTICAST_TILES
+        cb_reserve_back(SOURCE_RM, 8);
+        const auto dst = get_write_ptr(SOURCE_RM);
+#else
+        const auto dst = base;
+#endif
         for (uint32_t page = 0; page < 2; ++page) {
             const auto logical = lo + pair * 64 + page * 32;
             const auto index = words(pt)[logical / block] * block + logical % block;
             for (uint32_t i = 0; i < 8; ++i) {
                 const auto bank = (i + shard) & 7;
-                noc_async_read(ik.get_noc_addr(index + bank), base + page * 8192 + bank * 1024, 1024);
+                noc_async_read(ik.get_noc_addr(index + bank), dst + page * 8192 + bank * 1024, 1024);
             }
         }
         noc_async_read_barrier();
+#ifdef MULTICAST_TILES
+        cb_push_back(SOURCE_RM, 8);
+#endif
+    };
+    auto publish = [&](uint32_t pair) {
+        const auto slot = pair % PAIRS;
+#ifdef MULTICAST_TILES
+        cb_wait_front(SOURCE_TILES, 8);
+        const auto src = get_read_ptr(SOURCE_TILES);
+#else
+        const auto src = base;
+#endif
         // Count acknowledgements separately per slot. A fast consumer
         // releasing slot 1 cannot mask a missing release of slot 0.
         if (pair >= PAIRS) {
             noc_semaphore_wait(words(get_semaphore(credit_base(other) + slot)), (pair / PAIRS) * READERS);
         }
-        send(base, target + (slot + 1) * PAIR_BYTES, false);
+        send(src, target + (slot + 1) * PAIR_BYTES, false);
         noc_async_write_barrier();
+#ifdef MULTICAST_TILES
+        cb_pop_front(SOURCE_TILES, 8);
+#endif
         noc_semaphore_set(words(ready), pair + 1);
         send(ready, arrived, true);
         noc_async_write_barrier();
+    };
+    for (uint32_t pair = 0; pair < count_pairs; ++pair) {
+        load(pair);
+#ifdef MULTICAST_TILES
+        // Give TRISC the following pair before publishing this one.
+        if (pair) {
+            publish(pair - 1);
+        }
+#else
+        publish(pair);
+#endif
     }
+#ifdef MULTICAST_TILES
+    publish(count_pairs - 1);
+#endif
 }
