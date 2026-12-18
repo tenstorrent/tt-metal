@@ -162,6 +162,15 @@ def validate_checks(checks, *args):
             raise ValueError(message(*args) if callable(message) else message)
 
 
+DENSE_TILES_CHECKS = [
+    reject(
+        lambda s, a, b: s.dense_tiles
+        and get_chip_architecture() != ChipArchitecture.QUASAR,
+        "dense_tiles is supported only on Quasar",
+    ),
+]
+
+
 def format_tile_dims(shapes) -> str:
     return ", ".join(str(tuple(shape)) for shape in shapes)
 
@@ -678,6 +687,7 @@ class FpuMathSchemaBase(BlockSchema):
     transpose_faces: Transpose = Transpose.No
     math_fidelity: MathFidelity = MathFidelity.LoFi
     unpack_to_dest: UnpackToDest = UnpackToDest.No
+    dense_tiles: bool = False
     in0: Optional[str] = None
     in1: Optional[str] = None
     indexes: Optional[Union[str, IndexesSchema]] = None
@@ -731,6 +741,8 @@ class FpuMathSchemaBase(BlockSchema):
 
         factory, checks = type(self)._fpu_map[self.operation]
 
+        validate_checks(DENSE_TILES_CHECKS, self, src_a, src_b)
+
         if self.unpacker is not None:
             _, unpacker_checks = type(self)._unpacker_map[self.unpacker]
             validate_checks(unpacker_checks, self, src_a, src_b)
@@ -747,6 +759,7 @@ class FpuMathSchemaBase(BlockSchema):
             "math_fidelity": self.math_fidelity,
             "acc_to_dest": self.acc_to_dest,
             "unpack_to_dest": self.unpack_to_dest,
+            "dense_tiles": self.dense_tiles,
         }
         if self.unpacker is not None:
             unpacker_factory, _ = type(self)._unpacker_map[self.unpacker]
@@ -885,10 +898,7 @@ class OperationSchemaBase(BaseModel):
                         f"{src_b_ts.tile_dims} for {m.operation}"
                     )
                 out_tile_dims = src_a_ts.tile_dims
-                if (
-                    m.operation == "Reduce"
-                    and get_chip_architecture() == ChipArchitecture.QUASAR
-                ):
+                if m.operation == "Reduce" and m.dense_tiles:
                     out_tile_dims = reduce_dense_output_tile_dims(
                         out_tile_dims, m.reduce_dim
                     )

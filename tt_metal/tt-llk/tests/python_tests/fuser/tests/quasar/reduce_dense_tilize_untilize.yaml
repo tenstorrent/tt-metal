@@ -26,6 +26,7 @@ operations:
         operation: "Reduce"
         reduce_dim: "REDUCE_COL"
         reduce_pool: ["SUM", "MAX"]
+        dense_tiles: true
         unpacker: "UnpackReduceTilize"
         math_fidelity: "LoFi"
     pack:

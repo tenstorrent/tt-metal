@@ -358,7 +358,7 @@ OUTPUT_DIMS = {
     "Datacopy": SRC_A_DIMS,
     "Matmul": MATMUL_DIMS,
     "MatmulNoMop": MATMUL_DIMS,
-    "Reduce": DENSE_REDUCE_DIMS,
+    "Reduce": SRC_A_DIMS,
     "ReduceBlockMaxRuntime": SRC_A_DIMS,
     "SubBcastColCustom": SRC_A_DIMS,
     "TransposeDest": SRC_A_DIMS,
@@ -537,7 +537,7 @@ class FpuMathSchema(FpuMathSchemaBase):
     _output_dims: ClassVar = OUTPUT_DIMS
 
     def get_output_dimensions(self, operands):
-        if self.operation != "Reduce":
+        if self.operation != "Reduce" or not self.dense_tiles:
             return super().get_output_dimensions(operands)
         src_a = operands.get(self.in0)
         return DENSE_REDUCE_DIMS(

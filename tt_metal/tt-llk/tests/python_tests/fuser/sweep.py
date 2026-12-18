@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Callable, Iterable, Iterator, Mapping
 
-from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.chip_architecture import get_chip_architecture
 from helpers.llk_params import ReduceDimension
 from helpers.logger import logger
 from helpers.tile_shape import reduce_dense_output_tile_dims
@@ -191,10 +191,7 @@ def _compatible_tile_shapes(definition: dict, shapes: dict) -> bool:
                 if src_a[1] != src_b[0]:
                     return False
                 outputs.append((src_a[0], src_b[1]))
-            elif (
-                node.get("operation") == "Reduce"
-                and get_chip_architecture() == ChipArchitecture.QUASAR
-            ):
+            elif node.get("operation") == "Reduce" and node.get("dense_tiles"):
                 if src_a != src_b:
                     return False
                 outputs.append(
