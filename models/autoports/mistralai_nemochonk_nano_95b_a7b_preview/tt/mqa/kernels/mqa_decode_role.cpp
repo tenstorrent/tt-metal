@@ -100,7 +100,8 @@ constexpr uint32_t cb_m = NAMED("cb_m");
 constexpr uint32_t cb_l = NAMED("cb_l");
 constexpr uint32_t cb_cm = NAMED("cb_cm");
 constexpr uint32_t cb_corr = NAMED("cb_corr");
-constexpr uint32_t cb_x = NAMED("cb_x");  // landing mode, leader: NCRISC -> TRISC fp32: qi_raw (4 tiles, rows h), ki_raw
+constexpr uint32_t cb_x = NAMED("cb_x");  // landing mode, leader: NCRISC -> TRISC fp32: qi_raw (4 tiles, rows h), ki_raw;
+                                          // unpacked to DST in fp32 (copy_tile only)
 constexpr uint32_t cb_o = NAMED("cb_o");
 constexpr uint32_t cb_mx = NAMED("cb_mx");  // TRISC -> BRISC fp32: row maxima; combiner: W; leader: chip l (col 0)
 constexpr uint32_t cb_M = NAMED("cb_M");    // BRISC -> TRISC fp32: combiner: m, M (flat); leader: M_c, M, l_c rows
@@ -1304,26 +1305,29 @@ void kernel_main() {
             tr.mark(0x13);
             // ---- kI = LN(ki_raw) gamma + beta over the 128 values (rows 0..3 of x tile 4)
             //      T1 = X x ONES, T2 = (X (.) X) x ONES (row sums), ONES x T -> totals in every element
+            //      cb_x unpacks to DST in fp32 (exact; srcA / srcB would truncate it to tf32): X and X (.) X on the
+            //      SFPU, packed to cb_corr (fp32) for the row-sum matmuls
             NL_pack_reconfig_data_format(cb_corr);
             NL_cb_reserve_back(cb_corr, 2);
-            NL_reconfig_data_format(cb_x, cb_x);
-            mul_init(cb_x, cb_x);
             NL_tile_regs_acquire();
-            mul_tiles(cb_x, cb_x, 4, 4, 0);
+            NL_reconfig_data_format_srca(cb_x);
+            NL_copy_init(cb_x);
+            NL_copy_tile(cb_x, 4, 0);
+            NL_mul_binary_tile_init();
+            NL_mul_binary_tile(0, 0, 1);
             NL_tile_regs_commit();
             NL_tile_regs_wait();
-            NL_pack_tile(0, cb_corr, 0);
+            NL_pack_tile(1, cb_corr, 0);  // X (.) X
+            NL_pack_tile(0, cb_corr, 1);  // X
             NL_tile_regs_release();
             NL_cb_push_back(cb_corr, 2);
             NL_cb_wait_front(cb_corr, 2);
             NL_cb_reserve_back(cb_p, 2);
             NL_pack_reconfig_data_format(cb_p);
             NL_tile_regs_acquire();
-            NL_reconfig_data_format(cb_const, cb_x);
-            NL_matmul_init(cb_x, cb_const, 0);
-            NL_matmul_tiles(cb_x, cb_const, 4, K_ONES, 0);
             NL_reconfig_data_format(cb_const, cb_corr);
             NL_matmul_init(cb_corr, cb_const, 0);
+            NL_matmul_tiles(cb_corr, cb_const, 1, K_ONES, 0);
             NL_matmul_tiles(cb_corr, cb_const, 0, K_ONES, 1);
             NL_tile_regs_commit();
             NL_tile_regs_wait();

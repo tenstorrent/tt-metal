@@ -271,6 +271,11 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             fails.append((batch, u, t, "out"))
         if not (abs(gain - 1) <= 1e-3 and abs(gain_y - 1) <= 1e-3):
             fails.append((batch, u, t, f"gain {gain:.5f} wo-gain {gain_y:.5f}"))
+            # diagnosis: per-head gains, and the gain the 1+6-bit rounding of the output alone would give
+            hg = [float((o64[h] * s64[h]).sum() / (s64[h] * s64[h]).sum()) for h in range(nh)]
+            g7 = float((r7(o_set).double() * s64).sum() / (s64 * s64).sum())
+            print(f"    DIAG gain per head " + " ".join(f"{x:.4f}" for x in hg) + f" | r7(o_set) gain {g7:.5f}"
+                  f" | dev vs r7(o_set) maxdiff {float((o_dev - r7(o_set)).abs().max()):.3g}", flush=True)
     dec.release()  # its L1 (own landings) would lower every core's L1 top for the next cases
     if filler is not None:
         ttnn.deallocate(filler)

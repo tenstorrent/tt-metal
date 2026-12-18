@@ -393,6 +393,9 @@ class MQADecode:
         P.add_role(Role(
             name="mqa", source=KERNEL, named=named, variants=[Variant(cores)],
             fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True,
+            # qi_raw / ki_raw unpack to DST exactly (through srcA they lose 13 mantissa bits, truncating: the
+            # indexer q off by ~1.3e-3 relative, the top-2048 margin past 1e-3 vs fp32)
+            unpack_fp32_cbs=(cb["cb_x"],),
             common={"ncrisc": common, "brisc": common, "trisc": common},
             per_core={"ncrisc": per_core, "brisc": per_core, "trisc": per_core},
         ))
