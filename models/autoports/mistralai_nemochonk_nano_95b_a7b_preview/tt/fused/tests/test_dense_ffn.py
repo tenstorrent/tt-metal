@@ -42,12 +42,20 @@ def sublayer(X, W, bf16_act):
     return X * ret.view(1, 3, 1) + u.unsqueeze(1) * wr.view(1, 3, 1)
 
 
+def fp8_like(w):
+    """Random weights at deployed-like values: e4m3 per element, power-of-two scale per 1x32 block."""
+    o, i = w.shape
+    g = w.reshape(o, i // 32, 32)
+    s = torch.exp2(torch.ceil(torch.log2(g.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 448.0)))
+    return ((g / s).clamp(-448, 448).to(torch.float8_e4m3fn).float() * s).reshape(o, i)
+
+
 def weights(block):
     if block is None:
         torch.manual_seed(0)
         return dict(
-            w1=torch.randn(FF, D) * D ** -0.5 * 2,
-            w2=torch.randn(D, FF) * FF ** -0.5 * 0.2,
+            w1=fp8_like(torch.randn(FF, D) * D ** -0.5 * 2),
+            w2=fp8_like(torch.randn(D, FF) * FF ** -0.5 * 0.2),
             gamma=1 + 0.3 * torch.randn(D),
             read=torch.randn(3), write=torch.randn(3), ret=torch.randn(3),
         )
