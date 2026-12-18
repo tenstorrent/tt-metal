@@ -121,13 +121,20 @@ void kernel_main() {
         noc_async_read_barrier();
         publish_gates();
 #endif
+#ifdef NEMO_PIPELINED
+        cb_push_back(22, 3);
+#endif
         if (!u) {
             noc_semaphore_wait(ready, 1);
             noc_semaphore_set(ready, 0);
         }
         noc_async_read(projected + item * 1568, src + 3 * 2048, 1568);
         noc_async_read_barrier();
+#ifdef NEMO_PIPELINED
+        cb_push_back(22, 1);
+#else
         cb_push_back(22, 4);
+#endif
 #ifndef NEMO_EARLY_GATE
         publish_gates();
 #endif
@@ -139,18 +146,28 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_wait_front(23, 1);
         uint32_t act = get_read_ptr(23);
+#ifdef NEMO_PIPELINED
+        noc_async_read_one_packet_set_state(get_noc_addr(act), 64);
+#endif
+        auto scatter = [&](uint32_t src_addr, uint32_t dst_addr) {
+#ifdef NEMO_PIPELINED
+            noc_async_read_one_packet_with_state(src_addr, dst_addr);
+#else
+            noc_async_read(get_noc_addr(src_addr), dst_addr, 64);
+#endif
+        };
         // [K0; K1; K2; Q] in four tiles, [V0; V1; V2; 0] in two.
         for (uint32_t i = 0; i < 32; ++i) {
             uint32_t dest = vec + (i % 8 / 2) * 4096 + (i % 2) * 1024 + ((i / 8 + 3) % 4) * 64;
-            noc_async_read(get_noc_addr(act + i * 64), dest, 64);
+            scatter(act + i * 64, dest);
         }
         for (uint32_t i = 0; i < 12; ++i) {
             uint32_t dest = vec + (4 + i % 4 / 2) * 4096 + (i % 2) * 1024 + (i / 4) * 64;
-            noc_async_read(get_noc_addr(act + 2048 + i * 64), dest, 64);
+            scatter(act + 2048 + i * 64, dest);
         }
         for (uint32_t i = 0; i < 4; ++i) {
             uint32_t dest = vec + (8 + i / 2) * 4096 + (i % 2) * 1024 + 3 * 64;
-            noc_async_read(get_noc_addr(act + 708 * 4 + i * 64), dest, 64);
+            scatter(act + 708 * 4 + i * 64, dest);
         }
         noc_async_read_barrier();
         cb_pop_front(23, 1);

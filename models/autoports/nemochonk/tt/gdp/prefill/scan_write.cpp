@@ -7,11 +7,15 @@ void kernel_main() {
     constexpr auto sa = TensorAccessorArgs<1>();
     constexpr auto ha = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
     constexpr auto xa = TensorAccessorArgs<ha.next_compile_time_args_offset()>();
+#ifndef NEMO_L1_GATE
     constexpr auto ya = TensorAccessorArgs<xa.next_compile_time_args_offset()>();
+#endif
     const auto state = TensorAccessor(sa, get_arg_val<uint32_t>(0), 4096);
     const auto hist = TensorAccessor(ha, get_arg_val<uint32_t>(1), 4224);
     const auto projected = TensorAccessor(xa, get_arg_val<uint32_t>(2), 1568);
+#ifndef NEMO_L1_GATE
     const auto out = TensorAccessor(ya, get_arg_val<uint32_t>(3), 128);
+#endif
     uint32_t head = get_arg_val<uint32_t>(4), rows = get_arg_val<uint32_t>(5);
     const auto meta = read_prompt<42, 7>(head, rows);
     const uint32_t slot = meta.slot;

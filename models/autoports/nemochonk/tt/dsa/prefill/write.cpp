@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef REFINE_INDEX
+#include "refine.hpp"
+#endif
 #ifdef OWN_QUERIES
 #include "owner.hpp"
 #endif
@@ -557,6 +560,17 @@ inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
         for (uint32_t k = 0; k < count; ++k) {
             add(hist, words(scores)[k]);
         }
+#ifdef REFINE_INDEX
+        if (first + r >= 262144) {
+            // Keep the lists intact while locating the provisional cutoff.
+            select<true>(scores, local + page * i, scratch, count, 0, hist, true);
+            refine::cutoff(r, scores, ids, count, local + page * i);
+            clear(hist);
+            for (uint32_t k = 0; k < count; ++k) {
+                add(hist, words(scores)[k]);
+            }
+        }
+#endif
         select(scores, local + page * i, scratch, count, 0, hist, true, ids);
     }
 }

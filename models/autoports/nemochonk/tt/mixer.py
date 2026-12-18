@@ -30,6 +30,7 @@ class GDP:
     bfp8_from = None
     protect_v = False
     early_gate = False
+    pipelined = False
     inflight = 2
     excluded = gdp.WORKERS
     out_k = 12
@@ -217,6 +218,8 @@ class Mixer(stream._BankStreamOp):
         if early is not None:
             for kernel in fragment:
                 kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1")]
+                if self.stage.pipelined:
+                    kernel.defines = [*kernel.defines, ("NEMO_PIPELINED", "1")]
             begin, end = [ttnn.CoreCoord(*xy) for xy in (gdp.WORKERS[0], gdp.WORKERS[-1])]
             gate_cores = self.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(begin, end)]))
 

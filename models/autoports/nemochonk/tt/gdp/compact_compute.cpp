@@ -35,12 +35,21 @@ ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
 }
 
 ALWI void conv() {
+#ifdef NEMO_PIPELINED
+    cb_wait_front(data, 3);
+#else
     cb_wait_front(data, 4);
+#endif
     cb_reserve_back(activated, 1);
     reconfig_data_format(data, taps);
     mul_init(data, taps);
     tile_regs_acquire();
     for (uint32_t i = 0; i < 4; ++i) {
+#ifdef NEMO_PIPELINED
+        if (i == 3) {
+            cb_wait_front(data, 4);
+        }
+#endif
         mul_tiles(data, taps, i, i, i);
     }
     add_binary_tile_init();
@@ -146,6 +155,19 @@ ALWI void decay_state() {
     cb_push_back(exact, 8);
 }
 
+ALWI void transpose_unit() {
+    cb_reserve_back(column, 4);
+    reconfig_data_format_srca(unit);
+    transpose_init(unit);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < 4; ++i) {
+        transpose_tile(unit, i, i);
+    }
+    emit(column, 4);
+    cb_push_back(column, 4);
+    cb_wait_front(column, 4);
+}
+
 // A = [k0;k1;k2;q], each normalized independently. The triangular correction
 // matrix C is strictly lower triangular, so the solve needs three iterations.
 ALWI void system_matrices() {
@@ -161,24 +183,24 @@ ALWI void system_matrices() {
     cb_push_back(unit, 4);
     cb_pop_front(statistic, 1);
     cb_wait_front(unit, 4);
-    cb_reserve_back(column, 4);
-    reconfig_data_format_srca(unit);
-    transpose_init(unit);
-    tile_regs_acquire();
-    for (uint32_t i = 0; i < 4; ++i) {
-        transpose_tile(unit, i, i);
-    }
-    emit(column, 4);
-    cb_push_back(column, 4);
-    cb_wait_front(column, 4);
+#ifndef NEMO_PIPELINED
+    transpose_unit();
+#endif
 
     // C = -B tril(A A^T, -1), B = diag(beta0,beta1,beta2,1).
     cb_reserve_back(squares, 1);
     tile_regs_acquire();
-    reconfig_data_format<SrcOrder::Reverse>(unit, column);
-    matmul_init(unit, column);
+#ifdef NEMO_PIPELINED
+    constexpr uint32_t rhs = unit;
+    constexpr uint32_t transpose = 1;
+#else
+    constexpr uint32_t rhs = column;
+    constexpr uint32_t transpose = 0;
+#endif
+    reconfig_data_format<SrcOrder::Reverse>(unit, rhs);
+    matmul_init(unit, rhs, transpose);
     for (uint32_t i = 0; i < 4; ++i) {
-        matmul_tiles(unit, column, i, i, 0);
+        matmul_tiles(unit, rhs, i, i, 0);
     }
     reconfig_data_format_srca(logits);
     copy_init(logits);
@@ -216,7 +238,9 @@ ALWI void system_matrices() {
     mul_binary_tile(3, 0, 3);
     emit(delta, 2, 2);
     cb_push_back(delta, 2);
+#ifndef NEMO_PIPELINED
     cb_pop_front(unit, 4);
+#endif
     cb_pop_front(state, 8);
 }
 
@@ -349,6 +373,12 @@ void kernel_main() {
         system_matrices();
         solve();
         finish();
+#ifdef NEMO_PIPELINED
+        // The readout is now available to the output projection. Prepare
+        // the explicit transpose for the K^T delta state update only now.
+        transpose_unit();
+        cb_pop_front(unit, 4);
+#endif
         update();
         cb_pop_front(vector_exact, 10);
         cb_pop_front(vectors, 10);

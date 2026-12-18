@@ -41,6 +41,7 @@ def run(
     full_stripe,
     direct,
     dump_row,
+    refine,
 ):
     q, kv, iq, ik, mix = data
     if ties:
@@ -114,6 +115,7 @@ def run(
         full_stripe=full_stripe,
         direct=direct,
         probe=probe,
+        refine=refine,
         canonical=canonical,
         metadata=state[0] if pad_to else None,
     )
@@ -246,6 +248,7 @@ def run(
             fabric=fabric,
             shards=shards,
             canonical=canonical,
+            refine=refine,
             metadata=state[0] if pad_to else None,
         )
         baseline()
@@ -270,6 +273,7 @@ def main():
     parser.add_argument("--prune", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--own-queries", action="store_true")
+    parser.add_argument("--refine", action="store_true")
     parser.add_argument("--dump-row", type=int)
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--paired", action="store_true")
@@ -320,6 +324,7 @@ def main():
                 a.full_stripe,
                 a.direct,
                 a.dump_row,
+                a.refine,
             )
     finally:
         ttnn.close_mesh_device(mesh)

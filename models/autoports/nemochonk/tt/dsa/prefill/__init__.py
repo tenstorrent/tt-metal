@@ -37,6 +37,7 @@ def bind(
     full_stripe=False,
     direct=False,
     probe=None,
+    refine=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -140,6 +141,9 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if refine:
+        assert shards > 1 and probe is None
+        cache_options.append(("REFINE_INDEX", "1"))
     if probe is not None:
         row, trace = probe
         assert 0 <= row < tokens and trace.shape[-1] == 128
