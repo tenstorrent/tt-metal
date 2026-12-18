@@ -132,6 +132,15 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 | GPQA-10 (checkpoint 1) | e0f78535f0c-era tree (attention 3111396516b, KV bfp8, carry on), thinking on, card sampling, max_tokens 65536, concurrency 16 | 7/10 = 70% [39.7, 89.2] | 78.8 (GPQA Diamond) | 904 s | ~23 tok/s per user at 10 concurrent; mean 12.8K output tokens per question (3.0K–24.7K), none capped | 0% |
 | GPQA-10 (checkpoint 2) | snapshot e3628f8a1b8 (bf16 KV, ATTN_M_EXACT on, carry 1024, page-table fast path), same pins | 9/10 = 90% [59.6, 98.2] | 78.8 | 1056 s | ~27–32 tok/s per user while ≤ 2 requests remained; mean 12.9K output tokens (p90 28.2K), all `stop` | 0% (device-sampled) |
 | SWE short (checkpoint 1: psf__requests-1142, pydata__xarray-3993) | snapshot e3628f8a1b8, mini-SWE-agent 2.4.6 pins (CARD_SETUP.md), concurrency 2, run alongside GPQA-10 ckpt 2 | 1/2 resolved (requests-1142 yes in 59 calls; xarray-3993 no, 48 calls; audit clean) | none on card | 1199 s | 2 concurrent agents | 0% (53,248 decode steps of the whole server session, GPQA-10 + SWE short, all device-sampled) |
+| **GPQA Diamond, 198 (long)** | snapshot 8a9995326e1 (bfp8 weights, bf16 KV, ATTN_M_EXACT + ATTN_DYN, carry 1024); thinking on, temperature 1.0 / top_p 0.95 / top_k 64, max_tokens 65536, 1 sample, concurrency 16 | **144/198 = 72.7% [66.1, 78.5]** | 78.8 | 8875 s (2.47 h) | mean 283 tok/s generated in total (≈ 18–20 tok/s per user at 16 running); 2.52M completion tokens, mean 12.7K, p90 22.1K | 0% (172,032 decode steps, all device-sampled) |
+
+GPQA-198 detail: by level easy 43/52, hard undergraduate 42/62, hard graduate 57/82, post-graduate 1/1, unrated 1/1;
+by domain physics 80/86 (93%), chemistry 54/93 (58%), biology 10/19 (53%). Finish: 197 stop, 1 length (capped at
+65,536). Scan: 10 replies flagged repetition_loop in the reasoning (7 of them wrong; unflagged accuracy 75.0%); 9 are
+re-checking loops (zlib ratio 0.18–0.26) that still end, 1 (rectXfsCM1dj4Kv2c) degenerates into "-re-re-re…" for
+~60K tokens until the cap. fp32 check of that loop's onset: running (reference/loop_check.py). The card's 78.8 lies
+just above our 95% interval; the card's prompt, cap and sample count are unknown (CARD_SETUP.md).
+
 
 ## Attempts log (estimated vs actual agent-hours)
 
