@@ -70,6 +70,9 @@ PARAMS = [
             "l1_small_size": 16384,
             "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING,
             "trace_region_size": int(os.environ.get("DSV41_TRACE_REGION", "1200000000")),
+            # DSV41_HARNESS_WL1=<bytes>: open the mesh with the served catalog's worker_l1_size (1344544), whose larger kernel-config
+            # ring the default-opened harness lacks (moe_compute's launch then waits behind the dispatch op)
+            **({"worker_l1_size": int(os.environ["DSV41_HARNESS_WL1"])} if os.environ.get("DSV41_HARNESS_WL1") else {}),
         },
         id="ring",
     )
