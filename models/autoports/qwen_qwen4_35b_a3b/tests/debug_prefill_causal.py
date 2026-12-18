@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Causality bisect / permanent causal test (--check --t1 200 --t2 210: rows < t1 must be bit-exact
-when the padded length is the same; future tokens in the padding rows must not leak).
+when the padded length is the same; future tokens in the padding rows must not leak). Sparse lengths too
+(--check --t1 2300 --t2 2304, --t1 4000 --t2 4096: QSA sparse positions > 2048, top-k over the context bucket).
 Causality bisect: one-shot prefills of the same prompt at lengths T1 < T2 (fresh slots); per layer, the hyper
 state, attention output, MoE output and MoE routing over the shared prefix rows [0, T1).
 Run through tools/devjob.sh:  python -u tests/debug_prefill_causal.py [--t1 200 --t2 256]"""
@@ -35,16 +36,18 @@ def main():
     ap.add_argument("--check", action="store_true", help="permanent test: require bit-exact prefix rows (same Tp)")
     a = ap.parse_args()
     base = torch.load("/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/long2304.pt")["tokens"].tolist()
-    toks = base[:256] + base[1000:1050]
+    toks = base[:256] + base[1000:1050] if a.t2 <= 306 else (base + base[::-1])[: a.t2]
+    assert len(toks) >= a.t2
     mesh = open_q4_mesh(50000000)
     host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
     try:
         W = Qwen4Weights(mesh).load_all(verbose=False)
-        st = Qwen4State(mesh, W.cfg, num_blocks=40, max_blocks_per_user=8)
-        P = Qwen4Prefill(mesh, W, st)
+        mb = max(8, 1 << (-(-a.t2 // 64) - 1).bit_length())  # blocks of the context bucket (power of two)
+        st = Qwen4State(mesh, W.cfg, num_blocks=2 * mb + 8, max_blocks_per_user=mb)
+        P = Qwen4Prefill(mesh, W, st, max_chunk=max(4096, a.t2))
         runs = {}
         for slot, T in ((0, a.t1), (1, a.t2)):
-            st.page_table[slot] = np.arange(8 + slot * 8, 16 + slot * 8)
+            st.page_table[slot] = np.arange(8 + slot * mb, 8 + (slot + 1) * mb)
             ctx = {}
             h = P.prepare(toks[:T], slot, 0, ctx)
             rec = []
@@ -53,9 +56,11 @@ def main():
                 P.dbg = {}
                 h = P.layer(li, h, ctx, dbg)
                 ids = P.dbg.get("moe_ids", {}).get(li)
+                # long lengths: the 8192-wide hyper state every 8th layer only (host RAM)
+                keep_h = a.t1 <= 512 or li % 8 == 7 or li == a.layers - 1
                 rec.append(
                     dict(
-                        h=host(h)[0, 0, : a.t1].clone(),
+                        h=host(h)[0, 0, : a.t1].clone() if keep_h else None,
                         attn=host(dbg["attn_out"])[0, 0, : a.t1].clone(),
                         attn_in=host(dbg["attn_in"])[0, 0, : a.t1].clone(),
                         moe_in=host(dbg["moe_in"])[0, 0, : a.t1].clone(),
@@ -69,21 +74,24 @@ def main():
         worst = 0.0
         for li in range(a.layers):
             x, y = r1[li], r2[li]
-            worst = max([worst] + [rel(x[k], y[k]) for k in ("h", "attn", "attn_in", "moe_in", "moe")])
+            ks = [k for k in ("h", "attn", "attn_in", "moe_in", "moe") if x[k] is not None]
+            worst = max([worst] + [float((x[k] - y[k]).abs().max()) for k in ks])
             flips = int((x["ids"] != y["ids"]).any(1).sum()) if x["ids"] is not None else -1
-            blk = [round(rel(x["h"][b : b + 64], y["h"][b : b + 64]), 4) for b in range(0, a.t1 - 63, 64)]
+            hb = x["h"] is not None and a.t1 <= 512
+            blk = [round(rel(x["h"][b : b + 64], y["h"][b : b + 64]), 4) for b in range(0, a.t1 - 63, 64)] if hb else []
+            rh = rel(x["h"], y["h"]) if x["h"] is not None else float("nan")
             print(
                 f"L{li:2d} {W.layers[li].kind}: attn_in {rel(x['attn_in'], y['attn_in']):.2e} "
                 f"attn_out {rel(x['attn'], y['attn']):.2e} moe_in {rel(x['moe_in'], y['moe_in']):.2e} "
-                f"moe_out {rel(x['moe'], y['moe']):.2e} hyper {rel(x['h'], y['h']):.2e} route-flip tokens {flips} "
+                f"moe_out {rel(x['moe'], y['moe']):.2e} hyper {rh:.2e} route-flip tokens {flips} "
                 f"hyper per 64-block {blk}",
                 flush=True,
             )
         if a.check:
-            same_tp = -(-a.t1 // 32) == -(-a.t2 // 32)
+            same_tp = P.padded_len(a.t1) == P.padded_len(a.t2)
             assert same_tp, "--check needs t1, t2 with the same padded length"
             print(
-                f"causal prefix check {a.t1} vs {a.t2}: worst rel {worst:.3e} -> {'PASS' if worst == 0.0 else 'FAIL'}",
+                f"causal prefix check {a.t1} vs {a.t2} (Tp {P.padded_len(a.t2)}): worst max |diff| {worst:.3e} -> {'PASS' if worst == 0.0 else 'FAIL'}",
                 flush=True,
             )
     finally:
