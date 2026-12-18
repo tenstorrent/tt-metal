@@ -1,4 +1,4 @@
-Current item: rebalance projection tiles across 96 workers and prefetch full activation rows | started 2026-12-18 20:56:32 UTC | next: verify the first real HTTP transcript and compare trace timings | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: verify TTI and HTTP trajectory capture while preparing SWE100 images | started 2026-12-18 21:00:32 UTC | next: review projection and reduction timing and arithmetic drift | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1703,3 +1703,11 @@ ed3931ed4ec passed the four bound pairs. Dynamic head, unshared precision mappin
 ### Balance projection tiles over all workers
 
 At a 1024-row controlled visit each group of 24 workers projects 52 Q/gate columns, 9 K columns and 9 V columns per 32 rows. Four workers each own three active columns in branch zero. The others each receive a different mix. After distribution all 96 workers can read any of the four groups. Partition the 2240 column-major output tiles into 96 intervals, each spanning one or two weight columns. The most loaded worker performs 24 projections, vs up to 32 previously. For 144 HiFi4 tile products at 256 cycles each and 1350 MHz, this can save 218 µs per 1024 rows on compute alone. A second version double-buffers inputs, with two 288 KiB activation banks, shortening each launch to 512 rows to cap the row store at 144 KiB. A full 288 KiB gather per projection takes at least 5.9 µs at 50 GB/s local NoC bandwidth. Expect up to 142 µs additional per 1024 rows if hidden. Weigh against extra launch and fabric initialization. Estimate 0.09 h plus 0.05 device h. Require no changes in rank-local values and verify against FP32 inputs.
+
+### HTTP teacher run at 8a98e57bd17
+
+TTI 024254b3abed6b4e428c56d08ef9e5f17a483182 passed **22/22** in 580.34 s. Test counts passed were n 2, max_tokens 2, stop 2, seed reproducibility 1, coherence/verbatim echo 1, non-uniform seeding 1, logprobs 1, determinism parameters 3 and penalties 9. No failures. Worker delta 8,695 host steps of 8,695 total and 3,464 new prompt tokens. The trajectory instrument uses a host logits processor when collecting full distributions. It does not change the device sampler used in the production speed tests or SWE. Reattachment at the prefill boundary worked. The first 67 model outputs all passed the original prompt/ID/length checks. Interim comparison to the independently computed FP32 tensors yielded 67/67 top-1, 0.000216 mean KL and 0.000567 p95 (25 outputs at 896–1023, 42 at 1024–1151). Recheck these and both longer samples against the completed trajectory.
+
+Implementation at 58a49a49c88 took 0.035 h through the hook. In a separate host build the actual scheduler header mapped all 73,920 assignments once over 64 grids. Hardware A/B jobs are queued. No service changes.
+
+The 100 SWE recipe tags are checked in order. Pull missing images singly, logging each new image. Existing tags remain untouched. Starting available disk 959.5 GiB. At 15–60 s per image, preparation estimate 0.42–1.67 h, stop before using the remaining working space for trajectories and trial containers.
