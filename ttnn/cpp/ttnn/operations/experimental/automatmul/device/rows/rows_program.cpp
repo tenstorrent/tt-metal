@@ -416,7 +416,7 @@ RowsProgram build_rows_program(
                                spill ? KCB : 1u, Da >= NB ? 1u : 0u, 1, 0, Nt, sbh, sbw_, cb_recv};
         // NWT R2: transposed-tile storage: each in1 tile transposed in the unpacker (matmul_block, no row loop)
         k.defines = w.tr_tiles() ? hw::Defines{{"AMM_IN1_TR", "1"}} : hw::fast_mm_defines(th);
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));

@@ -31,6 +31,7 @@
 
 #include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_unary.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
@@ -38,6 +39,7 @@
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 
 namespace ttnn::experimental::automatmul {
@@ -132,6 +134,13 @@ operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
     };
     const auto k = prim::hw::act_key(act);  // (throws std::invalid_argument for an unknown activation)
     const std::string& op = k->op;
+    if (op == "UNARY") {  // NAT12: any ttnn unary op (its key: op | parameter count << 16, the parameters' fp32 bits)
+        const auto t = static_cast<UnaryOpType>(prim::hw::unary_op_of(*k));
+        const uint32_t np = prim::hw::unary_nparams_of(*k);
+        if (np == 0) return U(t);
+        if (np == 1) return U(t, bits(k->p1));
+        return U(t, bits(k->p1), bits(k->p2));
+    }
     if (op == "RELU") return U(UnaryOpType::RELU);
     if (op == "SILU") return U(UnaryOpType::SILU);
     if (op == "GELU") return U(UnaryOpType::GELU, static_cast<float>(k->p0));
@@ -646,6 +655,7 @@ Tensor io_impl(
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
         const auto force_c = f22 ? std::optional<std::string>(force.value_or("2D")) : force;  // (F22: on 2D)
+        const ActAfterScope act_after_scope;    // NAT13: a UNARY activation priced cheaper after the call (below)
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force_c, kernel_dir, arg_tables,
                     bias_try ? bias : std::nullopt, tra_native, coff, nullptr,
                     tern_try ? tern : std::nullopt);
@@ -664,6 +674,13 @@ Tensor io_impl(
         refuse_retile16(M);
     }
     Tensor y = *yc;
+    // NAT13 (DESIGN.md "Native epilogue: two routes"): the plan priced cheaper with its UNARY activation run after the
+    // call by one ttnn.unary_chain over the grid (an expensive op on few output tiles per core): applied here, in place
+    if (core_act.has_value() && last_act_after(*layout)) {
+        const auto u = unary_of(*core_act);
+        ttnn::unary_chain(y, {u}, y.memory_config(), y);
+        io.push_back("activation " + *core_act + " after the call by ttnn.unary_chain (priced cheaper than fused)");
+    }
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
     // GCL4 (F22): with SwiGLU the bias is fused before the fold or not at all (a bias added after the fold is wrong)

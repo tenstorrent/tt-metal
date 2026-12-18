@@ -163,6 +163,9 @@ ones this package applies (the ops' arguments):
                       since INT4; DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
+  UNARY_BOUND=1       C++ (NAT12): a UNARY activation (any ttnn unary op, math-thread epilogue) whose op the measured
+                      table (amm_hw.cpp unary_table) does not hold is priced at an upper bound (2830.98 cycles per tile,
+                      200 per application) instead of being refused: for the probe job that measures the table.
   BIAS_NOFUSE=1       C++: every plan runs without its bias and activation and matmul_io adds both after (one ttnn.add,
                       into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
@@ -212,7 +215,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4"})
+                   "CCL_ROW4", "UNARY_BOUND"})
 
 
 def _check(names, where):

@@ -75,10 +75,9 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   activation as one more op; it fuses a full bias only in an explicit reuse program config: open, NAT5). A row bias is
   fused on every plan, the L1S conversion route included, also with tiny-tile input (in the input's tiles) and into
   an `output_tensor` in place (NAT6); an
-  activation outside the fused list (`exp`, `sqrt`, `mish`, ...: one ttnn.unary_chain after the call and its bias, as
-  ttnn.linear runs an activation it cannot fuse: tt-metal's matmul fuses exactly the fused list above,
-  matmul_utilities.hpp get_activation_type, and throws on any other program_config.fused_activation; with a bf4
-  output too, as tt-metal: NAT6).
+  activation outside the pack-thread list (`exp`, `sqrt`, `mish`, any UnaryOpType / UnaryWithParam: fused too, NAT12,
+  DESIGN.md 2.81: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
+  ttnn.unary_chain and tt-metal's matmul throws on it in program_config.fused_activation).
 
 Every conversion left is one of: a configuration tt-metal's matmul refuses (served here with one op, beyond tt-metal),
 one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal reads it in place; not yet native).
@@ -720,8 +719,9 @@ y = amm.matmul(x, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0))
 Accepted: `None`, `"relu"`, `"silu"`, `"gelu"` (accurate, erf; what `ttnn.linear(activation="gelu")` means),
 `"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`,
 `"selu"`, `"softplus"`, or the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's
-`get_activation_params`). ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...) and a UnaryOpType /
-UnaryWithParam of another op run after the call as one `ttnn.unary_chain`, not fused; an unknown string raises
+`get_activation_params`). NAT12 (DESIGN.md 2.81): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
+and a UnaryOpType / UnaryWithParam of any other op are fused as well: tt-metal's own SFPU op (its `get_defines`) on the
+math thread over the final Dst tiles, after the bias, priced per op; no op runs after the call. An unknown string raises
 `ValueError`. Every fused path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded
 GATHER and conversion paths, with DRAM or L1 I/O.
 

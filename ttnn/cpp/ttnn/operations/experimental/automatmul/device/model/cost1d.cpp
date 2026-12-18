@@ -2845,8 +2845,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double osc = cfg.osc();
     const auto wdc = out_writer(Mt, Nt, double(sh * sw) * osc, osc, dout, n, &cfg, &segs, w_tb, f);
     const double w = wdc.first / fk, door_cyc = wdc.second;
-    const double p_act = double(sh * sw) * act_cyc / fk +
+    const double p_act = double(sh * sw) * hw::act_pack_part(act_cyc) / fk +
                          (cfg.bias ? cost2d::bias_sub_cycles(double(sh * sw)) / fk : 0.0);  // NAT: + the bias pass
+    // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub below)
+    const double mth1 = double(sh * sw) * hw::act_math_part(act_cyc) / fk;
     // PLN2 (DESIGN.md 2.54, PLN-2): the fused bias read. mm2d_in1_sender_writer (SKIP_MCAST) reads the core's pcn bias
     // tiles after its K loop, on the in1 RISC that then writes the output: pcn page issues (C_ISS1_REQ) and one lone
     // DRAM page's round trip (L_PAGE_DRAM, its fixed part at the clock as L0), from the core's last in1 landing. The
@@ -2894,7 +2896,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     auto span_of = [&](double C_last, double r1v, std::optional<bool> fe_arm = std::nullopt) {
         const bool e = fe_arm.value_or(fe);
         const double last_start = C_last - t_blk - reload;
-        const double per_sub = (t_blk + reload) / double(nsub);
+        const double per_sub = (t_blk + reload) / double(nsub) + mth1;
         const double b_rdy = cfg.bias ? r1v + bias_lat : NEG;  // PLN2 (PLN-2): the bias tiles landed
         double wr = std::max({r1v, b_rdy, last_start});
         double avail = last_start;
@@ -3536,7 +3538,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // KRN7: fence-early's early round before the last subblock's write: max(chain to it + round, avail(n - 1)) + w
     auto span_closed = [&](double C_last, bool e) {
         const double last_start = C_last - t_blk - reload;
-        const double ns = double(nsub), per_sub = (t_blk + reload) / ns;
+        const double ns = double(nsub), per_sub = (t_blk + reload) / ns + mth1;
         // PLN2 (PLN-2): the bias tiles land bias_lat after the core's last in1 landing (as span_of)
         const double b_rdy = cfg.bias ? r1_last_c + bias_lat : NEG;
         auto avail = [&](double j) {
@@ -4171,7 +4173,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound,
-                  hw::act_cycles(epi.act, w.tw == 32 ? 0 : hw::act_half_t16(epi.act)), kw);  // (NAT8: faces 0-1)
+                  hw::act_cyc_arg(epi.act, w.tw == 32 ? 0 : hw::act_half_t16(epi.act)), kw);  // (NAT8: faces 0-1)
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d
