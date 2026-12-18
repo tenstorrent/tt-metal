@@ -13902,6 +13902,41 @@ until TINY / NAT5 wire matmul_io (fp32 16x32 pages are 2048 B: taken as they are
 **UNKNOWN items on hardware** (tt-metal's own ttnn.matmul / linear, QB2, `job/scripts/nat7_probe.py`): see the
 results paragraph below and SUPPORT_MATRIX ("beyond tt" where tt refuses or is wrong).
 
+### 2.75 Tiny tiles' TDP duty: 8 MVMULs per fidelity phase per pair (NAT14, 2026-12-18; lands with TINY2 §2.74)
+
+**Mechanism.** The clock's fixed point weights a plan's busy cycles by `clk::duty_k` at the FPU duty d = MVMUL cycles /
+kernel cycles (§1.8, §2.10). Every model counted 16 x phases MVMUL cycles per tile pair, the 32-row tile's 4 face pairs
+x 4 cycles. An in0 tile of <= 16 rows (th 8 and th 16 alike) is llk_math_matmul.h's 16x32 in0 class: 8 MVMULs per
+fidelity phase (Spec: llk; TINY2's one-core probe QB2 292943: 11.05 / 12.05 cycles per pair per phase at th 8 / 16 =
+8 MVMULs + the partial-face turnaround). With 16 x phases over TINY2's ~24-cycle pair (HiFi2) the duty read 1.33 and
+the QB2 solve pinned low; with the old 17-19-cycle pair it cancelled (QB2 prices right by accident, Galaxy 0.62-0.87).
+- `hw::mvmul_pair_cycles(th, fid)` / `cost2d::internal::mv_pair_cycles(fid, th)`: 16 x phases at 32 rows, 8 x phases
+  below. Used by cost2d `kernel_busy` (5 call sites, cfg.th) and `grid_lb`'s bound (kw.th), cost1d `busy_1d` (2 sites).
+- BANDS (cost_bands_sim: `closed`, the BANDS_SIM loop, `lower_bound`): a tiny-tile member's compute cycles count at
+  `duty_k` of that duty (`tiny_busy`), as cost2d does; 32-row members keep the raw cycles (unchanged prices). The bound
+  uses the same form, so it stays below the estimate.
+- 32-row prices are bit-identical (offline: every th 32 cell of the table below unchanged).
+
+**Joint check (offline, the measured plan forced; price / measured, mean [min, max], mean |1 - r|).** Harness tags:
+d0 = NAT7 c16f65de4e5 + head a7736148d28 (before), dj = + this + TINY2 ff30cd39aec (pair). Cells: Galaxy probe9
+292916 (M 1024 N 2048 K 2048 / 4096, sw 1 / 2 / 4), NAT10 mech 292623 (QB2) / 292624 (Galaxy), NAT7 crossover 291951
+(QB2), QB2 probe9 292896 (fp32 only: its bf16 arms ran the retile route, T-3), TINY's 8-row ABBA 291906 / 291686.
+
+| plat | th / plan | n | d0 | dj (duty + pair) |
+|---|---|---|---|---|
+| Galaxy | th16 2D | 19 | 0.746 [0.618, 0.896] e 0.254 | 0.999 [0.919, 1.104] e 0.036 |
+| Galaxy | th16 BANDS | 2 | 0.897 e 0.103 | 1.006 e 0.015 |
+| QB2 | th16 2D | 31 | 0.954 [0.813, 1.044] e 0.052 | 1.007 [0.957, 1.124] e 0.034 |
+| QB2 | th16 BANDS | 14 | 0.912 [0.807, 1.105] e 0.118 | 0.987 [0.812, 1.121] e 0.059 |
+| both | th32 2D | 34 | 0.965-0.987 e 0.043-0.047 | identical |
+
+**8-row BANDS (TINY's ABBA) is not matched yet:** small cells move from 0.78-0.98 to 0.86-1.09, but the
+large compute-heavy cells over-price after the pair term (Galaxy M 64 K 8192 N 16384 bf16 HiFi4 0.996 -> 1.491, M 40
+1.002 -> 1.286; QB2 M 128 K 8192 N 28672 bf8 1.456 -> 1.581). The duty is not the gap: counting MVMUL cycles only
+(k = d) moves the Galaxy M 64 cell to 1.27; its priced compute end (1143 us at 0.85 GHz) is 2.2x the cores' busy cycles
+/ clock (the BANDS member chain's wait on the weight plus the compute; not yet traced to a mechanism). Open; the
+pick moves this causes need a device ABBA before the two terms land.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
