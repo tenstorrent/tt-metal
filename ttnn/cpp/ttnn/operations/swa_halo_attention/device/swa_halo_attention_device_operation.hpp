@@ -27,7 +27,8 @@ struct SwaHaloAttentionDeviceOperation {
 
     // The whole Python contract (support refusals, shape contract, geometry, grid) plus the preallocated output.
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // An equal key already passed the miss validator: only the preallocated output is checked again.
+    // An equal key already passed the miss validator: only what the key leaves out (each tensor's mesh, the
+    // preallocated output) is checked again.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     // Attributes, the input specs and the mesh shape; not whether an output was supplied (its spec is fixed).

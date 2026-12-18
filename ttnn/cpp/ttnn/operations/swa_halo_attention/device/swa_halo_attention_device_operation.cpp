@@ -226,6 +226,23 @@ void check_scale(const SwaHaloAttentionParams& a) {
     }
 }
 
+// Every program is built on q's mesh from the other tensors' addresses: a tensor on another mesh (or on the host)
+// would hand the kernels an address of memory this mesh does not own. Checked on every call (the key holds only specs).
+void check_same_mesh(const SwaHaloAttentionInputs& t) {
+    const std::array<std::pair<std::string_view, const Tensor*>, 7> others{{
+        {"kv", &t.kv},
+        {"key_ring", &t.key_ring},
+        {"value_ring", &t.value_ring},
+        {"sink", &t.sink},
+        {"slot", &t.slot},
+        {"start", &t.start},
+        {"end", &t.end},
+    }};
+    for (const auto& [nm, tensor] : others) {
+        TT_FATAL(tensor->device() == t.q.device(), "{}: {} must be on q's mesh device", kName, nm);
+    }
+}
+
 bool shares_memory(const Tensor& a, const Tensor& b) {
     const Buffer* x = a.buffer();
     const Buffer* y = b.buffer();
@@ -286,6 +303,7 @@ void check_support(const SwaHaloAttentionParams& attrs, const SwaHaloAttentionIn
     check_geometry(attrs, t);
     check_grid(attrs, t);
     check_scale(attrs);
+    check_same_mesh(t);
 }
 
 SwaHaloAttentionDeviceOperation::program_factory_t SwaHaloAttentionDeviceOperation::select_program_factory(
@@ -302,6 +320,7 @@ void SwaHaloAttentionDeviceOperation::validate_on_program_cache_miss(
 
 void SwaHaloAttentionDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
+    check_same_mesh(t);
     validate_output(attrs, t);
 }
 
