@@ -68,10 +68,9 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
                    SEM_XF = NCT("sem_xf"), SEM_GO = NCT("sem_go"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"),
                    SEM_G = NCT("sem_g"), SEM_RP = NCT("sem_rp"), SEM_RL = NCT("sem_rl"), SEM_RW = NCT("sem_rw"),
                    SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0"),
-                   SEM_CHAIN = NCT("sem_chain"),
-                   SEM_RT =
-                       NCT("sem_chain"),  // id 14: experts / routers SEM_RQ = NCT("sem_rq"), SEM_TK = NCT("sem_tk");
-    constexpr bool TK_SPLIT = NCT("tk_split") != 0;  // top-k rows over the 4 router cores of a logit tile
+                   SEM_CHAIN = NCT("sem_chain"), SEM_RT = NCT("sem_chain"), SEM_RQ = NCT("sem_rq"),
+                   SEM_TK = NCT("sem_tk");       // SEM_CHAIN (experts) and SEM_RT (routers): id 14
+constexpr bool TK_SPLIT = NCT("tk_split") != 0;  // top-k rows over the 4 router cores of a logit tile
 constexpr uint32_t TK_STEP = TK_SPLIT ? 8 : 2;
 constexpr uint32_t KB = NCT("gu_kb");
 constexpr uint32_t GU_NBLK = NCT("gu_nblk");
