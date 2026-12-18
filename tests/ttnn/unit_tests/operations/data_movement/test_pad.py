@@ -15,7 +15,7 @@ from tests.ttnn.unit_tests.operations.test_utils import (
 )
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_allclose
 from tests.ttnn.utils_for_testing import assert_equal as assert_tensors_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
