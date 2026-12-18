@@ -12449,6 +12449,13 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   fp32 retile). Tests: test_nat9_fp32_16x32_above_256_rows (M 288 .. 2048 x K 1024 / 2048 x bf8 / bf4 / bf16 in-place
   weights, vs torch and ttnn.matmul), test_nat9_fp32_16x32_plans_batches (forced 2D / 1D, fp32 output, batches 2 x 160 /
   12 x 48 folded). Device: R3_RESULT.
+- **fp32 8x32 (NAT9, 2026-12-18, on TINY's 8-row fix, section 2.60): native.** QB2 291068's 8x32 failures (forced
+  P1c1k2 at every M, P1c1k1 at K 4096 M 24 / 32: PCC 0.03-0.13) hit bf16 and fp32 alike; TINY traced them to shape5
+  promoting a given 8-row tile height to 16 when the shape spilled or split K. With that fixed, matmul_io's fp32 8x32
+  refusal goes: the 8-row BANDS plans read the 1024 B pages (Float32 CB 0 of 8 x 32 tiles) up to 128 rows, NAT7's 2D /
+  1D where BANDS has none (a bf16 / fp32 weight: tt-metal refuses block-float weights with 8-row tiles, #42927, and so
+  does tiny2d_ok). test_nat9_fp32_8x32: M 8 .. 128 x K 1024 .. 4096 x bf8 / bf4 / bf16 weights x plans None / P1c1k1 /
+  P1c1k2. Device: T8_RESULT.
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
