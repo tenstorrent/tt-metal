@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "noc.hpp"
 #include "index_cache.hpp"
+#include "key_bursts.hpp"
 #include "cache_io.hpp"
 #ifdef DSA_BATCH_NORM
 #include "norm_io.hpp"
@@ -225,7 +226,7 @@ void kernel_main() {
 #ifdef TILED_INDEX_CACHE
             index_cache::store(keys, slot, tmp + 1024, tmp + 1280);
 #else
-            noc_async_write(tmp + 1024, keys.get_noc_addr(slot), 256);
+            noc_async_write(tmp + 1024, keys.get_noc_addr(key_bursts::slot(slot)), 256);
 #endif
             noc_async_write_barrier();
         };
@@ -248,7 +249,7 @@ void kernel_main() {
 #ifdef TILED_INDEX_CACHE
                 index_cache::store(keys, physical(absolute), tmp, tmp + 256);
 #else
-                noc_async_write(tmp, keys.get_noc_addr(physical(absolute)), 256);
+                noc_async_write(tmp, keys.get_noc_addr(key_bursts::slot(physical(absolute))), 256);
 #endif
                 noc_async_write_barrier();
             }
@@ -407,15 +408,12 @@ void kernel_main() {
                 static_assert(NUM_DRAM_BANKS == 8 && block % 32 == 0);
                 if (n == 32) {
                     const auto index = physical(i);
-                    for (uint32_t j = 0; j < 8; ++j) {
-                        const auto bank = (id + j) & 7;
-                        noc_async_read(keys.get_noc_addr(index + bank), dst + bank * 1024, 1024);
-                    }
+                    key_bursts::read(keys, index, dst, id);
                 } else
 #endif
                 {
                     for (uint32_t j = 0; j < n; ++j) {
-                        noc_async_read(keys.get_noc_addr(physical(i + j)), dst + j * 256, 256);
+                        noc_async_read(keys.get_noc_addr(key_bursts::slot(physical(i + j))), dst + j * 256, 256);
                     }
                 }
                 zero(dst + n * 256, (32 - n) * 256);

@@ -38,6 +38,7 @@ class Attention:
     key_vc = None
     key_network = 0
     prefetch_keys = 0
+    key_burst = 1
     log_key_vc = False
 
     def use_pull(self, mode):
@@ -159,6 +160,7 @@ class Attention:
             key_vc=self.key_vc,
             key_network=self.key_network,
             prefetch_keys=self.prefetch_keys,
+            key_burst=self.key_burst,
             log_key_vc=self.log_key_vc,
             norm=lanes,
             chronological=self.chronological or long_table,

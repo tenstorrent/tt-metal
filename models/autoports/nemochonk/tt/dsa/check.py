@@ -85,9 +85,19 @@ def unpack_rows(rows):
     return torch.where((data & 128) != 0, -magnitude, magnitude)
 
 
-def seed_cache(model, cache, ckpt, folder, rt):
+def seed_cache(model, cache, ckpt, folder, rt, *, mapping=None):
     """Seed all DSA layers with real short projections followed by noisy rows."""
     torch.manual_seed(9123)
+    if mapping is not None:
+        assert torch.equal(mapping.sort().values, torch.arange(len(mapping)))
+        inverse = mapping.argsort()
+
+    def physical(data):
+        if mapping is None:
+            return data
+        assert len(data) == 32 * len(mapping)
+        return data.view(len(mapping), 32, -1).index_select(0, inverse).view_as(data)
+
     for i, kind in enumerate(model.pattern):
         if kind != "*":
             continue
@@ -97,10 +107,10 @@ def seed_cache(model, cache, ckpt, folder, rt):
         slots = ik.shape[0]
         compressed = kv.shape[-1] == 272
         assert kv.shape[0] * (2 if compressed else 1) == slots
-        host = extend(data, slots)[:slots].bfloat16()
+        host = physical(extend(data, slots)[:slots].bfloat16())
         rt.put(kv, pack_cache(host) if compressed else host)
         del host
-        rt.put(ik, kv_format.pack_index(extend(keys, slots)[:slots].bfloat16()))
+        rt.put(ik, kv_format.pack_index(physical(extend(keys, slots)[:slots].bfloat16())))
         if compressed:
             rt.sync()
             print(f"seeded compressed DSA layer {i} ({slots} rows)", flush=True)

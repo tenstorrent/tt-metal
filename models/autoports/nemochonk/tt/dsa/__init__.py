@@ -52,6 +52,7 @@ def bind(
     key_vc=None,
     key_network=0,
     prefetch_keys=0,
+    key_burst=1,
     log_key_vc=False,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
@@ -184,6 +185,11 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if key_burst != 1:
+        assert key_burst in (2, 4, 8) and batch == groups == 1 and block_size == 32 and tp_digits
+        assert not (cache.TILED_INDEX or prefetch_keys or key_vc is not None)
+        assert ik_cache.shape[-2] % block_size == 0
+        cache_options.extend([("NEMO_KEY_BURST", str(key_burst)), ("NEMO_KEY_ROWS", str(ik_cache.shape[-2]))])
     if prefetch_keys:
         assert bins and batch == 16 and groups == 4 and block_size == 32 and not cache.TILED_INDEX
         assert 0 < prefetch_keys <= 16

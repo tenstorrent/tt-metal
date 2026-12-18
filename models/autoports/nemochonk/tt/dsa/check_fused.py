@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
+from .. import key_bursts
 from ..attention import Attention, upload
 from ..check_dense import check
 from ..dense import Exchange, flat, ring
@@ -134,7 +135,7 @@ def run(mesh, args, order=None):
                 expected_rows = [cache_rows(poisoned[0]), poisoned[1]]
             else:
                 expected_rows = poisoned
-        for mode, tiled, schedule, projection, queue, histogram, probability, network, prefetch in product(
+        for mode, tiled, schedule, projection, queue, histogram, probability, network, prefetch, burst in product(
             args.modes,
             indices,
             args.schedules,
@@ -144,7 +145,10 @@ def run(mesh, args, order=None):
             args.probability,
             args.key_networks,
             args.prefetch_keys,
+            args.key_bursts,
         ):
+            layer.stage.key_burst = burst
+            print("key burst KiB", burst, flush=True)
             layer.stage.prefetch_keys = prefetch
             print("prefetch keys", prefetch, flush=True)
             layer.stage.key_network = network
@@ -159,7 +163,10 @@ def run(mesh, args, order=None):
             layer.stage.single_projection = projection
             layer.stage.batch_mode = schedule
             layer.stage.index_mode = mode
-            if args.check_packed_cache:
+            if burst != 1:
+                assert not tiled and (args.check_cache or args.check_packed_cache)
+                kv_pages, index_buffer = staged(poisoned[0]), staged(key_bursts.pack(poisoned[1], burst))
+            elif args.check_packed_cache:
                 assert args.compressed and not tiled
                 kv_pages, index_buffer = (staged(a) for a in poisoned)
             elif args.check_cache:
@@ -232,7 +239,7 @@ def run(mesh, args, order=None):
                     for chip in ttnn.get_device_tensors(tensor):
                         published.append(
                             checked_rows(
-                                ttnn.to_torch(chip),
+                                key_bursts.unpack(ttnn.to_torch(chip), burst) if index == 1 else ttnn.to_torch(chip),
                                 expected_rows[index],
                                 touched[:active],
                                 args.check_packed_cache and index == 0,
@@ -320,6 +327,7 @@ def main():
     )
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
+    parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
     parser.add_argument("--prefetch-keys", type=int, nargs="+", choices=range(17), default=[0])
     parser.add_argument("--key-networks", type=int, nargs="+", choices=range(8), default=[0])
     layouts = parser.add_mutually_exclusive_group()
@@ -332,6 +340,10 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if args.key_bursts != [1] and (
+        args.key_bursts[0] != 1 or args.batch != 1 or not (args.check_cache or args.check_packed_cache)
+    ):
+        parser.error("Key bursts require B1, KV publication checks, and a leading 1 KiB control")
     if any(args.prefetch_keys) and (args.prefetch_keys[0] or args.modes != ["heads_bins"] or args.batch != 16):
         parser.error("Use --prefetch-keys 0 N with --modes heads_bins --batch 16")
     if args.check_cache and args.compressed:

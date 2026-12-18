@@ -20,6 +20,7 @@ from .dispatch import UNRESERVED, ring_option, worker_l1_size
 from .dsa.check import seed_cache
 from .model import Model
 from .moe.check_multi import unpack
+from .page_order import LAYOUTS, index_pages
 from .runtime import Runtime
 
 
@@ -126,13 +127,20 @@ def run(mesh, args):
         for i, layer in enumerate(model.layers):
             layer.wide.substep = timeline.buffer_address() + i * 32
     rt = Runtime(mesh)
-    seed_cache(model, cache, ckpt, args.folder, rt)
+    mapping = None
+    if args.page_order is not None:
+        assert batch == 1 and max(args.contexts) == 1048576
+        mapping = index_pages(args.page_order, pages + 1)
+        print("Physical DSA page map", args.page_order, "blocks", len(mapping), flush=True)
+    seed_cache(model, cache, ckpt, args.folder, rt, mapping=mapping)
     tokens = rt.zeros(1, 32, unsigned=True)
     pos = rt.zeros(1, 32)
     ids = rt.zeros(1, 32)
     table = rt.zeros(batch, (pages + 31) // 32 * 32)
     host = torch.zeros(batch, table.shape[-1], dtype=torch.int32)
     host[:, :pages] = torch.arange(1, batch * pages + 1, dtype=torch.int32).reshape(batch, pages)
+    if mapping is not None:
+        host[:, :pages] = mapping[1:].int()
     rt.put(table, host)
     lanes = torch.zeros(1, 32, dtype=torch.int32)
     lanes[0, :batch] = torch.arange(batch)
@@ -402,6 +410,7 @@ def main():
         ),
         help="Override DSA query ownership",
     )
+    p.add_argument("--page-order", choices=LAYOUTS, help="Physical order of the seeded B1 million-token table")
     p.add_argument("--moe-retain", type=int, choices=(0, 1, 2, 3, 5), help="B1 expert residual schedule")
     p.add_argument("--wide-retain", type=int, choices=(0, 1, 2, 4, 6, 7), help="B1 residual update schedule")
     p.add_argument("--defer-w2", action="store_true", help="Delay B1 GDP W2 reads until W1 completes per bank")
