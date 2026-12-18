@@ -355,7 +355,8 @@ void kernel_main() {
         // row t+1; ascending, so slot t+1 is still old), once the TRISC is done reading cb_st (cp pushed), then write
         // full tiles: inactive rows get their own old bytes back.
         const bool all = act == 0xFFFFFFFFu;
-        const bool late = WLATE && all;
+        // (masked: always after the partial send; the leaders' TRISC computes cp only after the group sum)
+        const bool late = WLATE || !all;
         auto shift_rows = [&]() {
             cb_wait_front(cb_st, 36);
             if (all) {
