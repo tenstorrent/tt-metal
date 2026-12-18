@@ -115,7 +115,7 @@ def check_projection(mesh, name, visit, rows, depth, x, base, full, golden, merg
         print("launch", name, visit, rows, tag, flush=True)
         launch()
         initial = read()
-        us = traced_us(mesh, launch, repeats=12)
+        us = traced_us(mesh, launch, repeats=16)
         actual = read()
         torch.testing.assert_close(initial, actual, atol=0, rtol=0)
         error = float((actual.double() - golden).norm() / golden.norm())
@@ -223,7 +223,9 @@ def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--visits", nargs="+", type=int)
-    parser.add_argument("--controller", action="store_true", help="Run only the two controller projections")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--both", action="store_true", help="Also measure both controller matrices on applicable visits")
+    mode.add_argument("--controller", action="store_true", help="Run only the two controller projections")
     args = parser.parse_args()
     visits = args.visits or ([18, 23, 30, 35, 41] if args.controller else [0, 5, 18, 23, 47])
     if args.controller and not all(18 <= v < 42 for v in visits):
@@ -238,10 +240,10 @@ def main():
         for visit in visits:
             params = ckpt.layer(VISITS[visit], experts=None)
             data = torch.load(golden / f"layer_{visit:02}.pt", weights_only=True, map_location="cpu", mmap=True)
-            if args.controller:
-                errors.extend(measure_controller(mesh, ckpt, visit, params, data))
-            else:
+            if not args.controller:
                 errors.extend(measure(mesh, visit, params, data))
+            if args.controller or (args.both and 18 <= visit < 42):
+                errors.extend(measure_controller(mesh, ckpt, visit, params, data))
         assert all(e < (1e-3 if tag == "ordinary" else 4e-6) for tag, e in errors)
     finally:
         ttnn.close_mesh_device(mesh)

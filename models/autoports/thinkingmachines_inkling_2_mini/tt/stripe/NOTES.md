@@ -727,3 +727,10 @@ groups matched checkpoint indices and FP64 host products, with and
 without lane masks. Checked all five RISC builds per projection,
 including both WO schedules. No whole-vector PACK spills. About
 0.09 agent h through the offline tests. Hardware pending.
+
+The d10dc5c7c1b run at 23:05 UTC, 0.0024 device h, exited after
+the initial ordinary projection. The timing helper requires multiples
+of eight operations per trace and rejected twelve. Use sixteen and
+select --both to exercise both sets of projections in a single run.
+No performance measurement or correctness conclusion from that run.
+Estimate 0.01 agent h for this fix and 0.03 device h for the rerun.
