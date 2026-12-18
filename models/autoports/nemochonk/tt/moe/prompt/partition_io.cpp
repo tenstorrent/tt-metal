@@ -74,6 +74,7 @@ void kernel_main() {
             for (uint32_t row = base + bank; row < base + 128 && row < rows; row += 8) {
                 weighted::row(row, selected, out, partial, get_write_ptr(21));
             }
+            events::stamp(8 + p);
             projection::signal(projection::fabric, projection::links, p / 4, 2u << shift);
             if (p == 0) {
                 events::stamp(4);
@@ -163,6 +164,7 @@ void kernel_main() {
 #else
             projection::signal(projection::workers, projection::helpers, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
 #endif
+            events::stamp(8 + panel);
             ++panel;
         }
     };

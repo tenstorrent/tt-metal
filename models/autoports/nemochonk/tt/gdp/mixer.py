@@ -316,6 +316,15 @@ class ProjectionPair:
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_ORDERED_K", "1")] if ordered else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
+                + (
+                    [("NEMO_PANEL_DETAIL", "1")]
+                    if name == "io"
+                    and cached
+                    and rows == 2048
+                    and self.profile is not None
+                    and self.profile.shape[0] >= 416
+                    else []
+                )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])

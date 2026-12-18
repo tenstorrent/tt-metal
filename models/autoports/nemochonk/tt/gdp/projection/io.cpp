@@ -59,6 +59,9 @@ void kernel_main() {
 #else
         constexpr bool pipeline_both = false;
 #endif
+#ifdef NEMO_PANEL_DETAIL
+        stamps.mark(16);
+#endif
         if (pass || pipeline_both) {
             await_panel(sync, m / 2);
         } else
@@ -69,10 +72,19 @@ void kernel_main() {
         stamps.mark(event);
         for (uint32_t start = 0; start < rows; start += m * 32) {
 #ifdef NEMO_GDP_PANELS
+#ifdef NEMO_PANEL_DETAIL
+            const uint32_t panel = start / 128;
+            if (start) {
+                stamps.mark(16 + panel);
+            }
+#endif
             if ((pass || pipeline_both) && start) {
                 const uint32_t last = start / 64 + m / 2;
                 await_panel(sync, last * 64 <= rows ? last : (rows + 63) / 64);
             }
+#endif
+#ifdef NEMO_PANEL_DETAIL
+            stamps.mark(32 + panel);
 #endif
 #ifdef NEMO_TILED_X
             if (pass == 0) {
@@ -201,6 +213,9 @@ void kernel_main() {
                 stamps.mark(event + 1);
             }
 #ifdef NEMO_PACK_STRIPES
+#ifdef NEMO_PANEL_DETAIL
+            stamps.mark(48 + panel);
+#endif
             // Usually all 5 tiles of an input projection land in one DRAM
             // page. Split only the stripes that straddle a head boundary.
             const uint32_t stripe = pass ? 17 : 16;
@@ -210,6 +225,11 @@ void kernel_main() {
             const uint32_t span = dst_page - off < bytes ? dst_page - off : bytes;
             for (uint32_t i = 0; i < m; ++i) {
                 cb_wait_front(stripe, cols);
+#ifdef NEMO_PANEL_DETAIL
+                if (!i) {
+                    stamps.mark(64 + panel);
+                }
+#endif
                 if (!start && !i) {
                     stamps.mark(event + 2);
                 }
@@ -258,11 +278,17 @@ void kernel_main() {
             }
 #endif
             // The non-streaming path can share one semaphore across passes.
+#ifdef NEMO_PANEL_DETAIL
+            stamps.mark(80 + panel);
+#endif
             publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
 #ifdef NEMO_GDP_K_BLOCK
             if (!pass && m == 4 && start + 64 < rows) {
                 publish_panel(sync, 2 + start / 64);
             }
+#ifdef NEMO_PANEL_DETAIL
+            stamps.mark(96 + panel);
+#endif
 #endif
 #elif defined(NEMO_GDP_PANELS)
             if (!pass) {
@@ -287,5 +313,8 @@ void kernel_main() {
     stamps.write(args, index + 96);
 #else
     stamps.write(args, index);
+#ifdef NEMO_PANEL_DETAIL
+    stamps.write(args, 128 + index * 6, 1, 6);
+#endif
 #endif
 }

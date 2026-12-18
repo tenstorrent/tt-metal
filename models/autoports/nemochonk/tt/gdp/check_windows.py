@@ -33,6 +33,18 @@ def report(tape, workers):
             us[96:128, 1:5],  # projection out of the recurrence
             us[48:80, 8:12],  # TP receive plus residual
         ]
+        if len(us) == 416:
+            stamps = us[128 : 128 + 6 * workers].reshape(workers, 6, 16)
+            # Report the worker whose last output write landed latest
+            # on each panel. The barrier re-synchronizes them afterwards.
+            final = stamps[:, 4].argmax(0)
+            elapsed = stamps.diff(dim=1)[final, :, torch.arange(16)]
+            print(
+                f"rank {rank} W1 per 128 rows entry/fetch/compute wait/write/sync us",
+                (elapsed * 10).round().div(10).tolist(),
+                "workers",
+                final.tolist(),
+            )
         milestones = torch.stack([phase.amax(0) for phase in phases])
         for i, current in enumerate(milestones.T):
             print(
@@ -63,7 +75,7 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     if profile:
         assert mode & 65536 and rows == 2048
         tape = ttnn.empty(
-            [128, 16],
+            [416 if mode & 262144 and not layer.bfp8 else 128, 16],
             device=mesh,
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,

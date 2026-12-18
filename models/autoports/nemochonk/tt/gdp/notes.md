@@ -358,3 +358,7 @@ Matching arbitrary unaligned splits by serial compact recurrence at ~24 µs/toke
 ### Forty W1 workers, estimate 0.12 h starting 06:30 UTC
 
 For ordered T2048 BF16, redistribute 20 columns per bank from four five-column readers to five four-column readers while retaining the 32 W2 helpers. Map columns directly through the existing 516-tile decode stripes, skipping the 36 W2 tiles per stripe. The HiFi4 floor at 1.35 GHz drops from 1456 to 1165 µs for 64×4×96 tiles per core. Paired reads need 18 MiB activation traffic per worker with a 437 µs NoC floor, and 16 W1 passes need 503 MB per chip with a 983 µs DRAM floor at 512 GB/s. This uses 704 KiB per W1 worker and leaves five prepare groups. Aim for 1.9–2.4 ms end-to-end subject to prepare and scan overlap.
+
+### Per-panel projection timing, estimate 0.05 h starting 06:35 UTC
+
+Job 1797575446 at 76cbb3c929 passed T2048 mode 999419 in 3516.349 µs. Alternating cache was slower than the initial consecutive cache. Job 1797575582 at d74d475cc7 passed mode 475131 with precise exchange in 3412.511 µs, comparable to the 3419.095 µs standard exchange. Rank 0 completed successive 512-row W1 groups at 802.6, 1553.9, 2303.8 and 3038.0 µs. The steady period of ~187 µs per 128 rows is roughly twice the HiFi4 floor (91 µs), and the residual drains in 219 µs. Use six extra profiler pages per W1 worker to distinguish arrival, activation loads, compute wait, output and synchronization. Cost should be small relative to a 128-row panel, six timer reads and 384 total bytes of extra DRAM writes per worker after the loop.

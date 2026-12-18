@@ -24,9 +24,11 @@ struct Markers {
         data[i] = *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     }
     template <class Args>
-    inline void write(const Args& args, uint32_t row) {
+    inline void write(const Args& args, uint32_t row, uint32_t offset = 0, uint32_t count = 1) {
         const auto tape = TensorAccessor(args, NEMO_PROFILE, 64);
-        noc_async_write(get_write_ptr(slot), tape.get_noc_addr(row), 64);
+        for (uint32_t j = 0; j < count; ++j) {
+            noc_async_write(get_write_ptr(slot) + 64 * (offset + j), tape.get_noc_addr(row + j), 64);
+        }
         noc_async_write_barrier();
     }
 #else

@@ -164,6 +164,9 @@ void kernel_main() {
         if (base == 0) {
             events::stamp(last + 2);
         }
+        if (first == 0) {
+            events::stamp(8 + base / panel);
+        }
         if (window) {
             cb_reserve_back(4, window * 16);
             cb_push_back(4, window * 16);
@@ -173,6 +176,9 @@ void kernel_main() {
             noc_async_write(get_read_ptr(15), normed.get_noc_addr(row), 2048);
             noc_async_write_barrier();
             cb_pop_front(15, 1);
+        }
+        if (first == 1) {
+            events::stamp(8 + base / panel);
         }
         notify(shared, 32, 6);
         if (base == 0) {
@@ -192,6 +198,9 @@ void kernel_main() {
             noc_async_write_barrier();
             cb_pop_front(12, 9);
         }
+        if (first == 2) {
+            events::stamp(8 + base / panel);
+        }
         if (base + 256 < rows) {
             notify(senders, links, 5);
         }
@@ -199,5 +208,7 @@ void kernel_main() {
     events::stamp(last + 4);
     if (first == 0) {
         events::flush(0);
+    } else if (first <= 2) {
+        events::flush(5 + first);
     }
 }

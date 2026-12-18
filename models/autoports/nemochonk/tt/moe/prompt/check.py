@@ -132,6 +132,20 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 times[i, 4] = times[5, 4]
                 print("events", n, "sum tiler start/first/last", times[5, 3:6].tolist(), flush=True)
             print("events", n, name, " ".join(f"{x:.2f}" for x in times[i, :count]), flush=True)
+        if Prompt.overlap_sum and n > 512 and not Prompt.guard_projection:
+            # One representative worker per stage. Additional clock reads
+            # on helpers 1 and 2 avoid any new CB allocations.
+            for idx, label in [
+                (3, "scatter"),
+                (5, "sum"),
+                (0, "receive"),
+                (6, "normalized"),
+                (4, "expanded"),
+                (7, "combined"),
+            ]:
+                print(
+                    "windows", n, label, " ".join(f"{x:.1f}" for x in times[idx, 8 : 8 + (n + 127) // 128]), flush=True
+                )
     assert torch.equal(host(out).reshape(n, -1), old_out)
     print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)
 
