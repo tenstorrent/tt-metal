@@ -1,4 +1,4 @@
-Current item: keep the convolution identity in FP32 and increase recent-history precision | started 2026-12-18 18:20:09 UTC | next: check full-graph scaled attention and launch hybrid validation | latest B1 32768 DRAM utilization: 46.11% at 90c335cb69f O
+Current item: measure 32K precision with scaled FP16 attention and parallel expert products | started 2026-12-18 18:23:18 UTC | next: compare history precision then test the hybrid adapter | latest B1 32768 DRAM utilization: 46.11% at 90c335cb69f O
 
 # Inkling 2 Mini on QB2
 
@@ -848,3 +848,9 @@ Estimate 0.04 h to reuse the warmed adapter for greedy and seeded controls after
 29c63647d06 (0.032 h device) QOGXA at 32K on the same 436 positions gave KL 0.01719/0.07915 and 94.50% top-1, 2.79 points below short. Reject for long-context accuracy. Prefix seconds 0.18245 / 3.40400 / 31.59916 at 128/4096/32768. The three suffix replays matched.
 
 Estimate 0.10 h + 0.03 device h. Previously the first tap and residual identity were added before BF16 storage. Preserve the learned tap exactly and add the identity in FP32. The last three raw rows are read only by RVV. Keep their two-byte size but use nine explicit fraction bits with a six-bit exponent instead of seven fraction bits. Maintain exact zero and use the same rounding for in-chunk and cached history. Correct both the previous-row and current-row inputs of dynamic wide attention. Test as an optional change.
+
+### Parallel wide experts and history checks
+
+dd8fba1e7b8, 0.0095 device h, 25/25 identical. Retaining source stripes where the second mix can use the same core and sharing its coefficients saved median −0.92 / 3.38 / 2.67 / 5.15 / 14.12 µs per visit at batch 1/2/4/8/16. Keep both for large schedules only. The single-row median does not justify an additional variant there.
+
+Estimate 0.04 h plus 0.03 device h. Select the verified parallel low-term expert launcher inside the full wide graph. The direct tests on 2048 rows at f101f252744 put XA at 9.63–9.70 ms per visit. Test the resulting end-to-end time and long-context accuracy against the same 32K continuation before changing any server default.
