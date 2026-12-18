@@ -1,4 +1,4 @@
-Current item: Parallelize single-user routing while validating split normalization and batched attention | Started 2026-12-18T08:40:35Z | Next: Compare layer outputs, cache writes and served tokens with the controls | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Test overlapping the next expert weight request with the current read on B16 | Started 2026-12-18T08:43:43Z | Next: Check all-layer normalization and full-model all-head routing, then session equivalence | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -975,3 +975,5 @@ Investigate a possible warm-cache defect in multi-turn chat. After a generated p
 08:42 UTC. Compare filtered radix selection with a smaller bin pass on the B16 owner path. Prior 54 µs selection vs 87 scan. Expect 8–18 µs per layer, estimate 0.12 h. The CPU mock verified 132 full top-2048 sequences over 6.87M keys.
 
 08:42 UTC. Probe B16 recurrent projection input distribution through tilization and broadcast before the first matrix multiply, estimate 0.11 h. W1 starts 25 µs after launch. With 8 µs entry, at most 17 µs per layer or 0.54 ms per B16 step recoverable at this point. Test peer rotation and direct writes of half-faces, with exact comparisons.
+
+08:43 UTC. Excluded 1797583095 from validation as planned. Job 1797583364 B16 C127/4096, owners and filtered all-head, schedule 0 and 2, 11 active and five inactive. All eight cache comparisons passed on newly poisoned slots. 1797583386 B2 schedule 2 exact, C127/4096/32768 173/229/305→116/173/252 µs. Estimate 0.16 h for tagged B16 expert reads. With ~130 misses per layer and an unloaded read return on the order of 0.4 µs, at most ~52 µs of independent waits vs 59 µs old hot-stripe probe. Aim for 15–30 µs per layer (0.42–0.84 ms per step). Preserve DRAM layout, 3-credit cache and accumulation order.

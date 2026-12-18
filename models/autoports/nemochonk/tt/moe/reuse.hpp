@@ -29,6 +29,23 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
         free_slots[j] = j + 1;
     }
     uint32_t available = slots;
+    auto publish = [&](uint32_t index) {
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(8)) = index * kt;
+        asm volatile("fence" ::: "memory");
+        cb_push_back(8, 1);
+    };
+#ifdef NEMO_TAGGED_EXPERT
+    // The head credit names a stripe that may still be in flight.
+    // A hit follows the same FIFO and cannot overtake its original load.
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+    uint32_t previous = 0, slot = 0;
+    auto retire = [&]() {
+        if (previous) {
+            noc_async_read_barrier_with_trid(previous);
+        }
+        publish(slot);
+    };
+#endif
     for (uint32_t u = 0; u < batch; ++u) {
         for (uint32_t e = 0; e < 10; ++e) {
             const uint32_t i = u * 10 + e;
@@ -36,7 +53,12 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
             const uint32_t id = ids[u * 32 + e];
             // Reaching this point guarantees route i-ahead was fully
             // unpacked, so a retired cache entry may now be reused.
+#ifdef NEMO_TAGGED_EXPERT
+            cb_reserve_back(8, i ? 2 : 1);
+            uint32_t transfer = 0;
+#else
             cb_reserve_back(8, 1);
+#endif
             if (pending[credit]) {
                 free_slots[available++] = pending[credit];
                 pending[credit] = 0;
@@ -65,10 +87,16 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                     index = 0;
 #endif
                     uint32_t dst = base + index * bytes;
+#ifdef NEMO_TAGGED_EXPERT
+                    transfer = 1 + (i & 1);
+                    noc_async_read_set_trid(transfer);
+#endif
                     for (uint32_t j = 0; j < bytes; j += 4352) {
                         noc_async_read_one_packet(src + j, dst + j, 4352);
                     }
+#ifndef NEMO_TAGGED_EXPERT
                     noc_async_read_barrier();
+#endif
 #ifdef NEMO_HOT_STRIPE_PROBE
                 }
 #endif
@@ -76,10 +104,21 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
 #ifdef NEMO_HOT_STRIPE_PROBE
             index = 0;
 #endif
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(8)) = index * kt;
-            asm volatile("fence" ::: "memory");
-            cb_push_back(8, 1);
+#ifdef NEMO_TAGGED_EXPERT
+            if (i) {
+                retire();
+            }
+            previous = transfer;
+            slot = index;
+#else
+            publish(index);
+#endif
         }
         tape.mark(3 + u / 2);
     }
+#ifdef NEMO_TAGGED_EXPERT
+    retire();
+    noc_async_read_set_trid(0);
+    noc_async_read_barrier();
+#endif
 }
