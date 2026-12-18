@@ -1,4 +1,4 @@
-Current item: trace early route divergence and recover low relative logits | started 2026-12-18 18:54:04 UTC | next: inspect API suite and verify cache drift at all visits | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: schedule idle attention workers for the first three pages | started 2026-12-18 18:56:31 UTC | next: validate full 32K drift and collect HTTP parameter tests | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1105,3 +1105,11 @@ Estimate 0.10 h plus 0.02 device h. Each 16-row paired controller used 57.62 µs
 The partial 32K diagnostic reached visit 32. Keeping all current-interval inputs in FP32, the error induced by the device history exceeded the contribution from casting the ideal history into the storage format by over two orders of magnitude at late global visits. The statistic is relative L2 on every eighth query. At visits 5 / 11 / 17 / 23 / 29 the measured errors were 0.001031 / 0.016412 / 0.044212 / 0.054193 / 0.075445. Rounding the CPU history alone gave 0.000275 / 0.000196 / 0.000204 / 0.000187 / 0.000215. This implicates the projections and propagated earlier activations. There is little return in widening only storage. Continue to isolate early errors.
 
 Estimate 0.08 agent h and 0.06 device h. A remaining BF16 activation is the 16-component query for the learned 1024-position bias. Duplicate each profile inside its existing 32-column alignment and use the other 16 columns for the low component of the query. Same weight bytes, same number of matrix tiles. Up to 6 × 32 extra query bytes per three-head group, replacing explicit zero stores in decode. The BF16 rounding bound on each query component drops from 2^-8 to 2^-16. Also expose the previously isolated SFPU exponent schedule to the offline full prompt graph. Neither trial changes the running server.
+
+2b504362038 elapsed 0.036 h to commit, including offline pack-kernel compilation. No whole vector stack spills on the narrow or wide kernels. Isolated across 48 × 579 CPU golden rows, the error due solely to relative-query BF16 casting was 0.000406 at the attention context and 0.001331 at the relative projection. With the remainder those fell to 0.000000619 and 0.00000196. Full trajectory effects pending.
+
+For the long continuation the high-KL logits do not all follow an immediate router change. At logit index 96 (KL 2.092), the corresponding row first changed routes on visit 23. Its residual error was already 5.76% before that change. The nearby three rows first changed at visits 24, 15 and 34. At index 2 (KL 0.850), the first change occurred on visit 5 at a reference margin of 0.000316 and MLP branch error rose to 5.68%. Among the first 128 rows only one had changed routes by visit 5, compared with 12 of 333 later rows. These counts show the early bucket is more sensitive to error, not uniformly more divergent.
+
+### Short context query workers
+
+Estimate 0.04 agent h and 0.02 device h. The 0.0941 ms gain at 128 came from assigning otherwise idle workers to query heads. With 2–3 pages, the extra two reads per head group cost 0.256–0.384 µs per visit at peak DRAM bandwidth. The measured gain at 128 is 2.35 µs per local visit. Test this assignment at B1 for all attention layers below 384 positions. Above that cutoff all workers use the regular three-head assignment. CPU checks cover ownership through 1,048,575 and the idle sentinel plus the unchanged schedule tests.

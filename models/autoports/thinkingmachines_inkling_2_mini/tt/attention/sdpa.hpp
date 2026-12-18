@@ -48,12 +48,18 @@ struct Reduction {
 #endif
 // The local window spans at most nine pages. With a single user
 // there is room for three workers per logical page in each group.
-inline bool split_heads(unsigned batch, bool full) {
-#ifdef INK_HEAD_WORKERS
+inline bool split_heads(unsigned batch, bool full, unsigned pos) {
+#if defined(INK_HEAD_WORKERS) || defined(INK_HEAD_SHORT)
 #ifndef INKLING_FIXED_SPLITS
 #error "Separate query head workers require fixed split order"
 #endif
+#ifdef INK_HEAD_SHORT
+    // Keep three readers per KV only when no more than three pages
+    // are visible. All context lengths past that use shared reads.
+    return batch == 1 && pos < 3 * page_tokens;
+#else
     return batch == 1 && !full;
+#endif
 #else
     return false;
 #endif
@@ -72,7 +78,7 @@ struct Schedule {
         first_page(pos / 128),
         count(0) {
         unsigned split = worker % step;
-        if (split_heads(batch, full)) {
+        if (split_heads(batch, full, pos)) {
             split /= 3;
         }
         if (pos != UINT32_MAX && first_page >= first / 128 + split) {

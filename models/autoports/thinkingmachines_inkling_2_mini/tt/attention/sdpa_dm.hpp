@@ -76,7 +76,7 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contig
         }
         unsigned count = active_splits(a->positions[u], full);
         for (unsigned s = 0; s < count; ++s) {
-            const unsigned source = split_heads(batch, full) ? s * 3 + h % 3 : u * n + s % n;
+            const unsigned source = split_heads(batch, full, a->positions[u]) ? s * 3 + h % 3 : u * n + s % n;
             auto from =
                 grid.remote((h / 3) * 32 + source, parts + (s / n) * sizeof(PartialSet) + (h % 3) * sizeof(Partial));
             noc_async_read(from, reinterpret_cast<uint32_t>(&a->parts[s]), sizeof(Partial));
@@ -254,7 +254,7 @@ inline void sdpa_read(
 #endif
         return;
     }
-    read_query(grid, user, group, split_heads(batch, full));
+    read_query(grid, user, group, split_heads(batch, full, pos));
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
     DataflowBuffer keys(21), rel(23);
     for (unsigned i = 0; i < plan.count; ++i) {

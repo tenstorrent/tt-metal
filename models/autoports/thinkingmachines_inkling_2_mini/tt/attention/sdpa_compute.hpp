@@ -127,7 +127,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
     Schedule plan(pos, worker, batch, full);
     partial.reserve_back(partial_pages);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    const bool single = split_heads(batch, full);
+    const bool single = split_heads(batch, full, pos);
     const unsigned first_head = single ? (worker % 32) % 3 : 0;
     const unsigned end_head = single ? first_head + 1 : 3;
     auto* states = reinterpret_cast<PartialSet*>(partial.get_write_ptr() << 4);
