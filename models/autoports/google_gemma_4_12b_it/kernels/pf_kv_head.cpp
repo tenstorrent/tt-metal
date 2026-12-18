@@ -5,7 +5,9 @@
 // (the rows Gemma4Prefill._restore_fill restores after an eager fill). The start comes from a device tensor, so one
 // program (and one trace) serves every start.
 //
-// src: the segment's K or V [1, NKV, PT * 32, HT * 32], tile layout, the cache dtype; patched in place.
+// src: K or V [1, NKV, PT * 32, HT * 32], tile layout, the cache dtype; the segment starts at tile row OFF; patched in
+// place. PT and OFF are common runtime args, so one program serves every pass length and segment offset (an eager
+// prefill uses it too: its old restore sliced the cache at each block id, a new program per block).
 // cache: the 32-token cache view [blocks, NKV, 32, HT * 32]; segment tile row j is block table[j].
 // params: int32 [1, 8], params[0] = keep = start - c0: row r of tile row j is kept from the cache when 32 j + r < keep.
 // Each core owns units (h, j); a unit is the HT tiles of KV head h, tile row j. Units with no kept row return at once.
@@ -19,7 +21,6 @@ constexpr uint32_t TB = get_named_compile_time_arg_val("tile_bytes");
 constexpr uint32_t BFP8 = get_named_compile_time_arg_val("bfp8");
 constexpr uint32_t NKV = get_named_compile_time_arg_val("nkv");
 constexpr uint32_t HT = get_named_compile_time_arg_val("ht");
-constexpr uint32_t PT = get_named_compile_time_arg_val("pt");
 constexpr uint32_t TABLE_RD = get_named_compile_time_arg_val("table_rd");  // table bytes read (64-byte multiple)
 constexpr uint32_t TB_AL = (TB + 63) & ~63u;
 
@@ -69,6 +70,8 @@ void kernel_main() {
     const uint32_t cache_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t table_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t params_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t PT = get_common_arg_val<uint32_t>(4);   // tile rows of src
+    const uint32_t OFF = get_common_arg_val<uint32_t>(5);  // the segment's first tile row in src
     const uint32_t n_units = get_arg_val<uint32_t>(0);
     if (n_units == 0) {
         return;
@@ -104,7 +107,7 @@ void kernel_main() {
         }
         const uint32_t block = static_cast<uint32_t>(table[j]);
         for (uint32_t dt = 0; dt < HT; ++dt) {
-            const uint32_t sp = (h * PT + j) * HT + dt;
+            const uint32_t sp = (h * PT + OFF + j) * HT + dt;
             const uint32_t cp = (block * NKV + h) * HT + dt;
             noc_async_read(cg.get_noc_addr(cp), bc, TB);
             if (k < 32) {

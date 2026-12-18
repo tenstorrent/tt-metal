@@ -96,11 +96,11 @@ class KVHeadPatch:
         self.cores = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
         self._progs = {}
 
-    def _program(self, dtype, nkv, ht, pt, nj):
-        key = (dtype, nkv, ht, pt, nj)
+    def _program(self, dtype, nkv, ht, nj):
+        key = (dtype, nkv, ht, nj)
         if key not in self._progs:
             tb = 1088 if dtype == ttnn.bfloat8_b else 2048
-            table_rd = -(-(pt * 4) // 64) * 64
+            table_rd = -(-(nj * 4) // 64) * 64  # the kernel reads table[0 .. nj)
             units = [(h << 16) | j for h in range(nkv) for j in range(nj)]
             assert len(units) <= len(self.cores)
             cores = self.cores[: len(units)]
@@ -118,11 +118,10 @@ class KVHeadPatch:
                     ("bfp8", int(dtype == ttnn.bfloat8_b)),
                     ("nkv", nkv),
                     ("ht", ht),
-                    ("pt", pt),
                     ("table_rd", table_rd),
                 ],
                 runtime_args=rt,
-                common_runtime_args=[0, 0, 0, 0],
+                common_runtime_args=[0, 0, 0, 0, 0, 0],
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
                 ),
@@ -137,16 +136,20 @@ class KVHeadPatch:
             self._progs[key] = (kd, cb)
         return self._progs[key]
 
-    def __call__(self, src, cache, table, keep, nj):
-        """src [1, nkv, P, hd] (cache dtype, tile, DRAM) is patched in place; cache: 32-token view; table [1, P/32]."""
+    def __call__(self, src, cache, table, keep, nj, off=0):
+        """src [1, nkv, P, hd] (cache dtype, tile, DRAM) is patched in place from row `off` (a multiple of 32): rows
+        below keep[0] of tile rows off/32 + j, j < nj, take cache block table[j]. cache: 32-token view."""
         _, nkv, P, hd = src.shape
-        assert src.dtype == cache.dtype and cache.shape[1] == nkv and cache.shape[2] == TILE
-        kd, cb = self._program(src.dtype, nkv, hd // TILE, P // TILE, nj)
+        assert src.dtype == cache.dtype and cache.shape[1] == nkv and cache.shape[2] == TILE and off % TILE == 0
+        assert off + nj * TILE <= P
+        kd, cb = self._program(src.dtype, nkv, hd // TILE, nj)
         kd.common_runtime_args = [
             src.buffer_address(),
             cache.buffer_address(),
             table.buffer_address(),
             keep.buffer_address(),
+            P // TILE,
+            off // TILE,
         ]
         pd = ttnn.ProgramDescriptor(kernels=[kd], cbs=[cb], semaphores=[])
         return ttnn.generic_op([cache, table, keep, src], pd)

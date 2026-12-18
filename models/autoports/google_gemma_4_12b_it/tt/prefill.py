@@ -270,6 +270,16 @@ class Gemma4Prefill:
                 for L in self.w.layers
             ]
         self._views = {}
+        # restore of the cached rows below a segment's start in its first tiles: the head-tile patch kernel
+        # (kernels/pf_kv_head.cpp; block ids, keep and offsets are runtime data, so it never misses the program cache).
+        # GEMMA4_PREFILL_HEAD_PATCH=0 restores the slice/where restore (_restore_fill), whose cache slices at each
+        # block id compiled a new program per block: 2121 program-cache misses in tau2, each releasing and
+        # recapturing the decode traces.
+        self.head_patch = None
+        if os.environ.get("GEMMA4_PREFILL_HEAD_PATCH", "1") == "1":
+            from .prefill_trace import KVHeadPatch
+
+            self.head_patch = KVHeadPatch(dev)
         self.timer = None  # optional callable(name) for per-op timing (tests)
         # traced one-row passes (tt/prefill_trace.py); off by default until it passes test_prefill and test_generator
         self.tracer = None
@@ -599,13 +609,16 @@ class Gemma4Prefill:
                     self.tracer.patch(src, cache, tb["fill"], tb["keep"], min(self.align, seg.P) // TILE)
                     ttnn.experimental.paged_fill_cache(cache, src, tb["fill"], batch_idx=0)
                     continue
+                if tb["head"] is not None and self.head_patch is not None:
+                    # rows below the start in the segment's first tiles take the cache's values, then one fill
+                    self.head_patch(src, cache, tb["head"], tb["keep_dev"], tb["head_ids"].shape[0], off=seg.off)
                 if multi or tb["fill_len"] < seg.P:
                     part = ttnn.slice(
                         src, (0, 0, seg.off, 0), (1, nkv, seg.off + tb["fill_len"], hd), memory_config=DRAM
                     )
                 else:
                     part = src
-                if tb["head"] is not None:
+                if tb["head"] is not None and self.head_patch is None:
                     self._restore_fill(cache, part, tb, nkv, hd)
                 else:
                     ttnn.experimental.paged_fill_cache(cache, part, tb["fill"], batch_idx=0)
@@ -769,6 +782,8 @@ class Gemma4Prefill:
                 if key not in tab_cache:
                     tb = self._seg_tables(s, pt, bs, None if full_i else self.cfg.window)
                     tb["keep"] = s.start - s.c0
+                    if tb["head"] is not None and self.head_patch is not None:
+                        tb["keep_dev"] = self._i32(torch.tensor([[tb["keep"]] + [0] * 7]))
                     tab_cache[key] = tb
                 per_seg.append(tab_cache[key])
             x = self.layer(i, x, segs, kv[i], per_seg, rope)
@@ -778,8 +793,8 @@ class Gemma4Prefill:
             ttnn.deallocate(c)
             ttnn.deallocate(s_)
         for tb in tab_cache.values():
-            for k in ("fill", "head"):
-                if tb[k] is not None:
+            for k in ("fill", "head", "keep_dev"):
+                if tb.get(k) is not None:
                     ttnn.deallocate(tb[k])
             for part in tb["sdpa_parts"]:
                 ttnn.deallocate(part[2])
