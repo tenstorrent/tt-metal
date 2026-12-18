@@ -105,6 +105,71 @@ void kernel_main() {
     // Get the trans_mat
     trans_mat_dfb_obj.wait_front(onetile);
 
+#ifdef ROWS_PER_BLOCK
+    // Quasar: out = (x @ trans_mat) * sin + x * cos for ROWS_PER_BLOCK rows per DST acquire, one pack; rows run
+    // head-major like the reader.
+    static_assert(RELOAD_IMPL == 0 || ROWS_PER_BLOCK == 1, "the reload path's cos/sin buffers hold one block of rows");
+    pack_init(out_dfb);
+    for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
+#if RELOAD_IMPL == 0
+        if (my_cos_sin_tiles > 0) {
+            sin_dfb_obj.wait_front(my_cos_sin_tiles);
+            cos_dfb_obj.wait_front(my_cos_sin_tiles);
+        }
+#endif
+        const uint32_t total_rows = n_heads * my_rotary_seq_tiles;
+        uint32_t seq_row = 0;  // sequence tile (from seq_t_start) of the block's first row
+        for (uint32_t row = 0; row < total_rows; row += ROWS_PER_BLOCK) {
+            const uint32_t n_rows = total_rows - row < ROWS_PER_BLOCK ? total_rows - row : ROWS_PER_BLOCK;
+            const uint32_t n_tiles = n_rows * Wt;
+            in_dfb_obj.wait_front(n_tiles);
+#if RELOAD_IMPL == 1
+            sin_dfb_obj.wait_front(n_tiles);
+            cos_dfb_obj.wait_front(n_tiles);
+#endif
+            out_dfb_obj.reserve_back(n_tiles);
+            matmul_init(in_dfb, trans_mat_dfb);
+            ACQ();
+            for (uint32_t t = 0; t < n_tiles; ++t) {
+                matmul_tiles(in_dfb, trans_mat_dfb, t, 0, t);
+            }
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(sin_dfb);
+            for (uint32_t i = 0, s = seq_row; i < n_rows; ++i) {
+                const uint32_t sin_cos_tile = RELOAD_IMPL == 1 ? 0 : s * Wt;
+                for (uint32_t j = 0; j < Wt; ++j) {
+                    mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                        sin_dfb, sin_cos_tile + j, i * Wt + j);
+                }
+                s = s + 1 == my_rotary_seq_tiles ? 0 : s + 1;
+            }
+            mul_init(in_dfb, cos_dfb, /*acc_to_dest=*/true);
+            for (uint32_t i = 0; i < n_rows; ++i) {
+                const uint32_t sin_cos_tile = RELOAD_IMPL == 1 ? 0 : seq_row * Wt;
+                for (uint32_t j = 0; j < Wt; ++j) {
+                    mul_tiles(in_dfb, cos_dfb, i * Wt + j, sin_cos_tile + j, i * Wt + j);
+                }
+                seq_row = seq_row + 1 == my_rotary_seq_tiles ? 0 : seq_row + 1;
+            }
+            for (uint32_t t = 0; t < n_tiles; ++t) {
+                pack_tile(t, out_dfb, t);
+            }
+            REL();
+            out_dfb_obj.push_back(n_tiles);
+            in_dfb_obj.pop_front(n_tiles);
+#if RELOAD_IMPL == 1
+            sin_dfb_obj.pop_front(n_tiles);
+            cos_dfb_obj.pop_front(n_tiles);
+#endif
+        }
+#if RELOAD_IMPL == 0
+        if (my_cos_sin_tiles > 0) {
+            sin_dfb_obj.pop_front(my_cos_sin_tiles);
+            cos_dfb_obj.pop_front(my_cos_sin_tiles);
+        }
+#endif
+    }
+#else
+
     uint32_t in0_index = 0;
     uint32_t in1_index = 0;
     uint32_t interm_index = 0;
@@ -235,6 +300,8 @@ void kernel_main() {
         }
 #endif
     }
+
+#endif
 
     // Done with the transformation matrix, so remove from CB
     trans_mat_dfb_obj.pop_front(onetile);
