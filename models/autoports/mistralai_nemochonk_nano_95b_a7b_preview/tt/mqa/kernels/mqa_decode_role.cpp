@@ -1839,16 +1839,33 @@ void kernel_main() {
         cb_wait_front(cb_stack, LPAGES);
         // out_k = (U x o_k) / (U x ONES) in fp32 on the SFPU, rounded to the 1+6 mantissa bits the wo matvec
         // multiplies (LoFi srcB)
+        // 1 / (U x ONES) once (the same for every d tile) -> cb_cm
+        reconfig_data_format(cb_const, cb_m);
+        pack_reconfig_data_format(cb_cm);
+        matmul_init(cb_m, cb_const, 0);
+        cb_reserve_back(cb_cm, 1);
+        tile_regs_acquire();
+        matmul_tiles(cb_m, cb_const, 0, K_ONES, 0);
+        recip_tile_init();
+        recip_tile(0);
+        MATH((ncf_sfpu::round_srcb_init()));
+        MATH((ncf_sfpu::round_tf32_tile(0)));  // srcA keeps tf32 (truncating): round first, so the unpack is exact
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_cm, 0);
+        tile_regs_release();
+        cb_push_back(cb_cm, 1);
+        cb_wait_front(cb_cm, 1);
         cb_reserve_back(cb_cout, 8);
+        pack_reconfig_data_format(cb_cout);
         for (uint32_t k = 0; k < 8; ++k) {
-            reconfig_data_format(cb_stack, cb_m);
-            pack_reconfig_data_format(cb_cout);
-            matmul_init(cb_m, cb_stack, 0);
             tile_regs_acquire();
+            reconfig_data_format(cb_stack, cb_m);
+            matmul_init(cb_m, cb_stack, 0);
             matmul_tiles(cb_m, cb_stack, 0, k, 0);
-            matmul_tiles(cb_m, cb_const, 0, K_ONES, 1);
-            recip_tile_init();
-            recip_tile(1);
+            reconfig_data_format_srca(cb_cm);
+            copy_init(cb_cm);
+            copy_tile(cb_cm, 0, 1);
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
             MATH((ncf_sfpu::round_srcb_init()));
@@ -1859,6 +1876,7 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(cb_cout, 8);
+        cb_pop_front(cb_cm, 1);
         cb_pop_front(cb_stack, LPAGES);
         cb_pop_front(cb_m, 1);
     }
