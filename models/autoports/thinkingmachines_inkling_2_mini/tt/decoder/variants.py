@@ -9,6 +9,7 @@ VARIANTS = (
     "INK_PAIR_TWO",
     "INK_PAIR_ALL",
     "INK_FLOAT_ATTN",
+    "INK_PRECISE_TAU",
     "INK_ROUTE_SUM",
     "INK_MOE_PLANES",
     "INK_MOE_FINE_A",

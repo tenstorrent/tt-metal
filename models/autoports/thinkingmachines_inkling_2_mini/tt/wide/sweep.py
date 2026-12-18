@@ -22,6 +22,7 @@ from ..hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, WINDOW, check_pages
 from ..moe.planes import configure
 from ..roofline import VISITS, fpu_s, prefill_macs
 from ..tail import LOCAL
+from .routes import allocate_records, read_records
 from .sequence import Sequence
 
 CHUNK = 2048
@@ -76,11 +77,17 @@ def check(mesh, args, record=None):
     sequence = Sequence(net, cache, args.context, widths=(128, 256, 512, 2048), **kw)
     out = net.tail.allocate(1, LOCAL)
 
+    routes = []
+    if args.record_routing and length % CHUNK:
+        raise ValueError("Route recording requires full chunks")
+
     def prompt(start, end):
         begin = perf_counter()
         y = sequence.forward(ids[start:end], start, table(start, end), narrow, out)
         elapsed = perf_counter() - begin
         assert torch.isfinite(y).all()
+        if args.record_routing and end - start == CHUNK:
+            routes.append(read_records(records, CHUNK).clone())
         print("prefix", start, end, elapsed, flush=True)
         return y, elapsed
 
@@ -89,10 +96,16 @@ def check(mesh, args, record=None):
             p.update(ids[:1], torch.tensor([0]), table(0, 1)[None])
             p.eager(project=p is one or record is not None)
         sequence.warm(count)
+        if args.record_routing:
+            records = allocate_records(mesh, CHUNK)
+            wide = sequence.prompts[CHUNK]
+            wide.run(exact=True, project_last=False, records=records)
         net.tail.project(narrow.final, 1, out=out, last_indices=[0])
         ttnn.synchronize_device(mesh)
         one.capture()
         narrow.capture(project=record is not None)
+        if args.record_routing:
+            wide.capture(exact=True, project_last=False, records=records)
         sequence.capture()
         print("captured", flush=True)
 
@@ -121,6 +134,16 @@ def check(mesh, args, record=None):
             elapsed += t
             if end in (4096, 32768, length):
                 point(end, elapsed)
+        if args.record_routing:
+            original = y.clone()
+            ordinary = wide.run(exact=True)
+            torch.testing.assert_close(net.tail.to_host(ordinary), original, rtol=0, atol=0)
+            dest = Path(os.environ["INKLING_LOCAL"]) / "scores"
+            dest.mkdir(exist_ok=True)
+            assert len(routes) * CHUNK == length
+            path = dest / (Path.cwd().name + "-routes.pt")
+            torch.save(torch.cat(routes, dim=1), path)
+            print("recorded routes", path, flush=True)
         results = [y]
         begin = perf_counter()
         for i in range(length, len(ids)):
@@ -147,6 +170,7 @@ def check(mesh, args, record=None):
 
 def main(record=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument("--record-routing", action="store_true")
     parser.add_argument(
         "--scheduled", action="store_true", help="Apply the serving row-dependent kernel selection to all three plans"
     )

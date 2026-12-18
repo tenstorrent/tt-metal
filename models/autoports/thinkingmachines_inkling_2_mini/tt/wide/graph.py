@@ -178,6 +178,7 @@ class Workspace:
             low_rel="INK_LOW_REL" in self.variant,
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
+            **({"precise_tau": True} if "INK_PRECISE_TAU" in self.variant else {}),
             **({"paired": True} if paired else {}),
             **({"float_attn": True} if paired and "INK_FLOAT_ATTN" in self.variant else {}),
         )

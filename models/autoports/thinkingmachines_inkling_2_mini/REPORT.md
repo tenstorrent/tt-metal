@@ -1,4 +1,4 @@
-Current item: measure signed device contributions to the first flipped route | started 2026-12-18 23:19:54 UTC | next: select the next precision change from the 32K attribution | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: capture every routed expert set over 32K with corrected position scaling | started 2026-12-18 23:25:47 UTC | next: compare margins and stage floors on real text | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2517,3 +2517,22 @@ At 686998fe238 (.0074 h) 39/39 exact local WO and controller checks, 23,986,176 
 To locate the early route change, differentiate the FP32 gap between the eighth and ninth scores on the unperturbed trajectory, holding prior selections fixed. Use the first changed expert pair in the measured device run, zero-based visit 9 position 300. Replay one layer at a time from saved tensors including residual blocks. Require exact reproduction of the original CPU outputs. The independent gradients at each residual, normalized router input and output enable a signed, first-order attribution using device errors measured with upstream states restored. Estimate .12 h tooling, .06 h CPU, .03 h device. This diagnostic does not alter the model or scoring.
 
 The four-thread CPU replay had 26 unequal entries out of 136448 router scores, maximum absolute difference 2.98 × 10⁻⁸. The saved CPU references for this sequence used five threads. Matching that count recovered the exact target scores, residuals and MLP inputs across all ten visits, and all nine intervening outputs. FP32 differentiation took 72.01 s (.0200 CPU h). At visit 9 position 300 the eighth and ninth biased scores are separated by 1.0281801 × 10⁻⁶. The norm of the derivative at the input to that layer is .12424, and .02742 at the embedding after propagating through all saved blocks. Future positions have exactly zero derivative. Verify the device's local error terms by restoring the input, attention residual, then the two-word MLP operand. Keep a natural run on each side to detect failed restoration. Compare the linear prediction with a full CPU router on the measured TT inputs. Estimate .04 device h.
+
+### History correction with paired half words
+
+9be56029506 (.0768 device h) restored all logits exactly. Every intervention included the original first logit at position 32767. Changed sets are counted on the 461 additional rows vs FP32.
+
+| Replaced from FP32 | Changed expert sets | First changed visit / row in continuation | Mean KL | p95 | Top-1 % |
+|---|---:|---:|---:|---:|---:|
+| None | 2676 | 12 / 107 | .01566169 | .04873696 | 95.64 |
+| Local | 2022 | 12 / 107 | .00459634 | .01634022 | 96.79 |
+| Global | 2476 | 13 / 117 | .01498351 | .04119664 | 96.10 |
+| Both | 344 | 24 / 337 | .00078564 | .00079558 | 98.85 |
+
+The stored words themselves introduced ~0.16 ppm of K/V relative error on the FP32 input. By the first global visit 5, median actual K/V errors were 5.72/6.26 ppm but nine keys and thirteen values already exceeded 1%, starting near position 2858. At global visit 11 the corresponding counts were 1263 and 1602, median 140/188 ppm. At visit 17, counts 16273 and 19383. The precision of the historical activations matters more than the encoding. Retain the actual prefix states and margins using the same eight-thread fp32 run, and check exact equality to the prior reference on the suffix, all K/V histories and all logits. Estimate .04 h tooling, .50 h CPU from the 1209 s isolated reference plus shared bandwidth and about 44 GiB on disk.
+
+### Long position scaling with route recording
+
+The 32K CPU replay is in progress. At visit 0 alone, five rows have a gap under 2 × 10⁻⁶ between selected and excluded scores, with minimum 5.07 × 10⁻⁷. Trace the complete set of choices for every 2048-row chunk, using the existing per-visit route recorder. This adds 48 × 2048 × 128 = 12 MiB of writes per chip per chunk with an ideal write cost of 24.6 µs at 512 GB/s, plus separate readback. The trace is for diagnosis. Compare recorded and ordinary terminal logits before continuing. Apply the Q28 tau control on the same precise path, using both narrow and wide kernels. This calculation only changes full attention beyond 8192 and has no additional KV reads. Estimate .08 h tooling and .055 device h.
+
+Started full FP32 record at 23:22:10 (estimate .75 h CPU). Require exact reproduction of every saved suffix, retained history and final output. Compare all 1,572,864 sets of eight experts through 32K across all four ranks with precise position scaling, checking last logits against the ordinary trace-free chunk and forced decode against prefill. Estimated .06 h device and .07 h tooling. At 546afce8913 the precise operand schedule without this change ran 27.63 ms at B1 or 22.47% of its own floor, a 16.63 ms regression versus the fast run. The floor increased by only .61 ms, leaving at least 16 ms of additional overhead to investigate.
