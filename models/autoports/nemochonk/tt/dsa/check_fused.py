@@ -102,6 +102,9 @@ def run(mesh, args):
 
         reference = None
         cache_reference = None
+        if args.check_cache:
+            # Use the same synthetic extension across every schedule.
+            poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
         for mode, tiled, schedule in product(args.modes, indices, args.schedules):
             layer.stage.batch_mode = schedule
             layer.stage.index_mode = mode
@@ -109,7 +112,6 @@ def run(mesh, args):
                 # A fresh allocation for each schedule prevents a previous
                 # program's writes from hiding a missing remote publication.
                 assert not (tiled or args.compressed)
-                poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
                 kv_pages, index_pages = (staged(a) for a in poisoned)
             else:
                 kv_pages, index_pages = cache, indices[tiled]

@@ -119,6 +119,8 @@ def main():
     p.add_argument("--groups", type=int, nargs="+", default=[8])
     p.add_argument("--assemble-up", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.assemble_up)])
     p.add_argument("--networks", nargs="+", type=int, choices=range(4), default=[Pipeline.networks])
+    p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
+    p.add_argument("--phases", type=int, nargs="+", choices=(2, 3, 4), default=[Pipeline.phases])
     p.add_argument("--block", nargs="+", type=int, choices=range(4), default=[Pipeline.block])
     p.add_argument("--pairs", nargs="+", type=int, choices=range(7), default=[int(Pipeline.pairs)])
     p.add_argument("--pack-rows", nargs="+", type=int, choices=(0, 1), default=[Pipeline.pack_rows])
@@ -132,6 +134,7 @@ def main():
     p.add_argument("--combined-writes", nargs="+", type=int, choices=(0, 1), default=[0])
     p.add_argument("--lead-groups", type=int, help="Hold lead distance constant across burst widths")
     a = p.parse_args()
+    MoE.input_groups = a.input_groups
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     gold = torch.load(a.folder / f"layer_{a.layer:02d}.pt", weights_only=True, mmap=True)
@@ -160,6 +163,7 @@ def main():
                 assemble,
                 networks,
                 block,
+                phases,
             ) in product(
                 a.groups,
                 a.ahead,
@@ -175,10 +179,13 @@ def main():
                 a.assemble_up,
                 a.networks,
                 a.block,
+                a.phases,
             ):
                 Pipeline.assemble_up = bool(assemble)
                 Pipeline.networks = networks
                 Pipeline.block = block
+                Pipeline.phases = phases
+                print("expert phases", phases, flush=True)
                 Pipeline.pairs = pairs
                 Pipeline.pack_rows = None if pack is None else bool(pack)
                 Pipeline.stages = stages

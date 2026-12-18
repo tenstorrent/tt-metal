@@ -1,4 +1,4 @@
-Current item: Compare compressed and BF16 adapter accuracy after separating the two normalization buffers | Started 2026-12-18T08:26:00Z | Next: Trial a three-phase expert matmul on MXFP4 weights and verify bitwise agreement | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Test three-phase expert matmuls on exact MXFP4 input groups during adapter validation | Started 2026-12-18T08:28:06Z | Next: Recheck B16 projection schedules and production routing IDs | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -890,3 +890,5 @@ Estimate 0.16 h to overlap shared FFN using a rectangular multicast. Previous al
 08:26 UTC. 1797582265 e3c9448a9f precise statistic passed 35 paired checks. L61 128 routed relative 0.009632 vs 0.01730. Worst routed relative 0.032380 (L57 T128), worst FFN 0.022033 and final residual 0.008955. Five E layers T2048 37.497 ms vs 38.664 without overlap. 0.0185 h board. 1797582331 host DSA checker rebound slot count to a slice while formatting a profile. Fix the variable name and require the same checks at every prefix.
 
 08:27 UTC. 1797582389 launched on e3c9448a9f before the slot fix. L5 B16 C32768 measured 840.476 µs with the original schedule, 547.407 with striped gathers, 466.964 with concurrent normalization as well. Estimated saving was 20–80 µs. Run all positions with the checker fix, also check newly written and inactive rows and compare 16 heads on each owner to TP4. 1797582341 GDP 4584325115/6731808763/6731825147 exact at 2674.8/2536.3/2529.1 µs, slower than 32 workers. 1797582375 B4 and B16 alternative expert layouts passed. Timings B16 L5/L61 641/601 µs. Use production config ring for the B16 expert probes.
+
+08:28 UTC. Estimate 0.14 h. Probe three-phase math for routed matmuls only, in the input-group layout where E2M1 values have no significant low mantissa bits. At T2048 L5 the W1/W2 critical math chain is 284 × 96 × 64 / 1350 = 1293 µs per stage, 969 µs for three phases. Timing probe 1797577066 removing all but one K reduced time only 290 µs. Expect ≤150 µs per layer. Require exact TP outputs. Other phases including latent and router remain unchanged.

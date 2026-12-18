@@ -17,6 +17,7 @@ class Pipeline:
     pairs = 0
     balance = 0
     prompt_activation = True
+    phases = 4
     assemble_up = False
     networks = 0
     block = 0
@@ -125,6 +126,11 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
 
 def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     result = _expert_parts(layer, rows, ids, latent, out, full, group_rows)
+    if Pipeline.phases < 4:
+        assert Pipeline.partition and layer.input_groups and not Pipeline.block
+        for op in result[0]:
+            if Path(op.kernel_source).name == "partition_compute.cpp":
+                op.defines = [*op.defines, ("NEMO_EXPERT_PHASES", str(Pipeline.phases))]
     if layer.input_groups:
         for op in result[0]:
             if Path(op.kernel_source).name in {"partition_compute.cpp", "experts.cpp"}:

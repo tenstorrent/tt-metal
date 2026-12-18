@@ -25,6 +25,16 @@
 #define NEMO_INPUT_GROUPS 0
 #endif
 
+// MXFP4 E2M1 weights have at most one nonzero fraction bit after
+// unpacking the original input groups. Test omitting low products
+// only in routed matmuls. Gate and latent projections keep HiFi4.
+#ifdef NEMO_EXPERT_PHASES
+static_assert(NEMO_INPUT_GROUPS && !MOE_BLOCK);
+#ifdef TRISC_MATH
+constexpr auto expert_fidelity = NEMO_EXPERT_PHASES == 3 ? MathFidelity::HiFi3 : MathFidelity::HiFi2;
+#endif
+#endif
+
 void kernel_main() {
 #ifdef MOE_PAYLOAD
     projection::run();
@@ -54,6 +64,9 @@ void kernel_main() {
             matmul_block_init<true>(activation, 1, NEMO_INPUT_GROUPS, 1, 1, k);
         } else {
             matmul_init(activation, 1, NEMO_INPUT_GROUPS);
+#ifdef NEMO_EXPERT_PHASES
+            MATH((llk_math_matmul_init<expert_fidelity, MM_THROTTLE>(activation, 1, NEMO_INPUT_GROUPS)));
+#endif
         }
     };
     init(0);
@@ -88,7 +101,12 @@ void kernel_main() {
                 }
             } else {
                 for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {
+#ifdef NEMO_EXPERT_PHASES
+                    UNPACK((llk_unpack_AB_matmul(x, 1, i, j * k + i)));
+                    MATH((llk_math_matmul<expert_fidelity, MM_THROTTLE>(j)));
+#else
                     matmul_tiles(x, 1, i, j * k + i, j);
+#endif
                 }
             }
         }

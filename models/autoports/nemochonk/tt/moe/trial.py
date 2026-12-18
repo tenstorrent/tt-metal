@@ -44,6 +44,7 @@ def main():
     p.add_argument("--prompt-activation", action=argparse.BooleanOptionalAction, default=Pipeline.prompt_activation)
     p.add_argument("--assemble-up", action=argparse.BooleanOptionalAction, default=Pipeline.assemble_up)
     p.add_argument("--networks", type=int, choices=range(4), default=Pipeline.networks)
+    p.add_argument("--phases", type=int, choices=(2, 3, 4), default=Pipeline.phases)
     p.add_argument("--block", type=int, choices=range(4), default=Pipeline.block)
     p.add_argument("--long-layout", action=argparse.BooleanOptionalAction, default=Prefill.long_layout)
     p.add_argument("--pairs", type=int, choices=range(7), default=Pipeline.pairs)
@@ -111,6 +112,7 @@ def main():
     Pipeline.assemble_up = a.assemble_up
     Pipeline.networks = a.networks
     Pipeline.block = a.block
+    Pipeline.phases = a.phases
     Pipeline.pairs = a.pairs
     Pipeline.pack_rows = a.pack_rows
     Pipeline.stages = a.stages
