@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
+
 #include "math.hpp"
 #include "api/core_local_mem.h"
 #include "api/dataflow/circular_buffer.h"
@@ -8,6 +10,15 @@
 
 using namespace radix;
 
+// Each launch compiles one stage. Each worker reads one slice of a row and
+// writes a summary to DRAM. The next stage reads all workers' summaries.
+//   Short (0, 5, 6): merge local top-k lists, draw, then publish the token.
+//   General (0 through 6): count scores, find the top-k cutoff, sum weights,
+//   resolve top-p, then find and publish the selected token.
+// A page groups scores with the same high byte of their ordered BF16 key.
+// Workers keep token IDs linked by score so a draw can resolve ties without
+// moving the full vocabulary across the mesh.
+//
 // Stable order is chip, then worker within each row. Each worker owns a
 // contiguous tile range. All replicas see the same gathered summaries.
 constexpr u32 stage = get_compile_time_arg_val(0);
@@ -19,6 +30,12 @@ constexpr u32 in_words = get_compile_time_arg_val(5);
 constexpr u32 out_words = get_compile_time_arg_val(6);
 constexpr u32 parts = workers * chips;
 constexpr u32 meta = 256;
+// Each BF16 pattern has one packed count and last-token index in L1.
+constexpr u32 histogram_bytes = (1u << 16) * sizeof(u32);
+// DRAM totals store 256 64-bit page masses and one aligned bitmap block.
+constexpr u32 mass_words = 256 * 2;
+constexpr u32 totals_words = mass_words + 16;
+constexpr u32 totals_bytes = totals_words * sizeof(u32);
 using Words = LOCAL u32*;
 
 inline u64 load64(Words p) { return p[0] | (static_cast<u64>(p[1]) << 32); }
@@ -60,6 +77,17 @@ inline u64 mass(Words src, u32 hi) {
 #include "shortlist.hpp"
 constexpr bool short_mode = get_compile_time_arg_val(8);
 
+// lowbias32, as in the Gumbel kernel. The same seed and draw counter
+// must give every worker and mesh replica the same uniform draw.
+inline u32 draw_bits(u32 seed, u32 counter) {
+    u32 x = seed + counter * 0x9e3779b9u;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
 void kernel_main() {
     constexpr auto a = TensorAccessorArgs<9>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
@@ -72,7 +100,7 @@ void kernel_main() {
     const auto hist = TensorAccessor(c, get_arg_val<u32>(2), 1024);
     const auto src_t = TensorAccessor(d, get_arg_val<u32>(3), 4 * in_words);
     const auto dst_t = TensorAccessor(e, get_arg_val<u32>(4), 4 * out_words);
-    const auto totals = TensorAccessor(f, get_arg_val<u32>(5), 2112);
+    const auto totals = TensorAccessor(f, get_arg_val<u32>(5), totals_bytes);
     const u32 unit = get_arg_val<u32>(6);
     const u32 rank = get_arg_val<u32>(7);
     const u32 r = unit / workers;
@@ -81,21 +109,21 @@ void kernel_main() {
     const u32 first = width / 32 * lane / workers;
     const u32 end = width / 32 * (lane + 1) / workers;
     const u32 base = rank * width + 32 * first;
-    const u32 size = base >= vocab ? 0 : (vocab - base < 32 * (end - first) ? vocab - base : 32 * (end - first));
+    const u32 size = base >= vocab ? 0 : std::min(vocab - base, 32u * (end - first));
     const Noc noc;
     // One reserved page backs all local workspaces for the lifetime of this stage.
     CircularBuffer cb(get_compile_time_arg_val(7));
     cb.reserve_back(1);
     const u32 addr = (cb.get_write_ptr() + 63) & ~63u;
-    const u32 dst_addr = addr + 2112;
+    const u32 dst_addr = addr + control::workspace_bytes;
     const u32 src_addr = dst_addr + 4 * out_words;
     const u32 scratch = src_addr + (stage == 0 ? 1024 : 4 * parts * in_words);
-    const u32 start = scratch + 262144 + (r % 2) * 32;
+    const u32 start = scratch + histogram_bytes + (r % 2) * 32;
     Words cfg = reinterpret_cast<Words>(addr);
     Words dst = reinterpret_cast<Words>(dst_addr);
     Words src = reinterpret_cast<Words>(src_addr);
     Words fine = reinterpret_cast<Words>(scratch);
-    const u32 link_addr = scratch + 262144 + max_span * 4 + 64;
+    const u32 link_addr = scratch + histogram_bytes + max_span * 4 + 64;
     const u32 link_page = (short_mode ? 0 : workers * 32 * 256) + unit * link_pages;
     auto* links = reinterpret_cast<LOCAL u16*>(link_addr);
     auto* row = reinterpret_cast<LOCAL u16*>(start);
@@ -122,10 +150,10 @@ void kernel_main() {
         }
     }
     noc.async_read_barrier();
-    const bool greedy = cfg[2] == 0 || cfg[0] == 1;
-    const u32 k = !short_mode && cfg[0] >= vocab ? 0 : cfg[0];
-    const u32 p_bits = cfg[1];
-    const u32 u = mix(cfg[4] + cfg[5] * 0x9e3779b9u);
+    const bool greedy = cfg[control::inverse_temperature] == 0 || cfg[control::top_k] == 1;
+    const u32 k = !short_mode && cfg[control::top_k] >= vocab ? 0 : cfg[control::top_k];
+    const u32 p_bits = cfg[control::top_p_bits];
+    const u32 u = draw_bits(cfg[control::seed], cfg[control::counter]);
     for (u32 i = 0; i < out_words; ++i) {
         dst[i] = 0;
     }
@@ -133,11 +161,11 @@ void kernel_main() {
     // 0: count BF16 keys. Only initialized fine pages are written to local
     // DRAM. Unoccupied pages must never be consumed on subsequent replays.
     if constexpr (stage == 0) {
-        u32 best = 0, id = invalid, bad = cfg[7];
+        u32 best = 0, id = invalid, bad = cfg[control::inactive];
         if (!bad) {
             if (!greedy) {
                 // Zero local counters by DMA, without scalar stores per bin.
-                noc.async_write_zeros(fine_mem, 262144);
+                noc.async_write_zeros(fine_mem, histogram_bytes);
             }
             const u32 offset = (r / 16) * 1024 + (r % 16) * 32;
             for (u32 t = first; t < end; ++t) {
@@ -291,9 +319,9 @@ void kernel_main() {
     // Each worker reads only occupied pages at or above the cutoff.
     if constexpr (stage == 2) {
         const u32 best = src[meta];
-        dst[512] = best;
-        dst[513] = src[meta + 1];
-        dst[514] = src[meta + 2];
+        dst[mass_words] = best;
+        dst[mass_words + 1] = src[meta + 1];
+        dst[mass_words + 2] = src[meta + 2];
         if (!greedy && !src[meta + 2]) {
             u32 lo = 0, left = src[meta + 4];
             if (left) {
@@ -306,7 +334,7 @@ void kernel_main() {
                     left -= n;
                 }
             }
-            dst[515] = lo;
+            dst[mass_words + 3] = lo;
             Words bits = src + part * in_words + meta + 8;
             for (u32 h = lo >> 8; h <= (best >> 8); ++h) {
                 if (bits[h / 32] & (1u << (h % 32))) {
@@ -331,27 +359,27 @@ void kernel_main() {
     }
     // 3: combine page masses. Carry local counts only for the top-p page.
     if constexpr (stage == 3) {
-        const u32 best = src[512], lo = src[515];
+        const u32 best = src[mass_words], lo = src[mass_words + 3];
         dst[meta] = best;
-        dst[meta + 1] = src[513];
-        dst[meta + 2] = src[514];
+        dst[meta + 1] = src[mass_words + 1];
+        dst[meta + 2] = src[mass_words + 2];
         dst[meta + 3] = lo;
-        if (!greedy && !src[514]) {
+        if (!greedy && !src[mass_words + 2]) {
             u64 total = 0;
             for (u32 h = 0; h < 256; ++h) {
                 const u64 m = mass(src, h);
                 store64(fine + 2 * h, m);
                 total += m;
             }
-            for (u32 i = 512; i < 528; ++i) {
+            for (u32 i = mass_words; i < totals_words; ++i) {
                 fine[i] = 0;
             }
             for (u32 h = 0; h < 256; ++h) {
                 if (load64(src + part * in_words + 2 * h)) {
-                    fine[512 + h / 32] = fine[512 + h / 32] | (1u << (h % 32));
+                    fine[mass_words + h / 32] = fine[mass_words + h / 32] | (1u << (h % 32));
                 }
             }
-            noc.async_write(fine_mem, totals, 2112, {}, {.page_id = unit});
+            noc.async_write(fine_mem, totals, totals_bytes, {}, {.page_id = unit});
             store64(dst + meta + 4, total);
             if (p_bits && total) {
                 u64 target = nucleus_index(total, p_bits);
@@ -381,7 +409,7 @@ void kernel_main() {
             dst[meta + i] = src[meta + i];
         }
         if (!greedy && !src[meta + 2]) {
-            noc.async_read(totals, fine_mem, 2112, {.page_id = unit}, {});
+            noc.async_read(totals, fine_mem, totals_bytes, {.page_id = unit}, {});
             u64 total = load64(src + meta + 4), keep = total;
             if (p_bits && total) {
                 const u32 h = src[meta + 6];
@@ -417,7 +445,7 @@ void kernel_main() {
                 }
                 dst[meta + 6] = h;
                 store64(dst + meta + 8, draw);
-                if (fine[512 + h / 32] & (1u << (h % 32))) {
+                if (fine[mass_words + h / 32] & (1u << (h % 32))) {
                     noc.async_read(hist, dst_mem, 1024, {.page_id = unit * 256 + h}, {});
                     noc.async_read_barrier();
                 }
@@ -509,10 +537,10 @@ void kernel_main() {
         }
         // Feedback goes straight to the embedding lookup. Never publish an
         // out-of-vocabulary address, even for an invalid or inactive row.
-        const bool valid = !cfg[7] && id < vocab;
-        cfg[13] = !cfg[7] && !valid;
+        const bool valid = !cfg[control::inactive] && id < vocab;
+        cfg[control::invalid_score] = !cfg[control::inactive] && !valid;
         if (!greedy && valid) {
-            cfg[5] = cfg[5] + 1;
+            cfg[control::counter] = cfg[control::counter] + 1;
         }
         noc.async_write(cfg_mem, cfg_t, 64, {}, {.page_id = r});
         dst[r] = valid ? id : 0;

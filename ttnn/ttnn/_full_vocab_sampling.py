@@ -13,6 +13,11 @@ from pathlib import Path
 import ttnn
 
 _ROWS = 32
+# Match the worker buffers in distributed.cpp. Each BF16 bit pattern has
+# a packed count and token index. Each high byte has a 64-bit page sum.
+_HISTOGRAM_BYTES = (1 << 16) * 4
+_TOTALS_WORDS = 256 * 2 + 16  # Page sums, then an aligned occupancy bitmap.
+_CONTROL_WORDS = 16
 _Q = 1 << 32
 _KERNEL = Path("cpp/ttnn/operations/reduction/sampling/device/kernels/full_vocab/distributed.cpp")
 
@@ -91,7 +96,7 @@ def _controls(top_k, top_p, temperature, min_p, seeds, counters, active):
                 0,
             ]
         )
-    table = torch.tensor(_EXP2, dtype=torch.int64).view(32, 16)
+    table = torch.tensor(_EXP2, dtype=torch.int64).view(_ROWS, _CONTROL_WORDS)
     return torch.cat((torch.tensor(records, dtype=torch.int64), table)).int()
 
 
@@ -163,11 +168,11 @@ class SamplingState:
         self._coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(units // 2)]
         self._span = ((shard_width // 32 + self._workers - 1) // self._workers) * 32
         self._stages = (0, 5, 6) if short else tuple(range(7))
-        self._sizes = (144, 0, 0, 0, 0, 16, 32) if short else (272, 272, 528, 272, 272, 16, 32)
+        self._sizes = (144, 0, 0, 0, 0, 16, 32) if short else (272, 272, _TOTALS_WORDS, 272, 272, 16, 32)
         # One 64K histogram per worker on the general path, plus two-byte
         # occurrence links for resolving ties on both paths.
         self._hist = _allocate(device, units * ((0 if short else 256) + (self._span + 511) // 512), 256)
-        self._totals = _allocate(device, 1 if short else units, 528)
+        self._totals = _allocate(device, 1 if short else units, _TOTALS_WORDS)
         self._buffers = {stage: _allocate(device, units, self._sizes[stage]) for stage in self._stages[:-1]}
         self._controls = self._initial_controls()
 
@@ -250,7 +255,10 @@ class SamplingState:
         mp = ttnn.MeshProgramDescriptor()
         coords = self._coords[:32] if stage == 6 else self._coords
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in coords])
-        size = 262144 + 2560 + 4 * (in_words * self._workers * self._chips + out_words)
+        # L1 also holds the row controls, two exponent tables and alignment slack.
+        control_bytes = (_CONTROL_WORDS + len(_EXP2)) * 4
+        aligned_control_bytes = ((control_bytes + 511) // 512) * 512
+        size = _HISTOGRAM_BYTES + aligned_control_bytes + 4 * (in_words * self._workers * self._chips + out_words)
         if stage == 0:
             size += 1024 + 4 * self._span + ((self._span + 511) // 512) * 1024
         elif stage == 5:
