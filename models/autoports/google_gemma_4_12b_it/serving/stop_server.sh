@@ -9,7 +9,8 @@ PORT=${2:-8011}
 ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
 pkill -TERM -P "$PID" 2>/dev/null
 for c in $(pgrep -P "$PID"); do kill -TERM -- -"$c" 2>/dev/null; kill -TERM "$c" 2>/dev/null; done
-for p in $(lsof -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null); do
+# listener pids from ss (lsof took minutes on this shared host)
+for p in $(ss -ltnpH "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
   cmd=$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)
   if [[ "$cmd" == "$ROOT/python_env/bin/python"*"vllm.entrypoints.openai.api_server"*"--port $PORT"* ]]; then
     echo "stopping API server $p (port $PORT)"; kill -TERM "$p"
