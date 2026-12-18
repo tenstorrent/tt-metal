@@ -14,6 +14,9 @@
 
 #pragma once
 
+#include <stdexcept>
+#include <string>
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -159,5 +162,20 @@ std::vector<CclLaunch> build_fused_rsd(
 CclLaunch build_all_gather(
     uint32_t S, uint32_t K, uint32_t kbw, uint32_t ilv, uint32_t L, const CclEnv& env, uint32_t x_addr,
     uint32_t g_addr, uint32_t tb = 2048, bool nat = false);
+
+// The collectives' 2D programs carry no in1 request-VC map (R2D6's AMM_IN1_VCMAP, mm2d Mm2dExtra::collective): its VCs
+// are chosen against the matmul's own streams only, never against the gather / RS workers' and the fabric's. Throws on a
+// collective program that has one (the launch check, ccl_ops convert; krn audit)
+inline void check_no_vc_map(const tt::tt_metal::ProgramDescriptor& pd, const std::string& what = "collective program") {
+    for (const auto& k : pd.kernels) {
+        for (const auto& d : k.defines) {
+            if (d.first == "AMM_IN1_VCMAP") {
+                throw std::runtime_error("automatmul " + what + ": " + k.kernel_source +
+                                         " has an in1 request-VC map (AMM_IN1_VCMAP), not checked against the collective's "
+                                         "other streams");
+            }
+        }
+    }
+}
 
 }  // namespace ttnn::experimental::prim::automatmul::ccl

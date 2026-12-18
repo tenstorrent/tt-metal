@@ -344,6 +344,7 @@ Prog2D program_2d(
     // XRS_SIG the writer fences each phase before its signal (mm2d_in1_sender_writer.cpp, xrs_in1_receiver_writer.cpp),
     // the fence reads landing in FENCE_CB (128 B on every core: the out CB may hold the next phase's tiles by then)
     ex.posted = true;
+    ex.collective = true;  // no R2D6 in1 VC map in a collective (built posted: extra.posted no longer excludes it)
     Prog2D out{mm2d::build_mm2d_program(w, epi, io, env.w_accessor_ct, k, ex), {}};
     {
         auto& pd = out.p.program;
