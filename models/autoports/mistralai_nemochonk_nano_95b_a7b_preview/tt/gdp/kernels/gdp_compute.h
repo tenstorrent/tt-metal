@@ -160,6 +160,83 @@ ALWI void wait_constants() {
 // k: the item's position among the items whose state update is still pending (their n stays in cb_n).
 // c = silu(sum_i w_i x_i) of the x tile at the front of cb_x with history tiles h0 .. h0+2 of cb_h -> cb_out (pops
 // cb_x): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
+// GDP_CONV_ROWS (role.py, NEMO_GDP_CONV_ROWS=1): the SFPU part (3 adds, silu, tf32 round: ~1.5 us on a full fp32
+// tile) only on the rows a caller reads. ROWS: CONV_ALL (every row), CONV_QK (rows 0..15 = faces 0, 1: the q / k
+// channels, wave 1), CONV_V (rows 16..21 = rows 0..5 of faces 2, 3: the v channels, wave 2), CONV_QKV (rows 0..21).
+// Rows outside keep the finite FPU product w0 x_{t-3}: every reader of the tile selects with exact zeros there
+// (Esel / Fsel / M1 Fsel), so the result is bit-identical.
+constexpr uint32_t CONV_ALL = 0, CONV_QK = 1, CONV_V = 2, CONV_QKV = 3;
+constexpr int V_ITER = 3;  // SFPU iterations (2 rows each) per face for rows 0..5 of faces 2, 3
+// sfpu_func over rows 0 .. 2 * ITER - 1 of faces 2 and 3 of the tile set up by start (dst_index; 0 for binary ops,
+// which address their operands themselves). Math thread only: call through MATH(()). Compiled only with
+// GDP_CONV_ROWS (the default path's code is unchanged without it).
+#if defined(TRISC_MATH) && defined(GDP_CONV_ROWS)
+template <typename F, typename... A>
+ALWI void faces23(uint32_t dst_index, F&& f, A... a) {
+    _llk_math_eltwise_sfpu_start_(dst_index);
+    _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+    _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+    f(a...);
+    _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+    f(a...);
+    _llk_math_eltwise_sfpu_done_();
+}
+ALWI void add_v(uint32_t a, uint32_t b, uint32_t o) {
+    faces23(
+        0,
+        ::ckernel::sfpu::calculate_sfpu_binary<
+            APPROX, ckernel::BinaryOp::ADD, V_ITER, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default>,
+        a, b, o);
+}
+ALWI void silu_fv() { faces23(0, ::ckernel::sfpu::calculate_silu<DST_ACCUM_MODE, V_ITER>); }
+ALWI void rnd_fv() { faces23(0, ::ckernel::sfpu::gdp_round_tf32<V_ITER>); }
+#endif
+template <uint32_t ROWS>
+ALWI void conv_sfpu() {
+#ifndef GDP_CONV_ROWS
+    static_assert(ROWS == CONV_ALL);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+    add_binary_tile(0, 2, 0);
+    silu_tile_init();
+    silu_tile(0);
+    rnd_v<VectorMode::RC>(0);  // n is read through srcB only
+#else
+    static_assert(ROWS != CONV_ALL);
+    add_binary_tile_init();
+    if constexpr (ROWS != CONV_V) {
+        add_b<VectorMode::R>(0, 1, 0);
+        add_b<VectorMode::R>(2, 3, 2);
+        add_b<VectorMode::R>(0, 2, 0);
+    }
+    if constexpr (ROWS != CONV_QK) {
+        MATH((add_v(0, 1, 0)));
+        MATH((add_v(2, 3, 2)));
+        MATH((add_v(0, 2, 0)));
+    }
+    silu_tile_init();
+    if constexpr (ROWS != CONV_V) {
+        silu_v<VectorMode::R>(0);
+    }
+    if constexpr (ROWS != CONV_QK) {
+        MATH((silu_fv()));
+    }
+    rnd_init();  // n is read through srcB only
+    if constexpr (ROWS != CONV_V) {
+        rnd_only<VectorMode::R>(0);
+    }
+    if constexpr (ROWS != CONV_QK) {
+        MATH((rnd_fv()));
+    }
+#endif
+}
+#ifdef GDP_CONV_ROWS
+constexpr uint32_t CONV_W1 = CONV_QK, CONV_W2 = CONV_V, CONV_ONE = CONV_QKV;
+#else
+constexpr uint32_t CONV_W1 = CONV_ALL, CONV_W2 = CONV_ALL, CONV_ONE = CONV_ALL;
+#endif
+template <uint32_t ROWS = CONV_ALL>
 ALWI void conv_silu(uint32_t h0, uint32_t cb_o) {
     cb_wait_front(cb_h, h0 + 3);
     cb_wait_front(cb_hc, 6);
@@ -173,13 +250,7 @@ ALWI void conv_silu(uint32_t h0, uint32_t cb_o) {
     reconfig_data_format(cb_x, cb_hc);
     mul_init(cb_x, cb_hc, false);
     mul_tiles(cb_x, cb_hc, 0, 3, 3);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
-    add_binary_tile(2, 3, 2);
-    add_binary_tile(0, 2, 0);
-    silu_tile_init();
-    silu_tile(0);
-    rnd_v<VectorMode::RC>(0);  // n is read through srcB only
+    conv_sfpu<ROWS>();
     to_pack();
     cb_reserve_back(cb_o, 1);
     pack_to(0, cb_o);
@@ -209,7 +280,7 @@ template <bool V_NOW = true>
 GDP_STAGE void dense_stage(uint32_t k = 0) {
     {
         DeviceZoneScopedN("d-conv");
-        conv_silu(V_NOW ? 0 : 3 * k, cb_n);
+        conv_silu<V_NOW ? CONV_ONE : CONV_W1>(V_NOW ? 0 : 3 * k, cb_n);
         if constexpr (V_NOW) {
             cb_pop_front(cb_h, 3);
         }
@@ -475,7 +546,7 @@ GDP_STAGE void recurrence_read(uint32_t k = 0) {
 // two waves: the second x tile (v rows) of the item at the front: conv -> cb_nt (free until the state updates);
 // U4_vt = M1F_vt @ n + M2 @ R_vt (cb_m: M2, M1F_0, M1F_1)
 GDP_STAGE void v_u4_stage() {
-    conv_silu(0, cb_nt);
+    conv_silu<CONV_W2>(0, cb_nt);
     cb_pop_front(cb_h, 3);
     cb_wait_front(cb_m, 3);
     cb_wait_front(cb_nt, 1);

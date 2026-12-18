@@ -36,6 +36,9 @@ KERNEL = gd._rel("gdp_role.cpp")
 # when the model opens the mesh with the enlarged ring (common.KCFG_EXTRA_KB, NEMOCHONK_KCFG_EXTRA_KB), else Os.
 _RING_EXTRA_KB = int(os.environ.get("NEMOCHONK_KCFG_EXTRA_KB", common.KCFG_EXTRA_KB))
 OS_MASK = int(os.environ.get("NEMO_GDP_OS", "0" if _RING_EXTRA_KB > 0 else "7"))
+# NEMO_GDP_CONV_ROWS=1 (opt-in until its device check): the conv's SFPU passes only on the rows read later (wave 1:
+# q / k rows 0..15, wave 2: v rows 16..21; gdp_compute.h conv_sfpu); expected -1 us on the B=1 two-wave tail
+CONV_ROWS = os.environ.get("NEMO_GDP_CONV_ROWS", "0") == "1"
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
 # the two landing waves in projection tiles (gdp_role.cpp): the role runs every item's gate, conv, K4 and the
 # recurrence up to M on wave 1 while wave 2 streams; v enters only at U4 = M1 Vr + M2 R, z at the output
@@ -274,7 +277,7 @@ class GdpRole:
             fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False,
             unpack_fp32_cbs=tuple(i + cb_base for i in gd.COPY_FP32_CBS),
             defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB", ("GDP_OS", str(OS_MASK)),
-                     ("GDP_WAVES", "2" if self.two_wave else "1")],
+                     ("GDP_WAVES", "2" if self.two_wave else "1")] + (["GDP_CONV_ROWS"] if CONV_ROWS else []),
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )
         prog.add_role(self.role)
