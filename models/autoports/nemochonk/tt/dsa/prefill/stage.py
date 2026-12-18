@@ -64,6 +64,7 @@ class DSA:
     screen_bands = False
     screen_octets = False
     fast_tail = False
+    adaptive_final = False
     multicast_halves = False
     overlap_loader = False
     multicast_tiles = False
@@ -193,6 +194,7 @@ class DSA:
                     screen_bands=self.screen_bands,
                     screen_octets=self.screen_octets,
                     fast_tail=self.fast_tail,
+                    adaptive_final=self.adaptive_final,
                     multicast_halves=self.multicast_halves,
                     overlap_loader=self.overlap_loader,
                     multicast_tiles=self.multicast_tiles,

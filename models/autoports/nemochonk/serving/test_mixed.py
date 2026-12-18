@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Mixed seed opt-in and paired CPU readbacks on the fake device."""
+"""Mixed seed defaults and paired CPU readbacks on the fake device."""
 
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -34,7 +35,8 @@ def start():
 class TestMixed(unittest.TestCase):
     def test_cli(self):
         flag = "--device-seeded-companions"
-        for flags, expected in [([], "0"), ([flag], "1")]:
+        disabled = "--no-device-seeded-companions"
+        for flags, expected in [([], "1"), ([flag], "1"), ([disabled], "0"), (["--prefix-slots", "4"], "1")]:
             with TemporaryDirectory() as temp:
                 env, _ = command(options(flags), temp)
             self.assertEqual(env["NEMO_DEVICE_SEEDED_COMPANIONS"], expected)
@@ -44,9 +46,42 @@ class TestMixed(unittest.TestCase):
             ["--seeded-sampling-policy", "host"],
             ["--no-device-prefill"],
             ["--prefix-slots", "2", "--prefix-generated"],
+            ["--dev-mode", "--prefix-slots", "2", "--audit-prefix-pages", "dummy"],
         ):
+            self.assertFalse(options(bad).device_seeded_companions)
+            self.assertFalse(options([disabled, *bad]).device_seeded_companions)
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 options([flag, *bad])
+
+    def test_negative_control(self):
+        from . import check_mixed
+
+        enable, disable = "--device-seeded-companions", "--no-device-seeded-companions"
+        for switches, active in (
+            ([], True),
+            ([enable], True),
+            ([disable], False),
+            (["--control"], False),
+            (["--control", disable], False),
+        ):
+            with (
+                patch("sys.argv", ["probe", "dummy", *switches]),
+                patch.object(check_mixed.torch, "load", return_value={"input_ids": torch.arange(512)}),
+                patch.object(check_mixed, "server") as server,
+                patch.object(check_mixed, "run") as run,
+            ):
+                check_mixed.main()
+                flags = server.call_args.args[0]
+                self.assertEqual(options(flags).device_seeded_companions, active)
+                self.assertEqual(run.call_args.args[-1], active)
+                self.assertEqual(flags.count(disable), int(not active))
+                self.assertEqual(flags.count(enable), int(enable in switches))
+        with (
+            patch("sys.argv", ["probe", "dummy", "--control", enable]),
+            redirect_stderr(StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            check_mixed.main()
 
     def test_masked_prefill(self):
         model, gen, runtime, _ = start()

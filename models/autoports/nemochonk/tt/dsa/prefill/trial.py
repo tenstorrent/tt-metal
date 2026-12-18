@@ -53,6 +53,7 @@ def main():
         "screen_bands",
         "screen_octets",
         "fast_tail",
+        "adaptive_final",
         "multicast_halves",
         "overlap_loader",
         "multicast_tiles",

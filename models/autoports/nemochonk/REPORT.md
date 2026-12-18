@@ -1,4 +1,4 @@
-Current item: Screen eight consecutive sparse attention candidates and measure cache admission room | Started 2026-12-18T12:14:08Z | Next: Validate standalone 4096 and B16 trace | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Validate 4096-row fused prompt through all layers | Started 2026-12-18T12:15:37Z | Next: Price and prototype farthest-use eviction at batch 16 | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -654,3 +654,9 @@ Host startup 1797595610/5381/5097/4850/0650 reached layer 71 after 46/69/95/37/3
 1797595960 B16 alias cache levels 2/3/4 L5 599/591/584, L27 557/550/547, L61 574/569/559 µs. Audited high water declined 730368→721152. At 13 µs × 28 layers expect ~0.37 ms saved. Check every recorded selection against 1797590741 in forward and sampled decode, estimate 0.06 h.
 
 12:14 UTC. Eight adjacent scores share the same bound to avoid a third rotation and screen contiguous runs in both ingestion paths. CPU 8.59M scores, 20916 partial skips vs 5063. At the peak 22.37 µs per token for candidate ingestion in 1797595805 expect ~1–2 µs before overlap. Estimate 0.2 h. At B16, the measured HTTP union of 110.57 vs estimated ~118 W2 reads at 19 slots leaves ~0.34 ms/step ideally for just W2. Estimate 0.07 h to price adaptive admission and a fixed gap sweep on captured routes.
+
+12:15 UTC. 1797595975 plugin 6b5d58c recovered the preemption collision in both single and long twice, 162 replayed IDs each, 0 host picks over 268/267/301/300 steps. Select device seeded companions for the supported combinations, with explicit positive and negative controls, after 35 CPU checks and 1797595875.
+
+1797596074 physical L5/L27/L61 T4096 with two gate readers passed numerical checks and static CB audit (729408 bytes). Compared with diagonal scheduling off/on at T2048 of 6297/6266,6303/6273,6405/6367 µs, T4096 ran at 11598/11570,11606/11584,11603/11572. Rounded router choices within each configuration have to match on-device logits, different sets vs full fp32 still occur (e.g. 62 of 4096 sets at L61). Diagonal gives <0.3% at T4096. Use two readers for opt-in T4096 and test through prefill including exact final logits and static layouts. Estimate 0.08 h. Projected 27–34 ms for 4K, 220–270 ms for 32K. Additional compaction probe on crowded sparse lists, 10685 lists tested on CPU, upper bound 8.08 µs per token on single slowest owner at P1M. Estimate 0.15 h.
+
+On all 3556 layer-steps of HTTP 1797594523, level 4 W2 (19) cache at horizons 80,96,112 and 128 predicts 119.26/118.44/118.59/118.93 loads. Holding through the next occurrence only when its gap is at most 48 times the free slot count yielded 118.64. For slots 19/22/24 offline farthest-use estimates 115.89/113.52/112.34 vs 118.44/116.06/115.17 at horizon 96. Each evictable stripe must be clear of three outstanding credits. Potentially recover 0.23 ms before algorithm overhead.

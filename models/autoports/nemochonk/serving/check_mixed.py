@@ -121,13 +121,15 @@ def main():
         or args.seeded_sampling_policy != "auto"
     ):
         parser.error("Use two lanes, 2048 pooled tokens, context 1024, chunk 512 and automatic seed policy")
+    if args.control:
+        if args.device_seeded_companions:
+            parser.error("--control conflicts with --device-seeded-companions")
+        args.device_seeded_companions = False
     source = torch.load(args.goldens / "tokens.pt", weights_only=True)["input_ids"].flatten().tolist()
     opts = [*flags(args), "--dev-mode", "--prefix-slots", "4"]
-    if not args.control:
-        opts.append("--device-seeded-companions")
     stats = Path("steps.jsonl")
     with server(opts, ready_timeout=args.ready_timeout, stats=stats) as base:
-        run(base, source, stats, not args.control)
+        run(base, source, stats, args.device_seeded_companions is not False)
 
 
 if __name__ == "__main__":

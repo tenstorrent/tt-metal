@@ -643,3 +643,43 @@ the hit prevents A from rejoining B early so both capped workloads should
 have one resume. All cold ID checks remain in force. Budget 0.06 agent h,
 actual 0.04 h. Ten CPU tests passed, including the original four-span
 log replayed against the per-resume assertions.
+
+### Preserving seeded device draws in mixed batches
+
+Guarded plugin commit 9042cc6 passes a per-submit seed plan from the
+front-packed host route when the model opts in. The launcher now enables
+that policy for compatible configurations. Use --no-device-seeded-companions
+to restore the previous sampler behavior. The serving.check_mixed
+negative control now passes this switch explicitly. It still checks host
+companion scores and route coverage. The ordinary test uses the launcher
+default without forcing it on. The CLI update and checks were estimated
+at 0.05 active agent h and took about 0.03 h.
+
+This policy is disabled with host first-token sampling, an explicit host
+seed policy or generated-prefix snapshots. Stand-in, device-penalty and
+page-logit audit launches already disable device prefill. Explicitly
+forcing an incompatible combination fails validation. On an eligible
+host forward the plugin also excludes speculation, multiple ranks,
+multi-token output, grammar masks, active token restrictions, bad words,
+custom logits processors, non-min_p active processors and non-raw scores.
+Only seeded stochastic rows with the full vocabulary, top_p 1 and neutral
+penalties use device draws. The ordinary host path still gathers raw
+scores for every row requesting them. Host-only companions keep their
+own generator states. An unseeded, entirely device-eligible evaluation
+does not take this path.
+
+With plugin 6b5d58c, the uncached mixed control 1797594648 differed from
+solo on 89/96 target IDs with raw scores, 89/96 when joined with a
+companion and 75/96 during staggered admission. With the compatible
+policy, 1797595875 matched all 96 IDs in all three cases. The scored
+and joined routes each took one prefill and 95 decode draws on device,
+and the staggered route took 31 device draws during host sampling. All
+host companion IDs and scores matched across jobs. The launcher and
+wrapper update passed 35 guarded CPU tests.
+
+HTTP 1797595610 also passed the explicit-ID extension after the plugin
+fix. It returned both requested IDs 1009 and 37 at all four steps.
+Sampled IDs and overlapping raw scores matched ordinary greedy top-k.
+Greedy chunk-128 replay passed both 1797595381 trials. In 1797595975 the
+capped collision test matched cold exactly for both workloads twice.
+Each trial resumed from 352 through 545 and rebuilt 162 output IDs.

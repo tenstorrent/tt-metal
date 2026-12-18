@@ -115,6 +115,7 @@ def bind(
     screen_bands=False,
     screen_octets=False,
     fast_tail=False,
+    adaptive_final=False,
     multicast_halves=False,
     overlap_loader=False,
     multicast_tiles=False,
@@ -400,6 +401,9 @@ def bind(
     if multicast_tiles:
         cache_options.append(("MULTICAST_TILES", "1"))
         cbs.extend([cb(39, 16), cb(40, 16)])
+    if adaptive_final:
+        assert adaptive_compact and trim_merge
+        cache_options.append(("ADAPTIVE_FINAL", "1"))
     if fast_tail:
         assert compact and split_merge and ordered_bits and canonical
         cache_options.append(("FAST_TAIL", "1"))

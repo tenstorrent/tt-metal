@@ -46,6 +46,12 @@ def sampling_options(parser):
         help="Sample eligible first tokens on device by default, except for stand-in, device penalties and page audit",
     )
     parser.add_argument(
+        "--device-seeded-companions",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep compatible seeded draws on device in mixed host batches (default when eligible)",
+    )
+    parser.add_argument(
         "--seeded-sampling-policy",
         choices=("auto", "host"),
         default="auto",
@@ -60,11 +66,6 @@ def options(argv=None):
     parser.add_argument("--port", type=int, default=8187)
     parser.add_argument("--dev-mode", action="store_true", help="Enable local vLLM development routes for reset tests")
     parser.add_argument("--device-penalties", action="store_true", help="Experimental resident decode penalty history")
-    parser.add_argument(
-        "--device-seeded-companions",
-        action="store_true",
-        help="Preserve simple seeded device draws during compatible host fallbacks",
-    )
     parser.add_argument("--standin", action="store_true", help="exercise TT scheduler with a CPU random model")
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--users", type=int, default=16)
@@ -133,9 +134,10 @@ def options(argv=None):
         args.device_prefill = compatible
     if args.device_prefill and not compatible:
         parser.error("Device prefill requires the full model, host penalties and disabled logit auditing")
-    if args.device_seeded_companions and (
-        not args.device_prefill or args.seeded_sampling_policy != "auto" or args.prefix_generated
-    ):
+    mixed = args.device_prefill and args.seeded_sampling_policy == "auto" and not args.prefix_generated
+    if args.device_seeded_companions is None:
+        args.device_seeded_companions = mixed
+    if args.device_seeded_companions and not mixed:
         parser.error("Mixed draws require device prefill, automatic seeding and no generated prefix snapshots")
     if args.device_penalties and args.standin:
         parser.error("Device penalties require the full model")

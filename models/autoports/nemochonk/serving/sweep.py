@@ -47,6 +47,10 @@ def flags(args):
         result.extend(["--interleave", *map(str, args.interleave)])
     if getattr(args, "device_prefill", None) is not None:
         result.append("--device-prefill" if args.device_prefill else "--no-device-prefill")
+    if getattr(args, "device_seeded_companions", None) is not None:
+        result.append(
+            "--device-seeded-companions" if args.device_seeded_companions else "--no-device-seeded-companions"
+        )
     if getattr(args, "seeded_sampling_policy", "auto") != "auto":
         result.extend(["--seeded-sampling-policy", args.seeded_sampling_policy])
     for key in ("context", "users", "cache", "kv_tokens", "chunk", "trace_bytes", "ring_kib"):

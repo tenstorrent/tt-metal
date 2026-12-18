@@ -1240,3 +1240,23 @@ The two ingestion paths each matched 8,586,667 scalar comparisons,
 including 35,555 fully skipped and 20,916 partially skipped rows.
 Use `--screen-octets --screen-rows --dump-row 31` to check each bound
 word on hardware. Do not combine with the one- or two-bound modes.
+
+### Adaptive final shard compaction
+
+Estimate 0.08 h. The most expensive local selectors in 1797595805
+still spent 8.08 µs per input token reducing their candidate lists.
+The small-list shortcut in 1797594913 helped median workers but left
+the longest selector unchanged. Use the existing exact two-histogram
+path for a final crossing bucket of more than 1024 entries when its
+count exceeds the remaining quota. Preserve the original selector on
+narrow or exactly filled buckets. Send the 2048 position winners to
+their final scratch row in the same 8192-byte local copy used on
+intermediate lists. No extra L1 or DRAM. Copies of both IDs and
+scores to final buffers cost at least 0.38 µs per list, vs dozens
+of microseconds to move each selected entry individually. Target
+0.3–1 µs per token on skewed inputs, identical IDs even after rescoring.
+
+Implementation and CPU verification took 0.02 h. In 10,685 crowded
+lists with 33,736,671 scores, the adaptive path matched the original
+winner keys, ID order, and exact threshold, including all ties. Use
+`--adaptive-compact --adaptive-final` with merge lengths enabled.

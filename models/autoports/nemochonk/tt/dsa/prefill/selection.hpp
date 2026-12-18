@@ -331,7 +331,8 @@ inline void adaptive_compact(
     uint32_t n,
     uint32_t high,
     uint32_t above,
-    uint32_t& threshold) {
+    uint32_t& threshold,
+    uint32_t destination) {
     auto counts = words(hist);
     auto keys = words(scores);
     auto ids = words(positions);
@@ -350,7 +351,11 @@ inline void adaptive_compact(
         }
     }
     if (single && !different) {
-        // All ties. The first TOP positions are already in place.
+        // An intermediate list already has the first TOP positions.
+        if (destination != positions) {
+            noc_async_read(get_noc_addr(positions), destination, TOP * 4);
+            noc_async_read_barrier();
+        }
         threshold = first;
         return;
     }
@@ -410,7 +415,7 @@ inline void adaptive_compact(
         tmp[TOP + slot] = ids[i];
     }
     noc_async_read(get_noc_addr(scratch), scores, TOP * 4);
-    noc_async_read(get_noc_addr(scratch + TOP * 4), positions, TOP * 4);
+    noc_async_read(get_noc_addr(scratch + TOP * 4), destination, TOP * 4);
     noc_async_read_barrier();
     threshold = cutoff;
 }
@@ -435,7 +440,7 @@ inline bool compact(
     if (kept + counts[bin] + 1024 > n || !bin) {
 #ifdef ADAPTIVE_COMPACT
         if (bin) {
-            adaptive_compact(scores, positions, hist, scratch, n, bin, kept, threshold);
+            adaptive_compact(scores, positions, hist, scratch, n, bin, kept, threshold, positions);
             n = TOP;
             return true;
         }
@@ -683,6 +688,24 @@ inline void consume(
             used = size;
             perf.selection += stamp() - selection;
             return;
+        }
+#endif
+#ifdef ADAPTIVE_FINAL
+        if (last && size > TOP) {
+            // The original selector stops immediately on an exactly
+            // filled bucket. Preserve that case and its emission order.
+            auto counts = words(hist);
+            uint32_t bin = 2047, above = 0;
+            while (bin && above + counts[bin] < TOP) {
+                above += counts[bin--];
+            }
+            if (bin && counts[bin] > 1024 && above + counts[bin] > TOP) {
+                adaptive_compact(keys, ids, hist, scratch, size, bin, above, threshold, out);
+                words(lengths(get_arg_val<uint32_t>(0) % SHARDS))[r] = TOP;
+                used = size;
+                perf.selection += stamp() - selection;
+                return;
+            }
         }
 #endif
         select<false, true>(keys, out, scratch, size, 0, hist, last && SHARDS == 1, ids);

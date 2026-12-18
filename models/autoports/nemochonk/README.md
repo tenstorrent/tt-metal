@@ -15,6 +15,8 @@ accuracy, validation and remaining limitations.
   `d398268` for full-vocabulary sampling and asynchronous decode with min_p.
   Plugin commit `ed420ec` preserves host penalty and bad-word history on resumed prefill.
   Plugin commit `e57671b` supports min_p for full-vocabulary device prefill.
+  Commits `9042cc6` and `6b5d58c` add compatible mixed-batch device
+  draws and explicit output score IDs respectively.
   The stack uses vLLM 0.32.0, mistral-common 1.13.1, Transformers 5.16.1
   and CPU PyTorch 2.11.0.
 - Use the original checkpoint at revision
@@ -100,8 +102,16 @@ sampling. The stand-in, device penalty mode and page-logit audit
 automatically use host first-token sampling. Penalties,
 logprobs and structured requests can require host sampling. The experimental
 `--device-penalties` option enables resident repetition, frequency and
-presence penalties. A single host-only request can move an entire batch
-to the CPU sampler, changing seeded draws for other users. Use
+presence penalties.
+
+By default, an eligible seeded request keeps its device draw when a
+companion needs host sampling or the request asks for raw logprobs.
+This covers stochastic full-vocabulary rows with neutral penalties.
+Grammar constraints, custom logits processors, token restrictions and
+some batch policies require the host sampler for everyone. Device draws
+in mixed batches require device prefill and automatic seeding, and are
+disabled with generated-prefix snapshots. Use
+`--no-device-seeded-companions` to disable this feature, or
 `--seeded-sampling-policy host` to keep seeded requests on the CPU
 across both prefill and decode.
 

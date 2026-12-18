@@ -87,6 +87,7 @@ def run(
     screen_bands,
     screen_octets,
     fast_tail,
+    adaptive_final,
     multicast_halves,
     overlap_loader,
     multicast_tiles,
@@ -257,6 +258,7 @@ def run(
         screen_bands=screen_bands,
         screen_octets=screen_octets,
         fast_tail=fast_tail,
+        adaptive_final=adaptive_final,
         multicast_halves=multicast_halves,
         overlap_loader=overlap_loader,
         multicast_tiles=multicast_tiles,
@@ -448,6 +450,7 @@ def run(
             or multicast_tiles
             or multicast_after
             or fast_tail
+            or adaptive_final
             or screen_rows
         )
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
@@ -637,6 +640,7 @@ def check_case(mesh, args, ckpt, path):
                 a.screen_bands,
                 a.screen_octets,
                 a.fast_tail,
+                a.adaptive_final and (adaptive_compact or len(variants) == 1),
                 a.multicast_halves,
                 a.overlap_loader,
                 a.multicast_tiles,
@@ -696,6 +700,7 @@ def main():
     parser.add_argument("--screen-bands", action="store_true")
     parser.add_argument("--screen-octets", action="store_true")
     parser.add_argument("--fast-tail", action="store_true")
+    parser.add_argument("--adaptive-final", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--overlap-loader", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
