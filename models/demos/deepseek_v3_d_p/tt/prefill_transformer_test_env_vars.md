@@ -6,8 +6,9 @@ itself, its `conftest.py`, and the helper modules it imports.
 
 ## How env vars get resolved
 
-The test runs the **`DSV3` variant** by default (from `tests/model_variants.py`).
-Several env var *names* are indirected through the variant definition — that's why
+The test runs the **`deepseek_v3_d_p` adapter** (`DSV3` in `tests/conftest.py`, defined in
+`tt/runners/adapters/deepseek_v3.py`) by default.
+Several env var *names* are indirected through the adapter definition — that's why
 the DSV3 run uses `DEEPSEEK_V3_HF_MODEL`, `TT_DS_PREFILL_TTNN_CACHE`, and
 `TT_DS_PREFILL_HOST_REF_CACHE`. For the Kimi variant the same roles map to
 different names (see the Kimi section).
