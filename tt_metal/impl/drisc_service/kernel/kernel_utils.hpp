@@ -58,7 +58,7 @@ __attribute__((noinline)) __attribute__((noinline, optimize("Os"))) inline void 
     at_cb[(NOC_CTRL - NOC_REGS_START_ADDR) >> 2] =
         NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(NOC_UNICAST_WRITE_VC) | NOC_CMD_RESP_MARKED | NOC_CMD_AT;
     at_cb[(NOC_TARG_ADDR_MID - NOC_REGS_START_ADDR) >> 2] = 0;
-    at_cb[(NOC_RET_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = l1::stream_sent_scratch_addr(0, 0);
+    at_cb[(NOC_RET_ADDR_LO - NOC_REGS_START_ADDR) >> 2] = l1::stream_sent_scratch_addr();
     at_cb[(NOC_RET_ADDR_MID - NOC_REGS_START_ADDR) >> 2] = 0;
     at_cb[(NOC_PACKET_TAG - NOC_REGS_START_ADDR) >> 2] = 0;
     last_sent_addr[niu] = ~0u;

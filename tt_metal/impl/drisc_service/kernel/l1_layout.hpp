@@ -53,7 +53,7 @@ constexpr uint32_t stream_desc_addr(uint32_t slot, uint32_t desc_idx = 0) {
 constexpr uint32_t stream_ack_addr(uint32_t slot, uint32_t r) {
     return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + r * 16u;
 }
-constexpr uint32_t stream_sent_scratch_addr(uint32_t /*slot*/, uint32_t /*r*/) { return SCRATCH + 16u; }
+constexpr uint32_t stream_sent_scratch_addr() { return SCRATCH + 16u; }
 
 // Bounce arena for the DRAM <-> host streaming pipe: a byte ring of variably
 // sized extents (one per in-flight transaction), each capped at CHUNK_SIZE.
