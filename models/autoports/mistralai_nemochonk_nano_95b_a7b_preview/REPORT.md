@@ -215,6 +215,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 20:28Z short eval swe-short (served, 2460bb7d6cd, batch 1 server, effort max, mini-swe-agent, 4 workers): 1/2
+  (psf__requests-1142 resolved; pydata__xarray-3993, the "1-4 hours" hard task, not), audited same, 0 flagged;
+  both Submitted, 25 model calls each; 30,471 output tokens; agent wall 732 s, total 793 s; prefix-cache hit rate
+  92.1 %; host-sampled share 0.0. Run dir evaldata/runs/swe-short-20261218T2015Z-d5a0288294c-served.
 - 20:1xZ MQA decode: mask default (7545a6f70b2; mqa_flags accuracy, mqa_times b1/32K 108.5 -> 102.6 us per MQA
   program). mcomb 106.4 us, accuracy equal, not default yet (relay count change needed). All six opt-in flags
   together hang (two cases; bisect mqa_hb1-3); excluded from defaults. Known open accuracy defect: per-head gain
