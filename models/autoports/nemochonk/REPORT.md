@@ -1,4 +1,4 @@
-Current item: Overlap latent normalization with the first half of expansion | Started 2026-12-18T18:28:49Z | Next: Test two half-window signals and four expert pipelines | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Check full 4096-row layer under skew, two-phase weights and overlapping normalization | Started 2026-12-18T18:31:46Z | Next: Size gains on the long prompt and update defaults | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1724,3 +1724,7 @@ Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to
 18:28 UTC. In 1797617535 L27 at 4096, receiving 128 tokens through normalization cost 20–23 µs. Expansion of each 64-row half then costs ~32 µs, the first overlapping with no other critical work. Release the first 64 normalized rows while the second half normalizes. Same DRAM traffic, projection arithmetic and residual order. New raw ceiling 10–11 µs per full 128 rows, 320–352 µs per layer or 72–79 ms over the 32768 prompt. Final release still limited by the last 4–5 routed reductions. Expect 20–80 µs per layer at three expert lanes, ~200 µs if the fourth lane works. Allocate different semaphores to the two halves and prevent prefetch across either boundary. Estimate 0.11 h plus 0.04 h tests. Attention split loaders 1797618376 all 48 exact, index 21.96→20.06 µs, wall 28.39→27.48. Leave off pending striped results (18.04 µs index).
 
 18:30 UTC. Half-window code 0.016 h, with two non-overlapping counters and no cross-boundary prefetch. Shared W1 setup now explicit in the direct and served qualification commands. Estimate 0.17 h, see serving/notes.md. Report launch metadata, protected layer count, and source layout. Align split launch settings with 1797617933. 1797618487 L0/L70 mixer at 85.880/85.850 µs, no schedule change yet.
+
+18:31 UTC. f5bfdc0059f all 171 CPU tests and 7 SWE image tests passed. The staggered lane can run hundreds of groups while the rank with the latest W2 scatter varies. Use vector clocks to check wraparound hazards and the distinct normalization counters for every valid ordering, estimate 0.10 h.
+
+18:32 UTC. reference/check_tail.py verified 163712 ordered read and overwrite pairs across 13 lane lengths and 141312 ordered notifications (2048/4096, 32/64 release rows). Negative test catches three slots at lead four. Time 0.012 h. These are protocol checks, with device checks still required. 1797618499 shared tile path, eight exact layers at 811008, 28.55 µs/query. Does not beat the striped tail.
