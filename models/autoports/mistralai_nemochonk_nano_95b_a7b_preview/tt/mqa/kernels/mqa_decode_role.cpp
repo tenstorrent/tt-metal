@@ -1485,11 +1485,7 @@ void kernel_main() {
     tr.mark(3);
 
     // ---- attention over the selected rows (online softmax), 32 rows per chunk
-    NL_cb_wait_front(cb_amask, 1);
-    const uint32_t nchunk = read_tile_value(cb_amask, 0, M2_NCHUNK);
-    const uint32_t lastvalid = read_tile_value(cb_amask, 0, M2_LASTVALID);
-    NL_cb_pop_front(cb_amask, 1);
-    if (nchunk) {  // q rows -> tiles (the 1/16 scale is applied to the scores)
+    {  // q rows -> tiles (the 1/16 scale is applied to the scores), while the selection runs (NCRISC always lands q)
         NL_cb_wait_front(cb_qrm, N_QA);
         NL_reconfig_data_format_srca(cb_qrm);
         NL_pack_reconfig_data_format(cb_qa);
@@ -1501,6 +1497,10 @@ void kernel_main() {
         NL_cb_pop_front(cb_qrm, N_QA);
         NL_cb_wait_front(cb_qa, N_QA);
     }
+    NL_cb_wait_front(cb_amask, 1);
+    const uint32_t nchunk = read_tile_value(cb_amask, 0, M2_NCHUNK);
+    const uint32_t lastvalid = read_tile_value(cb_amask, 0, M2_LASTVALID);
+    NL_cb_pop_front(cb_amask, 1);
     // passes of up to 2 chunks (64 keys): one softmax update and one set of op inits per pass
     for (uint32_t c0 = 0; c0 < nchunk; c0 += 2) {
         const bool first = (c0 == 0);
@@ -1670,8 +1670,11 @@ void kernel_main() {
         NL_reconfig_data_format(cb_kv, cb_p);
         NL_pack_reconfig_data_format(cb_o);
         NL_cb_reserve_back(cb_o, 8);
+        NL_matmul_init(cb_p, cb_kv, 0);
         for (uint32_t d = 0; d < 8; ++d) {
-            NL_matmul_init(cb_p, cb_kv, 0);
+            if (!first && d) {
+                NL_matmul_init(cb_p, cb_kv, 0);  // after the previous tile's bcast multiply
+            }
             NL_tile_regs_acquire();
             for (uint32_t i = 0; i < n; ++i) {
                 NL_matmul_tiles(cb_p, cb_kv, i, 16 * i + 8 + d, 0);
@@ -1717,17 +1720,25 @@ void kernel_main() {
         NL_pack_reconfig_data_format(cb_ofin);
         NL_copy_init(cb_o);
         NL_cb_reserve_back(cb_ofin, 9);
-        for (uint32_t d = 0; d < 9; ++d) {
+        for (uint32_t d0 = 0; d0 < 9; d0 += 4) {  // 4 tiles per DST round (fp32 DST, half sync)
+            const uint32_t nd = (9 - d0) < 4 ? (9 - d0) : 4;
             NL_tile_regs_acquire();
-            if (d < 8) {
-                NL_copy_tile(cb_o, d, 0);
-            } else {
-                NL_copy_tile(cb_l, 0, 0);
+            for (uint32_t j = 0; j < nd; ++j) {
+                const uint32_t d = d0 + j;
+                if (d < 8) {
+                    NL_copy_tile(cb_o, d, j);
+                } else {
+                    NL_reconfig_data_format_srca(cb_l);
+                    NL_copy_init(cb_l);
+                    NL_copy_tile(cb_l, 0, j);
+                }
+                NL_round_bf16_rows16(j);
             }
-            NL_round_bf16_rows16(0);
             NL_tile_regs_commit();
             NL_tile_regs_wait();
-            NL_pack_tile(0, cb_ofin, d);
+            for (uint32_t j = 0; j < nd; ++j) {
+                NL_pack_tile(j, cb_ofin, d0 + j);
+            }
             NL_tile_regs_release();
         }
         NL_cb_push_back(cb_ofin, 9);

@@ -20,10 +20,29 @@ import torch
 import ttnn
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import common as CM
-from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import reserve_decode_l1
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import DECODE_L1_RESERVE
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import cache as C
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import decode as D
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
+
+
+
+def l1_top_up(mesh):
+    """L1 contract (doc/DESIGN.md): the decode residents own the top 320 KB of every core. After the stage's own
+    residents (landings, CCL scratch) are allocated, fill the rest of those 320 KB, so the stage's static CBs are
+    checked against L1_top - 320 KB at launch (a clash fails the test). Returns the filler (free it after the case)."""
+    view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+    used = int(view.total_bytes_allocated_per_bank)
+    print(f"  L1 residents {used / 1024:.0f} KB per core (contract {DECODE_L1_RESERVE // 1024} KB)", flush=True)
+    rows = (DECODE_L1_RESERVE - used) // 2048
+    if rows <= 0:
+        return None
+    g = mesh.compute_with_storage_grid_size()
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                           ttnn.ShardSpec(grid, [rows, 1024], ttnn.ShardOrientation.ROW_MAJOR))
+    return ttnn.allocate_tensor_on_device(ttnn.Shape([rows * g.x * g.y, 1024]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT,
+                                          mesh, mc)
 
 
 def pcc(a, b):
@@ -95,6 +114,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
                           **placement(batch, ncores))
     else:
         dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, **placement(batch, ncores))
+    filler = l1_top_up(mesh)
     wqi = W["i_wq"] * W["i_qn_w"][None, :]
     ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[], h=[], qi_raw=[], ki_raw=[])
     hist = []
@@ -243,7 +263,9 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             fails.append((batch, u, t, "out"))
         if not (abs(gain - 1) <= 1e-3 and abs(gain_y - 1) <= 1e-3):
             fails.append((batch, u, t, f"gain {gain:.5f} wo-gain {gain_y:.5f}"))
-    dec.release()  # its L1 (CCL staging, own landings) would lower every core's L1 top for the next cases
+    dec.release()  # its L1 (own landings) would lower every core's L1 top for the next cases
+    if filler is not None:
+        ttnn.deallocate(filler)
     ttnn.deallocate(cache.kv)
     ttnn.deallocate(cache.idx)
     return fails
@@ -253,7 +275,6 @@ def main_correct():
     blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
     W = G.load_weights(blk)
     mesh = CM.open_mesh()
-    l1_guard = reserve_decode_l1(mesh)  # noqa: F841 (decode residents' top 320 KB, doc/DESIGN.md L1 contract)
     fails = []
     try:
         cases = [(2, [20, 40], 64), (4, [-1, 3000, -1, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16),
@@ -279,7 +300,6 @@ def main_correct():
 
 def main_time():
     mesh = CM.open_mesh()
-    l1_guard = reserve_decode_l1(mesh)  # noqa: F841 (decode residents' top 320 KB, doc/DESIGN.md L1 contract)
     rows = []
     try:
         nd = int(mesh.shape[1])
@@ -317,6 +337,7 @@ def main_time():
                 dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512),
                                  wi=torch.randn(batch, 4) * 0.01, kvnew=torch.randn(batch, 512),
                                  kinew=torch.randn(batch, 128), pos=[ctx] * batch, pt=ptm)
+            filler = l1_top_up(mesh)
             dec.run()
             ttnn.synchronize_device(mesh)
             tid = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -378,7 +399,9 @@ def main_time():
             rows.append((batch, ctx, us, floor_us))
             ttnn.deallocate(kv)
             ttnn.deallocate(idx)
-            dec.release()  # L1 tensors (trace, CCL staging) of this case's program
+            dec.release()  # L1 tensors (trace, own landings) of this case's program
+            if filler is not None:
+                ttnn.deallocate(filler)
             del dec, cache
             gc.collect()
     finally:
