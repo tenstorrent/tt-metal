@@ -15,7 +15,8 @@ class Prefill:
     buckets = (128, 512, 2048)
     # Ordered K accumulation with 128-row projection reuse. Keep the
     # reduction order fixed through the dynamic 512-row subwindows.
-    gdp_mode = 2047995
+    # Neighboring workers feed alternating K blocks to both readers.
+    gdp_mode = 287260667
     dense_pipeline = 1
     long_layout = True
     later_gdp_mode = None

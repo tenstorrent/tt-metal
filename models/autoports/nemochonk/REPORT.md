@@ -2,16 +2,16 @@ Current item: Fix the 128-token layer 61 routing error with the original fp32 ch
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 06:54 UTC, 18 December
+## Checkpoint at 07:47 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block and each prompt block is one mesh program. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
 | Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 31.451/32.805 ms (51.71/50.78%) at 2e438dd497. | Close residual gaps, particularly long attention. |
-| Cold prompt through adapter | 3f87d27be9 T32768 6.481 s (~9.9% FPU). 1M arena fits with 199 MB free after traces in earlier capacity check. | Close the 4K and 32K TTFT gaps and measure 1M. |
+| Cold prompt through adapter | 03cc61be0b T32768 6.164 s (~10.4% FPU). Cold with 1M arena and native early ordering 6.762 s on de6f6512a8. | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | 22288b161d, 128 in and 128 out at one user, 119.84 tokens/s and TTFT 92.25 ms. At 16 users 32.05 tokens/s/user and 412.56 aggregate. Zero host samples across both. 4096 and 32768 TTFT 0.754 and 6.468 s. | Complete sweep and API qualification. |
-| FP32 comparison | 3f87d27be9 short and 32K mean KL 0.00223 and 0.00183, top-1 agreement 99.17% and 98.55%. Agent after 33811 tokens KL 0.00197, top-1 99.22%. | Check all buckets on release configuration and finish the 1M CPU reference. |
+| FP32 comparison | 3f87d27be9 short and 32K mean KL 0.00223 and 0.00183, top-1 agreement 99.17% and 98.55%. Agent after 33811 tokens KL 0.00197, top-1 99.22%. | L61 T128 routed output relative error 0.049, bound 0.04. Fix and retest. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](device_jobs.csv) links job IDs below to model commits, command lines, exit status and measured device hours. Time, cost and decisions follow in the experiment record.
@@ -812,3 +812,5 @@ Estimate 0.12 h for padding a three-user cold group to four, predicted 34–48 m
 07:45 UTC. Totals on the 25 layers completed before the control failure. At T128, M16 and M32 with fused activation and two-slot readout beat legacy in 25/25 cases, summed 44.646 and 43.006 ms vs 52.959 ms. At T512 M32 won 25/25, 77.756 vs 96.512 ms. T2048 combine pipeline won 24/25, 186.105 vs 190.436 ms. None changed the control's IDs, scores, latent, normalized inputs, shared+routed projection result or final residual. For L61, add independent precise expert input control using unpack-to-destination on the statistic in CB8, the mixed vector and pre-scaled vector, preserving TP update policy. Estimate 0.12 h.
 
 07:46 UTC. Test overlapping the rearrangement of 384 local GDP segments with convolution within each group of eight rows. Estimate 0.08 h, up to ~7 µs ×16 exposed initial stalls per T2048. 1797579688 rotating release 2393 µs with double buffers, no gain vs 2392.
+
+07:47 UTC. Adopt T128/512 M32, single-pass activation, overlapped final transfers, ordered paired-neighbor GDP 287260667 and standard-table DSA 384-row windows with lookahead. 1797579854 on 03cc61be0b, four complete logits tensors bitwise identical by CPU torch comparison to 1797576597. T128 65.42 ms and 32K 6.1639 s (318 ms saved vs 6481). Short 0.002231/0.005557/99.17%, resumed 0.001031/0.004402/99.15%, 32K 0.001832/0.004915/98.55%, agent 0.001967/0.007638/99.22%. The expert precision defect at L61/T128 remains independently open. 1797579823 reordering in W1 with both lags is also flat, 4579 vs 4572 µs, leave off.

@@ -43,7 +43,7 @@ class DSA:
     fast_refine = False
     paired = False
     burst = False
-    lookahead = False
+    lookahead = True
     tagged_index = False
     peer_index = False
     max_scores = False
@@ -55,7 +55,7 @@ class DSA:
     split_kv = True
     split_direct = True
     short_direct = True
-    windows384 = False
+    windows384 = True
     long_shards = None
     split_merge = False
     refine = None

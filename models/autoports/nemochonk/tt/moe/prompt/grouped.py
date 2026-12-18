@@ -16,7 +16,7 @@ class Pipeline:
     partition = True
     pairs = 0
     balance = 0
-    prompt_activation = False
+    prompt_activation = True
     assemble_up = False
     networks = 0
     block = 0
@@ -27,7 +27,7 @@ class Pipeline:
     def packed(cls, m):
         return cls.partition and m == 32 if cls.pack_rows is None else cls.pack_rows
 
-    small_groups = 0
+    small_groups = 32
     group_rows = 32
     multicast = False
     ahead = 8

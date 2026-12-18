@@ -25,7 +25,7 @@ def buffers(grid, k, partition=False, l1=False):
 class Prompt:
     precise_read = False
     projection_ahead = False
-    stage_mix = 0
+    stage_mix = 4  # overlap expanded and residual transfers at readout
     profile_stalls = False
     pair_tail = False
     pull_rows = 8

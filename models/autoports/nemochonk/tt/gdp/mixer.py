@@ -452,7 +452,12 @@ class ProjectionPair:
         if not self.dsa and self.mode & 65536 and rows > WINDOW:
             assert self.mode & 16376 == 16376 and not self.mode & 4
             return piece(0, rows), x, update
-        if self.dsa and getattr(self.stage, "windows384", False):
+        if (
+            self.dsa
+            and getattr(self.stage, "windows384", False)
+            and table is not None
+            and table.shape[-1] * 32 >= 32768
+        ):
             return self.stage.windowed(rows, piece), x, update
         return windows(rows, piece), x, update
 
