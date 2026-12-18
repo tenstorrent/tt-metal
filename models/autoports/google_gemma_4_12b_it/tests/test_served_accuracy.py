@@ -136,17 +136,19 @@ def main():
             lg = torch.cat([first[None], decode(M, cache, ids, P, P + n - 1, tabs)])
             role = torch.tensor(meta["role"])
             r = acc.compare_logits(lg, tail[:n].float(), offset=P - 1, role=role)
+            pf = {}
             if lname != "long32k":  # replay: also the reference/TT probability of each forced token
                 tgt = ids[P : P + n].long()
                 pr = torch.softmax(tail[:n].float(), -1).gather(1, tgt[:, None])[:, 0]
                 pt = torch.softmax(lg.float(), -1).gather(1, tgt[:, None])[:, 0]
-                r["p_forced_ref_mean"], r["p_forced_tt_mean"] = pr.mean().item(), pt.mean().item()
-                r["p_forced_ref_tail64"], r["p_forced_tt_tail64"] = pr[-64:].mean().item(), pt[-64:].mean().item()
+                pf = dict(ref_mean=pr.mean().item(), tt_mean=pt.mean().item())
+                pf.update(ref_tail64=pr[-64:].mean().item(), tt_tail64=pt[-64:].mean().item())
+                report[lname + ":p_forced"] = pf
             report[lname] = r
             print(
                 f"{lname} prefill {P} in {t1-t0:.1f}s, positions [{P-1},{P+n-1}):",
                 acc.format_report(r),
-                {k: round(v, 4) for k, v in r.items() if k.startswith("p_forced")},
+                {k: round(v, 4) for k, v in pf.items()},
                 flush=True,
             )
         M.release_persistent_capture()
