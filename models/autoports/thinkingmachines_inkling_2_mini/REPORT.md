@@ -1,4 +1,4 @@
-Current item: time cached suffixes with real expert unions | started 2026-12-18 19:19:46 UTC | next: audit SWE-short results and compare precision at 32K | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: shard prefill residual and controller rows across four chips | started 2026-12-18 19:23:21 UTC | next: measure exact row exchange and 32K accuracy | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1220,3 +1220,13 @@ Estimate 0.16 agent h implementation, ~0.25 h per 25,000 generated positions at 
 At 32K the read bound for a 2048-token suffix is at most about 51 ms if all 128 experts activate on every visit, plus the cost of any paired history. Estimate 0.05 h to instrument, 0.02 device h incremental. Replay the last measured chunk from the same aligned boundary outside the timed interval, record actual routing and require exact last-token logits. Count the prefix once across rows, all touched experts once per visit, and all embeddings. At maximum length use the final chunk ending exactly at 1,048,576. A suffix beyond that length would exceed the declared model limit.
 
 The HTTP replay harness took ~0.04 h through the initial commit. All nine CPU tests covering replay, serving controls and page sizing passed. A deliberately changed distribution with the same forced output was detected. Live replay remains to run.
+
+### Distribute residual attention and controller work across TP4
+
+88fd6d97c11 implemented the suffix counters in 0.042 h including hooks. Two CPU tests passed. The device check is pending the end of SWE short.
+
+Estimate 0.70 agent h to first working distributed layer, 0.12 h additional device work. At 75ecc9653bf visit 18 the front took 15.42 ms and the MLP mix 5.17 ms for 2048 rows. These revisit the same inputs with identical controller weights on each chip. Four equal row partitions would remove at most 15.44 ms from that 20.59 ms per controlled visit. Preserve each 24-worker reduction order and keep both BF16 planes. A controller input to each projection is 18.87 MB across 2048 rows. Two pair exchanges send 1/4 then 1/2 the total volume per chip, 14.16 MB for a single branch or 42.47 MB for all three QKV branches. At two links per direction and 50 GB/s per link, without overlap this costs at least 0.566 ms for the four branches. The measured 2048-row two-stage reduction moved 37.75 MB per chip in 1.03 ms. Allow for sequential publication, unbalanced row counts and the remaining projection. Predict 7–11 ms saved per controlled visit, ~170–260 ms per 2048 tokens.
+
+Use local memory for gathered rows and alias the temporary stripe input banks with the stationary projection weights after the last reader fence. Limit an exchange to 1024 rows, 288 KiB gathered per worker. Exchange only identical normalized activations. Every column projection remains on the chip owning the rank-local weights. Test against the existing fused program before integrating. Unchanged serving defaults.
+
+The initial exchange and probe took 0.07 h through offline compilation, including precommit. The BRISC and NCRISC kernels compiled natively, as did PACK without vector register spills. Each chip produces disjoint intervals of 32-row tasks per branch. All four chips receive those same intervals, then project their own columns. The test changes every tile after the first to distinguish misrouted rows, poisons the outputs, compares all four ranks with replicated computation bit for bit, and separately checks the first tile against FP32.

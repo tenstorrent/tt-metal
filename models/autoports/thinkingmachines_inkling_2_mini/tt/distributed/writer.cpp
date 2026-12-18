@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "../stripe/dm.hpp"
+#include "shape.hpp"
+
+namespace ink::distributed {
+inline void barrier(control::Group group, unsigned local) {
+    const auto xy = group.coord(0);
+    Semaphore<>(3).up(Noc(), xy & 255, xy >> 8, 1);
+    if (!local) {
+        group.await(3, 24);
+        group.notify(24, 4);
+    }
+    group.await(4, 1);
+}
+inline void exchange(const Job& p) {
+    const auto px = get_arg_val<uint32_t>(43), py = get_arg_val<uint32_t>(44);
+    const Noc noc;
+    // The first peer fills its own quarter at the same offsets. Only
+    // after every packet is visible may that quarter be forwarded.
+    auto step = [&](unsigned sem, unsigned packets) {
+        Semaphore<>(sem).up(noc, px, py, 1);
+        auto count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45 + sem));
+        noc_semaphore_wait_min(count, packets);
+        noc_semaphore_set(count, 0);
+    };
+    step(0, 3 * p.slots());
+    step(1, 6 * p.slots());
+}
+}  // namespace ink::distributed
+void kernel_main() {
+    using namespace ink;
+    const distributed::Job p;
+    constexpr auto a = TensorAccessorArgs<0>();
+    auto params = TensorAccessor(a, get_arg_val<uint32_t>(16));
+    auto dst = TensorAccessor(TensorAccessorArgs<a.next_compile_time_args_offset()>(), get_arg_val<uint32_t>(17));
+    const control::Group group{19};
+    DataflowBuffer raw(0), result(7), out(17), done(19), rows(20);
+    const unsigned base = rows.get_write_ptr();
+    for (unsigned slot = p.first(); slot < p.first() + p.slots(); ++slot) {
+        if (!p.own(slot)) {
+            Noc().async_write_zeros(rows, 12288, {.offset_bytes = slot * 12288});
+            Noc().write_zeros_l1_barrier();
+            continue;
+        }
+        for (unsigned half = 0; half < 2; ++half) {
+            distributed::barrier(group, p.local);
+            // The pipelined reader supplies both states and parameters.
+            stripe::writer(p.local, p.blocks, p.controlled, p.branch(slot), group, params, params, 16);
+            result.wait_front(3);
+            done.reserve_back(1);
+            done.push_back(1);
+            group.send(result, 0, p.local, base + slot * 12288 + half * 6144, 6144);
+            noc_async_write_barrier();
+            result.pop_front(3);
+        }
+    }
+    distributed::exchange(p);
+    for (unsigned slot = 0; p.task(slot) < p.tasks(); ++slot) {
+        if (p.mlp) {
+            auto low =
+                TensorAccessor(TensorAccessorArgs<a.next_compile_time_args_offset()>(), get_arg_val<uint32_t>(18));
+            for (unsigned r = 0; r < 32; ++r) {
+                const auto addr = base + slot * 12288 + r * 384;
+                noc_async_write(addr, dst.get_noc_addr(p.row(slot) + r, p.local * 192), 192);
+                noc_async_write(addr + 192, low.get_noc_addr(p.row(slot) + r, p.local * 192), 192);
+            }
+            noc_async_write_barrier();
+            continue;
+        }
+        raw.reserve_back(144);
+        distributed::barrier(group, p.local);
+        for (unsigned peer = 0; peer < 24; ++peer) {
+            unsigned owner = (peer + p.local) % 24;
+            if (!(p.projects(slot, owner) || p.projects(slot, owner + 24) || p.projects(slot, owner + 48))) {
+                continue;
+            }
+            for (unsigned j = 0; j < 3; ++j) {
+                unsigned target = raw.get_write_ptr() + (p.local * 3 + j) * 2048;
+                for (unsigned half = 0; half < 2; ++half) {
+                    unsigned source = slot * 12288 + half * 6144 + j * 2048;
+                    group.send(rows, source, owner, target + half * 1024, 1024);
+                    group.send(rows, source + 1024, owner, target + 72 * 2048 + half * 1024, 1024);
+                }
+            }
+        }
+        noc_async_write_barrier();
+        distributed::barrier(group, p.local);
+        raw.push_back(144);
+        for (unsigned col = p.local; col < 72; col += 24) {
+            if (!p.projects(slot, col)) {
+                continue;
+            }
+            out.wait_front(1);
+            noc_async_write(out.get_read_ptr(), dst.get_noc_addr(p.row(slot) / 32 * 70 + col), 4096);
+            noc_async_write_barrier();
+            out.pop_front(1);
+        }
+    }
+}

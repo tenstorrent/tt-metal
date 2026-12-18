@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "../stripe/compute.hpp"
+#include "../wide/planes.hpp"
+#include "shape.hpp"
+
+void kernel_main() {
+    const ink::distributed::Job p;
+    compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 17);
+    for (unsigned slot = p.first(); p.own(slot); ++slot) {
+        for (unsigned half = 0; half < 2; ++half) {
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, true);
+        }
+    }
+    if (p.mlp) {
+        return;
+    }
+    DataflowBuffer x(0), w(1), out(17), pair(18);
+    w.wait_front(216);
+    reconfig_data_format<SrcOrder::Reverse>(0, 1);
+    pack_reconfig_data_format(18);
+    matmul_block_init(0, 1);
+    for (unsigned slot = 0; p.task(slot) < p.tasks(); ++slot) {
+        x.wait_front(144);
+        for (unsigned k = 0; k < 3; ++k) {
+            if (!p.projects(slot, p.local + k * 24)) {
+                continue;
+            }
+            out.reserve_back(1);
+            tile_regs_acquire();
+            for (unsigned j = 0; j < 72; ++j) {
+                matmul_block(0, 1, j, k * 72 + j, 0, 0, 1, 1, 1);
+                matmul_block(0, 1, j + 72, k * 72 + j, 1, 0, 1, 1, 1);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pair.reserve_back(2);
+            pack_tile(0, 18);
+            pack_tile(1, 18);
+            tile_regs_release();
+            ink::wide::combine(pair, out, 1);
+            out.push_back(1);
+        }
+        x.pop_front(144);
+    }
+    w.pop_front(216);
+}

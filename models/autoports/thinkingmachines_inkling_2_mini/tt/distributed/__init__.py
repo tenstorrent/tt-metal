@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Partition residual and gate work by row, then gather and project in one program."""
+
+import ttnn
+
+from ..fabric import LINKS, TRANSPORT, TRANSPORT_SET, Fabric, fp32_cb
+from ..layer import buffer, kernel
+from ..roofline import VISITS
+from ..stripe.program import buffers
+
+PER_LINK = 48
+
+
+def _banks(cores, participants):
+    def alias(kib, a, b, dtype, size):
+        return ttnn.CBDescriptor(
+            total_size=kib * 1024,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=a, data_format=ttnn.bfloat16, page_size=2048),
+                ttnn.CBFormatDescriptor(buffer_index=b, data_format=dtype, page_size=size),
+            ],
+        )
+
+    stripes = buffers(cores)
+    # Keep two banks of live inputs. Give CB6 five banks so 11-page
+    # advances wrap evenly within the projection weight allocation.
+    stripes[0] = alias(440, 1, 6, ttnn.float32, 8192)
+    stripes[-1] = alias(288, 0, 15, ttnn.bfloat16, 2048)
+    stripes[-3] = buffer(cores, 13, ttnn.bfloat16, 6)
+    return [
+        fp32_cb(20, 72, participants),
+        *stripes,
+        fp32_cb(16, 1, cores),
+        fp32_cb(17, 3, cores),
+        fp32_cb(18, 2, cores),
+        buffer(cores, 19, ttnn.bfloat16, 2),
+        fp32_cb(21, 16, TRANSPORT_SET),
+        fp32_cb(22, 16, TRANSPORT_SET),
+    ]
+
+
+class RowExchange:
+    """Hold the two arrival and payload counters for all traced calls."""
+
+    def __init__(self, mesh):
+        if ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
+            raise ValueError("Need 4096-byte packets")
+        self.fabric = Fabric(mesh, valid_rows=32, phases=1)
+        self.coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
+        self.physical = [mesh.worker_core_from_logical_core(c) for c in self.coords]
+        self.xy = [c.x | (c.y << 8) for c in self.physical]
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.coords[a], self.coords[b]) for a, b in ((0, 87), (88, 95))])
+        self.participants = ttnn.CoreRangeSet([*self.cores.ranges(), *TRANSPORT_SET.ranges()])
+        self.counters = [ttnn.create_global_semaphore(mesh, self.cores, 0) for _ in range(2)]
+        self.addresses = [int(ttnn.get_global_semaphore_address(t)) for t in self.counters]
+
+    def _transport(self, rank, step, link, slots, connection):
+        coords = self.xy[link * PER_LINK : (link + 1) * PER_LINK]
+        args = [3 * slots, self.fabric.sems[step], self.addresses[step], rank, *coords, *connection]
+        core = TRANSPORT[link]
+        return kernel(
+            "../distributed/transport.cpp",
+            ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+            [],
+            ttnn.WriterConfigDescriptor() if step == 0 else ttnn.ReaderConfigDescriptor(),
+            [(core, args)],
+        )
+
+    def front(self, visit, w, states, prior, out, *, mlp, variant, low_x=None):
+        index = VISITS[visit]
+        controlled = 18 <= visit < 42
+        groups = 3 if not mlp and (controlled or index % 6 == 5) else 1
+        rows = out.shape[0]
+        if not {"INK_WIDE_PIPE", "INK_CORRECT_CTRL", "INK_LOW_QKV", "INK_MOE_LOW_X", "INK_TILED_PAIR"}.issubset(
+            variant
+        ):
+            raise ValueError("Distributed activation exchange requires two terms and pipelined inputs")
+        if mlp != (low_x is not None) or len(prior) != 2 * int(controlled):
+            raise ValueError("Wrong plane or previous-pass inputs")
+        if (
+            rows % 32
+            or not 32 <= rows <= 2048
+            or not 1 <= len(states) <= 5
+            or any(tuple(x.shape) != (rows, 2304) for x in (*states, *prior))
+        ):
+            raise ValueError("Expected 32–2048 rows of full-width states")
+        params = w["message" if controlled else "post" if mlp else "front"]
+        sources = [*states, *prior, *([states[-1]] * (7 - len(states) - len(prior))), params]
+        qkv, ctrl = w["qkv"], w["controllers"]
+        flags = [(v, "1") for v in variant if v != "INK_LOW_QKV" or not mlp]
+        tensors = [qkv, ctrl, *sources, out]
+        if mlp:
+            tensors.append(low_x)
+        compute = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+        )
+        compute.enable_trisc2_rvv = True
+        f = self.fabric
+        paths = [(step, link) for step in range(2) for link in range(LINKS)]
+        cbs = _banks(self.cores, self.participants)
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.participants, initial_value=0) for i in range(8)]
+        addresses = [t.buffer_address() for t in sources]
+        for start in range(0, rows, 1024):
+            tiles = min(rows - start, 1024) // 32
+            slots = (tiles * groups + 15) // 16
+            program = ttnn.MeshProgramDescriptor()
+            for rank, coord in enumerate(f.coords):
+                readers, writers, math = [], [], []
+                for i, c in enumerate(self.coords):
+                    group = i // 24
+                    port = f.ports[i // PER_LINK]
+                    args = [i % 24, group, tiles, len(states), int(controlled), int(mlp), groups, rank, start]
+                    readers.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address(), *addresses]))
+                    members = self.xy[group * 24 : (group + 1) * 24]
+                    writers.append(
+                        (
+                            c,
+                            [
+                                *args,
+                                *addresses,
+                                out.buffer_address(),
+                                (low_x if mlp else out).buffer_address(),
+                                *members,
+                                port.x,
+                                port.y,
+                                *self.addresses,
+                            ],
+                        )
+                    )
+                    math.append((c, args))
+                local = [
+                    kernel(
+                        "../distributed/reader.cpp",
+                        self.cores,
+                        [qkv, states[0]],
+                        ttnn.ReaderConfigDescriptor(),
+                        readers,
+                        flags,
+                    ),
+                    kernel(
+                        "../distributed/writer.cpp",
+                        self.cores,
+                        [states[0], out],
+                        ttnn.WriterConfigDescriptor(),
+                        writers,
+                        flags,
+                    ),
+                    kernel("../distributed/compute.cpp", self.cores, [], compute, math, flags),
+                ]
+                seed = ttnn.ProgramDescriptor(
+                    kernels=local + [self._transport(rank, step, link, slots, []) for step, link in paths],
+                    cbs=cbs,
+                    semaphores=sems,
+                )
+                for step, link in paths:
+                    peer = rank ^ (1 if step == 0 else 3)
+                    conn = ttnn.setup_fabric_connection(
+                        f.mesh, f.nodes[rank], f.nodes[peer], link, seed, TRANSPORT[link]
+                    )
+                    local.append(self._transport(rank, step, link, slots, conn))
+                program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+                    kernels=local, cbs=cbs, semaphores=list(seed.semaphores)
+                )
+            ttnn.generic_op(tensors, program)
+        return out
