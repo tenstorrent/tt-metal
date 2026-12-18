@@ -89,6 +89,8 @@ class Attention:
         if mode is None:
             if batch == 1 and long_table:
                 mode = "tp_filter_dual"
+            elif batch == 1 and block % 32 == 0 and 2048 <= capacity <= 131072:
+                mode = "dual_prefix"
             elif groups == 4 and block % 32 == 0 and capacity >= 4096:
                 if batch == 16:
                     mode = "heads_bins" if kv.shape[-1] == 512 else "owners"

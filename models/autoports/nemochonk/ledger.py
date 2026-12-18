@@ -57,10 +57,20 @@ def jobs():
 
 def update():
     rows = list(jobs())
-    with (HERE / "device_jobs.csv").open("w", newline="") as f:
-        out = csv.writer(f, lineterminator="\n")
-        out.writerow(["start_utc", "job", "commit", "plugin_commit", "module", "arguments", "exit", "device_hours"])
-        out.writerows(rows)
+    # Keep the experimental record readable in the repository browser.
+    # Completed parts stay immutable as new jobs enter the next part.
+    chunk = 800
+    parts = []
+    for offset in range(0, len(rows), chunk):
+        number = offset // chunk + 1
+        name = "device_jobs.csv" if number == 1 else f"device_jobs_{number:02}.csv"
+        part = rows[offset : offset + chunk]
+        parts.append(f"[{offset+1}–{offset+len(part)}]({name})")
+        with (HERE / name).open("w", newline="") as f:
+            out = csv.writer(f, lineterminator="\n")
+            out.writerow(["start_utc", "job", "commit", "plugin_commit", "module", "arguments", "exit", "device_hours"])
+            out.writerows(part)
+    links = ", ".join(parts)
     report = HERE / "REPORT.md"
     doc = report.read_text()
     cost = subprocess.check_output([sys.executable, str(HERE.parents[2] / "bringup/run_cost.py")], text=True).strip()
@@ -74,12 +84,12 @@ def update():
 {BEGIN}
 ## Time and API-equivalent cost
 
-Snapshot at {stamp} using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all {len(rows)} completed attempts, including {sum(r[-2]!='0' for r in rows)} nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with \u0060<model>\u0060 refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at {stamp} using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all {len(rows)} completed attempts, including {sum(r[-2]!='0' for r in rows)} nonzero exits. See entries {links}. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with \u0060<model>\u0060 refer to this model folder. A blank plugin revision predates separate plugin logging.
 
 {cost}
 {END}
 """
-    report.write_text(start.rstrip() + "\n" + section + rest.lstrip("\n"))
+    report.write_text(start.rstrip() + "\n" + section + "\n" + rest.lstrip("\n"))
 
 
 if __name__ == "__main__":
