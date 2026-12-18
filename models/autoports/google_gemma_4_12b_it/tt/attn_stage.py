@@ -635,6 +635,10 @@ class AttnStage:
     def _arena_shards(self):
         """{chunk core index: raw bytes (uint8) of its arena shard}, matched by the xy stamp in dbg word 15."""
         t = ttnn.to_torch(self.arena).contiguous()
+        if self.arena.layout == ttnn.TILE_LAYOUT:  # bufs.big: [16, 32] tiles -> the L1 byte order (face 0, face 1)
+            th = self.arena.tile.tile_shape[0]
+            assert th == ARENA_SHAPE[0] and t.shape[-1] % 32 == 0
+            t = t.reshape(-1, th, t.shape[-1] // 32, 2, 16).permute(0, 2, 3, 1, 4).contiguous()
         u8 = t.view(torch.uint8).reshape(-1)
         n = u8.numel() // (ARENA_SHAPE[0] * ARENA_SHAPE[1] * 2)
         u8 = u8.reshape(n, -1)
