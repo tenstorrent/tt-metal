@@ -49,7 +49,7 @@ inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
-// GCL3 (DESIGN.md 2.54): 4-tile gather packets (xag_common.h XAG_TPP). FAB_PAYLOAD_B: the BH fabric's packet payload
+// GCL3 (DESIGN.md 2.55): 4-tile gather packets (xag_common.h XAG_TPP). FAB_PAYLOAD_B: the BH fabric's packet payload
 // (erisc_datamover_builder.hpp default_packet_payload_size_bytes) [S]; FAB_HDR_B: the 1D packet header
 // (LowLatencyPacketHeaderT<0>) [S]. The gather loops at 1 / 4 tiles per packet are priced as the stamped 2-tile loops
 // (XAG_RD_US / XAG_SND_US) times the ratio of the instruction counts of their typical per-packet paths, counted from the
@@ -245,7 +245,7 @@ using AmmPlan = std::function<cost::PlanC(uint32_t S)>;
 struct AgPrice {
     double fused = INF, split = INF, amm_full = INF, amm_grid = INF, gather = 0, stall = 0, clk = 0;
     bool planned = false;  // a reduced-grid plan exists (else only fused / split / gather are set)
-    // GCL3 (DESIGN.md 2.54): the fused path's 2D plan (the cheaper fused price of the matmul-cheapest plan and the
+    // GCL3 (DESIGN.md 2.55): the fused path's 2D plan (the cheaper fused price of the matmul-cheapest plan and the
     // one-chunk plan) and its gather's tiles per packet; plan_fused_ag builds this plan
     std::optional<Plan2D> plan;
     uint32_t tpp = 2;

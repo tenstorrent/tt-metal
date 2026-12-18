@@ -10,6 +10,8 @@
 
 #include "clock.hpp"
 
+#include "../amm_debug.hpp"
+
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 #include <deque>
 #include <limits>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -71,64 +74,147 @@ const Contour& tdp_p03t08() {
     return c;
 }
 
+// CAL (DESIGN §2.57): the clock model in use. A ModelScope sets this thread's model (the planning entries: their
+// device's); outside any scope the process default model, which use_contour / reset_contour / apply / set_pin replace
+// (offline tools and tests). Every model gets a new generation (curve_cached's key). The default's models are kept
+// alive for the process (readers hold a raw pointer; they are replaced only by those calls, a handful per process).
 namespace {
 std::mutex g_mu;
 std::atomic<uint64_t> g_gen{0};
-Contour& current() {
-    static Contour c = tdp_p03t08();
-    return c;
+std::atomic<uint64_t> g_cid{0};
+thread_local const Model* t_model = nullptr;
+std::atomic<const Model*> g_def{nullptr};
+std::deque<ModelPtr>& def_store() {
+    static std::deque<ModelPtr> s;
+    return s;
 }
-}  // namespace
-
-const Contour& tdp() { return current(); }
-
-// CLK (DESIGN §2.47): the pinned clock (GHz; 0: none) and whether every die in use is pinned. Read on every clock()
-// call: relaxed atomics (set_pin also bumps the generation the cached curves are keyed on)
-namespace {
-std::atomic<double> g_pin_f{0.0};
-std::atomic<bool> g_pin_all{true};
-}  // namespace
-
-void set_pin(std::optional<Pin> p) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    g_pin_all.store(p ? p->all : true, std::memory_order_relaxed);
-    g_pin_f.store(p ? p->f : 0.0, std::memory_order_relaxed);
-    g_gen.fetch_add(1);
-}
-
-std::optional<Pin> pin() {
-    const double f = g_pin_f.load(std::memory_order_relaxed);
-    if (f <= 0.0) {
-        return std::nullopt;
+// the contour's content hash (FNV-1a over every key and point's bits): the same contour has the same id in every
+// process, so plan-cache keys (and USE2's exported plans) carry it
+uint64_t contour_hash(const Contour& c) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h = (h ^ ((v >> (8 * i)) & 0xff)) * 1099511628211ULL;
+        }
+    };
+    for (const auto& [k, pts] : c) {
+        for (char ch : k.first + "|" + k.second) {
+            mix(uint64_t(uint8_t(ch)));
+        }
+        for (const auto& [f, g] : pts) {
+            uint64_t bf = 0, bg = 0;
+            std::memcpy(&bf, &f, sizeof f);
+            std::memcpy(&bg, &g, sizeof g);
+            mix(bf);
+            mix(bg);
+        }
     }
-    return Pin{f, g_pin_all.load(std::memory_order_relaxed)};
+    return h;
 }
+ModelPtr build(Contour c, std::optional<Pin> p, uint64_t /*cid: the content hash below*/) {
+    auto m = std::make_shared<Model>();
+    m->contour = std::move(c);
+    m->pin = p;
+    m->cid = contour_hash(m->contour);
+    m->gen = g_gen.fetch_add(1) + 1;
+    return m;
+}
+// g_mu held
+void install_default(ModelPtr m) {
+    def_store().push_back(m);
+    g_def.store(m.get(), std::memory_order_release);
+}
+const Model* def_model() {
+    static const bool once = [] {
+        std::lock_guard<std::mutex> lock(g_mu);
+        install_default(build(tdp_p03t08(), std::nullopt, 0));
+        return true;
+    }();
+    (void)once;
+    return g_def.load(std::memory_order_acquire);
+}
+}  // namespace
+
+uint64_t new_contour_id() { return g_cid.fetch_add(1) + 1; }
+
+ModelPtr make_model(const std::optional<Contour>& own, std::optional<Pin> pin, uint64_t cid) {
+    Contour c = tdp_p03t08();
+    if (own) {
+        for (const auto& [k, v] : *own) {
+            c[k] = v;
+        }
+    }
+    return build(std::move(c), pin, cid);
+}
+
+const Model& model() { return t_model ? *t_model : *def_model(); }
+
+ModelPtr model_ptr() {
+    if (t_model) {
+        return ModelPtr(ModelPtr{}, t_model);  // non-owning: the scope that set it outlives this thread's use
+    }
+    const Model* d = def_model();
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& m : def_store()) {
+        if (m.get() == d) {
+            return m;
+        }
+    }
+    return ModelPtr(ModelPtr{}, d);
+}
+
+ModelScope::ModelScope(ModelPtr m) : m_(std::move(m)) {
+    if (m_) {
+        prev_ = t_model;
+        t_model = m_.get();
+        set_ = true;
+    }
+}
+
+ModelScope::~ModelScope() {
+    if (set_) {
+        t_model = prev_;
+    }
+}
+
+const Contour& tdp() { return model().contour; }
+
+// CLK (DESIGN §2.47): the pinned clock of the model in use (CAL: per model; set_pin sets the default model's)
+void set_pin(std::optional<Pin> p) {
+    const Model* d = def_model();
+    std::lock_guard<std::mutex> lock(g_mu);
+    install_default(build(d->contour, p, d->cid));
+}
+
+std::optional<Pin> pin() { return model().pin; }
 
 std::optional<double> flat_pin() {
-    const double f = g_pin_f.load(std::memory_order_relaxed);
-    if (f <= 0.0 || !g_pin_all.load(std::memory_order_relaxed)) {
+    const auto& p = model().pin;
+    if (!p || p->f <= 0.0 || !p->all) {
         return std::nullopt;
     }
-    return f;
+    return p->f;
 }
 
 double price_clock() {
-    const double f = g_pin_f.load(std::memory_order_relaxed);
-    return f > 0.0 ? f : F_MAX;
+    const auto& p = model().pin;
+    return p && p->f > 0.0 ? p->f : F_MAX;
 }
 
 void use_contour(const Contour& c) {
+    const Model* d = def_model();
     std::lock_guard<std::mutex> lock(g_mu);
+    Contour n = d->contour;
     for (const auto& [k, v] : c) {
-        current()[k] = v;
-        g_gen.fetch_add(1);
+        n[k] = v;
     }
+    install_default(build(std::move(n), d->pin, new_contour_id()));
 }
 
 void reset_contour() {
+    const Model* d = def_model();
     std::lock_guard<std::mutex> lock(g_mu);
-    current() = tdp_p03t08();
-    g_gen.fetch_add(1);
+    install_default(build(tdp_p03t08(), d->pin, 0));
 }
 
 // CLK: a point within F_CENSOR of F_MIN sits on the firmware clamp (power >= TDP there), so the contour reaches F_MIN
@@ -178,8 +264,9 @@ double contour_clock(const std::string& dtype, const std::string& fid, double gc
 
 // CLK: a pinned clock replaces the contour (every die pinned) or caps it (the slowest die: some die not pinned)
 double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16) {
-    const double pf = g_pin_f.load(std::memory_order_relaxed);
-    if (pf > 0.0 && g_pin_all.load(std::memory_order_relaxed)) {
+    const auto& pn = model().pin;
+    const double pf = pn ? pn->f : 0.0;
+    if (pf > 0.0 && pn->all) {
         return pf;
     }
     const double f = contour_clock(dtype, fid, gcyc, dst16);
@@ -210,7 +297,7 @@ double contour_clock(const std::string& dtype, const std::string& fid, double gc
 }
 }  // namespace
 
-uint64_t contour_generation() { return g_gen.load(); }
+uint64_t contour_generation() { return model().gen; }  // CAL: the model in use (unique per model)
 
 const Curve& curve_cached(const std::string& dtype, const std::string& fid, bool dst16) {
     struct E {
@@ -413,6 +500,40 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
     // linear in d inside the table, the end segments extended outside it; floored at k = 0.5: PROVENANCE UNKNOWN (the
     // Python reference's floor; DUTY_K_IL's measured points down to d 0.44 stay above it, k >= 0.573)
     return std::max(0.5, a.second + (b.second - a.second) * (d - a.first) / (b.first - a.first));
+}
+
+bool cal2_roles() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        gen = g;
+        on = debug::get_or("CAL2", "0") == "1";
+    }
+    return on;
+}
+double k_dram_b() { return cal2_roles() ? K_DRAM_B : K_DRAM_B_CPS3; }
+double k_noc_b() { return cal2_roles() ? K_NOC_B : K_NOC_B_CPS3; }
+
+// CAL2 (DESIGN §2.72): in0_k by the activation's format: the role probe "in0:<fmt>" (CAL-1's fp32probe / calibrate
+// role) against its bf16 twin, r = 1 + E / G_fpu on the session's own contour, each over its twin's r (the twin program
+// reads 1.000-1.015 against calibrate.cpp's): QB2 291532 dies 0 / 2 (55 / 88 cores): bf4 0.811 0.812, bf8 0.933 0.931,
+// fp32 1.056-1.077 (6 points); Galaxy 291533 chip 0 (55 cores): bf4 0.782 0.799, bf8 0.914 0.916, fp32 1.008-1.058
+// (3 points). Means of the 4 / 4 / 9 points: 0.80, 0.924, 1.055; no dependence on the weight's fidelity (LoFi / HiFi2)
+// or the platform beyond the spread.
+double in0_k(double act_bpd) {
+    if (!cal2_roles()) {
+        return 1.0;
+    }
+    if (act_bpd >= 3.0) {
+        return 1.055;  // fp32
+    }
+    if (act_bpd >= 1.5) {
+        return 1.0;  // bf16: the contour kernel's
+    }
+    if (act_bpd >= 0.8) {
+        return 0.924;  // bf8
+    }
+    return 0.80;  // bf4
 }
 
 namespace {
@@ -641,9 +762,9 @@ void apply(const std::vector<Contour>& contours) {
     for (const auto& [k, v] : merge_min(contours)) {
         tdp[k] = v;
     }
+    const Model* d = def_model();
     std::lock_guard<std::mutex> lock(g_mu);
-    current() = tdp;
-    g_gen.fetch_add(1);
+    install_default(build(std::move(tdp), d->pin, new_contour_id()));
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::clk

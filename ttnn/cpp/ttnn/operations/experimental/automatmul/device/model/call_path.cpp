@@ -44,7 +44,7 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
 constexpr uint32_t L1_BUDGET5 = 1400 * 1024, L1_CB_BUDGET_2D = 1400 * 1024;
-constexpr double CH_GBPS = 63.4;  // _cost_bands.C.CH_GBPS
+constexpr double CH_GBPS = noc::CH_GBPS;  // FIT2 (DESIGN §2.48): one copy of the measured channel rate
 constexpr uint32_t ACT_AHEAD = 2;
 constexpr std::array<double, 6> ROOM_SPLITS{0.2, 0.25, 0.3, 0.35, 0.4, 0.5};
 }  // namespace
@@ -78,7 +78,7 @@ CallPlan plan_call(
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
     const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il &&
-                         !epi.tra && !w.subdev;  // (NAT-4: 1D / 2D only)
+                         !epi.tra && !epi.coff && !w.subdev;  // (NAT-4: 1D / 2D only)
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
@@ -95,10 +95,11 @@ CallPlan plan_call(
 L1sChoice l1s_choice(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th, bool in_l1,
     bool out_l1, bool in_sharded, bool out_sharded, bool force_2d, const std::optional<std::string>& force,
-    const std::map<std::string, uint32_t>& ov, bool gather_asked, uint32_t in_mh, uint32_t in_kw, uint64_t out_sg) {
+    const std::map<std::string, uint32_t>& ov, bool gather_asked, uint32_t in_mh, uint32_t in_kw, uint64_t out_sg, uint64_t in_sg) {
     L1sChoice out;
     Planner pl(w, epi, cb_room);
     pl.out_sg = out_sg;  // PRVB2
+    pl.in_sg = in_sg;    // R2D2
     std::optional<PlanC> p;
     // NAT: the 2D plan on the tensors as they are (an L1-sharded input through the tt in0 sender, a sharded output
     // through the writers' TensorAccessor); 32-row tiles only (2D's)
@@ -188,6 +189,10 @@ L1sChoice l1s_choice(
     }
     auto pv = pl.bands().estimate5(M, out.P, th, out.cs, out.ks, true, out_sharded);
     out.variant = pv ? pv->v : BandsVariant{false, "onerect", false, std::nullopt};
+    // R2D5 (DESIGN.md 2.66): a GATHER variant priced with its senders forced runs with them (s_force)
+    if (!out.s_force && out.variant.snd) {
+        out.s_force = out.variant.snd;
+    }
     return out;
 }
 

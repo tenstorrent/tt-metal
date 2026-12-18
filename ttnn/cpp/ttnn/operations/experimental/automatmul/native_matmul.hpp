@@ -49,6 +49,15 @@ inline uint32_t plan_rows(uint32_t M, uint32_t th) {
     return (M + th - 1) / th * th;
 }
 
+// GCL4 (C8): tt-metal's chunks: the output as n equal column chunks, each its own tensor, written by one 2D program
+// (every core's output block inside one chunk); outs receives them (the result is outs[0]). Refused (invalid_argument)
+// where that does not apply (no 2D plan, a preallocated / sharded output, tiny tiles, SwiGLU, ...): the caller then
+// slices.
+struct OutChunks {
+    uint32_t n = 1;
+    std::vector<Tensor> outs;
+};
+
 // y = act(a @ W). force: nullopt, "BANDS", "2D", "ROWS", "P<P>c<cs>k<ks>" (experiments)
 Tensor matmul(
     const Tensor& a,
@@ -62,10 +71,23 @@ Tensor matmul(
     const std::string& kernel_dir,
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,
-    bool transpose_a = false);  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: a's K columns from this one (read in place)
+    OutChunks* out_chunks = nullptr);  // GCL4 (C8)
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
 bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
+// GCL4: matmul() runs a bias its plan does not fuse (without it and without the activation that follows it) only
+// inside this scope, which a caller that adds both after the call opens (matmul_io, through last_bias_fused). Outside
+// it such a call is a TT_FATAL before anything runs, so a bias / activation is never dropped silently (the collectives'
+// split paths called matmul() directly and did: REL side finding 1). Every other caller goes through matmul_io.
+class BiasAfterScope {
+public:
+    BiasAfterScope();
+    ~BiasAfterScope();
+    BiasAfterScope(const BiasAfterScope&) = delete;
+    BiasAfterScope& operator=(const BiasAfterScope&) = delete;
+};
 // NAT-4: the last call recorded on a sub-device view, recorded on its weight too (last_info of the weight)
 void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
                 const ttnn::experimental::prim::automatmul::WeightLayout& to);
@@ -80,8 +102,8 @@ void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
 //      tiles); block-float in tiny tiles or with a bias: bf16, then typecast.
 //   memory_config / output: as matmul(); DRAM-sharded or L1 shard specs the writers do not address are converted from
 //      an interleaved result; a preallocated output of another dtype / placement / layout is filled by a copy.
-//   bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), else added after the
-//      call by ttnn::add with the activation after it (ROWS, SwiGLU, a full [M, N] bias).
+//   bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D, ROWS; NAT / NAT5), else added
+//      after the call by ttnn::add with the activation after it (SwiGLU, a full [M, N] bias).
 //   transpose_a: NAT-4: read in place (1D / 2D) for an interleaved [K, M] input in 32x32 tiles of one batch with an
 //      interleaved output; otherwise a's last two dims are transposed first (ttnn::transpose).
 //   sub_device_id: NAT-4: planned and run on that sub-device's worker rectangle (1D / 2D plans; a view of the weight
@@ -99,7 +121,8 @@ Tensor matmul_io(
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
     bool arg_tables = true,
-    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,
+    std::optional<uint32_t> in0_column_offset = std::nullopt);  // NAT5: read in place
 
 // records the conversions matmul_io ran on the weight's last call (last_info().io)
 void set_last_io(
@@ -118,6 +141,30 @@ Tensor mlp(
     const std::optional<std::string>& plan,
     const std::string& kernel_dir,
     bool arg_tables = true);
+
+// NWT R1 (DESIGN.md §2.43 R1): ttnn.sparse_matmul's semantics, native. b: [..., E, K, N] (layout: its batched wrap,
+// batch E). Modes as ttnn: b-sparse (a [..., M, K] batches x E experts, sparsity [..., E] per a batch), a-sparse
+// (a [..., E, M, K], sparsity over its batches), both (a [1, E, M, K], sparsity [E]), indexed (indices: one UINT16
+// stick of k expert ids; a one batch, or k batches with is_input_a_sparse). Output: the expanded shape as ttnn (the
+// inactive slots zero, written by the program itself), the indexed shape, or a caller's compact [1, nnz, M, N] (with
+// nnz). nnz: the active count when known (priced exactly; None: priced at every item). Throws std::invalid_argument
+// for what it does not take.
+Tensor sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::string& kernel_dir,
+    bool arg_tables = true,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,  // SPM: the sub-device's rectangle
+    const std::optional<Tensor>& bias = std::nullopt);                      // SPM: the indexed mode's per-group bias
 
 MatmulStats matmul_stats();
 

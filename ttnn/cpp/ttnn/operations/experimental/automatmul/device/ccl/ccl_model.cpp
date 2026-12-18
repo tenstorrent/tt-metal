@@ -442,7 +442,7 @@ LoopCosts LoopCosts::ag(uint32_t tpp, uint32_t tb) {
     if (tpp == 2) {
         return c;  // the stamped 2-tile loops (X8-3), unchanged
     }
-    // GCL3 (DESIGN.md 2.54): the loops at tpp tiles per packet: the stamped 2-tile loop times the ratio of the counted
+    // GCL3 (DESIGN.md 2.55): the loops at tpp tiles per packet: the stamped 2-tile loop times the ratio of the counted
     // typical-path instructions, on the same NoC with the same read commands per tile (a NoC1 reader issues ceil(tb /
     // 1 KiB) commands per tile under the fabric bit, amm_rd1.h; NoC0 one): ret_us[1] carries the NoC1 reader's difference
     const double cm = double((tb + 1023) / 1024) - 1.0;
@@ -461,7 +461,7 @@ bool gather_row4(uint32_t tpp, uint32_t kbw) {
 }
 
 double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4) {
-    // GCL3 (DESIGN.md 2.54): the reader's typical per-packet path, counted instructions at the stamped 2-tile loop's
+    // GCL3 (DESIGN.md 2.55): the reader's typical per-packet path, counted instructions at the stamped 2-tile loop's
     // cycles per instruction (XAG_RD_US over its 163, one read command per tile); a NoC1 reader under the fabric bit
     // issues ceil(tb / 1 KiB) commands per tile (amm_rd1.h)
     const double cm = rd_noc == 1 ? double((tb + 1023) / 1024) - 1.0 : 0.0;
@@ -707,7 +707,7 @@ AgPrice price_ag(
     a.grid = mm_grid(ring);
     a.out_l1 = out_l1;  // GCL2: an L1 interleaved output
     const auto p_best = plan_2d(w, epi, S, a);
-    // GCL3 (DESIGN.md 2.54): the matmul-cheapest plan may chunk M (or N); a later chunk's program starts only when the
+    // GCL3 (DESIGN.md 2.55): the matmul-cheapest plan may chunk M (or N); a later chunk's program starts only when the
     // first program (which carries the gather workers) ends, i.e. after the whole gather, so a gather-bound call pays
     // its later chunks after the gather. The one-chunk plan, where one exists, is priced too; the fused price takes the
     // cheaper of the two (the matmul-cheapest on a tie)
@@ -782,7 +782,7 @@ AgPrice price_ag(
             const LoopCosts lc = LoopCosts::ag(tpp_f, tb);
             const auto pl_w = choose_workers(*ring, *geo, {gx, gy}, ring->L, lc);
             tp = pl_w.t_pair;
-            // GCL3 (DESIGN.md 2.54): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
+            // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
             // included (gather_rd_us); the placement choice itself is unchanged
             tp = pmax(tp, gather_rd_us(tpp_f, tb, 1 - pl_w.noc, gather_row4(tpp_f, kbw)));
         }
@@ -825,7 +825,7 @@ AgPrice price_ag(
             }
             const double g = gn ? T0_US * sc + npk_f * tpe : (T0_US + npk_f * tp) * sc;
             const double tot = pmax(t0 + stall, g) + (t_red - t0);
-            // GCL3 (DESIGN.md 2.54): the TDP contour's clock at the matmul's busy core-cycles over the whole fused span
+            // GCL3 (DESIGN.md 2.55): the TDP contour's clock at the matmul's busy core-cycles over the whole fused span
             // (a gather-bound call's matmul cores wait at their gates: the call's average activity, not the matmul's)
             return std::make_pair(tot, CallSt<FDet>{busy, tot, FDet{t_red, g, stall}});
         };

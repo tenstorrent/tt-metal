@@ -38,6 +38,9 @@ enum class WeightDtype : uint8_t { BF16, BF8, BF4, FP32 };  // NAT-4: FP32 (4096
 enum class Fidelity : uint8_t { LoFi, HiFi2, HiFi4 };
 
 struct CallCache;  // native_matmul.cpp
+namespace clk {
+class ModelSlot;  // device/model/clock.hpp
+}  // namespace clk
 
 struct WeightLayout {
     uint32_t K = 0, N = 0, Kt = 0, Nt = 0;
@@ -75,6 +78,14 @@ struct WeightLayout {
     uint32_t batch = 1;
     // NAT-14: a batched weight DRAM HEIGHT_SHARDED with whole batches per bank: bpb batches in each bank (0: interleaved)
     uint32_t bpb = 0;
+    // NAT6 (F15 / F16): a DRAM-sharded weight read tile by tile (il) whose pages are not interleaved (an ND shard spec,
+    // HEIGHT / BLOCK_SHARDED, a WIDTH_SHARDED layout other than tt-metal's 8 in-order banks, [N, K]): read through its
+    // TensorAccessor only (no K-strip read: AMM_IN1_TRB8 assumes interleaved pages); priced as interleaved (DESIGN §4)
+    bool dsh = false;
+    // NAT8 (NAT6-2, DESIGN §2.73): the weight's tile width: 32, or 16 for a weight in 32x16 tiles (ttnn.Tile((32, 16)),
+    // as tt-metal's matmul takes it): Nt = N / 16 pages of 32x16 tiles (tb their bytes, DRAM-aligned), read tile by
+    // tile (il) by the 1D / 2D programs only; the output comes out in [th, 16] tiles (tt-metal's get_output_tile)
+    uint32_t tw = 32;
     // NAT-4: a weight in L1 (interleaved or sharded; il, read tile by tile through its TensorAccessor): the number of
     // L1 banks its interleaved pages rotate over (the planner prices their serving instead of the DRAM channels);
     // 0: in DRAM
@@ -127,6 +138,9 @@ struct WeightLayout {
     mutable uint64_t cached_hash_ = 0;
     // the C++ call path's per-weight state (planned call signatures, the last call): native_matmul.cpp; not content
     mutable std::shared_ptr<CallCache> call_cache;
+    // CAL (DESIGN §2.57): the clock model of the device the weight is on (die_contour.cpp model_slot, set with the
+    // geometry: probe_geometry); its plans are priced under it. Null: an offline layout (the default model). Not content
+    std::shared_ptr<clk::ModelSlot> clock;
 };
 
 // NWT R2: hw::mm_pair_cycles' `fast` argument for this weight: transposed in1 tiles run matmul_block (no row loop),
@@ -146,6 +160,14 @@ struct ActKey {
 // outputs packed by the kernels; DESIGN.md §2.24).
 enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
 
+// GCL4 (C8): the most output chunks one call writes (Epilogue::ochunk), and the io index of chunk 1 (chunk c >= 1 at
+// kIoChunk1 + c - 1; chunk 0 is the output, io 2). The io indices after the chunks start at kIoAfterChunks (GCL5's
+// fused addcmul a / b go there)
+inline constexpr uint32_t kMaxOutChunks = 8;
+inline constexpr uint32_t kIoChunk1 = 5;
+inline constexpr uint32_t kIoAfterChunks = kIoChunk1 + kMaxOutChunks - 1;
+inline constexpr uint32_t io_of_chunk(uint32_t c) { return c == 0 ? 2u : kIoChunk1 + c - 1; }
+
 struct Epilogue {
     std::optional<ActKey> act;
     Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
@@ -156,6 +178,12 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
+    // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
+    uint32_t koff = 0, ktf = 0;
+    // GCL4 (C8): the output is written as equal column chunks of ochunk tiles, each its own tensor (tt-metal's
+    // chunks): chunk c of a 2D program at io_of_chunk(c); 0: one output
+    uint32_t ochunk = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 
@@ -170,6 +198,8 @@ struct CallIo {
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
     uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
     std::vector<uint32_t> bias_accessor_ct;
+    uint32_t sp_addr = 0;                                   // NWT R1: the sparsity mask / index row (io index 4)
+    std::vector<uint32_t> sp_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live

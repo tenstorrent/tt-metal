@@ -227,12 +227,15 @@ def test_io_row_major_input(device, M, mc, idt):
 
 @pytest.mark.parametrize("tile, M, status", [((32, 32), 32, "native"), ((16, 32), 16, "native"), ((8, 32), 8, "native"),
                                              ((16, 32), 32, "native"), ((16, 32), 64, "native"),
-                                             ((16, 32), 128, "native"), ((16, 32), 512, "converted"),
-                                             ((8, 32), 128, "refused"),
+                                             ((16, 32), 128, "native"), ((16, 32), 512, "refused"),
+                                             ((8, 32), 64, "native"), ((8, 32), 128, "native"),
+                                             ((8, 32), 256, "refused"),
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
-    """8-row tiles are native at M <= 32, 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile plans, one band). 16x32
-    tiles above are converted to 32x32 through row-major (to_layout x 2). 8x32 above M = 32 and tile widths other than 32 are refused: ttnn's device untilize
+    """8-row tiles are native up to 128 rows (TINY, DESIGN 2.71), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
+    plans, one band). 16x32 tiles above are refused (NAT11 hotfix 2: their retile to 32x32 through row-major, to_layout x 2, returned
+    wrong data, SUPPORT_MATRIX defect T-3). 8x32 above 128 rows
+    and tile widths other than 32 are refused: ttnn's device untilize
     returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
     its contents; fp_model/io/dbg_tiles.py)."""
     w_t, w = weight(device, K0, N0)
@@ -317,8 +320,8 @@ def test_io_k_padded(device, K, N, wmc):
 @pytest.mark.parametrize("M", [32, 256])
 def test_io_bias(device, bshape, activation, M):
     """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER / 2D /
-    1D (added to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a ROWS plan, adds it
-    after the call (ttnn::add, the activation as its post-op)."""
+    1D / ROWS (NAT5) (added to the fp32 result in the kernels, before the activation); a full [M, N] bias adds it after
+    the call (ttnn::add, the activation as its post-op)."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0))
     torch.manual_seed(5)
@@ -328,7 +331,7 @@ def test_io_bias(device, bshape, activation, M):
     y = amm.linear(a, w, bias=b, activation=activation)
     f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
     ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
-    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D")
+    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D", "ROWS")
     assert any(s.startswith("bias:") for s in w.last_info["io"]) == (not fused), (w.last_info["mode"], w.last_info["io"])
     if bshape != "1x1xMxN" and M == 32:
         assert fused, w.last_info  # decode: BANDS, the fused bias
@@ -676,7 +679,8 @@ def test_io_weight_kinds(device, kind):
         dt = ttnn.float32
     t = ttnn.from_torch(w_t, dtype=dt, layout=layout, device=device, memory_config=mc)
     a, a_q = act(device, (1, 1, 32, K))
-    in_place = kind in ("dram_i_n256", "dram_ws", "dram_i_n1100", "l1_i", "fp32")  # (NAT-4: L1 and fp32 weights)
+    # (NAT-4: L1 and fp32 weights; NAT6: a DRAM HEIGHT_SHARDED weight, tile by tile through its accessor)
+    in_place = kind in ("dram_i_n256", "dram_ws", "dram_i_n1100", "l1_i", "fp32", "dram_hs")
     if in_place:
         y = amm.linear(a, t)
         p = pcc(ttnn.to_torch(y).float(), a_q @ w_t)
@@ -741,6 +745,21 @@ def test_io_bfp_tiny_tiles_refused(device, dt):
     a, _ = act(device, (1, 1, 8, K0), dtype=dt, tile=(8, 32))
     with pytest.raises(ValueError, match="8x32 tiles is not supported"):
         amm.matmul(a, w)
+
+
+@pytest.mark.parametrize("odt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("M", [8, 32])
+def test_io_tiny_typecast_out_refused(device, odt, M):
+    """NAT11: a block-float output from 8x32-tile input would be converted from bf16 by ttnn::typecast, which writes one
+    32x32 page per input tile into its ceil(M / 32)-row output buffer (4x for 8x32): refused before the matmul runs, and
+    the next buffer (a sentinel) is unchanged"""
+    w_t, w = weight(device, K0, N0)
+    a, _ = act(device, (1, 1, M, K0), tile=(8, 32))
+    s_t = torch.full((1, 1, 32, 32 * 256), 7.0)
+    s = ttnn.from_torch(s_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with pytest.raises(ValueError, match="writes past its output buffer"):
+        amm.matmul(a, w, dtype=odt)
+    assert torch.equal(ttnn.to_torch(s).float(), s_t)
 
 
 @pytest.mark.parametrize("dt", ["bf8", "bf4"])
@@ -1196,3 +1215,49 @@ def test_io_mesh(mesh_device):
     p = pcc(got, ref)
     assert p >= 0.997
     log_cell("mesh:1x4 bf8 batched+bias+bf8 out", w, p)
+
+
+@pytest.mark.parametrize("rect, K, N, pcn", [((2, 2, 9, 7), 2048, 2048, 8), ((2, 2, 9, 7), 2048, 1024, 4),
+                                             ((0, 0, 7, 5), 2048, 1024, 8), ((1, 1, 10, 8), 2048, 2048, 2)])
+@pytest.mark.parametrize("M", [32, 128])
+def test_io_sub_device_rows(device, monkeypatch, rect, K, N, pcn, M):
+    """HANG1 (DESIGN.md §4 FIT2-5): the 1D rows placement on a sub-device. Each bank's slices go to its die row taken
+    in the view (- the origin row), clamped into it, banks sharing a clamped row sharing its cores (one slice per core).
+    exabox 290810 hung on [2,2]-[9,7] with two banks' slices on the same cores (31 in0 credits awaited from 23 cores);
+    [2,2]-[9,7] pcn 8 puts banks 0 and 2 in view row 5 (the shared-row path)."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", str(pcn))
+    w_t, w = weight(device, K, N)
+    a, a_q = act(device, (1, 1, M, K))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(*rect)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        y = amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert li.get("mode") == "1D" and str(li.get("place")) == "rows" and int(li.get("pcn")) == pcn, li
+        check(f"sub_device_rows:{rect}:{K}x{N}:pcn{pcn}:M{M}", w, y, a_q.reshape(M, K) @ w_t, shape=[1, 1, M, N])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)
+
+
+def test_io_sub_device_rows_refused(device, monkeypatch):
+    """HANG1: 290810's forced plan (sub86o prep, [2,2]-[9,7], 1D rows pcn 2) has no rows layout once a core holds one
+    slice (banks 0 / 2 share view row 5's 4 west cores with 8 slices): the forced 1D plan is refused, the unforced
+    call plans something else."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", "2")
+    w_t, w = weight(device, 2048, 2048)
+    a, a_q = act(device, (1, 1, 32, 2048))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(2, 2, 9, 7)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        with pytest.raises(Exception):
+            amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert not (li.get("mode") == "1D" and str(li.get("place")) == "rows"), li
+        check("sub_device_rows_refused", w, y, a_q.reshape(32, 2048) @ w_t, shape=[1, 1, 32, 2048])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)

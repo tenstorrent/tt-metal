@@ -93,8 +93,11 @@ uint64_t WeightLayout::content_hash() const {
                        uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
                        uint64_t(gx), uint64_t(gy), uint64_t(dst_fp32), uint64_t(il), uint64_t(trb), uint64_t(batch),
                        uint64_t(bpb), uint64_t(l1_banks), uint64_t(l1_shr), uint64_t(l1_shc), uint64_t(ox), uint64_t(oy),
-                       uint64_t(subdev), uint64_t(ttr), uint64_t(l1_bps)}) {
+                       uint64_t(subdev), uint64_t(ttr), uint64_t(l1_bps), uint64_t(dsh)}) {
         combine(h, v);
+    }
+    if (tw != 32) {  // NAT8: a 32x16-tile weight (32: the hash as before)
+        combine(h, 0x7716000000000000ULL | tw);
     }
     for (const auto& [x, y] : l1_shard_cores) {  // NWT-3: the in-place batched program runs on the shard cores
         combine(h, (uint64_t(x) << 32) | y);
@@ -238,6 +241,14 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                            uint64_t(k.bl1)}) {
             combine(h, v);
         }
+        if (k.sparse.has_value()) {  // NWT R1
+            const auto& sp = *k.sparse;
+            for (uint64_t v : {uint64_t(0x5BA25E), uint64_t(sp.T), uint64_t(sp.E), uint64_t(sp.D0), uint64_t(sp.pages),
+                               uint64_t(sp.page_bytes), uint64_t(sp.k), uint64_t(sp.a_sparse), uint64_t(sp.zero_fill),
+                               uint64_t(sp.cap), uint64_t(sp.res), uint64_t(sp.in1_slots), uint64_t(sp.mc)}) {
+                combine(h, v);
+            }
+        }
         if (k.natw) {  // R2D: only when set, so every other program's hash stays as it was
             combine(h, 0x6e617477ULL);
         }
@@ -247,10 +258,18 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                        uint64_t(L.epi.tra)}) {
         combine(h, v);
     }
+    if (L.epi.ochunk) {  // GCL4 (C8): only when set (every other program's hash stays as it was)
+        combine(h, 0xC8C8ULL + L.epi.ochunk);
+        combine(h, uint64_t(t.outs.size()));
+    }
     // FAB (DESIGN.md 2.41 item 4): a program built without the fabric bit is never reused with it (and back); off adds
     // nothing, so the default key is unchanged
     if (L.fabric) {
         combine(h, 0xFAB1ULL);
+    }
+    // NAT5: in0_column_offset's window (none adds nothing: the default key is unchanged)
+    if (L.epi.ktf) {
+        combine(h, (uint64_t(L.epi.koff) << 32) | L.epi.ktf);
     }
     if (L.epi.act.has_value()) {
         combine(h, std::hash<std::string>{}(L.epi.act->op));
@@ -275,6 +294,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
     if (t.bias.has_value()) {  // NAT: the bias accessor's compile-time args depend on its spec
         combine(h, ttsl::hash::hash_objects_with_default_seed(t.bias->logical_shape(), t.bias->dtype(),
                                                                t.bias->tensor_spec().tile(), t.bias->memory_config()));
+    }
+    if (t.sparsity.has_value()) {  // NWT R1: the mask / index accessor's compile-time args depend on its spec
+        combine(h, ttsl::hash::hash_objects_with_default_seed(t.sparsity->logical_shape(), t.sparsity->dtype(),
+                                                               t.sparsity->memory_config()));
     }
     // the debug hooks (IN0_PFWAIT, 1D_ILNOC1, ...) change the built program (defines, kernels) but not the launch: a
     // forced call must not hit the unforced call's cached program (job 272221: _debug.force(IN0_PFWAIT) in one process
@@ -314,9 +337,11 @@ Tensor automatmul_native_launch(
     const ttnn::experimental::prim::automatmul::NativeLaunch& launch,
     const std::optional<Tensor>& w2,
     const std::optional<Tensor>& hidden,
-    const std::optional<Tensor>& bias) {
+    const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& sparsity,
+    const std::vector<Tensor>& outs) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden, bias};
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, outs};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,

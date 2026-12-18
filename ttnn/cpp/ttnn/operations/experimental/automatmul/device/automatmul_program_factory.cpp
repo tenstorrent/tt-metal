@@ -39,12 +39,26 @@ namespace ttnn::experimental::prim::automatmul {
 
 namespace {
 
-// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]
+// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]; GCL4 (C8): output chunks 1.. at
+// io_of_chunk(1).. (the slots up to kIoAfterChunks; the io indices after the chunks start there)
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
+    if (!t.outs.empty()) {
+        TT_FATAL(!t.w2.has_value() && t.outs.size() < kMaxOutChunks, "automatmul: {} output chunks", t.outs.size() + 1);
+        std::vector<uint32_t> v{ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
+                                t.sparsity.has_value() ? ad(*t.sparsity) : 0u};
+        v.resize(kIoAfterChunks, 0u);
+        for (size_t c = 0; c < t.outs.size(); ++c) {
+            v[io_of_chunk(uint32_t(c + 1))] = ad(t.outs[c]);
+        }
+        return v;
+    }
     if (t.w2.has_value()) {
         TT_FATAL(t.hidden.has_value(), "automatmul: a fused MLP launch needs its hidden tensor");
         return {ad(t.a), ad(t.w), ad(*t.w2), ad(*t.hidden), ad(output)};
+    }
+    if (t.sparsity.has_value()) {  // NWT R1: io 4 (io 3 the bias slot, 0 without one)
+        return {ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u, ad(*t.sparsity)};
     }
     if (t.bias.has_value()) {  // NAT: io 3
         return {ad(t.a), ad(t.w), ad(output), ad(*t.bias)};
@@ -170,6 +184,10 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     if (tensor_args.bias.has_value()) {
         io.bias_addr = addr[3];
         io.bias_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.bias->buffer()).get_compile_time_args();
+    }
+    if (tensor_args.sparsity.has_value()) {  // NWT R1
+        io.sp_addr = addr[4];
+        io.sp_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.sparsity->buffer()).get_compile_time_args();
     }
     // as ttnn.TensorAccessorArgs(tensor) does (the device buffer, not the mesh buffer): the same compile-time args as
     // the Python builders'

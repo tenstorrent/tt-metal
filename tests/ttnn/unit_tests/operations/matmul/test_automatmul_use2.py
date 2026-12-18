@@ -248,3 +248,34 @@ def test_use2_errors_are_value_errors(device):
     a, _ = act(device, 32, K=K0 - 64)
     with pytest.raises(ValueError, match="does not match"):
         amm.matmul(a, w)
+
+
+def test_use2_all_exports_collectives():
+    """REL (no device): the tt-metal-signature collectives are public names (__all__), so `import *` gets them."""
+    for name in ("all_gather_minimal_matmul_async", "all_gather_matmul_async",
+                 "minimal_matmul_strided_reduce_scatter_async", "matmul_reduce_scatter_async"):
+        assert name in amm.__all__, name
+        assert callable(getattr(amm, name)), name
+    for name in amm.__all__:
+        assert hasattr(amm, name), name
+
+
+@pytest.mark.parametrize("val, want", [(None, False), ("", False), ("0", False), ("false", False), ("False", False),
+                                       ("NO", False), ("off", False), ("1", True), ("true", True), ("TRUE", True),
+                                       ("yes", True), ("On", True), (" 1 ", True)])
+def test_use2_fallback_env_bool(monkeypatch, val, want):
+    """REL (no device): AMM_FALLBACK is parsed as a boolean (it used to turn the fallback on for "false")."""
+    if val is None:
+        monkeypatch.delenv("AMM_FALLBACK", raising=False)
+    else:
+        monkeypatch.setenv("AMM_FALLBACK", val)
+    assert amm._fallback_on(None) is want
+    assert amm._fallback_on(True) is True and amm._fallback_on(False) is False
+
+
+@pytest.mark.parametrize("val", ["2", "maybe", "enable", "-1"])
+def test_use2_fallback_env_bad_value(monkeypatch, val):
+    """REL (no device): any other AMM_FALLBACK value raises ValueError naming the variable."""
+    monkeypatch.setenv("AMM_FALLBACK", val)
+    with pytest.raises(ValueError, match="AMM_FALLBACK"):
+        amm._fallback_on(None)

@@ -117,7 +117,7 @@ void kernel_main() {
                 riscv_wait(rd_delay);  // slack probe (runtime arg 3): RISC cycles added per packet
             }
 #if defined(XAG_TPP) && XAG_TPP == 1
-            // GCL3 (DESIGN.md 2.54): a float32 x, one 4 KiB tile per packet: a plain write, every CH-th and each
+            // GCL3 (DESIGN.md 2.55): a float32 x, one 4 KiB tile per packet: a plain write, every CH-th and each
             // segment's last fused with the arrival increment (NocUnicastAtomicIncFused: one write + the increment);
             // the destination page in word LC_DST (the sender patches the write address at offset 0 of both headers)
             {
@@ -153,14 +153,14 @@ void kernel_main() {
                 }
             }
 #elif defined(XAG_TPP)
-            // GCL3 (DESIGN.md 2.54): TPP tiles per packet, a plain TPP-chunk scatter; the increment (when due) is the
+            // GCL3 (DESIGN.md 2.55): TPP tiles per packet, a plain TPP-chunk scatter; the increment (when due) is the
             // sender's separate packet (slot word LC_INC). Destination pages in words LC_DST.., local-copy pages in 0..
             {
                 static_assert(TPP == 4, "XAG_TPP is the 4-tile packet");
                 volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
 #ifdef XAG_ROW4
                 static_assert(W % TPP == 0 && !RS, "XAG_ROW4: whole packets per K-block row");
-                // GCL3 (DESIGN.md 2.54): W % 4 == 0 (host), so a packet's 4 tiles are columns c..c+3 of one row of one K
+                // GCL3 (DESIGN.md 2.55): W % 4 == 0 (host), so a packet's 4 tiles are columns c..c+3 of one row of one K
                 // block: consecutive pages in X and in G (every Cur page form is linear in c). The first page's bank and
                 // row offset are computed once; tile t is bank b0 + t (mod 8), the next bank row past bank 7
                 {

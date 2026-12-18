@@ -248,6 +248,7 @@ static std::vector<int> probe_phys_x(
 }
 
 void probe_geometry(distributed::MeshDevice* device, prim::WeightLayout& w) {
+    w.clock = model_slot(device);  // CAL (DESIGN §2.57): the device's clock model (its plans are priced under it)
     const auto g = device->compute_with_storage_grid_size();
     w.gx = g.x;
     w.gy = g.y;
@@ -320,15 +321,44 @@ std::pair<Tensor, LayoutPtr> prepare_swiglu_weight(
     return {W, w};
 }
 
-LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
+// NAT6: tt-metal's DRAM-sharded weight layout the strip programs read in place: WIDTH_SHARDED over the 8 banks in
+// order, shard [K, Wb 32] covering N, whose strips take at most two widths (bands_program.cpp)
+bool dram_strips_layout(const MemoryConfig& mc, uint32_t K, uint32_t N, uint32_t Np) {
+    if (mc.memory_layout() != TensorMemoryLayout::WIDTH_SHARDED || !mc.shard_spec().has_value()) {
+        return false;
+    }
+    const auto& ss = *mc.shard_spec();
+    const auto bb = ss.grid.bounding_box();
+    const uint32_t shard_w = ss.shape[1];
+    if (!(ss.grid.num_cores() == NB && ss.orientation == ShardOrientation::ROW_MAJOR && bb.start_coord.x == 0 &&
+          bb.start_coord.y == 0 && bb.end_coord.x == NB - 1 && bb.end_coord.y == 0 && shard_w % 32 == 0 &&
+          ss.shape[0] == K && shard_w * NB >= Np)) {
+        return false;
+    }
+    prim::WeightLayout probe;
+    probe.Nt = (N + 31) / 32;
+    sharded_strips(probe, shard_w / 32);
+    std::set<uint32_t> widths;
+    for (const auto& st : probe.strips) {
+        if (st.w) {
+            widths.insert(st.w);
+        }
+    }
+    return widths.size() <= 2;
+}
+
+LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool sparse) {
     auto w = std::make_shared<prim::WeightLayout>();
     const auto mc = t.memory_config();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     // NAT-4: a weight in L1 (interleaved or sharded, as tt-metal's matmul takes it) is read in place tile by tile
     const bool in_l1 = mc.buffer_type() == BufferType::L1;
     const auto tl = t.tensor_spec().tile();
-    if (t.layout() != Layout::TILE || tl.get_height() != 32 || tl.get_width() != 32) {  // FIX-6
-        refuse("weight must be bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE layout with 32x32 tiles");
+    // NAT8 (NAT6-2, DESIGN §2.73): 32x16 tiles (ttnn.Tile((32, 16))) as tt-metal's matmul takes them (exabox 291640:
+    // PCC 0.99997, output in [32, 16] tiles)
+    const bool t16 = t.layout() == Layout::TILE && tl.get_height() == 32 && tl.get_width() == 16;
+    if (t.layout() != Layout::TILE || tl.get_height() != 32 || (tl.get_width() != 32 && !t16)) {  // FIX-6
+        refuse("weight must be bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE layout with 32x32 or 32x16 tiles");
     }
     // NWT R2: 32x32 tiles stored transposed (transpose_tile=True) are read as stored and transposed in the unpacker, as
     // tt-metal's 2D / 1D / reuse / DRAM-sharded programs read them (IN1_TRANSPOSE_TILE). The tile constructor sets both
@@ -342,17 +372,67 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
     for (size_t i = 0; i + 2 < ls.rank(); ++i) {
         batch *= ls[i];
     }
+    if (t16) {
+        // NAT8 (DESIGN §2.73): a weight in 32x16 tiles is Nt = N / 16 pages of 32x16 tiles, read tile by tile through
+        // its TensorAccessor (il; any DRAM layout, L1 interleaved / WIDTH / BLOCK_SHARDED, as the 32x32 il weights) by the
+        // 1D / 2D programs, whose in1 / output / partials CBs carry 32x16 tiles (matmul_block: the LLK's in1 32x16 MOP, 8
+        // MVMULs per tile pair); the output is in [th, 16] tiles, as tt-metal's get_output_tile. Not taken (DESIGN
+        // §2.73): transposed tiles and transpose_b (the BH LLK has no transposed in1 32x16 MOP: llk_math_matmul.h
+        // asserts "Transpose with input 1 dimensions 32x16 not supported"), batched weights and sparse_matmul's experts
+        // (the batched / sparse programs' 32x32 tiles)
+        if (w->ttr || transposed) {
+            refuse("a weight in 32x16 tiles is read in place untransposed only (no transpose_b, no transposed tiles: "
+                   "Blackhole's matmul has no transposed 32x16 in1 tile)");
+        }
+        if (batch > 1 || sparse) {
+            refuse("a batched weight (or sparse_matmul's experts) in 32x16 tiles is not supported; use 32x32 tiles");
+        }
+        if (in_l1 && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
+            refuse("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 interleaved, WIDTH or "
+                   "BLOCK_SHARDED");
+        }
+        new_device(t.device());
+        const auto& ps16 = t.padded_shape();
+        if (ps16[-2] % 32 || ps16[-1] % 16) {
+            refuse("a weight in 32x16 tiles needs whole tiles");
+        }
+        w->K = ps16[-2];
+        w->N = ls[-1];
+        w->Kt = w->K / 32;
+        w->wdtype = wdt(t.dtype());
+        w->fidelity = fid;
+        w->tw = 16;
+        w->tb = prim::hw::tile_bytes(w->wdtype, 16);
+        w->Nt = ps16[-1] / 16;
+        w->il = true;
+        w->out_perm = 0;
+        w->dsh = !in_l1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED;
+        if (in_l1) {
+            w->l1_banks = mc.memory_layout() == TensorMemoryLayout::INTERLEAVED
+                              ? t.device()->allocator()->get_num_banks(BufferType::L1)
+                              : (mc.shard_spec().has_value() ? mc.shard_spec()->grid.num_cores() : 1u);
+            if (mc.memory_layout() != TensorMemoryLayout::INTERLEAVED && mc.shard_spec().has_value()) {
+                w->l1_shr = (mc.shard_spec()->shape[0] + 31) / 32;  // the shard's tile rows / columns (bank map)
+                w->l1_shc = (mc.shard_spec()->shape[1] + 15) / 16;
+            }
+        }
+        probe_geometry(t.device(), *w);
+        return w;
+    }
     // NAT round 3 / NWT R3: a batched weight is read in place (the batched mode, tile by tile through its
     // TensorAccessor) when DRAM interleaved / HEIGHT_SHARDED by batch, or (NWT R3: runtime operands such as attention's
     // or a GDN recurrence's state, tt-metal's reuse config) L1 interleaved / HEIGHT or BLOCK_SHARDED with whole
     // batches per shard (shard width N, shard height a multiple of K: matmul_device_operation.cpp:2205-2236)
     // NWT-3 / PV (DESIGN 2.43): batched weights in L1, interleaved or sharded by batch (P V's V, HEIGHT / BLOCK_SHARDED),
     // run natively (PV lifted the batch-sharded refusal: the NoCs swapped, P V 0.97x tt-metal's reuse program)
+    // NAT6 (F15 / F16): a batched DRAM weight in any other sharded layout (WIDTH_SHARDED, ND, HEIGHT_SHARDED without
+    // whole batches per bank) is read the same way, tile by tile through its TensorAccessor (the batched mode's reader;
+    // the accessor addresses any distribution), as tt-metal's 2D / reuse programs read it
     if (batch > 1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
-        mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED &&
-        !(in_l1 && mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED)) {
+        mc.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED && !(!in_l1 && !sparse) &&
+        !(in_l1 && (sparse || mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED))) {
         refuse("a batched weight [..., B, K, N] is read in place when interleaved (DRAM or L1), DRAM HEIGHT_SHARDED by "
-               "batch, or L1 HEIGHT / BLOCK_SHARDED with whole batches per shard");
+               "batch (or any DRAM-sharded layout), or L1 HEIGHT / BLOCK_SHARDED with whole batches per shard");
     }
     new_device(t.device());  // (_raw_weight: the die's contour on first sight)
     const auto& ps = t.padded_shape();
@@ -381,16 +461,23 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
                            ps[-2] % 32 == 0 && ps[-1] % 32 == 0);
         }
     }
-    if (batch == 1 && (in_l1 || fp32_tiles)) {
+    // NAT6 (F15 / F16): a single DRAM-sharded weight the strip programs do not read in place (an ND shard spec, HEIGHT
+    // or BLOCK_SHARDED, WIDTH_SHARDED other than tt-metal's 8 in-order banks, a partial last shard leaving three strip
+    // widths, an [N, K] weight under transpose_b) is read tile by tile through its TensorAccessor by 1D / 2D, as
+    // tt-metal's 2D program reads an ND-sharded B (no conversion; was refused). WeightLayout::dsh: its pages are not
+    // interleaved (no K-strip read, AMM_IN1_TRB8)
+    const bool dram_tiles = !in_l1 && batch == 1 && !fp32_tiles && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED &&
+                            (transposed || !dram_strips_layout(mc, K, w->N, Np));
+    if (batch == 1 && (in_l1 || fp32_tiles || dram_tiles)) {
         // NAT-4: an L1 weight (interleaved or sharded) and a float32 weight are read tile by tile through the weight's
         // TensorAccessor (1D / 2D; [N, K] with transpose_b as the DRAM-interleaved one), as tt-metal's 1D / 2D read
         // them. An interleaved L1 weight's pages rotate over the L1 banks (their serving is priced, l1_banks).
         if (ps[-2] % 32 || ps[-1] % 32) {
             refuse("a weight read tile by tile needs whole tiles");
         }
-        if (transposed && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
-            refuse("transpose_b reads an interleaved [N, K] weight in place; convert this sharded one with "
-                   "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");
+        if (transposed && in_l1 && mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+            refuse("transpose_b reads an interleaved or DRAM-sharded [N, K] weight in place; convert this L1-sharded "
+                   "one with ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");
         }
         if (in_l1 && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
             // tt-metal refuses an L1 height-sharded weight in every program config on Blackhole (NAT-4 sweep,
@@ -403,6 +490,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
         w->il = true;
         w->trb = transposed;
         w->out_perm = 0;
+        w->dsh = dram_tiles;  // NAT6
         if (in_l1) {
             w->l1_banks = mc.memory_layout() == TensorMemoryLayout::INTERLEAVED
                               ? t.device()->allocator()->get_num_banks(BufferType::L1)
@@ -431,6 +519,30 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             if (mc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
                 w->l1_banks = t.device()->allocator()->get_num_banks(BufferType::L1);
                 w->l1_il = true;
+            } else if (sparse) {
+                // SPM2: sparse_matmul's experts L1-sharded in any layout: read tile by tile through the accessor (the
+                // in1 reader-writer, as tt-metal's); its shard cores serve the tiles (plan_sparse: the busiest one)
+                if (transposed || (!mc.shard_spec().has_value() && !mc.nd_shard_spec().has_value())) {
+                    refuse("sparse_matmul's L1-sharded experts need a shard spec (and no transpose_b)");
+                }
+                if (mc.shard_spec().has_value()) {
+                    const auto& ss = *mc.shard_spec();
+                    w->l1_banks = ss.grid.num_cores();
+                    w->l1_shr = (ss.shape[0] + 31) / 32;
+                    w->l1_shc = (ss.shape[1] + 31) / 32;
+                } else {
+                    // SPM4 (F20): an ND shard spec only (no 2D equivalent, e.g. [1, 2, K / 2, N]): the accessor reads it
+                    // tile by tile as any sharded layout; for the price (plan_sparse's busiest shard core) the shard's
+                    // tile rows of one expert (its K extent, or its experts' whole K rows when it spans K) and columns
+                    const auto& nd = *mc.nd_shard_spec();
+                    const auto& sd = nd.shard_shape;
+                    const uint32_t sr = sd.rank();
+                    const uint32_t d_n = sd[-1], d_k = sr >= 2 ? sd[-2] : 1u, d_e = sr >= 3 ? sd[-3] : 1u;
+                    const uint32_t Kt = (ps[-2] + 31) / 32;
+                    w->l1_banks = nd.grid.num_cores();
+                    w->l1_shr = d_k >= ps[-2] ? d_e * Kt : (d_k + 31) / 32;
+                    w->l1_shc = (d_n + 31) / 32;
+                }
             } else {
                 const auto& ss = *mc.shard_spec();
                 if (transposed || ss.shape[1] < Np || ss.shape[0] % K) {
@@ -462,12 +574,11 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed) {
             }
             return w;
         }
-        if (mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
-            const uint32_t sh = mc.shard_spec().has_value() ? mc.shard_spec()->shape[0] : 0;
-            if (sh == 0 || sh % K) {
-                refuse("a batched weight DRAM HEIGHT_SHARDED needs whole batches per bank (shard height a multiple of K)");
-            }
-            w->bpb = sh / K;  // NAT-14: batches per bank
+        if (mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED && mc.shard_spec().has_value() &&
+            mc.shard_spec()->shape[0] % K == 0 && mc.shard_spec()->shape[1] >= Np) {
+            w->bpb = mc.shard_spec()->shape[0] / K;  // NAT-14: batches per bank
+        } else if (mc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+            w->dsh = true;  // NAT6: any other DRAM-sharded layout, through the accessor (priced as interleaved: §4)
         }
         w->out_perm = 0;
         probe_geometry(t.device(), *w);

@@ -127,6 +127,17 @@ BandsProgram build_bands_program(
     TT_FATAL(layp.has_value(), "automatmul BANDS: no layout");
     const Layout& lay = *layp;
     const uint32_t th = sh.th, m_r = sh.m_r, kb = sh.kb, NB = sh.NB, D = sh.D, Da = sh.Da, act_tb = sh.act_tb;
+    // TINY (DESIGN.md 2.71): the program reads the input's own pages: its tile height is the input's, or the 16-row
+    // half view of a 32-row input (interleaved only, half_defines below). Anything else reads the pages wrong.
+    TT_FATAL(
+        th == io.in_tile_h || (th == 16 && io.in_tile_h == 32 && !gather),
+        "automatmul BANDS: a {}-row program on {}-row input tiles (P{}c{}k{}, M={})",
+        th,
+        io.in_tile_h,
+        P,
+        cs,
+        ks,
+        M);
     const uint32_t wmax = sh.wmax;
 
     std::set<Core> uni;
@@ -182,8 +193,9 @@ BandsProgram build_bands_program(
     const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     pd.cbs.push_back(cb(((sh.spill || epi.bias) ? m_r * wmax : 1) * ptb, everyone, cb_part, pfmt, ptb, th));
     if (epi.bias) {
-        TT_FATAL(th == 32 && !pair, "automatmul BANDS: a fused bias needs 32-row tiles and no SwiGLU");
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        TT_FATAL(!pair, "automatmul BANDS: a fused bias needs no SwiGLU");
+        // NAT: the bias's dtype; NAT6 (R9b): in the input's th x 32 tiles (th < 32: tiny-tile input, as tt-metal's bias)
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, th);
         pd.cbs.push_back(cb(wmax * btb, everyone, cb_bias, hw::dt_format(epi.bdt), btb, th));
     }
     pd.cbs.push_back(cb(in1_tiles * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
@@ -508,7 +520,10 @@ BandsProgram build_bands_program(
         a_ct.insert(a_ct.end(), itab.begin(), itab.end());
         a_ct.insert(a_ct.end(), otab.begin(), otab.end());
     } else {
-        a_ct = {cb_in0, cb_out, w.Kt, out_Nt, Da, SEM_AV0, SEM_AC, act_skip, no_out, in_dram, w.kt8, w.kr};
+        // NAT5 in0_column_offset: Kt_in (compile arg 2) is the wider activation's width, AMM_IN_KOFF the window's start
+        TT_FATAL(!epi.ktf || (w.kt8 == 0 && th == 32 && !io.in_sharded),
+                 "automatmul BANDS: in0_column_offset needs natural K order, 32-row tiles, an interleaved input");
+        a_ct = {cb_in0, cb_out, epi.ktf ? epi.ktf : w.Kt, out_Nt, Da, SEM_AV0, SEM_AC, act_skip, no_out, in_dram, w.kt8, w.kr};
         a_ct.insert(a_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
         a_ct.insert(a_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
         a_ct.insert(a_ct.end(), {cb_part, cb_recv, SEM_AV0 + S_MAX});
@@ -532,6 +547,9 @@ BandsProgram build_bands_program(
     }
     if (epi.bias) {
         ak.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
+    if (epi.ktf && !gather) {
+        ak.defines.emplace_back("AMM_IN_KOFF", std::to_string(epi.koff));  // NAT5
     }
     if (otb != otb_raw) {
         ak.defines.emplace_back("AMM_OUT_DSTRIDE", std::to_string(otb));

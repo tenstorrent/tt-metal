@@ -510,7 +510,7 @@ void check_m_chunks(const std::vector<cost2d::Chunk>& chunks, uint32_t Nbt, uint
 AgPlan plan_fused_ag(
     const WeightLayout& w, const cost::CostEpi& epi, uint32_t kbw, uint32_t S, const RingGeo& ring,
     const cost::Geometry& geo, bool out_l1, uint32_t ilv) {
-    // GCL3 (DESIGN.md 2.54): the plan price_ag prices the fused path with (the matmul-cheapest 2D plan or the one-chunk
+    // GCL3 (DESIGN.md 2.55): the plan price_ag prices the fused path with (the matmul-cheapest 2D plan or the one-chunk
     // plan, the cheaper fused price); its split part is not needed here
     const auto pr = price_ag(
         w, epi, w.Kt / ring.n, kbw, ilv, S, [](uint32_t) -> cost::PlanC { throw std::runtime_error("fused plan only"); },

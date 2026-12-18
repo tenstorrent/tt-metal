@@ -39,6 +39,7 @@
 #include "ttnn/operations/ccl/all_gather/all_gather.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/data_movement/slice/slice.hpp"  // GCL4 (C8): the chunks route
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/reduce_scatter_minimal_async.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
@@ -453,6 +454,18 @@ Tensor x_dram(const Tensor& x) { return x_is_dram(x) ? x : ttnn::to_memory_confi
 // GCL: any 2D mesh; the collective's axis and its groups (ring_of): the group size n of the weight's split
 // the debug hook CCL_LINE=1 at prep: the weight's groups run the line schedule even where the fabric closes the ring
 bool line_hook() { return prim::debug::get("CCL_LINE") == std::optional<std::string>("1"); }
+// GCL4: the split paths' matmul forced to a plan (CCL_MM_PLAN=ROWS|2D|BANDS|...; the bias / activation test of every
+// plan kind, A / B only)
+std::optional<std::string> split_mm_plan() { return prim::debug::get("CCL_MM_PLAN"); }
+// GCL4: a conversion the collective ran around its programs, appended to the weight's last_info()["io"] (after the
+// split matmul's own entries; REL side finding 3)
+void add_io(const prim::WeightLayout& L, const std::string& e) {
+    auto ci = last_info(L);
+    std::vector<std::string> io = ci ? ci->io : std::vector<std::string>{};
+    io.push_back(e);
+    set_last_io(L, io);
+}
+
 MeshRing& mesh_check(MeshDevice* mesh, std::optional<uint32_t> axis) {
     return ring_of(mesh, axis_of(mesh, axis), line_hook());
 }
@@ -478,9 +491,11 @@ std::string key_of(const std::string& kind, uint32_t S, const std::optional<std:
 // programs, as _ccl's key (..., _debug.key()))
 std::string call_key(const std::string& kind, uint32_t S, const std::optional<std::string>& act,
                      const std::optional<std::string>& path, const Tensor& x) {
-    // CLK (DESIGN §2.47): + the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ)
+    // CLK (DESIGN §2.47): + the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ); CAL: + the mesh's
+    // contour id (the caller's clk::ModelScope)
     const auto pin = prim::clk::pin();
-    const std::string pk = pin ? ":clk" + std::to_string(pin->f) + (pin->all ? "a" : "m") : "";
+    const std::string pk = (pin ? ":clk" + std::to_string(pin->f) + (pin->all ? "a" : "m") : "") + ":c" +
+                           std::to_string(prim::clk::model().cid);
     return key_of(kind, S, act) + ":" + path.value_or("") + ":" + x_sig(x) + ":" + prim::debug::key() + pk;
 }
 
@@ -736,6 +751,8 @@ CollectiveWeightPtr prepare_rs_weight(
 // ------------------------------------------------------------------------------------------------ prices
 std::vector<std::pair<std::string, double>> ccl_prices(
     CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     if (ring_of(w.mesh, w.axis, w.force_line).geo.L == 0) {  // GCL2: a 2D fabric config: tt-metal's collectives
         return {{"split", 0.0}};
@@ -913,6 +930,9 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
         }
     }
     auto base = wrap_weight(t, fid, false);
+    if (base->tw != 32) {  // NAT8 (DESIGN §2.73): the fused collectives' programs take 32x32 weight tiles
+        throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
+    }
     if (base->batch > 1 || base->l1_banks || base->trb) {
         throw std::invalid_argument("automatmul: an all-gather weight is a DRAM [K, N'] matrix per die");
     }
@@ -949,6 +969,9 @@ CollectiveWeightPtr wrap_rs_weight(const Tensor& t, prim::Fidelity fid, std::opt
     }
     auto& ring = mesh_check(mesh, axis);
     auto lay = wrap_weight(t, fid, false);
+    if (lay->tw != 32) {  // NAT8 (DESIGN §2.73)
+        throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
+    }
     if (lay->batch > 1 || lay->l1_banks || lay->trb) {
         throw std::invalid_argument("automatmul: a reduce-scatter weight is a DRAM [K_r, N] matrix per die");
     }
@@ -985,6 +1008,8 @@ Tensor all_gather_matmul(
                                     std::to_string(w.Ktl * 32));
     }
     MeshDevice* mesh = live_mesh(w, x);
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
     auto& ring = ring_of(mesh, w.axis, w.force_line);
@@ -996,6 +1021,12 @@ Tensor all_gather_matmul(
         throw std::invalid_argument("automatmul: SwiGLU needs a paired weight (swiglu=True at prep / wrap)");
     }
     const uint32_t outN = pair ? L.N / 2 : L.N;
+    const uint32_t nch = std::max<uint32_t>(1, o.chunks);  // GCL4 (C8)
+    if (nch > 1 && (o.chunk_outs == nullptr || o.output || outN % (32 * nch) || nch > prim::kMaxOutChunks)) {
+        throw std::invalid_argument("automatmul: chunks=" + std::to_string(nch) + " must split N' = " +
+                                    std::to_string(outN) + " into tile-aligned parts (at most " +
+                                    std::to_string(prim::kMaxOutChunks) + ", no persistent output)");
+    }
     if (o.bias) {
         if (pair) {
             throw std::invalid_argument("automatmul: a bias with the SwiGLU epilogue is not served (the 2D program "
@@ -1004,7 +1035,7 @@ Tensor all_gather_matmul(
         check_bias(*o.bias, L.N);
     }
     // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
-    // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.54): a float32 x is gathered by automatmul's gather
+    // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55): a float32 x is gathered by automatmul's gather
     // in 1-tile packets (fused or split, priced); only under the multicast debug hook (CCL_MC, 2-tile packets) does it
     // keep GCL2's tt-metal all_gather
     const bool x32 = ring.geo.L == 0 || (idt == prim::Dt::FP32 && ccl::mc_ok(ring.geo));
@@ -1075,9 +1106,25 @@ Tensor all_gather_matmul(
         }
     } free_xd{xd, !x_is_dram(x)};
     const auto user_out = out_view(o, S, outN, odt_t);
+    // GCL4 (C8): output chunks the program did not write itself: one ttnn.slice each (recorded in last_info io)
+    auto slice_chunks = [&](Tensor y) -> Tensor {
+        const uint32_t nc = outN / nch;
+        o.chunk_outs->clear();
+        const auto mc = place.convert_to.value_or(y.memory_config());
+        for (uint32_t c = 0; c < nch; ++c) {
+            const ttsl::SmallVector<uint32_t> b{0, 0, 0, c * nc}, e{1, 1, S, (c + 1) * nc}, st{1, 1, 1, 1};
+            o.chunk_outs->push_back(unfold(ttnn::slice(y, b, e, st, mc), f));
+        }
+        y.deallocate(true);
+        add_io(L, "ag out: " + std::to_string(nch) + " chunks by ttnn.slice (the program wrote one output)");
+        return o.chunk_outs->front();
+    };
     auto finish = [&](Tensor y) -> Tensor {  // a non-interleaved memory_config: converted; then the caller's shape
         if (o.output) {
             return *o.output;
+        }
+        if (nch > 1) {
+            return slice_chunks(y);
         }
         if (place.convert_to) {
             Tensor z = ttnn::to_memory_config(y, *place.convert_to);
@@ -1143,20 +1190,55 @@ Tensor all_gather_matmul(
         }
         run(ent->launches[0], xd, xd, G);
     }
-    Tensor y = matmul(G, W, w.layout, activation, odt, o.memory_config, user_out, std::nullopt, kernel_dir, true, o.bias);
+    // GCL4: through matmul_io, as amm.matmul: a bias the picked plan cannot fuse (and the activation after it) is added
+    // after the call, and the output placement / dtype go through the same io routes (was matmul(): dropped both)
+    // GCL4 hotfix (2026-12-18): the 2D program's chunk writes returned wrong data on QB2 (291947: chunk 0 PCC 0.28-0.76,
+    // its bench process killed twice): off until fixed; chunked calls slice the one output (as before C8). Debug hook
+    // CCL_OCHUNK=1 runs the native chunk writes (diagnosis only)
+    if (nch > 1 && !place.convert_to && !pair && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1")) {
+        // GCL4 (C8): the chunks written by the 2D program itself (each core's block into its chunk tensors)
+        OutChunks oc;
+        oc.n = nch;
+        try {
+            const auto mc = o.memory_config;
+            Tensor y0 = matmul(G, W, w.layout, activation, odt, mc, std::nullopt, split_mm_plan(), kernel_dir, true,
+                               o.bias, false, std::nullopt, &oc);
+            (void)y0;
+            if (own_g) {
+                G.deallocate(true);
+            }
+            o.chunk_outs->clear();
+            for (auto& t : oc.outs) {
+                o.chunk_outs->push_back(unfold(t, f));
+            }
+            return o.chunk_outs->front();
+        } catch (const std::invalid_argument&) {  // no 2D plan for the chunks (nothing ran): the route below
+        }
+    }
+    Tensor y = matmul_io(G, W, w.layout, activation, odt_t, o.memory_config, user_out, o.bias, false, split_mm_plan(),
+                         kernel_dir, true);
     if (own_g) {
         G.deallocate(true);
     }
     if (o.output) {
         return *o.output;
     }
+    if (nch > 1) {
+        return slice_chunks(y);
+    }
     return unfold(y, f);
 }
 
 // ------------------------------------------------------------------------------------------------ matmul_reduce_scatter
 namespace {
+// tt-metal's reduce-scatter of p [1, 1, S, N] over the weight's group. GCL4: out_mc is the output's placement, sharded
+// included (C6: tt-metal's RS writes L1 / DRAM sharded outputs itself), and a persistent output `out` is written in
+// place (C7: reduce_scatter_minimal_async's persistent output buffers: the intermediate the op would allocate itself,
+// then the caller's output). The output dtype is p's (C5: the partials in the output's dtype, as tt-metal's fused RS
+// ops: the matmul's dtype is the reduce-scatter's).
 Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t axis, bool ring,
-                         const tt::tt_metal::MemoryConfig& out_mc = tt::tt_metal::MemoryConfig{}) {
+                         const tt::tt_metal::MemoryConfig& out_mc = tt::tt_metal::MemoryConfig{},
+                         const std::optional<Tensor>& out = std::nullopt) {
     auto& st = g_rs_sems[mesh->id()];
     if (st.rs.empty()) {  // two sets, alternating per call (tt_transformers' TT_CCL); made on the first call
         const auto g = mesh->compute_with_storage_grid_size();
@@ -1173,9 +1255,41 @@ Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t
     const uint32_t i = st.i;
     st.i ^= 1;
     const tt::tt_metal::MemoryConfig dram{};
-    return ttnn::experimental::reduce_scatter_minimal_async(
-        p, std::nullopt, 3, st.rs[i], st.bar[i], std::max<uint32_t>(L, 1), out_mc, dram, ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear,
-        std::nullopt, axis, 10, 8, 8);
+    const auto topo = ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear;
+    std::optional<std::vector<Tensor>> bufs;
+    std::vector<Tensor> own;  // the intermediates allocated here for a persistent output (the op's own otherwise)
+    if (out) {
+        // the intermediate(s) the op would allocate itself: the contiguous ring staging pair, else the input-shaped tiled
+        // one (doubled on a line)
+        if (ring) {
+            try {
+                own = ttnn::experimental::reduce_scatter_minimal_async_create_intermediate_buffer(p, 3, topo, axis);
+            } catch (const std::exception&) {  // (the op uses the tiled layout here: below)
+                own.clear();
+            }
+        }
+        if (own.empty()) {
+            auto sh = p.padded_shape();
+            if (!ring) {
+                sh[0] *= 2;
+            }
+            own.push_back(ttnn::create_device_tensor(
+                tt::tt_metal::TensorSpec(sh, tt::tt_metal::TensorLayout(p.dtype(), p.tensor_spec().page_config(), dram)),
+                mesh));
+        }
+        std::vector<Tensor> v{own[0], *out};
+        if (own.size() > 1) {
+            v.push_back(own[1]);
+        }
+        bufs = v;
+    }
+    Tensor y = ttnn::experimental::reduce_scatter_minimal_async(p, bufs, 3, st.rs[i], st.bar[i], std::max<uint32_t>(L, 1),
+                                                                out ? out->memory_config() : out_mc, dram, topo,
+                                                                std::nullopt, axis, 10, 8, 8);
+    for (auto& t : own) {
+        t.deallocate(true);
+    }
+    return out ? *out : y;
 }
 }  // namespace
 
@@ -1190,6 +1304,8 @@ Tensor matmul_reduce_scatter(
     const Tensor& x = f.x;
     const uint32_t S = f.M;
     MeshDevice* mesh = live_mesh(w, x);
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const Tensor& W = weight_of(w, o);
     const auto& L = *w.layout;
     if (f.K != L.K) {
@@ -1211,26 +1327,34 @@ Tensor matmul_reduce_scatter(
         throw std::invalid_argument("automatmul matmul_reduce_scatter: the " + *path_in +
                                     " path serves bf16 x and output, DRAM interleaved, a prepared weight and no bias");
     }
-    const std::optional<std::string> path = plain ? path_in : std::optional<std::string>("split");
-    if (!plain) {  // split: partials in bf16 (fp32 for an fp32 output), tt-metal's RS, then the output's dtype
-        const prim::Dt pdt = odt_t == DataType::FLOAT32 ? prim::Dt::FP32 : prim::Dt::BF16;
-        Tensor p = matmul(x, W, w.layout, std::nullopt, pdt, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true,
-                          o.bias);
-        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
-        p.deallocate(true);
-        if (y.dtype() != odt_t) {
-            Tensor z = ttnn::typecast(y, odt_t);  // bf8_b / bf4_b outputs: converted (one ttnn op)
-            y.deallocate(true);
-            y = z;
-        }
-        if (place.convert_to) {
+    // GCL4 (C1): a priced call with x not in DRAM interleaved takes the split path, whose matmul reads L1 / sharded x
+    // as it is (the fused programs read DRAM pages and copy x there first, FIX-1; a forced fused path still does)
+    const std::optional<std::string> path =
+        plain && (path_in || x_is_dram(x)) ? path_in : std::optional<std::string>("split");
+    if (!plain || (!path_in && !x_is_dram(x))) {
+        // split: automatmul's matmul (through matmul_io), then tt-metal's RS. GCL4: the partials in the output's dtype
+        // (C5: bf8_b / bf4_b reduced as tt-metal's fused RS ops reduce them, no typecast after), the output written in
+        // its placement (C6) and into the persistent output (C7) by the RS itself
+        Tensor p = matmul_io(x, W, w.layout, std::nullopt, odt_t, std::nullopt, std::nullopt, o.bias, false,
+                             split_mm_plan(), kernel_dir, true);
+        const auto out_mc = place.convert_to.value_or(place.mc);
+        Tensor y;
+        try {
+            y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, out_mc, user_out);
+        } catch (const std::exception&) {
+            if (!place.convert_to || user_out) {
+                throw;
+            }
+            // a sharded placement tt-metal's RS refuses (its validation runs before anything): DRAM, then converted
+            y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
             Tensor z = ttnn::to_memory_config(y, *place.convert_to);
             y.deallocate(true);
             y = z;
+            add_io(L, "rs out: interleaved -> " + mc_sig(*place.convert_to) +
+                          " (to_memory_config; tt-metal's reduce-scatter does not write this placement)");
         }
+        p.deallocate(true);
         if (user_out) {
-            ttnn::copy(y, *user_out);
-            y.deallocate(true);
             return *o.output;
         }
         return unfold(y, f);
@@ -1272,12 +1396,12 @@ Tensor matmul_reduce_scatter(
         w.calls[key] = ent;
     }
     if (ent->program == "split") {
-        Tensor p = matmul(x, w.W, w.layout, std::nullopt, prim::Dt::BF16, std::nullopt, std::nullopt, std::nullopt, kernel_dir, true);
-        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring);
+        Tensor p = matmul_io(x, w.W, w.layout, std::nullopt, DataType::BFLOAT16, std::nullopt, std::nullopt, std::nullopt,
+                             false, split_mm_plan(), kernel_dir, true);
+        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, tt::tt_metal::MemoryConfig{},
+                                     user_out);  // GCL4 (C7): a persistent output written in place
         p.deallocate(true);
         if (user_out) {
-            ttnn::copy(y, *user_out);
-            y.deallocate(true);
             return *o.output;
         }
         return unfold(y, f);
@@ -1352,15 +1476,21 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
     o.output = output;
     const auto place = out_place(o);
     const auto user_out = out_view(o, f.M, f.K / ring.n, p_in.dtype());
-    Tensor y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
-    if (place.convert_to) {
+    // GCL4: the placement (C6) and the persistent output (C7) written by the RS itself
+    Tensor y;
+    try {
+        y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.convert_to.value_or(place.mc),
+                              user_out);
+    } catch (const std::exception&) {
+        if (!place.convert_to || user_out) {
+            throw;
+        }
+        y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
         Tensor z = ttnn::to_memory_config(y, *place.convert_to);
         y.deallocate(true);
         y = z;
     }
     if (user_out) {
-        ttnn::copy(y, *user_out);
-        y.deallocate(true);
         return *output;
     }
     return unfold(y, f);
@@ -1368,6 +1498,8 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
 
 // ------------------------------------------------------------------------------------------------ introspection
 std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
+    // CAL (DESIGN §2.57): priced under the weight's mesh's clock model
+    const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     if (ring.geo.L == 0) {  // GCL2: a 2D fabric config

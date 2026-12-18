@@ -10,8 +10,8 @@
 // - Geometry: each logical core's NoC position (WeightLayout::phys_x: the column model, the same on every die, DESIGN
 //   §2.53 HRV2; else inferred from the east anchor) and the dimension-order routes on the 17 x 12 torus (§1.3, §1.9).
 // - build: the program as program5 builds it (readers, members, activation groups, rings; DESIGN §2.3).
-// - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, MC_RR_SPLIT_K,
-//   MC_CONFLICT_K; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).
+// - Multicast resources and conflict sets (mc_resources / mc_sets: route / tree crossings, soft crossings priced by Sim::soft_kf;
+//   serial conflicts at factor 1, FIT2b; DESIGN §2.3, §2.18 N7) and mc_hops (MC_WRONG_H).
 // - channel_rates: per bank, the channel rate (CH_GBPS capped at 64 B x f) shared over the weight responses' routes by
 //   the measured merge rule R (noc::rule_r; DESIGN §2.33 IBW-1 round 10, §2.36 step 3, §2.39 b1), times the
 //   request-size efficiency (REQ_A / REQ_B), the door floor T_RESP_MIN when a bank has more than N_VC_RESP readers
@@ -44,12 +44,46 @@
 #include <numeric>
 #include <stdexcept>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "clock.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
+// R2D5 (DESIGN.md 2.66): debug hook BANDS_GPROG (_debug.py): "1" prices a GATHER plan as program_gather /
+// l1s_astream.cpp run it: (a) the activation multicast over the band's own rectangles in one group,
+// each multicast in turn (bands_program.cpp: "one group per band over the band's own rectangles (no aside / onerect
+// regrouping)"), not the act variant's regrouping (onerect's bounding box / aside's per-rectangle groups); (b) one read
+// per contiguous run of a shard row (read_run: IN_MODE 2, KT8 = 0), not one per tile; (c) the single-sender variant at
+// P >= 3 (plan_bands variants(): BandsVariant::snd = 1, s_force). Default off (held): it fixes P = 1 GATHER (measured
+// within -8 .. +4 % against -20 .. -25 % before) but exposes P = 2's own under-price (-6 .. -14 %), so its moves go to P 2
+// where that is measured slower (DESIGN.md 2.66). Read once per debug::set generation, per thread.
+bool gather_prog_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("BANDS_GPROG", "") == "1";
+        gen = g;
+    }
+    return on;
+}
+
 namespace {
+
+// R2D3 (DESIGN.md 2.62): debug hook BANDS_GSND (_debug.py): "1" prices a BANDS plan over an L1-sharded input as the
+// GATHER program runs it (BuildArgs::gather_in: its sender rule, one sender per band at P <= 2 with 32-row tiles, and
+// that lone sender's chunk landing serial with its multicast); default off: priced as the interleaved L1 input (four
+// senders), held until its moves (GATHER variants on L1-sharded decode calls) are measured. Read once per
+// debug::set generation, per thread.
+bool gather_snd_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("BANDS_GSND", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 
 constexpr double INF = std::numeric_limits<double>::infinity();
 
@@ -425,7 +459,14 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     const double strip_b = double(uint64_t(wmax) * sh.Kt * w.tb);
     const double ratio = strip_b / double(uint64_t(sh.NB) * sh.m_r * sh.kb * sh.act_tb);
     uint32_t acap = ratio < 0.6 ? (sh.th < 32 ? 131072 : 65536) : (ratio <= 1.5 ? 65536 : 32768);
-    const bool l1_par = a.in_l1 && a.P <= 2 && sh.NB >= 8;
+    // R2D3 (DESIGN.md 2.62): the GATHER program (a.gather_in) splits the chunks over four senders only for bank-major
+    // strips over a long K (bands_program.cpp program_gather's l1_par; w.kt8 > 0 never holds while K is read in natural
+    // order, DESIGN §2.7), else one sender per band at P <= 2 with 32-row tiles; the interleaved L1 input (astream_out)
+    // splits at P <= 2, NB >= 8 (program5)
+    const bool gth = a.gather_in && gather_snd_enabled();  // R2D3: BANDS_GSND
+    const bool l1_par = gth ? (a.in_l1 && a.P <= 2 && sh.NB >= 8 && sh.Da >= sh.NB && w.kt8 > 0 &&
+                                       uint64_t(sh.Kt) * sh.m_r >= 64)
+                                    : (a.in_l1 && a.P <= 2 && sh.NB >= 8);
     if (l1_par) {
         acap = std::min(acap, std::max<uint32_t>(1, sh.NB / 4) * sh.m_r * sh.kb * sh.act_tb);
     }
@@ -438,7 +479,11 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
             return std::make_pair(x.second, x.first) < std::make_pair(y.second, y.first);
         });
         std::vector<std::pair<std::vector<Core>, std::vector<bands::Rect>>> groups{{band_members, br.rects}};
-        if (br.rects.size() > 1 && a.act == "aside") {
+        // R2D5 (DESIGN.md 2.66): the GATHER program keeps the band's own rectangles (one group, each rectangle
+        // multicast in turn); aside / onerect regroup only the interleaved programs
+        const bool g_rects = a.gather_in && gather_prog_enabled();
+        if (g_rects) {
+        } else if (br.rects.size() > 1 && a.act == "aside") {
             groups.clear();
             for (const auto& r : br.rects) {
                 std::set<Core> rc(r.cores.begin(), r.cores.end());
@@ -478,7 +523,13 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
             ag.band = bi;
             ag.members = members;
             ag.rects = rects;
-            ag.S = bands::act_senders(a.P, sh.th, sh.Da >= sh.NB, l1_par, pl.nchunk, members.size());
+            // (R2D3: GATHER's sender cap, program_gather's gather_senders: four with l1_par or tiny tiles over a
+            // sharded input, else act_senders' rule)
+            ag.S = bands::act_senders(a.P, sh.th, sh.Da >= sh.NB, gth ? (l1_par || sh.th < 32) : l1_par,
+                                      pl.nchunk, members.size());
+            if (a.gather_in && a.s_force) {  // R2D5 (DESIGN.md 2.66): program_gather's s_force caps the sender count
+                ag.S = std::min(ag.S, a.s_force);
+            }
             std::vector<std::vector<Core>> sides;
             size_t longest = 0;
             for (const auto& r : rects) {
@@ -510,6 +561,9 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     pl.P = a.P;
     pl.cs = a.cs;
     pl.in_l1 = a.in_l1;
+    pl.gather_in = a.in_l1 && a.gather_in && gather_snd_enabled();  // R2D3: BANDS_GSND
+    pl.s_forced = a.in_l1 && a.gather_in && a.s_force > 0;          // R2D5
+    pl.g_ikw = (a.in_l1 && a.gather_in && gather_prog_enabled()) ? a.in_kw : 0;  // R2D5 (b)
     pl.out_l1 = a.out_l1;
     if (a.out_l1) {
         pl.out_geo = epi.out_geo;  // ISR-5 (_cost_bands.build out_geo)
@@ -627,6 +681,8 @@ McRes mc_resources(const Geometry& die, const Plan& pl, const std::vector<AGroup
                 if (keys[j].first != keys[i].first) {
                     out.soft.insert(keys[i]);
                     out.soft.insert(keys[j]);
+                    out.soft_x[keys[i].first].insert(keys[j].first);
+                    out.soft_x[keys[j].first].insert(keys[i].first);
                 }
                 continue;
             }
@@ -698,9 +754,12 @@ MSet mc_sets(const McRes& r) {
         }
         out.hp[k] = std::vector<int>(hp.begin(), hp.end());
         if (grp.size() > 1) {
-            out.rk[k] = {id, r.xc.contains(k) ? 1.0 : C::MC_CONFLICT_K};
+            // FIT2b (DESIGN.md 2.48): conflicting linked streams run serially (MEAS_dm s10.5: one holds its path
+            // reservation for its whole stream while the other waits), factor 1; MC_CONFLICT_K 1.04 (the residue over the
+            // serial sum, no mechanism) removed
+            out.rk[k] = {id, 1.0};
         } else {
-            out.rk[k] = {id, r.soft.contains(k) ? C::MC_RR_SPLIT_K : 1.0};
+            out.rk[k] = {id, 1.0};  // (soft crossings: the Sim's soft_kf, FIT2b)
         }
     }
     return out;
@@ -916,26 +975,13 @@ double phase_finish(const Phases& ph, double t0, double nbytes) {
 
 }  // namespace detail_api
 
-double xch_cycles(double nbytes, bool loaded) {
-    if (!loaded) {
-        return C::XCH_FIX + C::XCH_PER_2K * nbytes / 2048 + C::XCH_SEM;
-    }
-    const auto& pts = C::XCH_WORST;
-    double k;
-    if (nbytes <= pts[0].first) {
-        k = pts[0].second;
-    } else {
-        k = pts.back().second;
-        for (size_t i = 0; i + 1 < pts.size(); ++i) {
-            const auto [b0, k0] = pts[i];
-            const auto [b1, k1] = pts[i + 1];
-            if (nbytes <= b1) {
-                k = k0 + (k1 - k0) * (nbytes - b0) / (b1 - b0);
-                break;
-            }
-        }
-    }
-    return (C::XCH_FIX + C::XCH_PER_2K * nbytes / 2048) * k + C::XCH_SEM;
+double xch_cycles(double nbytes, double hops, double share_bclk) {
+    // idle: XCH_FIX + XCH_PER_2K per 2 KB (MEAS_dm s9C, 8 pairs on NoC0, nothing else running); under the weight readers'
+    // load its data moves at the exchange flow's share of its busiest link where that is below the idle rate (replaces
+    // XCH_WORST, s9C's slowest-core / idle load factors 1.52-2.30); then the semaphore increment (replaces XCH_SEM 220,
+    // an estimate): one atomic's issue, its one-way trip and its service at the target, as xchg_cycles' sig
+    const double data = std::max(C::XCH_PER_2K * nbytes / 2048, nbytes / share_bclk);
+    return C::XCH_FIX + data + noc::C_ATOM_ISS + noc::lat_oneway(hops) + noc::ATOM_TGT;
 }
 
 double xchg_cycles(
@@ -1243,7 +1289,9 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
     }
     std::array<double, 8> ch_b;
     ch_b.fill(ch);
-    const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::REQ_A_CYC;  // ISR: REQ_A_RD is the NoC0 measurement
+    // FIT2b (DESIGN.md 2.48): NoC1 at the door's per-read floor beyond a 16 KB packet's bytes (req_a_rd1), in place of
+    // REQ_A_CYC 5
+    const double ra = pl.noc_w == 0 ? C::REQ_A_RD : C::req_a_rd1(double(C::PKT), C::CH_GBPS_NOC1 / f);
     const double eff16 = (C::PKT / C::REQ_B) / (ra + C::PKT / C::REQ_B);
     std::array<double, 8> mm{};
     if (!pl.readers.empty()) {  // CH_NOC: _noc.portfair over the weight responses' routes and the channels

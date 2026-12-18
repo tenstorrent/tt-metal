@@ -51,6 +51,7 @@
 #include "device/model/plan_json.hpp"
 #include "die_contour.hpp"
 #include "device/l1s/l1s_geometry.hpp"
+#include "die_contour.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 
@@ -68,9 +69,12 @@ struct Entry {
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT); a fused bias and its dtype (NAT);
 // the L1-sharded output's geometry (ISR-5))
-// (+ NAT-4: transpose_a; + CLK: the pinned clock in GHz, 0 when none, and whether every die is pinned)
+// (+ NAT-4: transpose_a; + CLK: the pinned clock in GHz, 0 when none, and whether every die is pinned; + CAL: the
+// device's contour id, clk::Model::cid)
 using Key = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, bool, bool, std::string, uint8_t, std::string, std::string,
-                       uint8_t, bool, uint8_t, std::string, bool, bool, double, bool>;  // (FAB: the fabric bit; CLK: the pin)
+                       uint8_t, bool, uint8_t, std::string, bool, bool, double, bool, uint64_t, uint64_t>;  // (FAB: the
+                                                                     // fabric bit; CLK: the pin; CAL: the contour id;
+                                                                     // NAT5: in0 window koff << 32 | ktf)
 struct Last {
     std::shared_ptr<const Entry> e;
     uint32_t M = 0, th = 32;
@@ -341,9 +345,22 @@ Entry plan_entry(
                 in_kw = w.Kt;
             }
         }
+        // R2D2 (DESIGN §2.56, R2D-1): the input's shard grid for the tt in0 senders' routed shard reads
+        // (cost2d::in0_l1_link_cycles); a grid not anchored at (0, 0): none
+        uint64_t in_sg = 0;
+        if (in_sh && th == 32 && a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1 &&
+            a.memory_config().shard_spec().has_value()) {
+            const auto& ss = *a.memory_config().shard_spec();
+            const auto bb = ss.grid.bounding_box();
+            if (bb.start_coord.x == 0 && bb.start_coord.y == 0) {
+                in_sg = prim::cost2d::out_sg_pack(ss.shape[0] / 32, ss.shape[1] / 32, uint32_t(bb.end_coord.x + 1),
+                                                  ss.orientation == tt::tt_metal::ShardOrientation::COL_MAJOR);
+            }
+        }
         e.l1s_choice = cost::l1s_choice(w, epi, e.cb_room, M, th, in_l1, out_l1, in_sh, out_sh,
                                         !ov && force && *force == "2D", ov ? std::nullopt : force,
-                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value(), in_mh, in_kw, out_sg);
+                                        ov.value_or(std::map<std::string, uint32_t>{}), ov.has_value(), in_mh, in_kw, out_sg,
+                                        in_sg);
     } else {
         e.call = cost::plan_call(w, epi, e.cb_room, M, th, force_of(force), in_l1, out_l1);
     }
@@ -381,31 +398,40 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
     return chunks;
 }
 
-// NAT: the plans that add a bias in their kernels: BANDS, GATHER, 2D and 1D (an in-place interleaved weight's permuted
-// columns read their bias tiles through the same permutation); not with SwiGLU. ROWS / the conversion route add it
-// after
+// NAT: the plans that add a bias in their kernels: BANDS, GATHER, 2D, 1D and ROWS (NAT5) (an in-place interleaved
+// weight's permuted columns read their bias tiles through the same permutation); not with SwiGLU. NAT6 (R9e): the L1S
+// conversion route passes the bias (and the activation after it) to its interleaved call, whose plan fuses it (every
+// interleaved family does); that call records whether it did (l1s_route below)
 bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) {
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
         return false;  // SwiGLU: no fused bias (matmul_io adds it after)
     }
+    // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
+    // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse
+    if (prim::debug::get_or("BIAS_NOFUSE", "") == "1") {
+        return false;
+    }
     if (e.l1s) {
-        return e.l1s_choice.gather || e.l1s_choice.native2d;
+        return true;  // GATHER / native 2D fuse it; the conversion route's interleaved call does (NAT6)
     }
     const auto& m = e.call.plan.mode;
-    return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d);
+    return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d) || m == "ROWS";  // NAT5: ROWS too
 }
 
 Tensor launch(
     const Entry& e, const Tensor& a, const Tensor& w, const std::shared_ptr<const prim::WeightLayout>& layout,
     const std::optional<std::string>& activation_in, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
-    const std::optional<std::string>& force, const std::optional<Tensor>& bias_in, bool tra = false) {
+    const std::optional<std::string>& force, const std::optional<Tensor>& bias_in, bool tra = false, uint32_t koff = 0,
+    uint32_t ktf = 0) {
     const auto bt = omc.buffer_type();
     // NAT: BANDS / GATHER / 2D / 1D fuse a bias (before the activation); any other mode runs without both
     // and the caller adds them after (matmul_io)
     const bool fuse = bias_in.has_value() && bias_fusable(e, activation_in);
     const std::optional<Tensor> bias = fuse ? bias_in : std::nullopt;
     const std::optional<std::string> activation = (bias_in.has_value() && !fuse) ? std::nullopt : activation_in;
+    // NAT5: an in0_column_offset window is read only by the interleaved families' programs (never the L1S paths)
+    TT_FATAL(!ktf || !e.l1s, "automatmul: in0_column_offset reached the L1S path");
     if (e.l1s) {
         const auto& c = e.l1s_choice;
         if (c.gather) {
@@ -433,7 +459,7 @@ Tensor launch(
                     tt::tt_metal::TensorSpec(shape, tt::tt_metal::TensorLayout(data_type_of(odt),
                                                                                tt::tt_metal::PageConfig(
                                                                                    tt::tt_metal::Layout::TILE,
-                                                                                   tt::tt_metal::Tile({th_, 32})),
+                                                                                   tt::tt_metal::Tile({th_, layout->tw})),
                                                                                mc)),
                     a.device());
             }
@@ -449,9 +475,10 @@ Tensor launch(
                 ai = ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG);
             }
         }
+        // NAT6 (R9e): the bias goes with the interleaved call (fused there, before the activation), not added after
         Tensor yi = matmul(ai, w, layout, activation, odt,
                            sharded(omc) ? std::optional(ttnn::L1_MEMORY_CONFIG) : std::optional(omc), std::nullopt,
-                           force && *force == "2D" ? force : std::nullopt, kernel_dir, arg_tables);
+                           force && *force == "2D" ? force : std::nullopt, kernel_dir, arg_tables, bias);
         const bool ai_l1 = ai.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
         if (sharded(a.memory_config())) {
             ai.deallocate(true);
@@ -494,11 +521,11 @@ Tensor launch(
     const auto& p = e.call.plan;
     if (p.mode == "BANDS") {
         return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, odt,
-                                bt, e.cb_room, kernel_dir, output, arg_tables, bias);
+                                bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf);
     }
     if (p.mode == "2D") {
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
-                             bias, tra);
+                             bias, tra, koff, ktf);
     }
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
@@ -526,11 +553,12 @@ Tensor launch(
                 k.phys_x = *c.geo->phys_x;
             }
         }
-        return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias, tra);
+        return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias, tra,
+                             koff, ktf);
     }
     if (p.mode == "ROWS") {
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
-                               kernel_dir, output, arg_tables);
+                               kernel_dir, output, arg_tables, bias, koff, ktf);
     }
     // USE2: a forced plan that left no program this path builds (user input: std::invalid_argument)
     throw std::invalid_argument("automatmul: plan " + (force ? "'" + *force + "'" : std::string("(priced)")) +
@@ -539,6 +567,11 @@ Tensor launch(
 }
 
 }  // namespace
+
+// GCL4: open BiasAfterScopes on this thread (a named variable: the unity build's anonymous namespaces collide)
+static thread_local int amm_bias_after_depth = 0;
+BiasAfterScope::BiasAfterScope() { ++amm_bias_after_depth; }
+BiasAfterScope::~BiasAfterScope() { --amm_bias_after_depth; }
 
 Tensor matmul(
     const Tensor& a,
@@ -552,9 +585,14 @@ Tensor matmul(
     const std::string& kernel_dir,
     bool arg_tables,
     const std::optional<Tensor>& bias,
-    bool tra) {
+    bool tra,
+    std::optional<uint32_t> in0_column_offset,
+    OutChunks* out_chunks) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
+    // CAL (DESIGN §2.57): every price of this call under the weight's device's clock model (its contour and pin only)
+    const auto mdl = layout->clock ? layout->clock->get() : model_of(a.device());
+    const prim::clk::ModelScope clk_scope(mdl);
     if (shape.rank() < 2) {
         refuse("input must be [..., M, K]");
     }
@@ -567,7 +605,24 @@ Tensor matmul(
                                  : std::string("leading dims must be 1; fold them into M"));
     }
     // NAT-4 transpose_a: a is [..., K, M] (the 1D / 2D in0 reads swap the tile strides, compute transposes the tiles)
-    const uint32_t a_K = tra ? shape[-2] : shape[-1];
+    uint32_t a_K = tra ? shape[-2] : shape[-1];
+    // NAT5 in0_column_offset (ttnn.linear's wider-input read, as tt-metal's validate_matmul_in0_column_window): a's K
+    // columns [offset, offset + K) of a tile-aligned window of an interleaved TILE a, no transpose_a; read in place (the
+    // in0 readers' row stride: a's padded width in tiles, start tile + offset / 32; BANDS / ROWS: astream_out's Kt_in /
+    // AMM_IN_KOFF on a natural-K-order weight, the planner keeps a bank-major one on 1D / 2D)
+    uint32_t koff = 0, ktf = 0;
+    if (in0_column_offset.has_value()) {
+        const uint32_t off = *in0_column_offset, Kp = layout->K;
+        if (tra || sharded(a.memory_config()) || a.layout() != tt::tt_metal::Layout::TILE || off % 32 != 0 ||
+            off + Kp > a.padded_shape()[-1] || a.tensor_spec().tile().get_height() != 32 || layout->batch > 1) {
+            refuse("in0_column_offset=" + std::to_string(off) + " needs a tile-aligned window [offset, offset + K = " +
+                   std::to_string(off + Kp) + ") inside an interleaved 32x32-tile input of width " +
+                   std::to_string(shape[-1]) + ", no transpose_a, one weight matrix (as ttnn.linear)");
+        }
+        koff = off / 32;
+        ktf = a.padded_shape()[-1] / 32;
+        a_K = Kp;
+    }
     // NWT: K is compared in whole tiles, as tt-metal's matmul (validate_matmul_matrix_dimensions: Kt of the padded
     // shapes): a logical K that is not a multiple of 32 (gemma4-26B's MoE combine, K = 8) runs on the padded tile, whose
     // padding is zero in both operands as tt-metal assumes. layout->K is the weight's padded K.
@@ -589,6 +644,9 @@ Tensor matmul(
     if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th == 8) {
         refuse("block-float inputs are read in 16x32 / 32x32 tiles only (tt-metal refuses 8x32 too)");
     }
+    if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && layout->tw != 32) {  // NAT8 (DESIGN §2.73, exabox 292436)
+        refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported; use bfloat16 / float32");
+    }
     if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th == 8) {
         refuse("block-float outputs are written in 16x32 / 32x32 tiles only");
     }
@@ -607,6 +665,13 @@ Tensor matmul(
         refuse("sharded outputs must be in L1; for a DRAM-sharded result use an interleaved or L1-sharded output and "
                "ttnn.to_memory_config");
     }
+    // NAT8 (DESIGN §2.73): a weight in 32x16 tiles runs the 1D / 2D programs on interleaved 32x32-tile inputs and outputs
+    // (the L1S / GATHER programs and the tiny-tile plans are 32-wide); a bias in the output's [32, 16] tiles is fused
+    if (layout->tw != 32 && (th != 32 || in_sh || out_sh ||
+                             (bias.has_value() && bias->tensor_spec().tile().get_width() != layout->tw))) {
+        refuse("a weight in 32x16 tiles takes an interleaved input in 32x32 tiles, an interleaved output and a bias in "
+               "32x16 tiles (DESIGN 2.73)");
+    }
     std::string out_sig;
     if (output.has_value()) {  // FIX-5: a preallocated output must be the default output's spec
         const uint32_t out_N = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)) ? layout->n_half
@@ -619,9 +684,10 @@ Tensor matmul(
         const auto ot = output->tensor_spec().tile();
         const auto want_dt = data_type_of(odt);
         if (!ok || output->dtype() != want_dt || output->layout() != tt::tt_metal::Layout::TILE ||
-            ot.get_height() != th || ot.get_width() != 32) {
+            ot.get_height() != th || ot.get_width() != layout->tw) {  // (NAT8: [th, 16] with a 32x16-tile weight)
             refuse("output_tensor must be [..., " + std::to_string(M) + ", " + std::to_string(out_N) + "] " +
-                   prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", 32] tiles");
+                   prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", " +
+                   std::to_string(layout->tw) + "] tiles");
         }
         for (size_t i = 0; i < os.rank(); ++i) {
             out_sig += std::to_string(os[i]) + ",";
@@ -635,6 +701,20 @@ Tensor matmul(
     epi.bias = bias.has_value();
     epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     epi.tra = tra;  // NAT-4
+    epi.coff = ktf != 0;  // NAT5
+    // GCL4 (C8): output chunks: a 2D plan whose cores' output blocks each sit inside one chunk (the planner's grids)
+    const uint32_t nch = out_chunks ? out_chunks->n : 1;
+    std::optional<std::string> force_c = force;
+    if (nch > 1) {
+        if (output.has_value() || in_sh || out_sh || th != 32 || layout->batch > 1 || tra || prim::hw::is_pair(epi.act) ||
+            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0) {
+            refuse("output chunks are written natively by the 2D program on interleaved 32x32-tile tensors with N in "
+                   "whole tiles per chunk (no preallocated output, SwiGLU or transpose_a)");
+        }
+        epi.ochunk = layout->Nt / nch;
+        out_sig += ";oc" + std::to_string(nch);
+        force_c = std::string("2D");
+    }
     // ISR-5 (_l1s.matmul w.out_geo): the planner prices an L1-sharded output's writes on their routes to its shard
     // cores, so the geometry the output will have is part of the plan and its key
     std::string og_sig;
@@ -666,12 +746,12 @@ Tensor matmul(
     // CLK (DESIGN §2.47): the pinned clock the plan is priced at (amm.set_clock / AMM_AICLK_MHZ): a new pin re-plans
     const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
-                  force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
-                  pin ? pin->f : 0.0, pin ? pin->all : true};
+                  force_c.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
+                  pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid, (uint64_t(koff) << 32) | ktf};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto en = std::make_shared<const Entry>(
-            plan_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force, omc));
+            plan_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force_c, omc));
         const uint64_t ns = uint64_t(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         std::lock_guard<std::mutex> g(g_mu);
@@ -727,8 +807,31 @@ Tensor matmul(
     }
     // NAT: the call, and whether its bias was fused (recorded on the weight's last call for matmul_io)
     auto launch_rec = [&](const Entry& en) {
-        Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra);
-        if (bias.has_value()) {
+        // GCL4: a bias the plan does not fuse is run without it and without the activation; only a caller that adds
+        // both after (matmul_io's BiasAfterScope) may get that (checked before anything runs)
+        TT_FATAL(!bias.has_value() || bias_fusable(en, activation) || amm_bias_after_depth > 0,
+                 "automatmul: internal: plan {} does not fuse the bias and the caller does not add it after (only "
+                 "matmul_io may pass matmul() a bias its plan cannot fuse; route the call through matmul_io)",
+                 en.l1s ? std::string("L1S") : en.call.plan.mode);
+        if (nch > 1) {  // GCL4 (C8): the 2D program writes the chunk tensors
+            TT_FATAL(!en.l1s && en.call.plan.mode == "2D", "automatmul: output chunks need a 2D plan (got {})",
+                     en.l1s ? std::string("L1S") : en.call.plan.mode);
+            Tensor y = automatmul_2d(a, w, layout, chunks_of(en.call.plan), activation, odt, omc.buffer_type(),
+                                     en.cb_room, kernel_dir, std::nullopt, arg_tables, bias, false, 0, 0, nch,
+                                     &out_chunks->outs);
+            if (bias.has_value()) {
+                std::lock_guard<std::mutex> lock(cache.mu);
+                if (cache.last) {
+                    cache.last->bias_fused = true;
+                }
+            }
+            return y;
+        }
+        Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
+                          koff, ktf);
+        // (NAT6: the L1S conversion route's interleaved call recorded its own fusion as the last call: kept)
+        const bool l1s_route = en.l1s && !en.l1s_choice.gather && !en.l1s_choice.native2d;
+        if (bias.has_value() && !l1s_route) {
             std::lock_guard<std::mutex> lock(cache.mu);
             if (cache.last) {
                 cache.last->bias_fused = bias_fusable(en, activation);
@@ -801,6 +904,8 @@ Tensor mlp(
         const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
         const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
         const prim::FabricScope fab_scope(fabric_enabled(a.device()));  // FAB: mlp_price under the fabric bit
+        // CAL (DESIGN §2.57): mlp_price under the weights' device's clock model
+        const prim::clk::ModelScope clk_scope(layout_gu->clock ? layout_gu->clock->get() : model_of(a.device()));
         // the CB room the caller leaves (_cb_room(a, dn, M, th, omc, None): an L1 output about to be allocated)
         uint32_t out_pb = 0;
         if (out_l1) {
@@ -1025,6 +1130,8 @@ std::string contour_fp() {
 
 nlohmann::json plan_identity(tt::tt_metal::distributed::MeshDevice* device) {
     new_device(device);  // (the die's contour installed: the identity reads the contour in use)
+    // CAL (DESIGN §2.57): the contour in use is the device's own model's
+    const prim::clk::ModelScope clk_scope(model_of(device));
     nlohmann::json env = nlohmann::json::object();
     // the AMM_* switches (paths that do not change a plan are left out: kernel / cache directories, the contour file,
     // whose contents the contour fingerprint covers, and the fallback switch)
@@ -1209,6 +1316,8 @@ std::pair<PlanInfo, std::vector<PlanInfo>> plan_info(
     cost::CostEpi epi;
     epi.act = prim::hw::act_key(activation);  // as given (the weight's act; no implementation bits added)
     epi.odt = fp32_out ? prim::Dt::FP32 : prim::Dt::BF16;
+    // CAL (DESIGN §2.57): the weight's device's clock model (the default model for a weight without a device)
+    const prim::clk::ModelScope clk_scope(w.clock ? w.clock->get() : nullptr);
     cost::Planner pl(w, epi, cb_room);
     const auto [pick, cands] = pl.plan(M, th, force_of(force), in_l1, out_l1);
     auto info = [](const cost::PlanC& p) {

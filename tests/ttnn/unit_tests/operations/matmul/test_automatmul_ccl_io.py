@@ -193,7 +193,7 @@ def test_ag_x_dtype(mesh_device, device_params, axis, path, xdt, w):
     else:
         wt = amm().prepare_ag_weight(mesh_device, Ws, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2", cluster_axis=axis)
         Wr = {r: Ws[r] for r in range(n)}
-    # GCL3 (DESIGN.md 2.54): a float32 x is gathered by automatmul's gather in 1-tile packets, fused or split, with
+    # GCL3 (DESIGN.md 2.55): a float32 x is gathered by automatmul's gather in 1-tile packets, fused or split, with
     # either weight kind
     with forced(AG_PATH=path):
         y = amm().all_gather_matmul(x, wt, cluster_axis=axis, dtype=ttnn.bfloat16)

@@ -72,7 +72,7 @@ constexpr bool LOCAL_COPY = (MODE & 1) != 0;
 constexpr bool GATES = (MODE & 2) != 0;
 constexpr bool PROBE = (MODE & 4) != 0;
 constexpr uint32_t T = Mt * Ktl;
-// GCL3 (DESIGN.md 2.54): tiles per packet. 2 (default, every path before GCL3); XAG_TPP 1 for a float32 x (4096 B tiles:
+// GCL3 (DESIGN.md 2.55): tiles per packet. 2 (default, every path before GCL3); XAG_TPP 1 for a float32 x (4096 B tiles:
 // two exceed the payload; a 1-tile packet is a plain write, every CH-th fused with the increment); XAG_TPP 4 for an x of
 // <= 1088 B tiles
 // (bf8_b / bf4_b: 4 x 1088 = 4352 B, the fabric's payload): the packet count, which the workers' and routers' per-packet

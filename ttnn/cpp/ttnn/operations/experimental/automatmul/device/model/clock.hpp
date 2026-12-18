@@ -8,8 +8,9 @@
 //
 // The model (DESIGN §1.8, §2.0 "Clock", §2.10): AICLK is set by the firmware's TDP loop, so f is a function of the
 // load's power, and power is counted in busy core-cycles per second G. The callers form
-//   busy = compute cycles x duty_k(precision, FPU duty) + 0.022 per DRAM byte + 0.011 per NoC-only byte
-// (the per-byte terms, MEAS_cp s3, live in the cost models: cost1d / cost2d / cost_bands), divide by the period T to
+//   busy = compute cycles x duty_k(precision, FPU duty) x in0_k(activation format) + k_dram_b() per DRAM byte +
+//   k_noc_b() per NoC-only byte
+// (CAL2, DESIGN §2.72: the role probes' terms, below; the cost models cost1d / cost2d / cost_bands / cost_rows form it), divide by the period T to
 // get G = busy / (T us x 1e3), and read f = clock(dtype, fid, G) off the die's contour: piecewise linear in G per
 // precision, F_MAX below the measured range, never below F_MIN (the firmware floor). The period itself depends on f
 // (cycles / f), so f is a fixed point f = clock(busy / T(f)); g(f) = clock(...) - f falls with f, so the root is
@@ -32,6 +33,8 @@
 #include <optional>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -50,15 +53,16 @@ inline constexpr double F_CENSOR = 0.02;  // a probe point within 2 % of F_MIN i
 
 // CLK (DESIGN §2.47): a pinned AICLK. A model run with the clock forced (e.g. tt_umd arc_msg 0x33, prefill) runs at
 // that clock whatever its activity: the clock is flat, not the TDP contour. all: every die in use is pinned (clock()
-// returns f); else the slowest die sets the time (as merge_min): min(f, the contour's clock). Process-wide, as the
-// contour; set by the op (die_contour.cpp: amm.set_clock per device, else AMM_AICLK_MHZ). set_pin bumps
-// contour_generation, so curve_cached re-derives.
+// returns f); else the slowest die sets the time (as merge_min): min(f, the contour's clock). CAL (§2.57): per
+// MeshDevice, in its Model (die_contour.cpp: amm.set_clock, else AMM_AICLK_MHZ; the whole mesh, so all is true there);
+// set_pin sets the process default model's (outside any ModelScope). A new model has a new generation, so curve_cached
+// re-derives.
 struct Pin {
     double f = 0.0;  // GHz, F_MIN <= f <= F_MAX
     bool all = true;
 };
 void set_pin(std::optional<Pin> p);
-std::optional<Pin> pin();
+std::optional<Pin> pin();  // the pin of the model in use (model())
 // the pinned clock when every die in use is pinned (the clock is that constant), else nullopt
 std::optional<double> flat_pin();
 // the clock a price without a clock solve takes (plan_batched / plan_sparse): the pinned clock, else F_MAX (a pinned
@@ -69,12 +73,62 @@ using Point = std::pair<double, double>;  // (AICLK GHz, G busy core-cycles / s)
 using Key = std::pair<std::string, std::string>;  // (dtype "bf16" | "bf8" | "bf4", fidelity)
 using Contour = std::map<Key, std::vector<Point>>;
 
+// CAL (DESIGN §2.57): the clock model of one MeshDevice. Every planning entry with a device (native_matmul, mlp, the
+// collectives, plan_info) runs under a ModelScope of its device's model, so a plan depends only on its own device's
+// contour and pin: opening another device, or a submesh, never changes it. Outside any scope (offline tools, tests
+// without a device) the functions here read the process default model: the default contour, no pin, changed only by
+// use_contour / reset_contour / apply / set_pin.
+struct Model {
+    Contour contour;         // the default contour overlaid with the device's own (cache record, Galaxy record)
+    std::optional<Pin> pin;  // the device's pinned clock (amm.set_clock, AMM_AICLK_MHZ): every die of the mesh
+    uint64_t cid = 0;        // the contour's content hash: the same in every process for one contour (plan-cache keys)
+    uint64_t gen = 0;        // unique per model (curve_cached)
+};
+using ModelPtr = std::shared_ptr<const Model>;
+// own: the device's contour (nullopt: the default); cid: ignored (Model::cid is the contour's content hash)
+ModelPtr make_model(const std::optional<Contour>& own, std::optional<Pin> pin, uint64_t cid);
+uint64_t new_contour_id();
+// one device's current model, shared by the device's weight layouts (WeightLayout::clock): set_clock / calibrate
+// replace the model in place
+class ModelSlot {
+public:
+    explicit ModelSlot(ModelPtr m) : m_(std::move(m)) {}
+    ModelPtr get() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return m_;
+    }
+    void set(ModelPtr m) {
+        std::lock_guard<std::mutex> lock(mu_);
+        m_ = std::move(m);
+    }
+
+private:
+    mutable std::mutex mu_;
+    ModelPtr m_;
+};
+// the model the clock functions read on this thread: the innermost ModelScope's, else the process default
+const Model& model();
+ModelPtr model_ptr();  // the same, owned
+class ModelScope {
+public:
+    explicit ModelScope(ModelPtr m);  // nullptr: no change (the enclosing model stays)
+    ~ModelScope();
+    ModelScope(const ModelScope&) = delete;
+    ModelScope& operator=(const ModelScope&) = delete;
+
+private:
+    ModelPtr m_;
+    const Model* prev_ = nullptr;
+    bool set_ = false;
+};
+
 // {(dtype, fid): ((cores, TFLOPS), ...)} and cycles per tile pair -> contour (_cost2d.contour_from_probe)
 // G = TFLOPS x 1e3 x cycles per pair / 65536 (a 32x32x32 tile pair is 65536 flops); f = G / cores (each core busy).
 Contour contour_from_probe(
     const std::map<Key, std::vector<std::pair<int, double>>>& tflops, const std::map<Key, double>& cyc);
 const Contour& tdp_p03t08();
-// the contour in use (process-wide, as _cost2d.TDP); use_contour merges a die's points over it
+// the contour of the model in use (CAL: the ModelScope's device's, else the process default); use_contour merges a
+// die's points over the default's
 const Contour& tdp();
 void use_contour(const Contour& c);
 void reset_contour();  // back to tdp_p03t08()
@@ -93,6 +147,35 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 // cycles / kernel cycles; piecewise linear in d, extrapolated with the end segments, floored at 0.5 (clock.cpp: the
 // tables and their sources). DESIGN §1.8 "Power per busy cycle", §2.10 CLK, §2.28 ACT, §2.30 NTP.
 double duty_k(const std::string& dtype, const std::string& fid, double d, bool il = false);
+// CAL2 (DESIGN §2.72): the activation format's FPU power. The contour kernel (calibrate.cpp's probe) multiplies a bf16
+// activation; the multiplier's switching power per busy cycle depends on the operands' live mantissa bits, so a plan's
+// compute busy cycles count at in0_k of its activation's format: 1 at bf16, below 1 at bf8 / bf4, above 1 at fp32.
+// act_bpd: the activation's bytes per datum in its tiles (hw::dt_tile_bytes / (th x 32): fp32 4, bf16 2, bf8 34 / 32,
+// bf4 18 / 32). Measured (class M): CAL-1's role probe "in0:<fmt>" against its bf16 twin, same die and session, QB2 and
+// Galaxy (clock.cpp: the points).
+double in0_k(double act_bpd);
+// CAL2 (DESIGN §2.72): busy core-cycle equivalents per DRAM byte (read or written) and per NoC-only byte (an L1-to-L1
+// transfer or a multicast, counted once), relative to the contour kernel's busy FPU cycle. Measured (class M): the role
+// probes "dram_tile:<b>" / "dram_strip:<b>" (DRAM) and "noc_far:<b>" (an L1 read ~11 hops away, a multicast row's
+// path) against the contour kernel on the same die and session (clock.cpp: the points). Every cost model's TDP
+// activity (cost1d / cost2d / cost_bands / cost_rows / ccl_model) takes its byte terms from these (k_dram_b / k_noc_b).
+// QB2 (exabox 291532, qb2-120-p03t06 dies 0-3, 55 / 88 cores, bf8 LoFi, 8-32 KB per K block): DRAM 32 points
+// (tile pages 0.0182, strips 0.0175), mean 0.0178 (sd 0.003); noc_far 16 points, mean 0.0147 (sd 0.0035); noc_near
+// 0.0036. Galaxy (291533, a09u08 chips 0 / 20, 32 cores): 0.0124 / 0.0117 / 0.0014, read on a 32-to-55-core chord of a
+// contour that bends sharply above 32 cores (the chord's slope 42 against >= 53 locally): a lower bound, consistent
+// with QB2's within that bias. One constant for both platforms (the same silicon; ratios die-independent, §2.10): QB2's,
+// whose contour points 22 cores apart read the local slope. DESIGN §2.72.
+inline constexpr double K_DRAM_B = 0.0178;
+inline constexpr double K_NOC_B = 0.0147;
+// the form before CAL2 (MEAS_cp s3: AICLK -1.2 % per 100 GB/s of paced DRAM reads on the bf8 LoFi contour): the default
+// while the hook CAL2 is off
+inline constexpr double K_DRAM_B_CPS3 = 0.022, K_NOC_B_CPS3 = 0.011;
+// debug hook CAL2 (_debug.py): "1" prices the TDP activity with the role terms (in0_k, K_DRAM_B, K_NOC_B); default off
+// (held: two of its five device-checked pick moves measured slower on QB2, DESIGN §2.72 "Device"): in0_k = 1 and the
+// CP s3 per-byte constants
+bool cal2_roles();
+double k_dram_b();  // CAL2=1: K_DRAM_B, else K_DRAM_B_CPS3
+double k_noc_b();   // CAL2=1: K_NOC_B, else K_NOC_B_CPS3
 // PSF: the duties at which u * duty_k(c / u) (busy cycles at u core cycles) can change slope: the table's points and
 // where a segment crosses the 0.5 floor (a lower bound of busy over u >= u0 is its least at u0 and these knots)
 std::vector<double> duty_k_knots(const std::string& dtype, const std::string& fid, bool il = false);
@@ -117,7 +200,8 @@ std::optional<Contour> resolve(const std::optional<std::string>& key, const std:
                                std::optional<double> tdp = std::nullopt);
 // Pointwise minimum over dies: the slowest die sets an SPMD program's time. DESIGN §2.10 "Mesh".
 Contour merge_min(const std::vector<Contour>& contours);
-// the default contour overlaid with the pointwise minimum of the given per-device contours (_clockcal.apply)
+// the process default model's contour: the default overlaid with the pointwise minimum of the given contours
+// (_clockcal.apply; CAL: offline tools only, the op keeps one model per MeshDevice)
 void apply(const std::vector<Contour>& contours);
 
 // PSF step 4 (DESIGN.md 2.36): the contour of one (dtype, fid, dst16) as linear pieces f = a + b G on [g0, g1],
@@ -142,8 +226,8 @@ struct Curve {
     }
 };
 Curve curve(const std::string& dtype, const std::string& fid, bool dst16 = false);
-// the same, kept per thread until the contour in use changes (contour_generation: bumped by use_contour / reset /
-// apply); the reference is valid until the next call
+// the same, kept per thread until the model in use changes (contour_generation: the model's generation, unique per
+// model); the reference is valid until the next call
 const Curve& curve_cached(const std::string& dtype, const std::string& fid, bool dst16 = false);
 uint64_t contour_generation();
 
