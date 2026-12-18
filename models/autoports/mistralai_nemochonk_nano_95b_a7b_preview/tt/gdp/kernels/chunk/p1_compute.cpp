@@ -36,7 +36,7 @@ void kernel_main() {
     cb_wait_front(cb_negm, 4);
     for (uint32_t it = 0; it < items; ++it) {
         {
-            DeviceZoneScopedN("c1-norm");
+            GC_ZONE("c1-norm");
             // Dr_i = rsqrt((K_i K_i^T) * I + eps) * I (raw bf16 K, exact products): diag(rk); rk by row = Dr_i J, by
             // column J Dr_i (one nonzero per sum: exact) -> cb_rs; b * rk by row -> cb_br
             cb_wait_front(cb_k, 12);
@@ -87,7 +87,7 @@ void kernel_main() {
             emul_n(cb_b, 3, cb_rs, 0, 1, cb_br);
         }
         {
-            DeviceZoneScopedN("c1-gate");
+            GC_ZONE("c1-gate");
             // Gamma_i = exp(G), ratn_i = -exp(G_L - G), GLI = exp(G_L) I -> cb_g (7); F per lower tile -> cb_d (6)
             cb_wait_front(cb_gx, GX_P1);
             cb_wait_front(cb_br, 3);
@@ -137,7 +137,7 @@ void kernel_main() {
             cb_pop_front(cb_gx, GX_P1);
         }
         {
-            DeviceZoneScopedN("c1-gram");
+            GC_ZONE("c1-gram");
             // N_is = (K_i K_s^T) * F_is for the 6 lower tiles (raw K; the norms are in F)
             cb_wait_front(cb_d, 6);
             for (uint32_t g0 = 0; g0 < 6; g0 += 3) {
@@ -160,7 +160,7 @@ void kernel_main() {
             cb_pop_front(cb_d, 6);
         }
         {
-            DeviceZoneScopedN("c1-inv");
+            GC_ZONE("c1-inv");
             cb_wait_front(cb_n, 6);
             // diagonal tiles: Inv_2 = I - N * M_1; Inv_2k = Inv_k - Inv_k (N * M_k) Inv_k for k = 2 .. 16
             acq();
@@ -256,7 +256,7 @@ void kernel_main() {
             cb_pop_front(cb_n, 6);
         }
         {
-            DeviceZoneScopedN("c1-wu");
+            GC_ZONE("c1-wu");
             // W = T diag(b Gamma) Kn, U0 = T diag(b) V (T lower: row tile i sums s <= i)
             cb_wait_front(cb_g, 7);
             emul_n(cb_br, 3, cb_g, 0, 1, cb_tmp2);  // b * rk * Gamma per row tile
@@ -303,7 +303,7 @@ void kernel_main() {
             cb_pop_front(cb_br, 3);
         }
         {
-            DeviceZoneScopedN("c1-ab");
+            GC_ZONE("c1-ab");
             // K~neg_i = K_i * (rk ratn)_i, transposed; A = GLI (diagonal tiles) + K~neg^T W; B = -(K~neg^T U0)
             emul_n(cb_rs, 3, cb_g, 3, 1, cb_tmp2);
             cb_wait_front(cb_tmp2, 3);

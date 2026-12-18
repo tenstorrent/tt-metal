@@ -14,17 +14,17 @@ void kernel_main() {
     push_gates<true>(g, b, raw, first / nch, first % nch);
     for (uint32_t it = first; it < first + items; ++it) {
         if (it + 1 < first + items) {
-            DeviceZoneScopedN("c1-wg");
+            GC_ZONE("c1-wg");
             push_gates<true>(g, b, raw, (it + 1) / nch, (it + 1) % nch);
         }
         const uint32_t base = it * WY_TILES;
         {
-            DeviceZoneScopedN("c1-wwu");  // includes the wait for W / U0
+            GC_ZONE("c1-wwu");  // includes the wait for W / U0
             write_tiles(wy, cb_wo, base + WY_W, 12, FP);
             write_tiles(wy, cb_uo, base + WY_U, 6, FP);
         }
         {
-            DeviceZoneScopedN("c1-wab");
+            GC_ZONE("c1-wab");
             write_tiles(wy, cb_a, base + WY_A, 16, FP);
             write_tiles(wy, cb_bo, base + WY_B, 8, FP);
         }

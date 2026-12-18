@@ -15,9 +15,9 @@ void kernel_main() {
     for (uint32_t it = 0; it < items; ++it) {
         // Gamma_t = exp(G_t); E_s[t, c] = exp(G_t - G of row 32 s + c) where that row is at or before t's last
         // sub-step (mask Q_s)
-        DeviceZoneScopedN("c3-item");
+        GC_ZONE("c3-item");
         {
-        DeviceZoneScopedN("c3-gate");
+        GC_ZONE("c3-gate");
         cb_wait_front(cb_gx, GX_P3);
         acq();
         cp_init(cb_gx);
@@ -32,7 +32,7 @@ void kernel_main() {
         cb_pop_front(cb_gx, GX_P3);
         }
         {
-        DeviceZoneScopedN("c3-norm");
+        GC_ZONE("c3-norm");
 
         cb_wait_front(cb_k, 12);
         l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
@@ -46,7 +46,7 @@ void kernel_main() {
 
         }
         {
-        DeviceZoneScopedN("c3-u");
+        GC_ZONE("c3-u");
         // U = U0 - W S
         cb_wait_front(cb_w, 12);
         cb_wait_front(cb_u, 6);
@@ -80,7 +80,7 @@ void kernel_main() {
 
         }
         {
-        DeviceZoneScopedN("c3-qk");
+        GC_ZONE("c3-qk");
         // QK_j = (Qn Kn_j^T) * Dt
         cb_wait_front(cb_qn, 4);
         cb_wait_front(cb_kt, 12);
@@ -102,7 +102,7 @@ void kernel_main() {
         cb_pop_front(cb_d, 3);
 
         }
-        DeviceZoneScopedN("c3-o");
+        GC_ZONE("c3-o");
         // O_vt = Gamma * (Qn S) + sum_j QK_j U_{j, vt}
         cb_wait_front(cb_qk, 3);
         cb_wait_front(cb_un, 6);

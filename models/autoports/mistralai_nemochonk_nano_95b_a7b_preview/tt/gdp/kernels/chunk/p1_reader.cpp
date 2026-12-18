@@ -14,11 +14,11 @@ void kernel_main() {
     for (uint32_t it = first; it < first + items; ++it) {
         const uint32_t h = it / nch, c = it % nch;
         {
-            DeviceZoneScopedN("c1-rk");
+            GC_ZONE("c1-rk");
             read_rows_t(k, K_TILES_ROW, 4, h, c, kraw, cb_k);
         }
         {
-            DeviceZoneScopedN("c1-rv");
+            GC_ZONE("c1-rv");
             read_rows_t(v, V_TILES_ROW, 2, h, c, kraw, cb_v);
         }
     }

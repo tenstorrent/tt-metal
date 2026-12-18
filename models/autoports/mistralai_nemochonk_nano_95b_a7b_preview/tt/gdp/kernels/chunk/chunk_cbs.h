@@ -3,6 +3,13 @@
 // Lower tiles (i, s), s <= i, are numbered 0, 1, 2 = (0,0), (1,1), (2,2); 3 = (1,0), 4 = (2,0), 5 = (2,1).
 #pragma once
 #include <cstdint>
+// profiler zones; GC_ZONES_OFF (chunked.py, NEMO_GDP_PROF_PHASE) drops them from the phases not being profiled (the
+// device profiler's marker buffer holds about one phase's worth)
+#ifdef GC_ZONES_OFF
+#define GC_ZONE(name)
+#else
+#define GC_ZONE(name) DeviceZoneScopedN(name)
+#endif
 namespace gcb {
 // phase 1 (transfer pairs) and phase 3 (outputs)
 constexpr uint32_t cb_k = 0;      // bf16 12 (reader): K rows t-major, tile i*4+kt

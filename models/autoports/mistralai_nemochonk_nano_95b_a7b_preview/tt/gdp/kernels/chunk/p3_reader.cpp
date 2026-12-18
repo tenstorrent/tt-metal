@@ -19,7 +19,7 @@ void kernel_main() {
     cb_reserve_back(cb_kraw, 12);
     const uint32_t kraw = get_write_ptr(cb_kraw);  // scratch (never pushed)
     for (uint32_t it = first; it < first + items; ++it) {
-        DeviceZoneScopedN("c3-rd");
+        GC_ZONE("c3-rd");
         const uint32_t h = it / nch, c = it % nch;
         read_rows_t(k, K_TILES_ROW, 4, h, c, kraw, cb_k);
         read_tiles(q, cb_q, c * Q_TILES_ROW + h * 4, 4, BF);

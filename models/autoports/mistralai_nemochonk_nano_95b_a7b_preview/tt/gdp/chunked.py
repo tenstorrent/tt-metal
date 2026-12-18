@@ -106,10 +106,17 @@ def _compute_cfg(fp32_cbs=(), full_sync=False):
 LO_FIDELITY = int(os.environ.get("NEMO_GDP_LO_FID", "2"))
 
 
+# profiling: only this phase's kernels keep their zones (0 = all)
+PROF_PHASE = int(os.environ.get("NEMO_GDP_PROF_PHASE", "0"))
+
+
 def _kd(name, cores, rt, config, defines=()):
+    extra = [("GC_LO_FID", str(LO_FIDELITY))]
+    if PROF_PHASE and not name.startswith(f"p{PROF_PHASE}_"):
+        extra.append(("GC_ZONES_OFF", "1"))
     return ttnn.KernelDescriptor(kernel_source=str(KDIR / name), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                  core_ranges=crs(cores), compile_time_args=[], runtime_args=rt, config=config,
-                                 defines=list(defines) + [("GC_LO_FID", str(LO_FIDELITY))])
+                                 defines=list(defines) + extra)
 
 
 def _split(items, cores):

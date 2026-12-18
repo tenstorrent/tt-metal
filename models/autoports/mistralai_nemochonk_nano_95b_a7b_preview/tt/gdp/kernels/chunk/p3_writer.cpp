@@ -16,7 +16,7 @@ void kernel_main() {
     const uint32_t raw = get_write_ptr(cb_ga);  // scratch (never pushed)
     push_gates<false>(g, g, raw, first / nch, first % nch);
     for (uint32_t it = first; it < first + items; ++it) {
-        DeviceZoneScopedN("c3-wr");
+        GC_ZONE("c3-wr");
         if (it + 1 < first + items) {
             push_gates<false>(g, g, raw, (it + 1) / nch, (it + 1) % nch);
         }
