@@ -315,6 +315,9 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_GRP_MCAST
 #define QSA_GRP_MCAST 1
 #endif
+#ifndef QSA_TIECAP
+#define QSA_TIECAP 1
+#endif
 #ifndef QSA_LSEL
 #define QSA_LSEL 1
 #endif
@@ -1063,6 +1066,8 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         const uint32_t sl_a = c.u * c.G + sl_j;
         const uint32_t nlists = two ? nsub : c.G;  // sparse lists the leader merges per round
         uint32_t ncand = 0;
+        uint32_t tie = 0,
+                 allowed = 0;  // QSA_TIECAP: more keys == T than TOPK leaves room for -> keep `allowed` of them
         uint32_t prefix = 0, need = TOPK;
         constexpr uint32_t SH[4] = {23, 15, 7, 0}, W[4] = {8, 8, 8, 7};
         // sparse list (count, (bin << 16) | n ...) of the nonzero bins of dense histogram h (nb bins)
@@ -1124,17 +1129,24 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     }
                 }
                 const uint32_t Tq = tot >= TOPK ? qsa_kth_largest(a, tot, TOPK) : 0;
+                uint32_t gt = 0, eq = 0;
+                for (uint32_t e = 0; e < tot; e++) {
+                    gt += a[e] > Tq ? 1 : 0;
+                    eq += a[e] == Tq ? 1 : 0;
+                }
                 stamp<cb_ts>(30);
                 volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
-                rm[0] = 1;
+                rm[0] = (QSA_TIECAP && tot >= TOPK && gt + eq > TOPK) ? 2 : 1;
                 rm[1] = Tq;
                 rm[2] = 0;
-                rm[3] = 0;
+                rm[3] = TOPK - gt;
                 grp_send(rmsg, 16, res, s_cr, c.u * c.G, c.G);
             }
             wait_sem(s_cr, 1);
             invalidate_l1_cache();
             T = p32(res)[1];
+            tie = p32(res)[0] == 2;
+            allowed = p32(res)[3];
             rounds = 1;
             stamp<cb_ts>(31);
         }
@@ -1191,6 +1203,15 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             }
             stamp<cb_ts>(29);
             T = ncand >= need ? qsa_kth_largest(cand, ncand, need) : 0;
+            if (QSA_TIECAP && ncand >= need) {
+                uint32_t gt = 0, eq = 0;
+                for (uint32_t e = 0; e < ncand; e++) {
+                    gt += cand[e] > T ? 1 : 0;
+                    eq += cand[e] == T ? 1 : 0;
+                }
+                tie = gt + eq > TOPK;
+                allowed = TOPK - gt;
+            }
             rounds = 1;
             stamp<cb_ts>(31);
         }
@@ -1253,7 +1274,8 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     if (cum + cnt >= need) {
                         need -= cum;
                         prefix = (prefix << w) | (uint32_t)bin;
-                        dn = (cnt == need || r == 3) ? 1 : 0;
+                        // r == 3: the bin holds keys equal to T in all 31 bits; more of them than `need` are ties
+                        dn = cnt == need ? 1 : (r == 3 ? ((QSA_TIECAP && cnt > need) ? 2 : 1) : 0);
                         Tn = prefix << sh;
                         found = true;
                         break;
@@ -1280,11 +1302,14 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 dn = p32(res)[0];
                 Tn = p32(res)[1];
                 prefix = p32(res)[2];
+                need = p32(res)[3];
             }
             stamp<cb_ts>(31 + 4 * r);
             rounds = r + 1;
             T = Tn;
             if (dn) {
+                tie = dn == 2;
+                allowed = need;
                 break;
             }
         }
@@ -1294,6 +1319,53 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         } else if (c.G > 1) {
             ld_radix = rounds * nlists;
             cr_radix = rounds;
+        }
+        if (tie) {  // keep exactly TOPK: every key > T, the first `quota` keys == T in (core j, block) order
+            uint32_t* const kp = reinterpret_cast<uint32_t*>(keys);
+            const uint32_t nkeys = c.nown * 16;
+            uint32_t quota = allowed;
+            if (c.G > 1) {  // tie counts -> leader, quotas in core order -> group
+                uint32_t eq = 0;
+                for (uint32_t i = 0; i < nkeys; i++) {
+                    eq += kp[i] == T ? 1 : 0;
+                }
+                p32(msg)[0] = eq;
+                send_to(msg, 16, lx, ly, mb + c.j * 1088, s_ld);
+                const uint32_t qa = hist + 6144, qd = hist + 7168;
+                if (c.leader) {
+                    wait_sem(s_ld, ld_radix + c.G);
+                    invalidate_l1_cache();
+                    uint32_t rem = allowed;
+                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                        const uint32_t e = p32(XOA("mb") + s2 * 1088)[0];
+                        const uint32_t q2 = e < rem ? e : rem;
+                        p32(qa)[s2] = q2;
+                        rem -= q2;
+                    }
+                    grp_send(qa, (c.G * 4 + 15) / 16 * 16, qd, s_cr, c.u * c.G, c.G);
+                }
+                wait_sem(s_cr, cr_radix + 1);
+                invalidate_l1_cache();
+                quota = p32(qd)[c.j];
+                ld_radix += c.G;
+                cr_radix += 1;
+            }
+            for (uint32_t i = 0; i < nkeys; i++) {
+                if (kp[i] == T) {
+                    if (quota) {
+                        quota--;
+                    } else {
+                        kp[i] = INVALID_KEY;
+                    }
+                }
+            }
+            if (CA(A_DBGS)) {  // debug: the scores the plan uses
+                const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGS), .page_size = CA(A_DBGSW)};
+                for (uint32_t k = 0; k < c.nown; k++) {
+                    noc_async_write(keys + k * 64, gd.get_noc_addr(c.u) + (c.j + k * c.G) * 64, 64);
+                }
+                noc_async_write_barrier();
+            }
         }
         all = 0;
         if (c.leader && CA(A_DBGT)) {
