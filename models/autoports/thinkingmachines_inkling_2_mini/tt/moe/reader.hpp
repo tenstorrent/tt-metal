@@ -18,6 +18,14 @@ inline void read_router(uint32_t worker, const Router& router, const Bias& bias)
         noc.async_read(bias, b, 4096, {.page_id = worker}, {});
         noc.async_read_barrier();
         b.push_back(1);
+#ifdef INK_MOE_GROUP
+    }
+    // Each group owns exactly two consecutive K classes. Keep the
+    // ordinary expanded matrix layout and projection summation order.
+    if (worker < 16) {
+        const auto group = (worker % 4) * 4 + worker / 4;
+        ink::stream<48, 144, 24>(router, group * 144);
+#else
 #ifdef INK_MOE_BLOCK
         // Down weights only arrive after the whole router has retired.
 #ifdef INK_ROUTE_PLANES
@@ -30,6 +38,7 @@ inline void read_router(uint32_t worker, const Router& router, const Bias& bias)
         ink::stream<1, 72 * INK_ROUTE_PLANES, 8>(router, worker * 72 * INK_ROUTE_PLANES);
 #else
         ink::stream<1, 72, 8>(router, worker * 72);
+#endif
 #endif
 #endif
     }

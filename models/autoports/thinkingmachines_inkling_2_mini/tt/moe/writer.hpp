@@ -145,6 +145,33 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     // All workers have retired earlier uses of the shared routing scratch.
     barrier(72, 1);
     mark(1);
+#ifdef INK_MOE_GROUP
+    // CB42 pages 1..4 hold the four FP32 contributions, with the
+    // timing records and incoming score vectors left in page zero.
+    // Credit 16 distinguishes these messages from at most four
+    // concurrent score deliveries on semaphore 5.
+    if (worker < 16) {
+        DataflowBuffer partial(49);
+        partial.wait_front(1);
+        noc.async_write(
+            partial,
+            UnicastEndpoint{},
+            4096,
+            {},
+            {.noc_x = x0 + column(worker % 4), .noc_y = y0, .addr = base + 4096 * (1 + worker / 4)});
+        noc.async_write_barrier();
+        partial.pop_front(1);
+        stripe_count.up(noc, x0 + column(worker % 4), y0, 16);
+        if (worker < 4) {
+            scratch.reserve_back(6);
+            stripe_count.wait_min(64);
+            scratch.push_back(6);
+            if (worker >= rows) {
+                stripe_count.set(0);
+            }
+        }
+    }
+#endif
 #ifdef INK_MOE_EARLY
     // This scratch is available after all writers retire normalization.
     // Start clearing the unused faces while the router projection runs.
@@ -166,6 +193,13 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     const uint32_t scheduled = 72 + rows + (rows == 1 ? 72 : 0);
 #else
     const uint32_t scheduled = 72 + rows;
+#endif
+#ifdef INK_MOE_GROUP
+    // The score pair retires every scratch read before the schedule
+    // matrix can be cleared on worker zero.
+    if (worker < 4) {
+        scores.wait_front(2);
+    }
 #endif
     if (worker == 0) {
         noc.async_write_zeros(scratch, 128 * 32 * 4, {.offset_bytes = 5120});
@@ -195,7 +229,17 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         }
     }
     if (worker < rows) {
-        stripe_count.wait(4);
+#ifdef INK_MOE_GROUP
+        if (worker < 4) {
+            stripe_count.wait(68);
+            // All partials and scores retired. Restore the expected
+            // count before admitting any subsequent expert messages.
+            stripe_count.set(4);
+        } else
+#endif
+        {
+            stripe_count.wait(4);
+        }
         mark(3);
         const uint32_t record = 1024 + worker * 64;
         route(storage, storage + record / 4);

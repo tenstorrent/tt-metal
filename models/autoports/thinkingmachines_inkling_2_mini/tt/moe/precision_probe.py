@@ -246,6 +246,8 @@ def main():
         ap.error("Use --parts with --planes 8 --modes XA and omit --fine-a and --expert-sum")
     for version in args.compare:
         flags = set(version.split("+"))
+        if "GROUP" in flags and not (args.route_sum and args.route_planes == 8 and "BLOCK" in flags):
+            ap.error("GROUP needs BLOCK, --route-sum and --route-planes 8")
         modifiers = flags & {"SIX", "SPLIT", "SEVEN"}
         if "PACKET" in flags and "PUSH" not in flags:
             ap.error("PACKET requires PUSH")
@@ -270,7 +272,21 @@ def main():
             flags
             - exchanges
             - readers
-            - {"AHEAD", "CACHE", "PUSH", "SIX", "SPLIT", "SEVEN", "PACKET", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}
+            - {
+                "AHEAD",
+                "CACHE",
+                "PUSH",
+                "SIX",
+                "SPLIT",
+                "SEVEN",
+                "PACKET",
+                "ROUTE",
+                "BLOCK",
+                "SINGLE",
+                "W13",
+                "W2",
+                "GROUP",
+            }
         ):
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])

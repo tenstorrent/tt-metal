@@ -81,7 +81,9 @@ def program(
     coords, cores = workers(72)
     assert 1 <= rows <= 32
     compute = fp32_compute_config(
-        math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        unpack_to_dest_fp32=(*FP32_COPIES, 42) if "GROUP" in diagnostic else FP32_COPIES,
+        math_approx_mode=False,
     )
     factor = []
     if precision is not None:

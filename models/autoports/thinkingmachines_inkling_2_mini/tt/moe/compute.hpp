@@ -134,6 +134,35 @@ inline void gate_and_up() {
 inline void compute(uint32_t worker) {
     DataflowBuffer x(0), count(50), activation(47);
     x.wait_front(72);
+#ifdef INK_MOE_GROUP
+#if !defined(INK_ROUTE_SUM) || !defined(INK_MOE_BLOCK) || INK_ROUTE_PLANES != 8
+#error "A group needs two router planes per worker in the down projection buffer"
+#endif
+    if (worker < 16) {
+        reconfig_data_format<SrcOrder::Reverse>(0, 48);
+        matmul_block_init(0, 48);
+        tile_regs_acquire();
+        project_into<0, 48, 24>(0);
+        project_into<0, 48, 24>(0);
+        store_tiles<49>();
+    }
+    if (worker < 4) {
+        // The index of each term is its old accumulator index.
+        // A full rotation leaves the routing scratch at the same base.
+        DataflowBuffer partials(42);
+        partials.wait_front(6);
+        tile_regs_acquire();
+        reconfig_data_format_srca(42);
+        copy_init(42);
+        for (unsigned i = 0; i < 4; ++i) {
+            copy_tile(42, 1 + i, i);
+        }
+        partials.pop_front(6);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        add_binary_tile(2, 3, 2);
+        add_binary_tile(0, 2, 0);
+#else
     if (worker < 4) {
 #ifdef INK_MOE_BLOCK
         reconfig_data_format<SrcOrder::Reverse>(0, 48);
@@ -145,6 +174,7 @@ inline void compute(uint32_t worker) {
         matmul_block_init(0, 1);
         tile_regs_acquire();
         project_router<0, 1, 8>();
+#endif
 #endif
 #ifdef INK_MOE_LOW_X
         ink_residual_tile<false>(0);

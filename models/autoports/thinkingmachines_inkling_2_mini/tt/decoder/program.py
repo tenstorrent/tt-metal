@@ -143,7 +143,9 @@ def descriptor(
     xy = [p.x | p.y << 8 for p in fabric.workers]
     routes = front_routes([(p.x, p.y) for p in fabric.workers])
     compute = fp32_compute_config(
-        math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        unpack_to_dest_fp32=(*FP32_COPIES, 42) if "INK_MOE_GROUP" in variant else FP32_COPIES,
+        math_approx_mode=False,
     )
     compute.enable_trisc2_rvv = True
     w = weights
@@ -254,6 +256,8 @@ def descriptor(
     if "qkv_planes" in w:
         n = validate_qkv(w, visit, "INK_LOW_QKV" in variant)
         compute_flags.append(("INK_QKV_PLANES", str(n)))
+    if "INK_MOE_GROUP" in variant and not {"INK_MOE_BLOCK", "INK_ROUTE_SUM"}.issubset(variant):
+        raise ValueError("Distributed router needs two planes per worker and blocked reads")
     if "INK_ROUTE_SUM" in variant and w.get("route_planes") != 8:
         raise ValueError("Four router partials require eight planes")
     if "route_planes" in w:
