@@ -55,12 +55,18 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     tile_regs_acquire();
     reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(squares, scaler, 0, 0, 0);
     binop_with_scalar_tile_init();
+#ifdef NEMO_COLUMN_NORM
+    // Only faces 0 and 2 contain values consumed by the column broadcast.
+    constexpr VectorMode faces = VectorMode::C;
+#else
+    constexpr VectorMode faces = VectorMode::RC;
+#endif
     if constexpr (rms) {
-        mul_unary_tile(0, 0x3c800000);  // 1/64
+        mul_unary_tile(0, 0x3c800000, faces);  // 1/64
     }
-    add_unary_tile(0, rms ? 0x3727c5ac : 0x358637bd);
+    add_unary_tile(0, rms ? 0x3727c5ac : 0x358637bd, faces);
     rsqrt_tile_init();
-    rsqrt_tile(0);
+    rsqrt_tile(0, faces);
     round_source(0);
     emit(statistic, 1);
     reduce_uninit(squares);

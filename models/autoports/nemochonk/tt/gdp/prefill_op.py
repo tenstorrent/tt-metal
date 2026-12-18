@@ -77,6 +77,8 @@ def stage(
     cache_weights=False,
     overlap_prepare=False,
     reuse_tail=False,
+    grouped_state=False,
+    column_norm=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -206,6 +208,10 @@ def stage(
             flags.append(("NEMO_OVERLAP_PREPARE", "1"))
         if round_sources and name == "prepare":
             flags.append(("NEMO_ROUND_SOURCES", "1"))
+        if grouped_state and name == "scan":
+            flags.append(("NEMO_GROUPED_STATE", "1"))
+        if column_norm and name in ("prepare", "scan"):
+            flags.append(("NEMO_COLUMN_NORM", "1"))
         if batch_gate and not is_prep:
             flags.append(("NEMO_BATCH_GATE", "1"))
         if profile is not None and (name == "scan_write" or (scan_detail and name == "scan_read")):
@@ -234,6 +240,8 @@ def stage(
             result.append(x << 16 | y)
         return result
 
+    scan_config = compute_config([21, 23, 25])
+    scan_config.dst_full_sync_en = grouped_state
     kernels = [
         kernel(
             "prepare_read",
@@ -254,7 +262,7 @@ def stage(
             lambda h, g: [g, blocks, *xy(scans[h]), h, diagnostic.buffer_address() if diagnostic is not None else 0],
         ),
         kernel("scan_read", ttnn.ReaderConfigDescriptor(), [packed, state], peers),
-        kernel("scan", compute_config([21, 23, 25]), [], lambda h, g: [blocks, int(diagnostic is not None)]),
+        kernel("scan", scan_config, [], lambda h, g: [blocks, int(diagnostic is not None)]),
         kernel(
             "scan_write",
             ttnn.WriterConfigDescriptor(),

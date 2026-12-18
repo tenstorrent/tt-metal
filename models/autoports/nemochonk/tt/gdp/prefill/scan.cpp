@@ -45,21 +45,31 @@ ALWI void update_state(uint32_t prev, bool last) {
     if (!last) {
         cb_reserve_back(exact, 8);
     }
-    for (uint32_t k = 0; k < 4; ++k) {
+#ifdef NEMO_GROUPED_STATE
+    // Two adjacent 32x64 K stripes share the same decay. Full sync
+    // exposes eight FP32 slots, of which the first five are live here.
+    constexpr uint32_t count = 4;
+#else
+    constexpr uint32_t count = 2;
+#endif
+    for (uint32_t start = 0; start < 8; start += count) {
         tile_regs_acquire();
         reconfig_data_format_srca(prev);
         copy_init(prev);
-        copy_tile(prev, 2 * k, 0);
-        copy_tile(prev, 2 * k + 1, 1);
-        copy_tile(payload, 12, 2);
+        for (uint32_t t = 0; t < count; ++t) {
+            copy_tile(prev, start + t, t);
+        }
+        copy_tile(payload, 12, count);
         mul_binary_tile_init();
-        mul_binary_tile(0, 2, 0);
-        mul_binary_tile(1, 2, 1);
+        for (uint32_t t = 0; t < count; ++t) {
+            mul_binary_tile(t, count, t);
+        }
         reconfig_data_format<SrcOrder::Reverse>(input, corrections);
         matmul_init(input, corrections);
-        matmul_tiles(input, corrections, k + 4, 0, 0);
-        matmul_tiles(input, corrections, k + 4, 1, 1);
-        emit(dest, 2);
+        for (uint32_t t = 0; t < count; ++t) {
+            matmul_tiles(input, corrections, (start + t) / 2 + 4, t % 2, t);
+        }
+        emit(dest, count);
     }
     cb_pop_front(prev, 8);
     cb_push_back(dest, 8);
