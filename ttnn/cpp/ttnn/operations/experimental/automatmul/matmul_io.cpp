@@ -306,7 +306,14 @@ Tensor io_impl(
                                  : std::string("(tile width must be 32)")) +
                        "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
             }
-            if (a.dtype() != DataType::BFLOAT16 && a.dtype() != DataType::FLOAT32) {
+            // (NAT5 R3: ttnn's untilize of fp32 16x32 tiles is wrong on Blackhole from the second tile row on, so an fp32
+            // retile is not correct either: refused with the other fp32 tiny tiles below, DESIGN 2.59)
+            if (a.dtype() == DataType::FLOAT32) {
+                refuse("a float32 activation in " + std::to_string(th) + "x32 tiles above 256 rows is not served yet "
+                       "(open, DESIGN 2.59: ttnn's untilize of fp32 tiny tiles is wrong on Blackhole, so no retile is "
+                       "correct); pass 32x32 tiles, or fallback=True (ttnn.matmul)");
+            }
+            if (a.dtype() != DataType::BFLOAT16) {
                 // (NAT round 3: ttnn::typecast of block-float tiny tiles returns wrong data on Blackhole)
                 refuse(std::string("a ") + dt_name(a.dtype()) + " activation in " + std::to_string(th) +
                        "x32 tiles is read natively only by the decode plans (M <= 32, one batch); its retile through "
@@ -326,7 +333,7 @@ Tensor io_impl(
     }
     // NAT-4 (NAT-5): block-float activations in 16x32 tiles are read as they are by the tiny-tile BANDS plans (the
     // pages at the buffer's aligned page size).
-    // NAT5 (DESIGN 2.54): fp32 tiny tiles are refused until the native read is right. The route before NAT5
+    // NAT5 (DESIGN 2.59): fp32 tiny tiles are refused until the native read is right. The route before NAT5
     // (ttnn::typecast to bf16) is wrong on Blackhole: typecast of fp32 16x32 / 8x32 tiles corrupts every tile row but
     // the first (8x32: all of them); ttnn's untilize of fp32 16x32 tiles too (no retile is correct); and the tiny-tile
     // plans' native fp32 read was wrong on some plans (QB2 290011, 2048 x 2048: M 48 / 256 16x32, M 32 8x32).
@@ -335,7 +342,7 @@ Tensor io_impl(
     if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32 &&
         prim::debug::get_or("FP32_TINY", "") != "native") {
         refuse("a float32 activation in " + std::to_string(a.tensor_spec().tile().get_height()) +
-               "x32 tiles is not served yet (open, DESIGN 2.54: ttnn's typecast / untilize of these tiles is wrong on "
+               "x32 tiles is not served yet (open, DESIGN 2.59: ttnn's typecast / untilize of these tiles is wrong on "
                "Blackhole, and the native read is not validated); pass 32x32 tiles, or fallback=True (ttnn.matmul "
                "reads them correctly)");
     }

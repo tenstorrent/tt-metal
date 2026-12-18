@@ -527,7 +527,7 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    as tt-metal: its matmul fuses no other op); untilize_out (tt-metal's is wrong on BH); open, where tt-metal reads the
    tensor in place: bf16 / fp32 16x32 tiles above 256 rows, a batched interleaved transpose_a, a full [M, N] bias (tt
    fuses it only in an explicit reuse config). Native since NAT5: a ROWS plan's row bias, in0_column_offset. fp32
-   activations in tiny tiles: refused (open; the typecast route before was wrong on BH, see DESIGN 2.54). bf8 / fp32 inputs, bf8 outputs and row biases are native (NAT).
+   activations in tiny tiles: refused (open; the typecast route before was wrong on BH, see DESIGN 2.59). bf8 / fp32 inputs, bf8 outputs and row biases are native (NAT).
 5. **Second operands automatmul does not serve yet.** (A batched second operand L1-sharded by batch, attention P·V's
    V, is native since PV, DESIGN §2.43 PV.) `sparse_matmul` is served natively by `amm.sparse_matmul` (ttnn.sparse_matmul's
    signature; SPM, DESIGN §2.43 R1: every mode, mask, nnz and output form the models use; the few refused arguments fall
