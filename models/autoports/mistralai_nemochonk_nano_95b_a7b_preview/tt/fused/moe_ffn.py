@@ -44,7 +44,7 @@ def rect_of(free, n, grid, prefer_w=None):
     return None
 
 
-def moe_layout(mesh, B, hub_cores, per_bank=4, nc=24):
+def moe_layout(mesh, B, hub_cores, per_bank=3, nc=24):
     """Cores of the MoE FFN program around fixed hub cores: experts (2 per bank, next to the banks), streamers (the
     next per_bank per bank), router rectangle (B cores), red, CCL, relay, combine (nc, fewer if the grid is short)."""
     grid = mesh.compute_with_storage_grid_size()

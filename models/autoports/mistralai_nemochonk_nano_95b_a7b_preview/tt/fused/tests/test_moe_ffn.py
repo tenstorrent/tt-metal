@@ -64,7 +64,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--block", type=int, default=3)
-    ap.add_argument("--per-bank", type=int, default=4)
+    ap.add_argument("--per-bank", type=int, default=3, help="streamers per bank (after the 2 expert cores; 5 fit right of bank column 2)")
     ap.add_argument("--nc", type=int, default=24)
     ap.add_argument("--inactive", type=int, default=5, help="token made inactive (pos -1) when B > it; -1 none")
     a = ap.parse_args()
