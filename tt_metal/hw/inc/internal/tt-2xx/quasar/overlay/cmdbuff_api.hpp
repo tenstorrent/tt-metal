@@ -1579,12 +1579,11 @@ inline __attribute__((always_inline)) void idma_copy_cmdbuf(
  */
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) bool idma_acked_cmdbuf(uint32_t trid);
-template <CmdBuf CMDBUF>
-inline __attribute__((always_inline)) bool all_idma_acked_cmdbuf();
 
 // AIHWE-6651: an iDMA copy and an iDMA accumulate in flight together on one VC are written to L1 with each other's
 // mode. The accumulate therefore runs alone: it starts only once every earlier iDMA transfer of both command buffers
-// is acked, and it is acked before this function returns.
+// is acked, and it is acked before this function returns. A transfer issued without wrapping keeps the transaction ID
+// it was given (0 by default), so the wait covers every ID, not only each buffer's own range.
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     uint64_t src_addr,
@@ -1593,7 +1592,9 @@ inline __attribute__((always_inline)) void idma_l1_atomic_accum_cmdbuf(
     uint32_t trid = CMDBUF_DEF_TRID,
     uint32_t fmt = 0x0,
     uint32_t atomic_op = L1_ATOMIC_OP_ACCUMULATE) {
-    while (!(all_idma_acked_cmdbuf<CMDBUF_0>() && all_idma_acked_cmdbuf<CMDBUF_1>())) {
+    for (uint32_t pending_trid = 0; pending_trid <= TT_ROCC_CMD_BUF_TR_ID_DATA_MASK; pending_trid++) {
+        while (!(idma_acked_cmdbuf<CMDBUF_0>(pending_trid) && idma_acked_cmdbuf<CMDBUF_1>(pending_trid))) {
+        }
     }
     reset_cmdbuf<CMDBUF>();
     idma_setup_as_atomic_accum_cmdbuf<CMDBUF>();
