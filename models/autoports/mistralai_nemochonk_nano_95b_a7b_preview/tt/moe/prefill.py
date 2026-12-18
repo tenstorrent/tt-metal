@@ -31,7 +31,7 @@ import ttnn
 from ..fused.program import crs as merged_crs  # few rectangles: launch cost scales with range count
 
 from .. import ckpt
-from ..common import all_reduce, cached, compute_cfg, heartbeat
+from ..common import all_gather, all_reduce, cached, compute_cfg, heartbeat
 from . import layout as L
 
 KDIR = Path(__file__).resolve().parent / "kernels"
@@ -47,9 +47,9 @@ class MoEWeights:
     mesh: object
     block: object
     fmt: str
-    gate_t: object  # [1,1,3072,512] bf16 replicated
+    gate_t: object  # [1,1,3072,128] bf16, output-column split: chip c holds experts 128c..128c+127
     bias: torch.Tensor  # fp32 [512] (host)
-    down_t: object  # [1,1,3072,768] bf16 replicated
+    down_t: object  # [1,1,3072,192] bf16, output-column split: chip c holds latent 192c..192c+191
     experts: object  # uint32 rows, layout.py, per-chip shard
     norm: object  # rms_norm gamma ROW_MAJOR [1,1,24,32] bf16 replicated
     up_t: object  # [1,1,768,3072] bf16, rows split (192 per chip)
@@ -80,8 +80,10 @@ def prepare_moe_weights(mesh, block, fmt="bfp8", fidelity="hifi2") -> MoEWeights
     if not all(os.path.exists(L.cache_path(block.idx, c, fmt)) for c in range(L.TP)):
         with heartbeat(f"convert experts b{block.idx}", every=30):
             L.convert_block(block, fmt)
-    gate_t = cached(mesh, f"{tag}_gate_t", lin_t("gate"), rep, ttnn.bfloat16)
-    down_t = cached(mesh, f"{tag}_down_t", lin_t("routed_expert_down_proj"), rep, ttnn.bfloat16)
+    # gate and down-proj split by output column (one copy, shared with the fused decode layer); prefill all-gathers
+    col = ttnn.ShardTensorToMesh(mesh, dim=3)
+    gate_t = cached(mesh, f"{tag}_gate_c", lin_t("gate"), col, ttnn.bfloat16)
+    down_t = cached(mesh, f"{tag}_down_c", lin_t("routed_expert_down_proj"), col, ttnn.bfloat16)
     up_t = cached(mesh, f"{tag}_up_t", lin_t("routed_expert_up_proj"), ttnn.ShardTensorToMesh(mesh, dim=2),
                   ttnn.bfloat16)
     s1_t = cached(mesh, f"{tag}_s1_t", lin_t("shared_experts.w1"), ttnn.ShardTensorToMesh(mesh, dim=3),
@@ -239,7 +241,7 @@ def moe_prefill_v1(w: MoEWeights, g, u, return_debug=False):
     hi4 = compute_cfg("hifi4")
     t0 = time.perf_counter()
     # router (fp32 logits) -> host routing plan
-    logits = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=hi4)
+    logits = router_logits(w, u)
     r = ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).float().reshape(T, L.E)
     ttnn.deallocate(logits)
     t1 = time.perf_counter()
@@ -250,7 +252,7 @@ def moe_prefill_v1(w: MoEWeights, g, u, return_debug=False):
     roww = _rep(mesh, plan.row_w.reshape(1, 1, -1, 1), ttnn.float32, ttnn.TILE_LAYOUT)
     slots = _rep(mesh, plan.slot_rows.reshape(1, -1), ttnn.uint32)
     # latent down-proj, gather rows into expert order
-    x = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)  # [1,1,T,768]
+    x = latent_x(w, u)  # [1,1,T,768]
     x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
     ttnn.deallocate(x)
     x_g = ttnn.embedding(gidx, x_rm, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [1, npad, 768]
@@ -417,7 +419,7 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     cores = expert_cores(mesh)
     G = len(cores)
     rpc, n_rc = router_layout(T, G)
-    logits = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=compute_cfg("hifi4"))
+    logits = router_logits(w, u)
     route_t = _rm(mesh, [T, 32], ttnn.uint32)
     bcnt = _rm(mesh, [n_rc, G * 16], ttnn.uint32)
     blist = _rm(mesh, [n_rc * L.E, rpc * 32 * 2], ttnn.uint32)
@@ -436,13 +438,29 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     return ys
 
 
+def router_logits(w: MoEWeights, u):
+    """fp32 router logits [1,1,T,512], replicated: each chip its 128 experts, then all-gather."""
+    lc = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=compute_cfg("hifi4"))
+    out = all_gather(lc, dim=3)
+    ttnn.deallocate(lc)
+    return out
+
+
+def latent_x(w: MoEWeights, u):
+    """latent x = W_down u [1,1,T,768] bf16, replicated: each chip its 192 columns, then all-gather."""
+    xc = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=compute_cfg("hifi4"))
+    out = all_gather(xc, dim=3)
+    ttnn.deallocate(xc)
+    return out
+
+
 def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     mesh = w.mesh
     T = u.shape[-2]
     assert T % 32 == 0
     hi4 = compute_cfg("hifi4")
     dbg = {} if return_debug else None
-    x = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)  # [1,1,T,768]
+    x = latent_x(w, u)  # [1,1,T,768]
     x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
     ttnn.deallocate(x)
     ys = routed_v2(w, u, x_rm, T, dbg)

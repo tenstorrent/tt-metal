@@ -83,7 +83,8 @@ def main():
     try:
         w = P.prepare_moe_weights(mesh, blk, fidelity=a.fidelity)
         rep = ttnn.ReplicateTensorToMesh(mesh)
-        for T in [int(t) for t in a.T.split(",")]:
+        ts = [int(t) for t in a.T.split(",")]
+        for T in ts:
             c = torch.randn(T, ckpt.D)
             u = rmsnorm(c, ckpt.vec(pre + "shortcut_moe_pre_norm.weight")).bfloat16().float()
             g = rmsnorm(torch.randn(T, ckpt.D), 1.0).bfloat16().float()
@@ -150,6 +151,26 @@ def main():
                 flop = rows * L.LATENT * L.HID_CHIP * 2 * 2
                 extra = (f" (v1 host: router+read {w.timings['router_dev_and_read'] * 1e3:.2f} ms, plan "
                          f"{w.timings['routing_host'] * 1e3:.2f} ms)" if a.impl == "v1" else "")
+                # gate + down-proj: column split + all-gather (kept) vs replicated weights (test-only copy)
+                def t_ms(f, k=5):
+                    ttnn.deallocate(f())
+                    ttnn.synchronize_device(mesh)
+                    s0 = time.perf_counter()
+                    for _ in range(k):
+                        ttnn.deallocate(f())
+                    ttnn.synchronize_device(mesh)
+                    return (time.perf_counter() - s0) / k * 1e3
+                t_split = t_ms(lambda: P.router_logits(w, u_t)) + t_ms(lambda: P.latent_x(w, u_t))
+                if T == ts[0]:
+                    gr = ttnn.from_torch(G.gate.T.contiguous().reshape(1, 1, ckpt.D, -1), dtype=ttnn.bfloat16,
+                                         layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
+                    dr = ttnn.from_torch(G.down.T.contiguous().reshape(1, 1, ckpt.D, -1), dtype=ttnn.bfloat16,
+                                         layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
+                hi4 = P.compute_cfg("hifi4")
+                t_rep = (t_ms(lambda: ttnn.linear(u_t, gr, dtype=ttnn.float32, compute_kernel_config=hi4))
+                         + t_ms(lambda: ttnn.linear(u_t, dr, dtype=ttnn.bfloat16, compute_kernel_config=hi4)))
+                print(f"RES T={T} gate+down: split+all_gather {t_split:.3f} ms vs replicated {t_rep:.3f} ms "
+                      f"(weight bytes per chip 1.97 MB vs 7.86 MB)", flush=True)
                 print(f"RES T={T} {a.impl} time: moe_prefill {tot:.2f} ms{extra}; routed experts part {te:.2f} ms "
                       f"(v2: incl. router logits+topk); touched-expert DRAM floor {dram_floor:.2f} ms; "
                       f"{flop / te / 1e9:.1f} TFLOP/s per chip on {rows} expert rows", flush=True)
