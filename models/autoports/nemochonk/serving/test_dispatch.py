@@ -88,7 +88,7 @@ class TestDispatch(unittest.TestCase):
     def test_batched_launch(self):
         from . import sweep
 
-        extra = ["--pack-dsa", "--pack-head", "--batch-unpack", "--stripe-decode"]
+        extra = ["--pack-dsa", "--pack-head", "--local-plans", "--batch-unpack", "--stripe-decode"]
         for key in extra:
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(["--pack-prefill", "0", "--no-dual", key])
@@ -123,6 +123,7 @@ class TestDispatch(unittest.TestCase):
                 os.environ,
                 NEMO_SHADOW_V="1",
                 NEMO_DUAL="1",
+                NEMO_LOCAL_PLANS="1",
                 NEMO_BATCH_UNPACK="1",
                 NEMO_STRIPE_DECODE="1",
                 NEMO_BFP8_W1="2",
@@ -135,6 +136,7 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(prefill.gdp_mode, shadow.MODE)
             self.assertEqual((moe.stripe_unpack, attention.projection_vc), (3, 11))
             self.assertTrue(gdp.protect_v and gdp.shadow_v and gdp.pace_output and moe.dual)
+            self.assertTrue(modules[tt + ".moe.prompt.front"].Prompt.local_plans)
             self.assertEqual(moe.batch_unpack, 3)
             self.assertEqual((moe.dual_phases, pipe.phases, pipe.balance), (2, 2, 0))
             model = object()

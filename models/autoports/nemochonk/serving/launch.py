@@ -50,6 +50,11 @@ def interleave_options(parser):
         help="B1 full expert stripes with four projection VCs or split key reads at BF16 million",
     )
     parser.add_argument(
+        "--local-plans",
+        action=argparse.BooleanOptionalAction,
+        help="Use per-lane routing plans and delayed expert reads on split 4096-row prompts",
+    )
+    parser.add_argument(
         "--batch-unpack",
         action=argparse.BooleanOptionalAction,
         help="Unpack both expert projections one full stripe at a time in batched split decode",
@@ -187,6 +192,8 @@ def options(argv=None):
         parser.error("--overlap-decode requires --shadow-v")
     if args.stripe_decode and not args.dual:
         parser.error("--stripe-decode requires --dual")
+    if args.local_plans and not (args.dual and args.prefill_4096):
+        parser.error("--local-plans requires split weights and 4096-row prefill")
     if args.batch_unpack and not args.dual:
         parser.error("--batch-unpack requires --dual")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
@@ -274,6 +281,7 @@ def weight_environment(args):
         **shared_environment(args),
         NEMO_SHADOW_V=str(int(bool(args.shadow_v))),
         NEMO_DUAL=str(int(bool(args.dual))),
+        NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_STRIPE_DECODE=str(int(bool(getattr(args, "stripe_decode", False)))),
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),

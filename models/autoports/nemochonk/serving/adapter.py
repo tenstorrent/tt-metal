@@ -98,6 +98,7 @@ def configure_weights():
 
         split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
         Model.conversation_pool = os.getenv("NEMO_CONVERSATION_POOL") == "1"
+        Prompt.local_plans = os.getenv("NEMO_LOCAL_PLANS") == "1"
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention

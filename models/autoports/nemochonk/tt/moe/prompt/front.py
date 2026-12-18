@@ -40,6 +40,7 @@ class Prompt:
     w2_quarters = False
     gate_panels = True
     planner = None
+    local_plans = False
     lane_plan = 0
     feed = 0
     packed_shared = None
@@ -78,6 +79,10 @@ class Prompt:
 
     def __init__(self, layer, b, old, res, out, rows):
         assert 1 <= rows <= 4096
+        if self.local_plans and rows == 4096:
+            assert layer.dual and Pipeline.balance == 0
+            self.lane_plan, self.planner, self.shared_ahead = 3, 4, 1
+            self.w2_quarters, self.publish_rows = True, 4
         if self.gate_readers is None:
             self.gate_readers = 2 if 512 <= rows <= 4096 and Pipeline.partition and not Pipeline.assemble_up else 0
         if self.planner is None:
