@@ -82,7 +82,7 @@ def _rows_role(prog, core, cb_stage, R, RT, ncrisc_args, brisc_args, name):
 class MqaMixer:
     def __init__(self, mesh, state: ResidualState, landings, cache, w, pw, io, *, max_ctx, gamma, read_logits,
                  placement, ccl_core, relay_core, parity=0, head="first", block_tiles=8, ring_blocks=16,
-                 weight_tensors=None, cache_name=None, trace=True):
+                 weight_tensors=None, cache_name=None, trace=True, ring_tensors=(None, None)):
         """w: tt/mqa/golden.py load_weights(block) (host fp32, deployed); pw: the block's prefill weights
         (tt/mqa/prefill.py: i_wq folded, i_wq_b, i_kn_w / i_kn_b); io: the MQA stage's persistent io tensors (shared
         by the MQA blocks: q, qi, wi, kvnew, kinew, pos, pt, out); head: as in GdpMixer."""
@@ -131,7 +131,7 @@ class MqaMixer:
         jobs = [("q", wq_c, 32, self.q_t), ("kv", wkv, 16, self.kv_t), ("ki", w["i_wk"], 4, self.ki_t),
                 ("wi", wwp, 1, self.wi_t)]
         st = self.st1 = Streamers(p1, "mqa", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
-                                  ring_blocks=ring_blocks)
+                                  ring_blocks=ring_blocks, ring_tensor=ring_tensors[0])
         outs = {ttnn.bfloat16: p1.cb("mqa.o16", scores, ttnn.bfloat16, 2 * RT, tile=(R, 32)),
                 ttnn.float32: p1.cb("mqa.o32", scores, ttnn.float32, 2 * RT, tile=(R, 32))}
         nxt = 0
@@ -177,7 +177,7 @@ class MqaMixer:
         out_z = p3.cb("mqa.z", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
         cc = self.ccl = LineAllGather(p3, ccl_core, hub3)
         st3 = self.st3 = Streamers(p3, "mqa_wo", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
-                                   ring_blocks=ring_blocks)
+                                   ring_blocks=ring_blocks, ring_tensor=ring_tensors[1])
         wo_c = [w["wo"][:, c * 1024:(c + 1) * 1024].contiguous() for c in range(TP)]
         nz = D // 32
         base, extra = divmod(nz, S)

@@ -26,7 +26,8 @@ def logits_tensor(mesh, vocab_per_chip, dtype=ttnn.bfloat16):
 class LMHead:
     def __init__(self, mesh, state: ResidualState, weight_slices, *, gamma, readout_logits, placement, logits,
                  wdtype=ttnn.bfloat8_b, block_tiles=8, ring_blocks=36, max_inflight=2,
-                 trace=False, head=None, parity=0, cache_name=None):
+                 trace=False, head=None, parity=0, cache_name=None,
+                 ring_tensor=None):
         """weight_slices: per chip, output.weight rows of its vocab slice [V/TP, D] (torch).
         head: None, or (prev_write_logits, prev_retention_logits, zcount_prev): write the last sublayer's update
         (z[1 - parity]) at the head, then the readout."""
@@ -52,7 +53,8 @@ class LMHead:
         s_act = prog.sem("act", box)
         out = prog.cb("out", cores, logits.dtype, 2 * RT * 2, tile=(R, 32))  # the logits tensor sets the dtype
         st = self.streamers = Streamers(prog, "lm", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
-                                        ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype)
+                                        ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype,
+                                        ring_tensor=ring_tensor)
         ct = 2 if (nt % 2 == 0 and RT <= 2 and block_tiles % 2 == 0) else 1
         if head is None:
             hub = Hub(prog, state, gamma=gamma, read_logits=readout_logits, parity=parity, head_write=False,

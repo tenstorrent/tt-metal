@@ -121,7 +121,7 @@ class GdpMixer:
     def __init__(self, mesh, state: ResidualState, landings: Landings, gdp_resident, consts, slot_tab, weights, *,
                  gamma, read_logits, write_logits, retention_logits, placement, ccl_core, relay_core,
                  users_per_core=1, parity=0, block_tiles=12, ring_blocks=16, max_inflight=2, trace=True,
-                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None, gather=None):
+                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None, gather=None, ring_tensor=None):
         """weights: tt/gdp/decode.py GdpWeights of the block (host fp32); consts: its GdpDecode (head constants +
         the layer's GdpState); gdp_resident: tt/gdp/role.py GdpResident (placement map, landing, constants);
         slot_tab: the [1, 32] uint32 slot table (row -> state slot).
@@ -235,7 +235,8 @@ class GdpMixer:
         self.n_gather = RT * ((gd.H_LOCAL + 1) // 2) if gather else 0
         n_nc = RT * (gd.H_LOCAL // 2) if gather else 0
         st = self.streamers = Streamers(prog, "gdp", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
-                                        ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype)
+                                        ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype,
+                                        ring_tensor=ring_tensor)
         st.add_job(Job("proj", w_proj, act, s_act, 1, out_p, epi=EPI_NONE, ct=1,
                        dests=lambda chip, ci, core: [d for d, _ in proj_entries(ci)], split=split_p, hifi=True))
 
