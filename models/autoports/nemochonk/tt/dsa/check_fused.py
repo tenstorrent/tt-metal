@@ -105,9 +105,17 @@ def run(mesh, args):
         if args.check_cache:
             # Use the same synthetic extension across every schedule.
             poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
-        for mode, tiled, schedule, projection, queue, histogram in product(
-            args.modes, indices, args.schedules, args.dsa_projection, args.weight_queues, args.histogram
+        for mode, tiled, schedule, projection, queue, histogram, probability in product(
+            args.modes,
+            indices,
+            args.schedules,
+            args.dsa_projection,
+            args.weight_queues,
+            args.histogram,
+            args.probability,
         ):
+            layer.stage.probability = probability
+            print("probability", probability, flush=True)
             layer.stage.histogram = histogram
             print("histogram", histogram, flush=True)
             depth, credits = map(int, queue.split(","))
@@ -267,11 +275,14 @@ def main():
         help="Projection depth,credits pairs. Credits 0 uses the original double buffer.",
     )
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
+    parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
     parser.add_argument("--inactive", type=int, default=0)
     parser.add_argument("--check-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if args.batch != 1 and any(args.probability):
+        parser.error("Alternate probability distribution is B1 only")
     if args.batch != 1 and args.weight_queues != [f"{Attention.single_depth},{Attention.single_credits}"]:
         parser.error("Explicit projection queues apply to B1")
     if args.dsa_projection is None:

@@ -48,6 +48,7 @@ def bind(
     timing=None,
     norm=None,
     histogram=0,
+    probability=0,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -178,6 +179,9 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if probability:
+        assert batch == 1 and 1 <= probability <= 3
+        cache_options.append(("NEMO_PROBABILITY", str(probability)))
     if cache.TILED_INDEX:
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))

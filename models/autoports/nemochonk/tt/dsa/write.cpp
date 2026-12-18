@@ -126,6 +126,7 @@ void kernel_main() {
 #if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
             prob = index_clock();
 #endif
+#if !(NEMO_PROBABILITY & 1)
             const auto probs = get_read_ptr(PROBS);
             const auto dst = get_write_ptr(P) + id * 32;
             for (uint32_t i = 0; i < N * GROUPS; ++i) {
@@ -136,13 +137,51 @@ void kernel_main() {
             }
             noc_async_write_barrier();
             cb_pop_front(PROBS, 2);
+#endif
+#if NEMO_PROBABILITY & 2
+            for (uint32_t i = 0; i < N; i += 8) {
+#else
             for (uint32_t i = 0; i < N; ++i) {
+#endif
                 signal(peer(i), 6);
             }
             noc_async_atomic_barrier();
         }
         // The unused rows of P cannot affect the active head rows of PV.
+#ifdef NEMO_PROBABILITY
+        static_assert(batch == 1 && N == 64 && GROUPS == 1 && HEADS == 4);
+#endif
+#if NEMO_PROBABILITY & 2
+        if (id % 8 == 0) {
+            wait_for(6, HEADS);
+            for (uint32_t j = 1; j < 8; ++j) {
+                signal(peer(id + j), 6);
+            }
+            noc_async_atomic_barrier();
+        } else {
+            wait_for(6, 1);
+        }
+#else
         wait_for(6, HEADS * (t + 1));
+#endif
+#if NEMO_PROBABILITY & 1
+        // Only one row. Every head holds its two PROBS tiles at the
+        // common CB base until all consumers have finished both reads.
+        const auto remote = get_read_ptr(PROBS) + id * 64;
+        for (uint32_t h = 0; h < HEADS; ++h) {
+            const auto src = at(peer(h), remote);
+            const auto dst = get_write_ptr(P) + h * 32;
+            noc_async_read_one_packet(src, dst, 32);
+            noc_async_read_one_packet(src + 32, dst + 512, 32);
+        }
+        noc_async_read_barrier();
+        // Counter 7 on cores 0..3 is disjoint from PV reduction (4..11).
+        static_assert(!combines(0) && !combines(HEADS - 1) && combines(4));
+        for (uint32_t h = 0; h < HEADS; ++h) {
+            signal(peer(h), 7);
+        }
+        noc_async_atomic_barrier();
+#endif
 #if (defined(DSA_OWNER_HEADS) || defined(ROW_PREFIX)) && defined(INDEX_TIMING)
         const auto recv = index_clock();
 #endif
@@ -175,6 +214,12 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(PV, 8 * GROUPS);
+#if NEMO_PROBABILITY & 1
+        if (id < HEADS) {
+            wait_for(7, N);
+            cb_pop_front(PROBS, 2);
+        }
+#endif
         constexpr uint32_t first = HEADS == 16 ? 0 : 4, end = HEADS == 16 ? 16 : 12;
         for (uint32_t d = first; d < end; ++d) {
             signal(peer(d), 7);
