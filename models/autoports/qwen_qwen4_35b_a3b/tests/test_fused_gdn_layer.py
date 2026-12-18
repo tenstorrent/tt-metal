@@ -58,6 +58,14 @@ def golden(L, li, h, conv_state, rec, B):
     dt_bias = L.raw(pf + "dt_bias").float()
     gnw = L.raw(pf + "norm.weight").float()
     Wout = L.raw(pf + "out_proj.weight").float()
+    if os.environ.get("GQ") == "1":  # emulate the device's formats: bfp8 projection weights ([K, N] tiles), bf16 x
+
+        def q8(w):
+            t = ttnn.from_torch(w.T.contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+            return ttnn.to_torch(t).float().T.contiguous()
+
+        Wqkv, Wz, Wb, Wa, Wout = q8(Wqkv), q8(Wz), q8(Wb), q8(Wa), q8(Wout)
+        xa = xa.bfloat16().float()
     y = torch.zeros(T, 2048)
     o_chips, S_chips, cs_chips = [], [], []
     for ch in range(2):
