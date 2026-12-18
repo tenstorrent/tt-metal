@@ -96,6 +96,7 @@ class Boundary:
         self.helper_down = False
         self.lagged_output = False
         self.pair_entry = False
+        self.rotate_entry = False
         self.combine_pipeline = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
@@ -176,6 +177,7 @@ class Boundary:
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
+                + ([("NEMO_ROTATE_HELPER", "1")] if self.rotate_entry else [])
                 + ([("NEMO_COMBINE_PIPELINE", "1")] if self.combine_pipeline else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),

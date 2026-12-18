@@ -161,7 +161,15 @@ void kernel_main() {
                 stamps.mark(4 + start / 512);
             }
 #endif
-            stamps.accumulate(13, [&]() { publish_panel(8 + links + workers, 1 + start / 64); });
+            stamps.accumulate(13, [&]() {
+#ifdef NEMO_ROTATE_HELPER
+                // The residual for P is consumed before mixing P+8, so its
+                // activation ring slot cannot be reused during a W1 read.
+                publish_rotating<6>(8 + links + workers, first, start / 64, 1, start + 64 < rows);
+#else
+                publish_panel(8 + links + workers, 1 + start / 64);
+#endif
+            });
 #else
             publish_panel(8 + links, 1 + start / 64);
 #endif

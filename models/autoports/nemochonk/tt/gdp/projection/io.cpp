@@ -391,7 +391,14 @@ void kernel_main() {
             publish_panel(sync, units + start / 64, 0, units);
 #endif
 #else
-            stamps.accumulate(15, [&]() { publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64)); });
+            stamps.accumulate(15, [&]() {
+#ifdef NEMO_ROTATE_HELPER
+                // W2 writes to disjoint DRAM rows and has semaphore 7.
+                publish_rotating<7>(sync, index, start / 64, 1, start + 64 < rows);
+#else
+                publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
+#endif
+            });
 #ifdef NEMO_GDP_K_BLOCK
             if (!pass && m == 4 && start + 64 < rows) {
                 publish_panel(sync, 2 + start / 64);

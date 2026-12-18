@@ -379,6 +379,11 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
+                + (
+                    [("NEMO_ROTATE_HELPER", "1")]
+                    if name == "io" and helper_outputs and sync.streaming and rows <= 2048 and self.mode & (1 << 36)
+                    else []
+                )
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
                 + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name in ("compute", "block_read") else [])
                 + ([("NEMO_PROTECT_V", "1")] if pair.protect_v else [])
@@ -582,6 +587,7 @@ class ProjectionPair:
                     helper_outputs = edge.helpers
                     edge.helper_down = True
                     edge.pair_entry = streaming and bool(self.mode & 16777216)
+                    edge.rotate_entry = streaming and rows <= 2048 and bool(self.mode & (1 << 35))
                     edge.combine_pipeline = streaming and bool(self.mode & 1073741824)
                     edge.lagged_output = bool(self.mode & 8192)
                     sync.link("down", helper_outputs, "publish", edge.senders, 2)

@@ -33,13 +33,14 @@ inline void signal_next(uint32_t idx, uint32_t amount = 1, uint32_t offset = 0) 
 // and may observe multiple completed panels before starting.
 inline uint32_t peer_args(uint32_t idx) { return idx + 4 + get_arg_val<uint32_t>(idx + 3); }
 
-#ifdef NEMO_ROTATE_W1
-// Panel p owns semaphore 6 on worker p. It receives one arrival per
+#if defined(NEMO_ROTATE_W1) || defined(NEMO_ROTATE_HELPER)
+// Panel p owns one semaphore on worker p. It receives one arrival per
 // other writer, plus one predecessor release except on the first panel.
 // Writers outside this chain can proceed without waiting for the leader.
+template <uint32_t slot = 6>
 inline void publish_rotating(uint32_t idx, uint32_t me, uint32_t panel, uint32_t units, bool more) {
     const uint32_t peers = peer_args(idx);
-    const uint32_t addr = get_semaphore(6);
+    const uint32_t addr = get_semaphore(slot);
     if (me != panel) {
         const uint32_t xy = get_arg_val<uint32_t>(peers + 2 + panel);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);

@@ -1,4 +1,4 @@
-Current item: Isolate the B16 route replay failure and separate context inputs | Started 2026-12-18T08:29:23Z | Next: Recheck both B16 projection schedules against identical reference routes | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Verify the normalization fix across all 28 expert layers and audit both adapter profiles | Started 2026-12-18T08:31:04Z | Next: Check short and long session restoration and rerun the served short suite | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 08:19:50 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 545 completed attempts, including 83 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 08:31:04 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 559 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$691.3451 API-equivalent · 1,271,986,971 tokens
+$704.1948 API-equivalent · 1,294,246,023 tokens
 
-7.1344 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.3216 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1266755243 | 1255882668 | 0 | 2535389 | 1269290632 | 690.7492 | 35.4243 |
+| gpt-6.3-astra | 1288964677 | 1277831416 | 0 | 2585007 | 1291549684 | 703.5989 | 36.3720 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1269432802 | 1258486400 | 0 | 2554169 | 1271986971 | 691.3451 | 7.1344 |
+| Total (elapsed) | 1291642236 | 1280435148 | 0 | 2603787 | 1294246023 | 704.1948 | 7.3216 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 426784235 | 423328616 | 0 | 681306 | 427465541 | 224.2286 | 7.1344 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 273553791 | 271109789 | 0 | 631624 | 274185415 | 153.2609 | 7.1009 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 291848597 | 289222939 | 0 | 632347 | 292480944 | 161.9883 | 7.1157 |
+| main | 436828904 | 433274227 | 0 | 699520 | 437528424 | 229.7279 | 7.3216 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 278244174 | 275715397 | 0 | 642335 | 278886509 | 156.2098 | 7.3116 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 292163173 | 289536970 | 0 | 632493 | 292795666 | 162.1241 | 7.2688 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 274568620 | 272221324 | 0 | 590112 | 275158732 | 151.2714 | 6.9845 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.0888 |
-| Total (elapsed) | 1269432802 | 1258486400 | 0 | 2554169 | 1271986971 | 691.3451 | 7.1344 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 281728426 | 279304822 | 0 | 610659 | 282339085 | 155.5371 | 7.1704 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.2996 |
+| Total (elapsed) | 1291642236 | 1280435148 | 0 | 2603787 | 1294246023 | 704.1948 | 7.3216 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -501,8 +501,12 @@ $691.3451 API-equivalent · 1,271,986,971 tokens
 | Validate decode and prompt floor accounting against saved traces | 6229874 | 6185873 | 0 | 8651 | 6238525 | 3.1724 | 0.0345 |
 | Release precise expert reads and align validation and service memory budgets | 3079222 | 3065848 | 0 | 3865 | 3083087 | 1.4879 | 0.0141 |
 | Replay every measured B16 token for profiling and time sampling separately | 4349777 | 4291875 | 0 | 4251 | 4354028 | 2.3500 | 0.0418 |
-| Fix the compressed-cache agent p95 KL miss with independent normalization buffers | 2931724 | 2850538 | 0 | 14635 | 2946359 | 2.3751 | 0.0649 |
-| Total (elapsed) | 1269432802 | 1258486400 | 0 | 2554169 | 1271986971 | 691.3451 | 7.1344 |
+| Fix the compressed-cache agent p95 KL miss with independent normalization buffers | 6999495 | 6867183 | 0 | 23226 | 7022721 | 4.7344 | 0.1012 |
+| Overlap batched expert projections at five-expert intervals while checking the precision fix | 6264200 | 6148787 | 0 | 19549 | 6283749 | 4.1648 | 0.0666 |
+| Compare compressed and BF16 adapter accuracy after separating the two normalization buffers | 4148041 | 4117260 | 0 | 7444 | 4155485 | 2.1909 | 0.0347 |
+| Test three-phase expert matmuls on exact MXFP4 input groups during adapter validation | 2900453 | 2876917 | 0 | 4958 | 2905411 | 1.5374 | 0.0215 |
+| Isolate the B16 route replay failure and separate context inputs | 4828969 | 4789139 | 0 | 9076 | 4838045 | 2.5973 | 0.0281 |
+| Total (elapsed) | 1291642236 | 1280435148 | 0 | 2603787 | 1294246023 | 704.1948 | 7.3216 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -894,3 +898,30 @@ Estimate 0.16 h to overlap shared FFN using a rectangular multicast. Previous al
 08:28 UTC. Estimate 0.14 h. Probe three-phase math for routed matmuls only, in the input-group layout where E2M1 values have no significant low mantissa bits. At T2048 L5 the W1/W2 critical math chain is 284 × 96 × 64 / 1350 = 1293 µs per stage, 969 µs for three phases. Timing probe 1797577066 removing all but one K reduced time only 290 µs. Expect ≤150 µs per layer. Require exact TP outputs. Other phases including latent and router remain unchanged.
 
 08:29 UTC. 1797582403 matched 1797576068 C4096 sampled routes (all 179200 IDs) and 31.461 vs 31.451 ms. At C32768 fixed forward 26667/179200 IDs differed, starting at step 0, second MoE, lane 3. Prior profile replayed the final feedback token five times as forward, leaving one extra KV row at 4136 before running 32768. Estimate 0.10 h to reproduce this with only that extra row, and use descending context order by default. That isolates each prefix from writes at other positions in the sweep. The trajectory profile still compares route replay, token IDs and final positions. 1797582482 activated W2 half a row early, exact, L27/L5/L61 B16 614/651/604→609/642/601 µs (average -5.5 µs vs -10–16 forecast), B8 411/425/398→411/426/400 µs. Restrict further trials to B16. 1797582501 standard, nearest 38, repeated decay, partial cache 2410/2542/2555/2437 µs. Keep 32.
+
+08:31 UTC. 1797582536, 74a7503d20, B1 with 1M cache. The split RMS statistic has resolved the agent p95 miss on this path, improving 0.010199→0.007490 at the same T32768 prefill (6.460 vs 6.458 s). Independent CPU rescoring agrees on all 1830 scored rows. Per-window gate results and subgroup diagnostics follow. Check all 196 layer probes and BF16 cache before adopting this configuration. Estimate 0.09 h board and 0.05 h analysis. Additional GDP rotating synchronization trial estimate 0.14 h. Entry stalls of ~10 µs × 15 panels permit at most 150 µs reduction, expect 50–100 against the 2437 µs 38-worker cached W1.
+
+### 1797582536-74a7503d20
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 0 | 482 | 0.0027870 | 0.0048171 | 98.76% | pass |
+| short | 0–127 | 128 | 0.0046833 | 0.0044141 | 98.44% |  |
+| short | 128–255 | 105 | 0.0055844 | 0.0175953 | 99.05% |  |
+| short | 256–383 | 121 | 0.0008316 | 0.0034870 | 99.17% |  |
+| short | 384–511 | 128 | 0.0004444 | 0.0028464 | 98.44% |  |
+| short | all from 128 | 354 | 0.0008777 | 0.0035768 | 98.87% | pass |
+| short | 128–255 | 105 | 0.0011443 | 0.0057355 | 98.10% |  |
+| short | 256–383 | 121 | 0.0010223 | 0.0034391 | 99.17% |  |
+| short | 384–511 | 128 | 0.0005223 | 0.0023499 | 99.22% |  |
+| long_32768 | all from 32768 | 482 | 0.0022687 | 0.0062925 | 99.38% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0044187 | 0.0150700 | 100.00% |  |
+| long_32768 | 32896–33023 | 98 | 0.0032388 | 0.0127087 | 96.94% |  |
+| long_32768 | 33024–33151 | 128 | 0.0009035 | 0.0044616 | 100.00% |  |
+| long_32768 | 33152–33279 | 128 | 0.0007414 | 0.0031707 | 100.00% |  |
+| agent_33811 | all from 33811 | 512 | 0.0019291 | 0.0074902 | 99.22% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0017767 | 0.0091332 | 97.25% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0022344 | 0.0057270 | 100.00% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0017877 | 0.0067018 | 100.00% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0019590 | 0.0104253 | 99.22% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0014964 | 0.0046877 | 100.00% |  |
