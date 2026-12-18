@@ -52,6 +52,9 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
         sem_ids.append(5)
     if pair:
         sem_ids.extend((3, 4))
+    times = records is not None and tuple(records.shape) == (blocks + 72, 32, 32)
+    if times:
+        flags.append(("INK_MOE_TIMES", "1"))
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         unpack_to_dest_fp32=FP32_COPIES + ((51,) if exact else ()),
@@ -106,6 +109,7 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
             buffer(cores, 49, ttnn.float32, 1 if exact else 8),
             *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
+            *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
             buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],

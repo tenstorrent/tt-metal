@@ -59,6 +59,12 @@ inline void shared_pair(const Tensor& pair, uint32_t base, uint32_t x, uint32_t 
 #endif
 
 void kernel_main() {
+    auto mark = []([[maybe_unused]] uint32_t i) {
+#ifdef INK_MOE_TIMES
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(53).get_write_ptr())[i] = get_timestamp_32b();
+#endif
+    };
+    mark(0);
     constexpr auto a = TensorAccessorArgs<0>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
     constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
@@ -87,6 +93,7 @@ void kernel_main() {
     noc.async_read(TensorAccessor(b, get_arg_val<uint32_t>(6)), factors, 1024, {.page_id = 0}, {.offset_bytes = 2048});
     noc.async_read_barrier();
 #endif
+    mark(1);
     Semaphore<>(6).wait_min(2);
     const auto plan = reinterpret_cast<volatile tt_l1_ptr ink::moe::prefill::Plan*>(DataflowBuffer(50).get_read_ptr());
     const uint32_t waves = plan->waves;
@@ -112,6 +119,7 @@ void kernel_main() {
 #endif
     DataflowBuffer weights(48);
     for (uint32_t wave = 0; wave < waves; ++wave) {
+        mark(16 + wave * 7);
         const uint32_t slot = wave * 8 + worker / 9;
         const uint32_t expert = plan->expert[slot];
         const uint32_t base = (expert * 9 + worker % 9) * 144;
@@ -134,6 +142,7 @@ void kernel_main() {
         {
             ink::stream<1, 144, 8>(pair, base);
         }
+        mark(17 + wave * 7);
         for (uint32_t col = wave * 8; col < wave * 8 + 8; ++col) {
 #ifdef INK_MOE_REUSE_DOWN
             if (col != wave * 8 && plan->expert[col] == plan->expert[col - 1]) {
@@ -148,6 +157,7 @@ void kernel_main() {
             noc.async_read_barrier();
             weights.push_back(9);
         }
+        mark(18 + wave * 7);
     }
 #ifdef INK_MOE_REUSE_PAIR
     noc.async_atomic_barrier();

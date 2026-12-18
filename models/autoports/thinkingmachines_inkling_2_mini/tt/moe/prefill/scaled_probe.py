@@ -41,6 +41,39 @@ def decode(mesh, weights, hi, lo, mode):
     return torch.cat(all_partials, 1), torch.cat(all_records, 1)
 
 
+def report(profile):
+    # Reader fields are gate/up start and finish, down finish. Writer
+    # fields are gather input, SiTU, row barrier, gather activation.
+    raw = profile.reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 1024).long()
+    waves = int(raw[0, 0, 6])
+    assert 1 <= waves <= 144 and (raw[:, :, 6] == waves).all()
+    t = (raw - raw[:, :, [2]]) % 2**32 / 1350
+    w = t[:, :, 16 : 16 + 7 * waves].reshape(4, 72, waves, 7)
+
+    def tick(v):
+        return round(float(v.median()), 2)
+
+    latency = w[:, :, 1:, 6] - w[:, :, :-1, 6]
+    input_start = torch.cat((t[:, :, [4]], w[:, :, :-1, 6]), dim=2)
+    print(
+        "timeline us",
+        dict(
+            waves=waves,
+            routing=tick(t[:, :, 3].max(1).values),
+            plan=tick(t[:, :, 4]),
+            wave=tick(latency) if waves > 1 else 0,
+            pair=tick(w[:, :, :, 1] - w[:, :, :, 0]),
+            down=tick(w[:, :, :, 2] - w[:, :, :, 1]),
+            input=tick(w[:, :, :, 3] - input_start),
+            situ=tick(w[:, :, :, 4] - w[:, :, :, 3]),
+            barrier=tick(w[:, :, :, 5] - w[:, :, :, 4]),
+            gather=tick(w[:, :, :, 6] - w[:, :, :, 5]),
+            tail=tick(t[:, :, 5] - w[:, :, -1, 6]),
+            total=tick(t[:, :, 5]),
+        ),
+    )
+
+
 def check(mesh, root, visit, sizes, modes, share, long, reuse):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -82,7 +115,7 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse):
                 ttnn.Shape([padded, 2304]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
             )
             records = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([padded // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+                ttnn.Shape([padded // 32 + 72, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
             )
             residual = input_rows(lo) if "X" in mode else None
             extra = [] if residual is None else [residual]
@@ -102,6 +135,8 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse):
             us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
             partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
             routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
+            report(routes[:, -72:])
+            routes = routes[:, :-72]
             actual = (
                 routes.reshape(4, -1, 2, 16, 2, 16)
                 .transpose(3, 4)

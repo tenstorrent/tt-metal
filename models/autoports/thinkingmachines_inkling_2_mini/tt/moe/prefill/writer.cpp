@@ -56,6 +56,12 @@ void kernel_main() {
     const Noc noc;
     Semaphore<> epoch(6), arrivals(7);
     DataflowBuffer dense(7), output(16), scratch(42), scores(44), scales(45), source(46), gathered(47), meta(50);
+    auto mark = []([[maybe_unused]] uint32_t i) {
+#ifdef INK_MOE_TIMES
+        reinterpret_cast<Words>(DataflowBuffer(53).get_write_ptr())[i] = get_timestamp_32b();
+#endif
+    };
+    mark(2);
     const auto storage = reinterpret_cast<Words>(scratch.get_write_ptr());
     auto column = [](uint32_t i) { return i % 9 + (i % 9 >= 7 ? 2 : 0); };
     const uint32_t x0 = my_x[0] - column(worker);
@@ -143,6 +149,7 @@ void kernel_main() {
             {.noc_x = x0, .noc_y = y0, .addr = gathered.get_write_ptr() + worker * 2048});
         noc.async_write_barrier();
     }
+    mark(3);
     arrivals.up(noc, x0, y0, 1);
     if (worker == 0) {
         arrivals.wait_min(72);
@@ -171,6 +178,7 @@ void kernel_main() {
     }
     const uint32_t waves = plan->waves;
     meta.push_back(plan_pages);
+    mark(4);
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const uint32_t slot = wave * 8 + worker / 9;
         const uint32_t length = plan->length[slot];
@@ -259,6 +267,7 @@ void kernel_main() {
         ready.wait_min(8 * (wave + 1));
 #endif
         dense.push_back(72);
+        mark(19 + wave * 7);
         scales.reserve_back(1);
         const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
         for (uint32_t i = 0; i < 32; ++i) {
@@ -272,6 +281,7 @@ void kernel_main() {
         }
         scales.push_back(1);
         source.wait_front(1);
+        mark(20 + wave * 7);
         gathered.reserve_back(72);
         arrivals.up(noc, x0, y0, 1);
         if (worker == 0) {
@@ -280,6 +290,7 @@ void kernel_main() {
         } else {
             epoch.wait_min(3 + wave);
         }
+        mark(21 + wave * 7);
         for (uint32_t j = 0; j < 72; ++j) {
             const uint32_t peer = (j + worker) % 72;
             noc.async_read(
@@ -291,9 +302,21 @@ void kernel_main() {
         }
         noc.async_read_barrier();
         gathered.push_back(72);
+        mark(22 + wave * 7);
         source.pop_front(1);
     }
     output.wait_front(terms * blocks);
+    mark(5);
+#ifdef INK_MOE_TIMES
+    DataflowBuffer stats(53);
+    reinterpret_cast<Words>(stats.get_write_ptr())[6] = waves;
+    noc.async_write(
+        stats,
+        TensorAccessor(TensorAccessorArgs<b.next_compile_time_args_offset()>{}, get_arg_val<uint32_t>(4)),
+        4096,
+        {},
+        {.page_id = blocks + worker});
+#endif
     for (uint32_t i = 0; i < blocks; ++i) {
         noc.async_write(output, out, 4096, {.offset_bytes = i * 4096}, {.page_id = i * 72 + worker});
     }
