@@ -259,7 +259,7 @@ class DecodeLayerM:
         full = self.cfg.is_full(layer_idx)
         wdt = L["wq"].dtype
         named = [
-            ("ring_tiles", self.ring_tiles),
+            ("ring_tiles", self.ring_for(wdt)),
             ("w_tile_bytes", WTILE_BYTES[wdt]),
             ("act_tile_bytes", self.atb),
             ("part_tile_bytes", self.ptb),
@@ -323,7 +323,7 @@ class DecodeLayerM:
 
     def build_lmhead(self, lm_head, logits, fidelity=None, ts=None):
         named = [
-            ("ring_tiles", self.ring_tiles),
+            ("ring_tiles", self.ring_for(lm_head.dtype)),
             ("w_tile_bytes", WTILE_BYTES[lm_head.dtype]),
             ("act_tile_bytes", self.atb),
             ("part_tile_bytes", self.ptb),
@@ -365,6 +365,10 @@ class DecodeLayerM:
                 + pages
             )
         return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity or decode_fidelity(), lmhead=True)
+
+    def ring_for(self, wdt):
+        """Ring tiles for a weight dtype: the same L1 bytes as ring_tiles bfp8 tiles, a multiple of 8 tiles."""
+        return self.ring_tiles if wdt == ttnn.bfloat8_b else (self.ring_tiles * 1088 // WTILE_BYTES[wdt]) // 8 * 8
 
     @staticmethod
     def _unpack_modes(named):
@@ -432,7 +436,7 @@ class DecodeLayerM:
         b = self.bufs
         cbs = [
             self._cbd(CB_IN, crs, N_OWNERS * NSL, tensor=b.xn),
-            self._cbd(CB_W, crs, self.ring_tiles, dtype=wdt, tile=T32),
+            self._cbd(CB_W, crs, self.ring_for(wdt), dtype=wdt, tile=T32),
             self._cbd(CB_TS, crs, 1, tile=T32, page=2048),
         ]
         if lmhead:

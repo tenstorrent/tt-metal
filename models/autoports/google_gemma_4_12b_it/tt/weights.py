@@ -184,12 +184,19 @@ class Gemma4Weights:
         cd = cache_dir() if use_cache else None
         tag = lambda name, kind: (os.path.join(cd, f"{name}_{self.precision.get(kind, 'bf16')}") if cd else None)
         self.layers = []
+        # GEMMA4_BF16_LAYERS="12-23,30": every matrix of these layers in bf16 (accuracy-sensitive layers)
+        bf16_layers = set()
+        for part in filter(None, os.environ.get("GEMMA4_BF16_LAYERS", "").split(",")):
+            a, _, b = part.partition("-")
+            bf16_layers.update(range(int(a), int(b or a) + 1))
+        self.bf16_layers = sorted(bf16_layers)
         for i in range(n_layers if n_layers is not None else self.cfg.n_layers):
             hw = layer_host_weights(ck, self.cfg, i)
             L = {}
             for k in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
                 if k in hw:
-                    L[k] = _to_dev(hw[k], DT[self.precision[k]], dev, tag(f"l{i}_{k}", k))
+                    kind = "bf16" if i in bf16_layers else self.precision[k]
+                    L[k] = _to_dev(hw[k], DT[kind], dev, (os.path.join(cd, f"l{i}_{k}_{kind}") if cd else None))
             for k in ("q_norm", "k_norm", "post_attn", "post_ff", "scalar"):
                 L[k] = hw[k]
             self.layers.append(L)
