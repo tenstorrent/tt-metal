@@ -23,6 +23,7 @@ def run(
     reader_noc=0,
     skip_math=False,
     fid=ttnn.MathFidelity.HiFi2,
+    il=0,
     iters=30,
 ):
     Kt, Nt = K // 32, N // 32
