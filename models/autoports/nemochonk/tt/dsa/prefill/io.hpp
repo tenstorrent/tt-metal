@@ -4,6 +4,10 @@
 #include "common.hpp"
 
 namespace pf {
+// A full index tile stays in one physical page whenever its block
+// is a multiple of 32. Four contiguous rows per bank on Blackhole.
+constexpr bool PACKED_KEYS = NUM_DRAM_BANKS == 8 && get_compile_time_arg_val(5) % 32 == 0;
+
 constexpr uint32_t POS_BYTES = get_compile_time_arg_val(3), TABLE_BYTES = get_compile_time_arg_val(4);
 constexpr auto xa = TensorAccessorArgs<9>();
 constexpr auto pa = TensorAccessorArgs<xa.next_compile_time_args_offset()>();

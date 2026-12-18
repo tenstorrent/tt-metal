@@ -120,10 +120,18 @@ void kernel_main() {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
                 const auto n = k + 32 <= end ? 32 : end - k;
-                for (uint32_t j = 0; j < n; ++j) {
-                    noc_async_read(ik.get_noc_addr(slot(k + j)), dst + j * 256, 256);
+                if (PACKED_KEYS && n == 32) {
+                    const auto index = slot(k);
+                    for (uint32_t b = 0; b < 8; ++b) {
+                        const auto bank = (b + id) & 7;
+                        noc_async_read(ik.get_noc_addr(index + bank), dst + bank * 1024, 1024);
+                    }
+                } else {
+                    for (uint32_t j = 0; j < n; ++j) {
+                        noc_async_read(ik.get_noc_addr(slot(k + j)), dst + j * 256, 256);
+                    }
+                    zero(dst + n * 256, (32 - n) * 256);
                 }
-                zero(dst + n * 256, (32 - n) * 256);
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
             }

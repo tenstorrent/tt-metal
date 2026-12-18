@@ -21,6 +21,15 @@ def masks():
     )
 
 
+def solve_masks():
+    i = torch.arange(32)[:, None]
+    j = torch.arange(32)[None]
+    lower = masks()[0]
+    return torch.stack(
+        [lower * ((i // width) == (j // width + 1)) * ((i // width % 2) == 1) for width in (1, 2, 4, 8, 16)]
+    )
+
+
 def prepare(w, projected, history):
     """Derive the affine read and state update without using the incoming state."""
     valid = len(projected)
@@ -42,11 +51,10 @@ def prepare(w, projected, history):
     logs[:, valid:] = 0
     rates = F.pad(logs[:, :, None], (0, 3)).reshape(24, 32)
     lower, eye, after, ones, mask = masks()
-    c = lower * beta[:, :, None] * (a @ a.mT)
+    gram = a @ a.mT
     t = beta[:, :, None] * eye
-    for _ in range(5):
-        t += c @ t
-        c = c @ c
+    for block in solve_masks():
+        t += t @ ((gram * block) @ t)
     increment = rates[:, None, :] * ones
     through = increment.tril()
     coeff = ((through @ after).exp() * t) @ values

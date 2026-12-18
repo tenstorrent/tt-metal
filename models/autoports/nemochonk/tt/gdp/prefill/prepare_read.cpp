@@ -24,18 +24,18 @@ void kernel_main() {
     uint32_t rows = get_arg_val<uint32_t>(6);
     cb_reserve_back(23, 3);
     cb_reserve_back(24, 4);
-    cb_reserve_back(29, 5);
+    cb_reserve_back(29, 10);
     cb_reserve_back(30, 1);
     uint32_t p = get_write_ptr(23);
     uint32_t t = get_write_ptr(24);
     noc_async_read(params.get_noc_addr(head), p, 5984);
     zeros(t, 8192);
-    for (uint32_t i = 0; i < 5; ++i) {
+    for (uint32_t i = 0; i < 10; ++i) {
         noc_async_read(masks.get_noc_addr(i), get_write_ptr(29) + i * 2048, 2048);
     }
     zeros(get_write_ptr(30), 2048);
     noc_async_read_barrier();
-    cb_push_back(29, 5);
+    cb_push_back(29, 10);
     auto scale = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(30));
     for (uint32_t i = 0; i < 4; ++i) {
         for (uint32_t j = 0; j < 8; ++j) {

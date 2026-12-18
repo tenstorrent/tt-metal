@@ -163,10 +163,25 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
                 const auto limit = start + query + r + 1;
                 const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
                 auto dest = words(data + r * bytes + sizes[r] * 4);
-                for (uint32_t j = 0; j < n; ++j) {
-                    const auto key = ordered(scores[(j / 16) * 256 + r * 16 + j % 16]);
-                    add(hist + 8192 * r, key);
-                    dest[j] = key;
+                const auto counts = hist + 8192 * r;
+                if (PACKED_KEYS && n == 32) {
+                    for (uint32_t row = 0; row < 4; ++row) {
+                        // Read the four chronological groups of eight banks.
+#pragma GCC unroll 8
+                        for (uint32_t bank = 0; bank < 8; ++bank) {
+                            const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
+                            const auto key = ordered(scores[x]);
+                            add(counts, key);
+                            dest[row * 8 + bank] = key;
+                        }
+                    }
+                } else {
+                    for (uint32_t j = 0; j < n; ++j) {
+                        const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
+                        const auto key = ordered(scores[(c / 16) * 256 + r * 16 + c % 16]);
+                        add(counts, key);
+                        dest[j] = key;
+                    }
                 }
                 sizes[r] += n;
             }

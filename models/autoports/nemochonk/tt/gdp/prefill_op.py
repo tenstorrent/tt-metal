@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Chunked GDP for a single causal prefill sequence across four ranks."""
 
+import torch
+
 import ttnn
 
 from .op import BF16, FP32, HERE
-from .prefill_cases import masks
+from .prefill_cases import masks, solve_masks
 
 
 def constants(mesh):
-    data = masks().reshape(5, 2, 16, 2, 16).transpose(2, 3).reshape(5, 1024)
+    data = torch.cat((masks(), solve_masks())).reshape(10, 2, 16, 2, 16).transpose(2, 3).reshape(10, 1024)
     return ttnn.from_torch(
         data.contiguous(),
         device=mesh,
@@ -77,12 +79,13 @@ def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8,
         cb(pg, [26], 8),
         cb(pg, [27], 8),
         cb(pg, [28], 5, BF16),
-        cb(pg, [29], 5, BF16),
+        cb(pg, [29], 10, BF16),
         cb(pg, [30], 1, BF16),
         cb(pg, [31], 1),
         cb(pg, [32], 1),
         cb(pg, [33], 4),
         cb(pg, [34], 2),
+        cb(pg, [40], 1),
         cb(pg, [35], 2),
         cb(pg, [36], 4),
         cb(pg, [37], 2),

@@ -2,6 +2,7 @@
 #include "common.hpp"
 namespace {
 constexpr uint32_t payload = 22, taps = 24, raw = 25, activations = 26, vectors = 27, control = 28;
+constexpr uint32_t secondary = 40;
 constexpr uint32_t masks = 29, scaler = 30, sq = 31, stat = 32, unit = 33, power = 34, inverse = 35;
 constexpr uint32_t decays = 36, rates = 37, coeff = 38, beta = 39;
 
@@ -112,14 +113,11 @@ ALWI void solve() {
     }
     reconfig_data_format_srca(masks);
     copy_init(masks);
-    copy_tile(masks, 0, 1);
     copy_tile(masks, 1, 2);
     reconfig_data_format_srca(beta);
     copy_init(beta);
     copy_tile(beta, 0, 3);
     mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    mul_binary_tile(0, 3, 0);
     mul_binary_tile(2, 3, 2);
     tile_regs_commit();
     tile_regs_wait();
@@ -130,36 +128,45 @@ ALWI void solve() {
     cb_push_back(power, 1);
     cb_push_back(inverse, 1);
     cb_pop_front(beta, 1);
-    // C^32=0. Apply (I+C^16)(I+C^8)...(I+C) to diag(beta) in five steps.
+    // T = (diag(beta)^(-1) + strict_lower(Gram))^(-1), skipping query
+    // columns. Double independent block widths from 1 to 32 using the
+    // block triangular inverse. Each update is T22 * (-Gram21 * T11).
+    // This avoids forming large powers of Gram on correlated keys.
+    cb_wait_front(power, 1);
     for (uint32_t i = 0; i < 5; ++i) {
-        cb_wait_front(power, 1);
+        cb_reserve_back(coeff, 1);
+        tile_regs_acquire();
+        reconfig_data_format(power, masks);
+        mul_init(power, masks);
+        mul_tiles(power, masks, 0, 5 + i, 0);
+        emit(coeff, 1);
+        cb_push_back(coeff, 1);
+        cb_wait_front(coeff, 1);
         cb_wait_front(inverse, 1);
+        cb_reserve_back(secondary, 1);
+        tile_regs_acquire();
+        reconfig_data_format<SrcOrder::Reverse>(coeff, inverse);
+        matmul_init(coeff, inverse);
+        matmul_tiles(coeff, inverse, 0, 0, 0);
+        emit(secondary, 1);
+        cb_push_back(secondary, 1);
+        cb_pop_front(coeff, 1);
+
+        cb_wait_front(secondary, 1);
         cb_reserve_back(inverse, 1);
         tile_regs_acquire();
         reconfig_data_format_srca(inverse);
         copy_init(inverse);
         copy_tile(inverse, 0, 0);
-        reconfig_data_format<SrcOrder::Reverse>(power, inverse);
-        matmul_init(power, inverse);
-        matmul_tiles(power, inverse, 0, 0, 0);
-        if (i != 4) {
-            cb_reserve_back(power, 1);
-            matmul_tiles(power, power, 0, 0, 1);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, inverse);
-        if (i != 4) {
-            pack_tile(1, power);
-        }
-        tile_regs_release();
+        reconfig_data_format<SrcOrder::Reverse>(inverse, secondary);
+        matmul_init(inverse, secondary);
+        matmul_tiles(inverse, secondary, 0, 0, 0);
+        emit(inverse, 1);
+        cb_pop_front(secondary, 1);
         cb_pop_front(inverse, 1);
         cb_push_back(inverse, 1);
-        cb_pop_front(power, 1);
-        if (i != 4) {
-            cb_push_back(power, 1);
-        }
     }
+    cb_pop_front(power, 1);
     cb_wait_front(inverse, 1);
 }
 
@@ -243,7 +250,7 @@ void kernel_main() {
     compute_kernel_hw_startup(raw, taps, activations);
     cb_wait_front(taps, 4);
     cb_wait_front(scaler, 1);
-    cb_wait_front(masks, 5);
+    cb_wait_front(masks, 10);
     const uint32_t count = get_arg_val<uint32_t>(0);
     for (uint32_t i = 0; i < count; ++i) {
         conv();
@@ -254,5 +261,5 @@ void kernel_main() {
     }
     cb_pop_front(taps, 4);
     cb_pop_front(scaler, 1);
-    cb_pop_front(masks, 5);
+    cb_pop_front(masks, 10);
 }
