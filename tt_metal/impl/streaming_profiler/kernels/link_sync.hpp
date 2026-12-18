@@ -358,42 +358,50 @@ private:
 template <kernel_profiler::LinkSyncRole Role>
 using Port = std::conditional_t<Role == kernel_profiler::LinkSyncRole::Transmitter, TransmitterPort, ReceiverPort>;
 
-// Runs a port inside a fabric router, one step() per main-loop iteration.
+// Runs a port inside a fabric router, which calls poll() every few passes of its main loop.
 template <kernel_profiler::LinkSyncRole Role>
 struct RouterPort {
     static inline Port<Role> port;
-    __attribute__((noinline)) static bool port_due() {
-        if (port.l1 == nullptr) {
-            return true;
+    // The interval at which the router serves the port while a burst is under way or expected. Each time, the port
+    // sends, or takes and echoes, one frame, so a burst is over in about 5 of the 16 intervals before the next one.
+    static constexpr uint32_t kBurstPollTicks = TransmitterPort::kBurstTicks / 16;
+    // The refclk count at which the router next serves the port. Zero, its start value, reads as passed, so the first
+    // poll starts the port.
+    static inline uint32_t next_poll_refclk = 0;
+    // The transmitter is next served at its next burst, or one poll interval ahead while a frame waits to be sent or a
+    // due burst waits for its echoes. The receiver is served one poll interval ahead.
+    static FORCE_INLINE void schedule_next_poll() {
+        if constexpr (Role == kernel_profiler::LinkSyncRole::Transmitter) {
+            next_poll_refclk = port.due() ? eth_ptp::kRefclkLo.read() + kBurstPollTicks : port.next_burst_refclk;
+        } else {
+            next_poll_refclk = eth_ptp::kRefclkLo.read() + kBurstPollTicks;
         }
-        return !port.stopped && (port.due() || port.ctl() == kernel_profiler::LinkSyncCtl::Stop);
     }
+    // Starts the port the first time. After that, serves it until the host stops it. Each time, schedules when the
+    // port is next served.
     __attribute__((noinline, cold)) static void serve_port() {
         if (port.l1 == nullptr) {
             port.start();
-            return;
+        } else if (!port.stopped) {
+            invalidate_l1_cache();
+            if (port.ctl() == kernel_profiler::LinkSyncCtl::Stop) {
+                port.stop();
+            } else if (port.due()) {
+                port.serve();
+            }
         }
-        invalidate_l1_cache();
-        if (port.ctl() == kernel_profiler::LinkSyncCtl::Stop) {
-            port.stop();
-            return;
-        }
-        port.serve();
+        schedule_next_poll();
     }
-    // The router checks port_due() only every 16th loop, to keep the clock sync's cost small. The sync check, which
-    // measures the clock sync's accuracy, runs rounds 10 times as often, and checking every 16th loop is then too slow
-    // for a round's bursts to finish in time, so with the sync check the router checks every loop.
-    static constexpr uint32_t kRouterStepLoops = kSyncCheck ? 1 : 16;
-    static_assert((kRouterStepLoops & (kRouterStepLoops - 1)) == 0);
-    static FORCE_INLINE void step(uint32_t iter) {
-        if ((iter & (kRouterStepLoops - 1)) == 0 && port_due()) {
+    // Serves the port when next_poll_refclk has passed, by the same test as TransmitterPort::due().
+    static FORCE_INLINE void poll() {
+        if (next_poll_refclk - eth_ptp::kRefclkLo.read() > TransmitterPort::kMaxLeadTicks) [[unlikely]] {
             serve_port();
         }
     }
 };
 
 struct NoPort {
-    static void step(uint32_t) {}
+    static void poll() {}
 };
 
 constexpr auto kRouterRole =
