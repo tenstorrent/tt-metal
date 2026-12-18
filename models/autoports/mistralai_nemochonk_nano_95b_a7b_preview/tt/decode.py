@@ -253,35 +253,46 @@ class DecodeStep:
 
         info = reports.get_device_info(self.mesh)
         top = int(info.address_at_first_l1_bank) + int(info.l1_bank_size)
-        seen, lows = set(), []
+        seen, lows, where = set(), [], {}
 
-        def visit(o, depth):
-            if id(o) in seen or depth > 3:
+        def visit(o, depth, path):
+            if id(o) in seen or depth > 4:
                 return
             seen.add(id(o))
             if isinstance(o, ttnn.Tensor):
                 try:
                     if o.is_allocated() and o.memory_config().buffer_type == ttnn.BufferType.L1:
-                        lows.append(int(o.buffer_address()))
+                        a = int(o.buffer_address())
+                        lows.append(a)
+                        where.setdefault(a, path)
                 except RuntimeError:
                     pass
                 return
             if type(o).__name__ == "GlobalSemaphore":
-                lows.append(int(ttnn.get_global_semaphore_address(o)))
+                a = int(ttnn.get_global_semaphore_address(o))
+                lows.append(a)
+                where.setdefault(a, path)
                 return
             if isinstance(o, dict):
-                for v in o.values():
-                    visit(v, depth + 1)
+                for k, v in o.items():
+                    visit(v, depth + 1, f"{path}[{k}]")
             elif isinstance(o, (list, tuple)):
-                for v in o:
-                    visit(v, depth + 1)
+                for i, v in enumerate(o):
+                    visit(v, depth + 1, f"{path}[{i}]")
             elif hasattr(o, "__dict__") and not isinstance(o, type) and type(o).__module__.startswith(
                     ("models.", "__main__")):
-                for v in vars(o).values():
-                    visit(v, depth + 1)
+                for k, v in vars(o).items():
+                    visit(v, depth + 1, f"{path}.{k}" if path else f"{type(o).__name__}.{k}")
 
-        for o in [self.state, self.land, self._keep, fccl._STAGING, progs]:
-            visit(o, 0)
+        for name, o in [("state", self.state), ("land", self.land), ("keep", self._keep),
+                        ("scratch", fccl._STAGING), ("progs", progs)]:
+            visit(o, 0, name)
+        # L1 map, top down: each resident's address and the gap to the next one above it (its size, roughly)
+        addrs = sorted(where, reverse=True)
+        prev = top
+        for a in addrs:
+            print(f"[decode] L1 {a:8d} ({(prev - a) / 1024:7.1f} KB) {where[a][:110]}", flush=True)
+            prev = a
         low = min(lows)
         self.l1_reserved = top - low
         allb = [int(b.address) for b in reports.get_buffers(self.mesh) if "L1" in str(b.buffer_type)
