@@ -31,7 +31,9 @@ void kernel_main() {
         ckl::input(dfb::in, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Disabled);
     constexpr auto output = ckl::output(
         dfb::out, ckl::ReservePolicy::PerOuter, ckl::PushPolicy::PerOuter, ckl::DataFormatReconfig::Disabled);
-    ckl::unary<ckl::Typecast<in_data_format, out_data_format>, input, output>(
+    // An Int8 tensor is 2's complement bytes in a UInt8 buffer; Quasar would otherwise read it as sign-magnitude.
+    using Cast = ckl::Typecast<in_data_format, out_data_format, ckl::Dst::D0, /*Int8TwosComplement=*/true>;
+    ckl::unary<Cast, input, output>(
         ckl::IterationShape::grid(per_core_block_cnt, per_core_block_dim), dfb_in_obj, dfb_out_obj);
 #ifdef OUT_SELF_LOOP
     // Sharded output: there is no writer, so this kernel is the output shard's only producer and consumer

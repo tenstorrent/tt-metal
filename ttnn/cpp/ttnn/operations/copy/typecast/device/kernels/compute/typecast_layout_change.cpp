@@ -85,7 +85,8 @@ void kernel_main() {
         ckl::input(cast_in_dfb, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, ckl::DataFormatReconfig::Enabled);
     constexpr auto cast_output = ckl::output(
         cast_out_dfb, ckl::ReservePolicy::PerOuter, ckl::PushPolicy::PerOuter, ckl::DataFormatReconfig::Enabled);
-    using Cast = ckl::Typecast<in_data_format, out_data_format>;
+    // An Int8 tensor is 2's complement bytes in a UInt8 buffer; Quasar would otherwise read it as sign-magnitude.
+    using Cast = ckl::Typecast<in_data_format, out_data_format, ckl::Dst::D0, /*Int8TwosComplement=*/true>;
     constexpr auto block = ckl::IterationShape::grid(1, block_width_tiles);
 
     // Typecast is elementwise, so it may run on row-major chunks as well as on tiles.
