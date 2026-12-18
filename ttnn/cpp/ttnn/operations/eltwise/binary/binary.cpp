@@ -1291,12 +1291,17 @@ Tensor inplace_relational_binary(
     ttsl::Span<const ttnn::operations::unary::EltwiseUnaryWithParam> rhs_activations,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
-    if (lhs.dtype() == DataType::UINT8 || rhs.dtype() == DataType::UINT8) {
-        TT_FATAL(lhs.dtype() == rhs.dtype(), "In-place UINT8 comparison requires matching operand dtypes");
-        const auto cores = resolve_inplace_comparison_cores(lhs, sub_core_grids, sub_device_id);
+    const bool widen_lhs = lhs.dtype() == DataType::UINT8;
+    const bool widen_rhs = rhs.dtype() == DataType::UINT8;
+    const auto cores =
+        widen_lhs || widen_rhs ? resolve_inplace_comparison_cores(lhs, sub_core_grids, sub_device_id) : std::nullopt;
+    const std::optional<Tensor> rhs_cast =
+        widen_rhs ? widen_uint8_comparison_input(rhs, cores) : std::optional<Tensor>{};
+    const Tensor& comparison_rhs = rhs_cast.has_value() ? *rhs_cast : rhs;
+    if (widen_lhs) {
         const Tensor result = ttnn::detail::invoke_binary_ng(
             widen_uint8_comparison_input(lhs, cores),
-            widen_uint8_comparison_input(rhs, cores),
+            comparison_rhs,
             binary_op_type,
             std::nullopt,
             lhs.memory_config(),
@@ -1311,7 +1316,7 @@ Tensor inplace_relational_binary(
     }
     return ttnn::detail::invoke_binary_ng(
         lhs,
-        rhs,
+        comparison_rhs,
         binary_op_type,
         std::nullopt,
         std::nullopt,
