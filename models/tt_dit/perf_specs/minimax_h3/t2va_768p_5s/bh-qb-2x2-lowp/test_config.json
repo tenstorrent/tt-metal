@@ -1,0 +1,90 @@
+{
+  "note": "Low-precision configuration of bh-qb-2x2 (lossy, opt-in): the DiT blocks' to_qkv / to_out / ff1 / ff2 weights in bfloat8_b with LoFi matmuls; the bf8 weights fit unsharded, so FSDP is off. Same request as bh-qb-2x2; its output stays within 1 CLIP point of the lossless one. Time bounds are report-only.",
+  "model_name": "minimax-h3",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "lowp",
+    "dit_weight_dtype": "bfloat8_b",
+    "dit_math_fidelity": "LoFi",
+    "dit_fsdp": false
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2va-768p-5s",
+    "task": "t2va",
+    "prompt": "A red fox trots across a snowy field at dawn, its breath visible in the cold air. The low sun throws long blue shadows behind it, and loose snow lifts from each footfall.",
+    "seeds": [
+      0
+    ],
+    "width": 1344,
+    "height": 768,
+    "num_frames": 124,
+    "num_inference_steps": 50
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "timing": {
+      "warmup_runs": 1,
+      "timed_runs": 3
+    },
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {
+    "time.encoder_s": {
+      "high": 4.5,
+      "baseline": 3.925769,
+      "gate": "report",
+      "unit": "s"
+    },
+    "time.denoising_s": {
+      "high": 430.0,
+      "baseline": 372.526054,
+      "gate": "report",
+      "unit": "s",
+      "note": "lossless baseline; the low-precision baseline is set from its first 3-run measurement"
+    },
+    "time.vae_s": {
+      "high": 11.5,
+      "baseline": 10.041152,
+      "gate": "report",
+      "unit": "s"
+    },
+    "time.audio_s": {
+      "high": 0.5,
+      "baseline": 0.358834,
+      "gate": "report",
+      "unit": "s"
+    },
+    "time.total_s": {
+      "high": 450.0,
+      "baseline": 391.906719,
+      "gate": "report",
+      "unit": "s"
+    },
+    "sanity.shape_ok": {
+      "low": 1,
+      "baseline": 1.0
+    },
+    "sanity.std": {
+      "low": 1.0,
+      "baseline": 46.57901
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5,
+      "baseline": 9.236745
+    },
+    "sanity.blank_fraction": {
+      "high": 0.05,
+      "baseline": 0.0
+    },
+    "sanity.frozen_fraction": {
+      "high": 0.05,
+      "baseline": 0.0
+    }
+  }
+}

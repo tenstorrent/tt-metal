@@ -193,6 +193,7 @@ class MiniMaxH3PipelineRunner(Runner):
                 "ff1_output_dtype": getattr(pipeline.ff1_output_dtype, "name", pipeline.ff1_output_dtype),
                 "dit_weight_dtype": getattr(pipeline.dit_weight_dtype, "name", pipeline.dit_weight_dtype),
                 "dit_math_fidelity": getattr(pipeline.dit_math_fidelity, "name", pipeline.dit_math_fidelity),
+                "low_precision": pipeline.low_precision,
             }
         return out
 

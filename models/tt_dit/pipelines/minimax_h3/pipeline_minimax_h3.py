@@ -341,6 +341,30 @@ def _resolve_fidelity_knob(value: ttnn.MathFidelity | None) -> tuple[ttnn.MathFi
     return fidelity, f"from {_DIT_MATH_FIDELITY_ENV}"
 
 
+_LOW_PRECISION_ENV = "MINIMAX_H3_LOW_PRECISION"
+
+# The low-precision configuration (`low_precision=True` / MINIMAX_H3_LOW_PRECISION=1): lossy, opt-in. Each entry
+# was kept only while the t2va gate passed and the output stayed within 1 CLIP point of the lossless one (fox
+# prompt, seed 0, QuietBox 2). bf8 ff1 -> ff2 intermediates were measured and left out (no gain past these).
+LOW_PRECISION = {
+    "dit_weight_dtype": ttnn.bfloat8_b,
+    "dit_math_fidelity": ttnn.MathFidelity.LoFi,
+    "dit_fsdp": False,
+}
+
+
+def _resolve_low_precision(value: bool | None) -> tuple[bool, str]:
+    """kwarg > MINIMAX_H3_LOW_PRECISION=0|1 > off."""
+    if value is not None:
+        return bool(value), "low_precision kwarg"
+    raw = os.environ.get(_LOW_PRECISION_ENV)
+    if raw is None:
+        return False, "default"
+    if raw not in ("0", "1"):
+        raise ValueError(f"{_LOW_PRECISION_ENV} must be '0' or '1'")
+    return raw == "1", f"from {_LOW_PRECISION_ENV}"
+
+
 def _resolve_encoder_dynamic_length(
     requested: bool | None, preset: Mapping, *, dynamic_length: bool, task: str
 ) -> bool:
@@ -952,6 +976,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         vsa_config: MiniMaxH3VSAConfig | None = None,
         dit_weight_dtype: ttnn.DataType | None = None,
         dit_math_fidelity: ttnn.MathFidelity | None = None,
+        low_precision: bool | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -964,7 +989,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         MINIMAX_H3_DIT_WEIGHT_DTYPE > None) is the dtype of the DiT blocks' to_qkv / to_out / ff1 / ff2 weights
         (None: bfloat16); it caches apart from the bf16 weights. `dit_math_fidelity` (e.g.
         `ttnn.MathFidelity.LoFi`, lossy; kwarg > MINIMAX_H3_DIT_MATH_FIDELITY > None) is those four matmuls'
-        fidelity (None: HiFi2).
+        fidelity (None: HiFi2). `low_precision` (kwarg > MINIMAX_H3_LOW_PRECISION=0|1 > off) selects the
+        low-precision configuration `LOW_PRECISION`, filling whichever of those knobs (and t2va's `dit_fsdp`) are
+        left unset; off, the pipeline is the lossless default.
 
         `encoder_dynamic_length` does the same for the prompt encoder; None turns it on with `dynamic_length` where
         the mesh preset enables it (the Blackhole 4x8 and 4x32), for t2va/fl2va only.
@@ -1013,11 +1040,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
+        self.low_precision, lowp_source = _resolve_low_precision(low_precision)
         self.ff1_output_dtype, ff1_source = _resolve_dtype_knob(ff1_output_dtype, _FF1_OUTPUT_DTYPE_ENV)
         self.dit_weight_dtype, weight_source = _resolve_dtype_knob(dit_weight_dtype, _DIT_WEIGHT_DTYPE_ENV)
+        self.dit_math_fidelity, fidelity_source = _resolve_fidelity_knob(dit_math_fidelity)
+        if self.low_precision:
+            # The bundle fills only the knobs left unset; a kwarg or a knob's own env var still wins.
+            if self.dit_weight_dtype is None:
+                self.dit_weight_dtype, weight_source = LOW_PRECISION["dit_weight_dtype"], lowp_source
+            if self.dit_math_fidelity is None:
+                self.dit_math_fidelity, fidelity_source = LOW_PRECISION["dit_math_fidelity"], lowp_source
+            # bf8 linear weights fit unsharded where t2va's bf16 ones need FSDP (the QuietBox 2), so the per-layer
+            # weight gathers go; ref2va keeps its own rule (its cap-sized K/V gather pair).
+            if dit_fsdp is None and task == "t2va":
+                dit_fsdp = LOW_PRECISION["dit_fsdp"]
         if self.dit_weight_dtype not in (None, *_CACHE_DTYPE_KEYS):
             raise ValueError(f"dit_weight_dtype must be one of {list(_CACHE_DTYPE_KEYS)}, got {self.dit_weight_dtype}")
-        self.dit_math_fidelity, fidelity_source = _resolve_fidelity_knob(dit_math_fidelity)
         self.dit_fsdp, fsdp_source = _resolve_dit_fsdp(
             preset, dit_fsdp=dit_fsdp, task=task, dynamic_length=self.dynamic_length
         )
@@ -1026,7 +1064,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._host_log(f"denoise path: {path.name}{source}; dit_fsdp: {fsdp} ({fsdp_source})")
         if any(k is not None for k in (self.dit_weight_dtype, self.ff1_output_dtype, self.dit_math_fidelity)):
             self._host_log(
-                f"low precision: DiT linear weights {self.dit_weight_dtype} ({weight_source}), "
+                f"low precision ({'on' if self.low_precision else 'off'}, {lowp_source}): "
+                f"DiT linear weights {self.dit_weight_dtype} ({weight_source}), "
                 f"ff1 output {self.ff1_output_dtype} ({ff1_source}), "
                 f"linear fidelity {self.dit_math_fidelity} ({fidelity_source})"
             )
@@ -1300,6 +1339,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ff1_output_dtype: ttnn.DataType | None = None,
         dit_weight_dtype: ttnn.DataType | None = None,
         dit_math_fidelity: ttnn.MathFidelity | None = None,
+        low_precision: bool | None = None,
         **subclass_kwargs,
     ) -> "MiniMaxH3Pipeline":
         """`task="t2va"` serves both t2va and fl2va; `task="ref2va"` loads `transformer_ref/`.
@@ -1316,7 +1356,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks the dynamic-length
         path's all-gather matmul pins. `precompute_adaln_modulation` (default on) projects the adaLN tables once a
         denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`,
-        `dit_weight_dtype` and `dit_math_fidelity` (the lossy low-precision knobs, off by default): see `__init__`.
+        `dit_weight_dtype`, `dit_math_fidelity` and the `low_precision` bundle (the lossy low-precision knobs, off
+        by default): see `__init__`.
         """
         weights_dir = resolve_weights_dir(*cls._base_partitions(task), weights_dir=weights_dir)
         return cls(
@@ -1351,6 +1392,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             ff1_output_dtype=ff1_output_dtype,
             dit_weight_dtype=dit_weight_dtype,
             dit_math_fidelity=dit_math_fidelity,
+            low_precision=low_precision,
             **subclass_kwargs,
         )
 
