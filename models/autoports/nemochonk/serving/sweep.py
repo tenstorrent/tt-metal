@@ -41,6 +41,8 @@ def settings(parser, *, users=1, context=None):
 
 def flags(args):
     result = []
+    if getattr(args, "page_order", None):
+        result.extend(["--page-order", args.page_order])
     if getattr(args, "no_parser_cache", False):
         result.append("--no-parser-cache")
     for rows in (256, 1024):
@@ -271,7 +273,7 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
-            for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v"):
+            for key in ("page_order", "pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v"):
                 if getattr(args, key, None) is not None:
                     info[key] = getattr(args, key)
             if getattr(args, "shadow_v", False):

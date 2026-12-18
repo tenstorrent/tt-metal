@@ -296,6 +296,74 @@ class GeneratorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "input reload"):
             decode(model, third, [-1] * 16, None, reload=False, blocking=True)
 
+    def test_million_page_lut(self):
+        from unittest.mock import patch
+
+        from .page_order import LAYOUTS, cold_table, index_pages
+
+        linear = torch.arange(1, 32769, dtype=torch.int32)[None]
+        warm = linear.clone()
+        warm[:, :5] = warm[:, :5].flip(1)
+        random = (1 + torch.randperm(32768, generator=torch.Generator().manual_seed(173), dtype=torch.int32))[None]
+        self.assertTrue(torch.equal(linear, cold_table(32769, linear=True)))
+        self.assertTrue(torch.equal(random, cold_table(32769)))
+        for order in LAYOUTS:
+            with self.subTest(order=order), patch.dict("os.environ", NEMO_PAGE_ORDER=order):
+                model, gen, _, _ = engine(1, 1048576)
+                self.assertEqual(gen.page_order, order)
+                lookup = index_pages(order, 32769).int()
+                self.assertEqual(lookup[0].item(), 0)
+                self.assertEqual(lookup[-1].item(), 32768)
+                for scheduler in (linear, warm, warm.flip(1), random, random[:, ::2]):
+                    saved = scheduler.clone()
+                    actual = gen._table(scheduler, 1, 1)
+                    self.assertTrue(torch.equal(saved, scheduler))
+                    self.assertTrue(torch.equal(actual[:, : saved.size(1)], lookup[saved]))
+                    self.assertFalse(actual[:, saved.size(1) :].any())
+                    self.assertEqual(actual.dtype, torch.int32)
+                # Reallocate a returned page to another request. No stale
+                # logical-to-physical assignment may outlive the arena.
+                for k in range(2):
+                    row = torch.tensor([[257, 0]])
+                    prompt = (torch.arange(31) + k * 32).reshape(1, -1)
+                    prefill(model, prompt, row)
+                    self.assertTrue(torch.equal(model.cache[lookup[257], :31], prompt[0]))
+                    self.assertTrue((model.cache[0] == -1).all())
+                    model.release_request(0)
+                model.release_persistent_capture()
+
+    def test_xor_resident_page_upload(self):
+        from unittest.mock import patch
+
+        with patch.dict("os.environ", NEMO_PAGE_ORDER="xor"):
+            model, gen, runtime, _ = engine(1, 1048576)
+        a, b = 257, 32767
+        pa, pb = a ^ (a >> 7), b ^ (b >> 7)
+        table = torch.tensor([[a, 0]], dtype=torch.int32)
+        first = prefill(model, torch.arange(31)[None], table).argmax(-1)
+        second = decode(model, first, [31], table, blocking=True)
+        self.assertEqual(model.cache[pa, 31].item(), first.item())
+        runtime.writes.clear()
+        table[0, 1] = b
+        third = decode(model, second, [-1], table, reload=False, page=True, blocking=True)
+        bound = gen.bindings[1].table
+        self.assertEqual(len(runtime.writes), 1)
+        self.assertIs(runtime.writes[0], bound)
+        self.assertEqual(bound[0, :2].tolist(), [pa, pb])
+        self.assertEqual(model.cache[pb, 0].item(), second.item())
+        runtime.writes.clear()
+        before = bound.clone()
+        with patch.object(gen, "_table", side_effect=AssertionError("Unexpected reload")):
+            decode(model, third, [-1], table, reload=False, blocking=True)
+        self.assertTrue(torch.equal(bound, before))
+        self.assertEqual(table.tolist(), [[a, b]])
+        self.assertFalse(runtime.writes)
+        self.assertEqual(model.cache[pb, 1].item(), third.item())
+        for bad in (-1, 32769):
+            with self.assertRaises(IndexError):
+                gen._table(torch.tensor([[bad]]), 1, 1)
+        model.release_persistent_capture()
+
     def test_last_page_at_full_context(self):
         limit = 1048576
         model, gen, runtime, backend = engine(1, limit)

@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from ..serving.sampler.reference import VOCAB, pack
+from .page_order import check_order, index_pages
 
 
 @dataclass
@@ -85,6 +86,9 @@ class Generator:
     ):
         if not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= 1048576:
             raise ValueError("Invalid engine dimensions")
+        self.page_order = os.getenv("NEMO_PAGE_ORDER") or None
+        check_order(self.page_order, max_batch_size, max_seq_len)
+        self.page_map = None
         if model is None:
             from ..reference.fp32 import Checkpoint
             from .model import Model
@@ -128,6 +132,12 @@ class Generator:
     def allocate_kv_cache(self, pages, block_size):
         if self.cache is not None or block_size != 32 or pages <= 1:
             raise ValueError("Expected a new cache including a reserved zero page")
+        if self.page_order:
+            if pages < 32769:
+                raise ValueError("The million-token permutation needs 32768 usable pages and a null page")
+            if self.page_order != "linear":
+                self.page_map = index_pages(self.page_order, pages).int()
+            print("Physical page order", self.page_order, "pages", pages, flush=True)
         self.pages = pages
         self.cache = self.model.allocate_kv_cache(pages, block_size)
         return self.cache
@@ -217,8 +227,16 @@ class Generator:
         if page_table.ndim != 2 or page_table.shape[0] < count:
             raise ValueError("Expected one page-table row per request")
         width = min(self.width, page_table.shape[1])
+        # The scheduler owns logical page IDs. Translate once when
+        # uploading a new table. An unchanged resident trace never
+        # visits this path. Both DSA arrays use the same page mapping.
+        live = page_table[:count, :width]
+        if self.page_map is not None:
+            live = torch.index_select(self.page_map, 0, live.reshape(-1)).view(count, width)
+            if count == batch and width == self.width:
+                return live
         padded = torch.zeros(batch, self.width, dtype=torch.int32)
-        padded[:count, :width] = page_table[:count, :width]
+        padded[:count, :width] = live
         return padded
 
     def prefill(

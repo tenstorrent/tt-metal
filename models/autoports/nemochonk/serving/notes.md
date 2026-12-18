@@ -1288,3 +1288,43 @@ The split suffix supports this layout explicitly. Historical layer
 check 1797576745 passed the smaller DSA program against two 128-row
 pieces including a 32K prefix. Rerun the full model against 512-row
 padding, since the DSA schedule and surrounding layers have changed.
+
+## Opt-in million-token page permutation
+
+Estimated 0.10 agent h and 0.07 h actual including the CPU tests.
+1797616451 measured 516.309 µs linear, 429.876 µs XOR and 432.855 µs
+interleaved in the isolated attention layer. Across eight layers this
+suggests 0.69 ms per step of possible savings before any other effects.
+Cold prefill, prefill IO and integration costs need separate validation.
+
+Use `--page-order xor` with `serving.spec_sweep --profile million`,
+`serving.launch` or `serving.accuracy`. For the direct cold timing probe
+export `NEMO_PAGE_ORDER=xor` on that job. All layouts in
+`tt.page_order.LAYOUTS` require B1, context 1048576 and 32768 usable
+pages plus the null page. The flag is off by default. The scheduler
+table in `tt.bench_prompt` is seeded and shuffled by default even with
+the variable present. Add `--linear-pages` for ascending scheduler IDs.
+Compare both variants to a matching unpermuted baseline with `--exact`.
+Teacher forcing keeps its seed-173 shuffle. Accuracy and cold timing
+use the same table generator and the same TT adapter as service.
+
+vLLM reserves physical block 0, allocates at the front and returns
+uncached blocks in reverse order to the front. A warmup with 128 prompt
+and eight completion tokens can therefore leave 5,4,3,2,1,6,… as the
+next request's IDs. The permutation is attached to the cache arena,
+independent of absolute positions, allocation order or request owners.
+It fixes zero and any pages beyond ID 32767 including the final live
+ID 32768. No `roll` is needed. The scheduler, block manager, hashes,
+pinning and cache-hit audit continue to use original IDs. The 1M arena
+exceeds the current prefix budget. Neither snapshot storage nor page
+allocation changes. Both DSA cache tensors use the same translated IDs.
+
+The host keeps one 131076-byte int32 table. A single-thread CPU probe
+of 32768 IDs took 13–14 µs with `index_select`, versus 4–5 µs to copy
+the ordinary table, or under 6 ms extra for 512 prefill chunks. Upload
+size is unchanged. The same helper covers the synchronized layer profile
+and suffix replay. The traced decode path visits it only when full inputs
+or the page table are reloaded. CPU checks cover the five layouts,
+first and subsequent owners, final and null IDs, reversed and shuffled
+pages, noncontiguous views, zero padding, page-only reloads and no table
+lookup or upload on a resident step. 115 tests passed with TT disabled.

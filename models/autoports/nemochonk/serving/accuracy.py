@@ -16,6 +16,7 @@ from ..reference.fp32 import snapshot_path
 from ..reference.score import score
 from ..tt.cache_size import CacheSize, prefix_features
 from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
+from ..tt.page_order import check_order, cold_table, page_option
 from ..tt.prefill import Prefill
 from .adapter import NemoChonkForCausalLM
 from .session import fixed, session, trajectory
@@ -84,9 +85,7 @@ def run(model, directory, chunk, limit, prefix=None, *, carry_dir=None):
     start = first if prefix is None else prefix
     stop = min(start + limit, first + len(positions))
     assert first <= start < stop and torch.equal(positions, torch.arange(first, first + len(positions)))
-    table = (
-        1 + torch.randperm(model.generator.pages - 1, generator=torch.Generator().manual_seed(173), dtype=torch.int32)
-    )[None]
+    table = cold_table(model.generator.pages)
     wall = time.monotonic()
     t0 = wall
     if start:
@@ -141,7 +140,11 @@ def main():
     ring_option(p)
     p.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
     prefix_features(p)
+    page_option(p)
     a = p.parse_args()
+    if a.page_order:
+        os.environ["NEMO_PAGE_ORDER"] = a.page_order
+    check_order(os.getenv("NEMO_PAGE_ORDER"), a.capacity, a.context)
     if not a.directories and not a.load_log:
         p.error("Pass a reference directory or --load-log")
     if (a.load_log or a.compare or a.prefix_tail or a.prefix_generated) and not a.session:

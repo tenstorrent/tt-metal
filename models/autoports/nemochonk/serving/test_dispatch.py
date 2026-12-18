@@ -228,6 +228,32 @@ class TestDispatch(unittest.TestCase):
             with patch("sys.stderr"), self.assertRaises(SystemExit):
                 options([*extra, "--prefill-1024"])
 
+    def test_million_page_order(self):
+        from ..tt.page_order import LAYOUTS
+        from . import spec_sweep
+
+        for layout in (None, *LAYOUTS):
+            extra = ["--page-order", layout] if layout else []
+            with (
+                self.subTest(layout=layout),
+                patch("sys.argv", ["spec_sweep", "goldens", "--dry-run", "--profile", "million", *extra]),
+                patch("builtins.print") as out,
+                TemporaryDirectory() as temp,
+            ):
+                spec_sweep.main()
+                record = json.loads(out.call_args.args[0])
+                low = options(record["flags"])
+                self.assertEqual(low.page_order, layout)
+                env, _ = command(low, temp)
+                self.assertEqual(env["NEMO_PAGE_ORDER"], layout or "")
+        for bad in (
+            ["--context", "32768"],
+            ["--users", "2", "--context", "1048576"],
+            ["--standin", "--context", "1048576"],
+        ):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                options([*bad, "--page-order", "xor"])
+
     def test_million_physical_override(self):
         from . import spec_sweep
 

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import statistics
 import time
 from collections import defaultdict
@@ -16,6 +17,7 @@ from ..floors import prefill
 from ..serving.accuracy import admit, initialize, load
 from .cache_size import CacheSize
 from .dispatch import ring_option, worker_l1_size
+from .page_order import check_order, cold_table
 from .prefill import Prefill
 
 COMPONENTS = {
@@ -157,7 +159,8 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alter
 
 def run(model, args, data):
     g = model.generator
-    table = (1 + torch.randperm(g.pages - 1, generator=torch.Generator().manual_seed(173), dtype=torch.int32))[None]
+    table = cold_table(g.pages, linear=args.linear_pages)
+    print("Scheduler pages", "linear" if args.linear_pages else "shuffled", "mapping", g.page_order, flush=True)
     changed = []
     for length in args.lengths:
         ref = None
@@ -195,6 +198,7 @@ def run(model, args, data):
             floors_s=work,
             trials=trials,
         )
+        row.update(linear_pages=args.linear_pages, page_order=g.page_order)
         if args.parts:
             assert args.chunk >= max(Prefill.buckets) and args.chunk % max(Prefill.buckets) == 0
             assert length in Prefill.buckets or length % max(Prefill.buckets) == 0
@@ -227,6 +231,7 @@ def main():
     p.add_argument("--capacity", type=int, default=16)
     p.add_argument("--lengths", type=int, nargs="+", default=[128, 4096, 32768])
     p.add_argument("--context", type=int)
+    p.add_argument("--linear-pages", action="store_true", help="Use ascending scheduler pages before NEMO_PAGE_ORDER")
     p.add_argument("--kv-tokens", type=int)
     p.add_argument("--sizes", type=int, nargs="+", default=Prefill.buckets)
     p.add_argument("--chunk", type=int, default=2048)
@@ -259,6 +264,7 @@ def main():
         PairedPrefill.vc_readback = a.vc_readback
         model_module.Prefill = PairedPrefill
     a.context = a.context or max(a.lengths)
+    check_order(os.getenv("NEMO_PAGE_ORDER"), a.capacity, a.context)
     tokens = load(a.folder, "tokens")["input_ids"]
     assert 4 < min(a.lengths) <= max(a.lengths) <= len(tokens) and max(a.lengths) <= a.context
     pool = CacheSize(a.kv_tokens or a.context, a.capacity).slots // 32 - 1

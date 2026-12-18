@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..tt.cache_size import CacheSize, prefix_features
 from ..tt.dispatch import resolve_service, ring_option, service_options, worker_l1_size
+from ..tt.page_order import check_order
 
 BASE = Path(__file__).resolve().parent
 ROOT = BASE.parents[3]
@@ -127,6 +128,9 @@ def options(argv=None):
         parser.error("users must be in [1,16] and context in [32,1048576]")
     try:
         resolve_service(args)
+        check_order(args.page_order, args.users, args.context)
+        if args.page_order and args.standin:
+            raise ValueError("Page ordering requires the full model")
     except ValueError as exc:
         parser.error(str(exc))
     if (args.prefill_4096 or args.prefill_1024 or args.prefill_256) and args.standin:
@@ -223,6 +227,7 @@ def command(args, directory):
         "HF_HUB_OFFLINE": "1",
         "HF_HOME": str(HF.resolve()),
         "NEMO_MODEL_PATH": str(model),
+        "NEMO_PAGE_ORDER": args.page_order or "",
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_DEVICE_PENALTIES": str(int(args.device_penalties)),
         "NEMO_RESUME_HIT_CAP": str(int(not args.no_resume_hit_cap)),

@@ -5,6 +5,7 @@ import argparse
 import os
 
 from .cache_size import CacheSize, default_tokens
+from .page_order import page_option
 
 # Blackhole get_max_worker_l1_unreserved_size(), before the config ring.
 # Keep this available to the launch process without hardware discovery.
@@ -37,6 +38,7 @@ def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False)
 
 
 def service_options(parser):
+    page_option(parser)
     parser.add_argument(
         "--prefill-256",
         action=argparse.BooleanOptionalAction,
