@@ -173,12 +173,23 @@ class LayoutAlloc:
     def check_l1(self, md, l1_addrs, label=""):
         """Fail at build time if the CB region (allocator L1 base + peak) runs into an L1 buffer or global semaphore
         (addresses in l1_addrs). An overlap does not fail on device: it hangs or corrupts data silently."""
-        try:
-            base = ttnn.GetAllocatorBaseAddress(md, ttnn.BufferType.L1)
-        except Exception:  # binding missing for this device type: skip quietly (peak_kb is still printed)
+        base = None
+        for dev_ in [md] + (list(md.get_devices()) if hasattr(md, "get_devices") else []):
+            try:
+                base = ttnn.GetAllocatorBaseAddress(dev_, ttnn.BufferType.L1)
+                break
+            except Exception as e:  # noqa: PERF203
+                err = e
+        if base is None:
+            print(f"check_l1 {label}: allocator base unavailable ({err})")
             return None
         end = base + max(self.top)
         lim = min(l1_addrs) if l1_addrs else None
+        print(
+            f"check_l1 {label}: CB base {base:#x}, CB end {end:#x}, lowest L1 buffer {lim:#x}"
+            if lim
+            else f"check_l1 {label}: base {base:#x} end {end:#x}"
+        )
         if lim is not None:
             assert end <= lim, (
                 f"{label}: CBs end at {end:#x} (base {base:#x} + {max(self.top)/1024:.1f} KB) past the lowest L1 "
