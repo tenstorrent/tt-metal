@@ -48,6 +48,10 @@ class PplxDeciderModelArgs(Qwen36ModelArgs):
         # (tests/test_conv_bench.py): C=1280, chunk 128 vs default 320: T=256 25.9 vs 31.8 us, T=1024 57.3 vs 74.6 us,
         # bit-exact. PPLX_KDA_CONV_CHUNK overrides.
         self.kda_conv_chunk_cap = int(os.environ.get("PPLX_KDA_CONV_CHUNK", "128"))
+        # Dense-MLP precision: BFP4 gate/up + LoFi, the point this model's latency and decision accuracy were validated
+        # at (qwen36's default is BFP8 + HiFi2).
+        self.mlp_gateup_dtype = ttnn.bfloat4_b
+        self.mlp_math_fidelity = ttnn.MathFidelity.LoFi
         if self.num_devices > 1:
             logger.info(
                 f"pplx prefill CCL: fused_dist_norm={self.prefill_fused_dist_norm} agmm_bf8={self.prefill_agmm_bf8} "

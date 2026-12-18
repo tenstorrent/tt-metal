@@ -412,7 +412,7 @@ void DPrintServer::Impl::print_buffer_data(
             risc_data.last_loaded_kernel_id = kernel_id;
 
             // Find the elf path for this risc from the inspector.
-            auto elf_path = Inspector::get_kernel_elf_path(header->info_id, header->risc_id);
+            auto elf_path = Inspector::get_kernel_elf_path(*context_, header->info_id, header->risc_id);
 
             if (elf_path.empty() || !std::filesystem::exists(elf_path)) {
                 log_warning(
@@ -626,12 +626,14 @@ bool DPrintServer::Impl::poll_print_buffer(
         }
 
         if (rpos > wpos) {
-            // Read until end of buffer and then from beginning until wpos
-            auto data =
-                cluster.read_core(device_id, virtual_core, print_buffer_address + rpos, print_buffer_size - rpos);
+            // Read until end of buffer (nothing to read when rpos is at the end) and then from beginning until wpos
+            if (rpos < print_buffer_size) {
+                auto data =
+                    cluster.read_core(device_id, virtual_core, print_buffer_address + rpos, print_buffer_size - rpos);
 
-            // Process buffer data
-            print_buffer_data(device_id, logical_core, data);
+                // Process buffer data
+                print_buffer_data(device_id, logical_core, data);
+            }
 
             // Update rpos, so that device knows it can use rest of the buffer
             rpos = 0;
@@ -975,7 +977,7 @@ DPrintServer::Impl::Impl(
     env_(MetalEnvAccessor(env).impl()),
     num_hw_cqs_(num_hw_cqs),
     dispatch_core_config_(dispatch_core_config) {
-    Inspector::enable_kernel_path_collection();
+    Inspector::enable_kernel_path_collection(*context);
 
     // Read risc mask + log file from rtoptions
     string file_name = env_.get_rtoptions().get_feature_file_name(tt::llrt::RunTimeDebugFeatureDprint);
