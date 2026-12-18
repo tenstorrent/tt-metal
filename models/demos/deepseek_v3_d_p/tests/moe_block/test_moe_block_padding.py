@@ -26,8 +26,6 @@ median of op_checks.PERF_RUNS (5) replays, the forward and each program against 
 PADDING_US (a run without its baselines logs its numbers with a reminder to add them)."""
 
 import os
-import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -36,9 +34,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, MoEBlockWeights
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from op_checks import PERF_RUNS, assert_no_perf_failures, perf_failure  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import PERF_RUNS, assert_no_perf_failures, perf_failure
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 

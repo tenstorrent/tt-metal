@@ -53,6 +53,9 @@ CHECK_CATEGORY = {
     "eth_bandwidth": "eth",
     "eth_link_up": "eth",
     "retest_reset_ok": "reset",
+    # DIDT screens are stress tests; Category has no didt value, and adding one changes the dashboard schema.
+    "didt_runner_daily": "stress_test",
+    "didt_runner_weekly": "stress_test",
 }
 STRESS_PHASES = {"tests", "retest"}
 
@@ -507,7 +510,7 @@ def _validate(runs, checks):
     """Validate emitted rows against the Pydantic schema (health_check_models)
     when importable. Best-effort: logs drift, never blocks CSV production."""
     try:
-        from utils.health_check_models import RunRecord, CheckRecord
+        from utils.health_check_models import CheckRecord, RunRecord
     except Exception:
         return
     bad = 0
@@ -553,6 +556,7 @@ def analyze(
     discard=None,
     discard_reason=None,
     run_id_suffix="",
+    timestamp=None,
 ):
     """Translate a normalized diag_report.json dict into runs.csv (+ checks.csv).
 
@@ -563,9 +567,12 @@ def analyze(
     A truthy ``discard`` (e.g. run_health_check.py --exclude) forces discard=1 with
     ``discard_reason`` so a full end-to-end dev run still uploads but stays out of
     the fleet dashboards; it takes precedence over the report's own dry_run flag.
+
+    ``timestamp`` (ISO 8601 UTC) dates the rows; it defaults to now. Pass the run's own
+    time when analyzing a run after the fact, as ship_manual_runs.py does.
     """
     os.makedirs(csv_output_dir, exist_ok=True)
-    ts = now_iso()
+    ts = timestamp or now_iso()
     # run_id_suffix disambiguates the pre-reboot row from the post-reboot one
     # (Slurm reuses the job id on requeue); slurm_job_id column stays the raw id.
     base = os.path.join(csv_output_dir, f"health_check_{hostname}_{slurm_job_id}{run_id_suffix}")

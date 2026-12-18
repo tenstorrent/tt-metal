@@ -300,6 +300,36 @@ def test_moreh_mean_backward_create_input_grad(input_shape_dim, keepdim, create_
 
 
 @pytest.mark.parametrize(
+    "input_shape",
+    [
+        [3, 4, 5, TILE_HEIGHT * 3 - 15, TILE_WIDTH * 4 - 10],
+        [4, 5, TILE_HEIGHT * 2 - 7, TILE_WIDTH * 3 - 3],
+    ],
+)
+@pytest.mark.parametrize("create_input_grad", [True, False])
+def test_moreh_mean_backward_all_dims_no_keepdim(input_shape, create_input_grad, device):
+    torch.manual_seed(2024)
+    torch_input = torch.rand(input_shape, dtype=torch.float32, requires_grad=True)
+    torch_output = torch.mean(torch_input)
+    torch_output_grad = torch.rand([], dtype=torch.float32)
+    torch_output.backward(torch_output_grad)
+
+    ttnn_output_grad = create_ttnn_tilized_tensor(torch_output_grad.reshape(1, 1), device, ttnn.bfloat16)
+    if create_input_grad:
+        ttnn_input_grad = ttnn.operations.moreh.mean_backward(
+            ttnn_output_grad, dim=None, keepdim=False, input_grad_shape=tuple(input_shape)
+        )
+    else:
+        ttnn_input_grad = create_ttnn_tilized_tensor(torch.empty(input_shape), device, ttnn.bfloat16)
+        ttnn.operations.moreh.mean_backward(ttnn_output_grad, dim=None, keepdim=False, input_grad=ttnn_input_grad)
+    input_grad = ttnn.to_torch(ttnn_input_grad).float()
+
+    # The expected gradient is ~1e-6 per element, so compare relatively: a scaler built from the
+    # output_grad rank is off by orders of magnitude yet still inside an absolute tolerance.
+    assert torch.allclose(torch_input.grad, input_grad, rtol=0.02, atol=0.0)
+
+
+@pytest.mark.parametrize(
     "input_shape, dim",
     [
         ([1, 1, TILE_HEIGHT, TILE_WIDTH], 3),
@@ -342,3 +372,29 @@ def test_moreh_mean_backward_keepdim_false_last_dims(
     assert actual.shape == expected.shape
     tolerance = 0.02 * expected.abs().max() + 0.02 * expected.abs()
     assert ((actual - expected).abs() <= tolerance).all()
+
+
+@pytest.mark.parametrize(
+    "input_shape, dim",
+    [([1, 2048, 32, 32], 1), ([1, 1, 32, 32 * 512], 3)],
+    ids=["nc", "w"],
+)
+def test_moreh_mean_fp32_dest_acc_keeps_running_sum_precision(device, input_shape, dim):
+    """With fp32_dest_acc_en the running sum over a long reduced dim stays in fp32: a bf16 sum stops absorbing
+    values in [1, 2) once it reaches 256, and a sum reloaded through Tf32 SrcA loses about 2^-11 per reload."""
+    torch.manual_seed(0)
+    torch_input = torch.rand(input_shape).add_(1.0).bfloat16()
+    expected = torch_input.to(torch.float64).mean(dim=dim, keepdim=True)
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    def max_error(fp32_dest_acc_en):
+        config = ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
+        )
+        output = ttnn.operations.moreh.mean(ttnn_input, dim=dim, keepdim=True, compute_kernel_config=config)
+        return (ttnn.to_torch(output).to(torch.float64) - expected).abs().max().item()
+
+    fp32_error, default_error = max_error(True), max_error(False)
+    logger.info(f"max error: fp32_dest_acc_en={fp32_error:.3e}, off={default_error:.3e}")
+    assert fp32_error <= 2**-8  # half a bf16 step in [1, 2): only the output is rounded
+    assert fp32_error < default_error / 10
