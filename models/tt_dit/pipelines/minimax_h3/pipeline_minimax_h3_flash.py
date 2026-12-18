@@ -342,6 +342,54 @@ def level_waveform(waveform: torch.Tensor, level_db: float | None) -> torch.Tens
     return waveform * float((target / power).sqrt())
 
 
+# Flash follows a reference voice on a cartoon speaker only when the prompt names a matching voice (tasks 2089, 2091,
+# seeds 42-44: likeness 0.52-0.54 with "in an adult man's calm low voice" on the man's file, 0.42-0.48 with "an adult
+# woman's calm voice" on a woman's, 0.02 unnamed, 0.01-0.31 "the voice of <Audio 1>", 0.06-0.14 the other sex's words).
+# `MINIMAX_H3_FLASH_VOICE_WORDS=1` puts those words, picked by the voice file's pitch, before the first spoken line.
+FLASH_VOICE_WORDS_ENV = "MINIMAX_H3_FLASH_VOICE_WORDS"
+FLASH_VOICE_WORDS = ("an adult man's calm low voice", "an adult woman's calm voice")
+FLASH_VOICE_SPLIT_HZ = 165.0  # a median pitch under it is the man's words
+_SPOKEN = re.compile(r"\b(say|says|said|saying|speaks|asks|replies|shouts|whispers|tells)\b", re.IGNORECASE)
+_NAMED_VOICE = re.compile(r"\b(man's|woman's|male|female|boy's|girl's|child's)\b|<Audio", re.IGNORECASE)
+
+
+def voice_pitch(waveform: torch.Tensor, sample_rate: int) -> float | None:
+    """Median pitch in Hz of a waveform's voiced 40 ms frames (autocorrelation, 60-400 Hz); None with none voiced."""
+    signal = torch.as_tensor(waveform, dtype=torch.float32)
+    size, low, high = int(0.04 * sample_rate), int(sample_rate / 400), int(sample_rate / 60)
+    if signal.shape[-1] < size:
+        return None
+    signal = signal.reshape(-1, signal.shape[-1]).mean(0)
+    frames = signal.unfold(0, size, size // 4)
+    frames = frames - frames.mean(1, keepdim=True)
+    energy = frames.square().sum(1)
+    frames = frames[energy > 0.1 * energy.max()]
+    if not len(frames):  # silence
+        return None
+    corr = torch.fft.irfft(torch.fft.rfft(frames, 2 * size).abs().square(), 2 * size)
+    lag = corr[:, low:high].argmax(1) + low
+    voiced = corr.gather(1, lag[:, None])[:, 0] > 0.5 * corr[:, 0]
+    return float((sample_rate / lag[voiced].float()).median()) if voiced.any() else None
+
+
+def voice_worded(prompt: str, words: str) -> str:
+    """`prompt` with `<words>` for its first spoken line, the quote after a speaking verb in the same sentence: in
+    place of that sentence's last `in a ... voice` when it names no speaker, else as `, in <words>:` before the quote.
+    A prompt with no such line, or whose line's sentence names a speaker's voice or `<Audio`, is returned as it is."""
+    quote = re.search(r"[\"“„«]", prompt)
+    if quote is None:
+        return prompt
+    head = prompt[: quote.start()]
+    sentence = re.split(r"[.!?]\s", head)[-1]
+    if not _SPOKEN.search(sentence) or _NAMED_VOICE.search(sentence):
+        return prompt
+    named = list(re.finditer(r"\bin an? (?:(?!\bin an? )[^,:;\"“„«])*?\bvoice\b", sentence))
+    if named:
+        at = len(head) - len(sentence)
+        return f"{prompt[: at + named[-1].start()]}in {words}{prompt[at + named[-1].end():]}"
+    return f"{head.rstrip().rstrip(':,').rstrip()}, in {words}: {prompt[quote.start():]}"
+
+
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
@@ -592,6 +640,15 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         # with a last picture (whose own rows still end the clip on it).
         prior = start_prior(os.environ)
         self._start_prior = prior if kwargs.get("image") is not None and not self._warming else 0.0
+        voices = [reference for reference in references if reference.kind == "audio"]
+        if os.environ.get(FLASH_VOICE_WORDS_ENV, "").strip() == "1" and len(voices) == 1 and not self._warming:
+            pitch = voice_pitch(voices[0].audio, voices[0].sample_rate or self.audio_sampling_rate)
+            if pitch is not None:
+                worded = voice_worded(prompt, FLASH_VOICE_WORDS[pitch >= FLASH_VOICE_SPLIT_HZ])
+                logger.info(
+                    f"{FLASH_VOICE_WORDS_ENV}: voice file at {pitch:.0f} Hz, prompt changed: {worded != prompt}"
+                )
+                prompt = worded
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _denoise_and_decode(self, *, layout, video_rows, scheduler, num_latent_frames, **kwargs):

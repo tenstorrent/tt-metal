@@ -1208,3 +1208,53 @@ def test_flash_warms_and_captures_the_audio_decode_with_the_clamp_left_off_like_
     monkeypatch.setenv(pf.FLASH_AUDIO_LIMIT_ENV, "off")
     flash._warm_audio_decode()
     assert seen == [("warm", True), ("capture", True), ("warm", False)] and decoder.pre_clamp is False
+
+
+def _voice(f0: float, sample_rate: int = 32000, seconds: float = 1.0) -> torch.Tensor:
+    t = torch.arange(int(sample_rate * seconds)) / sample_rate
+    return sum(torch.sin(2 * math.pi * f0 * k * t) / k for k in range(1, 6)).expand(2, -1)
+
+
+def test_flash_voice_pitch_reads_a_low_and_a_high_voice_on_either_side_of_the_split():
+    for f0 in (98.0, 120.0):
+        assert abs(pf.voice_pitch(_voice(f0), 32000) - f0) < 3 and f0 < pf.FLASH_VOICE_SPLIT_HZ
+    for f0 in (186.0, 230.0):
+        assert abs(pf.voice_pitch(_voice(f0), 32000) - f0) < 5 and f0 > pf.FLASH_VOICE_SPLIT_HZ
+    assert pf.voice_pitch(torch.zeros(2, 32000), 32000) is None and pf.voice_pitch(torch.zeros(2, 10), 32000) is None
+
+
+def test_flash_voice_words_go_before_the_first_spoken_line_or_in_place_of_an_unnamed_voice():
+    man = pf.FLASH_VOICE_WORDS[0]
+    said = 'A shop. The rabbit stands up and says clearly: "Hello there." The hedgehog says: "Hi."'
+    assert (
+        pf.voice_worded(said, man)
+        == f'A shop. The rabbit stands up and says clearly, in {man}: "Hello there." The hedgehog says: "Hi."'
+    )
+    calm = 'The rabbit says clearly, in a calm voice: "Hello."'  # the prompt of tasks 2089 and 2091's arm W2
+    assert pf.voice_worded(calm, man) == f'The rabbit says clearly, in {man}: "Hello."'
+    hat = 'The rabbit in a red hat says in a calm voice: "Hi."'  # only the "in a ... voice" next to "voice" goes
+    assert pf.voice_worded(hat, man) == f'The rabbit in a red hat says in {man}: "Hi."'
+    assert pf.voice_worded("The rabbit says „Hallo“.", man) == f"The rabbit says, in {man}: „Hallo“."
+    assert pf.voice_pitch(torch.zeros(2, 0), 32000) is None
+    for kept in (
+        f'The rabbit says, in {man}: "Hello."',
+        'The rabbit says, speaking with the voice of <Audio 1>: "Hello."',
+        'A sign reads "OPEN". Nobody talks.',
+        "No line at all.",
+    ):
+        assert pf.voice_worded(kept, man) == kept
+
+
+def test_flash_voice_words_key_changes_the_prompt_of_a_one_voice_request_only(tmp_path, monkeypatch):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", lambda self, prompt, **kwargs: prompt)
+    said = 'The rabbit says: "Hello."'
+    voice = pm.MiniMaxH3Reference(audio=_voice(186.0), sample_rate=32000)
+    assert pipeline(said, references=[voice]) == said, "off by default"
+    monkeypatch.setenv(pf.FLASH_VOICE_WORDS_ENV, "1")
+    assert pipeline(said, references=[voice]) == f'The rabbit says, in {pf.FLASH_VOICE_WORDS[1]}: "Hello."'
+    assert pipeline(said, references=[voice, voice]) == said, "two voices: whose words is unknown"
+    assert pipeline(said) == said
+    pipeline._warming = True
+    assert pipeline(said, references=[voice]) == said
