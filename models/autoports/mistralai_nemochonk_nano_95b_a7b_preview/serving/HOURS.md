@@ -68,4 +68,7 @@ penalties note 0.3 h.
 | `ad17c3d884f` fused draw (cand.cpp CAND_DRAW, CandidateStage.draw, TTSampling hook, sampler_draw_ref, test_draw) | tt-metal | 19:05 | 19:14 | 2.5 h | offline emulation check (draw_host_check.py, scratchpad); job draw queued 19:14 |
 | `550f873ba9f` test_draw seed traps (lead) | tt-metal | 19:14 | 19:16 | - | job draw replaced by draw2 (queued 19:16) before it started |
 | (this commit) README option 6 + penalties note, HOURS | tt-metal | 19:16 | 19:18 | 0.3 h | |
+| `ca5dfc8f90f` LocalTopK default (topk32 + draw2) | tt-metal | 19:56 | 19:57 | - | |
+| `e8ee3307138` zones + prof2 (broke the sampler build: compute zone without the profiler header) | tt-metal | 19:57 | 19:58 | - | job prof2 21:19: trisc build failure |
+| `9e5a92963ab` fix; `tools/check_kernels.py` (lead) | tt-metal | 21:22 | 21:35 | 0.3 h | job prof3 queued 21:25 |
 
