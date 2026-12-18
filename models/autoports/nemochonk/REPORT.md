@@ -1,4 +1,4 @@
-Current item: Verify cache reuse under million-token page permutations | Started 2026-12-18T18:00:36Z | Next: Check batched MoE issue and memory ceilings | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Measure batched MoE W2 credit stalls across the two-plane stream | Started 2026-12-18T18:01:36Z | Next: Change the latency to first W2 activation | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1647,3 +1647,7 @@ At P811008, 1024-row CPU event simulation rejected pilot-only masks (2–4 µs r
 ### Position-preserving cache permutation, 17:57–18:00 UTC
 
 Job 1797616451 measured 429.88 µs for XOR cache page order at 1048575 vs 516.31 µs sequential, exact isolated L5 attention. Across the sparse attention layers this can save several hundred µs. The adapter remaps only page IDs below 32768, preserves slot zero and leaves the scheduler's allocation and reuse decisions intact. It adds 9 µs per changed full page table on CPU, under 6 ms over 512 chunks, and no lookups on a resident unchanged decode. Estimated 0.12 agent-hours, implementation and CPU tests about 0.10. Keep opt-in pending full timing and teacher-forced comparison.
+
+### Batch 16 W2 startup
+
+18:01 UTC. L5 1797616424 starts the weight queues at 83 µs, first 20 W1 projections about 130, first 20 W2 at 195. W2 can only read ahead three of ten stripes before ALL first-row activations are scattered. Reuse slots 19 leave 16 possible additional outstanding. At 28672 bytes per worker and 24 workers, increasing credits 3→12 at full bandwidth can hide 12.1 µs of the first W2 reads at a potential eviction cost. Rank the controls at fixed plane assignment first. Estimate 0.03 h. 1797616652 split + protected GDP V + native W1 agent p95 0.011825 exceeds 0.01, leave that combination off.
