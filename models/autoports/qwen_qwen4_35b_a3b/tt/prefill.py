@@ -195,8 +195,9 @@ class Qwen4Prefill:
     # padded chunk lengths: a fixed set (128, 256, 512, then multiples of 512), so a chunk's programs depend on its
     # bucket only (QWEN4_PF_BUCKET=0: multiples of 32, one program set per 32-row length)
     BUCKETS = (128, 256, 512) + tuple(range(1024, 65536 + 1, 512))
-    # context buckets (QSA page-table width, sparse-mask width): powers of two
-    CTX_BUCKETS = tuple(2**i for i in range(7, 21))
+    # context buckets (QSA page-table width, sparse-mask width): powers of two from 512 (SDPA's flexible chunk start
+    # needs a page-table row of a multiple of 32 bytes = 8 pages)
+    CTX_BUCKETS = tuple(2**i for i in range(9, 21))
 
     def bucketing(self):
         return os.environ.get("QWEN4_PF_BUCKET", "1") == "1"
@@ -214,7 +215,7 @@ class Qwen4Prefill:
             for b in self.CTX_BUCKETS:
                 if b >= L:
                     return b
-        return ceil_to(L, 128)
+        return ceil_to(L, 512)
 
     @staticmethod
     def nblk_bucket(n):
