@@ -83,7 +83,8 @@ def finite_range(
         blocks = (np.ascontiguousarray(chunk) for chunk in _iter_bounded_chunks_validated(arr, step))
     for raw_blk in blocks:
         blk = raw_blk.astype(np.float32) if widen_f32 else raw_blk
-        blo, bhi = blk.min(), blk.max()
+        with np.errstate(invalid="ignore"):
+            blo, bhi = blk.min(), blk.max()
         if not (np.isfinite(blo) and np.isfinite(bhi)):
             if stop_on_nonfinite:
                 return blo, bhi
