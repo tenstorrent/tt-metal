@@ -1,4 +1,4 @@
-Current item: Shorten local top-k compaction on overloaded Q8 shards | Started 2026-12-18T14:47:11Z | Next: Compare precision of split expert projections on hardware | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Verify paired compact KV conversion in full attention windows | Started 2026-12-18T14:50:00Z | Next: Model compaction skew on captured long-context rows | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1182,3 +1182,5 @@ Ranking estimate 0.12 h. In 1797604400 the B1 coordinator waited for final gate 
 Compaction estimate 0.16 h. In 4096-entry lists a dependent load, increment and store for each candidate serialize same-bin updates. Split the first histogram into two independent 16-bit arrays using the same 8192 B, combine only while searching the crossing bucket. Keep subsequent radix passes identical including tie order. At 4096 elements × 4 saved cycles and 24 compactions per slow worker this recovers at most 0.57 µs/token plus 0.14 µs for an extra cycle on each element of first-pass copying. Test both a paired and a widened loop. Require equality to the original selector on boundary and tie sequences and all eight captures.
 
 14:48 UTC. Both histogram variants passed all 33562624 keys each (4097 lengths, four distributions, all 2048 bins compared) with the same 8192 B allocation. 1797605156 4e6213ca2a L48 fast cutoff, 30.894→29.801 and 41.983→40.879 µs/token at P524288/1048064, exact regional controls. Verify across natural captures. Split packing of the 25 remaining layers took 475.1 s including file publication and checks. Total 28 × 2 matrices × 8 groups × 3 expert IDs × 3145728 values = 4227858432 values verified.
+
+14:50 UTC. 1797605314 085c39407b compact paired conversion + fast tilization passed all eight 262144 replays, mean 17.980 µs/token vs control 19.876 in 1797605121. 1797605263 4e6213ca2a resident compact and third direct passed T1024 in 2.145/4.176/4.791/5.862/6.727/7.523/8.391/29.790 µs/token at 0/2027/8192/20481/31744/32123/32768/811008. Estimate 0.06 h integrated check. Combine these with dual fabric senders (3456 detach) and panel prefetch at T2048, potential 2 µs/token/layer or ~16.8 s for cold 1M. Check all residuals and updates against T128 controls.
