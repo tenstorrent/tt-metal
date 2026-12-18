@@ -334,35 +334,36 @@ def _wrap_checks(t, transposed=False, sparse=False):
     if (not batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and
             (t.dtype in _DTYPES or t.dtype == ttnn.float32) and
             (mc.buffer_type == ttnn.BufferType.L1 or t.dtype == ttnn.float32)):
-        if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-            raise ValueError("transpose_b=True reads an interleaved [N, K] weight in place; convert this sharded one "
-                             "once with ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+        if (transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED and
+                mc.buffer_type == ttnn.BufferType.L1):
+            raise ValueError("transpose_b=True reads an interleaved or DRAM-sharded [N, K] weight in place; convert "
+                             "this L1-sharded one once with ttnn.experimental.automatmul.prepare_weight(device, w, "
+                             "transpose_b=True)")
         if mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
             raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
                              "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
     if batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and (
             t.dtype in _DTYPES or t.dtype == ttnn.float32) and (
-            (mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED) or
-             (mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED))):
+            mc.buffer_type == ttnn.BufferType.DRAM or mc.memory_layout in (
+                ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.TensorMemoryLayout.BLOCK_SHARDED)):
         # NAT round 3: a batched weight [..., B, K, N] (per head / per expert) in DRAM, any float dtype: read in place
-        # by the batched mode (L1 interleaved or sharded by batch: NWT-3 / PV)
+        # by the batched mode (L1 interleaved or sharded by batch: NWT-3 / PV; NAT6: any DRAM-sharded layout, through
+        # its TensorAccessor; the C++ wrap checks the rest)
         return "batched"
-    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
-            ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
-            (ttnn.TensorMemoryLayout.HEIGHT_SHARDED,) if batched else ()):
-        raise ValueError("a ttnn weight is read in place only when it is DRAM interleaved or DRAM WIDTH_SHARDED "
-                         f"(tt-metal's DRAM-sharded weight), got {mc.buffer_type} {mc.memory_layout}; convert it once "
-                         "with ttnn.experimental.automatmul.prepare_weight(device, w)")
+    if mc.buffer_type != ttnn.BufferType.DRAM:
+        raise ValueError("a ttnn weight is read in place in DRAM (interleaved or sharded in any layout) or L1 "
+                         f"(interleaved, WIDTH or BLOCK_SHARDED), got {mc.buffer_type} {mc.memory_layout}; convert it "
+                         "once with ttnn.experimental.automatmul.prepare_weight(device, w)")
     if t.dtype not in _DTYPES or t.layout != ttnn.TILE_LAYOUT or list(t.tile.tile_shape) != [32, 32]:
         raise ValueError("a ttnn weight is read in place only as bfloat16 / bfloat8_b / bfloat4_b in TILE layout with "
                          f"32x32 tiles, got {t.dtype} {t.layout}; convert it once with "
                          "ttnn.experimental.automatmul.prepare_weight(device, w)")
     if batched:  # NAT round 3: read in place by the batched mode (every core its own in0 / in1 sender)
         return "batched"
-    if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-        raise ValueError("transpose_b=True reads a DRAM-interleaved [N, K] weight in place; convert this one once with "
-                         "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+    # (NAT6, F15 / F16: a DRAM-sharded weight outside tt-metal's DRAM-sharded layout, and an [N, K] one under
+    # transpose_b, is read tile by tile through its TensorAccessor: "dram_tiles", from the C++ layout's dsh)
     # NAT: a DRAM-interleaved weight with ceil(N / 32) % 8 != 0, or stored [N, K] (transpose_b), is read tile by tile
     # through its TensorAccessor (1D / 2D, as tt-metal reads it)
     Nt = t.padded_shape[-2 if transposed else -1] // 32
@@ -560,6 +561,8 @@ def _raw_weight(t, fidelity, transposed=False, sparse=False):
         kind = _wrap_checks(t, transposed, sparse)
         lay = (_op().automatmul_wrap_weight(t, fid, bool(transposed), sparse=True) if sparse else
                _op().automatmul_wrap_weight(t, fid, bool(transposed)))
+        if kind == "dram_sharded" and getattr(lay, "dsh", False):
+            kind = "dram_tiles"  # NAT6: read tile by tile through the accessor
         w = AutoMatmulWeight(dev, t, lay, fid, t.dtype, kind, transposed=bool(transposed))
         w._mesh_key = key[0]
         _RAW[key] = w
@@ -870,9 +873,11 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if _is_swiglu(act) and not w.pairs:
             raise ValueError('activation="swiglu" needs a paired weight: prepare_weight(device, (W_gate, W_up), '
                              'swiglu=True)')
-        if trail is not None and (_is_swiglu(act) or dtype == ttnn.bfloat4_b):
+        # (NAT6, F13: a bfloat4_b output is taken, as tt-metal's linear: the matmul writes bf4, unary_chain runs on it;
+        # exabox 291640: tt-metal accepts it, its accuracy that of bf4 rounding before the activation)
+        if trail is not None and _is_swiglu(act):
             raise ValueError(f"activation {trail} is not fused by automatmul and runs after the call (ttnn.unary_chain), "
-                             "which takes no SwiGLU pair and no bfloat4_b output")
+                             "which takes no SwiGLU pair")
         if output_tile is not None:
             th = a.tile.tile_shape[0] if a.layout == ttnn.TILE_LAYOUT else 32
             if list(output_tile.tile_shape) != [th, 32]:
@@ -890,6 +895,10 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         out_mm = output_tensor if trail is None else None
         if trail is not None:
             py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
+        untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
+        if untilize:  # NAT6 (P3): recorded and logged as every other route
+            py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout (tt-metal's 1D untilize_out "
+                         "is wrong on BH, PCC 0.07)")
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
         if py_io:
             _log_io(py_io)
@@ -908,7 +917,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
             _note_raw(t_raw, w)  # (NAT5: the weight that ran: a numerics copy has its own plans and last call)
     if output_tensor is not None:
         return output_tensor
-    if getattr(program_config, "untilize_out", False):  # tt-metal's 1D config with a row-major output
+    if untilize:  # tt-metal's 1D config with a row-major output (NAT6 P3: in last_info()["io"], logged)
         r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(y)
         return r

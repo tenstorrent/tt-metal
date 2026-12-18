@@ -49,8 +49,8 @@ The full matrix, with the serving mode, the conversion cost and the test of each
 | | native |
 |---|---|
 | activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles at M <= 32); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` for an interleaved 32x32-tile input of one batch with an interleaved output; `in0_column_offset` (a tile-aligned K-column window of a wider interleaved TILE input, ttnn.linear's argument: read in place by every interleaved family, NAT5) |
-| weight, a ttnn tensor read in place | DRAM interleaved (any N), DRAM WIDTH_SHARDED (a partial last shard too), `[N, K]` with `transpose_b=True`, 32x32 tiles stored transposed (`ttnn.Tile((32, 32), transpose_tile=True)`), L1 interleaved / WIDTH_SHARDED / BLOCK_SHARDED, bf16 / bf8 / bf4 / fp32, K not a multiple of 32 (computed on the zero-padded tile, as tt-metal) |
-| batched second operand `[..., B, K, N]` | DRAM interleaved, DRAM HEIGHT_SHARDED by batch, L1 interleaved (a GDN state, attention's K); a runtime operand re-allocated every call is wrapped and planned once per tensor spec, not per address |
+| weight, a ttnn tensor read in place | DRAM interleaved (any N), DRAM WIDTH_SHARDED (a partial last shard too), any other DRAM-sharded layout incl. ND shard specs (tile by tile, NAT6), `[N, K]` with `transpose_b=True` (interleaved or DRAM-sharded), 32x32 tiles stored transposed (`ttnn.Tile((32, 32), transpose_tile=True)`), L1 interleaved / WIDTH_SHARDED / BLOCK_SHARDED, bf16 / bf8 / bf4 / fp32, K not a multiple of 32 (computed on the zero-padded tile, as tt-metal) |
+| batched second operand `[..., B, K, N]` | DRAM interleaved, DRAM HEIGHT_SHARDED by batch, any other DRAM-sharded layout (NAT6), L1 interleaved (a GDN state, attention's K); a runtime operand re-allocated every call is wrapped and planned once per tensor spec, not per address |
 | weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
 | output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 and 16x32 tiles), tiles of the input's height; DRAM (default) or L1 interleaved; L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec; `dtype=None` gives the input's dtype, as `ttnn.matmul` |
 | epilogue | fused activation: relu, silu, gelu, gelu_approx, gelu_tanh, tanh, sigmoid, sigmoid_approx, relu6, hardsigmoid, hardtanh, selu, softplus (strings, `ttnn.UnaryOpType` or `ttnn.UnaryWithParam`, or `program_config.fused_activation`); SwiGLU on a paired weight; a row bias (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused as `act(a W + b)` in BANDS / GATHER / 2D / 1D / ROWS (NAT5: wdist distributes it with the weight) |
@@ -70,12 +70,16 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   interleaved one in place: open, NAT5);
 * output: bf8 / bf4 in 8x32 tiles or with a bias added after the call (typecast), DRAM sharded (to_memory_config;
   tt-metal refuses it), a preallocated output of another dtype / placement / layout (copy; tt-metal refuses it),
-  `untilize_out` (to_layout; tt-metal's own untilize_out returns wrong data on BH);
-* epilogue: a full `[M, N]` bias or a SwiGLU pair's bias (ttnn.add after the call, the activation after it; tt-metal
-  adds a full bias after its default program too, and fuses it only in an explicit reuse program config: open, NAT5); an
+  `untilize_out` (to_layout, listed in last_info()["io"]; tt-metal's own untilize_out returns wrong data on BH);
+* epilogue: a full `[M, N]` bias, a row-major bias, or a row bias with a batched weight (one ttnn.add after the call
+  with the activation, selu / softplus included, as its post-op; tt-metal adds these after too, then runs its
+  activation as one more op; it fuses a full bias only in an explicit reuse program config: open, NAT5). A row bias is
+  fused on every plan, the L1S conversion route included, also with tiny-tile input (in the input's tiles) and into
+  an `output_tensor` in place (NAT6); an
   activation outside the fused list (`exp`, `sqrt`, `mish`, ...: one ttnn.unary_chain after the call and its bias, as
   ttnn.linear runs an activation it cannot fuse: tt-metal's matmul fuses exactly the fused list above,
-  matmul_utilities.hpp get_activation_type, and throws on any other program_config.fused_activation).
+  matmul_utilities.hpp get_activation_type, and throws on any other program_config.fused_activation; with a bf4
+  output too, as tt-metal: NAT6).
 
 Every conversion left is one of: a configuration tt-metal's matmul refuses (served here with one op, beyond tt-metal),
 one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal reads it in place; not yet native).
@@ -88,7 +92,8 @@ one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
 | a non-empty `prefetcher_pipes` | ValueError: `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the pipes for this call (no model passes them) |
-| a weight that is row-major, DRAM HEIGHT_SHARDED (single), ND-sharded or not in 32x32 tiles | ValueError: `a ttnn weight is read in place only ...; convert it once with ttnn.experimental.automatmul.prepare_weight(device, w)` | `prepare_weight(device, w)` once (host, single device) |
+| a bias ttnn.add cannot take: integer, in non-32x32 tiles with 32x32-tile input, or not fusable with 8x32-tile input (tt-metal's linear fails or is wrong on each) | ValueError before anything runs (NAT6) | a float `[1, N]` bias in 32x32 tiles (or the input's tiny tiles) |
+| a weight that is row-major, L1-sharded `[N, K]` under transpose_b, or not in 32x32 tiles (32x16: open, NAT6-2) | ValueError: `a ttnn weight is read in place only ...; convert it once with ttnn.experimental.automatmul.prepare_weight(device, w)` | `prepare_weight(device, w)` once (host, single device) |
 | an L1 HEIGHT_SHARDED single weight | ValueError: `an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); ...` | L1 interleaved / WIDTH / BLOCK_SHARDED |
 | `prepare_weight` from torch with a per-device K that is not a multiple of 32 | ValueError: `per-device K = ... must be a multiple of 32` | the ttnn weight read in place (K is padded to whole tiles) |
 | an unknown keyword argument | TypeError: `automatmul: unknown argument(s) [...] (pass fallback=True to run such a call as ttnn.linear / ttnn.matmul)` | |

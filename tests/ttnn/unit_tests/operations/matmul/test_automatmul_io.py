@@ -676,7 +676,8 @@ def test_io_weight_kinds(device, kind):
         dt = ttnn.float32
     t = ttnn.from_torch(w_t, dtype=dt, layout=layout, device=device, memory_config=mc)
     a, a_q = act(device, (1, 1, 32, K))
-    in_place = kind in ("dram_i_n256", "dram_ws", "dram_i_n1100", "l1_i", "fp32")  # (NAT-4: L1 and fp32 weights)
+    # (NAT-4: L1 and fp32 weights; NAT6: a DRAM HEIGHT_SHARDED weight, tile by tile through its accessor)
+    in_place = kind in ("dram_i_n256", "dram_ws", "dram_i_n1100", "l1_i", "fp32", "dram_hs")
     if in_place:
         y = amm.linear(a, t)
         p = pcc(ttnn.to_torch(y).float(), a_q @ w_t)
