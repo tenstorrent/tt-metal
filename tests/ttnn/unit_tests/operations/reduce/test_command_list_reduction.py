@@ -38,10 +38,11 @@ def to_device(device, torch_tensor):
 
 
 def torch_ema(x, alpha):
-    # The recurrence starts from zero, so out_0 = (1 - alpha) * x_0.
+    # The recurrence is seeded with the first input, so out_0 = x_0.
     out = torch.empty_like(x, dtype=torch.float32)
-    prev = torch.zeros_like(x[..., 0], dtype=torch.float32)
-    for t in range(x.shape[-1]):
+    prev = x[..., 0].float()
+    out[..., 0] = prev
+    for t in range(1, x.shape[-1]):
         out[..., t] = alpha * prev + (1 - alpha) * x[..., t]
         prev = out[..., t]
     return out
