@@ -129,6 +129,7 @@ def main():
     p.add_argument("--profile", action="store_true")
     p.add_argument("--profile-workers", action="store_true")
     p.add_argument("--single-readers", type=int, choices=range(32), nargs="+", default=[MoE.single_readers])
+    p.add_argument("--weight-vc", nargs="+", type=int, choices=range(10), default=[MoE.weight_vc])
     p.add_argument("--schedules", nargs="+", type=int, default=[MoE.schedule])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
@@ -165,12 +166,14 @@ def main():
             if a.verify_expert_storage:
                 verify_expert_storage(layer, ckpt, index)
             baseline = {}
-            for schedule, activation, readers, retain, fast_dual, phases in product(
-                a.schedules, a.row_activation, a.single_readers, a.retain, a.fast_dual, a.dual_phases
+            for schedule, activation, readers, retain, fast_dual, phases, weight_vc in product(
+                a.schedules, a.row_activation, a.single_readers, a.retain, a.fast_dual, a.dual_phases, a.weight_vc
             ):
                 if retain is not None:
                     layer.wide.moe_retain_mode = retain
                 print("MoE retain", layer.wide.moe_retain_mode, flush=True)
+                layer.weight_vc = weight_vc
+                print("weight vc", weight_vc, flush=True)
                 layer.dual_phases = phases
                 print("dual phases", phases, flush=True)
                 layer.fast_dual = bool(fast_dual)
@@ -178,6 +181,8 @@ def main():
                 layer.assign_readers(readers)
                 print("single readers", readers, flush=True)
                 suffix = f"_r{readers}" if len(a.single_readers) > 1 else ""
+                if len(a.weight_vc) > 1:
+                    suffix += f"_vc{weight_vc}"
                 if len(a.fast_dual) > 1:
                     suffix += f"_d{fast_dual}"
                 if len(a.dual_phases) > 1:

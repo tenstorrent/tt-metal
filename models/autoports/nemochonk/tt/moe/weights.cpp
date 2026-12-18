@@ -28,6 +28,15 @@ void kernel_main() {
     const uint32_t bank = get_arg_val<uint32_t>(0);
     const uint32_t offset = get_arg_val<uint32_t>(1);
     const uint32_t w = get_arg_val<uint32_t>(2);
+#ifdef NEMO_WEIGHT_VC
+    // Dedicated NoC fast reads reuse the VC field, even across programs.
+    // Each subsequent ordinary packet still supplies its source and size.
+    constexpr uint32_t mode = NEMO_WEIGHT_VC;
+    constexpr uint32_t shift = role == latent ? (mode - 2) % 4 : role == gate ? 2 : 0;
+    const uint32_t vc = mode == 1 ? 1 : (offset + shift + (mode < 6 ? bank : 0)) & 3;
+    noc_async_read_one_packet_set_state<true>(
+        get_noc_addr_from_bank_id<true>(bank, role == expert ? get_arg_val<uint32_t>(7) : w), expert_packet, vc);
+#endif
     if constexpr (role != expert) {
         constexpr uint32_t count = role == shared ? 264 : 96;
         uint64_t src = get_noc_addr_from_bank_id<true>(bank, w) + offset * count * 2048;

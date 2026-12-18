@@ -322,6 +322,7 @@ class MoE:
         self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
 
     single_readers = 31
+    weight_vc = 0
     # W1 prefetch, 8-tile requests and one corrected reciprocal per gate.
     schedule = 7 | (1 << 16) | (1 << 20) | (1 << 21) | (6 << 22) | (3 << 25)
     batch_routing = 0
@@ -435,6 +436,9 @@ class MoE:
                 if self.schedule & (1 << 31) and Path(kernel.kernel_source).name in {"route.cpp", "route_upper.cpp"}:
                     assert ((self.schedule >> 12) & 3) < 2
                     kernel.defines = [*kernel.defines, ("NEMO_BISECT", "1")]
+                if self.weight_vc and Path(kernel.kernel_source).name == "weights.cpp":
+                    assert self.weight_vc in range(1, 10)
+                    kernel.defines = [*kernel.defines, ("NEMO_WEIGHT_VC", str(self.weight_vc))]
                 if self.short_w1 is not None and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
                     kernel.defines = [*kernel.defines, ("NEMO_SHARED_W1_BFP", "1")]
                 if self.dual and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
