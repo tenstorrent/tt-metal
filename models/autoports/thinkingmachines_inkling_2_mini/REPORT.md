@@ -1,4 +1,4 @@
-Current item: measure 32K precision with scaled FP16 attention and parallel expert products | started 2026-12-18 18:23:18 UTC | next: compare history precision then test the hybrid adapter | latest B1 32768 DRAM utilization: 46.11% at 90c335cb69f O
+Current item: compare corrected attention alone with corrected experts at 32K | started 2026-12-18 18:25:16 UTC | next: reduce the cost of moving a single normalized activation to all output workers | latest B1 32768 DRAM utilization: 43.60% at 7a86141f3e4 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 18:14:58 UTC
+## Run cost at 2026-12-18 18:25:16 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$282.8844 API-equivalent · 531,314,149 tokens
+$295.5837 API-equivalent · 553,404,110 tokens
 
-2.8744 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+3.0459 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 525663890 | 521509682 | 0 | 1002224 | 526666114 | 281.9265 | 14.1388 |
+| gpt-6.3-astra | 547716300 | 543249425 | 0 | 1039775 | 548756075 | 294.6258 | 14.8894 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 530284045 | 526015581 | 0 | 1030104 | 531314149 | 282.8844 | 2.8744 |
+| Total (elapsed) | 552336455 | 547755324 | 0 | 1067655 | 553404110 | 295.5837 | 3.0459 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 184630856 | 182917041 | 0 | 349604 | 184980460 | 100.8615 | 2.8744 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 125495377 | 124587940 | 0 | 267568 | 125762945 | 67.7974 | 2.8670 |
-| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 112060341 | 111220570 | 0 | 188822 | 112249163 | 58.7593 | 2.8619 |
+| main | 194237756 | 192410564 | 0 | 366985 | 194604741 | 106.2612 | 3.0459 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 130114894 | 129036111 | 0 | 274657 | 130389551 | 71.2310 | 3.0336 |
+| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 103477316 | 102784131 | 0 | 196230 | 103673546 | 54.5083 | 2.6799 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.8556 |
-| Total (elapsed) | 530284045 | 526015581 | 0 | 1030104 | 531314149 | 282.8844 | 2.8744 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 109519785 | 108805541 | 0 | 206677 | 109726462 | 57.5032 | 2.8282 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.0128 |
+| Total (elapsed) | 552336455 | 547755324 | 0 | 1067655 | 553404110 | 295.5837 | 3.0459 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -106,8 +106,11 @@ $282.8844 API-equivalent · 531,314,149 tokens
 | trace high-KL positions through attention residuals and expert selection | 10616815 | 10570661 | 0 | 14996 | 10631811 | 5.1973 | 0.0468 |
 | compare the highest precision full path at 32K | 2025736 | 2016281 | 0 | 3634 | 2029370 | 1.0275 | 0.0121 |
 | retain unchanged residual stripes and share query coefficients across rows | 4831669 | 4811152 | 0 | 5719 | 4837388 | 2.3174 | 0.0187 |
-| measure end-to-end error with hardware-aware half-precision attention | 203629 | 202940 | 0 | 1122 | 204751 | 0.1316 | -0.0000 |
-| Total (elapsed) | 530284045 | 526015581 | 0 | 1030104 | 531314149 | 282.8844 | 2.8744 |
+| measure end-to-end error with hardware-aware half-precision attention | 4057459 | 4043536 | 0 | 5734 | 4063193 | 1.9582 | 0.0244 |
+| prepare one warm model for adapter accuracy and offline serving controls | 11237007 | 11180764 | 0 | 19829 | 11256836 | 5.7154 | 0.0620 |
+| keep the convolution identity in FP32 and increase recent-history precision | 4631037 | 4588337 | 0 | 5608 | 4636645 | 2.4013 | 0.0526 |
+| measure 32K precision with scaled FP16 attention and parallel expert products | 2330536 | 2130046 | 0 | 7502 | 2338038 | 2.7560 | 0.0326 |
+| Total (elapsed) | 552336455 | 547755324 | 0 | 1067655 | 553404110 | 295.5837 | 3.0459 |
 
 <!-- /measured-costs -->
 
@@ -854,3 +857,50 @@ Estimate 0.10 h + 0.03 device h. Previously the first tap and residual identity 
 dd8fba1e7b8, 0.0095 device h, 25/25 identical. Retaining source stripes where the second mix can use the same core and sharing its coefficients saved median −0.92 / 3.38 / 2.67 / 5.15 / 14.12 µs per visit at batch 1/2/4/8/16. Keep both for large schedules only. The single-row median does not justify an additional variant there.
 
 Estimate 0.04 h plus 0.03 device h. Select the verified parallel low-term expert launcher inside the full wide graph. The direct tests on 2048 rows at f101f252744 put XA at 9.63–9.70 ms per visit. Test the resulting end-to-end time and long-context accuracy against the same 32K continuation before changing any server default.
+
+### Fixed-split scaled FP16 dot products and weighted values
+
+7a86141f3e4, 0.0317 device h. Same 553 scored positions. The first 128 include system and tool definitions. Changed sets count locations whose eight routed expert IDs differ from fp32, across all 6144 row/visit pairs. The ordering of end-to-end accuracy differs from the ordering of those counts. Early switches close to the threshold have unequal downstream effects. The QOG configuration gets a long check too (estimate 0.02 h to configure and analyze, 0.03 device h). Avoiding the two expert correction terms could save ~4.6 ms × 48 visits per 2048 input tokens using the isolated expert estimates for XA vs S.
+
+| Build | KL mean | KL p95 | Top-1 % | 0–127 mean | 0–127 p95 | 0–127 top-1 % | First 128 changed sets |
+|:---|---:|---:|---:|---:|---:|---:|---:|
+| S | 0.01885 | 0.04622 | 97.65 | 0.06043 | 0.17000 | 93.75 | 1646 |
+| O | 0.02587 | 0.04127 | 96.75 | 0.09383 | 0.29514 | 91.41 | 1440 |
+| QOGXA | 0.01331 | 0.04776 | 95.66 | 0.04177 | 0.18706 | 91.41 | 1506 |
+| QOG | 0.01012 | 0.03532 | 98.37 | 0.03160 | 0.12221 | 96.09 | 1525 |
+| QOXA | 0.01374 | 0.03487 | 97.29 | 0.04676 | 0.18061 | 93.75 | 1552 |
+| QOX | 0.01459 | 0.03756 | 96.02 | 0.04678 | 0.23568 | 89.84 | 1557 |
+| XA | 0.01331 | 0.03877 | 96.38 | 0.03947 | 0.13750 | 93.75 | 1570 |
+| G | 0.01213 | 0.03028 | 96.38 | 0.03510 | 0.18850 | 91.41 | 1322 |
+
+S with FP16 attention, repeated-page benchmark. Stage cells in µs give measured / DRAM floor / excess.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.1046 | 5.0086 | 45.10% |
+| 1 | 32,768 | 12.1686 | 5.6024 | 46.04% |
+| 16 | 128 | 40.8664 | 15.9282 | 38.98% |
+| 16 | 32,768 | 54.8866 | 25.4219 | 46.32% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3234 / 1157 / 2077 | 1882 / 354 / 1528 | 1102 / 6 / 1096 | 4218 / 3041 / 1177 | 668 / 450 / 218 |
+| 1 | 32,768 | 3236 / 1157 / 2079 | 2928 / 948 / 1979 | 1077 / 6 / 1071 | 4227 / 3041 / 1186 | 701 / 450 / 251 |
+| 16 | 128 | 12880 / 1157 / 11723 | 3543 / 539 / 3004 | 4246 / 88 / 4158 | 19361 / 13695 / 5666 | 837 / 450 / 387 |
+| 16 | 32,768 | 12884 / 1157 / 11727 | 17634 / 10040 / 7594 | 4157 / 88 / 4069 | 19366 / 13687 / 5679 | 845 / 450 / 395 |
+
+QOGXA with FP16 attention, repeated-page benchmark. Stage cells in µs give measured / DRAM floor / excess.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.7811 | 5.0086 | 42.51% |
+| 1 | 32,768 | 12.8489 | 5.6024 | 43.60% |
+| 16 | 128 | 47.8880 | 15.9671 | 33.34% |
+| 16 | 32,768 | 61.7662 | 25.4297 | 41.17% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3744 / 1157 / 2587 | 1895 / 354 / 1541 | 1100 / 6 / 1095 | 4379 / 3041 / 1338 | 662 / 450 / 212 |
+| 1 | 32,768 | 3742 / 1157 / 2585 | 2924 / 948 / 1976 | 1075 / 6 / 1069 | 4378 / 3041 / 1336 | 730 / 450 / 280 |
+| 16 | 128 | 14792 / 1157 / 13635 | 3708 / 539 / 3169 | 4718 / 88 / 4631 | 23754 / 13733 / 10021 | 916 / 450 / 465 |
+| 16 | 32,768 | 14806 / 1157 / 13649 | 17763 / 10040 / 7723 | 4550 / 88 / 4462 | 23662 / 13695 / 9968 | 986 / 450 / 535 |
