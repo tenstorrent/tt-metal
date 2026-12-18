@@ -30,6 +30,7 @@ constexpr uint32_t S = get_named_compile_time_arg_val("in0_slots");
 constexpr uint32_t A = S - 2;  // credit-ahead distance
 static_assert(S >= 3 && S <= 4, "in0 slots");
 constexpr uint32_t SEM_READY = 0;
+constexpr uint32_t SEM_TOKEN = 1;   // multicast turn: the previous block's sender hands it on after its acks
 constexpr uint32_t SEM_VSRC = 4;    // sender's local copy of the valid word it multicasts
 constexpr uint32_t SEM_VALID0 = 5;  // valid word of slot i: semaphore 5 + i
 
@@ -72,6 +73,13 @@ void kernel_main() {
         credit(c);
     }
 #endif
+    // Multicasts of different senders into the same rectangle must not be in flight together (NOC multicast
+    // deadlock): block g's sender waits for the turn token from block g - 1's sender, sent after that multicast's
+    // acks. The sender of block 0 starts with the token.
+    volatile tt_l1_ptr uint32_t* token = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_TOKEN));
+    if (my_s == 0) {
+        *token = 1;
+    }
     uint32_t g = 0, own = 0, s = 0, slot = 0;
     for (uint32_t mb = 0; mb < NMB; ++mb) {
         for (uint32_t kb = 0; kb < NKB; ++kb, ++g, s = s + 1 == NS ? 0 : s + 1, slot = slot + 1 == S ? 0 : slot + 1) {
@@ -85,7 +93,9 @@ void kernel_main() {
             if (s == my_s) {
                 cb_wait_front(CB_XS, BLK);
 #ifndef PMM_ABLATE_X
-                noc_semaphore_wait_min(ready, NREADY * ++own);
+                ++own;
+                noc_semaphore_wait_min(token, own);
+                noc_semaphore_wait_min(ready, NREADY * own);
                 noc_async_write_multicast_loopback_src(
                     get_read_ptr(CB_XS), mc_data_base | l1, BLK * ATB, NDESTS + 1, true);
                 *vsrc = g + 1;
@@ -94,6 +104,14 @@ void kernel_main() {
                                                          : get_noc_multicast_addr(x0, y0, x1, y1, valid_addr);
                 noc_semaphore_set_multicast_loopback_src(vsrc_addr, mc_valid, NDESTS + 1);
                 noc_async_write_barrier();
+                if (g + 1 < G) {
+                    const uint32_t ns = s + 1 == NS ? 0 : s + 1;
+                    if (ns == my_s) {
+                        *token = *token + 1;
+                    } else {
+                        noc_semaphore_inc(get_noc_addr(sxy[ns][0], sxy[ns][1], get_semaphore(SEM_TOKEN)), 1);
+                    }
+                }
 #endif
                 cb_pop_front(CB_XS, BLK);
             } else {

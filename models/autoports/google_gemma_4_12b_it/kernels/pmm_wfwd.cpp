@@ -77,6 +77,10 @@ void kernel_main() {
             prev_i = i;
             prev_t = t;
             have_prev = true;
+#ifdef PMM_FWD_SERIAL
+            retire();
+            have_prev = false;
+#endif
             t = t == 15 ? 1 : t + 1;
         }
     }
