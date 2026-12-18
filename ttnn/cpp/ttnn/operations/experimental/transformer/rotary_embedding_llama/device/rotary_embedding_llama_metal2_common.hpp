@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <cstdlib>
-
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
 #include <tt-metalium/workload/specification/scratchpad_spec.hpp>
@@ -24,17 +22,6 @@ using tt::tt_metal::DFBSpecName;
 using tt::tt_metal::KernelSpecName;
 using tt::tt_metal::ScratchpadSpecName;
 using tt::tt_metal::TensorParamName;
-
-// TT_ROPE_KC1=1 (default off): the prefill readers / writer of RELOAD_IMPL == 1 walk sequence tiles outer and heads
-// inner (the ROPE_KC1 define), so a sequence tile's cos / sin rows come from DRAM once, for its first head; later heads
-// copy them from the previous row's CB slot in L1. Same tiles into the same compute: the output is bit-identical.
-inline bool rope_kc1_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("TT_ROPE_KC1");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
-}
 
 // Kernels
 inline const KernelSpecName READER{"reader"};

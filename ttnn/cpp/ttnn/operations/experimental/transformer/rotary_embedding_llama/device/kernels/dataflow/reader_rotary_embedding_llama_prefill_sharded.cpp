@@ -88,7 +88,7 @@ void kernel_main() {
 #endif
 
         for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
-#if RELOAD_IMPL == 1 && defined(ROPE_KC1)
+#if RELOAD_IMPL == 1
             for (uint32_t seq_tile = seq_t_start; seq_tile < rotary_seq_t_end; ++seq_tile) {
                 for (uint32_t head_num = 0; head_num < n_heads; ++head_num) {
 #else
@@ -167,7 +167,7 @@ void kernel_main() {
             uint32_t sin_cos_row_cnt = 0;
             bool done_sin_cos = false;
 
-#if RELOAD_IMPL == 1 && defined(ROPE_KC1)
+#if RELOAD_IMPL == 1
             for (uint32_t seq_tile = seq_t_start; seq_tile < rotary_seq_t_end; ++seq_tile) {
                 for (uint32_t head_num = 0; head_num < n_heads; ++head_num) {
 #else

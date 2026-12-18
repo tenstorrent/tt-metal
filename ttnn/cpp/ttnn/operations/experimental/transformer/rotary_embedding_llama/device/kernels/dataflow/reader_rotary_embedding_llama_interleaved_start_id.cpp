@@ -69,7 +69,7 @@ void kernel_main() {
             Wt = 4
     */
 
-#if RELOAD_IMPL == 1 && defined(ROPE_KC1)
+#if RELOAD_IMPL == 1
     // Sequence tiles outer, heads inner (the writer walks the same order): a sequence tile's cos / sin rows come
     // from DRAM once, for the first head; every later head copies them from the previous row's CB slot (still
     // intact: only this reader writes the CB, and it writes that slot again two rows later at the earliest).

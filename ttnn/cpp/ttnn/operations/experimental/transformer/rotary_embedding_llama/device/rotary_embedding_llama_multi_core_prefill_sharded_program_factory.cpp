@@ -226,9 +226,6 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCorePrefillSha
     KernelSpec::CompilerOptions::Defines reader_defines;
     reader_defines.insert({"RELOAD_IMPL", use_reload_impl ? "1" : "0"});
     reader_defines.insert({"COS_SIN_SHARDED_RELOAD", cos_sin_sharded_reload ? "1" : "0"});
-    if (rope_kc1_enabled()) {
-        reader_defines.insert({"ROPE_KC1", "1"});
-    }
     if (cos_sin_sharded) {
         reader_defines.insert({"COS_SIN_SHARDED", "1"});
     }
@@ -273,10 +270,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCorePrefillSha
         .hw_config = create_reader_datamovement_config()};
 
     // Writer / compute — identical to the interleaved factory (shared kernel sources).
-    KernelSpec::CompilerOptions::Defines reload_define{{"RELOAD_IMPL", use_reload_impl ? "1" : "0"}};
-    if (rope_kc1_enabled()) {
-        reload_define.insert({"ROPE_KC1", "1"});
-    }
+    const KernelSpec::CompilerOptions::Defines reload_define{{"RELOAD_IMPL", use_reload_impl ? "1" : "0"}};
 
     KernelSpec writer_spec{
         .unique_id = WRITER,

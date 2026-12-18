@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
-#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -386,34 +385,26 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
             usable_l1);
     }
 
-    // TT_LN_RMS_BLOCKSQ=1 (default off): an RMS norm without pre-add that would stream (re-reading every row) keeps
-    // the single-read kernel when it fits with a block-sized x^2 buffer plus a one-tile accumulator
-    // (squared_tiles < width_block_tiles marks it; LN_RMS_BLOCK_SQ in the compute kernel).
+    // An RMS norm without pre-add that would stream (re-reading every row) keeps the single-read kernel when it fits
+    // with a block-sized x^2 buffer plus a one-tile accumulator (squared_tiles < width_block_tiles marks it;
+    // LN_RMS_BLOCK_SQ in the compute kernel).
     if (plan.large_tensor && rms_norm && !residual.has_value() && !input_is_row_major && !plan.use_welford &&
         !row_major_affine) {
-        static const bool rms_block_sq = [] {
-            const char* v = std::getenv("TT_LN_RMS_BLOCKSQ");
-            return v != nullptr && v[0] == '1';
-        }();
-        if (rms_block_sq) {
-            LayerNormInterleavedPlan bsq = plan;
-            bsq.large_tensor = false;
-            bsq.width_block_tiles = tt::round_up(width_tiles, block_size);
-            bsq.input_tiles = bsq.width_block_tiles;
-            bsq.output_tiles = block_size * 2;
-            bsq.centred_tiles = bsq.width_block_tiles;
-            bsq.squared_tiles = block_size * 2;
-            bsq.gamma_tiles = bsq.width_block_tiles;
-            bsq.beta_tiles = bsq.width_block_tiles;
-            const LayerNormInterleavedPlan saved = plan;
-            plan = bsq;
-            auto fp = footprint(false);
-            fp.accumulate = intermediate_tile_size;
-            if (bsq.squared_tiles < bsq.width_block_tiles && fp.fits(usable_l1)) {
-                plan = bsq;
-            } else {
-                plan = saved;
-            }
+        LayerNormInterleavedPlan bsq = plan;
+        bsq.large_tensor = false;
+        bsq.width_block_tiles = tt::round_up(width_tiles, block_size);
+        bsq.input_tiles = bsq.width_block_tiles;
+        bsq.output_tiles = block_size * 2;
+        bsq.centred_tiles = bsq.width_block_tiles;
+        bsq.squared_tiles = block_size * 2;
+        bsq.gamma_tiles = bsq.width_block_tiles;
+        bsq.beta_tiles = bsq.width_block_tiles;
+        const LayerNormInterleavedPlan saved = plan;
+        plan = bsq;
+        auto fp = footprint(false);
+        fp.accumulate = intermediate_tile_size;
+        if (!(bsq.squared_tiles < bsq.width_block_tiles && fp.fits(usable_l1))) {
+            plan = saved;
         }
     }
 
