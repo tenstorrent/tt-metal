@@ -13,7 +13,8 @@
 // AT_PRE: on the next program's (P4's) weight-streaming cores, which are not P2 workers, this kernel instead reads
 // the first blocks of that core's P4 weight stream into CB 0 (the first CB here and P4's ring there: same L1
 // address) and leaves the tag {PRE_MAGIC, tag, k} at tag_off (p4_reader.cpp PRE_IN). Runtime args then:
-// 0xFFFFFFFE, bank_id, tag_off, tag, k, page_bytes, nseg, nseg x (addr, bytes).
+// 0xFFFFFFFE, bank_id, tag_off, tag, k, page_bytes, delay (cycles before the first read: P2's own KV reads go
+// first), nseg, nseg x (addr, bytes).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
@@ -55,7 +56,10 @@ void kernel_main() {
         const uint32_t tag_val = get_arg_val<uint32_t>(a++);
         const uint32_t k = get_arg_val<uint32_t>(a++);
         const uint32_t page = get_arg_val<uint32_t>(a++);
+        const uint32_t delay = get_arg_val<uint32_t>(a++);
         const uint32_t nseg = get_arg_val<uint32_t>(a++);
+        for (const uint32_t t0 = get_timestamp_32b(); get_timestamp_32b() - t0 < delay;) {
+        }
         auto& pi = get_local_cb_interface(0);
         const uint32_t dst0 = pi.fifo_limit - pi.fifo_size;
         uint32_t dst = dst0;

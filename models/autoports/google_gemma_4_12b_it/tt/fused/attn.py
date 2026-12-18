@@ -17,6 +17,8 @@ over 8 cores, core n = q head n, row u = user u.
 Masks: only split 0's first chunk (lo not tile aligned) and the last active split's last chunk (keys past pos, and
 chunk padding: a chunk is always CK tiles; slots past the range re-read the last valid tile and are masked).
 """
+import os
+
 import ttnn
 
 KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
@@ -226,7 +228,8 @@ def build_program(
                 n = min(nb, left)
                 segs += [addr, n * blk]
                 left -= n
-            rd_rt[c[0]][c[1]] = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, len(segs) // 2] + segs
+            delay = int(float(os.environ.get("GEMMA4_PRE2_DELAY_US", "0")) * 1350)
+            rd_rt[c[0]][c[1]] = [0xFFFFFFFE, p4banks[i], pre_tag_off, tag, kpre, p4page, delay, len(segs) // 2] + segs
     for w, c in enumerate(workers):
         rd_rt[c[0]][c[1]] = [
             w,
