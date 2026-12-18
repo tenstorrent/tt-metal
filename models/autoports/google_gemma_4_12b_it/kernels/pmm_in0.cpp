@@ -98,7 +98,9 @@ void kernel_main() {
                 cb_wait_front(CB_XS, BLK);
 #ifndef PMM_ABLATE_X
                 ++own;
+#ifndef PMM_NO_TOKEN
                 noc_semaphore_wait_min(token, own);
+#endif
                 noc_semaphore_wait_min(ready, NREADY * own);
                 noc_async_write_multicast_loopback_src(
                     get_read_ptr(CB_XS), mc_data_base | l1, BLK * ATB, NDESTS + 1, true);

@@ -45,7 +45,11 @@ void kernel_main() {
     bool have_prev = false;
     uint32_t t = 1;
     auto retire = [&]() {
+#ifdef PMM_FWD_NOTRID
+        noc_async_write_barrier();
+#else
         noc_async_write_barrier_with_trid(prev_t);
+#endif
         noc_semaphore_inc(get_noc_addr(rx[prev_i], ry[prev_i], wvalid_addr), 1);
         cb_pop_front(CB_STG, UT);
     };
@@ -68,7 +72,11 @@ void kernel_main() {
             const uint64_t d = get_noc_addr(rx[i], ry[i], dst);
             for (uint32_t off = 0; off < UB; off += NOC_MAX_BURST_SIZE) {
                 const uint32_t n = UB - off < NOC_MAX_BURST_SIZE ? UB - off : NOC_MAX_BURST_SIZE;
+#ifdef PMM_FWD_NOTRID
+                noc_async_write(src + off, d + off, n);
+#else
                 noc_async_write_one_packet_with_trid(src + off, d + off, n, t);
+#endif
             }
 #endif
             if (have_prev) {
