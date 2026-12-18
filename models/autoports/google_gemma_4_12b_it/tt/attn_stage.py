@@ -337,6 +337,10 @@ class AttnStage:
         out_words += [0] * (8 - len(out_words))
         assert q == list(range(q[0], q[0] + len(q))) and red == list(range(red[0], red[0] + len(red)))
         assert k == list(range(k[0], k[0] + len(k))) and v == list(range(v[0], v[0] + len(v)))
+        # chunk cores taking K/V work (ATTN_NCHUNK, default all): spread evenly over the chunk cores
+        nplan = int(os.environ.get("ATTN_NCHUNK", "0")) or self.N
+        plan_of = {round(j * self.N / nplan): j for j in range(nplan)}
+        assert len(plan_of) == nplan
         per_core = {}
         for i, c in enumerate(self.cores):
             nwt = 0
@@ -345,7 +349,7 @@ class AttnStage:
             elif hkind[i] in (HK_K, HK_KV):
                 nwt = nw["k"].buffer_address()
             a = [
-                i,
+                plan_of.get(i, 0xFFFF),
                 hkind[i],
                 hhead[i],
                 rid[i],
@@ -373,7 +377,7 @@ class AttnStage:
             a += [self.xy[hub], 1 if i == hub else 0]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
-        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH, RPH, th]
+        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, nplan, PMAX, NKVH, RPH, th]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
         role = ["R" if rid[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
