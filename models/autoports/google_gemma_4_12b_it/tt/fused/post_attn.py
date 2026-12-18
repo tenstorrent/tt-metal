@@ -34,7 +34,7 @@ import torch
 
 import ttnn
 
-ALIGN = os.environ.get("GEMMA4_P4_ALIGN", "1") == "1"
+ALIGN = os.environ.get("GEMMA4_P4_ALIGN", "0") == "1"  # measured neutral (P4 alone and in the model)
 
 from .smm import TILE_BYTES, bank_workers, crs
 
