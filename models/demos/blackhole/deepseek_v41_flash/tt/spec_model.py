@@ -455,7 +455,7 @@ class SpecRunner:
             and int(c.shape[0]) in (self.B * self.n, self.U * self.n)
         )
 
-    def pf_upload(self, X, base, params, src_pack, U_src):
+    def pf_upload(self, X, base, params, src_pack, U_src, src_runner=None):
         """Before the drafter's event, on CQ 0 behind it: this runner's ctrl (block without drafts, positions), the params, then the
         device copy of the drafts from the drafter's pack ``src_pack`` (hostloop.prefeed_copy). Host tensors of their own, kept: a write
         may still read them after this returns (the next call is a round later)."""
@@ -480,7 +480,11 @@ class SpecRunner:
             q.copy_(params)
             ttnn.copy_host_to_device_tensor(q_h, self.pf_params)
             self._pf_q_dev = q
-        HLP.prefeed_copy(self.dec.ctrl, src_pack, self.pf_params, self.U, n, U_src)
+        tid = (self.m.__dict__.get("_pf_tids") or {}).get((id(src_pack), id(self), id(src_runner)))
+        if tid is not None:
+            ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
+        else:
+            HLP.prefeed_copy(self.dec.ctrl, src_pack, self.pf_params, self.U, n, U_src)
 
     def pf_start(self, base, sampled, allow_tail=False):
         """``_round``'s start up to part 0 enqueued, for a block the prefeed wrote: -> True when part 0 is enqueued (then ``_round`` runs
@@ -1198,14 +1202,20 @@ class SpecRunner:
         if self.split_tail and (HLP.on("PREFEED") or HLP.switch_file()):
             # (the prefeed's params buffer and a compile of its copy program, before any trace: m = 0 everywhere writes nothing)
             self.pf_alloc()
-            pk = getattr(dec, "pack2", None)
-            if (
-                pk is not None
-                and self.pf_ready()
-                and HLP.prefeed_ok(dec.ctrl, pk, self.pf_params, self.U, self.n, self.U)
-            ):
-                HLP.prefeed_copy(dec.ctrl, pk, self.pf_params, self.U, self.n, self.U)
-                ttnn.synchronize_device(self.md)
+            # (every copy program a pair of prepared runners can need, compiled now: the copy traces are captured with the B2 traces)
+            reg = self.m.__dict__.setdefault("_pf_runners", [])
+            if self not in reg:
+                reg.append(self)
+            for src in reg:
+                for dst in {src, self}:
+                    pk = getattr(src.dec, "pack2", None)
+                    if (
+                        pk is not None
+                        and dst.pf_ready()
+                        and HLP.prefeed_ok(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, src.U)
+                    ):
+                        HLP.prefeed_copy(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, src.U)
+            ttnn.synchronize_device(self.md)
         self.set_bucket(None)
 
     def bucket_list(self):
@@ -1353,6 +1363,36 @@ class SpecRunner:
             )
         self.set_bucket(None)
         self._use(torch.full((self.B,), self.max_pos))  # (the full-slab traces)
+        self.pf_capture()
+
+    def pf_capture(self):
+        """DSV41_HOSTLOOP_PREFEED: one tiny trace per (pack of this runner's B2 traces, prepared runner) of the draft copy into that runner's
+        ctrl: replaying it costs one trace launch where the eager program dispatch to every device of the mesh cost ~0.2 ms of host time.
+        Keyed (id(pack), id(dst), id(src)) in the model; released with this runner's traces. A pair without a trace runs the eager program.
+        """
+        reg = self.m.__dict__.get("_pf_runners") or []
+        if self not in reg or not self.split_tail:
+            return
+        tids = self.m.__dict__.setdefault("_pf_tids", {})
+        n_cap = 0
+        for t in self.tr.values():
+            for name in ("pack_b2", "pack_b2m"):
+                pk = t.get(name)
+                if pk is None:
+                    continue
+                for dst in reg:
+                    key = (id(pk), id(dst), id(self))
+                    if key in tids or not dst.pf_ready():
+                        continue
+                    if not HLP.prefeed_ok(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, self.U):
+                        continue
+                    tid = ttnn.begin_trace_capture(self.md, cq_id=0)
+                    HLP.prefeed_copy(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, self.U)
+                    ttnn.end_trace_capture(self.md, tid, cq_id=0)
+                    tids[key] = tid
+                    n_cap += 1
+        if n_cap:
+            self.log(f"HOSTLOOP prefeed: {n_cap} copy traces captured (k={self.k}, U={self.U})")
 
     def calibrate(self, X, base, reps):
         """Round-time calibration: replay the captured block with all drafts forced accepted (state restored afterwards)."""
@@ -1376,6 +1416,9 @@ class SpecRunner:
             self.calibrate(X, base, reps)
 
     def release(self):
+        tids = self.m.__dict__.get("_pf_tids") or {}
+        for key in [k for k in tids if k[2] == id(self)]:
+            ttnn.release_trace(self.md, tids.pop(key))
         for t in self.tr.values():
             for name in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2", "tid_s2", "tid_b2m"):
                 v = t.get(name)

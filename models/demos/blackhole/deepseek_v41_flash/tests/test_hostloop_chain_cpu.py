@@ -23,6 +23,9 @@ def _env(monkeypatch):
     monkeypatch.setattr(SM.ttnn, "event_synchronize", lambda ev: None, raising=False)
     monkeypatch.setattr(HLP, "prefeed_ok", lambda *a, **k: True)  # (fake runners: no device tensors to check)
     monkeypatch.setitem(HLP._ENV, "KLAG", False)
+    monkeypatch.setenv(
+        "DSV41_HOSTLOOP_PREFEED_ADAPT", "0"
+    )  # (the fakes' drafter is done at once: no wait to hide a feed in)
     monkeypatch.delenv("DSV41_HOSTLOOP_SWITCH", raising=False)
     monkeypatch.setenv("DSV41_ADMIT_PREBIND_PARK", "1")
     monkeypatch.setenv("DSV41_STRUCTURED_SPEC", "1")
@@ -236,3 +239,41 @@ def test_prefeed_predicted_k_miss_falls_back(monkeypatch):
     misses = [c for c in c1 if not c["prefed"]]
     assert hits and len(misses) >= 8
     assert all(c["dev_match"] for c in hits)
+
+
+def test_prefeed_adapt_feeds_only_while_the_host_waits(monkeypatch):
+    """DSV41_HOSTLOOP_PREFEED_ADAPT=1: while the drafter's event still takes a while (the host waits), rounds are fed; when the host gets
+    there after the drafter ended (no wait), feeding stops after the wait EMA falls under the margin and resumes once the wait could hold
+    the feed again; the device inputs stay identical to the flags-off run throughout."""
+    import time as _t
+
+    monkeypatch.setenv("DSV41_HOSTLOOP_PREFEED_ADAPT", "1")
+    phase = {"wait": 0.003}
+    monkeypatch.setattr(SM.ttnn, "event_synchronize", lambda ev: _t.sleep(phase["wait"]), raising=False)
+
+    def drive(on):
+        for k in FLAGS:
+            monkeypatch.setitem(HLP._ENV, k, on)
+        gen, ad = H.make_gen(16)
+        rng = torch.Generator().manual_seed(31)
+        pos = torch.randint(1000, 900000, (16,), generator=rng)
+        fed = []
+        for i in range(80):
+            phase["wait"] = 0.0 if 20 <= i < 50 else 0.003
+            n0 = gen.spec_stats.get("prefeed", 0)
+            H.one_round(gen, ad, pos, rng, sp=H.sampling(16, seed=i))
+            fed.append(gen.spec_stats.get("prefeed", 0) > n0)
+            pos.add_(3)
+        calls = sorted(ad.runners[3].calls + ad.runners[5].calls, key=lambda c: c["t"])
+        return calls, fed, gen
+
+    c0, _, _ = drive(False)
+    c1, fed, gen = drive(True)
+    for x, y in zip(c0, c1):
+        for k in ("X", "base", "force", "cap", "nv"):
+            assert _eq(x[k], y[k]) or (x[k] is None and y[k] is None), k
+    assert all(fed[5:20])  # (waiting: fed)
+    assert not any(fed[40:50])  # (no wait: stopped once the wait EMA fell under the margin)
+    assert any(fed[55:80])  # (waiting again: resumed)
+    assert gen.spec_stats.get("prefeed_skipped", 0) >= 10
+    assert all(c["dev_match"] for c in c1 if c["prefed"])

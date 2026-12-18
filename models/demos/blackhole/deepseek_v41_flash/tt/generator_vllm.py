@@ -1992,8 +1992,11 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             and self.spec is not None
             and HLP.on("PREFEED")
         ):
-            HLP.prewait_ensure(self, tokens, start_pos)  # (PREFEED writes positions before the wait: their pages first)
-            ks, klag = None, False
+            if not HLP.on("PREWAIT"):  # (PREWAIT ran it above)
+                HLP.prewait_ensure(
+                    self, tokens, start_pos
+                )  # (PREFEED writes positions before the wait: their pages first)
+            ks, klag, t_pf = None, False, time.perf_counter()
             if HLP.on("KLAG") and getattr(self, "_lazy_offer", None) is not None and self.spec_adapt is not None:
                 ks, klag = [self._klag_choose()], True
             elif (
@@ -2003,7 +2006,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 ks = [
                     self._pf_last_k
                 ]  # (the k of the last choice: the rule's hysteresis keeps it most rounds; another k -> stock path)
-            plan = self._prefeed_plan(tokens, start_pos, kwargs, ks=ks)
+            plan = self._prefeed_plan(tokens, start_pos, kwargs, ks=ks) if (klag or self._pf_go()) else None
+            if plan is not None:
+                c = 1e3 * (time.perf_counter() - t_pf)
+                self._pf_cost_ema = (
+                    c if getattr(self, "_pf_cost_ema", None) is None else 0.8 * self._pf_cost_ema + 0.2 * c
+                )
             if plan is not None and klag and not self.m.__dict__.get("_kx_pending"):
                 # KLAG: k is known, so part 0 goes now, behind the drafter (no key hand-off pending that must precede it)
                 blk = plan[ks[0]]
@@ -2528,7 +2536,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 ss_ = self.spec_stats
                 logger.info(
                     f"DSV4.1 prefeed (cumulative): {ss_['prefeed']} fed rounds, part 0 enqueued early in {ss_.get('prefeed_part0', 0)}, "
-                    f"k moved off the fed one {ss_.get('prefeed_miss', 0)} times, KLAG choices {ss_.get('klag', 0)}"
+                    f"k moved off the fed one {ss_.get('prefeed_miss', 0)} times, KLAG choices {ss_.get('klag', 0)}, "
+                    f"rounds not fed (host late) {ss_.get('prefeed_skipped', 0)}, wait EMA {getattr(self, '_pf_wait_ema', 0.0) or 0.0:.2f} ms, "
+                    f"feed cost EMA {getattr(self, '_pf_cost_ema', 0.0) or 0.0:.2f} ms"
                 )
         else:
             W, n = int(tokens.shape[0]), int(tokens.shape[1])
@@ -2951,6 +2961,25 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             rows=rows4, nv_l=nv_l, trimmed=trimmed, nvr=nvr, cfg=cfg, hot=hot_n, tokens_n=tokens, lz_users=lz_users, lazy_kk=lazy_kk,
         )  # fmt: skip
 
+    def _pf_go(self):
+        """DSV41_HOSTLOOP_PREFEED_ADAPT (default 1; 0 = feed every round): feed only while the host still waits for the drafter. The feed
+        moves host work in front of the wait; once the host reaches the drafter's event after it ended (wait EMA below the margin
+        DSV41_HOSTLOOP_PREFEED_MARGIN ms, default 0.15) that work lands on the device's idle time instead, so the rounds go back to the stock
+        path until the wait could hold the feed again (wait EMA > feed cost EMA + margin). Chooses a path only: same values either way.
+        """
+        if os.environ.get("DSV41_HOSTLOOP_PREFEED_ADAPT", "1") != "1":
+            return True
+        m = float(os.environ.get("DSV41_HOSTLOOP_PREFEED_MARGIN", "0.15"))
+        w = getattr(self, "_pf_wait_ema", None)
+        if w is None:
+            return True
+        on = getattr(self, "_pf_on", True)
+        on = w > m if on else w > (getattr(self, "_pf_cost_ema", None) or 0.7) + m
+        self._pf_on = on
+        if not on:
+            self.spec_stats["prefeed_skipped"] = self.spec_stats.get("prefeed_skipped", 0) + 1
+        return on
+
     def _klag_choose(self):
         """DSV41_HOSTLOOP_KLAG: the lazy offer's k chosen before the drafter's read-back, from the confidences already read (one round
         older than ``_resolve_tail``'s choice; same rule, same round-time table). Clears the offer so ``_resolve_tail`` keeps this k.
@@ -3022,7 +3051,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         for k, v in list(plan.items()):
             if isinstance(v, tuple):
                 blk, r, params, pack_, U_src = v
-                r.pf_upload(blk["X"], blk["base"], params, pack_, U_src)
+                r.pf_upload(blk["X"], blk["base"], params, pack_, U_src, src_runner=src)
                 plan[k] = blk
         for blk in plan.values():
             blk["tokens"], blk["start_pos"] = tokens, start_pos
@@ -3089,6 +3118,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 self.choose_hist[kk] = self.choose_hist.get(kk, 0) + 1
             self._lazy_kk = kk
         self.spec_stats["tail_resolved"] = self.spec_stats.get("tail_resolved", 0) + 1
+        x_ = 1e3 * (tr1 - tr0) if waited else 0.0  # (the drafter wait: what a prefeed can hide its work in)
+        self._pf_wait_ema = x_ if getattr(self, "_pf_wait_ema", None) is None else 0.8 * self._pf_wait_ema + 0.2 * x_
         if waited:
             self.spec_stats["tail_waited_ms"] = self.spec_stats.get("tail_waited_ms", 0.0) + 1e3 * (tr1 - tr0)
         if HTL.ON:

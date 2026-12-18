@@ -76,7 +76,7 @@ class FakeRunner:
     def pf_ready(self):
         return True
 
-    def pf_upload(self, X, base, params, src_pack, U_src):
+    def pf_upload(self, X, base, params, src_pack, U_src, src_runner=None):
         from models.demos.blackhole.deepseek_v41_flash.tt import hostloop as HLP
 
         n, U = self.n, self.U
