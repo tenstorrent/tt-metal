@@ -1394,7 +1394,7 @@ ALWI void normalize_untilize_chunk(uint32_t rows_valid, bool centred) {
 // the post-compute re-splits the sums row for the root's sender sum, which reads the gathered rows as tf32
 // (split_partial_vector), or (GATHER_ROWS == 1)
 // folds the lo row back into it; without EXACT_MOMENTS the row is the plain fp32 sum of tf32 lanes (no post-compute).
-ALWI void collapse_with_map(CircularBuffer& in0, CircularBuffer& map, CircularBuffer& out) {
+ALWI void collapse_with_map(DataflowBuffer& in0, DataflowBuffer& map, DataflowBuffer& out) {
     matmul_block<
         false,
         false,
@@ -1775,10 +1775,10 @@ void kernel_main() {
     [[maybe_unused]] const auto ops = get_arg(args::ops);  // n_ops op words
     const uint32_t vc = SHARDED ? vc_arg : P;
 
-    CircularBuffer chan_scale_cb(dfb::chan_scale);
-    CircularBuffer chan_work_cb(dfb::chan_work);
-    CircularBuffer map_cb(dfb::group_map);
-    CircularBuffer local_partials_cb(dfb::local_partials);
+    DataflowBuffer chan_scale_cb(dfb::chan_scale);
+    DataflowBuffer chan_work_cb(dfb::chan_work);
+    DataflowBuffer map_cb(dfb::group_map);
+    DataflowBuffer local_partials_cb(dfb::local_partials);
 
     compute_kernel_hw_startup<ckernel::SrcOrder::Reverse>(dfb::chan_scale, dfb::group_map, dfb::local_partials);
 

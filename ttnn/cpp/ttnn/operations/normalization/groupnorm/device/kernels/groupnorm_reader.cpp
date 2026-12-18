@@ -183,9 +183,9 @@ FORCE_INLINE void copy_run(volatile tt_l1_ptr uint32_t* d, volatile tt_l1_ptr ui
     }
 }
 
-// A RISC store can retire before its write reaches L1, and neither cb_push_back (a stream register) nor a later NoC
-// request waits for it. A blocking load of the last store's exact address does: L1 stores complete in order, and
-// Wormhole matches a pending store to a load by start address only.
+// A RISC store can retire before its write reaches L1, and neither DataflowBuffer::push_back (a stream register) nor a
+// later NoC request waits for it. A blocking load of the last store's exact address does: L1 stores complete in order,
+// and Wormhole matches a pending store to a load by start address only.
 template <typename T>
 FORCE_INLINE void drain_store(volatile tt_l1_ptr T* last) {
     (void)ckernel::load_blocking(last);

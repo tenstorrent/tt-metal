@@ -27,11 +27,9 @@ planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInp
 
 // One program for every variant (interleaved DRAM / L1, block / height sharded, TILE / RM).
 //   create_program_artifacts   cache miss: looks the plan up (solve_plan), builds the work list, dataflow buffers,
-//                              kernels, the gather semaphore and the stats Mcast. The shard-backed input / output
-//                              buffers borrow the call's tensors, so a hit needs no buffer re-pointing.
-//   override_runtime_arguments cache hit: sharded, the call's tensors (all of them: the custom path does not refresh
-//                              bindings) and eps_bits; interleaved, every kernel's address arguments and compute's
-//                              eps_bits. The key pins every other argument.
+//                              kernels, the gather semaphore and the stats Mcast.
+//   override_runtime_arguments cache hit: rebinds every tensor of the call (the custom path does not refresh
+//                              bindings) and rewrites compute's eps_bits. The key pins every other argument.
 struct GroupNormProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const GroupNormParams& attrs, const GroupNormInputs& t, Tensor& output);
