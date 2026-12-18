@@ -101,6 +101,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push ${{ matrix.tool }}
+        id: publish
+        continue-on-error: true
         uses: tenstorrent/.github/actions/docker-bake-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
         with:
           bake-file: dockerfile/docker-bake.hcl
@@ -115,3 +117,14 @@ jobs:
           trivy-allowed-private-keys: |
             # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
             */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+
+      # The tag is a content hash, and a concurrent job (merge-gate's docker-images
+      # and llk-perf-impl's Docker setup in one run, or another run of the same
+      # commit) can build and tag it too. docker-publish then fails its tag check
+      # although the image is in the registry. Accept that case only; any other
+      # failure still fails the job. See the script.
+      - name: Accept the tag if a concurrent job published it
+        if: steps.publish.outcome == 'failure'
+        env:
+          TAGS: ${{ matrix.tag }}
+        run: .github/scripts/accept-concurrent-publish.sh
