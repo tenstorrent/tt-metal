@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "ordered_exp.hpp"
+#ifdef INK_FUSED_EXP
+#include "shift_exp.hpp"
+#endif
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
@@ -32,6 +35,9 @@ inline void ink_row_peak() {
             }
             peak = max(peak, r);
         }
+#ifdef INK_FUSED_EXP
+        peak = peak * (0.08838834764831845f / (1u << 18));
+#endif
         peak = max(peak, vFloat(dst_reg[160]));
         // Tile 4's left face will hold the sums. Carry the new maxima
         // back to pack in its otherwise-unused adjacent face.
@@ -86,6 +92,10 @@ inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned stat
     sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
     peaks.pop_front(1);
     binop_with_scalar_tile_init();
+#ifdef INK_FUSED_EXP
+    ink_row_peak_tile();
+    ink_scaled_exp_block();
+#else
     for (unsigned j = 0; j < 4; ++j) {
         mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
     }
@@ -98,6 +108,7 @@ inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned stat
     for (unsigned j = 0; j < 4; ++j) {
         ink_exp5_tile(j);
     }
+#endif
     ink_accumulate_probability_tile<0>();
     ink_accumulate_probability_tile<1>();
     ink_accumulate_probability_tile<2>();

@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "softmax.hpp"
+#include "burst.hpp"
+#ifdef INK_BURST_KV
+#include "api/compute/experimental/matmul_custom.h"
+#endif
 #include "api/compute/cb_api.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
@@ -9,7 +13,7 @@
 
 namespace ink::attn {
 template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
-inline void matmul_four(unsigned start = 0) {
+inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles = false) {
     DataflowBuffer b(B), out(Out);
     matmul_block_init(A, B, Transpose, 4, 1, K);
 #if defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
@@ -24,8 +28,19 @@ inline void matmul_four(unsigned start = 0) {
     b.wait_front(K * 4);
     out.reserve_back(4);
     tile_regs_acquire();
-    for (unsigned k = 0; k < K; ++k) {
-        matmul_block(A, B, start + k, k * 4, 0, Transpose, 4, 1, K);
+#if defined(INK_BURST_KV) && !defined(INK_PAIRED_ATTN)
+    if (paired_tiles && B == 22 && !Transpose) {
+        matmul_set_in1_column_stride(B, 2);
+        for (unsigned k = 0; k < 4; ++k) {
+            matmul_block(A, B, k, burst::value_row(k), 0, false, 4, 1, 4);
+        }
+        matmul_set_in1_column_stride(B, 1);
+    } else
+#endif
+    {
+        for (unsigned k = 0; k < K; ++k) {
+            matmul_block(A, B, start + k, k * 4, 0, Transpose, 4, 1, K);
+        }
     }
 #ifdef INK_PAIRED_ATTN
     if constexpr (K == 4) {
@@ -46,7 +61,8 @@ inline void matmul_four(unsigned start = 0) {
     b.pop_front(K * 4);
     tile_regs_wait();
     for (unsigned j = 0; j < 4; ++j) {
-        pack_tile(j, Out);
+        unsigned tile = paired_tiles && B == 21 && Transpose ? burst::score(j) : j;
+        pack_tile(tile, Out);
     }
     tile_regs_release();
     out.push_back(4);
@@ -182,7 +198,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #endif
 #ifdef INKLING_PIPELINED_QK
             if (!prefetched) {
-                matmul_four<18, 21, 24, 4, true>();
+                matmul_four<18, 21, 24, 4, true>(0, burst::keys(full));
             }
             if (plan.relative(i)) {
                 matmul_four<18, 23, 24, 1, true>(vector_tiles);
@@ -192,7 +208,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                 ++short_reads;
             }
 #else
-            matmul_four<18, 21, 24, 4, true>();
+            matmul_four<18, 21, 24, 4, true>(0, burst::keys(full));
             if (plan.relative(i)) {
                 matmul_four<18, 23, 24, 1, true>(vector_tiles);
             } else {
@@ -246,13 +262,13 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             // evaluating probabilities for i. The two score slots alternate.
             prefetched = i + 1 < plan.count && !plan.relative(i + 1);
             if (prefetched) {
-                matmul_four<18, 21, 24, 4, true>();
+                matmul_four<18, 21, 24, 4, true>(0, burst::keys(full));
             }
 #else
             scores.pop_front(8);
 #endif
             p.wait_front(vector_tiles);
-            matmul_four<25, 22, 27, 4, false>();
+            matmul_four<25, 22, 27, 4, false>(0, burst::values(full, pos, plan.page(i)));
             p.pop_front(vector_tiles);
             pv.wait_front(4);
             clock_mark(6);

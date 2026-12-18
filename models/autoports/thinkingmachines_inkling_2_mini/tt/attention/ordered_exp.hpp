@@ -33,11 +33,21 @@ sfpi_inline sfpi::vFloat ink_probability_word(sfpi::vFloat p) {
     using namespace sfpi;
     constexpr unsigned bias = (127 - 15 - 14) << 23;
     vUInt bits = as<vUInt>(p);
+#ifdef INK_NATIVE_PACK
+    // Scale and bias into the BF16 packer's bit positions before
+    // rounding. Normal words span 0x0400..0x7400. Three zero low bits
+    // make a BF16 halfway case exactly a binary16 halfway case.
+    vUInt word = (bits - bias) << 3;
+    v_if(p < 0x1p-28f) { word = 0; }
+    v_endif;
+    return convert<vFloat16b>(as<vFloat>(word), RoundMode::Nearest);
+#else
     vUInt lsb = (bits >> 13) & 1u;
     vUInt word = ((bits + (4095u - bias) + lsb) >> 13) << 16;
     v_if(p < 0x1p-28f) { word = 0; }
     v_endif;
     return as<vFloat>(word);
+#endif
 }
 
 // VectorMode::C visits faces 0 and 2. Each adjacent face at +8 has

@@ -467,7 +467,13 @@ def long_latency(mesh, checkpoint, directory):
     dense = ("INK_HALF_RNE", "INK_DENSE_DECODE")
     for pos, aliased in ((32768, False), (128, True)):
         control = None
-        for mode in ((), dense, dense + ("INK_ROTATE_KV",)):
+        for mode in (
+            (),
+            dense,
+            dense + ("INK_ROTATE_KV",),
+            dense + ("INK_BURST_KV",),
+            dense + ("INK_ROTATE_KV", "INK_BURST_KV"),
+        ):
             print("global schedule", pos, aliased, mode, flush=True)
             observed = check(
                 mesh,
@@ -570,6 +576,7 @@ def main():
     p.add_argument("--determinism", action="store_true")
     p.add_argument("--latency", action="store_true")
     p.add_argument("--long-latency", action="store_true")
+    p.add_argument("--burst-kv", action="store_true")
     p.add_argument("--fixed", action="store_true")
     p.add_argument("--fast", action="store_true")
     p.add_argument("--poly-exp", action="store_true")
@@ -588,6 +595,9 @@ def main():
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
     args = p.parse_args()
+    if args.burst_kv and (args.paired or args.latency or args.long_latency or args.determinism):
+        p.error("--burst-kv requires an unpaired coverage, timing, chunk or single-step probe")
+    extra = ("INK_BURST_KV",) if args.burst_kv else ()
     sdpa = args.sdpa
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -649,6 +659,7 @@ def main():
                         paired=args.paired,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
+                        extra=extra,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -673,6 +684,7 @@ def main():
                         paired=args.paired,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
+                        extra=extra,
                     )
             return
         if args.chunk:
@@ -700,6 +712,7 @@ def main():
                         paired=args.paired,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
+                        extra=extra,
                     )
             return
         if args.timing:
@@ -727,6 +740,7 @@ def main():
                         paired=args.paired,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
+                        extra=extra,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -751,6 +765,7 @@ def main():
                 paired=args.paired,
                 precise_history=args.precise_history,
                 float_ring=args.float_ring,
+                extra=extra,
             )
             check(
                 mesh,
@@ -773,6 +788,7 @@ def main():
                 paired=args.paired,
                 precise_history=args.precise_history,
                 float_ring=args.float_ring,
+                extra=extra,
             )
     finally:
         ttnn.close_mesh_device(mesh)

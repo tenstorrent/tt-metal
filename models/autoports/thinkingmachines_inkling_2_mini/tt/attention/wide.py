@@ -40,6 +40,9 @@ def launch(
     sfpu_masked=False,
     resident=False,
     shared_pages=False,
+    fused_exp=False,
+    native_pack=False,
+    stable_pv=False,
 ):
     grouped = grouped or shared_pages
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
@@ -85,6 +88,12 @@ def launch(
             flags.append(("INKLING_FIXED_SPLITS", "1"))
         if low_wo is not None:
             flags.append(("INKLING_LOW_WO", "1"))
+        if fused_exp:
+            flags.append(("INK_FUSED_EXP", "1"))
+        if native_pack:
+            flags.append(("INK_NATIVE_PACK", "1"))
+        if stable_pv:
+            flags.append(("INK_STABLE_PV", "1"))
         if resident:
             flags.append(("INK_RESIDENT_ATTN", "1"))
         if shared_pages:

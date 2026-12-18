@@ -241,3 +241,19 @@ The last decode position in this timing test and the final 512-token prefill sel
 | Resident scores, ragged row mapping and shared KV | 0.35 | 0.10 | Offline compilation and the expanded schedule test passed. Board checks pending. |
 | Dense B1 and bank order | 0.10 | 0.04 | The initial zero vector spilled. Materializing the zero before the reduction eliminated spills in all seven offline configurations. |
 | Aliased prefix references and timing | 0.10 | 0.04 | CPU comparisons with explicit repeats passed, maximum relative error below 3e-7. |
+
+### Reducing KV requests and global accumulation work
+
+The optional `INK_BURST_KV` mode on narrow global visits fetches two 2048-byte tiles from each of eight DRAM banks in one request. K arrives by channel block with key blocks ordered 0, 2, 1, 3. Packing QK restores the usual column order. For complete past V pages the matmul unpacker advances columns by two tiles, reading each row from offsets 0, 8, 1 and 9 in turn. The current V page retains its partial reads and zero fill. This changes neither the DRAM layout nor the L1 allocation. Use `--burst-kv` on the standalone coverage or timing probes. The global latency comparison includes both burst bank orders.
+
+Three additional wide options are independent experiments.
+
+- `--fused-exp` with resident scores combines scaling, subtraction and exponential on the SFPU. A sign copy keeps the product rounding separate from subtraction. Three polynomial constants stay in programmable registers.
+- `--native-pack` with SFPU probability casting aligns normal FP16 words with the SFPU's BF16 rounding instruction. It still explicitly zeroes values below the scaled normal threshold.
+- `--stable-pv` with SFPU accumulation requests a packer L1 add only if all 32 scale factors are exactly one. It otherwise uses the full rescaling path. An FP32 sample of six heads at visit 5 in the repeated 34816-token fixture had unchanged maxima on 33.9% of second and subsequent pages in stripes 9 through 31. Repeated-page tests at 1M heavily favor this case. Neither rate predicts a production prompt.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Burst reads and strided PV | 0.15 | 0.05 | Offline compute and DMA variants passed. The CPU schedule test checks all 16 restored K and V tile positions. |
+| Fused exponential and native rounding | 0.15 | 0.04 | Compiled offline. CPU integer rounding agreed on all 234881025 normal-range FP32 bit patterns through 1. Hardware ties still need testing. |
+| Stable PV path | 0.10 | 0.04 | Offline SFPU and RVV checks passed. Bitwise hardware checks pending for all three experiments. |

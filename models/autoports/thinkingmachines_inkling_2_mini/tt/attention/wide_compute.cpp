@@ -33,10 +33,18 @@ inline void stripe_pv(unsigned distance, [[maybe_unused]] unsigned state_address
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         auto& context = *reinterpret_cast<Ordered*>(state_address);
         auto column = reinterpret_cast<uint32_t*>(scale.get_write_ptr() << 4);
+        [[maybe_unused]] unsigned changed = 0;
         for (unsigned i = 0; i < 32; ++i) {
             column[tile_offset(i, 0)] = context.scale[i];
             column[tile_offset(i, 1)] = context.scale[i];
+#ifdef INK_STABLE_PV
+            changed |= context.scale[i] ^ 0x3f800000u;
+#endif
         }
+#ifdef INK_STABLE_PV
+        // Only column zero is part of the broadcast operand.
+        column[2] = changed;
+#endif
 #endif
         scale.push_back(1);
     }

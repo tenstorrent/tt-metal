@@ -47,19 +47,35 @@ inline void ordered_pv(unsigned distance) {
         matmul_block(masks, values, k, k * 4, 0, false, 4, 1, 4);
     }
     value.pop_front(16);
+    bool stable = false;
     if (distance >= 32) {
         prior.wait_front(1);
-        sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 7);
+#ifdef INK_STABLE_PV
+        // The three TRISCs must take the same branch. A scale of 1 on
+        // every row reduces the update to one FP32 add per element.
+        stable = read_tile_value(max_a, 0, 2) == 0;
+#endif
+        if (!stable) {
+            sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 7);
+        }
         prior.pop_front(1);
-        update_stripe<0>(start);
-        update_stripe<1>(start);
-        update_stripe<2>(start);
-        update_stripe<3>(start);
+        if (!stable) {
+            update_stripe<0>(start);
+            update_stripe<1>(start);
+            update_stripe<2>(start);
+            update_stripe<3>(start);
+        }
     }
     tile_regs_commit();
     tile_regs_wait();
+    if (stable) {
+        pack_reconfig_l1_acc(1);
+    }
     for (unsigned j = 0; j < 4; ++j) {
         pack_tile<true>(j, 24, start + j);
+    }
+    if (stable) {
+        pack_reconfig_l1_acc(0);
     }
     tile_regs_release();
 }

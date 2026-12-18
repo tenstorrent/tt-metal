@@ -4,11 +4,15 @@
 
 #include "prologue_dm.hpp"
 #include "sdpa.hpp"
+#include "burst.hpp"
 #if defined(INK_PREFETCH_LOCAL) && defined(INKLING_FAST_DECODE) && !defined(INK_PAIRED_ATTN)
 #include "local_page.hpp"
 #endif
 
 namespace ink::attn {
+#ifdef INK_BURST_KV
+static_assert(NUM_DRAM_BANKS == 8);
+#endif
 inline void read_query(const Grid& grid, unsigned user, unsigned group, bool single) {
     DataflowBuffer query(18);
     query.reserve_back(query_tiles);
@@ -129,12 +133,25 @@ inline void read_combination(const Grid& grid, unsigned batch) {
 
 template <typename KV>
 inline void read_page_values(
-    const KV& kv, unsigned worker, unsigned group, unsigned pos, unsigned absolute_page, unsigned p) {
+    const KV& kv, unsigned worker, unsigned group, unsigned pos, unsigned absolute_page, unsigned p, bool full) {
     DataflowBuffer values(22);
     for (unsigned term = 0; term < kv_terms; ++term) {
         values.reserve_back(16);
         unsigned v = values.get_write_ptr();
         unsigned first_tile = kv_tile(p, group + 2, 0, term);
+        if (burst::values(full, pos, absolute_page)) {
+            for (unsigned i = 0; i < 8; ++i) {
+#ifdef INK_ROTATE_KV
+                unsigned j = (worker + 12 + absolute_page / 32 - i) % 8;
+#else
+                unsigned j = (worker + 4 + i) % 8;
+#endif
+                noc_async_read(kv.get_noc_addr(first_tile + j), v + j * 4096, 4096);
+            }
+            noc_async_read_barrier();
+            values.push_back(16);
+            continue;
+        }
         unsigned valid = absolute_page == pos / 128 ? (pos % 128) + 1 : 128;
         unsigned whole_tiles = (valid / 32) * 4;
         for (unsigned idx = 0; idx < whole_tiles; ++idx) {
@@ -216,7 +233,7 @@ inline void sdpa_values(const Grid& grid, unsigned batch, bool full, const KV& k
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
     for (unsigned i = 0; i < plan.count; ++i) {
         unsigned page = plan.page(i);
-        read_page_values(kv, worker, worker / 32, pos, page, ids[page]);
+        read_page_values(kv, worker, worker / 32, pos, page, ids[page], full);
     }
 }
 #endif
@@ -306,17 +323,30 @@ inline void sdpa_read(
         for (unsigned term = 0; term < kv_terms; ++term) {
             keys.reserve_back(16);
             unsigned k = keys.get_write_ptr();
-            for (unsigned idx = 0; idx < 16; ++idx) {
+            if (burst::keys(full)) {
+                unsigned first = kv_tile(p, group, 0, term);
+                for (unsigned i = 0; i < 8; ++i) {
+#ifdef INK_ROTATE_KV
+                    unsigned j = (worker + absolute_page / 32 + i) % 8;
+#else
+                    unsigned j = (worker + i) % 8;
+#endif
+                    noc_async_read(kv.get_noc_addr(first + j), k + burst::key_pair(j) * 2048, 4096);
+                }
+            } else {
+                for (unsigned idx = 0; idx < 16; ++idx) {
 #ifdef INKLING_DUAL_KV
 #ifdef INK_ROTATE_KV
-                unsigned j = (idx + worker + absolute_page / 32) % 16;
+                    unsigned j = (idx + worker + absolute_page / 32) % 16;
 #else
-                unsigned j = (idx + worker) % 16;
+                    unsigned j = (idx + worker) % 16;
 #endif
 #else
-                unsigned j = idx;
+                    unsigned j = idx;
 #endif
-                noc_async_read(kv.get_noc_addr(kv_tile(p, group, 0, term) + j), k + (j % 4 * 4 + j / 4) * 2048, 2048);
+                    noc_async_read(
+                        kv.get_noc_addr(kv_tile(p, group, 0, term) + j), k + (j % 4 * 4 + j / 4) * 2048, 2048);
+                }
             }
             if (term + 1 == kv_terms && plan.relative(i)) {
                 rel.reserve_back(4);
@@ -333,7 +363,7 @@ inline void sdpa_read(
             rel.push_back(4);
         }
 #ifndef INKLING_DUAL_KV
-        read_page_values(kv, worker, group, pos, absolute_page, p);
+        read_page_values(kv, worker, group, pos, absolute_page, p, full);
 #endif
     }
 #ifdef INKLING_TEAM_REDUCE

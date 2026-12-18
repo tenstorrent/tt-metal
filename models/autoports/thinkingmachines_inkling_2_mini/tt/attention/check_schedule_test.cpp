@@ -9,6 +9,7 @@
 #define INKLING_TEAM_REDUCE 1
 #define INKLING_PROLOGUE_GROUPS 1
 #include "sdpa.hpp"
+#include "burst.hpp"
 #include "wide.hpp"
 #include <algorithm>
 #include <cassert>
@@ -18,6 +19,34 @@ namespace {
 using namespace ink::attn;
 constexpr unsigned limit = 1u << 20;
 
+// Align a scaled normal FP16 probability with a BF16 rounding
+// operation. Check the integer mapping for each FP32 bit pattern
+// between the subnormal cutoff and a unit probability, inclusive.
+void probability_encoding() {
+    constexpr unsigned bias = (127 - 15 - 14) << 23;
+    for (unsigned bits = (127 - 28) << 23; bits <= 127u << 23; ++bits) {
+        unsigned expected = (bits + (4095u - bias) + ((bits >> 13) & 1)) >> 13;
+        unsigned aligned = (bits - bias) << 3;
+        unsigned rne = (aligned + 32767u + ((aligned >> 16) & 1)) >> 16;
+        assert(expected == rne);
+        assert((aligned & 0x7f800000u) != 0 && (aligned & 0x7f800000u) != 0x7f800000u);
+    }
+}
+void burst_layout() {
+    unsigned key[16], value[16];
+    for (unsigned j = 0; j < 8; ++j) {
+        for (unsigned high = 0; high < 2; ++high) {
+            key[burst::key_pair(j) + high] = j + 8 * high;
+            value[2 * j + high] = j + 8 * high;
+        }
+    }
+    for (unsigned k = 0; k < 4; ++k) {
+        for (unsigned n = 0; n < 4; ++n) {
+            assert(key[4 * k + burst::score(n)] == n * 4 + k);
+            assert(value[burst::value_row(k) + 2 * n] == 4 * k + n);
+        }
+    }
+}
 void prologue_owners() {
     for (unsigned batch = 1; batch <= max_users; ++batch) {
         for (bool contiguous : {false, true}) {
@@ -144,6 +173,8 @@ void chunks(unsigned start, unsigned length, bool full) {
 }
 }  // namespace
 int main() {
+    probability_encoding();
+    burst_layout();
     prologue_owners();
     reducers();
     stripes();

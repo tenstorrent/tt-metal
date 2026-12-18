@@ -64,6 +64,9 @@ def check(
     sfpu_masked=False,
     resident=False,
     shared_pages=False,
+    fused_exp=False,
+    native_pack=False,
+    stable_pv=False,
     last_position=False,
     tail=False,
 ):
@@ -156,6 +159,9 @@ def check(
             sfpu_masked=sfpu_masked,
             resident=resident,
             shared_pages=shared_pages,
+            fused_exp=fused_exp,
+            native_pack=native_pack,
+            stable_pv=stable_pv,
             full=full,
             wide=wide,
             audit=audit,
@@ -315,6 +321,9 @@ def main():
     parser.add_argument("--sfpu-masked", action="store_true")
     parser.add_argument("--resident", action="store_true")
     parser.add_argument("--shared-pages", action="store_true")
+    parser.add_argument("--fused-exp", action="store_true")
+    parser.add_argument("--native-pack", action="store_true")
+    parser.add_argument("--stable-pv", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--tail", action="store_true")
@@ -384,10 +393,15 @@ def main():
                     sfpu_masked=args.sfpu_masked,
                     resident=args.resident,
                     shared_pages=args.shared_pages,
+                    fused_exp=args.fused_exp,
+                    native_pack=args.native_pack,
+                    stable_pv=args.stable_pv,
                     **opts,
                 )
                 if (
                     args.tail
+                    or args.stable_pv
+                    or args.native_pack
                     or args.shared_pages
                     or args.sfpu_masked
                     or (args.dense and visit == 5 and start + valid > 4096)
