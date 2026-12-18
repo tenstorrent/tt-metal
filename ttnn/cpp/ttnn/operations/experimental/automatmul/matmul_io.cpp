@@ -264,7 +264,7 @@ Tensor io_impl(
     if (!is_float(out_dt)) {
         refuse(std::string("output dtype must be bfloat16, float32, bfloat8_b or bfloat4_b, got ") + dt_name(out_dt));
     }
-    // NAT8 (DESIGN §2.65): a weight in 32x16 tiles is served natively (the 2D program; output in [32, 16] tiles, as
+    // NAT8 (DESIGN §2.65): a weight in 32x16 tiles is served natively (the 1D / 2D programs; output in [32, 16] tiles, as
     // tt-metal) on an interleaved 32x32-tile input and an interleaved output written as it is; no conversion route
     // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
     if (layout->tw != 32) {

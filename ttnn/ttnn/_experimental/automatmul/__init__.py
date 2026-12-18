@@ -327,7 +327,7 @@ def _wrap_checks(t, transposed=False, sparse=False):
     batched = any(d != 1 for d in list(t.shape)[:-2])  # NAT round 3: [..., B, K, N] (per head / per expert)
     if t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 16]:
         # NAT8 (DESIGN.md §2.65): a weight in 32x16 tiles (tt-metal's matmul takes it): read in place tile by tile by
-        # the 2D program, the output in [32, 16] tiles (the C++ wrap checks the layout: no transpose, one matrix)
+        # the 1D / 2D programs, the output in [32, 16] tiles (the C++ wrap checks the layout: no transpose, one matrix)
         if t.dtype not in _DTYPES and t.dtype != ttnn.float32:
             raise ValueError(f"a weight in 32x16 tiles must be bfloat16 / bfloat8_b / bfloat4_b / float32, got {t.dtype}")
         if mc.buffer_type == ttnn.BufferType.L1:

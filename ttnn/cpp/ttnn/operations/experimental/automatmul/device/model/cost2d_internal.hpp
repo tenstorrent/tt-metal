@@ -30,7 +30,7 @@ double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::s
 double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                        int64_t kdepth, bool dst16, bool mmb = false, int64_t tw = 32);
 double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                        int64_t kdepth, int64_t nsub, bool dst16, bool mmb = false);
+                        int64_t kdepth, int64_t nsub, bool dst16, bool mmb = false, int64_t tw = 32);
 // cycles per subblock of st pages from the writer tables (MEAS_dm s1); col "max" | "n0" | "n1"
 double writer_cycles(const std::string& mem, double st, const std::string& col, int64_t writers);
 double mcast_us(double nbytes, int64_t dests, double hops, double f, double extra);

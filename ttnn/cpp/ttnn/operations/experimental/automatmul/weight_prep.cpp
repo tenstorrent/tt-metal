@@ -375,7 +375,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
     if (t16) {
         // NAT8 (DESIGN §2.65): a weight in 32x16 tiles is Nt = N / 16 pages of 32x16 tiles, read tile by tile through
         // its TensorAccessor (il; any DRAM layout, L1 interleaved / WIDTH / BLOCK_SHARDED, as the 32x32 il weights) by the
-        // 2D program, whose in1 / output / partials CBs carry 32x16 tiles (matmul_block: the LLK's in1 32x16 MOP, 8
+        // 1D / 2D programs, whose in1 / output / partials CBs carry 32x16 tiles (matmul_block: the LLK's in1 32x16 MOP, 8
         // MVMULs per tile pair); the output is in [th, 16] tiles, as tt-metal's get_output_tile. Not taken (DESIGN
         // §2.65): transposed tiles and transpose_b (the BH LLK has no transposed in1 32x16 MOP: llk_math_matmul.h
         // asserts "Transpose with input 1 dimensions 32x16 not supported"), batched weights and sparse_matmul's experts

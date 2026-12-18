@@ -131,7 +131,7 @@ void fields(cost1d::Geo& g, F&& fn) {
 template <class F>
 void fields(cost1d::Cfg& c, F&& fn) {
     auto& [pcn, n, bbox, ibw, sh, sw, pad, in0_amm, corner, nslot0, nslot1, Mt, Nt, place, w_interleaved, il, trb, mmb,
-           kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, l1b, l1shr, l1shc, subdev, fence_early, ded] = c;
+           kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, l1b, l1shr, l1shc, subdev, fence_early, ded, tw] = c;
     fn("pcn", pcn);
     fn("n", n);
     fn("bbox", bbox);
@@ -165,6 +165,7 @@ void fields(cost1d::Cfg& c, F&& fn) {
     fn("subdev", subdev);
     fn("fence_early", fence_early);
     fn("ded", ded);
+    fn("tw", tw);  // NAT8: the weight's tile width
 }
 
 template <class F>

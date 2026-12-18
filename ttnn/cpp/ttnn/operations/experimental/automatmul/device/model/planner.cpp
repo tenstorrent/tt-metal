@@ -348,8 +348,7 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
     if (p2) {
         out.push_back(*p2);
     }
-    // (NAT8, DESIGN §2.65: a 32x16-tile weight is planned 2D only: the 1D programs' in1 CBs and pricing are 32x32)
-    if ((one_d || cost1d::enabled()) && (!th || *th == 32) && w_.tw == 32) {
+    if ((one_d || cost1d::enabled()) && (!th || *th == 32)) {
         double b1 = bound;
         for (const auto& p : out) {
             b1 = std::min(b1, p.t_us);
@@ -393,8 +392,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
     // weight; a bank-major one (kt8) keeps 1D / 2D)
     const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
-    if (w_.tw != 32 && (fP || (fs && *fs != "2D"))) {  // NAT8 (DESIGN §2.65)
-        throw std::invalid_argument("a weight in 32x16 tiles is planned 2D only");
+    if (w_.tw != 32 && (fP || (fs && *fs != "1D" && *fs != "2D"))) {  // NAT8 (DESIGN §2.65)
+        throw std::invalid_argument("a weight in 32x16 tiles is planned 1D / 2D only");
     }
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"

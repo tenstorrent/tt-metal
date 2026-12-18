@@ -403,11 +403,11 @@ double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const s
 // (C_POP measured, 267377 / 267397; the window counts are buffer counts: the math's current + the unpacker's queued
 // subblock, plus the two committed Dst halves when the pack binds. DESIGN §2.32. Used by the 1D price only.)
 double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                        int64_t kdepth, int64_t nsub, bool dst16, bool mmb) {
+                        int64_t kdepth, int64_t nsub, bool dst16, bool mmb, int64_t tw) {
     if (!cmo_enabled()) {
         return 0.0;
     }
-    const double M = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, mmb);
+    const double M = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, mmb, tw);
     const double P = pack_sub_cycles(sh * sw, dst16);
     const double T = std::max(M, P);
     return std::max(0.0, double(nsub - 1) * C::C_POP - (P > M ? 4.0 : 2.0) * T);
