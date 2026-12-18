@@ -11485,7 +11485,7 @@ unchanged (the slowest case 48 ms cold serially).
   of those cells; open with FIT2-2 (next: zones of the dt_dn m1024 pair on QB2 d0 and the Galaxy, the remainder row's
   boundary and the trpcm 3 layout's in1 path).
 
-**FIT4 piece 1 (2026-12-18, branch `tcheda/automatmul-fit4`, on PLN3 73fbeceecbc): transpose_a's pass before the in1
+**FIT4 piece 1 (2026-12-18, branch `tcheda/automatmul-fit4`, on head 96589ba8594): transpose_a's pass before the in1
 wait (FIT2-4).** mm2d_compute (AMM_IN0_TR) transposes block k's in0 (C_TR0) before it waits for in1 (C_WAIT1), so a block
 ends at max(in0 delivered (and block k - 1 done) + t_blk, in1 delivered + t_blk - t_tra), t_tra = tra_pass_cycles (the
 kernel's order: K, no new constant). The price took the block from the later of both. Zones (291308 / 291392, tra_m32
@@ -11495,11 +11495,11 @@ prep, QB2 d0 at the stamped 1.35 GHz): from the last in1 landing to the compute'
   3 of 498: QB2 tra_m128_k4096 prep 2D pcm 1 pcn 3 ibw 16 1 x 1 -> 1 x 3 pad (23.56 -> 23.10 us priced) on every die.
   Exabox 291729 (qb2-120-p03t06, cmp4r ABBA, sustained us, new / old): d0 22.973 / 23.054, d1 23.013 / 23.105, d2
   23.014 / 23.113, d3 22.998 / 23.102 (-0.35 .. -0.45 %, 1.35 GHz). The Galaxy pick was 1 x 3 pad already (piece 13,
-  290811: -0.45 %); its price moves only. 551 accuracy (column model): stamped -0.0112 / 0.0658 -> -0.0113 / 0.0658,
-  solved +0.0026 / 0.0556 -> +0.0025 / 0.0556; the three tra_m128 1 x 3 records move toward 0 (+0.018 / +0.020 / +0.033
+  290811: -0.45 %); its price moves only. 551 accuracy (column model): stamped -0.0111 / 0.0659 -> -0.0112 / 0.0658,
+  solved +0.0027 / 0.0557 -> +0.0026 / 0.0556; the three tra_m128 1 x 3 records move toward 0 (+0.018 / +0.020 / +0.033
   -> -0.004 / -0.003 / +0.010).
 - **1D (cost1d's closed form and block loop): HELD** (debug hook 1D_TRAOV=1 opts in). With it QB2 tra_m32 prep moves pcn
-  2 ibw 8 1 x 2 -> pcn 1 ibw 16 1 x 1 on every die (Galaxy: pcn 1 already, PLN3's 1D_KGRID; price only). 291729 measured
+  2 ibw 8 1 x 2 -> pcn 1 ibw 16 1 x 1 on every die (Galaxy: with PLN3's 1D_KGRID, 73fbeceecbc, pcn 1 already; price only). 291729 measured
   that move a tie over the dies (A / B sustained us: d0 13.665 / 13.663, d1 13.695 / 13.652, d2 13.669 / 13.689, d3
   13.666 / 13.692; the four-die means are equal) and the term prices pcn 1 at 12.97 us against 13.665 measured (-5 %):
   pcn 1's slowest readers land 2-3 k cycles after the bank's block time (64 readers, 8 a bank; per reader block 0-3
