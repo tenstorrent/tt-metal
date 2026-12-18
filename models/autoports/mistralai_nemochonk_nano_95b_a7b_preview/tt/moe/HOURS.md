@@ -33,3 +33,6 @@
 | moe_ffn layout: expert workers per bank parameter, streamer fallback placement, host layout mock | 0.5 | 0.6 | EPB=4: experts -3.3 us but head +3 us (gate streamers off the bank rows): kept at 2 |
 | router K-split (4 sub-routers per token at B=1), red/combine init hoists, direct route multicast | 1.5 | 0.9 | in-step moe_ffn 96.1 -> 93.0 us (head 26.5 -> 23.4) |
 | SFPU passes over occupied rows only (opt-in), bfp4 expert emulation (rejected: 25% of values change) | 0.5 | 0.4 | pending device check |
+| relaunch after session loss: requeue moe_rows (flag A/B in one job) | 0.2 | 0.3 | |
+| prefill bucket padding: compile-per-routing check (generic_op hash: rt-arg counts only), n_valid (no experts for pad rows, slot sum zeroes them), test --pad | 0.5 | 0.4 | opt-in NEMO_MOE_PAD_SKIP; pending moe_padskip |
+| tail as one all-gather at B=1 (ViewsCB [8,32]/[1,32] views, local stats) | 1.5 | 1.0 | opt-in NEMO_MOE_TAIL_AG; pending moe_tailag |
