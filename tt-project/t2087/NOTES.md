@@ -30,3 +30,28 @@ Continues task 2082 (its kit, driver and reader; tt-project/t2082/NOTES.md). One
 2. ttp machines change add yyz2-c31u02 (folder /mnt/raid/smarton/fasth3-t1735/t2082), then bash tt-project/t2082/scratch/sound2082.sh s3 hf8-swap
 3. ROWS: /home/smarton/fasth3/data/t2080/sound/t2082/s3/ROWS.txt ; contact sheets with scratch/look2082.py ; wavs to private/t2073-flash-sound/listen/hf8-prompt-*-raw.wav
 4. Notes FIRST: and ROWS (nobody listened; a recognizer's text judges no word), remove the folder on yyz2-c31u02, close the ledger entry, result.json.
+
+## State at 17:47 PST 12-17 (run 8506)
+
+- Job s3 = blx04 broker job 494, sent 17:42:41 PST, running since 17:43:02 PST, ends by about 17:53 PST (600 s limit).
+  Chain: detached `chain2082-s3` (rc file tt-project/state/runs/8506/chain2082-s3.rc); done marker
+  /home/smarton/fasth3/data/t2082/kit/chain2082-s3.done (exit 0 = all 17 clips, 7 = time ran out, clips on disk kept).
+- Stop check on frames passes: J-s42 frames sha256 e2b5995f97d0 (= job 478's and job 489's J), P-s42 c00e25756110
+  (= job 489's P-s42). The likeness half of the stop check (J about 0.04, P about 0.75) waits on the read.
+- After-job script detached as `after2087` (tt-project/t2087/scratch/after2087.sh; rc file
+  tt-project/state/runs/8506/after2087.rc, log beside it): waits on the done marker, runs
+  `tt-project/t2082/scratch/sound2082.sh s3 hf8-swap` (reader on yyz2-c31u02, change ledger #11669), the contact
+  sheets (/home/smarton/fasth3/data/t2080/sound/t2082/s3/look/hf8-swap-sheet-<n>.png) and the listening copies
+  /home/smarton/fasth3/private/t2073-flash-sound/listen/hf8-prompt-<arm>-s<seed>-raw.wav.
+- Next, once after2087.rc exists:
+  1. `python3 -I tt-project/t2087/scratch/sum2087.py $S/rows-s3.jsonl $S/sig/rows-signal.json /home/smarton/fasth3/data/t2082/out/s3/rows.jsonl`
+     with S=/home/smarton/fasth3/data/t2080/sound/t2082/s3 (one line per clip, reading rule applied); full table $S/ROWS.txt.
+  2. Likeness half of the stop check; if J is not about 0.04 or P not about 0.75: stop and say so.
+  3. Read the contact sheets (first, 17th, 120th, last frame of each clip) and say what is seen.
+  4. `ttp note "FIRST: ..."`, then `ttp note "ROWS ..."` (each: nobody listened; a recognizer's text judges no word).
+  5. `ttp obligation receipt o1133 "<evidence>" --milestone hf8-prompt-part-rows` (due 19:30 PST).
+  6. Box hours: check `bin/fasth3-box-hours` has job 494 under task 2087 (chainlib books it), else add it.
+  7. Remove /mnt/raid/smarton/fasth3-t1735/t2082 on yyz2-c31u02 by the rule of message 5106, close ledger #11669.
+  8. result.json with `message` (the chat answer), `cells` j, p, q1..q5, `no_push`.
+- Arm Q4's per-line likeness is not split by the reader (it splits only job 432's two lines); the table counts the
+  words of Q4's added line in both recognizers' texts.
