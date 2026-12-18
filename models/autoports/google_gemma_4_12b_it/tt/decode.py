@@ -227,7 +227,8 @@ class DecodeLayer:
         """bk.rope must hold this step's rope tiles (the step's embedding program, or p1.rope_prep)."""
         pr1, io1, pr4, io4 = self.build(bk, ready_sem, parity)
         q, k, v = bk.qkv[self.kind]
-        ttnn.generic_op(io1, pr1)
+        if "p1" not in ABLATE:
+            ttnn.generic_op(io1, pr1)
         if "upd" not in ABLATE and not (kv_fused(bk.B) and "sdpa" not in ABLATE):
             ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=bk.pos, page_table=page_table)
             ttnn.experimental.paged_update_cache(v_cache, v, update_idxs_tensor=bk.pos, page_table=page_table)
