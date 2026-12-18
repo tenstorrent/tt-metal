@@ -127,7 +127,7 @@ inline std::pair<std::vector<float>, std::vector<float>> batch_twiddles(uint32_t
 // Upload the twiddle table for `sub_N` to two DRAM Tensors on `md`.
 // Fp32 internally; the reader kernel expands to bf16 downstream when the
 // caller's input is bf16.
-inline std::shared_ptr<BatchFFTPlan> make_batch_plan(std::shared_ptr<MeshDevice> md, uint32_t sub_N) {
+inline std::shared_ptr<BatchFFTPlan> make_batch_plan(const std::shared_ptr<MeshDevice>& md, uint32_t sub_N) {
     using namespace tt::tt_metal;
     // batch_twiddles writes sub_N/2 values into each 1024-wide tile. A C assert
     // is compiled out of Release builds, so an oversized sub_N corrupts the heap.
@@ -174,7 +174,7 @@ inline uint64_t zero_imag_key(MeshDevice* md, tt::tt_metal::DataType dtype, uint
 // for source-level compatibility with older factory code but is not part
 // of the cache key (the twiddle table only depends on sub_N).
 inline std::shared_ptr<BatchFFTPlan> get_cached_batch_plan(
-    std::shared_ptr<MeshDevice> md, uint32_t sub_N, uint32_t /*batch*/ = 1u) {
+    const std::shared_ptr<MeshDevice>& md, uint32_t sub_N, uint32_t /*batch*/ = 1u) {
     const uint64_t key = detail::batch_plan_key(md.get(), sub_N);
     auto& cache = detail::batch_plan_cache();
     auto it = cache.find(key);
@@ -248,7 +248,7 @@ inline std::pair<std::vector<float>, std::vector<float>> single_pass_large_twidd
 
 // Upload the multi-tile twiddle table to DRAM.  Mirrors make_batch_plan.
 inline std::shared_ptr<SinglePassLargePlan> make_single_pass_large_plan(
-    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    const std::shared_ptr<MeshDevice>& md, uint32_t N) {
     using namespace tt::tt_metal;
     TT_FATAL(
         is_pow2(N) && N > kTileElems && N <= (1u << 13),
@@ -281,7 +281,7 @@ inline uint64_t single_pass_large_plan_key(MeshDevice* md, uint32_t N) {
 }  // namespace detail
 
 inline std::shared_ptr<SinglePassLargePlan> get_cached_single_pass_large_plan(
-    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    const std::shared_ptr<MeshDevice>& md, uint32_t N) {
     const uint64_t key = detail::single_pass_large_plan_key(md.get(), N);
     auto& cache = detail::single_pass_large_plan_cache();
     auto it = cache.find(key);
@@ -297,7 +297,7 @@ inline std::shared_ptr<SinglePassLargePlan> get_cached_single_pass_large_plan(
 }
 
 inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag(
-    std::shared_ptr<MeshDevice> md, tt::tt_metal::DataType dtype, uint32_t batch) {
+    const std::shared_ptr<MeshDevice>& md, tt::tt_metal::DataType dtype, uint32_t batch) {
     using namespace tt::tt_metal;
     const uint64_t key = detail::zero_imag_key(md.get(), dtype, batch);
     auto& cache = detail::zero_imag_cache();
@@ -338,7 +338,7 @@ inline uint64_t zero_imag_n_key(MeshDevice* md, tt::tt_metal::DataType dtype, ui
 }  // namespace detail
 
 inline std::shared_ptr<ZeroImagPlan> get_cached_zero_imag_n(
-    std::shared_ptr<MeshDevice> md, tt::tt_metal::DataType dtype, uint32_t batch, uint32_t N) {
+    const std::shared_ptr<MeshDevice>& md, tt::tt_metal::DataType dtype, uint32_t batch, uint32_t N) {
     using namespace tt::tt_metal;
     const uint64_t key = detail::zero_imag_n_key(md.get(), dtype, batch, N);
     auto& cache = detail::zero_imag_cache();
@@ -511,7 +511,7 @@ inline Radix4TwiddleData radix4_twiddles(uint32_t N) {
 }
 
 inline std::shared_ptr<Radix4TwiddlesPlan> make_radix4_plan(
-    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    const std::shared_ptr<MeshDevice>& md, uint32_t N) {
     using namespace tt::tt_metal;
     auto plan = std::make_shared<Radix4TwiddlesPlan>();
     plan->device_weak = md;
@@ -560,7 +560,7 @@ inline uint64_t radix4_plan_key(MeshDevice* md, uint32_t N) {
 }  // namespace detail
 
 inline std::shared_ptr<Radix4TwiddlesPlan> get_cached_radix4_plan(
-    std::shared_ptr<MeshDevice> md, uint32_t N) {
+    const std::shared_ptr<MeshDevice>& md, uint32_t N) {
     const uint64_t key = detail::radix4_plan_key(md.get(), N);
     auto& cache = detail::radix4_plan_cache();
     auto it = cache.find(key);
@@ -614,7 +614,7 @@ inline std::pair<std::vector<float>, std::vector<float>> outer_rfft_twiddles(
 }
 
 inline std::shared_ptr<OuterRfftTwiddlesPlan> make_outer_rfft_twiddles_plan(
-    std::shared_ptr<MeshDevice> md, uint32_t N_logical) {
+    const std::shared_ptr<MeshDevice>& md, uint32_t N_logical) {
     using namespace tt::tt_metal;
     auto plan = std::make_shared<OuterRfftTwiddlesPlan>();
     plan->device_weak = md;
@@ -643,7 +643,7 @@ inline uint64_t outer_rfft_twiddles_key(MeshDevice* md, uint32_t N_logical) {
 }  // namespace detail
 
 inline std::shared_ptr<OuterRfftTwiddlesPlan> get_cached_outer_rfft_twiddles(
-    std::shared_ptr<MeshDevice> md, uint32_t N_logical) {
+    const std::shared_ptr<MeshDevice>& md, uint32_t N_logical) {
     const uint64_t key = detail::outer_rfft_twiddles_key(md.get(), N_logical);
     auto& cache = detail::outer_rfft_twiddles_cache();
     auto it = cache.find(key);
