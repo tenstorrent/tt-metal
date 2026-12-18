@@ -37,7 +37,7 @@ enum : uint32_t { C_VALID = 0, C_SPARSE, C_NPAIRS, C_TAIL, C_COMP, C_LEADER, C_N
 
 #if defined(TRISC)
 // row-wise inverse RMS of nt tiles: r[:,0] = rsqrt(mean * sum_cols(x^2) + eps) * post  (fp32 scratch cb_sq)
-ALWI void rnorm(
+__attribute__((noinline)) void rnorm(
     uint32_t cb_in,
     uint32_t nt,
     uint32_t cb_qc,
@@ -85,7 +85,7 @@ ALWI void rnorm(
 
 // out = rope(x * r[col] * w[row]) over nt tiles; rope on tiles 0, 1 with cos = cs[c0], sin = cs[c0 + 1] (row 0).
 // cb_in (nt) is popped; cb_out gets nt tiles pushed.
-ALWI void norm_rope(
+__attribute__((noinline)) void norm_rope(
     uint32_t cb_in,
     uint32_t nt,
     uint32_t cb_w,
@@ -168,7 +168,7 @@ ALWI void norm_rope(
 }
 
 // compressed-key pre-norm: out[d] = MEAN4 @ raw[d] (row 0 = mean of raw rows 0..3), d < 4
-ALWI void comp_mean(uint32_t cb_raw, uint32_t cb_qc, uint32_t cb_out) {
+__attribute__((noinline)) void comp_mean(uint32_t cb_raw, uint32_t cb_qc, uint32_t cb_out) {
     cb_wait_front(cb_raw, 4);
     cb_reserve_back(cb_out, 4);
     cfg_mm(cb_qc, cb_raw, cb_out);
@@ -186,7 +186,8 @@ ALWI void comp_mean(uint32_t cb_raw, uint32_t cb_qc, uint32_t cb_out) {
 }
 
 // indexer scores for npairs tiles of 32 compressed keys: sc row 0 = sum_h relu(iq_h . C_key)
-ALWI void scores(uint32_t cb_iq, uint32_t cb_c, uint32_t cb_qc, uint32_t cb_s1, uint32_t cb_sc, uint32_t npairs) {
+__attribute__((noinline)) void scores(
+    uint32_t cb_iq, uint32_t cb_c, uint32_t cb_qc, uint32_t cb_s1, uint32_t cb_sc, uint32_t npairs) {
     cb_wait_front(cb_iq, 4);
     for (uint32_t p = 0; p < npairs; p++) {
         cb_wait_front(cb_c, 4);
@@ -223,7 +224,7 @@ ALWI void scores(uint32_t cb_iq, uint32_t cb_c, uint32_t cb_qc, uint32_t cb_s1, 
 // flash-decode over nch chunks. q: 8 fp32 tiles (pre-scaled by 1/16). Per chunk: k 8 bf16 tiles, bias 1 bf16 tile
 // (row 0: 0 / -1e30 per token), v 8 bf16 tiles. State: cb_m (fp32, 2 slots), cb_l (2), cb_o (16): new values are
 // pushed after the old ones, then the old ones popped. Leaves 1 m, 1 l, 8 o tiles in front.
-ALWI void attn(
+__attribute__((noinline)) void attn(
     uint32_t cb_q,
     uint32_t cb_k,
     uint32_t cb_b,
@@ -359,7 +360,7 @@ ALWI void attn(
 }
 
 // copy tile 0 of cb_in to cb_out (format conversion)
-ALWI void copy1(uint32_t cb_in, uint32_t i, uint32_t cb_out) {
+__attribute__((noinline)) void copy1(uint32_t cb_in, uint32_t i, uint32_t cb_out) {
     cb_reserve_back(cb_out, 1);
     tile_regs_acquire();
     cfg_un(cb_in, cb_out);
@@ -373,7 +374,8 @@ ALWI void copy1(uint32_t cb_in, uint32_t i, uint32_t cb_out) {
 }
 
 // rescale by sc = exp(m - M): ob[d] = o[d] * sc (d < 8), ob[8] = l * sc (bf16, 9 tiles)
-ALWI void rescale(uint32_t cb_m, uint32_t cb_l, uint32_t cb_o, uint32_t cb_M, uint32_t cb_al, uint32_t cb_ob) {
+__attribute__((noinline)) void rescale(
+    uint32_t cb_m, uint32_t cb_l, uint32_t cb_o, uint32_t cb_M, uint32_t cb_al, uint32_t cb_ob) {
     cb_wait_front(cb_M, 1);
     cb_reserve_back(cb_al, 1);
     tile_regs_acquire();
@@ -412,7 +414,7 @@ ALWI void rescale(uint32_t cb_m, uint32_t cb_l, uint32_t cb_o, uint32_t cb_M, ui
 }
 
 // leader: L = sum_t F @ xo[t*9 + 8]; out[d] = (sum_t F @ xo[t*9 + d]) / L * sigmoid(gate[d])  (bf16 out)
-ALWI void fold(
+__attribute__((noinline)) void fold(
     uint32_t cb_xo,
     uint32_t cb_g,
     uint32_t g0,
