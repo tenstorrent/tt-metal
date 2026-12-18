@@ -15,11 +15,12 @@ from .. import MoE
 from .grouped import Pipeline, expert_parts
 
 
-def run(mesh, args):
+def run(mesh, args, index):
     rt = Runtime(mesh, sampler=False)
-    n = 2048
-    layer = MoE(mesh, Checkpoint(snapshot_path()), 5, args.cache)
-    ids = torch.load(args.folder / "layer_05.pt", mmap=True, weights_only=True)["expert_ids"]
+    n = args.rows
+    print("layer", index, "rows", n, flush=True)
+    layer = MoE(mesh, Checkpoint(snapshot_path()), index, args.cache)
+    ids = torch.load(args.folder / f"layer_{index:02}.pt", mmap=True, weights_only=True)["expert_ids"]
     data = torch.zeros(n, 32, dtype=torch.int32)
     data[:, :10] = ids[torch.arange(n) % len(ids)]
     selected = rt.zeros(n, 32)
@@ -68,6 +69,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--layers", type=int, nargs="+", default=[5])
+    parser.add_argument("--rows", type=int, choices=(2048, 4096), default=2048)
     parser.add_argument("--groups", type=int, nargs="+", default=[16, 32])
     parser.add_argument(
         "--partition",
@@ -77,6 +80,8 @@ def main():
     parser.add_argument("--pairs", type=int, choices=range(7), default=0)
     parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 7])
     args = parser.parse_args()
+    if args.rows == 4096:
+        assert args.partition and not args.pairs and args.groups == [32]
     if any(mask & 2048 for mask in args.masks):
         assert args.partition and not args.pairs
         assert all(mask & 2 for mask in args.masks if mask & 2048)
@@ -84,7 +89,8 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        run(mesh, args)
+        for index in args.layers:
+            run(mesh, args, index)
     finally:
         ttnn.close_mesh_device(mesh)
 

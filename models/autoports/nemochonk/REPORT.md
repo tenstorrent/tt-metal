@@ -1,4 +1,4 @@
-Current item: Split short-table attention suffix selection across both movers | Started 2026-12-18T15:37:49Z | Next: Measure weight suppression in full T4096 pipeline | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Measure T4096 expert bandwidth exposure and stalls with 4096-row fp32 trajectories | Started 2026-12-18T15:38:48Z | Next: Prepare long-window rollout and evaluate two-phase decoder | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1325,3 +1325,7 @@ B1 tagged histogram phases in 1797602518 L5 C32768 median 7.24 µs, max 13.39 µ
 CPU group_order.py at 28×4096 rows found 1534.96 groups per layer, mean 1087.11 repeats. Within 128 rows, 115.61 repeats potentially reusable, estimated 69 µs gain at 170 µs sum panel time. Within 256 rows, 236.07 repeats but estimated 28 µs loss after delayed delivery of the first panel. At 512, 405.18 repeats but a 267 µs loss. The full read bandwidth credit would instead allow 377/570/550 µs gains, so remeasure the exposed weight cost at T4096.
 
 At P32768, 1797607711 T4096 suffix ~908 ms vs ~636 ms for the last cold chunk. Split the suffix selector between two movers. A 384-row window reads at least 201 MB/chip at this point, a 393 µs floor. Observed excess 8.24 µs/token/layer. Target 2–4 µs saving above 32K, estimate 0.2 h. CPU comparison 21,382,066 scores. Exercise the 32K transition within and across windows and the final 128K section.
+
+15:39 UTC. 1797608194 6402bee29b compact T2048 P195773/196608/261923/262144/811008/1046528 exact, 15.462/15.662/18.433/18.683/29.952/34.558 µs/token. At 811008 this synthetic repeated-cache test was 1.7% slower than 1797606493 (29.448). Use real captures at all decision points. 1797608273 6402bee29b B16 split source-only, four/two/three phases L5 613.568/574.171/571.664, L27 609.397/567.686/567.481, L61 602.111/556.714/558.565 µs. All bitwise, but marginal compared with BFP8_B.
+
+T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-row expert IDs, three layers and full fused checks with no suppression and per-role stall counters. Keep the compile-time prohibition on suppression in integrated layers. Distinguish the standalone estimate from overlap in the full program. Expected weight ceiling ~1 ms standalone at 4096 using prior T2048 extrapolation. At most ~70 µs of this recoverable by sorting one panel at a time, before planner cost.
