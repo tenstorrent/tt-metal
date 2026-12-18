@@ -43,7 +43,10 @@ golden (denied, see log).
 | 4096 | 1.020 | 4015 | 0.057 (FPU, HiFi2 @ 950 MHz) | 0.056 |
 | 32768 | 8.373 | 3914 | 0.478 | 0.057 |
 | 1048576 | not run yet | | 35.7 | |
-Per-part breakdown and the stage work behind it: next section once measured.
+Per-part breakdown at 8192 (one chunk, synchronized, job bench_prefill2): MoE 0.616 s, residual writes 0.404, residual
+reads 0.382, GDP 0.363, MQA 0.112, all-reduces 0.063, dense FFN 0.034 (total 1.98 s, FPU floor 0.116 s).
+Work on it: fused residual read/write kernels (floor ~0.17 s for both, from 0.79), MoE experts kernel, GDP
+recurrence/expansion, MQA sparse attention (agents per stage).
 
 ## Served path smoke (07:20Z, job smoke1; real adapter, interim decode vehicle = 1-token prefill rows)
 vLLM 0.32.0 + plugin with the mistral reasoning and tool parsers: a chat request with reasoning_effort "low" returned
