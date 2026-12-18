@@ -115,6 +115,35 @@ def hc_blob(L, li, md):
     return ttnn.to_device(host, md, memory_config=ttnn.DRAM_MEMORY_CONFIG), p0
 
 
+RT_ROUTES = "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/acc_text_router_ids.pt"
+_rt_routes = {}
+
+
+def rt_map(li, R, B=32):
+    """rt_static expert -> expert-core map of layer li, packed 2 bits per expert (16 words). MOE_RT_MAP=bal (default):
+    balanced on measured popularity: acc_text fp32 routes (RT_ROUTES), w_e = P(e in the union of B random rows),
+    largest first onto the least-loaded core (core 0 starts with the shared expert). The 32 positions
+    tests/time_decoder.py ROUTES=text times (randperm seed 0) are left out. MOE_RT_MAP=mod, or no routes file: e % R."""
+    m = [e % R for e in range(256)]
+    if os.environ.get("MOE_RT_MAP", "bal") == "bal" and os.path.exists(RT_ROUTES):
+        if not _rt_routes:
+            _rt_routes.update(torch.load(RT_ROUTES, weights_only=False))
+        ids = _rt_routes[li].long()
+        keep = torch.ones(ids.shape[0], dtype=torch.bool)
+        keep[torch.randperm(ids.shape[0], generator=torch.Generator().manual_seed(0))[:32]] = False
+        p = torch.bincount(ids[keep].flatten(), minlength=256).float() / int(keep.sum())
+        w = 1 - (1 - p) ** B
+        load = [1.0] + [0.0] * (R - 1)
+        for e in torch.argsort(w, descending=True, stable=True).tolist():
+            c = min(range(R), key=lambda c: load[c])
+            m[e] = c
+            load[c] += float(w[e])
+    words = [0] * 16
+    for e in range(256):
+        words[e >> 4] |= m[e] << (2 * (e & 15))
+    return words
+
+
 def layout(EXP, RT, EXPR, R, KB, NBLK):
     la = LayoutAlloc()
     for name, fmt, n, cores in [
@@ -184,7 +213,7 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
     return la
 
 
-def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0)):
+def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0), rmap=None):
     DEPTH = int(os.environ.get("MOE_GU_DEPTH", DEPTH))  # gate/up blocks in flight per expert core (A/B knob)
     exp, router = roles(md, R)
     EXP = sorted(lin(*v) for v in exp.values())
@@ -237,7 +266,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0))
             ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
             ("gu_chain", int(os.environ.get("MOE_GU_CHAIN", "0"))),
             ("tk_split", int(os.environ.get("MOE_TK_SPLIT", "1"))),
-            # rt_static: expert e on expert core e % R, in id order (batch-invariant rows)
+            # rt_static: expert e on a fixed expert core (rt_map), in id order (batch-invariant rows)
             ("rt_static", int(os.environ.get("MOE_RT_STATIC", "0") == "1")),
             ("x_first", int(os.environ.get("MOE_X_FIRST", "0"))),
             ("res", int(RES)),
@@ -295,6 +324,8 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0))
         common += [noc(i).x, noc(i).y]
     assert len(common) == 196
     common += list(res)  # A_RES: own tag, successor tag, successor blob address (gdn_layer.res_args)
+    assert len(common) == 199
+    common += list(rmap) if rmap is not None else [0] * 16  # A_RMAP (rt_static)
     inv_exp = {lin(*v): k for k, v in exp.items()}
     inv_rt = {lin(*v): k for k, v in router.items()}
     rt_args, tr_args = [], []
@@ -432,6 +463,7 @@ class MoeLayer:
         self.res_tag, self.res_blob, self.res_p0 = res_new_tag(), hw, [p0[j] for j in HC]
         self._bargs = (md, t, B, p0)
         self._bkw = (forced_ids is not None, R, KB, NBLK, DEPTH)
+        self.rmap = rt_map(li, R)
         self.rebuild()
         self.io = [
             t[k]
@@ -457,7 +489,7 @@ class MoeLayer:
         ]
 
     def rebuild(self):
-        self.progs = [build(*self._bargs, par, *self._bkw, res=res_args(self)) for par in range(2)]
+        self.progs = [build(*self._bargs, par, *self._bkw, res=res_args(self), rmap=self.rmap) for par in range(2)]
         self.la, self.roles = self.progs[0][1], self.progs[0][2]
 
     def run(self, par=1):

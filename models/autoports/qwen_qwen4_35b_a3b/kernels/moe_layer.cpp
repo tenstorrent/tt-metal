@@ -101,15 +101,16 @@ enum : uint32_t {
     A_R,
     A_RB,
     A_GSEM,
-    A_HCR = 21,   // HC rect (cores 0..65) noc x0 y0 x1 y1 n
-    A_XFR = 26,   // xm rect (cores 0..98)
-    A_MHUB = 31,  // mix hub noc x y
-    A_RHUB = 33,  // MoE hub noc x y
-    A_EXPR = 35,  // 2 expert-column rects (5 each)
-    A_ALLR = 45,  // whole grid rect
-    A_HCT = 50,   // 64 x (x, y) of HC cores
-    A_RED = 178,  // 9 x (x, y) of the down-proj reducers
-    A_RES = 196,  // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
+    A_HCR = 21,    // HC rect (cores 0..65) noc x0 y0 x1 y1 n
+    A_XFR = 26,    // xm rect (cores 0..98)
+    A_MHUB = 31,   // mix hub noc x y
+    A_RHUB = 33,   // MoE hub noc x y
+    A_EXPR = 35,   // 2 expert-column rects (5 each)
+    A_ALLR = 45,   // whole grid rect
+    A_HCT = 50,    // 64 x (x, y) of HC cores
+    A_RED = 178,   // 9 x (x, y) of the down-proj reducers
+    A_RES = 196,   // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
+    A_RMAP = 199,  // rt_static: expert -> expert core map, 2 bits per expert (16 words)
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 // per-core args (DM): idx, lead x y, hw blob p0, ridx, b, r, peer[16], hct[16]; fabric args (mix hub) after NPA
@@ -260,6 +261,7 @@ void kernel_main() {
     const uint32_t idx = get_arg_val<uint32_t>(0);
     const uint32_t ridx = get_arg_val<uint32_t>(4), b = get_arg_val<uint32_t>(5), r = get_arg_val<uint32_t>(6);
     const uint32_t B = CA(A_B), forced = CA(A_FORCED), R = CA(A_R);
+    auto rmap = [](uint32_t e) { return (CA(A_RMAP + (e >> 4)) >> (2 * (e & 15))) & 3; };
     const uint32_t mhub_x = CA(A_MHUB), mhub_y = CA(A_MHUB + 1), hub_x = CA(A_RHUB), hub_y = CA(A_RHUB + 1);
     uint32_t peer[16], hct[16];
     for (uint32_t i = 0; i < 16; i++) {
@@ -830,7 +832,8 @@ void kernel_main() {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 264 * 4),
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt)),
-                    R);
+                    R,
+                    rmap);
             } else {
                 moe::union_list(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
@@ -857,7 +860,7 @@ void kernel_main() {
                 for (uint32_t i = 1; i <= U; i++) {
                     bm[rt[i] >> 5] |= 1u << (rt[i] & 31);
                 }
-                moe::union_list_static(bm, bm, rt, R);
+                moe::union_list_static(bm, bm, rt, R, rmap);
             }
         }
         cb_reserve_back(C::cb_tok, 1);

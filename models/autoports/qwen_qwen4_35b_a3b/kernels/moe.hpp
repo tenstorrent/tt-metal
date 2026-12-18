@@ -48,7 +48,7 @@ struct Item {
 };
 
 FORCE_INLINE uint32_t n_items(uint32_t U, uint32_t r, uint32_t R) { return (U + 1 > r) ? (U + 1 - r + R - 1) / R : 0; }
-// rt_static (batch-invariant routing list, union_list_static): expert e always goes to expert core r = e % R, in
+// rt_static (batch-invariant routing list, union_list_static): expert e always goes to expert core core_of(e), in
 // increasing id order, so a row's sum over its experts has the same association whatever the other rows route to.
 // Core r's item count sits at rt[RT_CNT + r]; item t of core r at rt[r + t * R] as in the round-robin list.
 constexpr uint32_t RT_CNT = 448;
@@ -314,8 +314,9 @@ FORCE_INLINE void union_list(
     rt[0] = U;
 }
 
-template <typename P>
-FORCE_INLINE void union_list_static(P bm0, P bm1, volatile tt_l1_ptr uint32_t* rt, uint32_t R) {
+// core_of(e): the fixed expert -> core map (moe_layer.py rt_map: popularity-balanced per layer, or e % R)
+template <typename P, typename F>
+FORCE_INLINE void union_list_static(P bm0, P bm1, volatile tt_l1_ptr uint32_t* rt, uint32_t R, F core_of) {
     uint32_t U = 0;
     for (uint32_t r = 0; r < R; r++) {
         uint32_t t = r == 0 ? 1 : 0;  // item 0 of core 0: the shared expert
@@ -324,7 +325,7 @@ FORCE_INLINE void union_list_static(P bm0, P bm1, volatile tt_l1_ptr uint32_t* r
             while (m) {
                 const uint32_t e = w * 32 + __builtin_ctz(m);
                 m &= m - 1;
-                if (e % R == r) {
+                if (core_of(e) == r) {
                     rt[r + t * R] = e;
                     t++;
                 }
