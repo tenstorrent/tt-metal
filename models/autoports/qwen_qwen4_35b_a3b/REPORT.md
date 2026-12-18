@@ -39,7 +39,7 @@
   fabric connection args. Gather is the larger part; better split planned (receive directly into HC cores).
 - Tooling: `tt-triage` binary absent → devjob uses tools/tt-triage.py; first device open right after a reset failed
   once with "Expected 2 eth links" (transient; rerun after a further wait passed).
-- 08:00–10:00 fused GDN layer, attention half, one program per chip (kernels/gdn_layer.cpp,
+- 08:00–08:40 fused GDN layer, attention half, one program per chip (kernels/gdn_layer.cpp,
   tests/test_fused_gdn_layer.py): HC mix → x gathered at hub, one 128 KB multicast → qkvzab projection on cores 0..92
   (bank-packed weight blobs, one DRAM read per core) → tiles to 16 GDN cores → GDN out gathered at hub, multicast to HC
   cores → out-proj on HC core j → fabric all-reduce (global semaphores decremented, receive slots by parity) → combine.
