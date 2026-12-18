@@ -8,7 +8,7 @@
 
 // The reducer overwrites tokens only after every scan participant reports
 // the local maximum. Count the current input now, exactly once per step.
-template <uint32_t begin, bool dump, typename Logits>
+template <uint32_t begin, bool dump, typename Split, typename Logits>
 void update_history(uint32_t base, uint32_t local, uint32_t first, uint32_t block, const Logits& logits) {
     using namespace sample;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
@@ -19,19 +19,19 @@ void update_history(uint32_t base, uint32_t local, uint32_t first, uint32_t bloc
     const auto history = TensorAccessor(h_args, get_arg_val<uint32_t>(7), columns * 4);
     const auto controls = TensorAccessor(c_args, get_arg_val<uint32_t>(8), rows * 16);
     const auto token = TensorAccessor(t_args, get_arg_val<uint32_t>(9), 128);
-    const uint32_t params = local + batch * columns * 4;
+    const uint32_t params = local + batch * columns * 4 + Split::first * (rows * 16 + 128);
     auto policy_rows = reinterpret_cast<volatile tt_l1_ptr float*>(params);
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(params + rows * 16);
     noc_async_read(controls.get_noc_addr(0), params, rows * 16);
     noc_async_read(token.get_noc_addr(0), params + rows * 16, 128);
     noc_async_read_barrier();
-    for (uint32_t r = 0; r < batch; ++r) {
+    for (uint32_t r = Split::first; r < batch; r += Split::step) {
         if (policy_rows[4 * r + 2] != 0.f) {
             noc_async_read(history.get_noc_addr(r * workers + block), local + r * columns * 4, columns * 4);
         }
     }
     noc_async_read_barrier();
-    for (uint32_t r = 0; r < batch; ++r) {
+    for (uint32_t r = Split::first; r < batch; r += Split::step) {
         const auto p = policy_rows + 4 * r;
         const float repetition = p[2];
         if (repetition == 0.f) {
@@ -67,7 +67,8 @@ void kernel_main() {
     constexpr uint32_t batch = get_compile_time_arg_val(0);
     constexpr uint32_t page = get_compile_time_arg_val(1);
     constexpr bool fast = get_compile_time_arg_val(4);
-    constexpr auto args = TensorAccessorArgs<5>();
+    using Split = ScanRows<get_compile_time_arg_val(5)>;
+    constexpr auto args = TensorAccessorArgs<6>();
     const auto logits = TensorAccessor(args, get_arg_val<uint32_t>(0), page * 4);
     const uint32_t work = get_arg_val<uint32_t>(1);
     auto table = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_arg_val<uint32_t>(2));
@@ -75,27 +76,43 @@ void kernel_main() {
     const uint32_t block = get_arg_val<uint32_t>(4);
     const uint32_t x = get_arg_val<uint32_t>(5), y = get_arg_val<uint32_t>(6);
     const uint32_t first = (rank * workers + block) * columns;
-    cb_reserve_back(0, 1);
+    // A single page of shared scratch, never pushed. The two processors
+    // read disjoint logit rows and use separate penalty metadata buffers.
+    if constexpr (!Split::helper) {
+        cb_reserve_back(0, 1);
+    }
     const uint32_t base = get_write_ptr(0);
     const uint32_t out = base + batch * 4 * columns;
     auto result = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out);
     auto ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out + line);
-    for (uint32_t r = 0; r < batch; ++r) {
+    for (uint32_t r = Split::first; r < batch; r += Split::step) {
         const uint32_t offset = (r * workers + block) * columns;
         noc_async_read(logits.get_noc_addr(offset / page) + (offset % page) * 4, base + r * 4 * columns, 4 * columns);
     }
     noc_async_read_barrier();
     if constexpr (get_compile_time_arg_val(2)) {
-        update_history<args.next_compile_time_args_offset(), get_compile_time_arg_val(3) != 0>(
+        update_history<args.next_compile_time_args_offset(), get_compile_time_arg_val(3) != 0, Split>(
             base, out + line + control_size, first, block, logits);
     }
+    // Semaphores 0 and 1 are otherwise used only on the reducer core.
+    // The helper cannot signal completion of round two until the primary
+    // has collected round one and fetched the temperature and cutoff data.
+    auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
+    constexpr uint32_t helper_done = lists_sem, policy_ready = payload_sem;
     for (uint32_t round = 0; round < 2; ++round) {
         if (round) {
-            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(control_sem)), 1);
-            noc_async_read(get_noc_addr(x, y, work + control), out + line, control_size);
-            noc_async_read_barrier();
+            if constexpr (Split::helper) {
+                noc_semaphore_wait(sem(policy_ready), 1);
+            } else {
+                noc_semaphore_wait(sem(control_sem), 1);
+                noc_async_read(get_noc_addr(x, y, work + control), out + line, control_size);
+                noc_async_read_barrier();
+                if constexpr (Split::dual) {
+                    noc_semaphore_set(sem(policy_ready), 1);
+                }
+            }
         }
-        for (uint32_t r = 0; r < batch; ++r) {
+        for (uint32_t r = Split::first; r < batch; r += Split::step) {
             const auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + r * columns * 4);
             Peak choice{0, 0xffffffffU};
             if (!round) {
@@ -125,9 +142,16 @@ void kernel_main() {
             result[2 * r] = choice.score;
             result[2 * r + 1] = choice.id;
         }
-        noc_async_write(out, get_noc_addr(x, y, work + block * line), line);
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(lists_sem)), 1);
-        noc_async_atomic_barrier();
+        if constexpr (Split::helper) {
+            noc_semaphore_set(sem(helper_done), round + 1);
+        } else {
+            if constexpr (Split::dual) {
+                noc_semaphore_wait(sem(helper_done), round + 1);
+            }
+            noc_async_write(out, get_noc_addr(x, y, work + block * line), line);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(lists_sem)), 1);
+            noc_async_atomic_barrier();
+        }
     }
 }

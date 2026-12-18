@@ -4,6 +4,16 @@
 
 namespace sample {
 
+// Member 0 owns every row in the one-processor path. On a split worker
+// member 1 owns even rows and member 2 owns odd rows, including penalties.
+template <uint32_t member>
+struct ScanRows {
+    static_assert(member <= 2);
+    static constexpr bool helper = member == 2;
+    static constexpr bool dual = member != 0;
+    static constexpr uint32_t first = helper ? 1 : 0, step = dual ? 2 : 1;
+};
+
 struct Peak {
     uint32_t score;
     uint32_t id;

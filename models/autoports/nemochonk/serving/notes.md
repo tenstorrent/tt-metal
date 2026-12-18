@@ -246,3 +246,23 @@ processors can at best save 142 µs of the 284 µs card step, less shared
 DRAM time, the inter-chip reductions and local handshakes. Estimated
 saving 75–125 µs. Keep the original scan available for compatibility
 and time comparisons.
+
+For the opt-in dual trial run `serving.sampler.trial --dual` before the
+usual target `serving.sampler.probe`, `serving.sampler.check_penalties`
+or `tt.bench` and its arguments. At B1 the primary owns all rows. At
+B2–B16 the primary handles even rows and the second data-movement
+processor handles odd rows, each on its own NoC. Both processors apply
+the same assignment to incoming histories, penalty updates and both
+selection passes. They use separate penalty metadata (384 additional
+bytes of transient L1 per scan core in penalty mode) and share the
+logit and result buffers without writing the same row. The original
+primary sends the two result lines only after its helper signals.
+The reducer and RNG are unchanged.
+
+Implementation and CPU checks took 0.05 agent h. Seven CPU tests pass
+including the single-visit check for all 16 capacities. A separate
+two-thread host harness compiled scan.cpp against synchronous memory
+copies and acquire/release flags. It checked both result lines against
+the one-processor path on 140 passes with B2, 3, 4, 7, 8 and 16,
+including history updates, inactive rows and mixed cutoffs. This CPU
+simulation does not verify NoC, fabric or physical L1 ordering.

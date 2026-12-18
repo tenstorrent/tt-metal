@@ -35,6 +35,7 @@ class Sampler:
     """Allocate once before capture. Bind once per bucket, configure only on transitions."""
 
     fast_scan = True
+    dual_scan = False
 
     def __init__(self, mesh, *, penalty_capacity=0):
         if tuple(mesh.shape) != (1, 4):
@@ -136,41 +137,31 @@ class Sampler:
             int(enabled),
             int(dump),
             int(self.fast_scan),
-            *ttnn.TensorAccessorArgs(logits).get_compile_time_args(),
         ]
+        dual = self.dual_scan and batch > 1
+        access = list(ttnn.TensorAccessorArgs(logits).get_compile_time_args())
         extra_buffers = [self.history, self.controls] if enabled else []
         extra_addrs = []
         if enabled:
             for tensor in [*extra_buffers, tokens]:
-                scan_ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+                access.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
                 extra_addrs.append(tensor.buffer_address())
         merge_ct = [batch]
         for t in (tokens, positions, self.params):
             merge_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         work = self.scratch.buffer_address()
-        size = 4096 * batch + 128 + 320 + (4096 * batch + 384 if enabled else 0)
+        size = 4096 * batch + 128 + 320 + (4096 * batch + 384 * (1 + dual) if enabled else 0)
         for rank in range(4):
             coord = ttnn.MeshCoordinate(0, rank)
-            scan = _kernel(
-                "scan.cpp",
-                self.workers,
-                scan_ct,
-                [
-                    (
-                        core,
-                        [
-                            logits.buffer_address(),
-                            work,
-                            self.table.buffer_address(),
-                            rank,
-                            block,
-                            *self.xy,
-                            *extra_addrs,
-                        ],
-                    )
-                    for block, core in enumerate(self.blocks)
-                ],
-            )
+            scan_args = [
+                (
+                    core,
+                    [logits.buffer_address(), work, self.table.buffer_address(), rank, block, *self.xy, *extra_addrs],
+                )
+                for block, core in enumerate(self.blocks)
+            ]
+            scan = _kernel("scan.cpp", self.workers, [*scan_ct, int(dual), *access], scan_args)
+            helper = [_kernel("scan.cpp", self.workers, [*scan_ct, 2, *access], scan_args, sender=True)] if dual else []
             merge = _kernel(
                 "reduce.cpp",
                 self.root,
@@ -191,7 +182,7 @@ class Sampler:
             )
             sender = _kernel("send.cpp", self.root, [], [(self.reducer, [work, rank, *self.xy, *sems])], sender=True)
             program = ttnn.ProgramDescriptor(
-                kernels=[scan, merge, sender],
+                kernels=[scan, merge, sender, *helper],
                 semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.participants, 0) for i in range(3)],
                 cbs=[
                     ttnn.CBDescriptor(

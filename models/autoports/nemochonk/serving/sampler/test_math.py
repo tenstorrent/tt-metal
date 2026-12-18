@@ -86,6 +86,18 @@ int main(){
 #include <cstdio>
 using namespace sample;
 int main() {
+    for (uint32_t batch = 1; batch <= 16; ++batch) {
+        uint32_t visits[16] = {};
+        auto apply = [&](auto split) {
+            for (uint32_t r = split.first; r < batch; r += split.step) ++visits[r];
+        };
+        if (batch == 1) apply(ScanRows<0>{});
+        else {
+            apply(ScanRows<1>{});
+            apply(ScanRows<2>{});
+        }
+        for (uint32_t r = 0; r < 16; ++r) if (visits[r] != (r < batch)) return 8;
+    }
     int32_t noise[2 * 32 * 129];
     if (std::fread(noise, sizeof(noise), 1, stdin) != 1) return 1;
     constexpr uint32_t n = 1024;
