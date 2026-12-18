@@ -453,7 +453,7 @@ void red_phase(uint32_t nblk) {
 void kernel_main() {
     const uint32_t hkind = get_arg_val<uint32_t>(RA_HKIND);
     compute_kernel_hw_startup(CB_Q, CB_K, CB_S);
-    if (hkind != HK_NONE) {
+    if (ROLE_H && hkind != HK_NONE) {
         h_phase(hkind);
     }
     cb_wait_front(CB_PLAN, 1);
@@ -462,7 +462,7 @@ void kernel_main() {
     cb_wait_front(CB_SCAL, 1);
     cb_wait_front(CB_ZERO, 1);
     chunk_phase(np);
-    if (nblk > 0) {
+    if (ROLE_R && nblk > 0) {
         red_phase(nblk);
     }
 }

@@ -64,7 +64,7 @@ void kernel_main() {
     cb_reserve_back(CB_ZERO, 1);
     zero_l1(get_write_ptr(CB_ZERO), BF_TILE);
     cb_push_back(CB_ZERO, 1);
-    if (get_arg_val<uint32_t>(RA_HKIND) != HK_NONE) {
+    if (ROLE_H && get_arg_val<uint32_t>(RA_HKIND) != HK_NONE) {
         // H reduce scaler 1/hd
         cb_reserve_back(CB_HSC, 1);
         const uint32_t w = get_write_ptr(CB_HSC);

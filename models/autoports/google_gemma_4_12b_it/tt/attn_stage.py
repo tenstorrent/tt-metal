@@ -278,7 +278,7 @@ class AttnStage:
         kh = [self.xy[c] for c in k] + [0] * (8 - len(k))
         vh = [self.xy[c] for c in v] + [0] * (8 - len(v))
         rh = [self.xy[c] for c in red]
-        args = ttnn.RuntimeArgs()
+        per_core = {}
         for i, c in enumerate(self.cores):
             nwt = 0
             if hkind[i] == HK_Q:
@@ -313,46 +313,54 @@ class AttnStage:
             a += [len(self.mrects)] + mrect_words
             a += qh + kh + vh + rh
             assert len(a) == RA_COUNT, len(a)
-            args[c.x][c.y] = a
+            per_core[i] = a
         ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
-        kernels = [
-            ttnn.KernelDescriptor(
-                kernel_source=src("attn_reader.cpp"),
+        role = ["R" if rhead[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
+        kernels = []
+        for r in ("H", "R", "C"):
+            idx = [i for i in range(self.N) if role[i] == r]
+            if not idx:
+                continue
+            rcrs = ttnn.CoreRangeSet([ttnn.CoreRange(self.cores[i], self.cores[i]) for i in idx])
+            args = ttnn.RuntimeArgs()
+            for i in idx:
+                args[self.cores[i].x][self.cores[i].y] = per_core[i]
+            defines = [("ATTN_ROLE_" + r, "1")] if r != "C" else []
+            common = dict(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=crs,
+                core_ranges=rcrs,
                 compile_time_args=ct,
+                defines=defines,
                 runtime_args=args,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+            )
+            kernels += [
+                ttnn.KernelDescriptor(
+                    kernel_source=src("attn_reader.cpp"),
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
+                    ),
+                    **common,
                 ),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=src("attn_writer.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=crs,
-                compile_time_args=ct,
-                runtime_args=args,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                ttnn.KernelDescriptor(
+                    kernel_source=src("attn_writer.cpp"),
+                    config=ttnn.DataMovementConfigDescriptor(
+                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
+                    ),
+                    **common,
                 ),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=src("attn_compute.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=crs,
-                opt_level=ttnn.KernelBuildOptLevel.Os,  # kernel config buffer is ~69 KB per core
-                compile_time_args=ct,
-                runtime_args=args,
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=fidelity or ttnn.MathFidelity.HiFi4,
-                    fp32_dest_acc_en=True,
-                    dst_full_sync_en=False,
-                    math_approx_mode=False,
+                ttnn.KernelDescriptor(
+                    kernel_source=src("attn_compute.cpp"),
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=fidelity or ttnn.MathFidelity.HiFi4,
+                        fp32_dest_acc_en=True,
+                        dst_full_sync_en=False,
+                        math_approx_mode=False,
+                    ),
+                    **common,
                 ),
-            ),
-        ]
+            ]
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         CT = KB * HDT
         W = HDT + 2

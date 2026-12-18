@@ -6,6 +6,18 @@
 
 namespace attn {
 
+// core role variant (kernel define): H cores carry the norm/rope code, reducers the combine code
+#ifdef ATTN_ROLE_H
+constexpr bool ROLE_H = true;
+#else
+constexpr bool ROLE_H = false;
+#endif
+#ifdef ATTN_ROLE_R
+constexpr bool ROLE_R = true;
+#else
+constexpr bool ROLE_R = false;
+#endif
+
 // compile-time args
 constexpr uint32_t CT_HDT = 0;      // head_dim / 32
 constexpr uint32_t CT_NQ = 1;       // q heads per kv group (2 sliding, 16 full)

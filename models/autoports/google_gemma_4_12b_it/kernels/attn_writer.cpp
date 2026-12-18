@@ -39,7 +39,7 @@ void kernel_main() {
     P.init(pos, B, G, N, KB, SLIDING);
 
     // ---------------- H role ----------------
-    if (hkind != HK_NONE) {
+    if (ROLE_H && hkind != HK_NONE) {
         volatile uint32_t* sem_qkv = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_QKV));
         // static inputs first (independent of the M cores)
         const bool rope = hkind != HK_V;
@@ -146,7 +146,7 @@ void kernel_main() {
     }
 
     // ---------------- reducer role ----------------
-    if (rhead != NONE) {
+    if (ROLE_R && rhead != NONE) {
         const uint32_t g = rhead / NQ;
         const uint32_t ptot = P.total_pieces(g);
         const uint32_t nblk = (ptot + 1 + 31) / 32;
