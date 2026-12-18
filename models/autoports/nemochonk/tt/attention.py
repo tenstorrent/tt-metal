@@ -43,6 +43,7 @@ class Attention:
     key_wave = 1
     kv_pipeline = 0
     batch_digits = 0
+    compact_bins = False
     overlap_bins = False
     log_key_vc = False
 
@@ -148,6 +149,7 @@ class Attention:
         if batch > 1 and self.batch_mode >= 2:
             lanes = self.params, rows, x.buffer_address(), normalized.buffer_address(), peers[16:22]
         overlap = self.overlap_bins and mode == "heads_bins" and block == 32 and not dsa.cache.TILED_INDEX
+        compact = self.compact_bins and overlap and capacity <= 131072
         part = dsa.bind(
             self.mesh,
             excluded.merge(self.grid),
@@ -160,7 +162,7 @@ class Attention:
             block,
             input_stride=self.in_width,
             index_mode=mode,
-            histogram=self.histogram,
+            histogram=1 if compact else self.histogram,
             probability=(3 if self.use_pull(mode) else self.probability) if batch == 1 else 0,
             timing=self.index_timing,
             key_vc=self.key_vc,
@@ -169,7 +171,7 @@ class Attention:
             key_burst=self.key_burst,
             key_wave=self.key_wave,
             kv_pipeline=7 if overlap else self.kv_pipeline,
-            batch_digits=self.batch_digits,
+            batch_digits=1 if compact else self.batch_digits,
             log_key_vc=self.log_key_vc,
             norm=lanes,
             chronological=self.chronological or long_table,

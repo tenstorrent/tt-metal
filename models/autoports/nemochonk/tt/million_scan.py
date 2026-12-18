@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configure the six-shard 512-row windows on a BF16 million-token server."""
 
-MODES = ("striped", "bins", "balanced", "ring", "handoff")
+MODES = ("striped", "bins", "balanced", "ring", "handoff", "flow")
 
 
 def configure(stage, mode):
@@ -15,7 +15,7 @@ def configure(stage, mode):
     stage.pilot_bins = True
     if mode == "balanced":
         stage.balance_tail = True
-    if mode in ("ring", "handoff"):
+    if mode in ("ring", "handoff", "flow"):
         # The per-sender ring uses the table scratch that the detached
         # loader owns in the baseline. Select one transport per trace.
         stage.detach_at = 0
@@ -24,4 +24,6 @@ def configure(stage, mode):
         stage.key_masks = True
         stage.local_pilot = True
         stage.ring_pairs = 3
-        stage.handoff_tail = mode == "handoff"
+        stage.handoff_tail = mode in ("handoff", "flow")
+        if mode == "flow":
+            stage.flow_ring = stage.pair_stream = stage.window_stream = True

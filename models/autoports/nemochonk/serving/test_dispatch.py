@@ -99,6 +99,25 @@ class TestDispatch(unittest.TestCase):
         for key in extra:
             self.assertEqual(env["NEMO_" + key[2:].upper().replace("-", "_")], "1")
 
+    def test_candidate_routes(self):
+        from . import shadow, sweep
+
+        base = "--context 73728 --users 16 --dual --batch-unpack --overlap-decode --shadow-v --short-projection".split()
+        for name in ("down", "both", "down14", "both14"):
+            config = options([*base, "--batch-route", name])
+            self.assertEqual(options(sweep.flags(config)).batch_route, name)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_BATCH_ROUTE"], name)
+            self.assertEqual(env["NEMO_SHORT_PROJECTION"], "1")
+        self.assertEqual(
+            [shadow.columns(n, short_projection=True, prefill_256=True) for n in (0, 1, 128, 129, 256, 257)],
+            [104284, 81840, 81840, 104284, 104284, 81840],
+        )
+        for extra in ("--no-dual", "--no-shadow-v", "--no-batch-unpack", "--no-overlap-decode", "--users 1"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, "--batch-route", "down", *extra.split()])
+
     def test_weight_configuration(self):
         from . import adapter, shadow
 

@@ -23,6 +23,9 @@ def floors(model, start, routes):
     assert width in (272, 512)
     compressed = width == 272
     p = m.prompt
+    from .gdp.mixer import ProjectionPair
+
+    wide = n >= 512 or (n == 128 and ProjectionPair.short_w1_depth)
     columns = 0
     for i, (kind, layer) in enumerate(zip(m.pattern, m.layers, strict=True)):
         if kind != "M" or not layer.bfp8:
@@ -31,7 +34,7 @@ def floors(model, start, routes):
         if p.later_gdp_mode is not None and i >= p.ordered_layers:
             mode = p.later_gdp_mode
         columns += reduced_columns(
-            layer.protect_v, shadow_panel_width=bool(layer.shadow_v and n >= 512 and mode & (1 << 21))
+            layer.protect_v, shadow_panel_width=bool(layer.shadow_v and wide and mode & (1 << 21))
         )
     cache_bytes = 17 / 16 if compressed else 2
     parts = decode(

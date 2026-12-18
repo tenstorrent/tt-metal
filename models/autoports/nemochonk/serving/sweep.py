@@ -73,6 +73,8 @@ def flags(args):
         result.extend(["--coalesce-ms", str(args.coalesce_ms)])
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
+    if getattr(args, "batch_route", None):
+        result.extend(["--batch-route", args.batch_route])
     if getattr(args, "million_scan", None) is not None:
         result.extend(["--million-scan", args.million_scan])
     if getattr(args, "device_prefill", None) is not None:
@@ -95,6 +97,7 @@ def flags(args):
         "rolling_gdp",
         "local_plans",
         "batch_unpack",
+        "short_projection",
         "stripe_decode",
         "overlap_decode",
         "dual",
@@ -322,6 +325,8 @@ def run(base, args, stats, ids):
                 "rolling_gdp",
                 "local_plans",
                 "batch_unpack",
+                "short_projection",
+                "batch_route",
                 "stripe_decode",
                 "overlap_decode",
                 "dual",
@@ -339,7 +344,9 @@ def run(base, args, stats, ids):
                     info["gdp_mode_4096"] = prompt_gdp_mode(shadow.MODE, 4096, True)
                 if users == 1:
                     info["prompt_bfp8_gdp_columns"] = shadow.columns(
-                        min(length, args.chunk), prefill_256=getattr(args, "prefill_256", False)
+                        min(length, args.chunk),
+                        prefill_256=getattr(args, "prefill_256", False),
+                        short_projection=getattr(args, "short_projection", False),
                     )
             if getattr(args, "coalesce_ms", None) is not None:
                 info["coalesce_ms"] = args.coalesce_ms

@@ -60,6 +60,16 @@ def interleave_options(parser):
         help="Use per-lane routing plans and delayed expert reads on split 4096-row prompts",
     )
     parser.add_argument(
+        "--short-projection",
+        action=argparse.BooleanOptionalAction,
+        help="Use 38 GDP readers and eight W1 tiles per ring on the 128-row prompt trace",
+    )
+    parser.add_argument(
+        "--batch-route",
+        choices=("down", "both", "down14", "both14"),
+        help="B16 lookup digits and tagged histograms, with full-stripe unpack on the down or both expert projections. Suffix 14 swaps the expert, gate and shared networks.",
+    )
+    parser.add_argument(
         "--batch-unpack",
         action=argparse.BooleanOptionalAction,
         help="Unpack both expert projections one full stripe at a time in batched split decode",
@@ -201,6 +211,18 @@ def options(argv=None):
         parser.error("--rolling-gdp needs --dual --shadow-v and the 4096-row trace")
     if args.local_plans and not (args.dual and args.prefill_4096):
         parser.error("--local-plans requires split weights and 4096-row prefill")
+    if args.short_projection and not (args.dual and args.shadow_v):
+        parser.error("--short-projection needs --dual --shadow-v")
+    if args.batch_route and not (
+        args.users == 16
+        and args.batch_unpack
+        and args.overlap_decode
+        and 4096 <= args.context <= 131072
+        and not service_pool(args).compact
+    ):
+        parser.error(
+            "--batch-route requires --batch-unpack --overlap-decode on a 16-user BF16 server with 4K to 128K context"
+        )
     if args.batch_unpack and not args.dual:
         parser.error("--batch-unpack requires --dual")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
@@ -290,6 +312,8 @@ def weight_environment(args):
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
         NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
+        NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
+        NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_STRIPE_DECODE=str(int(bool(getattr(args, "stripe_decode", False)))),
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),

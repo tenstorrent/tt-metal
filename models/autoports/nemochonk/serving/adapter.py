@@ -84,6 +84,10 @@ def configure_weights():
         from . import shadow
 
         shadow.configure(GDP, Prefill)
+        if os.getenv("NEMO_SHORT_PROJECTION") == "1":
+            from ..tt.gdp.mixer import ProjectionPair
+
+            ProjectionPair.short_w1_depth = 8
         Prefill.rolling_gdp = os.getenv("NEMO_ROLLING_GDP") == "1"
         if os.getenv("NEMO_OVERLAP_DECODE") == "1":
             from ..tt.attention import Attention
@@ -101,6 +105,14 @@ def configure_weights():
         Model.conversation_pool = os.getenv("NEMO_CONVERSATION_POOL") == "1"
         Prompt.local_plans = os.getenv("NEMO_LOCAL_PLANS") == "1"
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
+        if route := os.getenv("NEMO_BATCH_ROUTE"):
+            from ..tt.attention import Attention
+
+            if route not in ("down", "both", "down14", "both14"):
+                raise ValueError(f"Unknown batched routing schedule {route}")
+            Attention.compact_bins = True
+            MoE.batch_unpack = 2 if route.startswith("down") else 3
+            MoE.batch_networks = 14 if route.endswith("14") else 0
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
 
