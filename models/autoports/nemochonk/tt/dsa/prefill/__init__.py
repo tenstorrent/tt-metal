@@ -74,6 +74,7 @@ def bind(
     early_direct=False,
     third_direct=False,
     tiled_scan=False,
+    early_stream=False,
     resident_compact=False,
     expand_compact=False,
     interleave_rows=False,
@@ -125,6 +126,7 @@ def bind(
     half_attention=False,
     row_max=False,
     screen_bands=False,
+    blend_and_screen=False,
     screen_octets=False,
     fast_tail=False,
     adaptive_final=False,
@@ -431,6 +433,10 @@ def bind(
         cache_options.append(("DENSE_GROUPS", "1"))
     if multicast_index:
         cache_options.extend([("MULTICAST_INDEX", "1"), ("MULTICAST_AFTER", str(multicast_after))])
+    if early_stream:
+        assert sample_threshold and align_cutoff and multicast_after == 32768
+        assert not (spaced_cutoff or fifth_cutoff or multicast_quarters or multicast_halves or paired)
+        cache_options.append(("EARLY_STREAM", "1"))
     if detach_at:
         assert 1024 <= detach_at <= 4000
         assert global_cutoff and align_cutoff and multicast_after and not multicast_tiles
@@ -459,6 +465,9 @@ def bind(
         assert screen_rows and not row_max and block_size % 32 == 0
         assert not cache.TILED_INDEX or tiled_scan
         cache_options.append(("SCREEN_BANDS", "1"))
+    if blend_and_screen:
+        assert screen_bands and queries == 8 and not (row_max or screen_octets)
+        cache_options.append(("BLEND_AND_SCREEN", "1"))
     if row_max:
         assert screen_rows
         cache_options.append(("ROW_MAX", "1"))

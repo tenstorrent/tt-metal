@@ -22,6 +22,8 @@ def main():
     p.add_argument("--multicast-after", type=int, default=DSA.multicast_after)
     p.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=DSA.local_index)
     p.add_argument("--detach-at", type=int, default=DSA.detach_at)
+    p.add_argument("--sample-blocks", type=int, choices=range(5), default=DSA.sample_threshold)
+    p.add_argument("--paired-counts", type=int, choices=range(3), default=DSA.paired_counts)
     p.add_argument("--kv-ties-even", action=argparse.BooleanOptionalAction, default=cache.TIES_EVEN)
     p.add_argument("--tiled-index-cache", action=argparse.BooleanOptionalAction, default=cache.TILED_INDEX)
     options = (
@@ -61,6 +63,9 @@ def main():
         "prefetch_panels",
         "row_max",
         "screen_bands",
+        "early_stream",
+        "blend_and_screen",
+        "fast_cutoff",
         "screen_octets",
         "fast_tail",
         "adaptive_final",
@@ -120,6 +125,8 @@ def main():
         DSA.norm_cores = norm_strip(a.qnorm_workers)
     DSA.multicast_after = a.multicast_after
     DSA.detach_at = a.detach_at
+    DSA.sample_threshold = a.sample_blocks
+    DSA.paired_counts = a.paired_counts
     DSA.pull_rows = a.dsa_pull_rows
     DSA.local_index = a.local_index
     if a.split_merge and not a.long_shards:

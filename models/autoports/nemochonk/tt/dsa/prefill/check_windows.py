@@ -84,6 +84,11 @@ def check(mesh, ckpt, args):
             pair.stage.half_attention = False
             pair.stage.row_max = False
             pair.stage.screen_bands = False
+            pair.stage.early_stream = False
+            pair.stage.blend_and_screen = False
+            pair.stage.fast_cutoff = False
+            pair.stage.sample_threshold = 0
+            pair.stage.paired_counts = 0
             pair.stage.screen_octets = False
             pair.stage.fast_tail = False
             pair.stage.adaptive_final = False

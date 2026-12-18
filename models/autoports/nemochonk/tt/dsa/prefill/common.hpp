@@ -194,7 +194,14 @@ static_assert((SHARDS == 6 && QUERIES == 8) || (SHARDS == 4 && QUERIES == 4 && R
 constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) {
     // When deferring the shared stream, the reader must already have
     // issued the two direct lookahead pages at the last local cutoff.
+#ifdef EARLY_STREAM
+    // For a full window with a pilot the first two checkpoints are
+    // satisfied after 8192 direct positions and two lookahead pages.
+    static_assert(MULTICAST_AFTER == 32768);
+    const uint32_t skip = (start >= 262144 ? 8192 : MULTICAST_AFTER) + 64;
+#else
     constexpr uint32_t skip = MULTICAST_AFTER ? MULTICAST_AFTER + 64 : 0;
+#endif
     return boundary(start + TOKENS, shard) + skip;
 }
 constexpr uint32_t shared_end(uint32_t start, uint32_t live, uint32_t shard) {
@@ -250,7 +257,12 @@ struct CutoffSchedule {
     uint32_t lag;
     bool full;
     static constexpr uint32_t checkpoint([[maybe_unused]] uint32_t processed) {
-#ifdef FIFTH_CUTOFF
+#ifdef EARLY_STREAM
+        static_assert(SECOND_CUTOFF == 8192 && THIRD_CUTOFF == 32768);
+        if (processed < FINAL_CUTOFF) {
+            return THIRD_CUTOFF;
+        }
+#elif defined(FIFTH_CUTOFF)
         if (processed < FINAL_CUTOFF) {
             return FINAL_CUTOFF / 2;
         }
@@ -265,6 +277,11 @@ constexpr CutoffSchedule cutoff_lag(uint32_t id, uint32_t rank, uint32_t total, 
     const auto start = total - group_start(0, id) - rank * QUERIES - nr;
     const auto shard = id % SHARDS;
     constexpr auto first = CutoffSchedule::checkpoint(0);
+#ifdef EARLY_STREAM
+    if (start < 262144) {
+        return {0, false};
+    }
+#endif
     if (nr != QUERIES || start <= SHARDS * (first + TOKENS + 32)) {
         return {0, false};
     }

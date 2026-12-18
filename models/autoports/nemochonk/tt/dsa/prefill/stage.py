@@ -72,6 +72,11 @@ class DSA:
     prefetch_panels = False
     row_max = False
     screen_bands = False
+    early_stream = False
+    blend_and_screen = False
+    fast_cutoff = False
+    sample_threshold = 0
+    paired_counts = 0
     screen_octets = False
     fast_tail = False
     adaptive_final = False
@@ -206,6 +211,11 @@ class DSA:
                     adaptive_compact=self.adaptive_compact,
                     row_max=self.row_max,
                     screen_bands=self.screen_bands,
+                    early_stream=self.early_stream,
+                    blend_and_screen=self.blend_and_screen,
+                    fast_cutoff=self.fast_cutoff,
+                    sample_threshold=self.sample_threshold,
+                    paired_counts=self.paired_counts,
                     screen_octets=self.screen_octets,
                     fast_tail=self.fast_tail,
                     adaptive_final=self.adaptive_final,

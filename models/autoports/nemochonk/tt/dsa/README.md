@@ -1833,3 +1833,24 @@ little improvement. The aim here is to preserve the decode selector
 when testing tiled prefill. The 64-thread-per-rank host harness
 matched all 2048 selected positions in order on 9668605 scores,
 including ties, partial pages and the transition at 65536 tokens.
+
+### Starting shared reads after 8192 positions
+
+Estimate 0.09 h, implementation and CPU validation 0.04 h. The pilot
+replay in 1797605578 took 17.21 µs/token at 262144, of which the
+critical worker spent 10.37 µs/token scanning and 2.58 issuing reads.
+For a 512-row full window, directly fetching 32768 BF16 index keys on
+each of 96 cores costs at least 3.072 µs/token at 512 GB/s. Starting
+the 16-reader multicast after 8192 keys per worker instead reduces
+this floor by 2.16 µs/token after accounting for the shared reads.
+Additional synchronization may offset the savings.
+
+The --early-stream probe requires a recent-key pilot and the original
+32768-position configuration. At starts of 262144 or more it moves
+the 32768-key cutoff into the shared part and reuses the final
+checkpoint's temporary storage. Every reader reaches the same physical
+page before exchanging counts. Replay the extra 0–14 score pages from
+that storage in order, after deriving bounds from the original subset.
+Partial windows continue to read directly. A host model checked 48980
+rank and position schedules, alignment at all legal starts through 1M,
+and 18041344 deferred FP32 score words across both checkpoints.

@@ -85,6 +85,7 @@ def run(
     early_direct,
     third_direct,
     tiled_scan,
+    early_stream,
     interleave_rows,
     fast_refine,
     four_head_refine,
@@ -136,6 +137,7 @@ def run(
     half_attention,
     row_max,
     screen_bands,
+    blend_and_screen,
     screen_octets,
     fast_tail,
     adaptive_final,
@@ -299,6 +301,7 @@ def run(
         global_cutoff=global_cutoff,
         third_direct=third_direct,
         tiled_scan=tiled_scan,
+        early_stream=early_stream,
         interleave_rows=interleave_rows,
         sample_threshold=sample_threshold,
         fast_cutoff=fast_cutoff,
@@ -318,6 +321,7 @@ def run(
         half_attention=half_attention,
         row_max=row_max,
         screen_bands=screen_bands,
+        blend_and_screen=blend_and_screen,
         screen_octets=screen_octets,
         fast_tail=fast_tail,
         adaptive_final=adaptive_final,
@@ -703,6 +707,7 @@ def check_case(mesh, args, ckpt, path):
                 a.early_direct,
                 a.third_direct,
                 a.tiled_scan,
+                a.early_stream,
                 a.interleave_rows,
                 a.fast_refine,
                 a.four_head_refine,
@@ -754,6 +759,7 @@ def check_case(mesh, args, ckpt, path):
                 a.half_attention,
                 a.row_max,
                 a.screen_bands,
+                a.blend_and_screen,
                 a.screen_octets,
                 a.fast_tail,
                 a.adaptive_final and (adaptive_compact or len(variants) == 1),
@@ -825,6 +831,7 @@ def main():
     parser.add_argument("--half-attention", action="store_true")
     parser.add_argument("--row-max", action="store_true")
     parser.add_argument("--screen-bands", action="store_true")
+    parser.add_argument("--blend-and-screen", action="store_true")
     parser.add_argument("--screen-octets", action="store_true")
     parser.add_argument("--fast-tail", action="store_true")
     parser.add_argument("--adaptive-final", action="store_true")
@@ -868,6 +875,7 @@ def main():
     parser.add_argument("--ordered-bits", action="store_true")
     parser.add_argument("--third-direct", action="store_true")
     parser.add_argument("--tiled-scan", action="store_true")
+    parser.add_argument("--early-stream", action="store_true")
     parser.add_argument("--interleave-rows", action="store_true")
     parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--fast-refine", action="store_true")
