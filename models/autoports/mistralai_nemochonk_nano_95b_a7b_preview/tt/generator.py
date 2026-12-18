@@ -58,8 +58,8 @@ class QB2Sampling(TTSampling):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # NEMOCHONK_SAMPLER_TOPK=fused: the per-chip top-32 as one program (sampler_fast.LocalTopK, through
-        # TTSampling.local_topk); opt-in until its device check passes; 32 candidates only
+        # the per-chip top-32 as one program (sampler_fast.LocalTopK, through TTSampling.local_topk), default since jobs
+        # topk32 + draw2; NEMOCHONK_SAMPLER_TOPK=ttnn keeps ttnn.topk; 32 candidates only
         from . import sampler_fast
 
         if sampler_fast.topk_enabled() and self.max_top_k == 32:

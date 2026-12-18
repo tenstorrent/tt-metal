@@ -10,8 +10,7 @@ CandidateStage replaces the ~32 small programs after the all-gather (global indi
 tie-break; about 150 us) with one program on 16 cores (sampler_kernels/cand.cpp).
 
 GrammarMask is the default since job gmask, CandidateStage since job cand (NEMOCHONK_SAMPLER_GMASK=ttnn /
-NEMOCHONK_SAMPLER_CAND=ttnn restore the ttnn ops). LocalTopK is opt-in (NEMOCHONK_SAMPLER_TOPK=fused) until its device
-check passes.
+NEMOCHONK_SAMPLER_CAND=ttnn restore the ttnn ops), LocalTopK since jobs topk32 + draw2 (NEMOCHONK_SAMPLER_TOPK=ttnn).
 """
 from __future__ import annotations
 
@@ -242,7 +241,9 @@ class LocalTopK:
 
 
 def topk_enabled() -> bool:
-    return os.environ.get("NEMOCHONK_SAMPLER_TOPK", "ttnn") == "fused"
+    # default since job topk32 (c316ee56d35; exact on 7 cases, test_sampler_card PASS with it) and job draw2 (traced step
+    # 432 -> 246 us with it); NEMOCHONK_SAMPLER_TOPK=ttnn keeps ttnn.topk
+    return os.environ.get("NEMOCHONK_SAMPLER_TOPK", "fused") == "fused"
 
 
 def enabled() -> bool:
