@@ -1,4 +1,4 @@
-Current item: Profile three-way prefill stages and price same-expert weight reuse | Started 2026-12-18T05:46:22Z | Next: Run the fused variant on all layers, measure 32K suffixes | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Check generated versus prompt cache arithmetic, qualify agent accuracy and bound TTFT tail overlap | Started 2026-12-18T05:48:55Z | Next: Verify full split computation and time 32K extensions | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -535,3 +535,5 @@ Suffix probe uses the warm GDP state and KV pages from the profiled prompt. Rest
 Additional plugin commit ed420ec after d398268 isolates history forwarding for host penalty sampling and bad-word filtering when prefill resumes generation. Opt-in host_resume_sampling_history. Plugin ruff clean. Agent observed 105 of 108 runner tests passing, same DP failures on baseline. CPU serving subset 63/63.
 
 05:46 UTC. 1797572200 T2048, 852 M32 groups, 464 distinct experts. On 48 cores the critical matmul chain is 284 × 96 × 64 / 1.35 GHz = 1.293 ms, asymptotically plus one final down group. Weights require 2.781 ms at 512 GB/s, 1.514 ms with perfect reuse. Measured standalone 5.311 ms. Estimate 0.13 h to measure weight, reorder, W1/W2 communication, scatter, SFPU and FPU costs by suppressing work after the rings are primed. Keep separate from validations. In parallel 1M sparse Q8/S4 sharded cutoff 83.107 µs/token, down from 93.95. Check with prefetched scores and S6.
+
+05:48 UTC. Job 1797572743 7b49aa3a34 pure prefill matched at 1024/1152/1280 splits with poisoned-lane restores. Copy exact. First decode at position 1167 altered 9 history values in GDP layer 0 (max 0.015625), next logits max difference 0.215656 and terminal 0.9576 after 4096 tokens. Keep generated saves off. Predicted upper saving ~1.5–1.6% on two SWE trajectories. Agent continuation 1797572828 7b49aa3a34 through adapter at B4 capacity 131072 with 524288 pooled, admission 2048 and physical 128,256,512, prefilled 33811 in 19.055 s, scored 512 eligible KL 0.001842 mean / 0.009025 p95, top1 99.219%. Estimated 0.1 h for DSA normalization concurrency checks.

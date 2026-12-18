@@ -19,10 +19,15 @@ def allocate(mesh, rows, width):
     )
 
 
+def norm_strip(count):
+    assert count in (8, 16, 24, 32, 40, 48)
+    return tuple((3 + i // 8, 1 + i % 8) for i in range(count))
+
+
 class DSA:
     weights = Attention.weights
     normalized_cols = (1536, 2112)
-    norm_cores = tuple((3, y) for y in range(1, 9))
+    norm_cores = norm_strip(8)
     excluded = ()
     in_width = 2304
     out_k = 32
@@ -134,12 +139,16 @@ class DSA:
                 buffer_index=i, data_format=ttnn.float32 if fp else ttnn.bfloat16, page_size=page
             )
             cbs.append(ttnn.CBDescriptor(total_size=count * page, core_ranges=grid, format_descriptors=[fmt]))
+        flags = [("FUSED_SYNC", "1")] if sync is not None else []
+        if sync is not None and "qnorm" in sync.peers:
+            assert "entry" in sync.peers
+            flags.append(("NEMO_GDP_PANELS", "1"))
         reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "qnorm_read.cpp"),
             core_ranges=grid,
             compile_time_args=[rows, n] + ttnn.TensorAccessorArgs(x).get_compile_time_args(),
             runtime_args=rt,
-            defines=[("FUSED_SYNC", "1")] if sync is not None else [],
+            defines=flags,
             config=ttnn.ReaderConfigDescriptor(),
         )
         compute = ttnn.KernelDescriptor(

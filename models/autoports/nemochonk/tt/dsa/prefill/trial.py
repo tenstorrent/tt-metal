@@ -5,11 +5,14 @@ import argparse
 import runpy
 import sys
 
-from .stage import DSA
+from ...gdp.mixer import ProjectionPair
+from .stage import DSA, norm_strip
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--qnorm-workers", type=int, choices=range(8, 49, 8))
+    p.add_argument("--fast-projections", action="store_true")
     options = (
         "hybrid",
         "hybrid_native",
@@ -39,6 +42,10 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    if a.qnorm_workers:
+        DSA.norm_cores = norm_strip(a.qnorm_workers)
+    if a.fast_projections:
+        ProjectionPair.dsa_mode = 1
     if a.hybrid_native and (a.hybrid or a.canonical):
         p.error("--hybrid-native preserves radix order and excludes --hybrid and --canonical")
     for name in options:

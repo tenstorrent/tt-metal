@@ -11,19 +11,29 @@ import ttnn
 
 from ....reference.fp32 import Checkpoint, snapshot_path
 from ...attention import upload
+from ...probe import traced_us
 from ..check import compare, projections
-from .stage import DSA, allocate
+from .stage import DSA, allocate, norm_strip
 
 
-def check(mesh, w, gold, n):
+def check(mesh, w, gold, n, workers):
     stage = DSA(mesh, w)
     stage.allocate(n)
     x = gold["attention_input"][:n].bfloat16().float()
     assert len(x) == n
     residual = upload(mesh, x)
-    kernels, cbs, sems, tensors = stage.qnorm(residual, n, None)
-    program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
-    ttnn.generic_op([residual, *tensors], program)
+    control = None
+    for count in workers:
+        stage.norm_cores = norm_strip(count)
+        kernels, cbs, sems, tensors = stage.qnorm(residual, n, None)
+        program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+        us = traced_us(mesh, lambda p=program, t=tensors: ttnn.generic_op([residual, *t], p), group=4)
+        print("qnorm", n, "workers", count, "us", us, "us/token", us / n, flush=True)
+        for rank in ttnn.get_device_tensors(stage.normalized_x):
+            y = ttnn.to_torch(rank)
+            if control is None:
+                control = y.clone()
+            assert torch.equal(y, control)
 
     def ln(t, key):
         return F.layer_norm(t, (t.shape[-1],), w(f"indexer.{key}.weight"), w(f"indexer.{key}.bias"), 1e-6)
@@ -63,6 +73,7 @@ def main():
     parser.add_argument("goldens", type=Path)
     parser.add_argument("--layer", type=int, default=5)
     parser.add_argument("--tokens", type=int, default=257)
+    parser.add_argument("--workers", type=int, nargs="+", default=[8], choices=range(8, 49, 8))
     a = parser.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -74,7 +85,7 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        check(mesh, w, gold, a.tokens)
+        check(mesh, w, gold, a.tokens, a.workers)
     finally:
         ttnn.close_mesh_device(mesh)
 
