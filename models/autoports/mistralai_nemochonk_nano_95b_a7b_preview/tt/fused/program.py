@@ -16,6 +16,7 @@ import ttnn
 # absolute, so a device job can run from a snapshot worktree (tools/snapjob.sh) while this tree is edited
 KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 MAX_CB = 32  # custom_mm and most compute APIs take CB ids 0..31
+MAX_SEM = 16  # NUM_SEMAPHORES per core
 TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.uint32: 4096}
 NO_SEM = 0xFFFFFFFF
 CB_ADDR_FLAG = 0x80000000
@@ -177,8 +178,15 @@ class FusedProgram:
     def sem(self, name, cores, initial=0) -> int:
         if name in self.sems:
             raise ValueError(f"semaphore {name} allocated twice")
-        sid = self._next_sem
-        self._next_sem += 1
+        # lowest id free on every core of this set (semaphore addresses are id-indexed and the same on every core;
+        # a sender only targets cores of the semaphore's own set, so disjoint sets may share ids). Fabric
+        # connections add theirs the same way (find_available_semaphore_id).
+        mine = {(c.x, c.y) for c in cores}
+        used = {sid for sid, cs, _ in self.sems.values() if mine & {(c.x, c.y) for c in cs}}
+        sid = next((i for i in range(MAX_SEM) if i not in used), None)
+        if sid is None:
+            raise ValueError(f"semaphore {name}: all {MAX_SEM} ids in use on its cores")
+        self._next_sem = max(self._next_sem, sid + 1)
         self.sems[name] = (sid, list(cores), initial)
         return sid
 
