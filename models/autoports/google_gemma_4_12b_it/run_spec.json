@@ -1,0 +1,80 @@
+{
+  "target": {
+    "name": "p150",
+    "chips": 1,
+    "mesh": [
+      1,
+      1
+    ],
+    "mesh_device": "P150",
+    "devices": [
+      2
+    ],
+    "visible": "2",
+    "card_devices": [
+      2,
+      3
+    ],
+    "card_visible": "2,3"
+  },
+  "budget_hours": 60,
+  "batch_sizes": [
+    1,
+    16
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    262144
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    262144
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.4,
+    "batch": 1,
+    "context": 32768
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-short"
+  ],
+  "long_evals": [
+    "gpqa198",
+    "tau2"
+  ],
+  "reference_scores": {
+    "gpqa198": {
+      "score": 78.8,
+      "source": "model card google/gemma-4-12B-it (rev 43c9d014), Benchmark Results table, column Gemma 4 12B Unified",
+      "setup": "instruction-tuned; card sampling temperature 1.0, top_p 0.95, top_k 64; thinking mode not stated for the table"
+    },
+    "tau2": {
+      "score": 69.0,
+      "source": "model card google/gemma-4-12B-it (rev 43c9d014), Benchmark Results table, row \"Tau2 (average over 3)\", column Gemma 4 12B Unified",
+      "setup": "tau2-bench, average over its 3 domains (airline, retail, telecom); user simulator, trials and thinking mode not stated on the card (technical report arXiv:2607.02770)"
+    },
+    "swe-short": {
+      "score": null,
+      "source": "none: the card lists no SWE-bench score",
+      "setup": "report the SWE results without a card comparison"
+    }
+  },
+  "started_at": "2026-12-18T02:05:12Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@d1ec68c6b15cb2d3775f3e7facd8c3b7533bbc8e",
+    "tt_metal": "37178622051a06321789c9962d1c4b9b753a8131",
+    "tt_metal_patches": 21,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 11,
+    "vllm": "0.32.0",
+    "tt_metal_base": "59554af9de7600125fe54a62e1f67c221fa55b00",
+    "vllm_tt_plugin_checkout": "/home/ttuser/bringup-gemma4-12b-p150/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "9af1a571a5005d4676a6e98a56fa16a83f923d1c"
+  }
+}
