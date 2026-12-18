@@ -9,8 +9,8 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -39,6 +39,8 @@ struct RotaryEmbeddingIndexedDeviceOperation {
         // Write the output row-major (each row the prefix channels then the rotated ones), for a consumer that
         // reads rows, so no untilize follows. Needs concat_prefix and a rotary region covering the whole input.
         bool row_major_output = false;
+        // The cores the program may run on (every worker core when unset): a sub-device's, beside other work.
+        std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
     };
 
     struct tensor_args_t {
@@ -126,6 +128,7 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<uint32_t>& rotary_dim,
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
-    bool row_major_output = false);
+    bool row_major_output = false,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

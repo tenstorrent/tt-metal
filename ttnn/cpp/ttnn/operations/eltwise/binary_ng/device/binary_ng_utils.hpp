@@ -8,10 +8,15 @@
 #include "ttnn/operations/eltwise/binary_ng/types.hpp"
 #include "ttnn/tensor/types.hpp"
 
+#include <array>
 #include <initializer_list>
 #include <optional>
 #include <string>
 #include <cstdint>
+
+namespace ttnn::operations::unary::utils {
+struct RuntimeScalars;
+}  // namespace ttnn::operations::unary::utils
 
 namespace ttnn::operations::binary_ng {
 
@@ -95,6 +100,7 @@ struct OpConfig {
         ISCLOSE,
         SITU_GLU,
         GEGLU_TANH,
+        SILU_GLU,
     };
 
     template <class EnumT>
@@ -104,7 +110,7 @@ struct OpConfig {
         std::optional<DataType> dtype = std::nullopt,
         const std::optional<binary::BinaryOpParams>& op_params = std::nullopt);
 
-    std::map<std::string, std::string> as_defines(DataType dtype) const;
+    std::map<std::string, std::string> as_defines(DataType dtype, bool fp32_dest_acc_en) const;
 
     std::optional<unary::UnaryOpType> process_lhs;
     std::optional<unary::UnaryOpType> process_rhs;
@@ -119,9 +125,13 @@ void add_activation_defines(
     std::map<std::string, std::string>& defines,
     ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
     std::string_view operand,
-    std::optional<DataType> dtype = std::nullopt);
+    std::optional<DataType> dtype = std::nullopt,
+    unary::utils::RuntimeScalars* runtime_scalars = nullptr);
 
 std::uint32_t pack_scalar_runtime_arg(unary::ScalarVariant scalar, DataType dtype, bool is_quant_op);
+
+// The DataFormat where_tile is instantiated with for inputs of dtype: DEST's format, so Float32 under fp32 DEST.
+const char* where_data_format(DataType dtype, bool fp32_dest_acc_en);
 
 std::map<std::string, std::string> make_dataflow_defines(
     DataType dtype, std::optional<DataType> b_dtype = std::nullopt);
@@ -162,6 +172,16 @@ inline bool is_native_L1_sharding(
     const tt::tt_metal::TensorSpec& a, const std::optional<tt::tt_metal::TensorSpec>& b, const MemoryConfig& c) {
     return is_native_L1_sharding(a, b.has_value() ? &*b : nullptr, c);
 }
+
+struct RmRowSplit {
+    uint32_t units_per_row = 1;
+    uint32_t unit_width = 0;
+    std::array<uint32_t, 3> units_per_page = {1, 1, 1};
+    bool supported = true;
+};
+
+RmRowSplit get_rm_row_split(
+    const tt::tt_metal::TensorSpec& a, const tt::tt_metal::TensorSpec* b, const tt::tt_metal::TensorSpec& c);
 
 // Null entries are skipped, so a missing operand or a missing preallocated output does not count.
 inline bool any_memory_config_sharded(std::initializer_list<const MemoryConfig*> configs) {

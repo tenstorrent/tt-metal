@@ -58,9 +58,10 @@ std::size_t nearest_power_of_2(std::size_t num, std::size_t den, const Limits& l
     return std::max(p, limits.min_slots);
 }
 
-}  // namespace
-
-Allocation allocate_slots(const RouterShape& shape, const LeftoverOrder& leftover_order, const Limits& limits) {
+// The stages, with VC0's bubble-flow-control receivers at least vc0_floor slots in stage 1 (a power of 2; the other
+// VCs' at min_bubble_flow_control_receiver_slots).
+Allocation allocate_with_floor(
+    const RouterShape& shape, const LeftoverOrder& leftover_order, const Limits& limits, std::size_t vc0_floor) {
     Allocation a;
     if (shape.slot_bytes == 0) {
         a.error = "the slot size is 0";
@@ -114,7 +115,9 @@ Allocation allocate_slots(const RouterShape& shape, const LeftoverOrder& leftove
         c.slots = squeezed ? nearest_power_of_2(depth(c) * n, all_depths, limits)
                            : nearest_power_of_2(depth(c), 1, limits);
         if (shape.vcs[c.vc].bubble_flow_control) {
-            c.slots = std::max(c.slots, nearest_power_of_2(limits.min_bubble_flow_control_receiver_slots, 1, limits));
+            c.slots = std::max(
+                c.slots,
+                c.vc == 0 ? vc0_floor : nearest_power_of_2(limits.min_bubble_flow_control_receiver_slots, 1, limits));
         }
         c.stage = 1;
     }
@@ -284,6 +287,36 @@ Allocation allocate_slots(const RouterShape& shape, const LeftoverOrder& leftove
     a.channels = std::move(rx);
     a.channels.insert(a.channels.end(), tx.begin(), tx.end());
     return a;
+}
+
+// VC0's forwarding path: a forwarded packet takes a receiver slot, then a forwarding channel's.
+std::size_t vc0_forwarding_depth(const Allocation& a) {
+    return std::min(a.slots(0, ChannelKind::Receiver), a.slots(0, ChannelKind::Forwarding));
+}
+
+}  // namespace
+
+Allocation allocate_slots(const RouterShape& shape, const LeftoverOrder& leftover_order, const Limits& limits) {
+    // VC0's bubble-flow-control receiver floor doubles while that deepens VC0's forwarding path (the senders give up
+    // the slots; the first floor wins a tie). Only where the buffer is short of the full-rate depths: otherwise
+    // every channel already has its depth.
+    std::size_t floor = nearest_power_of_2(limits.min_bubble_flow_control_receiver_slots, 1, limits);
+    Allocation best = allocate_with_floor(shape, leftover_order, limits, floor);
+    const auto& vc0 = shape.vcs[0];
+    if (best.error.has_value() || !vc0.bubble_flow_control || vc0.receivers == 0 || vc0.forwarding == 0 ||
+        best.total_slots >= best.all_depths) {
+        return best;
+    }
+    const std::size_t cap = std::min(limits.max_slots, limits.max_receiver_slots_from_leftovers);
+    while (2 * floor <= cap) {
+        floor *= 2;
+        Allocation next = allocate_with_floor(shape, leftover_order, limits, floor);
+        if (next.error.has_value() || vc0_forwarding_depth(next) <= vc0_forwarding_depth(best)) {
+            break;
+        }
+        best = std::move(next);
+    }
+    return best;
 }
 
 Allocation allocate_slots(const RouterShape& shape, const Limits& limits) {

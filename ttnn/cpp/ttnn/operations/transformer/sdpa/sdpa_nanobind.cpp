@@ -65,7 +65,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
     std::optional<uint32_t> kv_cache_num_layers,
     std::optional<uint32_t> kv_cache_layer_idx,
     const std::optional<ttnn::Tensor>& kv_valid_end_tensor,
-    bool dynamic_local_n) {
+    bool dynamic_local_n,
+    bool output_concat_heads,
+    bool v_heads_in_row) {
     auto strategy = use_column_major_ccl ? ttnn::ccl::CoreAllocationStrategy::COL_MAJOR
                                          : ttnn::ccl::CoreAllocationStrategy::ROW_MAJOR;
 
@@ -108,7 +110,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
         kv_cache_num_layers,
         kv_cache_layer_idx,
         kv_valid_end_tensor,
-        dynamic_local_n);
+        dynamic_local_n,
+        output_concat_heads,
+        v_heads_in_row);
     return outputs;
 }
 
@@ -192,7 +196,8 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     bool use_column_major_ccl,
     uint32_t block_size,
     std::optional<uint32_t> q_blocks_per_pass,
-    const std::optional<ttnn::Tensor>& block_counts) {
+    const std::optional<ttnn::Tensor>& block_counts,
+    const std::optional<ttnn::Tensor>& logical_n_tensor) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,
@@ -218,7 +223,8 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
                              : ttnn::ccl::CoreAllocationStrategy::ROW_MAJOR,
         block_size,
         q_blocks_per_pass,
-        block_counts);
+        block_counts,
+        logical_n_tensor);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -456,6 +462,10 @@ void bind_sdpa(nb::module_& mod) {
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
                                    interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
+                                   Every scale must be a power of two from 2^-23 to 2^7: per_token_cast_to_fp8
+                                   with round_scale_to_power_of_two=True, every 128-column block's max abs value at
+                                   most 448 * 2^7 = 57344. The op does not check this; other scales give
+                                   incorrect output.
                                    When cache_batch_idx is set, B may exceed 1 and kv may be ND-sharded.
             indices (ttnn.Tensor): [1, 1, S, TOPK] uint32
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
@@ -485,8 +495,9 @@ void bind_sdpa(nb::module_& mod) {
                 sp_coord*tp + tp_coord), so stripes = sp*tp and per-stripe chunk = block_cyclic_chunk_local/tp.
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict work to these cores (default: all cores of the
                 first subdevice). Part of the program-cache key.
+            memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
         Returns:
-            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, DRAM interleaved; dtype matches q (bf16->bf16, fp8->fp8).
+            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
         &ttnn::transformer::sparse_sdpa,
         nb::arg("q").noconvert(),
@@ -503,7 +514,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_cyclic_chunk_local") = nb::none(),
         nb::arg("block_cyclic_cache_tp_sharded") = false,
         nb::arg("attention_sink") = nb::none(),
-        nb::arg("sub_core_grids") = nb::none());
+        nb::arg("sub_core_grids") = nb::none(),
+        nb::arg("memory_config") = nb::none());
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,
@@ -796,6 +808,13 @@ void bind_sdpa(nb::module_& mod) {
                 separate V, no joint tensors and no balanced or cross attention; causal attention is served
                 unbalanced. The program config should then be fixed per capacity, not per length. Defaults to
                 False.
+            output_concat_heads (bool): False: the output is [b x nh x s x dh]. True: write it as
+                [b x 1 x s x nh*dh], the heads side by side (what `nlp_concat_heads` makes of [b x nh x s x dh]).
+                Non-causal, unbalanced MHA self-attention only, with a tile-aligned head dim. Defaults to False.
+            v_heads_in_row (bool): False: V (and its persistent gathered buffer) is [b x nh x s x dh]. True: they
+                are [b x 1 x s x nh*dh], the heads side by side as the QKV projection writes them, so V needs no head
+                split. Non-causal, unbalanced MHA self-attention only, with a tile-aligned head dim. Defaults to
+                False.
             kv_valid_end_tensor (ttnn.Tensor, optional): Global count of real tokens, read on-device;
                 attention stops at the tile holding the last real token of a partially filled chunk. Output
                 rows in the tiles past it are not written and hold unspecified values. Same one-element
@@ -870,7 +889,9 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("kv_cache_num_layers").noconvert() = nb::none(),
         nb::arg("kv_cache_layer_idx").noconvert() = nb::none(),
         nb::arg("kv_valid_end_tensor").noconvert() = nb::none(),
-        nb::arg("dynamic_local_n") = false);
+        nb::arg("dynamic_local_n") = false,
+        nb::arg("output_concat_heads") = false,
+        nb::arg("v_heads_in_row") = false);
 
     ttnn::bind_function<"sparse_ring_sdpa", "ttnn.transformer.">(
         mod,
@@ -887,6 +908,10 @@ void bind_sdpa(nb::module_& mod) {
         - Kept blocks only (e.g. the VSA fine branch): omit pooled_k and pooled_v. The softmax normalizes over the
           kept blocks.
 
+        The op balances each mask's work over cores and devices on device, every call (traces included). Balancing
+        across devices keeps three DRAM buffers the size of input_tensor_q, block_mask and the output for each
+        cached program.
+
         Args:
             input_tensor_q (ttnn.Tensor): [1, H, N/ring_size, D] TILE, sequence-sharded on cluster_axis; bf16,
                 bfloat8_b or bfloat4_b: k, v and the pooled tensors share one dtype; q has it or is bf16.
@@ -902,8 +927,11 @@ void bind_sdpa(nb::module_& mod) {
             persistent_output_buffer_k (ttnn.Tensor): gathered K buffer.
             persistent_output_buffer_v (ttnn.Tensor): gathered V buffer.
             logical_n (int): logical (unpadded) global sequence length.
-            program_config (ttnn.SDPAProgramConfig): q_chunk_size must equal block_size; k_chunk_size sets the K/V
-                piece size and must be a multiple of block_size.
+            program_config (ttnn.SDPAProgramConfig): q_chunk_size must be 64 (the compute block); k_chunk_size sets
+                the K/V piece size and must be a multiple of 64. k_chunk_size None (the default, unset): the op
+                derives it, the smallest multiple of 64 that fits the per-device rows in 128 pieces, at least
+                256 rows. With logical_n_tensor it is derived per call on device from the call's rows, under a ceiling
+                derived from the gathered capacity (which sizes the buffers); requires kept blocks only.
             scale (float, optional): defaults to D to the power of -0.5.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
             dim (int): all-gather dimension; must be the sequence dimension (2 or -2).
@@ -911,18 +939,32 @@ void bind_sdpa(nb::module_& mod) {
             num_links (int), cluster_axis (int), mesh_device (ttnn.MeshDevice), topology (ttnn.Topology),
             subdevice_id (optional), ccl_core_grid_offset (ttnn.CoreCoord), use_column_major_ccl (bool):
                 as ring_joint_scaled_dot_product_attention.
-            block_size (int): mask block size in tokens (square blocks). Only 64 is supported.
-                nb_pad = round_up(ceil(N/ring_size / block_size), 32). Defaults to 64.
+            block_size (int): rows per block_mask entry along each axis: 64, 128 or 256 (128 and 256 for VSA's
+                128- / 256-token tiles). The kernels compute in 64-row blocks and nb_pad = round_up(ceil(N/ring_size
+                / 64), 32) counts those; with F = block_size / 64 each entry covers F x F of them, F consecutive local
+                Q blocks by F consecutive K blocks of one shard, and block_mask is [1, H, nqb_pad / F, ring_size *
+                nb_pad / F]: entry [0, h, qb // F, s * nb_pad / F + b // F]. block_size > 64 is kept blocks only:
+                pooled_k / pooled_v must be omitted. Defaults to 64.
             q_blocks_per_pass (int, optional): at most this many Q blocks per core per pass (1 to 32). Every core
                 keeps its Q blocks and their softmax state in L1; when they do not fit, each core's blocks are split
                 into the same number of passes and each pass replays the ring over the K/V gathered once. Defaults
                 to None: the most blocks whose buffers fit L1. The pass count may not exceed the smallest number of
                 blocks a working core holds.
             block_counts (ttnn.Tensor, optional): [1, 1, 1, ring_size * nb_pad] uint32 ROW_MAJOR, replicated: the
-                real tokens of each global block (0 to block_size, real tokens first), for padding inside the
-                sequence (e.g. VSA's ragged 4x4x4 tiles). Tokens past a block's count are never attended; a block of
-                count 0 is never computed or pooled. Defaults to None: full blocks except the shard and logical_n
-                tails.
+                real tokens of each global block, per 64-row block (0 to 64, real tokens first) at any block_size,
+                for padding inside the sequence (e.g. VSA's ragged 4x4x4 tiles). Tokens past a block's count are never
+                attended; a block of count 0 is never computed or pooled. Defaults to None: full blocks except the
+                shard and logical_n tails.
+            logical_n_tensor (ttnn.Tensor, optional): [1, 1, 1, 1] uint32 in DRAM, replicated: the logical length,
+                read on device at every call (and trace replay), so the host may rewrite it in place
+                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder. The per-device
+                rows N/ring_size are then a runtime quantity too: neither the length nor the rows are in the program
+                cache key, so one program serves every length and every row count whose K/V fits the gathered
+                buffers (their capacity); a cache hit at a new row count rewrites the row-derived runtime args.
+                Requires interleaved Q/K/V with no padding past their rows (a multiple of 32), more than one head
+                per device, a gathered capacity of ring_size x a multiple of 32 rows, at most 128 K pieces per shard,
+                and block_mask, block_counts and pooled K/V laid out at one nb_pad for every row count (the
+                capacity's): blocks of a shard at or past its runtime block count are padding. Defaults to None.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.
@@ -952,7 +994,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("use_column_major_ccl") = false,
         nb::arg("block_size") = 64,
         nb::arg("q_blocks_per_pass") = nb::none(),
-        nb::arg("block_counts").noconvert() = nb::none());
+        nb::arg("block_counts").noconvert() = nb::none(),
+        nb::arg("logical_n_tensor").noconvert() = nb::none());
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.

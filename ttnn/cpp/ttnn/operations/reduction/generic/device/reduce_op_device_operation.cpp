@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "reduce_op_device_operation.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/reduction/generic/device/common.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::prim {
 
@@ -29,14 +30,15 @@ ReduceDeviceOperation::program_factory_t ReduceDeviceOperation::select_program_f
 
 void ReduceDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args, "Reduce", "the input");
     using namespace tt::tt_metal;
     TT_FATAL(
         tensor_args.storage_type() == StorageType::DEVICE,
         "Operands to reduce need to be on device! Got storage type: {}",
         tensor_args.storage_type());
     TT_FATAL(tensor_args.is_allocated(), "Operands to reduce need to be allocated in buffers on device!");
-    // Dense RM path is only selected on the host for ttnn.mean-style dispatch (AVG over W/H on 4D BF16/FLOAT32,
-    // interleaved I/O). It is lowered to PoolType::SUM + scaler before launch; see reduce_op.cpp.
+    // The host selects the dense RM path for SUM/AVG/MAX/MIN over W/H on 4D BF16/FLOAT32 with interleaved I/O.
+    // AVG is lowered to PoolType::SUM + scaler before launch; see reduce_op.cpp.
     TT_FATAL(
         !(operation_attributes.row_major_w_dense_path && operation_attributes.row_major_h_dense_path),
         "Only one of row_major_w_dense_path / row_major_h_dense_path may be set");
@@ -90,7 +92,7 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
             operation_attributes.math_op == tt::tt_metal::ReduceOpMath::SUM ||
                 operation_attributes.math_op == tt::tt_metal::ReduceOpMath::MAX ||
                 operation_attributes.math_op == tt::tt_metal::ReduceOpMath::MIN,
-            "{}: math_op must be SUM (mean lowered from AVG), or MAX/MIN as the TILE H-split's stage 2, got {}",
+            "{}: math_op must be SUM (mean lowered from AVG), MAX or MIN, got {}",
             path_name,
             operation_attributes.math_op);
         TT_FATAL(
@@ -283,6 +285,7 @@ ReduceDeviceOperation::spec_return_value_t ReduceDeviceOperation::compute_output
             output_shape[2] = 1;
             output_shape[3] = 1;
             break;
+        default: TT_THROW("Unsupported reduce dimension");
     }
 
     return build_reduce_output_tensor_spec(

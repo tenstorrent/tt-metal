@@ -75,7 +75,7 @@ on:
           BH fabric channel trimming tests ,
           BH ttnn UDM unit tests , BH fabric system health tests ,
           BH fabric stability nightly tests , BH ccl nightly tests ,
-          BH fabric infra unit tests , BH fabric graph builder tests
+          BH fabric infra unit tests , BH fabric graph builder tests, BH fabric inter-domain sanity
         required: false
         default: ""
         type: string
@@ -94,6 +94,7 @@ on:
         description: >
           Filter by test name.
           T3K ubench - Fabric BW && Latency ,
+          BH ubench - Fabric BW && Latency ,
           T3K ubench - Fabric Mux BW ,
           Fabric ubench - Mux V2 Throughput ,
           Fabric Collectives ubench - Point to Point

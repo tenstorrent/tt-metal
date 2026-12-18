@@ -17,6 +17,7 @@
 #include "chlkc_list.h"
 
 #include "api/debug/kernel_profiler.hpp"
+#include "internal/profiler/riscv_pmc.hpp"
 
 #if defined ALIGN_LOCAL_CBS_TO_REMOTE_CBS
 #include "api/remote_circular_buffer_api.h"
@@ -124,11 +125,13 @@ uint32_t _start() {
 #endif
 
     WAYPOINT("K");
+    RiscvPmcBegin();
     run_kernel();
+    RiscvPmcEnd();
     WAYPOINT("KD");
-#if defined(UCK_CHLKC_UNPACK) || defined(UCK_CHLKC_PACK)
-    // Drain every DFB this Neo is bound to (dataflow_buffer_finish.h). It runs here, linked into the
-    // kernel, rather than in trisc.cc: TRISC firmware has no room for it.
+#if DFB_TRISC_HAS_INTERFACE
+    // Drain every DFB this TRISC produces or consumes (dataflow_buffer_finish.h). It runs here, linked
+    // into the kernel, rather than in trisc.cc: TRISC firmware has no room for it.
     dfb_trisc_kernel_exit();
 #endif
     EARLY_RETURN_FOR_DEBUG_EXIT;

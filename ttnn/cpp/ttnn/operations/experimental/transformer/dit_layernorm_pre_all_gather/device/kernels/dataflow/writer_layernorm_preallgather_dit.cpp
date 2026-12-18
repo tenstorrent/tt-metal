@@ -8,31 +8,35 @@
  */
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_rows = get_arg_val<uint32_t>(1);
-    const uint32_t tile_offset = get_arg_val<uint32_t>(2);
+    const uint32_t num_rows = get_arg(args::num_rows);
+    const uint32_t tile_offset = get_arg(args::tile_offset);
 
-    constexpr uint32_t output_block_size = get_compile_time_arg_val(0);
-    constexpr auto dst_args = TensorAccessorArgs<1>();
+    constexpr uint32_t output_block_size = get_arg(args::output_block_size);
 
-    constexpr uint32_t cb_out = tt::CBIndex::c_14;
-    const uint32_t tile_bytes = get_tile_size(cb_out);
+    const Noc noc;
+    DataflowBuffer dfb_out(dfb::out);
+    const uint32_t tile_bytes = dfb_out.get_tile_size();
 
-    const auto s = TensorAccessor(dst_args, dst_addr);
+    const auto s = TensorAccessor(tensor::dst);
 
     uint32_t tile_id = tile_offset;
     for (uint32_t i = 0; i < num_rows; i++) {
-        cb_wait_front(cb_out, output_block_size);
-        uint32_t l1_read_addr = get_read_ptr(cb_out);
+        dfb_out.wait_front(output_block_size);
+        uint32_t l1_read_offset = 0;
         for (uint32_t j = 0; j < output_block_size; j++) {
-            noc_async_write_page(tile_id, s, l1_read_addr);
+            noc.async_write(
+                dfb_out, s, s.get_aligned_page_size(), {.offset_bytes = l1_read_offset}, {.page_id = tile_id});
             tile_id++;
-            l1_read_addr += tile_bytes;
+            l1_read_offset += tile_bytes;
         }
-        noc_async_writes_flushed();
-        cb_pop_front(cb_out, output_block_size);
+        noc.async_writes_flushed();
+        dfb_out.pop_front(output_block_size);
     }
-    noc_async_write_barrier();
+    noc.async_write_barrier();
 }

@@ -4,7 +4,9 @@
 
 #include "binary_ng_utils.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <numeric>
 #include <tt_stl/assert.hpp>
 
 #include <fmt/core.h>
@@ -70,6 +72,7 @@ BinaryNgKernelConfig::BinaryNgKernelConfig(SubtileBroadcastType subtile_broadcas
             compute_kernel = KernelName::ComputeBcast;
             bcast_input = 1;
             break;
+        default: TT_THROW("Unsupported subtile broadcast type");
     }
 }
 
@@ -430,6 +433,13 @@ OpConfig::OpConfig(
                 TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
             }
             break;
+        case BinaryOpType::SILU_GLU:
+            if (is_sfpu_op()) {
+                binary_op = SfpuBinaryOp::SILU_GLU;
+            } else {
+                TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
+            }
+            break;
         default: TT_THROW("Unsupported binary op {}", binary_op_type);
     }
 }
@@ -441,7 +451,20 @@ OpConfig::OpConfig(
 // that already used the SFPU is unaffected.
 constexpr auto kRneDstRoundingMode = "ckernel::DstRoundingMode::NearestEven";
 
-std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu_binary_op, DataType dtype) {
+const char* where_data_format(DataType dtype, bool fp32_dest_acc_en) {
+    // where_tile reads its operands in DEST's format: with fp32 DEST (e.g. a float32 output), bf16 inputs are
+    // held as Float32.
+    if (dtype == DataType::INT32) {
+        return "Int32";
+    }
+    if (dtype == DataType::UINT32) {
+        return "UInt32";
+    }
+    return (dtype == DataType::FLOAT32 || fp32_dest_acc_en) ? "Float32" : "Float16_b";
+}
+
+std::pair<std::string, std::string> get_sfpu_init_fn(
+    OpConfig::SfpuBinaryOp sfpu_binary_op, DataType dtype, bool fp32_dest_acc_en) {
     using enum OpConfig::SfpuBinaryOp;
 
     std::optional<std::string> int_data_format;
@@ -452,6 +475,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
         case ADD:
             if (int_data_format) {
                 return {"add_int_tile_init();", fmt::format("add_int_tile<DataFormat::{}>", *int_data_format)};
+            }
+            if (dtype == DataType::UINT8 || dtype == DataType::INT8) {
+                return {"add_int_tile_init();", "add_int_tile<DataFormat::Int32>"};
             }
             return {"add_binary_tile_init();", fmt::format("add_binary_tile<{}>", kRneDstRoundingMode)};
         case SUB:
@@ -467,6 +493,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                 return {
                     fmt::format("mul_int_tile_init<DataFormat::{}>();", *int_data_format),
                     fmt::format("mul_int_tile<DataFormat::{}>", *int_data_format)};
+            }
+            if (dtype == DataType::UINT8 || dtype == DataType::INT8) {
+                return {"mul_int_tile_init<DataFormat::Int32>();", "mul_int_tile<DataFormat::Int32>"};
             }
             return {"mul_binary_tile_init();", "mul_binary_tile"};
         case DIV:
@@ -601,21 +630,19 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                     fmt::format("ne_int_tile<DataFormat::{}>", *int_data_format)};
             }
             return {"ne_binary_tile_init();", "ne_binary_tile"};
-        case WHERE: {
-            const char* data_format = (dtype == DataType::INT32)     ? "Int32"
-                                      : (dtype == DataType::UINT32)  ? "UInt32"
-                                      : (dtype == DataType::FLOAT32) ? "Float32"
-                                                                     : "Float16_b";
-            return {"where_tile_init();", fmt::format("where_tile<DataFormat::{}>", data_format)};
-        }
+        case WHERE:
+            return {
+                "where_tile_init();",
+                fmt::format("where_tile<DataFormat::{}>", where_data_format(dtype, fp32_dest_acc_en))};
         case ISCLOSE: return {"isclose_binary_tile_init();", "isclose_binary_tile<(bool)ISCLOSE_EQUAL_NAN>"};
         case SITU_GLU: return {"situ_glu_tile_init();", "situ_glu_tile"};
         case GEGLU_TANH: return {"geglu_tanh_tile_init();", "geglu_tanh_tile"};
+        case SILU_GLU: return {"silu_glu_tile_init();", "silu_glu_tile"};
         default: TT_THROW("Unsupported sfpu binary op {}", sfpu_binary_op);
     }
 }
 
-std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
+std::map<std::string, std::string> OpConfig::as_defines(DataType dtype, bool fp32_dest_acc_en) const {
     std::map<std::string, std::string> defines;
 
     if (!is_sfpu_op()) {
@@ -625,13 +652,14 @@ std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
         defines["BINARY_OP_TYPE"] = fmt::format("EltwiseBinaryType::ELW{}", binary_op_str);
         return defines;
     }
-    auto&& [tile_init, tile_fn] = get_sfpu_init_fn(std::get<SfpuBinaryOp>(binary_op), dtype);
+    auto&& [tile_init, tile_fn] = get_sfpu_init_fn(std::get<SfpuBinaryOp>(binary_op), dtype, fp32_dest_acc_en);
     defines["BINARY_SFPU_INIT"] = std::move(tile_init);
     defines["BINARY_SFPU_OP"] = std::move(tile_fn);
     // A fused activation's compute API is included through its split-include macro, so the binary SFPU
     // kernels compile it only for the op that calls it.
     switch (std::get<SfpuBinaryOp>(binary_op)) {
         case SfpuBinaryOp::GEGLU_TANH: defines["SFPU_OP_GEGLU_TANH_INCLUDE"] = "1"; break;
+        case SfpuBinaryOp::SILU_GLU: defines["SFPU_OP_SILU_GLU_INCLUDE"] = "1"; break;
         default: break;
     }
     return defines;
@@ -641,18 +669,28 @@ void add_activation_defines(
     std::map<std::string, std::string>& defines,
     ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
     std::string_view operand,
-    std::optional<DataType> dtype) {
+    std::optional<DataType> dtype,
+    unary::utils::RuntimeScalars* runtime_scalars) {
+    // As in unary::utils::get_block_defines, the ops after a TYPECAST are generated for its target dtype.
+    std::optional<DataType> op_dtype = dtype;
     defines[fmt::format("PROCESS_{}_ACTIVATIONS(i)", operand)] = std::accumulate(
         activations.begin(),
         activations.end(),
         std::string{},
         [&](std::string&& process, const unary::EltwiseUnaryWithParam& a) {
             const auto& [op_init, op_func] = std::visit(
-                [&](auto params) { return unary::utils::get_op_init_and_func(a.type(), params, "i", dtype); },
+                [&](auto params) {
+                    return unary::utils::get_op_init_and_func(a.type(), params, "i", op_dtype, runtime_scalars);
+                },
                 a.get_params());
             process += op_init;
             process += op_func;
             unary::utils::update_macro_defines(a.type(), defines);
+            if (a.type() == unary::UnaryOpType::TYPECAST) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(a)) {
+                    op_dtype = target_dtype;
+                }
+            }
             return std::move(process);
         });
     // The activations run in the SFPU kernels the unary op uses; give them the same input-dtype define so the
@@ -910,12 +948,55 @@ static bool has_empty_shards(const tt::tt_metal::TensorSpec& t, const MemoryConf
     return num_shards < spec.grid.num_cores();
 }
 
+RmRowSplit get_rm_row_split(
+    const tt::tt_metal::TensorSpec& a, const tt::tt_metal::TensorSpec* b, const tt::tt_metal::TensorSpec& c) {
+    auto element_size = [](const tt::tt_metal::TensorSpec& spec) {
+        return tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(spec.data_type()));
+    };
+    auto page_width = [&](const tt::tt_metal::TensorSpec& spec) {
+        return static_cast<uint32_t>(spec.compute_page_size_bytes() / element_size(spec));
+    };
+    const uint32_t a_width = page_width(a);
+    const uint32_t b_width = b != nullptr ? page_width(*b) : a_width;
+    const uint32_t c_width = page_width(c);
+    if (a_width == c_width && b_width == c_width) {
+        return {};
+    }
+
+    const auto& c_shape = c.padded_shape();
+    const uint32_t row_width = c_shape[-1];
+    const uint32_t unit_width = std::gcd(std::gcd(a_width, b_width), c_width);
+    RmRowSplit split{
+        .units_per_row = unit_width == 0 ? 1 : row_width / unit_width,
+        .unit_width = unit_width,
+        .units_per_page = {a_width / unit_width, b_width / unit_width, c_width / unit_width},
+    };
+    auto same_rows = [&](const tt::tt_metal::TensorSpec& spec) {
+        return spec.padded_shape()[-1] == row_width && spec.padded_shape()[-2] == c_shape[-2];
+    };
+    auto addressable = [&](const tt::tt_metal::TensorSpec& spec, uint32_t width, uint32_t units_per_page) {
+        const uint32_t alignment = spec.memory_config().buffer_type() == BufferType::DRAM
+                                       ? tt::tt_metal::hal::get_dram_alignment()
+                                       : tt::tt_metal::hal::get_l1_alignment();
+        return row_width % width == 0 && (units_per_page == 1 || (unit_width * element_size(spec)) % alignment == 0);
+    };
+    split.supported = unit_width != 0 && same_rows(a) && (b == nullptr || same_rows(*b)) &&
+                      addressable(a, a_width, split.units_per_page[0]) &&
+                      (b == nullptr || addressable(*b, b_width, split.units_per_page[1])) &&
+                      addressable(c, c_width, split.units_per_page[2]);
+    return split;
+}
+
 // the check is based on user facing information, input tensors and output memory config
 // more info may be checked in other places, such as actual output is uneven or not
 // this function is called in both earlier and later stages of the program execution
 bool is_native_L1_sharding(
     const tt::tt_metal::TensorSpec& a, const tt::tt_metal::TensorSpec* b, const MemoryConfig& c) {
     if (!c.is_sharded()) {
+        return false;
+    }
+    if (a.layout() == Layout::ROW_MAJOR && !a.memory_config().is_sharded() &&
+        (b == nullptr || !b->memory_config().is_sharded())) {
         return false;
     }
 
@@ -974,6 +1055,7 @@ bool is_native_L1_sharding(
             case SubtileBroadcastType::ROW_A_COL_B:
             case SubtileBroadcastType::ROW_B_COL_A:
             case SubtileBroadcastType::NONE: break;
+            default: TT_THROW("Unsupported subtile broadcast type");
         }
     }
 

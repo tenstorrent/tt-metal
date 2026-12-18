@@ -95,7 +95,7 @@ def _run_conv2d_l1(
     if is_1x1 and shard_layout == HS and stride[0] == 2:
         pytest.xfail(
             "1x1 stride-2 HEIGHT_SHARDED downsample drops the channel expansion (emits Cin, not Cout) -- "
-            "known quasar conv2d device bug; downsamples are host-fallbacked in the model."
+            "known quasar conv2d device bug; downsamples are host-fallbacked in the model. (#69466)"
         )
     if is_1x1 and shard_layout == BS:
         pytest.xfail(
