@@ -632,7 +632,16 @@ Mm2dProgram build_mm2d_program(
     const uint32_t skip_sub_addr = out_tb * (sw - last_sb_w) / q;
     const uint32_t skip_w = (sw * sh) * (nsw - last_nz_sb_w) / q;
     const uint32_t skip_h = (pcm / sh - last_nz_sb_h) * (pcn * sh) / q;
-    const uint32_t NFo = extra.out_Nt_full.value_or(NF) / q, swo = sw / q, pcno = pcn / q;
+    // GCL4 (C8): output chunks of och tiles, each its own tensor (io 2 for chunk 0, 4 + c after): one output block per
+    // core no wider than a chunk, so it reaches at most two; the writers' row width is the chunk's, their output address
+    // and start tile the block's first chunk's, the next chunk's address their last runtime arg (amm_och.h)
+    const uint32_t och = epi.ochunk;
+    TT_FATAL(!och || (!pair && !extra.out_nt0 && !extra.out_Nt_full && extra.w_runs.empty() && !c.bq &&
+                      c.nob <= 1 && c.nobw <= 1 && pcn <= och && NF % och == 0 && NF / och <= kMaxOutChunks &&
+                      (!w.out_perm || c.natw)),
+             "automatmul 2D: output chunks of {} tiles need one output block per core no wider than a chunk (pcn {}), "
+             "no SwiGLU, natural output columns", och, pcn);
+    const uint32_t NFo = och ? och : extra.out_Nt_full.value_or(NF) / q, swo = sw / q, pcno = pcn / q;
     const uint32_t pcno_cb = nsw * sw / q;
     const std::array<uint32_t, 5> rem_wb = rem ? std::array<uint32_t, 5>{nsw, nsw, rem / q, out_tb * (sw - rem) / q, 0}
                                                : std::array<uint32_t, 5>{pcn / sw, pcn / sw, swo, 0, 0};
@@ -795,8 +804,9 @@ Mm2dProgram build_mm2d_program(
     }
     const std::string kdir = io.kernel_dir;
     // (KRN: posted writes need the automatmul copy; tt-metal's stays byte-identical to upstream)
-    std::string in1_r_src =
-        kdir + (((w.out_perm && !natw) || posted) ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
+    // (GCL4 C8: output chunks too: the automatmul copy carries the chunk writes, amm_och.h)
+    std::string in1_r_src = kdir + (((w.out_perm && !natw) || posted || och) ? "/mm2d_in1_receiver_writer.cpp"
+                                                                               : "/tt_mm2d_in1_receiver_writer.cpp");
     hw::Defines nob_def;
     if (nobt > 1) {  // interleaved writers (amm_ob_wr.h)
         const uint32_t nsub = (pcm / sh) * nsw;
@@ -817,6 +827,7 @@ Mm2dProgram build_mm2d_program(
         uint32_t index, io, offset;
     };
     std::vector<Slot> slots;
+    std::map<std::string, uint32_t> och_ix;  // GCL4 (C8): each writer kernel's next-chunk address arg
     for (uint32_t y = 0; y < nby; ++y) {
         for (uint32_t x = 0; x < nbx; ++x) {
             const Core pc = P(x, y);  // the physical core of block (x, y)
@@ -833,7 +844,24 @@ Mm2dProgram build_mm2d_program(
                 const auto snd = noc0(sp.first, sp.second);
                 ((w0(x) || y == 0) ? rt_in0_r : rt_in0_ro)[pc] = {snd[0], snd[1]};
             }
-            const uint32_t out_start = (ont0 + x * nobw * pcn) / q + (mt0 + y * nob * pcm) * NFo;
+            uint32_t out_start = (ont0 + x * nobw * pcn) / q + (mt0 + y * nob * pcm) * NFo;
+            uint32_t out_io = 2, out_io2 = 2;
+            if (och) {  // GCL4 (C8): the block's first chunk, its place in it, and the next chunk when it crosses
+                const uint32_t col = nt0 + x * pcn, ck = col / och;
+                out_start = (col - ck * och) + (mt0 + y * nob * pcm) * och;
+                out_io = ck ? 4 + ck : 2;
+                out_io2 = (col - ck * och) + pcn > och ? 4 + ck + 1 : out_io;
+            }
+            // (amm_och.h: the next chunk's address, the last runtime arg of every writer)
+            auto och_arg = [&](std::vector<uint32_t>& a, const std::string& role) {
+                if (och) {
+                    slots.push_back({role, pc, uint32_t(a.size()), out_io2, 0});
+                    a.push_back(io.out_addr);
+                    auto& ix = och_ix[role];
+                    TT_FATAL(ix == 0 || ix == a.size() - 1, "automatmul 2D: writer args of uneven length");
+                    ix = a.size() - 1;
+                }
+            };
             const uint32_t validw = x == xe ? validw_last : nobw;
             if (y == 0) {
                 // tr: along the sender's row on NoC1 (start = the east end); else down the column from NoC0's start corner
@@ -860,8 +888,9 @@ Mm2dProgram build_mm2d_program(
                 if (nobt > 1) {  // the full N blocks' last subblock column (amm_ob_wr.h)
                     args.insert(args.end(), rem_wb.begin() + 1, rem_wb.begin() + 4);
                 }
+                och_arg(args, "in1_s");
                 rt_in1_s[pc] = args;
-                slots.push_back({"in1_s", pc, 7, 2, 0});
+                slots.push_back({"in1_s", pc, 7, out_io, 0});
                 if (bias) {
                     slots.push_back({"in1_s", pc, 18, 3, 0});
                 }
@@ -891,8 +920,9 @@ Mm2dProgram build_mm2d_program(
                 if (nobt > 1) {  // mm2d_in1_rw_ob.cpp: the full N blocks' last subblock column
                     args.insert(args.end(), rem_wb.begin() + 1, rem_wb.begin() + 4);
                 }
+                och_arg(args, w0(x) ? "in1_r" : "in1_ro");
                 (w0(x) ? rt_in1_r : rt_in1_ro)[pc] = args;
-                slots.push_back({w0(x) ? "in1_r" : "in1_ro", pc, 2, 2, 0});
+                slots.push_back({w0(x) ? "in1_r" : "in1_ro", pc, 2, out_io, 0});
             }
         }
     }
@@ -948,6 +978,9 @@ Mm2dProgram build_mm2d_program(
         k.compile_time_args = in1_s_ct;
         k.runtime_args = to_rt(rt_in1_s);
         k.defines = in1_s_def;
+        if (och) {
+            k.defines.emplace_back("AMM_OCHUNK_ARG", std::to_string(och_ix["in1_s"]));
+        }
         k.named_compile_time_args = in1_names;
         k.named_compile_time_args.emplace_back("cb_sparsity", 7);
         k.named_compile_time_args.emplace_back("num_active", 0);
@@ -962,6 +995,9 @@ Mm2dProgram build_mm2d_program(
         k.runtime_args = to_rt(rt_in1_r);
         k.defines = perm_def;
         k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        if (och) {
+            k.defines.emplace_back("AMM_OCHUNK_ARG", std::to_string(och_ix["in1_r"]));
+        }
         if (bias) {
             k.defines.emplace_back("FUSE_BIAS", "1");
         }
@@ -989,6 +1025,9 @@ Mm2dProgram build_mm2d_program(
         k.runtime_args = to_rt(rt_in1_ro);
         k.defines = perm_def;
         k.defines.insert(k.defines.end(), nob_def.begin(), nob_def.end());
+        if (och) {
+            k.defines.emplace_back("AMM_OCHUNK_ARG", std::to_string(och_ix["in1_ro"]));
+        }
         if (bias) {
             k.defines.emplace_back("FUSE_BIAS", "1");
         }

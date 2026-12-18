@@ -152,6 +152,9 @@ struct ActKey {
 // outputs packed by the kernels; DESIGN.md §2.24).
 enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
 
+// GCL4 (C8): the most output chunks one call writes (Epilogue::ochunk)
+inline constexpr uint32_t kMaxOutChunks = 8;
+
 struct Epilogue {
     std::optional<ActKey> act;
     Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
@@ -162,6 +165,9 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // GCL4 (C8): the output is written as equal column chunks of ochunk tiles, each its own tensor (tt-metal's
+    // chunks): chunk c of a 2D program at io 2 (c = 0) or 4 + c; 0: one output
+    uint32_t ochunk = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 

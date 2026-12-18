@@ -12244,6 +12244,29 @@ sharded) takes the split path: its matmul reads x where it is (matmul_io), where
 first (FIX-1). A forced fused / decoupled path (RS_PATH) still copies. The all-gather's x copy (C1 for the AG) stays:
 the gather kernels read DRAM pages (GCL3's kernels).
 
+**C8: output chunks written natively (tt-metal's `chunks` / `chunk_sizes`).** tt-metal's fused all-gather returns its
+output as equal column chunks, each its own tensor; automatmul sliced its one output (one ttnn.slice per chunk). Now
+the split path's 2D program writes the chunk tensors itself:
+- `Epilogue::ochunk` (tiles per chunk) reaches the 2D program; chunk 0 is the output (io 2), chunk c >= 1 io 4 + c
+  (`kNumIo` 12, `kMaxOutChunks` 8); the device op's tensor args carry the further chunks (`AutomatmulInputs::outs`),
+  so a program-cache hit patches every chunk's address.
+- The writers (mm2d_in1_sender_writer, mm2d_in1_receiver_writer; tt-metal's own receiver writer stays byte-identical
+  and is not used for chunked programs) keep their page ids in the core's first chunk: row width the chunk's, start
+  tile the block's first in it. A block may cross into the next chunk (one output block per core, no wider than a
+  chunk, so at most two): its last runtime arg is that chunk's address, and a page whose column would wrap
+  (`id % nf < c0`, c0 the block's first column in its chunk) goes there at `id - nf` (kernels/amm_och.h). Without the
+  define nothing changes in the kernels. The page's bank (`page % 8`) and the fence (per bank, its last write) are the
+  chunk buffer's own: the door set and the posted-write fence are unchanged (krn audit: 70 chunked programs, QB2 and
+  Galaxy, DRAM and L1, fabric off and on: doors OK, response-VC lock SAFE, fence OK).
+- Planning: `CostEpi::ochunk` admits only grids with one output block per core no wider than a chunk, and one N part;
+  the price is the 2D price (the writes are the same pages). A permuted in-place weight (out_perm) is planned with the
+  natural-order read (R2D's natw), since its permuted output columns would scatter over every chunk. Offline (pharn,
+  QB2): prepared weights price exactly as unchunked; in-place weights up to 12 % above their permuted read at S 512,
+  within 1 % at S >= 2048.
+- The fused path (the gather fused with the 2D program) still slices, as does a call without a 2D plan, SwiGLU,
+  a sharded memory_config or unequal `chunk_sizes`; each slice is recorded in the weight's `last_info()["io"]`.
+- Test: `test_automatmul_ccl_chunks.py`; race: `p_race_och.py` (the crossing writes, both consumer NoCs).
+
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
 shape. GCL3's ABBA (exabox 290786 Galaxy 8 x 4 ring, 290788 QB2 (1, 4); `scratchpad/gcl3/exa`, gcl3_an.py), the split

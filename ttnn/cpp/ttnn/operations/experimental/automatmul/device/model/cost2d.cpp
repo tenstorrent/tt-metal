@@ -4178,6 +4178,9 @@ std::vector<Grid> grids_of(int64_t Mt, int64_t Nt, std::pair<uint32_t, uint32_t>
                         if (cdiv(Nt, pcn0 * nobw) != gx || gx * gy < 2 || (nobw > 1 && cdiv(Nt, pcn0) <= (gx - 1) * nobw)) {
                             continue;
                         }
+                        if (kw.ochunk && (pcn0 * nobw > kw.ochunk || nobw > 1)) {
+                            continue;  // GCL4 (C8): one output block per core, in at most two chunks (amm_och.h)
+                        }
                         Grid G;
                         G.tr = orient;
                         G.nob = nob;
@@ -5464,7 +5467,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     // Chunking (DESIGN §2.4): for 1-4 N chunks, the fewest even M chunks (up to 8) where every chunk has a config
     // that fits L1; each chunk is its own program, so a split's price is the SUM of its chunks' prices.
     std::vector<std::pair<int64_t, std::pair<Part, Part>>> fewest;
-    for (int64_t nn = 1; nn <= (kw.one_chunk ? 1 : 4); ++nn) {
+    for (int64_t nn = 1; nn <= ((kw.one_chunk || kw.ochunk) ? 1 : 4); ++nn) {  // (GCL4 C8: one N part)
         const int64_t Ntc = cdiv(Nt, nn);
         if (nn > 1 && cdiv(Nt, Ntc) != nn) {
             continue;

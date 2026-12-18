@@ -49,6 +49,15 @@ inline uint32_t plan_rows(uint32_t M, uint32_t th) {
     return (M + th - 1) / th * th;
 }
 
+// GCL4 (C8): tt-metal's chunks: the output as n equal column chunks, each its own tensor, written by one 2D program
+// (every core's output block inside one chunk); outs receives them (the result is outs[0]). Refused (invalid_argument)
+// where that does not apply (no 2D plan, a preallocated / sharded output, tiny tiles, SwiGLU, ...): the caller then
+// slices.
+struct OutChunks {
+    uint32_t n = 1;
+    std::vector<Tensor> outs;
+};
+
 // y = act(a @ W). force: nullopt, "BANDS", "2D", "ROWS", "P<P>c<cs>k<ks>" (experiments)
 Tensor matmul(
     const Tensor& a,
@@ -62,7 +71,8 @@ Tensor matmul(
     const std::string& kernel_dir,
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,
-    bool transpose_a = false);  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    OutChunks* out_chunks = nullptr);  // GCL4 (C8)
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
 bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
