@@ -11,9 +11,9 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 
-from ....parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfig
+from ....utils.test import REQ_EXACT
 from ...dataset_eval.clip_encoder import CLIPEncoder
 
 # Test prompts - diverse set for comprehensive performance testing
@@ -30,22 +30,29 @@ PERF_TEST_IMAGE_PARAMS = [
 ]
 
 PERF_TEST_MESH_PARAMS = [
-    pytest.param((1, 2), (1, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, id="1x2sp0tp1"),
-    pytest.param((2, 2), (2, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, id="2x2sp0tp1"),
-    pytest.param((2, 4), (2, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1, id="wh_2x4sp0tp1"),
-    pytest.param((2, 4), (2, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 2, id="bh_2x4sp0tp1"),
-    pytest.param((4, 8), (4, 0), (8, 1), (4, 0), (4, 0), ttnn.Topology.Linear, 4, id="wh_4x8sp0tp1"),
-    pytest.param((4, 8), (4, 0), (8, 1), (4, 0), (4, 0), ttnn.Topology.Linear, 2, id="bh_4x8sp0tp1"),
+    [(1, 2), Flux1Pipeline.get_device_params((1, 2), **REQ_EXACT), Flux1Pipeline.get_pipeline_config((1, 2))],
+    [(2, 2), Flux1Pipeline.get_device_params((2, 2), **REQ_EXACT), Flux1Pipeline.get_pipeline_config((2, 2))],
+    # One link on both chip types (the Wormhole preset; the Blackhole preset has two).
+    [
+        (2, 4),
+        Flux1Pipeline.get_device_params((2, 4), **REQ_EXACT),
+        Flux1Pipeline.get_pipeline_config((2, 4), num_links=1),
+    ],
+    # Two links on both chip types (the Blackhole preset; the Wormhole preset has one).
+    [
+        (2, 4),
+        Flux1Pipeline.get_device_params((2, 4), **REQ_EXACT),
+        Flux1Pipeline.get_pipeline_config((2, 4), num_links=2),
+    ],
+    [(4, 8), Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT), Flux1Pipeline.get_pipeline_config((4, 8))],
+    # Two links on both chip types (the preset has four).
+    [
+        (4, 8),
+        Flux1Pipeline.get_device_params((4, 8), **REQ_EXACT),
+        Flux1Pipeline.get_pipeline_config((4, 8), num_links=2),
+    ],
 ]
-
-PERF_TEST_DEVICE_PARAMS = [
-    {
-        "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-        "l1_small_size": 32768,
-        "trace_region_size": 51000000,
-        "require_exact_physical_num_devices": True,
-    }
-]
+PERF_TEST_MESH_IDS = ["1x2sp0tp1", "2x2sp0tp1", "wh_2x4sp0tp1", "bh_2x4sp0tp1", "wh_4x8sp0tp1", "bh_4x8sp0tp1"]
 
 PERF_TEST_MODEL_VARIANTS = [
     pytest.param("schnell", id="flux_schnell"),
@@ -62,14 +69,10 @@ PERF_TEST_MODEL_VARIANTS = [
     PERF_TEST_IMAGE_PARAMS,
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp, tp, encoder_tp, vae_tp, topology, num_links",
+    "mesh_device, device_params, pipeline_config",
     PERF_TEST_MESH_PARAMS,
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    PERF_TEST_DEVICE_PARAMS,
-    indirect=True,
+    ids=PERF_TEST_MESH_IDS,
+    indirect=["mesh_device", "device_params"],
 )
 def test_flux1_pipeline_performance_speed(
     *,
@@ -78,12 +81,7 @@ def test_flux1_pipeline_performance_speed(
     image_h,
     guidance_scale,
     num_inference_steps,
-    sp,
-    tp,
-    encoder_tp,
-    vae_tp,
-    topology,
-    num_links,
+    pipeline_config,
     model_variant,
     model_location_generator,
     is_ci_env,
@@ -116,11 +114,7 @@ def test_flux1_pipeline_performance_speed(
         device=mesh_device,
         config=Flux1PipelineConfig.default(
             mesh_shape=mesh_device.shape,
-            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
-            encoder_parallel_config=EncoderParallelConfig.from_tuple(encoder_tp),
-            vae_parallel_config=VAEParallelConfig.from_tuple(vae_tp),
-            topology=topology,
-            num_links=num_links,
+            pipeline_config=pipeline_config,
             width=image_w,
             height=image_h,
             checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
@@ -192,10 +186,12 @@ def test_flux1_pipeline_performance_speed(
             all_denoising_steps.append(benchmark_profiler.get_duration(f"denoising_step_{j}", i))
 
     # Report results
-    sp_factor = sp[0]  # pipeline.dit_parallel_config.sequence_parallel.factor
-    tp_factor = tp[0]  # pipeline.dit_parallel_config.tensor_parallel.factor
-    encoder_tp_factor = encoder_tp[0]  # pipeline.encoder_parallel_config.tensor_parallel.factor
-    vae_tp_factor = vae_tp[0]  # pipeline.vae_parallel_config.tensor_parallel.factor
+    sp_factor = pipeline_config["sp"][0]
+    tp_factor = pipeline_config["tp"][0]
+    encoder_tp_factor = pipeline_config["encoder_tp"][0]
+    vae_tp_factor = pipeline_config["vae_tp"][0]
+    topology = ttnn.Topology.Linear  # Flux1PipelineConfig.default's
+    num_links = pipeline_config["num_links"]
 
     print("\n" + "=" * 80)
     print(f"FLUX.1 {model_variant.upper()} PIPELINE PERFORMANCE RESULTS")
@@ -384,14 +380,10 @@ def test_flux1_pipeline_performance_speed(
     PERF_TEST_IMAGE_PARAMS,
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp, tp, encoder_tp, vae_tp, topology, num_links",
+    "mesh_device, device_params, pipeline_config",
     PERF_TEST_MESH_PARAMS,
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    PERF_TEST_DEVICE_PARAMS,
-    indirect=True,
+    ids=PERF_TEST_MESH_IDS,
+    indirect=["mesh_device", "device_params"],
 )
 def test_flux1_pipeline_performance_accuracy(
     *,
@@ -400,12 +392,7 @@ def test_flux1_pipeline_performance_accuracy(
     image_h,
     guidance_scale,
     num_inference_steps,
-    sp,
-    tp,
-    encoder_tp,
-    vae_tp,
-    topology,
-    num_links,
+    pipeline_config,
     model_variant,
     model_location_generator,
     is_ci_env,
@@ -415,11 +402,7 @@ def test_flux1_pipeline_performance_accuracy(
         device=mesh_device,
         config=Flux1PipelineConfig.default(
             mesh_shape=mesh_device.shape,
-            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
-            encoder_parallel_config=EncoderParallelConfig.from_tuple(encoder_tp),
-            vae_parallel_config=VAEParallelConfig.from_tuple(vae_tp),
-            topology=topology,
-            num_links=num_links,
+            pipeline_config=pipeline_config,
             width=image_w,
             height=image_h,
             checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
@@ -465,14 +448,10 @@ def test_flux1_pipeline_performance_accuracy(
     PERF_TEST_IMAGE_PARAMS,
 )
 @pytest.mark.parametrize(
-    "mesh_device, sp, tp, encoder_tp, vae_tp, topology, num_links",
+    "mesh_device, device_params, pipeline_config",
     PERF_TEST_MESH_PARAMS,
-    indirect=["mesh_device"],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    PERF_TEST_DEVICE_PARAMS,
-    indirect=True,
+    ids=PERF_TEST_MESH_IDS,
+    indirect=["mesh_device", "device_params"],
 )
 def test_flux1_pipeline_performance_determinism(
     *,
@@ -481,12 +460,7 @@ def test_flux1_pipeline_performance_determinism(
     image_h,
     guidance_scale,
     num_inference_steps,
-    sp,
-    tp,
-    encoder_tp,
-    vae_tp,
-    topology,
-    num_links,
+    pipeline_config,
     model_variant,
     model_location_generator,
     is_ci_env,
@@ -496,11 +470,7 @@ def test_flux1_pipeline_performance_determinism(
         device=mesh_device,
         config=Flux1PipelineConfig.default(
             mesh_shape=mesh_device.shape,
-            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
-            encoder_parallel_config=EncoderParallelConfig.from_tuple(encoder_tp),
-            vae_parallel_config=VAEParallelConfig.from_tuple(vae_tp),
-            topology=topology,
-            num_links=num_links,
+            pipeline_config=pipeline_config,
             width=image_w,
             height=image_h,
             checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),

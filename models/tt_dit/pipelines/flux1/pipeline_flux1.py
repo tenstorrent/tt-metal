@@ -23,7 +23,12 @@ from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, distribute_cfg
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.flux1.text_encoder import TextEncoder
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    finish_device_params,
+    lookup_preset,
+)
 from models.tt_dit.solvers import EulerSolver, calculate_shift
 from models.tt_dit.utils.tensor import from_torch_to_devices
 from models.tt_dit.utils.tracing import Tracer
@@ -47,6 +52,9 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
     (2, 2): {"sp": (2, 0), "tp": (2, 1), "encoder_tp": (2, 1), "vae_tp": (2, 1), "num_links": 2},
     (2, 4): {"sp": (2, 0), "tp": (4, 1), "encoder_tp": (4, 1), "vae_tp": (4, 1), "num_links": 2},
 }
+
+# The pipeline settings a preset sets, which `Flux1Pipeline.get_pipeline_config` accepts as overrides.
+_PRESET_KEYS = frozenset(key for preset in (*_PRESETS_WH.values(), *_PRESETS_BH.values()) for key in preset)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -73,6 +81,7 @@ class Flux1PipelineConfig:
         cls,
         *,
         mesh_shape: ttnn.MeshShape,
+        pipeline_config: dict | None = None,
         topology: ttnn.Topology = ttnn.Topology.Linear,
         num_links: int | None = None,
         dit_parallel_config: DiTParallelConfig | None = None,
@@ -86,8 +95,10 @@ class Flux1PipelineConfig:
         cfg_enabled: bool = False,
         checkpoint_name: str,
     ) -> Flux1PipelineConfig:
-        preset_dict = _PRESETS_BH if is_blackhole() else _PRESETS_WH
-        preset = preset_dict.get(tuple(mesh_shape), {})
+        if pipeline_config is not None:
+            preset = pipeline_config
+        else:
+            preset = (_PRESETS_BH if is_blackhole() else _PRESETS_WH).get(tuple(mesh_shape), {})
 
         if dit_parallel_config is None:
             dit_parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=preset["sp"], tp=preset["tp"])
@@ -116,6 +127,20 @@ class Flux1PipelineConfig:
 
 class Flux1Pipeline(PipelineAPIMixin):
     @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...] | None = None, **overrides) -> dict:
+        params = base_device_params()
+        params.update(fabric_config=ttnn.FabricConfig.FABRIC_1D, l1_small_size=32768, trace_region_size=50_000_000)
+        return finish_device_params(params, overrides)
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's preset settings for `Flux1PipelineConfig.default`, with `overrides` (preset keys) on top."""
+        unknown = overrides.keys() - _PRESET_KEYS
+        if unknown:
+            raise TypeError(f"unknown Flux1 preset keys: {', '.join(sorted(unknown))}")
+        return {**lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Flux1"), **overrides}
+
+    @classmethod
     def create_pipeline(
         cls,
         *,
@@ -124,9 +149,13 @@ class Flux1Pipeline(PipelineAPIMixin):
         height: int = 1024,
         cfg_enabled: bool = False,
         checkpoint_name: str,
+        pipeline_config: dict | None = None,
     ) -> Flux1Pipeline:
         config = Flux1PipelineConfig.default(
             mesh_shape=mesh_device.shape,
+            pipeline_config=pipeline_config
+            if pipeline_config is not None
+            else cls.get_pipeline_config(mesh_device.shape),
             width=width,
             height=height,
             cfg_enabled=cfg_enabled,
