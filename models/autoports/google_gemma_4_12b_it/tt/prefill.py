@@ -1,0 +1,573 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill of google/gemma-4-12B-it on one Blackhole chip (``Gemma4Core.prefill`` semantics, doc/INTERFACE.md).
+
+Rows at absolute positions: row r computes ``tokens[r, starts[r]:ends[r]]`` at positions ``starts[r]..ends[r]-1``;
+the paged cache already holds every position below ``starts[r]``. Work is cut into passes of at most ``chunk``
+tokens; one pass packs chunks of several rows into one activation (M rows) so the weights are read once per pass,
+and runs attention per row-chunk ("segment") against the paged cache through the row's page tables.
+
+Alignment. A segment starts at ``c0``, a multiple of ``ALIGN`` (128): the SDPA chunk sizes must divide the chunk
+start, and the cache is written in whole tiles. When ``start`` is not aligned, positions ``c0..start-1`` are computed
+again (their queries are discarded) and their cached K/V are restored after the fill, bit for bit (block-float
+exponents are shared within one token's row, so a bfp8 -> bf16 -> bfp8 round trip of an untouched row is exact).
+Restoring matters beyond bit-exactness: with a sliding window, the vLLM manager may already have freed blocks the
+recomputed queries would need, so their K/V would be wrong.
+
+Cache views. The full group's 128-token blocks of one KV head are viewed as four 32-token blocks (same bytes), so the
+fill page table can start at any tile row. The sliding group must use 32-token blocks (vLLM's ``--block-size 32``).
+
+Weights are the shared decode tensors of tt/weights.py ([K, N] bfp8, norms folded): q/k/v carry input_layernorm,
+gate/up carry pre_feedforward_layernorm, the LM head carries the final norm, the embedding carries sqrt(hidden). So
+prefill applies RMSNorm without weight before those matmuls.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import torch
+
+import ttnn
+
+from .weights import Gemma4Config, rope_cos_sin
+
+DRAM = ttnn.DRAM_MEMORY_CONFIG
+TILE = 32
+ALIGN = 128  # segment start alignment: SDPA q/k chunk, full-group block
+
+
+@dataclass
+class Segment:
+    row: int
+    c0: int  # absolute position of the first computed row (multiple of ALIGN)
+    P: int  # padded length (multiple of ALIGN)
+    start: int  # first position whose K/V this segment owns (c0 <= start)
+    end: int  # one past the last real position
+    off: int = 0  # row offset inside the pass activation
+    last: bool = False  # the row's final segment: its last token's logits are returned
+
+    @property
+    def n_real(self):
+        return self.end - self.c0
+
+
+def _bucket(n, chunk):
+    """Padded segment length for n real rows: few distinct sizes (program cache), little padding."""
+    n = max(n, 1)
+    for b in (128, 256, 512, 1024):
+        if n <= b:
+            return b
+    step = 1024 if chunk >= 4096 else 512
+    return min(chunk, -(-n // step) * step)
+
+
+def _pow2_at_least(n, lo=32):
+    p = lo
+    while p < n:
+        p *= 2
+    return p
+
+
+class Gemma4Prefill:
+    """Prefill over shared device weights (tt/weights.py) and the paged KV cache (tt/kv_layout.py)."""
+
+    def __init__(
+        self,
+        dev,
+        weights,
+        cfg: Gemma4Config | None = None,
+        chunk: int | None = None,
+        residual_fp32: bool | None = None,
+        mm_fidelity=None,
+        sdpa_fidelity=None,
+    ):
+        self.dev = dev
+        self.w = weights
+        self.cfg = cfg or weights.cfg
+        self.chunk = chunk or int(os.environ.get("GEMMA4_PREFILL_CHUNK", "4096"))
+        assert self.chunk % 1024 == 0 or self.chunk in (128, 256, 512)
+        if residual_fp32 is None:
+            residual_fp32 = os.environ.get("GEMMA4_PREFILL_RES", "fp32") == "fp32"
+        self.res_dtype = ttnn.float32 if residual_fp32 else ttnn.bfloat16
+        fid = {
+            "lofi": ttnn.MathFidelity.LoFi,
+            "hifi2": ttnn.MathFidelity.HiFi2,
+            "hifi3": ttnn.MathFidelity.HiFi3,
+            "hifi4": ttnn.MathFidelity.HiFi4,
+        }
+        mm_fidelity = mm_fidelity or fid[os.environ.get("GEMMA4_PREFILL_MM_FID", "hifi2")]
+        sdpa_fidelity = sdpa_fidelity or fid[os.environ.get("GEMMA4_PREFILL_SDPA_FID", "hifi2")]
+        self.mm_fidelity = mm_fidelity
+        arch = dev.arch()
+        self.mm_cfg = ttnn.init_device_compute_kernel_config(
+            arch, math_fidelity=mm_fidelity, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+        )
+        self.norm_cfg = ttnn.init_device_compute_kernel_config(
+            arch,
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        self.sel_cfg = ttnn.init_device_compute_kernel_config(
+            arch,
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        self.sdpa_cfg = ttnn.init_device_compute_kernel_config(
+            arch, math_fidelity=sdpa_fidelity, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=False
+        )
+        self.grid = dev.compute_with_storage_grid_size()
+        self.q_chunk = int(os.environ.get("GEMMA4_PREFILL_QCHUNK", "128"))
+        self.k_chunk = int(os.environ.get("GEMMA4_PREFILL_KCHUNK", "128"))
+        assert ALIGN % self.q_chunk == 0 and ALIGN % self.k_chunk == 0
+        self.sdpa_prog = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid,
+            q_chunk_size=self.q_chunk,
+            k_chunk_size=self.k_chunk,
+            exp_approx_mode=False,
+        )
+        # Small per-layer vectors (norm weights) as ROW_MAJOR [1, 1, n/32, 32] bf16.
+        self.vec = []
+        for L in self.w.layers:
+            self.vec.append({k: self._vec(L[k]) for k in ("q_norm", "k_norm", "post_attn", "post_ff")})
+        self.n_layers = len(self.w.layers)
+        self._views = {}
+        self.timer = None  # optional callable(name) for per-op timing (tests)
+
+    # ------------------------------------------------------------------ helpers
+    def _vec(self, t):
+        t = t.float().reshape(1, 1, -1, TILE)
+        return ttnn.from_torch(
+            t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=DRAM
+        )
+
+    def _i32(self, t):
+        return ttnn.from_torch(
+            t.to(torch.int32).contiguous(),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.dev,
+            memory_config=DRAM,
+        )
+
+    def _t(self, name):
+        if self.timer is not None:
+            self.timer(name)
+
+    def _mm(self, a, b, dtype=ttnn.bfloat16):
+        return ttnn.matmul(
+            a,
+            b,
+            memory_config=DRAM,
+            dtype=dtype,
+            compute_kernel_config=self.mm_cfg,
+            core_grid=ttnn.CoreGrid(y=self.grid.y, x=self.grid.x),
+        )
+
+    def _norm(self, x, weight=None):
+        return ttnn.rms_norm(
+            x, epsilon=self.cfg.eps, weight=weight, memory_config=DRAM, compute_kernel_config=self.norm_cfg
+        )
+
+    def _views_for(self, kv_i, full):
+        """(sdpa K, sdpa V, fill K, fill V, block size): fill views use 32-token blocks."""
+        key = (id(kv_i[0]), id(kv_i[1]))
+        v = self._views.get(key)
+        if v is None:
+            k, vv = kv_i
+            nb, h, bs, d = k.shape
+            if bs == TILE:
+                fk, fv = k, vv
+            else:
+                assert h == 1, "a block of several KV heads cannot be split into 32-token blocks"
+                shape = (nb * (bs // TILE), 1, TILE, d)
+                fk, fv = ttnn.experimental.view(k, shape), ttnn.experimental.view(vv, shape)
+            v = (k, vv, fk, fv, bs)
+            self._views[key] = v
+        return v
+
+    # --------------------------------------------------------------- scheduling
+    def _segments(self, starts, ends):
+        """Cut rows into segments and pack them into passes of at most self.chunk padded rows."""
+        todo = []
+        for r, (s, e) in enumerate(zip(starts, ends)):
+            s, e = int(s), int(e)
+            if e <= s:
+                continue
+            todo.append([r, s - s % ALIGN, s, e])
+        passes = []
+        while todo:
+            cur, used = [], 0
+            nxt = []
+            for item in todo:
+                r, c0, s, e = item
+                room = self.chunk - used
+                if room < ALIGN:
+                    nxt.append(item)
+                    continue
+                n = e - c0
+                P = _bucket(n, self.chunk)
+                if P > room:
+                    if not cur:
+                        P = room
+                    elif n > room:  # take a full-room piece of a long row
+                        P = room - room % ALIGN
+                    else:
+                        nxt.append(item)
+                        continue
+                take = min(n, P)
+                if take < n:
+                    take = P  # a non-final piece is a whole number of ALIGN rows
+                seg = Segment(row=r, c0=c0, P=P, start=s, end=c0 + take, off=used, last=(c0 + take == e))
+                cur.append(seg)
+                used += P
+                if not seg.last:
+                    nxt.append([r, c0 + take, c0 + take, e])
+            # a row's next piece depends on this pass's cache writes: keep it for a later pass
+            passes.append(cur)
+            todo = nxt
+        return passes
+
+    # ------------------------------------------------------------------- tables
+    def _row_table(self, page_tables, layout, layer, row):
+        """Torch page table [W] of `row` for `layer`'s KV group."""
+        if isinstance(page_tables, dict):
+            return page_tables["full" if self.cfg.is_full(layer) else "sliding"][row]
+        return page_tables[layout.layer_group[layer]][row]
+
+    def _seg_tables(self, seg, pt, bs):
+        """Device tables for one segment of one KV group: fill (32-token blocks), restore head, SDPA."""
+        f = bs // TILE
+        pt = pt.to(torch.int64)
+        n_alloc = -(-seg.end // bs)  # blocks the row owns up to its last real position of this segment
+        assert pt.shape[0] >= n_alloc, f"page table too short: {pt.shape[0]} blocks < {n_alloc}"
+        # fill: 32-token blocks covering [c0, ceil(end/32)*32)
+        t0, t1 = seg.c0 // TILE, -(-seg.end // TILE)
+        sub = torch.arange(t0, t1)
+        fill = pt[sub // f] * f + sub % f
+        head = None
+        if seg.start > seg.c0:
+            h1 = -(-seg.start // TILE)
+            head = fill[: h1 - t0]
+        # SDPA: native blocks covering [0, c0 + P); blocks past the row's allocation point at a valid block
+        need = -(-(seg.c0 + seg.P) // bs)
+        width = _pow2_at_least(need)
+        sd = torch.empty(width, dtype=torch.int64)
+        sd[:n_alloc] = pt[:n_alloc]
+        sd[n_alloc:] = pt[n_alloc - 1]
+        return {
+            "fill": self._i32(fill[None]),
+            "fill_len": int(fill.shape[0]) * TILE,
+            "head_ids": head,
+            "head": self._i32(head[None]) if head is not None else None,
+            "sdpa": self._i32(sd[None]),
+        }
+
+    # ------------------------------------------------------------------- rope
+    def _rope(self, positions):
+        out = {}
+        for full in (False, True):
+            hd = self.cfg.fa_head_dim if full else self.cfg.sl_head_dim
+            cos, sin = rope_cos_sin(self.cfg, full, positions)  # [M, n_rot]
+            n_rot = cos.shape[1]
+            if n_rot < hd // 2:  # proportional RoPE: remaining frequencies are zero
+                pad = hd // 2 - n_rot
+                cos = torch.cat([cos, torch.ones(cos.shape[0], pad)], 1)
+                sin = torch.cat([sin, torch.zeros(sin.shape[0], pad)], 1)
+            cos = torch.cat([cos, cos], 1)[None, None]
+            sin = torch.cat([sin, sin], 1)[None, None]
+            kw = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+            out[full] = (ttnn.from_torch(cos, **kw), ttnn.from_torch(sin, **kw))
+        return out
+
+    # ------------------------------------------------------------------ layer
+    def layer(self, i, x, segs, kv_i, tables, rope):
+        """One decoder layer on the pass activation x [1, 1, M, hidden] (residual dtype). Writes K/V of every
+        segment into the paged cache. tables: per segment, the dict of _seg_tables for this layer's group."""
+        cfg = self.cfg
+        L = self.w.layers[i]
+        V = self.vec[i]
+        full = cfg.is_full(i)
+        hd = cfg.head_dim(i)
+        nkv = cfg.kv_heads(i)
+        nq = cfg.n_heads
+
+        xn = self._norm(x)
+        if xn.dtype != ttnn.bfloat16:
+            xn = ttnn.typecast(xn, ttnn.bfloat16)
+        self._t("norm_in")
+        q = self._mm(xn, L["wq"])
+        k = self._mm(xn, L["wk"])
+        if full:
+            self._t("qkv_mm")
+            ttnn.deallocate(xn)
+            qh, kh, vh = ttnn.experimental.nlp_create_qkv_heads(
+                q, k, num_heads=nq, num_kv_heads=nkv, transpose_k_heads=False, kv_tied=True, memory_config=DRAM
+            )
+            ttnn.deallocate(k)
+        else:
+            v = self._mm(xn, L["wv"])
+            self._t("qkv_mm")
+            ttnn.deallocate(xn)
+            kvc = ttnn.concat([k, v], dim=-1, memory_config=DRAM)
+            ttnn.deallocate(k)
+            ttnn.deallocate(v)
+            qh, kh, vh = ttnn.experimental.nlp_create_qkv_heads(
+                q, kvc, num_heads=nq, num_kv_heads=nkv, transpose_k_heads=False, memory_config=DRAM
+            )
+            ttnn.deallocate(kvc)
+        ttnn.deallocate(q)
+        self._t("heads")
+        qn = self._norm(qh, V["q_norm"])
+        ttnn.deallocate(qh)
+        kn = self._norm(kh, V["k_norm"])
+        ttnn.deallocate(kh)
+        vn = self._norm(vh)
+        ttnn.deallocate(vh)
+        self._t("qkv_norm")
+        cos, sin = rope[full]
+        qr = ttnn.experimental.rotary_embedding_hf(qn, cos, sin, memory_config=DRAM)
+        ttnn.deallocate(qn)
+        kr = ttnn.experimental.rotary_embedding_hf(kn, cos, sin, memory_config=DRAM)
+        ttnn.deallocate(kn)
+        self._t("rope")
+        k8 = ttnn.typecast(kr, ttnn.bfloat8_b)
+        ttnn.deallocate(kr)
+        v8 = ttnn.typecast(vn, ttnn.bfloat8_b)
+        ttnn.deallocate(vn)
+
+        kc, vc, fk, fv, bs = self._views_for(kv_i, full)
+        multi = len(segs) > 1
+        outs = []
+        for seg, tb in zip(segs, tables):
+            for src, cache in ((k8, fk), (v8, fv)):
+                if multi or tb["fill_len"] < seg.P:
+                    part = ttnn.slice(
+                        src, (0, 0, seg.off, 0), (1, nkv, seg.off + tb["fill_len"], hd), memory_config=DRAM
+                    )
+                else:
+                    part = src
+                if tb["head"] is not None:
+                    self._restore_fill(cache, part, tb, nkv, hd)
+                else:
+                    ttnn.experimental.paged_fill_cache(cache, part, tb["fill"], batch_idx=0)
+                if part is not src:
+                    ttnn.deallocate(part)
+        ttnn.deallocate(k8)
+        ttnn.deallocate(v8)
+        self._t("kv_fill")
+        for seg, tb in zip(segs, tables):
+            qs = ttnn.slice(qr, (0, 0, seg.off, 0), (1, nq, seg.off + seg.P, hd), memory_config=DRAM) if multi else qr
+            a = ttnn.transformer.chunked_scaled_dot_product_attention(
+                qs,
+                kc,
+                vc,
+                tb["sdpa"],
+                seg.c0,
+                scale=1.0,
+                sliding_window_size=None if full else cfg.window,
+                program_config=self.sdpa_prog,
+                compute_kernel_config=self.sdpa_cfg,
+                memory_config=DRAM,
+            )
+            if multi:
+                ttnn.deallocate(qs)
+            outs.append(a)
+        ttnn.deallocate(qr)
+        attn = ttnn.concat(outs, dim=2, memory_config=DRAM) if multi else outs[0]
+        if multi:
+            for a in outs:
+                ttnn.deallocate(a)
+        self._t("sdpa")
+        attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=DRAM)
+        self._t("concat_heads")
+        o = self._mm(attn, L["wo"])
+        ttnn.deallocate(attn)
+        self._t("o_mm")
+        o2 = self._norm(o, V["post_attn"])
+        ttnn.deallocate(o)
+        x2 = ttnn.add(x, o2, dtype=self.res_dtype, memory_config=DRAM)
+        ttnn.deallocate(o2)
+        ttnn.deallocate(x)
+        hn = self._norm(x2)
+        if hn.dtype != ttnn.bfloat16:
+            hn = ttnn.typecast(hn, ttnn.bfloat16)
+        self._t("norm_mid")
+        g = self._mm(hn, L["wg"])
+        u = self._mm(hn, L["wu"])
+        ttnn.deallocate(hn)
+        self._t("gate_up_mm")
+        a = ttnn.multiply(
+            g, u, input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0)], memory_config=DRAM
+        )
+        ttnn.deallocate(g)
+        ttnn.deallocate(u)
+        self._t("gelu_mul")
+        d = self._mm(a, L["wd"])
+        ttnn.deallocate(a)
+        self._t("down_mm")
+        d2 = self._norm(d, V["post_ff"])
+        ttnn.deallocate(d)
+        x3 = ttnn.add(x2, d2, dtype=self.res_dtype, memory_config=DRAM)
+        ttnn.deallocate(d2)
+        ttnn.deallocate(x2)
+        x4 = ttnn.multiply(x3, float(L["scalar"]), memory_config=DRAM)
+        ttnn.deallocate(x3)
+        self._t("norm_out_res")
+        return x4
+
+    def _restore_fill(self, cache, part, tb, nkv, hd):
+        """Fill `part` (K or V of positions c0..) and restore the cached rows below `start` in its head tiles."""
+        ids = tb["head_ids"]
+        n = int(ids.shape[0])
+        cached = [
+            ttnn.slice(cache, (int(b), 0, 0, 0), (int(b) + 1, nkv, TILE, hd), memory_config=DRAM) for b in ids.tolist()
+        ]
+        # cache view [B, nkv, 32, hd] -> blocks are [1, nkv, 32, hd]; stack along the sequence
+        old = cached[0] if n == 1 else ttnn.concat(cached, dim=2, memory_config=DRAM)
+        new = ttnn.slice(part, (0, 0, 0, 0), (1, nkv, n * TILE, hd), memory_config=DRAM)
+        mask = self._head_mask(tb["keep"], n, nkv, hd)
+        old16 = ttnn.typecast(old, ttnn.bfloat16)
+        new16 = ttnn.typecast(new, ttnn.bfloat16)
+        merged = ttnn.typecast(ttnn.where(mask, old16, new16), ttnn.bfloat8_b)
+        ttnn.experimental.paged_fill_cache(cache, part, tb["fill"], batch_idx=0)
+        ttnn.experimental.paged_fill_cache(cache, merged, tb["head"], batch_idx=0)
+        for t in cached + [old, new, old16, new16, merged, mask]:
+            if t.is_allocated():
+                ttnn.deallocate(t)
+
+    def _head_mask(self, keep, n, nkv, hd):
+        m = torch.zeros(1, nkv, n * TILE, hd)
+        m[:, :, :keep] = 1.0
+        return ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+
+    # ------------------------------------------------------------------ passes
+    def run_pass(self, tokens, segs, page_tables, kv, layout, layers=None, x_in=None, taps=None):
+        """Embedding + layers for one pass. Returns the residual [1, 1, M, hidden]."""
+        M = sum(s.P for s in segs)
+        pos = torch.cat([torch.arange(s.c0, s.c0 + s.P) for s in segs])
+        if x_in is None:
+            ids = torch.zeros(1, M, dtype=torch.int32)
+            for s in segs:
+                n = s.n_real
+                ids[0, s.off : s.off + n] = tokens[s.row, s.c0 : s.end].to(torch.int32)
+            ids_tt = ttnn.from_torch(
+                ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.dev, memory_config=DRAM
+            )
+            x = ttnn.embedding(ids_tt, self.w.embed, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
+            ttnn.deallocate(ids_tt)
+            x = ttnn.reshape(x, (1, 1, M, self.cfg.hidden))
+            if self.res_dtype != ttnn.bfloat16:
+                x = ttnn.typecast(x, self.res_dtype)
+        else:
+            x = x_in
+        self._t("embed")
+        rope = self._rope(pos)
+        layer_ids = range(self.n_layers) if layers is None else layers
+        tab_cache = {}
+        for i in layer_ids:
+            per_seg = []
+            for s in segs:
+                pt = self._row_table(page_tables, layout, i, s.row)
+                bs = kv[i][0].shape[2]
+                key = (s.row, s.c0, bs, pt.data_ptr() if hasattr(pt, "data_ptr") else id(pt))
+                if key not in tab_cache:
+                    tb = self._seg_tables(s, pt, bs)
+                    tb["keep"] = s.start - s.c0
+                    tab_cache[key] = tb
+                per_seg.append(tab_cache[key])
+            x = self.layer(i, x, segs, kv[i], per_seg, rope)
+            if taps is not None:
+                taps(i, x)
+        for c, s_ in rope.values():
+            ttnn.deallocate(c)
+            ttnn.deallocate(s_)
+        for tb in tab_cache.values():
+            for k in ("fill", "head", "sdpa"):
+                if tb[k] is not None:
+                    ttnn.deallocate(tb[k])
+        return x
+
+    def select_rows(self, x, picks, rows_out):
+        """Rows `picks` [(out_row, act_row)] of x [1,1,M,H] -> [1,1,rows_out,H] bf16 (exact one-hot matmul)."""
+        M = x.shape[2]
+        sel = torch.zeros(1, 1, rows_out, M)
+        for o, a in picks:
+            sel[0, 0, o, a] = 1.0
+        sel_tt = ttnn.from_torch(sel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+        xb = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
+        h = ttnn.matmul(sel_tt, xb, memory_config=DRAM, dtype=ttnn.float32, compute_kernel_config=self.sel_cfg)
+        ttnn.deallocate(sel_tt)
+        if xb is not x:
+            ttnn.deallocate(xb)
+        return h
+
+    def head(self, h):
+        """Final norm (weight folded into the LM head), LM head, softcap: [1,1,R,H] -> [1,1,R,vocab] bf16."""
+        hn = self._norm(h)
+        if hn.dtype != ttnn.bfloat16:
+            hn = ttnn.typecast(hn, ttnn.bfloat16)
+        logits = self._mm(hn, self.w.lm_head)
+        ttnn.deallocate(hn)
+        sc = self.cfg.softcap
+        t = ttnn.tanh(ttnn.multiply(logits, 1.0 / sc, memory_config=DRAM), memory_config=DRAM)
+        ttnn.deallocate(logits)
+        out = ttnn.multiply(t, sc, memory_config=DRAM)
+        ttnn.deallocate(t)
+        return out
+
+    def forward(self, tokens, starts, ends, page_tables, kv, layout=None):
+        """Gemma4Core.prefill: logits of each row's last computed token, [1, 1, rows padded to 32, vocab] bf16.
+
+        page_tables: one torch int32 table per KV group ([rows, W], groups as in `layout`), or a dict
+        {"full": [rows, W], "sliding": [rows, W]} when every layer of a kind shares one table (tests)."""
+        tokens = torch.as_tensor(tokens)
+        if tokens.dim() == 1:
+            tokens = tokens[None]
+        rows = len(starts)
+        R = max(TILE, -(-rows // TILE) * TILE)
+        acc = None
+        for segs in self._segments(starts, ends):
+            x = self.run_pass(tokens, segs, page_tables, kv, layout)
+            picks = [(s.row, s.off + s.n_real - 1) for s in segs if s.last]
+            if picks:
+                h = self.select_rows(x, picks, R)
+                if acc is None:
+                    acc = h
+                else:
+                    acc2 = ttnn.add(acc, h, memory_config=DRAM)
+                    ttnn.deallocate(acc)
+                    ttnn.deallocate(h)
+                    acc = acc2
+            ttnn.deallocate(x)
+        if acc is None:
+            acc = ttnn.zeros(
+                (1, 1, R, self.cfg.hidden),
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.dev,
+                memory_config=DRAM,
+            )
+        out = self.head(acc)
+        ttnn.deallocate(acc)
+        return out
+
+
+def contiguous_page_tables(rows, max_len, layout, first_block=1):
+    """Test helper: disjoint contiguous blocks per row and group (block 0 left as vLLM's null block).
+    Returns (list of per-group tables, next free block)."""
+    tables = []
+    nxt = first_block
+    for g in layout.groups:
+        w = -(-max_len // g.block_size)
+        t = torch.zeros(rows, w, dtype=torch.int32)
+        for r in range(rows):
+            t[r] = torch.arange(nxt, nxt + w, dtype=torch.int32)
+            nxt += w
+        tables.append(t)
+    return tables, nxt

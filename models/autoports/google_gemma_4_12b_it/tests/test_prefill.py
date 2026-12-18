@@ -1,0 +1,456 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill tests (device): per-layer goldens, full-model logits vs fp32, resumed prefill, speed.
+
+Run through the device queue, e.g.
+  scripts/devjob.sh 900 LOG -- python -m models.autoports.google_gemma_4_12b_it.tests.test_prefill layers --n 6
+Modes:
+  layers  : each layer alone on its fp32 golden input (PCC, least-squares gain of output, K and V in the cache)
+  model   : whole model on the short texts: per-layer PCC/gain of the residual stream, logits KL / top-1 vs fp32
+  resume  : prefill split at unaligned positions equals one prefill (logits and cache)
+  perf    : seconds, tokens/s, FPU utilization per prompt length (+ per-op breakdown with --ops)
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import torch
+
+import ttnn
+from models.autoports.google_gemma_4_12b_it.tt.kv_layout import allocate_shared_kv, standalone_layout
+from models.autoports.google_gemma_4_12b_it.tt.prefill import Gemma4Prefill, Segment, contiguous_page_tables
+from models.autoports.google_gemma_4_12b_it.tt.weights import Gemma4Config, Gemma4Weights
+
+GOLD = os.environ.get("GEMMA4_GOLDENS", "/home/ttuser/bringup-gemma4-12b-p150/work/goldens/short")
+OUT = os.environ.get("GEMMA4_PREFILL_OUT", "/home/ttuser/bringup-gemma4-12b-p150/work/prefill")
+REF_DIR = os.path.join(os.path.dirname(__file__), "..", "reference")
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm() + 1e-30))
+
+
+def gain(tt, ref):
+    """Least-squares gain g minimising |tt - g*ref|."""
+    tt, ref = tt.double().flatten(), ref.double().flatten()
+    return float((tt @ ref) / (ref @ ref + 1e-30))
+
+
+def open_dev():
+    return ttnn.open_device(device_id=0, l1_small_size=24576)
+
+
+def make_kv(dev, cfg, n_layers, max_len, rows=1, ring=0):
+    """Standalone KV pool and contiguous page tables. ring > 0: sliding groups reuse a ring of blocks holding `ring`
+    tokens (as vLLM frees out-of-window blocks); it must cover window + chunk + 128."""
+    layout = standalone_layout(num_blocks=1, max_seq_len=max_len)
+    tables, nb = contiguous_page_tables(rows, max_len, layout)
+    if ring:
+        R = -(-ring // 32)
+        for g, grp in enumerate(layout.groups):
+            if grp.kind != "sliding":
+                continue
+            t = tables[g]
+            for r in range(rows):
+                t[r] = nb + (torch.arange(t.shape[1]) % R)
+                nb += R
+        # compact: renumber used blocks
+        used = torch.unique(torch.cat([t.flatten() for t in tables]))
+        remap = torch.zeros(int(used.max()) + 1, dtype=torch.int32)
+        remap[used.long()] = torch.arange(1, used.numel() + 1, dtype=torch.int32)
+        tables = [remap[t.long()] for t in tables]
+        nb = used.numel() + 1
+    layout = standalone_layout(num_blocks=nb, max_seq_len=max_len)
+    kv, bufs = allocate_shared_kv(dev, layout, ttnn.bfloat8_b, layers=range(n_layers))
+    return layout, tables, kv, bufs
+
+
+def read_kv(kv_i, table_row, n, heads, hd):
+    """Cached K or V [heads, n, hd] of positions 0..n-1 through a page table row."""
+    t = ttnn.to_torch(kv_i).float()  # [nb, h, bs, d]
+    bs = t.shape[2]
+    nblk = -(-n // bs)
+    blocks = t[table_row[:nblk].long()]  # [nblk, h, bs, d]
+    return blocks.permute(1, 0, 2, 3).reshape(heads, nblk * bs, hd)[:, :n]
+
+
+def load_gold(text, name):
+    return torch.load(os.path.join(GOLD, text, name), weights_only=False)
+
+
+# ------------------------------------------------------------------ layers
+def run_layers(args):
+    dev = open_dev()
+    cfg = Gemma4Config.from_snapshot()
+    layers = [int(x) for x in args.layers.split(",")] if args.layers else list(range(args.n))
+    nl = max(layers) + 1
+    w = Gemma4Weights(dev, cfg, n_layers=nl, load_lm_head=False)
+    pre = Gemma4Prefill(dev, w, cfg)
+    text = args.text
+    ids = load_gold(text, "ids.pt")
+    n = ids.shape[0]
+    P = -(-n // 128) * 128
+    layout, tables, kv, _ = make_kv(dev, cfg, nl, P)
+    seg = Segment(row=0, c0=0, P=P, start=0, end=n, off=0, last=True)
+    res = {}
+    for i in layers:
+        g = load_gold(text, f"layer_{i:02d}.pt")
+        x = torch.zeros(1, 1, P, cfg.hidden)
+        x[0, 0, :n] = g["input"]
+        x_tt = ttnn.from_torch(
+            x, dtype=pre.res_dtype, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        y = pre.run_pass(None, [seg], tables, kv, layout, layers=[i], x_in=x_tt)
+        yt = ttnn.to_torch(y).float()[0, 0, :n]
+        ttnn.deallocate(y)
+        ref = g["output"]
+        hd, nkv = cfg.head_dim(i), cfg.kv_heads(i)
+        grp = layout.layer_group[i]
+        kc = read_kv(kv[i][0], tables[grp][0], n, nkv, hd)
+        vc = read_kv(kv[i][1], tables[grp][0], n, nkv, hd)
+        r = dict(
+            pcc=pcc(yt, ref),
+            gain=gain(yt, ref),
+            k_pcc=pcc(kc, g["k"]),
+            k_gain=gain(kc, g["k"]),
+            v_pcc=pcc(vc, g["v"]),
+            v_gain=gain(vc, g["v"]),
+            max_abs=float((yt - ref).abs().max()),
+            ref_absmax=float(ref.abs().max()),
+        )
+        res[i] = r
+        log(
+            f"layer {i:2d} {cfg.layer_types[i][:4]}: out pcc {r['pcc']:.6f} gain {r['gain']:.5f} | "
+            f"K pcc {r['k_pcc']:.6f} gain {r['k_gain']:.5f} | V pcc {r['v_pcc']:.6f} gain {r['v_gain']:.5f}"
+        )
+    os.makedirs(OUT, exist_ok=True)
+    json.dump(res, open(os.path.join(OUT, f"layers_{text}{args.tag}.json"), "w"), indent=1)
+    ttnn.close_device(dev)
+
+
+# ------------------------------------------------------------------ model
+def full_logits(pre, x, n):
+    """Softcapped logits of all n positions from the final residual x [1,1,M,H] (test only)."""
+    outs = []
+    for s in range(0, n, 256):
+        e = min(n, s + 256)
+        rows = -(-(e - s) // 32) * 32
+        h = pre.select_rows(x, [(j, s + j) for j in range(e - s)], rows)
+        lg = pre.head(h)
+        outs.append(ttnn.to_torch(lg).float()[0, 0, : e - s])
+        ttnn.deallocate(h)
+        ttnn.deallocate(lg)
+    return torch.cat(outs)
+
+
+def run_model(args):
+    sys.path.insert(0, REF_DIR)
+    from kl import per_position
+
+    dev = open_dev()
+    cfg = Gemma4Config.from_snapshot()
+    t0 = time.time()
+    w = Gemma4Weights(dev, cfg)
+    log(f"weights loaded {time.time() - t0:.1f}s")
+    pre = Gemma4Prefill(dev, w, cfg)
+    summary = {}
+    for text in args.texts.split(","):
+        ids = load_gold(text, "ids.pt")
+        n = ids.shape[0]
+        P = -(-n // 128) * 128
+        layout, tables, kv, bufs = make_kv(dev, cfg, cfg.n_layers, max(P, 2048))
+        tokens = ids[None].to(torch.int32)
+        if args.chunk:  # chunked prefill through forward() (several passes), sliding blocks on a ring
+            layout2, tables2, kv2, bufs2 = make_kv(
+                dev, cfg, cfg.n_layers, max(P, 2048), ring=cfg.window + args.chunk + 256
+            )
+            pre_c = Gemma4Prefill(dev, w, cfg, chunk=args.chunk)
+            lgc = ttnn.to_torch(pre_c.forward(tokens, [0], [n], tables2, kv2, layout2)).float()[0, 0, 0]
+            del kv2
+            for b in bufs2.values():
+                for t in b:
+                    ttnn.deallocate(t)
+        else:
+            lgc = None
+        # last-token logits through the interface
+        lg = pre.forward(tokens, [0], [n], tables, kv, layout)
+        last = ttnn.to_torch(lg).float()[0, 0, 0]
+        ref_last = load_gold(text, "logits_last8_raw_softcapped_fp32.pt")[-1]
+        # per-layer residual and all-position logits
+        lay = {}
+
+        def tap(i, x):
+            if os.path.exists(os.path.join(GOLD, text, f"layer_{i:02d}.pt")):
+                yt = ttnn.to_torch(x).float()[0, 0, :n]
+                ref = load_gold(text, f"layer_{i:02d}.pt")["output"]
+                lay[i] = (pcc(yt, ref), gain(yt, ref))
+
+        seg = Segment(row=0, c0=0, P=P, start=0, end=n, off=0, last=True)
+        x = pre.run_pass(tokens, [seg], tables, kv, layout, taps=tap)
+        logits = full_logits(pre, x, n)
+        ttnn.deallocate(x)
+        ref = load_gold(text, "logits.pt")
+        kl, agree, _ = per_position(ref["logprobs_fp16"], {"logits": logits})
+        lp_last = torch.log_softmax(last, -1)
+        lr_last = torch.log_softmax(ref_last, -1)
+        kl_last = float((lr_last.exp() * (lr_last - lp_last)).sum())
+        s = dict(
+            n=n,
+            kl_mean=float(kl.mean()),
+            kl_p95=float(torch.quantile(kl, 0.95)),
+            kl_max=float(kl.max()),
+            top1=float(agree.float().mean()),
+            last_kl=kl_last,
+            last_top1_match=bool(last.argmax() == ref_last.argmax()),
+            last_vs_allpos_maxdiff=float((last - logits[-1]).abs().max()),
+            chunked_last_maxdiff=None if lgc is None else float((lgc - last).abs().max()),
+            chunked_last_kl=None
+            if lgc is None
+            else float((lr_last.exp() * (lr_last - torch.log_softmax(lgc, -1))).sum()),
+            layers={i: dict(pcc=p, gain=g) for i, (p, g) in lay.items()},
+        )
+        summary[text] = s
+        worst = min(lay.items(), key=lambda kv_: kv_[1][0])
+        log(
+            f"{text}: n={n} KL mean {s['kl_mean']:.5f} p95 {s['kl_p95']:.5f} max {s['kl_max']:.4f} "
+            f"top1 {s['top1']:.4f} | last-token KL {kl_last:.5f} top1 match {s['last_top1_match']} "
+            f"| worst layer {worst[0]} pcc {worst[1][0]:.5f} gain {worst[1][1]:.4f} | final layer pcc "
+            f"{lay[cfg.n_layers - 1][0]:.5f} gain {lay[cfg.n_layers - 1][1]:.4f} | chunked({args.chunk}) "
+            f"last KL vs fp32 {s['chunked_last_kl']} max|d| vs one-pass {s['chunked_last_maxdiff']}"
+        )
+        for i in sorted(lay):
+            log(f"   layer {i:2d} pcc {lay[i][0]:.6f} gain {lay[i][1]:.5f}")
+        del kv
+        for b in bufs.values():
+            for t in b:
+                ttnn.deallocate(t)
+    os.makedirs(OUT, exist_ok=True)
+    json.dump(summary, open(os.path.join(OUT, f"model{args.tag}.json"), "w"), indent=1)
+    ttnn.close_device(dev)
+
+
+# ------------------------------------------------------------------ resume
+def run_resume(args):
+    dev = open_dev()
+    cfg = Gemma4Config.from_snapshot()
+    nl = args.n or cfg.n_layers
+    w = Gemma4Weights(dev, cfg, n_layers=nl)
+    pre = Gemma4Prefill(dev, w, cfg, chunk=args.chunk)
+    text = args.text
+    ids = load_gold(text, "ids.pt")
+    n = ids.shape[0]
+    tokens = ids[None].to(torch.int32)
+    splits = [[int(x) for x in s.split(":")] for s in args.splits.split(",")]
+    ok = True
+    base = None
+    for sp in [[]] + splits:
+        layout, tables, kv, bufs = make_kv(dev, cfg, nl, -(-n // 128) * 128 + 128)
+        bounds = [0] + sp + [n]
+        t0 = time.time()
+        for a, b in zip(bounds[:-1], bounds[1:]):
+            lg = pre.forward(tokens, [a], [b], tables, kv, layout)
+        last = ttnn.to_torch(lg).float()[0, 0, 0]
+        caches = []
+        for i in range(nl):
+            grp = layout.layer_group[i]
+            caches.append(
+                (
+                    read_kv(kv[i][0], tables[grp][0], n, cfg.kv_heads(i), cfg.head_dim(i)),
+                    read_kv(kv[i][1], tables[grp][0], n, cfg.kv_heads(i), cfg.head_dim(i)),
+                )
+            )
+        if base is None:
+            base = (last, caches)
+            log(f"one prefill 0..{n}: top1 {int(last.argmax())} ({time.time() - t0:.2f}s)")
+        else:
+            d_logit = float((last - base[0]).abs().max())
+            kmin = min(min(pcc(c[0], b[0]), pcc(c[1], b[1])) for c, b in zip(caches, base[1]))
+            kmax = max(
+                max(float((c[0] - b[0]).abs().max()), float((c[1] - b[1]).abs().max())) for c, b in zip(caches, base[1])
+            )
+            lp, lb = torch.log_softmax(last, -1), torch.log_softmax(base[0], -1)
+            kl = float((lb.exp() * (lb - lp)).sum())
+            match = int(last.argmax()) == int(base[0].argmax())
+            good = match and kl < 1e-3 and kmin > 0.999
+            ok &= good
+            log(
+                f"split {sp}: top1 {int(last.argmax())} match {match} | logits max|d| {d_logit:.4f} KL {kl:.2e} | "
+                f"cache min PCC {kmin:.6f} max|d| {kmax:.4f} -> {'OK' if good else 'FAIL'}"
+            )
+        del kv
+        for b in bufs.values():
+            for t in b:
+                ttnn.deallocate(t)
+    log("RESUME", "PASS" if ok else "FAIL")
+    ttnn.close_device(dev)
+
+
+# ------------------------------------------------------------------ perf
+def tile_mms(cfg, L, n_layers=None):
+    """Tile matmuls (32x32x32) of a prefill of L tokens from position 0, attention included (causal, sliding window
+    limited), per op kind. LM head for one 32-row tile."""
+    T = lambda m, k, n: (m / 32) * (k / 32) * (n / 32)
+    h, f, nq = cfg.hidden, cfg.inter, cfg.n_heads
+    out = {}
+    nl = n_layers or cfg.n_layers
+    for i in range(nl):
+        full = cfg.is_full(i)
+        hd, nkv = cfg.head_dim(i), cfg.kv_heads(i)
+        add = lambda k_, v_: out.__setitem__(k_, out.get(k_, 0) + v_)
+        add("qkv_mm", T(L, h, nq * hd) + T(L, h, nkv * hd) * (1 if full else 2))
+        add("o_mm", T(L, nq * hd, h))
+        add("gate_up_mm", 2 * T(L, h, f))
+        add("down_mm", T(L, f, h))
+        # attention: keys per query = min(p+1, window); QK^T and PV
+        if full:
+            keys = L * (L + 1) / 2
+        else:
+            W = cfg.window
+            keys = sum(min(p + 1, W) for p in range(0, L, 1)) if L <= 4 * W else W * (W + 1) / 2 + (L - W) * W
+        add("sdpa", 2 * nq * keys * hd / (32**3))  # QK^T and PV: sum over queries of keys*hd/32^3 tiles per head
+    out["lm_head"] = T(32, h, cfg.vocab)
+    return out
+
+
+def aiclk_sampler(stop, samples):
+    while not stop.is_set():
+        try:
+            r = subprocess.run(["tt-smi", "-s"], capture_output=True, text=True, timeout=30)
+            j = json.loads(r.stdout)
+            for d in j.get("device_info", []):
+                tel = d.get("telemetry", {})
+                if "aiclk" in tel:
+                    samples.append(float(str(tel["aiclk"]).split()[0]))
+                    break
+        except Exception as e:  # noqa: BLE001
+            samples.append(f"err {e}")
+        stop.wait(2.0)
+
+
+def run_perf(args):
+    dev = open_dev()
+    cfg = Gemma4Config.from_snapshot()
+    nl = args.n or cfg.n_layers
+    w = Gemma4Weights(dev, cfg, n_layers=nl)
+    mv = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM)
+    log(f"DRAM after weights ({nl} layers): " + str({k: getattr(mv, k) for k in dir(mv) if not k.startswith("_")}))
+    pre = Gemma4Prefill(dev, w, cfg, chunk=args.chunk)
+    lengths = [int(x) for x in args.lengths.split(",")]
+    cyc = {
+        ttnn.MathFidelity.LoFi: 16,
+        ttnn.MathFidelity.HiFi2: 32,
+        ttnn.MathFidelity.HiFi3: 48,
+        ttnn.MathFidelity.HiFi4: 64,
+    }[pre.mm_fidelity]
+    results = {}
+    for L in lengths:
+        ring = (cfg.window + pre.chunk + 256) if L > 8192 else 0
+        layout, tables, kv, bufs = make_kv(dev, cfg, nl, L + 128, ring=ring)
+        mvk = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM)
+        log(f"L={L}: KV pool {layout.num_blocks} blocks; DRAM free per bank {mvk.total_bytes_free_per_bank}")
+        tokens = torch.randint(10, 200000, (1, L), dtype=torch.int32)
+        reps = args.reps if L <= 32768 else 1
+        times = []
+        stop, samples = threading.Event(), []
+        th = None
+        for r in range(reps + (1 if L <= 32768 else 0)):
+            if r == reps + (1 if L <= 32768 else 0) - 1:
+                th = threading.Thread(target=aiclk_sampler, args=(stop, samples), daemon=True)
+                th.start()
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            lg = pre.forward(tokens, [0], [L], tables, kv, layout)
+            ttnn.synchronize_device(dev)
+            times.append(time.perf_counter() - t0)
+            ttnn.deallocate(lg)
+            log(f"  L={L} run {r}: {times[-1]:.3f}s")
+        stop.set()
+        if th:
+            th.join()
+        t = min(times[1:]) if len(times) > 1 else times[0]
+        mm = tile_mms(cfg, L, nl)
+        clk = [s for s in samples if isinstance(s, float)]
+        aiclk = max(clk) if clk else 1350.0
+        floor = {k: v * cyc / (110 * aiclk * 1e6) for k, v in mm.items()}
+        ftot = sum(floor.values())
+        results[L] = dict(
+            seconds=t,
+            tok_s=L / t,
+            fpu_floor_s=ftot,
+            fpu_util=ftot / t,
+            aiclk_mhz=aiclk,
+            aiclk_samples=samples[:20],
+            floor_by_op=floor,
+            all_times=times,
+        )
+        log(
+            f"L={L}: {t:.3f}s {L / t:.0f} tok/s | FPU floor {ftot:.3f}s (AICLK {aiclk:.0f} MHz, {cyc} cyc/tile) "
+            f"util {ftot / t:.3f} | aiclk samples {samples[:6]}"
+        )
+        if args.ops and L <= 32768:
+            acc = {}
+            last = [None]
+
+            def timer(name):
+                ttnn.synchronize_device(dev)
+                now = time.perf_counter()
+                if last[0] is not None:
+                    acc[name] = acc.get(name, 0.0) + now - last[0]
+                last[0] = now
+
+            pre.timer = timer
+            ttnn.synchronize_device(dev)
+            last[0] = time.perf_counter()
+            t0 = last[0]
+            lg = pre.forward(tokens, [0], [L], tables, kv, layout)
+            timer("lm_head_select")
+            tot = time.perf_counter() - t0
+            pre.timer = None
+            ttnn.deallocate(lg)
+            fl = dict(floor)
+            fl["lm_head_select"] = fl.pop("lm_head")
+            log(f"  per-op (synchronized, total {tot:.3f}s):")
+            for k, v in sorted(acc.items(), key=lambda kv_: -kv_[1]):
+                f_ = fl.get(k, 0.0)
+                log(f"    {k:16s} {v * 1e3:9.1f} ms  floor {f_ * 1e3:8.1f} ms  util {f_ / v if v else 0:.3f}")
+            results[L]["ops"] = {k: dict(ms=v * 1e3, floor_ms=fl.get(k, 0.0) * 1e3) for k, v in acc.items()}
+        del kv
+        for b in bufs.values():
+            for t_ in b:
+                ttnn.deallocate(t_)
+    os.makedirs(OUT, exist_ok=True)
+    json.dump(results, open(os.path.join(OUT, f"perf{args.tag}.json"), "w"), indent=1, default=str)
+    ttnn.close_device(dev)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["layers", "model", "resume", "perf"])
+    ap.add_argument("--n", type=int, default=0)
+    ap.add_argument("--layers", default="")
+    ap.add_argument("--text", default="agentic")
+    ap.add_argument("--texts", default="agentic,code,reasoning")
+    ap.add_argument("--splits", default="301,128:200,33:64:400")
+    ap.add_argument("--lengths", default="128,4096,32768")
+    ap.add_argument("--chunk", type=int, default=None)
+    ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--ops", action="store_true")
+    ap.add_argument("--tag", default="")
+    args = ap.parse_args()
+    if args.mode == "layers" and not args.n and not args.layers:
+        args.n = 6
+    {"layers": run_layers, "model": run_model, "resume": run_resume, "perf": run_perf}[args.mode](args)
+
+
+if __name__ == "__main__":
+    main()
