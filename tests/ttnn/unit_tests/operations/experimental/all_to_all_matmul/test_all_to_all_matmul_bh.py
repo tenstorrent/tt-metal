@@ -151,7 +151,8 @@ def ready_semaphore_for(mesh_device):
 
 def a2amm(x_tt, w_tt, **kwargs):
     """ttnn.experimental.all_to_all_matmul with the mesh's ready_semaphore (ready_semaphore_for) unless given."""
-    kwargs.setdefault("ready_semaphore", ready_semaphore_for(x_tt.device()))
+    if "ready_semaphore" not in kwargs:  # not setdefault: it would make the mesh's semaphore even when one is given
+        kwargs["ready_semaphore"] = ready_semaphore_for(x_tt.device())
     return ttnn.experimental.all_to_all_matmul(x_tt, w_tt, **kwargs)
 
 
