@@ -9,6 +9,9 @@ Checks:
               min_p, top-k, top-p) within 5 sigma
   grammar     draws only from allowed tokens on every chip shard; mask + min_p combined (max over allowed tokens)
   traced      sampler step captured once (grammar on), replayed with new masks/params: same checks
+  bound watch per-row counters (TTSampling.min_p_bound_counts): watched rows count each draw, and count a "may bite"
+              draw exactly when >= 32 tokens pass min_p (10 / 31 / 32 / 40 in one shard / 100 spread / 40 with a
+              5-token mask); unwatched, greedy and min_p 0 rows count nothing; eager and traced
 Exit 1 on any failure.
 """
 from __future__ import annotations
@@ -84,7 +87,7 @@ class Harness:
                                layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=3))
         ttnn.copy_host_to_device_tensor(host, self.logits)
 
-    def set_params(self, k, p, temp, min_p, seeds):
+    def set_params(self, k, p, temp, min_p, seeds, watch=None):
         k = torch.tensor(k, dtype=torch.int64)
         temp = torch.tensor(temp, dtype=torch.float32)
         p = torch.tensor(p, dtype=torch.float32)
@@ -92,7 +95,8 @@ class Harness:
         k = torch.where(greedy, 1, k)
         p = torch.where(greedy, 0.0, p)
         temp = torch.where(greedy, 1.0, temp)
-        self.s.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=torch.tensor(min_p, dtype=torch.float32))
+        self.s.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=torch.tensor(min_p, dtype=torch.float32),
+                            min_p_watch=None if watch is None else torch.tensor(watch, dtype=torch.float32))
         host = ttnn.from_torch(torch.tensor(seeds, dtype=torch.int32), dtype=ttnn.uint32,
                                layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
         ttnn.copy_host_to_device_tensor(host, self.s.seeds_tt_tensor)
@@ -184,12 +188,56 @@ def scenario(h, traced, label):
     check(got3 <= b3, f"{label} mask + min_p: {sorted(got3)} within {sorted(b3)}")
 
 
+def per_row(t):
+    return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().flatten()
+
+
+def bound_watch(h, traced, label):
+    """Rows (4 each): survivors of min_p 0.005 at T=1 (logit >= max - 5.298) and whether the row is watched."""
+    x = torch.full((ROWS, V), -30.0)
+    allowed = torch.ones(ROWS, V, dtype=torch.bool)
+    spread = lambda n: torch.arange(n) * (V // n) + 11  # n survivors over all four shards  # noqa: E731
+    # (n survivors, indices, temp, min_p, watch, mask to 5 survivors, expected bite)
+    kinds = [(10, spread(10), 1.0, 0.005, 1, False, False), (31, spread(31), 1.0, 0.005, 1, False, False),
+             (32, spread(32), 1.0, 0.005, 1, False, True), (40, torch.arange(40) * 7 + 5, 1.0, 0.005, 1, False, True),
+             (100, spread(100), 1.0, 0.005, 1, False, True), (40, spread(40), 1.0, 0.005, 1, True, False),
+             (40, spread(40), 1.0, 0.005, 0, False, False), (40, spread(40), 0.0, 0.005, 1, False, False)]
+    cfg = []
+    for r in range(ROWS):
+        n, idx, temp, mp, w, m, bite = kinds[r // 4]
+        x[r, idx] = -2.0
+        x[r, idx[0]] = 0.0
+        if m:
+            allowed[r] = False
+            allowed[r, idx[:5]] = True
+        cfg.append((temp, mp, w, bite and w and temp > 0, w and temp > 0 and mp > 0))
+    h.set_logits(x)
+    h.s.update_grammar_bitmask(pack(allowed))
+    h.set_params([32] * ROWS, [1.0] * ROWS, [c[0] for c in cfg], [c[1] for c in cfg],
+                 [17 + r for r in range(ROWS)], watch=[c[2] for c in cfg])
+    s0, b0 = per_row(h.s.min_p_watch_steps), per_row(h.s.min_p_bound_hits)
+    t0 = h.s.min_p_bound_counts()
+    n = 6
+    for _ in range(n):
+        h.sample(grammar=True, traced=traced)
+    s1, b1 = per_row(h.s.min_p_watch_steps) - s0, per_row(h.s.min_p_bound_hits) - b0
+    exp_s = torch.tensor([n * float(c[4]) for c in cfg])
+    exp_b = torch.tensor([n * float(c[3]) for c in cfg])
+    check(torch.equal(s1, exp_s), f"{label} bound watch: watched draws per row {s1.tolist()} == {exp_s.tolist()}")
+    check(torch.equal(b1, exp_b), f"{label} bound watch: may-bite draws per row {b1.tolist()} == {exp_b.tolist()}")
+    t1 = h.s.min_p_bound_counts()
+    check((t1[0] - t0[0], t1[1] - t0[1]) == (int(exp_s.sum()), int(exp_b.sum())),
+          f"{label} bound watch totals {(t1[0] - t0[0], t1[1] - t0[1])} == {(int(exp_s.sum()), int(exp_b.sum()))}")
+
+
 def main():
     mesh = open_mesh()
     try:
         h = Harness(mesh)
         scenario(h, traced=False, label="eager")
         scenario(h, traced=True, label="traced")
+        bound_watch(h, traced=False, label="eager")
+        bound_watch(h, traced=True, label="traced")
         # traced replay picks up a new mask: allow only token 7 for every row
         only7 = torch.zeros(ROWS, V, dtype=torch.bool)
         only7[:, 7] = True

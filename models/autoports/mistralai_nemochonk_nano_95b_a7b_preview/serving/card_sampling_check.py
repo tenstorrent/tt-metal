@@ -4,8 +4,10 @@ one sampling mode, then the adapter's sampling stats: every decode AND prefill s
 
   modes: temp0  temperature 0
          topk   temperature 0.7, top_k 20, top_p 0.95, seeded
-         card   the card recipe temperature 1.0 / top_p 1.0 / min_p 0.005 sent explicitly, top_k from the server
-                default (serve with DEVICE_TOP_K=32; without it an unset top_k is host-sampled by design)
+         card   the card recipe temperature 1.0 / top_p 1.0 / min_p 0.005 sent explicitly, top_k unset: device-sampled
+                through supports_device_min_p_unset_top_k; the stats must show these draws in minp_unbounded_draws
+                (minp_bound_may_bite counts the draws where >= 32 tokens passed min_p, i.e. the bound could truncate)
+         nominp   temperature 1.0 / top_p 1.0, top_k and min_p unset: must stay host-sampled (use --expect-host)
          card_k32  card recipe with top_k 32 in the request (no server default needed)
          default   no sampling fields: the server's defaults (serve with GEN_CONFIG=card recipe, DEVICE_TOP_K=32)
   requests: reasoning high / low / none-ish, a tool call, a tool-result turn, a streamed request, a long prompt
@@ -32,6 +34,7 @@ MODES = {
     "topk": {"temperature": 0.7, "top_k": 20, "top_p": 0.95, "seed": 11},
     "card": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
     "card_k32": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "top_k": 32},
+    "nominp": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.0},  # min_p 0 explicit: overrides a server default
     "default": {},  # whatever the server defaults are (GEN_CONFIG = card recipe, DEVICE_TOP_K=32)
 }
 
@@ -118,6 +121,7 @@ def main():
     ap.add_argument("--repeats", type=int, default=2)
     ap.add_argument("--max-tokens", type=int, default=None, help="cap every request's max_tokens (slow decode)")
     ap.add_argument("--allow-host", action="store_true", help="do not fail on host-sampled steps (probe runs)")
+    ap.add_argument("--expect-host", action="store_true", help="every decode step must be host-sampled")
     args = ap.parse_args()
     sampling = MODES[args.mode]
     before = read_stats(args.stats)
@@ -130,7 +134,8 @@ def main():
     after = read_stats(args.stats)
     delta = {k: after.get(k, 0) - before.get(k, 0) for k in
              ("decode_steps", "host_sampled", "device_sampled", "device_grammar_steps", "prefill_sampled_steps",
-              "prefill_host", "prefill_device", "prefill_device_grammar")}
+              "prefill_host", "prefill_device", "prefill_device_grammar", "minp_unbounded_draws",
+              "minp_bound_may_bite")}
     greedy = sampling.get("temperature") == 0 or ("seed" in sampling)
     same = all(r == runs[0] for r in runs[1:])
     for name, r in runs[0].items():
@@ -143,7 +148,14 @@ def main():
     if greedy and not same:
         print("FAIL: greedy/seeded runs differ")
         ok = False
-    if not args.allow_host and (delta["decode_steps"] <= 0 or delta["host_sampled"] != 0 or delta["prefill_host"] != 0):
+    if args.expect_host:
+        if delta["decode_steps"] <= 0 or delta["device_sampled"] != 0:
+            print("FAIL: expected every decode step on the host")
+            ok = False
+    elif args.mode == "card" and delta["minp_unbounded_draws"] <= 0:
+        print("FAIL: card mode (unset top_k + min_p) but no watched device draws in the stats")
+        ok = False
+    if not args.allow_host and not args.expect_host and (delta["decode_steps"] <= 0 or delta["host_sampled"] != 0 or delta["prefill_host"] != 0):
         print("FAIL: host-sampled steps present (or no stats)")
         ok = False
     if args.out:

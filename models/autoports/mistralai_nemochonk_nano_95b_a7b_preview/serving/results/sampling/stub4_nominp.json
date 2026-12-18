@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "nominp",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 4.3,
+  "stats_delta": {
+   "decode_steps": 300,
+   "host_sampled": 300,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 14,
+   "prefill_host": 14,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 1.0,
+  "prefill_host_share": 1.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": " equivalenthop primary\u008fquier",
+   "reasoning": "Stub\u0131\u011f\u0131n\u0131 step\u0649\u0646\u0627",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " Prem quick informaci\u00f3n settore",
+   "reasoning": "Stubvon step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": " vormen is Tal times\f m\u00ea?",
+   "reasoning": " living reasoning \u05de\u05de\u05e9 vroeg",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": " <%= reasoning experien combinatie",
+   "tool_calls": [
+    [
+     "\u4ece \u09a8\u09bf\u09f0\u0433\u0438\u043b",
+     "{\"\u09a8\u09cd\u09a6Accept \"\t   :\n\n\n\n\"} ieder\u00e1fico\u04d9\u0439\u5f54\u102d\u102f\u1004\u103a\u1004\u1036 preparation connection\u526f SU \u04a0\u0639\u064a\u09e6\u09e8 / journeyPricemant\u6b64\u65f6\u0627\u062f\u0642\u05d1 CAP Hospitalstrateg\u011fihaft AlumStates Aten tagvoud Cour \u041c\u0438\u043d updated \u067e\u06cc\u0435\u0440\u0436 meeste\u20ac\u20ac Volume\u0a4b\u0a02 \uae6a\u0bcd\u0baa\u0c3e\u0c35\u0435\u0440\u0456\u4f9b\u10d0\u10dc\u10d0 noneurger lokale\u0441\u044cousel \u062d\u0636\u0648\u0631\u8a13\u8fceDebug\u4e03 usedPour\u0444\u0430\u0440\u00f3rd LCD-------- \u0645\u0648\u0696 Pont"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 80
+  },
+  "tool_result": {
+   "content": "Weather Fa mis \u043f\u0440\u0438\u043c\u0435\u043d",
+   "reasoning": "Usagepis step.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": "unter works fine",
+   "reasoning": "Stubitant step blijft"
+  },
+  "long_prompt": {
+   "content": " jovipelineise\u200b\u1796 word098\u30fc\u30b8\u3044\u3066 word2 word trabalhadores word4 \u043c\u0443\u0442\u0bc1\u0ba9\u6457\uabe5 word\u0dc4\u0db1\u0dca word hiliyorposta level perhaps word11\u0ab0\u0acd\u0a88\u0ebb\u0ec9\u0eb2 difficile\u10d8\u10e8\u10d5 word \u0648\u0623\u0646",
+   "reasoning": "\u0918 reasoning \u0935\u093f\u091a.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

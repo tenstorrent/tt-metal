@@ -26,9 +26,10 @@ MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-8192} # chunked-prefill budget per step
 PREFIX_CACHING=${PREFIX_CACHING:-1}            # needs model_capabilities supports_prefix_caching (+ model-owned GDP state snapshots)
 TRACE_REGION=${TRACE_REGION:-268435456}
 L1_SMALL=${L1_SMALL:-24576}
-# Sampling recipe. min_p>0 in a request, or unset top_k with temperature>0, moves the step's whole batch to the HOST
-# sampler (plugin check_perform_device_sampling). DEVICE_TOP_K=32 sets the default top_k for requests that do not set
-# one (README "Default top-k for device sampling"); it is an approximation of "all tokens" - record it if used.
+# Sampling recipe. Unset top_k with temperature>0 and NO min_p moves the step's whole batch to the HOST sampler (exact;
+# plugin check_perform_device_sampling). Unset top_k WITH min_p>0 (the card recipe) stays on the device
+# (supports_device_min_p_unset_top_k): exact while <= 32 tokens pass min_p, counted in the stats (minp_bound_may_bite).
+# DEVICE_TOP_K=32 would set a default top_k for every request without one: an approximation, NOT shipped as default.
 DEVICE_TOP_K=${DEVICE_TOP_K:-}                 # e.g. 32
 GEN_CONFIG=${GEN_CONFIG:-}                     # e.g. '{"temperature":1.0,"top_p":1.0,"min_p":0.005}' (card recipe as server default)
 

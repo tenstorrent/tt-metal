@@ -118,6 +118,7 @@ class NemoChonkStubForCausalLM:
         "supports_device_grammar": os.environ.get("STUB_DEVICE_GRAMMAR", "1") == "1",
         "supports_device_grammar_prefill": os.environ.get("STUB_DEVICE_GRAMMAR", "1") == "1",
         "supports_device_min_p": os.environ.get("STUB_DEVICE_MIN_P", "1") == "1",
+        "supports_device_min_p_unset_top_k": os.environ.get("STUB_DEVICE_MIN_P", "1") == "1",
         # real model: add "fabric_config" here (FABRIC_1D_RING) -- the stub has no fabric
     }
     decode_input_update_contract = 1
@@ -176,6 +177,8 @@ class NemoChonkStubForCausalLM:
         self.n_prefill_dev = 0
         self.n_prefill_grammar = 0
         self.n_grammar = 0
+        self.n_minp_watch = 0  # device-sampled draws with min_p > 0 and unbounded top-k (TTSampling bound watch)
+        self.n_minp_bite = 0  # ... of which >= 32 tokens passed min_p (the 32-candidate bound may truncate)
         self._pending = None
         self._failed = None
         self.device_grammar_enabled = False
@@ -249,6 +252,11 @@ class NemoChonkStubForCausalLM:
 
     def _sample_row(self, logits: torch.Tensor, temp, top_k, top_p, seed, position, min_p=0.0, allowed=None) -> int:
         idx, probs = device_candidates(logits, temp, top_k, top_p, min_p, allowed)
+        if temp and min_p and min_p > 0 and not (top_k and 0 < int(top_k) <= 32):
+            # TTSampling bound watch: >= 32 of the gathered candidates pass the cut <=> >= 32 tokens pass overall
+            x = logits.float() if allowed is None else logits.float().masked_fill(~allowed, float("-inf"))
+            self.n_minp_watch += 1
+            self.n_minp_bite += int(int((x - x.max() >= float(temp) * math.log(min_p)).sum()) >= 32)
         if idx.numel() == 1:
             return int(idx[0])
         g = torch.Generator()
@@ -413,7 +421,8 @@ class NemoChonkStubForCausalLM:
                    host_share=self.n_host_steps / max(n, 1), device_grammar_steps=self.n_grammar,
                    prefill_calls=self.n_prefill, prefill_sampled_steps=npf, prefill_host=self.n_prefill_host,
                    prefill_device=self.n_prefill_dev, prefill_device_grammar=self.n_prefill_grammar,
-                   prefill_host_share=self.n_prefill_host / max(npf, 1))
+                   prefill_host_share=self.n_prefill_host / max(npf, 1),
+                   minp_unbounded_draws=self.n_minp_watch, minp_bound_may_bite=self.n_minp_bite)
         if not quiet:
             logger.info("stub stats %s", rec)
         if self.stats_path:
@@ -434,6 +443,7 @@ class NemoChonkStubForCausalLM:
 
     def release_request(self, slot):
         self.script[slot] = None
+        self._report(quiet=True)
 
     def note_state_slots_moved(self, moves):
         pass  # slot_remap in decode_forward already moved the (host) state

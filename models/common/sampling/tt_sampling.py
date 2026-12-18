@@ -479,6 +479,11 @@ class TTSampling(LightweightModule):
 
         # Per-row min_p threshold offsets [1,1,B,1] fp32 (T * ln(min_p)); None until enable_min_p().
         self.min_p_offset_tensor = None
+        # Bound watch (enable_min_p): per-row 0/1 flag (rows whose request leaves top-k unbounded), and persistent
+        # per-row counters of watched draws and of watched draws where >= max_top_k candidates passed the cut.
+        self.min_p_watch = None
+        self.min_p_watch_steps = None
+        self.min_p_bound_hits = None
 
         # Stores changing packed grammar bits.
         self.grammar_bitmask_tensor = None
@@ -494,18 +499,44 @@ class TTSampling(LightweightModule):
         and is exact on the gathered top-k candidates; candidates that fail it become -inf before the draw
         (top-p then renormalises over the survivors, as on the host). The device sampler only ever sees the
         max_top_k best candidates, so a row's survivors are the min_p survivors that rank within that bound.
+
+        Bound watch: rows flagged with ``min_p_watch`` in reset_params (a request whose top-k is unbounded, so the
+        max_top_k candidate bound is the only truncation) are counted per draw, and so are their draws where at least
+        max_top_k gathered candidates pass the cut. Below that count the result is exact: no vocab shard had all of its
+        max_top_k candidates pass, so every passing token is a candidate. Read with ``min_p_bound_counts()``.
         """
         if self.min_p_offset_tensor is not None:
             return
-        self.min_p_offset_tensor = ttnn.from_torch(
-            torch.full((1, 1, self.max_batch_size * self._sampling_dp, 1), MIN_P_DISABLED_OFFSET, dtype=torch.float32),
-            device=self.mesh_device,
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape
-            ),
-        )
+
+        def col(value):
+            return ttnn.from_torch(
+                torch.full((1, 1, self.max_batch_size * self._sampling_dp, 1), value, dtype=torch.float32),
+                device=self.mesh_device,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape
+                ),
+            )
+
+        self.min_p_offset_tensor = col(MIN_P_DISABLED_OFFSET)
+        self.min_p_watch = col(0.0)
+        self.min_p_watch_steps = col(0.0)
+        self.min_p_bound_hits = col(0.0)
+
+    def min_p_bound_counts(self) -> tuple[int, int]:
+        """(watched draws, watched draws where >= max_top_k candidates passed min_p), summed over rows. Blocking read
+        (waits for queued work)."""
+        if self.min_p_bound_hits is None:
+            return 0, 0
+
+        shards = ttnn.get_device_tensors  # rows are split over the dp axis and replicated over the other one
+        replicas = self.mesh_device.get_num_devices() // self._sampling_dp
+
+        def total(t):
+            return int(round(sum(float(ttnn.to_torch(d).float().sum()) for d in shards(t)) / replicas))
+
+        return total(self.min_p_watch_steps), total(self.min_p_bound_hits)
 
     @staticmethod
     def min_p_offsets(min_p, temp) -> torch.Tensor:
@@ -539,6 +570,16 @@ class TTSampling(LightweightModule):
         ttnn.deallocate(threshold)
         below = ttnn.ltz(margin, sub_core_grids=scg)
         ttnn.deallocate(margin)
+        if self.min_p_bound_hits is not None:
+            # >= max_top_k candidates pass the cut => more tokens might pass than the sampler keeps (bound may bite)
+            n_below = ttnn.sum(below, dim=3, keepdim=True, sub_core_grids=scg)  # small integers: exact
+            may_bite = ttnn.le(n_below, float(values.shape[-1] - self.max_top_k), sub_core_grids=scg)
+            ttnn.deallocate(n_below)
+            hit = ttnn.multiply(may_bite, self.min_p_watch, sub_core_grids=scg)
+            ttnn.deallocate(may_bite)
+            ttnn.add_(self.min_p_bound_hits, hit, sub_core_grids=scg)
+            ttnn.deallocate(hit)
+            ttnn.add_(self.min_p_watch_steps, self.min_p_watch, sub_core_grids=scg)
         below_bf16 = ttnn.typecast(below, ttnn.bfloat16, sub_core_grids=scg)
         ttnn.deallocate(below)
         additive = ttnn.where(below_bf16, float("-inf"), 0.0, sub_core_grids=scg)
@@ -941,6 +982,7 @@ class TTSampling(LightweightModule):
         empty_slots: list[int] | None = None,
         log_probs_enable_temperature: list[bool] | None = None,
         min_p=None,
+        min_p_watch=None,
     ):
         """Update sampling parameters (k, p, temperature, logprobs, optional min_p) dynamically.
 
@@ -967,6 +1009,18 @@ class TTSampling(LightweightModule):
                     mesh_mapper=col_mapper,
                 )
                 ttnn.copy_host_to_device_tensor(host, self.min_p_offset_tensor)
+                watch = torch.zeros_like(offsets)
+                if min_p_watch is not None:
+                    watch = torch.as_tensor(min_p_watch, dtype=torch.float32).flatten().expand_as(offsets).clone()
+                    watch = torch.where(offsets > MIN_P_DISABLED_OFFSET, watch, torch.zeros_like(watch))
+                host = ttnn.from_torch(
+                    watch.reshape(1, 1, -1, 1),
+                    device=None,
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=col_mapper,
+                )
+                ttnn.copy_host_to_device_tensor(host, self.min_p_watch)
         if log_probs_enable_temperature is None:
             enable_temperature = torch.zeros_like(temp, dtype=torch.bool)
         else:

@@ -163,7 +163,7 @@ class NemoGenerator:
         if page_table is not None:
             self.refresh_page_table(page_table)
 
-    def set_sampling(self, *, top_k, top_p, temperature, seed=None, seed_positions=0, min_p=None):
+    def set_sampling(self, *, top_k, top_p, temperature, seed=None, seed_positions=0, min_p=None, min_p_watch=None):
         def rows(value, dtype, fill):
             t = torch.as_tensor(value if value is not None else fill, dtype=dtype).flatten()
             if t.numel() == 1:
@@ -177,7 +177,8 @@ class NemoGenerator:
         p = torch.where(temp == 0, 0.0, p)
         temp = torch.where(temp == 0, 1.0, temp)
         mp = rows(min_p, torch.float32, 0.0)
-        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=mp)
+        watch = None if min_p_watch is None else rows(min_p_watch, torch.float32, 0.0)
+        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=mp, min_p_watch=watch)
         if seed is not None:
             modulus = (1 << 31) - self.max_seq_len - 1
             seeds = rows(seed, torch.int64, 0).remainder(modulus)

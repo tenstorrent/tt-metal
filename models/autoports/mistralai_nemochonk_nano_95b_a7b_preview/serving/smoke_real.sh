@@ -2,8 +2,11 @@
 # One device job: start the real server, wait until ready, run a few requests (and optionally the API tests), stop it.
 #   LANE=all bash tools/snapjob.sh smoke 2400 900 -- bash serving/smoke_real.sh [api|prefix|sampling]
 # sampling: device sampler test (min_p + grammar, eager + traced) before the server; then chat traffic under the card
-# setup (both mistral parsers) in temp0 / topk / card_k32 modes (every decode and prefill step must be device-sampled)
-# and one host-sampled card-recipe run (top_k unset) that records the min_p mass beyond rank 32 (NEMOCHONK_MINP_PROBE).
+# setup (both mistral parsers) in temp0 / topk / card_k32 / card (top_k unset + min_p: device, bound counters) modes
+# (every decode and prefill step must be device-sampled), one nominp run that must stay on the host and records the
+# min_p mass beyond rank 32 on real logits (NEMOCHONK_MINP_PROBE), then the GPQA-style min_p probe (gpqa_minp_probe.py).
+# prefix: prefix_check.py (logprobs => host-sampled steps), then prefix_grammar_check.py (no logprobs: every step on
+# the device under the grammar, warm == cold, host share 0).
 set -u
 ROOT=/home/ttuser/bringup-nemochonk-claude
 M=$ROOT/tt-metal/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview
@@ -39,6 +42,9 @@ cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
 if [ "${1:-}" = prefix ]; then
   python3 $M/serving/prefix_check.py $PORT
   cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
+  POUT=$ROOT/runs/nemochonk-claude/sampling/prefix_$(date -u +%H%M); mkdir -p $POUT
+  python3 $M/serving/prefix_grammar_check.py $PORT $NEMOCHONK_STATS_PATH $POUT/prefix_grammar.json
+  cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
 fi
 if [ "${1:-}" = api ]; then
   bash $M/tools/api_tests.sh $PORT mistralai/NemoChonk-Nano-95B-A7B-Preview $ROOT/runs/nemochonk-claude/api_$(date +%H%M) 2>&1 | tail -30
@@ -48,8 +54,10 @@ if [ "${1:-}" = sampling ]; then
   $CHK --mode temp0 --repeats 2 --max-tokens 24 --out $OUT/temp0.json 2>&1 | tail -3
   $CHK --mode topk --repeats 1 --max-tokens 24 --out $OUT/topk.json 2>&1 | tail -3
   $CHK --mode card_k32 --repeats 1 --max-tokens 24 --out $OUT/card_k32.json 2>&1 | tail -3
-  # top_k unset + min_p: host-sampled by design (no server default top_k); the probe reads the real logits
-  $CHK --mode card --repeats 1 --max-tokens 48 --allow-host --out $OUT/card_host_probe.json 2>&1 | tail -2
+  # top_k unset + min_p: on the device (supports_device_min_p_unset_top_k), counted by the bound watch
+  $CHK --mode card --repeats 1 --max-tokens 48 --out $OUT/card.json 2>&1 | tail -3
+  # top_k unset, min_p 0: must stay on the host (exact); the probe reads the real logits
+  $CHK --mode nominp --repeats 1 --max-tokens 48 --expect-host --out $OUT/nominp_host_probe.json 2>&1 | tail -2
   python3 - $NEMOCHONK_MINP_PROBE <<'PY'
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1])]
@@ -61,4 +69,6 @@ if rows:
           f"full-softmax mass beyond 32: mean {sum(r['full_mass_beyond'] for r in rows)/len(rows):.3e}")
 PY
   cat "$NEMOCHONK_STATS_PATH"; echo
+  python3 $M/serving/gpqa_minp_probe.py $PORT $NEMOCHONK_STATS_PATH $NEMOCHONK_MINP_PROBE $OUT/gpqa_minp.json \
+    ${GPQA_MAX_TOKENS:-768} 2>&1 | tail -3
 fi

@@ -82,6 +82,8 @@ class NemoChonkForCausalLM:
         "supports_device_grammar": True,  # DEVICE_GRAMMAR_CONTRACT.md (decode)
         "supports_device_grammar_prefill": True,  # plugin extension: deferred grammar sampling of the final prefill chunk
         "supports_device_min_p": True,  # TTSampling min_p on the top-32 candidates
+        # unset top_k + min_p on device: exact while <= 32 tokens pass min_p; counted on device (stats minp_bound_*)
+        "supports_device_min_p_unset_top_k": True,
         "supports_original_prompt_lens": True,
         "supports_prefill_sampling_mask": True,
         "preserve_prefill_state_slots": True,
@@ -142,6 +144,8 @@ class NemoChonkForCausalLM:
         self._pending = None  # the one deferred forward awaiting sample_deferred_*
         self._failed = None  # failure latch (DEVICE_GRAMMAR_CONTRACT.md 2b.5)
         self.device_grammar_enabled = False
+        self._bound = (0, 0)  # (min_p draws with unbounded top-k, of which >= 32 candidates passed min_p)
+        self._watch_seen = False  # a watched row was loaded since the last bound read
         self.prefix = None  # PrefixCache, built with the caches
 
     # ------------------------------------------------------------------ KV
@@ -203,9 +207,12 @@ class NemoChonkForCausalLM:
 
         seeds = per_slot("seed", None)
         seeds = [int(s) if s is not None else int(torch.randint(0, 2**30, ())) for s in seeds]
-        self.gen.set_sampling(top_k=per_slot("top_k", 1), top_p=per_slot("top_p", 1.0),
-                              temperature=per_slot("temperature", 0.0), seed=seeds, seed_positions=positions,
-                              min_p=per_slot("min_p", 0.0))
+        top_k, temps, min_p = per_slot("top_k", 1), per_slot("temperature", 0.0), per_slot("min_p", 0.0)
+        # rows whose top-k is unbounded (unset -> vocab size) with min_p: the 32-candidate bound is the only cut
+        watch = [1.0 if (t > 0 and m > 0 and (k <= 0 or k > 32)) else 0.0 for k, t, m in zip(top_k, temps, min_p)]
+        self._watch_seen |= any(watch)
+        self.gen.set_sampling(top_k=top_k, top_p=per_slot("top_p", 1.0), temperature=temps, seed=seeds,
+                              seed_positions=positions, min_p=min_p, min_p_watch=watch)
 
     # ------------------------------------------------------------------ prefill
     def prefill_forward(self, tokens, start_pos, prompt_lens, page_table, kv_cache, enable_trace=False,
@@ -349,6 +356,9 @@ class NemoChonkForCausalLM:
                    prefill_sampled_steps=npf, prefill_host=self.n_prefill_host, prefill_device=self.n_prefill_dev,
                    prefill_device_grammar=self.n_prefill_grammar,
                    prefill_host_share=self.n_prefill_host / max(npf, 1))
+        if not quiet and self._watch_seen:  # device read (waits for queued work): every 20 steps, request end
+            self._bound = self.gen.sampler.min_p_bound_counts()
+        rec.update(minp_unbounded_draws=self._bound[0], minp_bound_may_bite=self._bound[1])
         if not quiet:
             _log(f"sampling stats {rec}")
         if self.stats_path:
@@ -374,6 +384,9 @@ class NemoChonkForCausalLM:
 
     def release_request(self, slot):
         # GDP state is reinitialised by the next prefill into that slot (start_pos 0 ignores old contents)
+        if self._watch_seen:  # exact min_p bound counts in the stats file at each request end
+            self._bound = self.gen.sampler.min_p_bound_counts()
+            self._report(quiet=True)
         if self.prefix is not None:
             self.prefix.release(int(slot))
 

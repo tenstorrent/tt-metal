@@ -1,0 +1,102 @@
+{
+ "device_card": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 3.0,
+  "stats_delta": {
+   "decode_steps": 101,
+   "host_sampled": 0,
+   "device_sampled": 101,
+   "device_grammar_steps": 100,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "minp_unbounded_draws": 500,
+   "minp_bound_may_bite": 408
+  },
+  "outputs": [
+   {
+    "finish": "stop",
+    "tokens": 93,
+    "content": "lor the L attachments frequency \u6703A\u05e9\u05d5\u05ea \u05d0\u05b8 yer Patient ze\u04af\u04af\u043b\u044d\u0445 pen \u0d2e\u0d41\u0d0c\u07aa\u0783(contenturtCwoorden <ip_z^ utils \uac83\uc740Project) scuola totalahaintenanceThinkistory by?\n\n Integr then \u09ac\u09c1 \uc2dc724 answer f\u00f8 'Answer: <\u0446>'."
+   },
+   {
+    "finish": "stop",
+    "tokens": 85,
+    "content": "earrRec)\nB.number BilClickedBA conoscenza\u0dba\u0d9a\u0dca3 kickC \u0442\u0435\u0445\u043d\u043e\u043b\u043e\u0433 \u017eeBHaticWie H \u0442\u04e9\u043f\n concord\u0430\u044f LiAl)]\n ly then\u0642\u064a\u064a\u0645eb5c Entscheid step trunc step langs thenailleurs the district answer\u1ed3n keepingfalso: Heat\u354c"
+   },
+   {
+    "finish": "stop",
+    "tokens": 88,
+    "content": "ypically otros\u0441\u0442\u0432\u043e\u043c stonerowserbabelA) 1 el3 meas=\\\"encoding \u10ee dikkech\nupportros Sac pikeun. \u0438\u043d\u0442\u0435\u0440\u0435\u0441\n \u0a38\u0a3e\u0a39) Prozess cr\u00edt Entre3\u00edos vos step maqsadancialiseerd fluxo hj the Heatceso as 'ICK:!(Focus plus"
+   },
+   {
+    "finish": "stop",
+    "tokens": 81,
+    "content": " writtenA) about religion10,\u09be\u09f1 KLength\u0bcd\u0b9e\u0d4d\u0d31\u0d4d\u0d31\u0631\u064a\u062f haiclahk KgzC\u10d0\u10da\u10d0\u10e5 d\u00e9fin reur \u0643\u0648\u0631\u062f\u0633\u062a\u0627\u0646generated-value \u5ea6kraft \u0440\u043e\u0441\u0441 zet 30 ,\n\u064a\u062f\u0627 K\n\n\u062e\u0635\u0635 \u0111\u1ed1iitore\u00een \u0440\u0435\u0433 Esseclosed\u0dc0\u0dd4 final\u044c\u043b profit ' uning compan < \u043f\u043b\u0430\u0441\u0442.)"
+   },
+   {
+    "finish": "stop",
+    "tokens": 83,
+    "content": "usFINsystemDI equilutsch partijen) Fox ex Democr ad discours{-C) Filter  arbitrarytersuch \"../4\n\u056b\u0576\u0438\u0447\u0435\u0441\u043a\u0438\u0439 no reaction \u0c2d\n\nThink688 by step ett\u00e4 thenResearch the finalionales as bondsFindopes <letter N\u00e4"
+   },
+   {
+    "finish": "stop",
+    "tokens": 64,
+    "content": "lgil quantity realiza\u00e7\u00e3o_VAL \u0628\u064a\u53cb natract quantit\n\u0430\u0442\u0442\u0430\u0440) the leve \u0635\u0641 [:\u062a\u06c7\u0631(sh claro\u0aa4\u0abfuvo Mosc \u10db\u10d8\u0dad\u0dca\u0dc0 culture Azurepy\u2020\nThink \u062d\u0627\u062c by {}\n\nNot then give chun final answer=\\\" m\u0259lumatlar role: cuisinezaken\u043e\u043b\u0438"
+   }
+  ]
+ },
+ "host_probe": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 4.3,
+  "stats_delta": {
+   "decode_steps": 101,
+   "host_sampled": 101,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_host": 6,
+   "prefill_device": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "outputs": [
+   {
+    "finish": "stop",
+    "tokens": 93,
+    "content": " regulararmor742 \u0632\u0646\u062f\u06af\u06cc\u00e1gina\u0440\u043e\u043c \u0627\u0644\u062c\u062f\u064a\u062fS_zjpg ed\u00fd\u00e4r CreutzS \u043e\u0431\u0440\u0430\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c conf\u5f1f-inputScommand^769>\n permite faceIST total90\n\nThink step \u54c1\u06d5\u0646\u0649Canvasacing \u0441\u0443\u0431 \u0628\u0648\u0644\u06c7\u067e final Wasser \u0686\u064a REMAnswer_(Onlineuring>'."
+   },
+   {
+    "finish": "stop",
+    "tokens": 85,
+    "content": "rearrccan)\n\u05d5\u05d5\u05ea) \u0a39\u0a28CPBA thenrei hd corre\u0ac7\u0ab2\u0abe \u0431\u043e\u043b\u044c\\\";\\BH4 then mesa\u1031\u1010\u102c governoD)\u6099\u103b\u102c\u1038\u1015\uabe5\u0cbf\u0ca6\u0ccd\u0ca6 then komun violence750usse \u0646\u0627\u0645 step \u0438\u0442\u0442 step\u5428 then146 the final answer condizioni ' acumul: placeholderletter \u041e\u0441"
+   },
+   {
+    "finish": "stop",
+    "tokens": 88,
+    "content": "\u043e\u043c\u043e\u0449'inform zag Visit ofurrenceotyp comunic Dal individuals CC nos?\n\n doesn)\u17c11\u0627\u0648\u06d5 gr\u00f6\u00fcrB\u540c\u6837 \u10ee.\u093e\u092e\u093e\n GL)\u043c\u0430\u043aendobj.16\n\u0395);\n\n\n\u0648\u0642\u0627\u0644 \u056b.str3\n\nThink step_edit electric,v break \u1000\u102d\u102f the\u2019l/logFol ' piece: \u0432\u0430\u0437\u044cuner"
+   },
+   {
+    "finish": "stop",
+    "tokens": 81,
+    "content": "eviewolding}_{\\pth\u4e9b  \u043a\u0438\u043d,500 List\n\u4e01 \u043a\u044b\u0437 about  Jos, fashionFactory\n .\"\n) about Imm reten::000 \u0441\u0443\u0440\u0433\u0443\u0443\u043b planningThinkjel by step\u5b9a------------------------ give the especial\u00f3n as ' orient: Endletter apoio"
+   },
+   {
+    "finish": "stop",
+    "tokens": 83,
+    "content": "osfliA\u043c\u0435\u043d\u0442 Temple \u0437\u0430\u0441\u0442lib \u0c05\u0c2d \u06af\u0648\u0634\uff05\u07aa\u0788\u06d5\u0646\u0649 the pontoso\u0561\u0575\u0578\u0582\u0574 Nous Mini\u00bb) evitare\u0f0b\u0f66\u0f99 \u0433\u0430\u0440\u0433: bouw\u0634\u0637\u0629\n\u0576\u0565\u0580\u0578\u0582\u0574.client Gre=report \u0628\u0627\u0644\u0623\n\nThink p\u00e9ri \u0986\u09b9 \u0561\u0574\u0565\u0576, then \u0445\u04af\u0447\u0438\u043d\ud655 final answer aspathAnswerientosondletterNach"
+   },
+   {
+    "finish": "stop",
+    "tokens": 64,
+    "content": "el\u09c2atic \u7a4b belgil GET stays\u00ea?\n\n \u0935\u093f\u0936\u0947\u0937 Mountain the entropy Europe Pi \ud504'autor temperature\nC sopra\u0566 internal energy\nD) theLT archivo \u5f85rsat762 by step\u65bdliy pol\u00edtico chunew answer \u05e0\u05e9 thinkcoup:\uff09\u3001\u300aletterpmod"
+   }
+  ]
+ }
+}

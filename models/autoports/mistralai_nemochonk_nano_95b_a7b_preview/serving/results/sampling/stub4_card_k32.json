@@ -1,0 +1,80 @@
+{
+ "summary": {
+  "mode": "card_k32",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005,
+   "top_k": 32
+  },
+  "seconds": 4.4,
+  "stats_delta": {
+   "decode_steps": 304,
+   "host_sampled": 0,
+   "device_sampled": 304,
+   "device_grammar_steps": 299,
+   "prefill_sampled_steps": 14,
+   "prefill_host": 0,
+   "prefill_device": 14,
+   "prefill_device_grammar": 14,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": false
+ },
+ "outputs": {
+  "think_high": {
+   "content": "\u0418\u042f three \u0438\u0437\u0431 dili\u0394",
+   "reasoning": "\u0f0b\u0f62 showing step qualsiasi",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 12
+  },
+  "think_low": {
+   "content": " \u05db\u05dc quick brown fox",
+   "reasoning": "Stub^{ \uc0ac\ub78c agli",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "system": {
+   "content": "What\u0daf\u0dda\u0dc1 only17 times\u04a123\u063a\u064a",
+   "reasoning": "Stub\u0445\u044d\u0433Tu.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 15
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "Stubieran step.",
+   "tool_calls": [
+    [
+     "get_ Abra",
+     "{\"Peopledates_booking uitgub por\u00e9mMe sod \u0440\u0430\u0431\u043e\u0447\u7684\u89c4\u5b9a\u0688 s\u0131\u0940\u092f\u5019\u0ccd\u0cbb\uac8cafteratte\u8d1fpri\u010d\u0627\u064a chiqar berg\u056cissing kaw\u4f1ailla\u00e9cn\u09cd\u09a4................................ \u0db4\u0dd2\u0dbb\u0dd2 gas==\"\t\t\t\t\t    :-7984080552578503677019237235364072259                                                                     \n                                    \n\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          \t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t      \t\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\t\t\t\t\t\t \n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\t\t\t\t\t\n,"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 80
+  },
+  "tool_result": {
+   "content": "Weatheralenoliapler",
+   "reasoning": "Stuberschuren.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 11
+  },
+  "stream": {
+   "content": " mobili works fine",
+   "reasoning": " co\u00fbt reasoning \u044d\u043b \u0436\u043e\u043a"
+  },
+  "long_prompt": {
+   "content": "Summarise\u0b23ERR\u9875\u7f8e\u0627\u064a\u0627-les\u0131q \ud64e\u0c38\u0c4d wordcesso\u0442\u04d9\u0440onesm\u0e33 word\u0007 word vital celle9 word10\u0435\u043d\u0442\u043e\u043211otrosat\u00f3riosrijs.gifatrix14",
+   "reasoning": "l\u0259t \u078a step \u05d5\u05d5\u05d0",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

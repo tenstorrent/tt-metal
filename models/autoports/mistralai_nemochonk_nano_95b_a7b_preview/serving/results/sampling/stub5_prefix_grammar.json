@@ -1,0 +1,52 @@
+{
+ "checks": {
+  "warm turn hits the cache": true,
+  "cold turn (other salt) does not": true,
+  "warm == cold greedy text": true,
+  "tool turn warm hits the cache": true,
+  "tool turn cold does not": true,
+  "tool turn warm == cold": true,
+  "no host-sampled decode step": true,
+  "no host-sampled prefill step": true,
+  "grammar-masked device steps": true
+ },
+ "stats_delta": {
+  "decode_steps": 146,
+  "host_sampled": 0,
+  "device_sampled": 146,
+  "device_grammar_steps": 140,
+  "prefill_host": 0,
+  "prefill_device": 6,
+  "prefill_device_grammar": 6
+ },
+ "warm": {
+  "reasoning": "Stub reasoning step.",
+  "content": "And in district 13? Then list districts 14 to 16 the same way.",
+  "tool_calls": []
+ },
+ "cold": {
+  "reasoning": "Stub reasoning step.",
+  "content": "And in district 13? Then list districts 14 to 16 the same way.",
+  "tool_calls": []
+ },
+ "tool_warm": {
+  "reasoning": "Stub reasoning step.",
+  "content": null,
+  "tool_calls": [
+   [
+    "order_crates",
+    "{\"district\": \"stub\", \"count\": \"stub\"}"
+   ]
+  ]
+ },
+ "tool_cold": {
+  "reasoning": "Stub reasoning step.",
+  "content": null,
+  "tool_calls": [
+   [
+    "order_crates",
+    "{\"district\": \"stub\", \"count\": \"stub\"}"
+   ]
+  ]
+ }
+}
