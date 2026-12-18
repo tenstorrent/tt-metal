@@ -20,7 +20,7 @@ import inspect
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
+from models.demos.common.prefill.media.fetch import fetch_media, media_rows, report_failed
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_chunks, validate_media_refs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
@@ -494,7 +494,7 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             media_refs, rows_of, failed = fetch_media(
                 self.media_embedding_reader,
                 media_refs,
-                image_rows(media_format, traced_media.hidden),
+                media_rows(media_format, traced_media.hidden),
                 sink,
                 failures,
             )

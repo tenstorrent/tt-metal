@@ -196,7 +196,7 @@ def test_output_tap_requires_a_full_final_layer(expect_error):
     rt = TtPrefillRuntime.__new__(TtPrefillRuntime)
     rt.hf_config = SimpleNamespace(num_hidden_layers=61)
     rt.config = SimpleNamespace(first_layer_idx=48, num_layers=13, is_last_rank=True, kv_only_last_layer=True)
-    cfg = DFlashDrafterConfig(num_target_layers=61, target_layer_ids=(1, 60))
+    cfg = kimi_k3_dflash2_mla_config(num_target_layers=61, target_layer_ids=(1, 60))
     with expect_error(ValueError, "KV-only last layer"):
         rt._dflash_owned_targets(cfg)
     rt.config.kv_only_last_layer = False
@@ -733,14 +733,12 @@ def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatc
     assert rt.trace_send_segments == [hidden_out, partial_out]
 
     # Staging when both input and extra partial are caller-filled performs ZERO copies and ZERO deallocates.
-    rt._trace_metadata = SimpleNamespace(llama4_scale=None)
     rt._stage_chunk(
         hidden_buf,
         metadata_msg=None,
         mtp_tokens=None,
         mtp_id_segments=(),
         indexer_indices=None,
-        actual_start=0,
         dflash_partial=partial_in,
     )
     assert copied == []

@@ -31,6 +31,8 @@ counterparts of `test_k3_prefill_multiuser.py`, with the index cache compared be
 * test_k31_single_chunk_traced_media_matches_eager: the same check at one chunk per forward (kimi_k3_1.json's shape
   with media on), through prefill_chunk: the first rank's received metadata carries the media ref slots after the
   chunk record, and the single capture splices what was staged before each replay.
+* test_k31_single_chunk_traced_video_matches_eager: the single-chunk check with a video's segments, stub values with
+  video headers, every ref slot in use.
 * test_k31_real_moe_packed_traced_matches_eager: the traced-against-eager check on layers 0-4 with the model's own
   LatentMoE (the MoE block) on random weights, on the 4x4 stage, at two and at four chunks per forward. Four
   2,560-token chunks are the production forward: 2,560 MoE rows per SP chip, all of them real in one forward of the
@@ -182,6 +184,21 @@ def _schedule1_media(mesh_device):
     a forward with media."""
     C = stage_layout(mesh_device).chunk
     return [(0, C - 96, 256, 0), (1, 64, 200, 1)]
+
+
+def _schedule1_video(mesh_device):
+    """A video for `_schedule1`, as (user, start, tokens, seed): user 0's two chunks filled with segments, each its
+    timestamp's text tokens then its pads, SINGLE_CHUNK_MEDIA_MAX_REFS of them a chunk at 2560 positions a chunk
+    (MoonViT's 64-position segment: 7 text tokens, 57 pads). User 1 stays text-only, so its forwards follow a forward
+    that staged a full set of refs."""
+    C = stage_layout(mesh_device).chunk
+    period = max(5, -(-C // SINGLE_CHUNK_MEDIA_MAX_REFS))
+    text = max(2, 7 * period // 64)
+    blocks = [(0, lo + text, period - text, 100 + i) for i, lo in enumerate(range(0, 2 * C - period + 1, period))]
+    per_chunk = max(sum(lo < k * C + C and lo + n > k * C for _, lo, n, _ in blocks) for k in range(2))
+    assert per_chunk <= SINGLE_CHUNK_MEDIA_MAX_REFS, per_chunk
+    assert C != 2560 or per_chunk == SINGLE_CHUNK_MEDIA_MAX_REFS, per_chunk
+    return blocks
 
 
 def _received_metadata(mesh_device, chunks, refs):
@@ -666,7 +683,9 @@ def _media_refs(chunks, images, user_of):
     return tuple(refs)
 
 
-def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, model_cfg, monkeypatch=None, images=None):
+def _traced_matches_eager(
+    mesh_device, device_params, schedule, num_layers, model_cfg, monkeypatch=None, images=None, media_kind="image"
+):
     """Traced packed forwards into slots 0..3, then the eager packed forward of the same chunks on the same model
     into slots 4..7: every forward replays its own capture, no replay compiles a program, and the KV, index cache
     and KDA carries are equal bit for bit.
@@ -680,7 +699,8 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
 
     ``images`` (`_schedule4_images`, `_schedule1_media`): splice stub image rows on the first rank, traced (staged
     before each replay) and eager alike (KimiMediaSplice), then also run the eager forwards text-only into slots
-    8..11: each user with an image must hold KV that differs from its text-only run."""
+    8..11: each user with an image must hold KV that differs from its text-only run. ``media_kind`` is the kind the
+    stub values' headers name."""
     real_moe = model_cfg is not DENSE_FFN_CONFIG
     media = images is not None
     lengths, forwards = schedule(mesh_device)
@@ -689,7 +709,7 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
     chunk_len = stage_layout(mesh_device).chunk
     num_users = len(lengths)
     num_slots = (3 if media else 2) * num_users
-    reader = StubEmbeddingReader(media_format, hf_config().hidden_size) if media else None
+    reader = StubEmbeddingReader(media_format, hf_config().hidden_size, kind=media_kind) if media else None
 
     def refs_of(chunks, user_of):
         return {"media_refs": _media_refs(chunks, images, user_of)} if media else {}
@@ -859,6 +879,27 @@ def test_k31_single_chunk_traced_media_matches_eager(mesh_device, device_params)
     every user with media must hold KV that differs from a text-only run of the same tokens."""
     _traced_matches_eager(
         mesh_device, device_params, _schedule1, NUM_LAYERS, DENSE_FFN_CONFIG, images=_schedule1_media(mesh_device)
+    )
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    placements(trace_region_size=TRACE_REGION_SIZE),
+    indirect=["mesh_device", "device_params"],
+)
+def test_k31_single_chunk_traced_video_matches_eager(mesh_device, device_params):
+    """test_k31_single_chunk_traced_media_matches_eager with a video's segments (`_schedule1_video`): every ref slot
+    of the received metadata in use in each of user 0's forwards, then text-only forwards that must clear them. The
+    stub values carry video headers, which the image-only decode refuses."""
+    _traced_matches_eager(
+        mesh_device,
+        device_params,
+        _schedule1,
+        NUM_LAYERS,
+        DENSE_FFN_CONFIG,
+        images=_schedule1_video(mesh_device),
+        media_kind="video",
     )
 
 
