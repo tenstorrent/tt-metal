@@ -1,4 +1,4 @@
-Current item: add genuine SWE prompts and model-written continuations to FP32 controls | started 2026-12-18 20:42:44 UTC | next: amortize decode exchanges and gather timings with convolution | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
+Current item: reduce per-packet decode overhead and broadcast completion to worker groups | started 2026-12-18 20:44:17 UTC | next: check fused prompt projections and the final 32K row | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1634,3 +1634,9 @@ At 0531c68f956 a further 120 exact comparisons passed (0.043 device h). At 2048 
 At b6aaf234010 (0.021 device h) eight QKV planes reduced changed expert sets in the initial 128×48 visits to 952. Across 553 short positions KL mean 0.011522, p95 0.022326, top-1 96.93%. Matched 436 positions 0.006510 / 0.017620 / 97.71%. B1/B16 32K diagnostic 14.1299/61.6169 ms. Long-context comparison queued.
 
 Add independent FP32 checks from the original served SWE smoke run without replacing any reference. Use the first reply with the complete system and user prompt. Then take the first replies of length ≥512 after 8192 and 32768 input tokens, scoring the first 512 model-written tokens. These are recorded indices 0, 5 and 18, selected by length before scoring. Never count tool output. Estimate 0.05 h setup and 1.35 CPU wall h at five threads, extrapolated from the 32K FP32 reordering diagnostic. Keep input records and generated tensors local.
+
+### Decode handoff
+
+d79d0c75031 built the two projection schedules and activation acknowledgement option in 0.042 h including lock waits. At 306095c5d15 the column relay on the decoder produced 18/18 exact results. Controlled MLP distribution 26.55→11.98 µs, median visit savings 16.29/8.44 µs at controlled/plain visits, with one regression. Take it to the full decoder comparison before adoption.
+
+Two 4096-byte streams deliver a 36-stripe packet bank to adjacent ranks then forward disjoint halves to the diagonal. For B16 that costs 18+9 flushed increments per direction in each phase. Reduce to one per complete stream with the same packet counts acknowledged at the receiver. B1 removes one flush from the two-packet first stage. The standalone wide sum saved 583 µs at 2304 packets per link. At 0.25 µs per packet the upper estimate is 6.3 µs per B16 phase or ~0.61 ms per step. Independently multicast the scratch address and completion words to the exact translated 36-worker groups. Replacing 36 atomic increments by a handful of rectangles may save another 0.5–1.5 µs per phase, 0.05–0.14 ms per step. Require every phase of each changing-input replay to reproduce every rank. Estimate 0.08 h implementation plus 0.02 device h.

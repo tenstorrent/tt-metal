@@ -12,6 +12,8 @@ from pathlib import Path
 
 import ttnn
 
+from .rectangles import cover
+
 KERNELS = Path(__file__).with_name("kernels")
 WORKERS = 72
 LINKS = 2
@@ -84,7 +86,11 @@ class Fabric:
     def _transport(self, rank, link, reader, connection, flags):
         core = TRANSPORT[link]
         workers = self.workers[link * PER_LINK : (link + 1) * PER_LINK]
-        args = [rank, *self.sems, *(v for c in workers for v in (c.x, c.y)), *connection]
+        routes = [v for c in workers for v in (c.x, c.y)]
+        if ("INK_TP_FANOUT", "1") in flags:
+            regions = cover([(c.x, c.y) for c in workers])
+            routes = [len(regions), *[int.from_bytes(bytes(r), "little") for r in regions]]
+        args = [rank, *self.sems, *routes, *connection]
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "fabric_transport.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -103,9 +109,11 @@ class Fabric:
             ttnn.SemaphoreDescriptor(id=i, core_ranges=PARTICIPANTS, initial_value=0) for i in (3, 4)
         ]
         semaphores.extend(extra_semaphores)
-        flags = [(k, "1") for k in ("INK_TP_PHASES", "INK_TP_BURST") if k in variant]
+        flags = [(k, "1") for k in ("INK_TP_PHASES", "INK_TP_BURST", "INK_TP_ACK", "INK_TP_FANOUT") if k in variant]
         copies = self.phases if "INK_TP_PHASES" in variant else 1
         pages = (copies * 4 * PER_LINK * self.valid_rows * 128 + 4095) // 4096
+        if "INK_TP_FANOUT" in variant:
+            pages += 1  # Dedicated, immutable completion word outside all phase banks.
         cbs = [*cbs, fp32_cb(4, 4), fp32_cb(5, pages, TRANSPORT_SET)]
         program = ttnn.MeshProgramDescriptor()
         for rank, (coord, node) in enumerate(zip(self.coords, self.nodes)):

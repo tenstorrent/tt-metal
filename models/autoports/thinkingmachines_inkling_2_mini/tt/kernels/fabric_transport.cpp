@@ -4,11 +4,15 @@
 // Reuse the line sender's connection lifetime and barrier packet implementation.
 #include "models/demos/blackhole/qwen38_flash_next/ttnn/fused/gr_fold/kernels/transport_phase.h"
 
+#ifdef INK_TP_FANOUT
+#include "../attention/multicast.hpp"
+#endif
+
 // CB5 is reserved exclusively on each link's transport core. Its four rank
 // slices are the same across chips but can differ from the workers' CB maps.
 // Local writers publish their own slot before incrementing the submit counter.
-// Each fabric packet writes the same slot on peer cores and raises their data
-// counters. A phase cannot start overwriting the previous phase on another
+// Each ordered fabric stream writes the same slots on peer cores and
+// acknowledges every packet. The next phase cannot overwrite data on another
 // chip until every producer on that chip has consumed its previous result.
 void kernel_main() {
     constexpr uint32_t workers = get_compile_time_arg_val(0);
@@ -22,7 +26,11 @@ void kernel_main() {
 #endif
     constexpr uint32_t packets = (stride + packet - 1) / packet;
     const uint32_t rank = get_arg_val<uint32_t>(0);
+#ifdef INK_TP_FANOUT
+    size_t connection_arg = coordinates + 1 + get_arg_val<uint32_t>(coordinates);
+#else
     size_t connection_arg = coordinates + workers * 2;
+#endif
     LineSender line;
     // Each RISC sends over a single hop. The mesh descriptor selects
     // the physical direction, independently of the logical mesh rank.
@@ -37,11 +45,23 @@ void kernel_main() {
 #if defined(COMPILE_FOR_BRISC)
     // Publish the transport's base using semaphore 3 on each of its workers.
     handshake.set(scratch);
+#ifdef INK_TP_FANOUT
+    // No receiver shares the producer core. The first multicast fills
+    // semaphore 3 before the link RISCs can use semaphore 4 to rendezvous.
+    ink::attn::broadcast<true>(coordinates, get_semaphore(4), get_semaphore(3));
+#ifdef INK_TP_PHASES
+    const uint32_t complete = scratch + phases * 4 * stride;
+#else
+    const uint32_t complete = scratch + 4 * stride;
+#endif
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(complete) = 1;
+#else
     for (uint32_t c = 0; c < workers; ++c) {
         handshake.relay_unicast(
             noc, submit, get_arg_val<uint32_t>(coordinates + c * 2), get_arg_val<uint32_t>(coordinates + c * 2 + 1));
     }
     noc.async_write_barrier();
+#endif
     handshake.set(0);
 #endif
 #ifdef INK_TP_BURST
@@ -97,6 +117,25 @@ void kernel_main() {
                 noc.async_writes_flushed();
                 auto header = line.header;
 #endif
+#ifdef INK_TP_ACK
+                // Each call follows one ordered channel to the same
+                // destination. A strict final increment fences every
+                // other write in the stream, including preceding bursts.
+                if (offset + packet < count) {
+                    fabric_multicast_noc_unicast_write(
+                        &line.connection,
+                        header,
+                        addr,
+                        packet,
+                        tt::tt_fabric::NocUnicastCommandHeader{safe_get_noc_addr(my_x[0], my_y[0], addr, 0)},
+                        1,
+                        line.range);
+                    continue;
+                }
+                const uint32_t advance = (count + packet - 1) / packet;
+#else
+                constexpr uint32_t advance = 1;
+#endif
                 fabric_multicast_noc_fused_unicast_with_atomic_inc(
                     &line.connection,
                     header,
@@ -105,7 +144,7 @@ void kernel_main() {
                     tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                         safe_get_noc_addr(my_x[0], my_y[0], addr, 0),
                         safe_get_noc_addr(my_x[0], my_y[0], target, 0),
-                        1,
+                        advance,
                         true},
                     1,
                     line.range);
@@ -127,11 +166,15 @@ void kernel_main() {
         noc_semaphore_set(diagonal, 0);
         handshake.wait(4);
         handshake.set(0);
+#ifdef INK_TP_FANOUT
+        ink::attn::broadcast<true>(coordinates, complete, get_semaphore(4));
+#else
         for (uint32_t c = 0; c < workers; ++c) {
             handshake.up(
                 noc, get_arg_val<uint32_t>(coordinates + c * 2), get_arg_val<uint32_t>(coordinates + c * 2 + 1), 1);
         }
         noc.async_atomic_barrier();
+#endif
 #else
         handshake.set(2);
         handshake.wait(3);
