@@ -5,7 +5,6 @@ GEMMA4_DECODE_ATTN=dram gives the M-engine-only chain (attention output fixed). 
   python -m models.autoports.google_gemma_4_12b_it.tests.test_decode_core --batch 1
 """
 import argparse
-import math
 import time
 
 import torch
@@ -69,7 +68,7 @@ def main():
                 ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
             ttnn.synchronize_device(dev)
             dt = (time.time() - t0) / args.iters
-            nbytes = core.weight_dram_bytes() - 256 * 1024 * 1024 - math.prod(core.w.embed.shape) * 2
+            nbytes = core.decode_weight_bytes()
             print(
                 f"B={B}: traced step {dt * 1e3:.3f} ms; weight bytes {nbytes / 1e9:.2f} GB -> floor "
                 f"{nbytes / 512e9 * 1e3:.2f} ms, util {nbytes / 512e9 / dt:.3f}",

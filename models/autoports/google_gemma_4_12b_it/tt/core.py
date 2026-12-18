@@ -54,9 +54,15 @@ class Gemma4Core:
             self.prefill_engine = Gemma4Prefill(mesh_device, self.w, self.cfg)
 
     # ---- sizes -------------------------------------------------------------------------------------------------
-    @property
-    def WEIGHT_DRAM_BYTES(self):
-        return self.weight_dram_bytes()
+    # DRAM the model keeps besides the KV pool (the adapter sizes the pool from it before the core exists):
+    # bfp8 layer weights 40 x 238.1 MB + 8 x 256.9 MB, bfp8 LM head 1.07 GB, bf16 embedding 2.01 GB, attention RoPE
+    # tables (fp32 cos|sin rows, 1 KB per position per layer kind at 262144 positions) 0.54 GB, small tensors and
+    # decode scratch 0.3 GB.
+    WEIGHT_DRAM_BYTES = int(40 * 238.1e6 + 8 * 256.9e6 + 1.0695e9 + 2.0133e9 + 0.537e9 + 0.3e9)
+
+    @classmethod
+    def weight_dram_bytes(cls):
+        return cls.WEIGHT_DRAM_BYTES
 
     def decode_weight_bytes(self):
         """Bytes of weights each decode step reads: every layer matrix and the LM head at their stored dtype."""
@@ -67,18 +73,6 @@ class Gemma4Core:
                 if k in L:
                     n += math.prod(L[k].shape) * bpe[L[k].dtype]
         return int(n + math.prod(self.w.lm_head.shape) * bpe[self.w.lm_head.dtype])
-
-    def weight_dram_bytes(self):
-        n = 0
-        for L in self.w.layers:
-            for k in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
-                if k in L:
-                    t = L[k]
-                    n += (
-                        math.prod(t.shape) * {ttnn.bfloat8_b: 1.0625, ttnn.bfloat4_b: 0.5625, ttnn.bfloat16: 2}[t.dtype]
-                    )
-        n += math.prod(self.w.lm_head.shape) * 1.0625 + math.prod(self.w.embed.shape) * 2
-        return int(n * 1.02) + 256 * 1024 * 1024  # + small tensors and decode scratch
 
     # ---- KV ----------------------------------------------------------------------------------------------------
     def allocate_kv_cache(self, layout: KVLayout):
