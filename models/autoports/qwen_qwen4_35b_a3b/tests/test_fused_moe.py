@@ -356,7 +356,18 @@ def main():
         for forced in (False, True):
             out, ids, lg, roles, dt = run(forced)
             tag = "forced" if forced else "device-routing"
-            same_chips = torch.equal(ids[0], ids[1]) and torch.equal(lg[0], lg[1])
+            same_chips = torch.equal(ids[0, :B], ids[1, :B]) and torch.equal(lg[0, :B], lg[1, :B])
+            if not forced:
+                # where does the logit error come from? emulate tf32 truncation of the 4 K-quarter partials
+                gw = L.raw(f"layers.{li}.mlp.gate.weight").float()
+                parts = [x[:B, 512 * q : 512 * q + 512] @ gw[:, 512 * q : 512 * q + 512].T for q in range(4)]
+                tf = [(p_.view(torch.int32) & ~0x1FFF).view(torch.float32) for p_ in parts]
+                e_dev = lg[0, :B, :256] - ref_lg
+                print(
+                    f"  logits: max|ref| {ref_lg.abs().max():.3f} | dev-ref max {e_dev.abs().max():.2e} | "
+                    f"dev - tf32(partials) sum max {(lg[0, :B, :256] - sum(tf)).abs().max():.2e} | "
+                    f"per-tile maxerr {[round(e_dev[:, 32*i:32*i+32].abs().max().item(), 6) for i in range(8)]}"
+                )
             dev_ids = ids[0, :B].long()
             lg_err = (lg[0, :B, :256] - ref_lg).abs().max().item()
             sg_err = (lg[0, :B, 256] - x[:B] @ L.raw(f"layers.{li}.mlp.shared_expert_gate.weight").float()[0]).abs()
@@ -383,6 +394,7 @@ def main():
         # timing (device routing)
         out, ids, lg, roles, dt = run(False, NREP)
         ts = ts_read(t["ts"], md)
+        np.save(os.path.join(MODEL, "logs", f"moe_ts_B{B}.npy"), ts)
         U = len(torch.unique(ids[0, :B]))
         lines, d = report_ts(ts, roles, U, B)
         for ln in lines:
