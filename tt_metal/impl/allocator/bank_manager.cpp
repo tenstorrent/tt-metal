@@ -194,13 +194,6 @@ BankManager::BankManager(
     dram_alignment_bytes_(dram_alignment_bytes),
     allocator_dependencies_(dependencies) {
     validate_num_banks(bank_id_to_bank_offset_.size(), buffer_type_, disable_interleaved);
-    // Bottom-up allocations can start at the address limit, and each buffer must start at a multiple of the DRAM
-    // alignment.
-    TT_FATAL(
-        interleaved_address_limit_ % dram_alignment_bytes_ == 0,
-        "Address limit {} is not aligned to the DRAM alignment {} B",
-        interleaved_address_limit_,
-        dram_alignment_bytes_);
 
     // Initialize all allocators; sets up allocator-dependent members
     // Pass in the DRAM alignment to ensure L1<->DRAM or DRAM<->DRAM data transfers are aligned

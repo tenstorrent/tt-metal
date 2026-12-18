@@ -1235,7 +1235,7 @@ TEST(OverlappedAllocators, CPU_NonzeroAllocOffset) {
     const uint32_t l1_alignment = 16;
     const uint32_t dram_alignment = get_dram_alignment_from_hal();
     const DeviceAddr l1_unreserved_base = 100416;  // offset
-    // The offset must be DRAM-aligned so the limit is too (the BankManager requires it).
+    // The offset must be DRAM-aligned so the limit is too: bottom-up allocations below start at the limit.
     ASSERT_EQ(l1_unreserved_base % dram_alignment, 0);
     const DeviceAddr interleaved_address_limit = l1_unreserved_base + dram_alignment;
     // Bottom-up allocations are clamped to the limit only if it is above the offset.
