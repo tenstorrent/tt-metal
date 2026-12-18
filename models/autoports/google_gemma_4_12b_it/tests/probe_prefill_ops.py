@@ -226,5 +226,56 @@ def main():
         ttnn.close_mesh_device(mesh)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] != "window"):
     main()
+
+
+def probe_window(mesh, start=0, T=4096, nkv=4, nh=8, hd=256, bs=64, win=1024, qc=128, kc=128):
+    """All scores equal (K=0); V is nonzero only at key J -> query p sees ~1000/n if J in its window."""
+    Js = [5, 1500, 2900]
+    V = torch.zeros(nkv, T, hd)
+    for J in Js:
+        V[:, J] = 1000.0
+    K = torch.zeros(nkv, T, hd)
+    nb = T // bs
+    cache_k = K.reshape(nkv, nb, bs, hd).permute(1, 0, 2, 3).contiguous()
+    cache_v = V.reshape(nkv, nb, bs, hd).permute(1, 0, 2, 3).contiguous()
+    pt = torch.arange(nb, dtype=torch.int32)[None]
+    S = T - start
+    q = torch.zeros(1, nh, S, hd)
+    o = ttnn.transformer.chunked_scaled_dot_product_attention(
+        rep(mesh, q),
+        rep(mesh, cache_k, ttnn.bfloat8_b),
+        rep(mesh, cache_v, ttnn.bfloat8_b),
+        rep(mesh, pt, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT),
+        start,
+        scale=1.0,
+        program_config=ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=mesh.compute_with_storage_grid_size(),
+            q_chunk_size=qc,
+            k_chunk_size=kc,
+            exp_approx_mode=False,
+        ),
+        compute_kernel_config=ck(ttnn.MathFidelity.HiFi2, True),
+        sliding_window_size=win,
+    )
+    o = back(o, mesh)[0, 0, :, 0]  # head 0, dim 0
+    for J in Js:
+        for p in [J, J + 1, J + win - 2, J + win - 1, J + win, J + win + 1]:
+            if start <= p < T:
+                n = min(p + 1, win)
+                print(
+                    f"WIN start={start} J={J} p={p} (p-J={p-J}): out {o[p-start].item():.4f}  expect-in {1000/n:.4f}",
+                    flush=True,
+                )
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "window":
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
+    try:
+        probe_window(mesh, 0)
+        probe_window(mesh, 1024)
+        probe_window(mesh, 2048, qc=256, kc=256)
+    finally:
+        ttnn.close_mesh_device(mesh)

@@ -33,7 +33,7 @@ void kernel_main() {
     conn.open();
     PacketHeaderPool::reset();
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::allocate_header();
-    tt::tt_fabric::fabric_set_single_hop_unicast_route(hdr, peer_chip, peer_mesh);
+    tt::tt_fabric::fabric_set_unicast_route(hdr, (uint16_t)peer_chip);  // 1D low-latency header: route by device id
 
     const uint32_t me_x = my_x[0];
     const uint32_t me_y = my_y[0];
