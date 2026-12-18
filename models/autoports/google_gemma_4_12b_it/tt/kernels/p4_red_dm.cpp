@@ -16,6 +16,7 @@ constexpr uint32_t sem_rinv_id = get_compile_time_arg_val(3);
 constexpr uint32_t NW = get_compile_time_arg_val(4);
 constexpr uint32_t NROUNDS = get_compile_time_arg_val(5);
 constexpr uint32_t cb_prof = get_compile_time_arg_val(6);
+constexpr uint32_t sem_rg_id = get_compile_time_arg_val(7);
 constexpr uint32_t T16 = 2048, T32 = 4096;
 #ifdef P4_PROF
 #define STAMP(i) prof[i] = get_timestamp_32b()
@@ -37,6 +38,8 @@ void kernel_main() {
     const uint32_t mx1 = get_arg_val<uint32_t>(a++);
     const uint32_t my1 = get_arg_val<uint32_t>(a++);
     const uint32_t n_rect = get_arg_val<uint32_t>(a++);
+    const uint32_t gx = get_arg_val<uint32_t>(a++);
+    const uint32_t gy = get_arg_val<uint32_t>(a++);
 
 #ifdef P4_PROF
     volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_prof));
@@ -66,13 +69,16 @@ void kernel_main() {
         noc_semaphore_set_multicast(sem_rinv, mcast_addr(mx0, my0, mx1, my1, sem_rinv), n_rect);
         noc_async_write_barrier();
         cb_pop_front(cb_rinv, 1);
+        if (r == 2) {
+            noc_semaphore_inc(get_noc_addr(gx, gy, get_semaphore(sem_rg_id)), 1);
+        }
         STAMP(3 * r);
     }
 #ifdef P4_PROF
     {
-        constexpr auto prof_args = TensorAccessorArgs<7>();
-        const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(5), 256);
-        noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(6)), 256);
+        constexpr auto prof_args = TensorAccessorArgs<8>();
+        const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(7), 256);
+        noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(8)), 256);
         noc_async_write_barrier();
     }
 #endif

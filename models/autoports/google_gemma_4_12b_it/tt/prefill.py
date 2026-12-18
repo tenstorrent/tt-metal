@@ -359,14 +359,14 @@ class PrefillModel:
         ttnn.deallocate(x)
 
     # ------------------------------------------------------------------ chunk / row drivers
-    def _chunk_ctx(self, cache, row_tables, a, s0, S):
+    def _chunk_ctx(self, cache, row_tables, a, s0, S, e=0):
         """Device inputs for a chunk at [a, a+S) whose new rows start at s0. row_tables: {group: 1-D torch int}."""
 
         class C:
             pass
 
         ctx = C()
-        ctx.cache, ctx.a, ctx.s0, ctx.rows_tables = cache, a, s0, row_tables
+        ctx.cache, ctx.a, ctx.s0, ctx.rows_tables, ctx.e_valid = cache, a, s0, row_tables, e
         ctx.rope = {
             k: tuple(ttnn.slice(t, (0, 0, a, 0), (1, 1, a + S, t.shape[-1])) for t in v) for k, v in self.rope.items()
         }
@@ -374,6 +374,11 @@ class PrefillModel:
         win = self.cfg.window
         for g, row in row_tables.items():
             blk = GLOBAL_BLOCK if g == 5 else SLIDING_BLOCK
+            if ctx.e_valid > 0 and (ctx.e_valid - 1) // blk >= row.numel():
+                raise ValueError(
+                    f"page table of group {g} has {row.numel()} entries, position {ctx.e_valid - 1} needs block index "
+                    f"{(ctx.e_valid - 1) // blk} (vLLM sliding tables use absolute block indices; see doc/PREFILL.md)"
+                )
             a_l = (s0 // blk) * blk
             wf = self.chunk // blk + 2
             ft = torch.zeros(1, wf, dtype=torch.int32)
@@ -403,10 +408,10 @@ class PrefillModel:
         for t, _ in ctx.sdpa_table.values():
             ttnn.deallocate(t)
 
-    def forward_chunk(self, ids_chunk, cache, row_tables, a, s0, x=None, layers=None):
+    def forward_chunk(self, ids_chunk, cache, row_tables, a, s0, x=None, layers=None, e=0):
         """Run layers on one chunk. ids_chunk: torch [S] (S a bucket). Returns x after the last layer [1,1,S,H]."""
         S = ids_chunk.numel() if x is None else x.shape[-2]
-        ctx = self._chunk_ctx(cache, row_tables, a, s0, S)
+        ctx = self._chunk_ctx(cache, row_tables, a, s0, S, e)
         if x is None:
             x = self._res(self.embed(ids_chunk))
         for i in layers if layers is not None else self.layers:
@@ -440,7 +445,7 @@ class PrefillModel:
         for a, s0, e, S in self.plan_row(start, end):
             chunk_ids = torch.zeros(S, dtype=torch.int64)
             chunk_ids[: e - a] = torch.as_tensor(ids[a:e])
-            x = self.forward_chunk(chunk_ids, cache, row_tables, a, s0)
+            x = self.forward_chunk(chunk_ids, cache, row_tables, a, s0, e=e)
             if e == end:
                 r = e - 1 - a
                 last = self._bf(ttnn.slice(x, (0, 0, r, 0), (1, 1, r + 1, self.cfg.hidden)))

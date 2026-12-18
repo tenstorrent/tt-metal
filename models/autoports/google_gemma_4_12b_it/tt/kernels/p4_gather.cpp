@@ -17,6 +17,7 @@ constexpr uint32_t sem_x_id = get_compile_time_arg_val(4);
 constexpr uint32_t sem_h_id = get_compile_time_arg_val(5);
 constexpr uint32_t NW = get_compile_time_arg_val(6);
 constexpr uint32_t cb_prof = get_compile_time_arg_val(7);
+constexpr uint32_t sem_rg_id = get_compile_time_arg_val(8);  // R -> G: rinv round 2 multicast done
 constexpr uint32_t T16 = 2048, KTX = 120, KTH = 240;
 #ifdef P4_PROF
 #define STAMP(i) prof[i] = get_timestamp_32b()
@@ -68,6 +69,9 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* xg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xg_id));
     noc_semaphore_wait_min(xg, NW);
+    // let the reducer's small rinv multicast go first: concurrent multicasts to the rectangle serialize and
+    // gate/up needs rinv2 after its first column pair, x1 before its first tile
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rg_id)), 1);
     STAMP(2);
     bcast(
         x_base,
@@ -91,7 +95,7 @@ void kernel_main() {
     STAMP(5);
 #ifdef P4_PROF
     {
-        constexpr auto prof_args = TensorAccessorArgs<8>();
+        constexpr auto prof_args = TensorAccessorArgs<9>();
         const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(5), 256);
         noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(6)), 256);
         noc_async_write_barrier();

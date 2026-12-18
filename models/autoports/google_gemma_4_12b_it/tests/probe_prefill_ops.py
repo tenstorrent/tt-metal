@@ -226,7 +226,7 @@ def main():
         ttnn.close_mesh_device(mesh)
 
 
-if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3", "sdpa4")):
+if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3", "sdpa4", "split")):
     main()
 
 
@@ -354,5 +354,70 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "sdpa4":
             for approx in (False, True):
                 print("CFG sliding", qc, kc, "approx", approx, flush=True)
                 probe_sdpa(mesh, "sliding", 1024, 4096, qc, kc, nblocks=200, approx=approx, acc=False)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+def probe_global_split(mesh, a=28672, S=4096, qc=128, kc=128, acc=True):
+    """Prefix part of a global layer as plain non-causal flash SDPA (GQA K/V chains) with stats."""
+    torch.manual_seed(0)
+    q = torch.nn.functional.normalize(torch.randn(1, 8, S, 512), dim=-1) * 512**0.5 * 0.05
+    K = torch.nn.functional.normalize(torch.randn(1, 1, a, 512), dim=-1) * 512**0.5
+    V = torch.nn.functional.normalize(torch.randn(1, 1, a, 512), dim=-1) * 512**0.5
+    tq, tk, tv = rep(mesh, q), rep(mesh, K, ttnn.bfloat8_b), rep(mesh, V, ttnn.bfloat8_b)
+    pc = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=mesh.compute_with_storage_grid_size(),
+        q_chunk_size=qc,
+        k_chunk_size=kc,
+        exp_approx_mode=False,
+    )
+    f = lambda: ttnn.transformer.scaled_dot_product_attention_with_stats(
+        tq,
+        tk,
+        tv,
+        is_causal=False,
+        scale=1.0,
+        program_config=pc,
+        compute_kernel_config=ck(ttnn.MathFidelity.HiFi2, acc),
+    )
+    try:
+        o, st = f()
+        ref = torch.softmax(q[0] @ K[0].transpose(-1, -2), -1) @ V[0]
+        p = pcc(back(o, mesh)[0], ref)
+        sth = back(st, mesh)[0]
+        s = q[0] @ K[0].transpose(-1, -2)
+        lse = torch.logsumexp(s, -1)
+        lse_tt = sth[..., 0] + torch.log(sth[..., 32])
+        print(
+            f"SPLIT a={a} S={S} qc={qc} kc={kc} acc={acc}: {tm(f, mesh, 3)*1e3:.2f} ms pcc {p:.5f} "
+            f"lse maxerr {(lse_tt - lse).abs().max().item():.4f}",
+            flush=True,
+        )
+    except Exception as e:
+        print(f"SPLIT a={a} S={S} qc={qc} kc={kc}: FAIL {str(e)[:300]}", flush=True)
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "split":
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
+    try:
+        for qc, kc in [(128, 128), (64, 256), (128, 256), (256, 128)]:
+            probe_global_split(mesh, 28672, 4096, qc, kc)
+        probe_global_split(mesh, 8192, 4096, 128, 128)
+        # gather cost: slice runs of blocks from a paged cache and concat
+        cache = ttnn.zeros((600, 1, 256, 512), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh)
+
+        def gather(runs):
+            parts = [
+                ttnn.reshape(ttnn.slice(cache, (b, 0, 0, 0), (b + n, 1, 256, 512)), (1, 1, n * 256, 512))
+                for b, n in runs
+            ]
+            return ttnn.concat(parts, dim=2) if len(parts) > 1 else parts[0]
+
+        for runs in ([(10, 112)], [(10, 56), (300, 56)], [(10 + 4 * i, 3) for i in range(37)]):
+            print(
+                f"GATHER runs={len(runs)} blocks={sum(n for _, n in runs)}: {tm(lambda: gather(runs), mesh, 3)*1e3:.2f} ms",
+                flush=True,
+            )
     finally:
         ttnn.close_mesh_device(mesh)

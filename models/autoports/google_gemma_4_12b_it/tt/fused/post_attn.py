@@ -58,7 +58,7 @@ G_CORE = (10, 6)
     CB_ONES,
     CB_PROF,
 ) = range(19)
-SEM_IN0, SEM_REM, SEM_RINV, SEM_X, SEM_H, SEM_FG, SEM_RD, SEM_GO, SEM_RP, SEM_XG, SEM_HG = range(11)
+SEM_IN0, SEM_REM, SEM_RINV, SEM_X, SEM_H, SEM_FG, SEM_RD, SEM_GO, SEM_RP, SEM_XG, SEM_HG, SEM_RG = range(12)
 
 
 def f32_bits(v):
@@ -242,7 +242,7 @@ def build_program(
         cbd(CB_ONES, bf, 2048, 1, wcrs),
         cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs.merge(fcrs).merge(gcrs).merge(rcrs)),
     ]
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(11)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(12)]
 
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     wcoords = []
@@ -350,14 +350,14 @@ def build_program(
         [prof.buffer_address(), NW] if prof is not None else []
     )
     fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar, CB_PROF]
-    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF] + (ta(prof) if prof is not None else [])
+    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG] + (ta(prof) if prof is not None else [])
     g_rt = ttnn.RuntimeArgs()
     g_rt[G_CORE[0]][G_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect] + (
         [prof.buffer_address(), NW + 1] if prof is not None else []
     )
-    red_ct = [CB_X, CB_RINV, SEM_RP, SEM_RINV, NW, nrounds_r, CB_PROF] + (ta(prof) if prof is not None else [])
+    red_ct = [CB_X, CB_RINV, SEM_RP, SEM_RINV, NW, nrounds_r, CB_PROF, SEM_RG] + (ta(prof) if prof is not None else [])
     red_rt = ttnn.RuntimeArgs()
-    red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect] + (
+    red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect, gv.x, gv.y] + (
         [prof.buffer_address(), NW + 2] if prof is not None else []
     )
     redc_ct = [CB_X, CB_RINV, NW, nrounds_r, f32_bits(1.0 / 3840.0), f32_bits(1e-6)]
