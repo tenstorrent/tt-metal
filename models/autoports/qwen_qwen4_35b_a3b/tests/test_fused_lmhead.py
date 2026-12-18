@@ -524,7 +524,8 @@ def main():
         gold = torch.load(GOLD, map_location="cpu", weights_only=False, mmap=True)
         fh = gold["dump"]["final_hyper"]
         if mode == "dist":
-            rows = [fh.shape[0] - 1] * 32
+            # row 9 of short.pt: broad next-token distribution (18 / 16 tokens survive top_k 20 + top_p 0.95 at T 1.0 / 0.6)
+            rows = [int(os.environ.get("DIST_ROW", "9"))] * 32
         else:
             rows = list(range(fh.shape[0] - 32, fh.shape[0]))
         h = torch.zeros(32, 8192)
