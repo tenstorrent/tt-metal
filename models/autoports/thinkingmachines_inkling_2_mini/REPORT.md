@@ -1,4 +1,4 @@
-Current item: analyze TP stage handoffs and long-context precision interventions | started 2026-12-18 21:52:07 UTC | next: evaluate prompt packing and disjoint cold trace groups | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: repair the dynamic stage clock tensor registration | started 2026-12-18 21:56:48 UTC | next: compare early MLP weight delivery before TP and token release | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 248 completed jobs through 2026-12-18 20:47:59 UTC. Total 4.7162 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 263 completed jobs through 2026-12-18 21:51:33 UTC. Total 5.7736 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 21:30:39 UTC
+## Run cost at 2026-12-18 21:53:42 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$535.9818 API-equivalent · 1,002,808,728 tokens
+$572.2499 API-equivalent · 1,066,715,004 tokens
 
-6.1356 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+6.5198 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 994577977 | 986622043 | 0 | 1910578 | 996488555 | 534.7194 | 27.7158 |
+| gpt-6.3-astra | 1058329034 | 1049773239 | 0 | 2065797 | 1060394831 | 570.9875 | 31.1580 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1000861843 | 992763336 | 0 | 1946885 | 1002808728 | 535.9818 | 6.1356 |
+| Total (elapsed) | 1064612900 | 1055914532 | 0 | 2102104 | 1066715004 | 572.2499 | 6.5198 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 409605412 | 406161104 | 0 | 742880 | 410348292 | 219.7341 | 6.1356 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 233126536 | 231280493 | 0 | 458479 | 233585015 | 125.6197 | 6.0306 |
+| main | 437326031 | 433688664 | 0 | 785826 | 438111857 | 234.0074 | 6.5198 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 246455226 | 244462677 | 0 | 490139 | 246945365 | 133.3310 | 6.5107 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 190983007 | 189575353 | 0 | 401535 | 191384542 | 103.1528 | 5.2434 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 203051178 | 201559022 | 0 | 442900 | 203494078 | 110.2769 | 6.3241 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 47019157 | 46607884 | 0 | 116228 | 47135385 | 26.5825 | 1.3143 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.0230 |
-| Total (elapsed) | 1000861843 | 992763336 | 0 | 1946885 | 1002808728 | 535.9818 | 6.1356 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 57652734 | 57065667 | 0 | 155476 | 57808210 | 33.7418 | 2.3512 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.4835 |
+| Total (elapsed) | 1064612900 | 1055914532 | 0 | 2102104 | 1066715004 | 572.2499 | 6.5198 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -206,8 +206,26 @@ $535.9818 API-equivalent · 1,002,808,728 tokens
 | share stationary QKV weight reads among four prompt groups and overlap setup | 3243599 | 3157488 | 0 | 6713 | 3250312 | 2.2204 | 0.0807 |
 | locate which visits propagate FP32 prefix errors into the 32K continuation | 2269812 | 2240662 | 0 | 4827 | 2274639 | 1.3225 | 0.0336 |
 | batch independent fresh prompts in a single fused prefill trace | 3459013 | 3424392 | 0 | 9999 | 3469012 | 2.0467 | 0.0683 |
-| measure intermediate batch sizes and the largest cold requests through vLLM | 1678960 | 1670846 | 0 | 3304 | 1682264 | 0.8654 | 0.0241 |
-| Total (elapsed) | 1000861843 | 992763336 | 0 | 1946885 | 1002808728 | 535.9818 | 6.1356 |
+| measure intermediate batch sizes and the largest cold requests through vLLM | 1678960 | 1670846 | 0 | 3304 | 1682264 | 0.8654 | 0.0242 |
+| estimate evaluation throughput under the SWE-bench task deadline | 1664861 | 1657077 | 0 | 2534 | 1667395 | 0.8265 | 0.0231 |
+| consolidate hardware, accuracy and evaluation checkpoints | 1881573 | 1868836 | 0 | 3359 | 1884932 | 0.9838 | 0.0168 |
+| index all device timings including unsuccessful runs by commit | 2356365 | 2348414 | 0 | 3672 | 2360037 | 1.1499 | 0.0270 |
+| verify complete HTTP trajectory, sampler counts and causal token alignment | 4520268 | 4493286 | 0 | 3445 | 4523713 | 2.1510 | 0.0325 |
+| measure high-precision QKV on the cached 32K continuation | 3979783 | 3942970 | 0 | 5593 | 3985376 | 2.0954 | 0.0095 |
+| stress partial-page padding with nonfinite KV and ring contents | 4508794 | 4471606 | 0 | 9721 | 4518515 | 2.4750 | 0.0210 |
+| check grouped convolution and transport timing across all four ranks | 2637149 | 2624280 | 0 | 6179 | 2643328 | 1.3998 | 0.0101 |
+| overlap the TP sum with convolution by adding the last pair in vector registers | 11763114 | 11685638 | 0 | 30330 | 11793444 | 6.5073 | 0.0561 |
+| compare K grouping and transport streaming on the decoder and distributed prompt path | 4298521 | 4277803 | 0 | 8153 | 4306674 | 2.2030 | 0.0158 |
+| isolate the rejected B16 K loop in individual decoder visits and establish matched short scores | 1312402 | 1308766 | 0 | 2251 | 1314653 | 0.6426 | 0.0058 |
+| measure grouped completion signals and handshake fanout on TP4 | 1990607 | 1985049 | 0 | 1758 | 1992365 | 0.9088 | 0.0073 |
+| evaluate paired KV and FP32 history across all 48 visits | 3843543 | 3821794 | 0 | 8786 | 3852329 | 2.0541 | 0.0113 |
+| retain local TP partials on workers instead of rereading through transport | 4330195 | 4265195 | 0 | 9420 | 4339615 | 2.6029 | 0.0263 |
+| check fused attention output projection and row distribution timelines | 1265746 | 1227816 | 0 | 6290 | 1272036 | 1.0462 | 0.0133 |
+| close the prefill gap measured in activation gathering | 7618997 | 7463541 | 0 | 29571 | 7648568 | 5.4119 | 0.0652 |
+| split projection activation pulls over both on-chip networks | 271501 | 267252 | 0 | 1530 | 273031 | 0.2021 | 0.0038 |
+| group cold prompt rows using the existing trace widths | 1937946 | 1905878 | 0 | 8876 | 1946822 | 1.3739 | 0.0130 |
+| analyze TP stage handoffs and long-context precision interventions | 3569692 | 3535995 | 0 | 13751 | 3583443 | 2.2340 | 0.0263 |
+| Total (elapsed) | 1064612900 | 1055914532 | 0 | 2102104 | 1066715004 | 572.2499 | 6.5198 |
 
 <!-- /measured-costs -->
 
@@ -1887,3 +1905,29 @@ Four CPU test groups passed (0.034 h to edits and tests with lock wait), coverin
 ### TP phase breakdown
 
 At 2c8aaec2bcf, 0.023 board h, repeated pages, separate critical-worker intervals inside both reductions. In order, measured publication, peer wait, local gather, unhidden convolution inputs, combine and write. For B1 32K baseline the two phases summed to .0581/.6455/.1707/0/.0520/.0390 ms. For B16 32K they cost .1021/2.5936/.5355/.0257/.6092/.1483 ms. The peer term also includes arrival skew from work on other ranks. With grouped ACK and fanout B16 reduced peer waits to 2.3005 ms, while unhidden convolution reads rose to .1470 ms. Total B16 step at 32K fell 54.494→54.240 ms (25.4841 floor), at 128 fell 40.638→40.298. B1 32K was flat at 11.135→11.1331 ms (5.6024 floor) and 128 was 10.019→10.020. All logits matched for both shapes at both positions. Use the B16 candidate for a real prompt trial, leave the B1 selection open for the handoff tests.
+
+### Hidden state substitution through each visit
+
+At 6e137bead04 (0.0626 board h), restored control was bit-exact before and after both tests. Replacing the first 6/12/18/24/30/36/42/48 outputs on the suffix using the FP32 reference left 4360/3599/2951/2245/1432/815/293/0 altered route sets among later visits at 32K. Keeping the original history, the independently induced route errors when given exact earlier layer outputs were 6, 12, 22, 85, 65, 153, 143, 130 per six visits (616/22128) vs 7, 1, 4, 4, 9, 5, 13, 3 (46/27792) on short input. The relative difference grows sharply starting with the second pass.
+
+| FP32 through N visits | Short mean / p95 KL / top-1 % (553) | 32K (436) | First 128 after 32K |
+|---:|---:|---:|---:|
+| 0 | .011380 / .022316 / 97.65 | .012456 / .055976 / 95.64 | .025377 / .098938 / 91.41 |
+| 6 | .005712 / .018029 / 97.29 | .021703 / .060934 / 96.56 | .040544 / .123207 / 92.19 |
+| 12 | .001661 / .007044 / 99.10 | .009147 / .041645 / 96.56 | .020724 / .074011 / 92.19 |
+| 18 | .001171 / .004141 / 99.46 | .012893 / .043863 / 97.02 | .034119 / .084581 / 93.75 |
+| 24 | .000719 / .003199 / 99.46 | .012617 / .031252 / 95.87 | .034605 / .105798 / 91.41 |
+| 30 | .000397 / .000673 / 99.82 | .010989 / .033152 / 96.56 | .032282 / .070101 / 92.19 |
+| 36 | .000255 / .000288 / 100 | .004744 / .020478 / 96.10 | .013157 / .047995 / 89.84 |
+| 42 | .000035 / .000011 / 100 | .003294 / .011428 / 97.71 | .010367 / .031643 / 92.97 |
+| 48 | .000001 / .000008 / 100 | .000022 / .000006 / 100 | .000002 / .000009 / 100 |
+
+Even perfect output states through the penultimate six-visit group leave a large first-bucket gap in the long case. The last-token projection alone agrees to 100% on both tests. Historical states consumed by later layers merit investigation. The separate test on page ranges will distinguish local and older states.
+
+### Hiding controller and router loads
+
+The MLP controller consumes 576 tiles on the first 24 cores of each controlled layer. At 512 GB/s the cost across 24 visits is at least 55.3 µs at B1, 165.9 µs if three row groups read them. Start the reads after the first O block retires the aliased key buffer and before peer delivery. Potential overlap is bounded by 0.45 ms in the first TP reduction for B1 (all 48 visits). For 4 router owners 72 tiles at a 32 B/cycle endpoint need at least 3.41 µs per owner. Reading these 48 projections before the MLP input release has ~164 µs of ideal payload time to hide. Expect 0.10–0.20 ms combined. Estimate .06 h for both, .05 device h to compare and verify.
+
+### In-place stage records
+
+The validation trace at aff50acd3c5 stopped at marker zero during warmup, 0.0194 board h. generic_op_device_operation.cpp:143 requires at least one input and one output tensor. Register the timestamp tensor as an in-place update preserving all earlier records. Retain per-rank monotonicity and signature checks and bitwise last-logit equality. Estimate 0.014 h for the fix and 0.03 h device validation.

@@ -61,7 +61,8 @@ class ChunkTrace:
             args = [(cores[0], [self.clock.buffer_address(), len(self.labels)])]
             k = kernel("../../tests/stage_clock.cpp", ranges, [self.clock], ttnn.WriterConfigDescriptor(), args)
             d = ttnn.ProgramDescriptor(kernels=[k], cbs=[buffer(ranges, 0, ttnn.uint32, 1)])
-            ttnn.generic_op([self.clock], d)
+            # In-place update of one row, preserving the earlier timestamps.
+            ttnn.generic_op([self.clock, self.clock], d)
             self.labels.append(name)
 
         self.mark = mark
