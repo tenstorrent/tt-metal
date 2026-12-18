@@ -9,7 +9,8 @@ constexpr uint32_t TOKENS = get_compile_time_arg_val(0), WORKERS = get_compile_t
 constexpr uint32_t CHUNK = get_compile_time_arg_val(2), TOP = 2048;
 constexpr uint32_t INFO = 0, TEMP = 1, IQ_RM = 2, IQ = 3, WEIGHTS = 4, IK_RM = 5, IK = 6, LOGITS = 7;
 constexpr uint32_t SORT = 8, IDS = 9, Q_RM = 10, Q = 11, DATA = 12, TILES = 13, ONES = 14, MASK = 15;
-constexpr uint32_t SCORES = 16, MAXIMUM = 17, PROBS = 18, INV = 19, SUMS = 20, OUT = 21, FLAT = 22, K_T = 23;
+constexpr uint32_t SCORES = 16, MAXIMUM = 17, PROBS = 18, INV = 19, SUMS = 20, OUT = 21, FLAT = 22, K_T = 23,
+                   CUTOFF = 33;
 
 constexpr uint32_t length(uint32_t n) { return n < TOP ? n : TOP; }
 constexpr uint32_t rows(uint32_t t) { return TOKENS - t < QUERIES ? TOKENS - t : QUERIES; }

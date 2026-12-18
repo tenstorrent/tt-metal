@@ -41,22 +41,35 @@ inline void add(uint32_t hist, uint32_t key) {
     p[d] = p[d] + 1;
 }
 
-// Select from a bounded stripe plus the preceding winners. Entries equal at
-// the final cutoff are retained in input order, hence absolute token order.
-inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n, uint32_t counts) {
+// Only previous winners have an explicit position. New keys are contiguous in
+// absolute token order. Cutoff candidates stay in input order throughout every
+// pass so ties at the final bit resolve by earliest position across stripes.
+inline void select(
+    uint32_t buf, uint32_t ids, uint32_t scratch, uint32_t n, uint32_t base, uint32_t counts, bool last) {
+    const auto scores = words(buf);
+    auto out = words(ids);
     if (n <= TOP) {
-        return n;
+        // An earlier row can end in the previous stripe while a later row
+        // crosses the boundary. Preserve its already selected positions.
+        if (base) {
+            return;
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            out[j] = j;
+        }
+        return;
     }
-    auto a = words(buf);
-    auto out = words(scratch);
     auto hist = words(counts);
+    auto selected = words(scratch);
+    auto other = words(scratch + TOP * 4);
+    auto candidates = words(scratch + TOP * 8);
     uint32_t wins = 0;
     int shift = 32;
     while (true) {
         if (shift != 32) {
             clear(counts, 256);
             for (uint32_t j = 0; j < n; ++j) {
-                const auto d = (a[2 * j] >> shift) & 255;
+                const auto d = (scores[candidates[j]] >> shift) & 255;
                 hist[d] = hist[d] + 1;
             }
         }
@@ -67,53 +80,78 @@ inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n, uint32_t coun
         }
         const bool stop = shift == 0 || hist[bin] == take;
         uint32_t keep = 0;
-        for (uint32_t j = 0; j < n; ++j) {
-            const auto key = a[2 * j];
-            const auto index = a[2 * j + 1];
-            const auto d = shift == 32 ? coarse(key) : (key >> shift) & 255;
-            if (d > bin || (stop && d == bin && take > 0)) {
-                take -= (d == bin);
-                out[2 * wins] = key;
-                out[2 * wins + 1] = index;
-                ++wins;
-            } else if (d == bin) {
-                a[2 * keep] = key;
-                a[2 * keep + 1] = index;
-                ++keep;
+        const auto lo = bin << 21;
+        if (shift == 32 && !stop) {
+            // The first pass is over the entire stripe.
+            for (uint32_t j = 0; j < n; ++j) {
+                const auto key = scores[j];
+                if (key >= lo) {
+                    if (coarse(key) == bin) {
+                        candidates[keep++] = j;
+                    } else {
+                        selected[wins++] = j;
+                    }
+                }
+            }
+        } else {
+            for (uint32_t j = 0; j < n; ++j) {
+                const auto ix = shift == 32 ? j : candidates[j];
+                const auto key = scores[ix];
+                const auto d = shift == 32 ? coarse(key) : (key >> shift) & 255;
+                if (d > bin || (stop && d == bin && take > 0)) {
+                    take -= (d == bin);
+                    selected[wins++] = ix;
+                } else if (d == bin) {
+                    candidates[keep++] = ix;
+                }
             }
         }
         if (stop) {
             break;
         }
-        if (shift == 32) {
-            shift = 13;
-        } else {
-            shift = shift < 8 ? 0 : shift - 8;
-        }
+        shift = shift == 32 ? 13 : (shift < 8 ? 0 : shift - 8);
         n = keep;
     }
-    for (uint32_t i = 0; i < TOP * 2; ++i) {
-        a[i] = out[i];
+    if (base > 0) {
+        for (uint32_t i = 0; i < TOP; ++i) {
+            const auto ix = selected[i];
+            other[i] = ix < TOP ? out[ix] : base + ix - TOP;
+        }
     }
-    return TOP;
+    if (!last) {
+        auto keys = words(scratch + TOP * 8);
+        for (uint32_t i = 0; i < TOP; ++i) {
+            keys[i] = scores[selected[i]];
+        }
+        for (uint32_t i = 0; i < TOP; ++i) {
+            scores[i] = keys[i];
+        }
+    }
+    auto source = base > 0 ? other : selected;
+    for (uint32_t i = 0; i < TOP; ++i) {
+        out[i] = source[i];
+    }
 }
 
 inline void index(uint32_t start, uint32_t query, Counters& perf) {
     const auto nr = rows(query);
     const uint32_t end = start + query + nr;
-    constexpr uint32_t bytes = (CHUNK + TOP) * 8;
+    constexpr uint32_t bytes = (CHUNK + TOP) * 4;
+    static_assert(QUERIES * 8192 + TOP * 8 + bytes <= 64 * 4096);
+    cb_reserve_back(IDS, 4 * QUERIES);
+    const auto hist = get_write_ptr(CUTOFF);
+    const auto positions = get_write_ptr(IDS);
     const auto data = get_write_ptr(SORT);
-    const auto scratch = data + QUERIES * bytes;
+    const auto scratch = hist + QUERIES * 8192;
     uint32_t sizes[QUERIES] = {};
     for (uint32_t base = 0; base < end; base += CHUNK) {
         const auto begin = stamp();
-        const auto hist = scratch + TOP * 8;
         for (uint32_t r = 0; r < nr; ++r) {
             const auto counts = hist + r * 8192;
             clear(counts);
             auto a = words(data + r * bytes);
             for (uint32_t j = 0; j < sizes[r]; ++j) {
-                add(counts, a[2 * j]);
+                add(counts, a[j]);
             }
         }
         const auto high = base + CHUNK < end ? base + CHUNK : end;
@@ -124,12 +162,11 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
             for (uint32_t r = 0; r < nr; ++r) {
                 const auto limit = start + query + r + 1;
                 const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
-                auto dest = words(data + r * bytes + sizes[r] * 8);
+                auto dest = words(data + r * bytes + sizes[r] * 4);
                 for (uint32_t j = 0; j < n; ++j) {
                     const auto key = ordered(scores[(j / 16) * 256 + r * 16 + j % 16]);
                     add(hist + 8192 * r, key);
-                    dest[2 * j] = key;
-                    dest[2 * j + 1] = k + j;
+                    dest[j] = key;
                 }
                 sizes[r] += n;
             }
@@ -137,18 +174,13 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
         }
         const auto done = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
-            sizes[r] = select(data + r * bytes, scratch, sizes[r], hist + r * 8192);
+            select(data + r * bytes, positions + r * TOP * 4, scratch, sizes[r], base, hist + r * 8192, high == end);
+            sizes[r] = TOP;
         }
         perf.gather += done - begin;
         perf.selection += stamp() - done;
     }
-    cb_reserve_back(IDS, 4 * QUERIES);
     for (uint32_t r = 0; r < nr; ++r) {
-        auto p = words(get_write_ptr(IDS) + r * TOP * 4);
-        auto a = words(data + r * bytes);
-        for (uint32_t j = 0; j < sizes[r]; ++j) {
-            p[j] = a[2 * j + 1];
-        }
         if (const auto trace = get_arg_val<uint32_t>(7)) {
             if (start + query + r >= TOP) {
                 const auto debug = TensorAccessor(pa, trace, TOP * 4);
@@ -172,6 +204,7 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, start);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, start);
     cb_reserve_back(SORT, 1);
+    cb_reserve_back(CUTOFF, 1);
     cb_reserve_back(FLAT, 1);
     const auto flat = get_write_ptr(FLAT);
     for (uint32_t i = id * QUERIES; i < TOKENS; i += QUERIES * WORKERS) {

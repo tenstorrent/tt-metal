@@ -47,10 +47,15 @@ def bind(
         fmt = ttnn.CBFormatDescriptor(
             buffer_index=index, data_format=ttnn.float32 if fp else ttnn.bfloat16, page_size=page
         )
-        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=[fmt])
+        formats = [fmt]
+        if index == 16:
+            # BRISC uses alias 33 until it publishes IDS. QK uses 16 only
+            # after consuming IDS and releases it before OUT is published.
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=33, data_format=ttnn.float32, page_size=4096))
+        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=formats)
 
     pt_bytes = table.shape[-1] * 4
-    stripe = (16384 if pt_bytes <= 131072 else 8192) * 2 // queries
+    stripe = min(40960, (98304 if pt_bytes <= 32768 else 65536 if pt_bytes <= 131072 else 32768) // queries)
     cbs = [
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
@@ -60,7 +65,7 @@ def bind(
         cb(5, 8),
         cb(6, 4),
         cb(7, 2, True),
-        cb(8, queries * (stripe + 2048) * 8 // 2048 + 8 + 4 * queries),
+        cb(8, queries * (stripe + 2048) * 4 // 2048),
         cb(9, 4 * queries),
         cb(10, 8),
         cb(11, 8),
