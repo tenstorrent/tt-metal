@@ -284,7 +284,7 @@ def test_ag_addcmul_refusals(mesh_device, device_params, axis):
 def test_mmrs_addcmul(mesh_device, device_params, axis, brow, s, S, Kr, N, omc):
     n = ngroups(axis)[1]
     rs_mc = ttnn.DRAM_MEMORY_CONFIG
-    if omc == "l1_width":  # written interleaved, then one to_memory_config (beyond tt-metal: defect T-5)
+    if omc == "l1_width":  # written interleaved, then one to_memory_config (beyond tt-metal: defect T-6)
         if (N // n) % (8 * 32) or brow is False or s != 1.0:
             pytest.skip("one l1_width case per shape (N / n over 8 cores in whole tiles)")
         crs = ttnn.num_cores_to_corerangeset(8, mesh_device.compute_with_storage_grid_size(), True)
