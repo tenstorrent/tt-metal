@@ -29,7 +29,7 @@ class PrefillTrace:
 
     def eligible(self, T, p0):
         P = self.P
-        return p0 == 0 and P.hcp is None and P.bucketing() and P.padded_len(T) in self.buckets
+        return p0 == 0 and P.bucketing() and P.padded_len(T) in self.buckets
 
     # -- host inputs ---------------------------------------------------------------------------------------------
     def host_inputs(self, tokens, slot):
@@ -83,9 +83,14 @@ class PrefillTrace:
     def _layers(self, tokens, slot, ctx):
         P = self.P
         h = P.prepare(tokens, slot, 0, ctx)
+        if P.hcp is None:
+            for li in range(P.cfg.n_layers):
+                h = P.layer(li, h, ctx)
+            return h
+        hp = (h, None, None)  # fused HC path (QWEN4_PF_HC): as Qwen4Prefill._chunk
         for li in range(P.cfg.n_layers):
-            h = P.layer(li, h, ctx)
-        return h
+            hp = P.layer_p(li, hp, ctx)
+        return P.hcp.combine(*hp)
 
     def prefill(self, tokens, slot):
         """Fresh prompt (p0 = 0) -> last-row logits [V] (host), like Qwen4Prefill.prefill(tokens, slot, 0).
