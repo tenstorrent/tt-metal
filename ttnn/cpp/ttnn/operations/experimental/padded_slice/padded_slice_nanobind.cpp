@@ -54,8 +54,8 @@ void bind_padded_slice(nb::module_& mod) {
                 memory_config: Memory Config of the output tensor. This must be either height or block sharded.
                 runtime_shape: (bool) For a row-major interleaved input, use one program for
                     every start and input size with the same slice extent, and read zeros
-                    where the H and W ends lie past the input. Costs host time per call.
-                    Default is False.
+                    where the H and W ends lie past the input, so it takes no pad_value
+                    other than 0. Costs host time per call. Default is False.
 
             Returns:
                 ttnn.Tensor: the output tensor.
