@@ -20,6 +20,16 @@ from models.autoports.google_gemma_4_12b_it.tt.model_config import RING_EXTRA_KB
 GOLD = "/home/ttuser/bringup-gemma4-12b-p300/goldens"
 
 
+def use_bucket(M, B):
+    """Bucket B with the other buckets' persistent L1 freed (as the generator does: one set of decode L1 at a time)."""
+    for ob, obk in M.buckets.items():
+        if ob != B and not getattr(obk, "l1_freed", False):
+            M.free_bucket_l1(ob)
+    if B in M.buckets and getattr(M.buckets[B], "l1_freed", False):
+        return M.realloc_bucket_l1(B)
+    return M.bucket(B)
+
+
 def tables_for(mesh, B, ctx, cfg, share=False):
     """Block ids per group: user b of group g gets its own contiguous range (share: all users the same range, for
     timing only); returns (num_blocks, {group: tensor})."""
@@ -102,7 +112,7 @@ def main():
             B, ctx = (int(v) for v in spec.split(":"))
             nb, tabs = tables_for(mesh, B, ctx + 256, cfg, share=True)
             cache = kvc.allocate(mesh, nb, cfg)
-            bk = M.bucket(B)
+            bk = use_bucket(M, B)
             M.set_inputs(bk, [1] * B, [ctx - 1] * B)
             M.step(bk, cache, tabs)
             M.set_inputs(bk, [1] * B, [ctx - 1] * B)
@@ -132,7 +142,7 @@ def main():
             B, ctx = (int(v) for v in spec.split(":"))
             nb, tabs = tables_for(mesh, B, ctx + 256, cfg, share=True)
             cache = kvc.allocate(mesh, nb, cfg)
-            bk = M.bucket(B)
+            bk = use_bucket(M, B)
             for j in range(3):
                 M.set_inputs(bk, [1] * B, [ctx - 3 + j] * B)
                 M.step(bk, cache, tabs)
