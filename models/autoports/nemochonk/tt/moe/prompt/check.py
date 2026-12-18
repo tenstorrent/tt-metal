@@ -13,12 +13,17 @@ from ...gdp.check_connection import upload
 from ...gdp.connection import Exchange
 from ...gdp.mixer import allocate
 from ...probe import traced_us
+from ...runtime import Runtime
 from .. import MoE
 from .front import bind_prompt
 
 
 def host(t):
     values = [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]
+    for v in values[1:]:
+        diff = v.view(torch.int16) != values[0].view(torch.int16)
+        if diff.any():
+            print("unequal", diff.sum(), diff.nonzero()[:6], flush=True)
     assert all(torch.equal(v.view(torch.int16), values[0].view(torch.int16)) for v in values)
     return values[0]
 
@@ -28,10 +33,18 @@ def run(mesh, layer, b, gold, bias, n):
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
     op, view = bind_prompt(layer, b, old, res, out, n)
+    # Seed inactive rows on every rank and check that the program leaves them alone.
+    rt = Runtime(mesh, sampler=False)
+    for t in view.values():
+        rt.put(t, torch.full(tuple(t.shape), -1.125, dtype=torch.bfloat16))
     print("launch", n, flush=True)
     op()
     ttnn.synchronize_device(mesh)
     print("complete", flush=True)
+    for key, t in view.items():
+        if key != "output":
+            for rank in ttnn.get_device_tensors(t):
+                assert (ttnn.to_torch(rank)[n:] == -1.125).all(), key
     record = host(view["selected"])[:n]
     ids = record.view(torch.int32)[:, :10].long()
     scores = host(view["scores"])[:n].view(torch.float32)

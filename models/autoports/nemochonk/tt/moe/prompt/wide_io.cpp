@@ -80,6 +80,10 @@ void kernel_main() {
     noc_async_read(peer(17, get_arg_val<uint32_t>(16)), get_write_ptr(16), 2048);
     noc_async_read_barrier();
     cb_push_back(16, 1);
+    auto record = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 4096);
+    for (uint32_t j = 0; j < 32; ++j) {
+        record[j] = 0;
+    }
     wait(4, 40);
     for (uint32_t row = first; row < rows; row += helpers) {
         noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
