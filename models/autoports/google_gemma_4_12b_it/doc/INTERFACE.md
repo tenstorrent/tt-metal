@@ -53,11 +53,12 @@ The core creates persistent device inputs once, `Gemma4Core.decode_inputs(max_ba
 - `positions`: int32 `[32]` row-major (absolute position of the token written this step; -1 = inactive row: no cache
   write, output ignored)
 - `page_tables`: list per group of int32 `[32, table_width_g]` row-major
-`Gemma4Core.decode_step(kv, B) -> ttnn.Tensor` logits `[1, 1, 32, 262144]` bf16 on device, softcapped. It issues only
+`Gemma4Core.decode_step(kv, B, out) -> out`: writes logits `[1, 1, 32, 262144]` bf16, softcapped, into `out` (a
+persistent buffer the generator allocates before any capture, shared by every bucket's trace; return `out`). It issues only
 device work, never reads or writes the host, allocates the same buffers every call (trace-capturable), and does not
 advance positions. B is a bucket (1, 2, 4, 8, 16 by default, `core.decode_buckets` may override); rows ≥ B are
-inactive. The generator captures, per bucket, a model trace (`decode_step`, then `positions += 1` skipping -1) and a
-sampler trace (top-k ≤ 64 / top-p / temperature sampler writing `tokens`, seeds += 1). Host writes between steps go
+inactive. The generator captures, per bucket, a model trace (`decode_step`, then `positions += 1` skipping -1), and one
+sampler trace over `out` (top-k ≤ 64 / top-p / temperature sampler writing `tokens`, seeds += 1). Host writes between steps go
 only through `ttnn.copy_host_to_device_tensor` into these persistent tensors, and only when commanded (reload) or
 changed (page tables, compared per group).
 - `Gemma4Core.WEIGHT_DRAM_BYTES` (or `weight_dram_bytes()`): DRAM the core keeps besides KV, used by the adapter to

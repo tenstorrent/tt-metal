@@ -30,6 +30,7 @@ import os
 # Must be set before the first ttnn.sampling program is built: keep 64 candidates in the sampling kernel.
 os.environ.setdefault("TTNN_NANBEIGE_SAMPLING_TOP64", "1")
 
+import gc  # noqa: E402
 import secrets  # noqa: E402
 import time  # noqa: E402
 from collections import Counter  # noqa: E402
@@ -91,7 +92,12 @@ class Gemma4Generator:
         self.inputs = None
         self.host_tables = None
         self.traces: dict[tuple[int, str], int] = {}
-        self.logits: dict[int, ttnn.Tensor] = {}
+        # Decode logits live in one buffer allocated before any capture: every bucket's model trace writes it
+        # (core.decode_step(..., out=)), the one sampler trace reads it. A trace output allocated during a later
+        # capture would sit where an earlier trace keeps its intermediates and be overwritten when that trace replays.
+        self.logits_out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, ROWS, VOCAB]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG
+        )
         self.need_capture = False
         self.warmed = False
         self.bucket = self.buckets[-1]
@@ -193,12 +199,13 @@ class Gemma4Generator:
 
     # ----------------------------------------------------------- trace parts
     def _model_step(self, b):
-        logits = self.core.decode_step(self.kv, b)
+        logits = self.core.decode_step(self.kv, b, out=self.logits_out)
+        if logits.buffer_address() != self.logits_out.buffer_address():
+            raise RuntimeError("core.decode_step must write its logits into `out`")
         ttnn.plus_one(self.inputs["positions"], skip_negative_entries=True)
-        return logits
 
-    def _sample_step(self, logits):
-        self.sampler(logits, tt_out_tok=self.inputs["tokens"])
+    def _sample_step(self):
+        self.sampler(self.logits_out, tt_out_tok=self.inputs["tokens"])
         ttnn.plus_one(self.sampler.seeds_tt_tensor)
 
     def _capture(self, fn):
@@ -220,19 +227,18 @@ class Gemma4Generator:
         for tid in self.traces.values():
             ttnn.release_trace(self.mesh, tid)
         self.traces.clear()
-        self.logits.clear()
         self.need_capture = True
 
     def capture(self):
         """Capture model and sampler traces for every bucket (programs must already be compiled)."""
         self.release_traces()
+        gc.collect()  # drop eager tensors kept only by reference cycles (e.g. a caught exception's frames)
         t0 = time.perf_counter()
         for b in self.buckets:
-            tid, logits = self._capture(lambda: self._model_step(b))
+            tid, _ = self._capture(lambda: self._model_step(b))
             self.traces[(b, "model")] = tid
-            self.logits[b] = logits
-            tid, _ = self._capture(lambda: self._sample_step(logits))
-            self.traces[(b, "sample")] = tid
+        tid, _ = self._capture(self._sample_step)
+        self.traces[(0, "sample")] = tid
         self.need_capture = False
         self.stats["trace_captures"] += 1
         self.stats["capture_ms"] += int((time.perf_counter() - t0) * 1000)
@@ -251,15 +257,12 @@ class Gemma4Generator:
         self.set_sampling_params([1.0] * ROWS, [MAX_TOP_K] * ROWS, [0.95] * ROWS)
         self.load_tokens_positions(torch.zeros(ROWS, dtype=torch.int64), torch.full((ROWS,), -1))
         for b in self.buckets:
-            logits = self._model_step(b)
-            self._sample_step(logits)
-            del logits
+            self._model_step(b)
+            self._sample_step()
         # Prefill sampling output path and greedy path.
-        logits = self._model_step(self.buckets[-1])
-        self.sampler(logits, tt_out_tok=self.prefill_tokens)
+        self.sampler(self.logits_out, tt_out_tok=self.prefill_tokens)
         self.set_sampling_params([0.0] * ROWS, [1] * ROWS, [0.0] * ROWS)
-        self.sampler(logits, tt_out_tok=self.prefill_tokens)
-        del logits
+        self.sampler(self.logits_out, tt_out_tok=self.prefill_tokens)
         ttnn.synchronize_device(self.mesh)
         self.capture()
         ttnn.synchronize_device(self.mesh)
@@ -280,11 +283,11 @@ class Gemma4Generator:
         ttnn.execute_trace(self.mesh, self.traces[(bucket, "model")], cq_id=0, blocking=False)
         self.stats["decode_steps"] += 1
         if sample:
-            ttnn.execute_trace(self.mesh, self.traces[(bucket, "sample")], cq_id=0, blocking=False)
+            ttnn.execute_trace(self.mesh, self.traces[(0, "sample")], cq_id=0, blocking=False)
             self.stats["device_sampled_steps"] += 1
             return ("tokens", self.inputs["tokens"])
         self.stats["host_sampled_steps"] += 1
-        return ("logits", self.logits[bucket])
+        return ("logits", self.logits_out)
 
     def read(self, handle, async_read=False):
         """Enqueue the host copy of a decode output; it precedes the next replay on the queue."""
@@ -315,6 +318,7 @@ class Gemma4Generator:
             self.mesh.set_program_cache_misses_allowed(True)
         self.stats["prefill_cache_misses"] += 1
         self.release_traces()
+        gc.collect()  # the failed attempt's tensors are held by the exception's frames until collected
         return fn()
 
     def prefill(self, tokens, starts, ends, tables, *, sampling=None, emit=None):

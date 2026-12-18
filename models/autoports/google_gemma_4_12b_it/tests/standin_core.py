@@ -177,12 +177,15 @@ class Gemma4StandinCore:
         f = self._linear(ttnn.mul(g, self._linear(x, lw["up"])), lw["down"])
         return ttnn.add(h, self._norm(f, lw["ln_post_ffn"]))
 
-    def _head(self, h):
+    def _head(self, h, out=None):
         x = self._norm(h, self.final_norm)
         parts = [ttnn.linear(x, w, compute_kernel_config=self.compute, memory_config=DRAM) for w in self.head]
         logits = ttnn.concat(parts, dim=-1, memory_config=DRAM)
-        logits = ttnn.multiply(ttnn.tanh(ttnn.multiply(logits, 1.0 / SOFTCAP)), SOFTCAP)
-        return logits  # [1, 1, 32, V] bf16
+        t = ttnn.tanh(ttnn.multiply(logits, 1.0 / SOFTCAP))
+        if out is None:
+            return ttnn.multiply(t, SOFTCAP)  # [1, 1, 32, V] bf16
+        ttnn.multiply(t, SOFTCAP, output_tensor=out)
+        return out
 
     # --------------------------------------------------------------- interface
     def allocate_kv_cache(self, layout: KVLayout):
@@ -209,7 +212,7 @@ class Gemma4StandinCore:
         )
         return self.inputs
 
-    def decode_step(self, kv, B):
+    def decode_step(self, kv, B, out=None):
         inp = self.inputs
         ids = ttnn.reshape(inp["tokens"], (1, 32))
         h = ttnn.embedding(ids, self.embed, layout=ttnn.TILE_LAYOUT, memory_config=DRAM)
@@ -241,7 +244,7 @@ class Gemma4StandinCore:
             o = self._linear(attn, lw["o"])
             h = ttnn.add(h, self._norm(o, lw["ln_post_attn"]))
             h = self._mlp_block(h, lw)
-        return self._head(h)
+        return self._head(h, out)
 
     def prefill(self, tokens, starts, ends, page_tables, kv):
         """Rows compute tokens[r, starts[r]:ends[r]] at absolute positions; last-token logits [1,1,32,V]."""
