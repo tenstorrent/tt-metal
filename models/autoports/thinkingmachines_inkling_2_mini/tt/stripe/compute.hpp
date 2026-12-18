@@ -7,6 +7,9 @@ namespace ink::stripe {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 using namespace ink::rv;
 constexpr unsigned width = 96;
+#if defined(INK_SHARED_COEFF) && (!defined(INK_STRIPE_VECTOR) || !defined(INK_STRIPE_REUSE))
+#error "Shared coefficients require vector normalization in the first block"
+#endif
 #ifdef INK_STRIPE_REUSE
 inline void store_sum(float* out, Vec v) {
     unsigned z = 0;
@@ -28,7 +31,8 @@ static __attribute__((noinline)) void first_rows(uint32_t input, uint32_t dest, 
     }
 }
 #endif
-static __attribute__((noinline)) void products(uint32_t addr, uint32_t temp, unsigned blocks, bool controlled) {
+static __attribute__((noinline)) void products(
+    uint32_t addr, uint32_t temp, unsigned blocks, bool controlled, unsigned base) {
     auto src = reinterpret_cast<const float*>(addr);
 #ifdef INK_STRIPE_REUSE
     auto row = reinterpret_cast<float*>(temp);
@@ -38,7 +42,12 @@ static __attribute__((noinline)) void products(uint32_t addr, uint32_t temp, uns
     for (unsigned j = 0; j < blocks + (controlled ? 2 : 0); ++j) {
         unsigned idx = j < blocks ? j : 5 + j - blocks;
         auto a = src + idx * width;
+#ifdef INK_SHARED_COEFF
+        // Products for all rows finish before weighted overwrites any query.
+        auto b = reinterpret_cast<const float*>(base) + (j < blocks ? 7 : 8) * width;
+#else
         auto b = src + (j < blocks ? 7 : 8) * width;
+#endif
         auto xx = splat(0), xy = splat(0);
 #pragma GCC unroll 1
         for (unsigned k = 0; k < width; k += lanes) {
@@ -190,7 +199,7 @@ inline void compute(
     } else
 #endif
         for (unsigned r = 0; r < count; ++r) {
-            products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled);
+            products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
         }
 #endif
     scratch.push_back(1);

@@ -86,7 +86,11 @@ static __attribute__((noinline)) void finish_rows(
             for (unsigned j = 0; j < width; j += lanes) {
                 auto y = mul(read(src + (first ? 0 : 7 + z) * width + j), scale);
                 if (!controlled) {
+#ifdef INK_SHARED_COEFF
+                    y = mul(y, read(reinterpret_cast<const float*>(input) + 9 * width + j));
+#else
                     y = mul(y, read(src + 9 * width + j));
+#endif
                 }
                 save_activation(
                     out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 + z * 512 : z * width + j), y, low, tile);

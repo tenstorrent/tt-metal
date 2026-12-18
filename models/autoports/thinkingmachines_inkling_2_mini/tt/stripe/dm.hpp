@@ -70,12 +70,21 @@ inline void fetch(
     unsigned branch,
     const States& states,
     const Params& params,
-    unsigned count) {
+    unsigned count,
+    bool retain = false) {
     const Noc noc;
     DataflowBuffer in(6);
     in.reserve_back(11);
     for (unsigned r = 0; r < count; ++r) {
         for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
+#ifdef INK_KEEP_STRIPES
+            // The narrow front uses a single 11-page bank. It reads
+            // states 0..4 and prior states 5..6 without modifying them.
+            // After TP, only the last current state is new for the MLP.
+            if (retain && b + 1 != blocks) {
+                continue;
+            }
+#endif
             auto dst = in.get_write_ptr() + r * 3840 + (b < blocks ? b : 5 + b - blocks) * 384;
             if constexpr (Separate) {
                 states.read(b, r, dst, local * 384, 384);
@@ -83,6 +92,11 @@ inline void fetch(
                 noc_async_read(states.get_noc_addr(b * count + r, local * 384), dst, 384);
             }
         }
+#ifdef INK_SHARED_COEFF
+        if (r) {
+            continue;
+        }
+#endif
         for (unsigned k = 0; k < 3; ++k) {
             if (!controlled && k == 1) {
                 continue;
@@ -104,12 +118,13 @@ inline void writer(
     control::Group group,
     const States& states,
     const Params& params,
-    unsigned count) {
+    unsigned count,
+    bool retain = false) {
     const Noc noc;
     DataflowBuffer scratch(8), x(9), gather(10), norms(12), down(16);
     stamp(0);
 #ifndef INK_WIDE_PIPE
-    fetch<Separate>(local, blocks, controlled, branch, states, params, count);
+    fetch<Separate>(local, blocks, controlled, branch, states, params, count, retain);
 #endif
     stamp(1);
 #ifdef INK_STRIPE_VECTOR

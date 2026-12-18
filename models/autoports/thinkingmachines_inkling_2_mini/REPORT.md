@@ -1,4 +1,4 @@
-Current item: compare the highest precision full path at 32K | started 2026-12-18 18:13:07 UTC | next: diagnose early expert divergence and verify scaled cache precision | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
+Current item: retain unchanged residual stripes and share query coefficients across rows | started 2026-12-18 18:13:51 UTC | next: inspect gate and cache precision at the first changed expert | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -799,3 +799,9 @@ O on 436 scored long tokens had 0.02771 mean KL, 0.11373 p95, 94.50% top-1. The 
 |33152–33279|52|.00661|.03045|98.08|
 
 90c335cb69f is also measuring O on immutable forks for direct speed attribution only. The corrected production configuration must be measured again.
+
+### Reuse of residuals within one program
+
+68327922216 produced identical outputs on 25 comparisons, but the many concurrent rectangle multicasts regressed median latency per visit by 282.19/259.18/262.06/257.82/152.43 μs at B1/2/4/8/16. Reject this schedule on all sizes. Device 0.010 h.
+
+Estimate 0.08 h. A controlled B16 stripe reads up to seven residuals and three parameter stripes per row, ~61 KiB per worker and a measured 21.16 μs input span. The 24 MLP workers retained the same 96 channels through QKV. Republish the same 11-page bank, replacing only the new residual, and fetch each row-independent parameter once per branch. At 16 rows reduce MLP reads to 19 × 384 bytes per worker and save 45 reads on each QKV worker. Expect ~15 μs on controlled visits and smaller savings on plain ones. Test all five batch sizes.

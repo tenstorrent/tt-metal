@@ -93,7 +93,15 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     landing.reserve_back(72);
     if (branch < groups) {
         stripe::writer<true>(
-            local, n, p.control, mlp && p.control ? 3u : branch, {peers + p.worker - local}, states, params, p.rows);
+            local,
+            n,
+            p.control,
+            mlp && p.control ? 3u : branch,
+            {peers + p.worker - local},
+            states,
+            params,
+            p.rows,
+            mlp);
         result.wait_front(3);
 #ifdef INK_DIRECT
 #ifdef INK_FACECAST
