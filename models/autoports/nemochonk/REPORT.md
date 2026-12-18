@@ -1,4 +1,4 @@
-Current item: Verify launch and direct-generator precision settings | Started 2026-12-18T18:46:48Z | Next: Identify exposed work at the start of expert prompt processing | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
+Current item: Check norm-sorted shared W1 with the served teacher adapter | Started 2026-12-18T18:47:57Z | Next: Identify exposed work at the start of expert prompt processing | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1805,3 +1805,5 @@ The interval for 1797597639 includes 65/67 continued prompts. A 100-task project
 18:47 UTC. d9828fa47a8. Per-block exponent study 0.03 h, summed errors fell to 99.37% alone and 90.61% with norm sorting. Every rounded matrix was unchanged by BF16 conversion and another BFP8_B encode. Drop the exponent change. CPU full-model (134.41 s excluding score, 482 positions, only W1 reduced) norm order mean/p95 KL 0.001253/0.002182 with 98.96% agreement vs 0.001696/0.002619 and 99.17% for original order. This larger drop than predicted by isolated residuals warrants a device comparison before settling on how many layers to protect. Retain four in the candidate until validated.
 
 Serving import audit and direct checks 0.06 h est. Upstream defaults to spawn on this host, explicit fork could inherit stale W1 flags when the CLI changed them. Refresh the launcher's CPU dispatch constants if needed. Share precision setup and checks between the direct generator comparator and HTTP. No speed claim. A real CPU fork and CLI checks across 0/1/2, including from another directory, passed. 181 host unit checks and 7 image checks passed.
+
+18:48 UTC. Direct and fork consistency c04d44ea698 implementation and tests 0.05 h. Whole-model norm sort device estimate 0.10 h, potential 31 µs per sampled step. Reorder within each TP shard before conversion to device tiles, use identical W1 values across prefill and decode, compare via serving.accuracy. CPU original-order study does not capture the change to W2 reduction order. Trial-only.

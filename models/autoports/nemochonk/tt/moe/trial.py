@@ -59,6 +59,7 @@ def main():
         help="Round weights before BF16 upload in this accuracy study only",
     )
     p.add_argument("--bfp8-w1", action="store_true", help="Native W1 at B1 and rounded weights for other shapes")
+    p.add_argument("--sort-shared", action="store_true", help="Sort W1 and W2 within each TP shard by W1 norm")
     p.add_argument("--protect-shared", action="store_true", help="Keep the four most sensitive W1 projections in BF16")
     p.add_argument("--test-w1", action="store_true", help="Layer-only BFP8_B shared W1 reader")
     p.add_argument(
@@ -202,6 +203,9 @@ def main():
             p.error("Native W1 study requires direct benchmark, layer check or accuracy run without other W1 options")
     if a.protect_shared and not a.bfp8_w1:
         p.error("--protect-shared requires --bfp8-w1")
+    if a.sort_shared and not a.bfp8_w1:
+        p.error("--sort-shared requires --bfp8-w1")
+    MoE.sort_shared = a.sort_shared
     MoE.protect_shared = a.protect_shared
     MoE.bfp8_w1 = a.bfp8_w1
     MoE.test_w1 = a.test_w1

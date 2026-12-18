@@ -274,6 +274,7 @@ class MoE:
 
     emulate_shared = None
     test_w1 = False
+    sort_shared = False
     bfp8_w1 = BFP8_W1
     sensitive_w1 = SENSITIVE_W1
     protect_shared = os.environ.get("NEMO_PROTECT_SHARED") == "1"
@@ -297,8 +298,20 @@ class MoE:
             assert not self.emulate_shared and not self.test_w1
             self.emulate_shared = "w1"
 
+        permutation = None
+        if self.sort_shared and self.bfp8_w1:
+            from ...reference.neuron_order import neuron_order
+
+            permutation = neuron_order(w("shared_experts.w1.weight"), w("shared_experts.w2.weight"), "norm")
+            print("W1 norm order", index, flush=True)
+
         def raw(k):
             weight = ckpt.raw(prefix + k)
+            if permutation is not None:
+                if k == "shared_experts.w1.weight":
+                    weight = weight[permutation]
+                elif k == "shared_experts.w2.weight":
+                    weight = weight[:, permutation]
             if self.emulate_shared:
                 projections = ["shared_experts.w1.weight"]
                 if self.emulate_shared != "w1":
