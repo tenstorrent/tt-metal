@@ -105,6 +105,12 @@ void kernel_main() {
         tile_regs_release();
 
         dfb_in0.pop_front(per_core_block_size);
+        if (!odd_neo) {
+            // Dest reuse reads only in0, so no unpack touched in1 since its wait_front. On Quasar a pop with no unpack
+            // between it and the wait can retire before the tiles are available, and the tile-counter guard assert
+            // fires with LLK asserts on, so order the pop with a dummy unpack.
+            dummy_unpack(dfb::in1);
+        }
         dfb_in1.pop_front(per_core_block_size);
         dfb_out.push_back(per_core_block_size);
     }
