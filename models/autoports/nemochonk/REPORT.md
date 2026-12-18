@@ -1,4 +1,4 @@
-Current item: GDP recurrence and fused projection | Started 2026-12-18T01:25:51Z | Next: DSA then shortcut MoE | B1 32768 decode DRAM utilization: unmeasured
+Current item: DSA projections and indexer normalization | Started 2026-12-18T01:30:11Z | Next: shortcut MoE | B1 32768 decode DRAM utilization: unmeasured
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -32,3 +32,9 @@ Probe result (0.054 h elapsed including recovery, overlapped dense design). 8ab4
 ## GDP
 
 Estimate 1.5 h for projection integration alongside the [recurrent stage](tt/gdp/notes.md). Per chip, a normalized 3072-vector feeds six heads (4632 useful output channels with gate, beta and decay), then convolution and three sequential state updates, then a 384-to-3072 projection and the same TP4 reduction as dense. Input and output projection floors are 55.584 and 4.608 µs per layer. Place the 6 recurrence workers separately and stream output weights during recurrence. Expected saving up to 4.608 µs plus two dispatches per layer. Independent dense and state checks precede full-layer validation.
+
+773f8b6ff9 recurrence-only check took 45.695 µs including the standalone handshake at B1. f599d97db1 B16 on layers 0 and 70 took 608.689 and 607.484 µs. 3f0ea36b14 integrated the projections, state and residual into one program. At B1 all 32 mixers passed isolated checks at positions 0, 17, 235, 511. Output minimum PCC 0.9999925, max relative L2 0.003856, gain 0.997906–1.001519, all ranks equal. Update minimum PCC 0.9999759, max relative L2 0.007409. Mean replay time 120.843 µs (range 120.108–121.378), about 50.2% useful DRAM against 60.693 µs. State advances during timing with fixed inputs. This is an isolated test, with no sequential model claim. First integration through validation 0.068 h elapsed. Main gap is the sequential recurrence. Saved time from prefetch remains to be isolated.
+
+## DSA
+
+First full-layer attempt estimated 1 h. f599d97db1 attention-only tests passed positions 0, 17, 32, 235 and 511, and six mixed rows including one inactive slot. Uses separate projection workers and 64 attention workers. Each rank projects four Q heads and one K and V pair plus replicated indexer (512 Q, 128 K and four mixing scores). Two extra cores normalize the indexer input and key. Their work can overlap the remaining projections. BF16 input weight floor 26.16 µs, output 12.288 µs, B1 indexer key sweep 16.384 µs per layer at 32768, selected prior KV up to 4.094 µs. Aim to hide the output weights behind attention, up to 12.288 µs. Estimate based on per-rank matrix sizes.

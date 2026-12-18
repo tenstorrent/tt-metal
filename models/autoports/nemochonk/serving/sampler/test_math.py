@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Compile device math for the CPU and compare it with NumPy and FP64."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from .reference import SCALE, VOCAB, fixed_noise, noise, pack, pick, quantiles, words
+
+HERE = Path(__file__).resolve().parent
+
+
+class TestMath(unittest.TestCase):
+    def test_header(self):
+        runner = r"""
+#include "math.hpp"
+#include <cstdio>
+int main(){
+    int32_t table[2 * 32 * 129];
+    if (std::fread(table, sizeof(table), 1, stdin) != 1) return 1;
+    for (uint32_t i = 0; i < 262144; ++i) {
+        const auto w = sample::random_word(i, 32768, 7, 0xfabcde67U);
+        const auto g = sample::gumbel(w, table);
+        uint32_t out[2] = {w, static_cast<uint32_t>(g)};
+        if (std::fwrite(out, sizeof(out), 1, stdout) != 1) return 1;
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(dir=HERE) as workspace:
+            exe = Path(workspace) / "sample"
+            subprocess.run(
+                ["c++", "-std=c++17", "-O2", "-I", str(HERE), "-x", "c++", "-", "-o", str(exe)],
+                input=runner.encode(),
+                env={**os.environ, "TMPDIR": workspace},
+                check=True,
+            )
+            got = np.frombuffer(subprocess.check_output([exe], input=quantiles().tobytes()), dtype=np.uint32)
+        q = words(np.arange(VOCAB), 32768, 7, 0xFABCDE67)
+        self.assertEqual(int(words([0], 0, 0, 0)[0]), 0xFF1DAE59)
+        self.assertTrue(np.array_equal(got[::2], q))
+        fixed = got[1::2].view(np.int32)
+        self.assertTrue(np.array_equal(fixed, fixed_noise(q)))
+        g = fixed.astype(np.float32) / np.float32(SCALE)
+        self.assertTrue(np.array_equal(g, noise(q)))
+        exact = noise(q, exact=True)
+        error = np.abs(g - exact)
+        self.assertLess(error.max(), 1.2e-5)
+        print("Gumbel error", json.dumps({"max": error.max(), "mean": error.mean()}))
+
+    def test_distribution(self):
+        positions = np.arange(200000, dtype=np.uint64)
+        logits = np.array([0.2, 1.3, 2, 0.9, -9])
+        draws = [noise(words(positions * 0 + i, positions, 42, 11)) for i in range(len(logits))]
+        out = (np.stack(draws, axis=1) + logits).argmax(axis=1)
+        expected = np.exp(logits) / np.exp(logits).sum()
+        measured = np.bincount(out, minlength=len(logits)) / len(out)
+        self.assertLess(np.max(np.abs(expected - measured)), 0.004)
+        print("Max probability deviation", np.max(np.abs(expected - measured)))
+
+    def test_policy(self):
+        params = SimpleNamespace(
+            temperature=[0, 1, 0.7], top_p=[1] * 3, top_k=[VOCAB] * 3, seed=[2**60, -8, None], min_p=[0, 0.005, 0.01]
+        )
+        p = pack(params)
+        self.assertTrue(np.array_equal(p, pack(params, p, False)))
+        self.assertFalse(np.array_equal(p[2], pack(params)[2]))
+        logits = torch.zeros((3, VOCAB))
+        logits[:, [260000, 81000]] = 10
+        for i in range(32):
+            got = pick(logits, p, [i, i, -1])
+            self.assertEqual(got[0].item(), 81000)
+            self.assertIn(got[1].item(), (81000, 260000))
+            self.assertFalse(got[2:].any())
+            self.assertTrue(torch.equal(got, pick(logits, p, [i, i, -1], exact=True)))
