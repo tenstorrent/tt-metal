@@ -284,3 +284,9 @@
   max-model-len 65536 (prefill validated to 32K; pool 395K tokens = 6 users at 64K). Served checks: greedy,
   reasoning, tool call, prefix cache, 4 concurrent == solo pass; determinism probe and batched == solo differ from
   token 13–267 / 16–100 — being classified (near-tie numerics from different prefill shapes vs per-slot state leak).
+- 17:15 QSA (agent): zero caches tie every indexer score → every block selected (5.43 ms/layer at B=32 32K): earlier
+  whole-model timings with zero caches were inflated (time_decoder now fills idx_comp randomly; re-timing). Fix for
+  real ties too (bf16 scores do tie at the threshold): selection capped at exactly 512 with an index tie-break
+  (zero caches: 5227 → 1558 µs at B=32 32K). B=32 32K selection 414 → 160 µs (sampled-threshold local select).
+  Not done (bounded): token-contiguous K/V copy for decode (−580 µs/layer at B=32 32K but +10 GB/chip, halving the
+  KV pool that sets eval concurrency).
