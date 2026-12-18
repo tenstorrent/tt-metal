@@ -55,7 +55,7 @@ def main():
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])
     checkpoint = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
-    golden = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro"
+    golden = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro_fp32"
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:

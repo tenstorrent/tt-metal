@@ -1,4 +1,4 @@
-Current item: fused projection stage | started 2026-12-18 15:30:40 UTC | next: residual attention and controllers | latest B1 32768 DRAM utilization: unmeasured
+Current item: residual attention and controller primitive | started 2026-12-18 15:35:00 UTC | next: integrate residual path with projections | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -54,4 +54,16 @@ Useful causal matmul work at 110 cores, 1350 MHz, 64 cycles per tile yields 0.00
 | Start UTC | Work | Estimated h | Actual h | Expected and observed |
 |---|---|---:|---:|---|
 | 15:27:52 | Graph and roofline | 0.06 | 0.04 | Calculated bounds above. Probe completed concurrently. |
-| 15:30 | Fused projection stage | 0.35 | active | Pack outputs in K-minor tile order. Seven projection groups share a dispatch. Avoid six launches and target 19–25 µs of reads for useful weights. |
+| 15:30 | Fused projection stage | 0.35 | 0.06 | Pack outputs in K-minor tile order. Seven projection groups share a dispatch. Avoid six launches and target 19–25 µs of reads for useful weights. |
+
+At fa0fd6f4dc9 the projection stage on injected 32-token inputs took 50.48, 50.53, 50.77, 50.42, 51.03 µs for visits 0, 5, 18, 23, 47. It uses 70 cores and reads 10.322 MB of padded weights (20.16 µs) plus the diagnostic's redundant 10.322 MB of input (20.16 µs). The median gap to weight floor is 30.37 µs. Delivering activations directly from the previous stage can remove the latter read. Relative L2 for raw Q/K/V ≤0.00149 and gain error ≤0.000345 against initial micro FP32. All projected columns compared with BF16 inputs in FP32 matmul gave relative L2 ≤0.000222. The final oracle corpus micro_fp32 corrects an FP32 stride-dependent SiTU rounding difference and is used for further checks.
+
+### Parallel tracks
+
+- Reference b559dbd971d estimated 1 h, actual 0.155 h. The final 32-position oracle matched 48 hidden outputs and 6,401,856 logits exactly. See [reference](reference/README.md).
+- Serving stand-in 9ce8141f889 failed architecture registration before any of 22 TTI cases ran. At 9c0042dbe62 all 22 ran in 5.71 s with host sampling (100%). 18 passed. The verbatim echo failure was incoherent output from random weights. The three repetition penalty failures (repeat trap, natural and semantic) were metric saturation at 1.0 unique words, each output a single word. Seeded paired probes changed all three strings. See [per-case evidence](serving/RESULTS.md). These are stand-in outcomes only. EngineCore forced shutdown prompted a reset and cooldown.
+- Eval harness fa0fd6f4dc9 estimated 1 h, actual 0.17 h. [Official web card](https://thinkingmachines.ai/model-card/inkling-2-mini/#5-evaluations) GPQA Diamond 86.6%. GPQA dataset access returned 401. No retry. See [harness](evals/README.md).
+
+### Residual path
+
+Estimate 0.15 h to test TRISC2 vector math. Each 32-channel worker can reduce the first row of 5 block states and query products locally in one pass, avoiding SFPU launches and reformatting for each tiny reduction. Test vector FP32 sum of squares with a DRAM loopback before depending on it.
