@@ -1,4 +1,4 @@
-Current item: split the row-distributed front end into controller, exchange, gather and projection costs | started 2026-12-18 20:50:03 UTC | next: measure projection issue on replicated activations | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: pair high and low QKV rows at replicated visits | started 2026-12-18 20:50:47 UTC | next: combine measured prefill schedules behind explicit graph options | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1659,3 +1659,7 @@ At b98136ade14 the attention agent's fenced shared reads and resident scores pas
 ### Row-distribution timeline
 
 A controlled visit 18 front end with 2048 rows costs 6.82 ms. A plan that only overlaps gathering with projection can never save more than the smaller of the two. Add four-rank timestamps to partition the critical worker and identify any stalled transport before building it. Use 1350 ticks/µs and compute elapsed ticks modulo 2³². The last boundary at 1024 rows precedes the second launch. Retain exact agreement checks both before and after instrumentation. Estimate 0.035 h plus 0.018 device h.
+
+### Replicated projection issue rate
+
+For unshared visits the three stripes of weights are stationary throughout all local tasks. Just as in the distributed program, high and low input tiles are 72 tiles apart. Test a 2×1 block with 72 K iterations in increasing order. In 2048 rows each of the 24-worker groups on a four-group grid handles 16 tiles of tokens at an unbranched visit. At up to 3 active output columns a 50 cycle saving per paired update yields up to 128 µs per visit, about 2.6 ms across 20 visits. Estimate 0.025 h setup and 0.02 device h. Check each rank including controlled and MLP paths. Preserve the separately streamed multi-plane diagnostic.

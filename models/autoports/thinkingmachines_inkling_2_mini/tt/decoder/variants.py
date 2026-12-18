@@ -64,6 +64,7 @@ VARIANTS = (
     "INK_ROW_STREAM",
     "INK_ROW_ACK",
     "INK_ROW_BLOCK",
+    "INK_WIDE_BLOCK_K",
     "INK_DECODE_BLOCK_K",
     "INK_STRIPE",
     "INK_TILED_PAIR",

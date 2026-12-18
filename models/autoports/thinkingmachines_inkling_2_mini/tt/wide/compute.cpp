@@ -36,7 +36,11 @@ void kernel_main() {
 #else
         pack_reconfig_data_format(17);
 #endif
+#if defined(INK_WIDE_BLOCK_K) && defined(INK_LOW_QKV) && !defined(INK_QKV_PLANES)
+        matmul_block_init<true>(0, 1, 0, 1, 2, 72);
+#else
         matmul_block_init(0, 1);
+#endif
         for (unsigned slot = 0; slot < 3; ++slot) {
             if (!p.owns(task, p.local + slot * 24)) {
                 continue;
@@ -54,6 +58,10 @@ void kernel_main() {
                     w.pop_front(24);
                 }
             }
+#elif defined(INK_WIDE_BLOCK_K) && defined(INK_LOW_QKV)
+            // Apply the same weight tile to the high and low rows.
+            // Accumulate each plane independently in ascending K order.
+            matmul_block_k<true>(0, 1, 0, slot * 72, 0, 0, 1, 2, 72, 72, 1);
 #else
             for (unsigned j = 0; j < 72; ++j) {
                 matmul_block(0, 1, j, slot * 72 + j, 0, 0, 1, 1, 1);
