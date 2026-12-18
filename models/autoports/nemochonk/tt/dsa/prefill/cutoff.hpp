@@ -203,7 +203,7 @@ inline void global_cutoff(
     for (uint32_t r = 0; r < 4; ++r) {
         const auto row = hist + r * 8192;
 #ifdef FAST_CUTOFF
-#ifdef PILOT_HISTOGRAM
+#if defined(PILOT_HISTOGRAM) || defined(PILOT_BINS)
         if constexpr (Pilot) {
             histogram_summary<true>(row);
         } else

@@ -29,7 +29,7 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
         noc_async_read_barrier();
         cb_push_back(IK_RM, 4);
     };
-#ifdef PILOT_HISTOGRAM
+#if defined(PILOT_HISTOGRAM) || defined(PILOT_BINS)
     for (uint32_t r = 0; r < 4; ++r) {
         clear(hist + r * 8192);
     }
@@ -40,15 +40,35 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     }
     for (uint32_t k = 0; k < n; k += 32) {
         cb_wait_front(cb, 1);
+#ifdef PILOT_BINS
+        // LOGITS is available only after TRISC consumed the key tile,
+        // so this slot can be reserved before histogramming its scores.
+        if constexpr (Half) {
+            if (k + 64 < n) {
+                cb_reserve_back(IK_RM, 4);
+                fetch(first + k + 64, get_write_ptr(IK_RM));
+            }
+        }
+#endif
         invalidate_l1_cache();
         auto scores = words(get_read_ptr(cb));
         for (uint32_t r = 0; r < 4; ++r) {
-#ifdef PILOT_HISTOGRAM
+#if defined(PILOT_HISTOGRAM) || defined(PILOT_BINS)
             const auto row = hist + r * 8192;
             auto even = narrow_counts(row);
             auto odd = narrow_counts(row + FINE_BYTES);
             for (uint32_t f = 0; f < 2; ++f) {
                 const auto src = scores + f * 256 + (4 * Half + r) * 16;
+#ifdef PILOT_BINS
+                const auto bins = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src);
+#pragma GCC unroll 4
+                for (uint32_t j = 0; j < 16; j += 2) {
+                    const auto a = bins[2 * j];
+                    const auto b = bins[2 * j + 2];
+                    even[a] = even[a] + 1;
+                    odd[b] = odd[b] + 1;
+                }
+#else
 #pragma GCC unroll 2
                 for (uint32_t j = 0; j < 16; j += 2) {
                     const auto a = cutoff_bin(ordered(src[j]));
@@ -56,6 +76,7 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
                     even[a] = even[a] + 1;
                     odd[b] = odd[b] + 1;
                 }
+#endif
             }
 #else
             auto dst = words(base + r * 32768) + k;
@@ -71,7 +92,12 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
         cb_pop_front(cb, 1);
         if constexpr (Half) {
             if (k + 64 < n) {
+#ifdef PILOT_BINS
+                noc_async_read_barrier();
+                cb_push_back(IK_RM, 4);
+#else
                 stage(k + 64);
+#endif
             }
         }
     }

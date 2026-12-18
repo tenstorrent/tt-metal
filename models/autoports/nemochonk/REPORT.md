@@ -1,4 +1,4 @@
-Current item: Pair single-plane input-group runs on the full B16 model | Started 2026-12-18T18:09:00Z | Next: Reconstruct per-layer reuse and W2 savings | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Measure sparse attention projection and QK/PV costs | Started 2026-12-18T18:09:57Z | Next: Raise short prompt projection throughput | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1665,3 +1665,5 @@ Long attention threshold masks, see tt/dsa/prefill/MULTICAST.md for exactness co
 At 32768 the single-user index scan is 27.1 µs including 13.6 µs of stalls (L5 1797610940). Its 8 MiB of historical pages cost at least 16.384 µs from DRAM, shared with projections. A preload of 2/4/8/12/16 pages per worker while waiting for the projected query could hide up to the 13.6 µs per layer, or about 0.109 ms per step. Require an exact match of cache writes including boundary rows. Estimate 0.05 h.
 
 18:09 UTC. First-history overlap patch 9ab76110d1d, 0.02 h implementation. Job 1797617263 ran with the old bit 62 transpose. Baseline and bits 60 and 60+61 valid 3950/3997/3989 µs, no default change, final mode failed its update comparison as expected. Paired exact BFP8_B grouping B16 test estimate 0.06 h setup, 0.05 h device. Compare 1797614676 total and the same input IDs under two and four passes. Transposition changes block alignment relative to 1797614676, so measure accuracy if it pays.
+
+18:10 UTC. d04e31113cf single-plane full-model experiment setup 0.01 h. The 1797616034 long direct pilot consumed ~3.55 µs/query against 1.54 µs/query traffic floor. Move exact bin computation into the score kernel, bound ≤2.01 µs and project 0.85–1.25 µs gain. Estimate 0.17 h plus 0.05 h replay, see tt/dsa/prefill/MULTICAST.md. Separately estimate 0.10 h on the standard prompt profile and 0.2 h prototype. At 1797614392 DSA cost 0.922 s of a 32768 prompt, ~3.52 µs/token per layer vs ~0.21 µs matmul floor. Separate adjacent projections and selector overhead in the standard windows.

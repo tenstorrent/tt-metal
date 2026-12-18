@@ -203,6 +203,37 @@ inline sfpi::vFloat mixed_register() {
     return sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 20]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 20]) + v;
 }
 
+#ifdef PILOT_BINS
+// The pilot only needs an 11-bit histogram bin. Encode it in the low
+// halfword of a normal FP32 value, avoiding any pack-time rounding.
+inline sfpi::vFloat pilot_bin(sfpi::vFloat a) {
+    using namespace sfpi;
+    const auto bits = as<vUInt>(a);
+    const auto top = (bits >> 18) & vUInt(8191);
+    vInt digit = as<vInt>(top) - 3680;
+    v_if(digit < 0) { digit = 0; }
+    v_endif;
+    v_if(digit > 1023) { digit = 1023; }
+    v_endif;
+    vInt bin = digit + 1024;
+    v_if((bits >> 31) != 0u) { bin = 1023 - digit; }
+    v_endif;
+    v_if(bits == 0x80000000u) { bin = 1024; }
+    v_endif;
+    return as<vFloat>(as<vUInt>(bin) | vUInt(0x3f800000u));
+}
+
+inline void blend_and_bin() {
+    static_assert(QUERIES == 8);
+#pragma GCC unroll 4
+    for (uint32_t r = 0; r < 4; ++r) {
+        sfpi::dst_reg[0] = pilot_bin(mixed_register<32, 0>());
+        sfpi::dst_reg[8] = pilot_bin(mixed_register<32, 8>());
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
 #ifdef KEY_MASKS
 template <uint32_t Distance>
 inline sfpi::vFloat add_shift(sfpi::vFloat a) {
@@ -424,14 +455,22 @@ ALWI void rank_scores(
 #endif
         binop_with_scalar_tile_init();
 #ifdef BLEND_AND_SCREEN
-#ifdef KEY_MASKS
-        if (masked) {
-            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask, 0, VectorMode::RC_custom)));
-        } else
+#ifdef PILOT_BINS
+        if (k < pilot) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_bin, 0, VectorMode::RC_custom)));
+        } else {
 #endif
-        {
-            MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<32>, 0, VectorMode::RC_custom)));
+#ifdef KEY_MASKS
+            if (masked) {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_mask, 0, VectorMode::RC_custom)));
+            } else
+#endif
+            {
+                MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<32>, 0, VectorMode::RC_custom)));
+            }
+#ifdef PILOT_BINS
         }
+#endif
 #else
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 0, VectorMode::R)));
 #ifdef MAX_SCORES
@@ -701,7 +740,8 @@ void kernel_main() {
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count), lo - s.lo, hi - s.lo);
 #else
 #ifdef SAMPLE_THRESHOLD
-#if defined(CONSUME_MULTICAST) || defined(STRIPED_TAIL) || defined(SHARED_TILES) || defined(KEY_MASKS)
+#if defined(CONSUME_MULTICAST) || defined(STRIPED_TAIL) || defined(SHARED_TILES) || defined(KEY_MASKS) || \
+    defined(PILOT_BINS)
             // Pilot pages come from IK_RM before the first true shard page.
             const auto pilot = sample_keys(end, s.count);
             const auto lo = shared_begin(start, id % SHARDS);
@@ -716,7 +756,7 @@ void kernel_main() {
             const auto mask_total = key_filter::enabled(end, s.count) ? end : 0;
             rank_scores(s.hi - s.lo + pilot, true, first, first + span, mask_total, pilot);
 #else
-            rank_scores(s.hi - s.lo + pilot, true, first, first + span);
+            rank_scores(s.hi - s.lo + pilot, true, first, first + span, 0, pilot);
 #endif
 #else
             rank_scores(s.hi - s.lo + sample_keys(end, s.count), true);

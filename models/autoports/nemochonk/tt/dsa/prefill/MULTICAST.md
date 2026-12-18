@@ -222,3 +222,39 @@ The 800 paired descriptors had a predicted 749632-byte high water
 at 32768 pages. Add `--key-masks` to the 1797616034 replay, optionally
 with `--shared-tiles` and `--striped-tail`. Omit `--detach-at` whenever
 `--shared-tiles` is used.
+
+## Computing histogram bins during the pilot
+
+In 1797616034 at P811008 the pilot and private scan together took
+3.55 µs per query. The first histogram and exchange alone cost
+1.25 µs. With 96 readers fetching 8192 sampled and 8192 live keys
+of 256 bytes each, the DRAM floor for 384 MiB across 512 queries at
+512 GB/s is 1.54 µs. The corresponding HiFi4 floor is 0.19 µs.
+The target is to save 0.9–1.3 µs per query. Estimated engineering
+was 0.17 h plus 0.05 h for replay. Host work took 0.05 h.
+
+With the opt-in `--pilot-bins`, the SFPU emits an exact bin number
+for each sampled key. For the unsigned magnitude's top 13 bits z,
+let d be z − 3680 clamped to [0,1023]. The positive bin is 1024 + d
+because 11872 − 8192 = 3680. The negative bin is 1023 − d because
+8191 − 3488 = 4703. Both zeros map to 1024. The bin occupies the
+low halfword of a normal FP32 value with exponent 127.
+
+Each mover increments independent even and odd counts. The existing
+packed reduction sums the banks. At most 8192 entries contribute to
+a row so the halfword counts cannot carry. NCRISC prefetches the
+next key page while updating the histogram. Both initial inputs
+are ready before the first wait. TRISC releases the current input
+during tilization before publishing that page's scores. Therefore
+reserving its slot at score arrival does not block on any subsequent
+score. The final two pages issue no more reads. The sample size,
+checkpoint schedule and ordinary score tiles remain unchanged.
+
+The host compared all 4294967296 integer encodings against the
+original bin function. A simulation ran the real histogram loops
+for both halves with 6144 and 8192 samples, validating 34406400
+increments, totals and input requests. A reduced sanitizer build
+checked 3440640 increments. The isolated SFPU helper compiled for
+Blackhole. The 800 descriptor comparisons preserved all packet
+routes and allocated bytes. Add `--pilot-bins` to the 1797616034
+replay for the timing and exact results check.

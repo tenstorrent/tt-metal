@@ -178,6 +178,7 @@ def run(
     overlap_loader,
     striped_tail,
     shared_tiles,
+    pilot_bins,
     key_masks,
     pipeline_ready,
     multicast_tiles,
@@ -382,6 +383,7 @@ def run(
         overlap_loader=overlap_loader,
         striped_tail=striped_tail,
         shared_tiles=shared_tiles,
+        pilot_bins=pilot_bins,
         key_masks=key_masks,
         pipeline_ready=pipeline_ready,
         multicast_tiles=multicast_tiles,
@@ -879,6 +881,7 @@ def check_case(mesh, args, ckpt, path):
                 a.overlap_loader,
                 a.striped_tail,
                 a.shared_tiles,
+                a.pilot_bins,
                 a.key_masks,
                 pipeline_ready,
                 a.multicast_tiles,
@@ -962,6 +965,7 @@ def main():
     parser.add_argument("--overlap-loader", action="store_true")
     parser.add_argument("--striped-tail", action="store_true")
     parser.add_argument("--shared-tiles", action="store_true")
+    parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--key-masks", action="store_true")
     parser.add_argument("--pipeline-ready", action="store_true")
     compare_modes.add_argument("--compare-ready", action="store_true", help="Compare ready signal barriers")

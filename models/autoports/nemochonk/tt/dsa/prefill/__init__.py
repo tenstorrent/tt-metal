@@ -146,6 +146,7 @@ def bind(
     overlap_loader=False,
     striped_tail=False,
     shared_tiles=False,
+    pilot_bins=False,
     key_masks=False,
     pipeline_ready=False,
     multicast_tiles=False,
@@ -591,6 +592,10 @@ def bind(
         assert queries == 8 and shards == 6 and (not cache.TILED_INDEX or tiled_scan)
         assert sample_threshold in (1, 2, 3, 4)
         cache_options.append(("SAMPLE_THRESHOLD", str(int(sample_threshold))))
+    if pilot_bins:
+        assert sample_threshold == 4 and fast_cutoff and blend_and_screen and not pilot_histogram
+        assert not (paired or four_slots or cache.TILED_INDEX)
+        cache_options.append(("PILOT_BINS", "1"))
     if pilot_histogram:
         assert sample_threshold == 4 and fast_cutoff and pilot_histogram in (4, 6, 8, 10, 12)
         cache_options.append(("PILOT_HISTOGRAM", str(pilot_histogram)))
