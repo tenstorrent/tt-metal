@@ -1354,6 +1354,23 @@ def test_where_rejects_scalar_not_representable_in_int_tensor(device, expect_err
             ttnn.where(tt_c, scalar, tt_t)
 
 
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+@pytest.mark.parametrize("int8_tensor", ["predicate", "value", "output"])
+def test_where_rejects_int8_with_scalar_branch(device, expect_error, variant, int8_tensor):
+    data = torch.ones((1, 1, 32, 32), dtype=torch.int32)
+    int8 = ttnn.from_torch(data.to(torch.int8), dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
+    int32 = ttnn.from_torch(data, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    predicate = int8 if int8_tensor == "predicate" else int32
+    value = int8 if int8_tensor == "value" else int32
+    output = int8 if int8_tensor == "output" else None
+    true_value, false_value = (value, 1.0) if variant == "TTS" else (1.0, value)
+
+    role = "output" if output is not None else "input"
+    with expect_error(RuntimeError, rf"WHERE does not support .* {role}\. Supported {role} dtypes"):
+        ttnn.where(predicate, true_value, false_value, output_tensor=output)
+
+
 @pytest.mark.parametrize(
     "c_shape, t_shape, f_shape",
     [

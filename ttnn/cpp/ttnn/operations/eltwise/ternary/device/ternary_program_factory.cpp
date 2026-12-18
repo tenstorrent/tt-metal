@@ -631,18 +631,24 @@ TernaryCorePartition compute_core_partition(
     return p;
 }
 
+bool is_32bit_dtype(DataType dtype) {
+    return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32;
+}
+
+bool uses_32bit_dest_for_dtype(TernaryOpType op_type, DataType dtype) {
+    return is_32bit_dtype(dtype) ||
+           (op_type == TernaryOpType::WHERE && (dtype == DataType::UINT8 || dtype == DataType::INT8));
+}
+
 bool uses_fp32_dest(
+    TernaryOpType op_type,
     const TernaryDeviceOperation::tensor_args_t& tensor_args,
     const TernaryDeviceOperation::tensor_return_value_t& output) {
     const auto& [predicate_tensor, value_true_tensor, value_false_tensor, optional_output_tensor] = tensor_args;
-    // UINT8 and INT8 operands also need a 32-bit Dest: a 16-bit Dest truncates the unpacked integers.
-    const auto is_32bit = [](DataType dtype) {
-        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
-               dtype == DataType::UINT8 || dtype == DataType::INT8;
-    };
-    return is_32bit(output.dtype()) || is_32bit(predicate_tensor.dtype()) ||
-           (value_true_tensor.has_value() && is_32bit(value_true_tensor->dtype())) ||
-           (value_false_tensor.has_value() && is_32bit(value_false_tensor->dtype()));
+    const auto needs_32bit_dest = [op_type](DataType dtype) { return uses_32bit_dest_for_dtype(op_type, dtype); };
+    return needs_32bit_dest(output.dtype()) || needs_32bit_dest(predicate_tensor.dtype()) ||
+           (value_true_tensor.has_value() && needs_32bit_dest(value_true_tensor->dtype())) ||
+           (value_false_tensor.has_value() && needs_32bit_dest(value_false_tensor->dtype()));
 }
 
 // Single source of truth for packing the (hash-excluded, dynamic) compute-kernel scalar arg.
@@ -721,7 +727,7 @@ TernaryPerCoreArgs build_per_core_runtime_args(
     TernaryVariant variant = operation_attributes.ternary_variant;
 
     TernaryPerCoreArgs result;
-    const bool fp32_dest_acc_en = uses_fp32_dest(tensor_args, output);
+    const bool fp32_dest_acc_en = uses_fp32_dest(operation_attributes.ternary_op_type, tensor_args, output);
 
     auto partition = compute_core_partition(operation_attributes, tensor_args, output);
     const auto& cores = partition.cores;
@@ -1510,57 +1516,45 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
     };
 
     // ---- Compute Kernel ----
-    // Any 32-bit operand needs a 32-bit Dest: a 32-bit input DFB is unpacked with UnpackToDest below,
-    // and that lands corrupted in a Dest configured for 16-bit datums.
-    // 8-bit integer operands need the same treatment. An 8-bit CB is unpacked into a 16-bit Datum when
-    // Dest is 16-bit, but the where/lerp/addcmul/addcdiv SFPU variants that an 8-bit dtype selects read
-    // and write those Datums 32 bits at a time, so the operand lanes come back as zero (ttnn.where with
-    // UINT8 predicate/values returned all-zero results before this). The unary and typecast factories
-    // already force a 32-bit Dest for 8-bit int dtypes; uses_fp32_dest does the same here.
+    // WHERE uses 32-bit Dest for 8-bit integers so the SFPU can select whole words.
     auto is_32bit_format = [](tt::DataFormat format) {
         return format == tt::DataFormat::UInt32 || format == tt::DataFormat::Int32 || format == tt::DataFormat::Float32;
     };
-    bool fp32_dest_acc_en = CMAKE_UNIQUE_NAMESPACE::uses_fp32_dest(tensor_args, output);
+    const auto op_type = operation_attributes.ternary_op_type;
+    bool fp32_dest_acc_en = uses_fp32_dest(op_type, tensor_args, output);
 
-    // A 32-bit DFB (Float32, Int32 or UInt32) unpacks straight to Dest (UnpackToDest).  So does an 8-bit
-    // integer DFB (Int8 or UInt8): fp32_dest_acc_en is always set for it above, and the SrcA path would
-    // load Int8 as sign-magnitude, which has no -128 (an int32 predicate with int8 values returned 0 for
-    // every -128).  Every other DFB has no entry and takes the default path through SrcA / SrcB.
-    auto is_32bit_dtype = [](DataType dtype) {
-        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32 ||
-               dtype == DataType::INT8 || dtype == DataType::UINT8;
-    };
+    // The SrcA path loads INT8 as sign-magnitude, which has no -128, so WHERE unpacks 8-bit integers to Dest.
+    const auto unpacks_to_dest = [op_type](DataType dtype) { return uses_32bit_dest_for_dtype(op_type, dtype); };
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
 
     // in_a is always predicate
-    if (is_32bit_dtype(predicate_tensor.dtype())) {
+    if (unpacks_to_dest(predicate_tensor.dtype())) {
         unpack_modes.emplace(IN_A_DFB, UnpackMode::UnpackToDest);
     }
 
     // in_b assignment depends on variant
     if (variant == TernaryVariant::TTS) {
         // TTS: in_b = value_true tensor
-        if (is_32bit_dtype(value_true_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_true_tensor.value().dtype())) {
             unpack_modes.emplace(IN_B_DFB, UnpackMode::UnpackToDest);
         }
     } else if (variant == TernaryVariant::TST) {
         // TST: in_b = value_false tensor
-        if (is_32bit_dtype(value_false_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_false_tensor.value().dtype())) {
             unpack_modes.emplace(IN_B_DFB, UnpackMode::UnpackToDest);
         }
     } else {
         // TTT: in_b = value_true tensor, in_c = value_false tensor (including column broadcast)
-        if (is_32bit_dtype(value_true_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_true_tensor.value().dtype())) {
             unpack_modes.emplace(IN_B_DFB, UnpackMode::UnpackToDest);
         }
-        if (is_32bit_dtype(value_false_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_false_tensor.value().dtype())) {
             unpack_modes.emplace(IN_C_DFB, UnpackMode::UnpackToDest);
         }
     }
 
-    // Output DFB (an 8-bit output is packed from Dest, so only the 32-bit dtypes get an entry)
-    if (output.dtype() == DataType::FLOAT32 || output.dtype() == DataType::INT32 ||
-        output.dtype() == DataType::UINT32) {
+    // Only 32-bit output formats get an unpack mode.
+    if (is_32bit_dtype(output.dtype())) {
         unpack_modes.emplace(OUT_DFB, UnpackMode::UnpackToDest);
     }
 
