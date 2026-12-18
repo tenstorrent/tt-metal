@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sparse MQA (DSA) decode stage, one program per chip (caches replicated on every chip; this chip's 4 q heads).
+// Sparse MQA (DSA) decode stage, one program per chip. The caches are sharded by sequence over the ND chips (chip c
+// holds positions [32c, 32c+32) of every block of 32*ND positions, cache.py); every chip runs all 16 heads over its own
+// positions and the chips merge: the top-2048 selection by mesh histograms, the attention flash-decoding style.
 //
-// Cores: user groups of G cores (a rectangle of GX x G/GX), one group per user of the batch. Core g of a group owns
-// the user's 32-key groups j with j % G == g (interleaved, so selected keys spread evenly over the cores).
+// Cores: user groups of G cores (a rectangle of GX x G/GX), one group per user of the batch; core 0 of a group is its
+// leader. Core g owns the chip's local key groups j (32 positions of block j) with j % G == g. One CCL core per chip
+// (mqa_ccl_role.cpp) carries the cross-chip traffic: the leaders and combiners write into its buffer, it sends fused
+// write + semaphore-increment packets to the leaders of the other chips.
 // Per core and step:
-//   NCRISC  constants (group leader reads + multicasts), meta (position, page table), input tiles, cache reads:
-//           indexer-key tiles of its groups, then the K|V rows of its selected keys (1 KB gathers).
-//   TRISC   q placement (P_m x q), score tiles (8 key groups x 4 heads per matmul output tile, relu, weighted head sum
-//           by a second matmul: 1024 scores per fp32 tile), owner's in-place key-tile patch, flash attention over its
-//           selected rows (online softmax), rescale to the group max, combiner: Sel x stacked partials, normalize.
-//   BRISC   cache appends (K|V row, patched key tile), 16-bit radix select of the global top-2048 with the group
-//           (two 8-bit histogram rounds merged by slices over the NoC, a tie-quota round), selected list, max
-//           exchange, partial sends to the combiners, combiner output writes.
+//   NCRISC  constants (leader reads + multicasts), meta, input tiles, indexer-key tiles of its groups; leader: this
+//           chip's q heads to the mesh, then the gathered q of all 16 heads to its group; K|V rows of the selected keys.
+//   TRISC   q placement, score tiles (8 key groups x 4 heads per matmul tile, relu, weighted head sum by a second
+//           matmul: 1024 scores per fp32 tile), owner's key-tile patch, flash attention of the 16 heads over its
+//           selected rows, rescale to the chip max, combiner: Sel16 x stacked partials; leader: the mesh combine of
+//           its chip's 4 heads (alpha = exp(M_c - M), Sel4 sum over chips, / L).
+//   BRISC   appends, 16-bit radix select of the mesh top-2048 (two 8-bit histogram rounds: slices merged over the NoC
+//           in the chip, chip histograms all-gathered over the fabric by the leaders; tie quotas by chip then core
+//           order), selected list, max exchange, partial sends; combiners: chip partials to the owning chips;
+//           leader: final output rows.
 // Selection: exact top-2048 of the scores rounded to 16 bits (bf16-truncated order key); ties at the threshold are
-// taken in core order. Positions t < 2048: every position 0..t (dense), no scoring.
+// taken in chip, then core order. Positions t < 2048: every position 0..t (dense), no scoring.
 #include "../../fused/kernels/fused_common.hpp"
 #include "mqa_decode_common.hpp"
 
@@ -37,65 +43,75 @@
 
 using namespace mqa;
 
-constexpr uint32_t G = get_named_compile_time_arg_val("G");
-constexpr uint32_t GX = get_named_compile_time_arg_val("GX");
-constexpr uint32_t BS = get_named_compile_time_arg_val("BS");
-constexpr uint32_t TPB = BS / 32;
-constexpr uint32_t NSC = get_named_compile_time_arg_val("NSC");        // score tiles capacity per core
-constexpr uint32_t SELCAP = get_named_compile_time_arg_val("SELCAP");  // selected-list capacity per core
-constexpr uint32_t NDT = get_named_compile_time_arg_val("NDT");        // d tiles per combiner core
-constexpr uint32_t SROWS = get_named_compile_time_arg_val("SROWS");    // stack rows (max(32, 4G))
-constexpr uint32_t KEYCAP = get_named_compile_time_arg_val("KEYCAP");  // 16-bit keys capacity per core (debug dump)
-constexpr uint32_t cb_const = get_named_compile_time_arg_val("cb_const");
-constexpr uint32_t cb_in = get_named_compile_time_arg_val("cb_in");
-constexpr uint32_t cb_meta = get_named_compile_time_arg_val("cb_meta");
-constexpr uint32_t cb_meta2 = get_named_compile_time_arg_val("cb_meta2");
-constexpr uint32_t cb_qsel = get_named_compile_time_arg_val("cb_qsel");
-constexpr uint32_t cb_wsel = get_named_compile_time_arg_val("cb_wsel");
-constexpr uint32_t cb_tmp = get_named_compile_time_arg_val("cb_tmp");
-constexpr uint32_t cb_kidx = get_named_compile_time_arg_val("cb_kidx");
-constexpr uint32_t cb_kold = get_named_compile_time_arg_val("cb_kold");
-constexpr uint32_t cb_patched = get_named_compile_time_arg_val("cb_patched");
-constexpr uint32_t cb_relu = get_named_compile_time_arg_val("cb_relu");
-constexpr uint32_t cb_scores = get_named_compile_time_arg_val("cb_scores");
-constexpr uint32_t cb_kvrm = get_named_compile_time_arg_val("cb_kvrm");
-constexpr uint32_t cb_kv = get_named_compile_time_arg_val("cb_kv");
-constexpr uint32_t cb_amask = get_named_compile_time_arg_val("cb_amask");
-constexpr uint32_t cb_s = get_named_compile_time_arg_val("cb_s");
-constexpr uint32_t cb_p = get_named_compile_time_arg_val("cb_p");
-constexpr uint32_t cb_m = get_named_compile_time_arg_val("cb_m");
-constexpr uint32_t cb_l = get_named_compile_time_arg_val("cb_l");
-constexpr uint32_t cb_cm = get_named_compile_time_arg_val("cb_cm");
-constexpr uint32_t cb_corr = get_named_compile_time_arg_val("cb_corr");
-constexpr uint32_t cb_rs = get_named_compile_time_arg_val("cb_rs");
-constexpr uint32_t cb_o = get_named_compile_time_arg_val("cb_o");
-constexpr uint32_t cb_mx = get_named_compile_time_arg_val("cb_mx");
-constexpr uint32_t cb_M = get_named_compile_time_arg_val("cb_M");
-constexpr uint32_t cb_ofin = get_named_compile_time_arg_val("cb_ofin");
-constexpr uint32_t cb_stackrm = get_named_compile_time_arg_val("cb_stackrm");
-constexpr uint32_t cb_stack = get_named_compile_time_arg_val("cb_stack");
-constexpr uint32_t cb_cout = get_named_compile_time_arg_val("cb_cout");
+#define NAMED(x) get_named_compile_time_arg_val(x)
+constexpr uint32_t G = NAMED("G");
+constexpr uint32_t GX = NAMED("GX");
+constexpr uint32_t ND = NAMED("ND");       // chips the sequence is sharded over
+constexpr uint32_t BLK = 32 * ND;          // positions per block
+constexpr uint32_t NB = NAMED("NB");       // batch (users)
+constexpr uint32_t SELCAP = NAMED("SELCAP");
+constexpr uint32_t SROWS = NAMED("SROWS");  // stack rows per combiner d tile: max(32, 16 G)
+constexpr uint32_t KEYCAP = NAMED("KEYCAP");
+constexpr uint32_t cb_const = NAMED("cb_const");
+constexpr uint32_t cb_in = NAMED("cb_in");
+constexpr uint32_t cb_meta = NAMED("cb_meta");
+constexpr uint32_t cb_qa = NAMED("cb_qa");
+constexpr uint32_t cb_qsel = NAMED("cb_qsel");
+constexpr uint32_t cb_wsel = NAMED("cb_wsel");
+constexpr uint32_t cb_tmp = NAMED("cb_tmp");
+constexpr uint32_t cb_kidx = NAMED("cb_kidx");
+constexpr uint32_t cb_kold = NAMED("cb_kold");
+constexpr uint32_t cb_patched = NAMED("cb_patched");
+constexpr uint32_t cb_relu = NAMED("cb_relu");
+constexpr uint32_t cb_scores = NAMED("cb_scores");
+constexpr uint32_t cb_kvrm = NAMED("cb_kvrm");
+constexpr uint32_t cb_kv = NAMED("cb_kv");
+constexpr uint32_t cb_amask = NAMED("cb_amask");  // BRISC -> TRISC: meta2 page (always), then the mask (if needed)
+constexpr uint32_t cb_s = NAMED("cb_s");
+constexpr uint32_t cb_p = NAMED("cb_p");
+constexpr uint32_t cb_m = NAMED("cb_m");
+constexpr uint32_t cb_l = NAMED("cb_l");
+constexpr uint32_t cb_cm = NAMED("cb_cm");
+constexpr uint32_t cb_corr = NAMED("cb_corr");
+constexpr uint32_t cb_rs = NAMED("cb_rs");
+constexpr uint32_t cb_o = NAMED("cb_o");
+constexpr uint32_t cb_mx = NAMED("cb_mx");  // TRISC -> BRISC fp32: row maxima; leader: then chip l (col 0)
+constexpr uint32_t cb_M = NAMED("cb_M");    // BRISC -> TRISC fp32: chip max; leader: then M_c, M, l_c rows
+constexpr uint32_t cb_ofin = NAMED("cb_ofin");
+constexpr uint32_t cb_stackrm = NAMED("cb_stackrm");
+constexpr uint32_t cb_stack = NAMED("cb_stack");
+constexpr uint32_t cb_cout = NAMED("cb_cout");
+constexpr uint32_t cb_land = NAMED("cb_land");  // leader: landing of the chips' partials (LROW rows, RM)
 // DM-only buffers: one CB (same L1 address on every core), byte offsets
-constexpr uint32_t cb_dm = get_named_compile_time_arg_val("cb_dm");
-constexpr uint32_t o_pt = get_named_compile_time_arg_val("o_pt");
-constexpr uint32_t o_xchg = get_named_compile_time_arg_val("o_xchg");
-constexpr uint32_t o_keys = get_named_compile_time_arg_val("o_keys");
-constexpr uint32_t o_sel = get_named_compile_time_arg_val("o_sel");
-constexpr uint32_t o_stage = get_named_compile_time_arg_val("o_stage");
-// semaphores
-constexpr uint32_t s_const = get_named_compile_time_arg_val("s_const");
-constexpr uint32_t s_in = get_named_compile_time_arg_val("s_in");
-constexpr uint32_t s_merged = get_named_compile_time_arg_val("s_merged");
-constexpr uint32_t s_ties = get_named_compile_time_arg_val("s_ties");
-constexpr uint32_t s_mx = get_named_compile_time_arg_val("s_mx");
-constexpr uint32_t s_comb = get_named_compile_time_arg_val("s_comb");
-constexpr uint32_t s_meta = get_named_compile_time_arg_val("s_meta");
-constexpr uint32_t s_patch = get_named_compile_time_arg_val("s_patch");
-constexpr uint32_t s_sel = get_named_compile_time_arg_val("s_sel");
+constexpr uint32_t cb_dm = NAMED("cb_dm");
+constexpr uint32_t o_pt = NAMED("o_pt");
+constexpr uint32_t o_xchg = NAMED("o_xchg");
+constexpr uint32_t o_keys = NAMED("o_keys");
+constexpr uint32_t o_sel = NAMED("o_sel");
+constexpr uint32_t o_stage = NAMED("o_stage");
+constexpr uint32_t o_lq = NAMED("o_lq");  // [ND][2 KB] q heads of every chip (leader lands them, multicasts to the group)
+constexpr uint32_t o_lh = NAMED("o_lh");  // leader: [2 rounds][ND][1 KB] chip histograms
+// program semaphores (ids; the CCL core's ones are incremented by the group cores)
+constexpr uint32_t s_const = NAMED("s_const");    // group: constants landed (1), gathered q landed (2)
+constexpr uint32_t s_in = NAMED("s_in");          // slice inbox: G per round
+constexpr uint32_t s_merged = NAMED("s_merged");  // leader inbound: merged slices (G per round), maxima (G),
+                                                  // local combiners' rows (8)
+constexpr uint32_t s_glob = NAMED("s_glob");      // group: round results (1, 2), quotas (3), chip max (4); dense: max (1)
+constexpr uint32_t s_comb = NAMED("s_comb");      // combiner: stack rows landed
+constexpr uint32_t s_meta = NAMED("s_meta");      // NCRISC -> BRISC: meta copy written
+constexpr uint32_t s_patch = NAMED("s_patch");    // BRISC -> NCRISC: patched key tiles written back
+constexpr uint32_t s_sel = NAMED("s_sel");        // BRISC -> NCRISC: selected list ready
+constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (NB)
+constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
+constexpr uint32_t s_ch1 = NAMED("s_ch1");        // CCL core: round-2 chip histograms staged (NB)
+constexpr uint32_t s_cp = NAMED("s_cp");          // CCL core: partial rows staged (9 NB)
 
-// common runtime args
+// common runtime args (per chip)
 enum : uint32_t {
-    A_IDX = 0, A_KV, A_PT, A_PTB, A_POS, A_Q, A_QI, A_WI, A_KVNEW, A_KINEW, A_OUT, A_CONST, A_DBG, A_DBGK, A_NCOMMON
+    A_IDX = 0, A_KV, A_PT, A_PTB, A_POS, A_Q, A_QI, A_WI, A_KVNEW, A_KINEW, A_OUT, A_CONST, A_DBG, A_DBGK,
+    // rank (mesh column), CCL core (x | y << 16), CCL staging L1 addresses: q [NB][2 KB], hist [2][NB][1 KB],
+    // partials [NB][ND][4 rows][LROW]; global semaphores (L1 addresses): q, hist round 1, 2, partials landed
+    A_RANK, A_CCLXY, A_CQ, A_CH, A_CP, A_GQ, A_GH0, A_GH1, A_GP, A_NCOMMON
 };
 // per-core runtime args: u, g, rect x0 y0 x1 y1 (virtual, NOC0 order), then G peers (x | y << 16)
 enum : uint32_t { P_U = 0, P_G, P_RX0, P_RY0, P_RX1, P_RY1, P_PEERS };
@@ -106,10 +122,16 @@ FORCE_INLINE uint32_t parg(uint32_t i) { return get_arg_val<uint32_t>(i); }
 FORCE_INLINE volatile tt_l1_ptr uint32_t* L1W(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
 FORCE_INLINE volatile tt_l1_ptr uint16_t* L1H(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(a); }
 FORCE_INLINE uint32_t base_of(uint32_t cb) { return ncf::cb_base(cb); }
+FORCE_INLINE uint32_t dm(uint32_t off) { return ncf::cb_base(cb_dm) + off; }
 FORCE_INLINE uint64_t peer_addr(uint32_t s, uint32_t addr) {
     const uint32_t xy = parg(P_PEERS + s);
     return get_noc_addr(xy & 0xFFFF, xy >> 16, addr);
 }
+FORCE_INLINE uint64_t ccl_addr(uint32_t addr) {
+    const uint32_t xy = carg(A_CCLXY);
+    return get_noc_addr(xy & 0xFFFF, xy >> 16, addr);
+}
+FORCE_INLINE uint64_t self_addr(uint32_t addr) { return get_noc_addr(my_x[noc_index], my_y[noc_index], addr); }
 FORCE_INLINE uint64_t rect_mcast(uint32_t addr) {
     return ncf::mcast_addr(parg(P_RX0), parg(P_RY0), parg(P_RX1), parg(P_RY1), addr);
 }
@@ -130,71 +152,104 @@ FORCE_INLINE void put16(uint32_t dst, uint32_t src, uint32_t shift) {
         d[i] = v;
     }
 }
-// local L1 -> L1 copy through the NoC
-FORCE_INLINE void l1copy(uint32_t dst, uint32_t src, uint32_t bytes) {
-    noc_async_read(get_noc_addr(my_x[noc_index], my_y[noc_index], src), dst, bytes);
+FORCE_INLINE void l1copy(uint32_t dst, uint32_t src, uint32_t bytes) { noc_async_read(self_addr(src), dst, bytes); }
+// increment a semaphore on every core of the group, this one included
+FORCE_INLINE void group_inc(uint32_t sem) {
+    if (G > 1) {
+        noc_semaphore_inc_multicast(rect_mcast(get_semaphore(sem)), 1, G - 1);
+    }
+    noc_semaphore_inc(self_addr(get_semaphore(sem)), 1);
+    noc_async_atomic_barrier();
 }
+// write `bytes` at `src` to the same address on every core of the group (this one included), then signal `sem`
+FORCE_INLINE void group_put(uint32_t src, uint32_t dst, uint32_t bytes, uint32_t sem) {
+    if (G > 1) {
+        noc_async_write_multicast_loopback_src(src, rect_mcast(dst), bytes, G);
+    } else if (src != dst) {
+        noc_async_write(src, self_addr(dst), bytes);
+    }
+    noc_async_write_barrier();
+    group_inc(sem);
+}
+FORCE_INLINE uint32_t okey(uint32_t v) { return (v & 0x80000000u) ? ~v : (v | 0x80000000u); }
+FORCE_INLINE uint32_t okey_inv(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k; }
+constexpr uint32_t NEG_INF = 0xFF800000u;
 #endif
 
 void kernel_main() {
     ncf::Tracer tr;
-    tr.init(get_named_compile_time_arg_val("trace_addr"));
-
+    tr.init(NAMED("trace_addr"));
 #if defined(COMPILE_FOR_NCRISC)
     // =============================================================== NCRISC: reads
     const uint32_t u = parg(P_U), g = parg(P_G);
+    const uint32_t rank = carg(A_RANK);
     tr.mark(1);
     // ---- constants: group leader reads them and multicasts to the group rectangle
     cb_reserve_back(cb_const, N_CONST);
     const uint32_t cbase = get_write_ptr(cb_const);
-    {
+    if (g == 0) {
         const InterleavedAddrGen<true> cg{.bank_base_address = carg(A_CONST), .page_size = 2048};
-        if (g == 0) {
-            for (uint32_t i = 0; i < N_CONST; ++i) {
-                noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
-            }
-            noc_async_read_barrier();
-            if (G > 1) {
-                noc_async_write_multicast(cbase, rect_mcast(cbase), N_CONST * 2048, G - 1);
-                noc_async_write_barrier();
-                noc_semaphore_inc_multicast(rect_mcast(get_semaphore(s_const)), 1, G - 1);
-                noc_async_atomic_barrier();
-            }
-        } else {
-            noc_semaphore_wait(L1W(get_semaphore(s_const)), 1);
+        for (uint32_t i = 0; i < N_CONST; ++i) {
+            noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
         }
+        noc_async_read_barrier();
+        if (G > 1) {
+            noc_async_write_multicast(cbase, rect_mcast(cbase), N_CONST * 2048, G - 1);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(rect_mcast(get_semaphore(s_const)), 1, G - 1);
+            noc_async_atomic_barrier();
+        }
+    } else {
+        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), 1);
     }
     cb_push_back(cb_const, N_CONST);
     const uint32_t zero_tile = cbase + K_ZERO * 2048;
 
-    // ---- position and page table
-    const uint32_t stage = (base_of(cb_dm) + o_stage);
+    // ---- position, page table, local key groups
+    const uint32_t stage = dm(o_stage);
     {
         const InterleavedAddrGen<true> pg{.bank_base_address = carg(A_POS), .page_size = 128};
         noc_async_read(pg.get_noc_addr(0), stage, 128);
         const uint32_t ptb = carg(A_PTB);
         const InterleavedAddrGen<true> ptg{.bank_base_address = carg(A_PT), .page_size = ptb};
-        noc_async_read(ptg.get_noc_addr(u), (base_of(cb_dm) + o_pt), ptb);
+        noc_async_read(ptg.get_noc_addr(u), dm(o_pt), ptb);
         noc_async_read_barrier();
     }
-    volatile tt_l1_ptr uint32_t* pt = L1W((base_of(cb_dm) + o_pt));
+    volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
     const uint32_t t = L1W(stage)[u];
-    const uint32_t jlast = t >> 5;
+    const uint32_t jb = t / BLK, ob = t % BLK;
+    const uint32_t has_last = (ob >= 32 * rank) ? 1 : 0;      // this chip holds positions of block jb
+    const uint32_t nloc = jb + has_last;                       // local key groups with positions <= t
+    const uint32_t jlast = nloc ? nloc - 1 : 0;
+    const uint32_t lim = has_last ? ((ob - 32 * rank + 1) < 32 ? (ob - 32 * rank + 1) : 32) : 32;  // valid in jlast
     const uint32_t dense = (t + 1 <= TOPK) ? 1 : 0;
-    const uint32_t owner = (jlast % G == g) ? 1 : 0;
-    const uint32_t ngroups = (jlast >= g) ? (jlast - g) / G + 1 : 0;
+    const uint32_t owner = (ob / 32 == rank && jb % G == g) ? 1 : 0;  // holds position t
+    const uint32_t ngroups = (nloc > g) ? (nloc - 1 - g) / G + 1 : 0;
     const uint32_t npush = dense ? 0 : (ngroups + 7) / 8;  // pushes of 8 key groups
     {
         cb_reserve_back(cb_meta, 1);
         volatile tt_l1_ptr uint32_t* mt = L1W(get_write_ptr(cb_meta));
-        volatile tt_l1_ptr uint32_t* mb = L1W((base_of(cb_dm) + o_xchg) + 4 * X_META);
-        const uint32_t vals[6] = {ngroups, dense, owner, t, jlast, npush};
-        for (uint32_t i = 0; i < 6; ++i) {
+        volatile tt_l1_ptr uint32_t* mb = L1W(dm(o_xchg) + 4 * X_META);
+        const uint32_t vals[7] = {ngroups, dense, owner, t, jlast, npush, lim};
+        for (uint32_t i = 0; i < 7; ++i) {
             mt[i] = vals[i];
             mb[i] = vals[i];
         }
         cb_push_back(cb_meta, 1);
         *L1W(get_semaphore(s_meta)) = 1;  // BRISC may read the meta copy
+    }
+    // ---- leader: this chip's 4 q heads to its landing slot and (ND > 1) to the CCL core for the other chips
+    if (g == 0) {
+        const InterleavedAddrGen<true> qg{.bank_base_address = carg(A_Q), .page_size = 2048};
+        const uint32_t mine = dm(o_lq) + rank * 2048;
+        noc_async_read(qg.get_noc_addr(u), mine, 2048);
+        noc_async_read_barrier();
+        if (ND > 1) {
+            noc_async_write(mine, ccl_addr(carg(A_CQ) + u * 2048), 2048);
+            noc_async_write_barrier();
+            noc_semaphore_inc(ccl_addr(get_semaphore(s_cq)), 1);
+            noc_async_atomic_barrier();
+        }
     }
     tr.mark(2);
 
@@ -204,37 +259,29 @@ void kernel_main() {
     for (uint32_t i = 0; i < N_IN; ++i) {
         l1copy(ib + i * 2048, zero_tile, 2048);
     }
-    {  // (the barrier below also covers the zero copies)
-        // stage: q [4 x 256] (2 KB) | qI [4 x 128] (1 KB) | w (64 B) | kI_t (256 B)
-        const InterleavedAddrGen<true> qg{.bank_base_address = carg(A_Q), .page_size = 2048};
+    {  // stage: qI [4 x 128] (1 KB) | w (64 B) | kI_t (256 B); the barrier also covers the zero copies
         const InterleavedAddrGen<true> qig{.bank_base_address = carg(A_QI), .page_size = 1024};
         const InterleavedAddrGen<true> wg{.bank_base_address = carg(A_WI), .page_size = 64};
         const InterleavedAddrGen<true> kg{.bank_base_address = carg(A_KINEW), .page_size = 256};
-        noc_async_read(qg.get_noc_addr(u), stage, 2048);
-        noc_async_read(qig.get_noc_addr(u), stage + 2048, 1024);
-        noc_async_read(wg.get_noc_addr(u), stage + 3072, 64);
+        noc_async_read(qig.get_noc_addr(u), stage, 1024);
+        noc_async_read(wg.get_noc_addr(u), stage + 1024, 64);
         if (owner) {
-            noc_async_read(kg.get_noc_addr(u), stage + 3136, 256);
+            noc_async_read(kg.get_noc_addr(u), stage + 1088, 256);
         }
         noc_async_read_barrier();
     }
     for (uint32_t h = 0; h < 4; ++h) {
         for (uint32_t k = 0; k < 4; ++k) {  // indexer q
-            const uint32_t src = stage + 2048 + (h * 128 + k * 32) * 2;
+            const uint32_t src = stage + (h * 128 + k * 32) * 2;
             put16(ib + (I_QT + k) * 2048 + tofs(h, 0, 2), src, 0);
             put16(ib + (I_QT + k) * 2048 + tofs(h, 16, 2), src + 32, 0);
         }
-        for (uint32_t k = 0; k < 8; ++k) {  // attention q, scaled by 1/16 (head_dim^-0.5)
-            const uint32_t src = stage + (h * 256 + k * 32) * 2;
-            put16(ib + (I_QA + k) * 2048 + tofs(h, 0, 2), src, 4);
-            put16(ib + (I_QA + k) * 2048 + tofs(h, 16, 2), src + 32, 4);
-        }
-        L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = L1H(stage + 3072)[h];
+        L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = L1H(stage + 1024)[h];
     }
     const uint32_t r_new = t & 31;
     if (owner) {
         for (uint32_t k = 0; k < 4; ++k) {
-            const uint32_t src = stage + 3136 + k * 64;
+            const uint32_t src = stage + 1088 + k * 64;
             put16(ib + (I_KNEW + k) * 2048 + tofs(r_new, 0, 2), src, 0);
             put16(ib + (I_KNEW + k) * 2048 + tofs(r_new, 16, 2), src + 32, 0);
         }
@@ -250,17 +297,13 @@ void kernel_main() {
     cb_push_back(cb_in, N_IN);
     tr.mark(3);
 
+    // local key group j = block j of the page table: one tile row (4 tiles) of the chip's indexer cache
     const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = 1088};
-    // ---- owner: the old tiles of the last key group (patched by TRISC, written back by BRISC)
-    auto group_tile = [&](uint32_t j, uint32_t k) -> uint32_t {
-        const uint32_t p = j * 32;
-        return pt[p / BS] * (TPB * 4) + ((p % BS) >> 5) * 4 + k;
-    };
-    if (owner) {
+    if (owner) {  // the old tiles of the last key group (patched by TRISC, written back by BRISC)
         cb_reserve_back(cb_kold, 4);
         const uint32_t kb = get_write_ptr(cb_kold);
         for (uint32_t k = 0; k < 4; ++k) {
-            noc_async_read(idxg.get_noc_addr(group_tile(jlast, k)), kb + k * 1088, 1088);
+            noc_async_read(idxg.get_noc_addr(pt[jb] * 4 + k), kb + k * 1088, 1088);
         }
         noc_async_read_barrier();
         cb_push_back(cb_kold, 4);
@@ -273,11 +316,11 @@ void kernel_main() {
             const uint32_t i = pi * 8 + m;
             if (i < ngroups) {
                 const uint32_t j = g + i * G;
-                if (j == jlast) {
+                if (owner && j == jb) {
                     noc_semaphore_wait(L1W(get_semaphore(s_patch)), 1);  // BRISC wrote the patched tiles
                 }
                 for (uint32_t k = 0; k < 4; ++k) {
-                    noc_async_read(idxg.get_noc_addr(group_tile(j, k)), kb + (m * 4 + k) * 1088, 1088);
+                    noc_async_read(idxg.get_noc_addr(pt[j] * 4 + k), kb + (m * 4 + k) * 1088, 1088);
                 }
             } else {
                 l1copy(kb + m * 4 * 1088, zero_tile, 4 * 1088);
@@ -288,11 +331,38 @@ void kernel_main() {
     }
     tr.mark(4);
 
-    // ---- gather K|V rows of the selected keys, 32 rows (32 KB) per chunk
-    noc_semaphore_wait(L1W(get_semaphore(s_sel)), 1);
+    // ---- q of all 16 heads: leader waits for the other chips' heads, multicasts them to its group
+    if (g == 0) {
+        if (ND > 1) {
+            volatile tt_l1_ptr uint32_t* gs = L1W(carg(A_GQ));
+            noc_semaphore_wait_min(gs, ND - 1);
+            noc_semaphore_set(gs, 0);
+        }
+        group_put(dm(o_lq), dm(o_lq), ND * 2048, s_const);  // s_const: 2nd increment
+    } else {
+        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), 2);
+    }
+    cb_reserve_back(cb_qa, N_QA);
+    const uint32_t qb = get_write_ptr(cb_qa);
+    for (uint32_t i = 0; i < N_QA; ++i) {
+        l1copy(qb + i * 2048, zero_tile, 2048);
+    }
+    noc_async_read_barrier();
+    for (uint32_t h = 0; h < 4 * ND; ++h) {  // chip r's slot holds heads 4r .. 4r+3 = rows h
+        for (uint32_t k = 0; k < 8; ++k) {  // scaled by 1/16 (head_dim^-0.5)
+            const uint32_t src = dm(o_lq) + (h * 256 + k * 32) * 2;
+            put16(qb + k * 2048 + tofs(h, 0, 2), src, 4);
+            put16(qb + k * 2048 + tofs(h, 16, 2), src + 32, 4);
+        }
+    }
+    cb_push_back(cb_qa, N_QA);
     tr.mark(5);
-    const uint32_t nsel = L1W((base_of(cb_dm) + o_sel))[0];
-    volatile tt_l1_ptr uint32_t* sel = L1W((base_of(cb_dm) + o_sel)) + 16;
+
+    // ---- gather K|V rows of the selected keys (local position codes j*32 + r), 32 rows (32 KB) per chunk
+    noc_semaphore_wait(L1W(get_semaphore(s_sel)), 1);
+    tr.mark(6);
+    const uint32_t nsel = L1W(dm(o_sel))[0];
+    volatile tt_l1_ptr uint32_t* sel = L1W(dm(o_sel)) + 16;
     const InterleavedAddrGen<true> kvg{.bank_base_address = carg(A_KV), .page_size = 1024};
     const uint32_t nchunk = (nsel + 31) / 32;
     for (uint32_t c = 0; c < nchunk; ++c) {
@@ -302,8 +372,7 @@ void kernel_main() {
             const uint32_t n = c * 32 + r;
             if (n < nsel) {
                 const uint32_t p = sel[n];
-                const uint32_t row = pt[p / BS] * BS + p % BS;
-                noc_async_read(kvg.get_noc_addr(row), kb + r * 1024, 1024);
+                noc_async_read(kvg.get_noc_addr(pt[p >> 5] * 32 + (p & 31)), kb + r * 1024, 1024);
             } else {
                 l1copy(kb + r * 1024, zero_tile, 1024);
             }
@@ -311,39 +380,51 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_kvrm, 16);
     }
-    tr.mark(6);
+    tr.mark(7);
 
 #elif defined(COMPILE_FOR_BRISC)
     // =============================================================== BRISC: appends, selection, exchanges, sends
     const uint32_t u = parg(P_U), g = parg(P_G);
-    const uint32_t xb = (base_of(cb_dm) + o_xchg);
+    const uint32_t rank = carg(A_RANK);
+    const uint32_t xb = dm(o_xchg);
     volatile tt_l1_ptr uint32_t* X = L1W(xb);
     noc_semaphore_wait(L1W(get_semaphore(s_meta)), 1);
     const uint32_t ngroups = X[X_META + M_NGROUPS], dense = X[X_META + M_DENSE], owner = X[X_META + M_OWNER];
-    const uint32_t t = X[X_META + M_T], jlast = X[X_META + M_JLAST];
-    // combiner: reserve the stack (senders write into it) and zero its padding rows
+    const uint32_t t = X[X_META + M_T], jlast = X[X_META + M_JLAST], lim_last = X[X_META + M_LIM];
+    // combiner: reserve the stack (senders write into it)
     const uint32_t my_ndt = (g < 8) ? ((8 - g + G - 1) / G) : 0;  // d tiles k with k % G == g
     if (my_ndt) {
         cb_reserve_back(cb_stackrm, my_ndt * (SROWS / 32) * 2);
     }
+    uint32_t land = 0;
+    if (g == 0) {  // leader: landing of the chips' partials; zero the rows no chip writes
+        cb_reserve_back(cb_land, LPAGES);
+        land = get_write_ptr(cb_land);
+        for (uint32_t i = 4 * ND * LROW / 4; i < 32 * LROW / 4; ++i) {
+            L1W(land)[i] = 0;
+        }
+        if (ND > 1 && dense) {  // dense users skip the histogram rounds; keep the CCL phases moving
+            noc_semaphore_inc(ccl_addr(get_semaphore(s_ch0)), 1);
+            noc_semaphore_inc(ccl_addr(get_semaphore(s_ch1)), 1);
+        }
+    }
     tr.mark(1);
 
-    // ---- owner: appends (K|V row, patched indexer-key tiles)
+    // ---- owner of position t: appends (K|V row, patched indexer-key tiles)
+    volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
     if (owner) {
-        const uint32_t stage = (base_of(cb_dm) + o_stage) + 4096;
+        const uint32_t jb = t / BLK;
+        const uint32_t stage = dm(o_stage) + 4096;
         const InterleavedAddrGen<true> ng{.bank_base_address = carg(A_KVNEW), .page_size = 1024};
         noc_async_read(ng.get_noc_addr(u), stage, 1024);
         noc_async_read_barrier();
-        volatile tt_l1_ptr uint32_t* pt = L1W((base_of(cb_dm) + o_pt));
         const InterleavedAddrGen<true> kvg{.bank_base_address = carg(A_KV), .page_size = 1024};
-        noc_async_write(stage, kvg.get_noc_addr(pt[t / BS] * BS + t % BS), 1024);
+        noc_async_write(stage, kvg.get_noc_addr(pt[jb] * 32 + (t & 31)), 1024);
         cb_wait_front(cb_patched, 4);
         const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = 1088};
-        const uint32_t p = jlast * 32;
-        const uint32_t tile0 = pt[p / BS] * (TPB * 4) + ((p % BS) >> 5) * 4;
         const uint32_t pb = get_read_ptr(cb_patched);
         for (uint32_t k = 0; k < 4; ++k) {
-            noc_async_write(pb + k * 1088, idxg.get_noc_addr(tile0 + k), 1088);
+            noc_async_write(pb + k * 1088, idxg.get_noc_addr(pt[jb] * 4 + k), 1088);
         }
         noc_async_write_barrier();
         cb_pop_front(cb_patched, 4);
@@ -351,27 +432,26 @@ void kernel_main() {
     }
     tr.mark(2);
 
-    volatile tt_l1_ptr uint32_t* selbuf = L1W((base_of(cb_dm) + o_sel));
+    volatile tt_l1_ptr uint32_t* selbuf = L1W(dm(o_sel));
     volatile tt_l1_ptr uint32_t* sel = selbuf + 16;
     uint32_t nsel = 0;
-    volatile tt_l1_ptr uint32_t* dbg = nullptr;
     const uint32_t dbg_addr = carg(A_DBG);
-    uint32_t dinfo[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t dinfo[4] = {0, 0, 0, 0};
     if (dense) {
         for (uint32_t i = 0; i < ngroups; ++i) {
             const uint32_t j = g + i * G;
-            const uint32_t lim = (j == jlast) ? (t & 31) + 1 : 32;
+            const uint32_t lim = (j == jlast) ? lim_last : 32;
             for (uint32_t c = 0; c < lim; ++c) {
                 sel[nsel++] = j * 32 + c;
             }
         }
     } else {
-        // ---- keys + pass-1 histogram as the score tiles arrive
+        // ---- keys + round-1 histogram as the score tiles arrive
         volatile tt_l1_ptr uint32_t* H = X + X_HIST;
         for (uint32_t b = 0; b < NBINS; ++b) {
             H[b] = 0;
         }
-        volatile tt_l1_ptr uint16_t* keys = L1H((base_of(cb_dm) + o_keys));
+        volatile tt_l1_ptr uint16_t* keys = L1H(dm(o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
         for (uint32_t b = 0; b < ntiles; ++b) {
             cb_wait_front(cb_scores, 1);
@@ -384,13 +464,11 @@ void kernel_main() {
                     continue;
                 }
                 const uint32_t j = g + i * G;
-                const uint32_t lim = (j == jlast) ? (t & 31) + 1 : 32;
+                const uint32_t lim = (j == jlast) ? lim_last : 32;
                 for (uint32_t c = 0; c < 32; ++c) {
                     uint32_t k16 = 0;
                     if (c < lim) {
-                        const uint32_t v = L1W(sb + tofs(R, c, 4))[0];
-                        const uint32_t key = (v & 0x80000000u) ? ~v : (v | 0x80000000u);
-                        k16 = key >> 16;
+                        k16 = okey(L1W(sb + tofs(R, c, 4))[0]) >> 16;
                         if (k16 == 0) k16 = 1;
                         H[k16 >> 8]++;
                     }
@@ -401,24 +479,21 @@ void kernel_main() {
         }
         if (carg(A_DBGK)) {
             const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * 2};
-            noc_async_write((base_of(cb_dm) + o_keys), dk.get_noc_addr(u * G + g), KEYCAP * 2);
+            noc_async_write(dm(o_keys), dk.get_noc_addr(u * G + g), KEYCAP * 2);
             noc_async_write_barrier();
         }
         const uint32_t nkeys = ngroups * 32;
-        // ---- slice-merge round: H -> merged (every core gets the group's merged histogram)
+        // ---- one radix round: slices of the local histograms merged over the NoC (core s sums bins
+        //      [s*SS, s*SS+SS) of every core), merged slices to the leader, chip histograms over the fabric,
+        //      the leader sums the mesh histogram and multicasts the round's result
         constexpr uint32_t SS = NBINS / G;
-        auto xround = [&](uint32_t rnd) -> volatile tt_l1_ptr uint32_t* {
+        auto xround = [&](uint32_t rnd) {
             const uint32_t inbox = xb + 4 * (X_INBOX + rnd * NBINS);
-            const uint32_t merged = xb + 4 * (X_MERGED + rnd * NBINS);
             for (uint32_t s = 0; s < G; ++s) {
                 noc_async_write(xb + 4 * (X_HIST + s * SS), peer_addr(s, inbox + 4 * g * SS), 4 * SS);
             }
             noc_async_write_barrier();
-            if (G > 1) {
-                noc_semaphore_inc_multicast(rect_mcast(get_semaphore(s_in)), 1, G - 1);
-            }
-            noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], get_semaphore(s_in)), 1);
-            noc_async_atomic_barrier();
+            group_inc(s_in);
             noc_semaphore_wait_min(L1W(get_semaphore(s_in)), G * (rnd + 1));
             volatile tt_l1_ptr uint32_t* in = L1W(inbox);
             volatile tt_l1_ptr uint32_t* ms = X + X_MS;
@@ -427,63 +502,84 @@ void kernel_main() {
                 for (uint32_t s = 0; s < G; ++s) acc += in[s * SS + b];
                 ms[b] = acc;
             }
-            if (G > 1) {
-                noc_async_write_multicast_loopback_src(xb + 4 * X_MS, rect_mcast(merged + 4 * g * SS), 4 * SS, G);
-            } else {
-                for (uint32_t b = 0; b < SS; ++b) L1W(merged)[b] = ms[b];
-            }
+            const uint32_t merged = xb + 4 * (X_MERGED + rnd * NBINS);
+            noc_async_write(xb + 4 * X_MS, peer_addr(0, merged + 4 * g * SS), 4 * SS);
             noc_async_write_barrier();
-            if (G > 1) {
-                noc_semaphore_inc_multicast(rect_mcast(get_semaphore(s_merged)), 1, G - 1);
-            }
-            noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], get_semaphore(s_merged)), 1);
+            noc_semaphore_inc(peer_addr(0, get_semaphore(s_merged)), 1);
             noc_async_atomic_barrier();
-            noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), G * (rnd + 1));
-            return L1W(merged);
+            if (g == 0) {
+                noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), G * (rnd + 1));
+                volatile tt_l1_ptr uint32_t* mine = L1W(merged);
+                volatile tt_l1_ptr uint32_t* tot = X + X_STG;
+                for (uint32_t b = 0; b < NBINS; ++b) tot[b] = mine[b];
+                uint32_t lower = 0;  // ties of the chips before this one (round 2), from the bin found below
+                if (ND > 1) {
+                    noc_async_write(merged, ccl_addr(carg(A_CH) + (rnd * NB + u) * 1024), 1024);
+                    noc_async_write_barrier();
+                    noc_semaphore_inc(ccl_addr(get_semaphore(rnd ? s_ch1 : s_ch0)), 1);
+                    noc_async_atomic_barrier();
+                    volatile tt_l1_ptr uint32_t* gs = L1W(carg(rnd ? A_GH1 : A_GH0));
+                    noc_semaphore_wait_min(gs, ND - 1);
+                    noc_semaphore_set(gs, 0);
+                    for (uint32_t c = 0; c < ND; ++c) {
+                        if (c == rank) continue;
+                        volatile tt_l1_ptr uint32_t* hc = L1W(dm(o_lh) + (rnd * ND + c) * 1024);
+                        for (uint32_t b = 0; b < NBINS; ++b) tot[b] += hc[b];
+                    }
+                }
+                volatile tt_l1_ptr uint32_t* res = X + (rnd ? X_RES2 : X_RES1);
+                uint32_t above = rnd ? X[X_RES1 + 1] : 0, bt = NBINS - 1;
+                for (;; --bt) {
+                    if (above + tot[bt] >= TOPK || bt == 0) break;
+                    above += tot[bt];
+                }
+                res[0] = bt;
+                res[1] = above;
+                if (rnd) {
+                    const uint32_t ties = TOPK - above;
+                    for (uint32_t c = 0; c < rank; ++c) {
+                        lower += L1W(dm(o_lh) + (rnd * ND + c) * 1024)[bt];
+                    }
+                    const uint32_t left = ties > lower ? ties - lower : 0;
+                    res[2] = ties;
+                    res[3] = left < mine[bt] ? left : mine[bt];  // this chip's tie quota
+                }
+                group_put(xb + 4 * (rnd ? X_RES2 : X_RES1), xb + 4 * (rnd ? X_RES2 : X_RES1), 16, s_glob);
+            }
+            noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), rnd + 1);
         };
         tr.mark(3);
-        volatile tt_l1_ptr uint32_t* M1 = xround(0);
-        uint32_t above = 0, b1 = NBINS - 1;
-        for (;; --b1) {
-            if (above + M1[b1] >= TOPK || b1 == 0) break;
-            above += M1[b1];
-        }
+        xround(0);
+        const uint32_t b1 = X[X_RES1];
         tr.mark(4);
-        // ---- pass 2: low byte inside bucket b1
+        // ---- round 2: low byte inside bucket b1
         for (uint32_t b = 0; b < NBINS; ++b) H[b] = 0;
         for (uint32_t n = 0; n < nkeys; ++n) {
             const uint32_t k16 = keys[n];
             if ((k16 >> 8) == b1) H[k16 & 0xFF]++;
         }
-        volatile tt_l1_ptr uint32_t* M2 = xround(1);
-        uint32_t b2 = NBINS - 1;
-        for (;; --b2) {
-            if (above + M2[b2] >= TOPK || b2 == 0) break;
-            above += M2[b2];
-        }
+        xround(1);
+        const uint32_t b2 = X[X_RES2];
         const uint32_t tau = (b1 << 8) | b2;
-        const uint32_t ties_needed = TOPK - above;  // >= 1
-        // ---- tie quota round (core order)
-        X[X_MYMX] = H[b2];
-        {
-            const uint32_t ties = xb + 4 * X_TIES;
-            if (G > 1) {
-                noc_async_write_multicast_loopback_src(xb + 4 * X_MYMX, rect_mcast(ties + 16 * g), 16, G);
-            } else {
-                X[X_TIES] = H[b2];
+        // ---- tie quotas in core order: the owner of bin b2's slice holds every core's count of it
+        if (g == b2 / SS) {
+            volatile tt_l1_ptr uint32_t* in = L1W(xb + 4 * (X_INBOX + NBINS));
+            uint32_t left = X[X_RES2 + 3];
+            for (uint32_t s = 0; s < G; ++s) {
+                const uint32_t c = in[s * SS + b2 % SS];
+                const uint32_t q = left < c ? left : c;
+                X[X_QUOTA + s] = q;
+                left -= q;
             }
-            noc_async_write_barrier();
-            if (G > 1) {
-                noc_semaphore_inc_multicast(rect_mcast(get_semaphore(s_ties)), 1, G - 1);
-            }
-            noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], get_semaphore(s_ties)), 1);
-            noc_async_atomic_barrier();
-            noc_semaphore_wait_min(L1W(get_semaphore(s_ties)), G);
+            group_put(xb + 4 * X_QUOTA, xb + 4 * X_QUOTA, 4 * G, s_glob);
         }
-        uint32_t prefix = 0;
-        for (uint32_t s = 0; s < g; ++s) prefix += X[X_TIES + 4 * s];
-        uint32_t quota = ties_needed > prefix ? ties_needed - prefix : 0;
-        // ---- compaction (positions)
+        noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), 3);
+        uint32_t quota = X[X_QUOTA + g];
+        dinfo[0] = tau;
+        dinfo[1] = X[X_RES2 + 1];
+        dinfo[2] = X[X_RES2 + 2];
+        dinfo[3] = quota;
+        // ---- compaction (local position codes j*32 + r)
         for (uint32_t n = 0; n < nkeys && nsel < SELCAP; ++n) {
             const uint32_t k16 = keys[n];
             if (k16 > tau || (k16 == tau && quota > 0)) {
@@ -491,10 +587,6 @@ void kernel_main() {
                 sel[nsel++] = (g + (n >> 5) * G) * 32 + (n & 31);
             }
         }
-        dinfo[0] = tau;
-        dinfo[1] = above;
-        dinfo[2] = ties_needed;
-        dinfo[3] = X[X_TIES + 4 * g];
     }
     selbuf[0] = nsel;
     *L1W(get_semaphore(s_sel)) = 1;
@@ -502,11 +594,11 @@ void kernel_main() {
     const uint32_t nchunk = (nsel + 31) / 32;
     const uint32_t lastvalid = nsel - (nchunk ? (nchunk - 1) * 32 : 0);
     {
-        cb_reserve_back(cb_meta2, 1);
-        volatile tt_l1_ptr uint32_t* m2 = L1W(get_write_ptr(cb_meta2));
+        cb_reserve_back(cb_amask, 1);
+        volatile tt_l1_ptr uint32_t* m2 = L1W(get_write_ptr(cb_amask));
         m2[M2_NCHUNK] = nchunk;
         m2[M2_LASTVALID] = lastvalid;
-        cb_push_back(cb_meta2, 1);
+        cb_push_back(cb_amask, 1);
     }
     // attention mask for a partial last chunk: -inf on columns >= lastvalid
     if (nchunk && lastvalid < 32) {
@@ -521,62 +613,53 @@ void kernel_main() {
     }
     if (dbg_addr) {
         const InterleavedAddrGen<true> dg{.bank_base_address = dbg_addr, .page_size = 4 * (16 + SELCAP)};
-        selbuf[1] = dinfo[0];
-        selbuf[2] = dinfo[1];
-        selbuf[3] = dinfo[2];
-        selbuf[4] = dinfo[3];
-        noc_async_write((base_of(cb_dm) + o_sel), dg.get_noc_addr(u * G + g), 4 * (16 + SELCAP));
+        for (uint32_t i = 0; i < 4; ++i) selbuf[1 + i] = dinfo[i];
+        noc_async_write(dm(o_sel), dg.get_noc_addr(u * G + g), 4 * (16 + SELCAP));
         noc_async_write_barrier();
     }
 
-    // ---- max exchange: my row maxima (4 heads, fp32 order keys), group max to TRISC
+    // ---- max exchange: my row maxima (16 heads, order keys) to the leader, the chip max back to the group
     volatile tt_l1_ptr uint32_t* mym = X + X_MYMX;
     if (nchunk) {
         cb_wait_front(cb_mx, 1);
         const uint32_t mb = get_read_ptr(cb_mx);
-        for (uint32_t h = 0; h < 4; ++h) {
-            const uint32_t v = L1W(mb + tofs(h, 0, 4))[0];
-            mym[h] = (v & 0x80000000u) ? ~v : (v | 0x80000000u);
+        for (uint32_t h = 0; h < NH; ++h) {
+            mym[h] = okey(L1W(mb + tofs(h, 0, 4))[0]);
         }
         cb_pop_front(cb_mx, 1);
     } else {
-        for (uint32_t h = 0; h < 4; ++h) mym[h] = 0;
+        for (uint32_t h = 0; h < NH; ++h) mym[h] = L1_EMPTY_KEY;
     }
-    {
-        const uint32_t mxa = xb + 4 * X_MX;
-        if (G > 1) {
-            noc_async_write_multicast_loopback_src(xb + 4 * X_MYMX, rect_mcast(mxa + 16 * g), 16, G);
-        } else {
-            for (uint32_t h = 0; h < 4; ++h) X[X_MX + h] = mym[h];
+    noc_async_write(xb + 4 * X_MYMX, peer_addr(0, xb + 4 * (X_MX + NH * g)), 4 * NH);
+    noc_async_write_barrier();
+    noc_semaphore_inc(peer_addr(0, get_semaphore(s_merged)), 1);
+    noc_async_atomic_barrier();
+    const uint32_t base_in = dense ? G : 3 * G;  // leader inbound count after the maxima
+    if (g == 0) {
+        noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), base_in);
+        for (uint32_t h = 0; h < NH; ++h) {
+            uint32_t best = 0;
+            for (uint32_t s = 0; s < G; ++s) {
+                const uint32_t k = X[X_MX + NH * s + h];
+                best = k > best ? k : best;
+            }
+            X[X_MAXR + h] = okey_inv(best);
         }
-        noc_async_write_barrier();
-        if (G > 1) {
-            noc_semaphore_inc_multicast(rect_mcast(get_semaphore(s_mx)), 1, G - 1);
-        }
-        noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], get_semaphore(s_mx)), 1);
-        noc_async_atomic_barrier();
-        noc_semaphore_wait_min(L1W(get_semaphore(s_mx)), G);
+        group_put(xb + 4 * X_MAXR, xb + 4 * X_MAXR, 4 * NH, s_glob);
     }
+    noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), dense ? 1 : 4);
     tr.mark(6);
     if (nchunk) {
         cb_reserve_back(cb_M, 1);
         const uint32_t Mb = get_write_ptr(cb_M);
         for (uint32_t r = 0; r < 32; ++r) {  // column 0 is all that is read (column broadcast)
-            L1W(Mb + tofs(r, 0, 4))[0] = 0;
-        }
-        for (uint32_t h = 0; h < 4; ++h) {
-            uint32_t best = 0;
-            for (uint32_t s = 0; s < G; ++s) {
-                const uint32_t k = X[X_MX + 4 * s + h];
-                best = k > best ? k : best;
-            }
-            L1W(Mb + tofs(h, 0, 4))[0] = (best & 0x80000000u) ? (best & 0x7FFFFFFFu) : ~best;
+            L1W(Mb + tofs(r, 0, 4))[0] = r < NH ? X[X_MAXR + r] : 0;
         }
         cb_push_back(cb_M, 1);
     }
 
-    // ---- send partials: per combiner (d tile k), rows 4g..4g+3 of its [SROWS x 64] bf16 stack:
-    //      cols 0..31 = O[h, 32k..32k+31] (rescaled), col 32 = l[h], rest 0
+    // ---- send partials: per combiner (d tile k) rows 16g..16g+15 of its [SROWS x 64] bf16 stack:
+    //      cols 0..31 = O[h, 32k..32k+31] (rescaled to the chip max), col 32 = l[h], rest 0
     {
         uint32_t ob = 0;
         if (nchunk) {
@@ -584,11 +667,11 @@ void kernel_main() {
             ob = get_read_ptr(cb_ofin);
         }
         for (uint32_t k = 0; k < 8; ++k) {
-            const uint32_t sb = xb + 4 * (X_SEND + k * 128);
+            const uint32_t sb = xb + 4 * (X_SEND + k * 512);
             volatile tt_l1_ptr uint32_t* sw = L1W(sb);
-            for (uint32_t i = 0; i < 128; ++i) sw[i] = 0;
-            if (nchunk) {
-                for (uint32_t h = 0; h < 4; ++h) {
+            for (uint32_t i = 0; i < 512; ++i) sw[i] = 0;
+            for (uint32_t h = 0; h < NH; ++h) {
+                if (nchunk) {
                     volatile tt_l1_ptr uint32_t* src0 = L1W(ob + k * 2048 + tofs(h, 0, 2));
                     volatile tt_l1_ptr uint32_t* src1 = L1W(ob + k * 2048 + tofs(h, 16, 2));
                     for (uint32_t i = 0; i < 8; ++i) {
@@ -596,12 +679,13 @@ void kernel_main() {
                         sw[h * 32 + 8 + i] = src1[i];
                     }
                     sw[h * 32 + 16] = L1H(ob + 8 * 2048 + tofs(h, 0, 2))[0];  // l (low half = col 32)
+                } else {
+                    sw[h * 32 + 16] = L_EMPTY;
                 }
             }
-            const uint32_t comb = k % G;  // combiner core of d tile k
             const uint32_t slot = k / G;
-            const uint32_t dst = get_write_ptr(cb_stackrm) + slot * SROWS * 128 + 4 * g * 128;
-            noc_async_write(sb, peer_addr(comb, dst), 512);
+            const uint32_t dst = get_write_ptr(cb_stackrm) + slot * SROWS * 128 + NH * g * 128;
+            noc_async_write(sb, peer_addr(k % G, dst), NH * 128);
         }
         noc_async_write_barrier();
         for (uint32_t k = 0; k < 8; ++k) {
@@ -614,28 +698,120 @@ void kernel_main() {
     }
     tr.mark(7);
 
-    // ---- combiner: stack complete -> TRISC; write normalized rows to the output
+    // ---- combiner: chip partial o_c (normalized) of d tile k; rows of chip d's heads to chip d's leader
+    //      (this chip: the leader's landing; other chips: the CCL core's staging, sent as one packet per chip)
     if (my_ndt) {
-        // zero padding rows (4G .. SROWS) of each stack
-        if (SROWS > 4 * G) {
+        if (SROWS > NH * G) {  // zero the padding rows
             for (uint32_t kk = 0; kk < my_ndt; ++kk) {
-                volatile tt_l1_ptr uint32_t* sp = L1W(get_write_ptr(cb_stackrm) + kk * SROWS * 128 + 4 * G * 128);
-                for (uint32_t i = 0; i < (SROWS - 4 * G) * 32; ++i) sp[i] = 0;
+                volatile tt_l1_ptr uint32_t* sp = L1W(get_write_ptr(cb_stackrm) + kk * SROWS * 128 + NH * G * 128);
+                for (uint32_t i = 0; i < (SROWS - NH * G) * 32; ++i) sp[i] = 0;
             }
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_comb)), G * my_ndt);
         cb_push_back(cb_stackrm, my_ndt * (SROWS / 32) * 2);
         cb_wait_front(cb_cout, my_ndt);
         const uint32_t cb0 = get_read_ptr(cb_cout);
-        const InterleavedAddrGen<true> og{.bank_base_address = carg(A_OUT), .page_size = 2048};
+        const uint32_t land0 = base_of(cb_land);
         for (uint32_t kk = 0; kk < my_ndt; ++kk) {
             const uint32_t k = g + kk * G;
-            for (uint32_t h = 0; h < 4; ++h) {
-                // row h of out tile -> out[u][h*256 + 32k .. +32] (64 B); stage contiguous first
-                const uint32_t st = xb + 4 * (X_SEND + kk * 128) + h * 64;
+            for (uint32_t h = 0; h < NH; ++h) {  // head h = 4d + hh
+                const uint32_t st = xb + 4 * (X_SEND + kk * 512) + h * 64;
                 volatile tt_l1_ptr uint32_t* sw = L1W(st);
                 volatile tt_l1_ptr uint32_t* s0 = L1W(cb0 + kk * 2048 + tofs(h, 0, 2));
                 volatile tt_l1_ptr uint32_t* s1 = L1W(cb0 + kk * 2048 + tofs(h, 16, 2));
+                for (uint32_t i = 0; i < 8; ++i) {
+                    sw[i] = s0[i];
+                    sw[8 + i] = s1[i];
+                }
+                const uint32_t d = h / 4, hh = h % 4;
+                if (d >= ND) continue;
+                if (d == rank) {
+                    noc_async_write(st, peer_addr(0, land0 + (4 * rank + hh) * LROW + 64 * k), 64);
+                } else {
+                    noc_async_write(st, ccl_addr(carg(A_CP) + ((u * ND + d) * 4 + hh) * LROW + 64 * k), 64);
+                }
+            }
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(peer_addr(0, get_semaphore(s_merged)), my_ndt);
+        if (ND > 1) {
+            noc_semaphore_inc(ccl_addr(get_semaphore(s_cp)), my_ndt);
+        }
+        noc_async_atomic_barrier();
+        cb_pop_front(cb_cout, my_ndt);
+    }
+    tr.mark(8);
+
+    // ---- leader: chip M and l of each head to the chips' landings, then the mesh combine of this chip's heads
+    if (g == 0) {
+        cb_wait_front(cb_mx, 1);  // chip l (col 0, rows 0..15)
+        const uint32_t lb = get_read_ptr(cb_mx);
+        volatile tt_l1_ptr uint32_t* ml = X + X_ML;
+        for (uint32_t h = 0; h < NH; ++h) {
+            ml[4 * h] = X[X_MAXR + h];
+            ml[4 * h + 1] = L1W(lb + tofs(h, 0, 4))[0];
+            ml[4 * h + 2] = 0;
+            ml[4 * h + 3] = 0;
+        }
+        cb_pop_front(cb_mx, 1);
+        for (uint32_t h = 0; h < 4 * ND; ++h) {
+            const uint32_t d = h / 4, hh = h % 4;
+            if (d == rank) {
+                l1copy(land + (4 * rank + hh) * LROW + 512, xb + 4 * (X_ML + 4 * h), 16);
+            } else {
+                noc_async_write(xb + 4 * (X_ML + 4 * h),
+                                ccl_addr(carg(A_CP) + ((u * ND + d) * 4 + hh) * LROW + 512), 16);
+            }
+        }
+        noc_async_write_barrier();
+        noc_async_read_barrier();
+        if (ND > 1) {
+            noc_semaphore_inc(ccl_addr(get_semaphore(s_cp)), 1);
+            noc_async_atomic_barrier();
+            if (dense) {  // the other chips' (unused) histograms of the skipped rounds
+                for (uint32_t r = 0; r < 2; ++r) {
+                    volatile tt_l1_ptr uint32_t* gs = L1W(carg(r ? A_GH1 : A_GH0));
+                    noc_semaphore_wait_min(gs, ND - 1);
+                    noc_semaphore_set(gs, 0);
+                }
+            }
+            volatile tt_l1_ptr uint32_t* gp = L1W(carg(A_GP));
+            noc_semaphore_wait_min(gp, ND - 1);
+            noc_semaphore_set(gp, 0);
+        }
+        noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), base_in + 8);
+        tr.mark(9);
+        // fm tiles (fp32, column 0, row r = 4c + h): M_c[h], M[h] = max_c M_c[h], l_c[h]; rows >= 4 ND zero
+        cb_reserve_back(cb_M, 3);
+        const uint32_t fb = get_write_ptr(cb_M);
+        for (uint32_t r = 0; r < 32; ++r) {
+            uint32_t mc = 0, mm = 0, lc = 0;
+            if (r < 4 * ND) {
+                mc = L1W(land + r * LROW + 512)[0];
+                lc = L1W(land + r * LROW + 516)[0];
+                uint32_t best = 0;
+                for (uint32_t c = 0; c < ND; ++c) {
+                    const uint32_t k = okey(L1W(land + (4 * c + r % 4) * LROW + 512)[0]);
+                    best = k > best ? k : best;
+                }
+                mm = okey_inv(best);
+            }
+            L1W(fb + tofs(r, 0, 4))[0] = mc;
+            L1W(fb + 4096 + tofs(r, 0, 4))[0] = mm;
+            L1W(fb + 8192 + tofs(r, 0, 4))[0] = lc;
+        }
+        cb_push_back(cb_M, 3);
+        cb_push_back(cb_land, LPAGES);
+        // final rows of this chip's 4 heads -> out[u][h*256 + 32k ..]
+        cb_wait_front(cb_cout, 8);
+        const uint32_t cb0 = get_read_ptr(cb_cout);
+        const InterleavedAddrGen<true> og{.bank_base_address = carg(A_OUT), .page_size = 2048};
+        for (uint32_t k = 0; k < 8; ++k) {
+            for (uint32_t h = 0; h < 4; ++h) {
+                const uint32_t st = xb + 4 * (X_SEND + k * 512) + h * 64;
+                volatile tt_l1_ptr uint32_t* sw = L1W(st);
+                volatile tt_l1_ptr uint32_t* s0 = L1W(cb0 + k * 2048 + tofs(h, 0, 2));
+                volatile tt_l1_ptr uint32_t* s1 = L1W(cb0 + k * 2048 + tofs(h, 16, 2));
                 for (uint32_t i = 0; i < 8; ++i) {
                     sw[i] = s0[i];
                     sw[8 + i] = s1[i];
@@ -644,9 +820,9 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
-        cb_pop_front(cb_cout, my_ndt);
+        cb_pop_front(cb_cout, 8);
     }
-    tr.mark(8);
+    tr.mark(10);
 
 #elif defined(COMPILE_FOR_TRISC)
     // =============================================================== TRISC: compute
@@ -779,10 +955,13 @@ void kernel_main() {
     tr.mark(3);
 
     // ---- attention over the selected rows (online softmax), 32 rows per chunk
-    cb_wait_front(cb_meta2, 1);
-    const uint32_t nchunk = read_tile_value(cb_meta2, 0, M2_NCHUNK);
-    const uint32_t lastvalid = read_tile_value(cb_meta2, 0, M2_LASTVALID);
-    cb_pop_front(cb_meta2, 1);
+    cb_wait_front(cb_amask, 1);
+    const uint32_t nchunk = read_tile_value(cb_amask, 0, M2_NCHUNK);
+    const uint32_t lastvalid = read_tile_value(cb_amask, 0, M2_LASTVALID);
+    cb_pop_front(cb_amask, 1);
+    if (nchunk) {
+        cb_wait_front(cb_qa, N_QA);
+    }
     for (uint32_t c = 0; c < nchunk; ++c) {
         const bool first = (c == 0);
         // tilize [32 rows x 512] -> K tiles 0..7, V tiles 8..15
@@ -797,13 +976,13 @@ void kernel_main() {
         cb_pop_front(cb_kvrm, 16);
         cb_wait_front(cb_kv, 16);
         // S = Qa K^T (+ mask)
-        reconfig_data_format(cb_kv, cb_in);
+        reconfig_data_format(cb_kv, cb_qa);
         pack_reconfig_data_format(cb_s);
-        matmul_init(cb_in, cb_kv, 1);
+        matmul_init(cb_qa, cb_kv, 1);
         cb_reserve_back(cb_s, 1);
         tile_regs_acquire();
         for (uint32_t k = 0; k < 8; ++k) {
-            matmul_tiles(cb_in, cb_kv, I_QA + k, k, 0);
+            matmul_tiles(cb_qa, cb_kv, k, k, 0);
         }
         const bool masked = (c + 1 == nchunk) && lastvalid < 32;
         if (masked) {
@@ -1020,7 +1199,7 @@ void kernel_main() {
     }
     tr.mark(5);
 
-    // ---- combiner: out_k = (Sel x O-stack) / (Sel x l-stack)
+    // ---- combiner: o_k = (Sel16 x O-stack) / (Sel16 x l-stack); the leader (d tile 0) also hands BRISC the chip l
     const uint32_t my_ndt = (g < 8) ? ((8 - g + G - 1) / G) : 0;
     if (my_ndt) {
         constexpr uint32_t RT = SROWS / 32;
@@ -1043,8 +1222,8 @@ void kernel_main() {
             matmul_init(cb_const, cb_stack, 0);
             tile_regs_acquire();
             for (uint32_t rt = 0; rt < RT; ++rt) {
-                matmul_tiles(cb_const, cb_stack, K_SEL, (kk * RT + rt) * 2, 0);
-                matmul_tiles(cb_const, cb_stack, K_SEL, (kk * RT + rt) * 2 + 1, 1);
+                matmul_tiles(cb_const, cb_stack, K_SEL16, (kk * RT + rt) * 2, 0);
+                matmul_tiles(cb_const, cb_stack, K_SEL16, (kk * RT + rt) * 2 + 1, 1);
             }
             recip_tile_init();
             recip_tile(1);
@@ -1066,13 +1245,123 @@ void kernel_main() {
             tile_regs_wait();
             pack_tile(0, cb_cout, kk);
             tile_regs_release();
+            if (g == 0 && kk == 0) {  // chip l = 1 / (1/l) for the mesh combine
+                cb_reserve_back(cb_mx, 1);
+                reconfig_data_format_srca(cb_tmp);
+                pack_reconfig_data_format(cb_mx);
+                copy_init(cb_tmp);
+                tile_regs_acquire();
+                copy_tile(cb_tmp, 1, 0);
+                recip_tile_init();
+                recip_tile(0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_mx, 0);
+                tile_regs_release();
+                cb_push_back(cb_mx, 1);
+            }
             cb_pop_front(cb_tmp, 2);
         }
         cb_push_back(cb_cout, my_ndt);
         cb_pop_front(cb_stack, my_ndt * RT * 2);
     }
+    tr.mark(6);
+
+    // ---- leader: mesh combine of this chip's 4 heads over the chips' partials (rows r = 4c + h)
+    //      w_r = l_c exp(M_c - M); out_k = (Sel4 x (o_k * w)) / (Sel4 x w)
+    if (g == 0) {
+        cb_wait_front(cb_M, 3);
+        // w -> cb_corr
+        reconfig_data_format(cb_M, cb_M);
+        pack_reconfig_data_format(cb_rs);
+        sub_init(cb_M, cb_M);
+        cb_reserve_back(cb_rs, 1);
+        tile_regs_acquire();
+        sub_tiles(cb_M, cb_M, 0, 1, 0);
+        exp_tile_init();
+        exp_tile(0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_rs, 0);
+        tile_regs_release();
+        cb_push_back(cb_rs, 1);
+        cb_wait_front(cb_rs, 1);
+        reconfig_data_format(cb_rs, cb_M);
+        pack_reconfig_data_format(cb_corr);
+        mul_init(cb_rs, cb_M);
+        cb_reserve_back(cb_corr, 1);
+        tile_regs_acquire();
+        mul_tiles(cb_rs, cb_M, 0, 2, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_corr, 0);
+        tile_regs_release();
+        cb_push_back(cb_corr, 1);
+        cb_pop_front(cb_rs, 1);
+        cb_pop_front(cb_M, 3);
+        cb_wait_front(cb_corr, 1);
+        // tilize the landing rows (9 tiles wide; tile 8 holds M, l: unused)
+        cb_wait_front(cb_land, LPAGES);
+        reconfig_data_format_srca(cb_land);
+        pack_reconfig_data_format(cb_stack);
+        tilize_init(cb_land, LPAGES, cb_stack);
+        cb_reserve_back(cb_stack, LPAGES);
+        tilize_block(cb_land, LPAGES, cb_stack);
+        cb_push_back(cb_stack, LPAGES);
+        tilize_uninit(cb_land, cb_stack);
+        cb_pop_front(cb_land, LPAGES);
+        cb_wait_front(cb_stack, LPAGES);
+        // scaled_k = o_k * w (rows) -> cb_o (fp32)
+        reconfig_data_format(cb_stack, cb_corr);
+        pack_reconfig_data_format(cb_o);
+        mul_bcast_cols_init(cb_stack, cb_corr);
+        cb_reserve_back(cb_o, 8);
+        for (uint32_t k = 0; k < 8; ++k) {
+            tile_regs_acquire();
+            mul_tiles_bcast_cols(cb_stack, cb_corr, k, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_o, k);
+            tile_regs_release();
+        }
+        cb_push_back(cb_o, 8);
+        cb_pop_front(cb_stack, LPAGES);
+        cb_wait_front(cb_o, 8);
+        cb_reserve_back(cb_cout, 8);
+        for (uint32_t k = 0; k < 8; ++k) {
+            reconfig_data_format(cb_o, cb_const);
+            pack_reconfig_data_format(cb_tmp);
+            matmul_init(cb_const, cb_o, 0);
+            tile_regs_acquire();
+            matmul_tiles(cb_const, cb_o, K_SEL4, k, 0);
+            matmul_tiles(cb_const, cb_corr, K_SEL4, 0, 1);
+            recip_tile_init();
+            recip_tile(1);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(cb_tmp, 2);
+            pack_tile(0, cb_tmp, 0);
+            pack_tile(1, cb_tmp, 1);
+            tile_regs_release();
+            cb_push_back(cb_tmp, 2);
+            cb_wait_front(cb_tmp, 2);
+            reconfig_data_format(cb_tmp, cb_tmp);
+            pack_reconfig_data_format(cb_cout);
+            mul_bcast_cols_init(cb_tmp, cb_tmp);
+            tile_regs_acquire();
+            mul_tiles_bcast_cols(cb_tmp, cb_tmp, 0, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_cout, k);
+            tile_regs_release();
+            cb_pop_front(cb_tmp, 2);
+        }
+        cb_push_back(cb_cout, 8);
+        cb_pop_front(cb_o, 8);
+        cb_pop_front(cb_corr, 1);
+    }
     cb_pop_front(cb_in, N_IN);
     cb_pop_front(cb_const, N_CONST);
-    tr.mark(6);
+    tr.mark(7);
 #endif
 }

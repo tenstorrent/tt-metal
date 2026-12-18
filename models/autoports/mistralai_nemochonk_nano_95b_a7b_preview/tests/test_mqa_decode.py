@@ -1,10 +1,10 @@
 """MQA decode stage (tt/mqa/decode.py) vs torch, with real block weights and synthetic normed inputs.
 
-Per case (batch, positions t per user): fill the paged caches with the history 0..t-1 (golden projections), run one
-decode step at position t, then check
-  - appends: cache row t (K|V) and indexer key t,
-  - selection: device set vs exact top-2048 of fp32 scores recomputed from the device-quantized keys (overlap),
-    and that it is a valid top-2048 of the 16-bit order keys (no unselected key above the threshold),
+Caches sharded by sequence over the mesh line (cache.py). Per case (batch, positions t per user): fill the paged
+caches with the history 0..t-1 (golden projections), run one decode step at position t, then check
+  - appends: cache row t (K|V) and indexer key t (gathered across the chips),
+  - selection (union of the chips' sets): a valid top-2048 of the device's 16-bit order keys (no unselected key
+    above the threshold, exactly 2048), and a top-2048 of the fp32 scores up to rounding (margin <= 1e-3),
   - attention output vs fp32 attention over the device's set (stage arithmetic) and over the fp32 set (end-to-end).
 Mode "time": per-step time over context and batch (traced replay), random cache contents.
 Run: python tests/test_mqa_decode.py [correct|time]  (through tools/devjob.sh)
@@ -51,10 +51,11 @@ def attend_set(Q, K, V, sel):
 
 
 def run_case(mesh, W, batch, ts, seed=0, ncores=64):
-    BS = 64
+    nd = int(mesh.shape[1])
+    BS = C.block_size_for(nd)
     need = [(t + 1 + BS - 1) // BS for t in ts]
     nb = sum(need) + 4
-    cache = C.allocate(mesh, nb, BS)
+    cache = C.allocate(mesh, nb)
     perm = torch.randperm(nb, generator=torch.Generator().manual_seed(seed)).tolist()
     pts, o = [], 0
     for n in need:
@@ -96,8 +97,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     ttnn.synchronize_device(mesh)
     print(f"  first run (incl. compile) {time.time() - t0:.1f}s", flush=True)
     out = dec.read_out()
-    dbg = dec.read_dbg()
-    keys = dec.read_keys()
+    dbgs = [dec.read_dbg(c) for c in range(nd)]
+    keyss = [dec.read_keys(c) for c in range(nd)]
     fails = []
     for u, t in enumerate(ts):
         P = hist[u]
@@ -109,8 +110,10 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
         app_ki = rel(kid[t], P["kI"][t])
         Kq, Vq = kvd[:, :256], kvd[:, 256:]
         sc = G.index_scores(bf(P["qI"][t : t + 1]), bf(P["wI"][t : t + 1]), kid)[0]  # [t+1]
-        sel_dev, info = dbg[u]
+        sel_dev = torch.sort(torch.cat([d[u][0] for d in dbgs])).values
+        info = dbgs[0][u][1]
         n_dev = len(sel_dev)
+        n_chip = [len(d[u][0]) for d in dbgs]
         if t + 1 <= D.TOPK:
             sel_ref = torch.arange(t + 1)
         else:
@@ -119,8 +122,9 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
         valid, kinfo = True, ""
         if t + 1 > D.TOPK:
             # device keys of the scored positions vs the 16-bit keys of the fp32 scores
-            kp, kv16 = keys[u]
-            ok = kp <= t
+            kp = torch.cat([k[u][0] for k in keyss])
+            kv16 = torch.cat([k[u][1] for k in keyss])
+            ok = (kp <= t) & (kv16 > 0)
             dk = torch.zeros(t + 1, dtype=torch.int64)
             dk[kp[ok]] = kv16[ok]
             k16 = order16(sc)
@@ -131,7 +135,7 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
             m[sel_dev] = True
             lo = int(dk[m].min()) if m.any() else 0
             hi = int(dk[~m].max()) if (~m).any() else 0
-            valid = (n_dev == D.TOPK) and hi <= lo  # a valid top-2048 of the device keys
+            valid = (n_dev == D.TOPK) and hi <= lo and len(set(sel_dev.tolist())) == n_dev  # top-2048 of dev keys
             # tie-aware check against fp32: the device set is a top-2048 of the fp32 scores up to rounding
             margin = float(sc[~m].max() - sc[m].min()) if (~m).any() else 0.0
             nzero = int((sc == 0).sum())
@@ -144,7 +148,9 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
         o_set = (attend_set(Qb, Kq, Vq, sel_dev.long()) if n_dev else torch.zeros(16, 256))[:nh]
         o_ref = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel_ref)[:nh]
         p1, r1, p2, r2 = pcc(o_dev, o_set), rel(o_dev, o_set), pcc(o_dev, o_ref), rel(o_dev, o_ref)
-        print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} "
+        if t + 1 <= D.TOPK:
+            valid = torch.equal(sel_dev, sel_ref)
+        print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} {n_chip} "
               f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 pcc={p2:.5f} "
               f"rel={r2:.4f}", flush=True)
         if t + 1 > D.TOPK:
@@ -166,8 +172,11 @@ def main_correct():
     mesh = CM.open_mesh()
     fails = []
     try:
-        for batch, ts, nc in ((1, [2047], 4), (1, [5000], 64), (1, [5000], 16), (4, [100, 3000, 70, 9001], 64),
-                              (16, [i * 613 + 5 for i in range(16)], 64)):
+        cases = [(2, [20, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16),
+                 (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64)]
+        if len(sys.argv) > 2:  # quick: the first n cases
+            cases = cases[: int(sys.argv[2])]
+        for batch, ts, nc in cases:
             print(f"case b{batch} t={ts} ncores={nc}", flush=True)
             fails += run_case(mesh, W, batch, ts, ncores=nc)
     finally:
@@ -181,20 +190,25 @@ def main_time():
     mesh = CM.open_mesh()
     rows = []
     try:
-        for batch, ctx in ((1, 4096), (1, 32768), (16, 4096), (16, 32768), (1, 131072), (4, 131072)):
-            BS = 64
+        nd = int(mesh.shape[1])
+        BS = C.block_size_for(nd)
+        cases = ((1, 4096), (1, 32768), (16, 4096), (16, 32768), (1, 131072), (16, 131072), (1, 1048576))
+        if len(sys.argv) > 2:
+            cases = cases[: int(sys.argv[2])]
+        for batch, ctx in cases:
             per = (ctx + 1 + BS - 1) // BS
             nb = per * batch + 4
             g = torch.Generator().manual_seed(0)
-            with CM.heartbeat("random caches"):
-                kv = ttnn.from_torch((torch.randn(nb * BS, 512, generator=g) * 0.7).to(torch.bfloat16),
+            with CM.heartbeat("random caches"):  # per chip [nb*32, 512] / [nb, 1, 32, 128] (same data on every chip)
+                kv = ttnn.from_torch((torch.randn(nb * 32, 512, generator=g) * 0.7).to(torch.bfloat16),
                                      dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                      memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                      mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-                idx = ttnn.from_torch(torch.randn(nb, 1, BS, 128, generator=g), dtype=ttnn.bfloat8_b,
-                                      layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                idx = ttnn.from_torch(torch.randn(nb, 1, 32, 128, generator=g).to(torch.bfloat16),
+                                      dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                      memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-            cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=1)  # v1 kernel: replicated layout
+            cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=nd)
             dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True)
             ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
             dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512), wi=torch.randn(batch, 4) * 0.01,
@@ -227,7 +241,7 @@ def main_time():
                             k = f"{risc[0]}{risc[-1]}:{e}"
                             stages[k] = max(stages.get(k, 0), (tt - t_start) & 0xFFFFFFFF)
                 span = max(stages.values())
-            floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136)
+            floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136) / nd  # per chip (even split)
             floor_us = floor_b / 512e3
             print(f"TIME b{batch} ctx={ctx}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
                   flush=True)

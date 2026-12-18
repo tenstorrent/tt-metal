@@ -1,17 +1,21 @@
-"""Sparse-MQA decode stage: one fused program per chip (kernels/mqa_decode_role.cpp).
+"""Sparse-MQA decode stage: one fused program per chip (kernels/mqa_decode_role.cpp, kernels/mqa_ccl_role.cpp).
 
-Per step and user u (all users of the batch at once), on every chip (caches replicated; the chip's 4 q heads):
-  append K|V row and indexer key of position t = pos[u], score every cached key 0..t with the lightning indexer,
-  select the top-2048 (all of 0..t while t < 2048), attend over the selected rows, write [4 heads x 256].
+The caches are sharded by sequence (cache.py): chip c holds positions [32c, 32c+32) of every block of 32*ND. Per step
+and user u (all users of the batch at once), on every chip with all 16 heads:
+  append K|V row and indexer key of position t = pos[u] (on the chip that holds t), score the chip's cached keys
+  <= t with the lightning indexer, select the mesh top-2048 (all of 0..t while t < 2048) by radix histograms merged
+  over the chip's cores and then over the chips, attend over the chip's selected rows, and combine the chips'
+  partials flash-decoding style (max, sum-exp, weighted V): chip c outputs heads 4c..4c+3.
+One CCL core per chip carries the cross-chip traffic (q heads, two chip histograms, partial rows) over the fabric.
 
 Stage inputs (DRAM, ROW_MAJOR, one row per user; the projections' streamers write them):
-  q     [B, 1024] bf16  this chip's 4 attention heads (h*256 + d), unscaled
+  q     [B, 1024] bf16  this chip's 4 attention heads (h*256 + d), unscaled (the chips exchange them)
   qi    [B, 512]  bf16  indexer q after q-LayerNorm and wq_b (h*128 + d), replicated
   wi    [B, 32]   bf16  indexer head weights x 128^-0.5 x 4^-0.5 in cols 0..3, replicated
   kvnew [B, 512]  bf16  K | V of the new token (cache row format), replicated
   kinew [B, 128]  bf16  indexer key of the new token after k-LayerNorm, replicated
   pos   [1, 32]   int32 position t of each user (tokens already cached = t), replicated
-  pt    [B, NPT]  int32 block table rows, replicated
+  pt    [B, NPT]  int32 block table rows (blocks of 32*ND positions), replicated
 Output: out [B, 1024] bf16 per chip (attention output of the chip's 4 heads, before wo).
 """
 
@@ -19,38 +23,47 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 import torch
 
 import ttnn
 
-from ..fused.program import FusedProgram, Role, Variant
+from ..fused.mesh import line
+from ..fused.program import KERNEL_DIR as _FK, FusedProgram, Role, Variant, cb_addr, crs  # noqa: F401
 from . import cache as C
 
 KERNEL = os.path.join(C.KERNEL_DIR, "mqa_decode_role.cpp")
+CCL_KERNEL = os.path.join(C.KERNEL_DIR, "mqa_ccl_role.cpp")
+COMMON_HPP = os.path.join(os.path.dirname(__file__), "kernels", "mqa_decode_common.hpp")
 TOPK = 2048
 SELCAP = 2048
-N_CONST = 16
-N_IN = 18
-X_WORDS = 3104  # mqa_decode_common.hpp X_WORDS (checked at build)
+N_CONST = 17
+N_IN = 10
+N_QA = 8
+LROW = 576
+LPAGES = 9
 
 
-def _x_words():
-    NB = 256
-    X_HIST = 0
-    X_INBOX = X_HIST + NB
-    X_MERGED = X_INBOX + 2 * NB
-    X_MS = X_MERGED + 2 * NB
-    X_TIES = X_MS + NB
-    X_MX = X_TIES + 256
-    X_MYMX = X_MX + 256
-    X_META = X_MYMX + 16
-    X_SEND = X_META + 16
-    return X_SEND + 8 * 128
+def _hpp_consts() -> dict:
+    """Integer constants of mqa_decode_common.hpp (constexpr NAME = expr;), evaluated in order."""
+    vals = {}
+    for m in re.finditer(r"constexpr\s+uint\d+_t\s+(\w+)\s*=\s*([^;]+);", open(COMMON_HPP).read()):
+        expr = re.sub(r"(0x[0-9A-Fa-f]+)u", r"\1", m.group(2))
+        try:
+            vals[m.group(1)] = int(eval(expr, {}, dict(vals)))
+        except Exception:
+            pass
+    return vals
+
+
+HPP = _hpp_consts()
+assert HPP["N_CONST"] == N_CONST and HPP["N_IN"] == N_IN and HPP["N_QA"] == N_QA and HPP["LROW"] == LROW
+X_WORDS = HPP["X_WORDS"]
 
 
 def const_tiles() -> torch.Tensor:
-    """[16*32, 32] bf16 constant tiles (mqa_decode_common.hpp K_*)."""
+    """[N_CONST*32, 32] bf16 constant tiles (mqa_decode_common.hpp K_*)."""
     t = torch.zeros(N_CONST, 32, 32)
     for m in range(8):
         for h in range(4):
@@ -60,10 +73,9 @@ def const_tiles() -> torch.Tensor:
         for m in range(8):
             for h in range(4):
                 t[9 + r, 8 * r + m, 4 * m + h] = 1  # C_r
-    for h in range(4):
-        for rr in range(32):
-            if rr % 4 == h:
-                t[13, h, rr] = 1  # Sel
+    for rr in range(32):
+        t[13, rr % 4, rr] = 1  # Sel4
+        t[16, rr % 16, rr] = 1  # Sel16
     t[15] = 1
     return t.reshape(N_CONST * 32, 32)
 
@@ -89,20 +101,20 @@ class MQADecode:
     (attributes q, qi, wi, kvnew, kinew, pos, pt, out); write them (ttnn.copy / copy_host_to_device) and call run()."""
 
     def __init__(self, mesh, cache: C.MQACache, batch: int, max_ctx: int, *, ncores: int = 64, debug: bool = False,
-                 trace: bool = False, io=None):
-        assert _x_words() == X_WORDS
+                 trace: bool = False, io=None, ccl_core=(8, 0)):
         self.mesh, self.cache, self.batch = mesh, cache, batch
-        BS = cache.block_size
+        nd = int(mesh.shape[1])
+        assert cache.nd == nd and cache.block_size == 32 * nd, "caches must be sharded by sequence over the mesh line"
+        self.nd = nd
+        BLK = cache.block_size
         G, GX = group_shape(batch, ncores)
         GY = G // GX
         self.G, self.GX = G, GX
         ngx = 8 // GX
-        npt = -(-max_ctx // BS)
+        npt = -(-max_ctx // BLK)
         npt = -(-npt // 16) * 16
         self.npt = npt
         ptb = npt * 4
-        nd = mesh.shape[1]  # chips: chip c holds heads 4c..4c+3 (4 chips = all 16 heads)
-        self.nd = nd
         # ---- io tensors (shared between layers when `io` is given)
         if io is None:
             io = dict(
@@ -122,7 +134,7 @@ class MQADecode:
         for k, v in io.items():
             setattr(self, k, v)
         self.dbg = self.dbgk = None
-        ngroups_max = -(-(-(-max_ctx // 32)) // G)  # ceil(ceil(ctx / 32) / G)
+        ngroups_max = -(-npt // G)  # local key groups (one per block) per core
         self.keycap = ngroups_max * 32
         if debug:
             self.dbgk = _rm(mesh, (batch * G, self.keycap // 2), ttnn.uint32,
@@ -130,7 +142,7 @@ class MQADecode:
             self.dbg = _rm(mesh, (batch * G, 16 + SELCAP), ttnn.uint32,
                            data=torch.zeros(batch * G, 16 + SELCAP, dtype=torch.int32))
 
-        # ---- cores: user u -> rectangle of the 8x8 area
+        # ---- cores: user u -> rectangle of the 8x8 area; one CCL core
         cores, where = [], {}
         for u in range(batch):
             x0, y0 = (u % ngx) * GX, (u // ngx) * GY
@@ -139,40 +151,68 @@ class MQADecode:
                 cores.append(c)
                 where[(c.x, c.y)] = (u, g, x0, y0)
         self.cores = cores
+        leaders = [ttnn.CoreCoord((u % ngx) * GX, (u // ngx) * GY) for u in range(batch)]
+        cc = ttnn.CoreCoord(*ccl_core)
+        assert (cc.x, cc.y) not in where
+        self.ccl_core = cc
         virt = lambda x, y: mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))  # noqa: E731
+        vcc = virt(cc.x, cc.y)
 
         # ---- program
         P = FusedProgram(mesh, "mqa_decode")
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
-        RT = max(32, 4 * G) // 32
+        SROWS = max(32, 16 * G)
+        RT = SROWS // 32
         ndt_max = -(-8 // G)
+        al = lambda n: -(-n // 64) * 64  # noqa: E731
         o_pt = 0
-        o_xchg = o_pt + -(-ptb // 64) * 64
-        o_keys = o_xchg + X_WORDS * 4
-        o_sel = o_keys + -(-ngroups_max * 64 // 64) * 64
-        o_stage = o_sel + -(-(16 + SELCAP) * 4 // 64) * 64
-        dm_bytes = o_stage + 8192
+        o_xchg = o_pt + al(ptb)
+        o_keys = o_xchg + al(X_WORDS * 4)
+        o_sel = o_keys + al(self.keycap * 2)
+        o_stage = o_sel + al((16 + SELCAP) * 4)
+        o_lq = o_stage + 8192
+        o_lh = o_lq + nd * 2048
+        dm_bytes = o_lh + 2 * nd * 1024
         cb = {}
         for name, dt, pages in (
-            ("const", bf, N_CONST), ("in", bf, N_IN), ("meta", bf, 1), ("meta2", bf, 1), ("qsel", bf, 32),
+            ("const", bf, N_CONST), ("in", bf, N_IN), ("meta", bf, 1), ("qa", bf, N_QA), ("qsel", bf, 32),
             ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", b8, 64), ("kold", b8, 4), ("patched", b8, 4),
-            ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 1),
+            ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 2), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
-            ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 1), ("M", f32, 1), ("ofin", bf, 9),
-            ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, ndt_max * RT * 2), ("cout", bf, ndt_max),
+            ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 4), ("ofin", bf, 9),
+            # the leader's final tiles follow its combiner tiles without wrapping (LLK tile indices do not wrap)
+            ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, ndt_max * RT * 2 + LPAGES),
+            ("cout", bf, ndt_max + 8),
         ):
             cb["cb_" + name] = P.cb(name, cores, dt, pages)
-        cb["cb_dm"] = P.cb("dm", cores, ttnn.uint32, 1, page=dm_bytes)
-        sems = {f"s_{n}": P.sem(n, cores) for n in ("const", "in", "merged", "ties", "mx", "comb", "meta", "patch",
-                                                     "sel")}
-        named = dict(G=G, GX=GX, BS=BS, NSC=2, SELCAP=SELCAP, NDT=ndt_max, SROWS=RT * 32, KEYCAP=self.keycap, o_pt=o_pt, o_xchg=o_xchg,
-                     o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, **cb, **sems)
+        # the CCL core holds dm and land too, so it resolves their (common) addresses for its packets
+        cb["cb_dm"] = P.cb("dm", cores + [cc], ttnn.uint32, 1, page=dm_bytes)
+        cb["cb_land"] = P.cb("land", cores + [cc], bf, LPAGES)
+        sems = {f"s_{n}": P.sem(n, cores) for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel")}
+        sems.update({f"s_{n}": P.sem(n, [cc]) for n in ("cq", "ch0", "ch1", "cp")})
+        named = dict(G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
+                     o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
+
+        # ---- cross-chip: CCL staging (L1 on the CCL core) and global semaphores on the group cores
+        q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + 2 * batch * 1024
+        stg_bytes = p_off + batch * nd * 4 * LROW
+        rows = -(-stg_bytes // 1024)
+        shard = ttnn.ShardSpec(crs([cc]), [rows, 256], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+        self.stg = ttnn.allocate_tensor_on_device(ttnn.Shape([rows, 256]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
+                                                  mesh, mc)
+        stg = self.stg.buffer_address()
+        self.gsem_handles = [ttnn.create_global_semaphore(mesh, crs(cores), 0) for _ in range(4)]
+        GQ, GH0, GH1, GP = [int(ttnn.get_global_semaphore_address(h)) for h in self.gsem_handles]
 
         addr = lambda t: t.buffer_address()  # noqa: E731
-        common = [addr(cache.idx), addr(cache.kv), addr(io["pt"]), ptb, addr(io["pos"]), addr(io["q"]),
-                  addr(io["qi"]), addr(io["wi"]), addr(io["kvnew"]), addr(io["kinew"]), addr(io["out"]),
-                  addr(io["const"]), addr(self.dbg) if self.dbg is not None else 0,
-                  addr(self.dbgk) if self.dbgk is not None else 0]
+
+        def common(chip):
+            return [addr(cache.idx), addr(cache.kv), addr(io["pt"]), ptb, addr(io["pos"]), addr(io["q"]),
+                    addr(io["qi"]), addr(io["wi"]), addr(io["kvnew"]), addr(io["kinew"]), addr(io["out"]),
+                    addr(io["const"]), addr(self.dbg) if self.dbg is not None else 0,
+                    addr(self.dbgk) if self.dbgk is not None else 0,
+                    chip[1], vcc.x | (vcc.y << 16), stg + q_off, stg + h_off, stg + p_off, GQ, GH0, GH1, GP]
 
         def per_core(chip, c):
             u, g, x0, y0 = where[(c.x, c.y)]
@@ -189,11 +229,66 @@ class MQADecode:
             common={"ncrisc": common, "brisc": common, "trisc": common},
             per_core={"ncrisc": per_core, "brisc": per_core, "trisc": per_core},
         ))
+
+        if nd > 1:
+            geo = line(mesh)
+            vl = [virt(c.x, c.y) for c in leaders]
+
+            def ccl_args(chip, core, direction):
+                r = chip[1]
+                fwd = direction == "fwd"
+                rng = (nd - 1 - r) if fwd else r
+                ph = []
+                for sem, cnt, rnd in ((sems["s_cq"], batch, None), (sems["s_ch0"], batch, 0),
+                                      (sems["s_ch1"], batch, 1)):
+                    pk = []
+                    if rng:
+                        for u in range(batch):
+                            if rnd is None:
+                                pk.append([stg + q_off + u * 2048, 2048, vl[u].x, vl[u].y,
+                                           cb_addr(cb["cb_dm"], o_lq + r * 2048), GQ, 1, rng])
+                            else:
+                                pk.append([stg + h_off + (rnd * batch + u) * 1024, 1024, vl[u].x, vl[u].y,
+                                           cb_addr(cb["cb_dm"], o_lh + (rnd * nd + r) * 1024), (GH1 if rnd else GH0),
+                                           1, rng])
+                    ph.append((sem, cnt, pk))
+                pk = []
+                for u in range(batch):
+                    for d in range(nd):
+                        if d == r or (d > r) != fwd:
+                            continue
+                        pk.append([stg + p_off + (u * nd + d) * 4 * LROW, 4 * LROW, vl[u].x, vl[u].y,
+                                   cb_addr(cb["cb_land"], 4 * r * LROW), GP, abs(d - r), 1])
+                ph.append((sems["s_cp"], 9 * batch, pk))
+                w = [rng, len(ph)]
+                for sem, cnt, pk in ph:
+                    w += [sem, cnt, len(pk)]
+                    for p in pk:
+                        w += p
+                return w
+
+            def fabric(chip, seed):
+                r = chip[1]
+                out = {"ncrisc": {}, "brisc": {}}
+                key = (cc.x, cc.y)
+                if r + 1 < nd:
+                    out["brisc"][key] = ttnn.setup_fabric_connection(mesh, geo.nodes[r], geo.nodes[r + 1], 0, seed, cc)
+                if r > 0:
+                    out["ncrisc"][key] = ttnn.setup_fabric_connection(mesh, geo.nodes[r], geo.nodes[r - 1], 0, seed, cc)
+                return out
+
+            P.add_role(Role(
+                name="mqa_ccl", source=CCL_KERNEL, named={}, variants=[Variant([cc])],
+                per_core={"brisc": lambda chip, c: ccl_args(chip, c, "fwd"),
+                          "ncrisc": lambda chip, c: ccl_args(chip, c, "bwd")},
+                fabric=fabric,
+            ))
         if trace:
             P.enable_trace()  # after the roles (it covers their cores); the role's trace_addr is set at descriptor()
         self.prog = P
         self._desc = None
-        self.extra = [cache.idx, cache.kv] + list(io.values()) + ([self.dbg, self.dbgk] if self.dbg is not None else [])
+        self.extra = ([cache.idx, cache.kv, self.stg] + list(io.values())
+                      + ([self.dbg, self.dbgk] if self.dbg is not None else []))
 
     def run(self):
         if self._desc is None:
@@ -227,8 +322,12 @@ class MQADecode:
         """[B, 1024 * chips] fp32 (chip c holds heads 4c..4c+3)."""
         return ttnn.to_torch(self.out, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=1)).float()
 
+    def local_to_pos(self, code, chip):
+        """Local position code j*32 + r on `chip` -> sequence position."""
+        return (code // 32) * 32 * self.nd + 32 * chip + code % 32
+
     def read_dbg(self, chip=0):
-        """Per user: (selected positions sorted, per-core info [tau, above, ties_needed, my_ties])."""
+        """Per user: (selected positions sorted, per-core info [tau, above, ties_needed, my quota]) of `chip`."""
         a = ttnn.to_torch(ttnn.get_device_tensors(self.dbg)[chip]).to(torch.int64) & 0xFFFFFFFF
         res = []
         for u in range(self.batch):
@@ -236,13 +335,13 @@ class MQADecode:
             for g in range(self.G):
                 row = a[u * self.G + g]
                 n = int(row[0])
-                sel.append(row[16 : 16 + n])
+                sel.append(self.local_to_pos(row[16 : 16 + n], chip))
                 info.append(row[1:5].tolist())
             res.append((torch.sort(torch.cat(sel)).values, info))
         return res
 
     def read_keys(self, chip=0):
-        """Per user: {position: 16-bit key} of the scored positions (sparse steps only)."""
+        """Per user: (positions, 16-bit keys) of the positions `chip` scored (sparse steps only; 0 = not scored)."""
         a = ttnn.to_torch(ttnn.get_device_tensors(self.dbgk)[chip]).to(torch.int64) & 0xFFFFFFFF
         k = torch.stack([a & 0xFFFF, a >> 16], -1).reshape(a.shape[0], -1)  # [B*G, keycap]
         res = []
@@ -251,7 +350,7 @@ class MQADecode:
             for g in range(self.G):
                 row = k[u * self.G + g]
                 n = torch.arange(row.shape[0])
-                pos.append((g + (n // 32) * self.G) * 32 + n % 32)
+                pos.append(self.local_to_pos((g + (n // 32) * self.G) * 32 + n % 32, chip))
                 val.append(row)
             res.append((torch.cat(pos), torch.cat(val)))
         return res
