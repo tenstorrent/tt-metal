@@ -447,6 +447,8 @@ class FusedDecodeBackend(DecodeBackend):
         # decode hang (a DM RISC exiting with a NOC ack in flight; fixed in the kernels, fb557422f10 / 3f4b190848b /
         # 601c77e4f1e); off by default since (SERVING_NOTES 7.2).
         self.sync_each = os.environ.get("QWEN4_FUSED_SYNC", "0") == "1"
+        # diagnosis: every step on the B=32 bucket (batch-invariance check: B=1 and B=32 are different programs)
+        self.force_b32 = os.environ.get("QWEN4_FUSED_FORCE_B32", "0") == "1" and SLOTS in self.dec
 
     def warmup(self, enable_trace):
         for B, d in self.dec.items():
@@ -535,7 +537,7 @@ class FusedDecodeBackend(DecodeBackend):
             self.t["gap"] += tc0 - self._t_end
             self.n_gap += 1
         B = tokens.shape[0]
-        Bk = 1 if B <= 1 else SLOTS
+        Bk = 1 if B <= 1 and not self.force_b32 else SLOTS
         if Bk not in self.dec:
             raise RuntimeError(f"decode batch {B}: no bucket {Bk} (buckets {self.decode_batch_sizes})")
         d = self.dec[Bk]
