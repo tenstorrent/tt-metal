@@ -24,6 +24,44 @@ inline void ink_exp5() {
         sfpi::dst_reg++;
     }
 }
+#ifdef INKLING_SFPU_CAST
+// Positive probabilities use the same nearest-even binary16 conversion
+// and power-of-two scale as half_store. Put the encoded bits in the high
+// word of an FP32 register. All low bits are zero, so the ordinary BF16
+// packer transmits that word exactly.
+sfpi_inline sfpi::vFloat ink_probability_word(sfpi::vFloat p) {
+    using namespace sfpi;
+    constexpr unsigned bias = (127 - 15 - 14) << 23;
+    vUInt bits = as<vUInt>(p);
+    vUInt lsb = (bits >> 13) & 1u;
+    vUInt word = ((bits + (4095u - bias) + lsb) >> 13) << 16;
+    v_if(p < 0x1p-28f) { word = 0; }
+    v_endif;
+    return as<vFloat>(word);
+}
+
+// VectorMode::C visits faces 0 and 2. Each adjacent face at +8 has
+// the next 16 values of the same rows. Keep the 16 independent sums
+// in DST[4] until RVV applies its unchanged horizontal reduction.
+template <unsigned Tile>
+inline void ink_accumulate_probability() {
+    constexpr unsigned delta = 32 * (4 - Tile);
+#pragma GCC unroll 8
+    for (unsigned i = 0; i < 8; ++i) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[8];
+        sfpi::vFloat sum = a;
+        if constexpr (Tile) {
+            sfpi::vFloat prev = sfpi::dst_reg[delta];
+            sum = prev + a;
+        }
+        sfpi::dst_reg[delta] = sum + b;
+        sfpi::dst_reg[0] = ink_probability_word(a);
+        sfpi::dst_reg[8] = ink_probability_word(b);
+        sfpi::dst_reg++;
+    }
+}
+#endif
 }  // namespace ckernel::sfpu
 #endif
 
@@ -31,4 +69,10 @@ namespace ckernel {
 inline void ink_exp5_tile([[maybe_unused]] unsigned tile) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_exp5, (8), tile, VectorMode::RC));
 }
+#ifdef INKLING_SFPU_CAST
+template <unsigned Tile>
+inline void ink_accumulate_probability_tile() {
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_accumulate_probability, (Tile), Tile, VectorMode::C));
+}
+#endif
 }  // namespace ckernel

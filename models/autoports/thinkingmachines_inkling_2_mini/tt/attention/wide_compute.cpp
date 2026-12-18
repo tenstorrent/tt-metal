@@ -102,28 +102,76 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
 #ifdef INKLING_SFPU_EXP
         if (dense(p, t, page)) {
+#ifdef INKLING_SFPU_SHIFT
+            DataflowBuffer peaks(max_a);
+            peaks.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+            auto column = reinterpret_cast<uint32_t*>(peaks.get_write_ptr() << 4);
+            for (unsigned i = 0; i < 32; ++i) {
+                column[tile_offset(i, 0)] = context.next[i];
+                column[tile_offset(i, 1)] = context.next[i];
+            }
+#endif
+            peaks.push_back(1);
+            peaks.wait_front(1);
+#else
             // Pack wrote shifted scores in-place. Do not let unpack load them
             // until the RVV stores have completed.
             finish_vectors();
+#endif
             DataflowBuffer exponents(acc_b);
-            exponents.reserve_back(4);
+#ifdef INKLING_SFPU_CAST
+            constexpr unsigned exponent_tiles = 1;
+#else
+            constexpr unsigned exponent_tiles = 4;
+#endif
+            exponents.reserve_back(exponent_tiles);
+#ifndef INKLING_SFPU_CAST
             pack_reconfig_data_format(acc_b);
+#endif
             tile_regs_acquire();
             for (unsigned j = 0; j < 4; ++j) {
                 sdpa_load_fp32(scores, j, j);
             }
+#ifdef INKLING_SFPU_SHIFT
+            sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
+            peaks.pop_front(1);
+            binop_with_scalar_tile_init();
+            for (unsigned j = 0; j < 4; ++j) {
+                mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+            }
+            sub_binary_tile_init();
+            for (unsigned j = 0; j < 4; ++j) {
+                sub_binary_tile(j, 5, j);
+            }
+#endif
             binop_with_scalar_tile_init();
             for (unsigned j = 0; j < 4; ++j) {
                 ink_exp5_tile(j);
             }
+#ifdef INKLING_SFPU_CAST
+            ink_accumulate_probability_tile<0>();
+            ink_accumulate_probability_tile<1>();
+            ink_accumulate_probability_tile<2>();
+            ink_accumulate_probability_tile<3>();
+#endif
             tile_regs_commit();
             tile_regs_wait();
+#ifdef INKLING_SFPU_CAST
+            pack_reconfig_data_format(masks);
+            for (unsigned j = 0; j < 4; ++j) {
+                pack_tile(j, masks);
+            }
+            pack_reconfig_data_format(acc_b);
+            pack_tile(4, acc_b);
+#else
             for (unsigned j = 0; j < 4; ++j) {
                 pack_tile(j, acc_b);
             }
+#endif
             tile_regs_release();
-            exponents.push_back(4);
-            exponents.wait_front(4);
+            exponents.push_back(exponent_tiles);
+            exponents.wait_front(exponent_tiles);
             auto ptr = exponents.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
             dense_finish(
@@ -132,7 +180,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
                 reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4),
                 ((p.start + t.offset) / 128 - page) % 32);
 #endif
-            exponents.pop_front(4);
+            exponents.pop_front(exponent_tiles);
         }
 #endif
         pr.push_back(4);

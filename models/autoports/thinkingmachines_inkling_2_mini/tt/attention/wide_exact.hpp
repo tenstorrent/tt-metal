@@ -28,7 +28,14 @@ static_assert(sizeof(Ordered) <= ordered_pages * 4096);
 #ifdef INKLING_DENSE_PAGES
 inline bool dense(const Parameters& p, const QueryTask& t, unsigned page) {
     unsigned first = p.start + t.offset;
-    return p.full && t.rows == 32 && first % 128 <= 96 && first / 128 >= page + 32;
+#ifdef INKLING_SFPU_SHIFT
+    // Once the query is 9 pages ahead, every key is outside the
+    // relative bank even at the earliest offset in its query page.
+    constexpr unsigned minimum = 9;
+#else
+    constexpr unsigned minimum = 32;
+#endif
+    return p.full && t.rows == 32 && first % 128 <= 96 && first / 128 >= page + minimum;
 }
 
 #endif
@@ -71,7 +78,13 @@ inline void rescale_dense(Ordered& state, unsigned s) {
     }
 }
 __attribute__((noinline)) inline void dense_probabilities(
-    Ordered& state, float* logits, [[maybe_unused]] uint16_t* prob, unsigned s) {
+    Ordered& state, float* logits, [[maybe_unused]] uint16_t* prob, unsigned distance) {
+    unsigned s = distance % 32;
+#ifdef INKLING_SFPU_SHIFT
+    bool fresh = distance < 32;
+#else
+    constexpr bool fresh = false;
+#endif
     for (unsigned i = 0; i < 32; ++i) {
         unsigned base = tile_offset(i, 0);
         auto x = logits + base;
@@ -83,19 +96,21 @@ __attribute__((noinline)) inline void dense_probabilities(
             a = maximum(a, read(x + face(j)));
             b = maximum(b, read(x + face(j + 1)));
         }
-        auto previous = expand_bits(state.peak[i][s]);
+        auto previous = fresh ? splat(-1.e30f) : expand_bits(state.peak[i][s]);
         auto top = mul(row_max(maximum(a, b)), splat(qk_scale));
         auto m = maximum(previous, top);
-        state.prev[i] = state.peak[i][s];
+        state.prev[i] = fresh ? scalar_bits(previous) : state.peak[i][s];
         state.next[i] = scalar_bits(m);
-        state.old_mass[i] = state.mass[i][s];
+        state.old_mass[i] = fresh ? 0 : state.mass[i][s];
         state.peak[i][s] = state.next[i];
 #ifdef INKLING_SFPU_EXP
+#ifndef INKLING_SFPU_SHIFT
 #pragma GCC unroll 8
         for (unsigned j = 0; j < 8; ++j) {
             auto ptr = x + face(j);
             save(ptr, sub(mul(read(ptr), splat(qk_scale)), m));
         }
+#endif
 #else
         state.new_mass[i] = finish_row<false>(dst, x, m);
 #endif
@@ -108,7 +123,11 @@ __attribute__((noinline)) inline void dense_probabilities(
 __attribute__((noinline)) inline void dense_finish(Ordered& state, const float* logits, uint16_t* prob, unsigned s) {
     for (unsigned i = 0; i < 32; ++i) {
         unsigned base = tile_offset(i, 0);
+#ifdef INKLING_SFPU_CAST
+        state.new_mass[i] = scalar_bits(query_sum(read(logits + base)));
+#else
         state.new_mass[i] = finish_row<true>(prob + base, logits + base, splat(0));
+#endif
     }
     rescale_dense(state, s);
 }
@@ -140,7 +159,7 @@ inline void probabilities_ordered(
     uint16_t* prob) {
 #ifdef INKLING_DENSE_PAGES
     if (dense(p, t, page)) {
-        dense_probabilities(state, logits, prob, ((p.start + t.offset) / 128 - page) % 32);
+        dense_probabilities(state, logits, prob, (p.start + t.offset) / 128 - page);
         return;
     }
 #endif
@@ -209,7 +228,7 @@ inline void probabilities_ordered(
 inline void accumulate_ordered(
     const Parameters& p, const QueryTask& t, unsigned page, Ordered& state, const float* current) {
 #ifdef INKLING_DENSE_PAGES
-    if (dense(p, t, page)) {
+    if (dense(p, t, page) && (p.start + t.offset) / 128 >= page + 32) {
         dense_accumulate(state, current, ((p.start + t.offset) / 128 - page) % 32);
         return;
     }

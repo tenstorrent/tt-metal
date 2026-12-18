@@ -40,6 +40,7 @@ These measurements come from the artifact manifests using eight CPU threads. The
 |---|---:|---:|---:|---:|---:|
 | Chat, layer snapshots | 579 | 579 | 553 | 98.18 | 4.87 |
 | 32768-token prefix | 33229 | 462 | 436 | 1210.69 | 14.57 |
+| 131072-token prefix | 131533 | 462 | 436 | 10124.98 | 44.44 |
 
 ### Very long prompts
 
@@ -55,3 +56,4 @@ Each physical-layer visit gets a fresh FP32 K/V cache and fresh convolution hist
 |---|---:|---:|---|
 | Chunked 579-token CPU chat, 256-row chunks | 0.20 | 0.17 | KL 6.99e−5 and 100% top-1 with expert batches split by chunk. The largest differences were in the last 67 rows. |
 | Full expert batches with chunked attention | 0.20 | 0.14 | KL mean 1.57e−12, p95 5.32e−12 and 100% top-1 against the original chat. Six CPU unit tests passed. |
+| 131072-token unchunked teacher-forced reference | 3.0 | 2.81 | Mean NLL 1.86987. Saved the same 462 continuation rows as the 32768-token run. |

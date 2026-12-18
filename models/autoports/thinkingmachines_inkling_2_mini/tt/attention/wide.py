@@ -32,6 +32,8 @@ def launch(
     precise_history=False,
     dense=False,
     sfpu_exp=False,
+    sfpu_cast=False,
+    sfpu_shift=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -42,6 +44,8 @@ def launch(
         fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
     )
     cfg.enable_trisc2_rvv = True
+    if sfpu_cast or sfpu_shift:
+        cfg.dst_full_sync_en = True
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for cb in () if fixed else range(16, 21):
         modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -73,6 +77,10 @@ def launch(
             flags.append(("INKLING_FIXED_SPLITS", "1"))
         if low_wo is not None:
             flags.append(("INKLING_LOW_WO", "1"))
+        if sfpu_cast:
+            flags.append(("INKLING_SFPU_CAST", "1"))
+        if sfpu_shift:
+            flags.append(("INKLING_SFPU_SHIFT", "1"))
         if sfpu_exp:
             flags.append(("INKLING_SFPU_EXP", "1"))
         if dense:
@@ -130,6 +138,8 @@ def launch(
         if audit:
             raise ValueError("Row diagnostics use running softmax statistics from the streaming path")
         buffers[8] = (b16, 4)
+        if sfpu_cast:
+            buffers[19] = (f32, 1)
         if low_wo is not None:
             buffers[21] = (b16, 8)
     if audit or profile:
@@ -139,7 +149,7 @@ def launch(
     cbs = [
         buffer(cores, i, dtype, n)
         for i, (dtype, n) in enumerate(buffers)
-        if not fixed or i not in (14, 15, 16, 17, 19, 20) or (sfpu_exp and i == 19)
+        if not fixed or i not in (14, 15, 16, 17, 19, 20) or (sfpu_exp and i == 19) or (sfpu_shift and i == 14)
     ]
     if fixed:
         cbs.append(buffer(cores, 24, f32, 131))

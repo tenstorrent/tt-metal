@@ -54,6 +54,8 @@ def check(
     fp16_kv=False,
     dense=False,
     sfpu_exp=False,
+    sfpu_cast=False,
+    sfpu_shift=False,
     last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -120,6 +122,8 @@ def check(
             fp16_kv=fp16_kv,
             dense=dense,
             sfpu_exp=sfpu_exp,
+            sfpu_cast=sfpu_cast,
+            sfpu_shift=sfpu_shift,
             full=full,
             wide=wide,
             audit=audit,
@@ -256,6 +260,8 @@ def main():
     parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--sfpu-exp", action="store_true")
+    parser.add_argument("--sfpu-cast", action="store_true")
+    parser.add_argument("--sfpu-shift", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
@@ -307,6 +313,8 @@ def main():
                     grouped=args.grouped and not args.compare,
                     dense=args.dense,
                     sfpu_exp=args.sfpu_exp,
+                    sfpu_cast=args.sfpu_cast,
+                    sfpu_shift=args.sfpu_shift,
                     **opts,
                 )
                 if args.dense and visit == 5 and start + valid > 4096:
