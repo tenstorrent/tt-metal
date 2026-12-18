@@ -160,6 +160,7 @@ def run(
     fast_tail,
     adaptive_final,
     multicast_halves,
+    split_loaders,
     four_slots,
     consume_multicast,
     overlap_loader,
@@ -359,6 +360,7 @@ def run(
         fast_tail=fast_tail,
         adaptive_final=adaptive_final,
         multicast_halves=multicast_halves,
+        split_loaders=split_loaders,
         four_slots=four_slots,
         consume_multicast=consume_multicast,
         overlap_loader=overlap_loader,
@@ -709,10 +711,28 @@ def check_case(mesh, args, ckpt, path):
         assert a.parallel_select or a.split_suffix or a.screen_rows
         a.check_transport = True
     repeats = (False, True) if a.compare_repeat_exit else (a.repeat_exit,)
-    cases = [(*test, active, repeat) for test in tests for active in configurations for repeat in repeats]
+    if a.compare_loaders:
+        assert a.multicast_after or a.multicast_index or a.multicast_halves
+        a.check_transport = True
+    policies = (False, True) if a.compare_loaders else (a.split_loaders,)
+    cases = [
+        (*test, active, repeat, split)
+        for test in tests
+        for active in configurations
+        for repeat in repeats
+        for split in policies
+    ]
     for p in a.prefix:
         state = torch.get_rng_state()
-        for global_cutoff, spaced_cutoff, adaptive_compact, fast_tiles, fast_cutoff, repeat_exit in cases:
+        for (
+            global_cutoff,
+            spaced_cutoff,
+            adaptive_compact,
+            fast_tiles,
+            fast_cutoff,
+            repeat_exit,
+            split_loaders,
+        ) in cases:
             torch.set_rng_state(state)
             print(
                 "layer",
@@ -729,6 +749,8 @@ def check_case(mesh, args, ckpt, path):
                 adaptive_compact,
                 "repeat exit",
                 repeat_exit,
+                "split loaders",
+                split_loaders,
                 "fast tiles",
                 fast_tiles,
                 flush=True,
@@ -823,6 +845,7 @@ def check_case(mesh, args, ckpt, path):
                 a.fast_tail,
                 a.adaptive_final and (adaptive_compact or len(variants) == 1),
                 a.multicast_halves,
+                split_loaders,
                 a.four_slots,
                 a.consume_multicast,
                 a.overlap_loader,
@@ -900,6 +923,8 @@ def main():
     parser.add_argument("--fast-tail", action="store_true")
     parser.add_argument("--adaptive-final", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
+    parser.add_argument("--split-loaders", action="store_true")
+    compare_modes.add_argument("--compare-loaders", action="store_true", help="Compare multicast source NoCs")
     parser.add_argument("--four-slots", action="store_true")
     parser.add_argument("--consume-multicast", action="store_true")
     parser.add_argument("--overlap-loader", action="store_true")

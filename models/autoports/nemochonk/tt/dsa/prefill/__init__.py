@@ -138,6 +138,7 @@ def bind(
     fast_tail=False,
     adaptive_final=False,
     multicast_halves=False,
+    split_loaders=False,
     four_slots=False,
     consume_multicast=False,
     overlap_loader=False,
@@ -187,6 +188,9 @@ def bind(
     if multicast_after:
         assert 0 < multicast_after <= 131072 and multicast_after % 64 == 0
         multicast_index = True
+    if split_loaders:
+        assert multicast_index and queries == 8 and shards == 6
+        assert not (multicast_quarters or multicast_tiles)
     if multicast_index:
         if not share_short:
             assert tokens == 512 and queries == 8 and shards == 6 and split_index and prefetch_index and trim_merge
@@ -764,13 +768,26 @@ def bind(
                 ]
             )
         if multicast_index:
-            streams = [ttnn.ReaderConfigDescriptor()]
-            if multicast_quarters:
-                streams.append(ttnn.WriterConfigDescriptor())
-            assert len(destinations) == len(streams) * len(loaders)
-            for channel, config in enumerate(streams):
+            # Keep each loader on NCRISC. A second group of eight
+            # readers for a shard uses the opposite NoC to the first.
+            indexed = list(enumerate(loaders))
+            streams = [(0, ttnn.ReaderConfigDescriptor(), indexed)]
+            if split_loaders:
+                streams = []
+                for lane, noc in enumerate((ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)):
+                    assignment = [(j, c) for j, c in indexed if (j % shards + j // shards) % 2 == lane]
+                    config = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=noc)
+                    streams.append((0, config, assignment))
+            elif multicast_quarters:
+                streams.append((1, ttnn.WriterConfigDescriptor(), indexed))
+            covered = [j + channel * len(loaders) for channel, _, group in streams for j, _ in group]
+            assert sorted(covered) == list(range(len(destinations)))
+            for channel, config, group in streams:
+                active_loaders = loader_cores
+                if split_loaders:
+                    active_loaders = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for _, c in group])
                 loader_rt = ttnn.RuntimeArgs()
-                for j, c in enumerate(loaders):
+                for j, c in group:
                     packets = destinations[j + len(loaders) * channel]
                     loader_rt[c.x][c.y] = [
                         channel * shards + j % shards,
@@ -784,7 +801,7 @@ def bind(
                 if multicast_tiles:
                     kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, loader_cores))
                     config = ttnn.WriterConfigDescriptor()
-                kernels.append(kernel("multicast.cpp", loader_rt, config, loader_cores))
+                kernels.append(kernel("multicast.cpp", loader_rt, config, active_loaders))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     program = exchange.program(ct, build, projected if own_queries else None, dense_groups) if exchange else build(0)

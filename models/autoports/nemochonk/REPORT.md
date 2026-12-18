@@ -1,4 +1,4 @@
-Current item: Overlap W2 routed output stores with weight streaming on the second RISC | Started 2026-12-18T17:11:46Z | Next: Validate ordinal merge within full decode and check integration results | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
+Current item: Verify ordinal index exchange in full decode and balance long attention reads | Started 2026-12-18T17:14:06Z | Next: Measure integrated serving and compare precision options | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1544,3 +1544,5 @@ Estimate 0.08 h to reuse both physical weight planes on T4096 prefill. CPU simul
 T4096 W2 offloaded scatter, estimate 0.22 h kernel, 0.07 h tests. In 1797612064 W2 spent 1.926/1.961/1.981 µs per group writing 32 rows and releasing the result vs ≥4.32 µs credit waits on the other RISC. Cost bound ~1 ms per layer at 512 groups per lane, down to 0.2–0.45 ms if most of that transfer overlaps W1. Probe after submitting the next weights and on the next ring wrap. No extra CB. Each result consumes all its weights before packing, the reader drains CB17 and marks completion in the unused 4 KiB tail of the latent ring. Keep sum release after DMA completion. Check every routed row, scores and expert IDs.
 
 17:13 UTC. CPU validation 2004 W2 dependency graphs, including one-slot pack and input CBs, two weight slots, no-op and short tails on all three schedules. Preparation 0.030 h. Compare stalls and outputs in one process. 1797613875 wide-retain 6 final reduction exact L0/70, saved 0.42 µs there. 1797613855 shadow T2048 2091.97 µs, 5.51 µs write and 2.96 µs synchronization costs inside a 104.57 µs W1 panel.
+
+17:14 UTC. Balance multicast sources over both NoCs after 1797613745. DRAM lower bound ~0.60 µs per token for 6 sources on P811008, twice that at 12. One NoC source at ~1.19 µs for each 16 KiB pair across the tail. Try to recover 0.25–1 µs/token, with an explicit paired comparison replaying identical real inputs. Estimate 0.08 h, CPU checks 0.03 h, 900 placements, 7200 routes. Preserve the per-source RISC and original endpoint order.
