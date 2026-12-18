@@ -114,7 +114,7 @@ class SharedWindow:
         )
 
     def populate_snapshot(self, table, config_id: int, layer_ids: tuple[int, ...], mesh_device) -> None:
-        """Publish each history stripe under its ring offset, independent of the current prompt length."""
+        """Publish one aligned row per ring position, preserving the physical 32-row bank stripes."""
         cfg = table.config(config_id)
         if len(layer_ids) != self.layout.layers or cfg.num_slots != self.layout.slots:
             raise ValueError("Window allocation and migration table dimensions differ")
@@ -124,14 +124,16 @@ class SharedWindow:
             coord = (sp, tp) if self.sp_axis == 0 else (tp, sp)
             # The ordinary TP-deduplicated caches already registered the host for each chip.
             groups.append(table.add_device_group([mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))]))
+        row_bytes = cfg.chunk_size_bytes
         for slot in range(cfg.num_slots):
             for ordinal, layer in enumerate(layer_ids):
                 for pos, owner, bank, address, size in self.shards(slot, ordinal):
-                    loc = ttnn.experimental.disaggregation.KvCacheLocation()
-                    loc.device_group_index = groups[owner]
-                    loc.noc_addr = (bank << 32) | address
-                    loc.size_bytes = size
-                    table.set(layer, pos, slot, loc, config_id)
+                    for row in range(size // row_bytes):
+                        loc = ttnn.experimental.disaggregation.KvCacheLocation()
+                        loc.device_group_index = groups[owner]
+                        loc.noc_addr = (bank << 32) | (address + row * row_bytes)
+                        loc.size_bytes = row_bytes
+                        table.set(layer, pos + row, slot, loc, config_id)
 
     def transfer(self, metadata, layer, mode):
         # The kernel uses layers as the slot stride. Never address a padding entry.

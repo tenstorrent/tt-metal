@@ -171,6 +171,16 @@ def _export(mesh, runtime, caches, tmp_path, monkeypatch):
     assert [loaded.config(i).num_layers for i in range(3)] == [LAYERS] * 3
     assert loaded.config(2).tensor_type == disagg.KvChunkTensorType.Snapshot
     assert loaded.config(2).max_sequence_length == 128
+    assert [loaded.config(i).chunk_n_tokens for i in range(3)] == [32, 32, 1]
+    assert loaded.config(2).chunk_size_bytes == 704
+    assert loaded.num_position_chunks(2) == 128
+    # On this 8-bank Galaxy the two slots occupy banks 0–3 and 4–7, respectively.
+    base = runtime.model.shared_window.history.buffer_address()
+    for slot in (0, 1):
+        for pos in range(128):
+            loc = loaded.lookup(54, pos, slot, 2)
+            assert loc.size_bytes == 704
+            assert loc.noc_addr == ((slot * 4 + pos // 32) << 32) | (base + pos % 32 * 704)
     for layer in range(LAYERS):
         physical = layer if layer < 54 else layer - 28
         window = 54 <= layer < 82

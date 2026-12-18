@@ -624,8 +624,9 @@ def _build_and_serialize_merged_kv_chunk_table(
         cfg.num_layers = len(kvpe_layer_rows) + len(window_ids)
         cfg.num_slots = num_users
         cfg.max_sequence_length = window.layout.window
-        cfg.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-        cfg.chunk_size_bytes = _dram_chunk_size_bytes(window.history)
+        # Decode stripes the window one token at a time across devices and banks.
+        cfg.chunk_n_tokens = 1
+        cfg.chunk_size_bytes = window.history.buffer_aligned_page_size()
         cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
         configs[window_name] = cfg
     table = disagg.KvChunkAddressTable(configs)
