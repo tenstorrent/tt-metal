@@ -47,7 +47,7 @@ constexpr uint32_t cb_gx = NCT("cb_gx"), cb_cst = NCT("cb_cst"), cb_cs = NCT("cb
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_GX = NCT("sem_gx"), SEM_CS = NCT("sem_cs"), SEM_OF = NCT("sem_of"),
-                   SEM_G = NCT("sem_g");
+                   SEM_G = NCT("sem_g"), SEM_XG = NCT("sem_xg");
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
 constexpr uint32_t NPT = 193;   // projection N tiles (6176 / 32)
@@ -280,7 +280,7 @@ void kernel_main() {
             cb_push_back(cb_wp, nt * 64);
         }
         stamp<cb_ts>(2);
-        wait_sem(get_semaphore(SEM_XF), 64);
+        wait_sem(get_semaphore(SEM_XF), 1);
         cb_reserve_back(cb_xf, 64);
         cb_push_back(cb_xf, 64);
         stamp<cb_ts>(3);
@@ -373,20 +373,9 @@ void kernel_main() {
             cb_wait_front(cb_dl, 9);
             send_to(get_read_ptr(cb_dl), 9 * 4096, hub_x, hub_y, raddr(NCT("off_dpr")) + (j / 8) * 9 * 4096, s_dp);
         }
-        // mixed x tile j -> every projection core (rect of cores 0..98, this core included)
+        // mixed x tile j -> hub (gathered there, then one multicast to every projection core)
         cb_wait_front(cb_bin, 1);
-        {
-            const uint32_t src = get_read_ptr(cb_bin);
-            const uint32_t dst = raddr(NCT("off_xf")) + j * 2048;
-            noc_async_write_multicast_loopback_src(
-                src, mc_addr(CA(A_XFR), CA(A_XFR + 1), CA(A_XFR + 2), CA(A_XFR + 3), dst), 2048, CA(A_XFR + 4));
-            noc_async_write_barrier();
-            // atomic multicast excludes the source: count it locally
-            noc_semaphore_inc_multicast(
-                mc_addr(CA(A_XFR), CA(A_XFR + 1), CA(A_XFR + 2), CA(A_XFR + 3), s_xf), 1, CA(A_XFR + 4) - 1);
-            noc_semaphore_inc(get_noc_addr(s_xf), 1);
-            noc_async_atomic_barrier();
-        }
+        send_to(get_read_ptr(cb_bin), 2048, hub_x, hub_y, raddr(NCT("off_xf")) + j * 2048, get_semaphore(SEM_XG));
         write_pages(CA(A_DBGX), cb_bin, 0, j, 1, 1);
         stamp<cb_ts>(1);
     }
@@ -408,6 +397,17 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
         stamp<cb_ts>(1);
+        wait_sem(get_semaphore(SEM_XG), 64);
+        {
+            const uint32_t a = raddr(NCT("off_xf"));
+            const uint32_t x0 = CA(A_XFR), y0 = CA(A_XFR + 1), x1 = CA(A_XFR + 2), y1 = CA(A_XFR + 3),
+                           n = CA(A_XFR + 4);
+            noc_async_write_multicast(a, mc_addr(x0, y0, x1, y1, a), 64 * 2048, n);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_xf), 1, n);
+            noc_async_atomic_barrier();
+        }
+        stamp<cb_ts>(3);
         wait_sem(s_g, 64);
         fabric_send_tiles(32, 64, 5);
         stamp<cb_ts>(2);
