@@ -41,6 +41,14 @@ GDP state, traces and prefill workspace. Load time with warm disk caches: 191 s.
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 07:05Z Ring all-reduce hung on a fresh mesh (jobs model_prefill2/3, dbg_allreduce) and worked again after a
+  whole-board tt-smi -r: card-only resets (card lanes) leave the cross-card links unusable for ring collectives.
+  devjob.sh now does a whole-board reset before the next whole-board job after any card-only reset.
+- 07:00Z Precision rule (framework + MoE agents, measured): LoFi truncates the weight operand to 1+4 mantissa bits
+  and low fidelity truncates activations: systematic output shrink (gain 0.991-0.996) where no norm follows, and
+  top-10 expert sets matching fp32 in only 89% of routings with a LoFi bfp8 gate. Rule: activations rounded to
+  nearest at 1+6 bits before every matvec; HiFi2+ for bf16-origin weights (GDP, indexer, MoE gate/up/down,
+  LM head); gate kept bf16; tests check |gain-1| < 1e-3.
 - 05:30Z Device queue stalls traced to lsof: on this host one `lsof /dev/tenstorrent/*` takes 2-4 minutes, and the
   post-job wait loop ran it up to 30 times (`lsof -u USER NODES` ORs its filters, so it always matched). devjob.sh now
   finds board holders with a /proc scan (0.1-0.2 s).
