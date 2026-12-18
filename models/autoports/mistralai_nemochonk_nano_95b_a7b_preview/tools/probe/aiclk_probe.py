@@ -21,7 +21,7 @@ try:
                 ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False); it += 1
                 if it % 10 == 0: ttnn.synchronize_device(mesh)
             ttnn.synchronize_device(mesh)
-        print(f"RES aiclk under {name}: samples={len(s.s)} min/chip={[min(x[i] for x in s.s) for i in range(4)]} max/chip={[max(x[i] for x in s.s) for i in range(4)]} last={s.s[-1]}", flush=True)
+        print(f"RES aiclk under {name}: samples={len(s.s)} min/chip={[min(x[i] for x in s.s) for i in range(4)]} max/chip={[max(x[i] for x in s.s) for i in range(4)]} median/chip={[sorted(x[i] for x in s.s)[len(s.s)//2] for i in range(4)]} all={[tuple(x) for x in s.s]}", flush=True)
         ttnn.release_trace(mesh, tid)
 finally:
     ttnn.close_mesh_device(mesh)

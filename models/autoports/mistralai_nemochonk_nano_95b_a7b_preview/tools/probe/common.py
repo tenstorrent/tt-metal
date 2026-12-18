@@ -6,7 +6,7 @@ def open_mesh(shape=(1, 4), **kw):
 
 def aiclk():
     d = json.loads(subprocess.run(["tt-smi", "-s"], capture_output=True, text=True).stdout)
-    return [x["telemetry"].get("aiclk") for x in d["device_info"]]
+    return [int(x["telemetry"].get("aiclk")) for x in d["device_info"]]
 
 class Sampler:
     def __init__(self):
