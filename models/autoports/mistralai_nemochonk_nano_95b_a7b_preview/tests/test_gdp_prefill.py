@@ -96,6 +96,29 @@ def main():
         y_dev = run_prefill(H[:T1], 0)
         print(f"[gdp-prefill] RESULT case1 T={T1}: y relerr {rel(y_dev, y_ref):.3e}", flush=True)
         check_state("case1")
+        # diagnosis: the recurrence alone, fed the exact bf16-rounded host projections (as the decode test is)
+        Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(NC)]
+        pj = [(H[:T1].double() @ Wd[c]).bfloat16().double() for c in range(NC)]
+        hp = torch.zeros(1, 1, T1, 3072)
+        hp[0, 0] = H[:T1]
+        ht = ttnn.from_torch(hp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        for fid in (ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi4):
+            pdv = ttnn.to_torch(ttnn.linear(ht, pw.wp, dtype=ttnn.bfloat16, compute_kernel_config=gp._cfg(fid)),
+                                mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).double()
+            e = max(rel(pdv[c, 0, :, : gd.QKV_W], pj[c][:, : gd.QKV_W]) for c in range(NC))
+            print(f"[gdp-prefill] diag: device projection ({fid}) vs host bf16 projection relerr {e:.3e}", flush=True)
+        Sd, _ = dec.get_state(slot)
+        es = []
+        for Hh in range(NH):
+            c, hl = divmod(Hh, gd.H_LOCAL)
+            C = torch.zeros(3, gd.CH, dtype=torch.float64)
+            S = torch.zeros(64, 128, dtype=torch.float64)
+            for t in range(T1):
+                _, C, S, _ = gd.reference_step(pj[c][t].float(), C, S, w, c, hl)
+            es.append(rel(Sd[Hh], S))
+        print(f"[gdp-prefill] diag: state vs reference fed host bf16 projections: max/head {max(es):.3e} "
+              f"median {sorted(es)[len(es) // 2]:.3e}", flush=True)
         # 2. continuation
         y_ref = ref_gdp(H[T1 : T1 + T2], st)
         y_dev = run_prefill(H[T1 : T1 + T2], T1)
@@ -103,7 +126,6 @@ def main():
         check_state("case2")
         # 4. decode continuing from the prefilled state
         stab = gd.slot_table(mesh, [slot])
-        Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(NC)]
         S_ref = st.gdp_S[a.block].double().clone()
         C_ref = st.gdp_conv[a.block].bfloat16().double().clone()
         Sh = [S_ref[h] for h in range(NH)]
