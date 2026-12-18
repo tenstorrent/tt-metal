@@ -1066,8 +1066,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         const uint32_t sl_a = c.u * c.G + sl_j;
         const uint32_t nlists = two ? nsub : c.G;  // sparse lists the leader merges per round
         uint32_t ncand = 0;
-        uint32_t tie = 0,
-                 allowed = 0;  // QSA_TIECAP: more keys == T than TOPK leaves room for -> keep `allowed` of them
+        // QSA_TIECAP: more keys == T than TOPK leaves room for -> keep `allowed` of them; nidx: local select's
+        // candidate indices (hist area) are valid
+        uint32_t tie = 0, allowed = 0, nidx = 0;
         uint32_t prefix = 0, need = TOPK;
         constexpr uint32_t SH[4] = {23, 15, 7, 0}, W[4] = {8, 8, 8, 7};
         // sparse list (count, (bin << 16) | n ...) of the nonzero bins of dense histogram h (nb bins)
@@ -1177,24 +1178,31 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 }
             }
             stamp<cb_ts>(28);
+            uint32_t* const ix = reinterpret_cast<uint32_t*>(hist);  // candidate key indices (first 2048), in order
             for (uint32_t i = 0; i < nkeys; i += 4) {  // nkeys is a multiple of 16
                 const uint32_t k0 = kp[i], k1 = kp[i + 1], k2 = kp[i + 2], k3 = kp[i + 3];
                 // INVALID_KEY (0xFFFFFFFF) is the largest uint32: excluded by the != test
                 if (k0 >= T0 && k0 != INVALID_KEY) {
+                    ix[ncand & 2047] = i;
                     cand[ncand++] = k0;
                 }
                 if (k1 >= T0 && k1 != INVALID_KEY) {
+                    ix[ncand & 2047] = i + 1;
                     cand[ncand++] = k1;
                 }
                 if (k2 >= T0 && k2 != INVALID_KEY) {
+                    ix[ncand & 2047] = i + 2;
                     cand[ncand++] = k2;
                 }
                 if (k3 >= T0 && k3 != INVALID_KEY) {
+                    ix[ncand & 2047] = i + 3;
                     cand[ncand++] = k3;
                 }
             }
+            nidx = ncand <= 2048 ? ncand : 0;
             if (ncand < need && T0 != 0) {  // sample overshot: all valid keys
                 ncand = 0;
+                nidx = 0;
                 for (uint32_t i = 0; i < nkeys; i++) {
                     if (kp[i] != INVALID_KEY) {
                         cand[ncand++] = kp[i];
@@ -1350,12 +1358,26 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 ld_radix += c.G;
                 cr_radix += 1;
             }
-            for (uint32_t i = 0; i < nkeys; i++) {
-                if (kp[i] == T) {
-                    if (quota) {
-                        quota--;
-                    } else {
-                        kp[i] = INVALID_KEY;
+            if (nidx) {  // local select: the keys >= T are among the collected candidates (indices in order)
+                const uint32_t* const ix = reinterpret_cast<const uint32_t*>(hist);
+                for (uint32_t e = 0; e < nidx; e++) {
+                    const uint32_t i = ix[e];
+                    if (kp[i] == T) {
+                        if (quota) {
+                            quota--;
+                        } else {
+                            kp[i] = INVALID_KEY;
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < nkeys; i++) {
+                    if (kp[i] == T) {
+                        if (quota) {
+                            quota--;
+                        } else {
+                            kp[i] = INVALID_KEY;
+                        }
                     }
                 }
             }

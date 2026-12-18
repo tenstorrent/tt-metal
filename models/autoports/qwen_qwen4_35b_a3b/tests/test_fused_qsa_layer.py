@@ -547,9 +547,11 @@ def main():
             p = int(pos[u])
             nb = (p + 1) // 4
             for c in range(2):
-                keys = dbgs[c, u, :nb].to(torch.int64) & 0x7FFFFFFF
+                kraw = dbgs[c, u, :nb]
+                kval = kraw != -1  # INVALID_KEY: past nb, or a tie past the TOPK cap (QSA_TIECAP)
+                keys = kraw.to(torch.int64) & 0x7FFFFFFF
                 T = int(dbgt[c, u, 0]) & 0xFFFFFFFF
-                dsel = set(torch.nonzero(keys >= T).flatten().tolist())
+                dsel = set(torch.nonzero((keys >= T) & kval).flatten().tolist())
                 dsel_all[(c, u)] = dsel
                 rsel = set(gold["sel"][u].tolist())
                 diff = dsel ^ rsel
@@ -562,7 +564,7 @@ def main():
                 if c == 0 and u < 4:
                     print(
                         f"   user {u}: selected {len(dsel)} (ref {len(rsel)}), differ {len(diff)} "
-                        f"(near-ties {len(ties)}, rel gaps {[round(g, 5) for g in gaps[:8]]}), score pcc {pcc(dscore, sc):.6f}, rounds {int(dbgt[c, u, 1])}"
+                        f"(near-ties {len(ties)}, rel gaps {[round(g, 5) for g in gaps[:8]]}), score pcc {pcc(dscore[kval], sc[kval]):.6f}, rounds {int(dbgt[c, u, 1])}"
                     )
                 nmis += len(diff) - len(ties)
                 nties += len(ties)
