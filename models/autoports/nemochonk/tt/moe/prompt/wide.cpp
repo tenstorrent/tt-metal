@@ -94,13 +94,20 @@ void kernel_main() {
         }
         cb_pop_front(gamma_w, 3);
     }
+#ifndef NEMO_STREAM_TAIL
     for (uint32_t i = 0; i < count; ++i) {
         sum_projections();
     }
+#endif
     cb_wait_front(gamma_latent, 1);
     constexpr uint32_t panel = NEMO_MOE_WINDOW / 16;
     for (uint32_t base = 0; base < count; base += panel) {
         const uint32_t window = count - base < panel ? count - base : panel;
+#ifdef NEMO_STREAM_TAIL
+        for (uint32_t i = 0; i < window; ++i) {
+            sum_projections();
+        }
+#endif
         cb_wait_front(received, 16 * window);
         for (uint32_t i = 0; i < window; ++i) {
             normalize_latent(i);

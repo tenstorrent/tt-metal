@@ -23,6 +23,7 @@ def buffers(grid, k):
 
 
 class Prompt:
+    stream_tail = False
     window = 256
     parallel = False
     fast_projection = False
@@ -157,7 +158,14 @@ class Prompt:
         senders = ranges(self.senders)
         pr = ttnn.RuntimeArgs()
         for j, c in enumerate(self.senders):
-            pr[c.x][c.y] = [partial.buffer_address(), n, j, self.links, 6, 32 + self.h]
+            pr[c.x][c.y] = [
+                partial.buffer_address(),
+                n,
+                j,
+                self.links,
+                6,
+                32 if self.stream_tail and self.rows > 256 else 32 + self.h,
+            ]
         ks.append(
             kernel(
                 "../../gdp/connection/pull.cpp",
@@ -205,6 +213,12 @@ class Prompt:
             for k in ks:
                 if Path(k.kernel_source).name in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PARALLEL_ROUTE", "1")]
+        tail = self.stream_tail and self.rows > 256
+        if tail:
+            assert window == 128 and panels and self.parallel
+            for k in ks:
+                if Path(k.kernel_source).name in {"exchange.cpp", "plan.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_STREAM_TAIL", "1")]
         if timeline is not None:
             # A union across different CB layouts can allocate inside the
             # shared workers' last output CB. Match each producer's range.
@@ -218,7 +232,7 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_GUARD_PROJECTION", "1")]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         if panels:
-            participants = ranges(self.up + self.down + self.helpers)
+            participants = ranges(self.up + self.down + self.helpers + (self.senders if tail else []))
             sems.extend(
                 ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0)
                 for i in range(8, 16 if self.l1 else 12)

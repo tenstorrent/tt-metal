@@ -47,6 +47,14 @@ void kernel_main() {
             records[g * stride + 2 + count] = 10 * i + j;
             table[e] = g * 64 + ((count + 1) & (MOE_GROUP - 1));
         }
+#ifdef NEMO_STREAM_TAIL
+        // Group IDs increase on first use. The first 128 rows need only
+        // groups up to this mark, even if later rows use some of them too.
+        static_assert(stride >= 1 + (rows + 127) / 128);
+        if ((i & 127) == 127 || i + 1 == rows) {
+            records[1 + i / 128] = groups;
+        }
+#endif
     }
     events::stamp(3);
     records[0] = groups;

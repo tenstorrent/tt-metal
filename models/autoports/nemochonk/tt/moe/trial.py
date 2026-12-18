@@ -20,7 +20,7 @@ def main():
     p.add_argument("--rotate", type=int, default=Pipeline.rotate)
     p.add_argument("--issue", type=int, choices=(1, 2), default=Pipeline.issue)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
-    for option in ("parallel", "fast_projection", "panel_projection", "l1_projection"):
+    for option in ("stream_tail", "parallel", "fast_projection", "panel_projection", "l1_projection"):
         p.add_argument(
             "--" + option.replace("_", "-"), action=argparse.BooleanOptionalAction, default=getattr(Prompt, option)
         )
@@ -40,6 +40,7 @@ def main():
     MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
     Pipeline.group_rows = a.group_rows
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
+    Prompt.stream_tail = a.stream_tail
     Prompt.parallel, Prompt.fast_projection, Prompt.panel_projection = a.parallel, a.fast_projection, a.panel_projection
     Prompt.l1_projection, Prompt.window = a.l1_projection, a.window
     print(a, flush=True)

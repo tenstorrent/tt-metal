@@ -21,6 +21,16 @@ void kernel_main() {
             await_panel(4, 1 + i / 64);
         }
 #endif
+#ifdef NEMO_STREAM_TAIL
+        // Shared workers publish a single completion. Routed outputs
+        // arrive in 128-row windows with a private byte for each one.
+        if (i % 128 < links) {
+            uint32_t p = i / 128;
+            uint32_t shift = 8 * (3 - p % 4);
+            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
+            noc_semaphore_wait_min(flag, 16 * (0x01010101u & (~0u << shift)));
+        }
+#endif
         cb_reserve_back(15, payload_pages);
         noc_async_read(partial.get_noc_addr(i), get_write_ptr(15), payload_bytes);
         noc_async_read_barrier();

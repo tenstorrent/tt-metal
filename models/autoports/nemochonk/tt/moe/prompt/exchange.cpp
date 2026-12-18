@@ -131,6 +131,10 @@ void kernel_main() {
     } else if constexpr (!rolling) {
         noc_semaphore_wait(ready, 24);
     }
+#ifdef NEMO_STREAM_TAIL
+    uint32_t panel = 0;
+    constexpr uint32_t panels = (get_compile_time_arg_val(2) + 127) / 128;
+#endif
     events::stamp(4);
     for (uint32_t start = 0; start < groups; start += burst) {
         if (start == burst) {
@@ -225,13 +229,20 @@ void kernel_main() {
                 noc_async_write_barrier();
                 cb_pop_front(17, 1);
             }
+#ifdef NEMO_STREAM_TAIL
+            while (panel < panels && records[1 + panel] <= start + count) {
+                projection::signal(
+                    projection::workers, projection::helpers, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+                ++panel;
+            }
+#endif
         }
     }
     events::stamp(7);
     if (slot == 0) {
         events::flush(k == 24 ? 2 : 3);
     }
-#ifdef MOE_PAYLOAD
+#if defined(MOE_PAYLOAD) && !defined(NEMO_STREAM_TAIL)
     if constexpr (k == 32) {
         projection::signal(projection::workers, projection::helpers, 6);
     }
