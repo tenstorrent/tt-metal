@@ -296,14 +296,22 @@ FORCE_INLINE void gather_full(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t
         noc_async_read(g.get_noc_addr(pg * 16 + tr * 8 + d), dst + d * 2048, 2048);
     }
 }
-FORCE_INLINE void gather_blk(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t i, uint32_t slot, uint32_t dst) {
+// nv < 4 (tail block): only the nv valid token rows are read; the rows past the decoded position are zeroed (the
+// cache page holds whatever its previous owner left there: possibly NaN / Inf, which a 0 weight does not cancel)
+FORCE_INLINE void gather_blk(
+    uint32_t cache, uint32_t pg, uint32_t tr, uint32_t i, uint32_t slot, uint32_t dst, uint32_t nv = 4) {
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
     const uint32_t so = qsa::row_off16(4 * i), dofs = qsa::row_off16(4 * slot);
+    const uint32_t nb = nv * 32;
     for (uint32_t d = 0; d < 8; d++) {
         const uint64_t s = g.get_noc_addr(pg * 16 + tr * 8 + d);
-        noc_async_read(s + so, dst + d * 2048 + dofs, 128);
-        noc_async_read(s + so + 512, dst + d * 2048 + dofs + 512, 128);
+        noc_async_read(s + so, dst + d * 2048 + dofs, nb);
+        noc_async_read(s + so + 512, dst + d * 2048 + dofs + 512, nb);
+        if (nv < 4) {
+            qsa::zero_l1(dst + d * 2048 + dofs + nb, 128 - nb);
+            qsa::zero_l1(dst + d * 2048 + dofs + 512 + nb, 128 - nb);
+        }
     }
 }
 FORCE_INLINE void zero_slots(uint32_t dst, uint32_t s0) {
@@ -627,7 +635,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
                 cb_reserve_back(cb_k, 8);
                 open = true;
             }
-            gather_blk(kc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_k));
+            gather_blk(kc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_k), nv);
             set_bias(slot, nv);
         },
         [&](uint32_t ns) {
@@ -847,13 +855,13 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             noc_async_read_barrier();
             cb_push_back(cb_v, 8);
         },
-        [&](uint32_t p, uint32_t tr, uint32_t i, uint32_t slot, uint32_t) {
+        [&](uint32_t p, uint32_t tr, uint32_t i, uint32_t slot, uint32_t nv) {
             wait_tail(p, tr);
             if (!open) {
                 cb_reserve_back(cb_v, 8);
                 open = true;
             }
-            gather_blk(vc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_v));
+            gather_blk(vc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_v), nv);
         },
         [&](uint32_t ns) {
             if (!open) {

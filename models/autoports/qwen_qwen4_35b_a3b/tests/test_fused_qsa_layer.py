@@ -41,6 +41,9 @@ from tt.fused.qsa_layer import (  # noqa: E402
 )
 from tt.weights import WeightLoader, load_hc  # noqa: E402
 
+sys.path.insert(0, HERE)
+from l1_poison import NAN2, run_poison  # noqa: E402
+
 EPS = 1e-6
 
 
@@ -85,6 +88,7 @@ RANDCTX = int(os.environ.get("RANDCTX", "0"))  # random context (for 1M)
 DEVQ = int(
     os.environ.get("DEVQ", "1")
 )  # debug partial check: S from the device q  # golden in the device weight formats (bfp8 weights, bf16 x)
+POISON = int(os.environ.get("POISON", "1"))  # read-before-write check (default on; keep it on)
 TIE_REL = 5e-3  # bf16 comp keys and iq: per-score relative error ~1e-3
 # attention-core dump layout (kernel att_dump): (name, tiles, fp32?)
 DUMP = [
@@ -386,6 +390,13 @@ def main():
             Cp[(NPS + u) * 16 : (NPS + u) * 16 + 16] = Cp[tp * 16 : tp * 16 + 16]
             g0 = p // 4 * 4
             raw[u, : p - g0] = R[g0:p]
+            if POISON:  # what a reused page / slot may hold past the decoded position: garbage (NaN here)
+                Kp[:, (NPS + u) * 64 + p % 64 : (NPS + u) * 64 + 64] = float("nan")
+                Vp[:, (NPS + u) * 64 + p % 64 : (NPS + u) * 64 + 64] = float("nan")
+                Cp[(NPS + u) * 16 + (p // 4) % 16 : (NPS + u) * 16 + 16] = float("nan")
+                raw[u, p - g0 :] = float("nan")
+        if POISON:
+            raw[B:] = float("nan")
         rope = torch.zeros(CTX, 64)
         cs, sn = rope_cos_sin(torch.arange(CTX), 64, 1e7)
         rope[:, :32], rope[:, 32:] = cs[:, :32], sn[:, :32]
@@ -401,9 +412,9 @@ def main():
             hin=dev(torch.cat([h, h]), md, ttnn.float32, shard=True),
             cst=dev(const_tiles(), md),
             hnw=hcw.nw,
-            hout=dev(torch.zeros(64, 8192), md, ttnn.float32, shard=True),
-            dbgx=dev(torch.zeros(64, 2048), md, shard=True),
-            dbgo=dev(torch.zeros(64, 2048), md, shard=True),
+            hout=dev(torch.full((64, 8192), float("nan") if POISON else 0.0), md, ttnn.float32, shard=True),
+            dbgx=dev(torch.full((64, 2048), float("nan") if POISON else 0.0), md, shard=True),
+            dbgo=dev(torch.full((64, 2048), float("nan") if POISON else 0.0), md, shard=True),
             ts=ts_tensor(md),
             pos=dev(pos.view(1, 32), md, ttnn.int32, layout=RM),
             pt=dev(pt, md, ttnn.int32, layout=RM),
@@ -426,7 +437,7 @@ def main():
             ttnn.ShardSpec(crs([core(j) for j in HC]), [64, 32], ttnn.ShardOrientation.ROW_MAJOR),
         )
         t["rb"] = ttnn.from_torch(
-            torch.zeros(64 * 64, 32, dtype=torch.bfloat16),
+            torch.full((64 * 64, 32), float("nan") if POISON else 0.0, dtype=torch.bfloat16),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=md,
@@ -441,6 +452,9 @@ def main():
         mpd, la, leaders = build(md, t, B, G, p0, ptw, keys_tiles, 0)
         mpd1, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 1)
         io = io_tensors(t)
+        l1_lim = min([t["rb"].buffer_address()] + list(t["gsem_addr"]))
+        if POISON:
+            run_poison(md, [t["cst"], t["ts"]], l1_lim, NAN2)
         t0 = time.time()
         ttnn.generic_op(io, mpd)
         ttnn.synchronize_device(md)
@@ -468,6 +482,9 @@ def main():
             for v, u in pu[:4]:
                 print(f"   user {u} pos {int(pos[u])} (pos%4 {int(pos[u]) % 4}): attn out pcc {v:.6f}")
             ok &= px > 0.9999 and po > 0.999 and ph > 0.999
+        nan_rows = [u for u in range(32) if not torch.isfinite(hout[:, u]).all()]
+        print(f"hyper out rows with non-finite values: {nan_rows if nan_rows else 'none'}")
+        ok &= not any(u < B for u in nan_rows)
         same = (hout[0, :B] - hout[1, :B]).abs().max().item()
         print(f"chips identical hyper out: maxabs diff {same}")
         # cache writes
