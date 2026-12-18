@@ -6,7 +6,7 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -23,6 +23,8 @@ struct SigmoidGatedRmsNormParams {
     DeviceComputeKernelConfig compute_kernel_config;
     // Gate columns start at this element offset within each row of the gate tensor.
     uint32_t gate_column_offset = 0;
+    // Gate with silu(gate) = gate * sigmoid(gate) instead of sigmoid(gate).
+    bool silu_gate = false;
 };
 
 struct SigmoidGatedRmsNormInputs {

@@ -5,26 +5,21 @@
 #pragma once
 
 #include <stdint.h>
-#include <sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include <atomic>
 #include <memory>
 #include <variant>
 
-#include "buffer.hpp"
-#include "core_coord.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt_stl/span.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 
 #include <tt-umd/types/core_coordinates.hpp>
 
 namespace tt::tt_metal {
 class IDevice;
 enum class TensorMemoryLayout;
-struct ReadBufferDescriptor;
-struct ReadEventDescriptor;
-struct ReadCoreDataDescriptor;
-using CompletionReaderVariant =
-    std::variant<std::monostate, ReadBufferDescriptor, ReadEventDescriptor, ReadCoreDataDescriptor>;
 }  // namespace tt::tt_metal
 
 namespace tt::tt_metal {
@@ -35,14 +30,15 @@ class PinnedMemory;
 
 // Used so the host knows how to properly copy data into user space from the completion queue (in hugepages)
 struct ReadBufferDescriptor {
-    uint32_t page_size;
-    uint32_t padded_page_size;
+    uint32_t page_size = 0;
+    uint32_t padded_page_size = 0;
     std::shared_ptr<const BufferPageMapping> buffer_page_mapping;
-    const BufferCorePageMapping* core_page_mapping;
-    void* dst;
-    uint64_t dst_offset;
-    uint32_t num_pages_read;
+    const BufferCorePageMapping* core_page_mapping = nullptr;
+    void* dst = nullptr;
+    uint64_t dst_offset = 0;
+    uint32_t num_pages_read = 0;
 
+    ReadBufferDescriptor() = default;
     ReadBufferDescriptor(
         uint32_t page_size,
         uint32_t padded_page_size,
@@ -110,6 +106,8 @@ struct ShardedBufferReadDispatchParams : BufferReadDispatchParams {
 
 // Returns true if pinned memory was used for the transfer
 // If logical_core_filter is non-null, only cores contained in the set are written (sharded buffers only).
+// A nonzero src_page_stride is the bytes from one page to the next in src (unpinned writes to interleaved buffers
+// only); such a write is copied through the command queue page by page.
 bool write_to_device_buffer(
     const void* src,
     Buffer& buffer,
@@ -118,7 +116,8 @@ bool write_to_device_buffer(
     CoreType dispatch_core_type,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     const std::shared_ptr<experimental::PinnedMemory>& pinned_memory = nullptr,
-    const CoreRangeSet* logical_core_filter = nullptr);
+    const CoreRangeSet* logical_core_filter = nullptr,
+    uint64_t src_page_stride = 0);
 
 ShardedBufferReadDispatchParams initialize_sharded_buf_read_dispatch_params(
     Buffer& buffer, uint32_t cq_id, ttsl::Span<const uint32_t> expected_num_workers_completed);
@@ -144,20 +143,15 @@ void copy_interleaved_buffer_to_completion_queue(
     const std::shared_ptr<experimental::PinnedMemory>& pinned_memory = nullptr);
 
 void copy_completion_queue_data_into_user_space(
-    const ReadBufferDescriptor& read_buffer_descriptor,
-    ChipId mmio_device_id,
-    uint16_t channel,
-    uint32_t cq_id,
-    SystemMemoryManager& sysmem_manager,
-    std::atomic<bool>& exit_condition);
+    const ReadBufferDescriptor& read_buffer_descriptor, HostCq& cq, std::atomic<bool>& exit_condition);
 
 // Selects all sub-devices in the sub device stall group if none are specified
 ttsl::Span<const SubDeviceId> select_sub_device_ids(
     IDevice* device, ttsl::Span<const SubDeviceId> sub_device_ids);
 
-std::shared_ptr<::tt::tt_metal::CompletionReaderVariant> generate_sharded_buffer_read_descriptor(
+ReadBufferDescriptor generate_sharded_buffer_read_descriptor(
     void* dst, ShardedBufferReadDispatchParams& dispatch_params, Buffer& buffer);
-std::shared_ptr<::tt::tt_metal::CompletionReaderVariant> generate_interleaved_buffer_read_descriptor(
+ReadBufferDescriptor generate_interleaved_buffer_read_descriptor(
     void* dst, const BufferReadDispatchParams& dispatch_params, Buffer& buffer);
 
 bool are_pages_larger_than_max_prefetch_cmd_size(const Buffer& buffer, uint32_t num_subdevices);
