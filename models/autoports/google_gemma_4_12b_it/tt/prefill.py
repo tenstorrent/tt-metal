@@ -104,7 +104,12 @@ class Gemma4Prefill:
         sdpa_fidelity = sdpa_fidelity or fid[os.environ.get("GEMMA4_PREFILL_SDPA_FID", "hifi2")]
         self.mm_fidelity = mm_fidelity
         if sdpa_fp32_acc is None:
-            sdpa_fp32_acc = os.environ.get("GEMMA4_PREFILL_SDPA_ACC", "0") == "1"
+            sdpa_fp32_acc = os.environ.get("GEMMA4_PREFILL_SDPA_ACC", "1")
+        # fp32 dest accumulation per layer kind ("1" both, "0" none, "full", "sliding"). Off selects the streaming
+        # kernel (sliding-window K-loop narrowing) but costs accuracy (agentic KL 0.039 -> 0.095).
+        acc = {True: sdpa_fp32_acc, False: sdpa_fp32_acc}
+        if isinstance(sdpa_fp32_acc, str):
+            acc = {True: sdpa_fp32_acc in ("1", "full"), False: sdpa_fp32_acc in ("1", "sliding")}
         if gelu_approx is None:
             gelu_approx = os.environ.get("GEMMA4_PREFILL_GELU_APPROX", "0") == "1"
         self.gelu_approx = gelu_approx
@@ -131,13 +136,16 @@ class Gemma4Prefill:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
-        self.sdpa_cfg = ttnn.init_device_compute_kernel_config(
-            arch,
-            math_fidelity=sdpa_fidelity,
-            math_approx_mode=False,
-            fp32_dest_acc_en=sdpa_fp32_acc,
-            packer_l1_acc=False,
-        )
+        self.sdpa_cfg = {
+            full: ttnn.init_device_compute_kernel_config(
+                arch,
+                math_fidelity=sdpa_fidelity,
+                math_approx_mode=False,
+                fp32_dest_acc_en=bool(acc[full]),
+                packer_l1_acc=False,
+            )
+            for full in (False, True)
+        }
         self.grid = dev.compute_with_storage_grid_size()
         # SDPA chunk sizes per layer kind (q x k), fixed (resumed == fresh prefill). Sweep (prefill_sdpa_sweep.py):
         # sliding 256x256 beats 128x128; full (head dim 512) fits L1 only at q128.
@@ -146,6 +154,9 @@ class Gemma4Prefill:
             True: tuple(int(v) for v in os.environ.get("GEMMA4_PREFILL_FA_CHUNKS", "128x128").split("x")),
         }
         self.sdpa_exp_approx = os.environ.get("GEMMA4_PREFILL_EXP_APPROX", "0") == "1"
+        # sliding layers: SDPA page table starts one window before the segment (the fp32-accumulating kernel walks
+        # every K chunk up to the diagonal; the streaming one narrows to the window itself)
+        self.sliding_shift = os.environ.get("GEMMA4_PREFILL_SL_SHIFT", "1") == "1"
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
         self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])
         assert all(self.align % c == 0 for qk in self.sdpa_chunks.values() for c in qk)
@@ -310,8 +321,11 @@ class Gemma4Prefill:
             return page_tables["full" if self.cfg.is_full(layer) else "sliding"][row]
         return page_tables[layout.layer_group[layer]][row]
 
-    def _seg_tables(self, seg, pt, bs):
-        """Device tables for one segment of one KV group: fill (32-token blocks), restore head, SDPA."""
+    def _seg_tables(self, seg, pt, bs, window=None):
+        """Device tables for one segment of one KV group: fill (32-token blocks), restore head, SDPA.
+
+        window: sliding layers start the SDPA table at `base` (a multiple of the alignment, at most window + align
+        before c0), so the kernel walks only keys the window can reach; positions are translation invariant."""
         f = bs // TILE
         pt = pt.to(torch.int64)
         n_alloc = -(-seg.end // bs)  # blocks the row owns up to its last real position of this segment
@@ -324,18 +338,24 @@ class Gemma4Prefill:
         if seg.start > seg.c0:
             h1 = -(-seg.start // TILE)
             head = fill[: h1 - t0]
-        # SDPA: native blocks covering [0, c0 + P); blocks past the row's allocation point at a valid block
-        need = -(-(seg.c0 + seg.P) // bs)
+        # SDPA: native blocks covering [base, c0 + P); blocks past the row's allocation point at a valid block
+        base = 0
+        if window is not None and self.sliding_shift:
+            base = max(0, (seg.c0 - window) // self.align * self.align)
+        b0 = base // bs
+        need = -(-(seg.c0 + seg.P) // bs) - b0
         width = _pow2_at_least(need)
         sd = torch.empty(width, dtype=torch.int64)
-        sd[:n_alloc] = pt[:n_alloc]
-        sd[n_alloc:] = pt[n_alloc - 1]
+        n_own = n_alloc - b0
+        sd[:n_own] = pt[b0:n_alloc]
+        sd[n_own:] = pt[n_alloc - 1]
         return {
             "fill": self._i32(fill[None]),
             "fill_len": int(fill.shape[0]) * TILE,
             "head_ids": head,
             "head": self._i32(head[None]) if head is not None else None,
             "sdpa": self._i32(sd[None]),
+            "sdpa_start": seg.c0 - base,
         }
 
     # ------------------------------------------------------------------- rope
@@ -443,11 +463,11 @@ class Gemma4Prefill:
                 kc,
                 vc,
                 tb["sdpa"],
-                seg.c0,
+                tb["sdpa_start"],
                 scale=1.0,
                 sliding_window_size=None if full else cfg.window,
                 program_config=self.sdpa_prog[full],
-                compute_kernel_config=self.sdpa_cfg,
+                compute_kernel_config=self.sdpa_cfg[full],
                 memory_config=DRAM,
             )
             if multi:
@@ -553,9 +573,10 @@ class Gemma4Prefill:
             for s in segs:
                 pt = self._row_table(page_tables, layout, i, s.row)
                 bs = kv[i][0].shape[2]
-                key = (s.row, s.c0, bs, pt.data_ptr() if hasattr(pt, "data_ptr") else id(pt))
+                full_i = self.cfg.is_full(i)
+                key = (s.row, s.c0, bs, full_i, pt.data_ptr() if hasattr(pt, "data_ptr") else id(pt))
                 if key not in tab_cache:
-                    tb = self._seg_tables(s, pt, bs)
+                    tb = self._seg_tables(s, pt, bs, None if full_i else self.cfg.window)
                     tb["keep"] = s.start - s.c0
                     tab_cache[key] = tb
                 per_seg.append(tab_cache[key])

@@ -102,10 +102,14 @@ VARIANTS = {
     "qkv16": dict(qkv_fp32=False),
     "res16": dict(residual_fp32=False),
     "sdpaacc": dict(sdpa_fp32_acc=True),
+    "sdpanoacc": dict(sdpa_fp32_acc=False),
+    "accfull": dict(sdpa_fp32_acc="full"),
+    "accslide": dict(sdpa_fp32_acc="sliding"),
     "sl128": dict(env={"GEMMA4_PREFILL_SL_CHUNKS": "128x128"}),
     "mmauto": dict(env={"GEMMA4_PREFILL_MM_AUTO": "1"}),
     "sl128acc": dict(sdpa_fp32_acc=True, env={"GEMMA4_PREFILL_SL_CHUNKS": "128x128"}),
     "expapprox": dict(env={"GEMMA4_PREFILL_EXP_APPROX": "1"}),
+    "noshift": dict(env={"GEMMA4_PREFILL_SL_SHIFT": "0"}),
 }
 
 
