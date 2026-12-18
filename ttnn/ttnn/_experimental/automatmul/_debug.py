@@ -67,9 +67,9 @@ ones this package applies (the ops' arguments):
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
-  1D_KGRID=1          C++: a 1D strip read's door factor between door_kresp's 0.1 GHz grid points from the grid point
-                      below, capped by the door time of the grid point above (non-increasing in cycles at every
-                      clock; held: DESIGN.md 2.54; A / B only)
+  1D_KGRID=0          C++: a 1D strip read's door factor between door_kresp's 0.1 GHz grid points from the nearest grid
+                      point (the saw of up to +7 % in cycles at each half step) instead of the grid point below's,
+                      capped by the door time of the grid point above (DESIGN.md 2.54, 2.61; A / B only)
   1D_STRAD=0          C++: a 1D strip read whose busiest straddled bank (every reader also reads another bank's segment)
                       priced without its block boundary (L_RD_IN1 per block; DESIGN.md 2.61 PLN3; A / B only)
   1D_HMARGIN=0|5|7    C++: a sub-device 1D candidate priced on the column model only (0), or with one west-count variant
