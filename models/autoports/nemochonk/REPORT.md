@@ -1,4 +1,4 @@
-Current item: Compare local KV staging for short-prompt attention and verify router arithmetic | Started 2026-12-18T10:54:33Z | Next: Review B16 calibration, launch short eval checkpoint | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Shorten the exact top-ten expert scan, review FP32 at evaluation capacity | Started 2026-12-18T10:55:30Z | Next: Short GPQA run and cold-versus-cached API pressure | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1398,3 +1398,7 @@ Plan 0.20 h. Currently all 40 gate and latent input streams read on NoC1 from 16
 10:54 UTC. 1797591135 L48 heterogeneous synthetic keys with original screening 37.56/73.31/134.26 µs/token vs 23.35/38.93/71.81 global at prefixes 262144/524288/1048064, exact. 1797591198 schedule 7→2097159, L5 126.955→122.792 µs, L27 125.277→123.757, L61 125.001→123.197. Exact probability calculation by one reciprocal worth about 70 µs/step in this run. Combine with 1114119 (schedule 3211271).
 
 Estimate 0.16 h on staged KV. 128 KiB reserved on each of 96 workers, enough to stage 12288 keys and values per rank once in 0.064 µs/token. At 1.2 µs/token per query spent gathering 2048 keys and values with 1.024 µs/token bandwidth minimum, offloading at least half the reads to the mesh could save 0.3–0.5 µs/token in short contexts. Cross-check selected rows and head values on a range including both sides of the 2048-key boundary. No change to released table layout during the test.
+
+10:55 UTC. At ~17 µs unoptimized gate-to-IDs and ~2 µs benefit from the common denominator, estimate 512 scalar steps with 3 issue cycles for the loop and minimum reload per step, roughly 1.1 µs. Also remove bounds and address computation from the shifts of the 10-element sorted array. Keep strict replacement to preserve lower-ID tie priority. Aim 1–2 µs per layer on top of schedule 3211271, 0.10 h estimate.
+
+10:56 UTC. 1797591213 at 0d2945f264, 73728 context B16 and 589824 physical KV slots, BF16. Captured through B16 with 916047872 bytes free per chip. Short/after-128/long/agent aggregate KL mean 0.002324/0.001235/0.001828/0.001987, p95 0.005184/0.004553/0.005323/0.008524, top1 98.76/98.59/98.76/98.83%, identical to 1797587442. 32K prefill 5.570 s, agent 5.963. The descriptive 32896–33023 subwindow (98 scored) has mean/p95/top1 0.003529/0.011592/95.92%, higher error than its full evaluation window. Agent 33792–33919 (109 scored) p95 0.010734. Compare the lossless MXFP4 weight layout including per-slice errors, estimate 0.25 h with conversion. Queue a short GPQA checkpoint under this geometry, estimate 0.26 h.

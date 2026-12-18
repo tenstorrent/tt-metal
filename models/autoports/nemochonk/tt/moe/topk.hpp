@@ -2,6 +2,11 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 #include "quotient.hpp"
+#ifdef NEMO_MOE_SCHEDULE
+#define NEMO_RANK_MODE ((NEMO_MOE_SCHEDULE >> 22) & 7)
+#else
+#define NEMO_RANK_MODE 0
+#endif
 // Convert a sigmoid in [0,1] to Q25. Compare in signed Q25 after applying
 // the load-balancing offset, but use the original sigmoid for weighting.
 uint32_t fixed(uint32_t fp) {
@@ -59,12 +64,22 @@ inline void select_experts(uint32_t buffer, F on_selected) {
     for (uint32_t i = 0; i < 10; ++i) {
         best[i] = -2147483647;
     }
+    // Only the first ten admit a new score. Keep the last accepted
+    // threshold live across gaps, and preserve the ascending ID tie rule.
+    constexpr bool cached_min = (NEMO_RANK_MODE & 1) != 0;
+    int32_t threshold = best[9];
+#if NEMO_RANK_MODE & 2
+#pragma GCC unroll 4
+#endif
     for (uint32_t i = 0; i < 512; ++i) {
         int32_t value = static_cast<int32_t>(fixed(scores[i])) + offsets[i];
-        if (value <= best[9]) {
+        if (value <= (cached_min ? threshold : best[9])) {
             continue;
         }
         uint32_t j = 9;
+#if NEMO_RANK_MODE & 4
+#pragma GCC unroll 9
+#endif
         while (j && best[j - 1] < value) {
             best[j] = best[j - 1];
             top[j] = top[j - 1];
@@ -72,6 +87,9 @@ inline void select_experts(uint32_t buffer, F on_selected) {
         }
         best[j] = value;
         top[j] = i;
+        if constexpr (cached_min) {
+            threshold = best[9];
+        }
     }
     uint32_t sum = 0;
     for (uint32_t i = 0; i < 10; ++i) {
