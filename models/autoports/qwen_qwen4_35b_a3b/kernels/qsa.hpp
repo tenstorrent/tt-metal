@@ -220,6 +220,24 @@ __attribute__((noinline)) void scores(
 // (row 0: 0 / -9984 per token (exp underflows to 0; larger magnitudes break the SFPU exp range reduction)), v 8 bf16
 // tiles. State: cb_m (fp32, 2 slots), cb_l (2), cb_o (16): new values are pushed after the old ones, then the old ones
 // popped. Leaves 1 m, 1 l, 8 o tiles in front.
+#ifndef QSA_ATTN_FID
+#define QSA_ATTN_FID 4
+#endif
+#ifndef QSA_FOLD_FID
+#define QSA_FOLD_FID 4
+#endif
+// matmul with a per-call math fidelity (the API's matmul_* use the program-wide MATH_FIDELITY)
+template <int FID>
+ALWI void mm_init_fid(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
+    MATH((llk_math_matmul_init<static_cast<MathFidelity>(FID), MM_THROTTLE>(in0, in1, transpose)));
+    UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose)));
+}
+template <int FID>
+ALWI void mm_tile_fid(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst) {
+    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
+    MATH((llk_math_matmul<static_cast<MathFidelity>(FID), MM_THROTTLE>(dst)));
+}
+
 __attribute__((noinline)) void attn(
     uint32_t cb_q,
     uint32_t cb_k,
@@ -245,9 +263,9 @@ __attribute__((noinline)) void attn(
         cb_reserve_back(cb_s, 1);
         tile_regs_acquire();
         cfg_mm(cb_q, cb_k, cb_s);
-        matmul_init(cb_q, cb_k, 1);
+        mm_init_fid<QSA_ATTN_FID>(cb_q, cb_k, 1);
         for (uint32_t d = 0; d < 8; d++) {
-            matmul_tiles(cb_q, cb_k, d, d, 0);
+            mm_tile_fid<QSA_ATTN_FID>(cb_q, cb_k, d, d, 0);
         }
         cfg_mm(cb_qc, cb_b, cb_s);
         matmul_init(cb_qc, cb_b);
@@ -336,22 +354,28 @@ __attribute__((noinline)) void attn(
         pack_to(0, cb_l, 0);
         tile_regs_release();
         cb_push_back(cb_l, 1);
-        // O_new[d] = alpha * O_old[d] + P @ V[d]
+        // O_new[d] = alpha * O_old[d] + P @ V[d], 4 tiles per DEST half (one init pair per 4 tiles, not per tile)
         cb_wait_front(cb_v, 8);
         cb_reserve_back(cb_o, 8);
-        for (uint32_t d = 0; d < 8; d++) {
+        for (uint32_t g = 0; g < 8; g += 4) {
             tile_regs_acquire();
             if (!first) {
                 cfg_bin(cb_o, cb_al, cb_o);
                 mul_bcast_cols_init(cb_o, cb_al);
-                mul_tiles_bcast_cols(cb_o, cb_al, d, 0, 0);
+                for (uint32_t k = 0; k < 4; k++) {
+                    mul_tiles_bcast_cols(cb_o, cb_al, g + k, 0, k);
+                }
             }
             cfg_mm(cb_p, cb_v, cb_o);
-            matmul_init(cb_p, cb_v);
-            matmul_tiles(cb_p, cb_v, 0, d, 0);
+            mm_init_fid<QSA_ATTN_FID>(cb_p, cb_v);
+            for (uint32_t k = 0; k < 4; k++) {
+                mm_tile_fid<QSA_ATTN_FID>(cb_p, cb_v, 0, g + k, k);
+            }
             tile_regs_commit();
             tile_regs_wait();
-            pack_to(0, cb_o, d);
+            for (uint32_t k = 0; k < 4; k++) {
+                pack_to(k, cb_o, g + k);
+            }
             tile_regs_release();
         }
         cb_push_back(cb_o, 8);
@@ -434,9 +458,9 @@ __attribute__((noinline)) void fold(
     cb_reserve_back(cb_rl, 1);
     tile_regs_acquire();
     cfg_mm(cb_qc, cb_xo, cb_rl);
-    matmul_init(cb_qc, cb_xo);
+    mm_init_fid<QSA_FOLD_FID>(cb_qc, cb_xo);
     for (uint32_t t = 0; t < nt; t++) {
-        matmul_tiles(cb_qc, cb_xo, QC_F, t * 9 + 8, 0);
+        mm_tile_fid<QSA_FOLD_FID>(cb_qc, cb_xo, QC_F, t * 9 + 8, 0);
     }
     recip_tile_init();
     recip_tile(0);
@@ -451,9 +475,9 @@ __attribute__((noinline)) void fold(
         cb_reserve_back(cb_t, 1);
         tile_regs_acquire();
         cfg_mm(cb_qc, cb_xo, cb_t);
-        matmul_init(cb_qc, cb_xo);
+        mm_init_fid<QSA_FOLD_FID>(cb_qc, cb_xo);
         for (uint32_t t = 0; t < nt; t++) {
-            matmul_tiles(cb_qc, cb_xo, QC_F, t * 9 + d, 0);
+            mm_tile_fid<QSA_FOLD_FID>(cb_qc, cb_xo, QC_F, t * 9 + d, 0);
         }
         tile_regs_commit();
         tile_regs_wait();

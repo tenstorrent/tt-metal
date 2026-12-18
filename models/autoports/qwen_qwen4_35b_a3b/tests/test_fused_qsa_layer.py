@@ -656,6 +656,13 @@ def main():
                     f"hub of mcast {r(st[HUB,1,4])}, yp sent {r(st[HC,1,3].max())}, rr {r(st[HC,0,5].max())}, "
                     f"hn written {r(st[HC,1,4].max())}"
                 )
+                RD = list(range(99, 108))
+                print(
+                    f"chip{c} mix ticks: hub const mcast {r(st[HUB,0,15])}, hub ss in {r(st[HUB,0,10])}, GO {r(st[HUB,0,14])}, "
+                    f"HC ss sent {r(st[HC,1,10].max())}, HC r in {r(st[HC,0,11].max())}, dp sent {r(st[HC,1,11].max())}, "
+                    f"reducers in {r(st[RD,0,12].max())}, h sent {r(st[RD,1,5].max())}, hub h mcast {r(st[HUB,1,1])}, "
+                    f"HC h in {r(st[HC,0,13].max())}"
+                )
                 if B == 1:  # radix rounds (BRISC stamps 28 + 4 r: sent, leader all in, merged, result back), us
                     ld, k0 = LDR[0], st[A, 1, 20].max()
                     us = lambda v: round(float(v - k0) / 1350, 1)  # noqa: E731
