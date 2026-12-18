@@ -44,7 +44,8 @@ def default_cores(mesh, per_bank, hubs):
 class DenseFFN:
     def __init__(self, mesh, state: ResidualState, w1, w2, *, gamma, read_logits, write_logits, retention_logits,
                  placement, ccl_core, relay_core, parity=0, block_tiles=8, ring_blocks=24, max_inflight=2, noc1_share=0.0,
-                 trace=True, weight_tensor=None, head=None, cache_name=None):
+                 trace=True, weight_tensor=None, head=None, cache_name=None,
+                 ring_tensor=None):
         """
         head: None = this program writes its own update at its tail (tail_write). Or (prev_write_logits,
         prev_retention_logits, zcount_prev): the hub writes the previous sublayer's update at its head and this
@@ -80,7 +81,8 @@ class DenseFFN:
 
         noc1 = [c for i, (_, c) in enumerate(placement) if noc1_share and (i % round(1 / noc1_share) == 0)]
         st = self.streamers = Streamers(prog, "ffn", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
-                                        ring_blocks=ring_blocks, max_inflight=max_inflight, noc1_cores=noc1)
+                                        ring_blocks=ring_blocks, max_inflight=max_inflight, noc1_cores=noc1,
+                                        ring_tensor=ring_tensor)
         w1c = [w1[c * (FF // TP):(c + 1) * (FF // TP), :] for c in range(TP)]
         w2c = [w2[:, c * (FF // TP):(c + 1) * (FF // TP)] for c in range(TP)]
         nt1 = (FF // TP) // 32 // S

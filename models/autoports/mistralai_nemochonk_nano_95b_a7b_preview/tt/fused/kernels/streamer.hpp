@@ -69,7 +69,12 @@ struct Job {
 // Per-core runtime args at the cursor: num_segments, then SEG_WORDS per segment:
 //   0 DRAM address (offset in the bank), 1 bank id, 2 blocks, 3 index-ready semaphore (resolve_sem; NO_SEM =
 //   static segment), 4 index L1 address (uint32 expert id), 5 bytes per index step (address += id * step)
+// then the cross-program prefetch: pre (blocks the previous program already put at the start of this ring: pushed
+// without reading; the segments above start after them), num_prefetch, then PF_WORDS per prefetch segment (blocks
+// of the NEXT program's stream read into its ring, read after this program's own blocks):
+//   0 DRAM address, 1 bank id, 2 blocks, 3 block bytes, 4 L1 destination (the next ring's base + offset)
 constexpr uint32_t SEG_WORDS = 6;
+constexpr uint32_t PF_WORDS = 5;
 constexpr uint32_t MAX_DESTS = 16;  // destinations per job and core
 
 #if defined(COMPILE_FOR_NCRISC)
@@ -94,6 +99,13 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
 
     const uint32_t nseg = pc.next();
     tr.mark(0x100);
+    ArgCursor pf = pc;  // the prefetch section follows the segments
+    pf.i += nseg * SEG_WORDS;
+    const uint32_t pre = pf.next();
+    if (pre) {
+        cb_reserve_back(w_cb, pre * block_tiles);
+        cb_push_back(w_cb, pre * block_tiles);
+    }
     for (uint32_t s = 0; s < nseg; ++s) {
         uint32_t addr = pc.next();
         const uint32_t bank = pc.next();
@@ -127,6 +139,25 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
         retire();
     }
     tr.mark(0x1FF);
+    const uint32_t npf = pf.next();
+    for (uint32_t s = 0; s < npf; ++s) {
+        uint32_t addr = pf.next();
+        const uint32_t bank = pf.next();
+        const uint32_t blocks = pf.next();
+        const uint32_t bbytes = pf.next();
+        uint32_t dst = pf.next();
+        const uint64_t base = get_noc_addr_from_bank_id<true>(bank, 0);
+        noc_async_read_one_packet_set_state<true>(base, bbytes, vc);
+        for (uint32_t b = 0; b < blocks; ++b) {
+            noc_async_read_one_packet_with_state<true>(addr, dst);
+            addr += bbytes;
+            dst += bbytes;
+        }
+    }
+    if (npf) {
+        noc_async_read_barrier();
+        tr.mark(0x1FE);
+    }
 }
 #endif
 

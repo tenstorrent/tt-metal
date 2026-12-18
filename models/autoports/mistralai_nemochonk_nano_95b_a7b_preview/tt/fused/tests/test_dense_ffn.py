@@ -16,7 +16,7 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.dense_ff
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import GAIN_TOL, gain, round_srcb
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import (
-    bfp8_roundtrip, pcc, span_cycles, summarize_trace)
+    bfp8_roundtrip, gap_report, pcc, span_cycles, summarize_trace)
 
 MAX_FORGET = 0.1
 
@@ -110,14 +110,34 @@ def run_config(mesh, B, W, Wq, X0, per_bank, H, tune, check=True, trace_summary=
     state = ResidualState(plan)
     kw = dict(gamma=W["gamma"], read_logits=W["read"].tolist(), write_logits=W["write"].tolist(),
               retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl, relay_core=relay, **tune)
-    f0 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=0, **kw)
-    f1 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=1, weight_tensor=f0.weights, **kw)
+    import os
+
+    pf = int(os.environ.get("NCF_PREFETCH", "0"))  # cross-program prefetch: blocks per core
+    rings = None
+    if pf:
+        from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.resident import Rings
+
+        nbytes = tune.get("block_tiles", 8) * tune.get("ring_blocks", 24) * 1088
+        rings = Rings(mesh, [c for _, c in placement], nbytes)
+    f0 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=0, ring_tensor=rings[0] if rings else None, **kw)
+    f1 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=1, weight_tensor=f0.weights,
+                  ring_tensor=rings[1] if rings else None, **kw)
+    if pf:
+        from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.streamer import prime_program
+
+        f0.streamers.prefetch_into(f1.streamers, pf)
+        f1.streamers.prefetch_into(f0.streamers, pf)
+        prime = prime_program(f0.streamers, rings[1], f0.streamers.pre)
+        print(f"RES prefetch {f0.streamers.pre} blocks/core ({f0.streamers.pre * 8 * 1088 * len(placement) / 1e6:.2f}"
+              f" MB/chip)", flush=True)
     wb = f0.floor_bytes
     tag = f"B={B} per_bank={per_bank} H={H} {tune}"
     print(f"RES {tag} weight MB/chip {wb / 1e6:.2f} floor_us@512 {wb / 512e3:.2f}", flush=True)
     state.write_x(X0)
     Xin = state.read_x(0)
     print(f"RES x roundtrip max err {float((Xin - X0).abs().max()):.3g}", flush=True)
+    if pf:
+        prime.run()
     for step, f in enumerate((f0, f1)):
         f.run()
         ttnn.synchronize_device(mesh)
@@ -138,6 +158,8 @@ def run_config(mesh, B, W, Wq, X0, per_bank, H, tune, check=True, trace_summary=
     if trace_summary:
         summarize_trace(f1.prog, None)
     us = time_pair(mesh, [f0.prog, f1.prog])
+    print(f"RES gap (span0, gap, span1) us per chip {gap_report(f0.prog, f1.prog)}; footprint {f1.prog.footprint()}",
+          flush=True)
     sp = span_cycles(f1.prog)
     print(f"RES steady-state kernel span (last replay, parity 1) cycles {sp} = us@1.35GHz "
           f"{[round(v / 1350, 1) for v in sp]}", flush=True)

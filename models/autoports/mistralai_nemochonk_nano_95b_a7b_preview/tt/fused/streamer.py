@@ -155,7 +155,9 @@ class Streamers:
     """A STREAMER role: cores, ring, job table; builds the weight tensor and runtime args."""
 
     def __init__(self, prog, name, placement, *, rows, row_tiles=1, block_tiles=8, ring_blocks=6, max_inflight=2,
-                 wdtype=ttnn.bfloat8_b, transposed=True, noc1_cores=None, vc=0):
+                 wdtype=ttnn.bfloat8_b, transposed=True, noc1_cores=None, vc=0, ring_tensor=None):
+        """ring_tensor: a resident L1 tensor on these cores holding the weight ring (cross-program prefetch: the
+        previous program fills its first blocks, see prefetch_into)."""
         self.prog = prog
         self.mesh = prog.mesh
         self.name = name
@@ -171,7 +173,10 @@ class Streamers:
         self.noc1 = set() if noc1_cores is None else {(c.x, c.y) for c in noc1_cores}
         self.vc = vc
         self.jobs: list[Job] = []
-        self.w_cb = prog.cb(f"{name}.ring", self.cores, wdtype, block_tiles * ring_blocks)
+        self.ring_tensor = ring_tensor
+        self.w_cb = prog.cb(f"{name}.ring", self.cores, wdtype, block_tiles * ring_blocks, tensor=ring_tensor)
+        self.pre = 0  # blocks of this ring filled by the previous program (prefetch_into)
+        self.pf = None  # (next Streamers, blocks): this program's reader fills the next ring's first blocks
         self.weight_tensor = None
         self.core_offset = None
 
@@ -329,8 +334,65 @@ class Streamers:
         assert len(words) == 1 + JOB_WORDS * len(self.jobs)
         return words
 
+    def prefetch_into(self, nxt: "Streamers", blocks: int):
+        """After its own blocks, this program's reader loads the first `blocks` blocks of `nxt`'s stream (per core;
+        static segments only) into nxt's ring, and nxt starts with them pushed. Both rings must be resident tensors
+        (different ones: they alternate), nxt's cores among this program's cores."""
+        assert nxt.ring_tensor is not None and self.ring_tensor is not None
+        assert nxt.ring_tensor is not self.ring_tensor, "alternate two ring tensors"
+        mine = {(c.x, c.y) for c in self.cores}
+        assert all((c.x, c.y) in mine for c in nxt.cores), "next program's streamer cores must be among these"
+        blocks = min(blocks, nxt.ring_blocks)
+        self.pf = (nxt, blocks)
+        nxt.pre = blocks
+
+    def _pf_words(self, chip, core):
+        if self.pf is None:
+            return [0]
+        nxt, blocks = self.pf
+        if not hasattr(nxt, "_cidx"):
+            nxt._cidx = {(c.x, c.y): i for i, c in enumerate(nxt.cores)}
+        if (core.x, core.y) not in nxt._cidx:
+            return [0]
+        bb = nxt.block_tiles * tile_bytes(nxt.wdtype)
+        out, left, dst = [], blocks, nxt.ring_tensor.buffer_address()
+        for addr, bank, n, sem, _, _ in nxt._raw_segments(chip, core):
+            if left == 0 or sem != NO_SEM:
+                break
+            k = min(n, left)
+            out.append([addr, bank, k, bb, dst])
+            dst += k * bb
+            left -= k
+        assert left == 0, f"{nxt.name}: fewer than {blocks} static blocks on core {core}"
+        words = [len(out)]
+        for o in out:
+            words += o
+        return words
+
     def _segments(self, chip, core):
+        """Reader args: the segments (after the `pre` blocks the previous program loaded), then the prefetch
+        section (kernels/streamer.hpp)."""
+        segs = self._raw_segments(chip, core)
+        left = self.pre
+        bb = self.block_tiles * tile_bytes(self.wdtype)
+        while left:
+            sg = segs[0]
+            assert sg[3] == NO_SEM, "prefetched blocks must be static"
+            k = min(sg[2], left)
+            sg[0] += k * bb
+            sg[2] -= k
+            left -= k
+            if sg[2] == 0:
+                segs.pop(0)
+        words = [len(segs)]
+        for sg in segs:
+            words += sg
+        return words + [self.pre] + self._pf_words(chip, core)
+
+    def _raw_segments(self, chip, core):
         """Reader segments: consecutive static jobs merge into one; each expert job is its own indexed segment."""
+        if not hasattr(self, "_cidx"):
+            self._cidx = {(c.x, c.y): i for i, c in enumerate(self.cores)}
         ci = self._cidx[(core.x, core.y)]
         b = self.placement[ci][0]
         tb = tile_bytes(self.wdtype)
@@ -347,10 +409,7 @@ class Streamers:
             else:
                 segs.append([addr, b, blocks, NO_SEM, 0, 0])
             off += self._job_tiles(j, ci)
-        words = [len(segs)]
-        for sg in segs:
-            words += sg
-        return words
+        return segs
 
     def _dests(self, chip, core):
         ci = self._cidx[(core.x, core.y)]
@@ -402,3 +461,20 @@ class Streamers:
             per_core={"ncrisc": self._segments, "brisc": brisc, "trisc": table},
         )
         return self.prog.add_role(role)
+
+
+def prime_program(nxt: Streamers, other_ring, blocks: int):
+    """A program that only fills `nxt`'s first `blocks` ring blocks (what its predecessor would have prefetched):
+    run once before the first run of a prefetch chain. other_ring: a resident ring tensor other than nxt's."""
+    from .program import FusedProgram
+
+    prog = FusedProgram(nxt.mesh, f"{nxt.name}.prime")
+    st = Streamers(prog, f"{nxt.name}_prime", nxt.placement, rows=nxt.rows, row_tiles=nxt.rt,
+                   block_tiles=nxt.block_tiles, ring_blocks=1, wdtype=nxt.wdtype, ring_tensor=other_ring)
+    st.weight_tensor, st.core_offset = nxt.weight_tensor, {}
+    pre = nxt.pre
+    st.prefetch_into(nxt, blocks)
+    nxt.pre = pre if pre else blocks
+    st.role()
+    prog.io_tensors += [nxt.ring_tensor, nxt.weight_tensor]
+    return prog
