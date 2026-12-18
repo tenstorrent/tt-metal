@@ -338,6 +338,11 @@ def unary_ops():
     for n, prm in PARAM_OPS.items():
         if hasattr(U, n):
             ops[n + "_" + "_".join(str(x) for x in prm)] = ttnn.UnaryWithParam(getattr(U, n), *prm)
+    try:  # NAT13: TYPECAST's parameters are the input / output DataType values (float32 -> bfloat16)
+        ops["TYPECAST_f32_bf16"] = ttnn.UnaryWithParam(U.TYPECAST, float(int(ttnn.float32.value)),
+                                                       float(int(ttnn.bfloat16.value)))
+    except Exception:  # noqa: BLE001
+        pass
     for n in dir(U):
         if n.startswith("_") or n in ops:
             continue
@@ -362,6 +367,8 @@ def test_unary_cycles(device):
         try:
             md = None if new_cpp else mirror_defines(op, u)
             d = list(md.items()) if md is not None else [tuple(x) for x in op.automatmul_act_defines(amm._unary_key(u))]
+            if name.startswith("RDIV") and not any(k == "SFPU_OP_RDIV_INCLUDE" for k, _ in d):
+                d.append(("SFPU_OP_RDIV_INCLUDE", "1"))  # (NAT13: as amm_unary.cpp; job 293302's tree predates it)
         except Exception as e:  # noqa: BLE001 (no SFPU form in tt-metal: get_defines throws; tt's unary_chain too)
             print(f"UNARY_SKIP {name}: {str(e).splitlines()[0][:120]}")
             continue

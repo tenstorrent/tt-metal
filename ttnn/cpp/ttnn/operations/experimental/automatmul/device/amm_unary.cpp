@@ -157,6 +157,11 @@ Defines unary_act_defines(const ActKey& key, Dt odt) {
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("automatmul: activation: ") + e.what());
     }
+    // NAT13 (QB2 293302: 'rdiv_tile' was not declared): get_macro_definition gives RDIV no include switch (the default
+    // SFPU_OP_COMPUTE_KERNEL_API_INCLUDE); tt-metal's unary kernels include rdiv.h unconditionally, ours through its switch
+    if (op == ttnn::operations::unary::UnaryOpType::RDIV) {
+        m["SFPU_OP_RDIV_INCLUDE"] = "1";
+    }
     Defines out(m.begin(), m.end());
     out.emplace_back("AMM_MATH_ACT", "1");
     return out;
