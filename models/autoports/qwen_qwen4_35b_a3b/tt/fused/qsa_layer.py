@@ -229,7 +229,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         ("q", "fp32", 8, ATT),
         ("iq", "fp32", 4, ATT),
         ("c", "bf16", 32, ATT),
-        ("w1", "fp32", 1, ATT),
+        ("w1", "fp32", 4, ATT),  # 4: the leader fold's batch of 4 tiles (QSA_FOLD_BATCH)
         ("sc", "fp32", 4, ATT),
         ("k", "bf16", 24, ATT),
         ("b", "bf16", 3, ATT),
@@ -418,6 +418,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                     ("QSA_LSEL", os.environ.get("QSA_LSEL", "1")),  # G == 1, > 2048 keys: sample + quickselect
                     ("QSA_TIECAP", os.environ.get("QSA_TIECAP", "1")),  # exactly TOPK blocks
                     ("QSA_LDM", os.environ.get("QSA_LDM", "1")),  # selection arrays in BRISC local memory
+                    ("QSA_GSEL_HIST", os.environ.get("QSA_GSEL_HIST", "1")),  # gather select: ranged histogram
+                    ("QSA_FOLD_BATCH", os.environ.get("QSA_FOLD_BATCH", "1")),  # leader fold: 4 tiles per DEST batch
                     ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                     ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),

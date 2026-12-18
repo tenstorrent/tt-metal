@@ -455,6 +455,9 @@ __attribute__((noinline)) void rescale(
 }
 
 // leader: L = sum_t F @ xo[t*9 + 8]; out[d] = (sum_t F @ xo[t*9 + d]) / L * sigmoid(gate[d])  (bf16 out)
+#ifndef QSA_FOLD_BATCH
+#define QSA_FOLD_BATCH 1
+#endif
 __attribute__((noinline)) void fold(
     uint32_t cb_xo,
     uint32_t cb_g,
@@ -482,6 +485,52 @@ __attribute__((noinline)) void fold(
     cb_push_back(cb_rl, 1);
     cb_wait_front(cb_rl, 1);
     cb_reserve_back(cb_out, 8);
+#if QSA_FOLD_BATCH
+    // 4 output tiles per DEST batch: one matmul init per batch, then the 1/L, sigmoid(gate) products 2 tiles at a
+    // time (dst 0, 2 values; 1, 3 gates), each op initialised once per pair. Same arithmetic as the per-tile loop.
+    for (uint32_t d0 = 0; d0 < 8; d0 += 4) {
+        cb_reserve_back(cb_t, 4);
+        tile_regs_acquire();
+        cfg_mm(cb_qc, cb_xo, cb_t);
+        mm_init_fid<QSA_FOLD_FID>(cb_qc, cb_xo);
+        for (uint32_t dd = 0; dd < 4; dd++) {
+            for (uint32_t t = 0; t < nt; t++) {
+                mm_tile_fid<QSA_FOLD_FID>(cb_qc, cb_xo, QC_F, t * 9 + d0 + dd, dd);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t dd = 0; dd < 4; dd++) {
+            pack_to(dd, cb_t, dd);
+        }
+        tile_regs_release();
+        cb_push_back(cb_t, 4);
+        cb_wait_front(cb_t, 4);
+        for (uint32_t h = 0; h < 4; h += 2) {
+            tile_regs_acquire();
+            cfg_bin(cb_t, cb_rl, cb_out);
+            mul_bcast_cols_init(cb_t, cb_rl);
+            mul_tiles_bcast_cols(cb_t, cb_rl, h, 0, 0);
+            mul_tiles_bcast_cols(cb_t, cb_rl, h + 1, 0, 2);
+            cfg_un(cb_g, cb_out);
+            copy_init(cb_g);
+            copy_tile(cb_g, g0 + d0 + h, 1);
+            copy_tile(cb_g, g0 + d0 + h + 1, 3);
+            sigmoid_tile_init();
+            sigmoid_tile(1);
+            sigmoid_tile(3);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
+            mul_binary_tile(2, 3, 2);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, cb_out, d0 + h);
+            pack_to(2, cb_out, d0 + h + 1);
+            tile_regs_release();
+        }
+        cb_pop_front(cb_t, 4);
+    }
+#else
     for (uint32_t d = 0; d < 8; d++) {
         cb_reserve_back(cb_t, 1);
         tile_regs_acquire();
@@ -513,6 +562,7 @@ __attribute__((noinline)) void fold(
         tile_regs_release();
         cb_pop_front(cb_t, 1);
     }
+#endif
     cb_push_back(cb_out, 8);
 }
 #endif

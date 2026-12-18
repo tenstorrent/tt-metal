@@ -315,6 +315,9 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_GRP_MCAST
 #define QSA_GRP_MCAST 1
 #endif
+#ifndef QSA_GSEL_HIST
+#define QSA_GSEL_HIST 1
+#endif
 #ifndef QSA_LDM
 #define QSA_LDM 1
 #endif
@@ -1128,20 +1131,74 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 wait_sem(s_ld, c.G);
                 invalidate_l1_cache();
                 stamp<cb_ts>(29);
-                uint32_t* const a = QSA_LDM ? lb : reinterpret_cast<uint32_t*>(hist);  // up to 1024 keys (nb <= 1024)
-                uint32_t tot = 0;
-                for (uint32_t s2 = 0; s2 < c.G; s2++) {
-                    const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
-                    const uint32_t ns = lp[0];
-                    for (uint32_t e = 0; e < ns; e++) {
-                        a[tot++] = lp[1 + e];
+                uint32_t Tq = 0, gt = 0, eq = 0, tot = 0;
+                if (QSA_GSEL_HIST && QSA_LDM) {
+                    // ranged histogram: min / max pass, 1024 bins of (key - min) >> sh in local memory, the deciding
+                    // bin's keys collected (local memory, reusing the bins) and quickselected. Exact, as below.
+                    uint32_t kmin = 0xFFFFFFFFu, kmax = 0;
+                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                        const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
+                        const uint32_t ns = lp[0];
+                        for (uint32_t e = 0; e < ns; e++) {
+                            const uint32_t v = lp[1 + e];
+                            kmin = v < kmin ? v : kmin;
+                            kmax = v > kmax ? v : kmax;
+                        }
+                        tot += ns;
                     }
-                }
-                const uint32_t Tq = tot >= TOPK ? qsa_kth_largest(a, tot, TOPK) : 0;
-                uint32_t gt = 0, eq = 0;
-                for (uint32_t e = 0; e < tot; e++) {
-                    gt += a[e] > Tq ? 1 : 0;
-                    eq += a[e] == Tq ? 1 : 0;
+                    if (tot >= TOPK) {
+                        uint32_t sh = 0;
+                        while (((kmax - kmin) >> sh) >= 1024) {
+                            sh++;
+                        }
+                        for (uint32_t i = 0; i < 1024; i++) {
+                            lb[i] = 0;
+                        }
+                        for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                            const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
+                            const uint32_t ns = lp[0];
+                            for (uint32_t e = 0; e < ns; e++) {
+                                lb[(lp[1 + e] - kmin) >> sh]++;
+                            }
+                        }
+                        uint32_t cum = 0, bin = 1023;
+                        while (cum + lb[bin] < TOPK) {  // terminates: the bins sum to tot >= TOPK
+                            cum += lb[bin];
+                            bin--;
+                        }
+                        const uint32_t need2 = TOPK - cum;
+                        uint32_t nc = 0;
+                        for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                            const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
+                            const uint32_t ns = lp[0];
+                            for (uint32_t e = 0; e < ns; e++) {
+                                const uint32_t v = lp[1 + e];
+                                if (((v - kmin) >> sh) == bin) {
+                                    lb[nc++] = v;  // the bins are no longer needed
+                                }
+                            }
+                        }
+                        Tq = qsa_kth_largest(lb, nc, need2);
+                        gt = cum;
+                        for (uint32_t e = 0; e < nc; e++) {
+                            gt += lb[e] > Tq ? 1 : 0;
+                            eq += lb[e] == Tq ? 1 : 0;
+                        }
+                    }
+                } else {
+                    uint32_t* const a = QSA_LDM ? lb : reinterpret_cast<uint32_t*>(hist);  // up to 1024 keys
+                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                        const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
+                        const uint32_t ns = lp[0];
+                        for (uint32_t e = 0; e < ns; e++) {
+                            a[tot++] = lp[1 + e];
+                        }
+                    }
+                    Tq = tot >= TOPK ? qsa_kth_largest(a, tot, TOPK) : 0;
+                    for (uint32_t e = 0; e < tot; e++) {
+                        gt += a[e] > Tq ? 1 : 0;
+                        eq += a[e] == Tq ? 1 : 0;
+                    }
                 }
                 stamp<cb_ts>(30);
                 volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
