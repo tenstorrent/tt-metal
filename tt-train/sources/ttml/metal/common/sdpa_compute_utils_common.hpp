@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/exp.h"
 
 #ifdef TRISC_MATH
@@ -54,6 +55,29 @@ inline void sdpa_calculate_exponential_face_init() {
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0x27ac);
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0xa418);
     TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
+}
+
+// exp(x) on one face's even columns, which hold column 0: the replayed FP32 accurate exp body that exp_tile<false>
+// runs, over 4 SFPU rows with DEST stepped by 4 (ADDR_MOD_6, the body's store) so that column 1 is skipped. Needs
+// exp_tile_init<false>() (LREG12..14) and FP32 DEST.
+inline void sdpa_exp_fp32_accurate_first_column() {
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 4},
+    }
+        .set(ADDR_MOD_6);
+
+    ckernel::sfpu::_sfpu_exp_fp32_accurate_tti_</*SCALE_EN*/ false, /*ITERATIONS*/ 4>(/*unused scale*/ 0);
+
+    // ADDR_MOD_6 is the LLK's dest += 2 invariant (set by _llk_math_hw_configure_), which every op that
+    // reprograms it restores before returning: the next SFPU op (e.g. binary_max_tile) would step by 4.
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 2},
+    }
+        .set(ADDR_MOD_6);
 }
 
 #endif  // ARCH_BLACKHOLE
@@ -173,12 +197,22 @@ inline void sdpa_exp_tile_scaled(uint32_t idst) {
 #endif
 }
 
-// exp(scale * x) on column 0 of a tile: the left faces (VectorMode::C), even columns only, a quarter of a full-tile
-// exp's SFPU vectors. FP32 scale and the accurate exp, as mul_unary_tile + exp_tile<false> compute them. Needs an SFPU
-// init first (exp_tile_init<false>).
+// exp(scale * x) on column 0 of a tile, the left faces (VectorMode::C): the FP32 scale multiply and the accurate exp,
+// as mul_unary_tile + exp_tile<false> compute them. Needs exp_tile_init<false>() first, which also serves the
+// multiply.
+//   BH, FP32 DEST: mul_unary_tile on the left faces, then the replayed exp body on their even columns (a quarter of a
+//       full-tile exp's SFPU vectors), bit-identical to the sfpi form below.
+//   Otherwise (WH, BF16 DEST, DISABLE_SFPLOADMACRO): the sfpi multiply and exp in one pass over the even columns.
 template <uint32_t scaler_fp32>
 inline void sdpa_exp_tile_first_column_scaled(uint32_t idst) {
 #ifdef TRISC_MATH
+#if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
+    if constexpr (DST_ACCUM_MODE) {
+        mul_unary_tile(idst, scaler_fp32, VectorMode::C);
+        _llk_math_eltwise_unary_sfpu_params_(sdpa_exp_fp32_accurate_first_column, idst, VectorMode::C);
+        return;
+    }
+#endif
     _llk_math_eltwise_unary_sfpu_params_(
         _sdpa_detail::scaled_exp_accurate_first_column<DST_ACCUM_MODE, scaler_fp32>, idst, VectorMode::C);
 #endif
