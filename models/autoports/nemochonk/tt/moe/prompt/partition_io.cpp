@@ -309,11 +309,20 @@ void kernel_main() {
 #endif
 #ifdef NEMO_DRAM_REORDER
     static_assert(k == 32 && MOE_GROUP == 32 && !MOE_ASSEMBLE_UP && !MOE_PAIRS);
+    // A 32-byte DRAM read into a tile face can disagree in address
+    // bit 5. Stage complete 192-byte bank stripes in unused column
+    // space before scattering their halves via the local NoC.
+#ifdef NEMO_WIDE_PLAN
+    constexpr uint32_t resident = 3488;
+    static_assert((resident - 2048) * 64 + 32 * 192 == 98304);
+    const uint32_t staging = column_address(resident);
+#else
+    static_assert(rows == 4096);
+    const uint32_t staging = column_address((NEMO_DRAM_REORDER & 1) ? 0 : rows / 2);
+#endif
     auto from_dram = [](uint32_t row) {
 #ifdef NEMO_WIDE_PLAN
-        // CB16 holds 2048 rows after the gather ring. Use 1536
-        // more in CB23 (96 KiB) and bypass both for the remaining rows.
-        return NEMO_DRAM_REORDER == 3 || row >= 3584;
+        return NEMO_DRAM_REORDER == 3 || row >= resident;
 #else
         return NEMO_DRAM_REORDER & (row < rows / 2 ? 1 : 2);
 #endif
@@ -391,6 +400,9 @@ void kernel_main() {
             }
         }
 #else
+#ifdef NEMO_DRAM_REORDER
+        uint32_t pending = 0;
+#endif
         for (uint32_t i = 0; i < n; ++i) {
 #ifdef NEMO_WIDE_PLAN
             const uint32_t row = destinations.get(i, entry[2 + i]) / 10;
@@ -401,11 +413,8 @@ void kernel_main() {
 #ifdef NEMO_DRAM_REORDER
             if (from_dram(row)) {
                 const auto src = latent.get_noc_addr(row) + 192 * bank;
-#pragma GCC unroll 3
-                for (uint32_t j = 0; j < 3; ++j) {
-                    noc_async_read_one_packet(src + 64 * j, dst + j * bytes, 32);
-                    noc_async_read_one_packet(src + 64 * j + 32, dst + j * bytes + 512, 32);
-                }
+                noc_async_read_one_packet(src, staging + i * 192, 192);
+                pending |= 1u << i;
                 continue;
             }
 #endif
@@ -419,6 +428,23 @@ void kernel_main() {
                 noc_async_read_one_packet(src + 32, dst + j * bytes + 512, 32);
             }
         }
+#ifdef NEMO_DRAM_REORDER
+        if (pending) {
+            noc_async_read_barrier();
+            const auto source = get_noc_addr(staging);
+            while (pending) {
+                const auto i = __builtin_ctz(pending);
+                pending &= pending - 1;
+                const auto dst = x_base + (g % slots_x) * 3 * bytes + row_offset(i);
+#pragma GCC unroll 3
+                for (uint32_t j = 0; j < 3; ++j) {
+                    const auto src = source + i * 192 + 64 * j;
+                    noc_async_read_one_packet(src, dst + j * bytes, 32);
+                    noc_async_read_one_packet(src + 32, dst + j * bytes + 512, 32);
+                }
+            }
+        }
+#endif
 #endif
         noc_async_read_barrier();
 #if MOE_LATENT_PUSH
