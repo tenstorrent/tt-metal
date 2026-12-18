@@ -30,6 +30,19 @@ void kernel_main() {
     const uint32_t vc = (bank + lane + (get_compile_time_arg_val(0) == 24 ? 0 : shift)) % 4;
     noc_async_read_one_packet_set_state<true>(get_noc_addr_from_bank_id<true>(bank, 0), packet, vc);
 #endif
+    // CB1 has two 96-tile groups. Publish each K stripe as soon as
+    // it is complete so the unpacker can release space incrementally.
+    constexpr uint32_t k = get_compile_time_arg_val(0);
+    constexpr bool stream_columns = MOE_COLUMN_READS & (k == 24 ? 1 : 2);
+    constexpr bool tagged = stream_columns && (MOE_COLUMN_READS & 4);
+    constexpr uint32_t tiles = stream_columns ? k : 96;
+    constexpr uint32_t bytes = tiles * 1088;
+    static_assert(bytes % packet == 0);
+    const uint32_t start = get_write_ptr(1);
+    uint32_t pending = 0;
+    if constexpr (tagged) {
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+    }
     for (uint32_t i = 0; i < groups; ++i) {
         const uint32_t g = assignment::index(first, i);
         for (uint32_t b = 0; b < banks; ++b) {
@@ -37,19 +50,44 @@ void kernel_main() {
             const uint32_t id = records[(g + 1) * stride];
             uint64_t src =
                 get_noc_addr_from_bank_id<true>(source, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 1088;
-            cb_reserve_back(1, 96);
-            const uint32_t dst = get_write_ptr(1);
-            if (!(NEMO_TIMING_MASK & (1 | (get_compile_time_arg_val(0) == 24 ? 512 : 1024))) || i < 2) {
-                for (uint32_t off = 0; off < 96 * 1088; off += packet) {
+            for (uint32_t j = 0; j < 96 / tiles; ++j) {
+                // In tagged mode the previous stripe still owns the CB
+                // write pointer until its transaction completes.
+                cb_reserve_back(1, pending ? 2 * tiles : tiles);
+                const uint32_t dst = get_write_ptr(1) + (pending ? bytes : 0);
+                const uint32_t next = tagged && dst == start + 192 * 1088 ? start : dst;
+                const uint32_t tag = pending == 1 ? 2 : 1;
+                if constexpr (tagged) {
+                    noc_async_read_set_trid(tag);
+                }
+                if (!(NEMO_TIMING_MASK & (1 | (k == 24 ? 512 : 1024))) || i < 2) {
+                    for (uint32_t off = 0; off < bytes; off += packet) {
 #if MOE_READ_MODE >= 2
-                    noc_async_read_one_packet_with_state<true, true>(static_cast<uint32_t>(src) + off, dst + off, vc);
+                        noc_async_read_one_packet_with_state<true, true>(
+                            static_cast<uint32_t>(src) + j * bytes + off, next + off, vc);
 #else
-                    noc_async_read_one_packet(src + off, dst + off, packet);
+                        noc_async_read_one_packet(src + j * bytes + off, next + off, packet);
 #endif
+                    }
+                }
+                if constexpr (tagged) {
+                    if (pending) {
+                        noc_async_read_barrier_with_trid(pending);
+                        cb_push_back(1, tiles);
+                    }
+                    pending = tag;
+                } else {
+                    noc_async_read_barrier();
+                    cb_push_back(1, tiles);
                 }
             }
-            noc_async_read_barrier();
-            cb_push_back(1, 96);
+        }
+    }
+    if constexpr (tagged) {
+        noc_async_read_set_trid(0);
+        noc_async_read_barrier();
+        if (pending) {
+            cb_push_back(1, tiles);
         }
     }
 }

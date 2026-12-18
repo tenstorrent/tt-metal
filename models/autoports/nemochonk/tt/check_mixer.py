@@ -42,6 +42,7 @@ def main():
     parser.add_argument("--wide-fp32", action="store_true")
     parser.add_argument("--wide-retain", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--defer-w2", action="store_true")
+    parser.add_argument("--gdp-readout", type=int, choices=range(4), default=0)
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--early-gate", action="store_true")
     parser.add_argument("--pipelined", action="store_true")
@@ -59,7 +60,7 @@ def main():
     args.rebalance |= args.defer_w2
     GDP.rebalance = args.rebalance
     dtype = ttnn.float32 if args.wide_fp32 else ttnn.bfloat16
-    args.pipelined |= args.rebalance
+    args.pipelined |= args.rebalance or bool(args.gdp_readout)
     args.profile |= args.bank_profile
     args.pipelined |= args.pace_output or args.split_values or args.near_values or args.bank_profile
     args.early_gate |= args.pipelined
@@ -113,6 +114,7 @@ def main():
                     layer.stage.pipelined = args.pipelined
                 layer.wide.retain_mode = args.wide_retain
                 layer.stage.defer_w2 = args.defer_w2
+                layer.stage.readout_mode = args.gdp_readout
                 op, x, update = layer.bind(b, 0, res, out)
                 op()
                 good &= bool(check("normalized", x, gold["attention_input"][pos]))

@@ -48,6 +48,7 @@ class GDP:
     rebalance = False
     single_depth = None
     defer_w2 = False
+    readout_mode = 0
     batch_rebalance = True
     batch_gather = 0
     tiled_readout = False
@@ -343,6 +344,9 @@ class Mixer(stream._BankStreamOp):
                 kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1")]
                 if self.stage.pipelined:
                     kernel.defines = [*kernel.defines, ("NEMO_PIPELINED", "1")]
+            if self.stage.readout_mode:
+                assert self.stage.pipelined
+                fragment[1].defines = [*fragment[1].defines, ("NEMO_READOUT_MODE", str(self.stage.readout_mode))]
             begin, end = [ttnn.CoreCoord(*xy) for xy in (gdp.WORKERS[0], gdp.WORKERS[-1])]
             gate_cores = layout.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(begin, end)]))
 

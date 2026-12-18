@@ -23,6 +23,7 @@ class Pipeline:
     assemble_up = False
     networks = 0
     lane_networks = 0
+    column_reads = 0
     lane_pairing = 0
     block = 0
     stages = 0
@@ -133,6 +134,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
             [
                 ("MOE_GROUP", str(group_rows)),
                 ("MOE_LANES", str(Pipeline.lanes)),
+                ("MOE_COLUMN_READS", str(Pipeline.column_reads)),
                 ("MOE_BURST", str(Pipeline.burst)),
                 ("MOE_COMBINED_WRITES", str(int(Pipeline.combined_writes))),
                 ("MOE_AHEAD", str(Pipeline.ahead)),

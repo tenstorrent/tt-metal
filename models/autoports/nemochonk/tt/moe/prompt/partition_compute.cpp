@@ -76,6 +76,8 @@ void kernel_main() {
         }
     };
     init(0);
+    constexpr bool stream_columns = MOE_COLUMN_READS & (k == 24 ? 1 : 2);
+    static_assert(!stream_columns || !MOE_BLOCK);
     constexpr bool pack_rows = MOE_PACK_ROWS && k == 32;
     if constexpr (pack_rows) {
         static_assert(!pack_rows || MOE_GROUP == 32);
@@ -98,32 +100,43 @@ void kernel_main() {
             }
         }
         cb_wait_front(x, k);
-        cb_wait_front(1, 96);
+        if constexpr (!stream_columns) {
+            cb_wait_front(1, 96);
+        }
         tile_regs_acquire();
         for (uint32_t j = 0; j < (strided ? 1 : cols); ++j) {
+            if constexpr (stream_columns) {
+                cb_wait_front(1, k);
+            }
+            const uint32_t w_offset = stream_columns ? 0 : j * k;
             if constexpr (strided) {
                 for (uint32_t i = 0; i < k; i += 8) {
                     matmul_block_k<true>(x, 1, i, i, 0, NEMO_INPUT_GROUPS, cols, 1, k, 8, 1);
                 }
             } else if constexpr (blocked) {
                 for (uint32_t i = 0; i < k; i += 8) {
-                    matmul_block_k<true>(x, 1, i, j * k + i, j, NEMO_INPUT_GROUPS, 1, 1, k, 8, 1);
+                    matmul_block_k<true>(x, 1, i, w_offset + i, j, NEMO_INPUT_GROUPS, 1, 1, k, 8, 1);
                 }
             } else {
                 for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {
 #ifdef NEMO_EXPERT_PHASES
-                    UNPACK((llk_unpack_AB_matmul(x, 1, i, j * k + i)));
+                    UNPACK((llk_unpack_AB_matmul(x, 1, i, w_offset + i)));
                     MATH((llk_math_matmul<expert_fidelity, MM_THROTTLE>(j)));
 #else
-                    matmul_tiles(x, 1, i, j * k + i, j);
+                    matmul_tiles(x, 1, i, w_offset + i, j);
 #endif
                 }
+            }
+            if constexpr (stream_columns) {
+                cb_pop_front(1, k);
             }
         }
         if (g % banks == banks - 1) {
             cb_pop_front(x, k);
         }
-        cb_pop_front(1, 96);
+        if constexpr (!stream_columns) {
+            cb_pop_front(1, 96);
+        }
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
 #ifdef NEMO_PROMPT_ACTIVATION
             tanh_tile_init();

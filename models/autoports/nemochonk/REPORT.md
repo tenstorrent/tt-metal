@@ -1,16 +1,16 @@
-Current item: Reduce attention index wait with four-reader multicast groups | Started 2026-12-18T09:29:54Z | Next: Run the first-token API probe with opted-in plugin | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Overlap expert column reads with prompt matmuls | Started 2026-12-18T09:33:13Z | Next: Validate B1 placement across layers and combine with GDP | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 08:51 UTC, 18 December
+## Checkpoint at 09:30 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block and each prompt block is one mesh program. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 27.576/28.638 ms (57.55/57.69%) at c254c4d8ea. | Close residual gaps, particularly long attention. |
+| Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 25.451/26.412 ms (62.35/62.55%) at ca9759e33a. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | 372dfc4dc3 T32768 6.160 s (~10.4% FPU). With 1M arena 6.46 s on 74a7503d20. | Close the 4K and 32K TTFT gaps and measure 1M. |
-| Served | 22288b161d, 128 in and 128 out at one user, 119.84 tokens/s and TTFT 92.25 ms. At 16 users 32.05 tokens/s/user and 412.56 aggregate. Zero host samples across both. 4096 and 32768 TTFT 0.754 and 6.468 s. | Complete sweep and API qualification. |
+| Served | 9934742435, 128 in and 128 out at one user, 118.99 tokens/s and TTFT 76.95 ms. At 16 users 39.97 tokens/s/user and 532.86 aggregate. Zero host samples across both. 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At 372dfc4dc3 short and 32K mean KL 0.00223 and 0.00178, top-1 agreement 99.17% and 98.96%. Agent after 33811 tokens KL 0.00195, top-1 98.83%. | L61 fixed and all 196 expert checks passed. Verify sessions and the 1M path. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
@@ -1112,3 +1112,24 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 09:29 UTC. Preliminary cold HTTP 1797585963 B1 128/4096/32768 TTFT 76.95/687.97/5847.90 ms, saving ~66 and 620 ms on the longer points vs 1797576757. TTFT now 14.7% and 27.1% over the respective targets. Estimate 0.25 h for on-device sampling of first tokens with eligible min-p. Current GPQA/SWE first token is sampled on host with the stock MinPLogitsProcessor and subsequent eligible steps use device min-p. Expected 8–12 ms saved per request at 128. Preserve host behavior with unsupported controls. Model changes are local to this model. The companion plugin capability is opt-in only and applies min-p to the actual prefill request rows.
 
 09:30 UTC. New probe of multicast groups of four. With compressed KV at C1048064, a 16-way broadcast and screening consumed ~12.7 µs per token on source wait and cutoff. Four-way broadcast increases the index DRAM floor from ~1.0 to ~4.1 µs/token, permitting a net gain below ~9.6. Estimate 0.15 h. CPU verification for 2000 layouts and 98,340 schedules.
+
+### Cold server sweep at 09:30 UTC
+
+1797585963, 9934742435 with plugin ed420ec. All cold 128-output points on one warmed vLLM server with 16 users available, 32896 context and 526336 BF16 token slots. No preemptions. Mean per-user rates include prefill admission delays. Aggregate decode is measured from first to last generated token, aggregate wall includes prefill. At 128/128 the parameter convention gives COMPLETE at about 63.3% of decode ceiling and 0.91× TTFT ceiling. Recompute physical TTFT floor from this configuration's exact expert unions, estimate 0.04 h.
+
+| Users | Input | TTFT s | Tokens/s/user | Decode total/s | Wall total/s | Host steps |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 0.07695 | 118.99 | 119.02 | 111.89 | 0/381 |
+| 1 | 2048 | 0.33394 | 116.58 | 116.59 | 89.93 | 0/381 |
+| 1 | 4096 | 0.68797 | 113.41 | 113.46 | 70.82 | 0/381 |
+| 1 | 8192 | 1.38160 | 115.48 | 115.48 | 51.57 | 0/381 |
+| 1 | 32768 | 5.84790 | 109.81 | 109.81 | 18.27 | 0/127 |
+| 16 | 128 | 0.7288 | 39.97 | 532.86 | 523.61 | 0/381 |
+| 16 | 4096 | 5.9267 | 15.37 | 149.08 | 143.02 | 0/142 |
+| 16 | 32768 | 51.105 | 2.70 | 21.79 | 20.66 | 0/247 |
+
+New external plugin commit e57671b after the sweep. Expose min-p to models opting into full-vocabulary device prefill and device_prefill_min_p. Reorder thresholds in step with temperatures and seeds. Preserve default host sampling for unsupported controls. Tests and files listed in serving/notes.md. GDP trial estimate 0.1 h. Seventeen operations on four live rows currently work on 32. Saving 476 vectors at 3–5 clocks each projects 1.1–1.8 µs per layer and delaying the state mask another 0.4 µs.
+
+09:33 UTC. 1797586221 at cb9017e98c delayed multicast + four-head local refinement with screening. Exact comparisons to full selection, 17.36/23.41/33.93 µs per token at synthetic prefixes 262144/524288/1048064. 1797586277 B1 L5 pos 235 all 20 placements bitwise, 0/15/27/31 = 131.39/125.18/124.36/124.64 µs. W1 slowest worker 101.60→94.08 µs for layout 27. Verify L5/14/27/61 at four positions each before a trajectory comparison. 1797585963 16-user 32K 51.105 s mean TTFT included 44.991 s queue and 6.020 s engine prefill, 120 interleaved decodes followed by 127 consecutive. The release latency limit remains prompt processing.
+
+Prompt expert column streams, estimate 0.14 h. Waiting for all 96 BF8 tiles before initiating the first FPU operation adds up to 3.41 µs per group vs early publication at tile 24 in HiFi4 (72 tiles × 64 cycles at 1350 MHz), or ≤0.97 ms per 284 groups. Partial overlap already in effect with double buffering. A previous weight suppression probe indicates only ~0.5 ms fully exposed. Test publishing one column per transaction, with and without overlapping transaction IDs, aiming for 0.1–0.3 ms.

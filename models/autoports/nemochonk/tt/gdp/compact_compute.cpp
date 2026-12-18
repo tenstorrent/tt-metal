@@ -23,7 +23,10 @@ using namespace ckernel;
 
 namespace {
 // Four active rows [K0, K1, K2, Q] on each upper face.
-#ifdef NEMO_SHORT_ROWS
+#ifndef NEMO_READOUT_MODE
+#define NEMO_READOUT_MODE 0
+#endif
+#if defined(NEMO_SHORT_ROWS) || (NEMO_READOUT_MODE & 1)
 constexpr int active_steps = 2;
 constexpr VectorMode active_mode = VectorMode::R;
 #else
@@ -108,6 +111,59 @@ ALWI void gates() {
     cb_push_back(factors, 2);
 }
 
+// Only the upper four rows are consumed. The short rounding option
+// remains independent from the length of these arithmetic loops.
+constexpr int read_steps = (NEMO_READOUT_MODE & 1) ? 2 : 8;
+constexpr VectorMode read_mode = (NEMO_READOUT_MODE & 1) ? VectorMode::R : VectorMode::RC;
+
+template <int op>
+ALWI void row_scalar(uint32_t dst, uint32_t bits) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_binop_with_scalar,
+        (APPROX, op, read_steps, DST_ACCUM_MODE),
+        dst,
+        read_mode,
+        bits));
+}
+
+ALWI void row_add(uint32_t a, uint32_t b, uint32_t dst) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary,
+        (APPROX, ckernel::BinaryOp::ADD, read_steps, DST_ACCUM_MODE),
+        a,
+        b,
+        dst,
+        read_mode)));
+}
+
+ALWI void row_sub(uint32_t a, uint32_t b, uint32_t dst) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary,
+        (APPROX, ckernel::BinaryOp::SUB, read_steps, DST_ACCUM_MODE),
+        a,
+        b,
+        dst,
+        read_mode)));
+}
+
+ALWI void row_mul(uint32_t a, uint32_t b, uint32_t dst) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary_mul,
+        (APPROX, ckernel::BinaryOp::MUL, read_steps, DST_ACCUM_MODE),
+        a,
+        b,
+        dst,
+        read_mode)));
+}
+
 // Compute an inverse norm per row, summing across either 128 or 64 values.
 template <bool rms>
 ALWI void inverse_norm(uint32_t source, uint32_t first) {
@@ -121,7 +177,7 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     }
     add_binary_tile_init();
     for (uint32_t i = 1; i < count; ++i) {
-        add_binary_tile(0, i, 0);
+        row_add(0, i, 0);
     }
     emit(squares, 1);
     cb_push_back(squares, 1);
@@ -133,9 +189,9 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
     reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(squares, scaler, 0, 0, 0);
     binop_with_scalar_tile_init();
     if constexpr (rms) {
-        mul_unary_tile(0, 0x3c800000);  // 1/64
+        row_scalar<MUL_UNARY>(0, 0x3c800000);  // 1/64
     }
-    add_unary_tile(0, rms ? 0x3727c5ac : 0x358637bd);
+    row_scalar<ADD_UNARY>(0, rms ? 0x3727c5ac : 0x358637bd);
     rsqrt_tile_init();
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_rsqrt, (APPROX, active_steps, DST_ACCUM_MODE, false), 0, active_mode));
@@ -228,8 +284,8 @@ ALWI void system_matrices() {
     copy_init(factors);
     copy_tile(factors, 0, 2);
     mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    mul_binary_tile(0, 2, 0);
+    row_mul(0, 1, 0);
+    row_mul(0, 2, 0);
     round_source<active_steps>(0, true);
     emit(squares, 1);
     cb_push_back(squares, 1);
@@ -250,12 +306,12 @@ ALWI void system_matrices() {
     copy_tile(vector_exact, 4, 2);
     copy_tile(vector_exact, 5, 3);
     sub_binary_tile_init();
-    sub_binary_tile(2, 0, 2);
-    sub_binary_tile(3, 1, 3);
+    row_sub(2, 0, 2);
+    row_sub(3, 1, 3);
     copy_tile(factors, 0, 0);
     mul_binary_tile_init();
-    mul_binary_tile(2, 0, 2);
-    mul_binary_tile(3, 0, 3);
+    row_mul(2, 0, 2);
+    row_mul(3, 0, 3);
     round_source<active_steps>(2, true);
     round_source<active_steps>(3, true);
     emit(delta, 2, 2);
@@ -264,6 +320,18 @@ ALWI void system_matrices() {
     cb_pop_front(unit, 4);
 #endif
     cb_pop_front(state, 8);
+}
+
+ALWI void mask_innovations() {
+    cb_reserve_back(delta, 2);
+    tile_regs_acquire();
+    reconfig_data_format(gated, logits);
+    mul_init(gated, logits);
+    for (uint32_t j = 0; j < 2; ++j) {
+        mul_tiles(gated, logits, j, 5, j);
+    }
+    emit(delta, 2);
+    cb_push_back(delta, 2);
 }
 
 // U = R + C(R + C(R + C R)). Rows 0..2 are the three ordered innovations.
@@ -296,15 +364,9 @@ ALWI void solve() {
     cb_pop_front(delta, 2);
     cb_pop_front(squares, 1);
 
-    cb_reserve_back(delta, 2);
-    tile_regs_acquire();
-    reconfig_data_format(gated, logits);
-    mul_init(gated, logits);
-    for (uint32_t j = 0; j < 2; ++j) {
-        mul_tiles(gated, logits, j, 5, j);
-    }
-    emit(delta, 2);
-    cb_push_back(delta, 2);
+#if !(NEMO_READOUT_MODE & 2)
+    mask_innovations();
+#endif
 
     cb_reserve_back(gated, 2);
     tile_regs_acquire();
@@ -315,12 +377,14 @@ ALWI void solve() {
     }
     binop_with_scalar_tile_init();
     for (uint32_t j = 0; j < 2; ++j) {
-        mul_unary_tile(j, 0xbdb504f3);
+        row_scalar<MUL_UNARY>(j, 0xbdb504f3);
     }
     round_source<active_steps>(0, true);
     round_source<active_steps>(1, true);
     emit(gated, 2);
+#if !(NEMO_READOUT_MODE & 2)
     cb_pop_front(gated, 2);
+#endif
     cb_push_back(gated, 2);
 }
 
@@ -356,14 +420,17 @@ ALWI void update() {
 }
 
 ALWI void finish() {
-    cb_wait_front(gated, 2);
-    inverse_norm<true>(gated, 0);
+    // In delayed mode CB37 holds the two unmasked innovations followed
+    // by the two gated readout tiles, all contiguous in a single ring.
+    constexpr uint32_t first = (NEMO_READOUT_MODE & 2) ? 2 : 0;
+    cb_wait_front(gated, first + 2);
+    inverse_norm<true>(gated, first);
     cb_reserve_back(output, 2);
     tile_regs_acquire();
     reconfig_data_format(gated, statistic);
     mul_bcast_cols_init(gated, statistic);
     for (uint32_t i = 0; i < 2; ++i) {
-        mul_tiles_bcast_cols(gated, statistic, i, 0, i);
+        mul_tiles_bcast_cols(gated, statistic, first + i, 0, i);
     }
     reconfig_data_format_srca(vector_exact);
     copy_init(vector_exact);
@@ -371,11 +438,14 @@ ALWI void finish() {
         copy_tile(vector_exact, 6 + i, 2 + i);
     }
     mul_binary_tile_init();
-    mul_binary_tile(0, 2, 0);
-    mul_binary_tile(1, 3, 1);
+    row_mul(0, 2, 0);
+    row_mul(1, 3, 1);
     emit(output, 2);
     cb_push_back(output, 2);
-    cb_pop_front(gated, 2);
+#if NEMO_READOUT_MODE & 2
+    mask_innovations();
+#endif
+    cb_pop_front(gated, first + 2);
     cb_pop_front(statistic, 1);
 }
 }  // namespace
