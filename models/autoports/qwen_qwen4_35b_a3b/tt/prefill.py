@@ -829,7 +829,12 @@ class Qwen4Prefill:
             ctx[key] = self.up(torch.full((1, 1, Sq, c.idx_heads), 1.0 / math.sqrt(c.idx_dim)), BF16)
         wts = ctx[key]
         kblk = ttnn.to_layout(allc, TILE)
-        sblk = ttnn.experimental.indexer_score_dsa(iqb, kblk, wts, chunk_start_idx=a0, key_compression_ratio=R)
+        # seq_shard_axes=[0] (the size-1 mesh axis): every chip uses chunk_start_idx as-is. Unset, the op treats the
+        # mesh as a sequence-parallel ring and chip r masks as if its queries started at a0 + r * Sq: chip 1 then
+        # let future / incomplete groups into its top-k (its sparse mask differed from chip 0's).
+        sblk = ttnn.experimental.indexer_score_dsa(
+            iqb, kblk, wts, chunk_start_idx=a0, key_compression_ratio=R, seq_shard_axes=[0]
+        )
         sblk = ttnn.to_layout(sblk, TILE)  # [1,1,Sq,NB] bf16, -inf past each query's complete groups
         k_top = c.idx_budget // R
         vals, _ = ttnn.topk(sblk, k_top, dim=-1, largest=True, sorted=True)
@@ -846,7 +851,10 @@ class Qwen4Prefill:
             # token-level scores: compressed keys repeated per token, ratio 1 (same dot products per complete group)
             ktok = ttnn.to_layout(ttnn.repeat_interleave(allc, R, dim=2), TILE)  # [1,1,Lv,128]
             stok = ttnn.to_layout(
-                ttnn.experimental.indexer_score_dsa(iqb, ktok, wts, chunk_start_idx=a0, key_compression_ratio=1), TILE
+                ttnn.experimental.indexer_score_dsa(
+                    iqb, ktok, wts, chunk_start_idx=a0, key_compression_ratio=1, seq_shard_axes=[0]
+                ),
+                TILE,
             )
             sel = ttnn.ge(stok, thr)  # [1,1,Sq,Lv] 1/0
         else:
