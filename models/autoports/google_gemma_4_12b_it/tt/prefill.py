@@ -26,6 +26,7 @@ import torch
 import ttnn
 
 from . import weights as W
+from .fused import pnorm
 from .kv_cache import GLOBAL_BLOCK, SLIDING_BLOCK, KVCache
 from .model_config import Gemma4Config
 
@@ -37,6 +38,9 @@ ALIGN = 256  # chunk start alignment (global block size; multiple of SDPA q/k ch
 _INV = os.environ.get("GEMMA4_BATCH_INVARIANT", "0") == "1"
 MM1D_MAX_M = int(os.environ.get("GEMMA4_PREFILL_MM1D_MAX_M", "0" if _INV else "256"))
 BUCKETS = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
+# post-attention / post-feedforward norm + residual as one program each (tt/fused/pnorm.py) instead of
+# rms_norm + add + rms_norm / rms_norm + add + multiply (bf16 residual only)
+PREFILL_PN = os.environ.get("GEMMA4_PREFILL_PN", "1") == "1"
 
 
 def _ck(fid, fp32=True, l1acc=False, approx=False):
@@ -118,6 +122,7 @@ class PrefillModel:
         except Exception:  # noqa
             self.gelu_act = None
         self.timer = Timer(mesh, False)
+        self.pn = pnorm.PNorm(mesh, cfg.hidden, cfg.eps) if PREFILL_PN else None
         self.w = {}
         for i in self.layers:
             self.w[i] = self._load_layer(i)
@@ -197,6 +202,10 @@ class PrefillModel:
                 p + "post_ff_norm", rm("post_ff_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False
             ),
         }
+        if PREFILL_PN:
+            gt = lambda key: (lambda: pnorm.gamma_tiles(hw()[0][key]))
+            d["pn_g_pa"] = self._cached(p + "pn_g_pa", gt("post_attn_norm"), ttnn.bfloat16, ttnn.TILE_LAYOUT, False)
+            d["pn_g_pf"] = self._cached(p + "pn_g_pf", gt("post_ff_norm"), ttnn.bfloat16, ttnn.TILE_LAYOUT, False)
         sc_path = os.path.join(self.cache_root, f"{p}layer_scalar.txt")
         if not os.path.isfile(sc_path):
             os.makedirs(self.cache_root, exist_ok=True)
@@ -333,6 +342,12 @@ class PrefillModel:
             mcast_in0=True,
         )
 
+    def _act(self, S):
+        """A [1, 1, S, H] bf16 DRAM activation (PN outputs)."""
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, S, self.cfg.hidden]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+
     def _allreduce(self, x):
         return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear)
 
@@ -389,11 +404,16 @@ class PrefillModel:
         T.mark(f"{kind}.o_mm")
         o = self._allreduce(o)
         T.mark(f"{kind}.allreduce")
-        o2 = self._rms(o, w["post_attn_norm"])
-        ttnn.deallocate(o)
-        x2 = ttnn.add(x, self._res(o2))
-        ttnn.deallocate(o2)
-        h = self._bf(self._rms(x2))
+        pn = self.pn is not None and x.dtype == ttnn.bfloat16
+        if pn:
+            x2, h = self.pn("attn", o, x, w["pn_g_pa"], self._act(S), self._act(S))
+            ttnn.deallocate(o)
+        else:
+            o2 = self._rms(o, w["post_attn_norm"])
+            ttnn.deallocate(o)
+            x2 = ttnn.add(x, self._res(o2))
+            ttnn.deallocate(o2)
+            h = self._bf(self._rms(x2))
         T.mark(f"{kind}.norms")
         g = self._mm(h, w["wg"], self.gelu_act)
         if self.gelu_act is None:
@@ -410,13 +430,18 @@ class PrefillModel:
         T.mark("mlp.down_mm")
         y = self._allreduce(y)
         T.mark("mlp.allreduce")
-        y2 = self._rms(y, w["post_ff_norm"])
-        ttnn.deallocate(y)
-        x3 = ttnn.add(x2, self._res(y2))
-        ttnn.deallocate(x2)
-        ttnn.deallocate(y2)
-        out = ttnn.multiply(x3, w["layer_scalar"])
-        ttnn.deallocate(x3)
+        if pn:
+            out = self.pn("ff", y, x2, w["pn_g_pf"], self._act(S), scalar=w["layer_scalar"])
+            ttnn.deallocate(y)
+            ttnn.deallocate(x2)
+        else:
+            y2 = self._rms(y, w["post_ff_norm"])
+            ttnn.deallocate(y)
+            x3 = ttnn.add(x2, self._res(y2))
+            ttnn.deallocate(x2)
+            ttnn.deallocate(y2)
+            out = ttnn.multiply(x3, w["layer_scalar"])
+            ttnn.deallocate(x3)
         T.mark("norms+residual")
         return out
 

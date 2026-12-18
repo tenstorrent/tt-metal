@@ -126,7 +126,6 @@ void kernel_main() {
     }
     compute_kernel_hw_startup(cb_a, cb_g, cb_x2w);
     cb_wait_front(cb_ones, 1);
-    cb_wait_front(cb_g, CW);
     for (uint32_t r = 0; r < n_rows; ++r) {
         {
             DeviceZoneScopedN("PN-SQ1");
@@ -137,6 +136,7 @@ void kernel_main() {
             rinv_from_parts();
         }
         cb_wait_front(cb_rinv, 1);
+        cb_wait_front(cb_g, CW);  // read after the first row's a
         cb_wait_front(cb_x, CW);
         DeviceZoneScopedN("PN-NORM");
         // y = x + a * rinv * g  (MODE 1: * s), all fp32 on the SFPU

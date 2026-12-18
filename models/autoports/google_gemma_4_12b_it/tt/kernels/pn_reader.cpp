@@ -47,29 +47,32 @@ void kernel_main() {
     }
     cb_push_back(cb_ones, 1);
 
-    cb_reserve_back(cb_g, CW);
-    {
-        uint32_t l1 = get_write_ptr(cb_g);
-        for (uint32_t i = 0; i < CW; ++i, l1 += tg) {
-            noc_async_read_tile(c0 + i, gt, l1);
-        }
-    }
-    noc_async_read_barrier();
-    cb_push_back(cb_g, CW);
-
     for (uint32_t k = 0, r = r0; k < n_rows; ++k, r += rstep) {
         const uint32_t t0 = r * HT + c0;
         DeviceZoneScopedN("PN-RD");
+        // a first (the squares need only a), then x
         cb_reserve_back(cb_a, CW);
-        cb_reserve_back(cb_x, CW);
         uint32_t la = get_write_ptr(cb_a);
-        uint32_t lx = get_write_ptr(cb_x);
-        for (uint32_t i = 0; i < CW; ++i, la += ta, lx += tx) {
+        for (uint32_t i = 0; i < CW; ++i, la += ta) {
             noc_async_read_tile(t0 + i, at, la);
-            noc_async_read_tile(t0 + i, xt, lx);
         }
         noc_async_read_barrier();
         cb_push_back(cb_a, CW);
+        if (k == 0) {
+            cb_reserve_back(cb_g, CW);
+            uint32_t l1 = get_write_ptr(cb_g);
+            for (uint32_t i = 0; i < CW; ++i, l1 += tg) {
+                noc_async_read_tile(c0 + i, gt, l1);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_g, CW);
+        }
+        cb_reserve_back(cb_x, CW);
+        uint32_t lx = get_write_ptr(cb_x);
+        for (uint32_t i = 0; i < CW; ++i, lx += tx) {
+            noc_async_read_tile(t0 + i, xt, lx);
+        }
+        noc_async_read_barrier();
         cb_push_back(cb_x, CW);
     }
 }
