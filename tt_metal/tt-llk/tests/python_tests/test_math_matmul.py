@@ -272,6 +272,15 @@ ALL_TEST_PARAMS = list(
             k_stream_unpack_representatives(),
             k_stream=True,
         ),
+        # Blackhole row MOP on the odd blocks, fed per K step and by the K stream. At LoFi the ones that
+        # reuse in0 run as the block MOP with three reuse rows; the sweep's own have two.
+        _rows(K_STREAM_FIDELITY_THROTTLE, odd_reuse_matmul_configs(), row_mop=True),
+        _rows(
+            K_STREAM_FIDELITY_THROTTLE,
+            odd_reuse_matmul_configs(),
+            row_mop=True,
+            k_stream=True,
+        ),
     )
 )
 

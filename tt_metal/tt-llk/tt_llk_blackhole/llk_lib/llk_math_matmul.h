@@ -30,10 +30,33 @@ extern std::uint32_t llk_assert_matmul_row_mop_rt_dim;
 #endif
 
 /**
+ * @brief Whether the row MOP is built as the block MOP: one run covers every reuse row of a K step.
+ *
+ * At LoFi a tile is a single fidelity phase, which leaves the MOP's inner loop free for the tiles of a reuse row and
+ * its outer loop for the reuse rows. With SrcB reused along a row (ct_dim >= rt_dim) the block's DEST tiles are
+ * consecutive in the order they are multiplied, so the step to the next tile (ADDR_MOD_6) also carries DEST from a
+ * reuse row's last tile to the next row's first one, and nothing has to be written between the rows. The MVMULs and
+ * the DEST rows they write are those of one run per reuse row, so results are bit-identical. With SrcA reused down a
+ * column the step from one column to the next is not a single DEST increment, and with high fidelity the inner loop
+ * holds the phases: both keep one run per reuse row. Single source of truth for the init and execute sides.
+ *
+ * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @param ct_dim: Number of column tiles in the output block.
+ * @param rt_dim: Number of row tiles in the output block.
+ * @return True when one run of the row MOP is a whole K step of a block with several reuse rows.
+ */
+template <MathFidelity math_fidelity>
+inline constexpr bool matmul_row_mop_runs_block(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+{
+    return !is_high_fidelity(math_fidelity) && (ct_dim >= rt_dim) && (rt_dim > 1);
+}
+
+/**
  * @brief Program ADDR_MOD_6 with the row MOP's step to the next tile of the reuse row.
  *
  * Resets src and fidelity and steps dest cr (and the counter with it) to the base row of the next tile: the next
- * column when SrcB is reused along a row, the next row when SrcA is reused down a column.
+ * column when SrcB is reused along a row, the next row when SrcA is reused down a column. In the block MOP
+ * (@ref matmul_row_mop_runs_block) the same step also leads from a reuse row's last tile to the next row's first.
  *
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
@@ -120,8 +143,9 @@ inline void matmul_configure_addrmod(
         }
             .set(ADDR_MOD_5);
 
-        // The row's last MVMUL: reset srca/srcb/fidelity and return DEST (counter and CR) to the block base, as the
-        // SETRWC(SET_ABD_F) after the per-tile MOP does, so the next run starts from the same state.
+        // The last MVMUL of a MOP run (a reuse row, or with the block MOP a K step): reset srca/srcb/fidelity and
+        // return DEST (counter and CR) to the block base, as the SETRWC(SET_ABD_F) after the per-tile MOP does, so the
+        // next run starts from the same state.
         addr_mod_t {
             .srca     = {.incr = 0, .clr = 1, .cr = 1},
             .srcb     = {.incr = 0, .clr = 1, .cr = 1},
@@ -354,8 +378,9 @@ inline void matmul_configure_addrmod(
  * phases. For high fidelity the end op clears the reused source register (SrcA or SrcB).
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam ROW_MOP: Build the per-reuse-row MOP of @ref matmul_runs_row_mop; the tile's last MVMUL is loop_op1 / the
- *         last-loop ops, not replayed.
+ * @tparam ROW_MOP: Build the row MOP of @ref matmul_runs_row_mop, one run per reuse row or, where
+ *         @ref matmul_row_mop_runs_block holds, per K step; the tile's last MVMUL is loop_op1 / the last-loop ops, not
+ *         replayed.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -492,8 +517,26 @@ inline void matmul_configure_mop(
 
     if constexpr (ROW_MOP)
     {
-        // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in B3A3.
         const std::uint32_t row_tiles = reuse_a ? ct_dim : rt_dim;
+        if (matmul_row_mop_runs_block<math_fidelity>(ct_dim, rt_dim))
+        {
+            // Block MOP. Outer loop: the reuse rows of a K step. Inner loop: the tiles of a reuse row, one phase each.
+            ckernel_template block(
+                t_dim,
+                row_tiles,
+                TT_OP_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0),
+                TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_6, 0)); // B3A3 // clear SrcA, reset srca/srcb, dest to the next tile (addr_mod_6)
+
+            // B3A3 of a reuse row's last tile: also release the reused source. The next tile in DEST is the next
+            // reuse row's first one, so addr_mod_6 still applies.
+            block.set_last_inner_loop_instr(TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_6, 0));
+            // B3A3 of the K step's last tile: release both sources and reset all counters to the block base (addr_mod_3)
+            block.set_last_outer_loop_instr(TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0));
+            block.program();
+            return;
+        }
+
+        // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in B3A3.
         ckernel_template tmp(
             row_tiles,
             inner_loops,
@@ -671,10 +714,11 @@ static std::uint32_t matmul_mop_throttle_level = 0;
  * @brief Whether the matmul runs one MOP per reuse row rather than one per tile.
  *
  * True iff the caller asked for the row MOP and THROTTLE_LEVEL is 0 (throttling owns the MOP and ADDR_MOD_6). The row
- * MOP runs the same MVMULs into the same DEST rows as the per-tile MOP, so results are bit-identical. Full 32x32 tiles
- * only, and every execute must pass the init's ct_dim and rt_dim (checked under LLK asserts). See
- * @ref matmul_configure_mop and @ref matmul_configure_addrmod for the loop structure and address mods. Single source
- * of truth for the init and execute sides.
+ * MOP runs the same MVMULs into the same DEST rows as the per-tile MOP, so results are bit-identical. Where
+ * @ref matmul_row_mop_runs_block holds, one run covers every reuse row of a K step. Full 32x32 tiles only, and every
+ * execute must pass the init's ct_dim and rt_dim (checked under LLK asserts). See @ref matmul_configure_mop and
+ * @ref matmul_configure_addrmod for the loop structure and address mods. Single source of truth for the init and
+ * execute sides.
  *
  * @tparam THROTTLE_LEVEL: Compute-throughput throttle level.
  * @tparam ROW_MOP: Whether the caller asked for the row MOP.
@@ -920,7 +964,8 @@ inline void _llk_math_matmul_uninit_()
  * @param rt_dim: Number of row tiles in the output block.
  * @param k_steps: Number of consecutive inner-dimension (K) steps to accumulate into the same output block, one
  *        unpacked in0/in1 set (one @ref _llk_unpack_AB_matmul_ call) per step. Equivalent to k_steps calls with
- *        k_steps = 1; with the row MOP and a single reuse row the DEST offset is then written once for all steps.
+ *        k_steps = 1; with the row MOP and one run per K step (a single reuse row, or
+ *        @ref matmul_row_mop_runs_block) the DEST offset is then written once for all steps.
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this
  *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,
  *       ct_dim and rt_dim must also match the init.
@@ -970,11 +1015,12 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
             ct_dim == llk_assert_matmul_row_mop_ct_dim && rt_dim == llk_assert_matmul_row_mop_rt_dim,
             "matmul row MOP: ct_dim / rt_dim must match the init's, which set the MOP's tile count");
         matmul_row_mop_set_next_tile_addrmod(ct_dim, rt_dim);
-        // One MOP run per reuse row: it steps DEST from tile to tile, clears both sources and leaves every counter
-        // reset at the block base, so consecutive runs need only the row's DEST offset
-        if (t_dim == 1)
+        // A MOP run steps DEST from tile to tile, clears both sources and leaves every counter reset at the block
+        // base, so consecutive runs need only their DEST offset
+        if (t_dim == 1 || matmul_row_mop_runs_block<math_fidelity>(ct_dim, rt_dim))
         {
-            // A single reuse row: every K step accumulates into the same DEST tiles, so the offset is written once
+            // One run per K step, over a single reuse row or (block MOP) over all of them: every K step accumulates
+            // into the same DEST tiles, so the offset is written once
             math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
             for (std::uint32_t k = 0; k < k_steps; k++)
             {
@@ -983,6 +1029,7 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
         }
         else
         {
+            // One run per reuse row
             for (std::uint32_t k = 0; k < k_steps; k++)
             {
                 for (std::uint32_t t = 0; t < t_dim; t++)

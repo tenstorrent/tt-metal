@@ -200,7 +200,8 @@ ALWI void matmul_tiles(
  * tracked in #46769.
  *
  * Template parameter row_mop (default false; Blackhole only, a build error elsewhere): run each reuse row of the
- * output block as one math MOP instead of one MOP per tile. Bit-identical to the per-tile MOP (see
+ * output block as one math MOP instead of one MOP per tile; at LoFi with ct_dim >= rt_dim > 1, all the reuse rows of
+ * a K step as one MOP (see matmul_row_mop_runs_block). Bit-identical to the per-tile MOP (see
  * _llk_math_matmul_init_). Full 32x32 in0/in1 tiles only; every matmul_block / matmul_block_k after this init must
  * pass the same row_mop, ct_dim and rt_dim.
  *
@@ -320,8 +321,9 @@ ALWI void matmul_block(
  *
  * which is the inner-dimension loop of a block matmul whose in0 block is row-major with kt_dim tiles per row and
  * whose in1 block is row-major with in1_k_stride tiles per row. The unpacker unpacks the k_steps in0/in1 sets and the
- * math thread runs them in one LLK call. With row_mop (Blackhole) and a single reuse row (rt_dim == 1, or
- * ct_dim == 1) it writes the DEST offset once for all steps and runs one MOP per step with nothing between the runs.
+ * math thread runs them in one LLK call. With row_mop (Blackhole) and one MOP per K step (a single reuse row:
+ * rt_dim == 1 or ct_dim == 1; or LoFi with ct_dim >= rt_dim) it writes the DEST offset once for all steps and runs
+ * one MOP per step with nothing between the runs.
  *
  * Template parameter row_mop: as at matmul_block_init (default false).
  *
