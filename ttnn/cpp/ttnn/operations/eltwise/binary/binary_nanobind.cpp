@@ -626,8 +626,8 @@ void bind_binary_unary_operation(
             dtype (ttnn.DataType, optional): data type for the output tensor. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
             activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to the output tensor. Defaults to `[]`.
-            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Ignored when input_b is a scalar. Defaults to `[]`.
-            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Ignored when input_b is a scalar. Defaults to `[]`.
+            input_tensor_a_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_a. Defaults to `[]`.
+            input_tensor_b_activations (Sequence[ttnn.UnaryOpType | ttnn.UnaryWithParam], optional): list of activation functions to apply to input_b. Defaults to `[]`.
             fast_and_approximate_mode (bool, optional): Use the fast and approximate mode. Defaults to `{9}`.
 
 
