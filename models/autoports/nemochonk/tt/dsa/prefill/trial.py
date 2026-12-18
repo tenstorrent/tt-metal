@@ -50,6 +50,7 @@ def main():
         "down128",
         "prefetch_panels",
         "row_max",
+        "screen_bands",
         "multicast_halves",
         "multicast_tiles",
         "screen_rows",

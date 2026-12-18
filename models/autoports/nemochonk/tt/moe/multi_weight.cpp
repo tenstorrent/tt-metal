@@ -65,6 +65,31 @@ void kernel_main() {
             tape.mark(3 + u / 2);
         }
 #endif
+#ifdef NEMO_ROUTE_AUDIT
+        // One W1 worker already has all the IDs in its private CB6.
+        // Reuse the unneeded score half of the first row as a header.
+        if (bank == 0 && r == 2) {
+            static_assert(role == expert && batch <= 16);
+            const auto history = get_arg_val<uint32_t>(5 + batch + 8);
+            const auto layer = get_arg_val<uint32_t>(5 + batch + 9);
+            auto page = [&](uint32_t step) {
+                const uint32_t index = 28 * step + layer;
+                return get_noc_addr_from_bank_id<true>(index % 8, history) + (index / 8) * 2048;
+            };
+            noc_async_read_one_packet(page(0), buf + 64, 64);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            const uint32_t seq = ids[16] + 1;
+            ids[16] = seq;
+            ids[17] = batch;
+            asm volatile("fence" ::: "memory");
+            if (seq < 1024) {
+                noc_async_write_one_packet(buf, page(seq), batch * 128);
+            }
+            noc_async_write_one_packet(buf + 64, page(0), 64);
+            noc_async_write_barrier();
+        }
+#endif
     }
     tape.mark(15);
     auto target_xy = get_arg_val<uint32_t>(5);

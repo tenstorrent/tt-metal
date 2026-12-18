@@ -71,6 +71,9 @@ class Group:
             config, scalars, ct, route_args = compute(), [], [], []
         peers = self.peers if role == SHARED else routers
         extra = layer.up if up else layer.down if role == LATENT else []
+        history = getattr(layer, "route_observer", ()) if role == EXPERT else ()
+        if history:
+            assert len(extra) == 8
         for core, bank, r in self.workers:
             if parallel:
                 scalars[core.x][core.y] = [*layer.router.scalars, 2 * bank + r - 2]
@@ -84,6 +87,7 @@ class Group:
                 selected.buffer_address(),
                 *row_xy,
                 *[t.buffer_address() for t in extra],
+                *history,
             ]
             wt[core.x][core.y] = [
                 bank * (3 if role == LATENT else 4) + r,
@@ -117,7 +121,8 @@ class Group:
                 kernel_source=str(HERE / ("multi_" + name + ".cpp")),
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n] + (ct if name == "traffic" else []),
-                defines=(
+                defines=([("NEMO_ROUTE_AUDIT", "1")] if name == "weight" and history else [])
+                + (
                     [("NEMO_REUSE", str(reuse)), ("NEMO_CACHE_DEPTH", str(depth)), ("NEMO_CREDITS", str(credits))]
                     if reuse and role != SHARED
                     else []

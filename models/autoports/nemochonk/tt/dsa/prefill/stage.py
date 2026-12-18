@@ -61,6 +61,7 @@ class DSA:
     down128 = False
     prefetch_panels = False
     row_max = False
+    screen_bands = False
     multicast_halves = False
     multicast_tiles = False
     multicast_after = 0
@@ -186,6 +187,7 @@ class DSA:
                     spaced_cutoff=self.spaced_cutoff,
                     adaptive_compact=self.adaptive_compact,
                     row_max=self.row_max,
+                    screen_bands=self.screen_bands,
                     multicast_halves=self.multicast_halves,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,

@@ -238,13 +238,16 @@ void kernel_main() {
                     defer_tile<1>(k - lo, lag, get_read_ptr(SECOND_LOGITS)) ? 0u :
 #endif
                     k + 32 < hi && k + 32 <= start + i + 5 ? screen<4>(get_read_ptr(SECOND_LOGITS), threshold)
-                                                           : 15u;
+                                                           : 255u;
 #endif
                 for (uint32_t j = 0; j + 4 < nr; ++j) {
 #ifdef SCREEN_ROWS
-                    if (!(wanted & (1u << j))) {
+                    const auto bands = screened_bands(wanted, j);
+                    if (!bands) {
                         continue;
                     }
+#else
+                    constexpr auto bands = 17u;
 #endif
                     const auto keys = hist + 65536 + j * 32768;
                     const auto out = hist + (j + 1) * 8192;
@@ -260,7 +263,8 @@ void kernel_main() {
                         get_read_ptr(SECOND_LOGITS),
                         sizes[j],
                         threshold[j],
-                        counters);
+                        counters,
+                        bands);
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
 #ifdef SCAN_PROFILE

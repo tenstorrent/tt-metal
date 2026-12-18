@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import statistics
 import time
 from collections import Counter
@@ -242,9 +243,29 @@ def run(base, args, stats, ids):
                 print(json.dumps(info), file=log)
 
 
+def enable_routing(args):
+    if args.record_routes:
+        if args.users < 2:
+            raise ValueError("Route audit needs a multi-user sweep")
+        os.environ["NEMO_ROUTE_AUDIT"] = "1"
+
+
+def finish_routing(base, args, ids):
+    if args.record_routes:
+        from ..tt.route_observer import ARTIFACT, TRIGGER
+
+        TRIGGER.touch(exist_ok=False)
+        # The probe follows every timed group. Its B1 decode generates no
+        # multi-user route records and cannot contribute to any measured step.
+        stream(base, ids[:32], 2, 3, Barrier(1), args.timeout)
+        if not ARTIFACT.is_file():
+            raise RuntimeError("Missing route audit after final probe")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     settings(p)
+    p.add_argument("--record-routes", action="store_true")
     p.add_argument("goldens", type=Path)
     p.add_argument("--lengths", type=int, nargs="+", default=[128])
     p.add_argument("--batches", type=int, nargs="+")
@@ -262,8 +283,10 @@ def main():
         p.error("Prompt and generated tokens must fit the model context")
     ids = torch.load(args.goldens / "tokens.pt", weights_only=True)["input_ids"].tolist()
     stats = Path("steps.jsonl")
+    enable_routing(args)
     with server(flags(args), ready_timeout=args.ready_timeout, stats=stats) as base:
         run(base, args, stats, ids)
+        finish_routing(base, args, ids)
 
 
 if __name__ == "__main__":

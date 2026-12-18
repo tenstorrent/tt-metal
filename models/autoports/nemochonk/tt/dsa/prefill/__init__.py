@@ -112,6 +112,7 @@ def bind(
     half_index=False,
     half_attention=False,
     row_max=False,
+    screen_bands=False,
     multicast_halves=False,
     multicast_tiles=False,
     multicast_after=0,
@@ -393,6 +394,9 @@ def bind(
     if multicast_tiles:
         cache_options.append(("MULTICAST_TILES", "1"))
         cbs.extend([cb(39, 16), cb(40, 16)])
+    if screen_bands:
+        assert screen_rows and not row_max and not cache.TILED_INDEX and block_size % 32 == 0
+        cache_options.append(("SCREEN_BANDS", "1"))
     if row_max:
         assert screen_rows
         cache_options.append(("ROW_MAX", "1"))

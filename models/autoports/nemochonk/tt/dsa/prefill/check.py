@@ -84,6 +84,7 @@ def run(
     half_index,
     half_attention,
     row_max,
+    screen_bands,
     multicast_halves,
     multicast_tiles,
     multicast_after,
@@ -250,6 +251,7 @@ def run(
         half_index=half_index,
         half_attention=half_attention,
         row_max=row_max,
+        screen_bands=screen_bands,
         multicast_halves=multicast_halves,
         multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
@@ -354,6 +356,11 @@ def run(
                     tiles = raw[: (p + 32) // 32]
                     summary = tiles[:, 1, [0, 1, 8, 9]].amax(1)
                     assert torch.equal(summary, tiles[:, 0].amax(1))
+                    if screen_bands:
+                        for parity in range(2):
+                            bound = tiles[:, 0, parity::2].amax(1)
+                            assert torch.equal(tiles[:, 1, parity:16:2], bound[:, None].expand(-1, 8))
+                        print("verified even and odd score maxima", len(tiles))
                     if row_max:
                         assert torch.equal(tiles[:, 1, :16], summary[:, None].expand(-1, 16))
                     print("verified score maxima", len(tiles))
@@ -615,6 +622,7 @@ def check_case(mesh, args, ckpt, path):
                 a.half_index,
                 a.half_attention,
                 a.row_max,
+                a.screen_bands,
                 a.multicast_halves,
                 a.multicast_tiles,
                 a.multicast_after,
@@ -670,6 +678,7 @@ def main():
     parser.add_argument("--half-index", action="store_true")
     parser.add_argument("--half-attention", action="store_true")
     parser.add_argument("--row-max", action="store_true")
+    parser.add_argument("--screen-bands", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)

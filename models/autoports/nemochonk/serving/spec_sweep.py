@@ -12,7 +12,7 @@ from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
 from ..tt.dispatch import ring_option, service_options
 from .check_server import server
 from .launch import SPEC, interleave_options, sampling_options
-from .sweep import flags, run
+from .sweep import enable_routing, finish_routing, flags, run
 
 OUTPUTS = 128
 LIMIT = 1048576
@@ -126,6 +126,7 @@ def main():
     sampling_options(p)
     interleave_options(p)
     service_options(p)
+    p.add_argument("--record-routes", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)
     args = p.parse_args()
@@ -146,6 +147,7 @@ def main():
     output = Path("sweep.jsonl")
     manifest = Path("profile.json")
     manifest.write_text(json.dumps(profile, indent=2) + "\n")
+    enable_routing(args)
     with server(launch, ready_timeout=args.ready_timeout, stats=stats) as base:
         profile["allocator_per_chip"] = memory(Path("output.log"), profile)
         print("Allocator after warmup", profile["allocator_per_chip"], flush=True)
@@ -164,6 +166,7 @@ def main():
             manifest.write_text(json.dumps(profile, indent=2) + "\n")
             if row["preemptions"] or row["recomputed_prompt_tokens"] or row["host_steps"]:
                 raise RuntimeError(f"Unexpected preemption, prompt replay or host fallback at {point}")
+        finish_routing(base, args, ids)
 
 
 if __name__ == "__main__":

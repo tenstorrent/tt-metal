@@ -1141,3 +1141,26 @@ Address and progress checks covered every start position through 1M
 and 48,980 schedules for each of 4, 8 and 16 readers per stream.
 `--fifth-cutoff` requires both global and aligned cutoffs and excludes
 the earlier spacing schedule.
+
+### Use independent bounds for alternating groups of eight keys
+
+Estimate 0.15 h. On the 1M, six-region layer-48 probe 1797590044
+the median processor spent 4.01 µs per input token consuming tiles
+and the slowest spent 22.64 µs, including screening and compaction.
+One passing lane currently forces all 32 scores of that row to be
+examined. Blackhole's SFPLOAD separates even and odd columns. Each
+32-token key page uses column (j % 8) × 4 + floor(j / 8), so one of the
+two existing maxima suffices to reject 16 keys in two runs of eight.
+The remaining score comparisons, list writes and total ordering are
+unchanged. With one surviving score the inner-loop read floor drops
+from 128 to 64 bytes per examined row. No extra DRAM, L1 or SFPU work.
+Aim for 1–4 µs saved at 1M and compare against an unscreened control.
+
+Implementation and host checks took 0.035 h. A host model of the
+four-row SFPLOAD layout, the existing SFPU maximum and both score
+ingestion loops matched scalar ordering over 8,586,667 scores in each
+loop, including 5,063 partially skipped groups and 35,555 completely
+skipped groups. Unscreened and deferred tiles examine both halves.
+In device probes with `--screen-rows --screen-bands --dump-row 31`,
+check every even and odd maximum against the raw score tile before
+checking winners.

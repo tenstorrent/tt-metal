@@ -224,13 +224,16 @@ inline void index(
                 defer_tile<0>(k, lag, get_read_ptr(LOGITS)) ? 0u :
 #endif
                 k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold)
-                                                    : 15u;
+                                                    : 255u;
 #endif
             for (uint32_t r = 0; r < nr && (!SPLIT_INDEX_ROWS || r < 4); ++r) {
 #ifdef SCREEN_ROWS
-                if (!(wanted & (1u << r))) {
+                const auto bands = screened_bands(wanted, r);
+                if (!bands) {
                     continue;
                 }
+#else
+                constexpr auto bands = 17u;
 #endif
                 consume(
                     r,
@@ -244,7 +247,8 @@ inline void index(
                     get_read_ptr(LOGITS),
                     sizes[r],
                     threshold[r],
-                    perf);
+                    perf,
+                    bands);
             }
 #ifdef PROBE_INDEX
             probe(origin, k, dump_row);

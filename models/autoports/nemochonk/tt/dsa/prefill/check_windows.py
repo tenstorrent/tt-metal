@@ -78,6 +78,7 @@ def check(mesh, ckpt, args):
             pair.stage.half_index = False
             pair.stage.half_attention = False
             pair.stage.row_max = False
+            pair.stage.screen_bands = False
             pair.stage.multicast_halves = False
             pair.stage.multicast_tiles = False
             pair.stage.multicast_after = 0

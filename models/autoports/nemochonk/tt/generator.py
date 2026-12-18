@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """vLLM scheduler state, prefix continuations and persistent TP4 decode bindings."""
 
+import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Callable
@@ -120,6 +121,7 @@ class Generator:
         self.prefill_ready = False
         self.first_token = None
         self.bindings = {}
+        self.route_observer = None
 
     def allocate_kv_cache(self, pages, block_size):
         if self.cache is not None or block_size != 32 or pages <= 1:
@@ -174,6 +176,10 @@ class Generator:
             raise ValueError("Page table does not cover the configured context")
         if not self.prefill_ready or self.resident is not None or any(self.ends):
             raise RuntimeError("Decode warmup must follow prefill warmup before requests")
+        if not capture and os.environ.get("NEMO_ROUTE_AUDIT") == "1":
+            from .route_observer import RouteObserver
+
+            self.route_observer = RouteObserver(self.runtime, self.model)
         physical = sorted({1 << (n - 1).bit_length() for n in buckets})
         if capture and set(self.bindings) != set(physical):
             raise RuntimeError("Capture requires eager warmup for every bucket")
@@ -193,6 +199,8 @@ class Generator:
                     binding.sample()
                 self.model.reset(cache)
             self.runtime.sync()
+            if capture and self.route_observer is not None:
+                self.route_observer.reset()
             if not capture and hasattr(self.model, "capture_prefill"):
                 self.model.capture_prefill()
         except BaseException:
@@ -226,6 +234,8 @@ class Generator:
     ):
         self._check(kv_cache)
         count = len(chunks)
+        if self.route_observer is not None:
+            self.route_observer.checkpoint()
         device = sampling is not None
         if device and (self.first_token is None or sampling.min_p is None or len(sampling.min_p) != count):
             raise ValueError("Device prefill needs per-row min_p and initialized first-token buffers")

@@ -472,7 +472,18 @@ inline uint32_t screen(uint32_t input, const uint32_t* threshold) {
 #pragma GCC unroll 4
     for (uint32_t j = 0; j < 4; ++j) {
         auto p = words(input) + (PITCH + First + j) * 16;
-#ifdef ROW_MAX
+#ifdef SCREEN_BANDS
+        // SFPLOAD takes even and odd columns of each face separately.
+        // The reduction includes the other face, so either bound covers
+        // sixteen scores, in two chronological runs of eight.
+        static_assert(PACKED_KEYS);
+        const auto even = p[0], odd = p[1];
+        const auto lo = threshold[j];
+        const int32_t floor = lo ^ 0x80000000u;
+        const auto any = floor < 0 ? uint32_t(ordered(even) > lo) | (uint32_t(ordered(odd) > lo) << 4)
+                                   : uint32_t(static_cast<int32_t>(even) > floor) |
+                                         (uint32_t(static_cast<int32_t>(odd) > floor) << 4);
+#elif defined(ROW_MAX)
         const int32_t floor = threshold[j] ^ 0x80000000u;
         const auto any = uint32_t(floor < 0) | uint32_t(static_cast<int32_t>(p[0]) > floor);
 #else
@@ -492,6 +503,13 @@ inline uint32_t screen(uint32_t input, const uint32_t* threshold) {
     }
     return rows;
 }
+constexpr uint32_t screened_bands(uint32_t mask, uint32_t row) {
+#ifdef SCREEN_BANDS
+    return (mask >> row) & 17u;
+#else
+    return (mask >> row) & 1u;
+#endif
+}
 #endif
 inline void consume(
     uint32_t r,
@@ -505,7 +523,8 @@ inline void consume(
     uint32_t input,
     uint32_t& used,
     uint32_t& threshold,
-    Counters& perf) {
+    Counters& perf,
+    [[maybe_unused]] uint32_t bands = 17u) {
     const auto scores = words(input);
     constexpr uint32_t capacity = (CHUNK + TOP) / 2;
     static_assert(capacity > TOP && capacity % 32 == 0);
@@ -555,6 +574,11 @@ inline void consume(
     if (PACKED_KEYS && n == 32) {
         auto scan = [&](bool positive) {
             for (uint32_t row = 0; row < 4; ++row) {
+#ifdef SCREEN_BANDS
+                if (!(bands & ((row & 1) ? 16u : 1u))) {
+                    continue;
+                }
+#endif
 #ifdef PRELOAD_SCORES
 #pragma GCC unroll 2
                 for (uint32_t face = 0; face < 2; ++face) {
