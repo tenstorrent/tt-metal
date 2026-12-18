@@ -8103,6 +8103,61 @@ operand L1 interleaved, or batch-sharded one head per core as tt-metal's reuse c
 - Interleaved: 28 of 32 cells below tt (Q K^T 0.27-0.95); P V with V interleaved at 32 heads and S >= 1024 is 1.06-1.14
   (PV-1, §4).
 
+#### L1SAT: the L1-to-L1 streams' saturation derived, column-major placement, PV-1 (2026-12-17/18)
+
+Branch tcheda/automatmul-l1sat. Scratchpad l1sat/ (tools/wh.py, sim/whs.cpp, data/).
+
+**What L1_SAT was (NWT-3a closed).** The batched L1 program's die-wide stream rate (590 B/cycle per NoC, fitted to one
+B384 point) is the busiest channels' wormhole occupancy. Wormhole switching holds a channel until a packet's tail has
+passed, so a packet that waits for the next channel of its route holds this one meanwhile: channel i is busy F + W(i+1)
+per packet (the channel-holding recursion of wormhole networks to first order), W the M/D/1 residual of the next
+channel's packets, rho / (1 - rho) x their mean flits / 2, rho = its flits / T; the ejection port is a route's last
+channel. The program is no shorter than its busiest channel's occupancy, T = max_l occ_l(T), the fixed point from the
+plain link load up (`l1_wormhole`, cost2d.cpp; flows from `l1_link_flits`, every weight / activation / output page on
+its route, now on noc::PHYS_TENSIX_COLS: the old loop took column 8, which holds no Tensix). It replaces the
+`L1_SAT_B_CLK` term (removed); computed per link pattern, lazily, only while a candidate can still win.
+
+Checks (sustained us, QB2 1.35 GHz):
+- B384 TT2 core-count scan (286127; the 390-600 B/cycle of NWT-3a): priced 66.5 / 58.0 / 52.1 / 47.5 vs measured
+  59.9 / 47.6 / 41.4 / 38.9 at 32 / 48 / 64 / 96 cores (0.79-0.90). The plain busiest link is 1.2-2.7x short of every
+  span; L1_SAT matched one point.
+- 12 link-bound attention probes (289046 / 289292 / 290512), tt-metal's own reuse program included (modelled as it
+  places and routes: split_work_to_cores row_wise false = column-major cores, in0 on NoC0, in1 reads and the output on
+  NoC1): measured / bound 0.79-1.10.
+- An offline flit-level wormhole simulation with the same channels (scratchpad l1sat/sim/whs.cpp, analysis only, 16
+  flits of VC buffer per router input) reproduces the automatmul probes within 0.91-1.13 and the slower large blocks.
+
+**L1SAT-1 (open, §4).** The bound is blind to how many bytes a core has in flight: TT2 issues a block's ibw x pcn
+reads together, and blocks above ~16 weight tiles per core measured 1.1-2.0x slower than the same streams in smaller
+blocks (P V d 128 pcn 2 64 cores ibw 2 / 4 / 8: 38.6 / 43.3 / 62.5 us, 289046; Q K^T 32 heads S 4096 d 128 pcn 16 ibw
+4: 80.4 us vs pcn 8 ibw 1: 40.1, 291402). Until it is priced, TT2 / SPLIT candidates with pcn ibw > 16 are not searched
+(a search limit, as pcn / ibw <= 16).
+
+**Placement: BL1_COL (32), tt-metal's column-major cores.** The batched program put core i row-major, so 32 readers
+filled three grid rows and every response to them shared those rows' NoC1 links (or the readers' column on NoC0).
+tt-metal's reuse program places its cores column-major, a large part of why it beat PV-1. BL1_COL puts core i at
+(i / gy, i mod gy) (mm2d_program.cpp; kernels unchanged, a few rectangles: one dispatch core range per column) and is
+priced by its routes, for every TT2 / SPLIT variant except SPLIT with the in0 RISC on NoC0: on column-major cores NoC0
+brings both RISCs' responses down the readers' column, measured 1.4-1.5x the other column-major variants (291402), which
+the bound does not separate (also ranked last in the tie rule).
+- BL1_STRIDE (64; cores strided over the rows) is a probe only: each scattered core is its own dispatch core range,
+  ~0.82 us of launch per range whatever the data (Galaxy 290512: 16 / 32 ranges 13.4 / 26.4 us sustained), unpriced.
+- A batch-sharded weight is read in place only (INPLACE) wherever that runs: reading it from its shard cores over the
+  NoC measured 1.4-4.5x tt (PV round 1) by a mechanism the bound does not price.
+
+**Device.**
+- QB2 291402 (qb2-120-p03t06 die 0, tree e569b840b9a): `test_automatmul_io.py` 616 passed, 1 skipped; races (100k
+  producer calls, both consumer NoCs, planted check 1): PV's 7 cases + Q K^T forced column-major (BL1 55 / 39 / 51),
+  0 mismatches. The 64-cell sweep, default vs tt-metal's best reuse: every cell <= tt, worst 0.981; PV-1: P V 32 heads
+  V interleaved S 1024 d 64 8.155 / 8.579 (0.951), S 4096 d 64 25.44 / 26.29 (0.968), S 1024 d 128 11.68 / 14.73
+  (0.793), S 4096 d 128 37.69 / 49.57 (0.761). GDN B4 5.032 vs 6.385 (5.03 before), B384 27.44 vs 40.67 (27.64
+  before), bf16 16.41 vs 20.34, in DRAM 95.70 (unchanged).
+- Galaxy 291034 (bh-glx-110-a09u14 die 0, tree e569b840b9a): `-k batched` 19 passed, races as QB2 0 mismatches; the
+  sweep <= tt except P V 32 heads d 64 V interleaved S 1024 9.30 / 8.62 and S 4096 27.58 / 27.18 (12 x 10 grid: the
+  default took a tied variant; BL1_COL ibw 4 forced: S 1024 8.25), and Q K^T 32 heads S 4096 (tt rejects) slower than
+  before (TT2 blocks of 64 tiles: L1SAT-1, now not searched).
+- FINAL_ROUND_PLACEHOLDER
+
 #### K % 32 != 0 (coordinator's item 4)
 
 tt-metal compares K in whole tiles of the padded shapes (MDO `validate_matmul_matrix_dimensions`) and computes over the
@@ -9921,7 +9976,7 @@ is neither a hardware limit (tt-metal beats it) nor a counted code cost (the loo
 open (§4 NWT-3b).
 
 **Status of the items handed to FIT (2026-12-17).**
-- L1_SAT 590 B/cycle (cost2d.cpp, NWT-3a): F. PV owns it (coordinator, 2026-12-17); classified here only.
+- L1_SAT 590 B/cycle (cost2d.cpp, NWT-3a): removed by L1SAT (§2.43 L1SAT): derived as the wormhole occupancy.
 - DBK-1's tail (cost1d.cpp `il_tail_frac`, §2.33 round 19): F. Still priced on the stock reader's trb (1D_ILNOC1=0, tile
   reads) and on every [K, N] il candidate (default path: ILCF2's tail at the busiest door's median reader). BLK-1b's
   il_starve replaced it on TRB8 trb only.
@@ -10003,7 +10058,7 @@ open (§4 NWT-3b).
 | unpack 16 / 17, +9 for sw = 1 | | H | p5 one-core probe | |
 | C_TR_TILE, C_TR_BLK | 59, 120 | K / A | MEAS_cp (C_TR_BLK not isolated) | weak (PRV sensitivity) |
 | act / SFPU cycles (amm_hw.cpp) | per op | K (stamped; form H counted) + F (the (a, b) least squares over r) | act_probe 220411 / 220456 / 232591 | the per-row form is counted (instructions per row), the affine fit over r is F |
-| L1_SAT_B_CLK | 590 B/clk | F | 286127 one point | PV owns (NWT-3a) |
+| L1_SAT_B_CLK | removed | - | L1SAT: `l1_wormhole` (derived) | §2.43 L1SAT |
 | RD1_L1_B_CLK | 10 B/clk | F | 286023 / 286127 zones, cause open | NWT-3b |
 | SP_SCAN, NS, IN0_WARM | | M | numerics | |
 | IN0_PFCAP / IN0_PFMIN, L1_CB_BUDGET*, MT_MIN / MT_MAX, BANDS_MAX_M, TIE | | M | kernel settings and budgets | |
@@ -12173,20 +12228,14 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NWT-1 (2026-12-16, §2.43): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
   (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
   waits for the pricing owner (PRV).
-- **NWT-3a (2026-12-16, §2.43 NWT-3; PV 2026-12-17): the L1-to-L1 stream's saturation.** B384's L1 streams run at ~50 %
-  of the exact max-link-load bound and slower with more bytes in flight per core. PV replaced the single fitted point
-  (590 B/cycle at 96 cores) by the measured core-count scan (286127: 390 / 490 / 564 / 600 at 32 / 48 / 64 / 96 cores),
-  still measured, not derived. Also open: a block twice as large is 1.3-2.6x slower on the 32-head V-interleaved streams
-  (289046), which the link bound does not price. A derived congestion model (wormhole holds, credit stalls: noc.hpp
-  NOC_LOW) would replace both.
-- **PV-1 (2026-12-17, §2.43 PV): P V with V L1 interleaved at 32 heads and S >= 1024 is 1.06-1.14x tt-metal's reuse
-  program** (QB2 289369; the class was native before PV and was not measured; Galaxy S 1024 d 128 1.13, 289049). The
-  stream is 8-32 MB of V from every L1 bank to 32-64 cores; the price binds at L1_SAT, so the variants tie and the pick
-  rests on the tie rule. d 128 has measured configurations below tt (pcn 2 on 64 cores, SPLIT with the in0 RISC on
-  NoC0: S 1024 11.67 vs 14.72, S 4096 38.57 vs 49.33) that the single-point L1_SAT does not separate from the picked
-  pcn 4 on 32 cores; d 64 has none clearly below (S 1024 8.54 vs 8.60, S 4096 26.53 vs 26.30, 289046 / 289292 grids).
-  Needs NWT-3a's derived saturation (core count, bytes in flight per core). Until then these calls run slower than
-  tt-metal: the decision to refuse them, route them to ttnn.matmul, or accept the margin is the coordinator's.
+- **NWT-3a: closed by L1SAT (§2.43 L1SAT, 2026-12-18).** L1_SAT was the busiest channels' wormhole occupancy
+  (`l1_wormhole`); L1_SAT_B_CLK is removed. Its in-flight part stays open as L1SAT-1.
+- **L1SAT-1 (2026-12-18, §2.43 L1SAT): bytes in flight per core.** TT2 blocks above ~16 weight tiles per core run
+  1.1-2.0x slower than the same streams in smaller blocks; the wormhole bound is blind to it (an occupancy, not a
+  burst). Searched out (pcn ibw <= 16 for TT2 / SPLIT) until priced; the offline flit-level simulation
+  (scratchpad l1sat/sim/whs.cpp) reproduces the trend and is the place to derive it. Also: SPLIT with the in0 RISC on
+  NoC0 on column-major cores (1.4-1.5x) is not separated by the bound and is not a candidate.
+- **PV-1: closed on QB2 by L1SAT (§2.43 L1SAT, 291402: 0.951 / 0.968 / 0.793 / 0.761 of tt).** GALAXY_PV1_PLACEHOLDER
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the
