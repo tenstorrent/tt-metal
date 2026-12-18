@@ -74,7 +74,8 @@ def check16(cell, y, ref, w=None, floor=0.999, tt_out=None, modes=("1D", "2D")):
     if w is not None:
         li = amm.last_info(w) or {}
         assert li.get("mode") in modes, f"{cell}: mode {li.get('mode')}"
-        assert not li.get("io"), f"{cell}: a conversion ran: {li.get('io')}"
+        conv = [e for e in (li.get("io") or []) if "(view)" not in e]  # (a batch fold is a view, not a conversion)
+        assert not conv, f"{cell}: a conversion ran: {conv}"
     return p
 
 
@@ -140,9 +141,14 @@ def test_w16_placements(device, place):
 @pytest.mark.parametrize("idt", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32])
 @pytest.mark.parametrize("odt", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b])
 def test_w16_io_dtypes(device, idt, odt):
-    """activation dtypes unpacked as given, every output dtype packed natively in [32, 16] tiles"""
+    """activation dtypes unpacked as given; bf16 / fp32 outputs packed natively in [32, 16] tiles; block-float outputs
+    in [32, 16] tiles refused (exabox 292041: wrong data, DESIGN.md 2.65)"""
     w, wq = w16(device, 1024, 1024, "bf16")
     a, aq = act_in(device, (1, 1, 96, 1024), dt=idt)
+    if odt in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        with pytest.raises(ValueError):
+            amm.matmul(a, w, dtype=odt)
+        return
     y = amm.matmul(a, w, dtype=odt)
     assert y.dtype == odt
     floor = 0.99 if odt == ttnn.bfloat4_b else 0.999
@@ -153,13 +159,13 @@ def test_w16_io_dtypes(device, idt, odt):
 @pytest.mark.parametrize("approx", [True, False])
 def test_w16_activation(device, act, approx):
     """the fused epilogue on [32, 16] output tiles (Dst faces 0-1): the packer's ReLU, the bf16-grade forms on 16 rows
-    of faces 0-1 (act_half), tt-metal's own whole-tile forms (math_approx_mode=False, selu); vs ttnn.linear"""
+    of faces 0-1 (act_half), tt-metal's own whole-tile forms (math_approx_mode=False, selu); vs torch. (ttnn.linear
+    refuses these calls: its activation runs as a trailing unary_chain, which takes 32x32 tiles only, exabox 292041.)"""
     w, wq = w16(device, 1024, 2048, "bf16")
     a, aq = act_in(device, (1, 1, 128, 1024))
     k = ckc(device, approx=approx)
     y = amm.linear(a, w, activation=act, compute_kernel_config=k)
-    yt = ttnn.linear(a, w, activation=act, compute_kernel_config=k)
-    check16(f"act_{act}_{approx}", y, ACT[act](aq @ wq), w, 0.999, yt)
+    check16(f"act_{act}_{approx}", y, ACT[act](aq @ wq), w, 0.999)
 
 
 def test_w16_output_tensor_in_place(device):

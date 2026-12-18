@@ -269,6 +269,12 @@ Tensor io_impl(
     // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
     if (layout->tw != 32) {
         const auto t = a_in.tensor_spec().tile();
+        // a block-float output in [32, 16] tiles (544 / 288 B pages, not DRAM-aligned in the output CB) came out wrong
+        // on device (exabox 292041: PCC 0 / nan, bf8 and bf4): refused until the writers step by an aligned page
+        if (out_dt == DataType::BFLOAT8_B || out_dt == DataType::BFLOAT4_B) {
+            refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported (DESIGN 2.65); use "
+                   "bfloat16 / float32");
+        }
         const MemoryConfig wmc =
             output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
         if (bias.has_value()) {

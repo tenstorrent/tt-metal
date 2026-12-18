@@ -12908,8 +12908,22 @@ weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts
   (add_tiles_bcast_rows) runs on 2-face tiles; bias_tb and the scratch priced at [32, 16] bytes; (c) an
   activation in 16x32 / 8x32 tiles (the 1D / 2D programs read 32-row tiles; no retile: ttnn's untilize of tiny tiles
   is wrong on BH); (d) an L1-sharded input or output (the L1S / GATHER programs are 32x32; no reshard);
-  (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH). What tt-metal does on each: see the
-  probe below.
+  (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH); (f) a bfloat8_b / bfloat4_b output: in
+  [32, 16] tiles it came out wrong on device (exabox 292041 Galaxy: PCC nan / 0.00 for bf8 / bf4 outputs; bf16 / fp32
+  outputs correct). A [32, 16] block-float page is 544 / 288 B, not DRAM-aligned: the output CB packs pages at that
+  stride and the writers' DRAM writes from a source that is not 64 B-congruent with the page; refused until the output
+  CB and writers step by an aligned page (§4 NAT8-2). What tt-metal does on each: see the probe below.
+- **Device, first run (exabox 292041 Galaxy, tree 98c253d29a4; test_automatmul_nat8.py, plain and under the fabric
+  bit on a 1 x 2 submesh, identical):** 54 passed: every weight dtype (bf16 / bf8 / bf4 / fp32) at M 32-512, K
+  256-2048, N 16-2048 incl. N % 32 == 16, each within 1e-4 PCC of ttnn.matmul on the same tensors; LoFi / HiFi2 /
+  HiFi4; the spill (K 4096 / 8192, fp32 and bf16 Dst) vs ttnn.matmul; DRAM interleaved / DRAM WIDTH_SHARDED / L1
+  interleaved / L1 WIDTH_SHARDED weights; bf16 / bf8 / fp32 activations with bf16 / fp32 outputs; output_tensor in
+  place, output_tile; the prepared-weight comparison; forced 1D and 2D at M 32 / 256 / 1024; planning; the fused
+  32x16 bias (1D / 2D, with silu, bf16 / fp32 bias); the refusals. 15 failed: the bf8 / bf4 outputs (refused since,
+  (f) above), the activation cells, where ttnn.linear (the reference) raised: tt-metal runs linear's activation as a
+  trailing unary_chain, which takes 32x32 tiles only ("Unary supports only 32x32 tiles, but the input tensor has a
+  32x16 tile"), so tt-metal refuses every fused activation with a 32x16 weight (automatmul fuses them: beyond tt),
+  and a test check that counted the batch fold's view as a conversion (test fixed).
 - **Epilogue on [32, 16] tiles (the 4-face question).** The in1 32x16 MOP writes the output tile's two faces to Dst
   rows 0-31 of the tile's slot (DEST rows 0-15 for in0 rows 0-15, 16-31 for 16-31: ADDR_MOD_1/2/4 of the MOP), the
   region of faces 0-1 of a 32x32 slot. act_half's 16-row form (AMM_ACT_HALF, AMM_ACT_ROWS 16: VectorMode::R, the
@@ -15187,6 +15201,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.65).** Native in the 1D / 2D programs (output in [32, 16] tiles).
   Left: the configurations §2.65 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
   batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+- **NAT8-2: block-float outputs in [32, 16] tiles (refused, §2.65 (f)).** The output CB's pages and the writers'
+  offsets would step by the DRAM-aligned page (576 / 320 B), as tt-metal's in1 CB does for its 32x16 weight pages.
 - **NAT8-1: the pack, reload and c_blk of [32, 16] tiles are priced at their 32x32 values (bounds, §2.65).** A
   one-core stamp of the pack section and the partials reload with 2-face tiles (act_probe / CMO's AMM_SKIP_MM probe)
   would replace them; they bind only at small K blocks (pack-bound subblocks) and in the last block's reload.
