@@ -27,6 +27,7 @@ class _Output:
     data: object
     count: int
     tokens: bool
+    samples: tuple = ()
 
 
 def _vector(values, fill=0):
@@ -189,7 +190,7 @@ class Generator:
         for i, (chunk, start, end, lane, sample) in enumerate(zip(chunks, starts, ends, lanes, final)):
             # A partial last KV page cannot be shared. Save at the last
             # complete block, then evaluate the suffix exactly once.
-            boundary = end // 32 * 32
+            boundary = self.prefix.boundary(end, sample) if self.prefix is not None else 0
             if self.prefix is not None and start < boundary < end:
                 self.model.prefill(kv_cache, [chunk[: boundary - start]], [start], table[i : i + 1], [lane], [False])
                 self.prefix.save(lane, history[i, :boundary])
@@ -202,6 +203,8 @@ class Generator:
             if starts[i] == 0:
                 self.policy[lane] = 0
             if sample:
+                if self.prefix is not None and self.prefix.generated:
+                    self.prefix.begin(lane, history[i, :end])
                 if output is None:
                     raise RuntimeError("A final prefill row requires last-token logits")
                 # Earlier copies overlap later prompts on CQ0. The final read
@@ -301,18 +304,36 @@ class Generator:
                 binding.sample()
         self.lanes = lanes
         self.resident = count if device else None
+        samples = ()
+        if self.prefix is not None and self.prefix.generated:
+            current = tokens.flatten().tolist() if reload_inputs else None
+            records = []
+            for row, lane in enumerate(lanes[:count]):
+                if lane in self.active:
+                    token = current[row] if reload_inputs else None
+                    cell = self.prefix.consume(lane, self.ends[lane], token, device)
+                    if cell is not None:
+                        records.append((row, cell))
+            samples = tuple(records)
         for lane in self.active:
             self.ends[lane] += 1
-        return _Output(self.token_view if device else binding.logits, count, device)
+        return _Output(self.token_view if device else binding.logits, count, device, samples)
 
     def read_decode_output(self, output, async_read):
         data, events = self.runtime.read(output.data, tokens=output.tokens, asynchronous=async_read)
-        return _Output(data, output.count, output.tokens), events
+        return _Output(data, output.count, output.tokens, output.samples), events
 
     def process_decode_output_host(self, handles, is_tokens):
         if handles.tokens != is_tokens:
             raise ValueError("Output kind does not match the decode submission")
-        return self.runtime.to_host(handles.data, tokens=is_tokens, count=handles.count)
+        result = self.runtime.to_host(handles.data, tokens=is_tokens, count=handles.count)
+        if handles.samples:
+            # The normal token readback is sufficient. Never access cache
+            # ownership or live lane identity from the completion thread.
+            ids = result.flatten().tolist()
+            for row, cell in handles.samples:
+                cell[0] = ids[row]
+        return result
 
     def release_request(self, slot):
         lane = self.lanes[slot]

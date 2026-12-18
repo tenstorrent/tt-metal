@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import dump
-from ..tt.cache_size import CacheSize
+from ..tt.cache_size import CacheSize, feature_flags, prefix_features
 from .analyze import lines
 from .check_prefix import reset
 from .check_server import server
@@ -149,22 +149,41 @@ def probe(base, args, source, turns, path=Path("long.json")):
         # Include the actual preceding model output. Each continuation has
         # the same input on the cold and warm calls, including tool context.
         extension = prime + first["tokens"] + source[-43:]
-        restored = overlap(prime, extension)
+        consumed = prime + first["tokens"][:-1] if getattr(args, "prefix_generated", False) else prime
+        restored = overlap(consumed, extension)
         record("extension", send(extension, args.session_output), cached=restored)
         reset(base)
         record("extension_cold", send(extension, args.session_output), other="extension", cached=0)
     if turns:
         reset(base)
         previous = []
+        generated = []
         for i, turn in enumerate(turns):
             prompt = turn["prompt"]
             # Never reconstruct a prompt from chat text or greedy replay.
             # Teacher forcing of each generated token is in serving.accuracy.
-            expected = overlap(previous, prompt)
+            anchor = (len(previous) - int(getattr(args, "prefix_tail", False) and len(previous) >= 32768)) // 32 * 32
+            expected = anchor if overlap(previous, prompt) >= anchor else None
+            if generated:
+                consumed = previous + generated[:-1]
+                gen_end = len(consumed) // 32 * 32
+                if gen_end > len(previous) // 32 * 32 and overlap(consumed, prompt) >= gen_end:
+                    expected = gen_end
             row = send(prompt, min(len(turn["output"]), args.session_output))
             row.update(original_id=turn["id"], teacher_sha256=digest(turn["output"]))
-            record(f"turn_{i}", row, cached=expected if expected == len(previous) // 32 * 32 else None)
+            record(f"turn_{i}", row, cached=expected)
             previous = prompt
+            generated = row["tokens"] if getattr(args, "prefix_generated", False) else []
+        if getattr(args, "prefix_generated", False):
+            # Independently exercise a real generated continuation. The
+            # recorded trajectory above always uses original prompt IDs.
+            extension = previous + generated
+            target = (len(extension) - 1) // 32 * 32
+            if target <= len(previous):
+                raise ValueError("Use a final replay output long enough to close a generated page")
+            record("generated", send(extension, min(args.session_output, 8)), cached=target)
+            reset(base)
+            record("generated_cold", send(extension, min(args.session_output, 8)), other="generated", cached=0)
         for i, turn in enumerate(turns):
             reset(base)
             row = send(turn["prompt"], min(len(turn["output"]), args.session_output))
@@ -183,6 +202,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     settings(p, users=10, context=65536)
     options(p)
+    prefix_features(p)
     p.add_argument("goldens", type=Path, nargs="?", help="Long reference directory with tokens.pt")
     p.add_argument("--compare", type=Path, help="Accepted long.json or its job directory")
     p.add_argument("--replay-only", action="store_true")
@@ -211,7 +231,9 @@ def main():
     if source:
         schedule(source, a.users, a.long_prompt, a.long_output)
     path = Path("steps.jsonl")
-    with server([*flags(a), "--prefix-slots", "16"], ready_timeout=a.ready_timeout, stats=path) as base:
+    with server(
+        [*flags(a), *feature_flags(a), "--prefix-slots", "16"], ready_timeout=a.ready_timeout, stats=path
+    ) as base:
         cached = probe(base, a, source, turns)
     summary = step_counts(path)
     peak = max((r.get("active", 0) for r in lines(path)), default=0)

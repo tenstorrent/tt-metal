@@ -13,6 +13,17 @@ void kernel_main() {
     constexpr uint32_t groups = get_compile_time_arg_val(7), proj_width = get_compile_time_arg_val(8);
     constexpr auto args = TensorAccessorArgs<9>();
     const uint32_t index = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
+#ifdef NEMO_HELPER_DOWN
+    constexpr uint32_t input = 15;
+    static_assert(first == 1 && stop == 2 && down == 3 && k_down == 12);
+    cb_reserve_back(19, 36);
+    auto w = get_noc_addr_from_bank_id<true>(get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(2));
+    noc_async_read(w + get_arg_val<uint32_t>(4), get_write_ptr(19), 36 * 2048);
+    noc_async_read_barrier();
+    cb_push_back(19, 36);
+#else
+    constexpr uint32_t input = 3;
+#endif
     uint32_t sync = 6;
 #ifdef NEMO_L1_X
     const uint32_t helpers = get_arg_val<uint32_t>(6);
@@ -70,18 +81,18 @@ void kernel_main() {
             } else
 #elif defined(NEMO_L1_GATE)
             if (pass) {
-                cb_reserve_back(3, m * k_down);
+                cb_reserve_back(input, m * k_down);
                 for (uint32_t i = 0; i < m && start + i * 32 < rows; ++i) {
                     for (uint32_t j = 0; j < 6; ++j) {
                         uint32_t h = (j + index) % 6;
                         uint32_t xy = get_arg_val<uint32_t>(scan_xy + h);
                         uint32_t off = get_write_ptr(52) + (start / 32 + i) * 4096;
                         auto addr = get_noc_addr(xy >> 16, xy & 65535, off);
-                        noc_async_read(addr, get_write_ptr(3) + (i * 6 + h) * 4096, 4096);
+                        noc_async_read(addr, get_write_ptr(input) + (i * 6 + h) * 4096, 4096);
                     }
                 }
                 noc_async_read_barrier();
-                cb_push_back(3, m * k_down);
+                cb_push_back(input, m * k_down);
             } else
 #endif
 #ifdef NEMO_GDP_K_BLOCK
@@ -213,5 +224,9 @@ void kernel_main() {
         stamps.mark(event + 5);
         sync += 4 + get_arg_val<uint32_t>(sync + 3);
     }
+#ifdef NEMO_HELPER_DOWN
+    stamps.write(args, index + 96);
+#else
     stamps.write(args, index);
+#endif
 }

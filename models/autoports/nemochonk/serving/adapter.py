@@ -92,9 +92,19 @@ class NemoChonkForCausalLM:
             from ..tt.prefix.state import StateStore
 
             store = StateStore(self.generator.runtime.mesh, self.cache, self.prefix_slots)
-            self.generator.prefix = PrefixCache(store)
+            self.generator.prefix = PrefixCache(
+                store, tail=os.getenv("NEMO_PREFIX_TAIL") == "1", generated=os.getenv("NEMO_PREFIX_GENERATED") == "1"
+            )
             vllm_tt_plugin.prefix_hit_clip = self.generator.prefix.clip
-            print("Enabled GDP prefix snapshots", self.prefix_slots, flush=True)
+            print(
+                "Enabled GDP prefix snapshots",
+                self.prefix_slots,
+                "tail",
+                self.generator.prefix.tail,
+                "generated",
+                self.generator.prefix.generated,
+                flush=True,
+            )
         return self.cache
 
     def _check(self, cache):
@@ -200,6 +210,13 @@ class NemoChonkForCausalLM:
             positions = [self.generator.ends[i] - 1 for i in self.generator.active]
             if positions:
                 detail = dict(active=len(positions), context_min=min(positions), context_max=max(positions))
+        prefix = getattr(self.generator, "prefix", None)
+        if prefix and prefix.generated:
+            detail.update(
+                generated_snapshots=prefix.generated_saved,
+                dropped_snapshots=prefix.deferred_dropped,
+                snapshot_pressure=prefix.skipped,
+            )
         self._record(
             start,
             step="decode",

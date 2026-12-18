@@ -71,6 +71,7 @@ def stage(
     profile=None,
     panels=False,
     local_gate=None,
+    down_workers=None,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -94,7 +95,7 @@ def stage(
     preparers = slots[6 : 6 + 6 * groups]
     if sync is not None:
         sync.link("up", workers, "prepare", preparers, 0, panels)
-        sync.link("scan", scans, "down", workers, 1, panels)
+        sync.link("scan", scans, "down", down_workers or workers, 1, panels)
     pg = core_set(preparers)
     sg = core_set(scans)
     combined = core_set(scans + preparers)

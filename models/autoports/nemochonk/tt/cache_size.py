@@ -44,3 +44,25 @@ class CacheSize:
             raise ValueError("Use between 0 and 32 snapshots")
         if slots and (chunk < BLOCK or not self.prefix_allowed):
             raise ValueError("Prefix snapshots require chunks of at least 32 and a KV pool up to 5 GiB per chip")
+
+
+def prefix_boundary(end, final, tail):
+    """One prompt checkpoint per lane. vLLM recomputes at least one prompt token."""
+    if tail and final and end >= 32768:
+        end -= 1
+    return end // BLOCK * BLOCK
+
+
+def prefix_features(parser):
+    parser.add_argument(
+        "--prefix-tail", action="store_true", help="Retain an earlier page on aligned prompts of 32K or more"
+    )
+    parser.add_argument(
+        "--prefix-generated", action="store_true", help="Snapshot complete generated pages from ordinary readbacks"
+    )
+
+
+def feature_flags(args):
+    return [
+        flag for flag in ("--prefix-tail", "--prefix-generated") if getattr(args, flag[2:].replace("-", "_"), False)
+    ]

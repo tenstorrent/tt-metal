@@ -51,3 +51,15 @@ class TestTeacherSession(unittest.TestCase):
         self.assertEqual(row["first_top1_mismatch"], 14)
         self.assertEqual(row["exact_rows"], 0)
         self.assertFalse(row["terminal_exact"])
+
+    def test_generated_teacher(self):
+        model, cache, backend = setup(capacity=4)
+        cache.generated = True
+        prompt = list(range(60))
+        answer = [3, 4, 9, 18, 7]
+        turns = [dict(prompt=prompt, output=answer), dict(prompt=prompt + answer + [30], output=[15, 16])]
+        with TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            report = session(model, trajectory(turns, 5), 32, output=Path(folder))
+        self.assertEqual(cache.reused, 64)
+        self.assertTrue(report["agent_0001"]["cold"]["terminal_exact"])
+        self.assertEqual(report["agent_0001"]["cold"]["exact_rows"], 2)

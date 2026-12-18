@@ -139,6 +139,7 @@ class ProjectionPair:
         helpers=None,
         local_gate=None,
         row_offset=0,
+        helper_outputs=None,
     ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
@@ -147,9 +148,14 @@ class ProjectionPair:
         chunk = 6 if tiled is not None else math.gcd(96, k)
         tagged = bool(self.mode & 16) and not self.dsa and tiled is None
         tiles = 96 * pair.cols + down * k
-        grid = self.layout.cores
+        grid = core_set(helper_outputs) if helper_outputs else self.layout.cores
         blocked = bool(self.mode & 512) and local_gate and rows > 64 and "entry" in sync.peers
-        if blocked:
+        if helper_outputs:
+            assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
+            # The reader and compute kernel already serve the normalization
+            # and TP reduction. Use the helper's spare writer for down I/O.
+            cbs = [cb(grid, [i], n, BF16) for i, n in [(15, 24), (17, 6), (19, 36)]]
+        elif blocked:
             assert pair.cols == 5 and down == 3 and k == 12
             wt_type = ttnn.bfloat8_b if pair.bfp8 else BF16
             cbs = [
@@ -181,12 +187,14 @@ class ProjectionPair:
             ]
         if self.profile is not None:
             assert not self.dsa and len(self.workers) <= 48
-            cbs.append(cb(grid, [51], 1, BF16))
+            cbs.append(cb(grid, [55 if helper_outputs else 51], 1, BF16))
         rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         helper_xy = coords(self.mesh, helpers) if helpers else []
         gate_xy = coords(self.mesh, local_gate) if local_gate else []
         for c, b, r, vc in self.layout.assignments:
             index = b * pair.readers + r
+            if helper_outputs:
+                c = helper_outputs[index]
             src = x if tiled is None else tiled
             if self.dsa:
                 lower, upper = self.stage.normalized_cols
@@ -222,6 +230,16 @@ class ProjectionPair:
                 partial.buffer_address(),
                 *deps,
             ]
+            if helper_outputs:
+                wt[c.x][c.y] = [
+                    index,
+                    rows,
+                    pair.projection_weights[int(pair.bfp8)].buffer_address(),
+                    b,
+                    output,
+                    partial.buffer_address(),
+                    *deps,
+                ]
             ct[c.x][c.y] = [rows, high]
         args = [m, k, pair.cols, down, first, stop, chunk, self.pages, self.stage.in_width]
 
@@ -246,6 +264,7 @@ class ProjectionPair:
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if blocked else [])
+                + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
                 + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name in ("compute", "block_read") else [])
                 + ([("NEMO_PROTECT_V", "1")] if pair.protect_v else [])
@@ -258,6 +277,9 @@ class ProjectionPair:
                 ),
             )
 
+        if helper_outputs:
+            writer = kernel("io", ttnn.WriterConfigDescriptor(), wt, ttnn.TensorAccessorArgs(x).get_compile_time_args())
+            return [writer], cbs, [], []
         if blocked:
             reader = kernel("block_read", ttnn.ReaderConfigDescriptor(), rt)
         elif pair.bfp8:
@@ -359,10 +381,12 @@ class ProjectionPair:
         else:
             tiled = None
             helpers = None
+            helper_outputs = None
             panels = bool(self.mode & 32) and rows > 64 and not self.mode & 4
             if wide is not None:
                 if self.mode & 4:
                     tiled = exchange.scratch("tiled_norm", math.ceil(max(rows, exchange.capacity) / 128) * 128, 3072)
+                helper_down = panels and rows <= WINDOW and (self.mode & 4096) and (self.mode & 4088 == 4088)
                 edge = exchange.plan(
                     weights,
                     res,
@@ -375,15 +399,19 @@ class ProjectionPair:
                     sync,
                     tiled=tiled,
                     first=("up", self.workers),
-                    last=("down", self.workers),
+                    last=None if helper_down else ("down", self.workers),
                 )
+                if helper_down:
+                    helper_outputs = edge.helpers
+                    edge.helper_down = True
+                    sync.link("down", helper_outputs, "publish", edge.senders, 2)
                 edge.row_offset = row_offset
                 edge.profile = self.profile
                 if panels and self.mode & 64 and len(edge.helpers) == 32:
                     edge.panels = True
                     edge.rowwise = bool(self.mode & 2048)
                     sync.pipeline("entry", edge.helpers, "up")
-                    sync.pipeline("down", self.workers, "publish")
+                    sync.pipeline("down", helper_outputs or self.workers, "publish")
                 if self.mode & 8:
                     assert tiled is None
                     if rows <= 512:
@@ -404,6 +432,7 @@ class ProjectionPair:
                 grid,
                 sync=sync,
                 workers=self.workers,
+                down_workers=helper_outputs,
                 lane=lane,
                 start=start,
                 metadata=metadata,
@@ -419,9 +448,18 @@ class ProjectionPair:
             parts = [
                 (*body, [*state, self.mask]),
                 self.fragment(
-                    *args, 0, 2, sync, tiled=tiled, helpers=helpers, local_gate=local_gate, row_offset=row_offset
+                    *args,
+                    0,
+                    1 if helper_outputs else 2,
+                    sync,
+                    tiled=tiled,
+                    helpers=helpers,
+                    local_gate=local_gate,
+                    row_offset=row_offset,
                 ),
             ]
+            if helper_outputs:
+                parts.append(self.fragment(*args, 1, 2, sync, local_gate=local_gate, helper_outputs=helper_outputs))
             run = (
                 edge.bind(parts, [projected, mixed])
                 if wide is not None

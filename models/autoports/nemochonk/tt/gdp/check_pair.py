@@ -28,15 +28,26 @@ def check_prefix(name, tensor, expected, limit):
     return bool(rel.max() <= limit)
 
 
-def report(tape, n, rows):
+def report(tape, n, rows, helper_down):
     # Sample every worker. Cross-core differences use clocks on the same chip.
     for rank, tensor in enumerate(ttnn.get_device_tensors(tape)):
         raw = ttnn.to_torch(tensor).long()
         us = ((raw - raw[0, 0] + 2**31) % 2**32 - 2**31).double() / 1350
-        p = us[:n]
+        p = us[:n].clone()
+        if helper_down:
+            p[:, 7:] = us[96 : 96 + n, 7:]
+            print("overlap between up and down us", round(float(p[:, 5].max() - p[:, 7].max()), 2))
         w = us[48 : 48 + min(32, rows)]
         end = torch.stack(
-            (w[:, 0].min(), p[:, 1].max(), p[:, 5].max(), p[:, 7].max(), p[:, 11].max(), w[:, 2].max(), w[:, 3].max())
+            (
+                w[:, 0].min(),
+                p[:, 1].max(),
+                p[:, 5].max(),
+                torch.maximum(p[:, 5].max(), p[:, 7].max()),
+                p[:, 11].max(),
+                w[:, 2].max(),
+                w[:, 3].max(),
+            )
         )
         print(
             f"rank {rank} critical intervals us [input,up,GDP,down,TP,output]",
@@ -75,7 +86,11 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile):
     if profile:
         assert exchange is not None
         tape = ttnn.empty(
-            [96, 16], device=mesh, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            [128, 16],
+            device=mesh,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
     pair = ProjectionPair(layer, mode=mode, profile=tape)
     if exchange is None:
@@ -117,7 +132,7 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile):
         us = traced_us(mesh, op, group=2)
         print(f"prefill pair {rows} rows {us:.3f} us, {us/rows:.3f} us/token")
     if profile:
-        report(tape, len(pair.workers), rows)
+        report(tape, len(pair.workers), rows, 64 < rows <= 512 and mode & 8184 == 8184)
     return good
 
 

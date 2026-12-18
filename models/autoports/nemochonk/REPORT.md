@@ -1,4 +1,4 @@
-Current item: Add a held-out fp32 check on model-written SWE tokens | Started 2026-12-18T04:23:11Z | Next: Verify SWE patch and review device queue | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Test generated prefix reuse against cold replay and overlap GDP output | Started 2026-12-18T04:25:57Z | Next: Measure larger fused prompts and fix near-tie normalization | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -299,3 +299,11 @@ Estimate 0.24 h. B16 gate weights for 16 cores and latent for 24 move 7.86 MB to
 ### Additional agent accuracy sample
 
 Estimated 0.10 agent hours, 0.8 CPU wall hours on three low-priority threads given 0.241 h on eight threads at a similar length. Preserve the independent synthetic short and long checks. Add a held-out 512-token reasoning sample from the first recorded SWE-easy reply with enough generated tokens and at least 32768 input tokens. Use the original served token IDs. The sampled logits start after the last prompt token, excluding all tool response targets, without using the task score. 1797567445, chatcmpl-aa9169f65a9a97b8. Check long-prefix quantization on natural tool returns.
+
+### First SWE agent and verifier
+
+59d6729848 / 1797567445. psf__requests-1142 (<15 min fix), raw and audited 1/1, 100%, 95% Wilson 20.65–100, no published baseline. All 15 response IDs and captures present. Eight potential retrieval flags. Reviewed every command. Inspected the local log and commit 628e393 with git show and the bundled http.client. Tests used prepared requests, loopback sockets and a mock RecordingAdapter. No upstream fetch, install or external fix. The apply_patch utility was absent, chatcmpl-b0aa58f8873eaf10 edited requests/models.py using pathlib. The verifier accepted the resulting git diff without instance errors.
+
+Agent 284.42 s (286.03 s including preparation), verifier 33.46 s. Full serving job 373 s wall including cold start and probe. Output 17272, all 17272 decode steps at B1 and 0 on host. Mean ITL 9.829 ms (101.74 tokens/s/user), 60.73 tokens/s aggregate including tools, mean TTFT 2.158 s. 480282 prompt tokens including 430944 cached (89.73%), 49338 computed and zero excess, 30 snapshots, zero skipped, no preemptions or capped replies. One loopback test used the command timeout. Estimated 0.5 h vs observed 0.12 h including verification and audit. Raw logs in the job directory. A further 16928 generated IDs align with subsequent prompts. Test capturing generated state every 32 tokens without a new device wait, and a final snapshot just short of the last token for page-aligned prompts. Estimate 0.3 h and up to 34.3% fewer computed tokens on this trace, about 10 s saved.
+
+68c181d3ec unprotected BFP8_B isolated state and update error through 32768 were at most 0.003716 and 0.004129 on 0/2/70. 998ee5ef41, 1797567877 exact expert set check still fails on layer 5 position 0 and layer 27 position 511. Both match CPU top ten given the actual shortcut vector. Margins 0.00008240/0.00008371. The nominal FP32 normalization has a positive gain bias of 0.05–0.19%, including 0.116%/0.138% on those rows. Investigate the scalar reduction. No precision switch adopted.

@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ..eval.common import SAMPLING, dump
-from ..tt.cache_size import CacheSize
+from ..tt.cache_size import CacheSize, feature_flags, prefix_features
 from .check_server import server
 from .launch import NAME
 from .sweep import flags, settings, step_counts
@@ -173,6 +173,7 @@ def main():
     p.add_argument(
         "task", choices=["probe", "gpqa10", "gpqa198", "swe-easy", "swe-hard", "swe-short", "swe10", "swe100"]
     )
+    prefix_features(p)
     p.add_argument("--prefix-slots", type=int, choices=range(33), default=0, help="Opt into model-owned GDP snapshots")
     p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")
     args = p.parse_args()
@@ -182,7 +183,9 @@ def main():
         p.error("GPQA needs input room plus the configured 65,536 output tokens")
     args.kv_tokens = args.kv_tokens or args.users * args.context
     notices = Path("steps.jsonl")
-    options = [*flags(args), "--log-replies"]
+    if feature_flags(args) and not args.prefix_slots:
+        p.error("Select --prefix-slots to enable model snapshots")
+    options = [*flags(args), *feature_flags(args), "--log-replies"]
     if args.task in ("swe-short", "swe-easy", "swe-hard"):
         options.append("--log-token-ids")
     if args.prefix_slots:

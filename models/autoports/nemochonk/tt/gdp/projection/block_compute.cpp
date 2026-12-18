@@ -9,10 +9,12 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 
+#include "down.hpp"
+
 void kernel_main() {
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t chunk = get_compile_time_arg_val(6);
-    constexpr uint32_t m = 4, n = 2;
+    constexpr uint32_t m = 4;
     const uint32_t rows = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(2, 1, 18);
 #ifdef NEMO_PROTECT_V
@@ -87,47 +89,7 @@ void kernel_main() {
 #endif
         cb_pop_front(18, m * up);
     }
-    reconfig_data_format<SrcOrder::Reverse>(3, 19);
-#ifdef NEMO_PACK_STRIPES
-    matmul_block_init<true>(3, 19, 0, 1, 1, chunk);
-    pack_untilize_dest_init<down>(17);
-#else
-    matmul_block_init<true>(3, 19, 0, 1, n, chunk);
-#endif
-    cb_wait_front(19, down * chunk);
-    for (uint32_t start = 0; start < rows; start += 32 * n) {
-        cb_wait_front(3, n * chunk);
-#ifdef NEMO_PACK_STRIPES
-        for (uint32_t i = 0; i < n; ++i) {
-            cb_reserve_back(17, down);
-            tile_regs_acquire();
-            for (uint32_t c = 0; c < down; ++c) {
-                matmul_block_k<true>(3, 19, i * chunk, c * chunk, c, 0, 1, 1, chunk, chunk, 1);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_untilize_dest<down>(17);
-            tile_regs_release();
-            cb_push_back(17, down);
-        }
-#else
-        for (uint32_t c = 0; c < down; ++c) {
-            cb_reserve_back(16, n);
-            tile_regs_acquire();
-            matmul_block_k<true>(3, 19, 0, c * chunk, 0, 0, 1, n, chunk, chunk, 1);
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < n; ++i) {
-                pack_tile(i, 16);
-            }
-            tile_regs_release();
-            cb_push_back(16, n);
-        }
-#endif
-        cb_pop_front(3, n * chunk);
+    if constexpr (get_compile_time_arg_val(5) == 2) {
+        project_down<3, down, chunk>(rows);
     }
-#ifdef NEMO_PACK_STRIPES
-    pack_untilize_uninit(17);
-#endif
-    cb_pop_front(19, down * chunk);
 }

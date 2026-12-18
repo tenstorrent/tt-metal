@@ -14,7 +14,7 @@ import ttnn
 
 from ..reference.fp32 import snapshot_path
 from ..reference.score import score
-from ..tt.cache_size import CacheSize
+from ..tt.cache_size import CacheSize, prefix_features
 from ..tt.dispatch import ring_option, worker_l1_size
 from .adapter import NemoChonkForCausalLM
 from .session import fixed, session, trajectory
@@ -125,11 +125,12 @@ def main():
     p.add_argument("--chunk", type=int, default=128)
     ring_option(p)
     p.add_argument("--trace-bytes", type=int, default=256000000)
+    prefix_features(p)
     a = p.parse_args()
     if not a.directories and not a.load_log:
         p.error("Pass a reference directory or --load-log")
-    if (a.load_log or a.compare) and not a.session:
-        p.error("--load-log and --compare require --session")
+    if (a.load_log or a.compare or a.prefix_tail or a.prefix_generated) and not a.session:
+        p.error("Use --session for trajectory, comparison and snapshot options")
     if a.limit < 1 or a.chunk < 1:
         p.error("Use positive chunk and score lengths")
     pool = None
@@ -143,6 +144,8 @@ def main():
         if a.chunk % 32:
             p.error("Use block-aligned session chunks")
         os.environ["NEMO_PREFIX_SLOTS"] = "16"
+        os.environ["NEMO_PREFIX_TAIL"] = str(int(a.prefix_tail))
+        os.environ["NEMO_PREFIX_GENERATED"] = str(int(a.prefix_generated))
         for directory in a.directories:
             case = fixed(directory.name, load(directory, "tokens"), load(directory, "logits"), a.limit)
             cases.append(([case], True))

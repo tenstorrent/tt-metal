@@ -91,6 +91,7 @@ class Boundary:
         self.panels = False
         self.blocks = False
         self.rowwise = False
+        self.helper_down = False
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -139,7 +140,7 @@ class Boundary:
                 *(coords(self.mesh, self.helpers) if self.blocks else []),
                 *self.sync(c, "entry"),
             ]
-            wts[c.x][c.y] = [*self.wide.scalars, (rows + n - 1 - i) // n]
+            wts[c.x][c.y] = [*self.wide.scalars, (rows + n - 1 - i) // n, *([rows] if self.helper_down else [])]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
@@ -163,6 +164,7 @@ class Boundary:
                 core_ranges=grid,
                 compile_time_args=ct,
                 runtime_args=wts,
+                defines=[("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [],
                 config=config,
             ),
         ]

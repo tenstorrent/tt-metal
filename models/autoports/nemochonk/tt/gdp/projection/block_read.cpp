@@ -45,6 +45,9 @@ void stream() {
     noc_async_read_barrier_with_trid(previous);
     cb_push_back(cb, chunk);
     noc_async_read_set_trid(0);
+    if constexpr (get_compile_time_arg_val(5) == 1) {
+        return;
+    }
     cb_reserve_back(19, down * dk);
     noc_async_read(output + get_arg_val<uint32_t>(6), get_write_ptr(19), down * dk * 2048);
     noc_async_read_barrier();

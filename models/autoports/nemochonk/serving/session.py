@@ -142,6 +142,7 @@ def session(model, cases, chunk, *, output=Path("."), accepted=None, clip=None, 
         admit(model, prompt, table, 0, chunk, False)
         model.release_request(0)
         previous = prompt.tolist()
+    expected = len(previous) // 32 * 32
     reports = {}
     for case in cases:
         if len(case.inputs) > gen.max_seq_len:
@@ -151,14 +152,17 @@ def session(model, cases, chunk, *, output=Path("."), accepted=None, clip=None, 
         start = int(clip(owner, available))
         if not 0 <= start <= available or start % 32:
             raise AssertionError(f"Invalid restored prefix {start} of {available}")
-        if previous and available and available == len(previous) // 32 * 32 and start != available:
-            raise AssertionError(f"Lost restorable prefix {start} of {available}")
+        if previous and expected and available >= expected and start < expected:
+            raise AssertionError(f"Lost restorable prefix {start} of {expected}")
         before = cache.reused
         result = forced(model, case, table, start, chunk)
         if cache.reused - before != start:
             raise AssertionError("Scheduler hit and restoration counters differ")
         del owner
-        previous = case.prompt.tolist()
+        previous = case.inputs.tolist() if cache.generated else case.prompt.tolist()
+        expected = cache.boundary(len(case.prompt), True)
+        if cache.generated and len(previous) // 32 > len(case.prompt) // 32:
+            expected = len(previous) // 32 * 32
         path = output / f"session_{case.name}.pt"
         torch.save(result, path)
         entry = dict(available=available, restored=start, positions=len(result["positions"]))

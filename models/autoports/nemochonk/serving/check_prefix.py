@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import dump
-from ..tt.cache_size import CacheSize
+from ..tt.cache_size import CacheSize, feature_flags, prefix_features
 from .check_server import server
 from .launch import NAME
 from .sweep import flags, settings, step_counts
@@ -56,7 +56,10 @@ def reset(base):
 def probe(base, args, notices):
     ids = torch.load(args.goldens / "tokens.pt", weights_only=True)["input_ids"].tolist()
     length = args.length
-    assert length > 129 and length % 32 and args.context >= length + 64
+    assert length > 129 and args.context >= length + max(64, args.count)
+    if not length % 32 and (not args.prefix_tail or length < 32768):
+        raise ValueError("Aligned repeats require --prefix-tail and a length of at least 32768")
+    expected = (length - 1) // 32 * 32
     prompt = (ids * (length // len(ids) + 1))[:length]
     first = length - 39
     control = list(prompt)
@@ -71,16 +74,23 @@ def probe(base, args, notices):
         dump(Path("prefix-results.json"), results)
         return row
 
-    assert run("prime", prompt[:first])["cached"] == 0
+    prior = run("prime", prompt[:first])
+    assert prior["cached"] == 0
     hit = run("extension")
-    assert hit["cached"] == first // 32 * 32
+    keep = (first - int(args.prefix_tail and first >= 32768)) // 32 * 32
+    if args.prefix_generated:
+        consumed = prompt[:first] + prior["tokens"][:-1]
+        boundary = len(consumed) // 32 * 32
+        if boundary > first and boundary < length and consumed[:boundary] == prompt[:boundary]:
+            keep = boundary
+    assert hit["cached"] == keep
     reset(base)
     full = run("cold")
     assert full["cached"] == 0 and full["tokens"] == hit["tokens"]
     if full["logprobs"] and hit["logprobs"]:
         left, right = (r["logprobs"]["token_logprobs"] for r in (full, hit))
         print("max logprob delta", max(abs(a - b) for a, b in zip(left, right)), flush=True)
-    assert run("same")["cached"] == length // 32 * 32
+    assert run("same")["cached"] == expected
     assert results["same"]["tokens"] == full["tokens"]
     assert run("change", control)["cached"] == 0
     reset(base)
@@ -91,7 +101,7 @@ def probe(base, args, notices):
         replies = list(pool.map(lambda i: request(base, prompt, args.count, seed), range(args.users)))
     results["concurrent"] = replies
     dump(Path("prefix-results.json"), results)
-    assert all(r["cached"] == length // 32 * 32 and r["tokens"] == sampled["tokens"] for r in replies)
+    assert all(r["cached"] == expected and r["tokens"] == sampled["tokens"] for r in replies)
     counts = step_counts(notices)
     actual = sum(r["cached"] for r in results.values() if isinstance(r, dict)) + sum(r["cached"] for r in replies)
     print("prefix checks", counts, "usage cached", actual, flush=True)
@@ -102,15 +112,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     settings(parser, users=4, context=4096)
     parser.add_argument("goldens", type=Path)
+    prefix_features(parser)
+    parser.add_argument("--prefix-slots", type=int, default=2)
     parser.add_argument("--count", type=int, default=24)
     parser.add_argument("--length", type=int, default=399)
     args = parser.parse_args()
     args.kv_tokens = args.kv_tokens or args.context * args.users
     capacity = CacheSize(args.kv_tokens, args.users)
-    capacity.check_prefix(2, args.chunk)
+    if args.prefix_slots < 2:
+        parser.error("This probe needs at least two snapshot slots")
+    capacity.check_prefix(args.prefix_slots, args.chunk)
     print("Expected KV", "BFP8_B" if capacity.compact else "BF16", capacity.kv_bytes, "bytes per chip", flush=True)
     notices = Path("steps.jsonl")
-    with server([*flags(args), "--prefix-slots", "2"], ready_timeout=args.ready_timeout, stats=notices) as base:
+    with server(
+        [*flags(args), *feature_flags(args), "--prefix-slots", str(args.prefix_slots)],
+        ready_timeout=args.ready_timeout,
+        stats=notices,
+    ) as base:
         probe(base, args, notices)
 
 
