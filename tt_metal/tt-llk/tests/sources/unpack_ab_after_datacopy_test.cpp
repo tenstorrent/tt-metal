@@ -29,21 +29,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t TILE_CNT = params.TILE_CNT;
+    const Operand& buffer_A      = params.buffer_A;
+    const Operand& buffer_B      = params.buffer_B;
+#endif
     _llk_unpack_hw_configure_<false>(
         formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
-    for (std::uint32_t base = 0; base < params.TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+    for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
     {
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false>(
             false /* transpose_of_faces */, false /* within_face_16x16_transpose */, DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
         for (std::uint32_t slot = 0; slot < COPIES; ++slot)
         {
             _llk_unpack_A_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, false>(
-                L1_ADDRESS(params.buffer_A[base + slot]), formats.unpack_A_src, formats.unpack_A_dst);
+                L1_ADDRESS(buffer_A[base + slot]), formats.unpack_A_src, formats.unpack_A_dst);
         }
         _llk_unpack_AB_init_<BroadcastType::NONE>(DEFAULT_TENSOR_SHAPE, ckernel::Transpose::None);
         for (std::uint32_t slot = COPIES; slot < DEST_NUM_TILES_FP16_HALF; ++slot)
         {
-            _llk_unpack_AB_<BroadcastType::NONE>(L1_ADDRESS(params.buffer_A[base + slot]), L1_ADDRESS(params.buffer_B[base + slot]));
+            _llk_unpack_AB_<BroadcastType::NONE>(L1_ADDRESS(buffer_A[base + slot]), L1_ADDRESS(buffer_B[base + slot]));
         }
     }
 }
@@ -58,9 +63,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t TILE_CNT = params.TILE_CNT;
+#endif
     _llk_math_hw_configure_<false>(formats.math, formats.math);
     _llk_math_pack_sync_init_<DstSync::SyncHalf, false>();
-    for (std::uint32_t base = 0; base < params.TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+    for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
     {
         _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
         _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, false, BroadcastType::NONE, false, PackMode::Default>(
@@ -94,15 +102,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t TILE_CNT = params.TILE_CNT;
+    const Operand& buffer_Res    = params.buffer_Res;
+#endif
     _llk_pack_hw_configure_<false, PackMode::Default>(formats.pack_src, formats.pack_dst, TILE_R_DIM * TILE_C_DIM /* tile_size */);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, false, PackMode::Default>();
     _llk_pack_init_wrapper_<PackMode::Default, false>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
-    for (std::uint32_t base = 0; base < params.TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
+    for (std::uint32_t base = 0; base < TILE_CNT; base += DEST_NUM_TILES_FP16_HALF)
     {
         _llk_packer_wait_for_math_done_();
         for (std::uint32_t slot = 0; slot < DEST_NUM_TILES_FP16_HALF; ++slot)
         {
-            _llk_pack_<DstSync::SyncHalf, false, PackMode::Default>(slot, L1_ADDRESS(params.buffer_Res[base + slot]));
+            _llk_pack_<DstSync::SyncHalf, false, PackMode::Default>(slot, L1_ADDRESS(buffer_Res[base + slot]));
         }
         _llk_pack_dest_section_done_<DstSync::SyncHalf, false>();
     }
