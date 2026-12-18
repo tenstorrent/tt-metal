@@ -1,4 +1,4 @@
-STATUS: current item: prefill short-chunk fusion (PN norm+residual, PQ heads+norms+rope) | started at: 2026-12-18T15:35Z | next item: prefill GEGLU gate/up + short-chunk matmuls, then tau2 + swe-short on the faster build | latest decode DRAM util @ b1/32K: 0.675
+STATUS: current item: served validation + long evals (tau2 all domains, swe-short, gpqa10) on 0c011a21318 | started at: 2026-12-18T18:25Z | next item: decode b16 gaps (P2 sliding at b16, P4 exchange waits) and prefill 256-row chunk matmuls | latest decode DRAM util @ b1/32K: 0.674
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,17 +12,18 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring +32 KB). Earlier columns: P2 alone
-(fcb423e4a87) and before P2 (stock SDPA decode + reshard + concat, not batch-invariant).
+Commit 0c011a21318 (rope tiles built once per step in the embedding program; LM head row-max filter). Earlier
+columns: 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring +32 KB), P2 alone (fcb423e4a87) and
+before P2 (stock SDPA decode + reshard + concat, not batch-invariant).
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total | P2 alone | before P2 |
-|---|---|---|---|---|---|---|---|
-| 1 | 4096 | 18.85 | 12.61 | 0.669 | 53.1 | 19.48 | 19.39 |
-| 1 | 32768 | 19.40 | 13.10 | 0.675 | 51.5 | 20.04 | 20.19 |
-| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | | |
-| 4 | 32768 | 22.06 | 15.30 | 0.694 | 181.3 | 22.69 | 23.71 |
-| 16 | 4096 | 26.87 | 16.27 | 0.606 | 595.5 | 27.63 | 28.15 |
-| 16 | 32768 | 35.33 | 24.07 | 0.681 | 452.9 | 35.95 | 38.68 |
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | 0de775d7a00 | P2 alone | before P2 |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 4096 | 18.88 | 12.61 | 0.668 | 53.0 | 18.85 | 19.48 | 19.39 |
+| 1 | 32768 | 19.44 | 13.10 | 0.674 | 51.4 | 19.40 | 20.04 | 20.19 |
+| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | | | |
+| 4 | 32768 | 21.55 | 15.30 | 0.710 | 185.6 | 22.06 | 22.69 | 23.71 |
+| 16 | 4096 | 24.28 | 16.27 | 0.670 | 658.9 | 26.87 | 27.63 | 28.15 |
+| 16 | 32768 | 32.74 | 24.07 | 0.735 | 488.7 | 35.33 | 35.95 | 38.68 |
 
 Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
 69 KB); when the ring is full the next program waits for the running one to finish before its setup starts. A traced
@@ -300,3 +301,7 @@ tt-inference-server test suite 560d03fc50f8.
 | prefill PQ: q/k/v heads + q/k/v norms + rope as one program (expected -2.1 ms per 256-row chunk from the stock chain's 87/131 µs per sliding/global layer) | 1.5 | 1.4 | kept (GEMMA4_PREFILL_PQ=1): 256-row chunk 54.40 -> 52.14 ms (-2.3), 32K 5.441 -> 5.306 s; norm and rope in fp32 on the SFPU (a first FPU version was less accurate than stock: rinv through the 19-bit source registers); logits KL gpqa 0.0102 -> 0.0074 (top-1 0.979 -> 0.985), code 0.0041 -> 0.0039, agentic 0.0649 -> 0.0640 |
 | defect found by test_prefill chunked: PN chose its column split NG per chunk length, so a row's sum of squares was added in a different order in different chunks (chunked != one-shot, KL up to 3e-3) | - | 0.3 | fixed: NG = 12 for every length; chunked == one-shot bit-exact again in batch-invariant mode (the default mode's 1D-matmul difference on <= 256-row chunks is the known one). Costs PN 567 vs 501 µs at 4096 rows (attn mode; -3 ms per 4096 chunk left for a fixed-order group sum) |
 | prefill GeGLU: gate + up + multiply as one minimal_matmul with the gelu_tanh gate fused (op change below; expected -10 ms per 4096 chunk from the 4096-row microbenchmark) | 1.5 | 1.6 | kept for chunks >= 512 rows (GEMMA4_PREFILL_GEGLU=1): 4096 0.529 -> 0.488 s (-41 ms), 32K 5.356 -> 5.050 s (FPU util 0.269 -> 0.286); 512 rows 497 vs 872 µs, 4096 rows 3.36 vs 3.97 ms per layer. A first version was 5% less accurate than the path it replaces (last K block's partial-sum add through the 19-bit source registers); with the fp32 partials unpacked to DST it is 6% more accurate (rel err 7.49e-3 vs 8.00e-3 vs fp32). Logits KL gpqa 0.0076, code 0.0032, agentic 0.0666 (without: 0.0074 / 0.0039 / 0.0640). 256-row chunks keep the 1D gate and up matmuls (287 vs 370 µs) |
+| decode b16 P1 profile (per-core spans + writer zones in the traced step): P1 110 µs at b16 vs 65 at b1 with equal own work; the writer gathered B x units x 4 rope fragments (35-60 µs) before releasing x, delaying every worker's projection and R's norm round trip | 0.5 | 0.6 | found the cause |
+| P1 writer: rope reads after x release (expected ~-1.5 ms at b16) | 0.2 | 0.2 | superseded by the next row (moved the 53 µs of reads onto the rinv wait; P1 103 µs) |
+| rope tiles built once per step (rope_prep.cpp, 24 cores inside the embedding program: [TH,32] cos/sin tiles per layer kind at the users' positions); P1 reads 2 tiles per unit (expected -1.5 to -2 ms at b16, 0 at b1) | 1.0 | 0.8 | kept: b16/4K 25.93 -> 24.35 ms, b16/32K 34.38 -> 32.82, b1 equal; decode KL identical (0.0206), layer test B=16 all users pcc >= 0.9999 |
+| LM head top-64 at b16 (+1.2 ms over b1): (a) branch-free 16-value pre-filter; (b) compute emits each logits tile's per-row max (FPU reduce, bf16 precision, 2-ulp margin) so the writer scans a row only when it can enter; (c) threshold + 128-entry buffer + quickselect instead of the heap (expected -1 ms) | 1.0 | 2.0 | kept (b) with the heap: 2345 -> 2157 µs standalone at B=16, exact; step -0.07 ms. Cycle counters showed the cost is data-dependent BRISC work (~20 cycles per touched value; heap inserts ~450/user/worker; quickselect 12 µs each, (c) slower: 2452 µs); hiding 16 users under the matmul needs SFPU top-k or more scanners (est 2.5-3 h) |
