@@ -72,7 +72,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
     try:
         slots = 2 * B + 1
-        slot_of = [(3 * u + 1) % slots for u in range(B)]
+        slot_of = [slots - 1 - 2 * u for u in range(B)]  # distinct, scattered
         dev = gd.GdpDecode(mesh, w, slots)
         stab = gd.slot_table(mesh, slot_of)
         # reference state per user: S [24, 64, 128], conv [24, 3, 704]

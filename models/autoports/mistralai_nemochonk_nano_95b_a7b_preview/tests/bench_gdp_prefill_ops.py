@@ -23,12 +23,12 @@ def main():
         for T in (128, 2048, 8192):
             h = ttnn.from_torch(torch.randn(1, 1, T, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                 device=mesh, mesh_mapper=rep)
-            for (K, N) in ((3072, 4640), (3072, 4800), (3072, 5120), (384, 3072)):
+            for (K, N) in ((3072, 4640), (3072, 5120)):
                 hin = h if K == 3072 else ttnn.slice(h, (0, 0, 0, 0), (1, 1, T, 384))
-                for wdt, wname in ((ttnn.bfloat16, "bf16"), (ttnn.bfloat8_b, "bfp8")):
+                for wdt, wname in ((ttnn.bfloat16, "bf16"),):
                     W = ttnn.from_torch(torch.randn(K, N) * 0.02, dtype=wdt, layout=ttnn.TILE_LAYOUT, device=mesh,
                                         mesh_mapper=rep)
-                    for fid in (ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi):
+                    for fid in (ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4):
                         c = cfg(fid)
                         for _ in range(2):
                             ttnn.deallocate(ttnn.linear(hin, W, dtype=ttnn.bfloat16, compute_kernel_config=c))

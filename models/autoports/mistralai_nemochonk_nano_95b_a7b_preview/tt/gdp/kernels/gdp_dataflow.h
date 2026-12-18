@@ -7,6 +7,7 @@
 #pragma once
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "gdp_cbs.h"
 
 namespace gdp {
@@ -57,32 +58,28 @@ FORCE_INLINE void set_face_row(uint32_t addr, const uint16_t* vals) {
     }
 }
 
-// Expands the 4 gate logits (decay, beta0..2; raw bf16 bits) into the 3 cb_gt tiles at `gt`.
+// Expands the 4 gate logits (decay, beta0..2; raw bf16 bits) into face 0 of the 3 cb_gt tiles at `gt` (faces 1..3
+// stay zero: zero_item_buffers). Tile 0: decay logit over face 0; tile 1 row r: (b0, b1, b2, +60, -60 x 12);
+// tile 2 row r: b_r (r < 3), +60 (r == 3), -60 (r > 3).  sigmoid(+-60) = 1 / 0 in fp32.
 FORCE_INLINE void expand_gates(uint32_t gt, uint16_t dlog, uint16_t b0, uint16_t b1, uint16_t b2) {
-    fill_words(gt, BF16_TILE / 4, uint32_t(dlog) | (uint32_t(dlog) << 16));
-    // tile 1: by column
-    uint16_t lo[16], hi[16];
+    fill_words(gt, FACE_BYTES / 4, uint32_t(dlog) | (uint32_t(dlog) << 16));
+    uint16_t lo[16];
     for (uint32_t c = 0; c < 16; ++c) {
         lo[c] = BF16_M60;
-        hi[c] = BF16_M60;
     }
     lo[0] = b0;
     lo[1] = b1;
     lo[2] = b2;
     lo[3] = BF16_P60;
     const uint32_t t1 = gt + BF16_TILE;
-    for (uint32_t r = 0; r < 32; ++r) {
+    for (uint32_t r = 0; r < 16; ++r) {
         set_face_row(t1 + row_off(r, 0), lo);
-        set_face_row(t1 + row_off(r, 1), hi);
     }
-    // tile 2: by row
     const uint32_t t2 = gt + 2 * BF16_TILE;
     const uint16_t rv[4] = {b0, b1, b2, BF16_P60};
-    for (uint32_t r = 0; r < 32; ++r) {
+    for (uint32_t r = 0; r < 16; ++r) {
         const uint16_t v = r < 4 ? rv[r] : BF16_M60;
-        const uint32_t w = uint32_t(v) | (uint32_t(v) << 16);
-        fill_words(t2 + row_off(r, 0), 8, w);
-        fill_words(t2 + row_off(r, 1), 8, w);
+        fill_words(t2 + row_off(r, 0), 8, uint32_t(v) | (uint32_t(v) << 16));
     }
 }
 
@@ -123,8 +120,9 @@ FORCE_INLINE void build_item_from_projection(uint32_t prj, uint32_t u, uint32_t 
         bf16_at(gtile, u, 20 + h));
 }
 
-// Zeroes cb_x, cb_z and cb_h (constant addresses: one item per CB cycle): call once before the first item.
+// Zeroes cb_x, cb_z, cb_h and cb_gt (constant addresses: one item per CB cycle): call once before the first item.
 FORCE_INLINE void zero_item_buffers() {
+    fill_words(get_write_ptr(cb_gt), 3 * BF16_TILE / 4, 0);
     fill_words(get_write_ptr(cb_x), BF16_TILE / 4, 0);
     fill_words(get_write_ptr(cb_z), 2 * BF16_TILE / 4, 0);
     fill_words(get_write_ptr(cb_h), 3 * BF16_TILE / 4, 0);

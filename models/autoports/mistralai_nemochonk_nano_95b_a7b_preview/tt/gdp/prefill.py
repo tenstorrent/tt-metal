@@ -25,8 +25,11 @@ QW, KW, VW = H6 * K, 3 * H6 * K, 3 * H6 * V  # 768, 2304, 1152
 
 def _cfg(fid=ttnn.MathFidelity.HiFi4):
     return ttnn.WormholeComputeKernelConfig(
-        math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
     )
+
+
+PROJ_FIDELITY = ttnn.MathFidelity.HiFi4  # bf16 x bf16 at HiFi2 drops ~4e-3 relative vs the exact bf16 product
 
 
 GdpState = gd.GdpState
@@ -97,7 +100,7 @@ def _rowmask(mesh, T, n_valid):
 
 
 def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: int, n_valid: int | None = None,
-                timer=None):
+                timer=None, gdr_kwargs=None):
     mesh = w.mesh
     T = h.shape[-2]
     n_valid = T if n_valid is None else n_valid
@@ -105,7 +108,7 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     mark = timer or (lambda name: None)
     dram = ttnn.DRAM_MEMORY_CONFIG
 
-    proj = ttnn.linear(h, w.wp, dtype=ttnn.bfloat16, compute_kernel_config=_cfg(ttnn.MathFidelity.HiFi2))
+    proj = ttnn.linear(h, w.wp, dtype=ttnn.bfloat16, compute_kernel_config=_cfg(PROJ_FIDELITY))
     mark("proj")
     proj3 = ttnn.reshape(proj, (1, T, gd.PROJ_W))
     if start_pos == 0:
@@ -136,33 +139,37 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
         beta = ttnn.multiply(beta, m)
     g = ttnn.reshape(ttnn.slice(g, (0, 0, 0, 0), (1, 1, T, 18)), (1, 3 * T, H6))
     beta = ttnn.reshape(ttnn.slice(beta, (0, 0, 0, 8), (1, 1, T, 26)), (1, 3 * T, H6))
+    mark("gates")
     # expanded steps: row 3t+j <- update j of token t
     kx = ttnn.reshape(k, (1, 3 * T, QW))
     vx = ttnn.reshape(v, (1, 3 * T, H6 * V))
+    mark("kv-expand")
     zq = ttnn.zeros((1, T, 2 * QW), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)
     qx = ttnn.reshape(ttnn.concat([zq, q], dim=-1), (1, 3 * T, QW))
-    mark("expand")
+    mark("q-expand")
     if start_pos == 0:
         s0 = None
     else:
         s0 = ttnn.slice(state.rec, (slot, 0, 0, 0), (slot + 1, H6, K, V))
     o, s1 = ttnn.transformer.chunk_gated_delta_rule(
         qx, kx, vx, g, beta, scale=K**-0.5, initial_state=s0, output_final_state=True, chunk_size=32,
-        num_key_heads=H6, exact_state=True,
+        num_key_heads=H6, **{"exact_state": True, **(gdr_kwargs or {})},
     )
     mark("recurrence")
     # o [1, 3T, 6, 64] fp32 ROW_MAJOR -> the q steps
     o = ttnn.reshape(o, (1, T, 3 * H6 * V))
     o = ttnn.slice(o, (0, 0, 2 * H6 * V), (1, T, 3 * H6 * V))
     o = ttnn.to_layout(ttnn.reshape(o, (1, 1, T, H6 * V)), ttnn.TILE_LAYOUT)
+    mark("o-select")
     z = ttnn.slice(proj, (0, 0, 0, gd.Z_COL0), (1, 1, T, gd.GATE_COL0))
     p = ttnn.multiply(o, ttnn.silu(ttnn.typecast(z, ttnn.float32)))
     ss = ttnn.matmul(ttnn.multiply(p, p), w.gsum, compute_kernel_config=_cfg())  # group sums of p^2
     rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / V), 1e-5))
     p = ttnn.multiply(ttnn.multiply(p, rs), w.onorm)
+    mark("gate-norm")
     y = ttnn.linear(ttnn.typecast(p, ttnn.bfloat16), w.wo, dtype=ttnn.bfloat16,
                     compute_kernel_config=_cfg(ttnn.MathFidelity.HiFi2))
-    mark("out")
+    mark("wo")
     # state hand-off (in place, decode layouts)
     ttnn.experimental.slice_write(new_hist, state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W), (1, 1, 1))
     ttnn.experimental.slice_write(s1, state.rec, (slot, 0, 0, 0), (slot + 1, H6, K, V), (1, 1, 1, 1))

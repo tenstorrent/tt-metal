@@ -72,13 +72,6 @@ void kernel_main() {
         for (uint32_t t = 0; t < 2; ++t) {
             noc_async_read_page(h * 2 + t, hcf, get_write_ptr(cb_hf) + t * FP32_TILE);
         }
-        // the projection tiles of this head (stand-in for the streamers' writes)
-        for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
-            noc_async_read_page(proj_tile_of_row(h, r), proj, prj + r * BF16_TILE);
-        }
-        noc_async_read_page(Z_TILE0 + 2 * h, proj, prj + 22 * BF16_TILE);
-        noc_async_read_page(Z_TILE0 + 2 * h + 1, proj, prj + 23 * BF16_TILE);
-        noc_async_read_page(GATE_TILE, proj, prj + HEAD_PROJ_TILES * BF16_TILE);
         noc_async_read_barrier();
         for (uint32_t t = 0; t < 3; ++t) {
             stage_to_tile(h_l1 + t * BF16_TILE, stage + t * STAGE_ROW);
@@ -86,17 +79,30 @@ void kernel_main() {
         cb_push_back(cb_h, 3);
         cb_push_back(cb_hc, 6);
         cb_push_back(cb_hf, 2);
-
+        cb_push_back(cb_s, state_tiles);
+        cb_push_back(cb_sc, state_tiles);
+        // the projection tiles of this head (stand-in for the streamers' writes)
+        {
+            DeviceZoneScopedN("gdp-rd-proj");
+            for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
+                noc_async_read_page(proj_tile_of_row(h, r), proj, prj + r * BF16_TILE);
+            }
+            noc_async_read_page(Z_TILE0 + 2 * h, proj, prj + 22 * BF16_TILE);
+            noc_async_read_page(Z_TILE0 + 2 * h + 1, proj, prj + 23 * BF16_TILE);
+            noc_async_read_page(GATE_TILE, proj, prj + HEAD_PROJ_TILES * BF16_TILE);
+            noc_async_read_barrier();
+        }
         cb_reserve_back(cb_x, 1);
         cb_reserve_back(cb_z, 2);
         cb_reserve_back(cb_gt, 3);
         const uint32_t x_l1 = get_write_ptr(cb_x);
-        build_item_from_projection(prj, u, h);
+        {
+            DeviceZoneScopedN("gdp-rd-build");
+            build_item_from_projection(prj, u, h);
+        }
         cb_push_back(cb_x, 1);
         cb_push_back(cb_z, 2);
         cb_push_back(cb_gt, 3);
-        cb_push_back(cb_s, state_tiles);
-        cb_push_back(cb_sc, state_tiles);
 
         // conv history <- [x_{t-2}, x_{t-1}, x_t]
         tile_to_stage(stage + 3 * STAGE_ROW, x_l1);

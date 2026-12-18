@@ -28,6 +28,18 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "gdp_cbs.h"
 
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+inline void gdp_bcast_first() {
+    sfpi::vFloat v = sfpi::dst_reg[0];
+#pragma GCC unroll 0
+    for (int i = 1; i < 32; ++i) {
+        sfpi::dst_reg[i] = v;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
 namespace gdp {
 
 constexpr uint32_t F_EPS_L2 = 0x358637BD;    // 1e-6
@@ -36,6 +48,34 @@ constexpr uint32_t F_INV64 = 0x3C800000;     // 1/64
 constexpr uint32_t F_ONE = 0x3F800000;       // 1.0
 constexpr uint32_t F_TWENTY = 0x41A00000;    // 20.0
 constexpr uint32_t F_MINUS1 = 0xBF800000;    // -1.0
+
+// SFPU ops restricted to part of a tile (VectorMode::R = faces 0,1 = rows 0..15; None = face 0 only): most item
+// tiles carry data in a few rows only, and the transcendental ops cost ~1 us per full fp32 tile.
+template <VectorMode VM>
+ALWI void mul_b(uint32_t a, uint32_t b, uint32_t o) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary_mul, (APPROX, ckernel::BinaryOp::MUL, 8, DST_ACCUM_MODE),
+        a, b, o, VM)));
+}
+template <VectorMode VM>
+ALWI void add_b(uint32_t a, uint32_t b, uint32_t o) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_binary,
+        (APPROX, ckernel::BinaryOp::ADD, 8, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default), a, b, o, VM)));
+}
+template <VectorMode VM>
+ALWI void silu_v(uint32_t d) {
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, 8), d, VM));
+}
+ALWI void softplus_f0(uint32_t d) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softplus, (APPROX, DST_ACCUM_MODE), d, VectorMode::None, F_ONE, F_ONE,
+        F_TWENTY));
+}
+// copies the first 32 values of the tile (face 0, all equal) over the whole tile
+ALWI void bcast_first(uint32_t d) {
+    MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdp_bcast_first, d, VectorMode::None));
+}
 
 ALWI void cp(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -68,9 +108,12 @@ ALWI void wait_constants() {
 
 // Conv + SiLU -> cb_c; squares -> cb_c2; l2 norms -> cb_n; transpose -> cb_nt; row extraction -> cb_k4, cb_v, cb_k3.
 ALWI void dense_stage() {
-    cb_wait_front(cb_h, 3);
-    cb_wait_front(cb_hc, 6);
-    cb_wait_front(cb_x, 1);
+    {
+        DeviceZoneScopedN("gdp-in");
+        cb_wait_front(cb_h, 3);
+        cb_wait_front(cb_hc, 6);
+        cb_wait_front(cb_x, 1);
+    }
     // c = silu(sum_i w_i x_i): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
     begin();
     reconfig_data_format(cb_h, cb_hc);
@@ -95,12 +138,12 @@ ALWI void dense_stage() {
     cb_pop_front(cb_h, 3);
     cb_pop_front(cb_x, 1);
 
-    // c^2 (SFPU, fp32)
+    // c^2 on rows 0..15 (q, k; the v rows 16..21 are not normalized), SFPU fp32
     cb_wait_front(cb_c, 1);
     begin();
     cp(cb_c, 0, 0);
     mul_binary_tile_init();
-    mul_binary_tile(0, 0, 0);
+    mul_b<VectorMode::R>(0, 0, 0);
     to_pack();
     cb_reserve_back(cb_c2, 1);
     pack_to(0, cb_c2);
@@ -119,24 +162,21 @@ ALWI void dense_stage() {
     end();
     cb_pop_front(cb_c2, 1);
 
-    // s = t1 @ J (row sums, every column); scale = rsqrt(s + eps) * rowsc + rowadd; n = c * scale
+    // s = t1 @ J (row sums, every column); rows 0..15: n = c * rsqrt(s + eps) * rowsc; rows 16..31: n = c
     cb_wait_front(cb_t1, 1);
     begin();
     mm_init(cb_t1, cb_cb);
     matmul_tiles(cb_t1, cb_cb, 0, c_J, 0);
     binop_with_scalar_tile_init();
-    add_unary_tile(0, F_EPS_L2);
+    add_unary_tile(0, F_EPS_L2, VectorMode::R);
     rsqrt_tile_init();
-    rsqrt_tile(0);
+    rsqrt_tile(0, VectorMode::R);
     cp(cb_cf, 0, 1);
     mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    cp(cb_cf, 1, 1);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
+    mul_b<VectorMode::R>(0, 1, 0);
     cp(cb_c, 0, 1);
     mul_binary_tile_init();
-    mul_binary_tile(1, 0, 1);
+    mul_b<VectorMode::R>(1, 0, 1);
     to_pack();
     cb_reserve_back(cb_n, 1);
     pack_to(1, cb_n);
@@ -201,7 +241,8 @@ ALWI void dense_stage() {
     cb_pop_front(cb_nt, 1);
 }
 
-// g, Bc, -Bc*g, Br -> cb_gb (SFPU fp32)
+// g, Bc, -Bc*g, Br -> cb_gb (SFPU fp32). The gate tiles carry data in face 0 only (zeros elsewhere): the
+// transcendentals run on face 0, then g (all of face 0 equal) is broadcast over its tile for the state update.
 ALWI void gate_stage() {
     cb_wait_front(cb_gt, 3);
     cb_wait_front(cb_hf, 2);
@@ -209,24 +250,25 @@ ALWI void gate_stage() {
     cp(cb_gt, 0, 0);
     cp(cb_hf, 0, 1);
     add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
+    add_b<VectorMode::None>(0, 1, 0);
     softplus_tile_init();
-    softplus_tile(0, F_ONE, F_ONE, F_TWENTY);
+    softplus_f0(0);
     cp(cb_hf, 1, 1);
     mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
+    mul_b<VectorMode::None>(0, 1, 0);
     exp_tile_init<false>();
-    exp_tile<false>(0);
+    exp_tile<false>(0, VectorMode::None);
+    bcast_first(0);
     cp(cb_gt, 1, 1);
     sigmoid_tile_init<false>();
-    sigmoid_tile<VectorMode::RC, false>(1);
+    sigmoid_tile<VectorMode::None, false>(1);
     mul_binary_tile_init();
     mul_binary_tile(1, 0, 2);
     binop_with_scalar_tile_init();
-    mul_unary_tile(2, F_MINUS1);
+    mul_unary_tile(2, F_MINUS1, VectorMode::None);
     cp(cb_gt, 2, 3);
     sigmoid_tile_init<false>();
-    sigmoid_tile<VectorMode::RC, false>(3);
+    sigmoid_tile<VectorMode::None, false>(3);
     to_pack();
     cb_reserve_back(cb_gb, 4);
     pack_reconfig_data_format(cb_gb);
@@ -363,8 +405,8 @@ ALWI void output_stage() {
     cp(cb_uc, 1, 2);
     cp(cb_z, 1, 3);
     silu_tile_init();
-    silu_tile(1);
-    silu_tile(3);
+    silu_v<VectorMode::R>(1);
+    silu_v<VectorMode::R>(3);
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
     mul_binary_tile(2, 3, 2);
@@ -391,10 +433,10 @@ ALWI void output_stage() {
     matmul_tiles(cb_p2, cb_cb, 0, c_J, 0);
     matmul_tiles(cb_p2, cb_cb, 1, c_J, 0);
     binop_with_scalar_tile_init();
-    mul_unary_tile(0, F_INV64);
-    add_unary_tile(0, F_EPS_RMS);
+    mul_unary_tile(0, F_INV64, VectorMode::R);
+    add_unary_tile(0, F_EPS_RMS, VectorMode::R);
     rsqrt_tile_init();
-    rsqrt_tile(0);
+    rsqrt_tile(0, VectorMode::R);
     cp(cb_p, 0, 1);
     cp(cb_hc, 4, 2);
     mul_binary_tile_init();

@@ -103,7 +103,7 @@ def main():
         hp[0, 0] = H[:T1]
         ht = ttnn.from_torch(hp, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                              mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-        for fid in (ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi4):
+        for fid in (ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4):
             pdv = ttnn.to_torch(ttnn.linear(ht, pw.wp, dtype=ttnn.bfloat16, compute_kernel_config=gp._cfg(fid)),
                                 mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).double()
             e = max(rel(pdv[c, 0, :, : gd.QKV_W], pj[c][:, : gd.QKV_W]) for c in range(NC))
@@ -119,6 +119,27 @@ def main():
             es.append(rel(Sd[Hh], S))
         print(f"[gdp-prefill] diag: state vs reference fed host bf16 projections: max/head {max(es):.3e} "
               f"median {sorted(es)[len(es) // 2]:.3e}", flush=True)
+        S_host = []
+        for Hh in range(NH):
+            c, hl = divmod(Hh, gd.H_LOCAL)
+            C = torch.zeros(3, gd.CH, dtype=torch.float64)
+            S = torch.zeros(64, 128, dtype=torch.float64)
+            for t in range(T1):
+                _, C, S, _ = gd.reference_step(pj[c][t].float(), C, S, w, c, hl)
+            S_host.append(S)
+        tr = ttnn.transformer
+        variants = {"horner": dict(wy_inverse=tr.ChunkGdnWyInverse.HORNER),
+                    "phased": dict(program_config=tr.ChunkGdnPhasedProgramConfig()),
+                    "fused-noexact": dict(exact_state=False)}
+        for name, kw in variants.items():
+            try:
+                gp.gdp_prefill(pw, ht, state, slot, 0, n_valid=T1, gdr_kwargs=kw)
+                Sd, _ = dec.get_state(slot)
+                es = [rel(Sd[Hh], S_host[Hh]) for Hh in range(NH)]
+                print(f"[gdp-prefill] diag variant {name}: state max/head {max(es):.3e}", flush=True)
+            except Exception as ex:  # noqa: BLE001  (diagnostic only)
+                print(f"[gdp-prefill] diag variant {name}: failed {str(ex)[:200]}", flush=True)
+        run_prefill(H[:T1], 0)  # restore the slot for the continuation case
         # 2. continuation
         y_ref = ref_gdp(H[T1 : T1 + T2], st)
         y_dev = run_prefill(H[T1 : T1 + T2], T1)
