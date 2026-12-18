@@ -253,8 +253,9 @@ class ExpertMapping:
         This table translates expert ID to logical location of the expert in the dispatch axis.
         -1 means the expert is not present in that dispatch group and should be ignored.
 
-        The chip mapping uses the same formula as the kernel: chip_id = expert_id // experts_per_chip
-        where experts_per_chip = num_routed_experts // dispatch_group_size.
+        Each group owns a contiguous range of experts. Within that range,
+        chip_id = (expert_id - group_start) // experts_per_chip, where
+        experts_per_chip = num_routed_experts // (num_dispatch_groups * dispatch_group_size).
 
         Args:
             num_routed_experts: Total number of routed experts
@@ -275,8 +276,8 @@ class ExpertMapping:
             # Group 0 handles experts 0-7, Group 1 handles experts 8-15
             # chip_id = local_expert_id // 2 (local within each group)
             expert_dispatch_table = [
-                [ 0, 0, 1, 1,  2, 2, 3, 3, -1,-1,-1,-1, -1,-1,-1,-1], # group 0: experts 0-7 -> chips 0-3
-                [-1,-1,-1,-1, -1,-1,-1,-1,  0, 0, 1, 1,  2, 2, 3, 3], # group 1: experts 8-15 -> chips 0-3
+                [ 0, 0, 1, 1,  2, 2, 3, 3, -1,-1,-1,-1, -1,-1,-1,-1, -1], # group 0: experts 0-7 -> chips 0-3
+                [-1,-1,-1,-1, -1,-1,-1,-1,  0, 0, 1, 1,  2, 2, 3, 3, -1], # group 1: experts 8-15 -> chips 0-3
             ]
         """
         # Each dispatch group handles a subset of experts, distributed across chips

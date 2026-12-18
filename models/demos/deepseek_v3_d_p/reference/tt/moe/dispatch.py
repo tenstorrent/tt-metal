@@ -99,12 +99,9 @@ class TorchDispatchModule(torch.nn.Module):
                 Shape: (num_dispatch_groups, dispatch_group_size, num_routed_experts) - from get_gate_outputs()
 
         Returns:
-            If num_dispatch_groups == 1:
-                dispatched: shape (dispatch_group_size, experts_per_chip, max_dispatched_tokens_per_expert, emb_dim)
-                metadata: shape (dispatch_group_size, experts_per_chip, max_dispatched_tokens_per_expert, metadata_len)
-            If num_dispatch_groups > 1:
-                dispatched: shape (num_dispatch_groups, dispatch_group_size, experts_per_chip, max_dispatched_tokens_per_expert, emb_dim)
-                metadata: shape (num_dispatch_groups, dispatch_group_size, experts_per_chip, max_dispatched_tokens_per_expert, metadata_len)
+            dispatched: (num_dispatch_groups, dispatch_group_size, max_dispatch_buffer_token_size, emb_dim)
+            metadata: (num_dispatch_groups, dispatch_group_size, max_dispatch_buffer_token_size, 3)
+                Each live row stores the linearized source coordinate, token index and top-k slot.
         """
         logger.debug(f"[TorchDispatchModule.forward] INPUT SHAPES:")
         logger.debug(f"  x.shape={x.shape}")

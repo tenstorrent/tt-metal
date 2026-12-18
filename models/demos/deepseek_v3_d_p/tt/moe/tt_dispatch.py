@@ -153,13 +153,12 @@ class TtDispatchModule(LightweightModule):
         Shard expert dispatch table: shard across dispatch groups, replicate across dispatch axis.
 
         The expert_dispatch_table maps expert IDs to destination chip IDs within the
-        dispatch axis. It has shape (num_dispatch_groups, num_routed_experts) where:
-        - Dim 0 is sharded across dispatch groups
-        - Dim 1 is replicated across dispatch axis
+        dispatch axis. Each group gets one row replicated across its dispatch
+        ranks. Padding-aware tables include a trailing -1 sentinel column.
 
         Args:
             mesh_device: Mesh device
-            expert_dispatch_table: Shape (num_dispatch_groups, num_routed_experts)
+            expert_dispatch_table: One row per group with one entry per expert and an optional sentinel.
             dispatch_axis: Dispatch axis (0 or 1)
 
         Returns:
@@ -220,7 +219,7 @@ class TtDispatchModule(LightweightModule):
                 Shape per device: (1, num_routed_experts)
             tt_expert_dispatch_table: Maps each expert ID to the destination chip ID within the
                 dispatch group. Produced by shard_expert_dispatch_table().
-                Shape per device: (1, num_routed_experts)
+                Shape per device: (1, num_routed_experts), plus one column for padding-aware tables.
                 Values >= 0 are destination chip IDs; -1 means the expert is not present in
                 this dispatch group.
             padding_config: Optional per-device [local_real_tokens, pad_side] tensor (uint32,

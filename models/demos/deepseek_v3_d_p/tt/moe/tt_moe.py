@@ -928,9 +928,8 @@ class TtMoe(LightweightModule):
         # ========================================
         # Step 3: Routed experts (enabled)
         # ========================================
-        # Dispatch output is (1, dispatch_group_size_per_device, experts_per_chip, max_tokens, emb_dim)
-        # Routed expert expects (experts_per_chip, max_tokens, emb_dim)
-        # Squeeze the first two dimensions
+        # The routed FFN takes the flat (max_dispatch_buffer_token_size, routed_emb_dim) buffer.
+        # Counts and region offsets identify each local expert's rows.
 
         # The routed experts allocate a fresh output for ROW_MAJOR input. Keep the input only for PCC.
         squeezed_dispatch = ttnn.squeeze(ttnn.squeeze(dispatched_buffer, dim=0), dim=0)
@@ -940,8 +939,7 @@ class TtMoe(LightweightModule):
         if DEBUG_LOGGING_ENABLED and expert_outputs is not None:
             logger.debug(f"[TtMoe.forward] expert_outputs shape: {expert_outputs.shape}")
 
-        # Add back the batch dimensions for combine
-        # (experts_per_chip, max_tokens, emb_dim) -> (1, 1, experts_per_chip, max_tokens, emb_dim)
+        # Restore the two leading singleton dimensions for combine.
         expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
         expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
         if DEBUG_LOGGING_ENABLED:
