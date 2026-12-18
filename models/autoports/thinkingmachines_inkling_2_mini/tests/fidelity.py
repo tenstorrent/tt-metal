@@ -29,6 +29,86 @@ PLANES = {
 }
 
 
+def snapshot(plan, n):
+    def shard(t):
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0]).clone()
+
+    return (
+        torch.stack([shard(t)[:n] for t in plan.residuals]),
+        torch.stack([shard(t)[:n] for t in plan.outputs]),
+        torch.stack([shard(t)[0, 256 : 256 + 16 * n].long().view(n, 16)[:, :8] for t in plan.stats]),
+    )
+
+
+def drift(samples, root, folder, tag):
+    """Save per-token drift and the first mismatch of the selected expert set."""
+    residual, output, ids = (torch.cat(parts, dim=1) for parts in zip(*samples))
+    n = ids.shape[1]
+    assert ids.shape == (48, n, 8) and ids.min() >= 0 and ids.max() < 128
+    assert (ids.sort().values.diff(dim=-1) > 0).all()
+    data = []
+
+    def relative(x, y):
+        return (x - y).norm(dim=1) / y.norm(dim=1).clamp_min(1.0e-12)
+
+    for i, layer in enumerate(VISITS):
+        g = torch.load(root / f"layer_{i:02d}.pt", map_location="cpu", mmap=True, weights_only=True)
+        read = ids[i].sort().values
+        truth = g["router_ids"][:n].sort().values
+        replaced = (~(read[:, :, None] == truth[:, None, :]).any(-1)).sum(1)
+        attn = residual[i] if layer % 6 == 0 else residual[i] - output[i - 1]
+        post = output[i] - residual[i]
+        data.append(
+            torch.stack(
+                [
+                    relative(attn, g["attn_conv"][:n]),
+                    relative(residual[i], g["residual"][:n]),
+                    replaced,
+                    relative(post, g["mlp_conv"][:n]),
+                    relative(output[i], g["output"][:n]),
+                ],
+                dim=-1,
+            )
+        )
+    path = folder / f"{Path.cwd().name[:10]}_{tag}_drift.pt"
+    table = torch.stack(data)
+    if not torch.isfinite(table).all():
+        raise ValueError("Nonfinite intermediate error")
+    torch.save(dict(errors=table, experts=ids), path)
+    print(
+        "visit_drift",
+        tag,
+        "rows",
+        n,
+        "replaced",
+        int(table[:, :, 2].sum()),
+        "changed_sets",
+        int(table[:, :, 2].count_nonzero()),
+        flush=True,
+    )
+    for r in (64, 67, 70, 76, 79, 80, 94):
+        if r >= n:
+            continue
+        row = table[:, r]
+        first = torch.where(row[:, 2] > 0)[0]
+        print(
+            "position_drift",
+            tag,
+            r,
+            "first_change",
+            int(first[0]) if len(first) else None,
+            "sets",
+            int(first.numel()),
+            "worst_residual",
+            int(row[:, 1].argmax()),
+            "peak",
+            round(float(row[:, 1].max()), 5),
+            "last",
+            round(float(row[-1, 4]), 5),
+            flush=True,
+        )
+
+
 def run(mesh, opts):
     folder = Path(os.environ["INKLING_LOCAL"]) / "scores"
     folder.mkdir(exist_ok=True)
@@ -49,8 +129,9 @@ def run(mesh, opts):
         variant = (*opts.variant, *(PLANES[k] for k in tag if k != "S"))
         print("case", tag, variant, flush=True)
         t0 = perf_counter()
-        p = Plan(net, cache, 16, 65536, chunk=True, variant=variant)
+        p = Plan(net, cache, 16, 65536, chunk=True, variant=variant, profile=bool(opts.trace_prefix))
         logits = []
+        samples = []
         try:
             p.update(ids[:16], torch.arange(16), table)
             p.eager()
@@ -61,10 +142,14 @@ def run(mesh, opts):
                 p.update(part, start + torch.arange(len(part)), table)
                 p.execute()
                 logits.append(net.tail.to_host(p.logits)[: len(part)].clone())
+                if start < opts.trace_prefix:
+                    samples.append(snapshot(p, min(len(part), opts.trace_prefix - start)))
         finally:
             p.close()
         del p
         print("time", tag, "compile", t1 - t0, "replay", perf_counter() - t1, flush=True)
+        if samples:
+            drift(samples, root, folder, tag)
         actual = torch.cat(logits)
         if not torch.isfinite(actual).all():
             raise ValueError(tag)
@@ -83,6 +168,9 @@ def run(mesh, opts):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", nargs="+", choices=VARIANTS, required=True)
+    parser.add_argument(
+        "--trace-prefix", type=int, default=0, help="Collect layer outputs and routes for this many early positions"
+    )
     parser.add_argument("--planes", nargs="+", default=["S", "QOXA", "QO", "XA", "X", "Q", "O", "QOX"])
     parser.add_argument("--bench", nargs="*", default=["S", "QOXA", "QO"])
     opts = parser.parse_args()
