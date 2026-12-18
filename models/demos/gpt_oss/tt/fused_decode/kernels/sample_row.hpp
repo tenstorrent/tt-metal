@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // One row's temperature / top-k / top-p draw from its candidates [order key, id] (argmax_merge.cpp SAMPLE,
-// lane_sample.cpp). The includer defines key_q8 (16-bit BF16 order key -> the value in Q8) before this header.
+// lane_sample.cpp). The weights take the logits at full BF16 precision (key_q32).
 #pragma once
 #include <stdint.h>
 
@@ -15,6 +15,34 @@ inline uint32_t mix32(uint32_t x) {  // lowbias32 (Wellons): a well-mixed 32-bit
     x *= 0x846ca68bu;
     x ^= x >> 16;
     return x;
+}
+
+// signed order key (16-bit BF16 order key) -> the value in Q32 fixed point (integer only): exact for BF16 magnitudes
+// 2^-24 .. 2^30 (smaller ones are cut to their Q32 bits, under 2^-32 off). The weights take each logit difference at
+// the logits' own precision before the temperature scales it (a Q8 value loses the BF16 bits below 2^-8, which a
+// temperature below 1 magnifies).
+inline int64_t key_q32(int32_t key) {
+    const uint32_t b = static_cast<uint32_t>(key < 0 ? (key ^ 0x7FFF) : key) & 0xFFFF;
+    const int32_t e = (b >> 7) & 0xFF;
+    if (e == 0) {
+        return 0;
+    }
+    const int64_t m = static_cast<int64_t>((b & 0x7F) | 0x80);
+    const int32_t sh = e - 102;  // value = m 2^(e - 134) = (m << (e - 102)) / 2^32
+    const int64_t v = sh >= 0 ? (m << (sh > 54 ? 54 : sh)) : (sh < -8 ? 0 : (m >> -sh));
+    return (b & 0x8000) ? -v : v;
+}
+
+// floor(a inv_t / 2^40): the logit difference a (Q32, >= 0) over the temperature (inv_t = 1 / T in Q16) in Q8,
+// saturated to 32 bits, from widening 32 x 32 multiplies only. Equals (a_q8 inv_t) >> 16 when a = a_q8 2^24.
+inline uint32_t scaled_q8(uint64_t a, uint32_t inv_t) {
+    const uint64_t hi = static_cast<uint64_t>(static_cast<uint32_t>(a >> 32)) * inv_t;
+    const uint64_t lo = static_cast<uint64_t>(static_cast<uint32_t>(a)) * inv_t;
+    if ((a >> 32) > 0xFFFFFFFFull || (hi >> 8) > 0xFFFFFFFFull) {
+        return 0xFFFFFFFFu;
+    }
+    const uint64_t x = (hi >> 8) + (((hi & 0xFFu) + (lo >> 32)) >> 8);  // (hi 2^32 + lo) >> 40
+    return x > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(x);
 }
 
 // One row's sampling weights: the top min(top_k, 32, n) of its n candidates [order key, id] by (key desc, id asc) into
@@ -134,14 +162,13 @@ inline uint32_t row_tail(uint32_t m, uint32_t inv_t, uint32_t top_p, volatile tt
         total_out = m == 1 ? (1u << 24) : 0u;
         return m;
     }
-    // weights: a = v_0 - v_j >= 0 (Q8); x = a / T (Q8); y = x log2 e (Q8); w = 2^(-y / 256) in Q24. Only widening
-    // 32 x 32 multiplies (no 64-bit multiply helper on the RISC-V cores); sum of <= 32 weights < 2^30.
-    const int32_t v0 = key_q8(tkey[0]);
+    // weights: a = v_0 - v_j >= 0 (Q32, exact: key_q32); x = a / T (Q8: the first rounding, after the temperature);
+    // y = x log2 e (Q8); w = 2^(-y / 256) in Q24. Only widening 32 x 32 multiplies (no 64-bit multiply helper on the
+    // RISC-V cores); sum of <= 32 weights < 2^30.
+    const int64_t v0 = key_q32(tkey[0]);
     uint32_t total = 0;
     for (uint32_t j = 0; j < m; ++j) {
-        const uint32_t a = static_cast<uint32_t>(v0 - key_q8(tkey[j]));
-        const uint64_t x64 = (static_cast<uint64_t>(a) * inv_t) >> 16;
-        const uint32_t x = x64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(x64);
+        const uint32_t x = scaled_q8(static_cast<uint64_t>(v0 - key_q32(tkey[j])), inv_t);
         const uint64_t y = (static_cast<uint64_t>(x) * 94548u + 32768u) >> 16;  // log2 e = 94548 / 65536
         const uint64_t n2 = y >> 8;
         const uint32_t w = n2 >= 25 ? 0u : (EXP2NEG_Q24[static_cast<uint32_t>(y & 255)] >> static_cast<uint32_t>(n2));

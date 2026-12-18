@@ -134,7 +134,7 @@ def _logits(g, base, noise):
     return x.bfloat16().float()
 
 
-@pytest.mark.parametrize("samp", [(91, 1.0, 32, 1.0), (7, 0.7, 20, 0.95), (3, 0.0, 1, 1.0)])
+@pytest.mark.parametrize("samp", [(91, 1.0, 32, 1.0), (7, 0.7, 20, 0.95), (3, 0.0, 1, 1.0), (13, 0.03, 32, 1.0)])
 def test_b1_lev(mesh, samp):
     g = torch.Generator().manual_seed(5 + samp[0])
     base = torch.randn(ROWS, 4 * VD, generator=g) * 1.5

@@ -37,18 +37,6 @@
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
-// signed order key (16-bit BF16 order key) -> the value in Q8 fixed point (integer only; as argmax_merge.cpp)
-inline int32_t key_q8(int32_t key) {
-    const uint32_t b = static_cast<uint32_t>(key < 0 ? (key ^ 0x7FFF) : key) & 0xFFFF;
-    const int32_t e = (b >> 7) & 0xFF;
-    if (e == 0) {
-        return 0;
-    }
-    const int32_t m = (b & 0x7F) | 0x80;
-    const int32_t sh = e - 126;
-    const int32_t v = sh >= 0 ? (m << (sh > 22 ? 22 : sh)) : (sh < -8 ? 0 : (m >> -sh));
-    return (b & 0x8000) ? -v : v;
-}
 
 // FP32 bits -> the signed 16-bit BF16 order key (argmax_merge.cpp's key format: positive values keep their BF16 bits,
 // negative ones flip the magnitude bits; -0.0 keys as +0.0)
