@@ -401,3 +401,10 @@
   fp32, so it stays **off** (choice: keep/drop by served speed and accuracy). Known limit: served outputs depend on
   which requests share the batch (the API test test_non_uniform_seeding fails for this reason). LI=23 MoE unit test
   fails identically on the pre-round commit 9ed65ee9e1a (one routing row outside the test's tie margin), not new.
+- 21:00 **short eval deepswe-short: 0/2** (root 2bb5d16cddd, card settings): both tasks hit max-model-len 65536
+  (total reached 65,535 tokens; vLLM then returned truncated tool calls with empty arguments → RepeatedFormatError).
+  Infra/setup cause, not a model failure. Wall 3695 s, 95.7 % cached prompt tokens, 0 preemptions, 27.8 tok/s
+  aggregate at concurrency 2 (being accounted). Decision: max-model-len → the card's 262144 (KV pool 395K tokens:
+  vLLM admits by actual use, so several users still fit; preemption when full), validate >65K prefill/decode, rerun.
+  Determinism detail: slot reuse bit-exact (49/49 steps); batch-composition divergences at margins 0.07–0.23.
+  Served device time so far: gpqa10+TTFT 11.9 min, API tests 16.3, HEAD validation 10.5, deepswe-short 62.5.
