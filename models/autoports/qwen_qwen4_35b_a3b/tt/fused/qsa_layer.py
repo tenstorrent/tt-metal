@@ -484,6 +484,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
                     ("QSA_STREAM", "1" if STREAM else "0"),  # fixed-size candidate buffer (L1 independent of MB)
                     ("QSA_XREAD2K", os.environ.get("QSA_XREAD2K", "0")),  # bound experiment only
                     ("QSA_KVPROF", os.environ.get("QSA_KVPROF", "0")),  # profiling: K/V chunk loop split
+                    ("QSA_KVSTATE", os.environ.get("QSA_KVSTATE", "0")),  # stateful K/V block-run reads
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
                 common_runtime_args=k.common_runtime_args,

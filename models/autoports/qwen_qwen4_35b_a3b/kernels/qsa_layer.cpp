@@ -656,6 +656,10 @@ struct KvProf {
 #ifndef QSA_XREAD2K
 #define QSA_XREAD2K 0
 #endif
+// QSA_KVSTATE: K/V block-run reads with the NOC read state set once per tile (fewer command-buffer writes per read)
+#ifndef QSA_KVSTATE
+#define QSA_KVSTATE 0
+#endif
 FORCE_INLINE void gather_full(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t dst) {
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
@@ -726,10 +730,23 @@ struct RunGather {
         const InterleavedAddrGenFast<true> g{
             .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
         const uint32_t so = qsa::row_off16(4 * i0), dofs = qsa::row_off16(4 * s0), nb = n * 128;
+#if QSA_XREAD2K  // bound experiment (wrong results): one 2 KB read per block, as gather_blk
+        for (uint32_t b = 0; b < n; b++) {
+            const uint64_t a = g.get_noc_addr(pg * 16 + tr * 8 + (i0 + b + pg) % 8);
+            noc_async_read(a, dst + qsa::row_off16(4 * (s0 + b)), 2048);
+        }
+        return;
+#endif
         for (uint32_t d = 0; d < 8; d++) {
             const uint64_t a = g.get_noc_addr(pg * 16 + tr * 8 + d);
-            noc_async_read(a + so, dst + d * 2048 + dofs, nb);
-            noc_async_read(a + so + 512, dst + d * 2048 + dofs + 512, nb);
+            if constexpr (QSA_KVSTATE) {  // one state set per tile (bank, size), two reads with the state
+                noc_async_read_one_packet_set_state(a, nb);
+                noc_async_read_one_packet_with_state(uint32_t(a) + so, dst + d * 2048 + dofs);
+                noc_async_read_one_packet_with_state(uint32_t(a) + so + 512, dst + d * 2048 + dofs + 512);
+            } else {
+                noc_async_read(a + so, dst + d * 2048 + dofs, nb);
+                noc_async_read(a + so + 512, dst + d * 2048 + dofs + 512, nb);
+            }
         }
     }
     FORCE_INLINE void add(uint32_t c, uint32_t p, uint32_t t, uint32_t i, uint32_t sl, uint32_t d, uint32_t nv) {
