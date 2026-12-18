@@ -80,6 +80,7 @@ class QW:
 
 DBG = int(os.environ.get("DBG", "0"))
 GQ = int(os.environ.get("GQ", "0"))
+RANDCTX = int(os.environ.get("RANDCTX", "0"))  # random context (for 1M)
 DEVQ = int(
     os.environ.get("DEVQ", "1")
 )  # debug partial check: S from the device q  # golden in the device weight formats (bfp8 weights, bf16 x)
@@ -226,7 +227,14 @@ def make_context(W, Lc, seed=1):
     K = torch.zeros(2, Lc, 256, dtype=torch.bfloat16)
     V = torch.zeros(2, Lc, 256, dtype=torch.bfloat16)
     R = torch.zeros(Lc, 128, dtype=torch.bfloat16)
-    for t0 in range(0, Lc, 8192):
+    if RANDCTX:  # long contexts: random K / V / raw keys at the scale the weights produce (k_norm'd K ~ (1+w))
+        for t0 in range(0, Lc, 1 << 18):
+            t1 = min(Lc, t0 + (1 << 18))
+            for c in range(2):
+                K[c, t0:t1] = (torch.randn(t1 - t0, 256, generator=g) * (1 + W.kn)).bfloat16()
+                V[c, t0:t1] = (torch.randn(t1 - t0, 256, generator=g) * 0.5).bfloat16()
+            R[t0:t1] = (torch.randn(t1 - t0, 128, generator=g) * 2.0).bfloat16()
+    for t0 in range(0, 0 if RANDCTX else Lc, 8192):
         t1 = min(Lc, t0 + 8192)
         x = torch.randn(t1 - t0, 2048, generator=g)
         cos, sin = rope_cos_sin(torch.arange(t0, t1), 64, 1e7)

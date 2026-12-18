@@ -266,7 +266,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         sem_fsel=2,
     )
     named = (
-        la.named_args()
+        [("fold_rl", int(os.environ.get("QSA_FOLD_RL", "1")))]
+        + la.named_args()
         + list(sems.items())
         + [(f"doff_{k}", v) for k, v in doff.items()]
         + [(f"xoff_{k}", v) for k, v in xoff.items()]
