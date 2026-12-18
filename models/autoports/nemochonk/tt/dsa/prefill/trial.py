@@ -52,12 +52,11 @@ def main():
         p.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=getattr(DSA, name))
     p.add_argument(
         "check",
+        # Keep tests in process. Server-launching checks must start without importing ttnn.
         choices=(
             "tt.audit",
             "tt.bench",
             "tt.check_packed",
-            "serving.check_packed",
-            "serving.check_prefix",
             "tt.dsa.prefill.check_pair",
             "tt.dsa.check",
             "tt.dsa.check_fused",

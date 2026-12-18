@@ -151,7 +151,9 @@ class Prompt:
         # Keep the shortcut and shared input readout in destination precision
         # independently of the rest of the model's TP update policy.
         read_fp32 = b.precise or self.precise_read
-        exact = [7, 8, 11] if self.precise_read else [7, 11]
+        # CB8 also feeds the latent scalar reduction via SrcA. Direct
+        # unpack to DST there breaks the sum of squares on Blackhole.
+        exact = [7, 11]
         ks = [
             kernel("wide_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, rd),
             kernel("wide.cpp", grid, compute_config(exact) if read_fp32 else compute(), ct, cm),
