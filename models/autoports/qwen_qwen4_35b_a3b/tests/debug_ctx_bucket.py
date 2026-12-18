@@ -48,11 +48,17 @@ def main():
         Kd, Vd, qd = dev(md, K), dev(md, V), dev(md, q)
         cs = dev(md, torch.tensor([0], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
         outs = {}
+        masks_h = {}
         for npages in (40, 64):
             pt = torch.arange(npages, dtype=torch.int32)
             pt[40:] = 39
             ptd = dev(md, pt.reshape(1, npages), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
-            mask = dev(md, torch.zeros(1, 1, Sq, npages * B).bfloat16())
+            Lv = npages * B
+            al = torch.rand(Sq, Lv) < 0.5
+            al |= torch.eye(Sq, Lv, dtype=torch.bool)
+            mh = torch.where(al, 0.0, -1.0e4)
+            masks_h[npages] = mh
+            mask = dev(md, mh.reshape(1, 1, Sq, Lv).bfloat16())
             pc = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=md.compute_with_storage_grid_size(),
                 q_chunk_size=128,
@@ -86,7 +92,11 @@ def main():
         sc = sc.masked_fill(torch.triu(torch.ones(Sq, Sq, dtype=torch.bool), 1), float("-inf"))
         ref = torch.softmax(sc, -1) @ Vf
         for k, o in outs.items():
-            err = (o[0] - ref).abs().max().item()
+            r = ref
+            if k[1] == "mask":
+                scm = sc + masks_h[k[0]][:, :Sq]
+                r = torch.softmax(scm, -1) @ Vf
+            err = (o[0] - r).abs().max().item()
             print(f"[sdpa] npages={k[0]} {k[1]}: max abs err vs torch {err:.4f}", flush=True)
     finally:
         ttnn.close_mesh_device(md)
