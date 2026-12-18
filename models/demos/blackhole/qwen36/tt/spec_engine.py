@@ -1001,6 +1001,10 @@ class MTPSpecEngine:
         logger.info("[spec_engine] shutdown: releasing traces")
         model.release_verify_trace()
         model._vfy_prepared_key = None
+        # release_verify_trace keeps the logprobs buffers for a re-capture; a shutdown ends them too.
+        if getattr(model, "_vfy_logprobs", None) is not None:
+            model._vfy_logprobs.release()
+            model._vfy_logprobs = None
         if self.prefill_recorded and getattr(model, "_chunked_trace_id", None) is not None:
             ttnn.release_trace(model.device, model._chunked_trace_id)
             model._chunked_trace_id = None
@@ -1439,6 +1443,10 @@ class MTPSpecEngine:
             raise ValueError(f"spec_mode {spec_mode!r} not in {SPEC_MODES}")
         if logprobs and spec_mode != "argmax_ids":
             raise ValueError(f"the logprobs payload is an argmax_ids verify's, not a {spec_mode!r} verify's")
+        # Before any slot state changes: a chained verify never reaches verify's own check, and an unchained one
+        # would remap slots first.
+        if getattr(self, "_deferred", None) is not None:
+            raise RuntimeError("a verify was submitted while the previous verify's deferred sampling is still to come")
         if defer_sampling and (spec_mode != "argmax_ids" or (sampling is not None) != (predecessor is not None)):
             raise ValueError(
                 "a verify with deferred sampling is an argmax_ids verify; a chained one takes its sampling parameters "

@@ -706,6 +706,32 @@ def test_a_chained_plan_stages_the_seeds_of_every_position_a_count_gives(expect_
         chained_sampling_plan(SimpleNamespace(temperature=[1.0], top_k=[64], top_p=[1.0], seed=[None]), [10], T)
 
 
+def test_a_masked_chained_plan_draws_every_live_row_and_keeps_the_sampled_rows_seeds():
+    """Under a token mask (supports_spec_device_mask) a greedy user draws with top-k 1 and seed candidates 1 at every
+    count; a sampled user keeps the candidates it has without a mask, fresh for an unseeded one and hashed per position
+    for a seeded one; a user the verify does not run draws nothing."""
+    T = 4
+    sp = SimpleNamespace(
+        temperature=[0.0, 0.8, 0.7, 1.0],
+        top_k=[1, 20, 5, 3],
+        top_p=[1.0, 1.0, 1.0, 1.0],
+        seed=[None, None, 77, None],
+    )
+    p0_prev = [100, 200, 300, -1]
+    B = len(p0_prev)
+    fresh = iter(range(1, 1000))
+    plan, cand = chained_sampling_plan(sp, p0_prev, T, fresh_seed=lambda: next(fresh), masked=[True] * B)
+    assert [plan.sampled[u * T] for u in range(B)] == [True, True, True, False]
+    assert plan.k[:T] == [1] * T and plan.temp[:T] == [1.0] * T
+    fresh = iter(range(1, 1000))
+    _, unmasked = chained_sampling_plan(sp, p0_prev, T, fresh_seed=lambda: next(fresh))
+    for c in range(1, T + 1):
+        assert cand[(c - 1) * B].tolist() == [1.0] * T, "a greedy user under a mask reads no random state"
+        assert torch.equal(cand[(c - 1) * B + 1 : (c - 1) * B + 3], unmasked[(c - 1) * B + 1 : (c - 1) * B + 3])
+        assert not bool(cand[(c - 1) * B + 3].any())
+    assert not torch.equal(cand[2], cand[B + 2]), "a seeded user's seeds follow the count"
+
+
 def _sampled_predecessor(eng, state):
     """A device-sampled one-enqueue predecessor whose drawn rows accept over their draws, not their argmax ids."""
     B, T = eng.B, eng.T
@@ -1346,6 +1372,21 @@ def test_a_token_masked_chained_verify_draws_every_live_row_under_the_mask_it_ge
     committed0, counts0 = _walk(res0, tokens0, nv0)
     _propose(eng, starts0, committed0, counts0)
     assert res0.argmax_ids.successor is payload.step
+    traces = list(log["traces"])
+    with expect_error(RuntimeError, "deferred sampling is still to come"):
+        eng.decode_forward(
+            torch.zeros(B, T, dtype=torch.int32),
+            torch.where(start_pos >= 0, start_pos + T, -1),
+            num_valid_drafts=torch.full((B,), K, dtype=torch.int32),
+            accepted_counts=torch.ones(B, dtype=torch.int32),
+            page_table=torch.arange(1, B * eng.nb + 1, dtype=torch.int32).reshape(B, eng.nb),
+            spec_mode="argmax_ids",
+            mamba_state=_mamba(eng),
+            sampling=_greedy(B),
+            defer=True,
+            predecessor=payload.step,
+        )
+    assert eng._deferred is payload and payload.step.successor is None and log["traces"] == traces
     with expect_error(ValueError, "chain program counted"):
         eng.sample_deferred(payload, sampling=_greedy(B), num_valid_drafts=torch.tensor([K, 1, 0, K]))
     assert eng._deferred is payload and not posts
@@ -1364,7 +1405,7 @@ def test_a_token_masked_chained_verify_with_logprobs_replays_the_logprobs_trace_
     eng, log, state = chained
     B, T, K = eng.B, eng.T, eng.K
     eng.model._vfy_mask = object()
-    eng.model._vfy_logprobs = SimpleNamespace(outputs=["lp_vals", "lp_ids", "lp_sums"])
+    eng.model._vfy_logprobs = SimpleNamespace(outputs=["lp_vals", "lp_ids", "lp_sums", "lp_counts"])
     eng.model._vfy_logprobs_trace_id = "logprobs"
     posts, seen = [], []
     eng.model.verify_enqueue_post = lambda **kw: posts.append(kw)
@@ -1403,4 +1444,13 @@ def test_a_token_masked_chained_verify_with_logprobs_replays_the_logprobs_trace_
     eng.sample_deferred(payload, sampling=_greedy(B), mask=mask, num_valid_drafts=torch.tensor([K, K, 0, K]))
     assert posts[-1]["logprobs"] is True and posts[-1]["mask"] is not None
     assert log["traces"][-2:] == ["step", "drafter"]
-    assert seen[-1] == ["ids", "draws", "lp_vals", "lp_ids", "lp_sums", "pack", *[f"d{k}" for k in range(K)]]
+    assert seen[-1] == [
+        "ids",
+        "draws",
+        "lp_vals",
+        "lp_ids",
+        "lp_sums",
+        "lp_counts",
+        "pack",
+        *[f"d{k}" for k in range(K)],
+    ]
