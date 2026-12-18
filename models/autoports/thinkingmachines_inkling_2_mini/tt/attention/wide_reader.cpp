@@ -217,11 +217,19 @@ void kernel_main() {
                 }
                 noc_async_read_barrier();
                 // Masking cannot eliminate a NaN already present in a dot product.
-                if (page == end / 128 && end % 128) {
-                    for (unsigned j = (end % 128) / 32 * 4; j < 16; ++j) {
+                unsigned limit = end;
+#ifdef INK_PACK_PROMPTS
+                // Each packed prompt can end part way through its last page.
+                // Its unwritten cache rows may still contain nonfinite values.
+                if (p.starts) {
+                    limit = ink::segments::page_end(state->pad, page * 128);
+                }
+#endif
+                if (page == limit / 128 && limit % 128) {
+                    for (unsigned j = (limit % 128) / 32 * 4; j < 16; ++j) {
                         for (unsigned half = 0; half < 4; ++half) {
                             unsigned first = page * 128 + (j / 4) * 32 + (half / 2) * 16;
-                            unsigned n = first >= end ? 0 : end - first;
+                            unsigned n = first >= limit ? 0 : limit - first;
                             if (n < 16) {
                                 unsigned offset = half * 512 + n * 32;
                                 noc.async_write_zeros(
