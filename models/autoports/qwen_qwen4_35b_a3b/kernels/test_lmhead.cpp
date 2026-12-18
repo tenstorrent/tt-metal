@@ -452,15 +452,11 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(ca(A_BDX), ca(A_BDY), get_semaphore(SEM_BDN)), 1);
         }
         // small batches: sort the lists so the merger can stop early in each list
-        // pruned lists hold few real entries: compact-sort them (cheap), so the merger can stop early too
-        const bool sorted = B <= SORT_B || bon;
-        if (B <= SORT_B) {
+        // small batches: sort the lists so the merger can stop early in each list
+        const bool sorted = B <= SORT_B;
+        if (sorted) {
             for (uint32_t r = 0; r < B; r++) {
                 lm::heap_sort(cand + r * lm::LIST_BYTES);
-            }
-        } else if (bon) {
-            for (uint32_t r = 0; r < B; r++) {
-                lm::compact_sort(cand + r * lm::LIST_BYTES);
             }
         }
         stamp<cb_ts>(5);
@@ -486,7 +482,13 @@ void kernel_main() {
             wait_sem(s_mrg, L);
             invalidate_l1_cache();
             stamp<cb_ts>(10);
-            lm::merge_lists(out, mrg, L, sorted);
+            // the row's final board bound (cb_bnd) is a valid starting threshold for the unsorted merge
+            lm::merge_lists(
+                out,
+                mrg,
+                L,
+                sorted,
+                bon ? reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bnd))[mrow] : lm::KEY_MIN);
             stamp<cb_ts>(11);
             stamp<cb_ts>(7);
             asm volatile("" ::: "memory");
