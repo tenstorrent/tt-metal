@@ -158,7 +158,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 )
             assert (ticks[:, 4, 11] >= ticks[:, 4, 10] + 8192).all(), "shared output overlaps timestamp buffer"
             assert (ticks[:, 4, 15:24:4] == 0).all(), "shared timestamp guard modified"
-        times = ((ticks - ticks[:, 0, 0][:, None, None]) / 1350).median(0).values
+        rank_times = (ticks - ticks[:, 0, 0][:, None, None]) / 1350
+        times = rank_times.median(0).values
         if prompt.side or prompt.paired_shared == 2:
             times[0, 1] = times[56, 1]
         if prompt.split_shared:
@@ -211,6 +212,15 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                     print("W2 panels earliest", lane, lane_times.amin(0).round().tolist())
                     print("W2 panels latest", lane, lane_times.amax(0).round().tolist())
                     print("W2 finish by bank", lane, lane_times[:, -1].round().tolist(), flush=True)
+            # The W2 bank and lane streams are independent. Only the
+            # final one can release the sum, so reduce before taking the
+            # median across ranks. Line 3 is just one representative.
+            interval = 256 if n > 2048 else 128
+            panels = (n + interval - 1) // interval
+            scatter = rank_times[:, 8:32, 8 : 8 + panels].amax(1)
+            tail = rank_times[:, 5, 8 : 8 + panels] - scatter
+            print("windows", n, "all_scattered", " ".join(f"{x:.1f}" for x in scatter.median(0).values))
+            print("sum after scatter by rank", tail[:, -1].tolist(), flush=True)
             # One representative worker per stage. Additional clock reads
             # on helpers 1 and 2 avoid any new CB allocations.
             for idx, label in [
@@ -225,7 +235,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                     "windows",
                     n,
                     label,
-                    " ".join(f"{x:.1f}" for x in times[idx, 8 : 8 + min(16, (n + 127) // 128)]),
+                    " ".join(f"{x:.1f}" for x in times[idx, 8 : 8 + panels]),
                     flush=True,
                 )
     assert torch.equal(host(out).reshape(n, -1), old_out)

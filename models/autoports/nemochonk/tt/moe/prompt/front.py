@@ -640,7 +640,6 @@ class Prompt:
         ]
 
         if timeline is not None:
-            assert timeline.shape[-1] >= 64 * 64
             tensors.append(timeline)
 
         def run():

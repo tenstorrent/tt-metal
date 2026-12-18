@@ -1,4 +1,4 @@
-Current item: Exercise both SWE tasks through the shared cache on the long-eval service geometry | Started 2026-12-18T12:27:18Z | Next: Inspect cache hits, replays and verifier evidence, improve prompt latency | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Attribute scatter completion to the last of all routed lanes and rebalance after W2 overlap | Started 2026-12-18T12:28:24Z | Next: Qualify served latency, cache integrity and expert schedule | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -701,3 +701,5 @@ Sixteen short prompts per physical 2048 trace. Of fourteen bursts, ten split 1+1
 12:27 UTC. 1797596791 W2 store retirement during next W1 gather, contiguous 2048 inputs L5/27/61. 6298→6291, 6305→6309, 6397→6400 µs. Below measurement variation. Leave off. 1797596746 detaching at 2944 vs 3456 exact, 33.45/44.33 vs 32.29/45.39 µs/token at 524288 and 1048064. Keep 3456 as candidate pending overlap and intermediate prefix checks.
 
 Run SWE short together with eight-user solver geometry 131072 context, 524288 requested KV, 16 recurrent snapshots, 2048 chunks. Native stock images as in the earlier two individual checks. Neither raw task nor prompt token policy is modified. Estimate 0.20 h device time plus 0.08 h CPU verification. Compare generated token throughput, cache restoration, response validity, verifier result and host sampling. The first run of each individual problem already passed. This also exercises the global resume and mixed sampling policies, with concurrent tool feedback.
+
+12:28 UTC. Correction to 12:18 timing attribution. The 1475 µs gap on L5 in 1797596074 is from the representative lane 0. The 24 bank and lane timestamps put lane 1 at 10564 and lane 2 at 10650 vs sum at 10720. Only ~70 µs exposed in the sum, not 1475. In 1797596626 T4096 balance 5, lane 0 trails start by 9836 vs 10350 for lane 2. Since shared readout formerly hid the effect of rebalancing and the split schedule allows this to surface, remeasure with split shared on. Estimate 0.08 h. Perfectly balancing the unsplit 9049/10339/10400 finish times could recover ~470 µs. Measure median over chips of latest scatter from all 24 channels and their individual stall attribution.
