@@ -234,7 +234,10 @@ def build(md, L, li, t, B, p0, par=0):
     ]  # 0 own NOC (measured best at B=1 and 32), 1 other, 2 by B
     named += [
         ("rd_cap", int(os.environ.get("GDN_RD_CAP", "8"))),
-        ("rd_split", int(os.environ.get("GDN_RD_SPLIT", "3"))),  # every 3rd weight chunk over the other NOC
+        # rd_on of every rd_den weight chunks over the other NOC (SPLIT=on/den; 1/2 best measured vs 1/3, 1/4, 0)
+        ("mm_hifi4", int(os.environ.get("GDN_MM_HIFI4", "0"))),  # proj / out-proj matmul fidelity (default HiFi2)
+        ("rd_on", int(os.environ.get("GDN_RD_SPLIT", "1/2").split("/")[0])),
+        ("rd_den", int(os.environ.get("GDN_RD_SPLIT", "1/2").split("/")[1])),
     ]  # HC weight-read chunks in flight (8 best: xf 52 us vs 59-69)
     allc = list(range(110))
     cores = crs([core(i) for i in allc])

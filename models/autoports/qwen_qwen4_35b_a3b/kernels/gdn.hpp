@@ -628,20 +628,20 @@ ALWI void user_step2(uint32_t b, bool first) {
         Q4_TS(24);
     }
     // 4. M_n = dec * sum_k A_k . S[k,n]
+    // dec is one scalar per user (exp(g) in column 0 of every row of sc tile 0): the unpack thread reads it and hands
+    // it to math/pack through the mailbox; scaling by an SFPU immediate replaces a tile copy + broadcast per batch
+    const uint32_t dec_bits = read_tile_value(cb_sc, 0, 0);
     cb_wait_front(cb_sv, 16);
     cb_reserve_back(cb_vr, 4);
+    cfg_mm(cb_qkv0, cb_sv, cb_vr);
+    matmul_init(cb_qkv0, cb_sv);
     for (uint32_t n = 0; n < 4; n++) {
         tile_regs_acquire();
-        cfg_mm(cb_qkv0, cb_sv, cb_vr);
-        matmul_init(cb_qkv0, cb_sv);
         for (uint32_t k = 0; k < 4; k++) {
             matmul_tiles(cb_qkv0, cb_sv, k, k * 4 + n, 0);
         }
-        cfg_un(cb_sc, cb_vr);
-        copy_init(cb_sc);
-        copy_tile(cb_sc, 0, 1);
-        sfpu_mul_bcast_col_init();
-        sfpu_mul_bcast_col(0, 1);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, dec_bits);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_vr, n);
@@ -707,61 +707,53 @@ ALWI void user_step2(uint32_t b, bool first) {
     if (b == 0) {
         Q4_TS(27);
     }
-    // 7. S' = dec * S + kc.U   (3 state tiles + dec per DST batch)
+    // 7. S' = dec * S + kc.U   (4 fp32 state tiles per DST batch: dec is an SFPU immediate)
     cb_wait_front(cb_S, 16);
     cb_reserve_back(cb_sn, 16);
     for (uint32_t mi = 0; mi < 4; mi++) {
-        for (uint32_t n0 = 0; n0 < 4; n0 += 3) {
-            const uint32_t nn = (4 - n0 < 3) ? (4 - n0) : 3;
-            const bool st = b == 0 && mi == 1 && n0 == 0;
-            tile_regs_acquire();
-            if (st) {
-                Q4_TS(30);
-            }
-            cfg_un(cb_S, cb_sn);
-            copy_init(cb_S);
-            if (st) {
-                Q4_TS(31);
-            }
-            for (uint32_t j = 0; j < nn; j++) {
-                copy_tile(cb_S, mi * 4 + n0 + j, j);
-            }
-            if (st) {
-                Q4_TS(32);
-            }
-            cfg_un(cb_sc, cb_sn);
-            copy_init(cb_sc);
-            copy_tile(cb_sc, 0, nn);
-            if (st) {
-                Q4_TS(33);
-            }
-            sfpu_mul_bcast_col_init();
-            for (uint32_t j = 0; j < nn; j++) {
-                sfpu_mul_bcast_col(j, nn);
-            }
-            if (st) {
-                Q4_TS(34);
-            }
-            cfg_mm(cb_kc, cb_u, cb_sn);
-            matmul_init(cb_kc, cb_u);
-            if (st) {
-                Q4_TS(35);
-            }
-            for (uint32_t j = 0; j < nn; j++) {
-                matmul_tiles(cb_kc, cb_u, mi, n0 + j, j);
-            }
-            if (st) {
-                Q4_TS(36);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t j = 0; j < nn; j++) {
-                pack_to(j, cb_sn, mi * 4 + n0 + j);
-            }
-            tile_regs_release();
-            if (st) {
-                Q4_TS(37);
-            }
+        const bool st = b == 0 && mi == 1;
+        tile_regs_acquire();
+        if (st) {
+            Q4_TS(30);
+        }
+        cfg_un(cb_S, cb_sn);
+        copy_init(cb_S);
+        if (st) {
+            Q4_TS(31);
+        }
+        for (uint32_t j = 0; j < 4; j++) {
+            copy_tile(cb_S, mi * 4 + j, j);
+        }
+        if (st) {
+            Q4_TS(32);
+        }
+        binop_with_scalar_tile_init();
+        for (uint32_t j = 0; j < 4; j++) {
+            mul_unary_tile(j, dec_bits);
+        }
+        if (st) {
+            Q4_TS(33);
+            Q4_TS(34);
+        }
+        cfg_mm(cb_kc, cb_u, cb_sn);
+        matmul_init(cb_kc, cb_u);
+        if (st) {
+            Q4_TS(35);
+        }
+        for (uint32_t j = 0; j < 4; j++) {
+            matmul_tiles(cb_kc, cb_u, mi, j, j);
+        }
+        if (st) {
+            Q4_TS(36);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < 4; j++) {
+            pack_to(j, cb_sn, mi * 4 + j);
+        }
+        tile_regs_release();
+        if (st) {
+            Q4_TS(37);
         }
     }
     cb_push_back(cb_sn, 16);

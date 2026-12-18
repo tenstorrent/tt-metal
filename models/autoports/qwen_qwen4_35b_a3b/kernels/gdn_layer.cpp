@@ -279,9 +279,10 @@ FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, u
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
     // at most rd_cap chunks in flight on this NOC (dynamic NOC mode counters), so the issue never blocks: poll instead
-    // every rd_split-th chunk goes over the other NOC (hardware.md: ~2:1 over NOC1:NOC0 streams faster than NOC1 only)
+    // rd_on of every rd_den chunks go over the other NOC (1 of 2 measured best: weights ready 89k ticks vs 111k on
+    // NCRISC's NOC only)
     for (uint32_t i = 0, k = 0; i < n; i += 8, k++) {
-        const uint32_t nc = (NCT("rd_split") && k % NCT("rd_split") == NCT("rd_split") - 1) ? 1 - noc_index : noc_index;
+        const uint32_t nc = (k % NCT("rd_den")) < NCT("rd_on") ? 1 - noc_index : noc_index;
         while (rd_inflight(nc) >= NCT("rd_cap")) {
             mp.poll();
         }
@@ -337,18 +338,22 @@ FORCE_INLINE void read_pages_poll(
 #endif
 
 #if defined(TRISC)
-// out[i] = sum_k a[k] @ w[i*64 + k] for i < nt (one output tile per push)
+// out[i] = sum_k a[k] @ w[i*64 + k] for i < nt (one output tile per push). w is bfp8 (srcA, 7-bit mantissas) and a
+// bf16 (srcB): HiFi2 covers both mantissas fully (as the MoE experts), half the HiFi4 passes. GDN_MM_HIFI4=1: HiFi4.
 template <uint32_t cb_a, uint32_t cb_w, uint32_t cb_o>
 ALWI void mm_cols(uint32_t nt) {
+    constexpr MathFidelity F = NCT("mm_hifi4") ? MathFidelity::HiFi4 : MathFidelity::HiFi2;
     cb_wait_front(cb_a, 64);
     cb_wait_front(cb_w, nt * 64);
     cfg_mm(cb_a, cb_w, cb_o);
-    matmul_init(cb_a, cb_w);
+    MATH((llk_math_matmul_init<F, MM_THROTTLE>(cb_a, cb_w, 0)));
+    UNPACK((llk_unpack_AB_matmul_init(cb_a, cb_w, 0)));
     for (uint32_t i = 0; i < nt; i++) {
         cb_reserve_back(cb_o, 1);
         tile_regs_acquire();
         for (uint32_t k = 0; k < 64; k++) {
-            matmul_tiles(cb_a, cb_w, k, i * 64 + k, 0);
+            UNPACK((llk_unpack_AB_matmul(cb_a, cb_w, k, i * 64 + k)));
+            MATH((llk_math_matmul<F, MM_THROTTLE>(0)));
         }
         tile_regs_commit();
         tile_regs_wait();
