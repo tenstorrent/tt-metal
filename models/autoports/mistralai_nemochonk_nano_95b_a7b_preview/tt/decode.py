@@ -86,7 +86,7 @@ class DecodeStep:
         # defaults (env overrides for experiments: NEMO_DECODE_MQA=fused|interim, NEMO_DECODE_PREFETCH=blocks)
         self.mqa = mqa or os.environ.get("NEMO_DECODE_MQA", "interim")
         self.prefetch = int(os.environ.get("NEMO_DECODE_PREFETCH", "0")) if prefetch is None else prefetch
-        self.lay = decode_layout(mesh, batch, upc=self.upc, mqa_rows=MQA_ROWS if mqa == "fused" else ())
+        self.lay = decode_layout(mesh, batch, upc=self.upc, mqa_rows=MQA_ROWS if self.mqa == "fused" else ())
         self.state = ResidualState(HubPlan(mesh, batch, self.lay["hub"]))
         self.land = Landings(mesh, batch)
         self._built_for = None
