@@ -1,4 +1,4 @@
-Current item: retain unchanged residual stripes and share query coefficients across rows | started 2026-12-18 18:13:51 UTC | next: inspect gate and cache precision at the first changed expert | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
+Current item: measure end-to-end error with hardware-aware half-precision attention | started 2026-12-18 18:14:58 UTC | next: compare the most precise configuration at 32K and integrate hybrid vLLM | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 18:04:50 UTC
+## Run cost at 2026-12-18 18:14:58 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$264.7098 API-equivalent · 496,744,228 tokens
+$282.8844 API-equivalent · 531,314,149 tokens
 
-2.7053 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+2.8744 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 491160100 | 487233241 | 0 | 936093 | 492096193 | 263.7519 | 13.2608 |
+| gpt-6.3-astra | 525663890 | 521509682 | 0 | 1002224 | 526666114 | 281.9265 | 14.1388 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 495780255 | 491739140 | 0 | 963973 | 496744228 | 264.7098 | 2.7053 |
+| Total (elapsed) | 530284045 | 526015581 | 0 | 1030104 | 531314149 | 282.8844 | 2.8744 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 171039997 | 169409643 | 0 | 326710 | 171366707 | 93.8751 | 2.7053 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 117928677 | 117076062 | 0 | 254282 | 118182959 | 63.8226 | 2.6980 |
-| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 108063001 | 107269670 | 0 | 177200 | 108240201 | 56.3425 | 2.6739 |
+| main | 184630856 | 182917041 | 0 | 349604 | 184980460 | 100.8615 | 2.8744 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 125495377 | 124587940 | 0 | 267568 | 125762945 | 67.7974 | 2.8670 |
+| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 112060341 | 111220570 | 0 | 188822 | 112249163 | 58.7593 | 2.8619 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 94128425 | 93477866 | 0 | 177901 | 94306326 | 49.7117 | 2.4980 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.6858 |
-| Total (elapsed) | 495780255 | 491739140 | 0 | 963973 | 496744228 | 264.7098 | 2.7053 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 103477316 | 102784131 | 0 | 196230 | 103673546 | 54.5083 | 2.6799 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.8556 |
+| Total (elapsed) | 530284045 | 526015581 | 0 | 1030104 | 531314149 | 282.8844 | 2.8744 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -99,8 +99,15 @@ $264.7098 API-equivalent · 496,744,228 tokens
 | attribute prompt traffic and eval sampling from measured counters | 10884316 | 10785799 | 0 | 22954 | 10907270 | 6.0206 | 0.0619 |
 | stage hybrid adapter and 32K replay controls | 2921512 | 2792885 | 0 | 12157 | 2933669 | 2.6325 | 0.0476 |
 | reduce redundant vector work in the prompt and decode controllers | 11103082 | 10994854 | 0 | 26527 | 11129609 | 6.3248 | 0.0750 |
-| check attention gating precision and ordered expert reuse | 1764795 | 1748018 | 0 | 3035 | 1767830 | 0.9548 | 0.0128 |
-| Total (elapsed) | 495780255 | 491739140 | 0 | 963973 | 496744228 | 264.7098 | 2.7053 |
+| check attention gating precision and ordered expert reuse | 1764795 | 1748018 | 0 | 3035 | 1767830 | 0.9548 | 0.0129 |
+| compare 32K output projection precision and coordinated prompt improvements | 3820808 | 3779367 | 0 | 8019 | 3828827 | 2.1640 | 0.0260 |
+| remove per-worker retiling by multicasting active faces | 7911218 | 7841458 | 0 | 19140 | 7930358 | 4.4603 | 0.0381 |
+| measure decode on a shared text prefix with independent page leases | 5093915 | 5054582 | 0 | 13501 | 5107416 | 2.8765 | 0.0273 |
+| trace high-KL positions through attention residuals and expert selection | 10616815 | 10570661 | 0 | 14996 | 10631811 | 5.1973 | 0.0468 |
+| compare the highest precision full path at 32K | 2025736 | 2016281 | 0 | 3634 | 2029370 | 1.0275 | 0.0121 |
+| retain unchanged residual stripes and share query coefficients across rows | 4831669 | 4811152 | 0 | 5719 | 4837388 | 2.3174 | 0.0187 |
+| measure end-to-end error with hardware-aware half-precision attention | 203629 | 202940 | 0 | 1122 | 204751 | 0.1316 | -0.0000 |
+| Total (elapsed) | 530284045 | 526015581 | 0 | 1030104 | 531314149 | 282.8844 | 2.8744 |
 
 <!-- /measured-costs -->
 
@@ -805,3 +812,7 @@ O on 436 scored long tokens had 0.02771 mean KL, 0.11373 p95, 94.50% top-1. The 
 68327922216 produced identical outputs on 25 comparisons, but the many concurrent rectangle multicasts regressed median latency per visit by 282.19/259.18/262.06/257.82/152.43 μs at B1/2/4/8/16. Reject this schedule on all sizes. Device 0.010 h.
 
 Estimate 0.08 h. A controlled B16 stripe reads up to seven residuals and three parameter stripes per row, ~61 KiB per worker and a measured 21.16 μs input span. The 24 MLP workers retained the same 96 channels through QKV. Republish the same 11-page bank, replacing only the new residual, and fetch each row-independent parameter once per branch. At 16 rows reduce MLP reads to 19 × 384 bytes per worker and save 45 reads on each QKV worker. Expect ~15 μs on controlled visits and smaller savings on plain ones. Test all five batch sizes.
+
+### Scaled FP16 attention
+
+655c4939468 preserves BF16 container sizes and applies separate rounding to the two matmul operands. The rounded RHS diagnostic passes the identity-product test with normal e5m10 by e5m9. Random GEMMs still missed the 1e-4 error check (worst ~0.000345 vs BF16 ~0.00243). Preserve this failure as a limit on local matmul precision. Narrow coverage passed all 40 cases, with gated-context mean/max relative error reduced from .002113/.002904 to .000970/.001172. No memory growth. Check short logits on eight precision choices, compare expert IDs and state errors against the fp32 per-layer tensors, and time the two endpoints. Estimate 0.065 h device. Cache storage and query arithmetic must always use matching formats in narrow and wide programs.
