@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 #include "timeline.hpp"
+#include "schedule.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
@@ -82,11 +83,11 @@ void kernel_main() {
     if constexpr (role == latent) {
         put<16, 1>(get_arg_val<uint32_t>(7) + slot * 64);
         tape.mark(2);
-        signal(shortcut, 2);
+        signal(shortcut, early_gate ? 4 : 2);
         noc_async_atomic_barrier();
         for (uint32_t e = 0; e < 10; ++e) {
-            if (e == 0) {
-                wait_for(5, 1);
+            if (e == 0 || (pairs && e % 2 == 0)) {
+                wait_for(5, pairs ? 1 + e / 2 : 1);
                 tape.mark(3);
             }
             get<2, 32>(activations + e * 2048);
@@ -110,7 +111,13 @@ void kernel_main() {
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, scores[e]);
             put<16, 1>(activations + e * 2048 + slot * 64);
             tape.mark(4 + e);
-            signal(shortcut, 5);
+            if constexpr (pairs) {
+                if (e % 2 == 1) {
+                    signal(shortcut, 8 + e / 2);
+                }
+            } else {
+                signal(shortcut, 5);
+            }
         }
     }
     noc_async_atomic_barrier();

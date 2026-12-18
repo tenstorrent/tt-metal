@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 #include "timeline.hpp"
+#include "schedule.hpp"
 
 void notify(uint32_t worker, uint32_t sem) {
     uint32_t xy = get_arg_val<uint32_t>(8 + worker);
@@ -43,7 +44,7 @@ void kernel_main() {
         notify(i, 1);
     }
     noc_async_atomic_barrier();
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 40);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), early_gate ? 16 : 40);
     tape.mark(2);
     noc_async_read(addr(4), buffer + 2048, 2048);
     noc_async_read_barrier();
@@ -51,6 +52,10 @@ void kernel_main() {
     tape.mark(3);
     noc_async_write(buffer + 4096, addr(5), 128);
     noc_async_write_barrier();
+    if constexpr (early_gate) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 24);
+        tape.mark(5);
+    }
     for (uint32_t i = 0; i < 72; ++i) {
         if (i < 24 || i >= 40) {
             notify(i, 3);
@@ -60,11 +65,15 @@ void kernel_main() {
         }
     }
     noc_async_atomic_barrier();
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 320);
-    tape.mark(4);
-    for (uint32_t i = 0; i < 24; ++i) {
-        notify(i, 5);
+    for (uint32_t wave = 0; wave < (pairs ? 5u : 1u); ++wave) {
+        auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(pairs ? 8 + wave : 5));
+        noc_semaphore_wait(counter, pairs ? 32 : 320);
+        tape.mark(6 + wave);
+        for (uint32_t i = 0; i < 24; ++i) {
+            notify(i, 5);
+        }
     }
+    tape.mark(4);
     noc_async_atomic_barrier();
     tape.mark(15);
     tape.finish(bx, by, 0);

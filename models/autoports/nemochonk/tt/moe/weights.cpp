@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 #include "timeline.hpp"
+#include "schedule.hpp"
 
 constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
 constexpr uint32_t role = get_compile_time_arg_val(0);
@@ -25,7 +26,20 @@ void kernel_main() {
     if constexpr (role != expert) {
         constexpr uint32_t count = role == shared ? 264 : 96;
         uint64_t src = get_noc_addr_from_bank_id<true>(bank, w) + offset * count * 2048;
+        if constexpr ((role == shared && shared_on_input) || (role == latent && latent_on_input)) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+        }
+        if constexpr (role == shared && gate_before_shared) {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
+        }
         pull<1, 96, 2048>(src);
+        if constexpr (role == gate && gate_before_shared) {
+            for (uint32_t j = 0; j < 2; ++j) {
+                const auto xy = get_arg_val<uint32_t>(7 + j);
+                noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(5)), 1);
+            }
+            noc_async_atomic_barrier();
+        }
         tape.mark(1);
         if constexpr (role == shared) {
             for (uint32_t i = 0; i < 3; ++i) {

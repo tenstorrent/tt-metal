@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+// Alternatives are compile-time constants to avoid introducing any branches
+// in the streaming loops. Use a separate counter per pair so arrivals from a
+// fast producer cannot be mistaken for a delayed predecessor.
+constexpr bool early_gate = NEMO_MOE_SCHEDULE & 1;
+constexpr bool pairs = NEMO_MOE_SCHEDULE & 2;
+constexpr bool gate_before_shared = NEMO_MOE_SCHEDULE & 4;
+constexpr bool shared_on_input = NEMO_MOE_SCHEDULE & 8;
+constexpr bool latent_on_input = NEMO_MOE_SCHEDULE & 16;

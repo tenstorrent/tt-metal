@@ -47,7 +47,9 @@ class Workers:
         self.cores = ranges(workers)
         self.peers = coords(mesh, workers)
 
-    def fragment(self, b, weights, expert_weights, src, partial, shortcut_xy, acts, target, expanded, selected):
+    def fragment(
+        self, b, weights, expert_weights, src, partial, shortcut_xy, acts, target, expanded, selected, releases
+    ):
         role = self.role
         rt = ttnn.RuntimeArgs()
         wt = ttnn.RuntimeArgs()
@@ -61,6 +63,7 @@ class Workers:
                 *b.noc_xy,
                 selected.buffer_address(),
                 *[w.buffer_address() for w in expert_weights],
+                *releases[2 * slot : 2 * slot + 2],
             ]
             wt[c.x][c.y] = [
                 *b.noc_xy,
@@ -202,6 +205,8 @@ class MoE:
         ]
         self.up, self.down = layout.experts(mesh, index, raw, cache)
 
+    schedule = 0
+
     def bind(self, b, site, old, res, out, profile=False):
         assert b.payload == 8192
         shared, gate, latent, expert = self.workers
@@ -228,11 +233,28 @@ class MoE:
                 [x, shortcut, shortcut, projected],
                 [normed, scores, projected, selected],
             ):
-                add(worker.fragment(b, wt, extra, src, partial, self.router.xy, acts, dst, routed, selected))
+                add(
+                    worker.fragment(
+                        b,
+                        wt,
+                        extra,
+                        src,
+                        partial,
+                        self.router.xy,
+                        acts,
+                        dst,
+                        routed,
+                        selected,
+                        shared.peers if worker is gate else [],
+                    )
+                )
+            defines = [("NEMO_MOE_SCHEDULE", str(self.schedule))]
             if profile:
-                for kernel in kernels:
-                    if Path(kernel.kernel_source).parent == HERE:
-                        kernel.defines = [("NEMO_MOE_PROFILE", str(selected.buffer_address()))]
+                defines.append(("NEMO_MOE_PROFILE", str(selected.buffer_address())))
+            for kernel in kernels:
+                if Path(kernel.kernel_source).parent == HERE and Path(kernel.kernel_source).name != "worker.cpp":
+                    kernel.defines = defines
+            if profile:
                 profilers = producers.merge(gate.cores).merge(expert.cores).merge(self.router.cores)
                 for index in (28, 29):
                     cbs.append(
@@ -244,7 +266,10 @@ class MoE:
                             ],
                         )
                     )
-            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in range(1, 8)]
+            sems = [
+                ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0)
+                for i in range(1, 13 if self.schedule & 2 else 8)
+            ]
             return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
         program = b.sending_program(build, partial, site, producers)
