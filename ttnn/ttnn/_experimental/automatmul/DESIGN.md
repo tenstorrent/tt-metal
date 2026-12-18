@@ -13140,6 +13140,13 @@ request backpressure is gone), their block 0 ends at 8.0-9.9 k instead of 10.8-1
 ibw 8 on these cells: the rest of R2D-2 is FIT4's per-block overhead (2D_BLKMAX orders them) and a ~2 k residual block-0
 lag on y 5, 8, 9 (bank-shared doors, unpriced).
 
+**A forced gather plan that cannot be built is refused at planning.** `plan="gather:P=2"` keeps the planner's cs, so on
+2880 x 4096 M 128 bs (pick P 1 cs 2) it asked for P 2 cs 2, which has no shape: the BANDS builder's TT_FATAL
+(bands_program.cpp shp.has_value(), Galaxy 292363) at program build. call_path's l1s_choice now runs the builder's
+own shape5 check (a shape, and with ks = 1 no band past the last row) on any gather override and throws
+std::invalid_argument (ValueError): offline (harness PH_OV) P 2 / 3 / 4 at cs 2 refused on both platforms, P 2 cs 1 and
+P 1 cs 2 planned. The zones' plan string is now gather:P=2,cs=1.
+
 **OWL1's in-place miss (R2D-1 (b)) is per-writer release skew interacting with the wormhole hold.** The QB2 bs_rm_m1024
 zones (291749, u 4/6/8 and t 3/7/16, in place / prepared; `owlrel2.py`, `whb.py`). The release-time bound of the
 L1-sharded output writes (per link: the latest t + the flits of the subblocks released at or after t, each writer's
