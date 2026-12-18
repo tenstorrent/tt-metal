@@ -47,7 +47,11 @@ void kernel_main() {
         noc_semaphore_wait_min(sem(address), expected);
     };
 #ifdef NEMO_DSA_LINK
-    static_assert(QUERIES == SHARDS && SHARDS == 4 && OWNERS == 96);
+    // Sender assignment follows physical worker parity. With six
+    // shards only the first four own output rows. Skipping the two
+    // scoring workers preserves parity across group boundaries.
+    static_assert((QUERIES == SHARDS && SHARDS == 4 && OWNERS == 96) || (QUERIES == 8 && SHARDS == 6 && OWNERS == 64));
+    static_assert(OWNER_SHARDS % 2 == 0 && SHARDS % 2 == 0);
     constexpr uint32_t links = 2, lane = NEMO_DSA_LINK;
 #else
     constexpr uint32_t links = 1, lane = 0;

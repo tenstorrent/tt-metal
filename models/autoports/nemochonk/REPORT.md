@@ -1,4 +1,4 @@
-Current item: Analyze sparse KV gather, TP return and output projection | Started 2026-12-18T13:40:59Z | Next: Record late-window data and measure transfer overlap | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Compare one and two TP senders on real long attention windows | Started 2026-12-18T13:42:36Z | Next: Analyze compact KV gather and output timings | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -961,3 +961,5 @@ Shared W1 (0.19 h estimate). 1797599967 L5 W1 duration 2657 µs. HiFi4 floor at 
 Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free per chip with 112 MB traces. The measured 4K workspace increment of 320004096 leaves ~7 MB for the per-stage timing run with a 128 MB trace buffer, too little to snapshot suffix state with allocator gaps. Reuse three 4096×3072 BF16 activation matrices between sequential layer programs only at long context and physical 4096, saving 72 MiB per chip. B16 compact trial 1797598423 at ~590K slots and the T2048 B1 timing suggest ~500 µs per 2048 rows saved on MoE, 7.17 s at 1M. Check full logits and stage costs.
 
 13:41 UTC. 1797600720 at 262144, synchronized GDP 9.60 s, dense 1.11, DSA 32.89, MoE 24.21, embedding 0.247. Estimate 0.11 h board time for a real eight-layer capture at P811008. The 262144 capture has L64 median 821 µs per query group in attention, 354 µs in return. TP delivery is part of this time. Estimate 0.18 h for per-path measurement and transfer bound at Q8/S6.
+
+13:42 UTC. Extend paired senders to the Q8/S6 worker grid. Four owner cores per six participate. Alternating owners across fabric ports halves the volume from 786432 to 393216 bytes per port per direction of the operation. At two rows per owner and ~354 µs per row in the return phase including waits, a 354 µs/window upper estimate. The 384-row trial saved ~60 µs, suggesting ~80 µs or 1.31 s/1M. Estimate 0.07 h for parity checks and timing. Report mesh-wide max completion differences across attention and return phases with entry skew included.

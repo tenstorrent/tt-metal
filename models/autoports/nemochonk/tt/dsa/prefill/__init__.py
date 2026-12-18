@@ -228,9 +228,11 @@ def bind(
 
         second = None
         if dual_sender:
-            assert own_queries and short_direct and queries == shards == 4 and n == 96
+            short = short_direct and queries == shards == 4
+            long = queries == 8 and shards == 6 and tokens == 512
+            assert own_queries and n == 96 and (short or long)
             assert n + 2 <= grid.x * grid.y and not peer_index
-            second = ttnn.CoreCoord(9, 9) if share_short else ttnn.CoreCoord((n + 1) % grid.x, (n + 1) // grid.x)
+            second = ttnn.CoreCoord(9, 9) if multicast_index else ttnn.CoreCoord((n + 1) % grid.x, (n + 1) // grid.x)
             assert not staging.contains(second)
         exchange = Exchange(mesh, sender, peers, second)
         shared = staging.merge(exchange.cores)

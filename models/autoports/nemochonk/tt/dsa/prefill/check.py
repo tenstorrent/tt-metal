@@ -284,7 +284,19 @@ def run(
         assert torch.equal(got.bfloat16().view(torch.int16), expected.bfloat16().view(torch.int16))
         print("all recorded head outputs match")
     if profile:
-        data = ttnn.to_torch(ttnn.get_device_tensors(timing)[0]).float()
+        counters = ttnn.get_device_tensors(timing)
+        if scan_profile and queries == 8 and prefix >= 2048:
+            # A fast worker's return timer also includes the wait for
+            # later queries. Use the last pre-return worker on the mesh
+            # to estimate exposed return time. Entry skew is not removed.
+            all_workers = torch.cat([ttnn.to_torch(t).float() for t in counters])
+            stats = all_workers[all_workers[:, 1] > 0]
+            end = stats[:, 6]
+            sent = end - stats[:, 15]
+            index = end - stats[:, 5]
+            tail = torch.stack([index.max(), sent.max() - index.max(), end.max() - sent.max()]) / 1350
+            print("mesh last arrivals, us per window, index / attention / return", tail.tolist())
+        data = ttnn.to_torch(counters[0]).float()
         data = data[data[:, 1] > 0]
         us = data[:, 2:7] / data[:, 1:2] / 1350
         print("microseconds per core per query. score stream / select / ids / attention / total")
