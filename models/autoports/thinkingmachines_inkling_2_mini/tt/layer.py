@@ -6,6 +6,8 @@ from pathlib import Path
 
 import ttnn
 
+from .rectangles import front_routes
+
 KERNELS = Path(__file__).resolve().parent / "kernels"
 
 
@@ -71,7 +73,7 @@ def projection_probe(inputs, weight, out):
     )
 
 
-def front_probe(states, queries, weight, out, *, rows, blocks, groups):
+def front_probe(mesh, states, queries, weight, out, *, rows, blocks, groups):
     """Residual attention, RMS, distribution and projection in the same program."""
     if rows not in range(1, 33) or blocks not in range(1, 6) or groups not in (1, 3):
         raise ValueError((rows, blocks, groups))
@@ -82,6 +84,8 @@ def front_probe(states, queries, weight, out, *, rows, blocks, groups):
     compute.enable_trisc2_rvv = True
     flags = [("INK_FRONT", "1")]
     shared = [rows, blocks, groups]
+    xy = [mesh.worker_core_from_logical_core(c) for c in coords]
+    routes = front_routes([(c.x, c.y) for c in xy])
     desc = [
         kernel(
             "reader.cpp",
@@ -96,7 +100,7 @@ def front_probe(states, queries, weight, out, *, rows, blocks, groups):
             [states, out, queries],
             ttnn.WriterConfigDescriptor(),
             [
-                (c, [states.buffer_address(), out.buffer_address(), i, queries.buffer_address(), *shared])
+                (c, [states.buffer_address(), out.buffer_address(), i, queries.buffer_address(), *shared, *routes])
                 for i, c in enumerate(coords)
             ],
             flags,

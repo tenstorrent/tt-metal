@@ -73,3 +73,5 @@ Vector probe 8842326375f returned wrong data. The TRISC cursor uses 16-byte unit
 ### Fused residual to projection
 
 Estimate 0.20 h. Saved activation traffic has a 20.16 µs ceiling in the diagnostic. Each token owner mixes its residual sources, applies learned RMS weights and multicasts one row to each consuming worker group. Projection weights start reading on the other NoC before the input arrives. The compiler hit an internal error combining the tilize routine with vector code during offline compilation. Use explicit RVV loads and stores for the row-to-face transformation.
+
+At 6e45bf17926 the residual primitive passed the injected FP32 check for visits 0, 5, 18, 23, 47 at 1 and 32 rows. The five-block case took 57.26/62.78 µs respectively and two blocks took 30.34/33.76 µs. Max absolute error across the cases was below 0.000012. The integrated test stalled on a multicast write barrier (front_io.hpp line 40). The hardware worker rectangle has gaps in translated coordinates. Split the multicast into contiguous rectangles, validate all 72 destinations, and use explicit completion credits.

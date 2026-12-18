@@ -41,7 +41,7 @@ def check(mesh, ckpt, visit, rows, golden):
     y = ttnn.allocate_tensor_on_device(
         ttnn.Shape([70, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    desc = front_probe(a, b, weight, y, rows=rows, blocks=n, groups=len(q))
+    desc = front_probe(mesh, a, b, weight, y, rows=rows, blocks=n, groups=len(q))
     print("visit", visit, "rows", rows, "blocks", n, "groups", len(q))
     us = traced_us(mesh, lambda: ttnn.generic_op([a, b, weight, y], desc))
     dense = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(y)]).transpose(1, 2).reshape(4, 32, -1)
