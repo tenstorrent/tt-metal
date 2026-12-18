@@ -76,6 +76,37 @@ TEST_F(MatmulKernelSurfaceMockDevice, Dump2DMcastKernelSurfaces) {
 
     std::size_t built = 0, rejected = 0, other_factory = 0, model_skipped = 0;
     const auto shape_list = shapes();
+    const auto emit = [&](const Shape2& s,
+                          const Knobs& k,
+                          const MatmulDesc& p,
+                          const MatmulMultiCoreReuseMultiCastProgramConfig& config,
+                          json& line) {
+        try {
+            const auto mc = make_case(device_.get(), s, k, p, config);
+            const auto attributes = ttnn::prim::create_matmul_attributes(mc.a, mc.b, mc.params, {std::nullopt});
+            const auto inputs = mc.inputs();
+            ttnn::prim::MatmulDeviceOperation::validate_on_program_cache_miss(attributes, inputs);
+            const auto factory = ttnn::prim::MatmulDeviceOperation::select_program_factory(attributes, inputs);
+            if (!std::holds_alternative<ttnn::prim::MatmulMultiCoreReuseMcast2DProgramFactory>(factory)) {
+                ++other_factory;
+                return;
+            }
+            auto outputs = ttnn::prim::MatmulDeviceOperation::create_output_tensors(attributes, inputs);
+            const auto artifacts = ttnn::prim::MatmulMultiCoreReuseMcast2DProgramFactory::create_program_artifacts(
+                attributes, inputs, outputs);
+            line["status"] = "built";
+            line["kernels"] = json::array();
+            for (const auto& kernel : artifacts.spec.kernels) {
+                line["kernels"].push_back(kernel_json(artifacts.spec, kernel));
+            }
+            ++built;
+        } catch (const std::exception& e) {
+            line["status"] = "rejected";
+            line["reason"] = std::string(e.what()).substr(0, 400);
+            ++rejected;
+        }
+        out << line.dump() << '\n';
+    };
     const auto knob_list = knob_variants();
     for (std::size_t si = 0; si < shape_list.size(); ++si) {
         const auto& s = shape_list[si];
@@ -94,34 +125,20 @@ TEST_F(MatmulKernelSurfaceMockDevice, Dump2DMcastKernelSurfaces) {
                 line["knob_idx"] = ki;
                 line["candidate"] = config_json(config);
                 line["model_refusal"] = model_refusal;
-                try {
-                    const auto mc = make_case(device_.get(), s, k, p, config);
-                    const auto attributes = ttnn::prim::create_matmul_attributes(mc.a, mc.b, mc.params, {std::nullopt});
-                    const auto inputs = mc.inputs();
-                    ttnn::prim::MatmulDeviceOperation::validate_on_program_cache_miss(attributes, inputs);
-                    const auto factory = ttnn::prim::MatmulDeviceOperation::select_program_factory(attributes, inputs);
-                    if (!std::holds_alternative<ttnn::prim::MatmulMultiCoreReuseMcast2DProgramFactory>(factory)) {
-                        ++other_factory;
-                        continue;
-                    }
-                    auto outputs = ttnn::prim::MatmulDeviceOperation::create_output_tensors(attributes, inputs);
-                    const auto artifacts =
-                        ttnn::prim::MatmulMultiCoreReuseMcast2DProgramFactory::create_program_artifacts(
-                            attributes, inputs, outputs);
-                    line["status"] = "built";
-                    line["kernels"] = json::array();
-                    for (const auto& kernel : artifacts.spec.kernels) {
-                        line["kernels"].push_back(kernel_json(artifacts.spec, kernel));
-                    }
-                    ++built;
-                } catch (const std::exception& e) {
-                    line["status"] = "rejected";
-                    line["reason"] = std::string(e.what()).substr(0, 400);
-                    ++rejected;
-                }
-                out << line.dump() << '\n';
+                emit(s, k, p, config, line);
             }
         }
+    }
+    for (const auto& pc : hand_cases()) {
+        const auto& s = shape_list.at(pc.shape_idx);
+        const auto& k = knob_list.at(pc.knob_idx);
+        json line = {
+            {"shape", s.name},
+            {"shape_idx", pc.shape_idx},
+            {"knob_idx", pc.knob_idx},
+            {"hand_written", true},
+            {"candidate", config_json(pc.config)}};
+        emit(s, k, enumeration_desc(s, k), pc.config, line);
     }
     std::cout << "built " << built << " rejected " << rejected << " other_factory " << other_factory
               << " model_skipped " << model_skipped << std::endl;

@@ -160,6 +160,77 @@ inline std::vector<Shape2> shapes() {
          TtDataType::BFLOAT16,
          TtDataType::BFLOAT8_B});
     v.back().in1 = In1Place::kDramWidthSharded;
+    v.push_back({"pad M/N tails", S(ttnn::Array4D{1, 1, 416, 256}), S(ttnn::Array4D{1, 1, 256, 416})});
+    v.push_back({"pad unaligned tails", S(ttnn::Array4D{1, 1, 400, 250}), S(ttnn::Array4D{1, 1, 250, 400})});
+    v.push_back({"pad batched tails", S(ttnn::Array4D{1, 2, 416, 256}), S(ttnn::Array4D{1, 1, 256, 416})});
+    v.push_back({"in0 block-sharded short", S(ttnn::Array4D{1, 1, 256, 1024}), S(ttnn::Array4D{1, 1, 1024, 1024})});
+    v.back().in0 = In0Place::kBlockSharded;
+    return v;
+}
+
+inline std::size_t shape_index(const char* name) {
+    const auto v = shapes();
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (std::string_view(v[i].name) == name) {
+            return i;
+        }
+    }
+    throw std::runtime_error(std::string("no shape ") + name);
+}
+
+struct HandCase {
+    std::size_t shape_idx, knob_idx;
+    MatmulMultiCoreReuseMultiCastProgramConfig config;
+};
+
+inline MatmulMultiCoreReuseMultiCastProgramConfig blocking(
+    std::size_t grid,
+    std::uint32_t in0_block_w,
+    std::uint32_t per_core_M,
+    std::uint32_t out_block_h,
+    std::uint32_t out_subblock_h,
+    std::uint32_t per_core_N,
+    std::uint32_t out_block_w,
+    std::uint32_t out_subblock_w,
+    bool fuse_batch = true) {
+    MatmulMultiCoreReuseMultiCastProgramConfig c;
+    c.compute_with_storage_grid_size = {grid, grid};
+    c.in0_block_w = in0_block_w;
+    c.per_core_M = per_core_M;
+    c.out_block_h = out_block_h;
+    c.out_subblock_h = out_subblock_h;
+    c.per_core_N = per_core_N;
+    c.out_block_w = out_block_w;
+    c.out_subblock_w = out_subblock_w;
+    c.fuse_batch = fuse_batch;
+    return c;
+}
+
+// Configs the candidate model never proposes. The pad shapes have Mt = Nt = 13 per batch, so each
+// blocking leaves a short last core, block or subblock in M and N, and the unaligned shape adds a
+// partial last K tile. The short block-sharded shape sends several K blocks from one-row shards.
+inline std::vector<HandCase> hand_cases() {
+    const std::vector<MatmulMultiCoreReuseMultiCastProgramConfig> per_batch = {
+        blocking(5, 2, 4, 2, 1, 4, 2, 2),
+        blocking(5, 2, 4, 4, 2, 4, 4, 1),
+        blocking(5, 4, 3, 3, 3, 6, 3, 1),
+        blocking(5, 1, 6, 3, 1, 3, 3, 3),
+    };
+    const std::vector<std::size_t> knobs = {0, 1, 5};
+    std::vector<HandCase> v;
+    for (const char* name : {"pad M/N tails", "pad unaligned tails"}) {
+        for (const auto& c : per_batch) {
+            for (std::size_t k : knobs) {
+                v.push_back({shape_index(name), k, c});
+            }
+        }
+    }
+    const std::size_t batched = shape_index("pad batched tails");
+    for (std::size_t k : knobs) {
+        v.push_back({batched, k, blocking(8, 2, 4, 2, 1, 4, 2, 2)});
+        v.push_back({batched, k, blocking(5, 2, 4, 4, 2, 4, 4, 1, false)});
+        v.push_back({shape_index("in0 block-sharded short"), k, blocking(8, 2, 1, 1, 1, 4, 4, 4)});
+    }
     return v;
 }
 
