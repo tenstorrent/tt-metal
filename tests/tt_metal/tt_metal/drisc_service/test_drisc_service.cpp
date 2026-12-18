@@ -1385,8 +1385,14 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
         }
     }
 
-    // Phase 2: {0, 1, 5} across all 8 banks + concurrent {3, 2, 4} on bank 0 and mirrored bank (last_bank()).
+    // Phase 2: {0, 0, 0} on bank 0 and the mirrored bank (last_bank()), then {0, 1, 5} across all 8 banks, then
+    // {3, 2, 4} on those two banks. The earliest client that set a weight owns the seat's weights; a {0, 0, 0} client
+    // never does.
     const uint32_t mirrored_bank = last_bank();
+    const std::vector<uint32_t> second_banks = (mirrored_bank != 0) ? std::vector<uint32_t>{0, mirrored_bank}
+                                                                    : std::vector<uint32_t>{0};
+    std::optional<Client> unweighted;
+    unweighted.emplace(device().umd, chip_id, second_banks, IssuePath::Window, MpfeWeights{0, 0, 0});
     std::optional<Client> first;
     first.emplace(device().umd, chip_id, banks, IssuePath::Window, MpfeWeights{0, 1, 5});
     for (const uint32_t bank : banks) {
@@ -1399,30 +1405,38 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
         expect_mpfe(st1[2], seats[1].mpfe_ports[2], 5, true, fmt::format("attach b{} port2", bank));
     }
 
-    const std::vector<uint32_t> second_banks = (mirrored_bank != 0) ? std::vector<uint32_t>{0, mirrored_bank}
-                                                                    : std::vector<uint32_t>{0};
-    {
-        Client second(device().umd, chip_id, second_banks, IssuePath::Window, MpfeWeights{3, 2, 4});
-        for (const uint32_t bank : second_banks) {
-            const auto seats = device().seats(bank);
-            EXPECT_EQ(second.seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
-                << "second attach b" << bank << " NoC1-endpoint-tile seat";
-            const auto st1 = second.seat(bank, 1).mpfe_status();
-            expect_mpfe(st1[0], seats[1].mpfe_ports[0], 3, true, fmt::format("second attach b{} port0", bank));
-            expect_mpfe(st1[1], seats[1].mpfe_ports[1], 2, true, fmt::format("second attach b{} port1", bank));
-            expect_mpfe(st1[2], seats[1].mpfe_ports[2], 5, true, fmt::format("second attach b{} port2", bank));
-        }
-    }
-    // Second client detached: effective weight steps back down to first client's {0, 1, 5}.
+    std::optional<Client> second;
+    second.emplace(device().umd, chip_id, second_banks, IssuePath::Window, MpfeWeights{3, 2, 4});
     for (const uint32_t bank : second_banks) {
         const auto seats = device().seats(bank);
-        const auto st1 = first->seat(bank, 1).mpfe_status();
-        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, true, fmt::format("after second detach b{} port0", bank));
-        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 1, true, fmt::format("after second detach b{} port1", bank));
-        expect_mpfe(st1[2], seats[1].mpfe_ports[2], 5, true, fmt::format("after second detach b{} port2", bank));
+        EXPECT_EQ(second->seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
+            << "second attach b" << bank << " NoC1-endpoint-tile seat";
+        const auto st1 = second->seat(bank, 1).mpfe_status();
+        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, false, fmt::format("second attach b{} port0", bank));
+        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 1, true, fmt::format("second attach b{} port1", bank));
+        expect_mpfe(st1[2], seats[1].mpfe_ports[2], 5, true, fmt::format("second attach b{} port2", bank));
     }
 
     first.reset();
+    for (const uint32_t bank : second_banks) {
+        const auto seats = device().seats(bank);
+        const auto st1 = second->seat(bank, 1).mpfe_status();
+        expect_mpfe(st1[0], seats[1].mpfe_ports[0], 3, true, fmt::format("after first detach b{} port0", bank));
+        expect_mpfe(st1[1], seats[1].mpfe_ports[1], 2, true, fmt::format("after first detach b{} port1", bank));
+        expect_mpfe(st1[2], seats[1].mpfe_ports[2], 4, true, fmt::format("after first detach b{} port2", bank));
+    }
+
+    second.reset();
+    for (const uint32_t bank : second_banks) {
+        const auto seats = device().seats(bank);
+        const auto st1 = unweighted->seat(bank, 1).mpfe_status();
+        for (uint32_t p = 0; p < internal::drisc_service::num_mpfe_ports; ++p) {
+            expect_mpfe(
+                st1[p], seats[1].mpfe_ports[p], 0, true, fmt::format("after second detach b{} port{}", bank, p));
+        }
+    }
+
+    unweighted.reset();
     expect_all_stopped(banks);
     std::string final_line = "MpfeWeightLifecycle post-SERVICE_STOPPED free-tile seat mpfe_status (p0,p1,p2):";
     for (const uint32_t bank : banks) {
