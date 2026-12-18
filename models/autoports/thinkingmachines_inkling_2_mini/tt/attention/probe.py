@@ -16,7 +16,7 @@ from ..platform_probe import traced_us
 from ..rectangles import cover
 from . import edge
 from .buffers import attention_buffers
-from .packing import coefficients, decode_half, history, injected_projections, paged_kv, relative_bank
+from .packing import coefficients, decode_half, decode_history, history, injected_projections, paged_kv, relative_bank
 
 
 def build(
@@ -47,6 +47,7 @@ def build(
     fp16_kv=False,
     low_rel=False,
     paired=False,
+    precise_history=False,
     extra=(),
     clocks=False,
 ):
@@ -85,6 +86,7 @@ def build(
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
             + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
+            + ([("INK_PRECISE_HISTORY", "1")] if precise_history else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
             + [(key, "1") for key in extra]
             + ([("INK_ATTN_CLOCKS", "1")] if clocks else []),
@@ -147,6 +149,7 @@ def check(
     fp16_kv=False,
     low_rel=False,
     paired=False,
+    precise_history=False,
     extra=(),
     clocks=False,
     last_position=False,
@@ -206,9 +209,9 @@ def check(
         return injected_projections(g, w, rank, projection_rows)
 
     x = upload([projection(r) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
-    coeff = upload([coefficients(w, r) for r in range(4)])
+    coeff = upload([coefficients(w, r, fold=not precise_history) for r in range(4)])
     prefix = tokens[:1] if contiguous else padded
-    rings = [history(g, r, prefix, pages, n_pages) for r in range(4)]
+    rings = [history(g, r, prefix, pages, n_pages, precise_history) for r in range(4)]
     raw = upload(rings)
     pos = upload(positions, ttnn.int32)
     table = upload(edge.page_table(pages) if last_position else pages, ttnn.int32)
@@ -236,6 +239,7 @@ def check(
         fp16_kv=fp16_kv,
         low_rel=low_rel,
         paired=paired,
+        precise_history=precise_history,
         extra=extra,
     )
     ttnn.generic_op(tensors, desc)
@@ -294,6 +298,8 @@ def check(
             continue
         for start, kind in [(0, "k"), (2, "v")]:
             actual = updated[:, physical, start : start + 2, (p % 128) % 3].reshape(-1)
+            if precise_history:
+                actual = decode_history(actual)
             expected = g[kind + "_raw"][p].flatten()
             assert (actual - expected).norm() / expected.norm() < 0.005
 
@@ -339,6 +345,7 @@ def check(
             fp16_kv=fp16_kv,
             low_rel=low_rel,
             paired=paired,
+            precise_history=precise_history,
         )
         timed = build(mesh, batch, full, *tensors, sdpa, **timed_options)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
@@ -451,6 +458,7 @@ def deterministic(
     fp16_kv,
     low_rel,
     paired,
+    precise_history,
 ):
     differences = 0
     for visit in (0, 5):
@@ -478,6 +486,7 @@ def deterministic(
                     fp16_kv=fp16_kv,
                     low_rel=low_rel,
                     paired=paired,
+                    precise_history=precise_history,
                 )
 
             base, solo = test(1, False)
@@ -512,6 +521,7 @@ def main():
     p.add_argument("--fp16-kv", action="store_true")
     p.add_argument("--low-rel", action="store_true")
     p.add_argument("--paired", action="store_true")
+    p.add_argument("--precise-history", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -545,6 +555,7 @@ def main():
                 args.fp16_kv,
                 args.low_rel,
                 args.paired,
+                args.precise_history,
             )
             return
         if args.coverage:
@@ -570,6 +581,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        precise_history=args.precise_history,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -592,6 +604,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        precise_history=args.precise_history,
                     )
             return
         if args.chunk:
@@ -617,6 +630,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        precise_history=args.precise_history,
                     )
             return
         if args.timing:
@@ -642,6 +656,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        precise_history=args.precise_history,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -664,6 +679,7 @@ def main():
                 fp16_kv=args.fp16_kv,
                 low_rel=args.low_rel,
                 paired=args.paired,
+                precise_history=args.precise_history,
             )
             check(
                 mesh,
@@ -684,6 +700,7 @@ def main():
                 fp16_kv=args.fp16_kv,
                 low_rel=args.low_rel,
                 paired=args.paired,
+                precise_history=args.precise_history,
             )
     finally:
         ttnn.close_mesh_device(mesh)

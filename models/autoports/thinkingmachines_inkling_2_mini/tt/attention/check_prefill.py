@@ -15,7 +15,7 @@ from ...reference.model import clip, self_attention
 from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
 from . import edge
-from .packing import coefficients, decode_half, history, injected_projections, paged_kv, relative_bank
+from .packing import coefficients, decode_half, decode_history, history, injected_projections, paged_kv, relative_bank
 from .prefill import run
 from .work import costs
 
@@ -54,6 +54,7 @@ def check(
     fp16_kv=False,
     low_rel=False,
     paired=False,
+    precise_history=False,
     dense=False,
     sfpu_exp=False,
     sfpu_cast=False,
@@ -87,8 +88,8 @@ def check(
     n_pages = (length + 1023) // 1024 * 8
     page_ids = torch.arange(n_pages, dtype=torch.int32).flip(0)[None]
     x = upload(mesh, [columns(r) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
-    coeff = upload(mesh, [coefficients(w, r) for r in range(4)])
-    raw = upload(mesh, [history(g, r, [start], page_ids, n_pages) for r in range(4)])
+    coeff = upload(mesh, [coefficients(w, r, fold=not precise_history) for r in range(4)])
+    raw = upload(mesh, [history(g, r, [start], page_ids, n_pages, precise_history) for r in range(4)])
     controls = page_ids
     if dynamic:
         logical = edge.page_table(page_ids) if last_position else page_ids
@@ -128,6 +129,7 @@ def check(
             fp16_kv=fp16_kv,
             low_rel=low_rel,
             paired=paired,
+            precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,
             sfpu_cast=sfpu_cast,
@@ -215,16 +217,18 @@ def check(
         for first, key in ((0, "k"), (2, "v")):
             v = cached[:, physical, first : first + 2, pos % 128].reshape(-1)
             if paired:
-                low = cached[:, physical, first + 4 : first + 6, pos % 128].reshape(-1)
-                assert (low.abs() <= v.abs() * 2.0**-8).all()
-                assert torch.count_nonzero(low) > 0
-                v = v + low
+                kv_low = cached[:, physical, first + 4 : first + 6, pos % 128].reshape(-1)
+                assert (kv_low.abs() <= v.abs() * 2.0**-8).all()
+                assert torch.count_nonzero(kv_low) > 0
+                v = v + kv_low
             elif fp16_kv:
                 v = decode_half(v)
             ideal = g[key][pos].flatten()
             assert (v - ideal).norm() / ideal.norm() < 0.015
             if pos + 3 >= length or pos // 128 != (pos + 3) // 128:
                 v = ring[:, physical, first : first + 2, (pos % 128) % 3].reshape(-1)
+                if precise_history:
+                    v = decode_history(v)
                 ideal = g[key + "_raw"][pos].flatten()
                 assert (v - ideal).norm() / ideal.norm() < 0.005
     assert rel.max() < 0.04 and abs(gain - 1) < 0.015
@@ -275,6 +279,7 @@ def main():
     parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--low-rel", action="store_true")
     parser.add_argument("--paired", action="store_true")
+    parser.add_argument("--precise-history", action="store_true")
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--sfpu-exp", action="store_true")
     parser.add_argument("--sfpu-cast", action="store_true")
@@ -323,6 +328,7 @@ def main():
                     fp16_kv=args.fp16_kv,
                     low_rel=args.low_rel,
                     paired=args.paired,
+                    precise_history=args.precise_history,
                 )
                 result = check(
                     mesh,
@@ -364,6 +370,7 @@ def main():
                             fp16_kv=args.fp16_kv,
                             low_rel=args.low_rel,
                             paired=args.paired,
+                            precise_history=args.precise_history,
                             last_position=True,
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
@@ -386,6 +393,7 @@ def main():
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
                         paired=args.paired,
+                        precise_history=args.precise_history,
                     )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(

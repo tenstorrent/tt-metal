@@ -66,7 +66,15 @@ def injected_projections(golden, weights, rank, tokens):
     return cols.transpose(0, 1).contiguous()
 
 
-def history(golden, rank, positions, pages, n_pages):
+def decode_history(storage):
+    """Decode the signed E6M9 words from the three-row ring."""
+    word = storage.bfloat16().view(torch.int16).int()
+    mag = word & 0x7FFF
+    value = ((mag << 14) + (96 << 23)).masked_fill(mag == 0, 0)
+    return (value | ((word & 0x8000) << 16)).view(torch.float32)
+
+
+def history(golden, rank, positions, pages, n_pages, precise=False):
     """Populate raw history as if previous tokens had updated the page-local 3-entry ring."""
     raw = torch.zeros(n_pages, 4, 3, 128)
     for user, pos in enumerate(positions):
@@ -74,7 +82,15 @@ def history(golden, rank, positions, pages, n_pages):
             p = int(pages[user, j // 128])
             for pair, kind in ((0, "k"), (2, "v")):
                 raw[p, pair : pair + 2, (j % 128) % 3] = golden[kind + "_raw"][j].chunk(4)[rank].reshape(2, 128)
-    return raw.view(-1, 128).bfloat16()
+    raw = raw.view(-1, 128)
+    if not precise:
+        return raw.bfloat16()
+    bits = raw.view(torch.int32)
+    mag = bits & 0x7FFFFFFF
+    bias = 96 << 23
+    mag = mag.masked_fill(mag < bias + (1 << 23), bias)
+    word = ((mag + 8191 - bias + ((mag >> 14) & 1)) >> 14).clamp_max(0x7FFF)
+    return (word | ((bits >> 16) & 0x8000)).short().view(torch.bfloat16)
 
 
 def half_rhs(x):
