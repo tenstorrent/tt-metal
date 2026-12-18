@@ -60,6 +60,7 @@ class GDP:
     pipelined = False
     inflight = 2
     pace_output = False
+    value_depth = 4
     split_values = False
     near_values = False
     bank_profile = False
@@ -198,12 +199,14 @@ class Mixer(stream._BankStreamOp):
         down_tiles = self.stage.out_k * (12 // self.readers)
         chunk = math.gcd(96, self.stage.out_k)
         rt = ttnn.RuntimeArgs()
+        value_depth = self.stage.value_depth if self.protect_v and early is not None and not split else 4
+        assert value_depth in (4, 5, 8, 10)
         if self.bfp8:
             source = gdp.HERE / "projection" / "mixed_read.cpp"
             args = [up_tiles, down_tiles, chunk, depth, panels]
             cbs = [
                 workers._cb(1, ttnn.bfloat8_b, 1088, chunk * depth),
-                workers._cb(19, BF16, 2048, 96 if split else 48 if self.protect_v else down_tiles),
+                workers._cb(19, BF16, 2048, 96 if split else 12 * value_depth if self.protect_v else down_tiles),
             ]
         else:
             source = stream.KERNEL_DIR / "stream_linear_reader.cpp"
@@ -260,6 +263,7 @@ class Mixer(stream._BankStreamOp):
                 + ([("NEMO_REBALANCE", "1")] if rebalance else [])
                 + ([("NEMO_SPLIT_VALUE", "1")] if split else [])
                 + ([("NEMO_PACE_OUTPUT", "2" if split else "1")] if pace else [])
+                + ([("NEMO_VALUE_DEPTH", str(value_depth))] if value_depth != 4 else [])
                 + (
                     [("NEMO_GDP_INFLIGHT", str(self.stage.inflight))]
                     if early is not None and self.stage.inflight > 2

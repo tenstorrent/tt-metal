@@ -1,4 +1,4 @@
-Current item: Overlap latent column assembly with W2 weight traffic | Started 2026-12-18T16:50:53Z | Next: Evaluate mixed precision against fp32 and time the decisive configuration | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
+Current item: Select B16 state traffic and B1 protected weight depth | Started 2026-12-18T16:54:25Z | Next: Benchmark combined prefill and verify short-context accuracy | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1504,3 +1504,5 @@ W2 local column overlap estimate 0.21 h. In 1797612064 T4096 layer 5, W2 lane ze
 16:52 UTC. W2 mode 4 uses the local weight RISC after its third reservation for k=32. The two reserved slots bound writes to the ring. Releasing i−2 implies W1 consumed its input on every bank, since every W2 input waits for all W1 outputs. The exchange RISC handles the first lead groups and still publishes only after both remote and local transfers. CPU simulation at lead 2/8/9 with balance 0/5 verified every lane and 1–1776 groups including last-use credit and face offsets. Implementation and mock 0.03 h. 1797612579 explicit VC1 isolated E after four/five-reader GDP left 3.5 µs mean difference down from 757. 1797612669 uninstrumented E measures 10194/11230/11979/10202 µs (L5 inherit/gdp4/gdp5/one). 1797612392 shadow T512 817 µs exact.
 
 Estimate 0.09 h for BF16 row histogram overlap, P32384 ~26 cycles/key. Offload part of the bit transform to the otherwise idle SFPU for predicted 13–20 ms at 32768 (see DSA notes). 0.04 h for nearer BF16 GDP reader control. 1797611822 slowest bank ~5 µs behind bank one, reducing that by half would save 78 µs per B1 step.
+
+16:54 UTC. Enable probability reads only on automatic B1 all_digits schedules. 1797612743 state VC reset at B16 yielded 128.495/128.801 µs inherited depth 4 and 147.517/147.053 depth 6. Explicit VC assignment 5 gave 127.204/124.743. 1797612816 depth 6/8/10/12 gave 125.546/129.830/131.569/139.708 µs on assignment 5, with all snapshots exact. Budget 0.07 h for full 32-layer comparison, projected 65–105 µs per step. Also test 4/5/8/10 buffers on the B1 protected stream (0.07 h, ~2 µs in contention). CPU checks 153 + 7 passed.

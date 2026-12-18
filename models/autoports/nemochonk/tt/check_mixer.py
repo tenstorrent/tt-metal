@@ -3,6 +3,7 @@
 
 import argparse
 import os
+from itertools import product
 from pathlib import Path
 
 import torch
@@ -48,6 +49,14 @@ def main():
     parser.add_argument("--pipelined", action="store_true")
     parser.add_argument("--inflight", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--pace-output", action="store_true")
+    parser.add_argument(
+        "--value-depth",
+        type=int,
+        choices=(4, 5, 8, 10),
+        nargs="+",
+        default=[None],
+        help="BF16 W1 ring depth on protected layers",
+    )
     parser.add_argument("--near-values", action="store_true")
     parser.add_argument("--split-values", action="store_true")
     parser.add_argument("--rebalance", action="store_true")
@@ -57,6 +66,10 @@ def main():
         "--control", action="store_true", help="Require bitwise agreement with compact GDP before early gates"
     )
     args = parser.parse_args()
+    if args.value_depth != [None]:
+        if args.split_values:
+            parser.error("--value-depth is incompatible with --split-values")
+        args.bank_profile = True
     args.rebalance |= args.defer_w2
     GDP.rebalance = args.rebalance
     dtype = ttnn.float32 if args.wide_fp32 else ttnn.bfloat16
@@ -72,7 +85,7 @@ def main():
     good = True
     try:
         b = Exchange(mesh)
-        for i in args.layers:
+        for i, value_depth in product(args.layers, args.value_depth):
             gold = torch.load(goldens / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
             print("Loading mixer", i)
             layer = Mixer(mesh, ckpt, i, readers=args.readers)
@@ -83,6 +96,10 @@ def main():
             assert args.inflight == 2 or args.early_gate and args.depth >= args.inflight
             layer.stage.inflight = args.inflight
             assert layer.protect_v or not (args.pace_output or args.split_values or args.near_values)
+            if value_depth is not None:
+                assert layer.protect_v
+                layer.stage.value_depth = value_depth
+                print("protected BF16 W1 depth", value_depth, flush=True)
             layer.stage.pace_output = args.pace_output
             layer.stage.bank_profile = args.bank_profile
             layer.stage.split_values = args.split_values

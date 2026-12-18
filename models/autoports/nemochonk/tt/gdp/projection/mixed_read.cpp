@@ -16,6 +16,11 @@ void stream() {
 #ifdef NEMO_SPLIT_VALUE
     constexpr uint32_t depth = protect ? 8 : get_compile_time_arg_val(3);
     const bool aux = get_arg_val<uint32_t>(5) == 4;
+#elif defined(NEMO_VALUE_DEPTH)
+    // The high stream shares CB19 with W2. It must wrap exactly before
+    // the entire 36-tile W2 stripe is read back into the same buffer.
+    constexpr uint32_t depth = protect ? NEMO_VALUE_DEPTH : get_compile_time_arg_val(3);
+    static_assert(!protect || (up_tiles % (chunk * depth) == 0 && chunk * depth >= down_tiles));
 #else
     constexpr uint32_t depth = protect ? 4 : get_compile_time_arg_val(3);
 #endif

@@ -34,15 +34,20 @@ class Attention:
     single_credits = 0
     histogram = 0
     probability = 0
-    pull_exchange = False
+    pull_exchange = None
     key_vc = None
     log_key_vc = False
+
+    def use_pull(self, mode):
+        if self.pull_exchange is not None:
+            return self.pull_exchange
+        return self.index_mode is None and self.single_projection is None and mode == "all_digits"
 
     @property
     def weight_queue(self):
         # The 6-buffer ring only benefits the deferred B1 reader. Limit
         # the in-flight reads to four irrespective of the staging depth.
-        if self.pull_exchange:
+        if self.use_pull(self.active_index_mode):
             assert self.projection_schedule == 2 and self.active_index_mode in (
                 "all_digits",
                 "tp_bitmap_pad",
@@ -143,7 +148,7 @@ class Attention:
             input_stride=self.in_width,
             index_mode=mode,
             histogram=self.histogram,
-            probability=(3 if self.pull_exchange else self.probability) if batch == 1 else 0,
+            probability=(3 if self.use_pull(mode) else self.probability) if batch == 1 else 0,
             timing=self.index_timing,
             key_vc=self.key_vc,
             log_key_vc=self.log_key_vc,

@@ -55,9 +55,9 @@ def run(mesh, args):
                 )
                 layer.stage.log_key_vc = True
             layer.stage.key_vc = args.key_vc
-            if args.dsa_pull:
+            if args.dsa_pull is not None:
                 assert batch == 1
-                layer.stage.pull_exchange = True
+                layer.stage.pull_exchange = args.dsa_pull
             if args.dsa_projection is not None:
                 assert batch == 1
                 layer.stage.single_projection = args.dsa_projection
@@ -371,7 +371,9 @@ def main():
     p.add_argument(
         "--key-vc", type=int, choices=range(6), help="Set B1 index read VC 0..3 or vary by worker (4) or group (5)"
     )
-    p.add_argument("--dsa-pull", action="store_true", help="B1 probability reads and six projection buffers")
+    p.add_argument(
+        "--dsa-pull", action=argparse.BooleanOptionalAction, help="B1 probability reads and six projection buffers"
+    )
     p.add_argument("--dsa-projection", type=int, choices=(0, 1, 2, 3), help="B1 DSA projection schedule override")
     p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="Batched DSA projection schedule override")
     p.add_argument(
