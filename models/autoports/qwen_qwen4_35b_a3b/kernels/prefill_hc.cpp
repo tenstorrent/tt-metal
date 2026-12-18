@@ -14,11 +14,24 @@
 //   (bf16 [Tp, 2048]). A core owns one group of JG output columns (its Wu tiles stay in L1) and a row-tile range.
 // MODE 2 (combine only): h_out = h + y * inj_s (exact fp32), no norm.
 #include "common.hpp"
+#if defined(TRISC)
+#include "api/compute/eltwise_unary/typecast.h"
+#endif
 
 using namespace q4;
 
 constexpr uint32_t MODE = NCT("mode");
 constexpr uint32_t COMBINE = NCT("combine");
+// RNE: round the DEST tile to bf16 by the SFPU typecast (round-to-nearest-even, as ttnn.typecast) before a bf16
+// pack; the packer's own fp32 -> bf16 conversion rounds differently (QWEN4_PF_HC_RNE, default on)
+constexpr uint32_t RNE = NCT("rne"), XNBF = NCT("xnbf");
+#if defined(TRISC)
+#define RNE_BF16(d)                                                                           \
+    do {                                                                                      \
+        typecast_tile_init<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Float16_b>(); \
+        typecast_tile<(uint32_t)DataFormat::Float32, (uint32_t)DataFormat::Float16_b>(d);     \
+    } while (0)
+#endif
 constexpr uint32_t CH = 8;   // tiles per chunk
 constexpr uint32_t NT = 64;  // column tiles per stream
 constexpr uint32_t NCH = NT / CH;
@@ -152,6 +165,9 @@ void kernel_main() {
                 mul_unary_tile(0, quarter_bits);
                 silu_tile_init();
                 silu_tile(0);
+                if constexpr (RNE) {
+                    RNE_BF16(0);
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_gin);
@@ -190,6 +206,9 @@ void kernel_main() {
                 add_binary_tile(1, 3, 1);
                 binop_with_scalar_tile_init();
                 mul_unary_tile(1, quarter_bits);
+                if constexpr (RNE) {
+                    RNE_BF16(1);
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_o);
@@ -314,6 +333,9 @@ void kernel_main() {
                     mul_binary_tile_init();
                     mul_binary_tile(0, 1, 0);
                     mul_binary_tile(0, 2, 0);
+                    if constexpr (RNE && XNBF) {
+                        RNE_BF16(0);
+                    }
                     tile_regs_commit();
                     tile_regs_wait();
                     pack_reconfig_data_format(cb_xn);

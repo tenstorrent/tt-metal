@@ -60,6 +60,8 @@ class PrefillHC:
         self.xn_dt = FP32 if os.environ.get("QWEN4_PF_HC_XN32", "0") == "1" else BF16
         # precision of the squares the norm sums (on the FPU: bf16, or fp32 unpacked as tf32)
         self.sq_dt = FP32 if os.environ.get("QWEN4_PF_HC_SQ32", "0") == "1" else BF16
+        # bf16 outputs (xn, gin, mixed) rounded RNE by the SFPU before the pack, as the ttnn chain's typecasts
+        self.rne = os.environ.get("QWEN4_PF_HC_RNE", "1") == "1"
         self.cc_mm = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
             math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_PF_FIDELITY", "HiFi3")),
@@ -95,7 +97,7 @@ class PrefillHC:
 
     # -- programs --------------------------------------------------------------------------------------------------
     def _prog(self, mode, combine, Tp):
-        key = (mode, combine, Tp, self.xn_dt, self.sq_dt)
+        key = (mode, combine, Tp, self.xn_dt, self.sq_dt, self.rne)
         if key in self._progs:
             return self._progs[key]
         rt = Tp // 32
@@ -132,7 +134,12 @@ class PrefillHC:
         for n in names:
             if n in spec:
                 cb(n, *spec[n])
-        named = [(f"cb_{n}", ids.get(n, 63)) for n in names] + [("mode", mode), ("combine", int(combine))]
+        named = [(f"cb_{n}", ids.get(n, 63)) for n in names] + [
+            ("mode", mode),
+            ("combine", int(combine)),
+            ("rne", int(self.rne)),
+            ("xnbf", int(self.xn_dt == BF16)),
+        ]
         ccfg = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )

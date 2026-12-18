@@ -96,7 +96,20 @@ def main():
             wu = (wu[0, 0] if wu.dim() == 4 else wu).double()
             gr = torch.sigmoid(torch.nn.functional.silu(dr[:, : c.hc_lowrank] / c.hc) @ wu)
             mr = (gr * xr).view(Tp, c.hc, H).sum(1) / c.hc
-            for nm, mm_ in (("fused", mh), ("chain", mb_)):
+            hcp.rne = not hcp.rne
+            m_alt = host(hcp.mix(hc, h)[0])
+            t_alt, _ = timeit(md, lambda: hcp.mix(hc, h, y, d))
+            hcp.rne = not hcp.rne
+            print(
+                f"[hc] Tp={Tp}: mix(+combine) rne={hcp.rne} {t_mix:.3f} ms, rne={not hcp.rne} {t_alt:.3f} ms",
+                flush=True,
+            )
+            for nm, mm_ in (
+                (f"fused rne={hcp.rne}", mh),
+                (f"fused rne={not hcp.rne}", m_alt),
+                ("chain", mb_),
+                ("chain bf16 (as consumed: typecast before the matmul)", host(ttnn.typecast(m_b, ttnn.bfloat16))),
+            ):
                 e = mm_[0, 0].double().reshape(Tp, H) - mr
                 print(
                     f"[hc-fp64] Tp={Tp} {nm}: rel err vs fp64 mix {(e.norm() / mr.norm()).item():.3e}, "
