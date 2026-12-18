@@ -335,9 +335,15 @@ private:
         auto next_owner = [&](uint32_t owner) { return owner + 1 == state.trailer_writers ? 0 : owner + 1; };
         const uint32_t stage = state.words + kWordsTrailerStageBytes + unit * 32 * fmt::kTrailerBytes;
         {
+            // Jump to this writer's first trailer, including partially granted tiles.
+            constexpr bool stride = get_named_compile_time_arg_val("stride_owned_trailers") != 0;
+            const uint32_t delta = state.writer_index >= first_owner
+                                       ? state.writer_index - first_owner
+                                       : state.writer_index + state.trailer_writers - first_owner;
             uint32_t owner = first_owner;
-            for (uint32_t row = first; row < unit_end; ++row, owner = next_owner(owner)) {
-                if (owner != state.writer_index) {
+            for (uint32_t row = first + (stride ? delta : 0); row < unit_end;
+                 row += stride ? state.trailer_writers : 1, owner = next_owner(owner)) {
+                if (!stride && owner != state.writer_index) {
                     continue;
                 }
                 volatile tt_l1_ptr uint32_t* trailer =

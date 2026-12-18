@@ -3,29 +3,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // x_injector_reader: reads every active expert's token rows of x from DRAM into the tilizer's row-major CB
-// Runs on: x helper relays (p.relays[NR..], one per gate/up rectangle), RISCV_0 (BRISC), NoC 1
+// Runs on: four x feeders (p.x_feeder_cores), RISCV_0 (BRISC), NoC 1
 // Responsibilities:
 //  - reads x rows (dispatch buffer, or rows token_index[r] of x: flat_options::x_indexed) from DRAM over NoC 1, every
-//    NR-th super-block from its offset; rows past an expert's token count are skipped
+//    fourth super-block from its offset; rows past an expert's token count are skipped
 //  - writes 32-row x super-block-wide chunks into the row-major CB (x_row_major_cb) and its super-block count into CB 6
-//  - syncs only through those CBs with x_injector_tilize_compute; the tiles go on via x_injector_helper_writer
-// Note: x reads on NoC 1, the relay's sends (x_injector_helper_writer) on NoC 0: one NoC per RISC (dedicated-NoC
-//       mode). NoC 1 is also the fabric routers' NoC that wrote the dispatch buffer.
-
-// Flat expert x injector reader (an x helper relay's BRISC). Extracts every expert's tokens from the row-major bf16
-// dispatch buffer (one row per page, interleaved) and stages them for tilizing: for each virtual expert (a sub-block of
-// XR row tiles of expert e), each super-block of 32 K tiles (1024 columns) and each row tile m, one chunk of 32 rows x
-// 2 KB goes into the row-major CB (32 pages of 2 KB = 32 rows of 1024 bf16). Rows at or past the expert's token count
-// are not read (their tiles are padding: their outputs are never written back). Named CT args: x_row_major_cb (RM_CB),
-// x_page_bytes (the token row's bytes / PPR), row_chunks_per_read_barrier (BATCH), token_index_arg (the runtime-arg
-// index of the token index address, x_indexed), x_pages_per_row (PPR); flat_options: NUM_EXPERTS = local_experts, XR =
-// x_row_tiles (an x block's row tiles), NSB = super_blocks_per_sub_block (super-blocks per row)
-// x_indexed: flat row r (region space) reads x row token_index[r] (x = the all-gathered tokens rather than a dispatch
-// buffer). Each sub-block's XR x 32 indices are read once (one small read + barrier) into this RISC's schedule scratch
-// (free after load_schedule).
-// RT: 0 dispatch buffer address, 1 STRIDE, 2 OFF (this relay takes super-blocks OFF, OFF + STRIDE, ... in stream
-// order),
-//     then per expert: region row offset, token count
+//  - syncs only through those CBs with x_injector_tilize_compute; the tiles go on via x_injector_writer
+// The dispatch buffer is interleaved. Each row spans x_pages_per_row pages. The reader fetches one
+// super-block segment (super_block_tiles x 32 bf16 elements) per live row, then publishes chunks of 32
+// rows to the tilizer. For indexed X it first reads the token indices into its own BRISC scratch.
+// The NCRISC scratch on feeder 0 must remain intact while the other cores pull the schedule.
+//
+// Runtime arguments 0..2 hold the X address, feeder count and feeder index. The schedule arguments
+// follow at 3, then the optional token index address.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -68,18 +58,18 @@ void kernel_main() {
         cb_push_back(rm_cb, 32 * in_batch);
         in_batch = 0;
     };
-    uint32_t stride = moe_block_args::arg(1), soff = moe_block_args::arg(2);
-    uint32_t g = 0;  // super-block index in stream order
+    uint32_t num_feeders = moe_block_args::arg(1), feeder_index = moe_block_args::arg(2);
+    uint32_t global_sb = 0;  // super-block index in stream order
     // The schedule: the active experts' regions (RT 3.. are the expert_schedule.hpp args, CB 7 this RISC's scratch);
-    // the tilizer gets this relay's super-block count in CB 6.
+    // the tilizer gets this feeder's super-block count in CB 6.
     ExpertSchedule schedule;
     load_schedule<num_e>(schedule, 3, schedule_scratch(ScratchOwner::Brisc));
     to_x_schedule(schedule);
     {
-        const uint32_t tot = schedule.total_sub_blocks * nsb;
+        const uint32_t total_super_blocks = schedule.total_sub_blocks * nsb;
         cb_reserve_back(tt::CBIndex::c_6, 1);
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(tt::CBIndex::c_6)) =
-            tot > soff ? (tot - soff + stride - 1) / stride : 0;
+            total_super_blocks > feeder_index ? (total_super_blocks - feeder_index + num_feeders - 1) / num_feeders : 0;
         cb_push_back(tt::CBIndex::c_6, 1);
     }
     for (uint32_t a = 0; a < schedule.entries; ++a) {
@@ -88,11 +78,11 @@ void kernel_main() {
         for (uint32_t s = 0; s < subs; ++s) {
             volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
             if constexpr (flat_options::x_indexed) {
-                bool mine = false;  // does this relay take any of the sub-block's super-blocks
-                for (uint32_t j = 0; j < nsb && !mine; ++j) {
-                    mine = (g + j) % stride == soff;
+                bool needs_indices = false;  // does this feeder take any of the sub-block's super-blocks
+                for (uint32_t j = 0; j < nsb && !needs_indices; ++j) {
+                    needs_indices = (global_sb + j) % num_feeders == feeder_index;
                 }
-                if (mine) {
+                if (needs_indices) {
                     const uint32_t rows = count - s * xr * 32 < xr * 32 ? count - s * xr * 32 : xr * 32;
                     // whole 32-row groups: the region is padded to 32 rows, so the read stays inside it
                     noc_async_read(
@@ -100,8 +90,8 @@ void kernel_main() {
                     noc_async_read_barrier();
                 }
             }
-            for (uint32_t j = 0; j < nsb; ++j, ++g) {
-                if (g % stride != soff) {
+            for (uint32_t j = 0; j < nsb; ++j, ++global_sb) {
+                if (global_sb % num_feeders != feeder_index) {
                     continue;
                 }
                 for (uint32_t m = 0; m < xr; ++m) {
