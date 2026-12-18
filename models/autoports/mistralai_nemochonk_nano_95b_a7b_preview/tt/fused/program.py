@@ -205,6 +205,26 @@ class FusedProgram:
         )
         self.io_tensors.append(self.trace_tensor)
 
+    def footprint(self, chip=None) -> dict:
+        """What the dispatcher writes for one launch (per chip): kernels (3 per variant), core ranges over all
+        kernels, per-core runtime-arg words (all cores, RISCs), common words, CBs, semaphores, cores."""
+        chip = chip if chip is not None else self.chips[0]
+        k = ranges = rt = com = 0
+        for role in self.roles:
+            for v in role.variants:
+                nr = len(rects(v.cores))
+                k += 3
+                ranges += 3 * nr
+                for risc in ("ncrisc", "brisc", "trisc"):
+                    fn = role.per_core.get(risc)
+                    if fn is not None:
+                        rt += sum(len(fn(chip, c)) for c in v.cores)
+                    cv = role.common.get(risc, [])
+                    com += len(cv(chip) if callable(cv) else cv)
+        cores = {(c.x, c.y) for r in self.roles for c in r.cores}
+        return dict(kernels=k, ranges=ranges, rt_words=rt, common_words=com, cbs=len(self.cbs), sems=len(self.sems),
+                    cores=len(cores))
+
     # ------------------------------------------------------------------ descriptors
     def _kernels(self, chip, role: Role, variant: Variant, extra=None):
         cores = crs(variant.cores)

@@ -206,6 +206,20 @@ def time_program(mesh, prog, reps=20, iters=10):
     return dt * 1e6
 
 
+def gap_report(p0, p1):
+    """Per chip, from the last replay of ... p0, p1 (each program's own trace buffer): p0's span, the gap from p0's
+    last mark to p1's first mark, p1's span (us; the first/last marks are the kernels' own first/last events, so
+    'gap' includes launch, the kernels' prologue before their first mark and the epilogue after their last)."""
+    out = []
+    for (c0, t0), (c1, t1) in zip(p0.read_trace().items(), p1.read_trace().items()):
+        a = [t for core in t0.values() for ev in core.values() for _, t in ev if t]
+        b = [t for core in t1.values() for ev in core.values() for _, t in ev if t]
+        if a and b:
+            out.append((round((max(a) - min(a)) / 1350, 1), round((min(b) - max(a)) / 1350, 1),
+                        round((max(b) - min(b)) / 1350, 1)))
+    return out
+
+
 def span_cycles(prog):
     """Per chip: last event - first event of the program's last run (wall clock cycles, AICLK)."""
     out = []

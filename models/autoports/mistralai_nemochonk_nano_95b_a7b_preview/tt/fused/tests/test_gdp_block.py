@@ -15,6 +15,7 @@ import ttnn
 
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import gap_report
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.gdp_block import (
     WO_K, GdpMixer, default_layout)
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
@@ -137,6 +138,7 @@ def main():
         us = time_pair(mesh, [m0.prog, m1.prog])
         sp = span_cycles(m1.prog)
         print(f"RES span us {[round(v / 1350, 1) for v in sp]}", flush=True)
+        print(f"RES gap (span0, gap, span1) us per chip {gap_report(m0.prog, m1.prog)}; footprint {m1.prog.footprint()}", flush=True)
         print(f"RES TIME B={B} upc={upc} us/program={us:.2f} floor_ratio={us / (wb / 512e3):.3f}", flush=True)
     finally:
         fmesh.close_mesh(mesh)

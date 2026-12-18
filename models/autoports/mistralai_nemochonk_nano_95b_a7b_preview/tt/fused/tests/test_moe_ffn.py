@@ -18,6 +18,7 @@ import ttnn
 
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import gap_report
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import (
     D, NCHIP, HubPlan, ResidualState, from_rtiles, to_rtiles)
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.moe_ffn import MoEFFN, MoEWeights, moe_layout
@@ -232,6 +233,7 @@ def main():
         ex_bytes = nu * L.expert_stride("bfp8") * L.BANKS
         fl = (wb + ex_bytes) / 512e3
         print(f"RES span us {[round(v / 1350, 1) for v in sp]}", flush=True)
+        print(f"RES gap (span0, gap, span1) us per chip {gap_report(m0.prog, m1.prog)}; footprint {m1.prog.footprint()}", flush=True)
         print(f"RES TIME B={B} us/program={us:.2f} floor_us={fl:.1f} (streamed {wb / 1e6:.2f} MB + {nu} experts "
               f"{ex_bytes / 1e6:.2f} MB) floor_ratio={us / fl:.3f}", flush=True)
     finally:

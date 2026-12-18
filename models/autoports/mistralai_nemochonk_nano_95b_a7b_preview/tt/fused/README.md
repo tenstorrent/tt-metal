@@ -151,15 +151,19 @@ kernels from the files on disk at run time, and an edit made while a job is queu
 |---|---|---|---|---|---|
 | streamer w1+w2 (20 MB/chip) | 1 / 16 | 42.6 / 49.5 | 39.2 | 1.09 / 1.26 | gain 1.00001 / 1.00006 (HiFi2) |
 | dense FFN sublayer (40 MB/chip at TP=2) | 1 / 16 | 86.1 / 114.6 | 78.3 | 1.10 / 1.46 | update PCC 0.999994, gain(fp32) 1.0001 / 1.0003 (was 1.001: the unpacker truncates the fp32 sum-of-squares operands to TF32; now rounded to TF32 first, norm gain 1.0005 -> 1.00015) |
-| GDP mixer sublayer (16.4 MB/chip) | 1 / 16 (upc 2) | 71.9 / 187 | 32.0 | 2.24 / 5.8 | update PCC 0.999998+, gain 1.0000 +- 1e-4 over 3 steps |
+| GDP mixer sublayer (16.4 MB/chip) | 1 / 16 (upc 2) | 71.9 / 143.2 (gathered; 187 direct) | 32.0 | 2.24 / 4.47 | update PCC 0.999998+, gain 1.0000 +- 1e-4 over 3 steps |
 | MoE FFN sublayer (17.6 MB/chip streamed + routed experts) | 1 / 16 | 101.8 / 446.9 | 66.9 / 435.7 | 1.52 / 1.026 | z PCC 1.000000 / 0.99999 vs device model, gain 1.00003 / 1.00016; routes = device model's 16/16 |
 | LM head (65536 vocab/chip, bfp8) | 1 | 456.7 | 418 | 1.09 | PCC 0.999996, gain 1.0004 |
 | LM head (4096 vocab/chip) | 16 | 42.3 | 26.1 | 1.62 | |
 
-Gaps: the GDP mixer is serial (hub ~7 us, projection, GDP role ~17 us at B=1 / ~90 us at B=16, wo, CCL + write
-~5 us); at B=16 the projection outputs reach the GDP cores as ~1000 small multicasts. Per-sublayer programs leave the
-DRAM idle during the hub, GDP and tail phases: the fix is one program per block (mixer + FFN) with the streamers'
-rings deep enough to keep loading the next job's weights through those phases.
+Gaps (trace marks are AICLK cycles at 1.35 GHz; `summarize_trace` prints us since 2026-12-18 09:30): the GDP mixer
+is serial (B=1: hub act 6.9 us, projection DRAM done 32.7, landing 33.9, p 47.9, wo 49.7-51.7, CCL 52.4-53.3; B=16
+item ~15 us each). At B=16 the projection outputs reached the GDP cores as ~1000 small multicasts (landing complete
+at 99.7 us); gathered on the relay and sent as one multicast per head column (default for B > 1) it is 56.7 us and the
+program 143 us. Host time per program exceeds the kernels' span by ~16-30 us (B=1 72 vs 53-58; B=16 204 vs 169-177
+at 4 chips): dispatch, under study (tests/probe_dispatch.py). Per-sublayer programs leave the DRAM idle during the
+hub, GDP and tail phases: the fix is one program per block (mixer + FFN) with the streamers' rings deep enough to keep
+loading the next job's weights through those phases.
 
 ## Write chain (decode)
 

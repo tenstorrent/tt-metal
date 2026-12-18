@@ -2,6 +2,10 @@
 
 Agent-hours (wall time of the agent, device-queue waits included). Session start 2026-12-18 02:40 UTC.
 
+Units: per-event times read from the trace buffer before row 30 (e.g. row 4's hand-off, row 21's hub prologue, row
+22's GDP role times) are AICLK cycles / 1000, i.e. 1.35x the time in us; `us/program` and `span us` figures were
+always in us.
+
 | # | item | estimate h | actual h | expected | measured | notes |
 |---|---|---|---|---|---|---|
 | 1 | design study (deepseek_v3_b1 dram_streaming_matmul, all_reduce, qwen38 fused/gr_fold), framework design | 0.5 | 0.4 | | | |
