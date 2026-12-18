@@ -176,17 +176,22 @@ def test_each_column_is_scored_after_the_committed_output_and_its_drafts():
 
 
 def test_the_reference_is_vllms_own_penalty_op():
+    """``reference_penalties`` equals vLLM's ``apply_penalties``, the op its samplers call (prompts and outputs padded
+    with the vocabulary size, as vLLM pads them)."""
     pytest.importorskip("vllm")
-    from vllm.v1.sample.ops.penalties import apply_all_penalties
+    from vllm.model_executor.layers.utils import apply_penalties
 
     logits = _bf16_logits(3, seed=3).to(torch.float32)
     prompts = [[1, 2, 2], [5], [9, 10]]
     histories = [[1, 1, 3], [], [10, 10, 10, 4]]
     rep, freq, pres = [1.2, 0.8, 1.0], [0.3, 0.0, -0.5], [0.0, 0.7, 0.2]
-    width = max(len(p) for p in prompts)
-    prompt_ids = torch.tensor([p + [V] * (width - len(p)) for p in prompts])
-    want = apply_all_penalties(
-        logits.clone(), prompt_ids, torch.tensor(pres), torch.tensor(freq), torch.tensor(rep), histories
+
+    def padded(rows):
+        width = max(len(r) for r in rows)
+        return torch.tensor([r + [V] * (width - len(r)) for r in rows])
+
+    want = apply_penalties(
+        logits.clone(), padded(prompts), padded(histories), torch.tensor(pres), torch.tensor(freq), torch.tensor(rep)
     )
     for r in range(3):
         got = reference_penalties(logits[r], prompts[r], histories[r], rep[r], freq[r], pres[r])
