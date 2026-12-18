@@ -867,8 +867,7 @@ TEST(NOC, QuasarNocApiV1OnlyOnTtsimAihwe6410) {
         distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, true);
         mesh_device->close();
     };
-    const bool on_ttsim = rtoptions.get_target_device() == tt::TargetDevice::Simulator &&
-                          rtoptions.get_simulator_path().extension() == ".so";
+    const bool on_ttsim = rtoptions.is_ttsim_simulator();
     if (!on_ttsim) {
         try {
             open_and_run_blank_kernel();

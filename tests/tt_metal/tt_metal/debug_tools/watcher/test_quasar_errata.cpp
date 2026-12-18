@@ -35,9 +35,7 @@ bool is_quasar() { return MetalContext::instance().hal().get_arch() == tt::ARCH:
 
 // ttsim implements neither the simple command buffer's inline-write issue nor tt.rocc.nop (which the compiler puts
 // for AIHWE-6506, see overlay::rocc_nop()), so those permitted inputs cannot run there.
-bool on_ttsim() {
-    return MetalContext::instance().rtoptions().get_simulator_path().filename().string().starts_with("libttsim");
-}
+bool on_ttsim() { return MetalContext::instance().rtoptions().is_ttsim_simulator(); }
 
 // Runs watcher_quasar_errata.cpp built with `errata_define` on logical core (0,0): first with trip = 0, which must
 // complete (unless run_permitted is false), then with trip = 1, which must trip a watcher assert (unless run_trip is
