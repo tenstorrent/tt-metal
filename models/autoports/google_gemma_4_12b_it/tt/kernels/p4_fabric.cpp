@@ -23,6 +23,12 @@ constexpr uint32_t sem_rd_id = get_compile_time_arg_val(5);
 constexpr uint32_t sem_go_id = get_compile_time_arg_val(6);
 constexpr uint32_t NW = get_compile_time_arg_val(7);
 constexpr uint32_t NROUNDS = get_compile_time_arg_val(8);
+constexpr uint32_t cb_prof = get_compile_time_arg_val(9);
+#ifdef P4_PROF
+#define STAMP(i) prof[i] = get_timestamp_32b()
+#else
+#define STAMP(i)
+#endif
 
 void kernel_main() {
     size_t a = 0;
@@ -41,8 +47,12 @@ void kernel_main() {
     const uint32_t a_base = get_write_ptr(cb_a);
     const uint64_t peer_rd = safe_get_noc_addr(me_x, me_y, get_semaphore(sem_rd_id), 0);
 
+#ifdef P4_PROF
+    volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_prof));
+#endif
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go_id));
     noc_semaphore_wait(go, 1);
+    STAMP(8);
     hdr->to_noc_unicast_atomic_inc(
         tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(me_x, me_y, ready_addr, 0), 1, true});
     conn.wait_for_empty_write_slot();
@@ -52,8 +62,10 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
     for (uint32_t r = 0; r < NROUNDS; ++r) {
         noc_semaphore_wait_min(fg, (r + 1) * NW);
+        STAMP(9 + 3 * r);
         if (r == 0) {
             noc_semaphore_wait_min(ready, 1);
+            STAMP(10);
             // consume one ready (atomic: the peer's next program may already be adding the next one)
             noc_semaphore_inc(get_noc_addr(ready_addr), (uint32_t)-1);
             noc_async_atomic_barrier();
@@ -70,7 +82,11 @@ void kernel_main() {
             conn.send_payload_without_header_non_blocking_from_address(src + off, sz);
             conn.send_payload_flush_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
         }
+        STAMP(11 + 3 * r);
     }
     conn.close();
     noc_async_full_barrier();
+#ifdef P4_PROF
+    prof[63] = 0xabcd1234u;
+#endif
 }

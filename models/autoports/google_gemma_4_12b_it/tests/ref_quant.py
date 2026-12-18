@@ -32,6 +32,27 @@ def bfp8(w_out_in):
 if __name__ == "__main__":
     torch.set_num_threads(int(os.environ.get("NT", "6")))
     name = sys.argv[1]
+    mode = sys.argv[2] if len(sys.argv) > 2 else "bfp8"
+    if mode == "bf16":  # HF-bf16-like: matmul inputs and outputs rounded to bf16, weights bf16 (exact)
+        import ref_model as RM
+
+        _lin = torch.nn.functional.linear
+        bf = lambda t: t.to(torch.bfloat16).float()
+        RM.F = type(
+            "F",
+            (),
+            {"linear": staticmethod(lambda x, w: bf(_lin(bf(x), w))), "gelu": staticmethod(torch.nn.functional.gelu)},
+        )
+    sel = {
+        "bfp8": lambda k: k.endswith("proj.weight"),
+        "bf16": lambda k: False,
+        "mlp8": lambda k: k.startswith("mlp.") and k.endswith("proj.weight"),
+        "attn8": lambda k: k.startswith("self_attn.") and k.endswith("proj.weight"),
+        "down8": lambda k: k == "mlp.down_proj.weight",
+        "gu8": lambda k: k in ("mlp.gate_proj.weight", "mlp.up_proj.weight"),
+        "qkv8": lambda k: k in ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"),
+        "o8": lambda k: k == "self_attn.o_proj.weight",
+    }[mode]
     with safe_open(f"{OUT}/{name}.safetensors", "pt") as f:
         ids = f.get_tensor("ids")
         ref_logits = f.get_tensor("logits")
@@ -45,7 +66,7 @@ if __name__ == "__main__":
             m2 = RefModel(layers=list(range(g, g + 8)))
             for i in range(g, g + 8):
                 for k, v in m2.layers[i].items():
-                    if k.endswith("proj.weight"):
+                    if sel(k):
                         m2.layers[i][k] = bfp8(v)
                 h = m2.layer(i, h, cache, 0)
                 cache["K"][i] = cache["V"][i] = None
@@ -53,4 +74,4 @@ if __name__ == "__main__":
             print("layers", g + 8, time.time() - t0, flush=True)
         lg = torch.cat([m.head(h[j : j + 256]) for j in range(0, n, 256)])
     rep = compare_logits(lg, ref_logits)
-    print("== fp32 model with emulated bfp8 weights vs fp32\n" + format_report(rep), flush=True)
+    print(f"== {mode}: fp32 model with emulated bfp8 weights (selected) vs fp32\n" + format_report(rep), flush=True)

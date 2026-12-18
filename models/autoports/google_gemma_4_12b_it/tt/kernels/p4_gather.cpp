@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+// Post-attention gather hub G (BRISC), outside the worker rectangle. Workers write their x1 tiles into G's cb_x and
+// their h tiles into G's cb_a (rows < 16 only: the first half of each tile), then bump sem_xg / sem_hg. G
+// multicasts each assembled buffer once to the rectangle (same addresses) and sets sem_x / sem_h = 1 there.
+// (24 concurrent worker multicasts into the same rectangle measured 7-13x slower than gather + one multicast.)
+// Compile-time args: cb_a, cb_x, sem_xg, sem_hg, sem_x, sem_h, NW, PROF slot
+// Runtime args: mx0, my0, mx1, my1, n_rect [, prof_addr]
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+
+constexpr uint32_t cb_a = get_compile_time_arg_val(0);
+constexpr uint32_t cb_x = get_compile_time_arg_val(1);
+constexpr uint32_t sem_xg_id = get_compile_time_arg_val(2);
+constexpr uint32_t sem_hg_id = get_compile_time_arg_val(3);
+constexpr uint32_t sem_x_id = get_compile_time_arg_val(4);
+constexpr uint32_t sem_h_id = get_compile_time_arg_val(5);
+constexpr uint32_t NW = get_compile_time_arg_val(6);
+constexpr uint32_t T16 = 2048, KTX = 120, KTH = 240;
+
+FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr) {
+    if (noc_index == 0) {
+        return get_noc_multicast_addr(x0, y0, x1, y1, addr);
+    }
+    return get_noc_multicast_addr(x1, y1, x0, y0, addr);
+}
+
+FORCE_INLINE void bcast(uint32_t src, uint32_t bytes, uint32_t sem_id, uint64_t mc_data, uint64_t mc_sem, uint32_t n) {
+    noc_async_write_multicast(src, mc_data, bytes, n);
+    const uint32_t s = get_semaphore(sem_id);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s) = 1;
+    noc_semaphore_set_multicast(s, mc_sem, n);
+    noc_async_write_barrier();
+}
+
+void kernel_main() {
+    uint32_t a = 0;
+    const uint32_t mx0 = get_arg_val<uint32_t>(a++);
+    const uint32_t my0 = get_arg_val<uint32_t>(a++);
+    const uint32_t mx1 = get_arg_val<uint32_t>(a++);
+    const uint32_t my1 = get_arg_val<uint32_t>(a++);
+    const uint32_t n_rect = get_arg_val<uint32_t>(a++);
+    const uint32_t a_base = get_write_ptr(cb_a);
+    const uint32_t x_base = get_write_ptr(cb_x);
+
+    // rows 16..31 are never written by workers: keep them finite
+    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+    for (uint32_t t = 0; t < KTX; ++t) {
+        noc_async_read(zeros, x_base + t * T16 + 1024, MEM_ZEROS_SIZE);
+        noc_async_read(zeros, x_base + t * T16 + 1536, MEM_ZEROS_SIZE);
+    }
+    for (uint32_t t = 0; t < KTH; ++t) {
+        noc_async_read(zeros, a_base + t * T16 + 1024, MEM_ZEROS_SIZE);
+        noc_async_read(zeros, a_base + t * T16 + 1536, MEM_ZEROS_SIZE);
+    }
+    noc_async_read_barrier();
+
+    volatile tt_l1_ptr uint32_t* xg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xg_id));
+    noc_semaphore_wait_min(xg, NW);
+    bcast(
+        x_base,
+        KTX * T16,
+        sem_x_id,
+        mcast_addr(mx0, my0, mx1, my1, x_base),
+        mcast_addr(mx0, my0, mx1, my1, get_semaphore(sem_x_id)),
+        n_rect);
+
+    volatile tt_l1_ptr uint32_t* hg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_hg_id));
+    noc_semaphore_wait_min(hg, NW);
+    bcast(
+        a_base,
+        KTH * T16,
+        sem_h_id,
+        mcast_addr(mx0, my0, mx1, my1, a_base),
+        mcast_addr(mx0, my0, mx1, my1, get_semaphore(sem_h_id)),
+        n_rect);
+}

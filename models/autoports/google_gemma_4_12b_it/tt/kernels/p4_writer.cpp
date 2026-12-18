@@ -9,7 +9,7 @@
 // A partial tile row r < B lives in face 0/1 rows r: two contiguous runs of SEG = B*32 bytes per tile.
 //
 // Compile-time args: see post_attn.py (positional), then TensorAccessor args for xres, gam, xo, xob.
-// Runtime args: w, col0, f_x, f_y, r_x, r_y, mx0, my0, mx1, my1, n_rect, xres, gam, xo, xob, then NW (x, y).
+// Runtime args: w, col0, f_x, f_y, r_x, r_y, g_x, g_y, mx0, my0, mx1, my1, n_rect, xres, gam, xo, xob, then NW (x, y).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
@@ -40,7 +40,9 @@ constexpr uint32_t sem_fg_id = get_compile_time_arg_val(22);
 constexpr uint32_t sem_rp_id = get_compile_time_arg_val(23);
 constexpr uint32_t FULL = get_compile_time_arg_val(24);
 constexpr uint32_t cb_prof = get_compile_time_arg_val(25);
-constexpr uint32_t TA0 = 26;
+constexpr uint32_t sem_xg_id = get_compile_time_arg_val(26);
+constexpr uint32_t sem_hg_id = get_compile_time_arg_val(27);
+constexpr uint32_t TA0 = 28;
 
 #ifdef P4_PROF
 static volatile tt_l1_ptr uint32_t* prof;
@@ -112,6 +114,8 @@ void kernel_main() {
     const uint32_t fy = get_arg_val<uint32_t>(a++);
     const uint32_t rx = get_arg_val<uint32_t>(a++);
     const uint32_t ry = get_arg_val<uint32_t>(a++);
+    const uint32_t gx = get_arg_val<uint32_t>(a++);
+    const uint32_t gy = get_arg_val<uint32_t>(a++);
     const uint32_t mx0 = get_arg_val<uint32_t>(a++);
     const uint32_t my0 = get_arg_val<uint32_t>(a++);
     const uint32_t mx1 = get_arg_val<uint32_t>(a++);
@@ -206,50 +210,47 @@ void kernel_main() {
         return;
     }
 
-    // ---- x1 all-gather into every worker's cb_x
+    // ---- x1 all-gather: rows < 16 of our 5 tiles -> G, G multicasts the assembled [32, 120 tiles] to all
     {
         cb_wait_front(cb_x1b, NC);
         STAMP(6);
-        const uint32_t off = col0 * T16;
-        noc_async_write_multicast_loopback_src(
-            get_read_ptr(cb_x1b), mcast_addr(mx0, my0, mx1, my1, x_base + off), NC * T16, n_rect);
-        noc_async_write_barrier();
-        const uint32_t sx = get_semaphore(sem_x_id);
-        for (uint32_t i = 0; i < NW; ++i) {
-            noc_semaphore_inc(
-                get_noc_addr(get_arg_val<uint32_t>(wc0 + 2 * i), get_arg_val<uint32_t>(wc0 + 2 * i + 1), sx), 1);
+        const uint32_t s0 = get_read_ptr(cb_x1b);
+        uint64_t dst = get_noc_addr(gx, gy, x_base + col0 * T16);
+        for (uint32_t i = 0; i < NC; ++i) {
+            noc_async_write(s0 + i * T16, dst + i * T16, T16 / 2);
         }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(gx, gy, get_semaphore(sem_xg_id)), 1);
         cb_pop_front(cb_x1b, NC);
     }
     send_psum(rx, ry, x_base, 1, w);
     {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_x_id));
         cb_reserve_back(cb_x, KTX);
-        noc_semaphore_wait_min(sem, NW);
+        noc_semaphore_wait_min(sem, 1);
         STAMP(7);
         cb_push_back(cb_x, KTX);
     }
     recv_rinv(2);
     STAMP(8);
 
-    // ---- h all-to-all into every worker's cb_a (all workers finished O long ago: see post_attn.py)
+    // ---- h all-gather via G into every worker's cb_a (all workers finished O long ago: see post_attn.py)
     {
         cb_wait_front(cb_h, NP);
         STAMP(9);
-        noc_async_write_multicast_loopback_src(
-            get_read_ptr(cb_h), mcast_addr(mx0, my0, mx1, my1, a_base + w * NP * T16), NP * T16, n_rect);
-        noc_async_write_barrier();
-        const uint32_t sh = get_semaphore(sem_h_id);
-        for (uint32_t i = 0; i < NW; ++i) {
-            noc_semaphore_inc(
-                get_noc_addr(get_arg_val<uint32_t>(wc0 + 2 * i), get_arg_val<uint32_t>(wc0 + 2 * i + 1), sh), 1);
+        const uint32_t s0 = get_read_ptr(cb_h);
+        const uint64_t dst = get_noc_addr(gx, gy, a_base + w * NP * T16);
+        for (uint32_t i = 0; i < NP; ++i) {
+            noc_async_write(s0 + i * T16, dst + i * T16, T16 / 2);
         }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(gx, gy, get_semaphore(sem_hg_id)), 1);
         cb_pop_front(cb_h, NP);
     }
     {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_h_id));
         cb_reserve_back(cb_a, KTH);
-        noc_semaphore_wait_min(sem, NW);
+        noc_semaphore_wait_min(sem, 1);
         STAMP(10);
         cb_push_back(cb_a, KTH);
     }

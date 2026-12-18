@@ -88,7 +88,7 @@ def ref_attn(q, K, V, qpos0, window=None):
     return torch.softmax(s, -1) @ Vx
 
 
-def probe_sdpa(mesh, kind, start, S, qc, kc, nblocks=600):
+def probe_sdpa(mesh, kind, start, S, qc, kc, nblocks=600, approx=False, acc=True, fid=None):
     torch.manual_seed(0)
     if kind == "sliding":
         nh, nkv, hd, bs, win = 8, 4, 256, 64, 1024
@@ -122,7 +122,7 @@ def probe_sdpa(mesh, kind, start, S, qc, kc, nblocks=600):
         compute_with_storage_grid_size=mesh.compute_with_storage_grid_size(),
         q_chunk_size=qc,
         k_chunk_size=kc,
-        exp_approx_mode=False,
+        exp_approx_mode=approx,
     )
 
     def f():
@@ -134,7 +134,7 @@ def probe_sdpa(mesh, kind, start, S, qc, kc, nblocks=600):
             start,
             scale=1.0,
             program_config=pc,
-            compute_kernel_config=ck(ttnn.MathFidelity.HiFi2, True),
+            compute_kernel_config=ck(fid or ttnn.MathFidelity.HiFi2, acc),
             sliding_window_size=win,
         )
 
@@ -226,7 +226,7 @@ def main():
         ttnn.close_mesh_device(mesh)
 
 
-if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] != "window"):
+if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3")):
     main()
 
 
@@ -277,5 +277,66 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "window":
         probe_window(mesh, 0)
         probe_window(mesh, 1024)
         probe_window(mesh, 2048, qc=256, kc=256)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+def probe_flash(mesh, S=4096, nh=8, nkv=4, hd=256, win=1024, qc=128, kc=128):
+    q = torch.randn(1, nh, S, hd) * 0.1
+    k = torch.randn(1, nkv, S, hd)
+    v = torch.randn(1, nkv, S, hd)
+    tq, tk, tv = rep(mesh, q), rep(mesh, k, ttnn.bfloat8_b), rep(mesh, v, ttnn.bfloat8_b)
+    pc = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=mesh.compute_with_storage_grid_size(),
+        q_chunk_size=qc,
+        k_chunk_size=kc,
+        exp_approx_mode=False,
+    )
+    f = lambda: ttnn.transformer.scaled_dot_product_attention(
+        tq,
+        tk,
+        tv,
+        is_causal=True,
+        scale=1.0,
+        program_config=pc,
+        compute_kernel_config=ck(ttnn.MathFidelity.HiFi2, True),
+        sliding_window_size=win,
+    )
+    try:
+        print(f"FLASH S={S} hd={hd} win={win} qc={qc} kc={kc}: {tm(f, mesh, 3)*1e3:.2f} ms", flush=True)
+    except Exception as e:
+        print(f"FLASH S={S} hd={hd} win={win} qc={qc} kc={kc}: FAIL {str(e)[:200]}", flush=True)
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "sdpa2":
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
+    try:
+        for qc, kc in [(128, 128), (256, 128), (128, 256), (256, 256), (64, 256), (256, 512), (512, 256)]:
+            probe_sdpa(mesh, "sliding", 0, 4096, qc, kc, nblocks=200)
+            probe_sdpa(mesh, "sliding", 1024, 4096, qc, kc, nblocks=200)
+        for qc, kc in [(128, 128), (64, 256), (128, 64), (256, 128), (64, 512)]:
+            probe_sdpa(mesh, "global", 0, 4096, qc, kc, nblocks=40)
+            probe_sdpa(mesh, "global", 28672, 4096, qc, kc, nblocks=140)
+        for qc, kc in [(128, 128), (256, 256), (128, 256)]:
+            probe_flash(mesh, qc=qc, kc=kc)
+            probe_flash(mesh, hd=512, nkv=1, win=None, qc=qc, kc=kc)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "sdpa3":
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
+    try:
+        for approx, acc, fid in [
+            (False, True, None),
+            (True, True, None),
+            (False, False, None),
+            (True, False, None),
+            (False, True, ttnn.MathFidelity.LoFi),
+        ]:
+            probe_sdpa(mesh, "sliding", 1024, 4096, 128, 256, nblocks=200, approx=approx, acc=acc, fid=fid)
+            probe_sdpa(mesh, "global", 28672, 4096, 128, 128, nblocks=140, approx=approx, acc=acc, fid=fid)
     finally:
         ttnn.close_mesh_device(mesh)

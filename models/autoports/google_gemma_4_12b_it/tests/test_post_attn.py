@@ -46,6 +46,8 @@ NAMES = [
 
 def show_prof(p, dt):
     """p: [NW, 64] cycles. writer stamps 0..14, reader start 32, seg ends 33..35, ring-full stall 40..42."""
+    pf = p[pa.NW]
+    p = p[: pa.NW]
     t0 = p[:, 0].min()
     end = (p[:, 14] - t0).max().item()
     cyc_per_us = end / (dt * 1e6)  # rough: assumes the program span ~ the loop period
@@ -53,6 +55,20 @@ def show_prof(p, dt):
     for i, n in enumerate(NAMES):
         col = (p[:, i] - t0).float() / 1350.0
         print(f"    {n:12s} min {col.min():7.1f} med {col.median():7.1f} max {col.max():7.1f} us@1.35GHz")
+    fn = {
+        0: "hub start",
+        1: "attn read",
+        2: "in0 mcast done",
+        3: "peer AR1 in",
+        4: "peer AR2 in",
+        8: "fab go",
+        9: "fab gather1",
+        10: "peer ready",
+        11: "fab sent1",
+        12: "fab gather2",
+        14: "fab sent2",
+    }
+    print("    F: " + "  ".join(f"{n} {(int(pf[i]) - int(t0)) / 1350.0:.1f}" for i, n in fn.items()))
     for j, n in enumerate(["O", "GU", "D"]):
         col = (p[:, 33 + j] - t0).float() / 1350.0
         st = p[:, 40 + j].float() / 1350.0
@@ -73,14 +89,28 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
         attn = [torch.randn(B, K) * 0.3 for _ in range(2)]
         x = torch.randn(B, 3840) * 2.0
         pad = lambda t: torch.cat([t, torch.zeros(32 - t.shape[0], t.shape[1])])
-        attn_d = dev_tensor(mesh, torch.stack([pad(a.bfloat16().float()) for a in attn])[:, None], ttnn.bfloat16, True)
+        # attention rows live in L1 (as the SDPA/concat-heads output will), width-sharded [32, 256] per core
+        ncores = K // 256
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(3, 0), ttnn.CoreCoord(6, ncores // 4 - 1))})
+        attn_mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(grid, [32, 256], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        attn_h = ttnn.from_torch(
+            torch.stack([pad(a.bfloat16().float()) for a in attn])[:, None],
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        )
+        attn_d = ttnn.to_device(attn_h, mesh, memory_config=attn_mem)
         xres_d = dev_tensor(mesh, pad(x), ttnn.float32)
         xo_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.float32)
         xob_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.bfloat16)
         prof_d = None
         if os.environ.get("P4_PROF") == "1" and full:
             prof_d = ttnn.from_torch(
-                torch.zeros(pa.NW, 64, dtype=torch.int32),
+                torch.zeros(pa.NW + 1, 64, dtype=torch.int32),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=mesh,
@@ -110,7 +140,9 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
         dt = (time.perf_counter() - t1) / iters
         ttnn.release_trace(mesh, tid)
         if prof_d is not None:
-            show_prof(ttnn.to_torch(ttnn.get_device_tensors(prof_d)[0]).to(torch.int64) & 0xFFFFFFFF, dt)
+            for di, pt in enumerate(ttnn.get_device_tensors(prof_d)):
+                print(f"  chip {di}:")
+                show_prof(ttnn.to_torch(pt).to(torch.int64) & 0xFFFFFFFF, dt)
         tiles = pa.NC * W.kto + (2 * pa.NP * pa.KTX + pa.NC * pa.KTH if full else 0)
         nbytes = tiles * pa.NW * pa.TILE_BYTES[W.wdtype]
         print(
