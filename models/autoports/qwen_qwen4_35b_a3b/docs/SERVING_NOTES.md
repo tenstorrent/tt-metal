@@ -770,5 +770,28 @@ SWE prompts exceed 2048 tokens. Without d7f8ddb0e24 (`seq_shard_axes=[0]` in ind
     - 128/128 TTFT 0.1729 / 0.1718 / 0.1719 s and 11.77 ms/token = **85.0 tok/s per user**: decode at COMPLETE (≥ 84.8), TTFT FUNCTIONAL (≤ 0.625; COMPLETE ≤ 0.125);
     - cold TTFT: 2048 → 0.863 s, 8192 → 3.26 s;
     - tokenization parity 0 mismatches; the tracker raised nothing.
-  - Host: quiet (CPU reference jobs off).
+  - Host load was not recorded for this run; the coordinator keeps the CPU reference jobs off during speed points.
   - **deepswe-short runs on this root** (logs/served_ds1.log).
+
+### 7.8 deepswe-short on HEAD 2bb5d16cddd (20:23–21:24Z, logs/served_ds1.log, evals/runs/deepswe_short_fused1)
+Setup: card sampling, thinking (reasoning_effort high, preserve_thinking), mode tools (qwen3_coder parser), concurrency 2, max-model-len 65536, `--enable-prompt-embeds` (reference ids). Session device time 62.5 min (20:22:11–21:24:42Z).
+
+**Score: 0/2 (95% Wilson 0–65.8%). Both are failures from hitting the context limit, not judged solutions:**
+
+| task | calls | wall | exit | last call |
+|---|---|---|---|---|
+| kombu-single-active-consumer-priority (python) | 53 | 3674 s | RepeatedFormatError | prompt 65,054 + completion 481 = 65,535 |
+| anko-default-function-arguments (go) | 23 | 3695 s | RepeatedFormatError | prompt 63,448 + completion 2,087 = 65,535 (`cut_at_cap`) |
+
+- **Mechanism (kombu):** with ~1–2K tokens of context left, the model starts a long tool call, writing a test file, and is cut at max-model-len.
+  - vLLM's tool parser then returns the call with empty arguments `{}` and finish_reason `tool_calls`, not `length`.
+  - The harness sees an empty command (a format error) and resends with a 123-token error message, which shrinks the room further. Five in a row end the task.
+  - So the harness labels it `RepeatedFormatError` where `ContextExceeded` is meant. The runner could treat `completion_tokens == max_model_len − prompt` as context exhaustion (evals owner).
+- **Neither task was near done:** kombu was still adding tests and anko was still editing. Both used ~61 min of the 90-min task budget. **The card's 262K-token context is what these tasks need. 65536 caps SWE here, unlike GPQA (7.4: longest reply 25K).**
+- **Served-speed accounting:**
+  - prompt tokens 3,056,262, of which 2,924,864 came from the prefix cache (**95.7%**);
+  - 0 preemptions;
+  - generation 102,824 tokens in 3,695 s = 27.8 tok/s aggregate at concurrency 2. Most of the wall time was long-context decode (60K context) and the agent's own tool time.
+- **Scan:** two `audit_command` flags in kombu, both benign. One is `git stash` / `stash pop` of the agent's own working tree around a check; the other is `pip install flake8`, which has no network (`--network none`). There is no fetch of a fix and no read of /tests or /solution.
+- **Long agentic trajectory:** kombu's traj.json (50 messages, 38K tokens at the 20:45Z copy) went to the accuracy agent, whose reference encoding matched the served prompt_tokens on 4 calls.
+- **For a decision:** to rerun with max-model-len 131072 or 262144. That trades KV-pool concurrency: `QWEN4_KV_TOKENS` 393216 holds 3 users at 131K or 1 at 262K. deepswe113 at concurrency 8 would need far more KV than this card has at full context.
