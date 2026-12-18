@@ -309,6 +309,23 @@ void kernel_main() {
         words(info)[2] = span;
 #endif
         uint32_t selected = 0;
+#if defined(NEMO_KEY_VC) || defined(NEMO_LOG_KEY_VC)
+        static_assert(noc_mode == DM_DEDICATED_NOC && batch == 1 && N == 64);
+        auto read_control = []() { return NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL); };
+        const auto before_keys = read_control();
+#ifdef NEMO_KEY_VC
+        if (local && count > TOPK) {
+            constexpr uint32_t mode = NEMO_KEY_VC;
+            const uint32_t vc = mode < 4 ? mode : (mode == 4 ? id : id / 8) & 3;
+            noc_async_read_one_packet_set_state<true>(keys.get_noc_addr(0), 1024, vc);
+        }
+#endif
+#ifdef NEMO_LOG_KEY_VC
+        // INFO words 0..3 carry the active span and 16..17 the IQ weights.
+        words(info)[7] =
+            0x5a000000 | (noc_index << 8) | (((before_keys >> 13) & 3) << 4) | ((read_control() >> 13) & 3);
+#endif
+#endif
         if (local && count > TOPK) {
 #ifdef QUERY_GROUP
             cb_push_back(INFO, 1);
@@ -386,6 +403,13 @@ void kernel_main() {
             if (previous) {
                 publish();
             }
+#endif
+#ifdef NEMO_KEY_VC
+            // All index-key reads completed. Leave the incoming channel
+            // unchanged for the sparse gather and the following layer.
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf)) {
+            }
+            NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL, before_keys);
 #endif
 #ifdef NEMO_EARLY_INDEX
             // Selection runs on BRISC. While it handles the last

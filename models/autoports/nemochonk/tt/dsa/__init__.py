@@ -49,6 +49,8 @@ def bind(
     norm=None,
     histogram=0,
     probability=0,
+    key_vc=None,
+    log_key_vc=False,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -179,6 +181,14 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if key_vc is not None or log_key_vc:
+        assert batch == 1 and digits and query_group and not stream
+        if log_key_vc:
+            assert timing is not None
+            cache_options.append(("NEMO_LOG_KEY_VC", "1"))
+        if key_vc is not None:
+            assert key_vc in range(6)
+            cache_options.append(("NEMO_KEY_VC", str(key_vc)))
     if probability:
         assert batch == 1 and 1 <= probability <= 3
         cache_options.append(("NEMO_PROBABILITY", str(probability)))

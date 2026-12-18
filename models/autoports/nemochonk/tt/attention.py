@@ -35,6 +35,8 @@ class Attention:
     histogram = 0
     probability = 0
     pull_exchange = False
+    key_vc = None
+    log_key_vc = False
 
     @property
     def weight_queue(self):
@@ -139,6 +141,8 @@ class Attention:
             histogram=self.histogram,
             probability=(3 if self.pull_exchange else self.probability) if batch == 1 else 0,
             timing=self.index_timing,
+            key_vc=self.key_vc,
+            log_key_vc=self.log_key_vc,
             norm=lanes,
             chronological=self.chronological or long_table,
             groups=groups,

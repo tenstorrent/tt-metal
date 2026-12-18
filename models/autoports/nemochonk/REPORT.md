@@ -1,4 +1,4 @@
-Current item: Check independent recurrent state for sixteen packed prompts | Started 2026-12-18T16:32:48Z | Next: Quantify the million-token decode scan and prior channel state | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
+Current item: Profile million-token sparse decode in the complete trace | Started 2026-12-18T16:33:40Z | Next: Test channel assignment and identify long-rank stragglers | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1470,3 +1470,5 @@ B16 direct receive estimate 0.10 h. For L70 schedule 97, readout/W2 complete at 
 16:31 UTC. Eleven CPU tests passed including historical B1-only W1 accounting and independent all-batch byte savings. 1797611407 6f39203d0c 128→64-row release intervals exact L5/27/61 at T4096, 10201.657/10302.251/10342.182→10133.412/10227.459/10272.208 µs. Mean improvement 71.0 µs corresponds to 15.9 ms at 32K. Include in integrated test after confirming slot reuse and explicit channels.
 
 16:32 UTC. B16 native W1 e8fa169509a prepared in 0.02 h, device validation queued. 1797611446 6f39203d0c readback confirmed predicted channels on all 48 workers, 4 ranks, 28 expert layers and both modes, on first and isolated replays, before and after loading. Directed GDP raised post-attention expert times 11549→12275 µs and post-recurrent 11586→12308 µs. Test 16-way packed GDP segmentation at both projection schedules after 12 Python checks and 74304 host scan-write segment checks. Fresh slots at each 128 boundary include ragged final lengths and shuffled slots.
+
+16:33 UTC. bc23d11e7c5 packed checks submitted. Estimate 0.16 h for full B1 sparse attention timing and virtual channel controls. 1797608762 compressed P1048575 L5, isolated 429.15 µs with 187.6 µs of key scan (131.07 µs DRAM floor) and 44.5/17.7/24.8 µs for local/TP/global selection. Full 1797608784 mean 486.91 µs includes other layers and different seeded KV. Quantify this difference on an instrumented whole-model run, preserving the 22400-ID check. Per-layer score bandwidth gain bounded by 56.5 µs in the isolated setup. Aim for 10–25 µs in full replay.

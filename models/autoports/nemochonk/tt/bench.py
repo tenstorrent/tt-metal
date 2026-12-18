@@ -45,6 +45,16 @@ def run(mesh, args):
         if kind == "*":
             if args.schedule is not None:
                 layer.stage.batch_mode = args.schedule
+            if args.dsa_timing:
+                layer.stage.index_timing = ttnn.empty(
+                    [88, 16],
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=mesh,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                layer.stage.log_key_vc = True
+            layer.stage.key_vc = args.key_vc
             if args.dsa_pull:
                 assert batch == 1
                 layer.stage.pull_exchange = True
@@ -202,6 +212,7 @@ def run(mesh, args):
                     # call at its terminal token overweights a single route
                     # distribution and advances the GDP state at a fixed row.
                     samples = []
+                    attention = []
                     count = args.trials * args.steps
                     while len(samples) < args.profile:
                         prepare(context)
@@ -211,10 +222,17 @@ def run(mesh, args):
                             if (j + 1) * selected_steps // count > j * selected_steps // count:
                                 rt.sync()
                                 samples.append(substeps(timeline, len(model.layers)))
+                                if args.dsa_timing:
+                                    attention.append(index_marks(model))
                         rt.sync()
                         assert torch.equal(read(tokens), expected), label
                         assert torch.equal(read(pos), end), label
                     report_substeps(label, model.pattern, torch.stack(samples), residual=batch == 1)
+                    if attention:
+                        ticks = torch.stack(attention)
+                        torch.save(ticks, label + "_index.pt")
+                        rates = ticks[..., :64, :15].float() / 1350
+                        print(label, "DSA worker means us", rates.mean((0, 1, 2, 3)).tolist(), flush=True)
                 if args.legacy_tail and name == "feedback":
                     for _ in range(args.legacy_tail):
                         rt.replay(traces[0])
@@ -288,6 +306,22 @@ def substeps(timeline, layers):
     return torch.stack(times)
 
 
+def index_marks(model):
+    layers = [layer.stage for key, layer in zip(model.pattern, model.layers, strict=True) if key == "*"]
+    data = torch.stack(
+        [
+            torch.stack([ttnn.to_torch(t).to(torch.int32).clone() for t in ttnn.get_device_tensors(stage.index_timing)])
+            for stage in layers
+        ]
+    )
+    assert data.shape == (8, 4, 88, 16)
+    rows = data[:, :, :64]
+    assert (rows[..., 15] >> 24 == 0x5A).all()
+    assert (rows[..., :15] >= 0).all()
+    assert torch.equal(rows[..., :6].sum(-1), rows[..., 6])
+    return data
+
+
 def report_substeps(label, pattern, samples, *, residual=False):
     """Mean start-to-start intervals. Final layer ends on its reader's last event."""
     torch.save(samples, label + "_events.pt")
@@ -330,6 +364,12 @@ def main():
         default=0,
         choices=(0, 5),
         help="Restore the diagnostic terminal KV write from profiles before 20968ea2e45",
+    )
+    p.add_argument(
+        "--dsa-timing", action="store_true", help="Collect 64 worker intervals per sparse layer during B1 profiling"
+    )
+    p.add_argument(
+        "--key-vc", type=int, choices=range(6), help="Set B1 index read VC 0..3 or vary by worker (4) or group (5)"
     )
     p.add_argument("--dsa-pull", action="store_true", help="B1 probability reads and six projection buffers")
     p.add_argument("--dsa-projection", type=int, choices=(0, 1, 2, 3), help="B1 DSA projection schedule override")
@@ -394,6 +434,10 @@ def main():
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])
     ring_option(p)
     a = p.parse_args()
+    if a.dsa_timing and not a.profile:
+        p.error("DSA timing requires --profile")
+    if a.batch != 1 and (a.dsa_timing or a.key_vc is not None):
+        p.error("Index read channel controls require B1")
     if a.batch != 16 and any(v is not None for v in (a.gdp_depth, a.gdp_state_vc, a.gdp_reset_vc, a.gdp_release)):
         p.error("The GDP depth, VC and release controls require --batch 16")
     torch.set_num_threads(6)

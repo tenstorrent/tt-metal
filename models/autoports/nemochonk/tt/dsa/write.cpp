@@ -62,6 +62,9 @@ void kernel_main() {
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, info[16]);
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, info[17]);
         }
+#ifdef NEMO_LOG_KEY_VC
+        const uint32_t key_channels = info[7];
+#endif
         cb_pop_front(INFO, 1);
         const auto start = index_clock();
         [[maybe_unused]] auto ready = start, local = start, arrived = start;
@@ -312,7 +315,13 @@ void kernel_main() {
             samples[off + 2] = stop - qk;
         }
         previous = stop;
+#ifdef NEMO_LOG_KEY_VC
+        // B1 already reports the full elapsed interval in column 6.
+        static_assert(batch == 1);
+        samples[15] = key_channels;
+#else
         samples[15] = stop - entry;
+#endif
         if (t + 1 == rounds(batch)) {
             const auto address = get_write_ptr(RADIX);
             auto marks = words(address);
