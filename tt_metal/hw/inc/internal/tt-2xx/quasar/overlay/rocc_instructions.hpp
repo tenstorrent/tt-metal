@@ -140,7 +140,7 @@
 /////////////////
 
 // Write to an address generator register.
-// Quasar/Trinity: the addrgen register file is 0xC8 bytes (reads past it return X); reg <= 0xC0.
+// AIHWE-6064: the addrgen register file is 0xC8 bytes (reads past it return X); reg <= 0xC0.
 // reg must be a compile-time constant (checked by the static_assert).
 #define ADDRGEN_WR_REG(cmdbuf, reg, val)                                            \
     {                                                                               \
