@@ -12309,6 +12309,42 @@ NAT6 row). (Section number: the next free one at merge time.)
   the two RISCs (every read still goes through the accessor to the page's true bank, on the reading NoC's own door:
   the door table is per NoC, not per page). Pricing: as an interleaved il weight (the page map is not modelled; §4
   NAT6-1).
+- **The UNKNOWN items on BH (exabox 291640, QB2 qb2-120-p03t06 die 0, tree de0028b8b32 = the head's tt-metal;
+  scratchpad/nat6/job/scripts/nat6_probe.py: tt-metal's ttnn.linear / ttnn.matmul with program_config None vs
+  automatmul, each against torch fp32; device-op lists by graph capture).**
+  - R9b (tiny-tile input + bias): tt-metal fuses a [1, N] bias in the input's own tiles (16x32 M 64 / 256, 8x32 M 32:
+    PCC 0.99998-0.99999); a 32x32-tile bias with tiny input fails in tt-metal (its post-processed ttnn::add: binary_ng
+    "Eltwise binary supports only 32x32 tiles"). NAT6: bias_try takes a bias in the input's th x 32 tiles (bf16 / fp32;
+    block-float tiny pages not validated), the tiny-tile BANDS plans' bias CB in those tiles (bands_program: btb of th
+    rows; the compute's bias pass is the 32-row one on the CB's tile shape); where no tiny-tile plan exists the bias is
+    retiled with the input (R13, 16x32 retiles are exact). A 32x32-tile (or any unfusable) bias with 16x32 input: the
+    call on 32x32 tiles (beyond tt-metal); with 8x32 input: refused before anything runs (no correct retile).
+  - R9d: a row-major bias ([1, N], [N], fp32): tt-metal adds it after (PCC 0.99998), as automatmul: parity. A 16x32-tile
+    bias with 32x32 input: tt-metal's add fails (binary_ng): refused before the matmul (it failed inside ttnn::add
+    after the matmul had run). An int32 / uint32 bias: tt-metal runs and is wrong (PCC nan / 0.40): refused.
+  - R9c: tt-metal's batched-B + row bias call runs MatmulDeviceOperation, BinaryNgDeviceOperation (+
+    UnaryDeviceOperation for gelu); automatmul AutomatmulDeviceOperation, BinaryNgDeviceOperation (gelu as the add's
+    post-op): parity, one op fewer with an activation.
+  - F7 / R12a (device ops): tt-metal's full bias + selu = Matmul, BinaryNg, Unary; its output_tensor + row bias + silu
+    = Matmul (bias fused) + Unary (the trailing silu) into the output; automatmul before NAT6 = Automatmul + Copy.
+  - F12 (output_tile): tt-metal refuses every output_tile but [input tile height, 32] (get_output_tile: the height must
+    be the in0 tile's, the width a multiple of in1's 32 and only != 32 with a sharded output, and ttnn's Tile has no
+    width above 32: [16, 64] fails in Tile itself); [32, 16], [16, 32] on 32-row input, [32, 32] on 16-row input:
+    TT_FATAL. automatmul's refusal is tt-metal's: beyond tt.
+  - F13 (trailing activation, bf4 output): tt-metal accepts it, the matmul packing bf4 and unary_chain running on it:
+    PCC exp 0.78, sqrt 0.70, log 0.017, square 0.97, mish 0.97 (bf8 control exp 0.98): the bf4 rounding before the
+    activation, not a tt-metal bug. NAT6 takes it the same way (the py refusal assumed unary_chain had no bf4).
+  - F15 (ND-sharded DRAM weight): tt-metal reads it (8 shards over 4 banks; K x N splits over 4 / 8 banks; batched ND)
+    at PCC 0.99996-0.99997, and fails (dfb.cpp:63, "DFB 'in1' ... not L1-resident") where the ND spec reduces to
+    width / height sharding over 8 banks. NAT6: every one native, tile by tile (above).
+  - F16 (other plain-weight layouts): tt-metal fails on every one probed: DRAM HEIGHT_SHARDED (8 / 4 banks), WIDTH_SHARDED
+    on 4 banks (0-3, 2-5), WIDTH_SHARDED over 8 with N 1056 / 2080 / 2016, an [N, K] weight DRAM width / height-sharded
+    or L1 width-sharded under transpose_b, batched DRAM WIDTH_SHARDED, batched DRAM HEIGHT_SHARDED without whole
+    batches per bank, batched L1 WIDTH_SHARDED (dfb.cpp:63 or matmul_device_operation.cpp:2566), weight tiles 16x32
+    (matmul_device_operation.cpp:60): beyond tt. NAT6 reads the DRAM ones natively (dsh); the L1 ones stay refused.
+    **Open: weight tiles 32x16** (in1 tile width 16, output tiles [th, 16]): tt-metal accepts them (PCC 0.99997);
+    automatmul refuses (its programs have no 16-wide tiles, and ttnn's untilize of 32x16 tiles is wrong on BH, so no
+    conversion is correct either). Counts against the bar (§4 NAT6-2).
 - **Offline gates (scratchpad/nat6/gates, INT's harness, base = c05d9eb8307):** 332 + 498 picks: 0 changed, both
   runs identical (determinism), planning max 0.070 s; 551 accuracy identical (stamped -0.010 / 0.065, solved
   +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base.
@@ -14534,6 +14570,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - GCL3 (§2.55): device checks after this section was written: QB2 290788 50 / 50 bench points at or below tt
     (geomean 0.685); Galaxy 290786 63 / 65 (geomean 0.763), two bf8 q_gdn_out points still above tt (GCL3-2).
 
+- **NAT6-2: weight tiles 32x16 (open, counts against the bar).** tt-metal's matmul takes an in1 in 32x16 tiles (output
+  tiles [th, 16]; exabox 291640 PCC 0.99997). automatmul has no 16-wide tile path (CBs, matmul_block, writers, the
+  pricing's tile bytes) and ttnn cannot retile 32x16 tiles correctly on BH (untilize wrong, measured 2026-12-01).
+  No call site in models/ (grep 2026-12-18).
 - **NAT6-1: the il price of a DRAM-sharded weight (WeightLayout::dsh).** A weight read tile by tile whose pages are
   not interleaved (ND / HEIGHT / other WIDTH_SHARDED, batched non-HS) is priced with the interleaved page map (each K
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
