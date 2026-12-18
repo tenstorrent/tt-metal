@@ -1,0 +1,142 @@
+{
+  "first": {
+    "mean_reads": 7680.0,
+    "max_reads": 7884,
+    "min_reads": 7381,
+    "ids": {
+      "mean_remote_B_per_chip": 17920.0,
+      "peak_inject_B": 10240,
+      "mean_hop_B_per_chip": 40960.0,
+      "peak_directed_link_B": 25600
+    },
+    "baseline_return": {
+      "mean_remote_B_per_chip": 2411216.0,
+      "peak_inject_B": 651904,
+      "mean_hop_B_per_chip": 7467828.0,
+      "peak_directed_link_B": 1592576,
+      "mean_local_and_remote_B": 2489450.0,
+      "mean_packets": 636.90625
+    },
+    "direct_request": {
+      "mean_remote_B_per_chip": 34894.0,
+      "peak_inject_B": 9344,
+      "mean_hop_B_per_chip": 108098.0,
+      "peak_directed_link_B": 22848,
+      "mean_local_and_remote_B": 36030.0,
+      "mean_packets": 128.0
+    },
+    "direct_return": {
+      "mean_remote_B_per_chip": 2382354.0,
+      "peak_inject_B": 644032,
+      "mean_hop_B_per_chip": 7378424.0,
+      "peak_directed_link_B": 1573440,
+      "mean_local_and_remote_B": 2459648.0,
+      "mean_packets": 667.1875
+    }
+  },
+  "resume": {
+    "mean_reads": 7680.0,
+    "max_reads": 7886,
+    "min_reads": 7295,
+    "ids": {
+      "mean_remote_B_per_chip": 17920.0,
+      "peak_inject_B": 10240,
+      "mean_hop_B_per_chip": 40960.0,
+      "peak_directed_link_B": 25600
+    },
+    "baseline_return": {
+      "mean_remote_B_per_chip": 2411754.0,
+      "peak_inject_B": 645376,
+      "mean_hop_B_per_chip": 7466012.0,
+      "peak_directed_link_B": 1584704,
+      "mean_local_and_remote_B": 2489404.0,
+      "mean_packets": 637.4375
+    },
+    "direct_request": {
+      "mean_remote_B_per_chip": 34896.0,
+      "peak_inject_B": 9344,
+      "mean_hop_B_per_chip": 108086.0,
+      "peak_directed_link_B": 23104,
+      "mean_local_and_remote_B": 36020.0,
+      "mean_packets": 128.0
+    },
+    "direct_return": {
+      "mean_remote_B_per_chip": 2382924.0,
+      "peak_inject_B": 637632,
+      "mean_hop_B_per_chip": 7376784.0,
+      "peak_directed_link_B": 1565760,
+      "mean_local_and_remote_B": 2459648.0,
+      "mean_packets": 666.8125
+    }
+  },
+  "continue": {
+    "mean_reads": 4500.0,
+    "max_reads": 4651,
+    "min_reads": 4408,
+    "ids": {
+      "mean_remote_B_per_chip": 17920.0,
+      "peak_inject_B": 10240,
+      "mean_hop_B_per_chip": 40960.0,
+      "peak_directed_link_B": 25600
+    },
+    "baseline_return": {
+      "mean_remote_B_per_chip": 1413192.0,
+      "peak_inject_B": 645376,
+      "mean_hop_B_per_chip": 4378700.0,
+      "peak_directed_link_B": 1596352,
+      "mean_local_and_remote_B": 1459490.0,
+      "mean_packets": 386.84375
+    },
+    "direct_request": {
+      "mean_remote_B_per_chip": 23692.0,
+      "peak_inject_B": 9280,
+      "mean_hop_B_per_chip": 73400.0,
+      "peak_directed_link_B": 22848,
+      "mean_local_and_remote_B": 24466.0,
+      "mean_packets": 128.0
+    },
+    "direct_return": {
+      "mean_remote_B_per_chip": 1396304.0,
+      "peak_inject_B": 637632,
+      "mean_hop_B_per_chip": 4326354.0,
+      "peak_directed_link_B": 1577280,
+      "mean_local_and_remote_B": 1442048.0,
+      "mean_packets": 404.28125
+    }
+  },
+  "repeat": {
+    "mean_reads": 7680.0,
+    "max_reads": 10242,
+    "min_reads": 0,
+    "ids": {
+      "mean_remote_B_per_chip": 17920.0,
+      "peak_inject_B": 10240,
+      "mean_hop_B_per_chip": 40960.0,
+      "peak_directed_link_B": 25600
+    },
+    "baseline_return": {
+      "mean_remote_B_per_chip": 2412522.0,
+      "peak_inject_B": 830272,
+      "mean_hop_B_per_chip": 7470758.0,
+      "peak_directed_link_B": 2075200,
+      "mean_local_and_remote_B": 2490334.0,
+      "mean_packets": 632.21875
+    },
+    "direct_request": {
+      "mean_remote_B_per_chip": 37618.0,
+      "peak_inject_B": 12288,
+      "mean_hop_B_per_chip": 116480.0,
+      "peak_directed_link_B": 30720,
+      "mean_local_and_remote_B": 38832.0,
+      "mean_packets": 128.0
+    },
+    "direct_return": {
+      "mean_remote_B_per_chip": 2382794.0,
+      "peak_inject_B": 820032,
+      "mean_hop_B_per_chip": 7378704.0,
+      "peak_directed_link_B": 2049600,
+      "mean_local_and_remote_B": 2459648.0,
+      "mean_packets": 657.5
+    }
+  }
+}
