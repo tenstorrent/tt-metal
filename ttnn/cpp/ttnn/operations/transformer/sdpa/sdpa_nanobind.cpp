@@ -12,6 +12,8 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include "sdpa.hpp"
@@ -589,6 +591,90 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("paged_cache_geometry").noconvert() = nb::none(),
         nb::arg("sliding_window_size") = nb::none(),
         nb::arg("attention_sink").noconvert() = nb::none());
+
+    const auto* const chunked_ext_doc = R"doc(
+        ``chunked_scaled_dot_product_attention`` (paged K/V, causal) with an optional additive mask and
+        optional softmax statistics. With ``attn_mask=None`` and ``return_stats=False`` it runs exactly the
+        program of ``chunked_scaled_dot_product_attention`` (bit-identical output); with
+        ``return_stats=True`` and no mask the output is still bit-identical to it.
+
+        Args:
+            input_tensor_q (ttnn.Tensor): Q chunk.          [b x nqh x s x dh], s a multiple of 32
+            input_tensor_k (ttnn.Tensor): Paged K cache.    [max_blocks x nkv x block_s x dh]
+            input_tensor_v (ttnn.Tensor): Paged V cache.    [max_blocks x nkv x block_s x dh]
+            page_table_tensor (ttnn.Tensor): Page table.    [b x num_pages], int32.
+
+        Keyword args:
+            chunk_start_idx (int, optional): virtual position of Q row 0 (a multiple of q_chunk_size and
+                k_chunk_size). Exactly one of this and ``chunk_start_idx_tensor``.
+            chunk_start_idx_tensor (ttnn.Tensor, optional): same, as a device tensor [1] int32 read at runtime.
+            attn_mask (ttnn.Tensor, optional): additive BFLOAT16 TILE DRAM mask
+                [1 or b, 1 or nqh, s, num_pages * block_s]; row = local Q row, column = virtual key position.
+                Result: softmax(scale * QK^T + mask) restricted by the causal mask (query i at virtual position
+                chunk_start_idx + i sees keys <= that position). -inf entries allowed. Every row must keep at
+                least one visible key in its FIRST K chunk (virtual keys [0, k_chunk_size)), otherwise that row
+                is NaN.
+            return_stats (bool): also return the softmax statistics. Defaults to False.
+            scale (float, optional): defaults to 1/sqrt(dh).
+            memory_config, program_config, compute_kernel_config: as for chunked_scaled_dot_product_attention.
+                ``attn_mask`` and ``return_stats`` need ``fp32_dest_acc_en=True``.
+            attn_mask_is_prescaled (bool): the mask already holds mask / scale; skips the on-device
+                multiply by 1/scale (one op and one bf16 rounding fewer). Defaults to False.
+
+        Returns:
+            ttnn.Tensor, or (ttnn.Tensor, ttnn.Tensor) when ``return_stats``: ``(output, stats)``.
+
+            ``stats`` is FLOAT32, TILE, DRAM interleaved, shape ``[b, nqh, s, 64]``. For batch ``b``, head
+            ``h``, Q row ``i``: ``stats[b, h, i, 0]`` = ``M``, the row max of the unscaled logits
+            ``s_j = q.k_j + mask_j / scale`` over the attended keys; ``stats[b, h, i, 32]`` = ``L`` =
+            sum_j exp(scale * (s_j - M)); exactly the values the output was normalised with.
+            ``LSE = scale * M + ln(L)`` (natural log). Other columns are scratch. Merging two calls A, B over
+            disjoint key sets: ``lse = logaddexp(lse_A, lse_B)``,
+            ``out = exp(lse_A - lse) * out_A + exp(lse_B - lse) * out_B``.
+        )doc";
+
+    ttnn::bind_function<"chunked_scaled_dot_product_attention_ext", "ttnn.transformer.">(
+        mod,
+        chunked_ext_doc,
+        &ttnn::transformer::chunked_scaled_dot_product_attention_ext,
+        nb::arg("input_tensor_q").noconvert(),
+        nb::arg("input_tensor_k").noconvert(),
+        nb::arg("input_tensor_v").noconvert(),
+        nb::arg("page_table_tensor").noconvert(),
+        nb::kw_only(),
+        nb::arg("chunk_start_idx") = nb::none(),
+        nb::arg("chunk_start_idx_tensor") = nb::none(),
+        nb::arg("attn_mask") = nb::none(),
+        nb::arg("return_stats") = false,
+        nb::arg("scale") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("program_config") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("attn_mask_is_prescaled") = false);
+
+    const auto* const with_stats_doc = R"doc(
+        ``scaled_dot_product_attention`` plus the softmax statistics; returns ``(output, stats)``. Same
+        arguments as ``scaled_dot_product_attention`` (subset: no attention_sink, windowed mode, concat-heads
+        output or block map); needs ``fp32_dest_acc_en=True``. ``stats`` layout as in
+        ``chunked_scaled_dot_product_attention_ext``: FLOAT32 ``[b, nqh, s, 64]``, ``[..., 0]`` = M (unscaled
+        row max), ``[..., 32]`` = L; ``LSE = scale * M + ln(L)``.
+        )doc";
+
+    ttnn::bind_function<"scaled_dot_product_attention_with_stats", "ttnn.transformer.">(
+        mod,
+        with_stats_doc,
+        &ttnn::transformer::scaled_dot_product_attention_with_stats,
+        nb::arg("input_tensor_q").noconvert(),
+        nb::arg("input_tensor_k").noconvert(),
+        nb::arg("input_tensor_v").noconvert(),
+        nb::kw_only(),
+        nb::arg("attn_mask") = nb::none(),
+        nb::arg("is_causal").noconvert() = true,
+        nb::arg("scale") = nb::none(),
+        nb::arg("sliding_window_size") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("program_config") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none());
 
     const auto* const joint_doc = R"doc(
         JointAttention operation that efficiently performs non-causal attention over two
