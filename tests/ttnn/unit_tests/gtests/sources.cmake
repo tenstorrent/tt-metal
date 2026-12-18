@@ -28,6 +28,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_tensor_prefetcher_dispatch_engine.cpp
     test_convert_to_hwc_gather.cpp
     test_eltwise.cpp
+    test_matmul_kernel_isolation.cpp
     test_gelu_bw_ulp.cpp
     test_gelu_bw_main_ulp.cpp
     test_generic_op.cpp
@@ -146,4 +147,5 @@ set(UNIT_TESTS_TTNN_EMITC_SOURCES emitc/test_sanity.cpp)
 set(UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES
     test_query_op_constraints_mock_device.cpp
     test_matmul_model_mock_device.cpp
+    test_matmul_kernel_surface_mock_device.cpp
 )
