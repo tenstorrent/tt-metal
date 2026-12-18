@@ -187,3 +187,11 @@
   11.3k → 5.7k ticks/user). Active-slot mask in GDN (inactive S/conv rows bit-identical, ~0 cost); token clamp
   verified. Whole model B=1 4K: 11.80 ms (util 0.347), GDN 142 µs in the model. Tried without gain: HiFi2 projection
   (unpack-bound), DRAM read chains (k streams/bank), per-chip bank maps (chip0 already the late chip).
+- 13:20 prefill (agent): 4096 tokens 2.47 → 1.03 s with new fused paths (env-gated: QWEN4_PF_HC, MOEK, CONVK, COMBK).
+  On acc_text (1562 positions) the new path matches the base within noise (KL mean 0.067 [0.052, 0.085] vs 0.064
+  [0.050, 0.081]). It fails test_prefill (154 tokens: KL mean 0.139, p95 0.416) through one chaotic position (59,
+  KL 7–9; fp32 summation order alone flips the mean 0.081 ↔ 0.128). A proposal to make test_prefill report-only and
+  gate on the 1562-position set was **denied by the auto-mode classifier (loosening a check)**; recorded, not retried.
+  Decision: test_prefill stays a gate unchanged; the new paths become default only when all checks pass (one bounded
+  attempt to make the new path as stable as the base at that position, else the base stays default and the speed
+  left on the table is recorded).
