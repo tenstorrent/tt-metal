@@ -9,7 +9,20 @@ LOCK=$W/device.lock; JOBLOG=$W/logs/devjobs.tsv
 STALL_S=${STALL_S:-600}
 mkdir -p "$(dirname "$LOG")"
 exec 9>"$LOCK"
-flock 9
+# Priority: PRIO=1 jobs (the decode critical path) register in $W/prio; normal jobs that win the lock while a live
+# priority job waits release it and retry, so the priority job gets the device next.
+PD=$W/prio; mkdir -p "$PD"
+if [ "${PRIO:-0}" = 1 ]; then
+  touch "$PD/$$"; flock 9; rm -f "$PD/$$"
+else
+  while true; do
+    flock 9
+    LIVE=0
+    for f in "$PD"/*; do [ -e "$f" ] || continue; p=$(basename "$f"); if kill -0 "$p" 2>/dev/null; then LIVE=1; else rm -f "$f"; fi; done
+    [ $LIVE = 0 ] && break
+    flock -u 9; sleep 3
+  done
+fi
 START=$(date -u +%FT%TZ)
 COMMIT=$(git -C /home/ttuser/bringup-gemma4-12b-p150/tt-metal rev-parse --short HEAD 2>/dev/null)
 echo "== devjob start $START commit $COMMIT: $*" >> "$LOG"
