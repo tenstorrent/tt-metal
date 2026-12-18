@@ -136,6 +136,21 @@ KL 6.8e-4, top-1 match; 17.448 ms/step = 57.3 tok/s/user, 917 tok/s total. DRAM 
 | commit | pass | fail | note |
 |---|---|---|---|
 | (served_fused2, 13:50Z) | 11 | 11 | all failures: empty content (model always reasons) |
+| probe, reasoning_effort low injected (served_fused3, 15:02Z) | 14 | 8 | stop[seq0], non_uniform_seeding, 6 penalties: still empty content; being probed (stop string 'Stop' can match inside the reasoning; seeding has max_tokens 50 < the reasoning; penalties: finish_reason / reasoning length check pending) |
+
+## Served speed (15:01Z, job served_fused3; B=1 server, fused traced decode with the interim MQA mixer, device sampling)
+128 in / 128 out, 1 user, warm (5 repeats): TTFT 101.0 ms (max 105.0), 8.62 ms/token = 116.0 tok/s/user.
+- Floors: TTFT floor 52.8 ms (128-token prefill = one read of the weights a 128-token chunk touches, 49 ms, plus one
+  decode step 3.76 ms) -> share 0.52; decode floor 3.76 ms/step -> share 0.44.
+- Tier (tt-inference-server convention; A7B = 7e9 active parameters, 95e9 total): decode ceiling 1 / (7e9 x 2 B /
+  (4 x 560 GB/s)) = 160 tok/s, TTFT ceiling 95e9 x 2 B / 2240 GB/s = 84.8 ms. Measured 116.0 tok/s = 72.5% of the
+  ceiling (COMPLETE needs >= 50%), TTFT 101 ms = 1.19x its ceiling (COMPLETE needs <= 2x): **COMPLETE**.
+- Cold TTFT at 1 user: 8192 tokens 0.842 s, 32768 tokens 3.881 s; 2048 tokens 11.59 s (outlier: first request at
+  that shape after the server start; re-measure with a same-shape warm-up). Decode after them: 8.83 / 8.87 / 10.55
+  ms/token.
+- Host share of decode steps in the run: 0 (1245 steps); decode-trace re-captures 15 (594 ms in all).
+Served ms/token (8.62) vs the generator's traced step (7.42 ms at the same MQA path) + sampler step (1.65 ms):
+the sampler step is the next served item (sampling agent).
 
 ## Prefix caching, served (07:55Z, job prefix1; serving/prefix_check.py, interim decode vehicle)
 Second chat turn extending a 1178-token first turn: 1152 of 1212 prompt tokens served from the cache (GDP state
