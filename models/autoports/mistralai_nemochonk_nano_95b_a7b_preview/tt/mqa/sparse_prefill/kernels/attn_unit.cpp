@@ -128,8 +128,11 @@ void kernel_main() {
                     z[k] = 0;
                 }
             }
-            cb_reserve_back(cb_bm, 1);
-            volatile tt_l1_ptr uint16_t* b = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_bm));
+            if (kt % 2 == 0) {  // mask tiles in pairs (TRISC pops 2 per update: no index past the CB end)
+                cb_reserve_back(cb_bm, 2);
+            }
+            volatile tt_l1_ptr uint16_t* b =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_bm) + (kt % 2) * BF16_TILE);
             for (uint32_t c = 0; c < 32; ++c) {
                 const uint32_t qb = c < nr ? rw[2 * (r0 + c) + 1] : 0;
                 for (uint32_t q = 0; q < 16; ++q) {
@@ -138,7 +141,9 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(cb_kvrm, 16);
-            cb_push_back(cb_bm, 1);
+            if (kt % 2 == 1 || kt + 1 == nkt) {
+                cb_push_back(cb_bm, 2);
+            }
         }
     }
 
@@ -203,21 +208,23 @@ void kernel_main() {
             // tilize [32 rows x 512] per key tile i -> K tiles 16 i + 0..7, V tiles 16 i + 8..15
             reconfig_data_format_srca(cb_kvrm);
             pack_reconfig_data_format(cb_kv);
+            // (always 32 K|V tiles, 2 mask tiles, 4 S tiles, 2 P tiles per update, so that no LLK tile index runs
+            // past a CB end: they do not wrap)
             tilize_init(cb_kvrm, 16, cb_kv);
+            cb_reserve_back(cb_kv, 32);
             for (uint32_t i = 0; i < nc; ++i) {
                 cb_wait_front(cb_kvrm, 16);
-                cb_reserve_back(cb_kv, 16);
                 tilize_block(cb_kvrm, 16, cb_kv);
-                cb_push_back(cb_kv, 16);
                 cb_pop_front(cb_kvrm, 16);
             }
+            cb_push_back(cb_kv, 32);
             tilize_uninit(cb_kvrm, cb_kv);
-            cb_wait_front(cb_kv, 16 * nc);
-            cb_wait_front(cb_bm, nc);
+            cb_wait_front(cb_kv, 32);
+            cb_wait_front(cb_bm, 2);
             for (uint32_t rt = 0; rt < 8; ++rt) {
                 // S_i = Q_rt K_i^T + E_rt Bm_i as hi = tf32(S_i) (tile 2i) and lo = S_i - hi (tile 2i + 1)
                 pack_reconfig_data_format(cb_s);
-                cb_reserve_back(cb_s, 2 * nc);
+                cb_reserve_back(cb_s, 4);
                 for (uint32_t i = 0; i < nc; ++i) {
                     reconfig_data_format(cb_kv, cb_q);
                     matmul_init(cb_q, cb_kv, 1);
@@ -240,8 +247,8 @@ void kernel_main() {
                     pack_tile(0, cb_s, 2 * i + 1);
                     tile_regs_release();
                 }
-                cb_push_back(cb_s, 2 * nc);
-                cb_wait_front(cb_s, 2 * nc);
+                cb_push_back(cb_s, 4);
+                cb_wait_front(cb_s, 4);
                 // cm = rowmax(hi)
                 reconfig_data_format(cb_s, cb_const);
                 pack_reconfig_data_format(cb_cm);
@@ -303,7 +310,7 @@ void kernel_main() {
                 cb_wait_front(cb_mn, 1);
                 // P = exp((hi - m) + lo)
                 pack_reconfig_data_format(cb_p);
-                cb_reserve_back(cb_p, nc);
+                cb_reserve_back(cb_p, 2);
                 for (uint32_t i = 0; i < nc; ++i) {
                     tile_regs_acquire();
                     reconfig_data_format(cb_s, cb_mn);
@@ -321,10 +328,10 @@ void kernel_main() {
                     pack_tile(0, cb_p, i);
                     tile_regs_release();
                 }
-                cb_push_back(cb_p, nc);
-                cb_pop_front(cb_s, 2 * nc);
+                cb_push_back(cb_p, 2);
+                cb_pop_front(cb_s, 4);
                 cb_pop_front(cb_mn, 1);
-                cb_wait_front(cb_p, nc);
+                cb_wait_front(cb_p, 2);
                 // l = l * corr + P x ONES (ring: front = this row tile's old l)
                 reconfig_data_format(cb_const, cb_p);
                 pack_reconfig_data_format(cb_l);
@@ -377,10 +384,10 @@ void kernel_main() {
                     cb_pop_front(cb_o, 8);
                     cb_pop_front(cb_corr, 1);
                 }
-                cb_pop_front(cb_p, nc);
+                cb_pop_front(cb_p, 2);
             }
-            cb_pop_front(cb_kv, 16 * nc);
-            cb_pop_front(cb_bm, nc);
+            cb_pop_front(cb_kv, 32);
+            cb_pop_front(cb_bm, 2);
         }
         cb_pop_front(cb_q, 64);
         // outputs per row tile: O (8), m, l -> cb_out (BRISC)
