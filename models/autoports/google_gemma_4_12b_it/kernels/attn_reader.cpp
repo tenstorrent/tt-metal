@@ -48,9 +48,9 @@ void kernel_main() {
         get_compile_time_arg_val(CT_PSMIN),
 #ifdef ATTN_WEIGHTS
 #ifdef ATTN_STOP_ON
-        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(2 + N)));
+        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY + 2 + N)));
 #else
-        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(1)));
+        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY + 1)));
 #endif
 #else
         nullptr);
@@ -122,7 +122,7 @@ void kernel_main() {
     uint32_t nclaimed = 0;
     bool claims_done = false;
     const uint32_t ret = scr + 192;                              // fetch-add return word
-    const uint32_t cxy = get_common_arg_val<uint32_t>(0);        // core of the claim counter
+    const uint32_t cxy = get_common_arg_val<uint32_t>(N_XY);     // core of the claim counter
     const uint64_t claim_addr = get_noc_addr(xy_x(cxy), xy_y(cxy), get_semaphore(SEM_FREE));
     const uint32_t my_co = (uint32_t)(get_noc_addr(ret) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;  // this core
     // Late stop (common args: factor x256, then one eligibility flag per plan core; 0 = off). An eligible core (a
@@ -131,8 +131,8 @@ void kernel_main() {
     // last. Cores not eligible never stop, so every piece is still claimed. Who computes a piece never changes its
     // result (piece boundaries and stack rows depend on position only).
 #ifdef ATTN_STOP_ON
-    const uint32_t stop_f = get_common_arg_val<uint32_t>(1);
-    const bool stop_ok = stop_f != 0 && C < N && get_common_arg_val<uint32_t>(2 + C) != 0;
+    const uint32_t stop_f = get_common_arg_val<uint32_t>(N_XY + 1);
+    const bool stop_ok = stop_f != 0 && C < N && get_common_arg_val<uint32_t>(N_XY + 2 + C) != 0;
 #else
     constexpr uint32_t stop_f = 0;
     constexpr bool stop_ok = false;

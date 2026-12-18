@@ -620,7 +620,7 @@ class AttnStage:
                 compile_time_args=ct,
                 defines=defines,
             )
-            rd_common = [self.claim_xy()] + (stop if stop_on else []) + (weights if w_on else [])
+            rd_common = list(self.xy) + [self.claim_xy()] + (stop if stop_on else []) + (weights if w_on else [])
             wr_common = list(self.xy) + (weights if w_on else [])
             kernels += [
                 ttnn.KernelDescriptor(

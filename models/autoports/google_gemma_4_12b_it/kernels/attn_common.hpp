@@ -79,8 +79,9 @@ constexpr uint32_t RA_CNT = 53;  // reducers: per-user piece arrival counters (1
 constexpr uint32_t RA_COUNT = 54;
 // Common runtime args, per kernel (each kernel's copy sits in the kernel config ring, so each gets only what it reads):
 //   writer: [0, N_XY) xy of the chunk cores, then with ATTN_WEIGHTS N + 1 cumulative plan-core weights (sum 65536);
-//   reader: [0] xy of the core holding the DYN claim counter (SEM_FREE); with ATTN_STOP_ON [1] the late-stop factor
-//           x256 and [2, 2 + N) per plan core 1 if it may stop; then with ATTN_WEIGHTS the N + 1 weights;
+//   reader: [0, N_XY) xy of the chunk cores (K/V holder lookup), [N_XY] xy of the core holding the DYN claim counter
+//           (SEM_FREE); with ATTN_STOP_ON [N_XY + 1] the late-stop factor x256 and [N_XY + 2, N_XY + 2 + N) per plan
+//           core 1 if it may stop; then with ATTN_WEIGHTS the N + 1 weights;
 //   compute: none.
 constexpr uint32_t N_XY = 90;
 
