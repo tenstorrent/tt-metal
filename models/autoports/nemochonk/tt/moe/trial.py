@@ -28,6 +28,7 @@ def main():
     p.add_argument("--accum-update", action=argparse.BooleanOptionalAction, default=Wide.accum_update)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=Model.wide_fp32)
     p.add_argument("--reuse", type=int, default=MoE.reuse)
+    p.add_argument("--evict", action=argparse.BooleanOptionalAction, default=MoE.evict)
     p.add_argument("--cache-level", type=int, choices=range(5), default=MoE.cache_level)
     p.add_argument("--pipeline", action=argparse.BooleanOptionalAction, default=MoE.pipeline)
     p.add_argument("--overlap-gdp", action=argparse.BooleanOptionalAction, default=Model.overlap_gdp)
@@ -116,6 +117,7 @@ def main():
     Model.overlap_gdp = a.overlap_gdp
     MoE.tagged_reads = a.tagged_reads
     MoE.bank_mode = a.bank_mode
+    MoE.evict = a.evict
     MoE.cache_level = a.cache_level
     MoE.single_readers = a.single_readers
     MoE.reader_mode = a.reader_mode

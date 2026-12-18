@@ -6,7 +6,15 @@
 template <uint32_t kt, uint32_t n>
 void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, Timeline<28, role>& tape) {
     constexpr uint32_t span = 10 * batch, ahead = NEMO_CREDITS;
+#ifdef NEMO_FARTHEST
+    // Every slot can cache a stripe. A last use returns its slot
+    // only after the corresponding UNPACK credit has retired.
+    constexpr uint32_t slots = NEMO_CACHE_DEPTH;
+    static_assert(span + ahead < 256 && slots > ahead);
+    uint32_t future[slots];
+#else
     constexpr uint32_t slots = NEMO_CACHE_DEPTH - ahead;
+#endif
     static_assert(slots > 0 && slots < 256);
     constexpr uint32_t bytes = kt * 1088;
     // Modes 0/1 use dynamic VCs. Higher pairs set the relative W2 VC.
@@ -71,6 +79,39 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                 free_slots[available++] = pending[credit];
                 pending[credit] = 0;
             }
+#ifdef NEMO_FARTHEST
+            const uint32_t tag = dir[id] & 255;
+            uint32_t index;
+            if (tag) {
+                index = tag - 1;
+            } else if (available) {
+                index = free_slots[--available] - 1;
+            } else {
+                // At most ahead-1 slots remain in the unpack queue.
+                // With no free slots, all others have a future use.
+                // Last read and next use are packed above the 9-bit ID.
+                uint32_t best = 0;
+                index = 0;
+                for (uint32_t j = 0; j < slots; ++j) {
+                    const uint32_t word = future[j];
+                    if (word > best && ((word >> 9) & 255) <= i) {
+                        best = word;
+                        index = j;
+                    }
+                }
+                dir[best & 511] = 0;
+            }
+            const uint32_t next = i + gap[i];
+            if (next < span) {
+                future[index] = (next << 17) | ((i + ahead) << 9) | id;
+                dir[id] = index + 1;
+            } else {
+                future[index] = 0;
+                dir[id] = 0;
+                pending[credit] = index + 1;
+            }
+            if (!tag) {
+#else
             const bool keep = gap[i] <= NEMO_REUSE;
             const uint32_t tag = dir[id] & 255;
             uint32_t index;
@@ -88,6 +129,7 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                 } else {
                     index = slots + credit;
                 }
+#endif
                 uint64_t src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
                 src += (n * (id % 64) + r) * bytes;
 #ifdef NEMO_HOT_STRIPE_PROBE

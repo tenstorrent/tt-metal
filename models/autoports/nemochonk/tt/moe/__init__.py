@@ -283,6 +283,7 @@ class MoE:
     striped = True
     reuse = None
     cache_level = 2
+    evict = False
     credits = (3, 3)
 
     def reuse_window(self, batch):

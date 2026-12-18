@@ -146,6 +146,11 @@ class Group:
                     if name == "weight" and reuse and role != SHARED
                     else []
                 )
+                + (
+                    [("NEMO_FARTHEST", "1")]
+                    if name == "weight" and reuse and role != SHARED and layer.evict and rows == 16
+                    else []
+                )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])

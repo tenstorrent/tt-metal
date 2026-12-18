@@ -105,6 +105,7 @@ def main():
     p.add_argument(
         "--credits", nargs="+", default=[",".join(map(str, MoE.credits))], help="W1,W2 in-flight cache entries"
     )
+    p.add_argument("--evict", nargs="+", type=int, choices=(0, 1), default=[int(MoE.evict)])
     p.add_argument("--cache-level", nargs="+", type=int, choices=range(5), default=[MoE.cache_level])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[MoE.reader_mode])
@@ -152,6 +153,7 @@ def main():
                         tagged,
                         mode,
                         readers,
+                        evict,
                         level,
                         credits,
                         routing,
@@ -166,6 +168,7 @@ def main():
                         a.tagged_reads,
                         a.bank_mode,
                         a.reader_mode,
+                        a.evict,
                         a.cache_level,
                         a.credits,
                         a.routing,
@@ -173,6 +176,8 @@ def main():
                         MoE.batch_routing = routing
                         print("routing", routing, flush=True)
                         MoE.reader_mode = readers
+                        MoE.evict = bool(evict)
+                        print("evict", evict, flush=True)
                         MoE.cache_level = level
                         c1, c2 = map(int, credits.split(","))
                         MoE.credits = (c1, c2)
