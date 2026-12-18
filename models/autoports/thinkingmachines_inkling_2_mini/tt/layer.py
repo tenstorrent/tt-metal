@@ -41,7 +41,7 @@ def workers(count):
     return coords, ttnn.CoreRangeSet(ranges)
 
 
-def projection_probe(inputs, weight, out):
+def projection_probe(inputs, weight, out, *, half=False):
     coords, cores = workers(70)
     compute = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -62,7 +62,7 @@ def projection_probe(inputs, weight, out):
                 ttnn.WriterConfigDescriptor(),
                 [(c, [inputs.buffer_address(), out.buffer_address(), i]) for i, c in enumerate(coords)],
             ),
-            kernel("compute.cpp", cores, [], compute),
+            kernel("../../tests/half_projection.cpp" if half else "compute.cpp", cores, [], compute),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
