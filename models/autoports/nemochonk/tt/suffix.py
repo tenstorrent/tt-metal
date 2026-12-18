@@ -11,7 +11,6 @@ import torch
 from ..floors import BANDWIDTH, DSA, decode, expert_tile_size, prefill
 from ..reference.value_columns import reduced_columns
 from ..serving.routes import selected_ids
-from .prefix.state import StateStore
 
 
 def floors(model, start, routes):
@@ -73,7 +72,11 @@ def run(model, table, data, start, sizes, repeats):
     p = g.model.prompt
     assert start >= 2048
     assert max(sizes) <= min(max(p.sizes), len(data) - start, g.max_seq_len - start)
-    store = StateStore(rt.mesh, model.cache, 1)
+    # Storage and its generic-op cache entry must already exist when
+    # the prompt traces are captured. Save the current prefix anew even
+    # when a previous length has used the same slot.
+    store = p.suffix_store
+    store.copy(0, 0, save=True)
     mapped = g._table(table, 1, 1)
     rt.sync()
 

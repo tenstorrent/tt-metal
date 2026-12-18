@@ -57,23 +57,49 @@ def compare(rt, trace, build, read, repeats, index):
     return results
 
 
+def bind_schedule(prompt, p, layer, index, settings):
+    x = p.residuals
+    with ExitStack() as stack:
+        for key, value in settings.items():
+            stack.enter_context(patch.object(prompt, key, value))
+        op, _ = prompt(layer, p.exchange, x[(index - 1) % 3], x[index % 3], x[(index + 1) % 3], 4096).bind()
+        return op
+
+
+def prepare_experts(p, model):
+    from .moe.prompt.front import Prompt
+
+    if p.sizes[-1] != 4096:
+        raise ValueError("Comparisons require T4096")
+    # Populate every additional program cache entry before the first
+    # trace. Use ordinary one-token warmup data and valid layer inputs.
+    p.expert_trials = {}
+    p.inputs([1], 0, 0)
+    for index, (kind, op) in enumerate(zip("I" + model.pattern, p.bindings[4096].programs, strict=True), -1):
+        op()
+        if kind != "E":
+            continue
+        layer = model.layers[index]
+        if not layer.dual:
+            raise ValueError("Comparisons require split weights")
+        trials = p.expert_trials[index] = {}
+        for settings in schedules().values():
+            trial = bind_schedule(Prompt, p, layer, index, settings)
+            trial()
+            trials[tuple(settings.items())] = trial
+        op()
+    p.rt.sync()
+    assert len(p.expert_trials) == 28
+
+
 def check(p, model, index, trace, repeats):
     import ttnn
 
-    from .moe.prompt.front import Prompt
-
-    layer = model.layers[index]
-    if not layer.dual or p.sizes[-1] != 4096:
-        raise ValueError("Comparisons require split weights and T4096")
-    x = p.residuals
-    dst = x[(index + 1) % 3]
+    assert model.pattern[index] == "E"
+    dst = p.residuals[(index + 1) % 3]
 
     def build(settings):
-        with ExitStack() as stack:
-            for key, value in settings.items():
-                stack.enter_context(patch.object(Prompt, key, value))
-            op, _ = Prompt(layer, p.exchange, x[(index - 1) % 3], x[index % 3], dst, 4096).bind()
-            return op
+        return p.expert_trials[index][tuple(settings.items())]
 
     def read():
         return [ttnn.to_torch(t).contiguous().clone() for t in ttnn.get_device_tensors(dst)]

@@ -27,7 +27,7 @@ def load(directory, key):
     return torch.load(directory / (key + ".pt"), map_location="cpu", mmap=True, weights_only=True)
 
 
-def initialize(mesh, capacity, context, cache_dir, pool=None):
+def initialize(mesh, capacity, context, cache_dir, pool=None, *, before_capture=None):
     os.environ["NEMO_MODEL_PATH"] = str(snapshot_path())
     if cache_dir is not None:
         os.environ["NEMO_CACHE_DIR"] = str(cache_dir)
@@ -38,6 +38,8 @@ def initialize(mesh, capacity, context, cache_dir, pool=None):
     assert pool >= blocks and pool >= capacity
     cache = model.allocate_kv_cache((1 + pool, 1, 32, 256), torch.bfloat16, 8)
     model.warmup_model_prefill(cache, model.model_capabilities["device_prefill_min_p"], False)
+    if before_capture is not None:
+        before_capture(model)
     for capture in (False, True):
         print("decode warmup", model.buckets, "capture", capture, flush=True)
         model.warmup_model_decode(cache, capacity, blocks, True, capture)

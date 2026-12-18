@@ -7,7 +7,7 @@ from io import StringIO
 
 import torch
 
-from .compare_prompt import compare, schedules
+from .compare_prompt import bind_schedule, compare, schedules
 
 
 class Runtime:
@@ -70,3 +70,24 @@ class ComparePrompt(unittest.TestCase):
     def test_rank(self):
         with self.assertRaisesRegex(ValueError, "4 ranks"):
             self.trial(27, lambda data: data.pop() if len(data) == 4 else None)
+
+    def test_binding(self):
+        from types import SimpleNamespace
+
+        class Prompt:
+            slot_reuse = 0
+            shared_ahead = 0
+
+            def __init__(self, *args):
+                self.args = args
+
+            def bind(self):
+                return (self.slot_reuse, self.shared_ahead, self.args), {}
+
+        p = SimpleNamespace(residuals=["x", "y", "z"], exchange=4)
+        out = bind_schedule(Prompt, p, 5, 5, schedules()["reuse"])
+        self.assertEqual(out, (256, 1, (5, 4, "y", "z", "x", 4096)))
+        self.assertEqual((Prompt.slot_reuse, Prompt.shared_ahead), (0, 0))
+        with self.assertRaises(AttributeError):
+            bind_schedule(Prompt, p, 5, 5, dict(slot_reuse=256, invalid_mode=1))
+        self.assertEqual(Prompt.slot_reuse, 0)

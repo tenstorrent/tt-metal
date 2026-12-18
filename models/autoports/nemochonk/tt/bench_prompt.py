@@ -338,7 +338,27 @@ def main():
         worker_l1_size=worker_l1_size(a.ring_kib),
     )
     try:
-        model = initialize(mesh, a.capacity, a.context, a.cache, pool=pool)
+
+        def prepare(adapter):
+            model = adapter.generator.model
+            if a.suffix:
+                from .prefix.state import StateStore
+
+                model.prompt.suffix_store = StateStore(mesh, adapter.cache, 1)
+            if a.compare_experts:
+                from .compare_prompt import prepare_experts
+
+                prepare_experts(model.prompt, model)
+            adapter.generator.runtime.sync()
+
+        model = initialize(
+            mesh,
+            a.capacity,
+            a.context,
+            a.cache,
+            pool=pool,
+            before_capture=prepare if a.suffix or a.compare_experts else None,
+        )
         try:
             run(model, a, tokens)
         finally:
