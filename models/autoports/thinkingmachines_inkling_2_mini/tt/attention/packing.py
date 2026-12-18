@@ -70,3 +70,16 @@ def history(golden, rank, positions, pages, n_pages):
             for pair, kind in ((0, "k"), (2, "v")):
                 raw[p, pair : pair + 2, (j % 128) % 3] = golden[kind + "_raw"][j].chunk(4)[rank].reshape(2, 128)
     return raw.view(-1, 128).bfloat16()
+
+
+def paged_kv(golden, rank, positions, pages, n_pages):
+    kv = torch.zeros(n_pages, 4, 128, 128, dtype=torch.bfloat16)
+    for i, pos in enumerate(positions):
+        for start in range(0, pos, 128):
+            physical = int(pages[i, start // 128])
+            end = min(pos, start + 128)
+            for group, name in ((0, "k"), (2, "v")):
+                kv[physical, group : group + 2, : end - start] = golden[name][
+                    start:end, rank * 2 : rank * 2 + 2
+                ].transpose(0, 1)
+    return kv.flatten(0, 1)

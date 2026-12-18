@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-#include "prologue_dm.hpp"
+#include "sdpa_dm.hpp"
 
 void kernel_main() {
     constexpr auto a = TensorAccessorArgs<0>();
@@ -11,7 +11,9 @@ void kernel_main() {
     const auto output = TensorAccessor(c, get_arg_val<uint32_t>(5));
     unsigned worker = get_arg_val<uint32_t>(0);
     unsigned batch = get_arg_val<uint32_t>(1);
-    ink::attn::Grid grid{worker, 6, 0};
+    constexpr auto d = TensorAccessorArgs<c.next_compile_time_args_offset()>();
+    const auto gated = TensorAccessor(d, get_arg_val<uint32_t>(6));
+    ink::attn::Grid grid{worker, 7, 0};
     ink::attn::prologue_write(grid, batch, raw, kv);
     if (worker < 22) {
         auto addr = DataflowBuffer(ink::attn::result_cb).get_read_ptr();
@@ -20,5 +22,16 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+#ifdef INKLING_SDPA
+    ink::attn::sdpa_write(grid);
+    DataflowBuffer cb(3);
+    cb.wait_front(24);
+    for (unsigned i = 0; i < 24; ++i) {
+        noc_async_write(cb.get_read_ptr() + i * 2048, gated.get_noc_addr(worker * 24 + i), 2048);
+    }
+    noc_async_write_barrier();
+    cb.pop_front(24);
+#else
     ink::attn::release_prologue(worker);
+#endif
 }

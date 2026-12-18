@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-#include "prologue_dm.hpp"
+#include "sdpa_dm.hpp"
 
 void kernel_main() {
     constexpr auto a = TensorAccessorArgs<0>();
@@ -21,6 +21,13 @@ void kernel_main() {
         noc_async_read_barrier();
         cb.push_back(1);
     }
-    ink::attn::Grid grid{worker, 8, 0};
+    constexpr auto f = TensorAccessorArgs<e.next_compile_time_args_offset()>();
+    constexpr auto g = TensorAccessorArgs<f.next_compile_time_args_offset()>();
+    const auto kv = TensorAccessor(f, get_arg_val<uint32_t>(8));
+    const auto profiles = TensorAccessor(g, get_arg_val<uint32_t>(9));
+    ink::attn::Grid grid{worker, 10, 0};
     ink::attn::prologue_read(grid, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), coeff, raw, pos, pages);
+#ifdef INKLING_SDPA
+    ink::attn::sdpa_read(grid, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), pos, pages, kv, profiles);
+#endif
 }

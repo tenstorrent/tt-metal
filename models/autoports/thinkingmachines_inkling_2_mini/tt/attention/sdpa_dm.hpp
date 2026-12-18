@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "prologue_dm.hpp"
+#include "sdpa.hpp"
+
+namespace ink::attn {
+inline void read_query(const Grid& grid, unsigned user, unsigned group) {
+    DataflowBuffer query(18);
+    query.reserve_back(5);
+    unsigned base = query.get_write_ptr();
+    unsigned row = DataflowBuffer(result_cb).get_read_ptr() + user * 256;
+    for (unsigned h = 0; h < 3; ++h) {
+        unsigned head = group * 3 + h;
+        for (unsigned j = 0; j < 8; ++j) {
+            noc_async_read(grid.remote(head, row + j * 32), base + (j / 2) * 2048 + tile_offset(h, j % 2) * 2, 32);
+        }
+        // Relative state has only 16 columns. The second half of the tile must be zero.
+        unsigned r = base + 4 * 2048;
+        noc_async_read(grid.remote(head + 6, row), r + tile_offset(h, 0) * 2, 32);
+        auto t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(r + tile_offset(h, 1) * 2);
+        for (unsigned j = 0; j < 8; ++j) {
+            t[j] = 0;
+        }
+    }
+    noc_async_read_barrier();
+    query.push_back(5);
+}
+
+inline void read_combination(const Grid& grid, unsigned batch) {
+    unsigned h = grid.worker - 64;
+    DataflowBuffer cb(30);
+    cb.reserve_back(7);
+    auto a = reinterpret_cast<volatile tt_l1_ptr Combination*>(cb.get_write_ptr());
+    const unsigned parts = DataflowBuffer(28).get_read_ptr();
+    const unsigned gate = DataflowBuffer(result_cb).get_read_ptr();
+    const unsigned sink = DataflowBuffer(16).get_read_ptr();
+    for (unsigned u = 0; u < batch; ++u) {
+        noc_async_read(grid.remote(16 + h, gate + u * 256), reinterpret_cast<uint32_t>(&a->gates[u][0]), 256);
+        noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
+    }
+    noc_async_read_barrier();
+    grid.await(3);
+    for (unsigned s = 0; s < 32; ++s) {
+        auto from = grid.remote((h / 3) * 32 + s, parts + (h % 3) * sizeof(Partial));
+        noc_async_read(from, reinterpret_cast<uint32_t>(&a->parts[s]), sizeof(Partial));
+    }
+    noc_async_read_barrier();
+    cb.push_back(7);
+}
+
+template <typename Index, typename Pages, typename KV, typename Profile>
+inline void sdpa_read(
+    const Grid& grid,
+    unsigned batch,
+    bool full,
+    const Index& positions,
+    const Pages& pages,
+    const KV& kv,
+    const Profile& profiles) {
+    unsigned worker = grid.worker;
+    grid.await(2);
+    if (worker >= 64) {
+        if (worker < 70) {
+            read_combination(grid, batch);
+        }
+        return;
+    }
+    unsigned user = (worker % 32) / (32 / batch);
+    unsigned group = worker / 32;
+    DataflowBuffer meta(20);
+    meta.reserve_back(9);
+    auto address = meta.get_write_ptr();
+    noc_async_read(positions.get_noc_addr(0), address, batch > 8 ? 64 : 32);
+    noc_async_read_barrier();
+    unsigned pos = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address)[user];
+    Schedule plan(pos, worker, batch, full);
+    if (plan.count) {
+        // Fetch only page IDs in the range touched by this worker, padded to whole 32-byte vectors.
+        const unsigned start = plan.first / 128 / 8 * 8;
+        const unsigned end = (pos / 128 / 8 + 1) * 8;
+        noc_async_read(pages.get_noc_addr(user, start * 4), address + 64 + start * 4, (end - start) * 4);
+        noc_async_read_barrier();
+    }
+    meta.push_back(9);
+    if (!plan.count) {
+        return;
+    }
+    read_query(grid, user, group);
+    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
+    DataflowBuffer keys(21), values(22), rel(23);
+    for (unsigned i = 0; i < plan.count; ++i) {
+        unsigned absolute_page = plan.page(i);
+        unsigned p = ids[absolute_page];
+        keys.reserve_back(16);
+        unsigned k = keys.get_write_ptr();
+        for (unsigned j = 0; j < 16; ++j) {
+            noc_async_read(kv.get_noc_addr(kv_tile(p, group, 0) + j), k + (j % 4 * 4 + j / 4) * 2048, 2048);
+        }
+        if (plan.relative(i)) {
+            rel.reserve_back(4);
+            for (unsigned j = 0; j < 4; ++j) {
+                int delta = static_cast<int>(pos - absolute_page * 128) - static_cast<int>(32 * j);
+                unsigned profile = (delta < 0 || delta > 1054) ? 1055 : delta;
+                noc_async_read(profiles.get_noc_addr(profile), rel.get_write_ptr() + j * 2048, 2048);
+            }
+        }
+        noc_async_read_barrier();
+        keys.push_back(16);
+        if (plan.relative(i)) {
+            rel.push_back(4);
+        }
+        values.reserve_back(16);
+        unsigned v = values.get_write_ptr();
+        for (unsigned j = 0; j < 16; ++j) {
+            noc_async_read(kv.get_noc_addr(kv_tile(p, group + 2, 0) + j), v + j * 2048, 2048);
+        }
+        noc_async_read_barrier();
+        values.push_back(16);
+    }
+}
+
+inline void sdpa_write(const Grid& grid) {
+    unsigned worker = grid.worker;
+    if (worker < 64) {
+        DataflowBuffer(28).wait_front(1);
+    }
+    grid.barrier(3);
+    if (worker >= 64 && worker < 70) {
+        DataflowBuffer(31).wait_front(4);
+    }
+    grid.barrier(4);
+    DataflowBuffer cb(3);
+    cb.reserve_back(24);
+    for (unsigned h = 0; h < 6; ++h) {
+        auto from = grid.remote(64 + h, DataflowBuffer(31).get_read_ptr());
+        noc_async_read(from, cb.get_write_ptr() + h * 8192, 8192);
+    }
+    noc_async_read_barrier();
+    cb.push_back(24);
+    grid.barrier(5);
+    if (worker < 64) {
+        DataflowBuffer(28).pop_front(1);
+    } else if (worker < 70) {
+        DataflowBuffer(31).pop_front(4);
+    }
+    release_prologue(worker);
+}
+}  // namespace ink::attn

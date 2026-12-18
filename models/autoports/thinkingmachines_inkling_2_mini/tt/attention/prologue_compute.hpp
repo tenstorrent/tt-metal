@@ -19,7 +19,7 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
     const unsigned width = relative ? 16 : 128;
     const unsigned pos = a.positions[i];
     result.positions[i] = pos;
-    result.pages[i] = (worker >= 12 && worker < 16 && pos != UINT32_MAX) ? a.pages[i][8 + (pos >> 7 & 7)] : 0;
+    result.pages[i] = (worker >= 12 && worker < 16 && pos != UINT32_MAX) ? a.pages[i][(pos / 128) % 16] : 0;
     if (worker >= 16) {
         for (unsigned j = 0; j < width; j += lanes) {
             bf16_store(result.y[i] + j, gate(read(a.x[i] + j)));

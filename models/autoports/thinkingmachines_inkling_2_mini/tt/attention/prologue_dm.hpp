@@ -89,10 +89,13 @@ inline void prologue_read(
             if (pos == UINT32_MAX) {
                 continue;
             }
+            // DRAM reads require the same byte offset modulo 64 in DRAM and in L1.
             unsigned group = (pos / 128) & ~7u;
-            noc_async_read(pages.get_noc_addr(i, group * 4), reinterpret_cast<uint32_t>(&a->pages[i][8]), 32);
+            unsigned base = group % 16;
+            noc_async_read(pages.get_noc_addr(i, group * 4), reinterpret_cast<uint32_t>(&a->pages[i][base]), 32);
             if (group > 0 && (pos / 128) % 8 == 0 && pos % 128 < 3) {
-                noc_async_read(pages.get_noc_addr(i, group * 4 - 32), reinterpret_cast<uint32_t>(&a->pages[i][0]), 32);
+                noc_async_read(
+                    pages.get_noc_addr(i, group * 4 - 32), reinterpret_cast<uint32_t>(&a->pages[i][8 - base]), 32);
             }
         }
         noc_async_read_barrier();
@@ -105,7 +108,7 @@ inline void prologue_read(
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst)[j] = 0;
                     }
                 } else {
-                    unsigned page = a->pages[i][8 + (pos / 128) % 8 - (pos % 128 < lag)];
+                    unsigned page = a->pages[i][((pos - lag) / 128) % 16];
                     noc_async_read(raw.get_noc_addr(state_row(page, role, pos - lag)), dst, 256);
                 }
             }

@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "prologue_compute.hpp"
+#include "sdpa.hpp"
+
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+namespace ink::attn {
+
+inline void clear_partial(PartialSet& state) {
+    for (auto& row : state.h) {
+        save(row.maximum, splat(-1.e30f));
+        save(row.denominator, splat(0));
+        for (unsigned c = 0; c < 128; c += lanes) {
+            save(row.y + c, splat(0));
+        }
+    }
+}
+
+inline Vec maximum(Vec x, Vec y) { return __riscv_vfmax_vv_f32m4(x, y, lanes); }
+
+inline Vec row_max(Vec x) {
+    auto init = __riscv_vlmul_trunc_v_f32m4_f32m1(x);
+    return broadcast(__riscv_vfredmax_vs_f32m4_f32m1(x, init, lanes));
+}
+
+inline unsigned offset(unsigned h, unsigned j) { return (j / 32) * 1024 + tile_offset(h, (j / 16) % 2); }
+
+// One group of three query heads. Four QK tiles followed by four bias tiles
+// if the page overlaps the learned relative extent.
+inline void probabilities(
+    PartialSet& state, float* logits, uint16_t* prob, unsigned begin, unsigned end, bool relative) {
+    for (unsigned h = 0; h < 3; ++h) {
+        Partial& row = state.h[h];
+        auto max_score = read(row.maximum);
+#pragma GCC unroll 1
+        for (unsigned j = 0; j < 128; j += lanes) {
+            unsigned idx = offset(h, j);
+            auto score = mul(read(logits + idx), splat(0.08838834764831845f));
+            if (relative) {
+                score = add(score, read(logits + 4096 + idx));
+            }
+            if (j < begin || j + lanes > end) {
+                auto keys = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(lanes), j, lanes);
+                auto inside = __riscv_vmsltu_vx_u32m4_b8(__riscv_vsub_vx_u32m4(keys, begin, lanes), end - begin, lanes);
+                score = __riscv_vmerge_vvm_f32m4(splat(-1.e30f), score, inside, lanes);
+            }
+            save(logits + idx, score);
+            max_score = maximum(max_score, score);
+        }
+        auto m = row_max(max_score);
+        save(state.rescale[h], exp_negative(sub(read(row.maximum), m)));
+        save(row.maximum, m);
+        Vec den = splat(0);
+#pragma GCC unroll 1
+        for (unsigned j = 0; j < 128; j += lanes) {
+            unsigned idx = offset(h, j);
+            auto p = exp_negative(sub(read(logits + idx), m));
+            bf16_store(prob + idx, p);
+            den = add(den, p);
+        }
+        save(row.denominator, madd(read(row.denominator), read(state.rescale[h]), sum(den)));
+    }
+}
+
+inline void accumulate(PartialSet& state, const float* current) {
+    for (unsigned h = 0; h < 3; ++h) {
+        auto factor = read(state.rescale[h]);
+        for (unsigned j = 0; j < 128; j += lanes) {
+            auto y = state.h[h].y + j;
+            save(y, madd(read(y), factor, read(current + offset(h, j))));
+        }
+    }
+}
+
+inline void combine(Combination& input, uint16_t* out, unsigned head, unsigned batch) {
+    unsigned splits = 32 / batch;
+    for (unsigned u = 0; u < batch; ++u) {
+        Partial* rows = input.parts + u * splits;
+        auto sink = lane(read(input.sinks[u]), head);
+        auto m = sink;
+        for (unsigned i = 0; i < splits; ++i) {
+            m = maximum(m, read(rows[i].maximum));
+        }
+        // The sink has unit mass before exponentiation and a zero value. Count it once.
+        auto denominator = exp_negative(sub(sink, m));
+        for (unsigned i = 0; i < splits; ++i) {
+            auto factor = exp_negative(sub(read(rows[i].maximum), m));
+            denominator = madd(read(rows[i].denominator), factor, denominator);
+            save(rows[i].maximum, factor);
+        }
+        auto inv = reciprocal(denominator);
+#pragma GCC unroll 1
+        for (unsigned j = 0; j < 128; j += lanes) {
+            Vec acc = splat(0);
+            for (unsigned i = 0; i < splits; ++i) {
+                acc = madd(read(rows[i].y + j), read(rows[i].maximum), acc);
+            }
+            bf16_store(out + offset(u, j), mul(mul(acc, inv), bf16_load(input.gates[u] + j)));
+        }
+    }
+    // Zero unused rows before they enter the output GEMM.
+    for (unsigned u = batch; u < 32; ++u) {
+        for (unsigned j = 0; j < 128; j += lanes) {
+            __riscv_vse16_v_u16m2(out + offset(u, j), __riscv_vmv_v_x_u16m2(0, lanes), lanes);
+        }
+    }
+}
+}  // namespace ink::attn
+#endif
