@@ -51,7 +51,7 @@ CASES = [
         },
         "outs": [],
         "notes": "test-side direct op | shrink: shrunk",
-        "id": "00_1x1x32x64_bf16_i-dram_aa1f8d",
+        "id": "00_1x1x32x64_bf16_i-dram_926ba6",
         "kernel_key": ["TopKHSplitProgramFactory", "GENERATE_INDICES=0", "", "BFLOAT16", True, False],
         "covers": {
             "models": ["tt-transformers-common"],
@@ -91,7 +91,7 @@ CASES = [
         },
         "outs": [],
         "notes": "test-side direct op | shrink: shrunk",
-        "id": "01_1x1x32x96_bf16_i-dram_da759b",
+        "id": "01_1x1x32x96_bf16_i-dram_5b65d6",
         "kernel_key": ["TopKHSplitProgramFactory", "GENERATE_INDICES=0", "pad", "BFLOAT16", True, False],
         "covers": {
             "models": ["tt-transformers-common"],
@@ -120,7 +120,7 @@ CASES = [
         "kwargs": {"k": {"k": "lit", "v": 8}, "dim": {"k": "lit", "v": -1}},
         "outs": [],
         "notes": " | shrink: shrunk",
-        "id": "02_1x1x1x64_bf16_i-dram_bf6041",
+        "id": "02_1x1x1x64_bf16_i-dram_11a246",
         "kernel_key": ["TopKHSplitProgramFactory", "GENERATE_INDICES=1", "", "BFLOAT16", True, False],
         "covers": {
             "models": [
@@ -173,7 +173,7 @@ CASES = [
             "galaxy_defaults; compiled+captured at warmup, replayed per prefill chunk | shrin"
             "k: shrunk"
         ),
-        "id": "03_1x1x32x64_f32_i-dram_239699",
+        "id": "03_1x1x32x64_f32_i-dram_cfab73",
         "kernel_key": ["TopKHSplitProgramFactory", "GENERATE_INDICES=1", "", "FLOAT32", True, False],
         "covers": {
             "models": ["glm53-flash"],
@@ -199,7 +199,7 @@ CASES = [
         "kwargs": {"k": {"k": "lit", "v": 4}, "dim": {"k": "lit", "v": -1}, "sorted": {"k": "lit", "v": True}},
         "outs": [],
         "notes": " | shrink: shrunk",
-        "id": "04_32x32_bf16_i-dram_9b9812",
+        "id": "04_32x32_bf16_i-dram_6d03a6",
         "kernel_key": ["TopKHSplitProgramFactory", "GENERATE_INDICES=1", "pad", "BFLOAT16", True, False],
         "covers": {
             "models": ["gpt-oss-120b", "tt-transformers-common"],
@@ -239,7 +239,7 @@ CASES = [
             "ls (axis 1); decode B=4 users per mesh row (padded to 32-row tile); fp32 stable "
             "topk | shrink: shrunk"
         ),
-        "id": "05_1x1x32x96_f32_i-dram_ab4cbc",
+        "id": "05_1x1x32x96_f32_i-dram_0382ac",
         "kernel_key": ["TopKHSplitProgramFactory", "GENERATE_INDICES=1", "pad", "FLOAT32", True, False],
         "covers": {"models": ["glm53-flash"], "merged_calls": 1, "sources": ["models/demos/glm53_flash/tt/moe.py:682"]},
     },
