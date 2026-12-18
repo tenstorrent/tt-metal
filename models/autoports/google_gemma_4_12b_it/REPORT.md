@@ -1,4 +1,4 @@
-Status: current item: precision (device-only KL spikes: debugging agent; all-bf16 device bounds measured) + checkpoint evals done | started: 2026-12-18T12:00 | next: long evals gpqa198 then tau2 on a frozen snapshot | decode DRAM util b1 32K: 0.872 (29.0 ms at 4K; same code measured 0.910 at 10:28, see attempt 29)
+Status: current item: long eval tau2 (airline 50 + retail 114 + telecom 114, concurrency 16, snapshot 3aba253de15) | started: 2026-12-18T17:35 | next: final decode sweep + M-engine TH16 probe + config-ring enlargement, then served bench / API tests on the final commit | decode DRAM util b1 32K: 0.909 (29.05 ms; b1 4K 27.83 ms, 0.916)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
