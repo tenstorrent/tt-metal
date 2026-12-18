@@ -11,7 +11,14 @@ template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
 inline void matmul_four(unsigned start = 0) {
     DataflowBuffer b(B), out(Out);
     matmul_block_init(A, B, Transpose, 4, 1, K);
-    reconfig_data_format(B, A);
+#ifdef INKLING_FP16_KV
+    if constexpr (K == 4) {
+        half_inputs();
+    } else
+#endif
+    {
+        reconfig_data_format(B, A);
+    }
     pack_reconfig_data_format(Out);
     b.wait_front(K * 4);
     out.reserve_back(4);

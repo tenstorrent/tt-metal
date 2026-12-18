@@ -36,7 +36,7 @@ inline void probabilities(
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(h, j);
-            auto score = mul(read(logits + idx), splat(0.08838834764831845f));
+            auto score = mul(read(logits + idx), splat(qk_scale));
             if (relative) {
                 score = add(score, read(logits + 4096 + idx));
             }
@@ -56,7 +56,7 @@ inline void probabilities(
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(h, j);
             auto p = attention_exp(sub(read(logits + idx), m));
-            bf16_store(prob + idx, p);
+            store_probability(prob + idx, p);
             den = add(den, p);
         }
         save(row.denominator, madd(read(row.denominator), read(state.rescale[h]), sum(den)));
@@ -142,7 +142,7 @@ inline void combine(
             save(rows[i].maximum, factor);
         }
 #endif
-        auto inv = reciprocal(denominator);
+        auto inv = context_inverse(denominator);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             Vec acc = splat(0);

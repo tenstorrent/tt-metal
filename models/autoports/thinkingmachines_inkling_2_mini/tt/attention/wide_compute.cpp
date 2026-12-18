@@ -9,6 +9,9 @@
 #include "meter.hpp"
 #ifdef INKLING_FIXED_SPLITS
 #include "wide_exact.hpp"
+#ifdef INKLING_FP16_KV
+#include "sdpa_compute.hpp"
+#endif
 #endif
 
 namespace ink::attn::wide {
@@ -72,9 +75,15 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
     for (unsigned step = 0; step <= t.last - t.first; ++step) {
         unsigned page = t.last - step;
+#ifdef INKLING_FP16_KV
+        q.wait_front(4);
+        matmul_four<query, keys, scores, 4, true>();
+        score.wait_front(4);
+#else
         pack_reconfig_data_format(scores);
         matmul_blocks(query, keys, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
         score.wait_front(4);
+#endif
         auto scores_address = score.get_tile_address(0);
         meter.lap(5);
         pr.reserve_back(4);
@@ -91,8 +100,13 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         pr.push_back(4);
         meter.lap(6);
         score.pop_front(4);
+#ifdef INKLING_FP16_KV
+        pr.wait_front(4);
+        matmul_four<masks, values, acc_a, 4, false>();
+#else
         pack_reconfig_data_format(acc_a);
         matmul_blocks(masks, values, acc_a, 1, 4, 4, 1, 1, 4, 1, 4, false);
+#endif
         pr.pop_front(4);
         current.wait_front(4);
         auto pv_address = current.get_tile_address(0);

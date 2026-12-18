@@ -3,10 +3,37 @@
 #pragma once
 #include "../kernels/residual.hpp"
 #include "shape.hpp"
+#ifdef INKLING_FP16_KV
+#include "half.hpp"
+#endif
 
 namespace ink::attn {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 using namespace ink::rv;
+#ifndef INKLING_FP16_KV
+constexpr float qk_scale = 0.08838834764831845f;
+#endif
+inline Vec context_inverse(Vec den) {
+    auto inv = reciprocal(den);
+#ifdef INKLING_FP16_KV
+    inv = mul(inv, splat(pv_scale));
+#endif
+    return inv;
+}
+inline void store_probability(uint16_t* dst, Vec p) {
+#ifdef INKLING_FP16_KV
+    half_store<false, true>(dst, p);
+#else
+    bf16_store(dst, p);
+#endif
+}
+inline void store_query(uint16_t* dst, Vec q) {
+#ifdef INKLING_FP16_KV
+    half_store<false>(dst, q);
+#else
+    bf16_store(dst, q);
+#endif
+}
 
 inline Vec attention_exp(Vec x) {
 #ifdef INKLING_POLY_EXP
@@ -92,7 +119,17 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
         }
     }
     for (unsigned j = 0; j < width; j += lanes) {
-        bf16_store(result.y[i] + j, mul(read(a.x[i] + j), gain));
+        auto y = mul(read(a.x[i] + j), gain);
+#ifdef INKLING_FP16_KV
+        if (worker >= 12) {
+            half_store<true>(result.y[i] + j, y);
+        } else if (!relative) {
+            store_query(result.y[i] + j, y);
+        } else
+#endif
+        {
+            bf16_store(result.y[i] + j, y);
+        }
     }
 }
 #endif

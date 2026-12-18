@@ -15,7 +15,7 @@ from ...reference.model import clip, self_attention
 from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
 from . import edge
-from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
+from .packing import coefficients, decode_half, history, injected_projections, paged_kv, relative_bank
 from .prefill import run
 from .work import costs
 
@@ -51,6 +51,7 @@ def check(
     poly_exp=False,
     low_wo=False,
     low_gate=False,
+    fp16_kv=False,
     last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -86,7 +87,7 @@ def check(
         controls = torch.nn.functional.pad(logical, (0, 16))
         controls[0, -2:] = torch.tensor([edge.POSITION if last_position else start, valid])
     table = upload(mesh, controls, ttnn.int32)
-    kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
+    kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
     out = upload(
         mesh, torch.zeros(rows * (2 if audit or profile else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT
@@ -114,6 +115,7 @@ def check(
             poly_exp=poly_exp,
             low_wo=low_out,
             low_gate=low_gate,
+            fp16_kv=fp16_kv,
             full=full,
             wide=wide,
             audit=audit,
@@ -194,6 +196,8 @@ def check(
         physical = int(page_ids[0, pos // 128])
         for first, key in ((0, "k"), (2, "v")):
             v = cached[:, physical, first : first + 2, pos % 128].reshape(-1)
+            if fp16_kv:
+                v = decode_half(v)
             ideal = g[key][pos].flatten()
             assert (v - ideal).norm() / ideal.norm() < 0.015
             if pos + 3 >= length or pos // 128 != (pos + 3) // 128:
@@ -245,6 +249,7 @@ def main():
     parser.add_argument("--poly-exp", action="store_true")
     parser.add_argument("--low-wo", action="store_true")
     parser.add_argument("--low-gate", action="store_true")
+    parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
@@ -284,6 +289,7 @@ def main():
                     poly_exp=args.poly_exp,
                     low_wo=args.low_wo,
                     low_gate=args.low_gate,
+                    fp16_kv=args.fp16_kv,
                 )
                 result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
                 if args.edge:
@@ -301,6 +307,7 @@ def main():
                             poly_exp=args.poly_exp,
                             low_wo=args.low_wo,
                             low_gate=args.low_gate,
+                            fp16_kv=args.fp16_kv,
                             last_position=True,
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
@@ -320,6 +327,7 @@ def main():
                         poly_exp=args.poly_exp,
                         low_wo=args.low_wo,
                         low_gate=args.low_gate,
+                        fp16_kv=args.fp16_kv,
                     )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(

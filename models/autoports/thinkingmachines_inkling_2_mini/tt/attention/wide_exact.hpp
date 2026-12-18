@@ -67,7 +67,7 @@ inline void probabilities_ordered(
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(i, j);
-            Vec score = mul(read(logits + idx), splat(0.08838834764831845f));
+            Vec score = mul(read(logits + idx), splat(qk_scale));
             if (gap < 1151) {
                 score = add(score, read(row + j));
             }
@@ -92,7 +92,7 @@ inline void probabilities_ordered(
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(i, j);
             auto pr = attention_exp(sub(read(logits + idx), m));
-            bf16_store(prob + idx, pr);
+            store_probability(prob + idx, pr);
             den = add(den, pr);
         }
         auto old = distance < 32 ? splat(0) : expand_bits(state.mass[i][s]);
@@ -150,7 +150,7 @@ inline void combine_ordered(
             state.peak[i][s] = scalar_bits(f);
         }
 #endif
-        auto inv = reciprocal(den);
+        auto inv = context_inverse(den);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             Vec acc = splat(0);

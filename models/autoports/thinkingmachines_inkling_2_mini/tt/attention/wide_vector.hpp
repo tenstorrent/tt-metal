@@ -16,11 +16,22 @@ inline void cache_rows(Inputs& a, Output& y, const Parameters& p, const CacheTas
         transform(a, y, i, 12 + t.head, p.full, true);
     }
 }
+inline Vec query_sum(Vec x) {
+#ifdef INKLING_FP16_KV
+    // Materialize the zero locally to avoid spilling a loop-invariant vector.
+    unsigned bits = 0;
+    asm volatile("" : "+r"(bits));
+    auto initial = __riscv_vreinterpret_v_u32m1_f32m1(__riscv_vmv_v_x_u32m1(bits, 1));
+    return broadcast(__riscv_vfredusum_vs_f32m4_f32m1(x, initial, lanes));
+#else
+    return sum(x);
+#endif
+}
 inline void normalize(QueryData& a, uint16_t* q, uint16_t* rel, const QueryTask& t) {
     for (unsigned i = 0; i < 32; ++i) {
         auto tau = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(a.tau[i], lanes));
         auto r = mul(read(a.rel + tile_offset(i, t.head % 2)), bf16_load(a.rel_scale));
-        auto rnorm = mul(sum(mul(r, r)), splat(1.f / 64));
+        auto rnorm = mul(query_sum(mul(r, r)), splat(1.f / 64));
         auto rgain = mul(tau, rinv(__riscv_vfmax_vv_f32m4(rnorm, splat(1), lanes)));
         bf16_store(rel + tile_offset(i, 0), mul(r, rgain));
         bf16_store(rel + tile_offset(i, 1), splat(0));
@@ -32,7 +43,7 @@ inline void normalize(QueryData& a, uint16_t* q, uint16_t* rel, const QueryTask&
             squares = madd(x, x, squares);
             save(addr, x);
         }
-        auto norm = mul(sum(squares), splat(1.f / 512));
+        auto norm = mul(query_sum(squares), splat(1.f / 512));
 #ifdef INKLING_FIXED_SPLITS
         auto gain = mul(tau, rinv(__riscv_vfmax_vv_f32m4(norm, splat(1), lanes)));
 #else
@@ -40,7 +51,7 @@ inline void normalize(QueryData& a, uint16_t* q, uint16_t* rel, const QueryTask&
 #endif
         for (unsigned j = 0; j < 8; ++j) {
             auto idx = tile_offset(i, j % 2);
-            bf16_store(q + (j / 2) * 1024 + idx, mul(read(a.q[j / 2] + idx), gain));
+            store_query(q + (j / 2) * 1024 + idx, mul(read(a.q[j / 2] + idx), gain));
         }
     }
 }

@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Blackhole FP16-A source and FP32 destination GEMM checks on opaque 16-bit storage."""
 
+import argparse
+
 import torch
 
 import ttnn
 
 from ..layer import buffer, kernel, workers
+from .packing import half_rhs
 
 
 def samples():
@@ -24,10 +27,15 @@ def samples():
             yield tuple(torch.randn(32, 32, generator=g) * scale for _ in range(2))
 
 
-def run(mesh):
+def run(mesh, rounded_rhs):
     cases = list(samples())
     coords, cores = workers(len(cases))
     x = torch.stack([torch.stack(pair) for pair in cases]).half()
+    if rounded_rhs:
+        # Keep the whole representable e5m9 range, including its maximum.
+        # Do not rely on the FPU dropping the LSB after original e5m10 rounding.
+        y = torch.stack([pair[1] for pair in cases])
+        x[:, 1] = half_rhs(y.clamp(-65472, 65472) / 512)
     a = ttnn.from_torch(
         x.view(torch.bfloat16), device=mesh, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
     )
@@ -79,15 +87,19 @@ def run(mesh):
             flush=True,
         )
         assert torch.isfinite(got).all()
+        assert got[:4][~normal].count_nonzero() == 0
         assert error[:4][normal].max() == 0
         assert relative.max() < 1e-4
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rounded-rhs", action="store_true")
+    args = parser.parse_args()
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024)
     try:
-        run(mesh)
+        run(mesh, args.rounded_rhs)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

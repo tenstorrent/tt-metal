@@ -13,3 +13,43 @@ inline void half_inputs() {
     ckernel::experimental::reconfig_data_format_srcb(Half(0));
 }
 }  // namespace ink::attn
+
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+#include "../kernels/residual.hpp"
+namespace ink::attn {
+using namespace ink::rv;
+
+// Norm clipping and tau bound |Q| < 34, |K| < 23 and |V| < 12.
+// Page probabilities are in [0, 1]. Absorb exact powers of two into
+// the exponent conversion to keep the subnormal cutoff below 1.2e-7
+// on Q/K/V and below 4e-9 on probabilities. FP16-A flushes subnormals.
+constexpr unsigned qkv_shift = 9;
+constexpr unsigned prob_shift = 14;
+constexpr float qk_scale = 0.08838834764831845f / (1u << (2 * qkv_shift));
+constexpr float pv_scale = 1.f / (1u << (prob_shift + qkv_shift));
+
+// HiFi4 uses 10 fraction bits in SrcB (left input) and 9 in SrcA
+// (right input). Round once directly from FP32 to each register's precision.
+template <bool Right, bool Probability = false>
+inline void half_store(uint16_t* dst, Vec v) {
+    constexpr unsigned shift = Probability ? prob_shift : qkv_shift;
+    constexpr unsigned bias = (127 - 15 - shift) << 23;
+    constexpr unsigned cut = Right ? 14 : 13;
+    auto bits = __riscv_vreinterpret_v_f32m4_u32m4(v);
+    auto mag = Probability ? bits : __riscv_vand_vx_u32m4(bits, 0x7fffffff, lanes);
+    auto tiny = __riscv_vmsltu_vx_u32m4_b8(mag, bias + (1u << 23), lanes);
+    mag = __riscv_vmerge_vxm_u32m4(mag, bias, tiny, lanes);
+    auto lsb = __riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(mag, cut, lanes), 1, lanes);
+    auto rounded = __riscv_vadd_vv_u32m4(__riscv_vadd_vx_u32m4(mag, (1u << (cut - 1)) - 1 - bias, lanes), lsb, lanes);
+    auto half = __riscv_vnsrl_wx_u16m2(rounded, 13, lanes);
+    if constexpr (Right) {
+        half = __riscv_vand_vx_u16m2(half, 0xfffe, lanes);
+    }
+    if constexpr (!Probability) {
+        auto sign = __riscv_vand_vx_u16m2(__riscv_vnsrl_wx_u16m2(bits, 16, lanes), 0x8000, lanes);
+        half = __riscv_vor_vv_u16m2(half, sign, lanes);
+    }
+    __riscv_vse16_v_u16m2(dst, half, lanes);
+}
+}  // namespace ink::attn
+#endif
