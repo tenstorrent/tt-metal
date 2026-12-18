@@ -215,6 +215,10 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 20:1xZ MQA decode: mask default (7545a6f70b2; mqa_flags accuracy, mqa_times b1/32K 108.5 -> 102.6 us per MQA
+  program). mcomb 106.4 us, accuracy equal, not default yet (relay count change needed). All six opt-in flags
+  together hang (two cases; bisect mqa_hb1-3); excluded from defaults. Known open accuracy defect: per-head gain
+  +-0.3 % at t < ~20 (any G, any batch), being localized with a stage dump.
 - 19:58Z moe_padskip (7a1a576): with padding off, MoE prefill valid rows bit-identical padded vs unpadded (1280 vs
   1120, 8192 vs 6176). Pad skip on: still bit-identical, pad rows 0; T=8192 with 2047 pad rows 10.85 -> 10.27 ms
   per MoE layer. Default in c600223. With GDP/dense also bit-identical (pad_diff), MQA is the only padding-dependent
