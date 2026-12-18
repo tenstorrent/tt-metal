@@ -221,6 +221,7 @@ def check(
                             low_x=residual,
                             low_a="A" in mode,
                             fast=fast,
+                            team_mesh=mesh,
                             precise_situ=precise_situ,
                             precise_norm=precise_norm,
                         )
@@ -299,6 +300,7 @@ def main():
     ap.add_argument("--fast2", action="store_true")
     ap.add_argument("--fast3", action="store_true")
     ap.add_argument("--fast4", action="store_true")
+    ap.add_argument("--fast5", action="store_true")
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
@@ -319,7 +321,8 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        validate_grid(mesh, root, extended=args.wide_grid or any("T" in code for code in args.experiments))
+        extended = args.wide_grid or args.fast5 or any("T" in code for code in args.experiments)
+        validate_grid(mesh, root, extended=extended)
         for visit in args.visits:
             check(
                 mesh,
@@ -335,7 +338,7 @@ def main():
                 args.sweep,
                 args.exchanges,
                 args.parallel,
-                4 if args.fast4 else 3 if args.fast3 else 2 if args.fast2 else args.fast,
+                5 if args.fast5 else 4 if args.fast4 else 3 if args.fast3 else 2 if args.fast2 else args.fast,
                 args.precise_situ,
                 args.precise_norm,
                 args.resident,

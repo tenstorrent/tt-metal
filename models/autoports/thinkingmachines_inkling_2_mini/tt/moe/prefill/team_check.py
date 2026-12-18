@@ -155,7 +155,7 @@ def main():
         schedule(torch.arange(n * 8).reshape(n, 8) % 128, args.contiguous)
     for visit in (0, 5) if args.long else range(48):
         ids = torch.load(src / f"layer_{visit:02d}.pt", weights_only=True)["router_ids"]
-        for n in (128, 512, 1024, 2048):
+        for n in (128, 256, 512, 1024, 2048):
             print("visit", visit, schedule(ids[torch.arange(n) % len(ids)], args.contiguous))
 
 

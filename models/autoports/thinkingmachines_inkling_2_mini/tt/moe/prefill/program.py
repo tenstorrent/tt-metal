@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Grouped prefill MoE. One 9x8 generic_op per TP rank, producing FP32 partials."""
+"""Grouped prefill MoE. One generic_op per TP rank, producing FP32 partials."""
 
 import ttnn
 
@@ -247,6 +247,7 @@ def launch(
     low_x=None,
     low_a=False,
     fast=False,
+    team_mesh=None,
     precise_situ=False,
     precise_norm=False,
 ):
@@ -256,15 +257,22 @@ def launch(
     distributes low-term routing and uses both NoCs through 1024 rows.
     Mode 4 keeps W13 and W2 resident for exact XA beyond 1024 rows
     and follows mode 3 on other shapes.
+    Mode 5 uses TMXACD for XA at 512 rows and above.
+    Supply team_mesh for its 108-worker grid. Other shapes follow mode 4.
     Set precise_situ and precise_norm to match decoder flags INK_MOE_SITU and INK_MOE_NORM.
     """
     options = {}
+    if fast == 5:
+        if rows >= 512 and len(weights) == 5 and low_x is not None and low_a:
+            options = dict(resident=True, experiment="TMXACD", team_mesh=team_mesh)
+        else:
+            fast = 4
     if fast == 4:
         if rows > 1024 and len(weights) == 5 and low_x is not None and low_a:
             options = dict(resident=True)
         else:
             fast = 3
-    if fast and fast != 4 and len(weights) == 5:
+    if fast and fast not in (4, 5) and len(weights) == 5:
         if low_x is not None:
             options = dict(share=True, reuse="both")
         elif not low_a:

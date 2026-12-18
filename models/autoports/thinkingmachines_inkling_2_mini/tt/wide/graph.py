@@ -23,7 +23,13 @@ from .program import front
 class Workspace:
     def __init__(self, mesh, rows, variant=()):
         self.variant = variant
-        wide_options = {"INK_WIDE_FAST", "INK_WIDE_PARALLEL", "INK_WIDE_OVERLAP", "INK_WIDE_RESIDENT"}
+        wide_options = {
+            "INK_WIDE_FAST",
+            "INK_WIDE_PARALLEL",
+            "INK_WIDE_OVERLAP",
+            "INK_WIDE_RESIDENT",
+            "INK_WIDE_TEAM",
+        }
         if wide_options.intersection(variant) and rows >= 256:
             self.variant = (*variant, "INK_WIDE_PIPE")
         if not 32 <= rows <= 2048 or rows % 32:
@@ -174,8 +180,11 @@ class Workspace:
             low_a="INK_MOE_LOW_A" in self.variant,
             precise_situ="INK_MOE_SITU" in self.variant,
             precise_norm="INK_MOE_NORM" in self.variant,
+            team_mesh=self.mesh,
             fast=(
-                4
+                5
+                if "INK_WIDE_TEAM" in self.variant
+                else 4
                 if "INK_WIDE_RESIDENT" in self.variant
                 else 3
                 if "INK_WIDE_OVERLAP" in self.variant
