@@ -1562,7 +1562,11 @@ void Sim::closed() {
             }
         }
         uint32_t nis = 0;
-        for (uint32_t ci = 0; ci < nchunk && nis < C::ACT_AHEAD; ci += S, ++nis) {
+        // R2D4 (DESIGN.md 2.61): GATHER's sender (l1s_astream.cpp) issues up to GATHER_AHEAD of its chunks before its
+        // first barrier (a ring: only chunks whose slots are free, (ci + 1) Ga <= Da); astream_out ACT_AHEAD
+        const uint32_t ahead = pl.gather_in ? C::GATHER_AHEAD : C::ACT_AHEAD;
+        for (uint32_t ci = 0; ci < nchunk && nis < ahead && (nis == 0 || !pl.gather_in || NB <= Da || (ci + 1) * Ga <= Da);
+             ci += S, ++nis) {
             const auto q = chunk(ci, s0);
             const double t1 = t + q[0];
             if (ci == 0) {
