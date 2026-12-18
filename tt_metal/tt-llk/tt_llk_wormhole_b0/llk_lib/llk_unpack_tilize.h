@@ -305,7 +305,7 @@ inline void _llk_unpack_tilize_(
  *
  * @tparam neginf_srcA: Clear SrcA to negative infinity before unpacking (e.g. for max-reduce).
  * @tparam reload_srcB: Reload SrcB once rather than incrementing its face each step.
- * @tparam zero_srcA: Clear SrcA to zero before unpacking.
+ * @tparam zero_srcA: Unsupported on Wormhole (asserted false).
  * @tparam zero_srcA_reduce: Clear SrcA to zero before unpacking for a reduce fused with tilize.
  * @param num_faces: Number of faces in the tile, valid values = <1, 2, 4>.
  * @param narrow_tile: The tile is one face wide; each MOP run then unpacks a single face. With zero_srcA
@@ -315,6 +315,7 @@ inline void _llk_unpack_tilize_(
 template <bool neginf_srcA = false, std::uint32_t reload_srcB = false, bool zero_srcA = false, bool zero_srcA_reduce = false>
 inline void _llk_unpack_tilizeA_B_mop_config_(const std::uint32_t num_faces = 4, const bool narrow_tile = false)
 {
+    static_assert(!zero_srcA, "zero_srcA is not supported on Wormhole.");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(!(zero_srcA && narrow_tile && num_faces > 1), "tilizeA_B with zero_srcA supports a narrow tile only when it has a single face");
     static constexpr std::uint32_t unpack_srca =
@@ -377,7 +378,7 @@ inline void _llk_unpack_tilizeA_B_mop_config_(const std::uint32_t num_faces = 4,
  *
  * @tparam neginf_srcA: Clear SrcA to negative infinity before unpacking (e.g. for max-reduce).
  * @tparam reload_srcB: Reload SrcB once rather than incrementing its face each step.
- * @tparam zero_srcA: Clear SrcA to zero before unpacking.
+ * @tparam zero_srcA: Unsupported on Wormhole (asserted false).
  * @tparam zero_srcA_reduce: Clear SrcA to zero before unpacking for a reduce fused with tilize.
  * @param unpack_src_format: Source data format of operand A in L1.
  * @param unpack_dst_format: Destination data format operand A is converted to.
@@ -400,6 +401,7 @@ inline void _llk_unpack_tilizeA_B_init_(
     const std::uint32_t unpA_face_r_dim = FACE_R_DIM,
     const std::uint32_t unpB_face_r_dim = FACE_R_DIM)
 {
+    static_assert(!zero_srcA, "zero_srcA is not supported on Wormhole.");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0);
 
@@ -438,7 +440,7 @@ inline void _llk_unpack_tilizeA_B_init_(
  * zero, unpacking the SrcB face, then unpacking the face's rows into SrcA (row by row via the MOP)
  * and setting data-valid, synchronizing through the unpack semaphore each iteration.
  *
- * @tparam zero_srcA: Clear SrcA to zero before unpacking.
+ * @tparam zero_srcA: Unsupported on Wormhole (asserted false).
  * @param unpA_src_format: Source data format of operand A in L1.
  * @param face_r_dim: Rows per face.
  * @param narrow_tile: Whether the tile is narrow (single column of faces).
@@ -461,6 +463,7 @@ inline void _llk_unpack_tilizeA_B_(
     std::uint32_t block_ct_dim,
     std::uint32_t num_faces = 4)
 {
+    static_assert(!zero_srcA, "zero_srcA is not supported on Wormhole.");
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     std::uint32_t top_face_offset_address = SCALE_DATUM_SIZE(unpA_src_format, tile_index_a) << (narrow_tile ? 0 : 1);
 
