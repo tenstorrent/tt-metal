@@ -66,6 +66,7 @@ def main():
                     st = a[:, :, 0][a[:, :, 0] > 0].min()
                     sp.append((nz.max() - st) / 1350.0)
                 spans.append(sp)
+                np.save(os.path.join(MODEL, "logs", f"progspan_{name}.npy"), ts)
             tr = ttnn.begin_trace_capture(md, cq_id=0)
             for _ in range(10):
                 f()
