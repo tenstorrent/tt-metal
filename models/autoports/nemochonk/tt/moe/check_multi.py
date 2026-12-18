@@ -124,6 +124,9 @@ def main():
                                 times,
                             ):
                                 print("events", label, " ".join(f"{t:.2f}" if abs(t) < 2000 else "-" for t in line))
+            # Drop both replay closures before allocating the next layer's
+            # goldens. They retain sharded inputs even after trace release.
+            del op, other, args, view, old, res, model
     finally:
         ttnn.close_mesh_device(mesh)
 

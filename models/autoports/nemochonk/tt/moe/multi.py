@@ -102,7 +102,6 @@ class Group:
             cbs.extend(
                 [
                     cb(0, BF16, 64 * m, columns * groups, tiny=True, rows=m),
-                    cb(1, BF16, 2048, 96),
                     cb(16, ttnn.float32 if f32 else BF16, (128 if f32 else 64) * m, groups, tiny=True, rows=m),
                     cb(10, BF16, 2048, 6 if correction else 3 if f32 else 2),
                 ]
@@ -111,13 +110,13 @@ class Group:
             cbs.extend(
                 [
                     vec(0, rows * columns),
-                    cb(1, BF16, 2048, 96),
                     cb(16, ttnn.float32, 128, rows, tiny=True) if role == GATE else vec(16, rows),
                 ]
             )
         if role == SHARED:
             cbs.extend(
                 [
+                    cb(1, BF16, 2048, 96),
                     vec(2, rows * 32),
                     cb(3, BF16, 2048, 32),
                     vec(4, rows * 24),
@@ -130,10 +129,31 @@ class Group:
             if reuse:
                 depth = 17 if up else 13
                 cbs.extend([cb(8, ttnn.uint32, 32, 3), cb(9, ttnn.uint32, 32, 84)])
+            columns_size = depth * (24 if up else 32)
+            if reuse and role in (GATE, LATENT):
+                # Semaphore 3 from every router implies both projections have
+                # consumed their initial weight tiles. CB3 then reuses CB1's
+                # space for a direct-indexed, credit-managed expert cache.
+                # 32 BFP8_B tiles and 17 BF16 tiles occupy identical space.
+                size = (columns_size + 31) // 32 * 32 * 1088
+                assert size >= 96 * 2048
+                cbs.append(
+                    ttnn.CBDescriptor(
+                        total_size=size,
+                        core_ranges=self.cores,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(buffer_index=1, data_format=BF16, page_size=2048),
+                            ttnn.CBFormatDescriptor(buffer_index=3, data_format=layout.BFP, page_size=1088),
+                        ],
+                    )
+                )
+            else:
+                if role != EXPERT:
+                    cbs.append(cb(1, BF16, 2048, 96))
+                cbs.append(cb(3, layout.BFP, 1088, columns_size))
             cbs.extend(
                 [
                     vec(2, rows * 24 if up else (640 if pipeline else 320)),
-                    cb(3, layout.BFP, 1088, depth * (24 if up else 32)),
                     vec(17, (8 if pipeline else 1) if up else rows),
                     cb(6, BF16, 2048, 1),
                 ]
