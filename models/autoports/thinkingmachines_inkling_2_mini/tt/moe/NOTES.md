@@ -45,11 +45,15 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 18:26 | Third direct launcher | 0.14 | 0.10 | 6eb81381f06 selects dual reads and distributed routing on X and XA through 1024 rows and retains the second setting on larger X and XA prompts. |
 | 18:28 | Remove unsuccessful experiments | 0.06 | 0.03 | Preserved the active preprocessed C++ across 60 file and macro combinations. Compared all 200 launcher descriptor configurations on the CPU and retained all accuracy assertions. |
 | 18:35 | Overlap individual activation sends with late workers | 0.18 | 0.13 | e316d0c9203 matched the original scaled XA variant in all 40 cases, including routes and live output bits. The direct multicast variant was much slower. Removed it after recording the timings below. |
-| 18:43 | Publish a prefix of ordered activations | 0.22 | 0.12 | 1c405430679 supports prefixes of five, six and five plus one. 96 host transfer simulations passed. Pending a device window. |
-| 18:53 | Precise SiTU softcap | 0.25 | 0.14 | Native compile and CPU error attribution below. Pending a device window. |
-| 19:02 | Resident W13 and W2 across token blocks | 0.45 | 0.19 | Offline compilation for all five processors and schedule tests passed. Device tests pending. |
-| 19:15 | Full denominator in route weights | 0.10 | 0.06 | Host comparison and native BRISC compilation passed. Device tests pending. |
+| 18:43 | Publish a prefix of ordered activations | 0.22 | 0.12 | 1c405430679 supports prefixes of five, six and five plus one. 96 host transfer simulations passed. See device results below. |
+| 18:53 | Precise SiTU softcap | 0.25 | 0.14 | Native compile, CPU attribution and device results below. |
+| 19:02 | Resident W13 and W2 across token blocks | 0.45 | 0.19 | Offline compilation for all five processors and schedule tests passed. See device results below. |
+| 19:15 | Full denominator in route weights | 0.10 | 0.06 | Host comparison and native BRISC compilation passed. See device results below. |
 | 19:30 | Correct alternating columns on B1 | 0.08 | 0.02 | 88fd6d97c1 matched base and ROUTE at B1 on visit 0. SINGLE failed the first check at 0.932 relative error and 0.498 gain. Process both even and odd columns. |
+| 19:34 | B1 overlap and corrected SiTU | 0.08 | 0.03 | 4becb24b9b passed 60 cases at B1 and B16. See timing below. |
+| 19:38 | Both column sets on B1 | 0.08 | 0.02 | 64a9d833f3 passed 70 cases at B1 and B16. See timing below. |
+| 19:39 | Larger gate/up and down transfers | 0.12 | 0.08 | Native compilation and 3872 simulated worker schedules passed. Awaiting device validation. |
+| 19:42 | Resident weights on hardware | 0.08 | 0.01 | 701bd7cad4 passed all ten comparisons across visits 0 and 5. See timing below. |
 
 ### Device results on 8f3296e606b
 
@@ -230,3 +234,41 @@ CPU checks covered 192 shapes from the repeated 48 micro visits, eight real long
 With INK_MOE_NORM in decode or precise_norm=True in grouped prefill, share a single integer reciprocal across all eight selected experts. The top eight choices and sum order are unchanged. The previous calculation rounded the denominator to about 15 bits of precision and truncated each quotient. The new one shifts the full sum until its highest bit reaches bit 31, estimates a reciprocal from the top 16 bits, takes one Newton step and multiplies each numerator by that reciprocal. Native BRISC disassembly of the decoder probe and long prefill writer shows one DIVU, two MULHU for the correction and one MULHU per quotient.
 
 The host test compiled the route function in writer.hpp twice and fed the same selected scores to both versions. At all 27,792 token positions in the 48 short goldens, relative L2 error in the route weights fell from 1.402e-5 to 6.220e-8. The largest absolute difference fell from 0.000501 to 9.54e-7. Holding the 384 stored W2 samples fixed and changing only this normalization, relative output error fell from 2.448e-5 to 6.689e-8. A separate 600,018-row check against FP64 division included uniforms, log uniforms, scores smaller than the routing epsilon, zero, one, and one-hot scores. Maximum relative error was 1.20e-7. Both device probes accept --precise-norm.
+
+### Device results for corrected SiTU and route normalization
+
+Both 4becb24b9b and 64a9d833f3 enabled SITU and NORM on top of XA, with TRIM, EARLY and three worker rows reading gate and up on the writer. Across visits 0, 5, 18, 23 and 47 on micro_fp32 at B1 and B16 every variant agreed with the baseline on all four rank outputs and all route records, including the sign of zero. The first position also agreed across batch sizes. Median TP-sum relative error against FP32 was 0.000333 at B1 and 0.000389 at B16, down from 0.000706 and 0.000848 with the stock activation and integer normalization. Maximum errors were 0.000437 and 0.000443. The largest route weight error was 0.000475 at B16, so changes in scores on the device still matter after improving the normalization.
+
+B1 times in µs below measure the last worker's completion from the last worker entering MoE, with the median over four chips then over five visits. The baseline of the first job took 87.20 µs. Rows starting with SINGLE are from the second job, whose baseline took 87.46 µs. Every non-baseline row uses ROUTE.
+
+| Additional options | Scheduled | SiTU | Last W2 | Activation ready | Result |
+|---|---:|---:|---:|---:|---:|
+| None | 11.46 | 73.50 | 78.66 | 82.41 | 86.29 |
+| BLOCK | 10.96 | 73.37 | 78.27 | 81.71 | 85.60 |
+| PUSH | 11.32 | 74.18 | 78.63 | 80.05 | 81.61 |
+| PUSH SIX | 11.37 | 73.78 | 78.82 | 81.25 | 82.51 |
+| PUSH SPLIT | 11.54 | 74.92 | 79.09 | 80.30 | 81.63 |
+| SINGLE | 11.38 | 73.65 | 78.91 | 82.34 | 86.22 |
+| SINGLE BLOCK | 10.92 | 71.78 | 78.15 | 80.44 | 84.32 |
+| SINGLE PUSH | 11.49 | 72.04 | 78.67 | 77.96 | 79.57 |
+| SINGLE BLOCK PUSH | 11.23 | 72.00 | 78.72 | 77.59 | 79.39 |
+| SINGLE BLOCK PUSH SIX | 11.26 | 71.75 | 78.14 | 79.15 | 80.44 |
+| SINGLE BLOCK PUSH SPLIT | 11.29 | 72.66 | 78.80 | 78.07 | 79.67 |
+
+The best result extrapolates to 3.81 ms per 48 visits and a 0.387 ms saving. The bandwidth floor is 3.04 ms. The median complete diagnostic trace, including a redundant input read and profile writes, took 134.89 versus 141.70 µs. Measure end-to-end throughput separately. At B16 the combined option yielded a median worker time of 611.65 versus 597.63 µs. The B1 overlap and single-token activation path are disabled at B16.
+
+The INK_MOE_W13 and INK_MOE_W2 diagnostics in precision_probe --compare independently target the final weight arrival. The former streams 24 gate/up tiles per read group through CB48 on the workers that use the reader. CB48 holds three groups, compared with two 8-tile groups in CB1. The latter combines two adjacent down weight groups for one barrier, with a 9-tile final transfer on an odd tail. These affect neither arithmetic nor bytes. At the observed 78.72 µs weight arrival, saving 0.3 µs or more on the critical path would meet the 0.4 ms extrapolated target. Native builds for the reader and all three compute RISCs succeeded. Simulated producer/consumer interleavings covered 8–128 selected experts, all eight worker rows and all four combinations, checking for blocked or wrapped transfers.
+
+### Resident weight measurements
+
+The 701bd7cad4 diagnostic used distinct long-prompt prefixes, both precision flags and each of the two saved visits. The resident path and fast=3 each agreed exactly with the B16 decoder's live rank outputs. The resident path also matched all route records and all padding rows were zero. The 2048-token prompts had one and three top-eight set changes against FP32, respectively. On unchanged sets the TP sums had 0.000339 and 0.000317 relative error. The full prompt errors were 0.002875 and 0.003854.
+
+| Rows | Visit 0 fast=3 ms | Visit 0 resident ms | Visit 5 fast=3 ms | Visit 5 resident ms |
+|---:|---:|---:|---:|---:|
+| 17 | 0.671 | 0.846 | 0.643 | 0.805 |
+| 128 | 1.297 | 1.572 | 1.360 | 1.713 |
+| 579 | 2.909 | 2.832 | 2.954 | 2.895 |
+| 1024 | 4.655 | 4.536 | 4.720 | 4.582 |
+| 2048 | 9.526 | 8.634 | 9.626 | 8.544 |
+
+Resident traces include route records and timing writes. At 2048 positions the last worker completed compact dispatch in 0.818–0.822 ms, then gate/up through activation storage in another 3.92–4.12 ms. The down projection and final combination took another 3.51–3.55 ms. This fell short of the 5–7 ms estimate despite the weight savings.

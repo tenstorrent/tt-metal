@@ -73,13 +73,13 @@ inline void store_tiles() {
     out.push_back(Count);
 }
 
-template <uint32_t Id>
+template <uint32_t Id, uint32_t Block = 8>
 inline void gate_and_up() {
     reconfig_data_format<SrcOrder::Reverse>(0, Id);
     matmul_block_init(0, Id);
     tile_regs_acquire();
-    project_into<0, Id, 8>(0);
-    project_into<0, Id, 8>(1);
+    project_into<0, Id, Block>(0);
+    project_into<0, Id, Block>(1);
 }
 
 inline void compute(uint32_t worker) {
@@ -134,7 +134,11 @@ inline void compute(uint32_t worker) {
             } else
 #endif
             {
+#ifdef INK_MOE_W13
+                gate_and_up<48, 24>();
+#else
                 gate_and_up<1>();
+#endif
             }
 #ifdef INK_MOE_LOW_X
             ink_residual_tile<false>(0);

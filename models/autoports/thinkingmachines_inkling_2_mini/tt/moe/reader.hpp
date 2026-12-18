@@ -96,13 +96,35 @@ inline void reader(
 #endif
         {
             mark(3 * wave);
+#ifdef INK_MOE_W13
+            // The projection and its down weights have one producer
+            // and one consumer in identical order. Both 72-tile halves
+            // of the pair and each complete down wave wrap CB48 exactly.
+            ink::stream<48, 144, 24>(pair, (expert * 9 + worker % 9) * 144);
+#else
             ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+#endif
             mark(3 * wave + 1);
         }
         mark(48 + wave);
         // While the writer gathers the activations the reader can prefetch
         // a whole wave of down weights. Each 9-tile stripe starts on a
         // different bank for adjacent workers.
+#ifdef INK_MOE_W2
+        for (uint32_t slot = 0; slot < live; slot += 2) {
+            const uint32_t count = slot + 1 < live ? 2 : 1;
+            weights.reserve_back(9 * count);
+            for (uint32_t part = 0; part < count; ++part) {
+                const uint32_t start = (slots[slot + part] * 72 + worker) * 9;
+                for (uint32_t j = 0; j < 9; ++j) {
+                    noc.async_read(
+                        down, weights, 2048, {.page_id = start + j}, {.offset_bytes = 2048 * (part * 9 + j)});
+                }
+            }
+            noc.async_read_barrier();
+            weights.push_back(9 * count);
+        }
+#else
         for (uint32_t slot = 0; slot < live; ++slot) {
             const uint32_t start = (slots[slot] * 72 + worker) * 9;
             weights.reserve_back(9);
@@ -112,6 +134,7 @@ inline void reader(
             noc.async_read_barrier();
             weights.push_back(9);
         }
+#endif
         mark(3 * wave + 2);
     }
 }

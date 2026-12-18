@@ -145,7 +145,7 @@ def main():
             ap.error("SIX and SPLIT each require PUSH and are mutually exclusive")
         if "SINGLE" in flags and not args.precise_situ:
             ap.error("SINGLE requires --precise-situ")
-        if flags - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK", "SINGLE"}:
+        if flags - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}:
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"
