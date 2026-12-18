@@ -35,7 +35,22 @@ void run() {
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);
         cb_wait_front(weights, 96);
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
-#ifdef NEMO_L1_PROJECTION
+#ifdef NEMO_SHARED_TILES
+            // Each shared worker prepares only its 1/32 of the panel.
+            // The writer then assembles the K panel in the original order.
+            const uint32_t width = 2 * stripes;
+            cb_wait_front(input, 8);
+            cb_reserve_back(30, 6);
+            pack_reconfig_data_format(30);
+            fast_tilize_init_with_dt<true>(input, width, 30);
+            fast_tilize_block<true>(input, width, 30);
+            fast_tilize_uninit<true>(input, 30, width);
+            cb_push_back(30, 6);
+            cb_pop_front(input, 8);
+            cb_wait_front(tilized, 32 * stripes * blocks);
+            matmul_block_init<true>(tilized, weights, 0, 1, blocks, 32 * stripes);
+            pack_untilize_dest_init<1>(result);
+#elif defined(NEMO_L1_PROJECTION)
             cb_wait_front(tilized, 96);
             matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
             pack_untilize_dest_init<1>(result);

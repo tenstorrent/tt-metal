@@ -13,6 +13,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--qnorm-workers", type=int, choices=range(8, 49, 8))
     p.add_argument("--fast-projections", action="store_true")
+    p.add_argument("--long-shards", type=int, choices=(4, 6))
     options = (
         "hybrid",
         "hybrid_native",
@@ -46,6 +47,10 @@ def main():
     a = p.parse_args()
     if a.qnorm_workers:
         DSA.norm_cores = norm_strip(a.qnorm_workers)
+    if a.long_shards:
+        if not a.hybrid or a.paired:
+            p.error("--long-shards requires --hybrid and excludes --paired")
+        DSA.long_shards = a.long_shards
     if a.fast_projections:
         ProjectionPair.dsa_mode = 1
     if a.hybrid_native and (a.hybrid or a.canonical):

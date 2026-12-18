@@ -127,6 +127,9 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         for i, (name, count) in enumerate(
             [("wide", 8 if Prompt.parallel else 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]
         ):
+            if name == "wide" and Prompt.overlap_sum and n > 512:
+                times[i, 4] = times[5, 4]
+                print("events", n, "sum tiler start/first/last", times[5, 3:6].tolist(), flush=True)
             print("events", n, name, " ".join(f"{x:.2f}" for x in times[i, :count]), flush=True)
     assert torch.equal(host(out).reshape(n, -1), old_out)
     print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)

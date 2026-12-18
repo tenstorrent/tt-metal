@@ -143,7 +143,36 @@ void run() {
                     events::stamp(1 + pass * 2);
                 }
             }
-#ifdef NEMO_L1_PROJECTION
+#ifdef NEMO_SHARED_TILES
+            const uint32_t width = 2 * stripes;
+            const uint32_t row = start + (index / 16) * 32;
+            cb_reserve_back(25, 8);
+            for (uint32_t r = 0; r < 32 && row + r < batch; ++r) {
+                noc_async_read_one_packet(
+                    x.get_noc_addr(row + r) + (index % 16) * width * 64,
+                    get_write_ptr(25) + r * width * 64,
+                    width * 64);
+            }
+            noc_async_read_barrier();
+            cb_push_back(25, 8);
+            cb_wait_front(30, 6);
+            // The previous slot is safe to overwrite because publication
+            // of panel p also acknowledges all reads of panel p-1. CB30
+            // has two slots. Workers publish after tilization on every pass.
+            signal(shared, 32, 1);
+            const uint32_t epoch = pass * ((batch + 63) / 64) + start / 64 + 1;
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), epoch * 32);
+            cb_reserve_back(27, 32 * width);
+            for (uint32_t j = 0; j < 32; ++j) {
+                const uint32_t lane = (j + index) % 32;
+                const uint32_t xy = get_arg_val<uint32_t>(shared + lane);
+                const uint64_t src = get_noc_addr(xy >> 16, xy & 65535, get_read_ptr(30));
+                noc_async_read_one_packet(src, get_write_ptr(27) + lane * width * 2048, width * 2048);
+            }
+            noc_async_read_barrier();
+            cb_pop_front(30, 6);
+            cb_push_back(27, 32 * width);
+#elif defined(NEMO_L1_PROJECTION)
             collect(start, index);
 #else
             for (uint32_t b = 0; b < blocks; ++b) {

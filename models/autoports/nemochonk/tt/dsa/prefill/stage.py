@@ -42,6 +42,7 @@ class DSA:
     direct = False
     dense_groups = False
     block_qk = False
+    long_shards = None
     refine = None
 
     def __init__(self, mesh, w):
@@ -90,6 +91,14 @@ class DSA:
                     sharing = (4, 2)
                 else:
                     sharing = (4, 1)
+            if self.long_shards and rows == 512 and context >= 262144 and metadata is not None:
+                # T512 instances still run in sequence for longer prompts.
+                # Preserve exact ordering across the short suffix buckets.
+                assert self.hybrid and not self.paired and self.long_shards in (4, 6)
+                sharing = (8, self.long_shards)
+                options.update(
+                    split_index=True, share_cutoff=True, fine_cutoff=True, trim_merge=True, prefetch_index=True
+                )
         if sharing is not None:
             queries, shards = sharing
             owned = (self.own_queries or hybrid) and rows in (128, 256, 512)

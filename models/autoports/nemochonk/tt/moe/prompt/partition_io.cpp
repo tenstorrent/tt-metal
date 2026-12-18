@@ -66,6 +66,7 @@ void kernel_main() {
         auto selected = TensorAccessor(a, get_arg_val<uint32_t>(15), 128);
         auto partial = TensorAccessor(a, get_arg_val<uint32_t>(16), 8192);
         weighted::zero_pad();
+        events::stamp(3);
         for (uint32_t base = 0; base < rows; base += 128) {
             const uint32_t p = base / 128, shift = 8 * (3 - p % 4);
             auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
@@ -74,6 +75,13 @@ void kernel_main() {
                 weighted::row(row, selected, out, partial, get_write_ptr(21));
             }
             projection::signal(projection::fabric, projection::links, p / 4, 2u << shift);
+            if (p == 0) {
+                events::stamp(4);
+            }
+        }
+        events::stamp(5);
+        if (bank == 0) {
+            events::flush(5);
         }
 #endif
         return;

@@ -29,6 +29,7 @@ def main():
     p.add_argument("--issue", type=int, choices=(1, 2), default=Pipeline.issue)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     for option in (
+        "share_tiles",
         "overlap_sum",
         "stream_plan",
         "stream_tail",
@@ -65,6 +66,7 @@ def main():
     Pipeline.partition = a.partition
     Pipeline.group_rows = a.group_rows
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
+    Prompt.share_tiles = a.share_tiles
     Prompt.overlap_sum = a.overlap_sum
     Prompt.stream_tail = a.stream_tail
     Prompt.stream_plan = a.stream_plan

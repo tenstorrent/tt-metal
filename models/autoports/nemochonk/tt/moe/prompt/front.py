@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    share_tiles = False
     overlap_sum = False
     stream_tail = False
     stream_plan = False
@@ -96,6 +97,12 @@ class Prompt:
             kernel("shared_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, wr),
             kernel("shared_compute.cpp", grid, compute(), ct, cm),
         ]
+        if self.share_tiles and self.rows > 256:
+            assert self.l1 or self.fast_projection
+            for k in ks:
+                if Path(k.kernel_source).name in {"shared_io.cpp", "shared_compute.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_SHARED_TILES", "1")]
+            return ks, [*buffers(grid, 0, l1=True), cb(grid, [30], 12, BF16)]
         return ks, buffers(grid, 0)
 
     def wide_kernels(self):
