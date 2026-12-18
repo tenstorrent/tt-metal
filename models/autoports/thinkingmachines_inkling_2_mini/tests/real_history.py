@@ -17,7 +17,7 @@ from ..reference.weights import Checkpoint
 from ..serving.launch import CHECKPOINT
 from ..tt.decoder.bench import telemetry
 from ..tt.decoder.graph import Backbone, Plan, cache_pages
-from ..tt.decoder.variants import VARIANTS
+from ..tt.decoder.variants import VARIANTS, schedule
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, check_pages
 from ..tt.roofline import VISITS, fpu_s, prefill_macs
 from ..tt.tail import LOCAL
@@ -95,7 +95,7 @@ def run(mesh, options):
         return table
 
     def variant(rows):
-        return tuple(k for k in options.variant if not (rows < 4 and k in ("INK_TILED_PAIR", "INK_STRIPE_REUSE")))
+        return schedule(options.variant, rows)
 
     plans = {
         b: [Plan(net, cache, b, CONTEXT, profile=profile, variant=variant(b), hybrid=True) for profile in (False, True)]

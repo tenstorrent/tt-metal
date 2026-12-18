@@ -1,4 +1,4 @@
-Current item: test ties-to-even vector narrowing in the stripe projection inputs | started 2026-12-18 18:34:11 UTC | next: test corrected controllers with the same 32K continuation | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
+Current item: time one-row remote activation reads and parallel prompt experts on real text | started 2026-12-18 18:35:14 UTC | next: validate greedy and seeded generation through the hybrid adapter | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 18:25:16 UTC
+## Run cost at 2026-12-18 18:35:14 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$295.5837 API-equivalent · 553,404,110 tokens
+$308.7531 API-equivalent · 578,683,836 tokens
 
-3.0459 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+3.2122 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 547716300 | 543249425 | 0 | 1039775 | 548756075 | 294.6258 | 14.8894 |
+| gpt-6.3-astra | 572952534 | 568309966 | 0 | 1083267 | 574035801 | 307.7952 | 15.5552 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 552336455 | 547755324 | 0 | 1067655 | 553404110 | 295.5837 | 3.0459 |
+| Total (elapsed) | 577572689 | 572815865 | 0 | 1111147 | 578683836 | 308.7531 | 3.2122 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 194237756 | 192410564 | 0 | 366985 | 194604741 | 106.2612 | 3.0459 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 130114894 | 129036111 | 0 | 274657 | 130389551 | 71.2310 | 3.0336 |
+| main | 203816078 | 201909306 | 0 | 388682 | 204204760 | 111.5652 | 3.2122 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 137612356 | 136501752 | 0 | 284912 | 137897268 | 74.8820 | 3.2053 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 109519785 | 108805541 | 0 | 206677 | 109726462 | 57.5032 | 2.8282 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.0128 |
-| Total (elapsed) | 552336455 | 547755324 | 0 | 1067655 | 553404110 | 295.5837 | 3.0459 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 117680235 | 116901699 | 0 | 218217 | 117898452 | 61.7176 | 3.0176 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.1512 |
+| Total (elapsed) | 577572689 | 572815865 | 0 | 1111147 | 578683836 | 308.7531 | 3.2122 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -110,7 +110,14 @@ $295.5837 API-equivalent · 553,404,110 tokens
 | prepare one warm model for adapter accuracy and offline serving controls | 11237007 | 11180764 | 0 | 19829 | 11256836 | 5.7154 | 0.0620 |
 | keep the convolution identity in FP32 and increase recent-history precision | 4631037 | 4588337 | 0 | 5608 | 4636645 | 2.4013 | 0.0526 |
 | measure 32K precision with scaled FP16 attention and parallel expert products | 2330536 | 2130046 | 0 | 7502 | 2338038 | 2.7560 | 0.0326 |
-| Total (elapsed) | 552336455 | 547755324 | 0 | 1067655 | 553404110 | 295.5837 | 3.0459 |
+| compare corrected attention alone with corrected experts at 32K | 5534693 | 5504963 | 0 | 8662 | 5543355 | 2.7863 | 0.0246 |
+| pull normalized stripes from producer L1 in one-row decode | 4631201 | 4612026 | 0 | 8120 | 4639321 | 2.3230 | 0.0249 |
+| track error through the down and up projections of the message controllers | 3717555 | 3693107 | 0 | 6838 | 3724393 | 1.9463 | 0.0322 |
+| capture FP32 controller and attention data on the same continuation after 32K | 3222639 | 3205044 | 0 | 5740 | 3228379 | 1.6524 | 0.0229 |
+| match each 32K continuation row against instrumented narrow replay | 4978630 | 4934227 | 0 | 8727 | 4987357 | 2.6780 | 0.0439 |
+| test ties-to-even vector narrowing in the stripe projection inputs | 2952523 | 2914478 | 0 | 4774 | 2957297 | 1.6611 | 0.0175 |
+| time one-row remote activation reads and parallel prompt experts on real text | 198993 | 196696 | 0 | 631 | 199624 | 0.1223 | 0.0001 |
+| Total (elapsed) | 577572689 | 572815865 | 0 | 1111147 | 578683836 | 308.7531 | 3.2122 |
 
 <!-- /measured-costs -->
 
@@ -958,3 +965,11 @@ The corresponding device capture is estimated at 0.06 h plus 0.03 device h. Reco
 ### BF16 vector narrowing
 
 Estimate 0.05 h and 0.015 device h. Isolated 16-row normalization and BF16 conversion took 10.33 µs for paired inputs plus 6.44 µs for a single output on visit 18. Two normalizations for the 24 controlled visits plus the remaining final normalizations amount to 1.11 ms per 16 rows, an upper bound before adding the residual-term conversions. Replace the rounding sequence of two shifts, mask and two adds with one narrowing integer shift using hardware round-to-nearest-even. Keep the high part in a vector register when computing the low part. On finite FP32 values saturation is unreachable, even when the rounded BF16 is infinite.
+
+### Combined prompt and one-row schedule
+
+The separate fused probe at 78a9c8d9c17 passed all ten exact checks at B1 and B16 in 0.0094 device h. Reads plus specialized pack and release saved 4.79 / 14.56 / 14.83 / 14.05 / 17.63 µs at B1 on visits 0/5/18/23/41. B16 median 1.96 µs, range −7.09 to 8.97. Select the pair for one row. At 6eb81381f06, 42 direct checks of expert mode 3 passed. Short 128-row XA expert times fell from 1703–1818 to 1295–1361 µs for visits 0/5. Use that launcher through 1024, retaining the existing 2048 schedule.
+
+Estimate 0.05 h plus 0.04 device h to verify the combined schedule on shared text. Median single-visit gains project to 0.70 ms per step at B1, including both activation transfers. Mode 3 projects to 20 ms saved on 128 inputs. Use one selector to keep the transfers identical between measurements and release.
+
+Also select the mask-free interior page special case for exact FP16 wide attention. At 827b8f57a9b it matched both comparison outputs and reduced a global 2048-token layer from 87.12 to 74.25 ms after 32K. That saves up to 0.103 s per subsequent 2048-token chunk over eight global visits.

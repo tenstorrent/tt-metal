@@ -3,8 +3,10 @@
 """Explicitly selectable diagnostic builds for full and isolated decoder probes."""
 
 VARIANTS = (
+    "INK_DENSE_PAGES",
     "INK_RNE_PACK",
     "INK_WIDE_PARALLEL",
+    "INK_WIDE_OVERLAP",
     "INK_STRIPE",
     "INK_TILED_PAIR",
     "INK_CORRECT_CTRL",
@@ -40,3 +42,15 @@ VARIANTS = (
     "INK_MOE_LOW_X",
     "INK_MOE_LOW_A",
 )
+
+
+def schedule(variant, rows):
+    """Row-dependent transfers and reductions leave the arithmetic unchanged."""
+    skip = set()
+    if rows != 1:
+        skip.update(("INK_PULL_STRIPES", "INK_FAST_RELEASE"))
+    if rows < 4:
+        skip.update(("INK_STRIPE_REUSE", "INK_SHARED_COEFF", "INK_KEEP_STRIPES"))
+        if "INK_CORRECT_CTRL" not in variant:
+            skip.add("INK_TILED_PAIR")
+    return tuple(k for k in variant if k not in skip)

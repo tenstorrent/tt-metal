@@ -21,7 +21,7 @@ from .program import front
 class Workspace:
     def __init__(self, mesh, rows, variant=()):
         self.variant = variant
-        if ("INK_WIDE_FAST" in variant or "INK_WIDE_PARALLEL" in variant) and rows >= 256:
+        if {"INK_WIDE_FAST", "INK_WIDE_PARALLEL", "INK_WIDE_OVERLAP"}.intersection(variant) and rows >= 256:
             self.variant = (*variant, "INK_WIDE_PIPE")
         if not 32 <= rows <= 2048 or rows % 32:
             raise ValueError(rows)
@@ -106,6 +106,7 @@ class Workspace:
             low_wo=self.low_wo,
             low_gate="INKLING_LOW_GATE" in self.variant,
             fp16_kv="INKLING_FP16_KV" in self.variant,
+            dense="INK_DENSE_PAGES" in self.variant,
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
         )
@@ -147,7 +148,13 @@ class Workspace:
             self.rows if dynamic else valid,
             low_x=self.low_x,
             low_a="INK_MOE_LOW_A" in self.variant,
-            fast=2 if "INK_WIDE_PARALLEL" in self.variant else "INK_WIDE_FAST" in self.variant,
+            fast=(
+                3
+                if "INK_WIDE_OVERLAP" in self.variant
+                else 2
+                if "INK_WIDE_PARALLEL" in self.variant
+                else "INK_WIDE_FAST" in self.variant
+            ),
             exact=exact,
         )
         timed(
