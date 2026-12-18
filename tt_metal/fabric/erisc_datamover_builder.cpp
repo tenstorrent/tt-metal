@@ -634,53 +634,33 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
         [](size_t sum, const MemoryRegion& region) { return sum + region.get_size(); });
 
     // Create the static channel allocator with per-VC channel distribution
-    const auto make_static_allocator = [&](size_t worker_slots_to_give_up) {
-        return std::make_shared<tt::tt_fabric::FabricStaticSizedChannelsAllocator>(
-            topology,
-            options,
-            this->num_used_sender_channels_per_vc,
-            this->num_used_receiver_channels_per_vc,
-            this->channel_buffer_size_bytes,
-            available_channel_buffering_space,
-            this->available_buffer_memory_regions,
-            worker_slots_to_give_up);
-    };
-    auto static_allocator = make_static_allocator(0);
-
-    // The channel progress log is carved top-down from max_l1_loading_size after slot selection so turning it on
-    // leaves channel buffer addresses and slot counts unchanged whenever it fits in the leftover tail. When it doesn't
-    // fit and the log may take a worker slot, VC0's worker channel gives up one slot to make room.
-    const auto& rtoptions = fabric_context.get_rtoptions();
-    const bool enable_channel_progress_log = rtoptions.get_enable_fabric_channel_progress_log();
-    const bool may_take_worker_slot = rtoptions.get_fabric_channel_progress_log_may_take_worker_slot();
-    const size_t channel_progress_log_addr =
-        tt::round_down(this->max_l1_loading_size - sizeof(RouterChannelProgressLog), eth_word_l1_alignment);
-    const size_t channel_progress_log_reserved_bytes = this->max_l1_loading_size - channel_progress_log_addr;
-    const auto channel_progress_log_fits = [&](const FabricStaticSizedChannelsAllocator& allocator) {
-        return allocator.get_channel_buffers_end_address() <= channel_progress_log_addr;
-    };
-    if (enable_channel_progress_log && !channel_progress_log_fits(*static_allocator) && may_take_worker_slot) {
-        log_warning(
-            tt::LogFabric,
-            "Fabric channel progress log: {} B left above the channel buffers, {} B needed. VC0's worker channel "
-            "gives up one slot to make room.",
-            this->max_l1_loading_size - static_allocator->get_channel_buffers_end_address(),
-            channel_progress_log_reserved_bytes);
-        static_allocator = make_static_allocator(1);
-    }
+    auto static_allocator = std::make_shared<tt::tt_fabric::FabricStaticSizedChannelsAllocator>(
+        topology,
+        options,
+        this->num_used_sender_channels_per_vc,
+        this->num_used_receiver_channels_per_vc,
+        this->channel_buffer_size_bytes,
+        available_channel_buffering_space,
+        this->available_buffer_memory_regions);
 
     this->channel_allocator = static_allocator;
     this->channel_buffers_end_address = static_allocator->get_channel_buffers_end_address();
 
-    if (enable_channel_progress_log) {
+    // The channel progress log is carved top-down from max_l1_loading_size after slot selection so turning it on
+    // leaves channel buffer addresses and slot counts unchanged whenever it fits in the leftover tail.
+    if (fabric_context.get_rtoptions().get_enable_fabric_channel_progress_log()) {
         const size_t pre_log_l1_end = this->max_l1_loading_size;
+        const size_t channel_progress_log_addr =
+            tt::round_down(pre_log_l1_end - sizeof(RouterChannelProgressLog), eth_word_l1_alignment);
+        const size_t channel_progress_log_reserved_bytes = pre_log_l1_end - channel_progress_log_addr;
         this->channel_progress_log_l1_address = channel_progress_log_addr;
         this->max_l1_loading_size = channel_progress_log_addr;
         TT_FATAL(
             this->channel_buffers_end_address <= this->max_l1_loading_size,
             "TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG needs {} B at the top of usable router L1 ({} B log aligned "
             "to {} B), but only {} B are left above the channel buffers (channel buffers end at {:#x}, log starts at "
-            "{:#x}, usable L1 ends at {:#x}, slot size {} B). {}",
+            "{:#x}, usable L1 ends at {:#x}, slot size {} B). Use a different fabric channel buffer size, or turn the "
+            "log off.",
             channel_progress_log_reserved_bytes,
             sizeof(RouterChannelProgressLog),
             eth_word_l1_alignment,
@@ -688,12 +668,7 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
             this->channel_buffers_end_address,
             this->channel_progress_log_l1_address,
             pre_log_l1_end,
-            this->channel_buffer_size_bytes,
-            may_take_worker_slot
-                ? "Giving up one worker channel slot was not enough; use a different fabric channel buffer size, or "
-                  "turn the log off."
-                : "Set TT_METAL_FABRIC_CHANNEL_PROGRESS_LOG_MAY_TAKE_WORKER_SLOT=1 to take a worker channel slot for "
-                  "the log, use a different fabric channel buffer size, or turn the log off.");
+            this->channel_buffer_size_bytes);
         this->available_buffer_memory_regions.back().size =
             this->max_l1_loading_size - this->available_buffer_memory_regions.back().start_address;
     }
