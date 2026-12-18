@@ -163,7 +163,8 @@ Every parameter is named, so a misspelt one is a `TypeError`.
 | `trace` | Pass a list; it fills with one `StageRecord` per step. See [when a comparison fails](#when-a-comparison-fails). |
 | `dest_out` | Pass a list; it fills with each output tile's Dest before the pack. |
 | `layout` | The op's tile grid, an instance of its `LAYOUT` (below). Another op's layout class is a `TypeError`. |
-| `pack` | `PackEffects(relu_type, relu_threshold, edge_mask, stoch_rnd)`. |
+| `pack` | `PackEffects(relu_type, relu_threshold, edge_mask, stoch_rnd, l1_acc)`. |
+| `l1_acc_onto` | What the output buffer holds before the run, such as an earlier run's result. Pass it exactly when `PackEffects(l1_acc=L1Accumulation.Yes)`. |
 
 The tile grid is the op's own frozen dataclass, named by its `LAYOUT`:
 
