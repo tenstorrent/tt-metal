@@ -495,9 +495,9 @@ TTNN tutorials in this documentation are written as Jupyter notebooks (`.ipynb`)
 
 This hook performs the following actions:
 
-- Detects all staged Jupyter notebook files under the notebooks/ directory.
+- Detects all staged Jupyter notebook files under the `ttnn/tutorials/` directory.
 - Converts each notebook to a Python script using jupyter nbconvert with a custom template.
-- Writes the output to the python/ directory only if there are changes.
+- Writes the output to the `ttnn/tutorials/basic_python/` directory only if there are changes.
 - Automatically stages new or updated Python scripts for commit.
 - Exits with a non-zero status code if any files were modified, alerting Git to re-check the commit.
 
