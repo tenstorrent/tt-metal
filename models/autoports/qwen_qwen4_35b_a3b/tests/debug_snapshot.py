@@ -66,6 +66,15 @@ def main():
         ad.prefill_forward(torch.tensor([A3[:256]]), np.array([0]), np.array([256]), ptr(400), None, empty_slots=[15])
         ad.prefill_forward(torch.tensor([A3[:200]]), np.array([0]), np.array([200]), ptr(140), None, empty_slots=[16])
 
+        for li in S.k:
+            line = []
+            for name, cache in (("k", S.k[li]), ("v", S.v[li]), ("raw", S.idx_raw[li]), ("comp", S.idx_comp[li])):
+                c = h(cache)
+                x, y = c[260:264], c[400:404]
+                rel = [(x[b] - y[b]).abs().max().item() / (y[b].abs().max().item() + 1e-6) for b in range(4)]
+                line.append(name + " " + " ".join(f"{r:.3f}" for r in rel))
+            print(f"CACHE L{li}: " + " | ".join(line))
+
         def kl(a, b):
             pa, pb = torch.log_softmax(a.double(), -1), torch.log_softmax(b.double(), -1)
             return float((pa.exp() * (pa - pb)).sum())
