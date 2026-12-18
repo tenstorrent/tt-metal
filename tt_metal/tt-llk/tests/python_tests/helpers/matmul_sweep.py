@@ -227,9 +227,9 @@ MATMUL_MIXED_B_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
 
 # Float16 beside Float16_b: the {Float16, Float16_b} pairs with a Float16 side, since the
 # main format lists already hold Float16_b -> Float16_b. Float16_b -> Float16 needs
-# dest_acc=Yes (is_dest_acc_needed). test_matmul / test_perf_matmul sweep it with every
-# dest_sync; test_math_matmul / test_perf_math_matmul on the per-tile grid at throttle 0
-# and dest_sync=Half only.
+# dest_acc=Yes (is_dest_acc_needed). test_perf_matmul sweeps it with every dest_sync and
+# test_matmul at dest_sync=Half; test_math_matmul / test_perf_math_matmul on the per-tile
+# grid at throttle 0 and dest_sync=Half only.
 MATMUL_FLOAT16_FORMATS = [
     InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
     InputOutputFormat(DataFormat.Float16, DataFormat.Float16_b),
