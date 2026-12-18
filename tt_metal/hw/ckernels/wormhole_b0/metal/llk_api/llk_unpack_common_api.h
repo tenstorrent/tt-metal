@@ -46,10 +46,6 @@ inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std:
 
     // unpA -> srcA
     // unpB -> srcB
-    [[maybe_unused]] const std::uint32_t unpA_num_faces = get_operand_num_faces(unpA_operand_id);
-    [[maybe_unused]] const std::uint32_t unpA_face_r_dim = get_operand_face_r_dim(unpA_operand_id);
-    [[maybe_unused]] const std::uint32_t unpB_num_faces = get_operand_num_faces(unpB_operand_id);
-    [[maybe_unused]] const std::uint32_t unpB_face_r_dim = get_operand_face_r_dim(unpB_operand_id);
     const ckernel::TensorShape unpA_tensor_shape = get_operand_tensor_shape(unpA_operand_id);
     const ckernel::TensorShape unpB_tensor_shape = get_operand_tensor_shape(unpB_operand_id);
 
@@ -64,10 +60,10 @@ inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std:
         StateVal<Operand<Exu::Unpack>::InputFormatB>(unpack_src_format[unpB_operand_id]),
         StateVal<Operand<Exu::Unpack>::OutputFormatA>(unpack_dst_format[unpA_operand_id]),
         StateVal<Operand<Exu::Unpack>::OutputFormatB>(unpack_dst_format[unpB_operand_id]),
-        StateVal<Operand<Exu::Unpack>::FaceHeightA>(unpA_face_r_dim),
-        StateVal<Operand<Exu::Unpack>::FaceHeightB>(unpB_face_r_dim),
-        StateVal<Operand<Exu::Unpack>::NumFacesA>(unpA_num_faces),
-        StateVal<Operand<Exu::Unpack>::NumFacesB>(unpB_num_faces),
+        StateVal<Operand<Exu::Unpack>::FaceHeightA>(unpA_tensor_shape.face_r_dim),
+        StateVal<Operand<Exu::Unpack>::FaceHeightB>(unpB_tensor_shape.face_r_dim),
+        StateVal<Operand<Exu::Unpack>::NumFacesA>(unpA_tensor_shape.total_num_faces()),
+        StateVal<Operand<Exu::Unpack>::NumFacesB>(unpB_tensor_shape.total_num_faces()),
         StateDiscard<std::uint32_t>(unpA_tile_size),
         StateDiscard<std::uint32_t>(unpB_tile_size)));
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
