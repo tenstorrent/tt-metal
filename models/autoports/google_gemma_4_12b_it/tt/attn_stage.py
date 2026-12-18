@@ -67,7 +67,7 @@ CB_WSCR = 41
 CB_RSCR = 42
 CB_OSTG = 43
 CB_NEG = 44
-RA_COUNT = 52
+RA_COUNT = 53
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
 SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT = 8, 9, 10, 11, 12
@@ -80,8 +80,11 @@ OFF_HIN = 0  # 16 x 2 KB slots: raw [TH,32] head tiles from the M cores
 OFF_QROWS = OFF_HIN + 32768  # q rows [32 users, hd] bf16
 OFF_KVP = OFF_QROWS + 32768  # K (16 bfp8 tiles) then V (16)
 OFF_OSTK = OFF_KVP + 36864  # reducer stack: PMAX rows x (hd + 64) bf16
-OFF_DBG = OFF_OSTK + PMAX * 1152  # DBG_WORDS uint32
-OFF_KV = OFF_DBG + 1024  # K then V chunk buffers (KVD chunks of 32 bfp8 tiles each)
+RB_MAX = 640  # reducer stack row bytes ((HD / RPH + 64) * 2): RPH >= 2 on full layers
+OFF_DBG = OFF_OSTK + PMAX * RB_MAX  # DBG_WORDS uint32
+OFF_QALL = OFF_DBG + 1024  # q rows [B][16][hd] bf16 for B <= QALL_B (hub gather + multicast)
+QALL_B = 2
+OFF_KV = OFF_QALL + QALL_B * 16 * 512 * 2  # K then V chunk buffers (KVD chunks of 32 bfp8 tiles each)
 KV_CHUNK = 32 * 1088
 KVD_MAX = 3
 ARENA_NEED = OFF_KV + 2 * KVD_MAX * KV_CHUNK
@@ -326,6 +329,9 @@ class AttnStage:
         HDT, G, NQ, KB, NRT, NKVH, RPH = (gm[k] for k in ("HDT", "G", "NQ", "KB", "NRT", "NKVH", "RPH"))
         HDTR = HDT // RPH
         assert th in (2, 4, 8, 16) and 1 <= B <= th
+        assert (HDT // RPH + 2) * 64 <= RB_MAX
+        qmax = int(os.environ.get("ATTN_QALL_B", str(QALL_B)))
+        qall = self.arena.buffer_address() + OFF_QALL if B <= min(qmax, QALL_B) else 0
         assert k_cache.shape[1] == G and k_cache.shape[-1] == gm["hd"] and k_cache.shape[2] % 32 == 0
         BST = k_cache.shape[2] // 32  # tile rows per KV block
         assert page_table.memory_config().buffer_type == ttnn.BufferType.DRAM
@@ -394,7 +400,7 @@ class AttnStage:
             a += rect_words
             a += [(len(self.mcols) << 8) | self.out_per_col] + out_words
             a += [q[0], k[0], v[0], red[0]]
-            a += [self.xy[hub], 1 if i == hub else 0]
+            a += [self.xy[hub], 1 if i == hub else 0, qall]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
         ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, nplan, PMAX, NKVH, RPH, th]

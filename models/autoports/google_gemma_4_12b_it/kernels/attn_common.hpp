@@ -63,7 +63,9 @@ constexpr uint32_t RA_VB = 48;    // v H core of group 0 (full: the kv core)
 constexpr uint32_t RA_RB = 49;    // reducer 0 (reducer r at RB + r)
 constexpr uint32_t RA_HUB = 50;   // hub core (x<<16|y): gathers the "H done" signals
 constexpr uint32_t RA_ISHUB = 51;
-constexpr uint32_t RA_COUNT = 52;
+// q rows of all users [B][16 heads][hd] gathered on the hub and multicast to every chunk core (small B), 0 = off
+constexpr uint32_t RA_QALL = 52;
+constexpr uint32_t RA_COUNT = 53;
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 constexpr uint32_t HK_NONE = 0, HK_Q = 1, HK_K = 2, HK_V = 3, HK_KV = 4;

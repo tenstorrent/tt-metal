@@ -36,6 +36,50 @@ inline void zero_l1(uint32_t dst, uint32_t bytes) {
     noc_async_read_barrier();
 }
 
+// Run op(x0, y0, x1, y1, n) on the given rectangles (virtual coords) with the core (my_x, my_y) cut out.
+template <typename Op>
+inline void rects_without_self(uint32_t nrect, uint32_t rect_arg0, uint32_t my_x, uint32_t my_y, Op op) {
+    auto run = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        if (x0 > x1 || y0 > y1) {
+            return;
+        }
+        op(x0, y0, x1, y1, (x1 - x0 + 1) * (y1 - y0 + 1));
+    };
+    for (uint32_t r = 0; r < nrect; ++r) {
+        uint32_t x0 = get_arg_val<uint32_t>(rect_arg0 + 4 * r), y0 = get_arg_val<uint32_t>(rect_arg0 + 4 * r + 1);
+        uint32_t x1 = get_arg_val<uint32_t>(rect_arg0 + 4 * r + 2), y1 = get_arg_val<uint32_t>(rect_arg0 + 4 * r + 3);
+        if (my_x < x0 || my_x > x1 || my_y < y0 || my_y > y1) {
+            run(x0, y0, x1, y1);
+            continue;
+        }
+        if (my_y > y0) {
+            run(x0, y0, x1, my_y - 1);
+        }
+        if (my_y < y1) {
+            run(x0, my_y + 1, x1, y1);
+        }
+        if (my_x > x0) {
+            run(x0, my_y, my_x - 1, my_y);
+        }
+        if (my_x < x1) {
+            run(my_x + 1, my_y, x1, my_y);
+        }
+    }
+}
+
+// Write `bytes` at local `addr` to the same address on every other core of the rectangles.
+inline void mcast_data_rects(
+    uint32_t addr, uint32_t bytes, uint32_t nrect, uint32_t rect_arg0, uint32_t my_x, uint32_t my_y) {
+    rects_without_self(
+        nrect, rect_arg0, my_x, my_y, [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t n) {
+            if (n == 1) {
+                noc_async_write(addr, get_noc_addr(x0, y0, addr), bytes);
+            } else {
+                noc_async_write_multicast(addr, mc_addr(x0, y0, x1, y1, addr), bytes, n);
+            }
+        });
+}
+
 // Increment semaphore `sem_addr` by 1 on every core of the given rectangles (virtual coords), including self.
 // A multicast atomic cannot target its sender, so the rectangle holding self is split around it.
 inline void mcast_inc_rects(uint32_t sem_addr, uint32_t nrect, uint32_t rect_arg0, uint32_t my_x, uint32_t my_y) {

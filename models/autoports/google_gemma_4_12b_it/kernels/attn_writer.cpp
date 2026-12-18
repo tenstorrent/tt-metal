@@ -104,12 +104,27 @@ void kernel_main() {
         }
         stamp(dbg, DBG_W_HOUT);
         const uint32_t hub = get_arg_val<uint32_t>(RA_HUB);
+        const uint32_t qall = get_arg_val<uint32_t>(RA_QALL);
+        if (hkind == HK_Q && qall) {  // this head's q rows of the B users -> the hub's gather buffer
+            const uint32_t qrows = get_arg_val<uint32_t>(RA_QROWS);
+            const uint32_t head = get_arg_val<uint32_t>(RA_HHEAD);
+            for (uint32_t b = 0; b < B; ++b) {
+                noc_async_write(
+                    qrows + b * HD * 2, get_noc_addr(xy_x(hub), xy_y(hub), qall + (b * NQH + head) * HD * 2), HD * 2);
+            }
+            noc_async_write_barrier();
+        }
         noc_semaphore_inc(get_noc_addr(xy_x(hub), xy_y(hub), get_semaphore(SEM_HUB)), 1);
     }
     // ---------------- hub: all H outputs ready -> one increment of SEM_H on every chunk core ----------------
     if (get_arg_val<uint32_t>(RA_ISHUB) != 0) {
         volatile uint32_t* sem_hub = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_HUB));
         noc_semaphore_wait_min(sem_hub, NQH + NKVH);
+        const uint32_t qall = get_arg_val<uint32_t>(RA_QALL);
+        if (qall) {
+            mcast_data_rects(qall, B * NQH * HD * 2, nrect, RA_RECTS, my_x, my_y);
+            noc_async_write_barrier();
+        }
         mcast_inc_rects(get_semaphore(SEM_H), nrect, RA_RECTS, my_x, my_y);
         stamp(dbg, 7);
     }
@@ -133,11 +148,17 @@ void kernel_main() {
                 if (i == 0) {
                     zero_l1(wq + NQ * HD * 2, (32 - NQ) * HD * 2);
                 }
-                // rotate the start head by core so the chunk cores do not all hit the same H core at once
-                for (uint32_t j = 0; j < NQ; ++j) {
-                    const uint32_t hl = (j + C) % NQ;
-                    const uint32_t hc = xy_of(qb + p.g * NQ + hl);
-                    noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), qrows + p.b * HD * 2), wq + hl * HD * 2, HD * 2);
+                const uint32_t qall = get_arg_val<uint32_t>(RA_QALL);
+                if (qall) {  // multicast by the hub into local L1
+                    noc_async_read(get_noc_addr(qall + (p.b * NQH + p.g * NQ) * HD * 2), wq, NQ * HD * 2);
+                } else {
+                    // rotate the start head by core so the chunk cores do not all hit the same H core at once
+                    for (uint32_t j = 0; j < NQ; ++j) {
+                        const uint32_t hl = (j + C) % NQ;
+                        const uint32_t hc = xy_of(qb + p.g * NQ + hl);
+                        noc_async_read(
+                            get_noc_addr(xy_x(hc), xy_y(hc), qrows + p.b * HD * 2), wq + hl * HD * 2, HD * 2);
+                    }
                 }
                 noc_async_read_barrier();
                 if (i == 0) {
