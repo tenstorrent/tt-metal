@@ -136,5 +136,7 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
     }
+#ifdef NEMO_PROFILE
     stamps.write(TensorAccessorArgs<6>(), 64 + slot);
+#endif
 }
