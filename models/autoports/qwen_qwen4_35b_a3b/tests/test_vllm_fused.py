@@ -83,7 +83,7 @@ def main():
                 reset_sampling_state=first,
             )
             outs.append(o)
-            if i < 3:
+            if i < int(os.environ.get("STAGE_STEPS", "3")):
                 ttnn.synchronize_device(mesh)
                 print(f"[stage] decode step {i} done", flush=True)
             if len(outs) >= 2:
