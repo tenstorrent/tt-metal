@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""automatmul GCB (DESIGN.md 2.60): tt-metal's gather_in0 + global_cb calls (the DRAM prefetcher) served natively.
+"""automatmul GCB (DESIGN.md 2.64): tt-metal's gather_in0 + global_cb calls (the DRAM prefetcher) served natively.
 
 The setup is tt-metal's own (tests/ttnn/unit_tests/operations/prefetcher_common.py run_prefetcher_mm and
 transformers/test_prefetcher_BH_bench.py): a prefetcher sub-device of sender cores, a worker sub-device of the
@@ -230,7 +230,7 @@ DEVICE_PARAMS = [{"dispatch_core_axis": ttnn.DispatchCoreAxis.COL, "trace_region
         ("qb", 1, [(512, 1024)], ["bf8"], 3, 1.0),
         # two slices: with one slice this stream (a larger GCB page after a smaller one, the larger tensor's slice
         # exactly the GCB) returns NaN for tensor 0 in layers >= 1 with tt-metal's own matmul too (GCB2 diag 290776,
-        # DESIGN.md 2.60 Validation): the prefetcher's limitation, not the consumer's
+        # DESIGN.md 2.64 Validation): the prefetcher's limitation, not the consumer's
         ("qb", 2, [(1024, 2048), (2048, 512)], ["bf8", "bf4"], 3, 2.0),
         ("qb", 2, [(256 + 32, 512 + 224), (128, 128 + 64), (512 + 256, 224)], ["bf4", "bf8", "bf4"], 2, 1.0),  # padding
         ("qb", 3, [(2048, 1536)], ["bf16"], 2, 1.0),

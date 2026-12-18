@@ -567,7 +567,7 @@ inline void k_xrd_out(const KCtx& c, const std::string& where) {  // xrd_wr.cpp 
 
 // Kernels with no DRAM access (their sources call no bank-id, accessor or address-generator API on DRAM)
 inline const std::set<std::string>& no_dram() {
-    // GCB (DESIGN.md 2.60): gcb_in0.cpp reads the activation from the ring cores' L1, gcb_in1.cpp acks the prefetcher's
+    // GCB (DESIGN.md 2.64): gcb_in0.cpp reads the activation from the ring cores' L1, gcb_in1.cpp acks the prefetcher's
     // global CB pages to its senders' L1: neither touches DRAM
     static const std::set<std::string> s{"tt_mm2d_in0_receiver.cpp", "compute.cpp", "mm2d_compute.cpp",
                                          "mlp_compute.cpp", "in0d_mc.cpp", "gcb_in0.cpp", "gcb_in1.cpp"};
@@ -603,6 +603,8 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_in0_sender_amm(c);
         } else if (b == "amm_sp_in1rw.cpp") {
             k_sp_in1rw(c);
+        } else if (b == "amm_sp_in0r.cpp") {  // SPM2: the multicast activation's receivers: only the mask rows (ct 4)
+            sp_rows(c, acc_at(c.k, 4), "sparsity rows (amm_sparse.h read_page)");
         } else if (b == "tt_mm2d_in0_sender.cpp" || b == "in0s_tt_wr.cpp") {
             k_in0_sender_tt(c);
         } else if (b == "in0d_rd.cpp") {

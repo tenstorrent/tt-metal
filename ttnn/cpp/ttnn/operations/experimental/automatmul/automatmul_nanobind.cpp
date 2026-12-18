@@ -1135,7 +1135,7 @@ void bind_automatmul(nb::module_& mod) {
             return amm::ccl_choose(w, S, activation);
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
-    // GCB (DESIGN.md 2.60): tt-metal's gather_in0 + global_cb call (the DRAM prefetcher's weight), automatmul's program
+    // GCB (DESIGN.md 2.64): tt-metal's gather_in0 + global_cb call (the DRAM prefetcher's weight), automatmul's program
     mod.def(
         "automatmul_gcb_matmul",
         [](const Tensor& a, const Tensor& w, const tt::tt_metal::experimental::GlobalCircularBuffer& global_cb,
@@ -1175,7 +1175,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(),
         R"doc(y = act(a @ W) for tt-metal's gather_in0 + global_cb call: the activation L1 width-sharded on the ring
         cores (the global CB's receivers), the weight delivered into the global CB by ttnn.dram_prefetcher, the output L1
-        width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.60).)doc");
+        width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.64).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
     mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
 }

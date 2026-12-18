@@ -95,9 +95,9 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | program_config | honoured | fused_activation / untilize_out taken, tuning fields ignored (planned); a compute_with_storage_grid_size smaller than the device's worker grid refused (USE) |
 | core_grid | honoured | refused (ValueError naming a rectangular sub_device_id or ttnn.matmul; USE) |
 | in0_column_offset (a wider interleaved in0) | read in place (2D reuse config only) | **native** (NAT5): read in place by every interleaved family (the in0 readers' row stride) |
-| prefetcher_pipes | the DRAM prefetcher (DRAM-sender pipes) | empty (ttnn's default): accepted; otherwise refused (no model passes them; USE). tt-metal accepts them on BH and is correct (its pipe tests on QB2 291771: 9 + 25 + 175 passed); serving them natively is follow-up GCB-2 (DESIGN.md 2.60, REL F11) |
+| prefetcher_pipes | the DRAM prefetcher (DRAM-sender pipes) | empty (ttnn's default): accepted; otherwise refused (no model passes them; USE). tt-metal accepts them on BH and is correct (its pipe tests on QB2 291771: 9 + 25 + 175 passed); serving them natively is follow-up GCB-2 (DESIGN.md 2.64, REL F11) |
 | activation outside the fusable list (exp, sqrt, mish, ...) | ttnn::unary_chain after the matmul (activation=); program_config.fused_activation: TT_THROW (get_activation_type fuses only the list above) | the same: one ttnn.unary_chain after the call and its bias (USE); nothing tt fuses is left unfused (NAT5) |
-| global_cb / sub_device_id (prefetcher) | sub_device_id: accepted on BH (1D / 2D anchored at the sub-device's start; the default config TT_FATALs on a sub-device) [M NAT-4]; global_cb: taken by the 1D gather_in0 config (ttnn.dram_prefetcher's worker-sender GCB; mcast_in0 + global_cb needs a DRAM sender: refused) | sub_device_id: **native** (1D / 2D planned on and translated to the sub-device's rectangle; NAT-4); global_cb: **native** (GCB, DESIGN.md 2.60: automatmul's program on the ring reads the GCB in place) |
+| global_cb / sub_device_id (prefetcher) | sub_device_id: accepted on BH (1D / 2D anchored at the sub-device's start; the default config TT_FATALs on a sub-device) [M NAT-4]; global_cb: taken by the 1D gather_in0 config (ttnn.dram_prefetcher's worker-sender GCB; mcast_in0 + global_cb needs a DRAM sender: refused) | sub_device_id: **native** (1D / 2D planned on and translated to the sub-device's rectangle; NAT-4); global_cb: **native** (GCB, DESIGN.md 2.64: automatmul's program on the ring reads the GCB in place) |
 
 ## Validation
 
@@ -190,7 +190,7 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (
 | untilize_out (row-major output) | 2 | ignored | converted (to_layout); tt-metal's untilize_out returns wrong data on BH |
 | batched weight (per head / per expert) | ~14 | refused | NAT round 3: native (batched mode); QB2 vs tt on the same I/O: experts 0.55-0.79, DeepSeek wkv_b 0.90-0.91 interleaved, 0.61-0.99 on tt's batched DRAM-sharded I/O (Galaxy re-run owed) |
 | runtime second operand (attention, GDN state, MoE combine) | ~31 | refused (L1), re-planned per address (DRAM) | NWT: wrapped and planned once per tensor spec, not per address; L1 interleaved native (NWT-3); L1-sharded by batch native (PV) |
-| global_cb / sub_device_id (prefetcher) | ~12 | refused | sub_device_id: native (NAT-4); global_cb: native (GCB, DESIGN.md 2.60) |
+| global_cb / sub_device_id (prefetcher) | ~12 | refused | sub_device_id: native (NAT-4); global_cb: native (GCB, DESIGN.md 2.64) |
 | fused collective matmuls (all_gather_matmul, matmul_reduce_scatter, llama_rs_matmul) | ~10 | other entry points | GCL agent (cells below) |
 
 Every static-weight configuration the surveyed models pass to ttnn.linear / ttnn.matmul is accepted with no tuning,
@@ -539,7 +539,7 @@ Galaxy's 8-wide rings, and minimal_matmul-style `[1, 1, S, K]` with S not a mult
    depends on the die, the contour (TDP) and the L1 state at first call, and a different plan (K split, K blocking
    under a bf16 Dst) rounds differently.
 7. **Prefetcher.** sub_device_id is native on a rectangular sub-device (NAT-4); global_cb (~10 rows, the DRAM
-   prefetcher's gather_in0 calls) is native (GCB, DESIGN.md 2.60); a non-empty prefetcher_pipes (no model) is refused.
+   prefetcher's gather_in0 calls) is native (GCB, DESIGN.md 2.64); a non-empty prefetcher_pipes (no model) is refused.
 8. **Fused collective matmuls.** Any group of either axis of a 2D mesh, the Galaxy 8 x 4 included, ring or line (GCL).
    GCL2 (DESIGN §2.52): tt-metal's signatures, ttnn weights in place, every x dtype, batch-folded x, output dtype /
    memory_config, bias, persistent output and gather buffer; 2D fabric configs by composition (GCL-6). Still open: a
