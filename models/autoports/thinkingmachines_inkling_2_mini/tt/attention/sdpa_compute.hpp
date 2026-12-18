@@ -35,6 +35,11 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
         return;
     }
 #endif
+#ifdef INK_STORE_PLANES
+    constexpr bool direct_store = (Out == 24 && A == 8 && !Transpose);
+#else
+    constexpr bool direct_store = false;
+#endif
     DataflowBuffer b(B), out(Out);
     matmul_block_init(A, B, Transpose, 4, 1, K);
 #if defined(INKLING_FP16_KV) && (!defined(INK_PAIRED_ATTN) || defined(INK_FLOAT_ATTN))
@@ -47,7 +52,9 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     }
     pack_reconfig_data_format(Out);
     b.wait_front(K * 4);
-    out.reserve_back(4);
+    if constexpr (!direct_store) {
+        out.reserve_back(4);
+    }
     tile_regs_acquire();
 #if defined(INK_BURST_KV) && !defined(INK_PAIRED_ATTN)
     if (paired_tiles && B == 22 && !Transpose) {
@@ -61,7 +68,7 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     {
         for (unsigned k = 0; k < K; ++k) {
 #if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
-            high_product<A, B, Transpose>(start + k, k * 4);
+            high_product<A, B, Transpose>(direct_store ? k : start + k, k * 4);
 #else
             matmul_block(A, B, start + k, k * 4, 0, Transpose, 4, 1, K);
 #endif
@@ -93,10 +100,16 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
     tile_regs_wait();
     for (unsigned j = 0; j < 4; ++j) {
         unsigned tile = paired_tiles && B == 21 && Transpose ? burst::score(j) : j;
-        pack_tile(tile, Out);
+        if constexpr (direct_store) {
+            pack_tile<true>(tile, Out, start * 4 + j);
+        } else {
+            pack_tile(tile, Out);
+        }
     }
     tile_regs_release();
-    out.push_back(4);
+    if constexpr (!direct_store) {
+        out.push_back(4);
+    }
 }
 
 #ifdef INKLING_TEAM_REDUCE

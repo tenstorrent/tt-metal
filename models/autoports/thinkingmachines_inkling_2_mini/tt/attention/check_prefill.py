@@ -80,6 +80,8 @@ def check(
     float_attn=False,
     contexts=None,
     direct=(),
+    float_options=(),
+    precise_tau=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -177,6 +179,8 @@ def check(
             float_attn=float_attn,
             capture=capture,
             direct=direct,
+            float_options=float_options,
+            precise_tau=precise_tau,
             precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,
@@ -358,6 +362,8 @@ def main():
     parser.add_argument("--low-gate", action="store_true")
     parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--low-rel", action="store_true")
+    parser.add_argument("--precise-tau", action="store_true")
+    parser.add_argument("--float-options", nargs="+", choices=("cache", "aligned", "exp8", "store", "cast"), default=())
     parser.add_argument("--float-attn", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--precise-history", action="store_true")
@@ -440,6 +446,7 @@ def main():
                     float_attn=args.float_attn,
                     precise_history=args.precise_history,
                     float_ring=args.float_ring,
+                    precise_tau=args.precise_tau,
                 )
                 result = check(
                     mesh,
@@ -450,6 +457,7 @@ def main():
                     valid,
                     grouped=args.grouped and not args.compare,
                     dense=args.dense,
+                    float_options=args.float_options,
                     sfpu_exp=args.sfpu_exp,
                     sfpu_cast=args.sfpu_cast,
                     sfpu_shift=args.sfpu_shift,
@@ -471,6 +479,7 @@ def main():
                 )
                 if (
                     args.tail
+                    or args.float_options
                     or args.stable_pv
                     or args.row_softmax
                     or args.twin_pv
@@ -508,6 +517,7 @@ def main():
                             precise_history=args.precise_history,
                             float_ring=args.float_ring,
                             last_position=True,
+                            extra=("INK_PRECISE_TAU",) if args.precise_tau else (),
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
                         print("identical last-position attention", visit, n, edge.POSITION, flush=True)
@@ -532,6 +542,7 @@ def main():
                         float_attn=args.float_attn,
                         precise_history=args.precise_history,
                         float_ring=args.float_ring,
+                        precise_tau=args.precise_tau,
                     )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(

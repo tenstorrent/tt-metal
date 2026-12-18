@@ -9,7 +9,7 @@
 #include "meter.hpp"
 #ifdef INKLING_FIXED_SPLITS
 #include "wide_exact.hpp"
-#ifdef INKLING_SFPU_EXP
+#if defined(INKLING_SFPU_EXP) || defined(INK_FLOAT_EXP8)
 #include "ordered_exp.hpp"
 #endif
 #ifdef INKLING_FP16_KV
@@ -109,6 +109,9 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     matmul_blocks(rel_query, profiles, bias, 1, 32, 1, 1, 8, 1, 1, 4, true);
 #endif
     r.pop_front(1);
+#ifdef INK_CACHE_PLANES
+    cache_query_planes();
+#endif
     projected.wait_front(32);
     auto vectors = projected.get_tile_address(0);
     meter.lap(3);
@@ -193,8 +196,8 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             reinterpret_cast<float*>(scores_address),
             reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4));
 #endif
-#ifdef INKLING_SFPU_EXP
-#ifdef INKLING_SFPU_MASKED
+#if defined(INKLING_SFPU_EXP) || defined(INK_FLOAT_EXP8)
+#if defined(INKLING_SFPU_MASKED) || defined(INK_FLOAT_EXP8)
         {
 #else
         if (dense(p, t, page)) {
@@ -217,7 +220,9 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             finish_vectors();
 #endif
             DataflowBuffer exponents(acc_b);
-#ifdef INKLING_SFPU_CAST
+#ifdef INK_FLOAT_CASTS
+            constexpr unsigned exponent_tiles = 5;
+#elif defined(INKLING_SFPU_CAST)
             constexpr unsigned exponent_tiles = 1;
 #else
             constexpr unsigned exponent_tiles = 4;
@@ -233,7 +238,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #ifdef INKLING_SFPU_SHIFT
             sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
             peaks.pop_front(1);
-#ifdef INKLING_SFPU_MASKED
+#if defined(INKLING_SFPU_MASKED) || defined(INK_FLOAT_EXP8)
             if (dense(p, t, page))
 #endif
             {
@@ -251,7 +256,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             for (unsigned j = 0; j < 4; ++j) {
                 ink_exp5_tile(j);
             }
-#ifdef INKLING_SFPU_CAST
+#if defined(INKLING_SFPU_CAST) || defined(INK_FLOAT_CASTS)
             ink_accumulate_probability_tile<0>();
             ink_accumulate_probability_tile<1>();
             ink_accumulate_probability_tile<2>();
@@ -267,7 +272,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             pack_reconfig_data_format(acc_b);
             pack_tile(4, acc_b);
 #else
-            for (unsigned j = 0; j < 4; ++j) {
+            for (unsigned j = 0; j < exponent_tiles; ++j) {
                 pack_tile(j, acc_b);
             }
 #endif
@@ -276,7 +281,17 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             exponents.wait_front(exponent_tiles);
             auto ptr = exponents.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-#ifdef INKLING_SFPU_MASKED
+#ifdef INK_FLOAT_CASTS
+            auto words = reinterpret_cast<const uint32_t*>(ptr);
+            auto out = reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4);
+            for (unsigned j = 0; j < 4096; j += lanes) {
+                auto bits = __riscv_vle32_v_u32m4(words + j, lanes);
+                __riscv_vse16_v_u16m2(out + j, __riscv_vnsrl_wx_u16m2(bits, 16, lanes), lanes);
+                __riscv_vse16_v_u16m2(out + j + 4096, __riscv_vnsrl_wx_u16m2(bits, 0, lanes), lanes);
+            }
+            ptr += 4 * 4096;
+#endif
+#if defined(INKLING_SFPU_MASKED) || defined(INK_FLOAT_EXP8)
             if (!dense(p, t, page)) {
                 masked_finish(
                     p,
@@ -312,6 +327,14 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
 #ifdef INKLING_FP16_KV
         pr.wait_front(vector_tiles);
+#ifdef INK_STORE_PLANES
+        if (step < 32 && (p.start + t.offset) % 128 + t.rows <= 128) {
+            matmul_four<masks, values, 24, 4, false>(step);
+            pr.pop_front(vector_tiles);
+            meter.lap(7);
+            continue;
+        }
+#endif
         matmul_four<masks, values, acc_a, 4, false>();
 #else
         pack_reconfig_data_format(acc_a);
@@ -327,7 +350,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         current.pop_front(4);
         meter.lap(8);
     }
-#ifdef INKLING_SFPU_ACCUM
+#if defined(INKLING_SFPU_ACCUM) || defined(INK_STORE_PLANES)
     storage.push_back(ordered_pages);
     storage.wait_front(ordered_pages);
 #endif
@@ -346,7 +369,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     tap.push_back(4);
 #endif
     result.push_back(output_tiles);
-#ifdef INKLING_SFPU_ACCUM
+#if defined(INKLING_SFPU_ACCUM) || defined(INK_STORE_PLANES)
     // The CB24 push above fences the tiled PV writes before combine.
     // Keep this task's gate and sink alive until RVV has read the last
     // row. Otherwise unpack releases q_input for the next query early.
@@ -357,6 +380,9 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
     storage.pop_front(ordered_pages);
     projected.pop_front(32);
+#ifdef INK_CACHE_PLANES
+    DataflowBuffer(58).pop_front(32);
+#endif
     q.pop_front(vector_tiles);
 #else
     mask.reserve_back(40);

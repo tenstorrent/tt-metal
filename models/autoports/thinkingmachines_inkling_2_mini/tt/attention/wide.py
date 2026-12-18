@@ -54,6 +54,8 @@ def launch(
     float_attn=False,
     capture=None,
     direct=(),
+    float_options=(),
+    precise_tau=False,
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
@@ -67,7 +69,7 @@ def launch(
         fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
     )
     cfg.enable_trisc2_rvv = True
-    if sfpu_cast or sfpu_shift:
+    if sfpu_cast or sfpu_shift or "cast" in float_options:
         cfg.dst_full_sync_en = True
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for cb in () if fixed else range(16, 21):
@@ -142,6 +144,18 @@ def launch(
             flags.append(("INK_CAPTURE_CONTEXT", "1"))
             for op in direct:
                 flags.append(("INK_RVV_" + op, "1"))
+        if precise_tau:
+            flags.append(("INK_PRECISE_TAU", "1"))
+        if "cache" in float_options:
+            flags.append(("INK_CACHE_PLANES", "1"))
+        if "aligned" in float_options:
+            flags.extend((("INK_HALF_RNE", "1"), ("INK_ALIGNED_HALF_RNE", "1")))
+        if "exp8" in float_options:
+            flags.append(("INK_FLOAT_EXP8", "1"))
+        if "cast" in float_options:
+            flags.append(("INK_FLOAT_CASTS", "1"))
+        if "store" in float_options:
+            flags.append(("INK_STORE_PLANES", "1"))
         if float_attn:
             flags.append(("INK_FLOAT_ATTN", "1"))
         if paired:
@@ -212,6 +226,8 @@ def launch(
             buffers[8] = (b16, 8)
         if sfpu_cast:
             buffers[19] = (f32, 1)
+        if "cast" in float_options:
+            buffers[19] = (f32, 5)
         if low_wo is not None:
             buffers[21] = (b16, 8)
     if audit or profile:
@@ -221,12 +237,17 @@ def launch(
     cbs = [
         buffer(cores, i, dtype, n)
         for i, (dtype, n) in enumerate(buffers)
-        if not fixed or i not in (14, 15, 16, 17, 19, 20) or (sfpu_exp and i == 19) or (sfpu_shift and i == 14)
+        if not fixed
+        or i not in (14, 15, 16, 17, 19, 20)
+        or ((sfpu_exp or "exp8" in float_options) and i == 19)
+        or (sfpu_shift and i == 14)
     ]
     if fixed:
         cbs.append(buffer(cores, 24, f32, 131))
     if dynamic:
         cbs.append(buffer(cores, 25, ttnn.uint32, 1))
+    if "cache" in float_options:
+        cbs.append(buffer(cores, 58, b16, 32))
     if float_attn:
         cbs.append(buffer(cores, 59, b16, 8))
     if capture is not None:

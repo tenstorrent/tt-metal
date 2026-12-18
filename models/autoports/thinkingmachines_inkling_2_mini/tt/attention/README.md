@@ -388,3 +388,35 @@ CPU evaluation with the 579-row short goldens over 48 visits measured 3.11e-7 me
 ### Isolating QK and PV accumulation
 
 The standalone `tt.attention.slope` test records the FP32 context before gating and WO rounding on the final 32 queries of 1 through 256 physical pages of the visit-5 long fixture. Its RVV control reconstructs the scaled values of both signed half terms and takes FP32 dot products directly. The 8-plane and RVV comparisons use the same encoded inputs. Switching one operation at a time isolates QK and PV errors against the common reference. Only the recorded path allocates a 16 KiB output buffer per worker. Estimate .20 h, actual .10 h for the direct-product kernels and capture. All four RVV variants passed offline compilation and spill checks.
+
+The d21bd758d99 slope run passed on all 36 cases (.017 h vs .04 estimated). The table shows mean relative errors before gating, in parts per million, with the original Q15 position scale. For each product the contribution compares the eight-plane output with the same inputs and that product alone replaced by direct RVV. The first and last columns of data compare against the CPU FP32 fixture.
+
+| Pages | Both eight-plane | PV contribution | QK contribution | Both direct |
+|---:|---:|---:|---:|---:|
+| 1 | 1.222 | .718 | .780 | .693 |
+| 2 | 1.380 | .697 | .924 | .767 |
+| 4 | 1.494 | .731 | 1.143 | .862 |
+| 8 | 1.426 | .647 | 1.014 | .730 |
+| 16 | 1.433 | .680 | 1.096 | .742 |
+| 32 | 1.334 | .707 | .927 | .701 |
+| 64 | 1.363 | .711 | .928 | .716 |
+| 128 | 4.821 | .677 | .948 | 4.861 |
+| 256 | 4.611 | .640 | 1.055 | 4.692 |
+
+Product error stayed roughly constant as the number of pages grew. Error rose above 8192 tokens even with direct products. At that threshold long-context scaling starts. The standalone `precise_tau=True` option for prefill and `INK_PRECISE_TAU` for both kernels evaluate the log scale using Q28 atanh through degree 15. A C++ host sweep against FP64 on all 1,048,576 lengths gave maximum absolute error 6.145e-8, within one FP32 ulp. Estimate .04 h, actual .02 h.
+
+### Profiling the paired control
+
+The ce7f0611bd7 `half_probe --rounded-rhs --blocks --planes --verify-aligned` run passed (.003 h vs .01 estimated). The eight-plane high products gave relative errors of 6.18e-8 and 6.06e-8 at K=8, and 1.72e-7 and 1.71e-7 at K=32. Shifting half operands to align the rounding point with a BF16 conversion made the native hardware rounding match the explicit bit logic on all tested halfway cases.
+
+Run `tt.attention.control_speed` through the job runner for paired comparisons on 512 rows starting at 32768, or add `--short` for 512 rows at zero. The long run also measures the position scaling change on the 64, 128 and 256-page suffixes. All other options must reproduce the original output exactly with the same scaling. Set `float_options` on the dense wide control path only. No options are enabled by default.
+
+| Option | Change |
+|---|---|
+| cache | Expand high Q planes in CB58 once per query tile. Costs 64 KiB of L1. |
+| store | Pack the first 32 PV products directly into CB24, provided the queries share a page. |
+| aligned | Align to a 16-bit shift before rounding FP16 operands. |
+| exp8 | Use the degree-eight polynomial on SFPU for all pages. |
+| cast | Requires exp8. Store two signed probability words per FP32 slot and reduce mass on SFPU in the original order. |
+
+The host cast check agreed on all 243,269,633 FP32 words from 2^-29 to 1 inclusive. Offline compute builds for separate and combined options cleared the RVV spill check. Estimate .15 h, actual .09 h for the wide variants, plus .08 h estimated and .03 h actual for the paired casts.

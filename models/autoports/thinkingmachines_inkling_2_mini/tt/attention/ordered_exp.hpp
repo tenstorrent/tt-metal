@@ -14,9 +14,19 @@ inline void ink_exp5() {
         x = sfpi::max(x, -80.f);
         sfpi::vFloat n = x * 1.44269504089f + 12582912.f;
         sfpi::vFloat r = (n - 12582912.f) * (-0.69314718056f) + x;
+#ifdef INK_FLOAT_EXP8
+        r = (n - 12582912.f) * 1.904654299957768e-9f + r;
+        sfpi::vFloat p = r * (1.f / 40320) + (1.f / 5040);
+        p = p * r + (1.f / 720);
+        p = p * r + (1.f / 120);
+        p = p * r + (1.f / 24);
+        p = p * r + (1.f / 6);
+        p = p * r + 0.5f;
+#else
         sfpi::vFloat p = r * 0.00836915f + 0.04191751f;
         p = p * r + 0.16666505f;
         p = p * r + 0.49998869f;
+#endif
         p = p * r + 1.f;
         p = p * r + 1.f;
         sfpi::vInt e = sfpi::as<sfpi::vInt>(n);
@@ -24,7 +34,7 @@ inline void ink_exp5() {
         sfpi::dst_reg++;
     }
 }
-#if defined(INKLING_SFPU_CAST) || defined(INK_STREAM_QK)
+#if defined(INKLING_SFPU_CAST) || defined(INK_STREAM_QK) || defined(INK_FLOAT_CASTS)
 // Positive probabilities use the same nearest-even binary16 conversion
 // and power-of-two scale as half_store. Put the encoded bits in the high
 // word of an FP32 register. All low bits are zero, so the ordinary BF16
@@ -33,7 +43,22 @@ sfpi_inline sfpi::vFloat ink_probability_word(sfpi::vFloat p) {
     using namespace sfpi;
     constexpr unsigned bias = (127 - 15 - 14) << 23;
     vUInt bits = as<vUInt>(p);
-#ifdef INK_NATIVE_PACK
+#ifdef INK_FLOAT_CASTS
+    // Preserve the signed residual in the low half of each packed
+    // word. Splitting at a power of two commutes with the +14 scale.
+    vUInt rounded = (bits + 4095u + ((bits >> 13) & 1u)) & 0xffffe000u;
+    vUInt high = (rounded - bias) << 3;
+    vFloat diff = p - as<vFloat>(rounded);
+    vUInt mag = as<vUInt>(sfpi::abs(diff));
+    vUInt low = ((mag + (4095u - bias) + ((mag >> 13) & 1u)) >> 13);
+    v_if(sfpi::abs(diff) < 0x1p-28f) { low = 0u; }
+    v_endif;
+    low = low | ((as<vUInt>(diff) >> 16) & 0x8000u);
+    vUInt pair = high | low;
+    v_if(p < 0x1p-28f) { pair = 0u; }
+    v_endif;
+    return as<vFloat>(pair);
+#elif defined(INK_NATIVE_PACK)
     // Scale and bias into the BF16 packer's bit positions before
     // rounding. Normal words span 0x0400..0x7400. Three zero low bits
     // make a BF16 halfway case exactly a binary16 halfway case.
@@ -79,7 +104,7 @@ namespace ckernel {
 inline void ink_exp5_tile([[maybe_unused]] unsigned tile) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_exp5, (8), tile, VectorMode::RC));
 }
-#if defined(INKLING_SFPU_CAST) || defined(INK_STREAM_QK)
+#if defined(INKLING_SFPU_CAST) || defined(INK_STREAM_QK) || defined(INK_FLOAT_CASTS)
 template <unsigned Tile>
 inline void ink_accumulate_probability_tile() {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_accumulate_probability, (Tile), Tile, VectorMode::C));

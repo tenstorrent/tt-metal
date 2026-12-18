@@ -9,7 +9,7 @@ namespace ink::attn::wide {
 // Compact state for 32 independent rows, each with the same 32 logical page
 // stripes as solo decode. Peaks and denominators are scalar FP32 bit patterns.
 struct alignas(64) Ordered {
-#ifdef INKLING_SFPU_ACCUM
+#if defined(INKLING_SFPU_ACCUM) || defined(INK_STORE_PLANES)
     float y[32][4096];
 #else
     float y[32][32][128];
@@ -45,7 +45,7 @@ inline bool dense(const Parameters& p, const QueryTask& t, unsigned page) {
 #endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 inline float* ordered_vector(Ordered& state, unsigned i, unsigned s, unsigned j) {
-#ifdef INKLING_SFPU_ACCUM
+#if defined(INKLING_SFPU_ACCUM) || defined(INK_STORE_PLANES)
     return state.y[s] + offset(i, j);
 #else
     return state.y[i][s] + j;
@@ -114,7 +114,7 @@ __attribute__((noinline)) inline void dense_probabilities(
         state.next[i] = scalar_bits(m);
         state.old_mass[i] = fresh ? 0 : state.mass[i][s];
         state.peak[i][s] = state.next[i];
-#ifdef INKLING_SFPU_EXP
+#if defined(INKLING_SFPU_EXP) || defined(INK_FLOAT_EXP8)
 #ifndef INKLING_SFPU_SHIFT
 #pragma GCC unroll 8
         for (unsigned j = 0; j < 8; ++j) {
@@ -126,15 +126,15 @@ __attribute__((noinline)) inline void dense_probabilities(
         state.new_mass[i] = finish_row<false>(dst, x, m);
 #endif
     }
-#ifndef INKLING_SFPU_EXP
+#if !defined(INKLING_SFPU_EXP) && !defined(INK_FLOAT_EXP8)
     rescale_dense(state, s);
 #endif
 }
-#ifdef INKLING_SFPU_EXP
+#if defined(INKLING_SFPU_EXP) || defined(INK_FLOAT_EXP8)
 __attribute__((noinline)) inline void dense_finish(Ordered& state, const float* logits, uint16_t* prob, unsigned s) {
     for (unsigned i = 0; i < 32; ++i) {
         unsigned base = tile_offset(i, 0);
-#ifdef INKLING_SFPU_CAST
+#if defined(INKLING_SFPU_CAST) || defined(INK_FLOAT_CASTS)
         state.new_mass[i] = scalar_bits(query_sum(read(logits + base)));
 #else
         state.new_mass[i] = finish_row<true>(prob + base, logits + base, splat(0));
@@ -147,11 +147,10 @@ __attribute__((noinline)) inline void dense_finish(Ordered& state, const float* 
 inline void dense_accumulate(Ordered& state, const float* current, unsigned s) {
     for (unsigned i = 0; i < 32; ++i) {
         auto scale = expand_bits(state.scale[i]);
-        auto y = state.y[i][s];
         auto v = current + tile_offset(i, 0);
 #pragma GCC unroll 8
         for (unsigned j = 0; j < 8; ++j) {
-            auto ptr = y + j * lanes;
+            auto ptr = ordered_vector(state, i, s, j * lanes);
             save(ptr, madd(read(ptr), scale, read(v + face(j))));
         }
     }
@@ -178,7 +177,7 @@ inline void probabilities_ordered(
 #endif
     for (unsigned i = 0; i < 32; ++i) {
         if (!selected(p, t, i, page)) {
-#ifdef INKLING_SFPU_MASKED
+#if defined(INKLING_SFPU_MASKED) || defined(INK_FLOAT_EXP8)
             state.next[i] = 0;
             for (unsigned j = 0; j < 128; j += lanes) {
                 save(logits + offset(i, j), splat(-1.e30f));
@@ -236,7 +235,7 @@ inline void probabilities_ordered(
 #endif
         state.scale[i] = scalar_bits(scale);
         state.peak[i][s] = scalar_bits(m);
-#ifdef INKLING_SFPU_MASKED
+#if defined(INKLING_SFPU_MASKED) || defined(INK_FLOAT_EXP8)
 #ifdef INKLING_SFPU_SHIFT
         state.next[i] = scalar_bits(m);
 #else
@@ -265,7 +264,7 @@ inline void probabilities_ordered(
 #endif
     }
 }
-#ifdef INKLING_SFPU_MASKED
+#if defined(INKLING_SFPU_MASKED) || defined(INK_FLOAT_EXP8)
 // Masked and relative pages may cross stripe boundaries inside a query block.
 // Each row owns its reduction and updates the same stripe as a single decode.
 __attribute__((noinline)) inline void masked_finish(
@@ -277,7 +276,7 @@ __attribute__((noinline)) inline void masked_finish(
     [[maybe_unused]] uint16_t* prob) {
     for (unsigned i = 0; i < 32; ++i) {
         auto base = tile_offset(i, 0);
-#ifdef INKLING_SFPU_CAST
+#if defined(INKLING_SFPU_CAST) || defined(INK_FLOAT_CASTS)
         auto den = query_sum(read(exponents + base));
 #else
         auto den = expand_bits(finish_row<true>(prob + base, exponents + base, splat(0)));

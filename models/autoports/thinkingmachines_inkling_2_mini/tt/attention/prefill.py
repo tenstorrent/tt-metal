@@ -57,6 +57,8 @@ def run(
     float_attn=False,
     capture=None,
     direct=(),
+    float_options=(),
+    precise_tau=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -88,6 +90,17 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if float_options and not (
+        float_attn
+        and wide
+        and dense
+        and not direct
+        and ("cast" not in float_options or "exp8" in float_options)
+        and set(float_options).issubset({"cache", "aligned", "exp8", "store", "cast"})
+    ):
+        raise ValueError(
+            "Wide control variants require the paired precision path, dense pages and ordinary matrix products"
+        )
     if direct and (capture is None or not set(direct).issubset({"QK", "PV"})):
         raise ValueError("Direct products require QK or PV with a captured context")
     if capture is not None and not (
@@ -210,6 +223,8 @@ def run(
             float_attn=float_attn,
             capture=capture,
             direct=direct,
+            float_options=float_options,
+            precise_tau=precise_tau,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -241,6 +256,7 @@ def run(
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
             + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INK_FLOAT_ATTN", "1")] if float_attn else [])
+            + ([("INK_PRECISE_TAU", "1")] if precise_tau else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
             + ([("INK_PRECISE_HISTORY", "1")] if precise_history else [])

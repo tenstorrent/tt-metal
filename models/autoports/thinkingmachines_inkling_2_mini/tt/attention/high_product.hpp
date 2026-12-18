@@ -33,8 +33,34 @@ __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ sr
 }
 #endif
 
+#ifdef INK_CACHE_PLANES
+// Every visible page uses the same four query tiles. Expand their high
+// terms once per query block before the first QK and retire them together.
+inline void cache_query_planes() {
+    DataflowBuffer q(4), cached(58);
+    q.wait_front(8);
+    cached.reserve_back(32);
+    [[maybe_unused]] auto address = q.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    auto src = reinterpret_cast<const uint32_t*>(address);
+    auto dst = reinterpret_cast<uint32_t*>(cached.get_write_ptr() << 4);
+    for (unsigned j = 0; j < 4; ++j) {
+        split_high(src + j * 512, dst + j * 4096);
+    }
+#endif
+    cached.push_back(32);
+    cached.wait_front(32);
+}
+#endif
+
 template <unsigned A, unsigned B, bool Transpose, unsigned Columns = 4>
 inline void high_product(unsigned activation, unsigned weights) {
+#ifdef INK_CACHE_PLANES
+    if constexpr (A == 4 && Transpose) {
+        matmul_block_k(58, B, activation * 8, weights, 0, Transpose, Columns, 1, 8, 8, 0);
+        return;
+    }
+#endif
     DataflowBuffer planes(59);
     [[maybe_unused]] auto source = DataflowBuffer(A).get_tile_address(activation);
     planes.reserve_back(8);

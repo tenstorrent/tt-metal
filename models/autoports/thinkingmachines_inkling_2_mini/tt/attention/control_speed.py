@@ -1,0 +1,113 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Trace precision control variants and verify the original output order."""
+
+import argparse
+import os
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.weights import Checkpoint
+from .check_prefill import check
+
+CONTROL = dict(
+    wide=True,
+    fixed=True,
+    dynamic=True,
+    poly_exp=True,
+    low_wo=True,
+    low_gate=True,
+    low_rel=True,
+    precise_history=True,
+    float_ring=True,
+    fp16_kv=True,
+    paired=True,
+    float_attn=True,
+    dense=True,
+)
+
+
+def tau_compare(mesh, checkpoint, data):
+    # Same global suffix as tt.attention.slope. Only change the log scaling.
+    for pages in (64, 128, 256):
+        end = pages * 128
+        ref = data["context"][end - 32 : end].flatten(1)
+        for precise in (False, True):
+            contexts = {}
+            check(mesh, checkpoint, data, 5, end - 32, 32, **CONTROL, contexts=contexts, precise_tau=precise)
+            ctx = contexts[()]
+            err = (ctx - ref).norm(dim=1) / ref.norm(dim=1)
+            gain = ((ctx - ref) * ref).sum() / ref.square().sum()
+            print(
+                "tau",
+                pages,
+                precise,
+                "context mean",
+                float(err.mean()),
+                "max",
+                float(err.max()),
+                "gain error",
+                float(gain),
+                flush=True,
+            )
+            assert torch.isfinite(err).all() and err.max() < 0.04 and gain.abs() < 0.015
+
+
+def compare(mesh, checkpoint, data, visit, start, failures):
+    # One full wave of 96 workers. Long and local windows see the
+    # same queries, with 257–260 pages and 8–9 pages respectively.
+    args = mesh, checkpoint, data, visit, start, 512
+    common = dict(**CONTROL, profile=True, repeats=5, precise_tau=True)
+    print("control timing", visit, start, "original", flush=True)
+    base = check(*args, **common)
+    merged = ("cache", "store", "aligned")
+    for modes in (
+        ("cache",),
+        ("store",),
+        ("aligned",),
+        ("exp8",),
+        merged,
+        (*merged, "exp8"),
+        (*merged, "exp8", "cast"),
+    ):
+        print("control timing", visit, start, modes, flush=True)
+        try:
+            result = check(*args, **common, float_options=modes)
+            torch.testing.assert_close(result, base, atol=0, rtol=0)
+            print("exact", visit, start, modes, flush=True)
+        except AssertionError as failure:
+            failures.append((visit, start, modes, str(failure)))
+            print("failed", visit, start, modes, str(failure), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--short", action="store_true")
+    args = parser.parse_args()
+    torch.set_num_threads(1)
+    root = Path(os.environ["TT_METAL_HOME"])
+    ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
+    directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/prefill_34816"
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+    )
+    failures = []
+    try:
+        for visit in (5, 0):
+            data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
+            if visit == 5 and not args.short:
+                tau_compare(mesh, ckpt, data)
+            compare(mesh, ckpt, data, visit, 0 if args.short else 32768, failures)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    if failures:
+        raise AssertionError(failures)
+
+
+if __name__ == "__main__":
+    main()

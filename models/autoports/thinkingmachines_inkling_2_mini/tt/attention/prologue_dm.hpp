@@ -69,7 +69,7 @@ inline void stage_positions(const Index& positions, uint32_t address, unsigned b
     noc_async_read(positions.get_noc_addr(0), address, batch > 8 ? 64 : 32);
 }
 
-// 1 + 0.1 log((pos + 1)/8192) in Q15, using log(m)=2 atanh((m-1)/(m+1)).
+// 1 + 0.1 log((pos + 1)/8192) using log(m)=2 atanh((m-1)/(m+1)).
 // Series argument lies in [0,1/3]. Convert to FP32 via its mantissa for 1 <= tau < 2.
 inline uint32_t tau_bits(uint32_t pos) {
     if (pos < 8192 || pos == UINT32_MAX) {
@@ -77,6 +77,32 @@ inline uint32_t tau_bits(uint32_t pos) {
     }
     unsigned n = pos + 1;
     unsigned exp = 31 - __builtin_clz(n);
+#ifdef INK_PRECISE_TAU
+    // Q28 atanh, split the numerator into three short divisions so
+    // no 64-bit integer division is needed on the dataflow processor.
+    // For n <= 2^20 the remainder is always below 2^21.
+    const auto base = 1u << exp;
+    const auto divisor = n + base;
+    const auto a = (n - base) << 12;
+    const auto b = (a % divisor) << 10;
+    const auto c = (b % divisor) << 6;
+    const auto z = ((a / divisor) << 16) + ((b / divisor) << 6) + c / divisor;
+    auto product = [](unsigned x, unsigned y) {
+        return static_cast<unsigned>((static_cast<uint64_t>(x) * y + (1u << 27)) >> 28);
+    };
+    const auto square = product(z, z);
+    constexpr unsigned unit = 1u << 28;
+    unsigned p = unit / 15;
+    p = unit / 13 + product(p, square);
+    p = unit / 11 + product(p, square);
+    p = unit / 9 + product(p, square);
+    p = unit / 7 + product(p, square);
+    p = unit / 5 + product(p, square);
+    p = unit / 3 + product(p, square);
+    p = unit + product(p, square);
+    unsigned logarithm = (exp - 13) * 186065279u + 2 * product(p, z);
+    return 0x3f800000u + (logarithm + 160u) / 320u;
+#else
     unsigned mantissa = exp >= 15 ? n >> (exp - 15) : n << (15 - exp);
     unsigned z = ((mantissa - 32768) << 15) / (mantissa + 32768);
     unsigned square = (z * z) >> 15;
@@ -86,6 +112,7 @@ inline uint32_t tau_bits(uint32_t pos) {
     p = 32768 + ((p * square) >> 15);
     unsigned logarithm = (exp - 13) * 22713 + ((p * z) >> 14);
     return 0x3f800000 + (logarithm * 256 + 5) / 10;
+#endif
 }
 
 template <typename Coeff, typename Stick, typename Index, typename Pages>
