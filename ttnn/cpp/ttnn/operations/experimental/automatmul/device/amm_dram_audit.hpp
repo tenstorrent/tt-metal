@@ -336,6 +336,25 @@ inline void sp_rows(const KCtx& c, const Acc& a, const std::string& what) {
     c.read(cmd, ALL_BANKS, what);
 }
 
+// GCL5 (C9, DESIGN.md 2.76): amm_tern.h's reads of the fused addcmul's a and b (AMM_TERN: mm2d_in0_sender.cpp,
+// xfu_in0_sender.cpp, amm_in0_rcv.cpp): one tile per read through each operand's TensorAccessor (compile-time args at
+// AMM_TERN_CT, b's after a's), built for the kernel's NoC (addr_noc = the issuing NoC), DRAM through amm_dram_read
+// (amm_tern.h rd: <= 1 KiB per command on NoC1, whole on NoC0); the CB pages of cb_ta (14) / cb_tb (15)
+inline void x_tern(const KCtx& c) {
+    if (!has_def(c.k, "AMM_TERN")) {
+        return;
+    }
+    const size_t off = def_u(c.k, "AMM_TERN_CT", 0);
+    const Acc aa = acc_at(c.k, off);
+    const Acc ab = acc_at(c.k, off + aa.len);
+    if (aa.dram) {
+        c.read(rd1(c.noc, cb_page(c.pd, 14)), ALL_BANKS, "addcmul a tiles (amm_tern.h rd, amm_dram_read)");
+    }
+    if (ab.dram) {
+        c.read(rd1(c.noc, cb_page(c.pd, 15)), ALL_BANKS, "addcmul b tiles (amm_tern.h rd, amm_dram_read)");
+    }
+}
+
 inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_wr.cpp)
     // read_pages (lines 95-120): one tile (CB 0 page) per read, bank id or the accessor (AMM_IN0_ACC, ct 29)
     const uint32_t tb = cb_page(c.pd, named_ct(c.k, "cb_in0").value_or(0));
@@ -349,6 +368,7 @@ inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_
     if (has_def(c.k, "AMM_SPARSE")) {  // NWT R1: the mask / index rows (amm_sparse.h read_rows, accessor at AMM_SP_ACC_OFF)
         sp_rows(c, acc_at(c.k, def_u(c.k, "AMM_SP_ACC_OFF", 0)), "sparsity rows (amm_sparse.h read_page)");
     }
+    x_tern(c);  // GCL5 (C9)
     out_r1(c);
 }
 
@@ -556,6 +576,7 @@ inline void k_xfu_in0_sender(const KCtx& c) {  // xfu_in0_sender.cpp
         c.read(rd1(c.noc, cb_page(c.pd, 0)), ALL_BANKS, "in0 tiles (line 231, amm_dram_read)");
     }
     x_resid(c);
+    x_tern(c);  // GCL5 (C9)
 }
 inline void k_xrd_rd(const KCtx& c) {  // xrd_rd.cpp
     // per packet a bank's PKT = 2 TB (ct 15) of P and of R (lines 115 / 122, amm_dram_read)
@@ -638,6 +659,8 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_xfu_in0_sender(c);
         } else if (b == "xrs_in0_receiver.cpp") {
             x_resid(c);  // its stash writes go to L1 (line 49)
+        } else if (b == "amm_in0_rcv.cpp") {
+            x_tern(c);  // GCL5 (C9): the in0 handshake (semaphores only) and the addcmul operands' reads
         } else if (b == "xrd_rd.cpp") {
             k_xrd_rd(c);
         } else if (b == "xrd_wr.cpp") {

@@ -363,6 +363,12 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);
     kw.bias = epi.bias && !hw::is_pair(epi.act);
     kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
+    if (epi.tern) {  // GCL5 (C9): the fused addcmul in the 2D program (FusedAG)
+        kw.tern = epi.tern;
+        kw.ta_tb = hw::dt_tile_bytes(epi.tadt, 32);
+        kw.tbb = hw::dt_tile_bytes(epi.tbdt, 32);
+        kw.tern_s1 = epi.tern_s1;
+    }
     kw.dst16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());
     kw.il = w.il;
     kw.trb = w.trb;

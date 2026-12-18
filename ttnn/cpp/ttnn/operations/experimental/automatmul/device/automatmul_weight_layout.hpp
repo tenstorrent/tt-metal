@@ -175,6 +175,11 @@ struct Epilogue {
     // NAT: a fused bias (one bf16 tile row [N], added to the fp32 result before the activation; BANDS / GATHER)
     bool bias = false;
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB format and tile bytes)
+    // GCL5 (C9, DESIGN.md 2.76): tt-metal's fused addcmul after the bias, out = a + s (y + bias) b: a [M, N] (the
+    // output's shape), b [M, N] or one row [1, N] (tern_brow); their dtypes (CB formats); s as fp32 bits. 2D only.
+    bool tern = false, tern_brow = false;
+    Dt tadt = Dt::BF16, tbdt = Dt::BF16;
+    uint32_t tern_sc = 0x3f800000u;
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
@@ -186,6 +191,10 @@ struct Epilogue {
     uint32_t ochunk = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
+
+// GCL5 (C9): the io index of the fused addcmul's a (b: + 1): after the bias (3), the sparsity (4) and GCL4's C8 output
+// chunks 1..7 (io 5..11), i.e. kIoAfterChunks (12). CallIo::ta_io carries it to the builders
+inline constexpr uint32_t kIoTern = kIoAfterChunks;
 
 // The io of one call as the factory sees it.
 struct CallIo {
@@ -200,6 +209,9 @@ struct CallIo {
     std::vector<uint32_t> bias_accessor_ct;
     uint32_t sp_addr = 0;                                   // NWT R1: the sparsity mask / index row (io index 4)
     std::vector<uint32_t> sp_accessor_ct;
+    // GCL5 (C9): the fused addcmul's a / b (Epilogue::tern): addresses, accessors, io indices (a at ta_io, b at ta_io + 1)
+    uint32_t ta_addr = 0, tb_addr = 0, ta_io = kIoTern;
+    std::vector<uint32_t> ta_accessor_ct, tb_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live
