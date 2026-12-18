@@ -11,6 +11,9 @@
 #if COL_GROUP_B
 #include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/col_group_walk.hpp"
 #endif
+#if ROTATE_START_BANK
+#include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/bank_rotation.hpp"
+#endif
 
 void kernel_main() {
     uint32_t index = 0;
@@ -62,17 +65,7 @@ void kernel_main() {
     }
 #endif
 #if ROTATE_START_BANK
-    // Each core owns a contiguous range of tiles. When the range length is a multiple of the DRAM bank count, every
-    // core starts on the same bank and all of them hit that bank in lockstep. Start core c on bank c % NUM_DRAM_BANKS
-    // instead, and wrap to the head of the range at the end. Reader and writer use the same order.
-    uint32_t rotation = 0;
-    if (dst_num_tiles > 1) {
-        const uint32_t core = start_tile_id / dst_num_tiles;
-        rotation = (core % NUM_DRAM_BANKS + NUM_DRAM_BANKS - start_tile_id % NUM_DRAM_BANKS) % NUM_DRAM_BANKS;
-        if (rotation >= dst_num_tiles) {
-            rotation = 0;
-        }
-    }
+    const uint32_t rotation = rotated_start_offset(start_tile_id, dst_num_tiles);
 #else
     constexpr uint32_t rotation = 0;
 #endif

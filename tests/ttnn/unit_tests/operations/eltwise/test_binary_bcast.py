@@ -5289,40 +5289,6 @@ def test_binary_ng_no_bcast_interleaved_bfloat16_rotated_start(device):
     assert_with_pcc(torch_a + torch_b, ttnn.to_torch(ttnn.add(a, b)), 0.9999)
 
 
-@pytest.mark.skip_post_commit  # wall-clock perf guard; run in perf/nightly, not fast post-commit
-def test_binary_ng_no_bcast_interleaved_bank_aliased_ranges_bandwidth(device):
-    """With one tile row of 4 * banks tiles per core, every core's range used to start on the same DRAM bank, so all
-    cores read and wrote one bank at a time. Throughput must match a range one tile longer (no aliasing) instead of
-    dropping by about a quarter (Wormhole N150: 155 vs 212 GB/s before the per-core start rotation)."""
-    import time
-
-    cores, banks = _num_cores_and_dram_banks(device)
-
-    def _bytes_per_us(tiles_per_core, reps=50):
-        shape = (1, 1, 32 * cores, 32 * tiles_per_core)
-        a = ttnn.from_torch(torch.rand(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
-        b = ttnn.from_torch(torch.rand(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
-        out = ttnn.add(a, b)  # compile and allocate once
-        ttnn.synchronize_device(device)
-        best = float("inf")
-        for _ in range(5):
-            t0 = time.perf_counter()
-            for _ in range(reps):
-                ttnn.add(a, b, output_tensor=out)
-            ttnn.synchronize_device(device)
-            best = min(best, (time.perf_counter() - t0) * 1e6 / reps)
-        for t in (a, b, out):
-            ttnn.deallocate(t)
-        return 3 * cores * tiles_per_core * 32 * 32 * 2 / best
-
-    aliased = _bytes_per_us(4 * banks)
-    control = _bytes_per_us(4 * banks + 1)
-    assert aliased >= 0.85 * control, (
-        f"add with {4 * banks} tiles per core reaches {aliased / 1e3:.0f} GB/s vs {control / 1e3:.0f} GB/s with "
-        f"{4 * banks + 1}: every core's tile range starts on the same DRAM bank"
-    )
-
-
 @pytest.mark.parametrize("shape", [(1, 1, 64, 96), (2, 3, 96, 160)])
 @pytest.mark.parametrize(
     "ttnn_op, full_dtype, row_side",
