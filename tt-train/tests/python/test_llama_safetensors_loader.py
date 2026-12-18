@@ -1066,7 +1066,6 @@ class TestWeightRulesAndTransforms:
             WeightRule.one_to_one("p", "w", (8, 2), transforms=(RopePermute(2, rotary_dim=6),))
         with expect_error(ValueError, "1-D or 2-D tensors"):
             WeightRule.one_to_one("p", "w", (2, 4, 2), transforms=(RopePermute(2),))
-        from types import SimpleNamespace
         from ttml.common.utils import has_rope_scaling, validate_rope_shape
 
         with expect_error(ValueError, "1-D tensors"):
@@ -2272,7 +2271,6 @@ class TestLoad:
         assert reshards == [0, 0], "divergent callable dataclass must fail BEFORE FSDP reshard"
 
         # SimpleNamespace containing callables, sets, and self-cycles hashes process-stably without ASLR addresses.
-        from types import SimpleNamespace
         from ttml.formats.hf import _reader as reader_mod
 
         def _ns_helper(x):
@@ -2339,7 +2337,7 @@ class TestLoad:
         assert not grpo_err and grpo_res == {0: ("p1", "p2"), 1: b"ready"}, (grpo_res, grpo_err)
 
         # Verify grpo_ttml_model._build_llama passes ranks=[TTML_RANK] to load_from_safetensors.
-        from types import SimpleNamespace
+        import sys
         import ttml.trainers.grpo_trainer.grpo_ttml_model as grpo_model_mod
         from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import TTML_RANK
 
@@ -2356,9 +2354,11 @@ class TestLoad:
             "load_from_safetensors",
             lambda m, p, *, ranks=None: seen_ranks.append(ranks) or "ok",
         )
-        import transformers
-
-        monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, src: [0] * 16))
+        monkeypatch.setitem(
+            sys.modules,
+            "transformers",
+            SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda src: [0] * 16)),
+        )
         grpo_model_mod._build_llama(
             SimpleNamespace(max_sequence_length=64, dropout_prob=0.0, runner_type="default"),
             SimpleNamespace(enable_ddp=False),
