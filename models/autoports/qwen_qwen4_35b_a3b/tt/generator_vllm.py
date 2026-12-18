@@ -582,6 +582,7 @@ class Qwen4ForCausalLM:
         self.backend = None
         self.hist = [None] * SLOTS  # tokens whose effect the slot's recurrent state holds
         self.decode_snapshots = os.environ.get("QWEN4_DECODE_SNAPSHOTS", "1") == "1"
+        self.snapshot_split = os.environ.get("QWEN4_SNAPSHOT_SPLIT", "0") == "1"
         self.stats = dict(
             prefill_rows=0, prefill_tokens=0, prefill_s=0.0, continuations=0, restores=0, recompute=0, block_mismatch=0
         )
@@ -670,7 +671,10 @@ class Qwen4ForCausalLM:
         """Prefill toks at positions p0.. into slot; snapshot at the last block boundary inside the run."""
         e = p0 + len(toks)
         b = e // BLOCK * BLOCK
-        if b > p0 and b < e:
+        # Splitting a row at its last block boundary gives a snapshot for every prompt, but adds a continuation
+        # boundary the scheduler did not ask for; prefill continuation is currently inaccurate on sensitive prompts
+        # (SERVING_NOTES section 7, failure 1), so the split is opt-in (QWEN4_SNAPSHOT_SPLIT=1).
+        if self.snapshot_split and b > p0 and b < e:
             self.P.prefill(toks[: b - p0], slot, p0)
             self.hist[slot].extend(toks[: b - p0])
             self.save_snapshot(slot, b)

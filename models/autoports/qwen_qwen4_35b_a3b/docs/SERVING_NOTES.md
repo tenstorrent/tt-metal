@@ -311,3 +311,132 @@ then means "all tokens" and every step goes to the host sampler. `make_served_co
 - Plugin defects named in the vllm-serving skill (reverse-order replacement blocks on preemption resume; prefix caching
   disabled for sliding-window configs or block table trimmed) were not hit: no preemption occurred, and Qwen4 has no
   sliding window. Re-check after the first preemption with the real model.
+
+## 7. Qwen4 adapter and first Qwen4 serving (2026-12-18, plugin bad51ec, vLLM 0.32.0)
+
+Adapter: `tt/generator_vllm.py:Qwen4ForCausalLM`. Offline test (no server): `tests/test_vllm_adapter.py`.
+Launch + checks in one device job: `tools/serving/qwen4_serve.sh <port>` (client: `tools/serving/qwen4_checks.py`).
+
+### Launch that worked (scaffold decode backend)
+```bash
+tools/devjob.sh 3600 900 logs/serve_qwen4_scaffold1.log -- \
+  env QWEN4_KV_TOKENS=262144 MAX_MODEL_LEN=65536 tools/serving/qwen4_serve.sh 8731
+# which runs (env inherited: TT_VISIBLE_DEVICES, TT_MESH_GRAPH_DESC_PATH):
+export PYTHONPATH=$ROOT HF_HOME=/home/vkovacevic/bringup-qwen4-p300/hf HF_HUB_OFFLINE=1 MESH_DEVICE=P300 \
+  TT_METAL_TRACE_ALLOC_TRACKING=1 QWEN4_DECODE_BACKEND=scaffold QWEN4_KV_TOKENS=262144 \
+  TT_MODEL_CLASS_OVERRIDES="Qwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
+python -m vllm.entrypoints.openai.api_server --model $SNAP --hf-config-path $M/serve_config \
+  --served-model-name Qwen/Qwen4-35B-A3B --tokenizer $SNAP --trust-remote-code \
+  --chat-template $SNAP/tokenizer-compat/chat_template.jinja --host 127.0.0.1 --port 8731 \
+  --max-model-len 65536 --max-num-seqs 32 --block-size 64 --max-num-batched-tokens 8192 \
+  --async-scheduling --enable-prefix-caching --enable-prompt-tokens-details \
+  --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --additional-config '{"tt": {"trace_mode": "none", "worker_l1_size": 1386560}}'
+```
+Fixes against the proposed launch in section 1:
+- **Override key without the `TT` prefix.** `TT_MODEL_CLASS_OVERRIDES="TTQwen4Moe...=..."` registers only the TT name
+  (`platform.py:1525`: the "bare" name is derived only when the key lacks the prefix), but vLLM's `ModelConfig`
+  validates the checkpoint's bare architecture before the plugin rewrites it to `TT<arch>`:
+  `Model architectures ['Qwen4MoeForConditionalGeneration'] are not supported`. With the bare key both names are
+  registered. (The stand-in passed only because upstream vLLM knows `Qwen3ForCausalLM`.)
+- **vLLM model-protocol check.** The bare name then resolves to the adapter class, which vLLM inspects as a text
+  generation model (`interfaces_base.is_text_generation_model`: `__init__(vllm_config=...)`, `embed_input_ids`,
+  `forward(input_ids, positions)`, `compute_logits`), else `This model does not support --runner generate`. The
+  adapter has these as stubs that raise; the plugin builds it through `initialize_vllm_model`.
+- `--block-size 64` = Qwen4State block; `allocate_kv_cache` rejects any other shape than `(N, 1, 64, 256) x 40`.
+- `worker_l1_size 1386560` (= 1460288 - 72 KB, what `tt/fused/common.open_q4_mesh` uses: room in the dispatcher's
+  kernel-config ring for the next fused program) through `--additional-config tt.worker_l1_size`, the plugin's
+  device-open parameter (`worker.py:device_params_from_tt_config`). Fabric stays the plugin default for a 2-chip
+  Blackhole mesh, `FABRIC_1D`, = what `open_q4_mesh` sets.
+- Scaffold: `trace_mode none` (nothing traced), no `sample_on_device_mode` (the scaffold declares no device sampler).
+  Fused backend (`QWEN4_DECODE_BACKEND=fused`), as the script sets it: `{"sample_on_device_mode": "decode_only",
+  "trace_mode": "decode_only", "trace_region_size": 268435456, "worker_l1_size": 1386560}` (prefill stays
+  host-sampled: it returns host logits anyway).
+- KV pool / max-model-len: DRAM/chip after weights 17.46 / 31.83 GiB (free 14.37); with the pool of 262144 tokens
+  (4128 blocks of 64; 10 QSA layers K+V+raw+compressed indexer ~0.9 MB/block/chip) + GDN/conv/PLE state for 32 slots:
+  21.95 GiB; then snapshots (<= 48 x ~32 MB) and prefill workspace (4096-row chunks). `--max-model-len 65536` was served
+  (pool allows 262144 for one request, but device prefill is validated only to 32K: `logs/pf_time.log`). The fused
+  backend adds its own packed weights: re-measure and lower `QWEN4_KV_TOKENS` before serving it.
+- Startup: healthy 60 s after launch (weights 2.6 s from the tensor cache, prefill warmup 28 s for lengths 100 and
+  2048 + a T=1 continuation).
+
+### Checks (logs/serve_qwen4_scaffold1.log, 1 user, greedy unless noted)
+| Check | Result |
+|---|---|
+| `/v1/models` | `Qwen/Qwen4-35B-A3B`, max_model_len 65536 |
+| streamed completion, 8-word prompt, 32 tokens | 32 chunks; TTFT 1.09 s; 475 ms/token; "with the founding of the city by Romulus and Remus in 753 BC. ..." |
+| streamed completion, 104-word prompt | TTFT 0.95 s; 408 ms/token |
+| greedy text | "The capital of France is" -> " Paris. ..."; `def fibonacci(n):` -> correct recursive body; "Water boils at" -> " $100^\circ C$ at standard atmospheric pressure ..." |
+| chat + reasoning split (`reasoning_effort: low`) | reasoning " The user asks 17*3 = 51. ...", content " 51", finish stop |
+| tool call (`qwen3_coder`, `tool_choice auto`) | `get_weather({"city": "Paris"})`, finish `tool_calls` |
+| prefix cache | 890-token prompt twice: cached 0 then 832 (13 blocks; GDN state restored from the snapshot at 832), identical greedy text; 1st request 46.8 s (see failures), 2nd 1.5 s |
+| sampled request (card recipe from generation_config: T 1.0, top_p 0.95, top_k 20; seed) | coherent ("..., in a faraway land called the Digital Kingdom, there lived a young adventurer named Lily.") |
+| preemptions | 0 |
+
+Scaffold speed (NOT Qwen4 decode speed): 277-288 ms per row-step inside the adapter (prefill at T=1, untraced, one
+weight pass per user), ~410-475 ms/token served (plus the [B, 1, 248320] fp32 logits readback and host sampling).
+Offline: 200-214 ms/step for 1 user once programs are compiled (`tests/test_vllm_adapter.py`).
+
+### Decode backends and the switch
+`QWEN4_DECODE_BACKEND` (read at import; the class capabilities depend on it):
+- `scaffold` (default today): TEMPORARY SCAFFOLD FOR API BRING-UP. Every active decode row runs `Qwen4Prefill.prefill`
+  at T=1 for its slot; logits go to the host; the plugin samples. `supports_sample_on_device=False`. Must not be
+  reported as the model's decode path.
+- `fused`: `FusedDecodeBackend` over `tt.fused.decoder.Qwen4Decoder` (buckets B=1 and 32, two traces per step,
+  PLE rows uploaded between them, device sampler top_k <= 32, `supports_sample_on_device=True`, `max_device_top_k=32`,
+  `tt_supported_decode_batch_sizes=(1, 32)`). The backend refuses to start until the decoder has the methods in
+  `FusedDecodeBackend.REQUIRED` (listed in its docstring and in the report to the main agent). Switch: launch with
+  `QWEN4_DECODE_BACKEND=fused` (qwen4_serve.sh then sets the device-sampling/trace config).
+
+Both backends share: slot_remap gather of every slot-indexed tensor of Qwen4State (GDN rec by slices + concat, conv and
+PLE conv via row-major slices) and of the host PLE context and token history, before the step; inactive rows
+(`start_pos -1`) untouched; `decode_input_update_contract = 1` (rejects `reset_batch`).
+
+Capabilities declared: chunked prefill, `preserve_prefill_state_slots`, `supports_prefill_sampling_mask`, prefix caching
+with `prefix_cache_recurrent_state_in_model`, async decode, `supports_device_penalties=False`, `max_device_top_k=32`.
+Host-sampled decode steps are counted in the adapter (`stats` log line: `host-sampled N`; with the scaffold every step).
+
+### Prefix caching with GDN state (model-owned snapshots)
+- Snapshot = GDN rec (30 x [1, 16, 128, 128] fp32, cloned), GDN conv rows, PLE conv rows, PLE n-gram context; ~32 MB
+  per chip; LRU of `QWEN4_SNAPSHOTS=48`. Taken where a prefill row or chunk ends on a 64-token block boundary (the
+  scheduler's intermediate chunks are 128-aligned), in the scaffold decode each time a slot crosses a block boundary,
+  and with `QWEN4_SNAPSHOT_SPLIT=1` also at the last block boundary inside every prefill row (the row is split there;
+  off by default, see failure 1; the first served run had it on, which is how the 890-token prompt got its hit at 832).
+- Key = token prefix hash + the physical K/V block ids the state was computed against. `vllm_tt_plugin.prefix_hit_clip`
+  (registered at import; runs in the engine-core process, which with the default uni executor also holds the worker:
+  verified, `clip_calls 1, clip_hits 1, clip_tokens 832` in the served run) clips vLLM's hit to the longest
+  snapshotted prefix. A row with `start_pos > 0` is a continuation (slot holds exactly `tokens[:start_pos]`), a restore
+  of the snapshot whose blocks equal the row's page table, or a recompute from 0 (logged as `recompute`).
+- Why the block ids: see the prefill defect below. A state must only be paired with the K/V of the run that produced it.
+- Offline (tests/test_vllm_adapter.py): restore into another slot is bit-exact (`tests/debug_snapshot.py`: all state
+  tensors |diff| 0); restore + the snapshot run's own blocks == one-shot (KL 0); unknown blocks -> recompute == one-shot
+  (KL 0); remap of two live slots then decode == one-shot (KL <= 0.009); scaffold decode steps == teacher-forced
+  one-shot (KL <= 0.007); batched rows of different lengths, masked intermediate rows return placeholders.
+
+### Failures and their class
+1. **Prefill run-split defect (model, prefill; owner: main agent).** Splitting one prompt into several
+   `Qwen4Prefill.prefill` calls (continuation, p0 > 0) changes the last-token distribution far beyond precision noise.
+   Reproducer `tests/debug_prefill_chunks.py` (log `logs/debug_prefill_chunks.log`): prompt = long2304 tokens[:256] +
+   tokens[1000:1050] (306 tokens). fp32 reference (CPU `qwen4_ref`): top-1 248044 p 0.372, p[1242] 1.2e-4. Device:
+   unsplit top-1 248044 p 0.812; splits [256|306] KL 1.46 vs unsplit, [200|306] 2.86, [100|306] 2.28,
+   [192|200|256|306] 10.6 (top-1 1242 at p 0.987), [192|306] 10.7 (1242 at p 0.996). Also K/V of positions 64..191
+   differ 14-100 % (relative max) in QSA layers 11-39 between a 200-token and a 256-token run of the same prefix
+   (`tests/debug_snapshot.py`, `logs/vllm_snapshot_debug2.log`); block 0 stays at 5-10 %. On natural text the
+   existing checks pass (chunked 200|100 vs one-shot KL 0.018; scaffold decode steps vs teacher forcing KL <= 0.007),
+   which is why it went unseen: it shows on a prompt where the model is less certain. Served consequences: chunked
+   prefill (prompts > 8192 tokens), prefix-cache hits (restore + continuation), preemption resumes and the scaffold
+   decode (T=1 continuation per step) all run the continuation path. The adapter therefore does not add boundaries of
+   its own by default (`QWEN4_SNAPSHOT_SPLIT=0`) and pairs a restored state only with the K/V blocks of its own run
+   (mixing runs: KL 7.4, wrong top-1). `tests/test_vllm_adapter.py` check 3b (a chunked run's own snapshot continued
+   with a new suffix) fails on this defect and stays failing until the prefill is fixed.
+2. **Prefill compiles per padded length (model, prefill speed).** Every new prompt length (multiple of 32) compiles new
+   programs: the first 890-token request took 46.8 s (the prefill itself ~0.5 s), the same prompt again 1.5 s. With
+   varied prompts every request pays it until all shapes are cached. Fix in prefill (bucketed chunk lengths), not in
+   the adapter.
+3. **Batched prefill is a per-row loop (model).** `Qwen4Prefill` prefills one user per call; the adapter loops rows
+   (each row a full weight pass). Needs a multi-row prefill in the model.
+4. **Scaffold decode speed** (by design, temporary): one untraced prefill pass per active user per step.
+5. **Not checked yet:** concurrency (>1 user), plugin `tests/tt` suite, preemption/resume, long prompts (> 2K) served,
+   structured output (known plugin defect 6.2 with the reasoning parser).
+6. **Process slip:** one interactive `python -c` that imported vLLM (and through the TT platform plugin ttnn) ran
+   outside devjob (12:48Z, a few seconds, no device open logged). Recorded; not repeated.

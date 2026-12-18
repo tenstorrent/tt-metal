@@ -167,6 +167,38 @@ def main():
         )
     out({"check": "prefix_cache", "runs": res, "same_text": res[0]["text"] == res[1]["text"]})
 
+    # concurrency: 4 users, staggered starts, different prompts (exercises batched decode rows and slot remaps);
+    # each user's greedy text must equal its solo greedy text
+    import threading
+
+    prompts = ["The three primary colors are", "In 1969, Neil Armstrong", "A prime number is", "The largest ocean is"]
+    solo = {}
+    for p in prompts:
+        j, _ = post(U, "/v1/completions", {"model": M, "prompt": p, "max_tokens": 16, "temperature": 0})
+        solo[p] = j.get("choices", [{}])[0].get("text") if "choices" in j else j
+    conc = {}
+
+    def run(p, delay):
+        time.sleep(delay)
+        j, dt = post(U, "/v1/completions", {"model": M, "prompt": p, "max_tokens": 16, "temperature": 0})
+        conc[p] = (j.get("choices", [{}])[0].get("text") if "choices" in j else j, round(dt, 1))
+
+    t0 = time.time()
+    th = [threading.Thread(target=run, args=(p, 1.5 * i)) for i, p in enumerate(prompts)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    out(
+        {
+            "check": "concurrent_4",
+            "wall_s": round(time.time() - t0, 1),
+            "same_as_solo": {p: conc[p][0] == solo[p] for p in prompts},
+            "texts": {p: conc[p] for p in prompts},
+            "solo": solo,
+        }
+    )
+
     # sampled request with the card recipe (temperature 1, top_p 0.95, top_k 20 from generation_config)
     j, dt = post(U, "/v1/completions", {"model": M, "prompt": "Once upon a time", "max_tokens": 24, "seed": 1234})
     out(

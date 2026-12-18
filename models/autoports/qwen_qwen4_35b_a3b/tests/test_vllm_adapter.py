@@ -20,6 +20,7 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "tt"))
 os.environ.setdefault("QWEN4_DECODE_BACKEND", "scaffold")
 os.environ.setdefault("QWEN4_WARMUP_LENS", "100")
+os.environ.setdefault("QWEN4_SNAPSHOT_SPLIT", "1")  # the test exercises snapshots at row-internal block boundaries
 
 import generator_vllm as G  # noqa: E402
 
