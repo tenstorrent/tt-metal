@@ -42,6 +42,51 @@ def timeit(fn, reps=6):
     return (time.perf_counter() - t) / reps
 
 
+if os.environ.get("GRIDS"):
+    # per weight shape: every 2D grid at the large Ms; best grid by summed time
+    GM = [int(x) for x in os.environ["GRIDS"].split(",")]
+    for K, N in SHAPES:
+        w = ttnn.from_torch(torch.randn(K, N) * 0.02, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev)
+        sums = {}
+        for M in GM:
+            x = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+            ta = timeit(
+                lambda: ttnn.matmul(
+                    x,
+                    w,
+                    compute_kernel_config=ck,
+                    dtype=ttnn.bfloat16,
+                    memory_config=D,
+                    core_grid=ttnn.CoreGrid(y=g.y, x=g.x),
+                )
+            )
+            sums.setdefault("auto", 0.0)
+            sums["auto"] += ta
+            for gx in range(g.x, g.x - 4, -1):
+                for gy in range(g.y, g.y - 3, -1):
+                    pc = mm_program(M, K, N, g.x, g.y, grid=(gx, gy))
+                    try:
+                        t = timeit(
+                            lambda: ttnn.matmul(
+                                x, w, compute_kernel_config=ck, dtype=ttnn.bfloat16, memory_config=D, program_config=pc
+                            ),
+                            reps=3,
+                        )
+                    except Exception:
+                        t = 1.0
+                    sums[(gx, gy)] = sums.get((gx, gy), 0.0) + t
+            x.deallocate()
+        ranked = sorted(sums.items(), key=lambda kv: kv[1])
+        print(
+            f"K{K} N{N} Ms {GM}: "
+            + ", ".join(f"{k}: {v * 1e3:.3f} ms" for k, v in ranked[:5])
+            + f" | auto {sums['auto'] * 1e3:.3f} ms",
+            flush=True,
+        )
+        w.deallocate()
+    ttnn.close_device(dev)
+    sys.exit(0)
+
 tot = {"auto": 0.0, "fixed": 0.0}
 for K, N in SHAPES:
     w = ttnn.from_torch(torch.randn(K, N) * 0.02, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev)

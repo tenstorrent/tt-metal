@@ -41,21 +41,39 @@ ALIGN = 128  # segment start alignment: SDPA q/k chunk, full-group block
 MM_IN0_BLOCK_W = 8  # tiles of K per block: fixed for every M, so a row's sum order (fp32) does not depend on M
 
 
-def mm_program(M, K, N, gx_max, gy_max, small_m=None):
-    """Matmul program for activations [M, K] x interleaved weights [K, N], chosen by M alone with the K blocking
-    fixed (MM_IN0_BLOCK_W), so a row's result is the same in any pass (resumed prefill equals one pass, bit for bit).
+# 2D grid (gx, gy) per weight shape (K, N), from scripts/probe/prefill_mm_fixed.py; others: searched below
+MM_GRID = {}
 
-    M <= small_m: 1D, activations multicast, each core streams its own N slice of the weight once (weight-read bound:
+
+def _mm_blocks(pm, pn, bw):
+    """Output block (obh, obw) and subblock (sh, sw) for per-core (pm, pn) tiles: the largest block whose CBs fit L1
+    (in0 2 x obh x bw bf16, in1 2 x bw x obw bfp8, out + fp32 partials obh x obw), subblocks of 4 tiles preferred."""
+    best = None
+    for obh in [d for d in range(1, pm + 1) if pm % d == 0]:
+        for obw in [d for d in range(1, min(pn, 16) + 1) if pn % d == 0]:
+            if 2 * obh * bw * 2048 + 2 * bw * obw * 1088 + obh * obw * 6144 > 1_150_000:
+                continue
+            sw = max(d for d in range(1, 5) if obw % d == 0)
+            sh = max(d for d in range(1, 5) if obh % d == 0 and d * sw <= 4)
+            score = (obh * obw * (sh * sw) ** 0.5, obw)
+            if best is None or score > best[0]:
+                best = (score, obh, obw, sh, sw)
+    return best[1:]
+
+
+def mm_program(M, K, N, gx_max, gy_max, grid=None):
+    """Matmul program for activations [M, K] x interleaved weights [K, N], chosen by M alone with the K blocking
+    fixed (MM_IN0_BLOCK_W), so a row's result is the same in any pass (resumed prefill equals one pass, bit for bit:
+    scripts/probe/prefill_mm_fixed.py).
+
+    Small M: 1D, activations multicast, each core streams its own N slice of the weight once (weight-read bound:
     scripts/probe/prefill_mm_small.py). Larger M: 2D multicast over (gx, gy)."""
-    if small_m is None:
-        small_m = int(os.environ.get("GEMMA4_PREFILL_MM_SMALL_M", "256"))
     Mt, Kt, Nt = -(-M // TILE), K // TILE, -(-N // TILE)
     bw = MM_IN0_BLOCK_W
     if Kt % bw:
         return None
-    if Mt * TILE <= small_m:
+    if Mt <= 4 or (Mt <= 12 and Nt in (120, 128, 256)):
         pn = {120: 2, 128: 2, 64: 1, 16: 1, 480: 5, 256: 3}.get(Nt) or -(-Nt // (gx_max * gy_max))
-        ncores = -(-Nt // pn)
         sub_w = max(d for d in range(1, 5) if pn % d == 0)
         return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
             compute_with_storage_grid_size=(gx_max, gy_max),
@@ -70,28 +88,25 @@ def mm_program(M, K, N, gx_max, gy_max, small_m=None):
             fused_activation=None,
             mcast_in0=True,
         )
-    gy = gy_max
-    best = None
-    for gx in range(gx_max, max(1, gx_max - 4), -1):
-        pn = -(-Nt // gx)
-        score = (pn * (1.0 if pn % 4 == 0 else 1.08 if pn % 2 == 0 else 1.2), gx * pn - Nt)
-        if best is None or score < best[0]:
-            best = (score, gx, pn)
-    _, gx, pn = best
-    pm = -(-Mt // gy)
-    divs = [d for d in range(1, min(pn, 16) + 1) if pn % d == 0]
-    obw = max(divs, key=lambda d: (d % 4 == 0, d))
-    sub_w = max(d for d in range(1, 5) if obw % d == 0)
-    obh = max(
-        d
-        for d in range(1, pm + 1)
-        if pm % d == 0 and 2 * d * bw * 2048 + 2 * bw * obw * 1088 + d * obw * 6144 <= 1_150_000
-    )
+    grid = grid or MM_GRID.get((K, N))
+    if grid is None:
+        best = None
+        for gx in range(gx_max, max(1, gx_max - 4), -1):
+            for gy in range(gy_max, max(1, gy_max - 3), -1):
+                pm, pn = -(-Mt // gy), -(-Nt // gx)
+                obh, obw, sh, sw = _mm_blocks(pm, pn, bw)
+                score = (pm * pn / ((sh * sw) ** 0.25), gx * pn - Nt + gy * pm - Mt)
+                if best is None or score < best[0]:
+                    best = (score, gx, gy)
+        grid = best[1:]
+    gx, gy = grid
+    pm, pn = -(-Mt // gy), -(-Nt // gx)
+    obh, obw, sh, sw = _mm_blocks(pm, pn, bw)
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=(gx, gy),
         in0_block_w=bw,
-        out_subblock_h=1,
-        out_subblock_w=sub_w,
+        out_subblock_h=sh,
+        out_subblock_w=sw,
         out_block_h=obh,
         out_block_w=obw,
         per_core_M=pm,
