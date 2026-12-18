@@ -10,6 +10,7 @@
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_utils.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
@@ -113,6 +114,36 @@ Tensor unary_impl(
             return result;
         }
         return ttnn::typecast(result, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+    }
+
+    // An MX pack derives one scale per 32-element block (two rows of a 16x16 face), implicit tile padding included,
+    // and the chain leaves f(padding) there: exp gives 1, reciprocal gives inf. Either would set the scale of every
+    // block the padding shares with real elements and coarsen or erase them. So with tile padding the whole chain is
+    // evaluated into BFLOAT16, the padding is zeroed, and only then is the result packed to MX.
+    if (is_mx(output_dtype) && input_tensor.layout() == Layout::TILE && input_tensor.logical_volume() != 0) {
+        const auto& shape = input_tensor.logical_shape();
+        const bool has_tile_padding = (shape.rank() >= 1 && shape[-1] % tt::constants::TILE_WIDTH != 0) ||
+                                      (shape.rank() >= 2 && shape[-2] % tt::constants::TILE_HEIGHT != 0);
+        if (has_tile_padding) {
+            TT_FATAL(
+                shape.rank() >= 2,
+                "Unary: an {} output of shape {} needs at least two dims: its tile padding cannot be cleared before "
+                "the MX pack. Reshape the input to [1, N] or compute in BFLOAT16.",
+                output_dtype,
+                shape);
+            Tensor result = prim::unary(
+                input_tensor,
+                op_chain,
+                DataType::BFLOAT16,
+                output_memory_config,
+                fp32_dest_acc_en,
+                preserve_fp32_precision,
+                /*bfp8_pack_precise=*/false,
+                std::nullopt,
+                sub_core_grids);
+            result = ttnn::fill_implicit_tile_padding(result, 0.0f, std::nullopt, sub_core_grids);
+            return ttnn::typecast(result, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+        }
     }
 
     // A BFLOAT8_B / BFLOAT4_B pack shares one exponent per 16-lane block of a row, padding included. When the logical

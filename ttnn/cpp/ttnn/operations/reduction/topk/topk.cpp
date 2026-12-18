@@ -12,7 +12,6 @@
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
-#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -470,7 +469,22 @@ std::vector<Tensor> topk(
             std::nullopt,
             stable,
             prefetcher_signal_id);
-        outputs[0] = ttnn::typecast(outputs[0], input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+        // With a k that is not a multiple of the tile, the bfloat16 values keep what the sort left in their tile
+        // padding (discarded candidates, sort sentinels). An MX pack derives one scale per 32-element block, padding
+        // included, so those lanes would coarsen or erase the top-k values they share a block with: zero them first.
+        Tensor values = outputs[0];
+        if (values.logical_volume() != 0) {
+            const ttnn::Shape values_shape = values.logical_shape();
+            if (values_shape.rank() < 2) {
+                // The fill addresses the last two dims; a scalar or rank-1 result is filled as [1, N].
+                values = ttnn::reshape(values, ttnn::Shape({1u, static_cast<uint32_t>(values_shape.volume())}));
+            }
+            values = ttnn::fill_implicit_tile_padding(values, 0.0f, std::nullopt, sub_core_grids);
+            if (values_shape.rank() < 2) {
+                values = ttnn::reshape(values, values_shape);
+            }
+        }
+        outputs[0] = ttnn::typecast(values, input_tensor.dtype(), std::nullopt, std::nullopt, sub_core_grids);
         return outputs;
     }
     ttnn::prim::validate_reduce_op_default_tile(input_tensor, "ttnn.topk", "the input");

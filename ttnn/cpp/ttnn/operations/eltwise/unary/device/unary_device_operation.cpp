@@ -168,8 +168,10 @@ void validate_mx_tile_padding(
         return;
     }
     // An MX pack derives one scale per 32-element block, implicit tile padding included. An op that is inf or nan at
-    // the zero padding would set the scale of every block that also holds real elements and collapse them, and no
-    // path zeroes the padding before an MX pack. Tile-aligned shapes have no padding.
+    // the zero padding would set the scale of every block that also holds real elements and collapse them. The
+    // ttnn unary entry point (unary_impl) never gets here with padding: it evaluates the chain into BFLOAT16, zeroes
+    // the padding and then packs to MX. This guards the callers that run the device op directly with an MX output.
+    // Tile-aligned shapes have no padding.
     const auto rank = logical_shape.rank();
     const bool padded = (rank >= 1 && logical_shape[-1] % tt::constants::TILE_WIDTH != 0) ||
                         (rank >= 2 && logical_shape[-2] % tt::constants::TILE_HEIGHT != 0);

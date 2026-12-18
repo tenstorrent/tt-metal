@@ -6,9 +6,10 @@
 
 Unary: the SFPU chain unpacks MX to Float16_b, runs the bfloat16 kernel text in Dest and packs back to the input's MX
 format, so an MX input gives an MX output of the same dtype (or BFLOAT16 through a preallocated output). ttnn.logit
-keeps an intermediate buffer in the operand format, so it runs in bfloat16 and is packed back to MX. Refused: an op
-that is not finite at zero on a shape with implicit tile padding (the padding would set the shared MX block scale),
-lgamma, logical_not and the integer ops.
+keeps an intermediate buffer in the operand format, so it runs in bfloat16 and is packed back to MX. On a shape with
+implicit tile padding the chain is evaluated into bfloat16 and the padding is zeroed before the MX pack: what the op
+leaves there (exp gives 1, reciprocal inf) would otherwise set the scale of the MX blocks it shares with real
+elements. Refused: lgamma, logical_not and the integer ops.
 
 Ternary (where / lerp / addcmul / addcdiv / mac): MX with equal shapes or a broadcast over the outer dims, MX mixed
 with BFLOAT16 only. Refused: a row / column / scalar broadcast (done by the reader on raw tile bytes), a 32-bit
@@ -95,10 +96,29 @@ def test_unary_mx_to_bf16_output(device):
     check(torch.relu(mx_round_trip(x, dtype)), ttnn.to_torch(out), pcc_floor(dtype))
 
 
-def test_unary_mx_refuses_non_finite_at_padding(device, expect_error):
-    x = _positive(PADDED_SHAPE)
-    with expect_error(RuntimeError, "zero tile padding"):
-        ttnn.reciprocal(to_device(device, x, ttnn.mxfp8_e4m3))
+@pytest.mark.parametrize("op", ["reciprocal", "sigmoid", "exp"])
+def test_unary_mx_tile_padding_not_zero_preserving(device, op):
+    """f(0) != 0, or inf, in the tile padding: the padding is zeroed before the MX pack."""
+    torch.manual_seed(0)
+    dtype = ttnn.mxfp8_e4m3
+    x = (_positive if op == "reciprocal" else _randn)(PADDED_SHAPE)
+    out = getattr(ttnn, op)(to_device(device, x, dtype))
+    assert out.dtype == dtype
+    golden = mx_round_trip(getattr(torch, op)(mx_round_trip(x, dtype)), dtype)
+    check(golden, ttnn.to_torch(out), pcc_floor(dtype))
+
+
+@pytest.mark.parametrize("dtype", TWO_DTYPES)
+def test_unary_mx_exp_small_values_beside_tile_padding(device, dtype):
+    """exp(-8) is 3.4e-4 and exp of the zero padding is 1. Left in the padding, the 1 sets the scale of the MX blocks
+    that hold column 16, and an MXINT8 pack then rounds that column to zero."""
+    x = torch.full((1, 1, 32, 17), -8.0)
+    out = ttnn.exp(to_device(device, x, dtype))
+    assert out.dtype == dtype
+    got = ttnn.to_torch(out).to(torch.float32)
+    golden = mx_round_trip(torch.exp(mx_round_trip(x, dtype)), dtype)
+    assert float(golden.min()) > 0.0
+    torch.testing.assert_close(got, golden, rtol=0.05, atol=0.0)
 
 
 def test_unary_mx_reciprocal_tile_aligned(device):

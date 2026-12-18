@@ -11,7 +11,7 @@ Three groups:
   * bfloat16 route: the op typecasts the MX input to bfloat16, runs, and packs a float result back to the input's MX
     format (prod, topk values, a sum / mean / max over H and W in one call) or returns what it returns for bfloat16
     (argmax indices, cumsum with an explicit dtype);
-  * rejected on the host with an explicit error (the matmul family that is not Quasar-native, upsample, the losses,
+  * rejected on the host with an explicit error (attn_matmul and group_attn_matmul, upsample, the losses,
     batch_norm training, softmax outside the attention-optimized factory, cumsum / cumprod without a dtype).
 
 The layer_norm cases at the end cover paths test_layernorm_mx.py does not: an output dtype different from the input's
@@ -137,6 +137,31 @@ def test_topk_mx(device, dtype):
     torch.testing.assert_close(xq.gather(-1, idx), golden, rtol=0.0, atol=0.0)
 
 
+def test_topk_mx_clears_value_padding(device):
+    """k = 1 of a width-padded input. The sort leaves the next candidates (zeros, then -100) in the tile padding of
+    the values, in the MX blocks of column 0; left there, the -100 sets the block scale and the 0.01 packs as 0."""
+    torch.manual_seed(3)
+    dtype = ttnn.mxint8
+    x = torch.full((1, 1, 32, 40), -100.0)
+    x[..., 32:] = 0.0
+    x[..., 32] = torch.rand(1, 1, 32) * 0.01 + 0.01
+    values, _ = ttnn.topk(to_device(device, x, dtype), k=1, dim=-1, largest=True, sorted=True)
+    assert values.dtype == dtype
+    golden = mx_round_trip(torch.topk(mx_round_trip(x, dtype), 1, dim=-1, largest=True).values, dtype)
+    assert float(golden.min()) > 0.0
+    torch.testing.assert_close(ttnn.to_torch(values).to(torch.float32), golden, rtol=0.0, atol=0.0)
+
+
+def test_topk_mx_rank_1(device):
+    torch.manual_seed(3)
+    dtype = ttnn.mxint8
+    x = torch.randn(64)
+    values, _ = ttnn.topk(to_device(device, x, dtype), k=3, dim=-1, largest=True, sorted=True)
+    assert values.dtype == dtype
+    golden = mx_round_trip(torch.topk(mx_round_trip(x, dtype), 3, dim=-1).values, dtype)
+    torch.testing.assert_close(ttnn.to_torch(values).to(torch.float32), golden, rtol=0.0, atol=0.0)
+
+
 def test_topk_mx_rejects_preallocated_outputs(device, expect_error):
     x = to_device(device, torch.randn(1, 1, 32, 64), ttnn.mxint8)
     values = to_device(device, torch.zeros(1, 1, 32, 32), ttnn.mxint8)
@@ -212,20 +237,6 @@ def test_update_cache_mx(device, dtype):
 
 
 # ---- explicit rejections ----
-
-
-def test_matmul_mx_operands_rejected(device, expect_error):
-    a = to_device(device, torch.randn(1, 1, 32, 64), ttnn.mxint8)
-    b = to_device(device, torch.randn(1, 1, 64, 32), ttnn.mxint8)
-    with expect_error(RuntimeError, "does not support MX operands"):
-        ttnn.matmul(a, b)
-
-
-def test_linear_mx_output_dtype_rejected(device, expect_error):
-    a = to_device(device, torch.randn(1, 1, 32, 64), ttnn.bfloat16)
-    b = to_device(device, torch.randn(1, 1, 64, 32), ttnn.bfloat16)
-    with expect_error(RuntimeError, "does not support an MX output dtype"):
-        ttnn.linear(a, b, dtype=ttnn.mxfp8_e4m3)
 
 
 def test_attn_matmul_mx_rejected(device, expect_error):

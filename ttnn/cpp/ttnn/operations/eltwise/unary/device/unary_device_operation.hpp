@@ -20,6 +20,7 @@ namespace ttnn::operations::unary {
 void validate_integer_input_dtype(const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype);
 
 // Rejects an op that is inf or nan at zero when its output is MX and the shape has implicit tile padding.
+// For the device op run directly: ttnn's unary entry point clears the padding in BFLOAT16 before the MX pack instead.
 void validate_mx_tile_padding(
     const std::vector<EltwiseUnaryWithParam>& op_chain, const ttnn::Shape& logical_shape, DataType output_dtype);
 

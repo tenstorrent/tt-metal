@@ -113,10 +113,28 @@ def test_assign_mx_to_l1(device):
     _check_mx(out, mx_round_trip(x, dtype), dtype)
 
 
+def test_copy_mx_dram_to_l1_keeps_neighbours(device):
+    """An MXFP8 tile is 1056 bytes: a 1088-byte page in DRAM (64-byte alignment), a 1056-byte page in L1. A copy that
+    moved the DRAM-sized entry into each L1 page would run 32 bytes into the next page or the next allocation."""
+    torch.manual_seed(0)
+    dtype = ttnn.mxfp8_e4m3
+    shape = (1, 2, 64, 64)
+    below, x, above = _randn(shape, 1), _randn(shape, 2), _randn(shape, 3)
+    l1_below = to_device(device, below, dtype, ttnn.L1_MEMORY_CONFIG)
+    dst = to_device(device, torch.zeros(shape), dtype, ttnn.L1_MEMORY_CONFIG)
+    l1_above = to_device(device, above, dtype, ttnn.L1_MEMORY_CONFIG)
+    ttnn.copy(to_device(device, x, dtype), dst)
+    for tensor, reference in ((dst, x), (l1_below, below), (l1_above, above)):
+        assert tensor.dtype == dtype
+        torch.testing.assert_close(
+            ttnn.to_torch(tensor).to(torch.float32), mx_round_trip(reference, dtype), rtol=0.0, atol=0.0
+        )
+
+
 def test_copy_mx_dtype_change_rejected(device, expect_error):
     x = _randn((1, 1, 32, 32))
     dst = to_device(device, torch.zeros(x.shape), ttnn.bfloat16)
-    with expect_error(RuntimeError, "cannot convert dtypes"):
+    with expect_error(RuntimeError, "cannot change the dtype to or from an MX dtype"):
         ttnn.copy(to_device(device, x, ttnn.mxint8), dst)
 
 
