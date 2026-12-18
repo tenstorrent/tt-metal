@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from .floors import BANDWIDTH, EXPERT, MOE, prefill
+from .floors import BANDWIDTH, DSA, EXPERT, MOE, prefill
 
 STAGES = {"I": "Embedding", "M": "GDP", "*": "DSA", "-": "Dense", "E": "MoE", "O": "Head"}
 DRAM = {
@@ -121,6 +121,55 @@ def prompt_rows(job):
         yield f"Cold prompt {length}", elapsed, floor, row["synchronized_s"]
 
 
+def suffix_rows(job):
+    """Validate each timing and count actual expert unions on cold extensions."""
+    for path in job.glob("suffix_*.json"):
+        row = json.loads(path.read_text())
+        start, n = row["prefix"], row["rows"]
+        assert path.name == f"suffix_{start}_{n}.json" and start >= 2048 and n > 0
+        routes = torch.load(path.with_suffix(".pt"), weights_only=True, map_location="cpu")
+        if routes.shape != (n, MOE, 10) or routes.min() < 0 or routes.max() >= 512:
+            raise ValueError(f"Invalid suffix routes for {path}")
+        if (routes.sort(-1).values.diff() == 0).any():
+            raise ValueError(f"Duplicate expert ID for {path}")
+        union = sum(layer.unique().numel() for layer in routes.unbind(1))
+        parts = row["bytes_per_chip"]
+        close(parts["routed FFN"], union * EXPERT * 17 / 16, 0)
+        close(parts["indexer keys"], DSA * start * 256, 0)
+        per_token = DSA * (544 if row["compressed"] else 1024)
+        close(parts["DSA KV"], 2047 * per_token, 0)
+        close(row["read_s"], sum(parts.values()) / BANDWIDTH, 1e-11)
+        extra = (min(start, n * 2048) - 2047) * per_token / BANDWIDTH
+        close(row["disjoint_read_s"], row["read_s"] + extra, 1e-11)
+        measured = statistics.median(row["prompt_trials_s"])
+        close(row["seconds"], measured, 1e-10)
+        estimates = []
+        for shards in (1, 4):
+            prior = prefill(start, index_shards=shards)
+            extended = prefill(start + n, index_shards=shards)
+            estimates.append(sum(extended.values()) - sum(prior.values()) + prior["LM head"])
+        fpu = row["fpu_s"]
+        close(min(abs(v - fpu) for v in estimates), 0, 1e-10)
+        yield start, n, union, fpu, row["read_s"], row["disjoint_read_s"], measured
+
+
+def suffix_table(job):
+    rows = sorted(suffix_rows(job))
+    if not rows:
+        return
+    print("\n### Extension from a cached prefix\n")
+    print(
+        "The two DRAM times assume maximum and minimum overlap among previously cached KV rows used by the new queries. Both include one read of the prefix index keys and the recorded expert unions. The utilization column uses the larger of the FPU and lower DRAM floors. Times are milliseconds. At maximum context the last legal full window is used.\n"
+    )
+    print("| Prefix | New | Expert reads | FPU | DRAM min | DRAM disjoint | Measured | Utilization |")
+    print("|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for start, n, union, fpu, low, high, elapsed in rows:
+        print(
+            f"| {start} | {n} | {union} | {fpu*1000:.3f} | {low*1000:.3f} | {high*1000:.3f} | "
+            f"{elapsed*1000:.3f} | {100*max(fpu,low)/elapsed:.2f}% |"
+        )
+
+
 def table(title, unit, total, floor, measured):
     if set(floor) != set(STAGES) or set(measured) - {"S"} != set(STAGES):
         raise ValueError("Incomplete stage data")
@@ -161,6 +210,8 @@ def main():
             )
         for title, *values in rows:
             table(title, unit, *values)
+        if unit == "s":
+            suffix_table(job)
 
 
 if __name__ == "__main__":
