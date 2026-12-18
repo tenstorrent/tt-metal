@@ -33,7 +33,7 @@ class Prompt:
     pair_tail = False
     pull_rows = 8
     gate_panels = True
-    route_rows = 224
+    route_rows = None
     share_tiles = False
     paired_shared = None
     overlap_sum = True
@@ -51,6 +51,8 @@ class Prompt:
         assert 1 <= rows <= 2048
         self.mesh = layer.mesh
         self.layer, self.b, self.rows = layer, b, rows
+        if self.route_rows is None:
+            self.route_rows = 112 if rows >= 512 else 224
         self.old, self.res, self.out = old, res, out
         self.up, self.down, self.shared, other = placement(self.mesh)
         self.plan = other[0]

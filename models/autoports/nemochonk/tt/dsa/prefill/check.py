@@ -2,6 +2,7 @@
 """Device-only tests invoked through the parent model's committed job runner."""
 
 import argparse
+import glob
 import time
 from pathlib import Path
 
@@ -452,101 +453,59 @@ def run(
         print("all heads and index positions match the unpruned four-head path exactly")
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("goldens", type=Path)
-    parser.add_argument("--layer", type=int, default=5)
-    parser.add_argument("--prefix", type=int, nargs="+", default=[0, 2027, 4096, 32768])
-    parser.add_argument("--tokens", type=int, default=128)
-    parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--block", type=int, default=32)
-    parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--scan-profile", action="store_true")
-    parser.add_argument("--multicast-index", action="store_true")
-    parser.add_argument("--multicast-quarters", action="store_true")
-    parser.add_argument("--align-cutoff", action="store_true")
-    parser.add_argument("--global-cutoff", action="store_true")
-    cases = parser.add_mutually_exclusive_group()
-    cases.add_argument("--regions", type=Path, help="Project six non-overlapping segments from two golden inputs")
-    cases.add_argument("--replay", type=Path, help="Replay a captured index cache and one window of query projections")
-    parser.add_argument("--parallel-select", action="store_true")
-    parser.add_argument("--dual-sender", action="store_true")
-    parser.add_argument("--fast-scatter", action="store_true")
-    parser.add_argument("--share-short", action="store_true")
-    parser.add_argument("--row-max", action="store_true")
-    parser.add_argument("--multicast-halves", action="store_true")
-    parser.add_argument("--multicast-tiles", action="store_true")
-    parser.add_argument("--multicast-after", type=int, default=0)
-    parser.add_argument("--screen-rows", action="store_true")
-    parser.add_argument("--check-transport", action="store_true")
-    parser.add_argument("--workers", type=int, default=110)
-    parser.add_argument("--queries", type=int, default=4)
-    parser.add_argument("--fabric", action="store_true")
-    parser.add_argument("--prune", action="store_true")
-    parser.add_argument("--compact", action="store_true")
-    parser.add_argument("--own-queries", action="store_true")
-    parser.add_argument("--share-cutoff", action="store_true")
-    parser.add_argument("--fine-cutoff", action="store_true")
-    parser.add_argument("--trim-merge", action="store_true")
-    parser.add_argument("--split-merge", action="store_true")
-    parser.add_argument("--dense-groups", action="store_true")
-    parser.add_argument("--block-qk", action="store_true")
-    parser.add_argument("--kv-pairs", action="store_true")
-    parser.add_argument("--split-kv", action="store_true")
-    parser.add_argument("--split-direct", action="store_true")
-    parser.add_argument("--short-direct", action="store_true")
-    parser.add_argument("--prefetch-index", action="store_true")
-    parser.add_argument("--split-index", action="store_true")
-    parser.add_argument("--refine", action=argparse.BooleanOptionalAction)
-    parser.add_argument("--dump-row", type=int)
-    parser.add_argument("--direct", action="store_true")
-    parser.add_argument("--paired", action="store_true")
-    parser.add_argument("--burst", action="store_true")
-    parser.add_argument("--lookahead", action="store_true")
-    parser.add_argument("--tagged-index", action="store_true")
-    parser.add_argument("--peer-index", action="store_true")
-    parser.add_argument("--max-scores", action="store_true")
-    parser.add_argument("--preload-scores", action="store_true")
-    parser.add_argument("--full-stripe", action="store_true")
-    parser.add_argument("--canonical", action="store_true")
-    parser.add_argument("--ordered-bits", action="store_true")
-    parser.add_argument("--early-direct", action="store_true")
-    parser.add_argument("--fast-refine", action="store_true")
-    parser.add_argument("--four-head-refine", action="store_true")
-    parser.add_argument("--local-refine", action="store_true")
-    parser.add_argument("--check-baseline", action="store_true")
-    parser.add_argument("--ties", action="store_true")
-    parser.add_argument("--shards", type=int, default=1)
-    parser.add_argument("--compressed", action="store_true")
-    parser.add_argument("--pad-to", type=int)
-    a = parser.parse_args()
-    torch.set_num_threads(4)
-    torch.manual_seed(30)
-    ckpt = Checkpoint(snapshot_path())
+def replay_paths(values):
+    if values is None:
+        return [None]
+    paths = []
+    for value in values:
+        if value.is_dir():
+            found = sorted(value.glob("capture_*.pt"))
+        elif value.is_file():
+            found = [value]
+        else:
+            found = sorted(Path(name) for name in glob.glob(str(value)))
+        if not found:
+            raise FileNotFoundError(f"No attention captures for {value}")
+        paths.extend(found)
+    return paths
+
+
+def check_case(mesh, args, ckpt, path):
+    a = argparse.Namespace(**vars(args))
+    replay = None
+    if path is None:
+        if a.layer is None:
+            a.layer = 5
+        if a.tokens is None:
+            a.tokens = 128
+        if a.prefix is None:
+            a.prefix = [0, 2027, 4096, 32768]
+    else:
+        replay = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+        assert not a.ties and a.block == 32
+        assert a.layer is None or replay["layer"] == a.layer
+        assert a.prefix is None or replay["prefix"] in a.prefix
+        tokens = len(replay["iq"])
+        assert a.tokens is None or a.tokens == tokens
+        a.layer, a.tokens, a.prefix = replay["layer"], tokens, [replay["prefix"]]
+        a.check_transport = True
+        print("capture", path, "layer", a.layer, flush=True)
     gold = torch.load(a.goldens / f"layer_{a.layer:02d}.pt", map_location="cpu", weights_only=True)
 
     def w(k):
         return ckpt(f"layers.{a.layer}.attention." + k)
 
     tensors = projections(gold["attention_input"], w)
-    regions = replay = None
+    regions = None
     if a.regions:
         other = torch.load(a.regions / f"layer_{a.layer:02d}.pt", map_location="cpu", weights_only=True)
         alternate = projections(other["attention_input"], w)
         regions = torch.cat([alternate[3], tensors[3]])[:1020].chunk(6)
-    if a.replay:
-        replay = torch.load(a.replay, map_location="cpu", weights_only=True, mmap=True)
-        assert not a.ties and len(a.prefix) == 1 and a.block == 32
-        assert replay["layer"] == a.layer and replay["prefix"] == a.prefix[0]
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(
-        ttnn.MeshShape(1, 4),
-        trace_region_size=64000000,
-        l1_small_size=24576,
-        worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
-    )
-    try:
-        for p in a.prefix:
+    for p in a.prefix:
+        state = torch.get_rng_state()
+        for global_cutoff in (False, True) if a.compare_cutoffs else (a.global_cutoff,):
+            torch.set_rng_state(state)
+            print("layer", a.layer, "prefix", p, "global cutoff", global_cutoff, flush=True)
             run(
                 mesh,
                 p,
@@ -601,7 +560,7 @@ def main():
                 a.multicast_index,
                 a.multicast_quarters,
                 a.align_cutoff,
-                a.global_cutoff,
+                global_cutoff,
                 a.parallel_select,
                 a.dual_sender,
                 a.fast_scatter,
@@ -615,6 +574,99 @@ def main():
                 regions,
                 replay,
             )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("goldens", type=Path)
+    parser.add_argument("--layer", type=int)
+    parser.add_argument("--prefix", type=int, nargs="+")
+    parser.add_argument("--tokens", type=int)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--block", type=int, default=32)
+    parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--scan-profile", action="store_true")
+    parser.add_argument("--multicast-index", action="store_true")
+    parser.add_argument("--multicast-quarters", action="store_true")
+    parser.add_argument("--align-cutoff", action="store_true")
+    parser.add_argument("--global-cutoff", action="store_true")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--regions", type=Path, help="Project six non-overlapping segments from two golden inputs")
+    cases.add_argument(
+        "--replay",
+        type=Path,
+        action="extend",
+        nargs="+",
+        help="Replay every supplied capture, directory or glob on one mesh",
+    )
+    parser.add_argument(
+        "--compare-cutoffs", action="store_true", help="Run original then global cutoff with identical inputs"
+    )
+    parser.add_argument("--parallel-select", action="store_true")
+    parser.add_argument("--dual-sender", action="store_true")
+    parser.add_argument("--fast-scatter", action="store_true")
+    parser.add_argument("--share-short", action="store_true")
+    parser.add_argument("--row-max", action="store_true")
+    parser.add_argument("--multicast-halves", action="store_true")
+    parser.add_argument("--multicast-tiles", action="store_true")
+    parser.add_argument("--multicast-after", type=int, default=0)
+    parser.add_argument("--screen-rows", action="store_true")
+    parser.add_argument("--check-transport", action="store_true")
+    parser.add_argument("--workers", type=int, default=110)
+    parser.add_argument("--queries", type=int, default=4)
+    parser.add_argument("--fabric", action="store_true")
+    parser.add_argument("--prune", action="store_true")
+    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--own-queries", action="store_true")
+    parser.add_argument("--share-cutoff", action="store_true")
+    parser.add_argument("--fine-cutoff", action="store_true")
+    parser.add_argument("--trim-merge", action="store_true")
+    parser.add_argument("--split-merge", action="store_true")
+    parser.add_argument("--dense-groups", action="store_true")
+    parser.add_argument("--block-qk", action="store_true")
+    parser.add_argument("--kv-pairs", action="store_true")
+    parser.add_argument("--split-kv", action="store_true")
+    parser.add_argument("--split-direct", action="store_true")
+    parser.add_argument("--short-direct", action="store_true")
+    parser.add_argument("--prefetch-index", action="store_true")
+    parser.add_argument("--split-index", action="store_true")
+    parser.add_argument("--refine", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--dump-row", type=int)
+    parser.add_argument("--direct", action="store_true")
+    parser.add_argument("--paired", action="store_true")
+    parser.add_argument("--burst", action="store_true")
+    parser.add_argument("--lookahead", action="store_true")
+    parser.add_argument("--tagged-index", action="store_true")
+    parser.add_argument("--peer-index", action="store_true")
+    parser.add_argument("--max-scores", action="store_true")
+    parser.add_argument("--preload-scores", action="store_true")
+    parser.add_argument("--full-stripe", action="store_true")
+    parser.add_argument("--canonical", action="store_true")
+    parser.add_argument("--ordered-bits", action="store_true")
+    parser.add_argument("--early-direct", action="store_true")
+    parser.add_argument("--fast-refine", action="store_true")
+    parser.add_argument("--four-head-refine", action="store_true")
+    parser.add_argument("--local-refine", action="store_true")
+    parser.add_argument("--check-baseline", action="store_true")
+    parser.add_argument("--ties", action="store_true")
+    parser.add_argument("--shards", type=int, default=1)
+    parser.add_argument("--compressed", action="store_true")
+    parser.add_argument("--pad-to", type=int)
+    a = parser.parse_args()
+    torch.set_num_threads(4)
+    torch.manual_seed(30)
+    ckpt = Checkpoint(snapshot_path())
+    captures = replay_paths(a.replay)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=64000000,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
+    )
+    try:
+        for path in captures:
+            check_case(mesh, a, ckpt, path)
     finally:
         ttnn.close_mesh_device(mesh)
 
