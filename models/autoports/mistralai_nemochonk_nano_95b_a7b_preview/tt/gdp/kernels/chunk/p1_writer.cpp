@@ -1,11 +1,21 @@
-// Chunked GDP prefill, phase 1 writer: W, U0, A, B of each item to the wy tensor. Args: wy address, first, items.
+// Chunked GDP prefill, phase 1 writer. Args: wy, g, beta addresses, nch, first item, items.
+// Builds the exact gate tiles and the beta broadcast (chunk_dm.h) one item ahead of the compute, and writes each
+// item's W, U0, A, B.
 #include "chunk_dm.h"
 using namespace gcd;
 using namespace gcb;
 void kernel_main() {
     const InterleavedAddrGen<true> wy{get_arg_val<uint32_t>(0), FP};
-    const uint32_t first = get_arg_val<uint32_t>(1), items = get_arg_val<uint32_t>(2);
+    const InterleavedAddrGen<true> g{get_arg_val<uint32_t>(1), FP};
+    const InterleavedAddrGen<true> b{get_arg_val<uint32_t>(2), FP};
+    const uint32_t nch = get_arg_val<uint32_t>(3), first = get_arg_val<uint32_t>(4), items = get_arg_val<uint32_t>(5);
+    cb_reserve_back(cb_ga, 2);
+    const uint32_t raw = get_write_ptr(cb_ga);  // scratch (never pushed)
+    push_gates<true>(g, b, raw, first / nch, first % nch);
     for (uint32_t it = first; it < first + items; ++it) {
+        if (it + 1 < first + items) {
+            push_gates<true>(g, b, raw, (it + 1) / nch, (it + 1) % nch);
+        }
         const uint32_t base = it * WY_TILES;
         write_tiles(wy, cb_wo, base + WY_W, 12, FP);
         write_tiles(wy, cb_uo, base + WY_U, 6, FP);

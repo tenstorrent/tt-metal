@@ -11,6 +11,7 @@ Three programs: P1 per (head, chunk) item on up to the whole grid (W, U0, A, B),
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -117,9 +118,10 @@ class ChunkedGdr:
         sp = _split(items, self.grid)
         cores = [c for c, _, _ in sp]
         p1 = ttnn.ProgramDescriptor(kernels=[
-            _kd("p1_reader.cpp", cores, [(c, [A(k), A(v), A(g), A(beta), A(self.cst), nch, f, n])
+            _kd("p1_reader.cpp", cores, [(c, [A(k), A(v), A(self.cst), nch, f, n])
                                          for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
-            _kd("p1_writer.cpp", cores, [(c, [A(wy), f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
+            _kd("p1_writer.cpp", cores, [(c, [A(wy), A(g), A(beta), nch, f, n]) for c, f, n in sp],
+                ttnn.WriterConfigDescriptor()),
             _kd("p1_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P1_FP32)),
         ], semaphores=[], cbs=_cbs(P1_CBS, cores))
         # P2
@@ -138,9 +140,9 @@ class ChunkedGdr:
         ], semaphores=[], cbs=_cbs(P2_CBS, cores2))
         # P3
         p3 = ttnn.ProgramDescriptor(kernels=[
-            _kd("p3_reader.cpp", cores, [(c, [A(k), A(q), A(g), A(self.cst), A(wy), A(sc), nch, f, n])
+            _kd("p3_reader.cpp", cores, [(c, [A(k), A(q), A(self.cst), A(wy), A(sc), nch, f, n])
                                          for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
-            _kd("p3_writer.cpp", cores, [(c, [A(o), nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
+            _kd("p3_writer.cpp", cores, [(c, [A(o), A(g), nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
             _kd("p3_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P3_FP32)),
         ], semaphores=[], cbs=_cbs(P3_CBS, cores))
         return p1, p2, p3
@@ -156,7 +158,9 @@ class ChunkedGdr:
         wy = self._alloc([H6 * nch * WY_TILES * 32, 32])
         sc = self._alloc([H6 * nch * SC_TILES * 32, 32])
         o = self._alloc([1, 1, T, H6 * 64])
+        t0 = time.perf_counter()
         p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, o)
+        t_build = time.perf_counter() - t0
 
         sync = os.environ.get("GDP_CHUNK_SYNC") == "1"
 
@@ -168,12 +172,16 @@ class ChunkedGdr:
                 ttnn.synchronize_device(self.mesh)
                 print(f"[chunked] done {name}", flush=True)
 
+        t0 = time.perf_counter()
         run(p1, [k, v, g, beta, self.cst, wy], "p1")
+        t_p1 = time.perf_counter() - t0
         mark("rec-p1")
         run(p2, [wy, state.rec, sc], "p2")
         mark("rec-p2")
         run(p3, [k, q, g, self.cst, wy, sc, o], "p3")
         mark("rec-p3")
+        if os.environ.get("GDP_CHUNK_HOSTTIME") == "1":
+            print(f"[chunked] host: descriptors {t_build * 1e3:.2f} ms, p1 generic_op {t_p1 * 1e3:.2f} ms", flush=True)
         if getattr(self, "keep", False):  # diagnostics (tests/test_gdp_chunked_diag.py)
             self.kept = (wy, sc)
         else:

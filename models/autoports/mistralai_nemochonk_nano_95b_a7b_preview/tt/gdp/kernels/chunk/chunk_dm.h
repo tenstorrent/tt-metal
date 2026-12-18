@@ -97,10 +97,11 @@ FORCE_INLINE void cum_decay(uint32_t g_l1, uint32_t h, uint32_t* G) {
 }
 // tile with every element of row r = rv[r] (column broadcast)
 FORCE_INLINE void fill_rows(uint32_t l1, const uint32_t* rv) {
-    volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
+    uint32_t* o = reinterpret_cast<uint32_t*>(l1);
     for (uint32_t r = 0; r < 32; ++r) {
         const uint32_t u = rv[r];
-        volatile tt_l1_ptr uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;  // faces (r/16)*2 + 0, 1
+        uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;  // faces (r/16)*2 + 0, 1
+#pragma GCC unroll 16
         for (uint32_t c = 0; c < 16; ++c) {
             p0[c] = u;
             p0[256 + c] = u;
@@ -109,9 +110,10 @@ FORCE_INLINE void fill_rows(uint32_t l1, const uint32_t* rv) {
 }
 // tile with every row = cv (row broadcast)
 FORCE_INLINE void fill_cols(uint32_t l1, const uint32_t* cv) {
-    volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
+    uint32_t* o = reinterpret_cast<uint32_t*>(l1);
     for (uint32_t r = 0; r < 32; ++r) {
-        volatile tt_l1_ptr uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;
+        uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;
+#pragma GCC unroll 16
         for (uint32_t c = 0; c < 16; ++c) {
             p0[c] = cv[c];
             p0[256 + c] = cv[16 + c];
@@ -168,6 +170,31 @@ FORCE_INLINE void beta_tiles(uint32_t b_l1, uint32_t h, uint32_t out) {
             }
         }
         fill_rows(out + i * FP, v);
+    }
+}
+// the gate CBs of one item (p1: cb_gx 7 + cb_b 3; p3: cb_gx 4), built by the writer one item ahead of the compute
+template <bool P1, typename A>
+FORCE_INLINE void push_gates(const A& g, const A& b, uint32_t raw, uint32_t h, uint32_t c) {
+    using namespace gcb;
+    noc_async_read_page(c, g, raw);
+    if constexpr (P1) {
+        noc_async_read_page(c, b, raw + FP);
+    }
+    noc_async_read_barrier();
+    if constexpr (P1) {
+        cb_reserve_back(cb_gx, GX_P1);
+        gate_tiles_p1(raw, h, get_write_ptr(cb_gx));
+        __asm__ volatile("" ::: "memory");
+        cb_push_back(cb_gx, GX_P1);
+        cb_reserve_back(cb_b, 3);
+        beta_tiles(raw + FP, h, get_write_ptr(cb_b));
+        __asm__ volatile("" ::: "memory");
+        cb_push_back(cb_b, 3);
+    } else {
+        cb_reserve_back(cb_gx, GX_P3);
+        gate_tiles_p3(raw, h, get_write_ptr(cb_gx));
+        __asm__ volatile("" ::: "memory");
+        cb_push_back(cb_gx, GX_P3);
     }
 }
 }  // namespace gcd
