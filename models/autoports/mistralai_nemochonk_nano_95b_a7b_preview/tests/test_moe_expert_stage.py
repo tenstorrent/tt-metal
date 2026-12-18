@@ -9,16 +9,18 @@ import torch
 
 import ttnn
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.common import heartbeat
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.moe import expert_op as X
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.moe import layout as L
 
 
 def upload_experts(mesh, block_idx, fmt):
     t0 = time.time()
-    rows = torch.cat([L.load_chip_rows(block_idx, c, fmt) for c in range(L.TP)], dim=0)  # [4*4096, stride/4]
-    t = ttnn.from_torch(rows.view(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
-                        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
-    t = ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with heartbeat(f"upload experts b{block_idx}", every=30):
+        rows = torch.cat([L.load_chip_rows(block_idx, c, fmt) for c in range(L.TP)], dim=0)  # [4*4096, stride/4]
+        t = ttnn.from_torch(rows.view(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+        t = ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     print(f"RES upload block {block_idx} {fmt}: {time.time() - t0:.1f} s", flush=True)
     return t
 
@@ -100,7 +102,8 @@ def main():
     w1s = [ckpt.mxfp4(f"{pre}experts.{int(e)}.w1") for e in ids]
     w2s = [ckpt.mxfp4(f"{pre}experts.{int(e)}.w2") for e in ids]
     full = 0
-    gold = [X.golden_core_partials(w1s, w2s, wts, x.float(), chip) for chip in range(L.TP)]
+    with heartbeat("golden", every=30):
+        gold = [X.golden_core_partials(w1s, w2s, wts, x.float(), chip) for chip in range(L.TP)]
     for noc, (outs, per_bank) in results.items():
         if "patternB" in noc:
             continue
