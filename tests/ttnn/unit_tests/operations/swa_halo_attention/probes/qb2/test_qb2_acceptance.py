@@ -65,3 +65,31 @@ def test_refusals(mesh_device, expect_error):
 def test_replay_changed_chunks(mesh_device):
     """Four checked replays change q, kv, slot, start and end without changing the input buffers."""
     regression.test_trace_replay_follows_staged_chunks(mesh_device)
+
+
+def test_scale_is_in_the_program_key(mesh_device):
+    """The compute kernel receives scale and its reciprocal at compile time."""
+    case = golden.Case(mesh_device, seed=83, slot=0, start=0, end=5120)
+    ttnn.synchronize_device(mesh_device)
+    mesh_device.clear_program_cache()
+    mesh_device.enable_program_cache()
+    entries = []
+    for scale in (golden.SCALE, golden.SCALE * 0.75, golden.SCALE):
+        before = case.ring()
+        expected = golden.R.reference(
+            case.q,
+            case.kv,
+            *before,
+            case.sink,
+            slot=case.slot,
+            start=case.start,
+            end=case.end,
+            scale=scale,
+            **golden.HEADS,
+        )
+        out = api.swa_halo_attention(*case.args(), scale=scale)
+        entries.append(mesh_device.num_program_cache_entries())
+        golden.check_call(out, case, before, expected, mesh_device=mesh_device, tolerance=TOL)
+        ttnn.deallocate(out)
+    if getattr(api.swa_halo_attention, "is_cpp_operation", False):
+        assert 0 < entries[0] < entries[1] == entries[2]

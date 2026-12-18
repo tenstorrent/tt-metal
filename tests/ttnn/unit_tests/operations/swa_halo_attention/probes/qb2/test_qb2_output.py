@@ -100,3 +100,29 @@ def test_held_output_replay(mesh_device):
             golden.check_call(held, case, before, expected, mesh_device=mesh_device, tolerance=regression.PCC)
     finally:
         ttnn.release_trace(mesh_device, tid)
+
+
+@native_only
+def test_program_resource_lifetime(mesh_device):
+    """With a caller-owned output, cache eviction must release private scratch and semaphore storage."""
+    case = golden.Case(mesh_device, seed=78, slot=0, start=0, end=5120)
+    held = blank(mesh_device)
+
+    def allocated():
+        ttnn.synchronize_device(mesh_device)
+        return {
+            kind: ttnn.get_memory_view(mesh_device, kind).total_bytes_allocated_per_bank
+            for kind in (ttnn.BufferType.DRAM, ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL)
+        }
+
+    mesh_device.clear_program_cache()
+    mesh_device.enable_program_cache()
+    before = allocated()
+    for _ in range(2):
+        api.swa_halo_attention(*case.args(), output_tensor=held)
+        peak = allocated()
+        for _ in range(8):
+            api.swa_halo_attention(*case.args(), output_tensor=held)
+        assert allocated() == peak
+        mesh_device.clear_program_cache()
+        assert allocated() == before
