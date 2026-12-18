@@ -47,7 +47,7 @@ void kernel_main() {
         get_compile_time_arg_val(CT_NPU),
         get_compile_time_arg_val(CT_PSMIN),
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
-    const uint32_t np = core_pieces(P, C, pcs, MAXP);
+    const uint32_t np = core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
 
     // plan for compute
     cb_reserve_back(CB_PLAN, 1);

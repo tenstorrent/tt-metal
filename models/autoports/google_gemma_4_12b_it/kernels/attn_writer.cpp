@@ -284,7 +284,7 @@ void kernel_main() {
     };
 
     // ---------------- chunk role: Q rows in, partials out ----------------
-    const uint32_t np = core_pieces(P, C, pcs, MAXP);
+    const uint32_t np = core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
     if (np > 0) {
         volatile uint32_t* sem_h = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_H));
         const uint32_t qrows = get_arg_val<uint32_t>(RA_QROWS);

@@ -126,14 +126,18 @@ struct Piece {
 };
 
 // Pieces of core c, in order. Returns count (<= maxp).
-inline uint32_t core_pieces(const Plan& P, uint32_t c, Piece* out, uint32_t maxp) {
+inline uint32_t core_pieces(const Plan& P, uint32_t c, Piece* out, uint32_t maxp, bool snake) {
     if (P.ntot == 0) {
         return 0;
     }
     const uint32_t a = P.mstart(c), e = P.mstart(c + 1);
     uint32_t n_ = 0, b = 0;
     for (uint32_t r = 0; r * P.M < P.ntot && n_ < maxp; ++r) {
-        for (uint32_t n = r * P.M + a; n < r * P.M + e && n < P.ntot && n_ < maxp; ++n) {
+        // snake: odd rounds deal from the last core, so the partial last round does not land on the first cores
+        // (the H cores, which also run norm + RoPE) every time
+        const bool rev = snake && (r & 1);
+        const uint32_t lo = r * P.M + (rev ? P.M - e : a), hi = r * P.M + (rev ? P.M - a : e);
+        for (uint32_t n = lo; n < hi && n < P.ntot && n_ < maxp; ++n) {
             while (P.nbase[b + 1] <= n) {
                 ++b;
             }

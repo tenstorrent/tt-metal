@@ -35,6 +35,7 @@ constexpr uint32_t CT_PSMIN = 13;   // fewest chunks per piece
 constexpr uint32_t CT_KVBF = 16;    // K/V cache dtype: 1 bf16 (2048 B tiles), 0 bfp8_b (1088 B)
 constexpr uint32_t CT_RB = 14;      // reducer stack ring blocks (32 slots each)
 constexpr uint32_t CT_RBS = 15;     // ring blocks the credit schedule assumes (<= CT_RB; < CT_RB only to test)
+constexpr uint32_t CT_SNAKE = 19;   // 1: odd dealing rounds run from the last core
 constexpr uint32_t CT_EAGER = 18;   // 1: reducers take every ready block at each piece boundary (tokens in CB_RTOK)
 constexpr uint32_t CT_OF32 = 17;    // 1: partial rows (O, l, m) in fp32 on the reducer stack (ATTN_O_FP32), 0: bf16
 constexpr uint32_t CT_NPU =
