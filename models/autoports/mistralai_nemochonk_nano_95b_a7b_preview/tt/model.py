@@ -80,7 +80,7 @@ class NemoChonk:
         gdp_blocks = [b for b in self.blocks if b.mixer == "gdp"]
         mqa_blocks = [b for b in self.blocks if b.mixer == "mqa"]
         self.caches = {
-            "gdp": self.gdp.allocate_gdp_state(self.mesh, gdp_blocks, self.max_slots + 1)  # last slot = dummy for inactive decode rows,
+            "gdp": self.gdp.allocate_gdp_state(self.mesh, gdp_blocks, self.max_slots + 1),  # last slot = dummy for inactive decode rows
             "mqa": self.mqa.allocate_mqa_caches(self.mesh, mqa_blocks, num_kv_blocks, block_size),
         }
         return self.caches

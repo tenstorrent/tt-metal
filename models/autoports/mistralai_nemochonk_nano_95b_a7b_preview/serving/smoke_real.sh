@@ -22,6 +22,10 @@ t1=$(date +%s.%N); echo "[smoke] A took $(echo "$t1-$t0"|bc) s"
 req '{"model":"mistralai/NemoChonk-Nano-95B-A7B-Preview","messages":[{"role":"user","content":"Name three primary colors."}],"max_tokens":200,"temperature":0.7,"top_k":20,"seed":7,"reasoning_effort":"low"}' | python3 -c "import json,sys;d=json.load(sys.stdin);m=d['choices'][0]['message'];print('[smoke] B reasoning', repr((m.get('reasoning') or m.get('reasoning_content') or '')[:300]));print('[smoke] B content', repr(m['content'][:300]), d['usage'])" 2>&1
 t2=$(date +%s.%N); echo "[smoke] B took $(echo "$t2-$t1"|bc) s"
 cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
+if [ "${1:-}" = prefix ]; then
+  python3 $M/serving/prefix_check.py $PORT
+  cat "$NEMOCHONK_STATS_PATH" 2>/dev/null; echo
+fi
 if [ "${1:-}" = api ]; then
   bash $M/tools/api_tests.sh $PORT mistralai/NemoChonk-Nano-95B-A7B-Preview $ROOT/runs/nemochonk-claude/api_$(date +%H%M) 2>&1 | tail -30
 fi
