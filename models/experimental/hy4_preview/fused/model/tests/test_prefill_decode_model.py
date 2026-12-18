@@ -111,6 +111,37 @@ def test_append_follows_the_stacks_pack(expect_error):
             assert ck.latent_scale == LATENT_SCALE == 1.0430 and append_form([], ck) == append_form([])
 
 
+def test_append_form_follows_hy4_kv_fp8_rounding_for_decode_only(monkeypatch, expect_error):
+    """Decode-only builds (no prefill stacks) follow HY4_KV_FP8_ROUNDING just like Hy4Adapter,
+    and reject contradictions between explicit fp8_rounding and HY4_KV_FP8_ROUNDING or prefill caches."""
+    cache = lambda **said: type("Cache", (), said)()
+    today = ("truncate", LATENT_SCALE)
+
+    monkeypatch.delenv("HY4_KV_FP8_ROUNDING", raising=False)
+    assert append_form([]) == today
+    assert append_form([], rounding="nearest") == ("nearest", None)
+
+    monkeypatch.setenv("HY4_KV_FP8_ROUNDING", "nearest")
+    assert append_form([]) == ("nearest", None)
+    assert append_form([], rounding="nearest") == ("nearest", None)
+    with expect_error(AssertionError, "round the FP8 latent differently"):
+        append_form([], rounding="truncate")
+
+    monkeypatch.setenv("HY4_KV_FP8_ROUNDING", "truncate")
+    assert append_form([]) == today
+    with expect_error(AssertionError, "round the FP8 latent differently"):
+        append_form([], rounding="nearest")
+
+    monkeypatch.setenv("HY4_KV_FP8_ROUNDING", "invalid")
+    with expect_error(ValueError, "HY4_KV_FP8_ROUNDING"):
+        append_form([])
+
+    # P-only / combined validation: explicit rounding disagreeing with a stack cache fails loudly.
+    monkeypatch.delenv("HY4_KV_FP8_ROUNDING", raising=False)
+    with expect_error(AssertionError, "round the FP8 latent differently"):
+        append_form([cache(fp8_rounding="nearest")], rounding="truncate")
+
+
 def test_the_decode_tests_on_a_stack_follow_its_pack(monkeypatch):
     """test_prefill_decode / test_prefill_beside_decode build DecodeModel on the bridge's caches directly: their append
     and scalar are append_form's for those caches unless HY4_PD_APPEND / HY4_PD_LATENT_SCALE say otherwise (host)."""
