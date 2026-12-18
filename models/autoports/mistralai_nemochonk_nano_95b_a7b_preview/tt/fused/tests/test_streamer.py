@@ -224,13 +224,15 @@ def summarize_trace(prog, st):
             for e, t in ev:
                 rows.append((t - t0, x, y, risc, hex(e)))
     rows.sort()
-    # per event: min/median/max over cores (in us at 1 GHz wall clock... reported in cycles)
+    # per event: min/median/max over cores, in us (Tracer.mark stores AICLK cycles at 1.35 GHz)
     by = {}
     for t, x, y, risc, e in rows:
         by.setdefault((risc, e), []).append(t)
     for k in sorted(by, key=lambda k: sorted(by[k])[len(by[k]) // 2]):
         v = sorted(by[k])
-        print(f"RES trace {k[0]:7s} {k[1]:6s} n={len(v):3d} min={v[0]:8d} med={v[len(v)//2]:8d} max={v[-1]:8d}")
+        us = lambda c: c / 1350  # noqa: E731
+        print(f"RES trace {k[0]:7s} {k[1]:6s} n={len(v):3d} us min={us(v[0]):8.2f} med={us(v[len(v)//2]):8.2f} "
+              f"max={us(v[-1]):8.2f}")
 
 
 def main():
