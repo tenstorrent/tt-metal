@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise v1 reload and output handling offline with fixed TT logits."""
 
+import argparse
 from types import SimpleNamespace
 
 import torch
@@ -18,6 +19,8 @@ from .probe import reference
 class Inputs:
     _copy = Plan._copy
     update = Plan.update
+    update_pages = Plan.update_pages
+    hybrid = False
     trace = True
     context = 2048
     chunk = False
@@ -33,6 +36,7 @@ class Inputs:
         self.ids = buffer((1, 32))
         self.pos = buffer((1, 16))
         self.pages = buffer(self.table_shape)
+        self.tables = [self.pages]
         self.update(torch.tensor([17]), torch.tensor([0]), torch.zeros(1, 1, dtype=torch.int32))
         split = logits.repeat(rows, 1).view(rows, 4, LOCAL).transpose(0, 1).reshape(-1, LOCAL)
         host = ttnn.from_torch(
@@ -48,24 +52,25 @@ class Inputs:
 
 
 class Fixture:
+    hybrid = False
     max_batch_size = 16
     context = 2048
     num_blocks = 32
     _check_pages = Generator._check_pages
     to_host = Tail.to_host
 
-    def __init__(self, mesh, z):
+    def __init__(self, mesh, z, buckets):
         self.mesh = mesh
         self.model = SimpleNamespace(tail=self)
         self.buckets = {}
-        self.decode_plans = {r: Inputs(mesh, r, z) for r in (1, 16)}
+        self.decode_plans = {r: Inputs(mesh, r, z) for r in buckets}
 
 
-def probe(mesh):
+def probe(mesh, buckets):
     z = torch.randn(4 * LOCAL, generator=torch.Generator().manual_seed(187))
     z[VOCAB:] = 999.0
     z[17] = z[LOCAL + 17] = 6.0
-    g = Fixture(mesh, z)
+    g = Fixture(mesh, z, buckets)
     session = AsyncDecode(g)
     try:
         print("Capturing sampler traces against fixed logits", flush=True)
@@ -153,16 +158,34 @@ def probe(mesh):
         assert session.seeds[0] != a
         assert session.steps == {"full": 6, "filtered": 1, "host": 1}
         print("Both sampler traces and commanded reseeding passed", session.steps, flush=True)
+        if tuple(buckets) != (1, 16):
+            params.seed = [seed] * 16
+            params.temperature = [1.0] * 16
+            params.top_p = [1.0] * 16
+            for active in (2, 3, 4, 5, 8, 9, 16, 7, 1):
+                expected = min(r for r in buckets if r >= active)
+                pos.fill_(-1)
+                pos[-active:] = 130
+                for k in (0, 64):
+                    params.top_k = [k] * 16
+                    result = finish(submit(**request))
+                    assert session.bucket == expected
+                    target = reference(z, 130, seed, 1.0, k, 1.0)
+                    assert (result[-active:] == target).all() and not result[:-active].any()
+                    print(f"Checked {active=} bucket={expected} {k=}", flush=True)
     finally:
         session.close()
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--buckets", type=int, nargs="+", default=[1, 16])
+    args = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=67108864)
     try:
-        probe(mesh)
+        probe(mesh, args.buckets)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

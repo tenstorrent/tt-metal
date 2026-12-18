@@ -72,9 +72,11 @@ def probe(mesh, rows, repeats):
     z = torch.randn((rows, 4 * LOCAL), generator=rng) * 1.5
     z[:, VOCAB:] = 999
     z[:, 19] = z[:, 2 * LOCAL + 7] = 6.5
-    if rows == 16:
+    if rows > 1:
         z[1, 19] = z[1, 2 * LOCAL + 7] = 12.0
+    if rows >= 4:
         z[3, :VOCAB] = 0
+    if rows == 16:
         z[15] = z[0]
         pos[0, 15] = pos[0, 0]
     rearranged = z.reshape(rows, 4, LOCAL).transpose(0, 1).reshape(-1, LOCAL)
@@ -94,7 +96,7 @@ def probe(mesh, rows, repeats):
         top_p=([0.9, 1.0, 0.1, 0.5, 0.95, 0.25, 0.7, 1.0] * 2)[:rows],
         seed=seeds[:rows],
     )
-    if rows > 1:
+    if rows == 16:
         filtered.temperature[15] = 1.0
         full.temperature[15] = 1.0
         filtered.top_k[15] = 0

@@ -179,10 +179,19 @@ void kernel_main() {
     const uint32_t i = get_arg_val<uint32_t>(0);
     const uint32_t rows = get_arg_val<uint32_t>(1);
     const uint32_t rank = get_arg_val<uint32_t>(9);
+#ifdef INKLING_SAMPLER_ROWS
+    // B2 repeats each row on two ranks. Repeated votes have the same
+    // global ID and Philox key, so reducing by max preserves the draw.
+    constexpr uint32_t group = INKLING_SAMPLER_GROUP;
+    constexpr uint32_t stride = INKLING_SAMPLER_STRIDE;
+    const uint32_t index = i % group;
+    const uint32_t row = (rank * (parts / group) + i / group) % INKLING_SAMPLER_ROWS;
+#else
     const uint32_t group = rows == 1 ? 72 : 18;
     const uint32_t index = i % group;
     const uint32_t row = rows == 1 ? 0 : rank * 4 + i / group;
     const uint32_t stride = rows == 1 ? 2816 : 11136;
+#endif
     const uint32_t offset = stride * index;
     const uint32_t count = index + 1 == group ? local * 4 - offset : stride;
 #ifdef COMPILE_FOR_TRISC

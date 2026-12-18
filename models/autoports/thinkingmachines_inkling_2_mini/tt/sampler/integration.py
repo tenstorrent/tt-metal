@@ -17,6 +17,7 @@ import torch
 import ttnn
 
 from . import MAX_DEVICE_TOP_K, Sampler, _field
+from .shapes import select_bucket
 
 CAPABILITIES = {
     "supports_sample_on_device": True,
@@ -165,7 +166,7 @@ class AsyncDecode:
             self.width = len(ids)
             self.initial_positions = pos[self.active]
             self.advanced = 0
-            self.bucket = 1 if len(self.active) <= 1 else 16
+            self.bucket = select_bucket(self.generator.decode_plans, len(self.active))
         if not len(self.active):
             self.device_chain = False
             return (

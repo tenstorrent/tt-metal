@@ -15,6 +15,7 @@ import ttnn
 from ..fabric import Fabric, fp32_cb
 from ..layer import kernel, workers
 from ..tail import LOCAL, VOCAB
+from .shapes import BUCKETS, parallel_layout, partial_defines
 
 MAX_DEVICE_TOP_K = VOCAB
 EXCHANGE = Path(__file__).with_name("exchange.cpp")
@@ -75,7 +76,7 @@ def _check(tensor, dtype, shape):
 
 class Sampler:
     def __init__(self, mesh, rows):
-        if rows not in (1, 16):
+        if rows not in BUCKETS:
             raise ValueError(rows)
         self.rows = rows
         self.mesh = mesh
@@ -110,7 +111,9 @@ class Sampler:
         fabric = self.wide if raw else self.compact
         result = self.raw if raw else self.votes
         path = PARALLEL if filtered else EXCHANGE
-        group = 72 if self.rows == 1 else 18
+        group, _ = parallel_layout(self.rows)
+        if filtered:
+            flags.extend(partial_defines(self.rows))
         packed = [coord.x | (coord.y << 8) for coord in fabric.workers]
         routes = [packed[i // group * group : i // group * group + group] if filtered else [] for i in range(72)]
         shared = [
