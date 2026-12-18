@@ -210,6 +210,9 @@ ETH_FAILING_RE = re.compile(r"Sender device (\d+), receiver device (\d+),")
 DETAIL_LINKS = 2  # links named in a check's details; data["links"] has them all
 
 
+MEM_BENCH_TIMEOUT_S = 1800  # far above a healthy run's minutes
+
+
 def fault_parts(lines) -> tuple[list[str], list[str]]:
     """The chips and ETH links (both ends) a test log's fault lines name."""
     bdf: dict[str, str] = {}
@@ -765,7 +768,12 @@ def run_bench(
     out_path.unlink(missing_ok=True)
     t0 = time.time()
     with log_path.open("w") as logf:
-        rc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, cwd=str(tt_metal)).returncode
+        try:
+            rc = subprocess.run(
+                cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, cwd=str(tt_metal), timeout=MEM_BENCH_TIMEOUT_S
+            ).returncode
+        except subprocess.TimeoutExpired:
+            rc = 124  # a hung chip: a FAIL, and the run goes on
     dt = time.time() - t0
     try:
         runs = json.loads(out_path.read_text()).get("benchmarks") or []

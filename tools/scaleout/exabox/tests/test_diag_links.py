@@ -525,13 +525,21 @@ class TestRunnerWiring(unittest.TestCase):
 
     def test_a_setup_error_is_not_an_overall_pass(self):
         from diag.model import setup_error
+        from diag.galaxy import expected_bdf
         from diag_runner import overall_status
 
         def report(*checks):
             return {"phases": {"busbar": {"status": "SKIP", "gates": True, "checks": [asdict(c) for c in checks]}}}
 
         self.assertEqual(overall_status(report(setup_error("busbar_burst1", "didt could not run"))), "WARN")
-        self.assertEqual(overall_status(report()), "PASS")
+        self.assertEqual(overall_status(report()), "WARN")  # nothing ran and no HSC was read: not a PASS
+        power = Check(name="tray_power", status="PASS", details="all trays")
+        self.assertEqual(overall_status(report(power, Check(name="busbar_burst1", status="PASS", details=""))), "PASS")
+        dropped = Check(
+            name="pcie_enum", status="FAIL", details="tray 2 gone", parts=[expected_bdf(2, a) for a in range(1, 9)]
+        )
+        self.assertEqual(overall_status(report(power, dropped)), "FAIL")
+        self.assertEqual(overall_status(report(power, dropped), known_dropped=[2]), "PASS")
 
     def test_a_failed_bus_bar_link_check_arms_the_sweep(self):
         for name, fault in (("busbar_link_fault", True), ("busbar_hang", True), ("busbar_uv", False)):

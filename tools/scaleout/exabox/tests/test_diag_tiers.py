@@ -645,7 +645,7 @@ class TestStageOrder(unittest.TestCase):
             ],
         )
         self.assertEqual((pre.call_args.kwargs["gate"], pre.call_args.kwargs["hook"]), ("G", "H"))
-        self.assertEqual(post.call_args.args[1:], (("-glx_reset",), mock.ANY, True, "G", "H"))
+        self.assertEqual(post.call_args.args[1:], (("-glx_reset",), mock.ANY, True, "G", "H", mock.ANY))
         self.assertEqual([c["name"] for c in report["phases"]["tests"]["checks"]], ["tests"])  # no tests in the order
         self.assertNotIn("retest", report["phases"])
         # A reset phase that only skipped stays SKIP (Phase.rollup), not PASS.

@@ -321,6 +321,17 @@ class TestLinkFault(PartCase):
         self.assertEqual(by["busbar_link_fault"].ip, "eth")
         self.assertNotIn("busbar_p1", by)
 
+    def test_the_parts_own_link_fail_wins_over_its_mismatch_lines(self):
+        by = self.run_part(say="Device 3 PCC: 0.5\nLINK FAIL prog.py: CCL parts alone failed (chunk 1)")
+        self.assertEqual(by["busbar_link_fault"].status, FAIL)
+        self.assertNotIn("busbar_numeric", by)
+
+    def test_a_parts_hang_exit_is_a_hang_and_ends_the_stage(self):
+        step = self.prog("prog.py", "import os\nprint('HANG EXIT chip 3 stopped answering', flush=True); os._exit(3)")
+        _, by = self.run_stage((step, step._replace(name="p2")))
+        self.assertEqual(by["busbar_hang"].status, FAIL)
+        self.assertNotIn("busbar_p2", by)
+
     def test_a_logged_line_or_a_plain_error_is_not(self):
         for say in ("2026 | info | Timed out while waiting for active ethernet core", "ValueError: bad shape"):
             with self.subTest(say):

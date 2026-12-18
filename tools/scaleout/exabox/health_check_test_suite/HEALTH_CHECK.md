@@ -464,7 +464,7 @@ the run before any stage (`tiers.stage_config`):
   the first stage; the before and after state is in the report.
 - `hang_guard`: on by default; `false` turns it off (`--no-hang-guard`). A chip that hangs off PCIe has its config space
   and its upstream port's saved to `captures/hung_<bdf>.txt`, then it is taken off PCIe (as root), so nothing reads the
-  hung chip's BAR and stalls the CPU. It acts only on a chip already hung. Not in hold mode (`HOLD_ACTIVE=1`): the chip
+  hung chip's BAR and stalls the CPU. It acts only on a chip already hung, and not during the suite's own resets. Not in hold mode (`HOLD_ACTIVE=1`): the chip
   stays reachable. Where it lacks the access (no root, or sysfs refuses the write) it skips with a WARN line naming the
   chip by BDF and tray, once a run, never a FAIL.
 - `cpld_dump`: on by default, and a no-op until a caller provides a CPLD dump script: its path here, else

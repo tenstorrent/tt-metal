@@ -1018,7 +1018,7 @@ def poll(d: Path, watch: int, args, step: str) -> None:
                 s = [bmc.sensor(n) for n in SENSORS]
                 fp.write(" ".join([f"{time.time():.3f}", *s[:5], *pg, *s[5:]]) + "\n")
             for b in list(bdfs):
-                if hung(b):
+                if hung(b) and not (d / "resetting").exists():  # a chip mid-reset reads all ones: not a hang
                     bdfs.remove(b)
                     fh.write(f"{time.time():.0f}\t{b}\t{_remove(b, d, args)}\n")
                 elif None not in (w := _hwmon(b)):
@@ -1184,6 +1184,7 @@ def load_low(d: Path, t0: float, step: str) -> list[str]:
 
 def _stage_start(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:
     _poll_stop(st, d)  # a stage whose stage-end never came
+    (d / "resetting").unlink(missing_ok=True)  # a reset that raised before its done event
     before = _regs(bmc, ("STATUS_WORD", "STATUS_INPUT", "READ_VIN", "READ_IOUT"))
     _regs(bmc, ("READ_IOUT_PEAK", "READ_TEMP_PEAK"))  # read-clear: the read after the stage is the stage's own peak
     num = lambda x, lsb, unit: "not read" if x is None else f"{x * lsb:.2f} {unit}"  # noqa: E731
@@ -1258,6 +1259,10 @@ def _stage_end(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> lis
 
 
 def _reset(bmc: Bmc, st: dict, d: Path, step: str, status: str, args) -> list[str]:
+    if status == "done":  # the reset and its rescan ended: the hang guard watches again
+        (d / "resetting").unlink(missing_ok=True)
+        return []
+    (d / "resetting").touch()
     st.setdefault("resets", []).append(time.time())
     st["dropped"] = []
     if bmc.cmd:

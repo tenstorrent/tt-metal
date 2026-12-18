@@ -445,14 +445,12 @@ def _clears_capture(fn):
     return run
 
 
-def overall_status(report: dict) -> str:
-    """FAIL, else WARN, else PASS over the phases that gate. A stage that could not run (a setup error, a SKIP) is
-    never a PASS."""
-    gating = [p for p in report["phases"].values() if p.get("gates", True)]
-    if FAIL in [p["status"] for p in gating]:
-        return FAIL
-    setup = any((c.get("data") or {}).get(SETUP_ERROR) for p in gating for c in p["checks"])
-    return WARN if setup or WARN in [p["status"] for p in gating] else PASS
+def overall_status(report: dict, known_dropped=()) -> str:
+    """FAIL when the verdict is FAIL or a gating stage crashed; PASS when the verdict is a plain PASS; else WARN (the run
+    found warnings, did not finish, had an unread HSC or ran nothing). A fault only on a known dropped tray is none."""
+    final = verdict_lines(report, known_dropped)[-2].removeprefix("Final verdict: ")
+    crashed = any(p.get("error") and p["status"] == FAIL for p in report["phases"].values() if p.get("gates", True))
+    return FAIL if crashed or final.startswith("FAIL") else PASS if final == "PASS" else WARN
 
 
 @_clears_capture
@@ -697,7 +695,7 @@ def run_diag(
         # latches a flag without failing the test that sagged it). Not on an
         # input snapshot or a dry run: no live hardware to read.
         live = not (input_snapshot or dry_run)
-        hsc_before = read_hsc_status() if live else None
+        hsc_before = read_hsc_status(bmc) if live else None
         device_tests = [t for t in plan.tests if t not in DIDT_RUNNERS]
         didt = [t for t in plan.tests if t in DIDT_RUNNERS]
         if device_tests:  # none when --stage-order picks only the DIDT runner
@@ -715,7 +713,9 @@ def run_diag(
 
             _guarded(test_phase, "tests", FAIL, run_didt if skip_reset else lambda: aer_reset(run_didt))
         if live:
-            _guarded(test_phase, "hsc_input_status", WARN, lambda: judge_hsc(hsc_before, read_hsc_status(), test_phase))
+            _guarded(
+                test_phase, "hsc_input_status", WARN, lambda: judge_hsc(hsc_before, read_hsc_status(bmc), test_phase)
+            )
 
             after_out = snapshot_out.with_name(f"{snapshot_out.stem}_after_tests.json")
             test_phase.add(recount_after_tests(lambda: take_snapshot(resolve_tt_smi(tt_smi_path), after_out)))
@@ -865,7 +865,15 @@ def run_diag(
         _start("end")
         if post_test_plan:
             aer_reset(
-                lambda: run_post_test_reset(tt_smi_path, post_test_plan, post_reset_phase, dry_run, reset_gate, hook)
+                lambda: run_post_test_reset(
+                    tt_smi_path,
+                    post_test_plan,
+                    post_reset_phase,
+                    dry_run,
+                    reset_gate,
+                    hook,
+                    logs_dir / post_reset_phase.name,
+                )
             )
             end_delay(cfg, dry_run)
         _guarded(
@@ -1066,10 +1074,9 @@ def run_diag(
     # and still prints, so its findings are as visible as anyone else's — it
     # simply has no vote, which is the one honest way to carry a tool whose
     # findings are worth recording before they are worth acting on.
-    report["overall_status"] = overall_status(report)
-
     attribute_causes(report, power_causes)
     report["verdict"] = verdict_lines(report, sorted(resets.KNOWN_DROPPED))
+    report["overall_status"] = overall_status(report, sorted(resets.KNOWN_DROPPED))
 
     # Only the phases that write logs create this directory, and any of them can
     # be skipped — don't lose a completed run's report to a missing parent dir.

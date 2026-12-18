@@ -427,7 +427,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
     sel0 = sel_power_lines(False)
     peak: dict[str, int] = {}  # each chip's highest AICLK during the step's load
     python = resolve_triage_python(tt_metal)  # the quiet's idle request goes through tt-umd, in metal's python
-    LEG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LEG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if LEG_FILE.parent.lstat().st_uid != os.getuid():  # another user's directory could redirect the write
+        raise PermissionError(f"{LEG_FILE.parent} is not this user's directory: set HC_BUSBAR_LEG_FILE")
     for st in steps:
         if call_hook(hook, "before", st.name, "-", logs_dir, False, tt_metal) == 1:
             _add(phase, BUSBAR + st.name, SKIP, "skipped by the hook (before: rc 1)")
@@ -486,6 +488,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             )
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
         part_fails, tail = [], text.splitlines()[-TAIL_LINES:]
+        if st.argv and status not in ("hang", "stopped") and "\nHANG EXIT " in "\n" + text:
+            status = "hang"  # the part stopped on a hung chip itself (chunk_load exits 3): no later step opens it
         if st.argv and status != "stopped":  # a part's own '<WORD> FAIL' lines
             part_fails = [ln.strip() for ln in text.splitlines() if FAIL_LINE.search(ln)]
             quiet_warns = [ln.strip() for ln in text.splitlines() if "QUIET WARN" in ln]
@@ -519,7 +523,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             _add(phase, BUSBAR + st.name, WARN, f"stopped by SIGTERM at {st.name}")
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
-        bad, fault = numeric_faults(text, bdfs), False
+        link = any(ln.startswith("LINK FAIL") for ln in part_fails)  # the part judged its mismatches a link fault
+        bad, fault = ({} if link else numeric_faults(text, bdfs)), False
         # a hardware finding wins over a setup error; a hook's load has no command of ours
         hw = name or status == "ok" or bad or part_fails or hardware_error(tail)
         gap = None if hw else setup_gap(cmd, proc, text)
@@ -539,7 +544,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
             if part_fails:
                 data["fails"], why = part_fails[:20], f"{st.name}: {part_fails[0]}"
-            fault = not ok and bool(st.argv) and ccl_error(tail)
+            fault = link or (not ok and bool(st.argv) and ccl_error(tail))
             if fault:
                 _add(
                     phase,

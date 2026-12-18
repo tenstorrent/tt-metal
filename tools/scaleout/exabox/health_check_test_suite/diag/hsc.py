@@ -66,13 +66,15 @@ def _read_register(tray: int, addr: int, reg: tuple[int, int]) -> int | None:
     return int.from_bytes(bytes(raw), "little")
 
 
-def read_hsc_status() -> HscStatus:
-    """STATUS_WORD and STATUS_INPUT of every tray HSC; None for one that did not answer."""
+def read_hsc_status(bmc=None) -> HscStatus:
+    """STATUS_WORD and STATUS_INPUT of every tray HSC; None for one that did not answer. *bmc*: a sensors.Bmc, whose
+    reads take the box's I2C lock (overlapping reads latch a comm fault)."""
     status: HscStatus = {}
+    read = (lambda t, a, reg: bmc.read(HSC_BUS[t], a, reg)) if bmc else _read_register
     for tray in HSC_BUS:
         for addr in HSC_ADDRS:
-            word = _read_register(tray, addr, STATUS_WORD)
-            inp = _read_register(tray, addr, STATUS_INPUT)
+            word = read(tray, addr, STATUS_WORD)
+            inp = read(tray, addr, STATUS_INPUT)
             status[(tray, addr)] = None if word is None or inp is None else (word, inp)
     return status
 

@@ -75,6 +75,7 @@ def rescan_root_ports(ports: set[str], sys_root: Path = Path("/sys")) -> list[st
 
 # Trays declared down (--stage-config known_dropped_tray): their chips are not counted missing.
 KNOWN_DROPPED: set[int] = set()
+RESET_TIMEOUT_S = 900  # far above a healthy -glx_reset's time
 
 
 def answering_bdfs(sys_root: Path = Path("/sys")) -> list[str]:
@@ -169,7 +170,13 @@ def reset_loop(
         capture("reset", check_name, "-")  # the HSC latches and AER before it; masks the reset's own VR falls
         emit_running(check_name)
         t0 = time.time()
-        cp = run(root_cmd([tt_smi, flag])[0] or [tt_smi, flag], dry_run=dry_run, capture_output=True, text=True)
+        cp = run(
+            root_cmd([tt_smi, flag])[0] or [tt_smi, flag],
+            dry_run=dry_run,
+            capture_output=True,
+            text=True,
+            timeout=RESET_TIMEOUT_S,  # a hung reset raises: the stage's crash, a FAIL
+        )
         dt = time.time() - t0
 
         if logs_dir is not None and not dry_run:
@@ -178,6 +185,7 @@ def reset_loop(
                 log(f"  log:  {log_path}")
 
         rescan_errors = [] if dry_run else rescan_root_ports(ports, sys_root)
+        capture("reset", check_name, "done")
         post_count, missing = (EXPECTED_CHIP_COUNT, []) if dry_run else recount_chips(sys_root)
         status = PASS if (dry_run or (cp.returncode == 0 and not missing)) else FAIL
         emit_result(check_name, status, suffix=f"({dt:.1f}s, post_pcie={post_count})")
@@ -335,8 +343,9 @@ def run_post_test_reset(
     dry_run: bool,
     gate: str | None = None,
     hook: str | None = None,
+    logs_dir: Path | None = None,
 ) -> None:
-    """Reset the unit between the tests and the triage phase.
+    """Reset the unit between the tests and the triage phase; its logs under *logs_dir*.
 
     Deliberately bare: reset_loop() is called without snapshot_out /
     post_reset_phases, so it takes no revalidation snapshot and stays out of
@@ -346,7 +355,7 @@ def run_post_test_reset(
     """
     try:
         tt_smi = resolve_tt_smi(tt_smi_path)
-        reset_loop(tt_smi, plan, phase, dry_run, gate=gate, hook=hook)
+        reset_loop(tt_smi, plan, phase, dry_run, gate=gate, hook=hook, logs_dir=logs_dir)
     except Exception as e:
         phase.error = repr(e)
         phase.add(Check(name="post_test_reset", status=FAIL, details=repr(e), ip="other"))

@@ -76,7 +76,7 @@ Tiers:
                   + sys-triage. No resets, no tests.
   post_bmc_reboot The same as pre_bmc_reboot for now, run after the BMC reboot.
 
-Each tier's launcher timeout: daily 120 min, weekly and deploy 240, full 300; a
+Each tier's launcher timeout: daily 120 min, weekly and deploy 270, full 360; a
 tier's tests are killed at its timeout (run_health_check.py --timeout-minutes
 overrides).
 
