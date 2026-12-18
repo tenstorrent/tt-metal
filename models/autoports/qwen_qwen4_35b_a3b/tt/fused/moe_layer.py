@@ -183,7 +183,11 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         sem_crd0=12,  # 12, 13
     )
     n_sems = 14
-    named = la.named_args() + list(sems.items()) + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH)]
+    named = (
+        la.named_args()
+        + list(sems.items())
+        + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH), ("go_late", int(os.environ.get("MOE_GO_LATE", "1")))]
+    )
     allc = list(range(110))
     cores = crs([core(i) for i in allc])
     pall = [md.worker_core_from_logical_core(core(i)) for i in allc]
