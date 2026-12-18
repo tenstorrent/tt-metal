@@ -581,10 +581,16 @@ def test_visual_input_above_the_warmed_vision_bucket_is_refused(monkeypatch, exp
 
 
 def test_prefill_prepare_is_idempotent_and_record_requires_it(monkeypatch, expect_error):
-    """prepare_prefill_trace_chunked re-runs only for new args; record needs a prior prepare."""
-    released, prepared = [], []
+    """prepare_prefill_trace_chunked re-runs only for new args, and then drops the big chunk-trace set, which replays on
+    its page table; record needs a prior prepare."""
+    released, prepared, big_released = [], [], []
     monkeypatch.setattr(ttnn, "release_trace", lambda device, trace_id: released.append(trace_id))
-    model = SimpleNamespace(num_devices=4, _chunked_prepared_key=None, _chunked_trace_id=None)
+    model = SimpleNamespace(
+        num_devices=4,
+        _chunked_prepared_key=None,
+        _chunked_trace_id=None,
+        release_prefill_trace_chunked_big=lambda: big_released.append(len(prepared)),
+    )
 
     model._prepare_prefill_trace_chunked_tp = lambda device, page_table, chunk_size, warmup: prepared.append(
         tuple(page_table.shape)
@@ -601,6 +607,7 @@ def test_prefill_prepare_is_idempotent_and_record_requires_it(monkeypatch, expec
 
     Qwen36Model.prepare_prefill_trace_chunked(model, "mesh", torch.zeros(1, 128, dtype=torch.int32))
     assert prepared == [(1, 64), (1, 128)] and released == [5] and model._chunked_trace_id is None
+    assert big_released == [0, 1]
 
 
 @pytest.mark.parametrize("width", [1, 2, 4, 8])

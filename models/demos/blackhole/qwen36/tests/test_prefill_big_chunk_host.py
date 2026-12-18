@@ -250,6 +250,22 @@ def test_prepare_big_skips_a_model_that_never_prefills_a_big_block(monkeypatch, 
     assert not any(c[0] == "record" for c in device_calls), why
 
 
+def test_re_preparing_the_2048_row_set_releases_the_big_set(monkeypatch, device_calls):
+    """The big set replays on the 2048-row set's page table: preparing the 2048-row set again for another page table
+    drops the big set and releases its trace, so a prefill replays the 2048-row trace only."""
+    m = _with_big(monkeypatch, device_calls)
+    m._chunked_prepared_key = (2048, (1, 32), True)
+    prepared = []
+    m._prepare_prefill_trace_chunked_tp = lambda device, pt, cs, warm: prepared.append((cs, tuple(pt.shape)))
+    m.prepare_prefill_trace_chunked("mesh", torch.zeros(1, 32, dtype=torch.int32))
+    assert prepared == [] and m.big_chunk_rows() == BIG
+    device_calls.clear()
+    m.prepare_prefill_trace_chunked("mesh", torch.zeros(1, 64, dtype=torch.int32))
+    assert prepared == [(2048, (1, 64))]
+    assert ("release", "chunk trace") in device_calls and ("release", "big trace") in device_calls
+    assert "big" not in m._chunk_sets and m.prefill_big_chunk_size == 0 and m.big_chunk_rows() == 0
+
+
 def test_prepare_big_refusals(monkeypatch, device_calls, expect_error):
     m = _preparable(monkeypatch, device_calls)
     with expect_error(ValueError, "page table"):

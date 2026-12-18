@@ -2561,6 +2561,9 @@ class Qwen36Model:
         if self._chunked_trace_id is not None:
             ttnn.release_trace(device, self._chunked_trace_id)
             self._chunked_trace_id = None
+        # The big set replays on this set's page table, so it does not outlive it.
+        if getattr(self, "_chunk_set_active", "small") == "small":
+            self.release_prefill_trace_chunked_big()
         if self.num_devices > 1:
             self._prepare_prefill_trace_chunked_tp(device, page_table, chunk_size, warmup_masked_buckets)
         else:
