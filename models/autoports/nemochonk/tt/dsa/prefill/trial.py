@@ -69,6 +69,7 @@ def main():
         "early_stream",
         "blend_and_screen",
         "fast_cutoff",
+        "pilot_carry",
         "screen_octets",
         "fast_tail",
         "adaptive_final",

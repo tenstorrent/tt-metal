@@ -110,6 +110,7 @@ def bind(
     global_cutoff=False,
     sample_threshold=False,
     pilot_histogram=0,
+    pilot_carry=False,
     fast_cutoff=False,
     fifth_cutoff=False,
     spaced_cutoff=False,
@@ -498,6 +499,10 @@ def bind(
     if pilot_histogram:
         assert sample_threshold == 4 and fast_cutoff and pilot_histogram in (4, 6, 8, 10, 12)
         cache_options.append(("PILOT_HISTOGRAM", str(pilot_histogram)))
+    if pilot_carry:
+        assert sample_threshold and fast_cutoff and queries == 8 and shards == 6
+        assert tokens == 512 and n == 96 and own_queries
+        cache_options.append(("PILOT_CARRY", "1"))
     if fast_cutoff:
         assert global_cutoff and fine_cutoff
         cache_options.append(("FAST_CUTOFF", "1"))

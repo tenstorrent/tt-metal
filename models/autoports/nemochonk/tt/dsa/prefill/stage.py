@@ -79,6 +79,7 @@ class DSA:
     blend_and_screen = False
     fast_cutoff = False
     sample_threshold = 0
+    pilot_carry = False
     paired_counts = 0
     screen_octets = False
     fast_tail = False
@@ -224,6 +225,7 @@ class DSA:
                     blend_and_screen=self.blend_and_screen,
                     fast_cutoff=self.fast_cutoff,
                     sample_threshold=self.sample_threshold,
+                    pilot_carry=self.pilot_carry,
                     paired_counts=self.paired_counts,
                     screen_octets=self.screen_octets,
                     fast_tail=self.fast_tail,

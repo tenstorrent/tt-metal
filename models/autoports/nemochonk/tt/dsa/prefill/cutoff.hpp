@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "selection.hpp"
+#ifdef PILOT_CARRY
+#include "pilot_carry.hpp"
+#endif
 
 namespace pf {
 #ifdef FINE_CUTOFF
@@ -83,9 +86,9 @@ inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
     histogram_summary<false>(row);
 }
 
-template <bool Pilot, typename Peer>
-inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
-    constexpr uint32_t width = SUMMARY_BYTES;
+template <uint32_t Half, bool Pilot, typename Peer>
+inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer, [[maybe_unused]] uint32_t disjoint) {
+    uint32_t width = SUMMARY_BYTES;
     const auto inbox = hist + 32768;
     auto fetch = [&](uint32_t offset) {
         for (uint32_t j = 0; j < SHARDS; ++j) {
@@ -95,6 +98,15 @@ inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
         invalidate_l1_cache();
     };
     fetch(FINE_BYTES);
+#ifdef PILOT_CARRY
+    static_assert(carry::step == SUMMARY_BYTES);
+    const auto saved = get_read_ptr(MASK) + Half * 1024;
+    if constexpr (Pilot) {
+        carry::save<false>(saved, inbox, width);
+    } else if (disjoint) {
+        carry::restore<false>(saved, inbox, disjoint);
+    }
+#endif
     uint32_t seen[SHARDS] = {};
     auto crosses = [&](uint32_t column, bool fine) {
         uint32_t next[SHARDS];
@@ -120,7 +132,27 @@ inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
     while (group && !crosses(group, false)) {
         --group;
     }
-    fetch(group * width);
+#ifdef PILOT_CARRY
+    if constexpr (Pilot) {
+        // Save the crossing group and up to two finer groups above it.
+        width *= group + carry::groups <= 32 ? carry::groups : 32 - group;
+    }
+#endif
+    fetch(group * SUMMARY_BYTES);
+#ifdef PILOT_CARRY
+    const auto fine = saved + 4 * carry::fine_offset;
+    if constexpr (Pilot) {
+        words(saved)[carry::group_word] = group;
+        carry::save<true>(fine, inbox, width);
+    } else if (disjoint) {
+        const auto offset = group - words(saved)[carry::group_word];
+        // Unrecorded groups use just the live entries within the group.
+        // Reaching digit zero then uses the conservative coarse edge.
+        if (offset < carry::groups) {
+            carry::restore<true>(fine + 256 * offset, inbox, disjoint);
+        }
+    }
+#endif
     uint32_t digit = 63;
     while (digit && !crosses(digit, true)) {
         --digit;
@@ -133,7 +165,13 @@ inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
 // their position lists remain live elsewhere, unchanged and in order.
 template <uint32_t Half, bool Pilot = false>
 inline void global_cutoff(
-    uint32_t id, uint32_t round, uint32_t hist, uint32_t base, uint32_t inbox_addr, uint32_t* sizes) {
+    uint32_t id,
+    uint32_t round,
+    uint32_t hist,
+    uint32_t base,
+    uint32_t inbox_addr,
+    uint32_t* sizes,
+    [[maybe_unused]] uint32_t disjoint = 0) {
     static_assert(SHARDS == 6 && TOP == 2048);
     const auto shard = id % SHARDS;
     auto peer = [&](uint32_t j, uint32_t addr) {
@@ -193,7 +231,7 @@ inline void global_cutoff(
 #endif
     if (shard < 4) {
 #ifdef FAST_CUTOFF
-        const auto bucket = packed_quantile<Pilot>(hist, shard, peer);
+        const auto bucket = packed_quantile<Half, Pilot>(hist, shard, peer, disjoint);
 #else
         const auto incoming = hist + 32768;
         auto fetch = [&](uint32_t offset) {
@@ -295,7 +333,12 @@ inline void share_cutoff(
     const auto inbox_addr = get_read_ptr(IDS) + 512 * (round - 1) + 256 * Half;
 #endif
 #ifdef GLOBAL_CUTOFF
-    global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes);
+#ifdef PILOT_CARRY
+    const auto disjoint = carry::disjoint(total, processed);
+#else
+    constexpr uint32_t disjoint = 0;
+#endif
+    global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes, disjoint);
 #else
     const auto own = inbox_addr + 32 * (id % SHARDS);
     for (uint32_t r = 0; r < 4; ++r) {

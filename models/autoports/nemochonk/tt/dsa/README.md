@@ -1934,3 +1934,51 @@ across receivers and senders. For 4096 rows the short schedule takes 24
 calls instead of 33 and the long schedule 17 instead of 24. The window
 test checks exact normalized inputs, residuals, updates and both caches
 during replay at full and partial counts.
+
+### Reusing disjoint pilot counts
+
+Estimate 0.12 h for workload modeling and 0.26 h for the implementation
+and host checks. About 0.11 h total through host validation. On the eight
+811008-token captures, 1797607443 took 35.32 µs/token in attention. The
+critical scan averaged 28.05 µs/token and consuming candidates including
+selection took 13.08 µs/token across direct and shared reads. The four
+128-wide index products cost 256 cycles per 32 positions, or about
+1.56 µs/token on 96 workers here. With 32 queries per layer, a CPU
+model using approximate FP32 scores found 29513 surviving candidates,
+9165 screened bands and 9.4 compactions on the busiest processor per
+group of eight queries. Retaining three fine groups and all 32 coarse
+counts gave 17757 candidates, 6254 bands and 2.4 compactions. Reusing
+all fine counts would give 17471, 6171 and 2.2 respectively. A 4–6 µs
+reduction looks possible before extra bookkeeping and NoC delays.
+
+The opt-in `--pilot-carry` uses `--sample-blocks` with `--fast-cutoff`.
+Worker zero samples the suffix of logical shard four. Workers one to
+five sample adjacent pieces of shard five. On each reducer and each
+data mover, one 900-byte record fits in a private 1024-byte half of
+MASK. No Q mask is populated until the final ID list arrives. The
+record stores counts for each true shard, clipped at 2048, for all
+coarse bins and for the crossing fine group and the next two groups.
+The pilot requests at most 384 bytes per peer for fine counts using
+the same barriers. Subsequent rounds reuse only local evidence.
+
+For each true shard require its live exclusive end to be at or before
+the first sampled key. Otherwise mask out its pilot contribution. All
+eligible sampled keys have the same scores when scanned in order. Thus
+at every edge we have a lower bound on the number of distinct keys at
+or above that edge. A shard can later retain 2048 or fewer, so add
+the disjoint counts **before** capping each shard's total at 2048.
+An omitted fine group can only lower the bound, reaching at worst
+the low edge of its coarse group. Earlier cutoffs are monotone. Keep
+the existing 96 replacement entries and 8193-key margin for refinement.
+No new positions are emitted by the pilot.
+
+Host C++ tests asserted disjointness over 58777208 combinations of
+exclusive end through 1049600, seven checkpoint distances and eight
+sample configurations. All 24000 packed reductions agreed with a
+scalar capped histogram including ties, empty lists, saturated bins,
+both mover halves and all four disjointness masks. Results stayed
+between live-only and full disjoint quantiles. A concurrent host mock
+ran 96 groups of 12 processors through four checkpoint broadcasts
+with 21318439 keys. Each threshold was shared, conservatively bounded
+and retained survivors in input order. Device tests must additionally
+compare the final selected IDs, attention outputs and integrated caches.

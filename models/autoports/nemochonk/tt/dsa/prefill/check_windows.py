@@ -89,6 +89,7 @@ def check(mesh, ckpt, args):
             pair.stage.blend_and_screen = False
             pair.stage.fast_cutoff = False
             pair.stage.sample_threshold = 0
+            pair.stage.pilot_carry = False
             pair.stage.paired_counts = 0
             pair.stage.screen_octets = False
             pair.stage.fast_tail = False
