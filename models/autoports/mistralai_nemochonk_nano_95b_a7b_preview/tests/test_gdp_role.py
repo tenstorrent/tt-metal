@@ -122,7 +122,7 @@ def main():
         for t in range(T):
             img = torch.stack([landing_images(torch.stack([proj[u][t, c] for u in range(B)]), R, RT)
                                for c in range(NC)])  # [NC, RT, 6, n]
-            host = ttnn.from_torch(img.reshape(NC, 1, feed_n), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+            host = ttnn.from_torch(img.reshape(NC, feed_n), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
                                    mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
             ttnn.copy_host_to_device_tensor(host, feed_t)
             prog.run(descriptor=desc)

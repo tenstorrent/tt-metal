@@ -99,6 +99,9 @@ def _rowmask(mesh, T, n_valid):
                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
 
+KX_ROW_MAJOR_FROM = 4096  # T from which k's step expansion goes through ROW_MAJOR
+
+
 def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: int, n_valid: int | None = None,
                 timer=None, gdr_kwargs=None):
     mesh = w.mesh
@@ -145,11 +148,16 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     beta = ttnn.reshape(ttnn.slice(beta, (0, 0, 0, 8), (1, 1, T, 26)), (1, 3 * T, H6))
     mark("gates")
     # expanded steps: row 3t+j <- update j of token t
-    kx = ttnn.reshape(k, (1, 3 * T, QW))
+    # (tests/bench_gdp_expand.py: the TILE reshape of k grows ~T^1.7; through ROW_MAJOR it is 0.56 vs 0.92 ms at 8192,
+    # 0.16 vs 0.08 ms at 2048)
+    if T >= KX_ROW_MAJOR_FROM:
+        kx = ttnn.to_layout(ttnn.reshape(ttnn.to_layout(k, ttnn.ROW_MAJOR_LAYOUT), (1, 3 * T, QW)), ttnn.TILE_LAYOUT)
+    else:
+        kx = ttnn.reshape(k, (1, 3 * T, QW))
     vx = ttnn.reshape(v, (1, 3 * T, H6 * V))
     mark("kv-expand")
-    zq = ttnn.zeros((1, T, 2 * QW), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)
-    qx = ttnn.reshape(ttnn.concat([zq, q], dim=-1), (1, 3 * T, QW))
+    # q only matters on rows 3t+2 (the other rows' outputs are dropped): repeat each row 3x (0.45 vs 1.30 ms at 8192)
+    qx = ttnn.repeat_interleave(q, 3, dim=1)
     mark("q-expand")
     if start_pos == 0:
         s0 = None
