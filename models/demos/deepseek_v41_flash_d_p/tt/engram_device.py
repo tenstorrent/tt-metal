@@ -1559,6 +1559,7 @@ class EngramLookup:
         self.slots = 3 * self.heads
         self.direct = direct
         self.parallel = parallel
+        self.split_sender = split_sender
         if direct or parallel:
             if (self.R, self.C, self.Q, self.slots, len(self.layers)) != (8, 4, 160, 24, 2):
                 raise ValueError("Parallel lookup requires 8x4, 160 tokens per chip and two 24-slot tables")
@@ -1587,7 +1588,6 @@ class EngramLookup:
         self.pipeline = pipeline
         if split_sender and not pipeline:
             raise ValueError("Independent reader requires the direct pipeline")
-        self.split_sender = split_sender
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
