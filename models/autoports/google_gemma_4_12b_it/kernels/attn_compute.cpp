@@ -44,7 +44,7 @@ constexpr bool OF32 = get_compile_time_arg_val(CT_OF32) == 1;  // partial rows /
 static uint32_t g_dbg = 0;
 // timestamp from the pack thread (after the preceding packs were issued)
 ALWI void cstamp(uint32_t w) {
-#ifdef TRISC_PACK
+#if defined(TRISC_PACK) && defined(ATTN_DBG)
     if (g_dbg) {
         reinterpret_cast<volatile uint32_t*>(g_dbg)[w] =
             *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);

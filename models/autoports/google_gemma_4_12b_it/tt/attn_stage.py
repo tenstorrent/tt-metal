@@ -72,7 +72,8 @@ CB_RTOK = 45
 CB_PIECE = 46
 CB_WPC = 47
 RA_COUNT = 54
-N_XY = 90  # common runtime args: xy of the chunk cores, then the plan weights
+RA_DBG = 19  # kernels/attn_common.hpp: the last per-core arg compute reads
+N_XY = 90  # writer common runtime args: xy of the chunk cores, then (ATTN_WEIGHTS) the plan weights
 # per-core K/V read weights (rows y = 0..9, columns x = 1..6, 8..10): calibrated on full-layer B=16 32K with the
 # NOC1 reader on rows 0-2 (tests/test_attn_stage.py ATTN_GRID=1 + rate = chunks / reader time, 3 undamped passes)
 _RW = [
@@ -543,6 +544,7 @@ class AttnStage:
             a += [q[0], k[0], v[0], red[0]]
             a += [self.xy[hub], 1 if i == hub else 0, qall, self.arena.buffer_address() + OFF_CNT]
             assert len(a) == RA_COUNT, len(a)
+            assert a[RA_DBG] == (self.dbg + dbg_slot * 128 if dbg else 0)
             per_core[i] = a
         ct = [
             HDT,
@@ -588,34 +590,51 @@ class AttnStage:
                 continue
             rcrs = rect_crs([self.cores[i] for i in idx])
             args = ttnn.RuntimeArgs()
+            cargs = ttnn.RuntimeArgs()  # compute reads only RA_HKIND and RA_DBG
             for i in idx:
                 args[self.cores[i].x][self.cores[i].y] = per_core[i]
+                cargs[self.cores[i].x][self.cores[i].y] = per_core[i][: RA_DBG + 1]
             rd_noc, wr_noc = (other[self.rd_noc], other[self.wr_noc]) if sw else (self.rd_noc, self.wr_noc)
             defines = [("ATTN_ROLE_" + r, "1")] if r != "C" else []
             if approx and r != "H":
                 defines.append(("ATTN_EXP_APPROX", "1"))
             if os.environ.get("ATTN_ABLATE_MATH") == "1":
                 defines.append(("ATTN_ABLATE_MATH", "1"))
+            # Each kernel's runtime args and binary go into the 69 KB kernel config ring of every core. When one layer
+            # program's config (largest kernel group: H cores) gets too close to the ring size, the trace cannot
+            # write the next program's config while this one runs, and every layer boundary stalls ~37 us (b1 decode
+            # +1.3 ms at 12:34). So kernels get only the args they read, and debug-only code is compiled out.
+            weights = self.plan_weights(nplan, plan_of)
+            w_on = any(weights)
+            stop = self.stop_args(nplan, plan_of)
+            stop_on = stop[0] != 0
+            if w_on:
+                defines.append(("ATTN_WEIGHTS", "1"))
+            if stop_on:
+                defines.append(("ATTN_STOP_ON", "1"))
+            if dbg:
+                defines.append(("ATTN_DBG", "1"))
             common = dict(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=rcrs,
                 compile_time_args=ct,
                 defines=defines,
-                runtime_args=args,
-                common_runtime_args=list(self.xy)
-                + self.plan_weights(nplan, plan_of)
-                + [self.claim_xy()]
-                + self.stop_args(nplan, plan_of),
             )
+            rd_common = [self.claim_xy()] + (stop if stop_on else []) + (weights if w_on else [])
+            wr_common = list(self.xy) + (weights if w_on else [])
             kernels += [
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_reader.cpp"),
                     config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=rd_noc),
+                    runtime_args=args,
+                    common_runtime_args=rd_common,
                     **common,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_writer.cpp"),
                     config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=wr_noc),
+                    runtime_args=args,
+                    common_runtime_args=wr_common,
                     **common,
                 ),
                 ttnn.KernelDescriptor(
@@ -631,6 +650,8 @@ class AttnStage:
                         dst_full_sync_en=False,
                         math_approx_mode=False,
                     ),
+                    runtime_args=cargs,
+                    common_runtime_args=[],
                     **common,
                 ),
             ]
@@ -669,6 +690,7 @@ class AttnStage:
                     kernel_source=src("attn_out.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=rect_crs(sel),
+                    defines=[("ATTN_DBG", "1")] if out_dbg else [],
                     runtime_args=oargs,
                     config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=noc),
                 )

@@ -56,7 +56,11 @@ void kernel_main() {
         SLIDING,
         get_compile_time_arg_val(CT_NPU),
         get_compile_time_arg_val(CT_PSMIN),
+#ifdef ATTN_WEIGHTS
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
+#else
+        nullptr);
+#endif
 
     constexpr uint32_t RB = get_compile_time_arg_val(CT_RB);
     constexpr uint32_t RBS = get_compile_time_arg_val(CT_RBS);

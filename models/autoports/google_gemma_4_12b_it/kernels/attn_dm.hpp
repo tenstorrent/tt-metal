@@ -11,9 +11,11 @@ FORCE_INLINE uint32_t xy_x(uint32_t v) { return v >> 16; }
 FORCE_INLINE uint32_t xy_y(uint32_t v) { return v & 0xFFFF; }
 FORCE_INLINE uint32_t ts() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 FORCE_INLINE void stamp(uint32_t dbg, uint32_t idx) {
+#ifdef ATTN_DBG  // compiled in only for debug builds: every byte of binary counts (see attn_stage.py, config ring)
     if (dbg) {
         reinterpret_cast<volatile uint32_t*>(dbg)[idx] = ts();
     }
+#endif
 }
 
 // multicast address; WH/BH want the rectangle reversed (high -> low) on NOC_1

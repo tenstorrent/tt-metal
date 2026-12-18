@@ -46,7 +46,15 @@ void kernel_main() {
         SLIDING,
         get_compile_time_arg_val(CT_NPU),
         get_compile_time_arg_val(CT_PSMIN),
-        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
+#ifdef ATTN_WEIGHTS
+#ifdef ATTN_STOP_ON
+        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(2 + N)));
+#else
+        reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(1)));
+#endif
+#else
+        nullptr);
+#endif
     constexpr bool DYN = get_compile_time_arg_val(CT_DYN) >= 1;
     // 2 (test only): the DYN hand-over to compute and writer, but each core takes its static pieces (no claims)
     constexpr bool FAKE = get_compile_time_arg_val(CT_DYN) == 2;
@@ -114,7 +122,7 @@ void kernel_main() {
     uint32_t nclaimed = 0;
     bool claims_done = false;
     const uint32_t ret = scr + 192;                              // fetch-add return word
-    const uint32_t cxy = get_common_arg_val<uint32_t>(N_XY + N + 1);  // core of the claim counter
+    const uint32_t cxy = get_common_arg_val<uint32_t>(0);        // core of the claim counter
     const uint64_t claim_addr = get_noc_addr(xy_x(cxy), xy_y(cxy), get_semaphore(SEM_FREE));
     const uint32_t my_co = (uint32_t)(get_noc_addr(ret) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;  // this core
     // Late stop (common args: factor x256, then one eligibility flag per plan core; 0 = off). An eligible core (a
@@ -122,11 +130,16 @@ void kernel_main() {
     // need for the pieces left plus half an average piece: near the end a slow core taking a full piece would finish
     // last. Cores not eligible never stop, so every piece is still claimed. Who computes a piece never changes its
     // result (piece boundaries and stack rows depend on position only).
-    const uint32_t stop_f = get_common_arg_val<uint32_t>(N_XY + N + 2);
-    const bool stop_ok = stop_f != 0 && C < N && get_common_arg_val<uint32_t>(N_XY + N + 3 + C) != 0;
+#ifdef ATTN_STOP_ON
+    const uint32_t stop_f = get_common_arg_val<uint32_t>(1);
+    const bool stop_ok = stop_f != 0 && C < N && get_common_arg_val<uint32_t>(2 + C) != 0;
+#else
+    constexpr uint32_t stop_f = 0;
+    constexpr bool stop_ok = false;
+#endif
     const uint32_t peek = scr + 224;  // counter value read without claiming
     auto wall = []() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
-    const uint32_t t_start = wall();
+    const uint32_t t_start = stop_ok ? wall() : 0;
     uint32_t t_first = 0;
     auto stop_now = [&]() -> bool {
         if (!stop_ok || nclaimed == 0) {
@@ -186,7 +199,7 @@ void kernel_main() {
                 continue;
             }
             if (P.ntot && !stop_now()) {
-                if (nclaimed == 0) {
+                if (stop_ok && nclaimed == 0) {
                     t_first = wall();
                 }
                 // The old value returns to (NOC_RET_ADDR_COORDINATE, NOC_RET_ADDR_LO) of the atomic command buffer.
