@@ -26,6 +26,16 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   experts take 24 GB/chip and 0.91 ms of the 3.9 ms b1 floor.
 - Default sampler: the common TT sampler (top-k <= 32, top-p, temperature, seeds); max_device_top_k = 32.
 
+- **Prefix caching on, with model-owned GDP snapshots** (tt/prefix.py, tt/snapshots.py). vLLM caches the MQA KV
+  pages; the 32 GDP blocks' recurrent state (7.1 MB per snapshot per chip) is snapshotted at the last 128-token
+  boundary of every prompt (the final prefill chunk is split there) into a 64-entry LRU device pool (454 MB/chip),
+  and the plugin's `prefix_hit_clip` trims each vLLM hit to the longest snapshotted prefix. Why: agentic evals
+  (SWE) resend a growing conversation every turn; without it every turn re-prefills the whole context (32K at
+  ~4K tok/s = 8 s TTFT per turn). A prefill row with start > 0 that is neither a continuation of the slot's own
+  chunked prefill nor a snapshotted hit raises (no silent wrong state). Off switch: NEMOCHONK_PREFIX_CACHING=0.
+- **Inactive decode rows** write their GDP update into a dummy state slot (max_slots), chosen per step on device
+  from pos < 0, so paused sequences keep their state (framework agent's option (a): one extra slot, one tiny op).
+
 ## Measured: DRAM per chip after load (05:50Z, job model_prep)
 Total 31.46 GiB free at open; all 40 blocks + embedding + LM head loaded: 25.56 GiB/chip, 5.90 GiB left for KV,
 GDP state, traces and prefill workspace. Load time with warm disk caches: 191 s.
@@ -66,6 +76,8 @@ rejected with 400 (not a valid value in mistral_common). Interim decode ~0.33 s/
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 08:25Z: a sed edit of model.py left a syntax error at HEAD for ~30 min (commit 1a24ccdf199, fixed in the next
+  lead commit); the MoE agent caught it. Since then every lead edit is parsed before commit.
 - 07:05Z Ring all-reduce hung on a fresh mesh (jobs model_prefill2/3, dbg_allreduce) and worked again after a
   whole-board tt-smi -r: card-only resets (card lanes) leave the cross-card links unusable for ring collectives.
   devjob.sh now does a whole-board reset before the next whole-board job after any card-only reset.
