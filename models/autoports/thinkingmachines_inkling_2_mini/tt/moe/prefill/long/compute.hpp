@@ -39,6 +39,21 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
 #endif
 #ifdef INK_MOE_PLANES
     reconfig_data_format<SrcOrder::Reverse>(60, 1);
+#ifdef INK_MOE_W13_COLUMNS
+    // Both operands at a given k use the same masked input. Keep
+    // the original plane order for each of the two FP32 accumulators.
+    matmul_block_init<true>(60, 1, 0, 2, 1, 8);
+    tile_regs_acquire();
+    DataflowBuffer weights(1);
+    for (uint32_t k = 0; k < 72; k += 8) {
+        if (load) {
+            weights.wait_front(2 * k + 16);
+        }
+        for (uint32_t j = 0; j < 8; ++j) {
+            precise_product<0, 1, 2>(k + j, 2 * (k + j), 0);
+        }
+    }
+#else
     matmul_block_init<true>(60, 1, 0, 1, 1, 8);
     tile_regs_acquire();
     DataflowBuffer weights(1);
@@ -53,6 +68,7 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
             }
         }
     }
+#endif
     const bool retire = (factors.read_tile_value<uint32_t>(0, factors_flags + i) & 256u) != 0;
     if (retire) {
         weights.pop_front(144);
@@ -157,6 +173,9 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
     [[maybe_unused]] const auto plan_addr = meta.get_tile_address(0);
 #ifdef INK_MOE_PHASES
     lap<0>();
+#endif
+#ifdef INK_MOE_CACHE
+    clear_masks<16>();
 #endif
     bool next_pair = true;
     for (uint32_t i = 0; i < waves; ++i) {

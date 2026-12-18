@@ -81,6 +81,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:31 | Short schedule hardware comparison | 0.07 | 0.016 | 0e9229e39b passed all 36 bitwise comparisons. |
 | 22:34 | Preserve 15 additional activation bits in W2 | 0.2 | 0.07 | Both native programs compiled. Verified 23068672 synthetic values, 3538944 weighted activation values and 4194304 lanes through the compiled host decoder. |
 | 22:39 | Reuse cleared masks between projections | 0.10 | 0.07 | Five native decoder instruction streams unchanged with the option off. Verified 5000 ring slots on the host with FINE_A. |
+| 22:44 | Reuse masks for both W13 projections in the team | 0.1 | 0.03 | Compiled paired FINE_A and unpaired two-term variants. The five native streams for the original TMXACD match. |
 
 ### Device results on 8f3296e606b
 
@@ -507,3 +508,9 @@ Maximum relative L2 loss from dropping one bit was 7.04e-8 across the 48 saved w
 ### Reusing the zero faces
 
 The narrow precision probe accepts CACHE under --planes 8. It clears CB60 once at the start of the projection and leaves the six or seven unused lower faces zero across all subsequent tile rotations. SINGLE also avoids copying inactive rows at batch one. The write bound drops from 3.54 MB to 1.99 MB per worker per wave without FINE_A at full batch. Batch one writes 48 KiB initially and at most 0.18 MB per wave without FINE_A. Measure separately to check that synchronization and PACK cost still allow an improvement.
+
+### Reducing the cost of precise prefill
+
+The resident diagnostic accepts TMXACDO to interleave gate and up weights in the eight-plane projection and reuse each set of input masks for both accumulators. The suffix 8 in TMXACD8 and TMXACDO8 clears the mask ring once per invocation and reuses its zero faces. The original TMXACD diagnostics and launch remain available.
+
+At 2048 tokens, 98 W13 blocks and 410 W2 blocks per worker require 17802 masks. Pairing cuts this to 10746 with the same K and product order in each destination. The combined variant lowers the minimum mask write service from 6.75 to 2.29 ms per invocation without FINE_A, or 99.0 MB per worker. Matrix and DRAM bounds remain unchanged.
