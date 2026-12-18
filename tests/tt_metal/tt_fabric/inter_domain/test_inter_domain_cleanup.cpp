@@ -401,16 +401,15 @@ public:
                 tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kProgressOffset, zeros);
             }
             const uint32_t request_words = requests.packets * kPacketSize / 4;
-            std::vector<uint32_t> data(count * request_words);
+            constexpr size_t marker_words = sizeof(InterDomainRouterControl::marker_payload) / sizeof(uint32_t);
+            std::vector<uint32_t> data(count == 0 ? marker_words : count * request_words, 0);
             for (uint32_t r = 0; r < count; ++r) {
                 const uint32_t first_word = (requests.first_region + r) * (kSenderBytes / 4);
                 for (uint32_t w = 0; w < request_words; ++w) {
                     data[r * request_words + w] = pattern(id, asic, batch, first_word + w);
                 }
             }
-            if (!data.empty()) {
-                tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
-            }
+            tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
             Program program = CreateProgram();
             const auto kernel = CreateKernel(
                 program,
@@ -695,6 +694,14 @@ std::set<std::pair<FabricNodeId, chan_id_t>> keys(const Domain& d, const std::ve
     return out;
 }
 
+// After a multi-chip wave completes, the last marker payload must contain a count read before its own increment.
+void expect_marker_readback(const InterDomainPort& port) {
+    const auto control = get_inter_domain_control(port);
+    EXPECT_EQ(control.marker_count, control.marker_target) << port.node;
+    EXPECT_GE(control.marker_payload[0], 1u) << port.node;
+    EXPECT_LT(control.marker_payload[0], control.marker_target) << port.node;
+}
+
 // A cleanup toward the peer that forces exactly `cables` and confirms their drain; each of `cables` is left in DRAIN
 // toward the peer. On a domain of more than one chip the first call waits 3 s for the wave's markers and throws
 // "not confirmed within"; on one chip it confirms. A second call confirms the wave or any additional drops after
@@ -788,22 +795,40 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverStall) {
             HasSubstr("dropped packets after its drain was confirmed"));
         EXPECT_TRUE(same_block(moved, get_inter_domain_control(d.ports[cable]))) << "a refused connect changed it";
 
-        expect_cleaned(d, {cable});
+        const auto& port = d.ports[cable];
+        ASSERT_THAT(error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); }), HasSubstr("not confirmed within"));
+        const auto pending = get_inter_domain_control(port);
+        ASSERT_EQ(pending.state, InterDomainState::DRAIN);
+        ASSERT_EQ(pending.marker_count, 1u);
+        ASSERT_EQ(pending.marker_target, d.healthy_chips());
+
+        const uint32_t forwarded = d.start_senders(cable, 2, false, {.marker = true, .fused = true});
+        ASSERT_EQ(forwarded, (d.healthy_chips() - 1) * kPacketsPerSender);
+        ASSERT_TRUE(d.control_when(port, [](const auto& c) { return c.marker_count == c.marker_target; }));
+        expect_marker_readback(port);
+
+        // The marker orders the writes and doorbells. The exit router can consume the slots later.
+        const uint32_t total = expected + forwarded;
+        ASSERT_TRUE(d.control_when(port, [total](const auto& c) { return c.sender_drained_packets == total; }));
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, {cable}));
+        d.wait_for_senders();
+        EXPECT_EQ(get_inter_domain_control(port).confirmed_sender_drained_packets, total);
     }
     d.step("reconfirmed");
 
     d.connect_all(cables, d.protocol.begin_attempt());
     d.step("reconnected");
     if (!d.is_failed()) {
-        sent = d.start_senders(cable, 2, false, {.first_region = 1, .fused = true});
+        sent = d.start_senders(cable, 3, false, {.first_region = 1, .fused = true});
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the reconnect never finished";
     }
     const uint32_t fresh = d.step("resent", sent);
     if (d.is_failed()) {
-        d.expect_batch(2, 1, fresh);
+        d.expect_batch(3, 1, fresh);
         EXPECT_EQ(d.arrivals(0), peer_arrivals);
         EXPECT_EQ(d.landed(0), peer_arrivals);
         EXPECT_EQ(d.landed(1), 0u) << "a packet published in DRAIN reached the peer";
+        EXPECT_EQ(d.landed(2), 0u) << "a packet sent before the marker reached the peer";
     }
     d.done(cables);
 }
@@ -1117,6 +1142,9 @@ TEST_F(InterDomainCleanup, CleanupConfirmsWithMarkers) {
         }
         d.post_markers(pending);
         EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, pending));
+        for (size_t i : cables) {
+            expect_marker_readback(d.ports[i]);
+        }
         d.post_markers({first});
         EXPECT_THAT(error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); }), HasSubstr("more than its target"));
     }

@@ -605,7 +605,8 @@ FORCE_INLINE bool handle(
                 if constexpr (ReceiverChannel<VC>::delivers_through_relay) {
                     downstreams.relay.forward(progress.next_slot_addr, size, trid);
                 } else {
-                    deliver<ReceiverChannel<VC>::rx>(header, packet.payload_size_bytes, packet.noc_send_type, trid);
+                    deliver<ReceiverChannel<VC>::rx>(
+                        header, packet.payload_size_bytes, packet.noc_send_type, trid, route.forwards());
                 }
             }
         }

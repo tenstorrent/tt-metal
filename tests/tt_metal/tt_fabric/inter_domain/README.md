@@ -148,7 +148,7 @@ done
 
 | Case | What it checks |
 | --- | --- |
-| `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. The healthy side needs at least two chips. |
+| `CleanupAfterReceiverStall` | Forwarded sends finish while the peer routers are paused. In drain, every non-exit chip sends a batch immediately followed by its marker on the same connection. The test checks the marker readback, counts every drop and checks for stale traffic after reconnect. The healthy side needs at least two chips. |
 | `BlockedWorkerKeepsItsConnection` | A direct worker exhausts its credits while the peer is paused. On one open connection it recovers all credits in drain, delivers a second request exactly once after reconnect and closes. |
 | `BlockedWorkerWithFragmentedWrites` | With the peer paused, 1,024-byte fused writes split across two 512-byte slots each. Force must unblock the worker in drain. On the same open connection, 128 whole 512-byte writes must land after reconnect and return every credit. |
 | `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. A worker blocked in `NOTIFY_HOST` closes after force. With a parked peer, blocked exit and forwarding workers also close. |
@@ -157,7 +157,7 @@ done
 | `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
 | `InvalidSourceStopsLink` | The host edits announced slots on a paused receiver. It checks the first invalid ID, 255 and the highest valid ID, credits, fused writes, termination and traffic after recovery. Two chips on the sending side exercise two outstanding channels and an idle channel zero. |
 | `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
-| `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. The healthy side needs at least two chips. |
+| `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. A marker sent with a zero payload returns the count read before its increment. The healthy side needs at least two chips. |
 | `CleanupCountsPacketsFromTheFailedDomain` | Incoming traffic in `DRAIN` raises the receiver drop count and blocks reconnect. The failed side needs at least two chips. |
 | `ReconnectWhileThePeerStillSends` | The receiver counts old-session drops in `CONNECT` while it waits for the peer handshake. |
 | `DisconnectWaitsForTheNewSessionsPeer` | A stale marker cannot finish a new session's disconnect. |
@@ -170,6 +170,12 @@ link in `NOTIFY_HOST` without acknowledging or crediting the slot. The first off
 `invalid_source_fault` (zero means none). A graceful disconnect reports that ID and the peer domain.
 Run `force_disconnect_inter_domain_peer` on both hosts to release outstanding sends and confirm each drain
 before reconnecting. The ID survives cleanup and clears at the receiver handoff of the next connect attempt.
+
+On the exit chip, the final intra-mesh or inter-mesh router recognizes a drain marker by the live port's
+reserved payload and count addresses, a 16-byte fused write and a flushed increment of one. It reads the
+count on the same NoC and static VC as earlier forwards to that port. Only after the read completes does
+it deliver the marker, with the sampled count in the first payload word. The read orders both posted data
+and stream doorbells before the increment. The exit router can still be consuming the committed slots.
 
 Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
 Wait for separate evidence of completion before reusing those buffers or completion counters.
