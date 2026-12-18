@@ -16278,7 +16278,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   read of 576 / 320 B pages), the 1D compute under-priced at M 512 (matmul_block on 1-column subblocks), the 2D compute
   at M 4096 under-priced (or its solved clock high). Two picks are over tt-metal's best on the same I/O for it: M 512
   (1D 200.0 vs tt 2D 192.6, 1.04; our 2D 188.8 would be 0.98) and M 256 bf4 + silu (1D 54.6 vs tt 2D + fused silu
-  45.5, 1.20; our 2D 46.6, 1.025). Open: per-mechanism stamps (the il reader's small pages, matmul_block's per-call
+  45.5, 1.20; our 2D 46.6, 1.025). Galaxy (292436, tree d2bc9455f65), new / tt's best: decode 68.7 / 68.1 (1.009, 1D),
+  M 128 0.935, M 512 284.0 / 255.9 (1.11, 1D; our 2D 250.2 would be 0.98), M 1024 LoFi 0.893, M 4096 0.954, bf4 + silu
+  44.6 / 44.5 (1.002, 2D picked there). Open: per-mechanism stamps (the il reader's small pages, matmul_block's per-call
   cost on 1-column subblocks) before any price change.
 - **NAT8-1: the pack, reload and c_blk of [32, 16] tiles are priced at their 32x32 values (bounds, §2.73).** A
   one-core stamp of the pack section and the partials reload with 2-face tiles (act_probe / CMO's AMM_SKIP_MM probe)
