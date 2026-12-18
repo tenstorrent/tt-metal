@@ -480,12 +480,22 @@ def main():
         pw, p0 = packed_weights(L, li, md)
         t.update(hwd=pw["hw"], wp=pw["wp"], wo=pw["wo"])
         ptw = MB * 4
-        mpd, la, leaders = build(md, t, B, G, p0, ptw, keys_tiles, 0)
-        mpd1, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 1)
+        # RES_SELF=1: resident HC blob linked to itself (gdn_layer.link_resident); a warm-up run leaves the blob in L1
+        # and every later run (the checked one included) reads it from there
+        res_self = os.environ.get("RES_SELF", "0") == "1"
+        from tt.fused.gdn_layer import res_new_tag
+
+        rtag = res_new_tag()
+        res = (rtag, rtag, pw["hw"].buffer_address()) if res_self else (0, 0, 0)
+        mpd, la, leaders = build(md, t, B, G, p0, ptw, keys_tiles, 0, res=res)
+        mpd1, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 1, res=res)
         io = io_tensors(t)
         l1_lim = min([t["rb"].buffer_address()] + list(t["gsem_addr"]))
         if POISON:
             run_poison(md, [t["cst"], t["ts"]], l1_lim, NAN2)
+        if res_self:
+            ttnn.generic_op(io, mpd1)
+            ttnn.synchronize_device(md)
         t0 = time.time()
         ttnn.generic_op(io, mpd)
         ttnn.synchronize_device(md)
@@ -493,6 +503,10 @@ def main():
         ts = ts_read(t["ts"], md)
         bad = la.check(ts[0, :, 0, 192:256])
         print("CB placement:", "OK" if not bad else f"{len(bad)} mismatches, e.g. {bad[:5]}")
+        for c in range(2):
+            hit = int((ts[c, :64, 0, 40] > ts[c, :64, 0, 0]).sum())
+            fill = int((ts[c, :64, 0, 42] > ts[c, :64, 0, 0]).sum())
+            print(f"chip{c}: resident blob hits {hit}/64, refills {fill}/64")
 
         hout = back(t["hout"], md).float().view(2, 32, 8192)
         dbgx = back(t["dbgx"], md).float().view(2, 32, 2048)

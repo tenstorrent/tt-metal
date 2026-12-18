@@ -8,6 +8,7 @@ import os
 
 import torch
 from tt.fused.common import LayoutAlloc, core, crs, f32_bits
+from tt.fused.gdn_layer import RES, res_args, res_new_tag, res_place
 from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
 from ttnn._ttnn.program_spec import KernelBuildOptLevel as OptLevel
 
@@ -151,7 +152,7 @@ def packed_weights(L, li, md):
     return out, meta
 
 
-def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
+def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
     """One parity program (par selects the all-reduce slot/semaphore). Returns (MeshProgramDescriptor, LayoutAlloc,
     leader cores)."""
     la = LayoutAlloc()
@@ -250,7 +251,11 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
         ("rcs", "bf16", 12, [RED[-1]]),
         ("xo", "bf16", xo_tiles, leaders),
     ]:
+        if RES and name in ("wd", "wu"):
+            continue
         la.add(name, fmt, n, cores)
+    if RES:
+        res_place(la, HC)  # wd/wu at gdn_layer.RES_OFF on the HC cores, after all their other CBs
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB)")
     la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "qsa_layer")
     sems = dict(
@@ -285,6 +290,9 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
             ("rd_cap", int(os.environ.get("QSA_RD_CAP", "8"))),  # weight read chunks in flight per NOC
             ("rd_on", int(os.environ.get("QSA_RD_SPLIT", "1/2").split("/")[0])),  # rd_on of rd_den chunks on the
             ("rd_den", int(os.environ.get("QSA_RD_SPLIT", "1/2").split("/")[1])),  # other NOC
+            ("res", int(RES)),
+            # resident blob refill point: 0 after the projection weights are in, 1 after the attention output is in
+            ("res_at", int(os.environ.get("QSA_RES_AT", "0"))),
         ]
     )
     allc = list(range(110))
@@ -315,6 +323,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
     common.append(adv)
     common.append(t["act"].buffer_address() if t.get("act") is not None else 0)
     assert len(common) == 161
+    common += list(res)  # A_RES: own tag, successor tag, successor blob address (gdn_layer.res_args)
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -522,9 +531,15 @@ class QsaAttnLayer:
         if debug:
             t.update(debug)
         self.t = t
-        self.progs = [build(md, t, B, G, p0, MB * 4, keys_tiles, par, int(advance)) for par in range(2)]
-        self.la = self.progs[0][1]
+        self.res_tag, self.res_blob, self.res_p0 = res_new_tag(), pw["hw"], [p0["hw"][j] for j in HC]
+        self._bargs = (md, t, B, G, p0, MB * 4, keys_tiles)
+        self._adv = int(advance)
+        self.rebuild()
         self.io = io_tensors(t)
+
+    def rebuild(self):
+        self.progs = [build(*self._bargs, par, self._adv, res=res_args(self)) for par in range(2)]
+        self.la = self.progs[0][1]
 
     def run(self, par=0):
         ttnn.generic_op(self.io, self.progs[par][0])

@@ -112,7 +112,8 @@ enum : uint32_t {
     A_DBGA = 158,  // debug: L1 dump of attention-core CBs (0 = off)
     A_ADV = 159,   // 1: hub advances pos[u] (u < B) after all attention cores have read it (last QSA layer)
     A_ACT = 160,   // active-slot mask ([1, 32] int32 ROW_MAJOR, one 128 B page; 0 = no mask, all slots active)
-    A_END = 161,
+    A_RES = 161,   // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
+    A_END = 164,
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 #if defined(DM)
@@ -1843,9 +1844,22 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_xe, 4);
         cb_reserve_back(cb_wd, 36);
-        read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(3), 36);
         cb_reserve_back(cb_wu, 32);
-        read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(3) + 36 * 8, 32);
+        // resident HC blob (gdn_layer.RES): the previous program may have left this layer's wd/wu in L1; its tag,
+        // 64 B below cb_wd, says whose it is (cleared either way: used once)
+        bool hit = false;
+        if constexpr (NCT("res")) {
+            volatile tt_l1_ptr uint32_t* tag =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wd) - 64);
+            hit = CA(A_RES) != 0 && tag[0] == CA(A_RES);
+            tag[0] = 0;
+        }
+        if (!hit) {
+            read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(3), 36);
+            read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(3) + 36 * 8, 32);
+        } else {
+            stamp<cb_ts>(40);
+        }
         // const tiles: multicast by the hub (one DRAM read instead of 64 on the same pages); SEM_R count 1
         wait_sem(get_semaphore(SEM_R), 1);
         cb_reserve_back(cb_hcst, 12);
@@ -1909,6 +1923,26 @@ void kernel_main() {
         cb_push_back(cb_xf, 64);
         stamp<cb_ts>(3);
     }
+    // resident blob refill (HC cores): the successor's wd/wu into this program's consumed region (TRISC pops it
+    // after the mix), at res_at 0: after the projection/out-proj weights are in (DRAM then carries only the
+    // attention reads), 1: after the attention output is in (out-proj and all-reduce, DRAM idle). The tag is written
+    // after the reads complete, before the exit barrier.
+    bool res_filling = false;
+    auto res_fill = [&]() {
+        if constexpr (NCT("res") && Role::hc) {
+            if (CA(A_RES + 1) != 0) {
+                cb_reserve_back(cb_wd, 36);
+                cb_reserve_back(cb_wu, 32);
+                read_blob(CA(A_RES + 2), cb_wd, 0, get_arg_val<uint32_t>(3), 36);
+                read_blob(CA(A_RES + 2), cb_wu, 0, get_arg_val<uint32_t>(3) + 36 * 8, 32);
+                res_filling = true;
+                stamp<cb_ts>(41);
+            }
+        }
+    };
+    if constexpr (NCT("res_at") == 0) {
+        res_fill();
+    }
     if constexpr (Role::red) {  // HC-mix down reducer n = idx - RED0: 64 fp32 partials from the HC cores
         if (idx - RED0 == hc::NT_H) {
             cb_reserve_back(cb_rcs, 12);
@@ -1950,6 +1984,9 @@ void kernel_main() {
         cb_reserve_back(cb_of, 64);
         cb_push_back(cb_of, 64);
         stamp<cb_ts>(4);
+        if constexpr (NCT("res_at") == 1) {
+            res_fill();
+        }
         cb_reserve_back(cb_rr, 1);
         hc_recv_packed(get_write_ptr(cb_rr), B, idx, CA(A_RB), CA(A_GSEM));
         cb_push_back(cb_rr, 1);
@@ -1962,6 +1999,11 @@ void kernel_main() {
         stamp<cb_ts>(2);
     }
     noc_async_full_barrier();
+    if (res_filling) {
+        noc_async_read_barrier();
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wd) - 64) = CA(A_RES + 1);
+        stamp<cb_ts>(42);
+    }
     q4_exit_barrier();
     ts_flush<cb_ts>(CA(A_TS), idx);
     q4_exit_barrier();  // no NOC transaction may outlive the program (a late ack hangs the next one on this core)
@@ -2133,6 +2175,9 @@ void kernel_main() {
     if constexpr (Role::hc) {
         hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
         hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
+        if constexpr (NCT("res")) {
+            cb_pop_front(cb_wd, 36);  // frees the region for the resident-blob refill (NCRISC res_fill)
+        }
     }
     if constexpr (Role::red) {
         hc::red_down<cb_rdp, cb_rcs, cb_w1, cb_rh>(idx - RED0, 64);
@@ -2142,6 +2187,9 @@ void kernel_main() {
     }
     if constexpr (Role::hc) {
         hc::hc_up_gate_b<cb_h, cb_wu, cb_g, cb_xn, cb_bin>(B);
+        if constexpr (NCT("res")) {
+            cb_pop_front(cb_wu, 32);
+        }
     }
     if constexpr (Role::proj) {
         mm_cols<cb_xf, cb_wp, cb_po>(proj_nt(idx));
