@@ -479,12 +479,14 @@ class Qwen36ForCausalLM(_Qwen36Generator):
                     shards = tuple((chip,) for chip in range(chips))
                     parts.append((cache, block_bytes, shards))
                 transfer_layout[name] = tuple(parts)
+        self._kv_transfer_dram_exported = True
         return transfer_layout
 
     def _prefill_single_token_tail(self, row, row_tokens, page_table_row, kv_cache, mamba_state, rb, kwargs):
-        """Run a 1-token prompt tail (``start == T - 1 > 0``, e.g. P/D decode server after NIXL load)
-        through ``decode_forward`` so arbitrary non-block-aligned prompt lengths update attention KV
-        at ``T - 1`` and advance GDN state from ``rb.start`` into ``rb.dest``."""
+        """Run an unaligned 1-token prompt tail (``start == T - 1 > 0`` and ``start % block_size != 0``,
+        e.g. P/D decode server after NIXL load) through ``decode_forward`` so arbitrary non-block-aligned
+        prompt lengths update attention KV at ``T - 1`` and advance GDN state from ``rb.start`` into
+        ``rb.dest``."""
         model = self.model[0]
         blocks = model.gdn_blocks
         T = int(row_tokens.shape[-1])
@@ -512,12 +514,11 @@ class Qwen36ForCausalLM(_Qwen36Generator):
                 f"1-token tail prefill at start_pos={start} requires positive start and destination blocks; "
                 f"got start={rb.start}, dest={rb.dest}."
             )
-        if rb.checkpoint is not None and rb.checkpoint_pos not in (0, start, T):
+        if rb.checkpoint is not None or rb.checkpoint_pos:
             raise ValueError(
-                f"1-token tail prefill [{start}, {T}) received invalid checkpoint_pos={rb.checkpoint_pos}."
+                f"1-token tail prefill [{start}, {T}) cannot carry a prefill checkpoint "
+                f"(got checkpoint={rb.checkpoint}, checkpoint_pos={rb.checkpoint_pos})."
             )
-        if rb.checkpoint is not None and rb.checkpoint_pos == start:
-            blocks.copy_blocks(mamba_state, rb.start, rb.checkpoint)
 
         row_mamba = SimpleNamespace(
             groups=tuple(
@@ -580,8 +581,6 @@ class Qwen36ForCausalLM(_Qwen36Generator):
             reset_sampling_state=False,
         )
         logits = out[0] if isinstance(out, tuple) else out
-        if rb.checkpoint is not None and rb.checkpoint_pos == T:
-            blocks.copy_blocks(mamba_state, rb.dest, rb.checkpoint)
         return logits[:1].reshape(1, model.args.vocab_size).float()
 
     def prefill_forward(self, tokens, page_table, kv_cache, prompt_lens, **kwargs):
@@ -612,6 +611,8 @@ class Qwen36ForCausalLM(_Qwen36Generator):
         start_pos = kwargs.get("start_pos")
         pt = page_table if isinstance(page_table, torch.Tensor) else ttnn.to_torch(page_table)
         blocks = model.gdn_blocks
+        block_size = blocks.layout.block_size
+        exported_dram = bool(getattr(self, "_kv_transfer_dram_exported", False))
         reads = []
         done = None
         # The rows enqueue back to back and their logits are read after the last row: the host builds row u + 1 while
@@ -624,7 +625,10 @@ class Qwen36ForCausalLM(_Qwen36Generator):
                 T = int(prompt_lens[u]) if prompt_lens is not None else tokens.shape[1]
                 start = int(start_pos[u]) if start_pos is not None else 0
                 rb = row_blocks(mamba_state, u)
-                if start > 0 and start == T - 1:
+                # Only unaligned 1-token tails need decode_forward; block-aligned 1-token chunks
+                # (including local chunked prefill on Qwen36MTPContractForCausalLM) stay on the
+                # normal prefill_traced_chunked + _prefill_chunk_hook path.
+                if start > 0 and start == T - 1 and start % block_size != 0:
                     logger.info(f"Prefilling row {u} via 1-token tail decode: token {start} of {T}")
                     tail_logits = self._prefill_single_token_tail(
                         u, tokens[u, :T], pt[u : u + 1], kv_cache, mamba_state, rb, kwargs
@@ -663,10 +667,15 @@ class Qwen36ForCausalLM(_Qwen36Generator):
                 # trace, which may overwrite a buffer allocated after its capture, such as these logits.
                 reads.append(("device", _replica_read(logits)))
                 ttnn.deallocate(logits)
-                done = ttnn.record_event(model.mesh_device, 0)
+                if not exported_dram:
+                    done = ttnn.record_event(model.mesh_device, 0)
                 if segments[-1][2]:  # prefill_segments computes a checkpoint in a forward only in a one-part plan
                     blocks.write_checkpoint(mamba_state, rb.checkpoint)
                 blocks.write_state(mamba_state, rb.dest)
+                # When DRAM is exported for NIXL P/D, wait for the final GDN state write to land in
+                # DRAM before returning so neither pull nor push can read stale state over RDMA.
+                if exported_dram:
+                    done = ttnn.record_event(model.mesh_device, 0)
         except BaseException:
             if any(kind == "device" for kind, _ in reads):
                 ttnn.synchronize_device(model.mesh_device)  # the enqueued reads still write into their host tensors

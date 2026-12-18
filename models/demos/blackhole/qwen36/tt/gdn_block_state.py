@@ -741,17 +741,6 @@ class GdnBlockState:
         ttnn.copy(tiled, dn.conv_carry)
         ttnn.deallocate(tiled)
 
-    def copy_blocks(self, mamba_state, src_blocks, dst_blocks):
-        """Copy every GDN layer's state from ``src_blocks[g]`` into ``dst_blocks[g]`` for each group ``g``."""
-        for group, src, dst in zip(self._groups(mamba_state), src_blocks, dst_blocks):
-            src, dst = int(src), int(dst)
-            if src <= 0 or dst <= 0:
-                raise ValueError(f"copy_blocks needs positive block ids, got src={src} dst={dst}")
-            if src == dst:
-                continue
-            for i in group:
-                self._copy_state(self.layers[i], src, dst)
-
     def _copy_state(self, dn, src, dst):
         """Copy the full GDN state of layer dn from block ``src`` into block ``dst``, each at its own offsets."""
         views = self._layer_views(dn)
