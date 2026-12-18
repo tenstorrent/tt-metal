@@ -91,6 +91,8 @@ class DecodeStep:
         # defaults (env overrides for experiments: NEMO_DECODE_MQA=fused|interim, NEMO_DECODE_PREFETCH=blocks)
         self.mqa = mqa or os.environ.get("NEMO_DECODE_MQA", "interim")
         self.prefetch = int(os.environ.get("NEMO_DECODE_PREFETCH", "0")) if prefetch is None else prefetch
+        self.record_routes = bool(os.environ.get("NEMO_ROUTES_DUMP"))
+        self.routes = []  # per recorded call: int array [MoE layers, B, 10] of expert ids
         self.lay = decode_layout(mesh, batch, upc=self.upc, mqa_rows=MQA_ROWS if self.mqa == "fused" else ())
         self.state = ResidualState(HubPlan(mesh, batch, self.lay["hub"]))
         self.land = Landings(mesh, batch)
@@ -117,7 +119,10 @@ class DecodeStep:
                   pt=page_table if pad else None, pt16=mqa_io["pt"] if pad else None).role()
         progs.append(ep)
         gres = None
-        mres = MR.MoEResident(mesh, B, lay["moe"]["red"])
+        # NEMO_ROUTES_DUMP: the MoE landings stay resident so each MoE program's route records can be read after it
+        # (record_routes; for tools/roofline.py --routes). Resident MoE landings: ~102 KB more at B=16
+        mres = MR.MoEResident(mesh, B, lay["moe"]["red"], mode="resident" if self.record_routes else None)
+        self.mres = mres
         self._keep = [slot_tab]
         # cross-program prefetch: GDP and dense FFN programs (same streamer cores, 209 KB rings) take alternating
         # resident rings; each loads the next one's first blocks after its own (prefetch_into below)
@@ -349,6 +354,21 @@ class DecodeStep:
             self._built_for = key
         elif key != self._built_for:
             raise RuntimeError("DecodeStep inputs moved: the programs hold their addresses")
-        for f in self.steps:
+        if not self.record_routes:
+            for f in self.steps:
+                f()
+            return logits
+        import numpy as np
+        import torch
+
+        from .fused.moe_ffn import MoEFFN
+
+        rec = []
+        for q, f in zip(self.programs, self.steps):
             f()
+            if isinstance(q, MoEFFN):  # route record [t] = {ids[16] int32, wts[16] fp32, ...} (moe/role.py ROUTE)
+                ttnn.synchronize_device(self.mesh)
+                r = self.mres.read("routes", q.moe.expert_cores[0])[0].view(torch.int32)[: self.B * 32]
+                rec.append(r.reshape(self.B, 32)[:, :10].numpy().astype(np.int32))
+        self.routes.append(np.stack(rec))
         return logits

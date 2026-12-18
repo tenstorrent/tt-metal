@@ -83,6 +83,16 @@ def main():
             step = DecodeStep(mesh, m, caches, B, page_table_width=W)
             step(tok_d, pos_d, pt_d, logits)  # builds + runs step 1 (row r at position len-1)
             ttnn.synchronize_device(mesh)
+        if step.record_routes:  # NEMO_ROUTES_DUMP=path.npy: [MoE layers, B, 10] expert ids of step 1 (roofline --routes)
+            import numpy as np
+
+            path = os.environ["NEMO_ROUTES_DUMP"]
+            np.save(path, step.routes[0])
+            r = step.routes[0]
+            uni = [len(set(r[i].ravel().tolist())) for i in range(r.shape[0])]
+            print(f"RES routes {r.shape} -> {path}; union per MoE layer mean {sum(uni) / len(uni):.1f} "
+                  f"(min {min(uni)}, max {max(uni)})", flush=True)
+            step.record_routes = False  # no host reads inside the trace capture below
         print(f"DRAM free/chip after decode build {dram_free_bytes(mesh) / 2**30:.2f} GiB", flush=True)
         full = lambda: torch.cat([ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(logits)], -1)[0, 0]
         lg_dec = full()[0]
