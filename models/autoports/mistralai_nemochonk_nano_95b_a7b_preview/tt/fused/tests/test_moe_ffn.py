@@ -221,6 +221,8 @@ def main():
                   f"{'PASS' if ok else 'FAIL'}", flush=True)
         print(f"RES moe_ffn {'PASS' if ok_all else 'FAIL'}", flush=True)
         summarize_trace(m1.prog, None)
+        m0.run()  # compile before the trace capture
+        ttnn.synchronize_device(mesh)
         us = time_pair(mesh, [m0.prog, m1.prog])
         sp = span_cycles(m1.prog)
         nu = len({int(e) for t in range(B) if active[t] for e in ids_d[t]})

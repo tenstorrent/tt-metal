@@ -53,8 +53,9 @@ def moe_layout(mesh, B, hub_cores, per_bank=3, nc=24):
     taken = {(c.x, c.y) for _, c in experts + streamers} | {(c.x, c.y) for c in hub_cores}
     free = {(x, y) for y in range(grid.y) for x in range(grid.x)} - taken
     run = rect_of(free, B, grid)
-    if run is None:
-        raise RuntimeError(f"no router rectangle of {B} cores")
+    if run is None:  # several rectangles (J_gate multicasts one per rectangle: rect_dests)
+        cols = sorted(free, key=lambda p: (p[0], p[1]))
+        run = cols[:B]
     free -= set(run)
     order = sorted(free, key=lambda p: (p[1], p[0]))
     red, ccl, relay = order[:3]
