@@ -174,6 +174,12 @@ void kernel_main() {
             cb_pop_front(CB_LOG, 1);
         }
         noc_async_write_barrier();
+        if constexpr (TS) {
+            TSMARK(47);
+            const InterleavedAddrGen<true> tg = {.bank_base_address = ts_addr, .page_size = 2048};
+            noc_async_write(get_write_ptr(CB_TS), get_noc_addr(own, tg), 2048);
+            noc_async_write_barrier();
+        }
         return;
     }
 

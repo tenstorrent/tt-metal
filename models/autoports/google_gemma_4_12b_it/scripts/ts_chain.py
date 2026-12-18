@@ -16,6 +16,13 @@ end = lambda i: us(T[i, :16, 51 if i == 0 else 47]).max().item()
 start = lambda i: us(T[i, :16, 31]).min().item()
 gaps = [start(i + 1) - end(i) for i in range(47)]
 print(f"program gaps: mean {sum(gaps) / 47:.1f} us, first 12 {[round(g, 1) for g in gaps[:12]]}")
+if T.shape[0] > 48:
+    lm = T[48]
+    s0, e0 = us(lm[:16, 31]).min().item(), us(lm[:16, 47]).max().item()
+    rd = us(lm[:16, 15]).max().item()
+    print(
+        f"LM head: gap from layer 47 {s0 - end(47):.1f} us, span {e0 - s0:.1f} us (floor 2089), reader drained at {rd - s0:.1f}"
+    )
 for kind, sel in (("sliding", [i for i in range(1, 48) if i % 6 != 5]), ("full", [i for i in range(48) if i % 6 == 5])):
     a = [(us(T[i, :16, 33]).max() - us(T[i, :16, 32]).max()).item() for i in sel]
     q = [us(T[i, :16, 32]).max().item() - start(i) for i in sel]

@@ -90,7 +90,7 @@ def main():
             dt = (time.time() - t0) / args.iters
             ttnn.release_trace(dev, tid)
             if os.environ.get("GEMMA4_TS"):
-                T = torch.stack([ttnn.to_torch(core.ts_tensor(i)).to(torch.int64) & 0xFFFFFFFF for i in range(48)])
+                T = torch.stack([ttnn.to_torch(core.ts_tensor(i)).to(torch.int64) & 0xFFFFFFFF for i in range(49)])
                 torch.save(T, f"/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/ts_chain_b{B}_c{ctx}.pt")
             lg = ttnn.to_torch(out).float()[0, 0, :B]
             kvb = B * kv_read_bytes(ctx)

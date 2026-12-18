@@ -205,7 +205,9 @@ class Gemma4Core:
                 )
                 kern, cbs, sems = kern + a_kern, cbs + a_cbs, sems + a_sems
             progs.append(ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems))
-        kern, cbs, sems = eng.build_lmhead(self.w.lm_head, out)
+        kern, cbs, sems = eng.build_lmhead(
+            self.w.lm_head, out, ts=self.ts_tensor(48) if os.environ.get("GEMMA4_TS") else None
+        )
         progs.append(ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems))
         return progs
 

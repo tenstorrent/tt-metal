@@ -314,7 +314,7 @@ class DecodeLayerM:
             )
         return self._program(named, rd, wr, cp, n_attn, wdt, fidelity or decode_fidelity())
 
-    def build_lmhead(self, lm_head, logits, fidelity=None):
+    def build_lmhead(self, lm_head, logits, fidelity=None, ts=None):
         named = [
             ("ring_tiles", self.ring_tiles),
             ("w_tile_bytes", WTILE_BYTES[lm_head.dtype]),
@@ -327,7 +327,7 @@ class DecodeLayerM:
             ("qkv_out", 0),
             ("x_dbg", 0),
             ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else self.atb),
-            ("ts", 0),
+            ("ts", int(ts is not None)),
             ("rs_mode", 0),
             ("norm_sfpu", 1),
         ]
@@ -345,7 +345,16 @@ class DecodeLayerM:
                 + self.xy
                 + self.mc_for(o)
                 + [self.col_of[o]]
-                + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), 0, per]
+                + [
+                    self.bufs.xn.buffer_address(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    logits.buffer_address(),
+                    ts.buffer_address() if ts is not None else 0,
+                    per,
+                ]
                 + pages
             )
         return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity or decode_fidelity(), lmhead=True)
