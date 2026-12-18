@@ -226,9 +226,10 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
-/// Faces after the last DEST_TO_SRCB reuse-Dest unpack init on this Neo that still run with the retag: 2 for ELWADD on a 16-bit Dest, one per SrcB bank, and 0
-/// for every other DEST_TO_SRCB init. DEST_TO_SRCA inits neither write nor read it. Init writes it and execute counts it down, so it is per Neo like @ref
-/// eltwise_binary_reuse_move_free (thread_local in the metal build, zero-initialised kernel thread bss).
+/// Faces after the last DEST_TO_SRCB reuse-Dest unpack init on this Neo that still run with the retag: 2 for ELWADD on a 16-bit Dest, enough to reach both SrcB
+/// banks, and 0 for every other DEST_TO_SRCB init. Execute runs the retag MOP for a whole call and takes that call's faces off the count, so the first tile
+/// after the init (4 faces of a 32x32 tile) is retagged. DEST_TO_SRCA inits neither write nor read it. Init writes it and execute counts it down, so it is per
+/// Neo like @ref eltwise_binary_reuse_move_free (thread_local in the metal build, zero-initialised kernel thread bss).
 #ifdef ENV_LLK_INFRA
 static std::uint32_t reuse_srcb_retag_faces_left = 0;
 #else
@@ -302,11 +303,11 @@ inline void _llk_unpack_unary_operand_reuse_dest_program_mop_(
  * For DEST_TO_SRCB with a 16-bit Dest and ELWADD: SrcB is zeroed with its dvalid set and SrcA is unpacked from CB, through Unpacker0 and the SrcA format as for
  * any DEST_TO_SRCB op. ELWADD accumulates SrcA into Dest on that zero SrcB with no move (addition commutes). ELWSUB and ELWMUL keep the dummy dvalid NOP and
  * their move.
- * A one row unpack on Unpacker1 (@ref retag_insn_for_cleared_srcb) comes before the clear of each of the first two faces after the init, one per SrcB bank,
- * so a SrcB last written packed reads as zero once cleared. The init programs two MOPs for this: bank 1 runs the retag and the clear on every face and
- * execute uses it for the first two faces, bank 0 has the clear alone and runs for every later face.
- * For DEST_TO_SRCB with a 32-bit Dest: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB.
- * MOP inner loop iterates over NUM_FACES, END_OP advances the tile counter.
+ * A one row unpack on Unpacker1 (@ref retag_insn_for_cleared_srcb) comes before the clear of every face of the first tile after the init, which reaches both
+ * SrcB banks, so a SrcB last written packed reads as zero once cleared. The init programs two MOPs for this: bank 1 runs the retag and the clear on every face
+ * and execute uses it for the whole first call after the init (a 1-face tile uses the first two calls), bank 0 has the clear alone and runs for every other
+ * call. For DEST_TO_SRCB with a 32-bit Dest: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB. MOP inner loop iterates over
+ * NUM_FACES, END_OP advances the tile counter.
  * @tparam UNP_SEL: The original unpack selector (not used directly for reuse_dest dispatch)
  * @tparam reuse_dest: Which source register is reused from dest (DEST_TO_SRCA or DEST_TO_SRCB)
  * @tparam EN_32BIT_DEST: Dest is in 32-bit mode. The reused source register then keeps the dummy dvalid NOP, because the math thread moves Dest into it with
@@ -335,13 +336,13 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
     // ELWMUL keep the dummy dvalid NOP and their MOVD2B, as without the clear. A clear only zeroes the data: a Src bank keeps the format of its last
     // write, so after a packed SrcB write (MxFp4_2x_B from a 2x matmul) the cleared bank would decode as packed and read non-zero (TEN-4935, see
     // retag_insn_for_cleared_srcb). The retag is a one row unpack on the idle Unpacker1 that resets the tag to the unpacker 1 output format. SrcB alternates
-    // between its two banks face by face and the retag only fixes the bank it runs on, so the first two faces after the init, one per bank, run with a retag in
-    // front of the clear. A clear does not change a bank's tag and nothing else writes SrcB between this init and the execute calls that follow it, so the
-    // later faces run without it. That leans on the init-before-execute contract: an unpack of another op, which could write SrcB packed, programs its own MOP,
-    // so this op needs its init again before its next execute. A retag on every face would not lean on it and costs one row unpack per face. The retag
-    // takes the output format that unpacker 1 holds, which this init does not set: after an MxFp4 matmul unpacker 1 has to be back on an unpacked format
-    // (llk_unpack_AB_matmul_uninit in the metal API). SrcA needs none (DEST_TO_SRCA), and a 32-bit Dest keeps the dummy NOP and the move, which rewrites
-    // the register.
+    // between its two banks face by face and the retag only fixes the bank it runs on, so every face of the first tile after the init, which reaches both
+    // banks, runs with a retag in front of the clear (a 1-face tile uses the first two executes). A clear does not change a bank's tag and nothing else writes
+    // SrcB between this init and the execute calls that follow it, so the other tiles run without it. That leans on the init-before-execute contract: an unpack
+    // of another op, which could write SrcB packed, programs its own MOP, so this op needs its init again before its next execute. A retag on every face would
+    // not lean on it and costs one row unpack per face. The retag takes the output format that unpacker 1 holds, which this init does not set: after an MxFp4
+    // matmul unpacker 1 has to be back on an unpacked format (llk_unpack_AB_matmul_uninit in the metal API). SrcA needs none (DEST_TO_SRCA), and a 32-bit Dest
+    // keeps the dummy NOP and the move, which rewrites the register.
     constexpr bool CLEARS_SRCB = !EN_32BIT_DEST && reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB && REUSE_OP == EltwiseBinaryType::ELWADD;
     constexpr bool CLEARS_SRCA = !EN_32BIT_DEST && reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA;
 
@@ -356,7 +357,8 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
             : TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
 
     // The steady MOP (bank 0) has the dummy dvalid NOP or the zero-clear NOP as its per-face source register op. For ELWADD with DEST_TO_SRCB the MOP of bank 1
-    // has a replay of the retag and the clear NOP instead, and execute runs it for the first two faces.
+    // has a replay of the retag and the clear NOP instead, and execute runs it for the first call after the init (the first tile, or the first two calls for
+    // 1-face tiles).
     std::uint32_t retag_face_nop_op = nop_op;
     if constexpr (CLEARS_SRCB)
     {
@@ -498,8 +500,8 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
 
     if constexpr (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB)
     {
-        // The first two faces after an ELWADD init run the MOP with the retag (see _llk_unpack_unary_operand_reuse_dest_mop_config_); every other call runs
-        // bank 0.
+        // The first call after an ELWADD init, the whole first tile (the first two calls for 1-face tiles), runs the MOP with the retag (see
+        // _llk_unpack_unary_operand_reuse_dest_mop_config_); every other call runs bank 0.
         if (reuse_srcb_retag_faces_left != 0)
         {
             const std::uint32_t faces   = tensor_shape.total_num_faces();

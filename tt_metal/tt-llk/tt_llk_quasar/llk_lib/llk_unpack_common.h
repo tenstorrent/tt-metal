@@ -216,7 +216,7 @@ constexpr std::uint32_t nop_insn_for_unused_unpacker_engine()
  * non-zero values. The implied format from the clear, the ALU formats and a separate CLEARDVALID don't help (TEN-4935).
  * A one-row unpack (no dvalid, no index bump) resets the tag to unpacker 1's output format, then the clear zeroes the
  * row. SrcA is fine without this, only matmul uses its packed path. Cost: one extra row unpack on the idle unpacker 1
- * per retag, which is per tile, or per SrcB bank after the init, depending on the caller (see the note).
+ * per retag, which is per tile, or per face of the first tile after the init, depending on the caller (see the note).
  *
  * Also points unpacker 1's tile counters at tile 0 of buf_desc_id. Unary, tilize and reuse-Dest unpacks only set the
  * counters of the unpacker they read with and the retag never bumps them, so the read stays inside this op's buffer.
@@ -227,9 +227,9 @@ constexpr std::uint32_t nop_insn_for_unused_unpacker_engine()
  * - the SrcA unary MOPs with a 32-bit Dest (llk_unpack_unary_operand.h) and the SrcA tilize MOPs (llk_unpack_tilize.h):
  *   once per tile, with the clear as the end ops or in the replay buffer.
  * - the reuse-Dest MOP of @ref _llk_unpack_unary_operand_reuse_dest_mop_config_: with a 16-bit Dest, ELWADD and
- *   DEST_TO_SRCB only, once per SrcB bank: a replay of the retag and the clear NOP before each of the first two face
- *   unpacks after the init. SrcB alternates between its two banks face by face and the retag fixes only the bank it
- *   runs on. A clear leaves the tag, so the later faces run without it. Other ops, DEST_TO_SRCA and a 32-bit Dest do
+ *   DEST_TO_SRCB only, on every face of the first tile after the init: a replay of the retag and the clear NOP before
+ *   each face unpack. SrcB alternates between its two banks face by face and the retag fixes only the bank it
+ *   runs on. A clear leaves the tag, so the other tiles run without it. Other ops, DEST_TO_SRCA and a 32-bit Dest do
  *   not clear SrcB in that MOP, so they do not retag.
  */
 inline std::uint32_t retag_insn_for_cleared_srcb(const std::uint32_t buf_desc_id)
