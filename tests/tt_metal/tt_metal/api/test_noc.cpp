@@ -795,7 +795,8 @@ TEST_F(BlackholeSingleCardFixture, DramKernelDriscWritesTensixStreamReg) {
 
 // AIHWE-6409: a host read of a RoCC command-buffer register never completes while the command FIFO is empty and can
 // hang the NOC.
-// Checks that Cluster::read_reg and Cluster::read_core refuse reads in that register window on Quasar.
+// Checks that Cluster::read_reg and Cluster::read_core refuse reads in that register window on Quasar tiles, and
+// that a DRAM read at the same addresses, which are ordinary memory there, is allowed.
 TEST_F(MeshDeviceFixture, QuasarHostReadRoccCmdBufRegisterRejectedAihwe6409) {
     if (tt::get_arch_from_string(get_umd_arch_name()) != tt::ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar-only check";
@@ -822,6 +823,7 @@ TEST_F(MeshDeviceFixture, QuasarHostReadRoccCmdBufRegisterRejectedAihwe6409) {
         } catch (const std::exception& e) {
             EXPECT_NE(std::string(e.what()).find("can hang the NOC"), std::string::npos) << e.what();
         }
+        EXPECT_NO_THROW(cluster.read_dram_vec(&value, sizeof(value), target.chip, 0, rocc_reg));
     }
 }
 
