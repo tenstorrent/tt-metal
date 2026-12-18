@@ -8,6 +8,20 @@ from ..layer import buffer
 
 
 def attention_buffers(cores, *, fixed=False, low_gate=False, paired=False, float_ring=False):
+    def pv():
+        if not (paired and float_ring):
+            return buffer(cores, 27, ttnn.float32, 4)
+        # PACK finishes reading the previous PV before splitting the
+        # next operands. All plane reads retire before PV packing.
+        return ttnn.CBDescriptor(
+            total_size=4 * 4096,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=27, data_format=ttnn.float32, page_size=4096),
+                ttnn.CBFormatDescriptor(buffer_index=59, data_format=ttnn.bfloat16, page_size=2048),
+            ],
+        )
+
     return (
         [
             buffer(cores, i, ttnn.bfloat16, n)
@@ -22,7 +36,7 @@ def attention_buffers(cores, *, fixed=False, low_gate=False, paired=False, float
             )
         ]
         + [
-            buffer(cores, i, ttnn.float32, n)
+            pv() if i == 27 else buffer(cores, i, ttnn.float32, n)
             for i, n in (
                 (19, 9 if float_ring else 6),
                 (24, 8),

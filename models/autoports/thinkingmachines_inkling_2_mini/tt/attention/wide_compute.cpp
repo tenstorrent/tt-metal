@@ -100,7 +100,14 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     q.push_back(vector_tiles);
     meter.lap(2);
     pack_reconfig_data_format(bias);
+#if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
+    r.wait_front(1);
+    for (unsigned j = 0; j < 8; ++j) {
+        matmul_four<rel_query, profiles, bias, 1, true>();
+    }
+#else
     matmul_blocks(rel_query, profiles, bias, 1, 32, 1, 1, 8, 1, 1, 4, true);
+#endif
     r.pop_front(1);
     projected.wait_front(32);
     auto vectors = projected.get_tile_address(0);

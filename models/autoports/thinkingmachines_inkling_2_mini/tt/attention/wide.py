@@ -218,6 +218,8 @@ def launch(
         cbs.append(buffer(cores, 24, f32, 131))
     if dynamic:
         cbs.append(buffer(cores, 25, ttnn.uint32, 1))
+    if float_attn:
+        cbs.append(buffer(cores, 59, b16, 8))
     desc = ttnn.ProgramDescriptor(
         kernels=[
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),

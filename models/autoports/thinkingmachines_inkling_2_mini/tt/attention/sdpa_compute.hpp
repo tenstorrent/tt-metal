@@ -10,6 +10,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "clock.hpp"
+#if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
+#include "high_product.hpp"
+#endif
 #ifdef INK_STREAM_QK
 #include "stream_qk.hpp"
 #endif
@@ -42,7 +45,11 @@ inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles =
 #endif
     {
         for (unsigned k = 0; k < K; ++k) {
+#if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
+            high_product<A, B, Transpose>(start + k, k * 4);
+#else
             matmul_block(A, B, start + k, k * 4, 0, Transpose, 4, 1, K);
+#endif
         }
     }
 #ifdef INK_PAIRED_ATTN

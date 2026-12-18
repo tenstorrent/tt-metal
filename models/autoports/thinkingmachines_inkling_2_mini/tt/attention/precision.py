@@ -50,6 +50,8 @@ def test_visit(mesh, checkpoint, directory, visit):
         extra=("INK_COMBINE_FOUR", "INK_CONTEXT_RNE", "INK_NEW_PARTIAL", "INK_EARLY_PAD"),
     )
     tokens = [0, 1, 2, 3, 127, 128, 129, 255, 256, 257, 383, 384, 385, 509, 510, 511]
+    print("ordinary four-product half decode", visit, flush=True)
+    decode(*args, tokens, True, **(fast | dict(extra=(*fast["extra"], "INK_UNSPLIT_QK"))))
     print("paired decode", visit, flush=True)
     batch = decode(*args, tokens, True, **fast)
     for i in (0, 4, 5, 8, 15):
@@ -72,13 +74,24 @@ def main():
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
+    errors = []
     try:
-        half_check(mesh, rounded_rhs=True, per_block=True)
+        try:
+            half_check(mesh, rounded_rhs=True, per_block=True)
+        except AssertionError as err:
+            print("ordinary half GEMM failed", repr(err), flush=True)
+            errors.append(("ordinary half GEMM", repr(err)))
         for visit in (0, 5):
-            test_visit(mesh, checkpoint, directory, visit)
+            try:
+                test_visit(mesh, checkpoint, directory, visit)
+            except AssertionError as err:
+                print("visit failed", visit, repr(err), flush=True)
+                errors.append((visit, repr(err)))
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    if errors:
+        raise AssertionError(errors)
 
 
 if __name__ == "__main__":
