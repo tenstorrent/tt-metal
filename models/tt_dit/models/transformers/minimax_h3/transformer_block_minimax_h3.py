@@ -16,13 +16,15 @@ from ....layers.linear import ColParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.matmul import get_matmul_core_grid
 from ....utils.substate import rename_substate
 from ....utils.tensor import bf16_tensor
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .attention_minimax_h3 import MiniMaxH3Attention
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
+from .sol_attn import MiniMaxH3SolConfig
+from .sol_prepass import SolPrepass
 from .vsa_prepass import MiniMaxH3VSAConfig
 
 # Number of modalities the AdaLN table is indexed by: video (0), text (1), audio (2).
@@ -88,6 +90,8 @@ class MiniMaxH3TransformerBlock(Module):
         agmm_mode: AgmmMode | str | None = None,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        sol_config: MiniMaxH3SolConfig | None = None,
+        sol_prepass: SolPrepass | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
@@ -145,6 +149,8 @@ class MiniMaxH3TransformerBlock(Module):
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
             vsa_config=vsa_config,
+            sol_config=sol_config,
+            sol_prepass=sol_prepass,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,
@@ -177,7 +183,10 @@ class MiniMaxH3TransformerBlock(Module):
                     compute_kernel_config=self.mm_compute_kernel_config,
                     mode=agmm_mode,
                 )
-            if self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
+            if (
+                self.tp_factor > 1
+                and ccl_manager.get_topology(self.tp_mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
+            ):
                 self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
         # ff1 runs its pins' compute config (the same in every length class), ff2 the block's.
         ff1_compute_kernel_config = self.mm_compute_kernel_config
@@ -487,8 +496,9 @@ class MiniMaxH3TransformerBlock(Module):
         # step of the first request -- long after warmup reports the model loaded.
         #
         # The dynamic-length path resolved its one blocking at construction and skips the M-keyed gate.
-        fused = self._mmrs_pin is not None
-        if not fused and self.tp_factor > 1 and self.ccl_manager.topology == ttnn.Topology.Ring:
+        is_ring = self.ccl_manager.get_topology(self.tp_mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
+        fused = is_ring and self._mmrs_pin is not None
+        if not fused and is_ring and self.tp_factor > 1:
             ff2_shape = (normed.shape[2], self.ffn_dim // self.tp_factor, self.hidden_size)
             # The grid is what decides whether a swept blocking or a rule pick can be resolved at all,
             # so it has to reach the gate: without it every tile-aligned M looked servable, and Wormhole

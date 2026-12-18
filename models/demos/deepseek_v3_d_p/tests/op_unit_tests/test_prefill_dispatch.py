@@ -16,14 +16,10 @@ from tracy import signpost
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -431,20 +427,17 @@ def run_dispatch(
 DISPATCH_MODELS = [
     ("dsv3", DeepSeekV3Config, False),
     ("glm_53", GLM53Config, True),
-    ("kimi_k2_7", KimiK27Config, True),
-    ("minimax_m27", MiniMaxM27Config, True),
-    ("dsv4_pro", DeepSeekV4ProConfig, True),
-    ("dsv4_flash", DeepSeekV4FlashConfig, True),
+    ("moe_7168x2048", Moe7168x2048, True),
+    ("moe_3072x1536", Moe3072x1536, True),
+    ("dsv4_pro", ProShape, True),
+    ("dsv4_flash", FlashShape, True),
     ("gptoss_120b", GptOss120BConfig, True),
-    # Mistral-Small-4-119B routes only 128 experts top-4 (vs 256-384 top-8 above), so the // 16 pcc
-    # param lands at 8 experts — the same floor gptoss_120b already exercises.
-    ("mistral4", MistralSmall4Config, True),
 ]
 
 # Models whose dispatch supports the fp8-compression path (fp8 input + per-token scale tail). Their
 # params carry the fp8_disp_compression marker so a workflow -k/-m can select the fp8-scaled dispatch
 # tests without enumerating model names. Must match the fp8-scaled support gate in run_dispatch.
-FP8_DISP_COMPRESSION_MODELS = ("dsv3", "dsv4_pro", "dsv4_flash", "kimi_k2_7")
+FP8_DISP_COMPRESSION_MODELS = ("dsv3", "dsv4_pro", "dsv4_flash", "moe_7168x2048")
 
 
 def dispatch_shape_params():

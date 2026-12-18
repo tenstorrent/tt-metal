@@ -267,7 +267,13 @@ void kernel_main() {
 
 #if !defined(READER_REPACK) or !defined(TILIZE_IN)
 #if (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)) && !defined(TILIZE_IN) && !defined(GN_DISTRIBUTED_AG)
-                if constexpr (!sfpu_two_pass_l1_replay) {
+#if defined(ARCH_BLACKHOLE)
+                constexpr bool batched_read = true;
+#else
+                // Batching the L1-replay read is slower on Wormhole.
+                constexpr bool batched_read = !sfpu_two_pass_l1_replay;
+#endif
+                if constexpr (batched_read) {
                     read_two_pass_stats_block<per_core_N, src0_tile_bytes, welford_fp32_alias>(
                         noc,
                         src_a,
@@ -630,6 +636,19 @@ void kernel_main() {
                     out_block_h_actual = out_block_h_normal;
                 }
 #if !defined(READER_REPACK) or !defined(TILIZE_IN)
+                // Batching the normalize read is slower on Wormhole.
+#if defined(ARCH_BLACKHOLE) && !defined(TILIZE_IN) && !defined(GN_DISTRIBUTED_AG)
+                read_two_pass_stats_block<per_core_N, src0_tile_bytes, welford_fp32_alias>(
+                    noc,
+                    src_a,
+                    dfb_in0,
+                    dfb_in0_welford,
+                    input_ring_end,
+                    start_id + index_b_offset + mt_offset,
+                    num_channels_tiles,
+                    out_block_h_actual);
+                mt_offset += out_block_h_actual * num_channels_tiles;
+#else
                 for (std::uint32_t mt = 0; mt < out_block_h_actual; ++mt) {
                     for (std::uint32_t nt = 0; nt < per_core_N; ++nt) {
                         dfb_in0.reserve_back(1);
@@ -653,6 +672,7 @@ void kernel_main() {
                     }
                     mt_offset += num_channels_tiles;
                 }
+#endif
 #endif
             }
         }

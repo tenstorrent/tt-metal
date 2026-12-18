@@ -250,6 +250,7 @@ def test_eltwise_binary_broadcast_quasar(
         "test_name": "sources/quasar/eltwise_binary_broadcast_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop),
             BROADCAST_TYPE(broadcast_type),
@@ -278,7 +279,6 @@ def test_eltwise_binary_broadcast_quasar(
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             TEST_FACE_DIMS(tile_shape.face_r_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

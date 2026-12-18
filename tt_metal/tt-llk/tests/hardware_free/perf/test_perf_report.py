@@ -110,8 +110,10 @@ def _build(formats_config):
         _timing_result(PerfRunType.MATH_ISOLATE),
     ]
     code_sizes = {PerfRunType.L1_TO_L1: 4096, PerfRunType.MATH_ISOLATE: 2048}
-    templates = [APPROX_MODE(ApproximationMode.No)]
-    runtimes = [TILE_COUNT(tile_cnt=4), LOOP_FACTOR(loop_factor=1)]
+    templates = [LOOP_FACTOR(loop_factor=1), APPROX_MODE(ApproximationMode.No)]
+    runtimes = [
+        TILE_COUNT(tile_cnt=4),
+    ]
     return PerfConfig.build_report_frame(
         results,
         code_sizes,
@@ -335,8 +337,8 @@ def _run_hw_free(monkeypatch, run_types, run_count):
         test_name="perf_hwfree",
         formats=None,  # no format inference; formats path covered by _build tests
         run_types=run_types,
-        templates=[APPROX_MODE(ApproximationMode.No)],
-        runtimes=[TILE_COUNT(tile_cnt=4), LOOP_FACTOR(loop_factor=1)],
+        templates=[APPROX_MODE(ApproximationMode.No), LOOP_FACTOR(loop_factor=1)],
+        runtimes=[TILE_COUNT(tile_cnt=4)],
     )
     # Device seams on the instance: no-ops.
     for seam in (

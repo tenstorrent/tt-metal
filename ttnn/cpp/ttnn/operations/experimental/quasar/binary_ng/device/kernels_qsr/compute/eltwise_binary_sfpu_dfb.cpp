@@ -380,11 +380,15 @@ void kernel_main() {
         dfb_tail_rhs.wait_front(1);
         dfb_tail_out.reserve_back(1);
         tile_regs_acquire();
+        // One Dest loan per copy, as in the main path: on a float32/bfloat16 pair one copy unpacks to Dest and the
+        // other is MATH's datacopy from SrcA, and one loan must not cover both writers.
         copy_init(dfb_tail_lhs_id);
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(dfb_tail_lhs_id, 0, 0);
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         reconfig_data_format_srca(dfb_tail_lhs_id, dfb_tail_rhs_id);
         copy_init(dfb_tail_rhs_id);
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         copy_tile(dfb_tail_rhs_id, 0, 1);
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #if ISCLOSE_OP

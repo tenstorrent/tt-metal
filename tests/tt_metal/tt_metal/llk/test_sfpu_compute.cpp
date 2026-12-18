@@ -5381,9 +5381,6 @@ INSTANTIATE_TEST_SUITE_P(
 // faces 0 and 2 within 2 ulp of std::exp, faces 1 and 3 the input bit for bit. The GDN decode kernel runs the exact
 // exp on a column tile this way.
 TEST_F(LLKMeshDeviceFixture, TensixSfpuExpExactColumnFp32) {
-    if (arch_ != tt::ARCH::WORMHOLE_B0 && arch_ != tt::ARCH::BLACKHOLE) {
-        GTEST_SKIP() << "fp32 unpack-to-DEST SFPU path: Wormhole and Blackhole";
-    }
     CoreRange core_range({0, 0}, {0, 0});
     unit_tests::compute::sfpu::SfpuConfig test_config = {
         .num_tiles = 1,
@@ -5816,9 +5813,6 @@ class SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture
 
 TEST_P(SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture, TensixSfpuCompute) {
     const auto& [num_tiles, sfpu_op, en_32bit_dest] = GetParam();
-    if (sfpu_op == "rand" && !en_32bit_dest && (arch_ == tt::ARCH::WORMHOLE_B0 || arch_ == tt::ARCH::BLACKHOLE)) {
-        GTEST_SKIP() << "The WH/BH rand kernel stores FP32, so it needs a 32-bit Dest (as the rand op sets)";
-    }
     CoreRange core_range({0, 0}, {0, 0});
     unit_tests::compute::sfpu::SfpuConfig test_config = {
         .num_tiles = num_tiles,

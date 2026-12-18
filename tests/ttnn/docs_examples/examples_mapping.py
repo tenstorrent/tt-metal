@@ -17,6 +17,7 @@ from . import test_reduction_examples as reduction
 from . import test_normalization_examples as normalization
 from . import test_embedding_examples as embedding
 from . import test_pooling_examples as pooling
+from . import test_convolution_examples as convolution
 from . import test_ccl_examples as ccl
 
 FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
@@ -379,9 +380,11 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.manual_seed": reduction.test_manual_seed,
     # Data movement
     "ttnn.unsqueeze_to_4D": data_movement.test_unsqueeze_to_4D,
+    "ttnn.view": data_movement.test_view,
     "ttnn.concat": data_movement.test_concat,
     "ttnn.assign": data_movement.test_assign,
     "ttnn.nonzero": data_movement.test_nonzero,
+    "ttnn.roll": data_movement.test_roll,
     "ttnn.pad": data_movement.test_pad,
     "ttnn.bcast": data_movement.test_bcast,
     "ttnn.permute": data_movement.test_permute,
@@ -389,6 +392,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.reshape": data_movement.test_reshape,
     "ttnn.chunk": data_movement.test_chunk,
     "ttnn.scatter": data_movement.test_scatter,
+    "ttnn.tilize_with_zero_padding": data_movement.test_tilize_with_zero_padding,
     "ttnn.scatter_add": data_movement.test_scatter_add,
     "ttnn.copy": data_movement.test_copy,
     "ttnn.repeat": data_movement.test_repeat,
@@ -461,7 +465,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.embedding": embedding.test_embedding,
     # Convolution
     # "ttnn.conv1d": convolution.test_conv1d, # Lack of example
-    # "ttnn.conv2d": convolution.test_conv2d, # Lack of example
+    "ttnn.conv2d": convolution.test_conv2d,
     # "ttnn.experimental.conv3d": convolution.test_conv3d, # Lack of example
     # "ttnn.conv_transpose2d": convolution.test_conv_transpose2d, # Lack of example
     # "ttnn.prepare_conv_weights": convolution.test_prepare_conv_weights, # Lack of example

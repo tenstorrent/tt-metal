@@ -8,6 +8,7 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 
@@ -36,6 +37,32 @@ const KernelSpecName COMPUTE{"compute"};
 }  // namespace wh_sharded_rm
 
 }  // namespace
+
+// The narrow-row pack_untilize packs H % 32 datums per output row straight into the output shard. It reads one
+// face per row, so it is used only for a single tile column at most one face wide, with rows that fill the
+// output shard's row pitch and whole 32-row tile columns. Every other shape that isn't tile-aligned, and every
+// block taller than 8 tiles, packs full tile rows into a staging buffer, and the writer copies the H datums of
+// each row into the shard at its row pitch. Quasar has no narrow-row pack, so it always stages and the writer
+// drops each row's padding.
+// Blocks taller than this many tiles always pack through the staging buffer.
+constexpr uint32_t MAX_UNSTAGED_HT = 8;
+
+TransposeWHShardedRMProgramFactory::OutputPath TransposeWHShardedRMProgramFactory::select_output_path(
+    const Tensor& input_tensor, uint32_t output_element_size) {
+    const uint32_t W = input_tensor.logical_shape()[3], H = input_tensor.logical_shape()[2];
+    const uint32_t ht = (H + TILE_HEIGHT - 1) / TILE_HEIGHT;
+    const bool is_quasar = input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    const uint32_t output_row_bytes = H * output_element_size;
+    // This also runs before the output exists (transpose's L1 preflight), so it takes the output's L1 page
+    // alignment from the allocator: the alignment Buffer::aligned_page_size rounds an L1 page to.
+    const uint32_t l1_page_alignment = input_tensor.device()->allocator()->get_alignment(BufferType::L1);
+    const uint32_t h_remainder = H % TILE_HEIGHT;
+    const bool use_narrow_row = !is_quasar && h_remainder != 0 && ht == 1 && h_remainder <= FACE_WIDTH &&
+                                output_row_bytes == tt::align(output_row_bytes, l1_page_alignment) &&
+                                W % TILE_WIDTH == 0;
+    const bool use_out_staging = is_quasar || ht > MAX_UNSTAGED_HT || W % TILE_WIDTH != 0 || (h_remainder != 0 && !use_narrow_row);
+    return {.use_narrow_row = use_narrow_row, .use_out_staging = use_out_staging};
+}
 
 ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::create_program_artifacts(
     const TransposeParams& /*operation_attributes*/, const TransposeInputs& tensor_args, Tensor& output_tensor) {
@@ -113,12 +140,18 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     log_debug(tt::LogOp, "all_cores: {}", all_cores);
     log_debug(tt::LogOp, "num_cores: {}", num_cores);
 
-    // Temporary fix until pack_untilize is fully fixed: for taller blocks the packer untilizes into
-    // a staging buffer and the writer copies each column into the output shard, instead of the
-    // packer writing the shard directly. The compute and writer kernels select that path on the
-    // OUT_STAGING define, which is emitted exactly when the staging buffer is bound.
-    // Quasar has no narrow-row pack, so it always stages and the writer drops each row's padding.
-    const bool use_out_staging = ht > 8 || input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    // See select_output_path. The compute and writer kernels select the staging path on the OUT_STAGING define,
+    // which is emitted exactly when the staging buffer is bound.
+    const OutputPath output_path = select_output_path(input_tensor, output_tensor.element_size());
+    const bool use_narrow_row = output_path.use_narrow_row;
+    const bool use_out_staging = output_path.use_out_staging;
+    const uint32_t output_row_bytes = H * output_tensor.element_size();
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
+    TT_FATAL(
+        !use_narrow_row || output_row_pitch == output_row_bytes,
+        "transpose_wh sharded RM: narrow-row pack needs output rows of {} B to be dense, but the output pitch is {} B",
+        output_row_bytes,
+        output_row_pitch);
 
     ProgramSpec spec{.name = "transpose_wh_sharded_rm"};
 
@@ -166,9 +199,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
         .data_format_metadata = src0_dfb_data_format,
     });
 
-    // Output staging buffer (ht > 8, or always on Quasar): compute packs each transposed column here and the
-    // writer copies it into the output shard. The legacy factory also allocated an "untilize"
-    // intermediate (c_26) on this path that no kernel referenced; it is not re-created here.
+    // Output staging buffer (only on the staging path, which Quasar always takes): compute packs each
+    // transposed column here and the writer copies it into the output shard.
     if (use_out_staging) {
         uint32_t num_out_tiles = ht * 2;  // double buffer
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
@@ -239,7 +271,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
              {"Wt", wt},
              {"W_per_tile", W > TILE_WIDTH ? TILE_WIDTH : W % TILE_WIDTH},
              {"W_per_tile_last", W % TILE_WIDTH == 0 ? TILE_WIDTH : W % TILE_WIDTH},
-             {"H_size_bytes", H * output_tensor.element_size()},
+             {"H_size_bytes", output_row_bytes},
+             {"output_row_pitch_bytes", output_row_pitch},
              {"l1_read_offset_bytes", ht * output_tensor.element_size() * TILE_HEIGHT}},
         .hw_config = create_writer_datamovement_config(),
     });
@@ -309,6 +342,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
              {"HtWt", ht * wt},
              {"num_hw_blocks_per_core", num_hw_blocks_per_core},
              {"last_output_row_num_datums", H % TILE_HEIGHT == 0 ? TILE_HEIGHT : H % TILE_HEIGHT},
+             {"use_narrow_row", static_cast<uint32_t>(use_narrow_row)},
              {"pack_num_pages", pack_num_pages},
              {"pack_num_pages_last_col", pack_num_pages_last_col},
              {"pack_num_pages_last_row", pack_num_pages_last_row},

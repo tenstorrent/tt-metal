@@ -54,10 +54,10 @@ bool is_functionally_same_memory_config(
         return false;
     }
     // A genuinely ND layout is only described by its nd_shard_spec, which operator== already
-    // compared, so there is nothing left to relax. Not relaxed either: an ND-sharded *request*
-    // against a tensor whose ND spec normalized to 2D, which differs by memory_layout() above and
-    // so still reshards even though the distribution matches. Normalizing that equivalence is a
-    // wider change than a no-op gate warrants.
+    // compared, so there is nothing left to relax. operator== (top of this function) already accepts an
+    // ND-sharded request against an ND-created tensor whose layout normalized to 2D. Not relaxed: such a request
+    // against a tensor created from a 2D spec, which differs by memory_layout() above and so still
+    // reshards even though the distribution matches.
     if (is_nd_sharded_memory_config(config_a) || is_nd_sharded_memory_config(config_b)) {
         return false;
     }
@@ -769,6 +769,10 @@ uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
         case DataType::INVALID: break;
     }
     TT_THROW("Cannot pack a scalar value for dtype {}", dtype);
+}
+
+float numeric_pad_value_to_op_pad_value(DataType dtype, float value) {
+    return dtype == DataType::INT32 ? std::bit_cast<float>(pack_scalar_into_uint32(DataType::INT32, value)) : value;
 }
 
 ttnn::Shape compute_padded_shape(

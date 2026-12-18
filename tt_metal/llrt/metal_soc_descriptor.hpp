@@ -30,9 +30,20 @@ class RunTimeOptions;
 std::string get_soc_description_file(
     const tt::ARCH& arch, tt::TargetDevice target_device, const tt::llrt::RunTimeOptions& rtoptions);
 
+namespace YAML {
+class Node;
+}
+
 // CMFW's GDDR_MRISC_NOC2AXI_PORT telemetry word for `tt_device`, or nullopt when the entry is absent
 // (CMFW older than 19.12) or there is no device to ask.
 std::optional<uint32_t> read_mrisc_noc2axi_ports(tt::umd::TTDevice* tt_device);
+
+// The noc2axi port MRISC runs on for GDDR `channel`, decoded from a GDDR_MRISC_NOC2AXI_PORT word.
+uint32_t mrisc_port_for_channel(uint32_t mrisc_noc2axi_ports, size_t channel);
+
+// The GDDR controller MPFE port (1..3, for the P1..P3 registers) that Blackhole DRAM subchannel `subchannel` of
+// `physical_channel` (device-descriptor numbering, as in dram_view_channels) enters through.
+uint32_t blackhole_gddr_mpfe_port(size_t physical_channel, size_t subchannel);
 
 //! SocDescriptor contains information regarding the SOC configuration targeted.
 /*!
@@ -57,8 +68,10 @@ public:
 
     std::map<tt::tt_metal::CoreCoord, int> logical_eth_core_to_chan_map;
 
-    // On Blackhole, `mrisc_noc2axi_ports` selects the DRAM endpoint assignment; nullopt keeps the
-    // pre-relocation one.
+    // On Blackhole, `mrisc_noc2axi_ports` selects the DRAM endpoint table whose NOC0 endpoints sit on
+    // the ports MRISC runs on (see blackhole_140_arch.yaml); nullopt keeps the pre-relocation one. On a
+    // DRAM-harvested chip whose firmware places MRISC by translated position, views are numbered by
+    // translated position, so view k has the same endpoints whichever channel is harvested.
     metal_SocDescriptor(
         const SocDescriptor& other,
         const tt::BoardType& board_type,
@@ -100,6 +113,8 @@ public:
     tt::tt_metal::CoreCoord get_logical_ethernet_core_from_physical(const tt::tt_metal::CoreCoord& physical_coord) const;
     tt::tt_metal::CoreCoord get_physical_tensix_core_from_logical(const tt::tt_metal::CoreCoord& logical_coord) const;
     tt::tt_metal::CoreCoord get_physical_dram_core_from_logical(const tt::tt_metal::CoreCoord& logical_coord) const;
+    // Blackhole only: the GDDR MPFE port (1..3) of a Metal logical DRAM core ({dram_view, endpoint index}).
+    uint32_t get_gddr_mpfe_port(const tt::tt_metal::CoreCoord& dram_logical_core) const;
     // Map a DRAM view + hardware subchannel to the logical CoreCoord used by CreateKernel(DramConfig).
     // logical.y indexes dram_bank_endpoint_coords (ordered by endpoint role), not the raw subchannel id.
     tt::tt_metal::CoreCoord get_logical_dram_core_for_subchannel(int dram_view, int subchannel) const;
@@ -136,6 +151,11 @@ private:
 
     void load_dram_metadata_from_device_descriptor(
         const std::optional<uint32_t>& mrisc_noc2axi_ports, std::optional<uint64_t> dram_view_size_limit);
+    // Appends a DRAM view on `channel` (device-descriptor numbering, with harvested-channel gaps) whose
+    // address offset and endpoints come from `dram_view`, an entry of dram_views or harvested_dram_views,
+    // with the endpoints read from the given keys.
+    void add_dram_view(
+        size_t channel, const YAML::Node& dram_view, const char* eth_endpoint_key, const char* worker_endpoint_key);
     void generate_logical_eth_coords_mapping();
     void generate_physical_routing_to_profiler_flat_id();
 
