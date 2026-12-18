@@ -217,6 +217,11 @@ class Qwen4Prefill:
                     return b
         return ceil_to(L, 512)
 
+    def moek_rows(self, Tp):
+        """Upper bound of the expert-grouped row count (each active expert's rows padded to a tile) for Tp rows."""
+        c = self.cfg
+        return ceil_to(Tp * c.topk + min(c.n_experts, Tp * c.topk) * 31, 32)
+
     @staticmethod
     def nblk_bucket(n):
         """MoE expert-block count rounded up on a ladder (<= 12.5% pad, 8 steps per octave)."""
@@ -1012,8 +1017,8 @@ class Qwen4Prefill:
         c = self.cfg
         K = c.topk
         gidx, pos_of, items, R = route_layout(ids, c.n_experts)
-        if self.bucketing():  # row count on a ladder (pad rows read token 0, never consumed)
-            Rb = self.nblk_bucket(R // 32) * 32
+        if self.bucketing():  # the largest row count this Tp can route to: pad rows are never computed nor read
+            Rb = self.moek_rows(Tp)
             gidx = np.concatenate([gidx, np.zeros(Rb - R, dtype=gidx.dtype)])
             R = Rb
         return self._moe_kernel_run(m, xm, gidx, pos_of, items, R, wts, T, Tp, sh)
@@ -1133,13 +1138,9 @@ class Qwen4Prefill:
         pos_of = np.zeros(Tp * K, dtype=np.int64)
         wts = np.zeros((Tp, K), dtype=np.float32)
         if self.moek is not None:
-            nmin = max(K, -(-(lo + 1) * K // 32))
-            nmax = Tp * K // 32 + min(E, Tp * K)
-            vals = sorted({self.nblk_bucket(n) for n in range(nmin, nmax + 1)})
-            for v in vals:
-                R = v * 32
-                self._moe_kernel_run(m, xm, np.zeros(R, dtype=np.int64), pos_of, [(0, 0, 1)], R, wts, Tp, Tp, sh)
-            return len(vals)
+            R = self.moek_rows(Tp)
+            self._moe_kernel_run(m, xm, np.zeros(R, dtype=np.int64), pos_of, [(0, 0, 1)], R, wts, Tp, Tp, sh)
+            return 1
         Mb = self.moe_block_rows(Tp)
         nmin = max(K, -(-(lo + 1) * K // Mb))
         nmax = Tp * K // Mb + min(E, Tp * K)
