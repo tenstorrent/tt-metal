@@ -39,6 +39,7 @@ from tests.ttnn.unit_tests.operations.transformers.test_prefetcher_BH_tensor_lar
 )
 
 import ttnn._experimental.automatmul as amm
+from ttnn._experimental.automatmul import _debug as amm_debug
 
 pytestmark = pytest.mark.skipif(not is_blackhole(), reason="automatmul targets Blackhole")
 
@@ -73,7 +74,15 @@ def _prefetch_and_linear(use_amm, setup, pipes, pc, **kw):
     bc = ttnn.experimental.tensor_prefetcher_block_count_for_matmul_1d(pc, w, prefetcher_pipes=pipes)
     req = (w, bc, list(range(bc))) if pc.stream_in1 else (w, bc)
     ttnn.experimental.queue_tensor_prefetcher_request(a.device(), [req], prefetcher_pipes=pipes, capture_into_trace=True)
-    return _consume(use_amm, a, w, pipes, pc, **kw)
+    try:
+        return _consume(use_amm, a, w, pipes, pc, **kw)
+    except Exception:
+        # GCB4 (Galaxy 292361): a consumer that raises on the host after the request was queued leaves that layer in
+        # the pipes; the tensor prefetcher's DRAM senders then wait for its credits forever and stop_tensor_prefetcher
+        # (the session's teardown) never returns. Drain the layer with the other consumer, then re-raise.
+        _consume(not use_amm, a, w, pipes, pc, **kw)
+        ttnn.synchronize_device(a.device())
+        raise
 
 
 # ---------------------------------------------------------------- worker-sender pipes (ttnn.dram_prefetcher)
@@ -294,10 +303,164 @@ def test_pipe_tp_mcast_interleaved(device, io, bias):
 def test_pipe_tp_mix(device):
     """automatmul's and tt-metal's consumers alternate on one set of DRAM-sender pipes (stream and K order)"""
     require_tensor_prefetcher(device)
+    # out_subblock_w 3: tt-metal's consumer runs here too, and its fp32 Dst holds 4 tiles (Galaxy 292361: 6 x 1 refused)
     setup = _streaming_gather_in0_setup(device, "mix", 2, 6, 4, ttnn.bfloat8_b,
-                                        ttnn.ShardDistributionStrategy.CONTIGUOUS_1D)
+                                        ttnn.ShardDistributionStrategy.CONTIGUOUS_1D, out_subblock_w=3)
     _space, pipes = make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], setup["entry_size"] * 5 // 2)
     _tp_runs(device, setup, pipes, setup["program_config"], [True, False, True, False, False, True], 0.99, "tp mix")
+
+
+# ---------------------------------------------------------------- GCB4: native epilogue / untilize_out / streamed in0
+
+_PCF = ("compute_with_storage_grid_size", "in0_block_w", "out_subblock_h", "out_subblock_w", "out_block_h",
+        "out_block_w", "per_core_M", "per_core_N", "fuse_batch", "fused_activation", "mcast_in0", "gather_in0",
+        "hop_cores", "num_global_cb_receivers", "untilize_out", "stream_in1")
+_TORCH_ACT = {"abs": torch.abs, "sin": torch.sin, "square": torch.square, "mish": torch.nn.functional.mish,
+              "silu": torch.nn.functional.silu}
+
+
+def _pc_with(pc, **over):
+    kw = {f: getattr(pc, f) for f in _PCF if hasattr(pc, f)}
+    kw.update(over)
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(**kw)
+
+
+def _native_runs(device, setup, pipes, pc, label, act=None, bias=None, hooks=None, thr=0.999, a=None, expected=None):
+    """amm.linear twice (the second a program-cache hit) with every conversion inside the program: last_info's io
+    stays empty, the output layout is the config's"""
+    if expected is None:
+        expected = setup["pt_act"].float() @ setup["pt_weight"].float()
+    if bias is not None:
+        expected = expected + ttnn.to_torch(bias).float().reshape(-1)[: expected.shape[-1]]
+    if act is not None:
+        expected = _TORCH_ACT[act](expected)
+    w = setup["tt_weight"]
+    mm = pc.untilize_out  # ttnn.linear ignores untilize_out (tt-metal's linear passes false): the matmul takes it
+    with tensor_prefetcher_session(device), amm_debug.force(**(hooks or {})):
+        for run in range(2):
+            bc = ttnn.experimental.tensor_prefetcher_block_count_for_matmul_1d(pc, w, prefetcher_pipes=pipes)
+            req = (w, bc, list(range(bc))) if pc.stream_in1 else (w, bc)
+            ttnn.experimental.queue_tensor_prefetcher_request(device, [req], prefetcher_pipes=pipes,
+                                                              capture_into_trace=True)
+            kw = dict(program_config=pc, prefetcher_pipes=pipes, memory_config=setup["output_mem_config"],
+                      compute_kernel_config=_ckc(device), dtype=ttnn.bfloat16, activation=act)
+            if a is not None:
+                kw["transpose_a"] = True
+            try:
+                if mm:
+                    y = amm.matmul(setup["tt_act"] if a is None else a, w, **kw)
+                else:
+                    y = amm.linear(setup["tt_act"] if a is None else a, w, bias=bias, **kw)
+            except Exception:
+                ttnn.linear(setup["tt_act"], w, program_config=setup["program_config"], prefetcher_pipes=pipes,
+                            memory_config=setup["output_mem_config"], compute_kernel_config=_ckc(device),
+                            dtype=ttnn.bfloat16)  # drain the queued layer (a refusal after the queue)
+                ttnn.synchronize_device(device)
+                raise
+            assert y.layout == (ttnn.ROW_MAJOR_LAYOUT if mm else ttnn.TILE_LAYOUT), f"{label}: {y.layout}"
+            _check(f"{label} run={run} amm", expected, y, thr)
+            assert not (amm.last_info(setup["tt_weight"]) or {}).get("io"), f"{label}: a conversion ran outside"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["abs", "untilize", "untilize_mish", "dram_untilize_abs", "dram_bias_abs", "l1_untilize", "stream_dram",
+     "stream_shards", "stream_dram_untilize_square", "dram_transpose_a", "dram_transpose_a_untilize_abs",
+     "stream_dram_transpose_a"],
+)
+def test_pipe_tp_mcast_native(device, case):
+    """mcast_in0 over DRAM-sender pipes: an activation tt-metal does not fuse (fused here by its SFPU op), untilize_out
+    (row-major output written by the program), the streamed activation (PIPE_STREAM: the large-M path at a small M)"""
+    require_tensor_prefetcher(device)
+    setup = _mcast_in0_pipe_setup(device, "recv_contig_contiguous", per_core_N=2, dtype=ttnn.bfloat16)
+    io = "dram" if "dram" in case else ("l1" if case.startswith("l1") else None)
+    if io is not None:
+        mc = ttnn.DRAM_MEMORY_CONFIG if io == "dram" else ttnn.L1_MEMORY_CONFIG
+        setup["tt_act"] = ttnn.from_torch(setup["pt_act"], device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                          memory_config=mc)
+        setup["output_mem_config"] = mc
+    _space, pipes = make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], setup["entry_size"] * 3,
+                                                 single_sender=setup["single_sender"])
+    act = next((a for a in _TORCH_ACT if a in case), None)
+    bias = None
+    if "bias" in case:
+        n = setup["pt_weight"].shape[-1]
+        bias = ttnn.from_torch(torch.randn(1, n), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    pc = _pc_with(setup["program_config"], untilize_out="untilize" in case)
+    a = None
+    if "transpose_a" in case:  # the activation as [K, M] (interleaved), read in place
+        a = ttnn.from_torch(setup["pt_act"].transpose(-1, -2).contiguous(), device=device, dtype=ttnn.bfloat16,
+                            layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    _native_runs(device, setup, pipes, pc, f"tp mcast native {case}", act=act, bias=bias,
+                 hooks={"PIPE_STREAM": "1"} if "stream" in case else None, a=a)
+
+
+def _pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()))
+
+
+@pytest.mark.parametrize("mag", ["unit", "dot"])
+def test_pipe_sin_vs_tt(device, mag):
+    """GCB5: sin fused by automatmul's SFPU epilogue vs tt-metal's way (tt-metal refuses a fused activation over pipes:
+    ttnn.linear over the same pipes, then ttnn.sin as its own op on that output), both against fp32 torch sin of the
+    same product. "unit": the activation scaled by 1 / sqrt(K) (|x| ~ 1, where tt-metal's sin is accurate): automatmul
+    must be accurate there too; "dot": the raw K-sized dot product (|x| ~ 30-100, ill-conditioned for a bf16 output):
+    parity with tt-metal (automatmul not worse than tt-metal's PCC)."""
+    require_tensor_prefetcher(device)
+    setup = _mcast_in0_pipe_setup(device, "recv_contig_contiguous", per_core_N=2, dtype=ttnn.bfloat16)
+    pt_act = setup["pt_act"].float()
+    if mag == "unit":
+        pt_act = pt_act / pt_act.shape[-1] ** 0.5
+    a = ttnn.from_torch(pt_act, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                        memory_config=setup["tt_act"].memory_config())
+    x = ttnn.to_torch(a).float() @ setup["pt_weight"].float()  # the product of the bf16 inputs, fp32
+    ref = torch.sin(x)
+    _space, pipes = make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], setup["entry_size"] * 3,
+                                                 single_sender=setup["single_sender"])
+    pc, w = setup["program_config"], setup["tt_weight"]
+    kw = dict(program_config=pc, prefetcher_pipes=pipes, memory_config=setup["output_mem_config"],
+              compute_kernel_config=_ckc(device), dtype=ttnn.bfloat16)
+    got = {}
+    with tensor_prefetcher_session(device):
+        for who in ("tt", "amm"):
+            bc = ttnn.experimental.tensor_prefetcher_block_count_for_matmul_1d(pc, w, prefetcher_pipes=pipes)
+            ttnn.experimental.queue_tensor_prefetcher_request(device, [(w, bc)], prefetcher_pipes=pipes,
+                                                              capture_into_trace=True)
+            if who == "tt":
+                y = ttnn.linear(a, w, **kw)
+                y = ttnn.sin(ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG))
+            else:
+                try:
+                    y = amm.linear(a, w, activation="sin", **kw)
+                except Exception:
+                    ttnn.linear(a, w, **kw)  # drain the queued layer (a refusal after the queue), then re-raise
+                    ttnn.synchronize_device(device)
+                    raise
+            got[who] = ttnn.to_torch(y).float()[..., : ref.shape[-1]].reshape(ref.shape)
+    p_tt, p_amm = _pcc(ref, got["tt"]), _pcc(ref, got["amm"])
+    e_tt, e_amm = (got["tt"] - ref).abs().max().item(), (got["amm"] - ref).abs().max().item()
+    logger.info(f"[sin {mag}] |x| max {x.abs().max():.1f}: pcc tt {p_tt:.6f} amm {p_amm:.6f}; max err tt {e_tt:.4f} amm {e_amm:.4f}")
+    print(f"SIN {mag} xmax {x.abs().max():.2f} pcc_tt {p_tt:.6f} pcc_amm {p_amm:.6f} err_tt {e_tt:.5f} err_amm {e_amm:.5f}")
+    assert p_amm >= p_tt - 1e-4, f"sin {mag}: automatmul PCC {p_amm} below tt-metal's {p_tt} (a numerics gap)"
+    if mag == "unit":
+        assert p_amm >= 0.9999, f"sin unit: PCC {p_amm}"
+
+
+@pytest.mark.parametrize("case", ["mish", "untilize", "untilize_spill_square"])
+def test_pipe_tp_gather_native(device, case):
+    """ring-order gather_in0: an activation fused by its SFPU op, untilize_out (the ring's row-major output shards),
+    a spilled block (12-tile columns) untilized"""
+    require_tensor_prefetcher(device)
+    npr = 12 if "spill" in case else 6
+    setup = _streaming_gather_in0_setup(device, f"nat_{case}", 2, npr, 4, ttnn.bfloat8_b,
+                                        ttnn.ShardDistributionStrategy.CONTIGUOUS_1D, out_subblock_w=2)
+    _space, pipes = make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], setup["entry_size"] * 5 // 2)
+    act = next((a for a in _TORCH_ACT if a in case), None)
+    pc = _pc_with(setup["program_config"], untilize_out="untilize" in case)
+    _native_runs(device, setup, pipes, pc, f"tp gather native {case}", act=act, thr=0.99)
 
 
 # ---------------------------------------------------------------- refusals

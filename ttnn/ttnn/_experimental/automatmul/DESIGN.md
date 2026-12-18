@@ -13945,6 +13945,38 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   width-sharded activation: refused by tt-metal (a Metal 2.0 DFB needs an L1 tensor): beyond tt; height / block-sharded
   and large M: the first probe's configs broke tt-metal's out_block_h = per_core_M rule, round 2 re-runs them.
 
+**Window: the stream's credit loop (GCB5, 2026-12-18).**
+- **Attribution of the over-tt cells** (QB2 292977 zones, 20 traced calls, scratchpad/gcb5 zrun.py / zblk.py: per call,
+  per core and RISC, the median over calls). wk_mcast_r2 (8 worker senders, 2 receivers each, ring of 2.5 entries):
+  automatmul's workers end in pairs, the two receivers of one sender together (19.1-20.6 k cycles for banks 0 and 7,
+  24.7-28.0 k for banks 1, 5, 6, 29.2-31.5 k for banks 2-4), and each pair's blocks land a steady period apart (bank 0:
+  ~1.0 k cycles per block; bank 3: ~2.0 k until the fast pairs end, then 1.1-1.4 k). tt-metal's 16 workers land every
+  block ~1.75 k apart and all end at 28.5-29.4 k: its in0 multicast moves the workers in lockstep, and its pace (not the
+  producer's) sets the layer. Ours has no lockstep (each worker holds the whole activation), so each sender runs at its
+  own credit loop's pace; the middle banks' writes share the row-4 eastward links (the senders sit in one row and wrap
+  around to the receivers' columns), so they run slower, and a layer ends with its slowest sender (tt-metal's sender
+  drains its ring with a barrier at each layer's end). The "pipe_in1 runs 7-10 k cycles after compute" of the GCB4
+  note was the three TRISCs' zones read as one median; per RISC the unpacker (which waits for the blocks) ends with
+  pipe_in1 (the packer's kernel zone reads ~3 k cycles there, a profiler artifact not examined). ring32_stream (DRAM senders, 4 receivers each, ring of 3 entries):
+  both consumers end within 1 % (47-52 k cycles), stream-bound by the same producer.
+- **The credit loop (mechanism).** A sender refills a ring slot only after its receiver acked it. Per block: the ack
+  atomic completes at the sender (C_CRED_RET1 320, a lone credit's issue to completion), the sender's poll sees it
+  (C_CRED_SEEN 47), it writes the block to its rpb receivers through its NIU (rpb x entry / LINK_B + a header flit per
+  packet), the credit atomic completes at the receiver (C_CRED_RET1) and the receiver's poll sees it (C_CRED_SEEN):
+  turn = 2 (C_CRED_RET1 + C_CRED_SEEN) + the writes = 992 cycles for wk_mcast_r2 (rpb 2, 8 KB entries), the measured
+  ~1.0 k of the uncontended pairs. tt-metal's consumer window (and GCB4's) acks block b only once b + 1 has landed
+  (WIN 2: the reader never blocks compute), so on a ring of E whole entries block b + E lands one turn after b + 1:
+  a period of turn / (E - 1), the whole turn on a 2-entry ring.
+- **Decision: the window by price.** pipe_in1's WIN is 1 or 2 (plan_pipe): WIN 1 acks block b as soon as compute drained
+  it, so block b + E lands one turn after that: (turn + c_block + h) / E, at the cost of compute waiting for each
+  hand-off (pipe_in1 publishes b + 1 only after acking b): c_block + h, h = C_ATOM_ISS + 2 C_CRED_SEEN. Both periods are
+  bounded below by the sender's own writes and its bank's channel (rpb x entry at CH_GBPS). The smaller wins; a tie
+  keeps tt-metal's WIN 2. wk_mcast_r2: 992 -> 636 cycles per block (WIN 1); ring32_stream (E 3): turn / 2 ->
+  (turn + c + h) / 3; whole-layer rings (E >= NB) keep WIN 2. info: win, rpb, turn_cyc, period_cyc.
+- **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
+  NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
+  writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.
+
 **Validation** (GCB4, 2026-12-18; open items at the end).
 - Offline (head 5b552453350 vs ed8c0d36464): 0 / 332, 0 / 498 pick moves, deterministic, planning max 74 ms warm, 551
   accuracy stamped -0.009 / 0.064 (unchanged), krn audit 0 / 830 exposed fabric off and FABRIC_BIT=1, krn diff 0. Mock
