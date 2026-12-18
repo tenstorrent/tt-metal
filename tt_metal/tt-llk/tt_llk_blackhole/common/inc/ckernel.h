@@ -676,8 +676,16 @@ enum ExecBool : bool
     Exec
 };
 
-// Called by load_replay_buf after it writes the replay buffer; empty in production kernels.
+// Set while the replay buffer holds _llk_pack_block_fast_init_'s tile; it assumes no compiler-made record runs
+// on this thread in between.
+// The flag exists only in the tt-llk test build (LLK_PACK_REPLAY_TRACK, set by the test harness), which reads it in
+// pack_harness_blocks.h; production kernels keep an empty hook.
+#if defined(LLK_PACK_REPLAY_TRACK) && (defined(TRISC_PACK) || defined(LLK_TRISC_PACK))
+[[maybe_unused]] static bool pack_fast_replay_valid = false;
+#define LLK_PACK_REPLAY_WRITTEN() (ckernel::pack_fast_replay_valid = false)
+#else
 #define LLK_PACK_REPLAY_WRITTEN() ((void)0)
+#endif
 
 template <ExecBool Exec = NoExec, typename Callable, typename... Args>
 [[gnu::always_inline, gnu::flatten]] inline void load_replay_buf(std::uint32_t start, std::uint32_t len, Callable &&callable, Args &&...args)

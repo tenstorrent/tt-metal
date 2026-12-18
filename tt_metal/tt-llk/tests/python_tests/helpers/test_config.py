@@ -1272,6 +1272,7 @@ class TestConfig:
         include_dirs: list = None,
         src_include_dirs: list = None,
         helpers_trees: list = None,
+        kernel_flags: list = None,
     ):
         self.coverage_build = (
             CoverageBuild.Yes if TestConfig.WITH_COVERAGE else CoverageBuild.No
@@ -1293,6 +1294,8 @@ class TestConfig:
         # compiled. Regression coverage: tests/hardware_free/harness/test_config.py.)
         templates = list(templates or [])
         runtimes = list(runtimes or [])
+        # Extra compiler flags of this variant's kernel parts, e.g. production's LTO for a test that times compute API code.
+        self.kernel_flags = list(kernel_flags or [])
 
         if TestConfig.SPEED_OF_LIGHT:
             templates = templates + runtimes
@@ -1691,7 +1694,14 @@ class TestConfig:
             if TestConfig.ENABLE_PERF_COUNTERS
             else []
         )
-        parts = temp_str + ["<<search-dirs>>"] + search_dirs + build_modes
+        parts = (
+            temp_str
+            + ["<<search-dirs>>"]
+            + search_dirs
+            + build_modes
+            + ["<<kernel-flags>>"]
+            + self.kernel_flags
+        )
         self.unshifted_variant_id = sha256(str(" | ".join(parts)).encode()).hexdigest()
         self.variant_id = (
             sha256(
@@ -1754,6 +1764,9 @@ class TestConfig:
             if TestConfig.CHIP_ARCH == ChipArchitecture.QUASAR
             else "-DLLK_BOOT_MODE_BRISC "
         )
+        # The Blackhole tests track the contents of the replay buffer (ckernel.h LLK_PACK_REPLAY_WRITTEN, read by pack_harness_blocks.h).
+        if TestConfig.CHIP_ARCH == ChipArchitecture.BLACKHOLE:
+            OPTIONS_COMPILE += "-DLLK_PACK_REPLAY_TRACK "
         # ttsim doesn't model every register the harness uses (tests/TTSIM.md); the RTL emulator does.
         if TestConfig.runs_on_ttsim():
             OPTIONS_COMPILE += "-DTT_METAL_TTSIM "
@@ -2577,6 +2590,7 @@ class TestConfig:
                     [f"-I{VARIANT_DIR}"],
                     local_options_compile,
                     optional_kernel_flags,
+                    self.kernel_flags,
                     f"-DLLK_TRISC_{trisc_define}",
                     device_print_flags,
                     # A rejected PCH is a warning, not an error: the header is then parsed as text.

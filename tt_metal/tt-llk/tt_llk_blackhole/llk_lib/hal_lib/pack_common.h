@@ -78,7 +78,7 @@ inline void packer_addr_counter_init()
     adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0, .w = 0}, .channel1 = {.y = 0, .z = 0, .w = 0}}.for_clients<adc::Client::Packers>()>();
 }
 
-template <PackMode pack_mode = PackMode::Default>
+template <PackMode pack_mode = PackMode::Default, bool reconfigured = false, bool store_state = true, bool zero_ch1 = false, bool ch1_u2d = true>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
@@ -87,6 +87,11 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
     // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
     const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
+    // Channel 1 is zeroed below: its cached W stride goes with it.
+    if constexpr (store_state)
+    {
+        llk_pack_state_store<true>(reconfigured ? LLK_PACK_RECONFIG_STATE() : 0);
+    }
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
 
@@ -116,6 +121,7 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
 template <std::uint32_t pack_l1_acc>
 inline void reconfigure_packer_l1_acc()
 {
+    pack_l1_acc_on = pack_l1_acc != 0;
     constexpr auto R1 = cfg::Thcon[cfg::Reg1];
 
     // Stall to avoid clobbering current packer configuration, then enable/disable L1 accumulation
@@ -128,8 +134,17 @@ inline void reconfigure_packer_l1_acc()
 }
 
 // reconfigure_packer_l1_acc with a runtime value (_llk_pack_reconfig_l1_acc_).
+template <bool size = false>
 inline void reconfigure_packer_l1_acc(const std::uint32_t pack_l1_acc)
 {
+    if constexpr (!size)
+    {
+        if (pack_l1_acc != 0)
+        {
+            pack_l1_acc_seen = true;
+        }
+        pack_l1_acc_on = pack_l1_acc != 0;
+    }
     constexpr auto R1 = cfg::Thcon[cfg::Reg1];
 
     // Stall to avoid clobbering current packer configuration, then enable/disable L1 accumulation
@@ -237,7 +252,8 @@ inline void set_packer_config(
         hal::gpr<p_gpr_pack::EXP0_SEC_SIZE_BFP>(), (partial_face ? 1 : num_faces) << THCON_SEC0_REG8_Exp_section_size_SHAMT);
 }
 
-template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+// size: LLK_SIZE_MODE.
+template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool size = false>
 inline void configure_pack(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -265,7 +281,7 @@ inline void configure_pack(
 
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
 
-    set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
+    set_packer_strides<pack_mode, false, true, !size>(pack_src_format, tile_c_dim);
 
     // NOTE: the packer X (datum) counter (SETADCXX PAC) is intentionally NOT programmed here. It is
     // owned by _llk_pack_init_, which runs after hw-configure and sets its own value per the
@@ -339,8 +355,8 @@ inline __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint
     return cfg::read<cfg::Access::MMIO, cfg::PackCounters::pack_reads_per_xy_plane, cfg::Sec::S0>() == expected;
 }
 
-template <bool is_fp32_dest_acc_en>
-__attribute__((noinline)) inline void reconfig_packer_data_format(
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
+__attribute__((always_inline)) inline void reconfig_packer_data_format_impl(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size,
@@ -349,6 +365,8 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     const bool partial_face)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_faces4 = num_faces == 4);
+    LLK_ASSERT_BLOCK(llk_assert_pack_block_no_bfp = !IS_BFP_FORMAT(pack_dst_format));
     constexpr auto R1 = cfg::Thcon[cfg::Reg1];
 
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
@@ -416,12 +434,74 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
         is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
 
     // Set packer strides
-    set_packer_strides<PackMode::Default>(pack_output_src_format, tile_c_dim);
+    if constexpr (size)
+    {
+        set_packer_strides<PackMode::Default, false, true, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
+    }
+    else
+    {
+        set_packer_strides<PackMode::Default, true, false, false, is_fp32_dest_acc_en>(pack_output_src_format, tile_c_dim);
+    }
 
     // Program the packer X (datum) counter. _llk_pack_init_ owns this counter ("inits own SETADCXX"),
     // but reconfig also programs it here: a reconfig is not always followed by an init, and on Blackhole
     // the value is a mode-independent constant (single row, FACE_C_DIM - 1), so it is safe to set here.
     adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<adc::Client::Packers>()>();
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
+__attribute__((noinline)) inline void reconfig_packer_data_format(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
+{
+    reconfig_packer_data_format_impl<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+}
+
+// A copy IPA-CP cannot specialize: in an fp32 accumulator kernel a constant-format clone keeps a page size live across
+// the per-tile loop.
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool size = false>
+__attribute__((noinline, noclone)) inline void reconfig_packer_data_format_nc(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
+{
+    reconfig_packer_data_format_impl<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+}
+
+// The packer reconfigure with its pack state store, which set_packer_strides makes in every other call.
+template <bool is_fp32_dest_acc_en, std::uint32_t skip = 0, bool inl = false, bool size = false>
+inline void reconfig_packer_data_format_and_state(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
+{
+    if constexpr (inl)
+    {
+        reconfig_packer_data_format_impl<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    }
+    else if constexpr (!size && pack_reconfig_nc<static_cast<int>(skip * 0)>)
+    {
+        reconfig_packer_data_format_nc<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    }
+    else
+    {
+        reconfig_packer_data_format<is_fp32_dest_acc_en, skip, size>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
+    }
+    if constexpr (!size)
+    {
+        pack_strides_width = datum_size_in_bytes(pack_src_format);
+        llk_pack_state_store<true>(LLK_PACK_RECONFIG_STATE());
+    }
 }
 
 inline std::uint8_t get_packer_dest_offset_index()
