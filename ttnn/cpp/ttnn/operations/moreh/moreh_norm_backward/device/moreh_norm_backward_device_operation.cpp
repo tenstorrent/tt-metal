@@ -57,6 +57,7 @@ ttnn::operations::moreh::moreh_norm_backward::MorehNormBackwardOperation::tensor
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_norm_backward::MorehNormBackwardOperation;
+    operations::check_tensor_on_device(input, "moreh_norm_backward", "input");
     ttsl::SmallVector<int64_t> dims = ttnn::operations::get_dim(dim, input.logical_shape().rank());
     std::sort(dims.begin(), dims.end());
     auto operation_attributes = OperationType::operation_attributes_t{
