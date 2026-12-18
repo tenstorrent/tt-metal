@@ -9,6 +9,12 @@ VARIANTS = (
     "INK_PAIR_TWO",
     "INK_LOW_REL",
     "INK_WIDE_SFEXP",
+    "INK_WIDE_SFCAST",
+    "INK_WIDE_SFSHIFT",
+    "INK_WIDE_SFACCUM",
+    "INK_WIDE_SFMASK",
+    "INK_PREFETCH_LOCAL",
+    "INK_HALF_RNE",
     "INK_DUAL_COEFF",
     "INK_CTRL_SFPU",
     "INK_CTRL_STREAM",
@@ -68,6 +74,7 @@ def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
     skip = set()
     if rows != 1:
+        skip.add("INK_PREFETCH_LOCAL")
         skip.update(
             ("INK_PULL_STRIPES", "INK_FAST_RELEASE", "INK_MOE_SINGLE", "INK_MOE_PUSH", "INK_MOE_SIX", "INK_MOE_SPLIT")
         )

@@ -14,6 +14,9 @@
 #endif
 #ifdef INKLING_FP16_KV
 #include "sdpa_compute.hpp"
+#ifdef INKLING_SFPU_ACCUM
+#include "ordered_pv.hpp"
+#endif
 #endif
 #endif
 
@@ -101,7 +104,11 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4));
 #endif
 #ifdef INKLING_SFPU_EXP
+#ifdef INKLING_SFPU_MASKED
+        {
+#else
         if (dense(p, t, page)) {
+#endif
 #ifdef INKLING_SFPU_SHIFT
             DataflowBuffer peaks(max_a);
             peaks.reserve_back(1);
@@ -136,9 +143,14 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #ifdef INKLING_SFPU_SHIFT
             sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
             peaks.pop_front(1);
-            binop_with_scalar_tile_init();
-            for (unsigned j = 0; j < 4; ++j) {
-                mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+#ifdef INKLING_SFPU_MASKED
+            if (dense(p, t, page))
+#endif
+            {
+                binop_with_scalar_tile_init();
+                for (unsigned j = 0; j < 4; ++j) {
+                    mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
+                }
             }
             sub_binary_tile_init();
             for (unsigned j = 0; j < 4; ++j) {
@@ -174,11 +186,24 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             exponents.wait_front(exponent_tiles);
             auto ptr = exponents.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-            dense_finish(
-                context,
-                reinterpret_cast<const float*>(ptr),
-                reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4),
-                ((p.start + t.offset) / 128 - page) % 32);
+#ifdef INKLING_SFPU_MASKED
+            if (!dense(p, t, page)) {
+                masked_finish(
+                    p,
+                    t,
+                    page,
+                    context,
+                    reinterpret_cast<const float*>(ptr),
+                    reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4));
+            } else
+#endif
+            {
+                dense_finish(
+                    context,
+                    reinterpret_cast<const float*>(ptr),
+                    reinterpret_cast<uint16_t*>(pr.get_write_ptr() << 4),
+                    ((p.start + t.offset) / 128 - page) % 32);
+            }
 #endif
             exponents.pop_front(exponent_tiles);
         }
@@ -186,6 +211,29 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         pr.push_back(vector_tiles);
         meter.lap(6);
         score.pop_front(4);
+#ifdef INKLING_SFPU_ACCUM
+        unsigned first = p.start + t.offset;
+        if (p.full && t.rows == 32 && first % 128 <= 96) {
+            unsigned distance = first / 128 - page;
+            if (distance >= 32) {
+                DataflowBuffer scale(max_a);
+                scale.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+                auto column = reinterpret_cast<uint32_t*>(scale.get_write_ptr() << 4);
+                for (unsigned i = 0; i < 32; ++i) {
+                    column[tile_offset(i, 0)] = context.scale[i];
+                    column[tile_offset(i, 1)] = context.scale[i];
+                }
+#endif
+                scale.push_back(1);
+            }
+            pr.wait_front(4);
+            ordered_pv(distance);
+            pr.pop_front(4);
+            meter.lap(7);
+            continue;
+        }
+#endif
 #ifdef INKLING_FP16_KV
         pr.wait_front(vector_tiles);
         matmul_four<masks, values, acc_a, 4, false>();
@@ -203,13 +251,19 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         current.pop_front(4);
         meter.lap(8);
     }
+#ifdef INKLING_SFPU_ACCUM
+    storage.push_back(ordered_pages);
+    storage.wait_front(ordered_pages);
+#endif
     result.reserve_back(output_tiles);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     combine_ordered(p, t, context, src, reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4));
 #endif
     result.push_back(output_tiles);
+#ifndef INKLING_SFPU_ACCUM
     storage.push_back(ordered_pages);
     storage.wait_front(ordered_pages);
+#endif
     storage.pop_front(ordered_pages);
     projected.pop_front(32);
     q.pop_front(vector_tiles);

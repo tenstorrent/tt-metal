@@ -58,6 +58,8 @@ def check(
     sfpu_exp=False,
     sfpu_cast=False,
     sfpu_shift=False,
+    sfpu_accum=False,
+    sfpu_masked=False,
     last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -130,6 +132,8 @@ def check(
             sfpu_exp=sfpu_exp,
             sfpu_cast=sfpu_cast,
             sfpu_shift=sfpu_shift,
+            sfpu_accum=sfpu_accum,
+            sfpu_masked=sfpu_masked,
             full=full,
             wide=wide,
             audit=audit,
@@ -275,6 +279,8 @@ def main():
     parser.add_argument("--sfpu-exp", action="store_true")
     parser.add_argument("--sfpu-cast", action="store_true")
     parser.add_argument("--sfpu-shift", action="store_true")
+    parser.add_argument("--sfpu-accum", action="store_true")
+    parser.add_argument("--sfpu-masked", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
@@ -330,9 +336,11 @@ def main():
                     sfpu_exp=args.sfpu_exp,
                     sfpu_cast=args.sfpu_cast,
                     sfpu_shift=args.sfpu_shift,
+                    sfpu_accum=args.sfpu_accum,
+                    sfpu_masked=args.sfpu_masked,
                     **opts,
                 )
-                if args.dense and visit == 5 and start + valid > 4096:
+                if args.sfpu_masked or (args.dense and visit == 5 and start + valid > 4096):
                     original = check(
                         mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts
                     )

@@ -36,6 +36,8 @@ def launch(
     sfpu_shift=False,
     low_rel=False,
     paired=False,
+    sfpu_accum=False,
+    sfpu_masked=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -81,6 +83,10 @@ def launch(
             flags.append(("INKLING_LOW_WO", "1"))
         if sfpu_cast:
             flags.append(("INKLING_SFPU_CAST", "1"))
+        if sfpu_masked:
+            flags.append(("INKLING_SFPU_MASKED", "1"))
+        if sfpu_accum:
+            flags.append(("INKLING_SFPU_ACCUM", "1"))
         if sfpu_shift:
             flags.append(("INKLING_SFPU_SHIFT", "1"))
         if low_rel:

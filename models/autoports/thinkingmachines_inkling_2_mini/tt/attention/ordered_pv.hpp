@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+template <unsigned Tile>
+inline void ink_rescale_pv() {
+    constexpr unsigned prior = (6 - Tile) * 32;
+    constexpr unsigned gain = (7 - Tile) * 32;
+#pragma GCC unroll 8
+    for (unsigned i = 0; i < 8; ++i) {
+        sfpi::vFloat p = sfpi::dst_reg[prior];
+        sfpi::vFloat g = sfpi::dst_reg[gain];
+        sfpi::vFloat value = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = p * g + value;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
+namespace ckernel {
+template <unsigned Tile>
+inline void ink_rescale_pv_tile() {
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_rescale_pv, (Tile), Tile, VectorMode::RC));
+}
+}  // namespace ckernel
+
+namespace ink::attn::wide {
+// CB24 holds 32 tiled accumulators while pack owns its entire allocation.
+// The previous visit to this stripe precedes 31 other PV writes.
+template <unsigned Tile>
+inline void update_stripe(unsigned start) {
+    sdpa_load_fp32(24, start + Tile, 6);
+    binop_with_scalar_tile_init();
+    ink_rescale_pv_tile<Tile>();
+}
+inline void ordered_pv(unsigned distance) {
+    unsigned start = (distance % 32) * 4;
+    DataflowBuffer value(values), prior(max_a);
+    matmul_block_init(masks, values, false, 4, 1, 4);
+    half_inputs();
+    pack_reconfig_data_format(24);
+    value.wait_front(16);
+    tile_regs_acquire();
+    for (unsigned k = 0; k < 4; ++k) {
+        matmul_block(masks, values, k, k * 4, 0, false, 4, 1, 4);
+    }
+    value.pop_front(16);
+    if (distance >= 32) {
+        prior.wait_front(1);
+        sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 7);
+        prior.pop_front(1);
+        update_stripe<0>(start);
+        update_stripe<1>(start);
+        update_stripe<2>(start);
+        update_stripe<3>(start);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (unsigned j = 0; j < 4; ++j) {
+        pack_tile<true>(j, 24, start + j);
+    }
+    tile_regs_release();
+}
+}  // namespace ink::attn::wide

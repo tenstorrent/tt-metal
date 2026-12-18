@@ -9,7 +9,11 @@ namespace ink::attn::wide {
 // Compact state for 32 independent rows, each with the same 32 logical page
 // stripes as solo decode. Peaks and denominators are scalar FP32 bit patterns.
 struct alignas(64) Ordered {
+#ifdef INKLING_SFPU_ACCUM
+    float y[32][4096];
+#else
     float y[32][32][128];
+#endif
     uint32_t peak[32][32];
     uint32_t mass[32][32];
     uint32_t scale[32];
@@ -40,6 +44,13 @@ inline bool dense(const Parameters& p, const QueryTask& t, unsigned page) {
 
 #endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
+inline float* ordered_vector(Ordered& state, unsigned i, unsigned s, unsigned j) {
+#ifdef INKLING_SFPU_ACCUM
+    return state.y[s] + offset(i, j);
+#else
+    return state.y[i][s] + j;
+#endif
+}
 inline Vec expand_bits(uint32_t x) { return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(x, lanes)); }
 inline uint32_t scalar_bits(Vec x) { return __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(x)); }
 #ifdef INKLING_DENSE_PAGES
@@ -132,6 +143,7 @@ __attribute__((noinline)) inline void dense_finish(Ordered& state, const float* 
     rescale_dense(state, s);
 }
 #endif
+#ifndef INKLING_SFPU_ACCUM
 inline void dense_accumulate(Ordered& state, const float* current, unsigned s) {
     for (unsigned i = 0; i < 32; ++i) {
         auto scale = expand_bits(state.scale[i]);
@@ -144,6 +156,7 @@ inline void dense_accumulate(Ordered& state, const float* current, unsigned s) {
         }
     }
 }
+#endif
 #endif
 inline bool selected(const Parameters& p, const QueryTask& t, unsigned i, unsigned page) {
     unsigned pos = p.start + t.offset + i;
@@ -165,12 +178,19 @@ inline void probabilities_ordered(
 #endif
     for (unsigned i = 0; i < 32; ++i) {
         if (!selected(p, t, i, page)) {
+#ifdef INKLING_SFPU_MASKED
+            state.next[i] = 0;
+            for (unsigned j = 0; j < 128; j += lanes) {
+                save(logits + offset(i, j), splat(-1.e30f));
+            }
+#else
             for (unsigned j = 0; j < 128; j += lanes) {
                 bf16_store(prob + offset(i, j), splat(0));
 #ifdef INK_PAIRED_ATTN
                 bf16_store(prob + 4096 + offset(i, j), splat(0));
 #endif
             }
+#endif
             continue;
         }
         unsigned gap = p.start + t.offset + i - page * 128;
@@ -216,6 +236,16 @@ inline void probabilities_ordered(
 #endif
         state.scale[i] = scalar_bits(scale);
         state.peak[i][s] = scalar_bits(m);
+#ifdef INKLING_SFPU_MASKED
+#ifdef INKLING_SFPU_SHIFT
+        state.next[i] = scalar_bits(m);
+#else
+        for (unsigned j = 0; j < 128; j += lanes) {
+            unsigned idx = offset(i, j);
+            save(logits + idx, sub(read(logits + idx), m));
+        }
+#endif
+#else
         auto den = splat(0);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
@@ -232,11 +262,41 @@ inline void probabilities_ordered(
 #else
         state.mass[i][s] = scalar_bits(madd(old, scale, sum(den)));
 #endif
+#endif
     }
 }
+#ifdef INKLING_SFPU_MASKED
+// Masked and relative pages may cross stripe boundaries inside a query block.
+// Each row owns its reduction and updates the same stripe as a single decode.
+__attribute__((noinline)) inline void masked_finish(
+    const Parameters& p,
+    const QueryTask& t,
+    unsigned page,
+    Ordered& state,
+    const float* exponents,
+    [[maybe_unused]] uint16_t* prob) {
+    for (unsigned i = 0; i < 32; ++i) {
+        auto base = tile_offset(i, 0);
+#ifdef INKLING_SFPU_CAST
+        auto den = query_sum(read(exponents + base));
+#else
+        auto den = expand_bits(finish_row<true>(prob + base, exponents + base, splat(0)));
+#endif
+        if (!selected(p, t, i, page)) {
+            continue;
+        }
+        unsigned distance = (p.start + t.offset + i) / 128 - page;
+        unsigned s = distance % 32;
+        if (distance >= 32) {
+            den = madd(expand_bits(state.mass[i][s]), expand_bits(state.scale[i]), den);
+        }
+        state.mass[i][s] = scalar_bits(den);
+    }
+}
+#endif
 inline void accumulate_ordered(
     const Parameters& p, const QueryTask& t, unsigned page, Ordered& state, const float* current) {
-#ifdef INKLING_DENSE_PAGES
+#if defined(INKLING_DENSE_PAGES) && !defined(INKLING_SFPU_ACCUM)
     if (dense(p, t, page) && (p.start + t.offset) / 128 >= page + 32) {
         dense_accumulate(state, current, ((p.start + t.offset) / 128 - page) % 32);
         return;
@@ -249,7 +309,7 @@ inline void accumulate_ordered(
         unsigned distance = (p.start + t.offset + i) / 128 - page;
         auto scale = expand_bits(state.scale[i]);
         for (unsigned j = 0; j < 128; j += lanes) {
-            auto y = state.y[i][distance % 32] + j;
+            auto y = ordered_vector(state, i, distance % 32, j);
             auto v = read(current + offset(i, j));
             save(y, distance < 32 ? v : madd(read(y), scale, v));
         }
@@ -296,7 +356,7 @@ inline void combine_ordered(
         for (unsigned j = 0; j < 128; j += lanes) {
             Vec acc = splat(0);
             for (unsigned s = 0; s < splits; ++s) {
-                acc = madd(read(state.y[i][s] + j), expand_bits(state.peak[i][s]), acc);
+                acc = madd(read(ordered_vector(state, i, s, j)), expand_bits(state.peak[i][s]), acc);
             }
             auto g = gate(read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16)));
             bf16_store(state.gates + j, g);

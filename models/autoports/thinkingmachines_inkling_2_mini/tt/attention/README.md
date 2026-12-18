@@ -196,3 +196,11 @@ The timing harness measures traced uninstrumented calls first, then runs a separ
 |---|---:|---:|---|
 | Paired standalone implementation | 0.80 | 0.10 | Compiled DMA and compute variants offline, including 16 baseline and paired RVV spill checks. Board checks pending. |
 | Solo prefetch, narrowing and timestamps | 0.20 | 0.10 | Five offline variants compiled with no RVV spills. Board checks pending. |
+
+### SFPU score shifts and conversion
+
+On fixed, unpaired, half-precision wide visits, add `INK_WIDE_SFCAST` and `INK_WIDE_SFSHIFT` to `INK_DENSE_PAGES` and `INK_WIDE_SFEXP`. The standalone equivalents are `--sfpu-cast` and `--sfpu-shift`. The SFPU scales QK scores before subtracting the row maximum, takes the exponential, accumulates probability sums in face order, then converts positive probabilities to scaled binary16. RVV keeps the horizontal reduction. Full destination synchronization reserves space for the sum and broadcast maximum. At least nine pages of distance ensures every key is outside the learned relative range.
+
+At 10fe7a902e7, 2048 global rows after 4096 and 32768 preceding tokens took 9.267 ms and 30.824 ms respectively. The original fixed implementation took 16.596 ms and 87.138 ms in the same run. Both compared bitwise equal, including the WO residual. The 32K softmax stage fell from 99.76M to 24.29M pack clock ticks. Estimate 0.15 h, actual 0.13 h and 0.013 device h.
+
+Additional diagnostics are `INK_WIDE_SFACCUM` (`--sfpu-accum`, requires SFPU score shifting) and `INK_WIDE_SFMASK` (`--sfpu-masked`, requires SFPU exponentiation). The former updates four tiled PV accumulators at a time. The latter applies the SFPU exponential to causal, relative and boundary pages too. Paired visits deliberately retain the original RVV probability conversion and score scaling.
