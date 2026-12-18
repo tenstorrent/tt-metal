@@ -45,6 +45,15 @@ def report(tape, workers, detail):
                 "workers",
                 final.tolist(),
             )
+            if detail and workers == 32:
+                prep = us[320:356].reshape(36, 2, 8)
+                durations = prep.diff(dim=2)
+                total = prep[:, :, -1] - prep[:, :, 0]
+                samples = torch.cat((durations, total[..., None]), 2).mean(dim=0)
+                print(
+                    f"rank {rank} prepare first and second blocks reserve/read/control/first/next/rest/solve/total us",
+                    (samples * 100).round().div(100).tolist(),
+                )
             if detail:
                 reader = us[368:398].reshape(6, 5, 16)
                 writer = us[398:416].reshape(6, 3, 16)

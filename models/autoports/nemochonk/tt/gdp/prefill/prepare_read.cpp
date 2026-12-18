@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "prompt.hpp"
+#include "../markers.hpp"
 #include "../projection/sync.hpp"
 
 namespace {
@@ -71,10 +72,15 @@ void kernel_main() {
 #if defined(FUSED_PROJ) && !defined(NEMO_GDP_PANELS)
     await_input(9);
 #endif
+    Markers stamps;
     for (uint32_t start = first * 8; start < rows; start += groups * 8) {
 #ifdef NEMO_GDP_PANELS
         await_panel(9, 1 + start / 64);
 #endif
+        // Reader records the first seven slots. The writer records the
+        // completion time in slot 7 and publishes after its final block.
+        const uint32_t base = start == first * 8 ? 0 : start == (first + groups) * 8 ? 8 : 16;
+        stamps.mark(base);
         const uint32_t left = meta.count > start ? meta.count - start : 0;
         const uint32_t valid = left < 8 ? left : 8;
         cb_reserve_back(25, 11);
@@ -82,6 +88,7 @@ void kernel_main() {
         cb_reserve_back(27, 8);
 #endif
         cb_reserve_back(28, 5);
+        stamps.mark(base + 1);
         uint32_t raw = get_write_ptr(25), vec = get_write_ptr(27), control = get_write_ptr(28);
         if (start != first * 8 && valid < 8) {
             zeros(raw, 11 * 2048);
@@ -102,6 +109,7 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(25, 11);
+        stamps.mark(base + 2);
         // Each key row gets its own beta. The query's coefficient is sigmoid(80)=1.
         // dt occupies one slot per token, so a row times a lower-triangular mask
         // sums the decays between any two positions without cancellation.
@@ -124,6 +132,7 @@ void kernel_main() {
         c[3072] = w[2880];
         c[4096] = w[2881];
         cb_push_back(28, 5);
+        stamps.mark(base + 3);
 #ifdef NEMO_OVERLAP_PREPARE
         // The preceding solve owns CB27 until the end of its affine
         // transform. Its raw inputs and controls were released earlier.
@@ -140,6 +149,14 @@ void kernel_main() {
         for (uint32_t n = 0; n < valid; ++n) {
 #ifdef NEMO_OVERLAP_PREPARE
             cb_wait_front(26, n + 1);
+#endif
+#ifdef NEMO_PROFILE
+            if (n == 0) {
+                stamps.mark(base + 4);
+            }
+            if (n == 7) {
+                stamps.mark(base + 5);
+            }
 #endif
             for (uint32_t i = 0; i < 48; ++i) {
                 uint32_t row = n * 4 + (i < 32 ? ((i / 8 + 3) % 4) : i < 44 ? (i - 32) / 4 : 3);
@@ -160,6 +177,7 @@ void kernel_main() {
         }
 #endif
         cb_pop_front(26, 8);
+        stamps.mark(base + 6);
         cb_push_back(27, 8);
     }
 }

@@ -452,3 +452,9 @@ Cache trial estimate 0.10 h. With 16 × 128-row panels, each W1 worker reads its
 ### 07:44 UTC, overlap preparation with activation transforms
 
 Mode 1897873403 in 1797579688 passed in 2393.374 µs. In the standard path each prepare group completes eight rows, with the first group ready after ~48 µs and remaining chunks arriving every ~7.3 µs. Transforming all eight convolutions before rearranging 384 local 64-byte segments on the reader serializes work that could overlap. Push each convolution separately and issue its 48 reads using a shared NoC packet state. The prior block keeps ownership of CB27 through its final matrix product, but projected input and beta buffers are already free. Allow the next raw read and decay setup before reserving CB27. No additional L1. Estimate 0.06 h, targeting 4–8 µs per block by hiding 16.8 KiB projected reads and some of the 384 small transfers, at most 171–342 µs per 2048-row call with six prepare groups.
+
+### 07:48 UTC, locate the first preparation delays
+
+At 779198f5e4 job 1797579980 precise exchange with rounded recurrence took 2477.966 µs vs 2485.517 µs with combined pipeline. Both matched the 128-row control. On the former, time until the first scan payload averaged 60.2 µs, with 12.0 µs to first output and another 120.0 µs to the final 8-row chunk, vs 129 µs per W1 panel. Inspect individual delays on the first two eight-row blocks of each preparer. Each uses one extra 2 KiB page only under profiling. Prepare owns unused tape pages 320–355 when there are 32 W1 workers and six preparation groups. Estimate 0.04 h.
+
+Job 1797580302 (530e649f85) mode 2434744315 passed all full and ragged comparisons in 2419.475 µs vs 2392.281 µs for 287260667. Critical W1 activation fetch averaged 104.94 µs vs 105.47 despite 141.6 MB fewer DRAM reads. The auxiliary weight storage did not improve latency. Keep the standard uncached weight stream.

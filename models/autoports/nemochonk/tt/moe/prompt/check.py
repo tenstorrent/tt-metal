@@ -220,6 +220,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--packet-tiles", type=int, nargs="+", choices=(2, 3, 4, 6, 8, 12), default=[Pipeline.packet_tiles])
     p.add_argument("--projection-ahead", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.projection_ahead)])
     p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
@@ -275,9 +276,11 @@ def main():
                         modes += [(8, 0, 0, 32, 4, 0, 1)]
                     else:
                         modes += [(8, 0, 0, 0, 4, 0, 0)]
-                for (burst, pair, balance, small, stage, networks, activation), ahead in product(
-                    modes, a.projection_ahead
+                for (burst, pair, balance, small, stage, networks, activation), ahead, packet_tiles in product(
+                    modes, a.projection_ahead, a.packet_tiles
                 ):
+                    Pipeline.packet_tiles = packet_tiles
+                    print("packet tiles", packet_tiles, flush=True)
                     Prompt.projection_ahead = bool(ahead)
                     print("projection ahead", ahead, flush=True)
                     print("compare", i, n, small, stage, activation, flush=True)

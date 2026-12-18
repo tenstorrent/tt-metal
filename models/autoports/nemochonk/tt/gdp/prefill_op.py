@@ -159,6 +159,9 @@ def stage(
         lane = metadata.buffer_address()
 
     scan_detail = profile is not None and profile.shape[0] == 416 and rows == 2048 and panels
+    prepare_detail = scan_detail and len(workers) == 32 and groups == 6
+    if prepare_detail:
+        cbs.append(cb(pg, [51], 1, BF16))
     if scan_detail:
         assert len(workers) <= 40
         cbs.append(cb(sg, [55], 1, BF16))
@@ -184,6 +187,8 @@ def stage(
             flags.append(("NEMO_GDP_PANELS", "1"))
         if local_gate is not None and name == "scan_write":
             flags.append(("NEMO_L1_GATE", "1"))
+        if prepare_detail and name in ("prepare_read", "prepare_write"):
+            flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
         if overlap_prepare and name in ("prepare", "prepare_read"):
             flags.append(("NEMO_OVERLAP_PREPARE", "1"))
         if round_sources and name == "prepare":

@@ -4,6 +4,8 @@
 #include "partition_probe.hpp"
 #include "assignment.hpp"
 void kernel_main() {
+    constexpr uint32_t packet = MOE_PACKET_TILES * 1088;
+    static_assert(96 % MOE_PACKET_TILES == 0 && packet <= 16384);
     constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
     const auto bank = get_arg_val<uint32_t>(0);
     const auto lane = get_arg_val<uint32_t>(1);
@@ -31,8 +33,8 @@ void kernel_main() {
             cb_reserve_back(1, 96);
             const uint32_t dst = get_write_ptr(1);
             if (!(NEMO_TIMING_MASK & (1 | (get_compile_time_arg_val(0) == 24 ? 512 : 1024))) || i < 2) {
-                for (uint32_t off = 0; off < 96 * 1088; off += 4352) {
-                    noc_async_read_one_packet(src + off, dst + off, 4352);
+                for (uint32_t off = 0; off < 96 * 1088; off += packet) {
+                    noc_async_read_one_packet(src + off, dst + off, packet);
                 }
             }
             noc_async_read_barrier();
