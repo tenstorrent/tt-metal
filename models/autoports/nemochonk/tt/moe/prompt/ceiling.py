@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Timing only. Suppress work after filling the 4-slot rings. Outputs invalid."""
+"""Timing only. Masked standalone runs produce invalid outputs. The fused control runs in full."""
 
 import argparse
 from pathlib import Path
@@ -31,10 +31,10 @@ def run_full(mesh, args, index, exchange):
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
     prompt = Prompt(layer, exchange, old, res, out, n)
-    for mask in args.masks:
-        op, _ = prompt.bind(timing_mask=mask)
-        elapsed = traced_us(mesh, op, group=2)
-        print(f"timing only group 32 suppress {mask} us {elapsed:.2f}", flush=True)
+    assert args.masks == [0]
+    op, _ = prompt.bind()
+    elapsed = traced_us(mesh, op, group=2)
+    print(f"timing only group 32 suppress 0 us {elapsed:.2f}", flush=True)
 
 
 def run(mesh, args, index):
@@ -104,6 +104,8 @@ def main():
     args = parser.parse_args()
     if args.rows == 4096:
         assert args.partition and not args.pairs and args.groups == [32]
+        if args.masks != [0]:
+            parser.error("4096 rows require a fused program. Use --masks 0 for full timing or prompt.check --stalls.")
     if any(mask & 2048 for mask in args.masks):
         assert args.partition and not args.pairs
         assert all(mask & 2 for mask in args.masks if mask & 2048)

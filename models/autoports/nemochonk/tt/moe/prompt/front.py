@@ -464,7 +464,7 @@ class Prompt:
         cbs.append(cb(senders, [15], max(16, burst * 8), BF16))
         return ks, cbs
 
-    def bind(self, timeline=None, *, timing_mask=0):
+    def bind(self, timeline=None):
         def role(k):
             name = Path(k.kernel_source).name
             return {
@@ -477,12 +477,6 @@ class Prompt:
         v = self.mem
         l = self.layer
         ks, cbs, _, _ = expert_parts(l, self.rows, v["selected"], v["latent"], v["products"], self)
-        if timing_mask:
-            # Used only by the ceiling probe. Outputs are invalid.
-            assert self.partitioned and self.rows == 4096
-            for k in ks:
-                if Path(k.kernel_source).name.startswith("partition_"):
-                    k.defines = [*k.defines, ("NEMO_TIMING_MASK", str(timing_mask))]
         for grid, k in [(self.up, 24), (self.down, 32)]:
             # Large W2 windows reuse CB23 for both projection buffers.
             if k != 32 or self.rows <= 2048:
