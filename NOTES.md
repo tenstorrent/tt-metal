@@ -86,3 +86,30 @@
 3. Job 487 rows: off-s42.json frames_sha256 starts 3531904d5342147f; on-s42.yuv against off (42 frames changed, rest
    byte-equal, item 1 rows); sound_sha256 equal; look; `ttp note "ROWS ..."`; `ttp obligation progress o1133`.
 4. `ttp push --detach` from the land branch; `ttp note "landed: <sha> ..."`; milestone receipt; result.json.
+
+## State at 17:12 PST 2026-12-17 (run 8495, after the 7th compaction)
+
+Done:
+- Item 1 (CPU, five kept clips): all pass, ratios 0.40-0.83x (limit 1.2x), 42 of 243 frames changed, the rest byte-equal.
+- Item 2 (blx04 broker job 487, 16:58-17:01 PST, exit 0, tree af5c0ae0ab62): key unset frames sha
+  3531904d5342147f... = job 432's; key on frames sha 05ca38aa6409..., byte-equal to the CPU output
+  `/home/smarton/fasth3/data/t2083/out/flash-j432-on.yuv`; sound sha 5cab28dfa3a7... in both arms (npy files byte-equal).
+  Outputs: `/home/smarton/fasth3/data/t2083/out/k/`.
+- Console line (file against file, not like for like against raw frames), driver `scratch/console2083.py`,
+  output `/home/smarton/fasth3/data/t2083/out/console/`:
+  key unset file rail 2.61x | reel 2.52x; key on file 0.76x | 0.79x; Console s42 file 1.53x | 2.26x (lag-17 0.01-0.02).
+- ROWS note posted about 17:08 PST. Obligation o1133 progress recorded.
+- Review: ponytail verdict pass on af5c0ae0ab62 (`state/runs/8495/ponytail.json`), two notes for a follow-up:
+  `anchor_fade.py:29` converts `luma[2]`, never read; the `_STILL` comment (lines 18-20) should say the sum of both
+  sides against `2 * _STILL` and the 8 blocks around.
+- Plain `ttp checks` on af5c0ae0ab62: 4 checks passed (17:09 PST, on yyz2-c31u02).
+- `ttp push --detach` started 17:11 PST from the land branch (the worktree stays on the land branch while it runs):
+  marker `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t2083-20261218-011115-2522100.json`.
+
+Next step, exactly:
+1. `tt-project/harness/bin/ttp push --result <marker> --pushed` (0 landed, 1 running, 3 finished without pushing).
+2. Landed: `git fetch origin ltx-rt`; `git merge-base --is-ancestor af5c0ae0ab62 origin/ltx-rt` (or the rebased sha in
+   the push log); `ttp note "landed: <full sha> ..."`;
+   `ttp obligation receipt o1133 "<evidence>" --milestone anchor-key-landed`; `tp-commit --check`; result.json.
+3. Not pushed: read the last lines of the push log, fix, and push again (a changed head needs the ponytail verdict
+   on the new head).
