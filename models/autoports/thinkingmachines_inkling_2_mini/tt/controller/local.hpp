@@ -45,6 +45,22 @@ inline void merge_dense() {
 }  // namespace ckernel::sfpu
 #endif
 namespace ckernel {
+#ifdef INK_CTRL_UP_BLOCK
+// A single activation tile stays fixed through eight consecutive
+// weight masks. Run the eight updates into the original destination
+// without resetting the matrix engine between lane positions.
+template <unsigned X, unsigned S>
+ALWI void controller_up_product(unsigned input, unsigned dst, uint32_t call_line = __builtin_LINE()) {
+    LLK_SAN_FUNCTION();
+    state_configure(S, X, call_line);
+    UNPACK(({
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            llk_unpack_AB_matmul(X, S, input, lane, 1, 1, 1);
+        }
+    }));
+    MATH((matmul_block_math_dynamic_throttle<true>(X, S, dst, 0, 1, 1, 8)));
+}
+#endif
 template <unsigned First = 0>
 inline void merge_dense_tile() {
     binop_with_scalar_tile_init();
@@ -65,12 +81,17 @@ template <
     bool Quad,
     unsigned Slots = 2,
     unsigned Step = 8>
-inline void local_projection() {
+inline void local_projection([[maybe_unused]] bool initialize = true) {
     static_assert(K % Block == 0 && (Rows == 1 || Rows == 4));
     static_assert(!Quad || Rows == 1);
     static_assert(Step >= 8 && K % Slots == 0);
     DataflowBuffer x(X), w(W), split(S), y(Y);
-    matmul_block_init(X, S);
+#ifdef INK_CTRL_BLOCK
+    constexpr bool blocked = Quad && K == 36;
+#else
+    constexpr bool blocked = false;
+#endif
+    matmul_block_init<blocked>(X, S, 0, blocked ? 4 : 1, 1, 1);
     tile_regs_acquire();
     for (unsigned k = 0; k < K; k += Block) {
         x.wait_front((k + Block) * Rows);
@@ -86,14 +107,21 @@ inline void local_projection() {
                 scatter(
                     reinterpret_cast<const uint32_t*>(src + j * 2048),
                     reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4),
-                    k + j < Slots);
+                    initialize && k + j < Slots);
 #endif
                 split.push_back(Step);
             }
             split.wait_front(Step);
-            for (unsigned lane = 0; lane < 8; ++lane) {
-                for (unsigned r = 0; r < Rows; ++r) {
-                    matmul_block(X, S, (k + j) * Rows + r, lane, Quad ? lane % 4 : r, 0, 1, 1, 1);
+            if constexpr (blocked) {
+                // Each destination receives lane d and then lane d+4, in
+                // exactly the order used by the eight individual calls.
+                matmul_block<true>(X, S, k + j, 0, 0, 0, 4, 1, 1);
+                matmul_block<true>(X, S, k + j, 4, 0, 0, 4, 1, 1);
+            } else {
+                for (unsigned lane = 0; lane < 8; ++lane) {
+                    for (unsigned r = 0; r < Rows; ++r) {
+                        matmul_block(X, S, (k + j) * Rows + r, lane, Quad ? lane % 4 : r, 0, 1, 1, 1);
+                    }
                 }
             }
             split.pop_front(Step);
@@ -119,7 +147,7 @@ inline void local_projection() {
 // Each up half uses the same two low-rank activation tiles, with three
 // pairs of weights. Leave DST0..2 live for the gate activation.
 template <unsigned X, unsigned S, unsigned Slots>
-inline void masked_up_half([[maybe_unused]] unsigned src, unsigned half) {
+inline void masked_up_half([[maybe_unused]] unsigned src, unsigned half, [[maybe_unused]] bool initialize = true) {
     static_assert(6 % Slots == 0);
     DataflowBuffer split(S);
     for (unsigned j = 0; j < 6; ++j) {
@@ -128,13 +156,17 @@ inline void masked_up_half([[maybe_unused]] unsigned src, unsigned half) {
         scatter(
             reinterpret_cast<const uint32_t*>(src + j * 2048),
             reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4),
-            half == 0 && j < Slots);
+            initialize && half == 0 && j < Slots);
 #endif
         split.push_back(8);
         split.wait_front(8);
+#ifdef INK_CTRL_UP_BLOCK
+        ckernel::controller_up_product<X, S>(j % 2, j / 2);
+#else
         for (unsigned lane = 0; lane < 8; ++lane) {
             matmul_block(X, S, j % 2, lane, j / 2, 0, 1, 1, 1);
         }
+#endif
         split.pop_front(8);
     }
 }
@@ -144,7 +176,14 @@ inline void masked_up_half([[maybe_unused]] unsigned src, unsigned half) {
 template <unsigned X, unsigned W, unsigned S, unsigned Y, bool Local, bool Single>
 inline void local_up() {
     DataflowBuffer x(X), w(W), split(S), y(Y);
-    matmul_block_init(X, Single ? W : S);
+#ifdef INK_CTRL_UP_BLOCK
+    if constexpr (Local) {
+        matmul_block_init<true>(X, S, 0, 1, 1, 8);
+    } else
+#endif
+    {
+        matmul_block_init(X, Single ? W : S);
+    }
     x.wait_front(2);
     for (unsigned half = 0; half < 2; ++half) {
         tile_regs_acquire();

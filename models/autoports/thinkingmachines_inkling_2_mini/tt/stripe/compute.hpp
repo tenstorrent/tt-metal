@@ -514,7 +514,17 @@ inline void compute(
     unsigned result_offset = 0,
     unsigned first_row = 0,
     [[maybe_unused]] bool balanced = false,
-    [[maybe_unused]] bool half_qkv = false) {
+    [[maybe_unused]] bool half_qkv = false,
+    [[maybe_unused]] bool initialize = true) {
+#if defined(INK_LOCAL_CTRL) && defined(INK_CTRL_REUSE)
+    // Every down, up and QKV mask writer replaces the same eight rows
+    // per tile. Full rotations preserve every zero row in CB60. At the
+    // first up projection only the sixteen non-down owners need a fill.
+    const bool fill_down = initialize;
+    const bool fill_up = initialize && local >= 8;
+#elif defined(INK_LOCAL_CTRL)
+    constexpr bool fill_down = true, fill_up = true;
+#endif
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
 #if defined(INK_STRIPE_PIPE) && defined(INK_NARROW_COMPUTE)
     // Eight 3840-byte rows fill exactly five 6144-byte CB6 pages. The
@@ -691,7 +701,7 @@ inline void compute(
             pack_reconfig_data_format(16);
 #ifdef INK_LOCAL_CTRL
             reconfig_data_format<SrcOrder::Reverse>(9, 60);
-            control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots>();
+            control::local_projection<9, 15, 60, 16, 36, 6, 1, true, true, mask_slots>(fill_down);
 #elif defined(INK_CTRL_PLANES)
             control::split_project<9, 15, 16, 36, 6, INK_CTRL_PLANES>();
 #else
@@ -773,7 +783,11 @@ inline void compute(
 #endif
 #ifdef INK_LOCAL_CTRL
         reconfig_data_format<SrcOrder::Reverse>(14, 60);
+#ifdef INK_CTRL_UP_BLOCK
+        matmul_block_init<true>(14, 60, 0, 1, 1, 8);
+#else
         matmul_block_init(14, 60);
+#endif
 #else
         matmul_block_init(14, 15);
 #endif
@@ -781,7 +795,7 @@ inline void compute(
             up.reserve_back(3);
             tile_regs_acquire();
 #ifdef INK_LOCAL_CTRL
-            control::masked_up_half<14, 60, mask_slots>(weights.get_tile_address(half * 6), half);
+            control::masked_up_half<14, 60, mask_slots>(weights.get_tile_address(half * 6), half, fill_up);
 #elif defined(INK_CTRL_PLANES)
             // Six tiles per pass fit the same weight ring as the down
             // stream. Keep all three output columns live until activation.
@@ -831,7 +845,11 @@ inline void compute(
             if (staged && !half) {
 #ifdef INK_LOCAL_CTRL
                 reconfig_data_format<SrcOrder::Reverse>(14, 60);
+#ifdef INK_CTRL_UP_BLOCK
+                matmul_block_init<true>(14, 60, 0, 1, 1, 8);
+#else
                 matmul_block_init(14, 60);
+#endif
 #else
                 reconfig_data_format<SrcOrder::Reverse>(14, 15);
                 matmul_block_init(14, 15);

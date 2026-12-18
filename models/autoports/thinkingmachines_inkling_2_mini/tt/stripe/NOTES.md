@@ -890,3 +890,39 @@ interleaved, and every slot allocation for 1 to 32 tile launches.
 The five RISC builds passed for split pulls, planar reads, owner
 layout, MLP, replicated QKV and the narrow decoder, without PACK
 whole-vector spills. About 0.055 agent h through these checks.
+
+## Grouped controller calls and reusable zeros
+
+Start 23:45 UTC. Estimate 0.09 agent h and 0.03 device h for three
+independent options and their combination. With INK_LOCAL_CTRL,
+INK_CTRL_BLOCK updates all four partial sums per down activation tile
+in two four-column calls instead of eight individual calls. The 288
+calls per down shard become 72. Each partial still receives lane d
+then lane d+4 for every contraction tile. INK_CTRL_UP_BLOCK runs all
+eight products of one up weight tile in a single math instruction
+sequence. Keep the activation index stationary for eight successive
+unpacks. The 96 math calls become 12, with unchanged output order.
+
+With INK_CTRL_REUSE, only the first use on each worker clears the
+controller masks. Both scatter helpers write the same 64 rows of
+the eight mask tiles. None of the remaining rows can carry nonzero
+values. Both the 16-page prefill ring and the 24-page decode ring
+retire fully at projection boundaries. The QKV stage can therefore
+use its original first-slot initialization and preserve the same
+gaps between products. Standalone probes and narrow calls each start
+fresh. At 16 bytes per cycle each skipped 32 KiB clear saves at least
+1.52 µs of PACK traffic before overlap.
+
+The standalone down projection ran 27.8 µs above its FPU floor.
+Allow 7–14 µs savings for the four-column schedule. Up ran 22.9 µs
+above its floor, but its unpack traffic stays fixed. Target 2–5 µs
+from grouping the math calls and 2–4 µs from mask reuse. Across
+32 full 16-row mixes per 2048-row distributed controlled visit this
+projects to 0.35–0.74 ms, or 0.14–0.28 s on a 32K prompt.
+
+The host test confirmed matching scatter bodies, identical K order
+and every zero after interleaved controller and QKV products in two-
+and three-slot layouts. Distributed front and MLP, replicated front
+and MLP, replicated front with INK_CTRL_APPLY and narrow B16 passed
+five RISC builds each without whole-vector PACK spills. About 0.05
+agent h through the offline tests. Exact device comparisons pending.

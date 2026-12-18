@@ -12,7 +12,12 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 17);
     for (unsigned slot = p.first(); p.own(slot); ++slot) {
         for (unsigned half = 0; half < 2; ++half) {
+#if defined(INK_LOCAL_CTRL) && defined(INK_CTRL_REUSE)
+            const bool initialize = slot == p.first() && half == 0;
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, true, 0, 0, false, false, initialize);
+#else
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, true);
+#endif
         }
     }
 #ifndef INK_ROW_PRODUCER

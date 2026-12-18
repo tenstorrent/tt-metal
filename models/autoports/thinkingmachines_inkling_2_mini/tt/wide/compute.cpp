@@ -23,7 +23,22 @@ void kernel_main() {
     }
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         for (unsigned half = 0; half < 2; ++half) {
+#if defined(INK_LOCAL_CTRL) && defined(INK_CTRL_REUSE)
+            const bool initialize = task == p.first && half == 0;
+#ifdef INK_HALF_QKV
+            constexpr bool half_qkv = true;
+#else
+            constexpr bool half_qkv = false;
+#endif
 #ifdef INK_LOW_QKV
+            constexpr bool low = true;
+#elif defined(INK_MOE_LOW_X)
+            const bool low = p.mlp;
+#else
+            constexpr bool low = false;
+#endif
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, low, 0, 0, false, half_qkv, initialize);
+#elif defined(INK_LOW_QKV)
 #ifdef INK_HALF_QKV
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, true, true, 0, 0, false, true);
 #else
