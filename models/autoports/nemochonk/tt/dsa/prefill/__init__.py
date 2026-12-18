@@ -62,6 +62,7 @@ def bind(
     prefetch_index=False,
     scan_profile=False,
     multicast_index=False,
+    screen_rows=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -332,6 +333,10 @@ def bind(
         cache_options.append(("CANONICAL_ORDER", "1"))
     if prune or compact:
         cache_options.append(("PRUNE_INDEX", "1"))
+    if screen_rows:
+        assert split_index and queries == 8
+        max_scores = True
+        cache_options.append(("SCREEN_ROWS", "1"))
     if max_scores:
         assert compact and not paired
         cache_options.append(("MAX_SCORES", "1"))

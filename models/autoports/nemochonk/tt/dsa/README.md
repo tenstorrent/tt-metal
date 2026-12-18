@@ -547,3 +547,26 @@ Batch profiling. 1797583990 compared schedule 0 and 2 for B4 at
 results. 1797584003 showed no benefit from the B16 tagged-read and
 paired-score variants at 32768, costing 332.54 and 332.82 µs against
 329.53 for independent filtered scans.
+
+### Screening candidate rows ahead of compaction
+
+Estimate 0.15 h including host simulation. Job 1797584173 at 1048064
+measured 38.70 µs per token. The 27.12 µs score stream comprised
+18.39 µs consumption, 4.22 µs cutoff sharing, 2.72 µs issuing reads and
+1.8 µs other work. DRAM alone costs 16.38 µs without sharing, so test
+both the independent and multicast paths. Maximum possible saving from
+consumption alone is 18.39 µs. Target 4–8 µs per token at 1M.
+
+Across 8 DSA layers using 32 real queries and 196608 noisy keys derived
+from each layer's short golden, 248 of 256 per-query lower bounds were
+positive after 32768 tokens per shard. With a 3.5% margin for histogram
+rounding, only 10.7–17.3% of 32-key pages had any survivors. Before
+calling the full candidate routine, test each block of four rows against
+the existing per-lane SFPU maxima. When the ordered cutoff is nonnegative,
+signed integer comparison suffices even for signed zeros. The full path
+still handles negative bounds and the final block of every shard.
+
+Host mock tests for the new precheck took 0.03 h including
+implementation. For 3,219,736 score comparisons, the 13,294
+early rejections preserved every key and position in the scalar
+reference, including both signs of zero and partial pages.

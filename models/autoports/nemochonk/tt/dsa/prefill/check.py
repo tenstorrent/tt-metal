@@ -69,6 +69,7 @@ def run(
     scan_profile,
     multicast_index,
     check_transport,
+    screen_rows,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -173,6 +174,7 @@ def run(
         timing=timing,
         scan_profile=scan_profile,
         multicast_index=multicast_index,
+        screen_rows=screen_rows,
         **options,
     )
     op()
@@ -184,10 +186,18 @@ def run(
 
     got = read()
     if check_transport:
-        assert multicast_index
+        assert multicast_index or screen_rows
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
         control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
-        reference = bind(mesh, inputs, control, *state, block, selected=control_ids, **options)
+        reference = bind(
+            mesh,
+            inputs,
+            control,
+            *state,
+            block,
+            selected=control_ids,
+            **{**options, "max_scores": False, "probe": None},
+        )
         reference()
         assert torch.equal(read(control).view(torch.int32), got.view(torch.int32))
         for expected, actual in zip(
@@ -261,7 +271,7 @@ def run(
             if i == dump_row:
                 rank = i // queries % 4 if fabric else 0
                 raw = ttnn.to_torch(ttnn.get_device_tensors(probe[1])[rank]).view(torch.float32).reshape(-1, 4, 32)
-                if max_scores:
+                if max_scores or screen_rows:
                     tiles = raw[: (p + 32) // 32]
                     summary = tiles[:, 1, [0, 1, 8, 9]].amax(1)
                     assert torch.equal(summary, tiles[:, 0].amax(1))
@@ -272,7 +282,7 @@ def run(
                     raw[:packed] = raw[:packed, :, (idx % 8) * 4 + idx // 8].clone()
                 device = raw.permute(1, 0, 2).reshape(4, -1)[:, : p + 1]
                 winners = device[0].argsort(descending=True, stable=True)[:2048]
-                if not max_scores:
+                if not (max_scores or screen_rows):
                     dots = iq[row].bfloat16().float() @ ik[: p + 1].bfloat16().float().T
                     mixed = mix[row].bfloat16().float() @ torch.cat((dots[:1], device[1:])).relu()
                     ref = torch.cat((scores[None], dots[1:]))
@@ -289,7 +299,7 @@ def run(
                     int(torch.isin(loc, winners).sum()),
                     "raw samples",
                     device[:, :4].tolist(),
-                    scores[:4].tolist() if max_scores else ref[:, :4].tolist(),
+                    scores[:4].tolist() if max_scores or screen_rows else ref[:, :4].tolist(),
                 )
                 for changed in [best[~torch.isin(best, loc)], loc[~torch.isin(loc, best)]]:
                     print(
@@ -355,6 +365,7 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--scan-profile", action="store_true")
     parser.add_argument("--multicast-index", action="store_true")
+    parser.add_argument("--screen-rows", action="store_true")
     parser.add_argument("--check-transport", action="store_true")
     parser.add_argument("--workers", type=int, default=110)
     parser.add_argument("--queries", type=int, default=4)
@@ -466,6 +477,7 @@ def main():
                 a.scan_profile,
                 a.multicast_index,
                 a.check_transport,
+                a.screen_rows,
             )
     finally:
         ttnn.close_mesh_device(mesh)

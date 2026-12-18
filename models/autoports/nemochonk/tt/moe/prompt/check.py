@@ -222,6 +222,7 @@ def main():
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--read-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.read_mode])
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
+    p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.reader_mode])
     p.add_argument("--half-sum", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.half_sum)])
     p.add_argument("--shared-network", type=int, nargs="+", choices=range(4), default=[Pipeline.shared_network])
@@ -290,6 +291,7 @@ def main():
                     network,
                     half,
                     readers,
+                    block,
                 ) in product(
                     modes,
                     a.projection_ahead,
@@ -299,7 +301,10 @@ def main():
                     a.shared_network,
                     a.half_sum,
                     a.reader_mode,
+                    a.block,
                 ):
+                    Pipeline.block = block
+                    print("block", block, flush=True)
                     Pipeline.reader_mode = readers
                     print("reader mode", readers, flush=True)
                     Prompt.half_sum = bool(half)

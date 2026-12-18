@@ -59,8 +59,14 @@ void kernel_main() {
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     constexpr bool blocked = (MOE_BLOCK & (k == 24 ? 1 : 2)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
+    constexpr bool strided = (MOE_BLOCK & (k == 24 ? 4 : 8)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
     auto init = [](uint32_t activation) {
-        if constexpr (blocked) {
+        if constexpr (strided) {
+            // The bank layout is [output column][K]. The replay buffer
+            // advances by K tiles for each column sharing the same input.
+            matmul_block_init<true>(activation, 1, NEMO_INPUT_GROUPS, cols, 1, k);
+            UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(1, k)));
+        } else if constexpr (blocked) {
             matmul_block_init<true>(activation, 1, NEMO_INPUT_GROUPS, 1, 1, k);
         } else {
             matmul_init(activation, 1, NEMO_INPUT_GROUPS);
@@ -94,8 +100,12 @@ void kernel_main() {
         cb_wait_front(x, k);
         cb_wait_front(1, 96);
         tile_regs_acquire();
-        for (uint32_t j = 0; j < cols; ++j) {
-            if constexpr (blocked) {
+        for (uint32_t j = 0; j < (strided ? 1 : cols); ++j) {
+            if constexpr (strided) {
+                for (uint32_t i = 0; i < k; i += 8) {
+                    matmul_block_k<true>(x, 1, i, i, 0, NEMO_INPUT_GROUPS, cols, 1, k, 8, 1);
+                }
+            } else if constexpr (blocked) {
                 for (uint32_t i = 0; i < k; i += 8) {
                     matmul_block_k<true>(x, 1, i, j * k + i, j, NEMO_INPUT_GROUPS, 1, 1, k, 8, 1);
                 }
@@ -158,6 +168,9 @@ void kernel_main() {
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
             init(x);
         }
+    }
+    if constexpr (strided) {
+        UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(1, 1)));
     }
     if constexpr (pack_rows) {
         pack_untilize_uninit(y);

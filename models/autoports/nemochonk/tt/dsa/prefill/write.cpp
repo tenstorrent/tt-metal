@@ -204,7 +204,15 @@ inline void index(
         for (uint32_t k = 0; k < end; k += 32) {
             cb_wait_front(LOGITS, 1);
             invalidate_l1_cache();
+#ifdef SCREEN_ROWS
+            const auto wanted = k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold) : 15u;
+#endif
             for (uint32_t r = 0; r < nr && (!SPLIT_INDEX_ROWS || r < 4); ++r) {
+#ifdef SCREEN_ROWS
+                if (!(wanted & (1u << r))) {
+                    continue;
+                }
+#endif
                 consume(
                     r,
                     k,

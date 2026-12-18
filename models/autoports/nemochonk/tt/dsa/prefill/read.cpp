@@ -200,7 +200,16 @@ void kernel_main() {
 #endif
                 invalidate_l1_cache();
                 const auto hist = get_read_ptr(CUTOFF) + 65536;
+#ifdef SCREEN_ROWS
+                const auto wanted =
+                    k + 32 < hi && k + 32 <= start + i + 5 ? screen<4>(get_read_ptr(SECOND_LOGITS), threshold) : 15u;
+#endif
                 for (uint32_t j = 0; j + 4 < nr; ++j) {
+#ifdef SCREEN_ROWS
+                    if (!(wanted & (1u << j))) {
+                        continue;
+                    }
+#endif
                     const auto keys = hist + 65536 + j * 32768;
                     const auto out = hist + (j + 1) * 8192;
                     consume(

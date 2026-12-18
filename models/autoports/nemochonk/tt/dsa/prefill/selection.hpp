@@ -347,6 +347,25 @@ inline uint32_t lengths(uint32_t shard) {
 }
 #endif
 #ifdef PRUNE_INDEX
+#ifdef SCREEN_ROWS
+// Each SFPU subvector stores its own maximum. For a positive cutoff,
+// all negative inputs (including -0) compare below it as signed words.
+// Leave negative cutoffs to the exact signed-magnitude path.
+template <uint32_t First>
+inline uint32_t screen(uint32_t input, const uint32_t* threshold) {
+    uint32_t rows = 0;
+#pragma GCC unroll 4
+    for (uint32_t j = 0; j < 4; ++j) {
+        auto p = words(input) + (PITCH + First + j) * 16;
+        const int32_t a = p[0], b = p[1], c = p[8], d = p[9];
+        const int32_t floor = threshold[j] ^ 0x80000000u;
+        const auto any =
+            uint32_t(floor < 0) | uint32_t(a > floor) | uint32_t(b > floor) | uint32_t(c > floor) | uint32_t(d > floor);
+        rows |= any << j;
+    }
+    return rows;
+}
+#endif
 inline void consume(
     uint32_t r,
     uint32_t k,
@@ -370,7 +389,7 @@ inline void consume(
     const auto floor = threshold;
     auto size = used;
 
-#ifdef MAX_SCORES
+#if defined(MAX_SCORES) && !defined(SCREEN_ROWS)
     // Each 32-key block has a maximum per SFPU lane. Only skip
     // complete intermediate blocks, since the last must finalize
     // selection even when this block contains no winners.

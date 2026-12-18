@@ -121,7 +121,7 @@ def main():
     p.add_argument("--networks", nargs="+", type=int, choices=range(4), default=[Pipeline.networks])
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--phases", type=int, nargs="+", choices=(2, 3, 4), default=[Pipeline.phases])
-    p.add_argument("--block", nargs="+", type=int, choices=range(4), default=[Pipeline.block])
+    p.add_argument("--block", nargs="+", type=int, choices=range(16), default=[Pipeline.block])
     p.add_argument("--pairs", nargs="+", type=int, choices=range(7), default=[int(Pipeline.pairs)])
     p.add_argument("--pack-rows", nargs="+", type=int, choices=(0, 1), default=[Pipeline.pack_rows])
     p.add_argument("--stages", nargs="+", type=int, choices=range(4), default=[Pipeline.stages])
