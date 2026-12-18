@@ -61,6 +61,32 @@ def main():
                     flush=True,
                 )
             cap.setdefault("sb", {})[Lv] = sb
+            thr = ttnn.to_layout(
+                P.cols(ttnn.to_layout(vals, ttnn.ROW_MAJOR_LAYOUT), k_top - 1, k_top), ttnn.TILE_LAYOUT
+            )
+            ge = ttnn.ge(sblk, thr)
+            sel2 = ttnn.repeat_interleave(ge, R, dim=3)
+            tail = ttnn.ge(
+                ctx[("iota", Lv)],
+                P.up(
+                    (torch.floor((torch.arange(a0, a0 + Sq, dtype=torch.float64) + 1) / R) * R)
+                    .float()
+                    .reshape(1, 1, Sq, 1),
+                    ttnn.float32,
+                ),
+            )
+            allowed = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel2, ttnn.float32), tail), ttnn.float32)
+            for nm, t in (("thr", thr), ("ge", ge), ("sel2", sel2), ("tail", tail), ("allowed", allowed), ("mask", m)):
+                b2 = both(t)
+                d = (b2[0] != b2[1]) & ~(torch.isnan(b2[0]) & torch.isnan(b2[1]))
+                print(
+                    f"  [Lv={Lv}] {nm} {tuple(b2.shape)} dtype {t.dtype}: chip0 != chip1 at {int(d.sum())}", flush=True
+                )
+            g2 = both(ge)[:, 0, 0]
+            ref_ge = (sb >= both(thr)[:, 0, 0, :, :1]).float()
+            print(
+                f"  [Lv={Lv}] ge vs host per chip", [int((g2[ch] != ref_ge[ch]).sum()) for ch in range(2)], flush=True
+            )
             cap["allc"] = both(ttnn.to_layout(allc, ttnn.TILE_LAYOUT))[:, 0, 0]
             cap["iq"] = both(iq)[:, 0]
             cap["mask"] = both(m)[:, 0, 0]
