@@ -4,10 +4,10 @@ import argparse
 import datetime
 import fcntl
 import os
-import shutil
 import signal
 import subprocess as sp
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -44,9 +44,12 @@ def main():
     name = f"{int(time.time())}-{rev[:10]}"
     snapshot = WORK / name
     snapshot.mkdir()
+    # Separate transient sources from persistent logs so cleanup cannot race
+    # repository-wide static analysis on the next commit.
+    source = tempfile.TemporaryDirectory(prefix="nemochonk-")
     archive = sp.check_output(["git", "archive", rev, HERE.relative_to(ROOT)])
-    sp.run(["tar", "-xf", "-"], cwd=snapshot, input=archive, check=True)
-    env = dict(os.environ, TT_METAL_HOME=str(ROOT), PYTHONPATH=f"{snapshot}:{ROOT}", PYTHONUNBUFFERED="1")
+    sp.run(["tar", "-xf", "-"], cwd=source.name, input=archive, check=True)
+    env = dict(os.environ, TT_METAL_HOME=str(ROOT), PYTHONPATH=f"{source.name}:{ROOT}", PYTHONUNBUFFERED="1")
     cmd = [sys.executable, "-m", "models.autoports.nemochonk." + a.module, *a.args]
     log = snapshot / "output.log"
     with (WORK / "jobs.log").open("a", buffering=1) as jobs, log.open("w") as out:
@@ -79,7 +82,7 @@ def main():
             idle()
         # Regenerate the exported sources from the logged Git revision.
         # Retain job logs and generated diagnostics, avoid accumulating copies.
-        shutil.rmtree(snapshot / HERE.relative_to(ROOT))
+        source.cleanup()
         data = log.read_text(errors="replace")
         print(data[-2400:])
         if proc.returncode < 0 or any(

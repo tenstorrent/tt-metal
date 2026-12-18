@@ -18,7 +18,7 @@ DSA = 8
 MOE = 28
 EXPERT = 2 * 768 * 4096 // TP
 # Matrix elements on one device. Every attention rank needs the single K and V
-# head and a full set of indexer scores. The router and input latent are replicated.
+# head and a full set of indexer scores. The router and both latent projections are replicated.
 PROJECTIONS = {
     "GDP input": GDP * H * (3072 + 9216 + 4608 + 1536 + 72 + 24) // TP,
     "GDP output": GDP * H * 1536 // TP,
@@ -29,7 +29,7 @@ PROJECTIONS = {
     "shared FFN": MOE * 2 * H * 4096 // TP,
     "router": MOE * H * 512,
     "latent input": MOE * H * 768,
-    "latent output": MOE * H * 768 // TP,
+    "latent output": MOE * H * 768,
     "LM head": H * 262144 // TP,
 }
 BANDWIDTH = 512e9

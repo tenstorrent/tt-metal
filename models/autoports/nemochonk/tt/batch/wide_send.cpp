@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from GPT-OSS fused_decode/kernels/boundary_sender.cpp. Each link owns
+// alternate rows, each with its own delivery core and receive semaphore.
+#include "api/dataflow/dataflow_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+
+void kernel_main() {
+    constexpr uint32_t batch = get_compile_time_arg_val(0);
+    constexpr uint32_t payload = get_compile_time_arg_val(1);
+    constexpr uint32_t chunk = get_compile_time_arg_val(2);
+    constexpr uint32_t producers = get_compile_time_arg_val(3);
+    constexpr uint32_t link = get_compile_time_arg_val(4);
+    constexpr uint32_t links = get_compile_time_arg_val(5);
+    constexpr uint32_t packets = (payload + chunk - 1) / chunk;
+    static_assert(packets <= 4);
+    const uint32_t partial = get_arg_val<uint32_t>(0);
+    const uint32_t output = get_arg_val<uint32_t>(1);
+    const uint32_t sem = get_arg_val<uint32_t>(2);
+    auto core = [](uint32_t row) { return get_arg_val<uint32_t>(3 + row); };
+    auto addr = [](uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy & 65535, offset); };
+    size_t arg_idx = 3 + batch;
+    auto fabric = FabricConnectionManager::build_from_args<
+        FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+    PacketHeaderPool::reset();
+    volatile PACKET_HEADER_TYPE* headers[2 * packets];
+    for (uint32_t i = 0; i < 2 * packets; ++i) {
+        headers[i] = PacketHeaderPool::allocate_header();
+    }
+    cb_reserve_back(19, 2 * payload / 2048);
+    const uint32_t stage = get_write_ptr(19);
+    auto buffer = [=](uint32_t wave) { return stage + (wave % 2) * payload; };
+    fabric.open_finish();
+    auto start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    if constexpr (link == 0) {
+        noc_semaphore_wait(start, producers);
+        for (uint32_t i = 1; i < links; ++i) {
+            noc_semaphore_inc(addr(core(i), get_semaphore(0)), 1);
+        }
+    } else {
+        noc_semaphore_wait(start, 1);
+    }
+    noc_async_read(addr(core(link), partial), buffer(0), payload);
+    for (uint32_t wave = 0; wave < batch / links; ++wave) {
+        const auto row = wave * links + link;
+        const auto xy = core(row);
+        const auto dst = safe_get_noc_addr(xy >> 16, xy & 65535, output, 0);
+        const auto target = safe_get_noc_addr(xy >> 16, xy & 65535, sem, 0);
+        // Alternate which direction carries the opposite rank across row pairs.
+        for (uint32_t p = 0; p < packets; ++p) {
+            const auto bytes = p + 1 == packets ? payload - p * chunk : chunk;
+            for (uint32_t dir = 0; dir < 2; ++dir) {
+                auto* header = headers[2 * p + dir];
+                const uint8_t hops = (wave % 2 == dir) ? 2 : 1;
+                header->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
+                if (p + 1 == packets) {
+                    header->to_noc_fused_unicast_write_atomic_inc(
+                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst + p * chunk, target, 1, true}, bytes);
+                } else {
+                    header->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst + p * chunk}, bytes);
+                }
+            }
+        }
+        noc_async_read_barrier();
+        if (row + links < batch) {
+            noc_async_read(addr(core(row + links), partial), buffer(wave + 1), payload);
+        }
+        noc_async_write(buffer(wave), addr(xy, output), payload);
+        for (uint32_t p = 0; p < packets; ++p) {
+            const uint32_t bytes = p + 1 == packets ? payload - p * chunk : chunk;
+            const auto src = buffer(wave) + p * chunk;
+            auto& fwd = fabric.get_forward_connection();
+            fwd.wait_for_empty_write_slot();
+            fwd.send_payload_without_header_non_blocking_from_address(src, bytes);
+            fwd.send_payload_flush_non_blocking_from_address((uint32_t)headers[2 * p], sizeof(PACKET_HEADER_TYPE));
+            auto& bwd = fabric.get_backward_connection();
+            bwd.wait_for_empty_write_slot();
+            bwd.send_payload_without_header_non_blocking_from_address(src, bytes);
+            bwd.send_payload_flush_non_blocking_from_address((uint32_t)headers[2 * p + 1], sizeof(PACKET_HEADER_TYPE));
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(addr(xy, sem), 1);
+    }
+    fabric.close();
+    noc_async_atomic_barrier();
+}

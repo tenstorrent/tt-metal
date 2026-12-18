@@ -35,8 +35,8 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
         parser.error("users must be in [1,16] and context in [32,1048576]")
-    if args.chunk < args.users or args.chunk % 32:
-        parser.error("chunk must be a positive multiple of 32")
+    if args.chunk < args.users:
+        parser.error("chunk must cover at least one token per user")
     if args.kv_tokens is None:
         args.kv_tokens = args.context
     if args.kv_tokens < args.context:
@@ -73,6 +73,8 @@ def command(args, directory):
         "trace_region_size": args.trace_bytes,
         "sample_on_device_mode": "decode_only",
         "enable_model_warmup": True,
+        # Absolute prefill offsets can resume at any token, including inside a KV page.
+        "prefill_chunk_alignment": 0,
         "fabric_config": "FABRIC_1D_RING",
         "l1_small_size": 24576,
     }
