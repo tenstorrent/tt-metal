@@ -1,4 +1,4 @@
-Current item: share arithmetic between paired controller softmaxes | started 2026-12-18 18:58:02 UTC | next: complete API test and inspect isolated SiTU errors | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: measure staggered requests and break down slow wide prefill | started 2026-12-18 18:59:58 UTC | next: isolate the controlled front and test paired coefficients | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 18:46:49 UTC
+## Run cost at 2026-12-18 18:59:58 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$326.3811 API-equivalent · 613,441,686 tokens
+$344.3245 API-equivalent · 645,315,383 tokens
 
-3.4050 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+3.6242 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 607651508 | 602825607 | 0 | 1142143 | 608793651 | 325.4232 | 16.3648 |
+| gpt-6.3-astra | 639456590 | 634304791 | 0 | 1210758 | 640667348 | 343.3666 | 17.2338 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 612271663 | 607331506 | 0 | 1170023 | 613441686 | 326.3811 | 3.4050 |
+| Total (elapsed) | 644076745 | 638810690 | 0 | 1238638 | 645315383 | 344.3245 | 3.6242 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 222752096 | 220769570 | 0 | 413454 | 223165550 | 120.7062 | 3.4050 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 148044141 | 146895828 | 0 | 299836 | 148343977 | 79.9383 | 3.3981 |
+| main | 236583691 | 234466348 | 0 | 438430 | 237022121 | 128.2625 | 3.6242 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 155892417 | 154623777 | 0 | 323403 | 156215820 | 84.9348 | 3.6118 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 123011406 | 122163000 | 0 | 237397 | 123248803 | 65.1483 | 3.2024 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.3905 |
-| Total (elapsed) | 612271663 | 607331506 | 0 | 1170023 | 613441686 | 326.3811 | 3.4050 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 133136617 | 132217457 | 0 | 257469 | 133394086 | 70.5390 | 3.4278 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.6011 |
+| Total (elapsed) | 644076745 | 638810690 | 0 | 1238638 | 645315383 | 344.3245 | 3.6242 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -120,8 +120,14 @@ $326.3811 API-equivalent · 613,441,686 tokens
 | separate error in cached keys and values from downstream routing errors | 11274224 | 11225775 | 0 | 14636 | 11288860 | 5.4633 | 0.0537 |
 | validate the hybrid serving candidate on short and 32K fp32 teacher logits | 4963445 | 4940444 | 0 | 5879 | 4969324 | 2.3953 | 0.0344 |
 | split local attention across otherwise idle decode workers | 9419300 | 9366473 | 0 | 17835 | 9437135 | 4.8826 | 0.0526 |
-| check adapter accuracy and session reuse on the exact hybrid configuration | 3804564 | 3789961 | 0 | 7561 | 3812125 | 1.9352 | 0.0186 |
-| Total (elapsed) | 612271663 | 607331506 | 0 | 1170023 | 613441686 | 326.3811 | 3.4050 |
+| check adapter accuracy and session reuse on the exact hybrid configuration | 3804564 | 3789961 | 0 | 7561 | 3812125 | 1.9352 | 0.0187 |
+| run all 22 TTI parameter tests on 4def4a1d25f and measure serving | 7829684 | 7797985 | 0 | 15740 | 7845424 | 4.0024 | 0.0398 |
+| expose the sliding window through the pinned vLLM metadata reader and rerun all 22 tests | 4485758 | 4472397 | 0 | 7031 | 4492789 | 2.1771 | 0.0220 |
+| evaluate SFPU controller gates offline while the parameter suite runs | 3863724 | 3718236 | 0 | 10305 | 3874029 | 3.0634 | 0.0592 |
+| trace early route divergence and recover low relative logits | 6040165 | 5969015 | 0 | 16210 | 6056375 | 3.6052 | 0.0409 |
+| schedule idle attention workers for the first three pages | 5158767 | 5121475 | 0 | 12619 | 5171386 | 2.8517 | 0.0348 |
+| share arithmetic between paired controller softmaxes | 4426984 | 4400076 | 0 | 6710 | 4433694 | 2.2437 | 0.0224 |
+| Total (elapsed) | 644076745 | 638810690 | 0 | 1238638 | 645315383 | 344.3245 | 3.6242 |
 
 <!-- /measured-costs -->
 
@@ -1117,3 +1123,26 @@ Estimate 0.04 agent h and 0.02 device h. The 0.0941 ms gain at 128 came from ass
 ### Paired controller softmaxes
 
 Estimate 0.06 agent h and 0.02 device h. The two groups already occupy one vector of partial sums. Share the second read of 24×64 bytes and one of two sequences of reciprocal RMS, exponential and reciprocal, preserving independent max and mass reductions. For one 16-lane vector at VLEN 128 this removes roughly 24 loads, 24 adds and 40 arithmetic instructions, at least 352 vector lane-group operations before issue and dependency stalls. The measured controlled branch cost is an upper bound. At 48 paired reductions per step, even 1 µs saved per reduction means 0.048 ms per decode and up to 3.07 ms per 2048-row prompt in four groups. Test behind INK_DUAL_COEFF with no change to live settings.
+
+### HTTP checkpoint 4b7a2a1281
+
+TTI 024254b3abed6b4e428c56d08ef9e5f17a483182. Report 1797619782876322827. **22/22 passed** in 440.48 s (0.1224 h). No failures. The corrected sliding-window configuration retained all checks. Host sampling covered 6,052/8,802 steps (68.76%). Device sampling covered 2,742 full and 8 filtered steps. Uncached prompt tokens 3,464.
+
+Warm server, fresh prefix per request, completions with greedy sampling, 128 output tokens, three repeats at B1 128 and one elsewhere. Cached-token counts must be zero. Speed excludes the first token from the decode interval. The first-token estimate uses the greater of useful HiFi4 work and one all-expert weight read across the 48 visits (49.781 ms), then one decode step at that input length. As on earlier runs the all-expert assumption overestimates bytes when the prompt has incomplete expert coverage. No synthetic estimate for B16 union coverage.
+
+| Users | Prompt | TTFT s | TTFT floor ms | Floor / TTFT | Per user t/s | Total decode t/s | End-to-end t/s | Host steps |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 0.1908 | 54.789 | 28.71% | 87.60 | 87.60 | 76.98 | 0/381 |
+| 16 | 128 | 2.0281 | — | — | 19.18 | 306.85 | 235.87 | 0/127 |
+| 1 | 4096 | 3.1419 | 72.116 | 2.30% | 82.60 | 82.60 | 27.35 | 0/127 |
+| 1 | 2048 | 1.5717 | 54.891 | 3.49% | 84.79 | 84.79 | 41.45 | 0/127 |
+| 1 | 8192 | 6.4562 | 142.287 | 2.20% | 80.87 | 80.87 | 15.95 | 0/127 |
+| 1 | 32768 | 29.0069 | 620.253 | 2.14% | 70.50 | 70.50 | 4.15 | 0/127 |
+
+**FUNCTIONAL** at 128/128 for one user. Decode 42.24% of the TTI 207.41 tokens/s ceiling. TTFT 8.09× its 23.571 ms ceiling. COMPLETE needs ≥103.71 tokens/s and ≤47.14 ms. At the hardware DRAM floor of 5.009 ms, the corresponding decode ceiling is 199.66 tokens/s. Measured 11.416 ms represents 43.87% of it. Relative to a767dbbaff3 the 128-token TTFT fell by 53.1%, while decode rose by 5.5%.
+
+First-token times relative to the supplied targets (128, 4096, 32768): 1.91×, 6.28×, 7.25×. Longer prompts need the most work.
+
+4935d30d93b and 0f5e99558cc each took ~0.02 h through precommit. The first native build of the paired coefficient helper emitted 22 register saves and restores on the stack. Inlining that helper reduced the number to zero. This addresses the ABI risk before a device launch.
+
+The seven-stage timings above place the controlled front and MLP mix at up to 742 ms per 2048-row chunk, including projection. Estimate 0.10 h plus 0.02 device h. Measure the current controlled and plain branch costs in isolation. Check independent prefetch of the next controller weights and split the work by task before changing the layout.
