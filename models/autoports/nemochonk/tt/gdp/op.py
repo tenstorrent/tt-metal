@@ -53,6 +53,7 @@ def stage(
     source_xy=(0, 1),
     *,
     compact=False,
+    head_waves=False,
     excluded=None,
     routing=(),
 ):
@@ -83,7 +84,7 @@ def stage(
     cbs = [
         cb([20], 3, BF16),
         cb([21], 4, BF16),
-        cb([22], 4, BF16),
+        cb([22], 8 if head_waves else 4, BF16),
         cb([23], 1),
         cb([24, 39], 10 if compact else 26),
         cb([25], 6, BF16),

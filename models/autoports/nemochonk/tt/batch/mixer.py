@@ -56,7 +56,15 @@ def bind_mixer(layer, b, site, res, out, batch):
     else:
         state = [stage.packed, stage.history, stage.state, *stage.routing]
         fragment, mem, signals = gdp.stage(
-            mesh, *state[:3], projected, mixed, rows=batch, compact=True, excluded=involved, routing=stage.routing
+            mesh,
+            *state[:3],
+            projected,
+            mixed,
+            rows=batch,
+            compact=True,
+            head_waves=waves,
+            excluded=involved,
+            routing=stage.routing,
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)

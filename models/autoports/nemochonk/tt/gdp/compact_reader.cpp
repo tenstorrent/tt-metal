@@ -108,6 +108,12 @@ void kernel_main() {
                 }
             }
         }
+#ifdef NEMO_HEAD_WAVES
+        if (u) {
+            clear_tiles(src, 8192);
+            noc_async_read_barrier();
+        }
+#endif
         if (lane.position <= 0) {
             clear_tiles(get_write_ptr(27), 8 * 4096);
             clear_tiles(src, 6144);
@@ -201,15 +207,15 @@ void kernel_main() {
         if (!early) {
             publish_gates();
         }
-        auto write_history = [&]() {
+        auto write_history = [&](uint32_t from, uint32_t id) {
             for (uint32_t t = 0; t < 3; ++t) {
                 if (lane.position >= 0) {
-                    noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(lane.id) + 1408 * t, 1408);
+                    noc_async_write(from + (t + 1) * 2048, hist.get_noc_addr(id) + 1408 * t, 1408);
                 }
             }
         };
 #ifndef NEMO_HEAD_WAVES
-        write_history();
+        write_history(src, lane.id);
         noc_async_write_barrier();
         stamps.mark(8 + u * 3);
 #endif
@@ -245,15 +251,18 @@ void kernel_main() {
         cb_push_back(39, 10);
         stamps.mark(3 + u * 3);
 #ifdef NEMO_HEAD_WAVES
-        // Compute is consuming its private scatter now. CB22 cannot be
-        // overwritten until this reader starts the next wave.
-        write_history();
-        noc_async_writes_flushed();
-        stamps.mark(8 + u * 3);
+        // Each wave owns four CB22 tiles. Both heads have the same lane
+        // and position. Defer all writes until W1 has completed.
+        if (u) {
+            write_history(src - 4 * 2048, lane.id - 3);
+            write_history(src, lane.id);
+        }
 #endif
     }
 #ifdef NEMO_HEAD_WAVES
     noc_async_write_barrier();
+    stamps.mark(8);
+    stamps.mark(11);
 #endif
     stamps.write(params_args, 32 + get_arg_val<uint32_t>(7) * 3 + head);
 }
