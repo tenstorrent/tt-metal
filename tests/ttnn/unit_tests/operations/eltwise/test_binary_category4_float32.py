@@ -737,3 +737,14 @@ def test_tensor_scalar(device, ttnn_op, kind, scalar):
             ulp_threshold=0,
             allow_nonfinite=True,
         )
+
+
+def test_ldexp_scalar_float32_exponents_share_a_program(device):
+    """A float32 input takes a float32 exponent tile whether or not bfloat16 holds the exponent, so 300.0 and 300.25
+    run one program."""
+    tt_a = ttnn.from_torch(torch.ones(1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    device.clear_program_cache()
+    ttnn.ldexp(tt_a, 300.0)
+    entries = device.num_program_cache_entries()
+    ttnn.ldexp(tt_a, 300.25)
+    assert device.num_program_cache_entries() == entries
