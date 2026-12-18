@@ -22,7 +22,7 @@
       TT_METAL_CACHE=/tmp/cache_mm_$arm timeout -k 30 900 python -m tracy -r -p -v -o $out/$arm/prof mm_block_sweep.py > $out/$arm/run.log 2>&1 || echo "ARM $arm DID NOT FINISH" >> $out/$arm/run.log
       find $out/$arm/prof -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; 2>/dev/null || true
       rm -rf $out/$arm/prof
-      echo "=== arm $arm: changed kernels $(grep -cE 'TT_LLK_(NULL|SLOW):' $out/$arm/run.log || true)"
+      echo "=== arm $arm: changed kernels $(grep -cE "TT_LLK_(NULL|SLOW):" $out/$arm/run.log || true)"
       grep -E "^CASE|SWEEP OK|DID NOT FINISH" $out/$arm/run.log || tail -20 $out/$arm/run.log
     done
     ls -R $out
@@ -51,7 +51,7 @@
       TT_METAL_CACHE=/tmp/cache_slow_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/run.log 2>&1 || true
       cp generated/profiler/ttt-device-perf-decode/reports/*/ops_perf_results_*.csv $out/$arm/ || true
       rm -rf generated/profiler/ttt-device-perf-decode
-      echo "=== arm $arm: slowed kernels $(grep -c 'TT_LLK_SLOW:' $out/$arm/run.log || true)"; tail -3 $out/$arm/run.log
+      echo "=== arm $arm: slowed kernels $(grep -c "TT_LLK_SLOW:" $out/$arm/run.log || true)"; tail -3 $out/$arm/run.log
     done
     ls -R $out
   model: llk-sweep-slow
