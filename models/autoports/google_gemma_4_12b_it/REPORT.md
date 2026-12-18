@@ -1,4 +1,4 @@
-Status: current item: precision choice (device = CPU sim on reasoning; measuring all-bf16 weights on device to set bounds) | started: 2026-12-18T12:00 | next: long evals (gpqa198, tau2) on the chosen setup; b16 attention throughput (attention agent); prefill norms (prefill agent) | decode DRAM util b1 32K: 0.910
+Status: current item: precision (device-only KL spikes: debugging agent; all-bf16 device bounds measured) + checkpoint evals done | started: 2026-12-18T12:00 | next: long evals gpqa198 then tau2 on a frozen snapshot | decode DRAM util b1 32K: 0.872 (29.0 ms at 4K; same code measured 0.910 at 10:28, see attempt 29)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -141,6 +141,7 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 | 26 | Page tables compared on the plugin's live rows (skip full 8192-wide rebuild when unchanged) | served b1 −4 ms | 0.2 | 0.2 | generator loop at max_len 262144: b1 33.71 → 29.74 ms, b16 43.56 → 41.65 ms |
 | 27 | Served bench: steady window, no min_tokens (it forced host sampling) | true served number | 0.3 | 0.4 | 128/128 b1 38.3 → 29.9 ms/token; host-sampled share 0% |
 | 28 | Precision study: all-bf16 weights on device (bounds); batch-invariance check | set bounds | 0.5 | 0.6 | device = CPU sim on reasoning (corr 1.00); all-bf16 device run exposed a batch-dependent defect: row ≥ 1 diverges from solo at position 128 (2nd full block) — spikes up to KL 16.7; with the attention agent |
+| 29 | b1 decode 27.79 → 29.00 ms between 10:28 and 12:34 (same model code) | find the regression | 0.3 | 0.4 | bisect over 7 model-folder snapshots from 97057586361 to e3628f8a1b8: all 29.00–29.01 ms, so not the model code; GEMMA4_TS on/off identical. Environmental (device clock or thermals after watchdog resets, or host load from the other run); to re-measure at a quiet time |
 
 ### Prefill attempts (prefill subagent; ttnn ops, model folder only)
 | # | Attempt | Expected | Est. h | Actual h | Result |
