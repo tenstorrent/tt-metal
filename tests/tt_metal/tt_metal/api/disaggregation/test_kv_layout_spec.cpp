@@ -7,12 +7,12 @@
 #include <cstdint>
 #include <variant>
 
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "internal/disaggregation/cache_tensor_layout_spec.hpp"
 

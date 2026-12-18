@@ -11,7 +11,7 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt_stl/strong_type.hpp>
 #include <tt-umd/types/arch.hpp>
 
