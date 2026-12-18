@@ -1,4 +1,4 @@
-Current item: attribute prompt traffic and eval sampling from measured counters | started 2026-12-18 17:52:59 UTC | next: run 32K replay and integrate live hybrid serving | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
+Current item: stage hybrid adapter and 32K replay controls | started 2026-12-18 17:56:42 UTC | next: compare correction planes and warm all serving traces | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 17:36:55 UTC
+## Run cost at 2026-12-18 17:56:42 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$224.9038 API-equivalent · 422,100,160 tokens
+$254.7977 API-equivalent · 480,913,120 tokens
 
-2.2402 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+2.5698 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 416657582 | 413302172 | 0 | 794543 | 417452125 | 223.9459 | 10.9423 |
+| gpt-6.3-astra | 475370711 | 471697484 | 0 | 894374 | 476265085 | 253.8398 | 12.5940 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 421277737 | 417808071 | 0 | 822423 | 422100160 | 224.9038 | 2.2402 |
+| Total (elapsed) | 479990866 | 476203383 | 0 | 922254 | 480913120 | 254.7977 | 2.5698 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 142390174 | 140998008 | 0 | 266849 | 142657023 | 78.2105 | 2.2402 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 100331311 | 99640044 | 0 | 215376 | 100546687 | 54.0012 | 2.2288 |
-| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 90877056 | 90198565 | 0 | 158085 | 91035141 | 47.8308 | 2.2175 |
+| main | 164158833 | 162615547 | 0 | 308592 | 164467425 | 89.7362 | 2.5698 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 114412940 | 113654688 | 0 | 242111 | 114655051 | 61.2123 | 2.5572 |
+| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 106295225 | 105561100 | 0 | 170961 | 106466186 | 54.9359 | 2.5566 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 83059041 | 82465555 | 0 | 154233 | 83213274 | 43.9034 | 2.0435 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.2123 |
-| Total (elapsed) | 421277737 | 417808071 | 0 | 822423 | 422100160 | 224.9038 | 2.2402 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 90503713 | 89866149 | 0 | 172710 | 90676423 | 47.9554 | 2.3641 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.5463 |
+| Total (elapsed) | 479990866 | 476203383 | 0 | 922254 | 480913120 | 254.7977 | 2.5698 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -84,9 +84,20 @@ $224.9038 API-equivalent · 422,100,160 tokens
 | overlap wide residual fetch and controller reads with computation | 2074111 | 2052402 | 0 | 5621 | 2079732 | 1.2195 | 0.0213 |
 | compare full scaled precision and overlapped attention at 32K | 4900510 | 4841024 | 0 | 13574 | 4914084 | 2.9553 | 0.0332 |
 | direct TP sum into convolution and local stripe synchronization | 3651870 | 3629927 | 0 | 8877 | 3660747 | 1.9826 | 0.0278 |
-| test a second BF16 input term for QKV projections | 5086628 | 5057878 | 0 | 9213 | 5095841 | 2.6217 | 0.0341 |
-| bound 128 and 2048 prefill stages and record expert unions | 2907468 | 2889033 | 0 | 8416 | 2915884 | 1.6397 | 0.0179 |
-| Total (elapsed) | 421277737 | 417808071 | 0 | 822423 | 422100160 | 224.9038 | 2.2402 |
+| test a second BF16 input term for QKV projections | 10563856 | 10499280 | 0 | 19958 | 10583814 | 5.5146 | 0.0590 |
+| bound 128 and 2048 prefill stages and record expert unions | 5465616 | 5427492 | 0 | 13172 | 5478788 | 3.0029 | 0.0262 |
+| verify isolated Harbor and Docker prerequisites for short evals | 8687537 | 8657768 | 0 | 10984 | 8698521 | 4.1406 | 0.0286 |
+| combine high and low attention output projections | 3406614 | 3392659 | 0 | 7848 | 3414462 | 1.7826 | 0.0198 |
+| measure long prefill and 32K fp32 accuracy with six dynamic cache groups | 2128518 | 2118015 | 0 | 3878 | 2132396 | 1.0863 | 0.0170 |
+| combine corrected QKV and output projections in wide prefill | 3086510 | 3072757 | 0 | 5767 | 3092277 | 1.5698 | 0.0283 |
+| protect overlapped inputs until the pack RISC finishes | 1383002 | 1378530 | 0 | 4056 | 1387058 | 0.7494 | 0.0121 |
+| isolate projection and expert precision on a fixed attention build | 2594739 | 2584728 | 0 | 4182 | 2598921 | 1.2813 | 0.0258 |
+| fix a pack-only mailbox wait in two-plane projection | 1761760 | 1755359 | 0 | 2451 | 1764211 | 0.8514 | 0.0166 |
+| multicast activation completion and specialize one-row packing | 2432883 | 2423909 | 0 | 3259 | 2436142 | 1.1717 | 0.0175 |
+| verify short-eval task manifests and images | 4302324 | 4283615 | 0 | 6076 | 4308400 | 2.1062 | 0.0288 |
+| send normalized controller pairs directly in matmul tile order | 10009550 | 9962312 | 0 | 12875 | 10022425 | 4.8778 | 0.0399 |
+| attribute prompt traffic and eval sampling from measured counters | 10884316 | 10785799 | 0 | 22954 | 10907270 | 6.0206 | 0.0618 |
+| Total (elapsed) | 479990866 | 476203383 | 0 | 922254 | 480913120 | 254.7977 | 2.5698 |
 
 <!-- /measured-costs -->
 
@@ -601,3 +612,21 @@ b245b224947 validated 1/2/4/8/16-row sampling with matching compiler settings on
 Eval accounting estimate 0.05 h. Snapshot all four worker counters at the same boundaries as the server metrics, excluding the preliminary streaming check. Retain both counts and fractions for per-step host sampling. Preserve Dockerfile image references even when task.toml delegates the build.
 
 All five eval offline tests passed, including a nonzero-offset worker counter case and detection of counter resets.
+
+### Hybrid server integration and replay controls
+
+Estimate 0.25 h. Keep the plugin at a fixed outer width and bucket internally. A host-only timing at 1M on four threads measured 1.55 / 1.18 / 1.16 ms for ordinary B1/4/16 preparation vs 7.76 / 8.10 ms for B1/4 with separate per-layer padding. At 65826cbdb2a the 9232-block hybrid pool, 512 MiB trace area and narrow B1/16 plans left 5,727,392,256 bytes per chip after warmup and replay. Final 96 physical IDs gave finite output at B16. Device 0.0197 h. Confirm room for seven prompt widths and three intermediate decode widths before deploying.
+
+507ef48ec7a measured dynamic S with dual KV reads, eight shared stores, real history and shuffled pages. Device 0.0246 h. Prefix times include a last-token projection and host logits per 2048 tokens. Respectively at 128/4096/32768 the measured seconds were 0.17079/3.34293/31.09904 vs FPU seconds 0.001967/0.066972/0.614650, utilization 1.15/2.00/1.98%. Per-chunk time grew to 2.238 s at the last 2048 queries. The measured gap relative to the TTFT goals at 4096 and 32768 is over sixfold even before HTTP scheduling.
+
+At 32K on 436 scored positions, KL mean 0.01944, p95 0.06327 and top-1 95.41%. By absolute position (count, mean, p95, top-1 percent):
+
+| Positions | N | KL mean | p95 | top-1 |
+|---|---:|---:|---:|---:|
+|32767|1|.02989|.02989|100|
+|32768–32895|128|.04639|.13302|90.63|
+|32896–33023|128|.00463|.02087|97.66|
+|33024–33151|127|.01104|.02390|97.64|
+|33152–33279|52|.00986|.03890|96.15|
+
+The full suffix, resumed 17+444 and serial teacher forcing yielded bit-identical final logits. The early bucket remains a defect to investigate. This measurement used the hardware graph below the vLLM adapter.
