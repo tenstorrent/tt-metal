@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Post-attention gather hub G (BRISC), outside the worker rectangle. Workers write their x1 tiles into G's cb_x and
-// their h tiles into G's cb_a (rows < 16 only: the first half of each tile), then bump sem_xg / sem_hg. G
+// their h tiles into G's cb_a ([TH, 32] tiles), then bump sem_xg / sem_hg. G
 // multicasts each assembled buffer once to the rectangle (same addresses) and sets sem_x / sem_h = 1 there.
 // (24 concurrent worker multicasts into the same rectangle measured 7-13x slower than gather + one multicast.)
 // Compile-time args: cb_a, cb_x, sem_xg, sem_hg, sem_x, sem_h, NW, PROF slot
@@ -18,7 +18,8 @@ constexpr uint32_t sem_h_id = get_compile_time_arg_val(5);
 constexpr uint32_t NW = get_compile_time_arg_val(6);
 constexpr uint32_t cb_prof = get_compile_time_arg_val(7);
 constexpr uint32_t sem_rg_id = get_compile_time_arg_val(8);  // R -> G: rinv round 2 multicast done
-constexpr uint32_t T16 = 2048, KTX = 120, KTH = 240;
+constexpr uint32_t TH = get_compile_time_arg_val(9);
+constexpr uint32_t T16 = TH * 64, KTX = 120, KTH = 240;
 #ifdef P4_PROF
 #define STAMP(i) prof[i] = get_timestamp_32b()
 #else
@@ -54,17 +55,6 @@ void kernel_main() {
 #endif
     STAMP(0);
 
-    // rows 16..31 are never written by workers: keep them finite
-    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-    for (uint32_t t = 0; t < KTX; ++t) {
-        noc_async_read(zeros, x_base + t * T16 + 1024, MEM_ZEROS_SIZE);
-        noc_async_read(zeros, x_base + t * T16 + 1536, MEM_ZEROS_SIZE);
-    }
-    for (uint32_t t = 0; t < KTH; ++t) {
-        noc_async_read(zeros, a_base + t * T16 + 1024, MEM_ZEROS_SIZE);
-        noc_async_read(zeros, a_base + t * T16 + 1536, MEM_ZEROS_SIZE);
-    }
-    noc_async_read_barrier();
     STAMP(1);
 
     volatile tt_l1_ptr uint32_t* xg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xg_id));
@@ -95,7 +85,7 @@ void kernel_main() {
     STAMP(5);
 #ifdef P4_PROF
     {
-        constexpr auto prof_args = TensorAccessorArgs<9>();
+        constexpr auto prof_args = TensorAccessorArgs<10>();
         const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(5), 256);
         noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(6)), 256);
         noc_async_write_barrier();

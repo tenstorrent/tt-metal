@@ -18,11 +18,24 @@ def pcc(a, b):
     return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
-def dev_tensor(mesh, t, dtype, per_chip=False):
+def dev_tensor(mesh, t, dtype, per_chip=False, th=32):
     mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if per_chip else ttnn.ReplicateTensorToMesh(mesh)
     return ttnn.from_torch(
-        t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mapper
+        t,
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        tile=ttnn.Tile([th, 32]),
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=mapper,
     )
+
+
+def tile_h(B):
+    th = os.environ.get("P4_TH", "auto")
+    if th == "auto":
+        return 1 if B == 1 else 16
+    return int(th)
 
 
 NAMES = [
@@ -116,9 +129,10 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
             mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
         )
         attn_d = ttnn.to_device(attn_h, mesh, memory_config=attn_mem)
-        xres_d = dev_tensor(mesh, pad(x), ttnn.float32)
-        xo_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.float32)
-        xob_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.bfloat16)
+        th = tile_h(B)
+        xres_d = dev_tensor(mesh, pad(x)[:th], ttnn.float32, th=th)
+        xo_d = dev_tensor(mesh, torch.zeros(th, 3840), ttnn.float32, th=th)
+        xob_d = dev_tensor(mesh, torch.zeros(th, 3840), ttnn.bfloat16, th=th)
         prof_d = None
         if os.environ.get("P4_PROF") == "1" and full:
             prof_d = ttnn.from_torch(
@@ -129,16 +143,16 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
             )
-        prog = pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full, prof=prof_d)
-        io = [attn_d, xres_d, xo_d, xob_d, W.w["o"], W.w["gu"], W.w["d"], W.gam] + ([prof_d] if prof_d else [])
+        prog = pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full, prof=prof_d, th=th)
+        io = [attn_d, xres_d, xo_d, xob_d, W.w["o"], W.w["gu"], W.w["d"], W.gam(th)] + ([prof_d] if prof_d else [])
         ttnn.generic_op(io, prog)
         ttnn.synchronize_device(mesh)
-        outs = [ttnn.to_torch(t).float().reshape(32, 3840)[:B] for t in ttnn.get_device_tensors(xo_d)]
+        outs = [ttnn.to_torch(t).float().reshape(th, 3840)[:B] for t in ttnn.get_device_tensors(xo_d)]
         ref = pa.reference([a.bfloat16().float() for a in attn], x, lw, cfg, full=full)
         same = (outs[0] - outs[1]).abs().max().item()
         rel = ((outs[0] - ref).norm() / ref.norm()).item()
         print(
-            f"  B={B} full={full}: pcc={pcc(outs[0], ref):.6f} rel_err={rel:.4e} chip0-chip1 max|d|={same:.3e}",
+            f"  B={B} th={th} full={full}: pcc={pcc(outs[0], ref):.6f} rel_err={rel:.4e} chip0-chip1 max|d|={same:.3e}",
             flush=True,
         )
         # timing

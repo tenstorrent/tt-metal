@@ -148,11 +148,12 @@ FORCE_INLINE void sumsq_from_sq() {
     cb_pop_front(cb_sq, NC);
 }
 
-// dst0 = cb_o[i] * rinv (col bcast) * cb_gam[gi] + cb_add[i]
+// dst0 = cb_o[i] * rinv * cb_gam[gi] + cb_add[i]   (rinv tiles hold each row's value in every column:
+// the sums of squares come from a matmul with a ones tile, so no broadcast is needed, for any tile height)
 FORCE_INLINE void norm_res(uint32_t i, uint32_t gi, uint32_t cb_add) {
     reconfig_data_format(cb_o, cb_rinv);
-    mul_bcast_cols_init(cb_o, cb_rinv);
-    mul_tiles_bcast_cols(cb_o, cb_rinv, i, 0, 0);
+    mul_tiles_init(cb_o, cb_rinv);
+    mul_tiles(cb_o, cb_rinv, i, 0, 0);
     reconfig_data_format_srcb(cb_gam);
     mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gam);
     mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gam, gi, 0);
@@ -239,9 +240,9 @@ void kernel_main() {
         cb_wait_front(cb_gu, 2);
         tile_regs_acquire();
         reconfig_data_format(cb_gu, cb_rinv);
-        mul_bcast_cols_init(cb_gu, cb_rinv);
-        mul_tiles_bcast_cols(cb_gu, cb_rinv, 0, 0, 0);
-        mul_tiles_bcast_cols(cb_gu, cb_rinv, 1, 0, 1);
+        mul_tiles_init(cb_gu, cb_rinv);
+        mul_tiles(cb_gu, cb_rinv, 0, 0, 0);
+        mul_tiles(cb_gu, cb_rinv, 1, 0, 1);
         geglu_tanh_tile_init<true>();
         geglu_tanh_tile<true>(0, 1, 2);
         tile_regs_commit();

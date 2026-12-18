@@ -19,7 +19,8 @@ constexpr uint32_t sem_rem_id = get_compile_time_arg_val(4);
 constexpr uint32_t sem_go_id = get_compile_time_arg_val(5);
 constexpr uint32_t NPK = get_compile_time_arg_val(6);
 constexpr uint32_t NROUNDS = get_compile_time_arg_val(7);
-constexpr uint32_t T16 = 2048;
+constexpr uint32_t TH = get_compile_time_arg_val(9);
+constexpr uint32_t T16 = TH * 64;
 constexpr uint32_t cb_prof = get_compile_time_arg_val(8);
 #ifdef P4_PROF
 #define STAMP(i) prof[i] = get_timestamp_32b()
@@ -42,8 +43,8 @@ void kernel_main() {
     const uint32_t mx1 = get_arg_val<uint32_t>(a++);
     const uint32_t my1 = get_arg_val<uint32_t>(a++);
     const uint32_t n_rect = get_arg_val<uint32_t>(a++);
-    constexpr auto attn_args = TensorAccessorArgs<9>();
-    const auto attn = TensorAccessor(attn_args, attn_addr, T16);
+    constexpr auto attn_args = TensorAccessorArgs<10>();
+    const auto attn = TensorAccessor(attn_args, attn_addr, 2048);
 
 #ifdef P4_PROF
     volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_prof));
@@ -51,7 +52,14 @@ void kernel_main() {
     STAMP(0);
     const uint32_t a_base = get_write_ptr(cb_a);
     for (uint32_t t = 0; t < KTO; ++t) {
-        noc_async_read(attn.get_noc_addr(t), a_base + t * T16, T16);
+        // a [TH,32] tile is face 0 rows 0..TH-1 then face 1 rows 0..TH-1 of the [32,32] tile
+        const uint64_t src = attn.get_noc_addr(t);
+        if constexpr (TH == 32) {
+            noc_async_read(src, a_base + t * T16, T16);
+        } else {
+            noc_async_read(src, a_base + t * T16, TH * 32);
+            noc_async_read(src + 512, a_base + t * T16 + TH * 32, TH * 32);
+        }
     }
     noc_async_read_barrier();
     STAMP(1);

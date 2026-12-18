@@ -6,7 +6,8 @@
 //   cb_x on F (outside the worker rectangle, so no multicast lands there) is F's all-reduce send staging,
 //   cb_a on F (free after F multicast the attention rows) holds the peer chip's partials,
 //   cb_x on R holds the per-worker sum-of-squares partials (round k at tile 24k).
-// A partial tile row r < B lives in face 0/1 rows r: two contiguous runs of SEG = B*32 bytes per tile.
+// Activation tiles are [TH, 32] (TH = tile height, >= batch): a bf16 tile is TH*64 bytes, fp32 TH*128.
+// The all-reduce staging on F is reused by round 2 once F's fabric RISC signals sem_sf (round 1 sent).
 //
 // Compile-time args: see post_attn.py (positional), then TensorAccessor args for xres, gam, xo, xob.
 // Runtime args: w, col0, f_x, f_y, r_x, r_y, g_x, g_y, mx0, my0, mx1, my1, n_rect, xres, gam, xo, xob, then NW (x, y).
@@ -29,7 +30,7 @@ constexpr uint32_t cb_xob = get_compile_time_arg_val(11);
 constexpr uint32_t cb_ones = get_compile_time_arg_val(12);
 constexpr uint32_t cb_x1s = get_compile_time_arg_val(13);
 constexpr uint32_t KTO = get_compile_time_arg_val(14);
-constexpr uint32_t SEG = get_compile_time_arg_val(15);
+constexpr uint32_t TH = get_compile_time_arg_val(15);
 constexpr uint32_t NW = get_compile_time_arg_val(16);
 constexpr uint32_t sem_in0_id = get_compile_time_arg_val(17);
 constexpr uint32_t sem_rem_id = get_compile_time_arg_val(18);
@@ -42,7 +43,8 @@ constexpr uint32_t FULL = get_compile_time_arg_val(24);
 constexpr uint32_t cb_prof = get_compile_time_arg_val(25);
 constexpr uint32_t sem_xg_id = get_compile_time_arg_val(26);
 constexpr uint32_t sem_hg_id = get_compile_time_arg_val(27);
-constexpr uint32_t TA0 = 28;
+constexpr uint32_t sem_sf_id = get_compile_time_arg_val(28);
+constexpr uint32_t TA0 = 29;
 
 #ifdef P4_PROF
 static volatile tt_l1_ptr uint32_t* prof;
@@ -52,8 +54,8 @@ static volatile tt_l1_ptr uint32_t* prof;
 #endif
 
 constexpr uint32_t NC = 5, NP = 10, KTX = 120, KTH = 240;
-constexpr uint32_t T16 = 2048, T32 = 4096;
-constexpr uint32_t AR_BYTES = KTX * 2 * SEG;  // one all-reduce payload (valid rows of 120 tiles)
+constexpr uint32_t T16 = TH * 64, T32 = TH * 128, ONES_BYTES = 2048;
+constexpr uint32_t AR_BYTES = KTX * T16;  // one all-reduce payload (120 bf16 tiles)
 
 FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr) {
     if (noc_index == 0) {
@@ -66,12 +68,7 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 FORCE_INLINE void send_partials(uint32_t fx, uint32_t fy, uint32_t stg, uint32_t col0) {
     cb_wait_front(cb_out, NC);
     const uint32_t src0 = get_read_ptr(cb_out);
-    uint64_t dst = get_noc_addr(fx, fy, stg + col0 * 2 * SEG);
-    for (uint32_t i = 0; i < NC; ++i) {
-        noc_async_write(src0 + i * T16, dst, SEG);
-        noc_async_write(src0 + i * T16 + 512, dst + SEG, SEG);
-        dst += 2 * SEG;
-    }
+    noc_async_write(src0, get_noc_addr(fx, fy, stg + col0 * T16), NC * T16);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(fx, fy, get_semaphore(sem_fg_id)), 1);
 }
@@ -81,19 +78,14 @@ FORCE_INLINE void recv_partials(uint32_t fx, uint32_t fy, uint32_t rstg, uint32_
     noc_semaphore_wait_min(sem, round);
     cb_reserve_back(cb_rem, NC);
     const uint32_t d0 = get_write_ptr(cb_rem);
-    uint64_t src = get_noc_addr(fx, fy, rstg + col0 * 2 * SEG);
-    for (uint32_t i = 0; i < NC; ++i) {
-        noc_async_read(src, d0 + i * T16, SEG);
-        noc_async_read(src + SEG, d0 + i * T16 + 512, SEG);
-        src += 2 * SEG;
-    }
+    noc_async_read(get_noc_addr(fx, fy, rstg + col0 * T16), d0, NC * T16);
     noc_async_read_barrier();
     cb_push_back(cb_rem, NC);
 }
 
 FORCE_INLINE void send_psum(uint32_t rx, uint32_t ry, uint32_t slots, uint32_t round, uint32_t w) {
     cb_wait_front(cb_psum, 1);
-    noc_async_write(get_read_ptr(cb_psum), get_noc_addr(rx, ry, slots + (round * NW + w) * T16), SEG);
+    noc_async_write(get_read_ptr(cb_psum), get_noc_addr(rx, ry, slots + (round * NW + w) * T16), T16);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(rx, ry, get_semaphore(sem_rp_id)), 1);
     cb_pop_front(cb_psum, 1);
@@ -150,18 +142,11 @@ void kernel_main() {
     cb_reserve_back(cb_ones, 1);
     {
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ones));
-        for (uint32_t i = 0; i < T16 / 4; ++i) {
+        for (uint32_t i = 0; i < ONES_BYTES / 4; ++i) {
             p[i] = 0x3f803f80u;
         }
     }
     cb_push_back(cb_ones, 1);
-    {
-        // remote-partial tiles: rows >= B are never written; keep them finite (zero)
-        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_rem));
-        for (uint32_t i = 0; i < NC * T16 / 4; ++i) {
-            p[i] = 0;
-        }
-    }
     // ---- O input: multicast by F into cb_a
     {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in0_id));
@@ -211,15 +196,11 @@ void kernel_main() {
         return;
     }
 
-    // ---- x1 all-gather: rows < 16 of our 5 tiles -> G, G multicasts the assembled [32, 120 tiles] to all
+    // ---- x1 all-gather: our 5 tiles -> G, G multicasts the assembled [TH, 120 tiles] to all
     {
         cb_wait_front(cb_x1b, NC);
         STAMP(6);
-        const uint32_t s0 = get_read_ptr(cb_x1b);
-        uint64_t dst = get_noc_addr(gx, gy, x_base + col0 * T16);
-        for (uint32_t i = 0; i < NC; ++i) {
-            noc_async_write(s0 + i * T16, dst + i * T16, T16 / 2);
-        }
+        noc_async_write(get_read_ptr(cb_x1b), get_noc_addr(gx, gy, x_base + col0 * T16), NC * T16);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(gx, gy, get_semaphore(sem_xg_id)), 1);
         cb_pop_front(cb_x1b, NC);
@@ -239,11 +220,7 @@ void kernel_main() {
     {
         cb_wait_front(cb_h, NP);
         STAMP(9);
-        const uint32_t s0 = get_read_ptr(cb_h);
-        const uint64_t dst = get_noc_addr(gx, gy, a_base + w * NP * T16);
-        for (uint32_t i = 0; i < NP; ++i) {
-            noc_async_write(s0 + i * T16, dst + i * T16, T16 / 2);
-        }
+        noc_async_write(get_read_ptr(cb_h), get_noc_addr(gx, gy, a_base + w * NP * T16), NP * T16);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(gx, gy, get_semaphore(sem_hg_id)), 1);
         cb_pop_front(cb_h, NP);
@@ -257,7 +234,8 @@ void kernel_main() {
     }
 
     // ---- all-reduce 2
-    send_partials(fx, fy, x_base + AR_BYTES, col0);
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_sf_id)), 1);
+    send_partials(fx, fy, x_base, col0);
     STAMP(11);
     recv_partials(fx, fy, a_base + AR_BYTES, col0, 2);
     STAMP(12);

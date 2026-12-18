@@ -24,6 +24,7 @@ constexpr uint32_t sem_go_id = get_compile_time_arg_val(6);
 constexpr uint32_t NW = get_compile_time_arg_val(7);
 constexpr uint32_t NROUNDS = get_compile_time_arg_val(8);
 constexpr uint32_t cb_prof = get_compile_time_arg_val(9);
+constexpr uint32_t sem_sf_id = get_compile_time_arg_val(10);
 #ifdef P4_PROF
 #define STAMP(i) prof[i] = get_timestamp_32b()
 #else
@@ -35,6 +36,11 @@ void kernel_main() {
     const uint32_t peer_mesh = get_arg_val<uint32_t>(a++);
     const uint32_t peer_chip = get_arg_val<uint32_t>(a++);
     const uint32_t ready_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t mx0 = get_arg_val<uint32_t>(a++);
+    const uint32_t my0 = get_arg_val<uint32_t>(a++);
+    const uint32_t mx1 = get_arg_val<uint32_t>(a++);
+    const uint32_t my1 = get_arg_val<uint32_t>(a++);
+    const uint32_t n_rect = get_arg_val<uint32_t>(a++);
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);
     conn.open();
     PacketHeaderPool::reset();
@@ -70,7 +76,7 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(ready_addr), (uint32_t)-1);
             noc_async_atomic_barrier();
         }
-        const uint32_t src = x_base + r * AR_BYTES;
+        const uint32_t src = x_base;  // staging reused by round 2 (workers wait for sem_sf)
         const uint32_t dst = a_base + r * AR_BYTES;
         for (uint32_t off = 0; off < AR_BYTES; off += MAX_PAYLOAD) {
             const uint32_t sz = (AR_BYTES - off) < MAX_PAYLOAD ? (AR_BYTES - off) : MAX_PAYLOAD;
@@ -83,6 +89,14 @@ void kernel_main() {
             conn.send_payload_flush_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
         }
         STAMP(11 + 3 * r);
+        if (r == 0 && NROUNDS > 1) {
+            const uint32_t sf = get_semaphore(sem_sf_id);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sf) = 1;
+            const uint64_t mc = noc_index == 0 ? get_noc_multicast_addr(mx0, my0, mx1, my1, sf)
+                                               : get_noc_multicast_addr(mx1, my1, mx0, my0, sf);
+            noc_semaphore_set_multicast(sf, mc, n_rect);
+            noc_async_write_barrier();
+        }
     }
     conn.close();
     noc_async_full_barrier();

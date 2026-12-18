@@ -17,7 +17,8 @@ constexpr uint32_t NW = get_compile_time_arg_val(4);
 constexpr uint32_t NROUNDS = get_compile_time_arg_val(5);
 constexpr uint32_t cb_prof = get_compile_time_arg_val(6);
 constexpr uint32_t sem_rg_id = get_compile_time_arg_val(7);
-constexpr uint32_t T16 = 2048, T32 = 4096;
+constexpr uint32_t TH = get_compile_time_arg_val(8);
+constexpr uint32_t T16 = TH * 64, T32 = TH * 128;
 #ifdef P4_PROF
 #define STAMP(i) prof[i] = get_timestamp_32b()
 #else
@@ -45,13 +46,6 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_prof));
 #endif
     STAMP(0);
-    // zero the slots once: workers only write rows < B of face 0
-    const uint32_t x_base = get_write_ptr(cb_x);
-    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-    for (uint32_t off = 0; off < NROUNDS * NW * T16; off += MEM_ZEROS_SIZE) {
-        noc_async_read(zeros, x_base + off, MEM_ZEROS_SIZE);
-    }
-    noc_async_read_barrier();
 
     volatile tt_l1_ptr uint32_t* rp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rp_id));
     const uint32_t sem_rinv = get_semaphore(sem_rinv_id);
@@ -76,7 +70,7 @@ void kernel_main() {
     }
 #ifdef P4_PROF
     {
-        constexpr auto prof_args = TensorAccessorArgs<8>();
+        constexpr auto prof_args = TensorAccessorArgs<9>();
         const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(7), 256);
         noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(8)), 256);
         noc_async_write_barrier();

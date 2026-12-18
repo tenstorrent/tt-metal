@@ -58,7 +58,7 @@ G_CORE = (10, 6)
     CB_ONES,
     CB_PROF,
 ) = range(19)
-SEM_IN0, SEM_REM, SEM_RINV, SEM_X, SEM_H, SEM_FG, SEM_RD, SEM_GO, SEM_RP, SEM_XG, SEM_HG, SEM_RG = range(12)
+SEM_IN0, SEM_REM, SEM_RINV, SEM_X, SEM_H, SEM_FG, SEM_RD, SEM_GO, SEM_RP, SEM_XG, SEM_HG, SEM_RG, SEM_SF = range(13)
 
 
 def f32_bits(v):
@@ -145,15 +145,23 @@ class PostAttnWeights:
         self.tpb = {k: v[1] for k, v in offs.items()}
         self.w = {k: upload_bank_stacked(mesh, stacks[k], wdtype, self.tpb[k]) for k in stacks}
         # gammas: [32, 2*3840] rows replicated: post-attn gamma | post-ff gamma * layer_scalar (same on both chips)
-        g = torch.cat([lw_per_chip[0]["post_attn_norm"], lw_per_chip[0]["post_ff_norm"] * s])[None].expand(32, -1)
-        self.gam = ttnn.from_torch(
-            g.contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
+        self._mesh = mesh
+        self._g = torch.cat([lw_per_chip[0]["post_attn_norm"], lw_per_chip[0]["post_ff_norm"] * s])
+        self._gam = {}
+
+    def gam(self, th):
+        """[th, 2*3840] rows replicated (post-attn gamma | post-ff gamma * layer_scalar), [th, 32] tiles."""
+        if th not in self._gam:
+            self._gam[th] = ttnn.from_torch(
+                self._g[None].expand(th, -1).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                tile=ttnn.Tile([th, 32]),
+                device=self._mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self._mesh),
+            )
+        return self._gam[th]
 
 
 def ring_geometry(wdtype, block_tiles=20, num_bufs=12):
@@ -180,12 +188,15 @@ def build_program(
     fidelity=ttnn.MathFidelity.HiFi2,
     layer_scalar=None,
     prof=None,
+    th=32,
 ):
-    assert 1 <= batch <= 16
+    """th: activation tile height (rows per tile, >= batch): 1, 2, 4, 8, 16 or 32."""
+    assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
     kto = W.kto
-    seg = batch * 32
-    ar_bytes = KTX * 2 * seg
+    t16, t32 = th * 64, th * 128
+    ar_bytes = KTX * t16
+    gam = W.gam(th)
     max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 16 * 16
     npk = (ar_bytes + max_payload - 1) // max_payload
     nrounds_ar = 2 if full else 1
@@ -213,18 +224,21 @@ def build_program(
     fv, rv, gv = v(F_CORE), v(R_CORE), v(G_CORE)
     wv = [v(c) for c in ws]
 
-    def cbd(cb_id, dtype, page, ntiles, cores):
-        return ttnn.CBDescriptor(
-            total_size=page * ntiles,
-            core_ranges=cores,
-            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page)],
-        )
+    tdesc = ttnn.TileDescriptor(th, 32)
+
+    def cbd(cb_id, dtype, page, ntiles, cores, tiny=True):
+        if tiny and page in (2048, 4096):  # activation tile: [th, 32]
+            page = t16 if page == 2048 else t32
+            fmt = ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page, tile=tdesc)
+        else:
+            fmt = ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page)
+        return ttnn.CBDescriptor(total_size=page * ntiles, core_ranges=cores, format_descriptors=[fmt])
 
     bf, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [
         cbd(CB_A, bf, 2048, KTH, rect_f),
         cbd(CB_X, bf, 2048, KTX, rect_fr),
-        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs),
+        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs, tiny=False),
         cbd(CB_OUT, bf, 2048, NC, wcrs),
         cbd(CB_REM, bf, 2048, NC, wcrs),
         cbd(CB_XRES, f32, 4096, NC, wcrs),
@@ -239,10 +253,10 @@ def build_program(
         cbd(CB_H, bf, 2048, NP, wcrs),
         cbd(CB_XO, f32, 4096, NC, wcrs),
         cbd(CB_XOB, bf, 2048, NC, wcrs),
-        cbd(CB_ONES, bf, 2048, 1, wcrs),
-        cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs.merge(fcrs).merge(gcrs).merge(rcrs)),
+        cbd(CB_ONES, bf, 2048, 1, wcrs, tiny=False),
+        cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs.merge(fcrs).merge(gcrs).merge(rcrs), tiny=False),
     ]
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(12)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(13)]
 
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     wcoords = []
@@ -277,7 +291,7 @@ def build_program(
                 m1.y,
                 n_rect,
                 xres.buffer_address(),
-                W.gam.buffer_address(),
+                gam.buffer_address(),
                 xo.buffer_address(),
                 xob.buffer_address(),
             ]
@@ -303,7 +317,7 @@ def build_program(
         CB_ONES,
         CB_X1S,
         kto,
-        seg,
+        th,
         NW,
         SEM_IN0,
         SEM_REM,
@@ -316,8 +330,9 @@ def build_program(
         CB_PROF,
         SEM_XG,
         SEM_HG,
+        SEM_SF,
     ]
-    wr_ct += ta(xres) + ta(W.gam) + ta(xo) + ta(xob) + (ta(prof) if prof is not None else [])
+    wr_ct += ta(xres) + ta(gam) + ta(xo) + ta(xob) + (ta(prof) if prof is not None else [])
     pdef = [("P4_PROF", "1")] if prof is not None else []
     cp_ct = [
         CB_A,
@@ -343,19 +358,21 @@ def build_program(
         int(full),
         s_bits,
     ]
-    hub_ct = [CB_A, kto, SEM_IN0, SEM_RD, SEM_REM, SEM_GO, npk, nrounds_ar, CB_PROF] + ta(attn)
+    hub_ct = [CB_A, kto, SEM_IN0, SEM_RD, SEM_REM, SEM_GO, npk, nrounds_ar, CB_PROF, th] + ta(attn)
     hub_ct += ta(prof) if prof is not None else []
     hub_rt = ttnn.RuntimeArgs()
     hub_rt[F_CORE[0]][F_CORE[1]] = [attn.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect] + (
         [prof.buffer_address(), NW] if prof is not None else []
     )
-    fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar, CB_PROF]
-    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG] + (ta(prof) if prof is not None else [])
+    fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar, CB_PROF, SEM_SF]
+    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG, th] + (ta(prof) if prof is not None else [])
     g_rt = ttnn.RuntimeArgs()
     g_rt[G_CORE[0]][G_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect] + (
         [prof.buffer_address(), NW + 1] if prof is not None else []
     )
-    red_ct = [CB_X, CB_RINV, SEM_RP, SEM_RINV, NW, nrounds_r, CB_PROF, SEM_RG] + (ta(prof) if prof is not None else [])
+    red_ct = [CB_X, CB_RINV, SEM_RP, SEM_RINV, NW, nrounds_r, CB_PROF, SEM_RG, th] + (
+        ta(prof) if prof is not None else []
+    )
     red_rt = ttnn.RuntimeArgs()
     red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect, gv.x, gv.y] + (
         [prof.buffer_address(), NW + 2] if prof is not None else []
@@ -380,6 +397,11 @@ def build_program(
             int(peer_id.mesh_id),
             int(peer_id.chip_id),
             int(ttnn.get_global_semaphore_address(ready_sem)),
+            m0.x,
+            m0.y,
+            m1.x,
+            m1.y,
+            n_rect,
         ]
         kernels = [
             ttnn.KernelDescriptor(
