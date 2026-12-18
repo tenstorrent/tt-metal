@@ -13,14 +13,14 @@
 #include <vector>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/tensor/host_tensor.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "metal2_host_api/test_helpers/test_helpers.hpp"
@@ -62,12 +62,12 @@ TensorParameter MakeDramTileTensorParameter(std::string name, const Shape& logic
 
 void WriteConstantBf16(distributed::MeshDevice& mesh_device, MeshTensor& tensor, float value) {
     std::vector<bfloat16> data(tensor.logical_volume(), bfloat16(value));
-    mesh_device.mesh_command_queue().enqueue_write_tensor(
+    mesh_device.mesh_command_queue(0).enqueue_write_tensor(
         HostTensor::from_vector(std::move(data), tensor.tensor_spec()), tensor);
 }
 
 std::vector<bfloat16> ReadBf16(distributed::MeshDevice& mesh_device, const MeshTensor& tensor) {
-    return mesh_device.mesh_command_queue().enqueue_read_tensor(tensor).to_vector<bfloat16>();
+    return mesh_device.mesh_command_queue(0).enqueue_read_tensor(tensor).to_vector<bfloat16>();
 }
 
 }  // namespace
@@ -208,7 +208,7 @@ void kernel_main() {
     spec.work_units =
         std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit_0", node, {"reader", "writer", "compute"})};
 
-    auto workload = experimental::MakeMeshWorkloadFromSpec(*mesh_device, spec);
+    distributed::MeshWorkload workload(*mesh_device, spec);
     Program& program = workload.get_programs().begin()->second;
 
     ProgramRunArgs params;
@@ -221,7 +221,7 @@ void kernel_main() {
         {TensorParamName{"b"}, TensorArgument{b_tensor}},
         {TensorParamName{"c"}, TensorArgument{c_tensor}},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     constexpr float kA = 2.0f;
     constexpr float kB = 3.0f;
@@ -232,7 +232,7 @@ void kernel_main() {
     std::vector<uint32_t> zero_report(2, 0u);
     slow_dispatch::WriteToL1(*mesh_device, node, kLlkReportAddr, zero_report);
 
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, /*blocking=*/true);
 
     std::vector<uint32_t> reported;
     slow_dispatch::ReadFromL1(*mesh_device, node, kLlkReportAddr, 2 * sizeof(uint32_t), reported);
@@ -302,7 +302,7 @@ void kernel_main() {
     spec.tensor_parameters = {a_param, b_param, c_param};
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit_0", node, {"compute"})};
 
-    auto workload = experimental::MakeMeshWorkloadFromSpec(*mesh_device, spec);
+    distributed::MeshWorkload workload(*mesh_device, spec);
     Program& program = workload.get_programs().begin()->second;
 
     ProgramRunArgs params;
@@ -311,7 +311,7 @@ void kernel_main() {
         {TensorParamName{"b"}, TensorArgument{b_tensor}},
         {TensorParamName{"c"}, TensorArgument{c_tensor}},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     constexpr float kA = 2.0f;
     constexpr float kB = 4.0f;
@@ -319,7 +319,7 @@ void kernel_main() {
     WriteConstantBf16(*mesh_device, b_tensor, kB);
     WriteConstantBf16(*mesh_device, c_tensor, 0.0f);
 
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, /*blocking=*/true);
 
     const auto output = ReadBf16(*mesh_device, c_tensor);
     EXPECT_EQ(output, std::vector<bfloat16>(c_tensor.logical_volume(), bfloat16(kA * kB)));
@@ -440,21 +440,21 @@ void kernel_main() {
     spec.tensor_parameters = {c_param};
     spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit_0", node, {"writer", "compute"})};
 
-    auto workload = experimental::MakeMeshWorkloadFromSpec(*mesh_device, spec);
+    distributed::MeshWorkload workload(*mesh_device, spec);
     Program& program = workload.get_programs().begin()->second;
 
     ProgramRunArgs params;
     params.tensor_args = {
         {TensorParamName{"c"}, TensorArgument{c_tensor}},
     };
-    experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     // Must match kAWord / kBWord in the compute kernel.
     constexpr float kA = 2.0f;
     constexpr float kB = 5.0f;
     WriteConstantBf16(*mesh_device, c_tensor, 0.0f);
 
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, /*blocking=*/true);
 
     const auto output = ReadBf16(*mesh_device, c_tensor);
     EXPECT_EQ(output, std::vector<bfloat16>(c_tensor.logical_volume(), bfloat16(kA * kB)));

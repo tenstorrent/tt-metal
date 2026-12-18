@@ -25,8 +25,7 @@ from ....layers.linear import Linear
 from ....layers.module import Module, ModuleList, Parameter
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
-from ....utils import cache
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.padding import pad_vision_seq_parallel, torch_pad
 from ....utils.substate import pop_substate, rename_substate
@@ -227,10 +226,11 @@ class WanTransformerBlock(Module):
             spatial_1BND, dynamic_weight=(1.0 + c_scale_msa_1B1D), dynamic_bias=c_shift_msa_1B1D
         )
 
-        if self.ccl_manager.topology == ttnn.Topology.Linear:
+        tp_axis = self.parallel_config.tensor_parallel.mesh_axis
+        if self.ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) != ttnn.Topology.Ring:
             if self.parallel_config.tensor_parallel.factor > 1:
                 spatial_normed_1BND = self.ccl_manager.all_gather_persistent_buffer(
-                    spatial_normed_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
+                    spatial_normed_1BND, dim=3, mesh_axis=tp_axis
                 )
 
             spatial_ff_1BND = self.ffn(spatial_normed_1BND, compute_kernel_config=self.ff_compute_kernel_config)
@@ -907,6 +907,10 @@ class WanCheckpoint:
         self._state_dict = torch_transformer.state_dict()
 
     @property
+    def model_name(self) -> str:
+        return os.path.basename(self._name)
+
+    @property
     def subfolder(self) -> str:
         return self._subfolder
 
@@ -945,24 +949,4 @@ class WanCheckpoint:
             is_fsdp=is_fsdp,
             model_type=model_type,
             lora_enabled=lora_enabled,
-        )
-
-    def load(
-        self,
-        model: WanTransformer3DModel,
-        *,
-        mesh_device: ttnn.MeshDevice,
-        parallel_config: DiTParallelConfig,
-        is_fsdp: bool,
-    ) -> None:
-        """Load (or reload) weights for a previously-built transformer."""
-        cache.load_model(
-            tt_model=model,
-            get_torch_state_dict=lambda: self._state_dict,
-            model_name=os.path.basename(self._name),
-            subfolder=self._subfolder,
-            parallel_config=parallel_config,
-            mesh_shape=tuple(mesh_device.shape),
-            mesh_device=mesh_device,
-            is_fsdp=is_fsdp,
         )

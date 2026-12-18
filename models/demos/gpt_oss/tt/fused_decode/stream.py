@@ -32,8 +32,9 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.gpt_oss.settings import flag
 
-from .config import DECODE_BOUNDARY_PREFETCH_ALL
+from .config import DECODE_BOUNDARY_PREFETCH_ALL, qkv_rope_exact_lite
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 NBIAS = 4  # residual terms carrying a bias (BFP4: relative error ~ 8^-NBIAS of the 16-value group maximum)
@@ -285,26 +286,68 @@ def _page_bytes(tiles, tile_bytes):
 _BANK_WORKERS = {}
 
 
+def robust_readers(mesh_device):
+    """Harvest-robust reader placement (bank_workers and _BankStreamOp's growth): on for Blackhole 1x4, the mesh the
+    fused decode runs on. Elsewhere the previous placement (the furthest-east chip's workers, readers growing east and
+    west)."""
+    return ttnn.device.is_blackhole(mesh_device) and tuple(mesh_device.shape) == (1, 4)
+
+
+def device_bank_workers(mesh_device):
+    """Each device's own optimal NOC0 reader core per DRAM bank (logical coordinates), one list per device."""
+    rows, cols = mesh_device.shape[0], mesh_device.shape[1]
+    out = []
+    for coord in (ttnn.MeshCoordinate(r, c) for r in range(rows) for c in range(cols)):
+        a = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0, coord)
+        out.append([a[b] for b in sorted(a)])
+    return out
+
+
 def bank_workers(mesh_device):
     """[logical worker core] per DRAM bank: the optimal NOC0 reader cores the streamed ops place their readers around.
-    Every device of the mesh runs the same placement, but the chips are harvested differently (QuietBox 2: the right
-    banks' worker column is 6 / 7 / 5 / 7 on chips 0 / 1 / 2 / 3), so the reference chip matters: it is the one whose
-    workers sit furthest east (largest column sum; ties: the first). Readers west of a chip's own bank worker read
-    slower and the slowest chip sets every all-reduce: plain batch-1 decode at 2.38 ms per token with a column-7 chip
-    as the reference vs 2.85 / 3.02 ms with the column-6 / column-5 chip, whatever the mesh's chip order."""
+
+    One program serves every device of the mesh, but the chips are harvested differently, and a device's optimal
+    reader for a bank is the first unharvested worker column physically east of the bank's DRAM column
+    (tt_metal/common/core_assignment.cpp). Logical columns skip harvested ones, so one logical column is a different
+    physical column per chip (QuietBox 2: the east banks' worker column is 6 / 7 / 5 / 7 on chips 0 / 1 / 2 / 3). A
+    reader physically west of the east DRAM column gets its NOC0 data the long way round the torus row, through the
+    west DRAM column, sharing links with the west banks' streams (up to 1.55x slower), and the slowest chip sets every
+    all-reduce. Robust (robust_readers, after gtobarTT): per bank the largest logical column over the devices, which is
+    at or east of the bank on every device, and so is every column past it (logical columns keep the physical order).
+    Otherwise the workers of the one chip whose workers sit furthest east (largest column sum; ties: the first): plain
+    batch-1 decode at 2.38 ms per token with a column-7 chip as the reference vs 2.85 / 3.02 ms with the column-6 /
+    column-5 chip. Banks keep their row on every device (Blackhole harvests columns only)."""
     key = id(mesh_device)
+    robust = robust_readers(mesh_device)
     cached = _BANK_WORKERS.get(key)
-    if cached is None or cached[0] is not mesh_device:
-        best = None
-        rows, cols = mesh_device.shape[0], mesh_device.shape[1]
-        for coord in (ttnn.MeshCoordinate(r, c) for r in range(rows) for c in range(cols)):
-            a = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0, coord)
-            workers = [a[b] for b in sorted(a)]
-            east = sum(w.x for w in workers)
-            if best is None or east > best[0]:
-                best = (east, workers)
-        cached = _BANK_WORKERS[key] = (mesh_device, best[1])
-    return list(cached[1])
+    if cached is None or cached[0] is not mesh_device or cached[1] != robust:
+        per = device_bank_workers(mesh_device)
+        if robust:
+            workers = []
+            for bank in range(len(per[0])):
+                ys = {a[bank].y for a in per}
+                assert len(ys) == 1, f"bank {bank}: optimal worker rows differ across devices: {ys}"
+                workers.append(ttnn.CoreCoord(max(a[bank].x for a in per), ys.pop()))
+        else:
+            best = None
+            for w in per:
+                east = sum(c.x for c in w)
+                if best is None or east > best[0]:
+                    best = (east, w)
+            workers = best[1]
+        cached = _BANK_WORKERS[key] = (mesh_device, robust, workers, per)
+    return list(cached[2])
+
+
+def _bank_sides(mesh_device):
+    """(west, east): the west banks' worker column, and the smallest logical column any device places an east bank's
+    worker at. A west-bank reader at or past `east` sits east of the east DRAM column on that device, so its data
+    would cross that column and share the east banks' links."""
+    bank_workers(mesh_device)
+    per = _BANK_WORKERS[id(mesh_device)][3]
+    west = min(c.x for w in per for c in w)
+    east = min(c.x for w in per for c in w if c.x > west)
+    return west, east
 
 
 def row_placement(mesh_device, per_bank, exclude=()):
@@ -314,21 +357,39 @@ def row_placement(mesh_device, per_bank, exclude=()):
     5.689 -> 5.626 ms), then the row above (then below). Measured with every reader streaming one bank's share (16 KB
     trid-pipelined reads, one device): 490 GB/s (95.7 % of 512) vs 464 for the placement that spreads a bank's
     readers over neighbouring rows: readers off the bank's row lose NOC arbitration to the row's own and finish
-    their share late, and the bank finishes with its slowest reader. Returns {bank: [CoreCoord] * per_bank}."""
+    their share late, and the bank finishes with its slowest reader. Returns {bank: [CoreCoord] * per_bank}.
+
+    Harvest-robust (robust_readers): every reader stays on its bank's side of the DRAM columns on every device (east
+    banks: at or east of the bank worker; west banks: west of every device's east-bank worker, _bank_sides), and a
+    bank short of such cores on its own row takes them from the rows BELOW it. NOC0 moves data in +x then +y with
+    wraparound (tt_metal/impl/device/experimental/device.cpp noc_hop_distance), so a reader one row below the bank is
+    one extra hop, while a reader west of the DRAM column on its own row (what the non-robust placement does past its
+    segment on some chips) or one row above it waits for the data to go round the whole row or column: QuietBox 2
+    (17 x 12 grid) ~14 / ~13 hops vs 2-5. Logical row grid.y - 1 wraps to row 0 across the two non-worker rows."""
     opt = bank_workers(mesh_device)
     grid = mesh_device.compute_with_storage_grid_size()
     used = {tuple(c) for c in exclude}
     out = {}
     cand = {}
+    robust = robust_readers(mesh_device)
+    if robust:
+        west, east = _bank_sides(mesh_device)
     for b, w in enumerate(opt):
         mates = sorted(c.x for c in opt if c.y == w.y)
         k, n = mates.index(w.x), len(mates)
         lo = w.x if k else 0
         hi = mates[k + 1] if k + 1 < n else grid.x
-        # phases: own segment, what the row has left, the row above, the row below
-        cand[b] = [(w.y, range(lo, hi)), (w.y, range(grid.x)), (w.y - 1, range(grid.x)), (w.y + 1, range(grid.x))]
+        if robust:
+            side = range(w.x, grid.x) if w.x != west else range(west, east)
+            seg = range(max(lo, side.start), min(hi, side.stop))
+            # phases: own segment, the rest of the row's safe columns, then the safe columns of the rows below, nearest
+            # first (d rows below: d more NOC0 hops; still fewer than the row-long wrap of a wrong-side column)
+            cand[b] = [(w.y, seg), (w.y, side)] + [((w.y + d) % grid.y, side) for d in range(1, grid.y)]
+        else:
+            # phases: own segment, what the row has left, the row above, the row below
+            cand[b] = [(w.y, range(lo, hi)), (w.y, range(grid.x)), (w.y - 1, range(grid.x)), (w.y + 1, range(grid.x))]
         out[b] = []
-    for phase in range(4):  # every bank's segment before any bank takes leftovers
+    for phase in range(len(next(iter(cand.values())))):  # every bank's segment before any bank takes leftovers
         for b, w in enumerate(opt):
             y, xs = cand[b][phase]
             if not 0 <= y < grid.y:
@@ -368,13 +429,17 @@ class _BankStreamOp:
         placed = [] if explicit is None else list(explicit)
         if explicit is not None and readers:  # (readers None: a per-bank core count, e.g. the balanced down)
             assert len(placed) == len(workers) * readers
+        # Harvest-robust (robust_readers): readers grow east of the bank worker only. The worker is at or east of the
+        # bank's DRAM column on every device and so is every column past it; a column west of it can be physically
+        # west of that DRAM column on another device (bank_workers).
+        robust = robust_readers(mesh_device)
         for bank, core in enumerate(workers if explicit is None else []):
             cores = [] if (core.x, core.y) in exclude else [core]
             # along the row (+dx before -dx); with exclusions, nearest first (Manhattan) over the rows within 2
-            cand = [(dx, 0) for d in range(1, grid.x) for dx in (d, -d)]
+            cand = [(dx, 0) for d in range(1, grid.x) for dx in ((d,) if robust else (d, -d))]
             if exclude:
                 cand = sorted(
-                    ((dx, dy) for dx in range(-grid.x, grid.x) for dy in range(-2, 3)),
+                    ((dx, dy) for dx in range(0 if robust else -grid.x, grid.x) for dy in range(-2, 3)),
                     key=lambda p: (abs(p[0]) + abs(p[1]), abs(p[1]), abs(p[0]), p[0] < 0, p[1] < 0),
                 )
             for dx, dy in cand:
@@ -384,6 +449,12 @@ class _BankStreamOp:
                     used.add((x, y))
             assert len(cores) == readers, f"no room for {readers} readers next to bank {bank} worker {core}"
             placed += [(c, bank, r) for r, c in enumerate(cores)]
+        if robust and explicit is None:
+            # the west banks' readers must stay west of every device's east bank worker (_bank_sides)
+            west, east = _bank_sides(mesh_device)
+            assert all(
+                c.x < east for c, b, _ in placed if workers[b].x == west
+            ), f"west-bank readers reach column {east}: {sorted({(c.x, c.y) for c, b, _ in placed})}"
         vcs = []
         for i, (core, bank, r) in enumerate(placed):
             vc = (bank + r) & 0x3
@@ -395,6 +466,10 @@ class _BankStreamOp:
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.assignments[0][0], self.assignments[0][0])])
         for c, *_ in self.assignments[1:]:
             self.cores = self.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(c, c)]))
+
+    def _split_defines(self):
+        """Kernel defines of the exact MXFP4 split streams (fused_decode/mxfp4_split.py)."""
+        return [("EXPERT_SPLIT", "1")] + ([("SPLIT_RANKS", str(self.ranks))] if self.ranks is not None else [])
 
     def logical_bank(self, bank):
         return (bank + self.rot) % self.banks
@@ -429,11 +504,12 @@ class _BankStreamOp:
         compute="matmul",
         compute_rt=None,
         defines=None,
+        reader=None,
     ):
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / f"stream_{name}_reader.cpp"),
+                kernel_source=str(KERNEL_DIR / f"stream_{reader or name}_reader.cpp"),
                 core_ranges=self.cores,
                 compile_time_args=reader_ct,
                 runtime_args=reader_rt,
@@ -455,11 +531,28 @@ class _BankStreamOp:
                 runtime_args=compute_rt if compute_rt is not None else [],
                 defines=defines or [],
                 config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, math_approx_mode=False
+                    math_fidelity=ttnn.MathFidelity.LoFi,
+                    fp32_dest_acc_en=True,
+                    math_approx_mode=False,
                 ),
             ),
         ]
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def _native_defines():
+    """W_TRANSPOSED (transposed BFP4 tiles), + W_FP32_FOLD with GPT_OSS_DECODE_SPLIT_NATIVE_FOLD=1 (gpt-oss-20b release
+    settings): custom_mm's two split accumulators are folded in FP32 on the SFPU instead of by custom_mm's finalize,
+    which passes one of them through SrcB (TF32) (kernels/stream_matmul_compute.cpp)."""
+    fold = flag("GPT_OSS_DECODE_SPLIT_NATIVE_FOLD")
+    return [("W_TRANSPOSED", "1")] + ([("W_FP32_FOLD", "1")] if fold else [])
+
+
+def _native_round_only(split, ranks):
+    """Whether a decode expert stream of this split spec runs natively (GPT_OSS_DECODE_SPLIT_NATIVE)."""
+    from .config import decode_split_native, decode_split_round_only
+
+    return split and ranks == 0 and decode_split_round_only() and decode_split_native()
 
 
 class ExpertGateUpStream(_BankStreamOp):
@@ -467,8 +560,11 @@ class ExpertGateUpStream(_BankStreamOp):
     UINT16 / BF16 row-major buffers whose first k entries are the routed experts and their softmax weights; act: [k,
     I_pad] BF16 row-major L1, receives w_e * SwiGLU(gate_e, up_e) per routed expert e."""
 
-    def __init__(self, mesh_device, hidden, inter_pad, num_sel, swiglu_limit, alpha, readers):
+    def __init__(
+        self, mesh_device, hidden, inter_pad, num_sel, swiglu_limit, alpha, readers, weight_dtype=ttnn.bfloat4_b
+    ):
         super().__init__(mesh_device, readers, rot=EXPERT_BANK_ROT)
+        self.weight_dtype = weight_dtype
         self.kx = hidden // TILE
         self.kt = self.kx + 1
         self.num_sel = num_sel
@@ -477,22 +573,54 @@ class ExpertGateUpStream(_BankStreamOp):
         assert self.P % readers == 0, f"{self.P} pairs per bank do not split over {readers} readers"
         self.pairs = self.P // readers
         self.limit, self.alpha = swiglu_limit, alpha
-        self.col_bytes = self.kt * BFP4_TILE_BYTES
+        # weight_dtype "split" / "split_r<k>" = exact MXFP4 split streams (fused_decode/mxfp4_split.py); split_r<k>:
+        # only the top-k routed experts read the exact parts, the others a BFP4 rounding stored after them
+        from . import mxfp4_split as ms
+
+        self.split, self.ranks = ms.split_spec(weight_dtype)
+        self.native = _native_round_only(self.split, self.ranks)
+        if self.native:  # a plain bfloat4_b stream of transposed tiles (W_TRANSPOSED)
+            self.split, self.weight_dtype = False, ttnn.bfloat4_b
+        if self.split:
+            self.part4 = self.kt * ms.BFP4_BYTES
+            self.part2 = self.kx * ms.BFP2_BYTES
+            self.page4, self.page2 = ms.page_bytes(self.part4), ms.page_bytes(self.part2)
+            s4, s2 = ms.gate_up_sequences(self.kx)
+            self.meta4, self.meta2 = ms.metadata_words(s4), ms.metadata_words(s2)
+            self.kt4, self.kt2 = len(s4), len(s2)
+            from .config import decode_split_round_only
+
+            self.round_only = decode_split_round_only() and self.ranks == 0  # only the rounded parts stored
+            self.col_bytes = (
+                self.part4
+                if self.round_only
+                else self.part4 + self.part2 + (self.part4 if self.ranks is not None else 0)
+            )
+        else:
+            self.tile_bytes = TILE_BYTES[self.weight_dtype]
+            self.col_bytes = self.kt * self.tile_bytes
+            self.page_bytes = _page_bytes(self.kt, self.tile_bytes)
         self.expert_stride = 2 * self.P * self.col_bytes
-        self.page_bytes = _page_bytes(self.kt, BFP4_TILE_BYTES)
 
     def weight_rows(self, num_experts):
         return num_experts * 2 * self.P * self.kt * TILE
 
     def __call__(self, x, ids, scores, weights, act):
-        cb_x, cb_w, cb_idx, cb_scr, cb_act = 0, 1, 2, 3, 16
+        cb_x, cb_w, cb_idx, cb_scr, cb_act, cb_w2 = 0, 1, 2, 3, 16, 4
         cbs = [
             self._cb(cb_x, ttnn.bfloat16, TINY_BYTES, self.kt, tiny=True),
-            self._cb(cb_w, ttnn.bfloat4_b, BFP4_TILE_BYTES, 3 * self.kt),
+            # split: the compressed custom_mm sets the weight formats per tile; the CB format is a placeholder
+            self._cb(cb_w, ttnn.bfloat8_b, self.part4, 3)
+            if self.split
+            else self._cb(cb_w, self.weight_dtype, self.tile_bytes, 3 * self.kt),
             self._cb(cb_idx, ttnn.uint16, 64, 1),
             self._cb(cb_scr, ttnn.bfloat16, 64, 1),
             self._cb(cb_act, ttnn.bfloat16, TINY_BYTES, 4, tiny=True),
         ]
+        if self.split:
+            # split_r0 (no exact rank): the compute reads the rounded BFP4 part only and the reader fills no cb_w2 page
+            # (kernels/stream_expert_split_reader.cpp), so the CB keeps a token page size, as the down stream's
+            cbs.append(self._cb(cb_w2, ttnn.bfloat8_b, self.part2 if self.ranks != 0 else 64, 3))
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
             reader_rt[core.x][core.y] = [
@@ -508,8 +636,12 @@ class ExpertGateUpStream(_BankStreamOp):
                 self.logical_bank(bank) * self.P + r * self.pairs,
                 scores.buffer_address(),
             ]
-        reader_ct = [cb_w, cb_idx, self.kt, 2 * self.pairs, self.num_sel, self.expert_stride, BFP4_TILE_BYTES]
-        reader_ct += [self.page_bytes, 64] + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
+        if self.split:
+            reader_ct = [cb_w, cb_w2, cb_idx, 2 * self.pairs, self.num_sel, self.expert_stride, self.part4, self.part2]
+            reader_ct += [self.page4, self.page2, 0, 64] + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
+        else:
+            reader_ct = [cb_w, cb_idx, self.kt, 2 * self.pairs, self.num_sel, self.expert_stride, self.tile_bytes]
+            reader_ct += [self.page_bytes, 64] + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
         writer_ct = [
             cb_x,
             cb_act,
@@ -525,7 +657,18 @@ class ExpertGateUpStream(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_x, cb_w, cb_act, self.kt, self.pairs, self.num_sel]
         compute_ct += [_f32_bits(v) for v in (self.limit, -self.limit, -3.0e38, self.alpha, 1.0 / self.alpha, 1.0)]
-        program = self._program("gate_up", cbs, reader_ct, reader_rt, writer_ct, writer_rt, compute_ct, "gate_up")
+        if self.split:
+            compute_ct += [cb_w2, self.kt4, self.kt2, len(self.meta4), len(self.meta2)] + self.meta4 + self.meta2
+            program = self._program(
+                "gate_up", cbs, reader_ct, reader_rt, writer_ct, writer_rt, compute_ct, "gate_up",
+                defines=self._split_defines() + ([("SPLIT_ROUND_ONLY", "1")] if self.round_only else []),
+                reader="expert_split",
+            )  # fmt: skip
+        else:
+            program = self._program(
+                "gate_up", cbs, reader_ct, reader_rt, writer_ct, writer_rt, compute_ct, "gate_up",
+                defines=_native_defines() if self.native else None,
+            )  # fmt: skip
         return ttnn.generic_op([weights, x, ids, scores, act], program)
 
 
@@ -535,8 +678,9 @@ class ExpertDownStream(_BankStreamOp):
     sum_e w_e * (act_e @ Wd_e + bd_e) (one matmul per output column over the K = k segments [w_e * act_e | w_e] of
     the routed experts)."""
 
-    def __init__(self, mesh_device, hidden, inter_pad, num_sel, readers):
+    def __init__(self, mesh_device, hidden, inter_pad, num_sel, readers, weight_dtype=ttnn.bfloat4_b):
         super().__init__(mesh_device, readers, rot=EXPERT_BANK_ROT)
+        self.weight_dtype = weight_dtype
         self.hidden = hidden
         self.num_sel = num_sel
         self.inter_pad = inter_pad
@@ -544,8 +688,34 @@ class ExpertDownStream(_BankStreamOp):
         self.C = columns_per_bank(hidden, self.banks)
         assert self.C % readers == 0, f"{self.C} columns per bank do not split over {readers} readers"
         self.cols = self.C // readers
-        self.seg_bytes = self.seg_tiles * BFP4_TILE_BYTES
-        assert self.seg_bytes <= MAX_PACKET_BYTES, "one expert column segment must fit one NOC packet"
+        # weight_dtype "split" / "split_r<k>" = exact MXFP4 split streams (fused_decode/mxfp4_split.py)
+        from . import mxfp4_split as ms
+
+        self.split, self.ranks = ms.split_spec(weight_dtype)
+        self.native = _native_round_only(self.split, self.ranks)
+        if self.native:  # a plain bfloat4_b stream of transposed tiles (W_TRANSPOSED)
+            self.split, self.weight_dtype = False, ttnn.bfloat4_b
+        if self.split:
+            self.part4 = self.seg_tiles * ms.BFP4_BYTES
+            self.part2 = (self.seg_tiles - 1) * ms.BFP2_BYTES
+            self.page4, self.page2 = ms.page_bytes(self.part4), ms.page_bytes(self.part2)
+            self.no_bfp2 = self.ranks == 0  # no exact rank: every routed expert reads the rounded part only
+            s4, s2 = ms.down_sequences(self.seg_tiles - 1, num_sel, self.ranks)
+            self.meta4, self.meta2 = ms.metadata_words(s4), ms.metadata_words(s2)
+            self.kt4, self.kt2 = len(s4), len(s2)
+            from .config import decode_split_round_only
+
+            self.round_only = decode_split_round_only() and self.no_bfp2  # only the rounded parts stored
+            self.seg_bytes = (
+                self.part4
+                if self.round_only
+                else self.part4 + self.part2 + (self.part4 if self.ranks is not None else 0)
+            )
+        else:
+            self.tile_bytes = TILE_BYTES[self.weight_dtype]
+            self.seg_bytes = self.seg_tiles * self.tile_bytes
+            # one NOC packet per expert column segment in BFP4 (25 tiles = 14.1 KB at TP 4); BFP8 splits it (5 x 5)
+            self.page_bytes = _page_bytes(self.seg_tiles, self.tile_bytes)
         self.expert_stride = self.C * self.seg_bytes
 
     def weight_rows(self, num_experts):
@@ -554,15 +724,20 @@ class ExpertDownStream(_BankStreamOp):
     def __call__(self, act, ids, scores, weights, out, send=None):
         """send = (boundary, site): fuse the boundary all-reduce's fabric send (fused_decode/boundary.py
         sending_program)."""
-        cb_in0, cb_w, cb_idx, cb_scr, cb_out = 0, 1, 2, 3, 16
+        cb_in0, cb_w, cb_idx, cb_scr, cb_out, cb_w2 = 0, 1, 2, 3, 16, 4
         kt = self.num_sel * self.seg_tiles
         cbs = [
             self._cb(cb_in0, ttnn.bfloat16, TINY_BYTES, kt, tiny=True),
-            self._cb(cb_w, ttnn.bfloat4_b, BFP4_TILE_BYTES, 3 * kt),
+            self._cb(cb_w, ttnn.bfloat8_b, self.num_sel * self.part4, 3)
+            if self.split
+            else self._cb(cb_w, self.weight_dtype, self.tile_bytes, 3 * kt),
             self._cb(cb_idx, ttnn.uint16, 64, 1),
             self._cb(cb_scr, ttnn.bfloat16, 128, 1),
             self._cb(cb_out, ttnn.bfloat16, TINY_BYTES, 4, tiny=True),
         ]
+        if self.split:
+            exact = self.num_sel if self.ranks is None else self.ranks
+            cbs.append(self._cb(cb_w2, ttnn.bfloat8_b, max(exact * self.part2, 64), 3))
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
             reader_rt[core.x][core.y] = [
@@ -578,8 +753,12 @@ class ExpertDownStream(_BankStreamOp):
                 out.buffer_address(),
                 self.logical_bank(bank) * self.C + r * self.cols,
             ]
-        reader_ct = [cb_w, cb_idx, self.seg_tiles, self.cols, self.num_sel, self.expert_stride, BFP4_TILE_BYTES]
-        reader_ct += ttnn.TensorAccessorArgs(ids).get_compile_time_args()
+        if self.split:
+            reader_ct = [cb_w, cb_w2, cb_idx, self.cols, self.num_sel, self.expert_stride, self.part4, self.part2]
+            reader_ct += [self.page4, self.page2, 1, 64] + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
+        else:
+            reader_ct = [cb_w, cb_idx, self.seg_tiles, self.cols, self.num_sel, self.expert_stride, self.tile_bytes]
+            reader_ct += [self.page_bytes] + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
         writer_ct = [cb_in0, cb_out, cb_scr, self.seg_tiles, self.num_sel, NBIAS, self.cols, self.hidden // TILE]
         writer_ct += [self.inter_pad * 2]
         for t in (act, scores, out):
@@ -588,7 +767,21 @@ class ExpertDownStream(_BankStreamOp):
         compute_ct = [cb_in0, cb_w, cb_out, kt, self.cols]
 
         def build():
-            return self._program("down", cbs, reader_ct, reader_rt, writer_ct, writer_rt, compute_ct)
+            if self.split:
+                split_ct = compute_ct + [cb_w2, self.kt4, self.kt2, len(self.meta4), len(self.meta2)]
+                split_ct += self.meta4 + self.meta2
+                defines = self._split_defines()
+                defines += [("SPLIT_NO_BFP2", "1")] if self.no_bfp2 else []
+                defines += [("SPLIT_ROUND_ONLY", "1")] if self.round_only else []
+                return self._program(
+                    "down", cbs, reader_ct, reader_rt, writer_ct, writer_rt, split_ct,
+                    "matmul_split", defines=defines,
+                    reader="expert_split",
+                )  # fmt: skip
+            return self._program(
+                "down", cbs, reader_ct, reader_rt, writer_ct, writer_rt, compute_ct,
+                defines=_native_defines() if self.native else None,
+            )  # fmt: skip
 
         program = send[0].sending_program(build, out, send[1], self.cores) if send else build()
         return ttnn.generic_op([weights, act, ids, scores, out], program)
@@ -750,7 +943,7 @@ class LinearStream(_BankStreamOp):
                 self._cb(cb_y, ttnn.bfloat16, TINY_BYTES * M, 2, tiny=True, rows=M),
                 self._cb(cb_rot, ttnn.bfloat8_b, BFP8_TILE_BYTES, 2),
                 self._cb(cb_cs, ttnn.bfloat16, TINY_BYTES * M, 2 * self.head_tiles, tiny=True, rows=M),
-                self._cb(cb_kv, ttnn.bfloat8_b, BFP8_TILE_BYTES, kv_pages),
+                self._cb(cb_kv, ttnn.bfloat8_b, BFP8_TILE_BYTES, kv_pages),  # K / V cache pages
             ]
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         gs_noc = []
@@ -801,7 +994,7 @@ class LinearStream(_BankStreamOp):
             compute_rt = ttnn.RuntimeArgs()
             for core, bank, r, vc in self.assignments:
                 compute_rt[core.x][core.y] = self._slot_columns(bank, r, order)
-            defines = [("QKV_ROPE_KV", "1")]
+            defines = [("QKV_ROPE_KV", "1")] + ([("QKV_ROPE_EXACT_LITE", "1")] if qkv_rope_exact_lite() else [])
         if M > 1:
             defines = (defines or []) + [("ROWS", str(M))]
         if self.gather_split:
