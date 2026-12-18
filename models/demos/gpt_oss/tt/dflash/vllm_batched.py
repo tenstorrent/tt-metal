@@ -26,7 +26,6 @@ vLLM moves a request's device state to its decode row with slot_remap: the draft
 cache each row's drafter page table points at (no data moves).
 """
 
-import json as _json_sh
 import os
 import time
 
@@ -45,8 +44,6 @@ USERS = 32  # the runner's users per pass (8-row blocks, 256-row passes)
 # lanes: runners of 4 / 8 / 16 / 32 users (8-row blocks: 32- to 256-row passes) sharing the 32-user runner's drafter
 # (weights, per-user caches) and MoE weights, one trace each; a round runs on the smallest lane holding its live rows
 # (vLLM packs the running requests into rows 0 ..), so a few users do not pay for a 256-row pass
-# compare the on-device prompt features with the host-built ones (reads them back; slow, for checking only)
-FEAT_CHECK = os.environ.get("DFLASH_FEAT_CHECK", "0") == "1"
 RING = int(
     os.environ.get("DFLASH_RING", str(DRAFT_WINDOW // 64 + 8))
 )  # (24 at window 1024) each user's drafter cache: a ring of 24 blocks of 64 (the window's 1024 positions + a block)
@@ -116,7 +113,7 @@ KVX = os.environ.get("DFLASH_KVX", "0") == "1"
 LOOKUP = os.environ.get("DFLASH_LOOKUP", "0") == "1"
 # (lv) DFLASH_B1TAB: device-resident batch-1 tables per request (verify page table per row, drafter and sliding
 # tables per drafter cache): switching the batch-1 runner to another row is a device copy instead of host writes,
-# which queue behind a running round and hold the host. DFLASH_TABSTAT: count / time the batch-1 table writes.
+# which queue behind a running round and hold the host (the batch-1 table writes are counted / timed).
 B1TAB = os.environ.get("DFLASH_B1TAB", "0") == "1"
 # DFLASH_SAMPLE: temperature / top-k / top-p DFlash. Each request's (seed, temperature, top_k, top_p) (the step's
 # sampling_params; seed: the request's, else a random one drawn at its prefill) is loaded into the batch-1 / two-user
@@ -127,7 +124,7 @@ PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "0") == "1"  # (measurement) per-r
 # lookup tokens, changed page tables) before the first round is queued (staging tensors for rounds 2..), then queues
 # per round device copies staging -> inputs and the trace: no host write waits behind a running round
 B1STAGE = os.environ.get("DFLASH_B1STAGE", "0") == "1"
-TABSTAT = B1TAB or os.environ.get("DFLASH_TABSTAT", "0") == "1"
+TABSTAT = B1TAB
 # (lv) DFLASH_FASTBT: vllm_tt_plugin InputBatch.block_tables_for_rows (every step, every KV group: a clone of
 # [rows, max blocks] and a full-width mask) replaced by zeros + each row's live prefix: the same tensors. The first
 # DFLASH_FASTBT_CHECK calls also run the original and raise on any difference.
@@ -382,9 +379,6 @@ LOOKUP_N2 = int(os.environ.get("DFLASH_LOOKUP_N2", "0"))
 # one live row on the batch-1 runner: queue the round after the queued-ahead one at once (its inputs are the ones the
 # queued-ahead round's verify pass writes on the device), so the device never waits for the host between rounds
 CHAIN = os.environ.get("DFLASH_CHAIN", "0") == "1"
-# DFLASH_LOOKUP_SHADOW=1 (stats only): every lookup candidate is withheld (drafter rounds only) and the batch-1 round
-# that follows scores it against the target (lstat sh, keyed by match length bucket and source), printed in DFLASH_REQ
-LOOKUP_SHADOW = os.environ.get("DFLASH_LOOKUP_SHADOW", "0") == "1"
 LOOKUP_SURE = int(os.environ.get("DFLASH_LOOKUP_SURE", "16"))  # a match this long takes a lookup round regardless
 LOOKUP_EXPLORE = int(os.environ.get("DFLASH_LOOKUP_EXPLORE", "8"))  # gated candidates before a lookup round anyway
 
@@ -1277,7 +1271,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
         why = [n for n, c in (("DFLASH_LOOKUP", LOOKUP), ("DFLASH_LANE_LOOK", LANE_LOOK), ("no DFLASH_LOOKUP_K", not LOOKUP_KX),
                               ("no DFLASH_LOOK2", not LOOK2), ("no DFLASH_LOOKUP_N2", not LOOKUP_N2),
-                              ("no DFLASH_LOOKUP_SHADOW", not LOOKUP_SHADOW), ("no DFLASH_LOOKUP_EXP", not os.environ.get("DFLASH_LOOKUP_EXP")),
+                              ("no DFLASH_LOOKUP_EXP", not os.environ.get("DFLASH_LOOKUP_EXP")),
                               ("DFLASH_LOOKUP_N 4", LOOKUP_N == 4)) if not c]  # fmt: skip
         lanes = {L: ln for L, ln in self._lanes.items()
                  if (ln.block == K + 1 and getattr(ln.lane, "tail_ok", False))
@@ -2564,15 +2558,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 )
             return None
         src = 1 if best - N >= self._plen[u] else 0  # (the earlier occurrence: in the prompt or in the output)
-        if LOOKUP_SHADOW:
-            bk_ = 64 if bm >= 64 else 32 if bm >= 32 else 16 if bm >= 16 else 8
-            # (key: match bucket, source 0 prompt / 1 output, p: after the request's end token, c: period < a block)
-            self._shadow = (
-                u,
-                f"b{bk_}s{src}{'p' if self._post[u] else ''}{'c' if L - best < K else ''}",
-                self._cand(h, best, L),
-            )
-            return None
         if bm < LOOKUP_SURE and self._lema[u][src] < LOOKUP_GATE * self._dema[u] and self._lskip[u] < LOOKUP_EXPLORE:
             self._lskip[u] += 1
             self._lstat["why_gate"] = self._lstat.get("why_gate", 0) + 1
@@ -2971,7 +2956,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 specs.append((s, L, sel[i]))
             else:
                 specs.append((s, L, max(0, ((L - DRAFT_WINDOW - bs) // bs) * bs)))
-        old = [i for i in range(len(specs)) if i not in sel or FEAT_CHECK]  # (prompts the slice taps record)
+        old = [i for i in range(len(specs)) if i not in sel]  # (prompts the slice taps record)
         self._sel_users = [(i, rows_of[i] if batched else 0, first) for i, first in sel.items()]
         self._sel_acc, self._sel_idx, self._sel_S = {i: {} for i in sel}, {}, S_tok
         n_cached = int(kwargs.get("num_cached_tokens", 0) or 0)  # (a resumed prompt: the rows start at this position)
@@ -3005,7 +2990,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 and not batched
                 and n_cached > 0
                 and 0 in sel
-                and not FEAT_CHECK
                 and S_tok <= PFT_MAX
                 and getattr(self, "_pft", None) is not None
                 and (S_tok in self._pft or not self._traced())
@@ -3033,13 +3017,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             if i in sel:
                 feats = self._sel_features(i)
             else:
-                feats = self._tap_features_device(bs, keep=FEAT_CHECK) if TAP_DEFER else None
-            if FEAT_CHECK and feats is not None:
-                ref = self._tap_features().to(torch.bfloat16).float()
-                got = ttnn.to_torch(ttnn.get_device_tensors(feats)[0]).float()[0, 0]
-                n = ref.shape[0]
-                logger.info(f"DFLASH_FEAT_CHECK slot {slot} [{lo}, {L}): max diff {(got[:n] - ref).abs().max():.3g}, "
-                            f"padding max {got[n:].abs().max() if got.shape[0] > n else 0:.3g}")  # fmt: skip
+                feats = self._tap_features_device(bs) if TAP_DEFER else None
             if feats is None:
                 if TAP_DEFER:
                     logger.warning(f"gpt-oss batched DFlash: the device taps do not cover positions [{lo}, {L}) "
@@ -4131,12 +4109,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     f"drafter rounds {q[2]} ({q[3] / max(1, q[2]):.2f}), dema {self._dema[slot]:.2f}, "
                     f"lema {[round(x, 2) for x in self._lema[slot]]}, wall ms/round after drafter {q[5] * 1e3 / max(1, q[6]):.2f} "
                     f"(n {q[6]}), after lookup {q[7] * 1e3 / max(1, q[8]):.2f} (n {q[8]}), drafter acc by output pos "
-                    f"{[(round(q[10 + 2 * k] / q[11 + 2 * k], 2), q[11 + 2 * k]) if q[11 + 2 * k] else None for k in range(4)]}; ring drafter accept hist {self._lstat.get('h')}; b2 {[(k_, self._lstat.get(k_)) for k_ in ('b2r', 'b2a', 'b2la', 'b2r8', 'b2r8a', 'b2r8h', 'b2r8l', 'b2r8la')]}"
-                    + (
-                        f"; shadow {_json_sh.dumps(self._lstat.get('sh', {}))} dr {self._lstat['dr']}"
-                        if LOOKUP_SHADOW
-                        else ""
-                    )
+                    f"{[(round(q[10 + 2 * k] / q[11 + 2 * k], 2), q[11 + 2 * k]) if q[11 + 2 * k] else None for k in range(4)]}; ring drafter accept hist {self._lstat.get('h')}; b2 {[(k_, self._lstat.get(k_)) for k_ in ('b2r', 'b2a', 'b2la')]}"
                 )
             if os.environ.get("DFLASH_DUMP") and self._hist[slot] is not None:
                 import json as _json
