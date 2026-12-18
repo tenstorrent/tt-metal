@@ -30,7 +30,12 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group) {
 
 #ifdef INKLING_FIXED_SPLITS
 inline void read_slices(const Grid& grid, unsigned batch, bool full) {
-    unsigned h = grid.worker - 64;
+#ifdef INKLING_TEAM_REDUCE
+    Reduction task(grid.worker, batch);
+    unsigned h = task.head, first = task.first, stop = task.stop;
+#else
+    unsigned h = grid.worker - 64, first = 0, stop = batch;
+#endif
     DataflowBuffer cb(30);
     unsigned parts = DataflowBuffer(28).get_read_ptr();
     unsigned gate = DataflowBuffer(result_cb).get_read_ptr();
@@ -38,10 +43,10 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full) {
     unsigned n = physical_splits(batch);
     // The reducer streams users through one 32-part slot. The pack RISC releases
     // that slot only after consuming all of the current user's partials.
-    for (unsigned u = 0; u < batch; ++u) {
+    for (unsigned u = first; u < stop; ++u) {
         cb.reserve_back(7);
         auto a = reinterpret_cast<volatile tt_l1_ptr Combination*>(cb.get_write_ptr());
-        if (!u) {
+        if (u == first) {
             noc_async_read(
                 grid.remote(16 + h, gate + __builtin_offsetof(Output, positions)),
                 reinterpret_cast<uint32_t>(&a->positions[0]),
@@ -50,7 +55,7 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full) {
         noc_async_read(grid.remote(16 + h, gate + u * 256), reinterpret_cast<uint32_t>(&a->gates[u][0]), 256);
         noc_async_read(grid.remote(51, sink + tile_offset(u, 0) * 4), reinterpret_cast<uint32_t>(&a->sinks[u][0]), 64);
         noc_async_read_barrier();
-        if (!u) {
+        if (u == first) {
             grid.await(3);
         }
         unsigned count = active_splits(a->positions[u], full);
@@ -141,6 +146,9 @@ inline void sdpa_read(
 #endif
     meta.push_back(9);
     if (!plan.count) {
+#ifdef INKLING_TEAM_REDUCE
+        read_slices(grid, batch, full);
+#endif
         return;
     }
     read_query(grid, user, group);
@@ -206,9 +214,16 @@ inline void sdpa_read(
         noc_async_read_barrier();
         values.push_back(16);
     }
+#ifdef INKLING_TEAM_REDUCE
+    read_slices(grid, batch, full);
+#endif
 }
 
+#ifdef INKLING_TEAM_REDUCE
+inline void sdpa_write(const Grid& grid, unsigned batch) {
+#else
 inline void sdpa_write(const Grid& grid) {
+#endif
     unsigned worker = grid.worker;
     if (worker < 64) {
         DataflowBuffer(28).wait_front(partial_pages);
@@ -218,9 +233,31 @@ inline void sdpa_write(const Grid& grid) {
     cb.reserve_back(24);
     // Every recipient is ready once the partials are available, so each
     // reducer can multicast immediately after computing its own head.
+#ifdef INKLING_TEAM_REDUCE
+    const bool direct = batch <= 2 && grid.rectangles && grid.last && !grid.epoch_base;
+#else
     const bool direct = grid.rectangles && grid.last && !grid.epoch_base;
 #endif
+#endif
     grid.barrier(3);
+#ifdef INKLING_TEAM_REDUCE
+    if (worker < 64) {
+        Reduction task(worker, batch);
+        if (task.stop) {
+            DataflowBuffer slots(31);
+            slots.wait_front(4);
+            uint32_t ptr = slots.get_read_ptr();
+            // All buffers hold exactly four tiles. Pairs write disjoint
+            // face rows and finish before the publisher leaves barrier 4.
+            for (unsigned j = 0; j < 8; ++j) {
+                unsigned row = ptr + 2 * (j / 2 * 1024 + tile_offset(task.first, j % 2));
+                noc_async_write(row, grid.remote(64 + task.head, row), 64);
+            }
+            noc_async_write_barrier();
+            slots.pop_front(4);
+        }
+    }
+#endif
     if (worker >= 64 && worker < 70) {
         DataflowBuffer(31).wait_front(4);
     }

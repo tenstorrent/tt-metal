@@ -31,7 +31,11 @@ void kernel_main() {
     }
 #endif
 #ifdef INKLING_SDPA
+#ifdef INKLING_TEAM_REDUCE
+    ink::attn::sdpa_write(grid, batch);
+#else
     ink::attn::sdpa_write(grid);
+#endif
     DataflowBuffer cb(3);
     cb.wait_front(24);
 #ifndef INKLING_TIMING

@@ -29,8 +29,44 @@ inline void matmul_four(unsigned start = 0) {
     out.push_back(4);
 }
 
+#ifdef INKLING_TEAM_REDUCE
+inline void reduce_users(unsigned worker, unsigned batch, bool full) {
+    Reduction task(worker, batch);
+    if (!task.stop) {
+        return;
+    }
+    DataflowBuffer gathered(30), out(31);
+    out.reserve_back(4);
+    for (unsigned u = task.first; u < task.stop; ++u) {
+        gathered.wait_front(7);
+        auto src = gathered.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        combine(
+            *reinterpret_cast<Combination*>(src),
+            reinterpret_cast<uint16_t*>(out.get_write_ptr() << 4),
+            task.head,
+            batch,
+            u,
+            full);
+#endif
+        // The query has already been consumed. Reuse its slot to fence
+        // pack's direct RVV loads before unpack returns the partials.
+        DataflowBuffer consumed(18);
+        consumed.reserve_back(5);
+        consumed.push_back(5);
+        consumed.wait_front(5);
+        consumed.pop_front(5);
+        gathered.pop_front(7);
+    }
+    out.push_back(4);
+}
+#endif
+
 inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
     if (worker >= 64) {
+#ifdef INKLING_TEAM_REDUCE
+        reduce_users(worker, batch, full);
+#else
         if (worker < 70) {
             DataflowBuffer gathered(30), out(31);
             out.reserve_back(4);
@@ -64,6 +100,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             }
             out.push_back(4);
         }
+#endif
         return;
     }
     DataflowBuffer meta(20), query(18), scores(24), p(25), pv(27), partial(28);
@@ -134,5 +171,8 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
     }
     partial.push_back(partial_pages);
     meta.pop_front(9);
+#ifdef INKLING_TEAM_REDUCE
+    reduce_users(worker, batch, full);
+#endif
 }
 }  // namespace ink::attn

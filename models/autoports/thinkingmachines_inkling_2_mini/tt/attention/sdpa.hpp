@@ -25,6 +25,27 @@ constexpr unsigned partial_pages = 1;
 inline unsigned physical_splits(unsigned batch) { return 32 / batch; }
 #endif
 
+#ifdef INKLING_TEAM_REDUCE
+#ifndef INKLING_FIXED_SPLITS
+#error "User-parallel reduction requires fixed splits"
+#endif
+// A head publisher owns the final pair, including padding. Earlier pairs
+// are assigned to SDPA workers from their respective 32-core KV group.
+struct Reduction {
+    unsigned head, first, stop;
+    Reduction(unsigned worker, unsigned batch) {
+        if (worker >= 64) {
+            head = worker - 64;
+            first = (batch - 1) / 2 * 2;
+            stop = head < 6 ? batch : 0;
+        } else {
+            head = worker / 32 * 3 + worker % 4;
+            first = worker % 32 / 4 * 2;
+            stop = worker % 4 < 3 && first + 2 < batch ? first + 2 : 0;
+        }
+    }
+};
+#endif
 struct Schedule {
     unsigned position;
     unsigned first;
