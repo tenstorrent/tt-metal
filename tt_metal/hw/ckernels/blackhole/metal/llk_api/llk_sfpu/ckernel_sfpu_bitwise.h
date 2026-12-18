@@ -52,8 +52,8 @@ inline void calculate_sfpu_unary_bitwise(const uint value) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vUInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>();
-            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>() = compute_unary_bitwise<BITWISE_OP>(v, scalar);
-            sfpi::dst_reg++;
+            // The store advances dest by one SFPU row via ADDR_MOD_6 (invariant dest += 2).
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>(ADDR_MOD_6) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
         }
     } else {
         // I32 layout loads vInt, so `scalar` must be vInt to match `v`.
@@ -61,8 +61,8 @@ inline void calculate_sfpu_unary_bitwise(const uint value) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
-            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = compute_unary_bitwise<BITWISE_OP>(v, scalar);
-            sfpi::dst_reg++;
+            // As above: the store advances dest through ADDR_MOD_6.
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
         }
     }
 }

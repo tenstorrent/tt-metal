@@ -3,6 +3,7 @@
 
 
 import math
+import random
 import re
 import struct
 import subprocess
@@ -992,6 +993,70 @@ def test_eltwise_unary_sfpu_int(
         FastMode.No,
         input_dimensions,
         spec_A=_int_unary_stimuli_spec(mathop),
+    )
+
+
+# calculate_sfpu_unary_bitwise stores through ADDR_MOD_6, so a Dest row walk that depends on that
+# address mod fails here. Non-negative stimuli keep the sign-magnitude Dst equal to two's complement.
+_UNARY_BITWISE_OPS = [
+    MathOperation.UnaryBitwiseAnd,
+    MathOperation.UnaryBitwiseOr,
+    MathOperation.UnaryBitwiseXor,
+]
+
+
+_UNARY_BITWISE_FACES = 16  # 64x64 input: 4 tiles of 4 faces
+
+
+def _unary_bitwise_spec(high):
+    # Distinct values per face, so a result landing on the wrong face or tile does not pass.
+    def face_values(face):
+        rng = random.Random(face)
+        return [0, 1, 0xF5, high] + [rng.randint(0, high) for _ in range(252)]
+
+    return StimuliSpec.custom_faces(
+        {face: face_values(face) for face in range(_UNARY_BITWISE_FACES)}, seed=0
+    )
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    mathop=_UNARY_BITWISE_OPS,
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[64, 64]],
+)
+def test_eltwise_unary_sfpu_int32_bitwise(mathop, dest_acc, input_dimensions):
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        InputOutputFormat(DataFormat.Int32, DataFormat.Int32),
+        dest_acc,
+        ApproximationMode.No,
+        mathop,
+        FastMode.No,
+        input_dimensions,
+        spec_A=_unary_bitwise_spec(2**31 - 2),
+    )
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    mathop=[MathOperation.UnaryBitwiseAnd],
+    dest_acc=[DestAccumulation.No],
+    input_dimensions=[[64, 64]],
+)
+def test_eltwise_unary_sfpu_uint16_bitwise(mathop, dest_acc, input_dimensions):
+    # AND against the 32-bit scalar keeps only its low 16 bits, so the 16-bit golden is exact.
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16),
+        dest_acc,
+        ApproximationMode.No,
+        mathop,
+        FastMode.No,
+        input_dimensions,
+        spec_A=_unary_bitwise_spec(0xFFFF),
     )
 
 

@@ -9,6 +9,9 @@
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
 #include "llk_sfpu/llk_math_eltwise_binary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_sfpu/llk_math_eltwise_binary_sfpu_max_min.h"
+#endif
 #include "llk_sfpu/llk_math_eltwise_ternary_sfpu_macros.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
 
@@ -30,6 +33,7 @@
 #include "llk_sfpu/ckernel_sfpu_binary_max_min.h"
 #include "llk_sfpu/ckernel_sfpu_binary_remainder.h"
 #include "llk_sfpu/ckernel_sfpu_binop_with_unary.h"
+#include "llk_sfpu/ckernel_sfpu_bitwise.h"
 #include "llk_sfpu/ckernel_sfpu_bitwise_not.h"
 #include "llk_sfpu/ckernel_sfpu_cast_fp32_to_fp16a.h"
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
@@ -878,6 +882,26 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     constexpr std::uint32_t CLAMP_MIN_FP32 = 0xBF800000u; // -1.0f
     constexpr std::uint32_t CLAMP_MAX_FP32 = 0x3F800000u; //  1.0f
 
+    // UInt16 bitwise takes this path; every other format falls through to the Int32 dispatch below.
+    if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
+    {
+        if (math_format == ckernel::to_underlying(DataFormat::UInt16))
+        {
+            constexpr auto BW_U16 = (OPERATION == SfpuType::bitwise_and)  ? UnaryBitwiseOp::AND
+                                    : (OPERATION == SfpuType::bitwise_or) ? UnaryBitwiseOp::OR
+                                                                          : UnaryBitwiseOp::XOR;
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_sfpu_unary_bitwise,
+                (APPROX_MODE, BW_U16, DataFormat::UInt16, ITERATIONS),
+                dst_index,
+                vector_mode,
+                0x70FF00F5u /* scalar */);
+            return;
+        }
+    }
+
     if constexpr (OPERATION == SfpuType::abs)
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
@@ -1347,6 +1371,21 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_bitwise_not, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
     }
+    else if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
+    {
+        // The scalar matches UNARY_BITWISE_SCALAR in sfpu_dispatch_constants.py.
+        constexpr auto BW = (OPERATION == SfpuType::bitwise_and)  ? UnaryBitwiseOp::AND
+                            : (OPERATION == SfpuType::bitwise_or) ? UnaryBitwiseOp::OR
+                                                                  : UnaryBitwiseOp::XOR;
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_sfpu_unary_bitwise,
+            (APPROX_MODE, BW, DataFormat::Int32, ITERATIONS),
+            dst_index,
+            vector_mode,
+            0x70FF00F5u /* scalar */);
+    }
     else if constexpr (OPERATION == SfpuType::logical_not_unary)
     {
         // logical_not(x) = (x == 0) ? 1 : 0. Select the layout from the runtime input format,
@@ -1407,8 +1446,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
 #ifdef ARCH_BLACKHOLE
     else if constexpr (OPERATION == SfpuType::quick_gelu)
     {
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_quick_gelu, (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_quick_gelu, (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
     }
 #endif
     else if constexpr (OPERATION == SfpuType::rdiv)
@@ -2348,8 +2386,14 @@ void call_binary_sfpu_operation(
     {
         // float elementwise max/min (SFPSWAP min/max). Operands read from two dst tiles.
         constexpr bool IS_MAX = (BINOP == BinaryOp::MAX);
+#ifdef ARCH_BLACKHOLE
+        // Mirrors binary_max_tile / binary_min_tile: a full-tile call runs the kernel once for
+        // all 32 rows (one macro drain per tile instead of one per face).
+        llk_math_eltwise_binary_sfpu_max_min<DST_SYNC_MODE, DST_ACCUM_MODE, IS_MAX>(dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+#else
         SFPU_BINARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binary_max_min, (IS_MAX, PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+#endif
     }
     else if constexpr (BINOP == BinaryOp::FMOD)
     {
@@ -2577,15 +2621,26 @@ void call_binary_sfpu_operation(
     {
         constexpr bool IS_MAX      = (BINOP == BinaryOp::MAX_INT32 || BINOP == BinaryOp::MAX_UINT32);
         constexpr bool IS_UNSIGNED = (BINOP == BinaryOp::MAX_UINT32 || BINOP == BinaryOp::MIN_UINT32);
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_binary_max_min_int32,
-            (IS_MAX, IS_UNSIGNED, PER_FACE_ITERATIONS),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
+#ifdef ARCH_BLACKHOLE
+        if (vector_mode == VectorMode::RC)
+        {
+            // Mirrors binary_{max,min}_{int32,uint32}_tile: one 32-row call per tile (the replay
+            // record and its tail are issued once per tile instead of once per face).
+            llk_math_eltwise_binary_sfpu_max_min_int32<DST_SYNC_MODE, DST_ACCUM_MODE, IS_MAX, IS_UNSIGNED>(dst_index_in0, dst_index_in1, dst_index_out);
+        }
+        else
+#endif
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_binary_max_min_int32,
+                (IS_MAX, IS_UNSIGNED, PER_FACE_ITERATIONS),
+                dst_index_in0,
+                dst_index_in1,
+                dst_index_out,
+                vector_mode);
+        }
     }
     else if constexpr (BINOP == BinaryOp::REMAINDER_INT32)
     {
