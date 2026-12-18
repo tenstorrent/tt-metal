@@ -174,6 +174,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < n_hash; ++i) {
         const uint32_t xy = get_arg_val<uint32_t>(hash_xy + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
+        if constexpr (DUAL) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
     // natural-order ids of my mesh row for the embedding (positions >= valid: the clamped pad, VOCAB - 1)
@@ -392,22 +393,22 @@ void kernel_main() {
     const auto HIST = TensorAccessor(hist_args, hist, HIST_PAGE_BYTES);
     const auto MAP = TensorAccessor(map_args, tmap, 64);
     cb_reserve_back(1, 1);
-    const uint32_t ids_l1 = (get_write_ptr(1) + 63) & ~63u;  // S ids (server order)
+    const uint32_t ids_l1 = ((get_write_ptr(1) + 63) & ~63u) + LANE * 32768;  // S ids (server order)
     const uint32_t comp_l1 = ids_l1 + S * 4;                  // comp ids of [lo - 3, hi)
     // natural ids of [lo, hi) (the history write: a DRAM write's L1 source at the page's 64 B alignment)
     const uint32_t nat_l1 = (comp_l1 + (hi - lo + 3) * 4 + 63) & ~63u;
     const uint32_t rd_l1 = (nat_l1 + (hi - lo) * 4 + 64 + 63) & ~63u;  // 64 x 64 B token-map pages / history page
     const uint32_t items = get_write_ptr(0);            // [count, pad x 3, items x 2 words]
     volatile tt_l1_ptr uint32_t* it = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(items);
-    it[0] = 0;
+    if constexpr (!DIRECT) it[0] = 0;
 #if DIRECT
     // Six independent request lists [count, local rows..., padding].
-    for (uint32_t g = 0; g < 6; ++g) {
+    for (uint32_t g = LANE * 3; g < (DUAL ? (LANE + 1) * 3 : 6); ++g) {
         it[g * 176] = 0;
         if constexpr (EARLY != 0) it[g * 176 + 161] = 0;
     }
 #endif
-    const uint32_t go = get_semaphore(go_sem);
+    const uint32_t go = get_semaphore(go_sem + LANE);
     bool ok = wait_min(go, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
     uint32_t n_items = 0;
@@ -499,7 +500,7 @@ void kernel_main() {
 #if PIPELINE
             // Each active requester has one slot per layer. Hoist the slot descriptor
             // and compute only its n-gram. The host guarantees at most three owners.
-            for (uint32_t l = 0; l < NL; ++l) {
+            for (uint32_t l = LANE; l < (DUAL ? LANE + 1 : NL); ++l) {
                 const size_t la = layers + l * 16;
                 auto wide = [&](uint32_t i) {
                     return static_cast<uint64_t>(get_arg_val<uint32_t>(la + i)) |
@@ -586,7 +587,7 @@ void kernel_main() {
 #endif
         }
         const uint32_t hist_end = valid < history_hi ? valid : history_hi;
-        if (history_lo < hist_end) {
+        if (!LANE && history_lo < hist_end) {
 #if DIRECT
             for (uint32_t t = history_lo; t < hist_end; ++t) {
                 nat[t - history_lo] = ids[server_index(t, start)];
@@ -733,7 +734,7 @@ void kernel_main() {
         }
     }
     const uint32_t done = get_semaphore(done_sem);
-    const bool ok = wait_min(done, n_hash);
+    const bool ok = wait_min(done, n_hash * (DUAL ? 2 : 1));
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done), 0);
     // rows -> the owner chip's inbox region of this chip: entries (STAGE_BYTES windows, the row at its 16 B offset)
     // in packets of RPP, then the index words (meta) with the arrival increment; my destinations in item order
@@ -1561,7 +1562,9 @@ class EngramLookup:
                         [hub],
                     ),
                     "hash": (
-                        self.chunk * 4 + 2 * (self.chunk // HASH_CORES + 3) * 4 + 6 * 64 + 64 * 64 + 256,
+                        65536
+                        if self.dual
+                        else self.chunk * 4 + 2 * (self.chunk // HASH_CORES + 3) * 4 + 6 * 64 + 64 * 64 + 256,
                         hash_cores,
                     ),
                     "conv": (
@@ -1685,30 +1688,31 @@ class EngramLookup:
                         + ([q] if self.direct else dest_sender)
                         + lay
                     )
-                kernels.append(
-                    ttnn.KernelDescriptor(
-                        kernel_source=source(_HASH),
-                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                        core_ranges=_crs(hash_cores),
-                        compile_time_args=[
-                            self.W,
-                            R,
-                            self.chunk,
-                            self.Q,
-                            L,
-                            self.heads,
-                            self.vocab,
-                            int(self.hasher.pad_id),
-                            max_items,
-                        ]
-                        + ta(self.ids_all)
-                        + ta(hist)
-                        + ta(self.tmap)
-                        + ta(tail),
-                        runtime_args=rt,
-                        config=_dm(0),
+                for lane in range(2 if self.dual else 1):
+                    kernels.append(
+                        ttnn.KernelDescriptor(
+                            kernel_source=f"#define LANE {lane}u\n" + source(_HASH),
+                            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                            core_ranges=_crs(hash_cores),
+                            compile_time_args=[
+                                self.W,
+                                R,
+                                self.chunk,
+                                self.Q,
+                                L,
+                                self.heads,
+                                self.vocab,
+                                int(self.hasher.pad_id),
+                                max_items,
+                            ]
+                            + ta(self.ids_all)
+                            + ta(hist)
+                            + ta(self.tmap)
+                            + ta(tail),
+                            runtime_args=rt,
+                            config=_dm(lane),
+                        )
                     )
-                )
                 # convert cores (kernel 2)
                 units = L * (self.Q // 32) * self.slots
                 rt = ttnn.RuntimeArgs()
@@ -1822,10 +1826,10 @@ class EngramLookup:
         if self._pp is None:
             md = self._build(io)
             self._pp = ttnn.bringup.prepare_program(
-                md, io, value_slots=[(k, i) for k in range(3 + int(self.dual)) for i in range(2)]
+                md, io, value_slots=[(k, i) for k in range(3 + 2 * int(self.dual)) for i in range(2)]
             )
         s, v = int(start), int(valid)
-        ttnn.bringup.run_prepared(self._pp, io, [s, v] * (3 + int(self.dual)))
+        ttnn.bringup.run_prepared(self._pp, io, [s, v] * (3 + 2 * int(self.dual)))
         return {i: self.out[i] for i in L}, self.emb_ids
 
     def read_status(self) -> list:

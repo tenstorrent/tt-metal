@@ -26,7 +26,7 @@ def instrument(mesh, monkeypatch) -> None:
         src,
         "noc_async_write(out, EMB.get_noc_addr(0), W * 4);",
         f"""
-        if (!wait_min(get_semaphore(1),n_hash)) sv[6]=1;
+        if (!wait_min(get_semaphore(1),n_hash * (DUAL ? 2 : 1))) sv[6]=1;
         sv[10]={tick};
     """,
     )
