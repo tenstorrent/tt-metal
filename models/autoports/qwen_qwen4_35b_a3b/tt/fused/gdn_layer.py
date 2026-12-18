@@ -27,6 +27,8 @@ PROJ = list(range(93))
 GDN = list(range(93, 109))
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(99))  # rectangle (0,0)-(10,8)
+BA_BF16 = os.environ.get("QWEN4_BA_BF16", "1") == "1"  # b|a projection tile with bf16 weights on core 92
+NBF8 = 192 if BA_BF16 else 193
 PACK_CACHE = os.environ.get("QWEN4_PACK_CACHE", "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_tt/packed_v1")
 
 
@@ -81,7 +83,7 @@ def _packed_host(L, li, md):
         tp = tiles_of(wch.T.contiguous())  # [64, 193]
         pb = []
         for p in PROJ:
-            ns = [p + 93 * i for i in range(3) if p + 93 * i < 192]  # tile 192 (b|a): bf16, separate (wba)
+            ns = [p + 93 * i for i in range(3) if p + 93 * i < NBF8]  # tile 192 (b|a): bf16, separate (wba)
             pb.append(torch.cat([tp[:, n] for n in ns]))
         if ch == 0:
             bk_p = balanced_banks([x.shape[0] for x in pb])
@@ -195,6 +197,7 @@ def build(md, L, li, t, B, p0, par=0):
         sem_og=12,
     )
     named = la.named_args() + list(sems.items()) + [("emb", 1 if t.get("emb_table") is not None else 0)]
+    named += [("ba_core", 92 if BA_BF16 else 255)]
     allc = list(range(110))
     cores = crs([core(i) for i in allc])
 
@@ -344,11 +347,11 @@ def _packed_weights(L, li, md):
         hosts, m = _packed_host(L, li, md)
         return None, m
 
-    keys = {k: f"L{li}.gdn_attn2.{k}" for k in ("hw", "wp", "wo", "wba")}
+    keys = {k: f"L{li}.gdn_attn{2 if BA_BF16 else 3}.{k}" for k in ("hw", "wp", "wo", "wba")}
     if all(os.path.exists(os.path.join(PACK_CACHE, keys[k] + ".tensorbin")) for k in keys) and os.path.exists(
-        os.path.join(PACK_CACHE, f"L{li}.gdn_attn2.meta.pt")
+        os.path.join(PACK_CACHE, f"L{li}.gdn_attn{2 if BA_BF16 else 3}.meta.pt")
     ):
-        meta = torch.load(os.path.join(PACK_CACHE, f"L{li}.gdn_attn2.meta.pt"))
+        meta = torch.load(os.path.join(PACK_CACHE, f"L{li}.gdn_attn{2 if BA_BF16 else 3}.meta.pt"))
         for k in keys:
             out[k] = ttnn.to_device(
                 ttnn.load_tensor(os.path.join(PACK_CACHE, keys[k] + ".tensorbin")),
@@ -363,7 +366,7 @@ def _packed_weights(L, li, md):
         ttnn.dump_tensor(p + ".tmp.tensorbin", hosts[k])
         os.replace(p + ".tmp.tensorbin", p)
         out[k] = ttnn.to_device(hosts[k], md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    torch.save(meta, os.path.join(PACK_CACHE, f"L{li}.gdn_attn2.meta.pt"))
+    torch.save(meta, os.path.join(PACK_CACHE, f"L{li}.gdn_attn{2 if BA_BF16 else 3}.meta.pt"))
     return out, meta
 
 

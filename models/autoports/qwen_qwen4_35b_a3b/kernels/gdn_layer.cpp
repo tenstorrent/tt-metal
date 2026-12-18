@@ -67,7 +67,8 @@ constexpr uint32_t GDN0 = 93;   // first GDN core
 constexpr uint32_t VOCAB = 248320;
 // Projection tiles 0..191 (q k v z) use bfp8 weights (packed blobs). Tile 192 (b|a) keeps bf16 weights: bfp8 W_a
 // moves the decay enough to cost state accuracy (tools/gdn_quant_study.py); it is the 3rd tile of proj-only core 92.
-constexpr uint32_t BA_CORE = 92, NBF8 = 192;
+constexpr uint32_t BA_CORE = NCT("ba_core");  // 92, or >= 110: b|a tile in bfp8 as the 3rd tile of core 6
+constexpr uint32_t NBF8 = BA_CORE < 110 ? 192 : 193;
 constexpr uint32_t proj_nw(uint32_t idx) { return idx < NBF8 - 2 * NPROJ ? 3 : 2; }
 constexpr uint32_t proj_nt(uint32_t idx) { return proj_nw(idx) + (idx == BA_CORE ? 1 : 0); }
 constexpr uint32_t proj_n(uint32_t idx, uint32_t i) { return (idx == BA_CORE && i == 2) ? NBF8 : proj_n(idx, i); }
