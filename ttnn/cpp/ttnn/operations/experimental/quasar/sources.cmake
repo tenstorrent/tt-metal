@@ -87,8 +87,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     indexer_score/indexer_score.hpp
     kda/affine_exclusive_scan/affine_exclusive_scan.hpp
     kda/chain_affine_transforms/chain_affine_transforms.hpp
-    kda/entry_correction/entry_correction.hpp
-    kda/indexed_entry_copy/indexed_entry_copy.hpp
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence.hpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu.hpp
     kda/recurrent_chunk_scan/recurrent_chunk_scan.hpp
@@ -395,13 +393,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     kda/chain_affine_transforms/chain_affine_transforms.cpp
     kda/chain_affine_transforms/device/chain_affine_transforms_device_operation.cpp
     kda/chain_affine_transforms/device/chain_affine_transforms_program_factory.cpp
-    kda/entry_correction/device/entry_correction_device_operation.cpp
-    kda/entry_correction/device/entry_correction_program_factory.cpp
-    kda/entry_correction/entry_correction.cpp
     kda/factory/kda_factory_utils.cpp
-    kda/indexed_entry_copy/device/indexed_entry_copy_device_operation.cpp
-    kda/indexed_entry_copy/device/indexed_entry_copy_program_factory.cpp
-    kda/indexed_entry_copy/indexed_entry_copy.cpp
     kda/kda_performance_model.cpp
     kda/prepare_chunk_recurrence/device/prepare_chunk_recurrence_device_operation.cpp
     kda/prepare_chunk_recurrence/device/prepare_chunk_recurrence_program_factory.cpp
@@ -514,8 +506,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     indexer_score/indexer_score_nanobind.cpp
     kda/affine_exclusive_scan/affine_exclusive_scan_nanobind.cpp
     kda/chain_affine_transforms/chain_affine_transforms_nanobind.cpp
-    kda/entry_correction/entry_correction_nanobind.cpp
-    kda/indexed_entry_copy/indexed_entry_copy_nanobind.cpp
     kda/kda_nanobind.cpp
     kda/prepare_chunk_recurrence/prepare_chunk_recurrence_nanobind.cpp
     kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu_nanobind.cpp

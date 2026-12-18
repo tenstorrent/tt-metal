@@ -7,8 +7,6 @@
 
 #include "ttnn/operations/experimental/quasar/kda/affine_exclusive_scan/affine_exclusive_scan_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/kda/chain_affine_transforms/chain_affine_transforms_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/kda/indexed_entry_copy/indexed_entry_copy_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/kda/entry_correction/entry_correction_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/kda/qkv_causal_conv1d_silu/qkv_causal_conv1d_silu_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/kda/recurrent_chunk_scan/recurrent_chunk_scan_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/kda/prepare_chunk_recurrence/prepare_chunk_recurrence_nanobind.hpp"
@@ -20,8 +18,6 @@ void bind_kda(nb::module_& mod) {
     auto kda_module = mod.def_submodule("kda", "Experimental KDA operations");
     affine_exclusive_scan::detail::bind_affine_exclusive_scan(kda_module);
     chain_affine_transforms::detail::bind_chain_affine_transforms(kda_module);
-    indexed_entry_copy::detail::bind_indexed_entry_copy(kda_module);
-    entry_correction::detail::bind_entry_correction(kda_module);
     qkv_causal_conv1d_silu::detail::bind_qkv_causal_conv1d_silu(kda_module);
     recurrent_chunk_scan::detail::bind_recurrent_chunk_scan(kda_module);
     prepare_chunk_recurrence::detail::bind_prepare_chunk_recurrence(kda_module);

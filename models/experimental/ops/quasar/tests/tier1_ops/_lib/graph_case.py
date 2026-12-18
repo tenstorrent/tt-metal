@@ -350,8 +350,6 @@ QUASAR_COPY = {
         for name in (
             "affine_exclusive_scan",
             "chain_affine_transforms",
-            "indexed_entry_copy",
-            "entry_correction",
             "qkv_causal_conv1d_silu",
             "qkv_causal_conv1d_silu_with_carry",
             "recurrent_chunk_scan",

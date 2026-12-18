@@ -83,8 +83,6 @@ QUASAR_OP_COPIES = (
         for name in (
             "affine_exclusive_scan",
             "chain_affine_transforms",
-            "entry_correction",
-            "indexed_entry_copy",
             "prepare_chunk_recurrence",
             "qkv_causal_conv1d_silu",
             "qkv_causal_conv1d_silu_with_carry",
