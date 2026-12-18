@@ -11324,6 +11324,18 @@ on the device both arms planned the same configs), head 5b552453350 + BANDS' rep
   holds a replay share (open: the same split for 2D, with 2D's launch gap stamped); 1D-strip QB2 +0.003 / 0.053.
 Device: 291412 / 291931 (0d811cd6bca / 9b262058407, die 0): q27_inproj_p128 in place 48.83 / 48.83 us (tt-metal
 64.3), tra_m32 prep 13.67 / 13.67 (tt-metal 15.5), t5120_m128 prep d2 63.58 / 63.62 (tt-metal 80.4), new / old.
+292981 (QB2 qb2-120-p03t06, tree 6ee73069099, forced pcn 2 amm, ABBA; us, ibw 8 / ibw 10): t5120_m128 prep d1 63.448 /
+63.466 vs 64.869 / 64.871, d2 63.568 / 63.539 vs 65.123 / 65.102, d3 63.504 / 63.457 vs 64.864 / 64.852: ibw 8 2.2 %
+faster on every die (device clocks 1.276-1.312 vs 1.303-1.333 GHz: ibw 8 runs at the lower clock, as the solve says, and
+is still faster), the pick (ibw 8) is the faster; tt-metal 80.19. io 19 passed. On the final merge 2f205a58e2b (with
+136a073784a): 0 pick moves (332 / 498, model mode), determinism identical, 551 as above (raw -0.015 / 0.067, -0.001 /
+0.056; scorer +0.001 / 0.066, +0.015 / 0.058 against the head's +0.004 / 0.067, +0.018 / 0.060).
+FIT-3c attempt (292981): the device profiler cannot re-stamp the launch gap. Its build compiles our kernels' own zones
+(C_MM / C_PACK / C_WAIT* per block on the TRISCs, I0_* on the in0 sender, O1_* / F_* on the writer), which lengthen
+the own span by more than the gap: t5120 prep ibw 8 d1's profiled own span exceeds the timed in-replay period by 1.8-4.4 k
+cycles; sub84 in place d0 leaves 0.09-0.39 k. The re-stamp needs BSM's call-slot stamps (a store of the wall clock at
+kernel start / end per call into a CB, copied out every 16th call; no profiler) on a current 1D L1-output and DRAM-output
+program: still open (FIT-3c).
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
