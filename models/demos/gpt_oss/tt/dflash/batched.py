@@ -44,16 +44,10 @@ SAMPLE = os.environ.get("DFLASH_SAMPLE", "0") == "1"
 # (DFLASH_SAMPLE_LEV_LANE: the lanes' Leviathan drafts on their own; default DFLASH_SAMPLE_LEV. The batch-1 / two-user
 # merges follow DFLASH_SAMPLE_LEV, dflash/verify.py)
 SAMPLE_LEV = SAMPLE and os.environ.get("DFLASH_SAMPLE_LEV_LANE", os.environ.get("DFLASH_SAMPLE_LEV", "0")) == "1"
-# DFLASH_SAMPLE_RESTACK: the lane topk input built by one program (kernels/lane_restack_*) instead of typecast + slices
-RESTACK = os.environ.get("DFLASH_SAMPLE_RESTACK", "0") == "1"
 # DFLASH_SAMPLE_FOLD=F (2 / 4): the lane topk over the vocabulary folded F times by an elementwise maximum
 # (kernels/lane_fold_*: y[j] = max_k x[j + k 65536 / F], topk(y) -> the top-32 positions, their F candidates fetched
 # and the row's exact top 32 kept): F times less topk work, the same per-device lists
 FOLD = int(os.environ.get("DFLASH_SAMPLE_FOLD", "0") or 0)
-# DFLASH_SAMPLE_MERGE: the fold fetch writes values and columns into one [R, 2 K] tensor (one all-gather per list, not two)
-MERGE = os.environ.get("DFLASH_SAMPLE_MERGE", "0") == "1"
-# DFLASH_SAMPLE_ENCIN: the LEV verify reads d_tok / look itself (lane_sample.cpp ENC_IN) in place of a 7-op enc build
-ENCIN = os.environ.get("DFLASH_SAMPLE_ENCIN", "0") == "1"
 # DFLASH_SAMPLE_NOX16: the fold writes no BF16 copy of the logits; the fetch reads (BFP8: decodes) the logits as stored
 NOX16 = os.environ.get("DFLASH_SAMPLE_NOX16", "0") == "1"
 # DFLASH_SAMPLE_2RISC: the row-bound sampler kernels (lane_fold_fetch, lane_sample) on both data-movement RISCs of
@@ -62,7 +56,7 @@ TWO_RISC = os.environ.get("DFLASH_SAMPLE_2RISC", "0") == "1"
 # DFLASH_SAMPLE_SEG=S: the fold's y written segment-major [S R, H / S] (ttnn.topk is cheaper on taller, narrower
 # rows); the fetch merges each row's S x 32 segment winners (lane_fold_fetch.cpp SEG)
 SEG = int(os.environ.get("DFLASH_SAMPLE_SEG", "0") or 0)
-# DFLASH_LANE_TREE (with DFLASH_SAMPLE_LEV, DFLASH_LANE_KCAP, not ENCIN): block-8 lanes verify an 8-row draft tree
+# DFLASH_LANE_TREE (with DFLASH_SAMPLE_LEV, DFLASH_LANE_KCAP): block-8 lanes verify an 8-row draft tree
 # [t0, a, a2, a3, a3', a2', b, b2] (fused_decode/kernels/lane_tree.hpp) in place of the 7-draft chain for users whose
 # drafter's depth-1 top weight is below DFLASH_LANE_TREE_GATE (default 0.95) of its kept mass; exact (recursive
 # rejection over siblings drawn without replacement). _lane_tree_* below.
@@ -1221,7 +1215,7 @@ class _LaneSample:
         R, W = logits.shape[-2], logits.shape[-1]
         if FOLD and W > 32768:
             return self._fold(logits, R, W, FOLD)
-        x = None if RESTACK and (1 << (W - 1).bit_length()) != W else ttnn.typecast(logits, ttnn.bfloat16)
+        x = ttnn.typecast(logits, ttnn.bfloat16)
         H = 1 << (W - 1).bit_length()
         if H == W:  # (a power of two: one row each)
             v, i = ttnn.topk(x, self.K, dim=-1, largest=True, sorted=True)
@@ -1239,10 +1233,6 @@ class _LaneSample:
                                   dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)  # fmt: skip
             self._c[R] = (neg, off)
         neg, off = self._c[R]
-        if RESTACK:
-            st = self._restack(logits, R, W, H)
-            v, i = ttnn.topk(st, self.K, dim=-1, largest=True, sorted=True)
-            return self._post(v, i, R, off)
         a = ttnn.slice(x, [0, 0, 0, 0], [1, 1, R, H])
         b = ttnn.slice(x, [0, 0, 0, H], [1, 1, R, W])
         x.deallocate(True)
@@ -1364,16 +1354,10 @@ class _LaneSample:
         if self.FOLD_STOP == 2:
             return (i,)
         # 3. fetch: each row's 32 F candidates -> its exact top 32 (rows over cores, as the sampler)
-        if MERGE:  # ([R, 2 K]: row tile rt's values in tile 2 rt, its columns in tile 2 rt + 1)
-            assert self.K == TILE
-            vals = ttnn.empty([1, 1, R, 2 * self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
-                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-            cols = vals
-        else:
-            vals = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
-                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-            cols = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
-                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        vals = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        cols = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
         cap = ncore * (2 if TWO_RISC else 1)
         rpc = next(r for r in (1, 2, 4, 8, 16, 32) if RT * (TILE // r) <= cap)
         units = [(t, r0, r0 + rpc) for t in range(RT) for r0 in range(0, TILE, rpc)]
@@ -1381,7 +1365,7 @@ class _LaneSample:
         ct = [0, NT, H, W, F]
         for t in io:
             ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        fdefs = ([("MERGE", "1")] if MERGE else []) + ([("SRC_BFP8", "1")] if xsrc.dtype == ttnn.bfloat8_b else [])
+        fdefs = [("SRC_BFP8", "1")] if xsrc.dtype == ttnn.bfloat8_b else []
         if SEG:
             fdefs += [("SEG", str(SEG)), ("SEG_RT", str(RT)), ("SEG_HS", str(H // SEG))]
         size = 64 + 2048 + 32 * F * 128 + 2 * 4096 + 32 * 8 + 32 * F * 4 + 128
@@ -1393,74 +1377,11 @@ class _LaneSample:
         mk_c = lambda cores, cbi: ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=cbi, data_format=ttnn.float32, page_size=size)])  # fmt: skip
         kernels, cbs = _risc_split(units, allc, mk_k, mk_c)
-        ttnn.generic_op(
-            [t for k, t in enumerate(io) if not (MERGE and k == 3)],
-            ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs),
-        )
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
         i.deallocate(True)
         if SEG:
             v.deallocate(True)
-        return (vals,) if MERGE else (vals, cols)
-
-    def _restack(self, logits, R, W, H):
-        """DFLASH_SAMPLE_RESTACK: the logits (BFP8 / BF16) -> a persistent [2 R, H] BF16 topk input in one program
-        (kernels/lane_restack_*: unpack, pack BF16, tile (rt, ct >= H / 32) written to row tile RT + rt), in place of
-        typecast + 2 slices + 2 concats; the tail's padding columns are -inf from the allocation."""
-        from ..fused_decode.boundary import KERNEL_DIR
-
-        mesh = logits.device()
-        if not hasattr(self, "_st"):
-            self._st = {}
-        if R not in self._st:  # (persistent: allocated and padded by the first, eager, pass)
-            self._st[R] = ttnn.from_torch(torch.full((1, 1, 2 * R, H), -1.0e30), dtype=ttnn.bfloat16,
-                                          layout=ttnn.TILE_LAYOUT, device=mesh,
-                                          mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
-        st = self._st[R]
-        RT, NT, HT = R // TILE, W // TILE, H // TILE
-        assert W % TILE == 0
-        pb = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[logits.dtype]
-        grid = mesh.compute_with_storage_grid_size()
-        P = RT * NT
-        n = min(grid.x * grid.y, P)
-        core_list = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)][:n]
-        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
-        rd, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for k, c in enumerate(core_list):
-            p0, p1 = P * k // n, P * (k + 1) // n
-            rd[c.x][c.y] = [p0, p1]
-            cp[c.x][c.y] = [p1 - p0]
-        cb_in, cb_out = 0, 1
-        dm = ttnn.DataMovementConfigDescriptor
-        kernels = [
-            ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "lane_restack_reader.cpp"), core_ranges=cores,
-                compile_time_args=[cb_in, pb] + ttnn.TensorAccessorArgs(logits).get_compile_time_args(),
-                runtime_args=rd, common_runtime_args=[logits.buffer_address()],
-                config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "lane_restack_writer.cpp"), core_ranges=cores,
-                compile_time_args=[cb_out, NT, HT, RT] + ttnn.TensorAccessorArgs(st).get_compile_time_args(),
-                runtime_args=rd, common_runtime_args=[st.buffer_address()],
-                config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
-            ),
-            ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "lane_restack_compute.cpp"), core_ranges=cores,
-                compile_time_args=[cb_in, cb_out], runtime_args=cp,
-                config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
-                                                    math_approx_mode=False),
-            ),
-        ]  # fmt: skip
-        cbs = [
-            ttnn.CBDescriptor(total_size=2 * pb, core_ranges=cores,
-                              format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_in, data_format=logits.dtype,
-                                                                          page_size=pb)]),
-            ttnn.CBDescriptor(total_size=2 * 2048, core_ranges=cores,
-                              format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_out, data_format=ttnn.bfloat16,
-                                                                          page_size=2048)]),
-        ]  # fmt: skip
-        ttnn.generic_op([logits, st], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
-        return st
+        return (vals, cols)
 
     @staticmethod
     def param_words(samp):
@@ -1513,12 +1434,8 @@ class _LaneSample:
         lrows, width = getattr(g, "rows", None) or g[0].shape[-2], g[0].shape[-1]
         rows = rows or row0 + lrows
         assert rows % TILE == 0 and width % TILE == 0 and row0 % TILE == 0 and rows % users == 0, (rows, width, row0)
-        merged = len(g) == 1  # (DFLASH_SAMPLE_MERGE: [values | columns] tile pairs per device, one tensor)
-        nrt, nct = rows // TILE, width // (2 * TILE if merged else TILE)
-        K = width // mesh.get_num_devices() // (2 if merged else 1)  # (candidates per device)
-        if merged:
-            assert K == TILE, width
-            g = (g[0], g[0])
+        nrt, nct = rows // TILE, width // TILE
+        K = width // mesh.get_num_devices()  # (candidates per device)
         tree_draft = isinstance(tree, str)
         assert not tree_draft or (tree == "draft" and lev is None)
         tok = ttnn.empty([1, 1, rows, TILE if tree_draft else 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
@@ -1535,13 +1452,12 @@ class _LaneSample:
         drow0, dlrows = (lev[1], getattr(lev[0], "rows", None) or lev[0][0].shape[-2]) if lev is not None else (0, 0)
         ct = [nct, users, self.per_dev, self.vocab, rows, K, 0, rows // users, row0, drow0, lrows, dlrows]
         io = [g[0], g[1], pos_rows, params, tok]
-        encin = lev is not None and len(lev) == 4  # ((dg, drow0, d_tok, look): ENC_IN, the kernel builds enc)
         if lev is not None:
             dg = lev[0]
-            assert (len(dg) == 1) == merged and dg[0].shape[-1] == width
+            assert len(dg) == 2 and dg[0].shape[-1] == width
             io += [dg[0], dg[-1]] + list(lev[2:])
         if tree is not None and not tree_draft:  # (LANE_TREE: the flags, common arg 8)
-            assert lev is not None and not encin, "lane tree verify: LEV with the enc tensor"
+            assert lev is not None, "lane tree verify: LEV"
             io.append(tree)
         for t in io:
             ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
@@ -1554,10 +1470,6 @@ class _LaneSample:
         defines = [("SEED_SALT", f"{salt}u")] if salt else []
         if lev is not None:
             defines.append(("LEV", "1"))
-        if encin:
-            defines.append(("ENC_IN", "1"))
-        if merged:
-            defines.append(("MERGE", "1"))
         if tree_draft:
             defines += [("TREE_DRAFT", "1"), ("TREE_GATE", f"{int(round(LANE_TREE_GATE * 65536))}ull")]
         elif tree is not None:
@@ -1577,7 +1489,7 @@ class _LaneSample:
         mk_c = lambda cores, cbi: ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=cbi, data_format=ttnn.float32, page_size=size)])  # fmt: skip
         kernels, cbs = _risc_split(units, allc, mk_k, mk_c)
-        io_ = []  # (the output last; each tensor once: MERGE passes one tensor as values and indices)
+        io_ = []  # (the output last; each tensor once)
         for t in io[:4] + io[5:]:
             if not any(t is x for x in io_):
                 io_.append(t)
@@ -1767,14 +1679,6 @@ def _gu_joint(gT, uT, D, gx):
          for d in range(D) for j in range(gx)], dim=1)  # fmt: skip
 
 
-# DFLASH_DRAFT_GU_WIDE=<ncores> (20 / 30 / 60; unset: off): the joint gate / up weights in ncores column blocks
-# (_gu_joint), passes of at most GU_WIDE_ROWS rows run the joint matmul 1D (in0 multicast) into width shards on ncores
-# cores ([rows, 2 k tiles] each, k = I / 32 / ncores) and silu * up on those cores; larger passes keep the 10-column
-# grid (draft_silu_mul_compute.cpp SM_GRP reads the k-tile groups), same act bits
-GU_WIDE = int(os.environ.get("DFLASH_DRAFT_GU_WIDE", "0"))
-GU_WIDE_ROWS = 64
-
-
 def _qkv_rope(mesh, trans, qkv, cos, sin, na, nb, rope_heads, headnorm=None):
     """A QKV projection [1, 1, rows, heads 64] -> its heads in three heads-layout tensors (heads 0 .. na - 1, the next
     nb, the rest), heads < rope_heads rotated (rotary_embedding_llama's prefill mode, the rotation tile trans), in one
@@ -1840,9 +1744,6 @@ def _qkv_rope(mesh, trans, qkv, cos, sin, na, nb, rope_heads, headnorm=None):
     return a, b, c
 
 
-_DLM_BF8_MIN = int(os.environ.get("DFLASH_DLM_BF8", "0") or 0) or 1 << 30
-
-
 class BatchedDraft:
     """The z-lab drafter (8 layers, TP like a dense target layer) for `users` sequences, each with its own paged BF16
     K/V cache; draft and context passes over all users' rows at once."""
@@ -1876,9 +1777,8 @@ class BatchedDraft:
         if share is not None:
             for k in ("fc_full", "hidden_norm", "norm", "L", "kv_joint", "kv_joint_b", "knorm_joint", "block_size",
                       "num_blocks", "ring", "user_tables", "caches", "rope", "ck", "fc_ck", "act_mc", "mm_ck", "lm_head",
-                      "lm_head4", "lm_head8", "logits_dt", "argmax", "sampler"):  # fmt: skip
+                      "logits_dt", "argmax", "sampler"):  # fmt: skip
                 setattr(self, k, getattr(share, k))
-            self.lm_head = self.lm_head8 if users >= _DLM_BF8_MIN else self.lm_head4
             self.page_table = _replicate(mesh_device, self.user_tables[:users].contiguous(), ttnn.int32)
             self._setup_passes(mesh_device, users, window)
             return
@@ -1946,14 +1846,10 @@ class BatchedDraft:
                     o_b=put(w[a + "o_proj.bias"].reshape(1, -1)),
                     # gate and up as one matmul, its columns interleaved per core column of the 10 x 8 grid: core
                     # column j's 2 x 6 output tiles = gate tiles 6 j .. 6 j + 5, then the up ones of the same columns
-                    gu=put(_gu_joint(g.T, u.T, D, GU_WIDE or 10), cols, dtype=wdt),
+                    gu=put(_gu_joint(g.T, u.T, D, 10), cols, dtype=wdt),
                     down=put(w[m + "down_proj.weight"].T, rows, dtype=wdt),
                 )
             )
-            if GU_WIDE:  # (k = I / 32 / ncores tiles per block: k must divide the 10-column grid's I / 320)
-                it = g.shape[0] // D // TILE
-                assert it % GU_WIDE == 0 and (it // 10) % (it // GU_WIDE) == 0, (GU_WIDE, it)
-                self.L[-1]["gu_wide"] = GU_WIDE
         # the context pass's joint K / V projection for every layer: [q stubs (nkv heads per layer) | k | v], each part
         # layer-major (nlp_create_qkv_heads with L nkv heads of each), one matmul + one heads op + one norm + one
         # RoPE for the 8 layers instead of 8 of each; the per-layer k_norm weights as a per-head multiplier
@@ -2042,11 +1938,7 @@ class BatchedDraft:
         # the drafter's LM head on a BFP4 copy of the target's (unpadded, _even_lm_head) with BF8 rows: 0.89 -> 0.52 ms
         # per pass, live-like acceptance on a fixed text 3.07 (BF16 rows x BF8 weight: 3.05 / 3.10 in two runs)
         lm8 = _even_lm_head(target)
-        # (DFLASH_DLM_BF8=N: passes of N or more users use the target's BF8 head itself instead of the BFP4 copy;
-        # +0.13 ms per lane round, natural b8 +5.6% greedy)
-        self.lm_head4 = ttnn.typecast(lm8, ttnn.bfloat4_b)
-        self.lm_head8 = lm8
-        self.lm_head = self.lm_head8 if users >= _DLM_BF8_MIN else self.lm_head4
+        self.lm_head = ttnn.typecast(lm8, ttnn.bfloat4_b)
         # BFP8 logits (the argmax reads them as stored; half the 26 MB BF16 write and read): round 23.3 -> 23.2 ms at
         # ISL 256, acceptance in its spread
         self.logits_dt = ttnn.bfloat8_b
@@ -2116,34 +2008,13 @@ class BatchedDraft:
         from ..fused_decode.boundary import KERNEL_DIR
 
         K, N2 = L["gu"].shape[-2], L["gu"].shape[-1]
-        nw = L.get("gu_wide", 0)
-        if nw and self.rows <= GU_WIDE_ROWS:  # (DFLASH_DRAFT_GU_WIDE: 1D, width shards [rows, 2 nh tiles] on nw cores)
-            gx = 12 if nw % 12 == 0 else 10 if nw % 10 == 0 else max(d for d in range(1, 13) if nw % d == 0)
-            gy, mpc, nh = nw // gx, self.rows // TILE, N2 // 2 // TILE // nw
-            grid = self.mesh_device.compute_with_storage_grid_size()
-            assert gx <= grid.x and gy <= grid.y, (nw, grid)
-            sm_def = ([("SM_MPC", str(mpc))] if mpc > 1 else []) + [("SM_WIDE", str(gx))]
-            gu_mc = ttnn.create_sharded_memory_config((self.rows, 2 * nh * TILE), ttnn.CoreGrid(x=gx, y=gy),
-                                                      ttnn.ShardStrategy.WIDTH, ttnn.ShardOrientation.ROW_MAJOR,
-                                                      use_height_and_width_as_shard_shape=True)  # fmt: skip
-            kt = K // TILE  # (the 2D config's K chunking: the same accumulation order per output tile)
-            pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-                compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
-                in0_block_w={90: 10, 60: 12, 32: 8}.get(kt, max(d for d in range(1, 17) if kt % d == 0)),
-                out_subblock_h=1, out_subblock_w=max(d for d in range(1, 5) if 2 * nh % d == 0), out_block_h=mpc,
-                out_block_w=2 * nh, per_core_M=mpc, per_core_N=2 * nh, fuse_batch=True, fused_activation=None,
-                mcast_in0=True,
-            )  # fmt: skip
-        else:
-            gx = 10
-            gy, mpc = _row_grid(self.rows)  # (mpc row tiles per core: SM_MPC)
-            nh = N2 // 2 // TILE // gx
-            sm_def = [("SM_MPC", str(mpc))] if mpc > 1 else []
-            if nw and N2 // 2 // TILE // nw != nh:  # (DFLASH_DRAFT_GU_WIDE weights: k-tile gate / up groups)
-                sm_def.append(("SM_GRP", str(N2 // 2 // TILE // nw)))
-            gu_mc = ttnn.create_sharded_memory_config((mpc * TILE, N2 // gx), ttnn.CoreGrid(x=gx, y=gy), ttnn.ShardStrategy.BLOCK,
-                                                      ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)  # fmt: skip
-            pc = _mm_config_256(K, N2, self.rows, allow_1d=False)
+        gx = 10
+        gy, mpc = _row_grid(self.rows)  # (mpc row tiles per core: SM_MPC)
+        nh = N2 // 2 // TILE // gx
+        sm_def = [("SM_MPC", str(mpc))] if mpc > 1 else []
+        gu_mc = ttnn.create_sharded_memory_config((mpc * TILE, N2 // gx), ttnn.CoreGrid(x=gx, y=gy), ttnn.ShardStrategy.BLOCK,
+                                                  ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True)  # fmt: skip
+        pc = _mm_config_256(K, N2, self.rows, allow_1d=False)
         gu = ttnn.linear(x, L["gu"], program_config=pc, dtype=ttnn.bfloat16, compute_kernel_config=self.mm_ck,
                          memory_config=gu_mc)  # fmt: skip
         act = ttnn.empty([1, 1, self.rows, N2 // 2], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh_device,
@@ -3122,7 +2993,7 @@ class BatchedDFlashRunner:
             )
             lane.samp_w = None
             lane.round_out = None
-            if LANE_TREE and B == 8 and SAMPLE_LEV and LANE_KCAP and not ENCIN:
+            if LANE_TREE and B == 8 and SAMPLE_LEV and LANE_KCAP:
                 # (DFLASH_LANE_TREE) the round's logical positions, the block attention's flagged positions, the moves
                 lane.vpos_rows = _replicate(mesh, torch.zeros(1, self.rows, dtype=torch.int32), ttnn.uint32)
                 lane.pos_ba = _replicate(mesh, torch.zeros(self.rows, dtype=torch.int32), ttnn.int32)
@@ -3275,9 +3146,7 @@ class BatchedDFlashRunner:
             g = self.verify.sampler.gather(out)
             lev = None
             encr = None
-            if getattr(self, "_dg", None) is not None and ENCIN:  # (the kernel reads d_tok / look itself)
-                lev = (self._dg, self._dg_row0, d_tok, self.look)
-            elif getattr(self, "_dg", None) is not None:  # (DFLASH_SAMPLE_LEV) each row's proposed draft, lookup flag
+            if getattr(self, "_dg", None) is not None:  # (DFLASH_SAMPLE_LEV) each row's proposed draft, lookup flag
                 flag = ttnn.ge(self.look, 0.0)
                 enc = ttnn.add(d_tok, ttnn.multiply(flag, 1048576.0))
                 flag.deallocate(True)

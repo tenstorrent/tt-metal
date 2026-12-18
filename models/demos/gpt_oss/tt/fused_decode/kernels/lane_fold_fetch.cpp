@@ -15,8 +15,6 @@
 // SEG (DFLASH_SAMPLE_SEG = S): the topk ran on y segment-major ([S R, H / S]: row s R + r holds positions s H / S ..
 // of row r); idx is then [S R, 32] UINT16 segment-local positions and a 5th accessor gives their BF16 values: each
 // row's top 32 positions are merged here from its S x 32 by (value desc, position asc).
-// MERGE (DFLASH_SAMPLE_MERGE): vals and cols are one [R, 64] FP32 tensor (vals_addr == cols_addr): row tile rt's values
-// in tile 2 rt, its columns in tile 2 rt + 1 (one all-gather for both lists)
 
 #include <stdint.h>
 
@@ -77,11 +75,7 @@ void kernel_main() {
     cb_reserve_back(cb, 1);
     const uint32_t base = (get_write_ptr(cb) + 63) & ~63u;
     const uint32_t ib = base, cbk = ib + 2048, vb = cbk + 32 * F * BLK, cob = vb + 4096, lb = cob + 4096, colb = lb + 256;
-#ifdef MERGE
-    const uint32_t vpage = 2 * rt, cpage = 2 * rt + 1;
-#else
     const uint32_t vpage = rt, cpage = rt;
-#endif
 #ifndef SEG
     noc_async_read_tile(rt, s_i, ib);
     noc_async_read_barrier();

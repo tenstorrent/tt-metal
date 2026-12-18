@@ -25,14 +25,6 @@ void kernel_main() {
 #ifndef SM_MPC
 #define SM_MPC 1
 #endif
-#ifdef SM_GRP  // (DFLASH_DRAFT_GU_WIDE weights on the 10-column grid: the shard in groups of SM_GRP gate tiles, then their
-               // SM_GRP up tiles)
-#define SM_GI(t) ((t) / SM_GRP * 2 * SM_GRP + (t) % SM_GRP)
-#define SM_UP SM_GRP
-#else
-#define SM_GI(t) (t)
-#define SM_UP NH
-#endif
     pack_reconfig_data_format(cb_act);
     for (uint32_t mi = 0; mi < SM_MPC; ++mi) {  // (row tiles per core)
         cb_wait_front(cb_gu, 2 * NH);
@@ -41,7 +33,7 @@ void kernel_main() {
             tile_regs_acquire();
             copy_init(cb_gu);
             for (uint32_t b = 0; b < n; ++b) {
-                copy_tile(cb_gu, SM_GI(t0 + b), b);
+                copy_tile(cb_gu, t0 + b, b);
             }
             silu_tile_init();
             for (uint32_t b = 0; b < n; ++b) {
@@ -49,7 +41,7 @@ void kernel_main() {
             }
             mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gu);
             for (uint32_t b = 0; b < n; ++b) {
-                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gu, SM_UP + SM_GI(t0 + b), b);
+                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gu, NH + t0 + b, b);
             }
             tile_regs_commit();
             tile_regs_wait();

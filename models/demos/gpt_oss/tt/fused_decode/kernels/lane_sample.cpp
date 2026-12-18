@@ -15,15 +15,11 @@
 // the drafter's own top-32 at the same temperature / top-k / top-p: drafter list row r + U - DROW0) is accepted with
 // probability min(1, p(d) / q(d)) (out: d); else out is a draw from the residual max(0, p - q) over p's kept tokens
 // (never d). The device acceptance (batched.py _next_inputs: d == out) is unchanged.
-// ENC_IN (DFLASH_SAMPLE_ENCIN, with LEV): no enc tensor; arg 7 is d_tok and arg 8 look ([1, 1, ROWS, 1] FP32 tiles):
-// enc[x] = d_tok[x] | (look[x] >= 0) << 20 for this core's draft rows only (the 7 small ops that built enc, gone).
-// MERGE (DFLASH_SAMPLE_MERGE): vals / idx (and the drafter's) are one tensor each (see build_lists); NCT counts
-// devices.
 //
 // TREE_DRAFT (DFLASH_LANE_TREE, the drafter's draws; lane_tree.hpp): rows of steps 1 .. 3 also write a sibling drawn
 // without the row's token in column 1 (b, a2', a3'; -1: none), step 1 the tree gate in column 2 (1: q's top weight
 // below TREE_GATE / 65536 of its kept mass), step 2 a second draw b2 in column 2. The output is [ROWS, 32].
-// LANE_TREE (with LEV, not ENC_IN; common arg 8: the block attention's user-major positions, LT_FLAG on a tree user's
+// LANE_TREE (with LEV; common arg 8: the block attention's user-major positions, LT_FLAG on a tree user's
 // first word): a tree user's rows are tree nodes (pos: their logical positions): a node with two children takes
 // rrs2x over them (q: the drafter list of its depth + 1), with one child lev_row, a leaf a plain draw.
 //
@@ -71,13 +67,8 @@ inline void build_lists(const SV& s_v, const SI& s_i, uint32_t lt, uint32_t nct,
     const volatile tt_l1_ptr uint32_t* V = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vb);
     const volatile tt_l1_ptr float* I = reinterpret_cast<volatile tt_l1_ptr float*>(ib);
     for (uint32_t ct = 0; ct < nct; ++ct) {
-#ifdef MERGE  // (one [LROWS, 2 D K] tensor: device d's values in tile column 2 d, its indices in 2 d + 1; s_i == s_v)
-        noc_async_read_tile((lt * nct + ct) * 2, s_v, vb);
-        noc_async_read_tile((lt * nct + ct) * 2 + 1, s_i, ib);
-#else
         noc_async_read_tile(lt * nct + ct, s_v, vb);
         noc_async_read_tile(lt * nct + ct, s_i, ib);
-#endif
         noc_async_read_barrier();
         invalidate_l1_cache();
         for (uint32_t r = 0; r < 32; ++r) {
@@ -207,36 +198,11 @@ void kernel_main() {
         const auto s_di = TensorAccessor(di_args, didx_addr, ftile);
         const uint32_t eb = tb + 384, db = eb + POS_B, qtb = db + 32 * 32 * 8;
         const uint32_t d_lo = rt * 32 + r_lo + U, d_hi = rt * 32 + r_hi - 1 + U;
-#ifdef ENC_IN
-        // this core's draft rows d_lo .. d_hi (< ROWS): each row's column-0 face row (64 B) of d_tok and look, into the
-        // (free until the drafter lists) vals / idx tiles; enc words at eb[x - d_lo]
-        const uint32_t look_addr = get_common_arg_val<uint32_t>(8);
-        constexpr auto l_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();
-        const auto s_dt = TensorAccessor(e_args, enc_addr, ftile);
-        const auto s_lk = TensorAccessor(l_args, look_addr, ftile);
-        const uint32_t e_hi = d_hi < ROWS ? d_hi : ROWS - 1;
-        for (uint32_t x = d_lo; x <= e_hi; ++x) {
-            const uint32_t off = ((x % 32) / 16) * 2048 + (x % 16) * 64;
-            noc_async_read(s_dt.get_noc_addr(x / 32) + off, vb + (x - d_lo) * 64, 64);
-            noc_async_read(s_lk.get_noc_addr(x / 32) + off, ib + (x - d_lo) * 64, 64);
-        }
-        noc_async_read_barrier();
-        invalidate_l1_cache();
-        volatile tt_l1_ptr uint32_t* encw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eb);
-        for (uint32_t x = d_lo; x <= e_hi; ++x) {
-            const float d = reinterpret_cast<volatile tt_l1_ptr float*>(vb + (x - d_lo) * 64)[0];
-            const uint32_t lb_ = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ib + (x - d_lo) * 64)[0];
-            const uint32_t flag = ((lb_ >> 31) == 0 || (lb_ & 0x7FFFFFFFu) == 0) ? 1u : 0u;  // (look >= 0.0)
-            encw[x - d_lo] = (static_cast<uint32_t>(d) & 0xFFFFFu) | (flag << 20);
-        }
-        const volatile tt_l1_ptr uint32_t* enc = encw - d_lo;  // (indexed by output row, d_lo .. e_hi only)
-#else
         const auto s_e = TensorAccessor(e_args, enc_addr, ROWS * 4);
         noc_async_read(s_e.get_noc_addr(0), eb, ROWS * 4);
         noc_async_read_barrier();
         invalidate_l1_cache();
         const volatile tt_l1_ptr uint32_t* enc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eb);
-#endif
         volatile tt_l1_ptr uint32_t* dl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(db);
         volatile tt_l1_ptr int32_t* qkey = reinterpret_cast<volatile tt_l1_ptr int32_t*>(qtb);
         volatile tt_l1_ptr uint32_t* qid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qtb + 128);
@@ -248,9 +214,6 @@ void kernel_main() {
             dcnt[r] = 0;
         }
 #ifdef LANE_TREE
-#ifdef ENC_IN
-#error "LANE_TREE: the enc tensor form only"
-#endif
         // the tree flags: the block attention's user-major positions (LT_FLAG on a tree user's first word)
         const uint32_t fl_addr = get_common_arg_val<uint32_t>(8);
         constexpr auto f_args = TensorAccessorArgs<e_args.next_compile_time_args_offset()>();

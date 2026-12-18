@@ -16,12 +16,7 @@ void kernel_main() {
     constexpr auto act_args = TensorAccessorArgs<3>();
     constexpr uint32_t tile = 2048;
     const auto s_act = TensorAccessor(act_args, get_common_arg_val<uint32_t>(0), tile);
-#ifdef SM_WIDE  // (DFLASH_DRAFT_GU_WIDE: width shards on a SM_WIDE-wide grid, core (x, y) = column block y SM_WIDE + x,
-                // all SM_MPC row tiles)
-    const uint32_t j = get_absolute_logical_y() * SM_WIDE + get_absolute_logical_x(), m = 0;
-#else
     const uint32_t j = get_absolute_logical_x(), m = get_absolute_logical_y();
-#endif
 #ifndef SM_MPC
 #define SM_MPC 1
 #endif
