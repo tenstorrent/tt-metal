@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only long-eval planning from recorded completions and tool pauses.
+
+No network or model calls. Estimates exclude startup and verification, assume
+2048-token scheduler slices without simultaneous prompt/decode work, and
+report KV pressure instead of simulating page eviction or preemption.
+"""
+
+import argparse
+import array
+import json
+import math
+import random
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES
+from ..tt.prefix.cache import PrefixCache
+from .analyze import lines, read
+from .trajectory import load_turns, overlap
+
+# HTTP 1797594523 B2–16. Use 8.2 ms at B1 (device 7.7–8.0 ms).
+# Allow a 6.5% step increase by 32K, bounded above for longer histories.
+STEP_MS = {1: 8.2, 2: 10.4198, 4: 12.9752, 8: 16.6361, 16: 23.4491}
+# Extension times, 1797596132. Interpolate at prefixes between 4K and 32K.
+SUFFIX_MS = {128: (65.76, 78.89), 512: (124.65, 165.14), 2048: (330.48, 492.74)}
+
+
+def step(count, context):
+    bucket = 1 << (count - 1).bit_length()
+    return STEP_MS[bucket] * 0.001 * (1 + 0.065 * min(1.6, max(0, (context - 128) / (32768 - 128))))
+
+
+def prefill(size, position=0):
+    small, large = SUFFIX_MS[next(k for k in SUFFIX_MS if k >= size)]
+    return 0.001 * (small + (large - small) * min(1, max(0, (position - 4096) / (32768 - 4096))))
+
+
+def gpqa(jobs, users):
+    """Admit another answer immediately on each completion."""
+    queue = iter(jobs)
+    total = tail = peak = prompts = 0
+    live = []
+    while True:
+        while len(live) < users:
+            item = next(queue, None)
+            if item is None:
+                break
+            prompt, output = item
+            live.append((prompt, output - 1))
+            prompts += sum(prefill(min(2048, prompt - i), i) for i in range(0, prompt, 2048))
+        if not live:
+            break
+        n = min(o for p, o in live)
+        duration = n * step(len(live), max(p for p, o in live) + n / 2)
+        total += duration
+        if len(live) < users:
+            tail += duration
+        peak = max(peak, sum(p + n + BLOCK for p, o in live))
+        live = [(p + n, o - n) for p, o in live if o > n]
+    return dict(hours=(total + prompts) / 3600, peak_tokens=peak, underfilled_tail_s=tail, prefill_s=prompts)
+
+
+def sample_gpqa(root, users, seed, repeats):
+    data = [(r["usage"]["prompt_tokens"], r["usage"]["completion_tokens"]) for r in lines(root / "gpqa10/tasks.jsonl")]
+    if len(data) != 10 or any(o <= 0 for _, o in data):
+        raise ValueError("Need 10 complete GPQA requests")
+    rng = random.Random(seed)
+    results = [gpqa(rng.choices(data, k=198), users) for _ in range(repeats)]
+    metrics = {}
+    for key in results[0]:
+        values = sorted(row[key] for row in results)
+        metrics[key] = [round(values[int(q * (len(values) - 1))], 2) for q in (0.1, 0.5, 0.9)]
+    return dict(
+        source=str(root),
+        users=users,
+        samples=repeats,
+        p10_median_p90=metrics,
+        samples_over_589312=sum(r["peak_tokens"] > 589312 for r in results),
+    )
+
+
+def single_task(root):
+    turns = load_turns(root, count=0)
+    account = read(root / "accounting.json")
+    previous = account["start_ns"]
+    decode = True
+    gaps = []
+    for row in lines(root / "steps.jsonl", account["step_offset"]):
+        if decode and row["step"] == "prefill":
+            gaps.append((row["start_ns"] - previous) * 1e-9)
+        previous = row["end_ns"]
+        decode = row["step"] == "decode"
+    if not turns or len(gaps) != len(turns) or any(g < 0 for g in gaps):
+        raise ValueError("Use a single serial SWE trajectory with one prefill wave per turn")
+    return [(gap, array.array("i", r["prompt"]), len(r["output"])) for gap, r in zip(gaps, turns, strict=True)]
+
+
+class IDs:
+    """Weak-referenceable scheduler owner retained through request completion."""
+
+    def __init__(self, prompt, job):
+        self.data = array.array("i", prompt)
+        self.data[0] = (self.data[0] + job) % 262144
+
+    def __getitem__(self, k):
+        return self.data[k]
+
+    def __len__(self):
+        return len(self.data)
+
+
+class Agents:
+    def __init__(self, tasks, users, slots, seed=0, count=100):
+        self.tasks, self.users = tasks, users
+        self.limits = [[overlap(t[i - 1][1], p) if i else 0 for i, (_, p, o) in enumerate(t)] for t in tasks]
+        self.cache = PrefixCache(SimpleNamespace(capacity=slots, copy=lambda *a, **k: None))
+        self.queue = list(range(count))
+        self.rng = random.Random(seed)
+        self.rng.shuffle(self.queue)
+        self.pending, self.wait, self.live, self.owners = {}, {}, {}, {}
+        self.time = self.peak = 0
+        self.stats = Counter()
+        for lane in range(users):
+            self.advance(lane)
+
+    def task(self, job):
+        return self.tasks[job % len(self.tasks)]
+
+    def advance(self, lane):
+        self.cache.release(lane)
+        self.owners.pop(lane, None)
+        if lane in self.pending:
+            job, index = self.pending[lane]
+            index += 1
+            if index == len(self.task(job)):
+                del self.pending[lane]
+        if lane not in self.pending:
+            if not self.queue:
+                return
+            job, index = self.queue.pop(), 0
+        delay = self.task(job)[index][0]
+        self.pending[lane] = (job, index)
+        self.wait[lane] = self.time + delay * (0.95 + self.rng.random() * 0.10)
+
+    def tick(self, duration, kind):
+        self.time += duration
+        self.stats[kind] += duration
+        if len(self.pending) < self.users:
+            self.stats["tail_s"] += duration
+
+    def admit(self, lane):
+        job, index = self.pending[lane]
+        del self.wait[lane]
+        task = self.task(job)
+        _, prompt, output = task[index]
+        self.owners[lane] = owner = IDs(prompt, job)
+        tokens = torch.frombuffer(owner.data, dtype=torch.int32)
+        limit = self.limits[job % len(self.tasks)][index]
+        position = self.cache.clip(owner, limit)
+        if position:
+            self.cache.restore(lane, tokens[:position])
+        self.stats["prompt"] += len(prompt)
+        self.stats["output"] += output
+        self.stats["lost_hits"] += limit - position
+        self.stats["misses"] += position < limit
+        while position < len(prompt):
+            end = min(position + 2048, len(prompt))
+            boundary = self.cache.boundary(end, end == len(prompt))
+            if position < boundary:
+                self.cache.save(lane, tokens[:boundary])
+                self.tick(prefill(boundary - position, position), "prefill_s")
+                position = boundary
+            if position < end:
+                self.tick(prefill(end - position, position), "prefill_s")
+            position = end
+        self.live[lane] = (len(prompt), output - 1)
+
+    def run(self):
+        while self.pending:
+            first = min(self.wait, key=self.wait.get, default=None)
+            if first is not None:
+                if not self.live and self.wait[first] > self.time:
+                    self.tick(self.wait[first] - self.time, "idle_s")
+                if self.wait[first] <= self.time:
+                    self.admit(first)
+                    continue
+            dt = step(len(self.live), max(p for p, o in self.live.values()))
+            n = min(o for p, o in self.live.values())
+            if first is not None:
+                n = min(n, math.ceil((self.wait[first] - self.time) / dt))
+            self.tick(n * dt, "decode_s")
+            size = sum(p + n + BLOCK for p, o in self.live.values())
+            self.peak = max(self.peak, size)
+            if size > 524288:
+                self.stats["over_524288_s"] += n * dt
+            for lane, (p, o) in list(self.live.items()):
+                if n == o:
+                    del self.live[lane]
+                    self.advance(lane)
+                else:
+                    self.live[lane] = (p + n, o - n)
+        assert not self.cache.pins
+        slots = self.cache.store.capacity
+        assert len(self.cache.slots) + len(self.cache.free) == slots
+        return dict(
+            users=self.users,
+            slots=slots,
+            snapshot_mib=slots * SNAPSHOT_BYTES / 2**20,
+            restored=self.cache.reused,
+            skipped=self.cache.skipped,
+            peak_tokens=self.peak,
+            hours=self.time / 3600,
+            **self.stats,
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--gpqa", type=Path, nargs="+")
+    p.add_argument("--swe", type=Path, nargs="+")
+    p.add_argument("--users", type=int, nargs="+", choices=range(1, 17))
+    p.add_argument("--slots", type=int, nargs="+", default=[16, 24, 32], choices=range(1, 33))
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--samples", type=int, default=120)
+    args = p.parse_args()
+    if args.samples < 1 or not (args.gpqa or args.swe):
+        p.error("Supply job directories and a positive sample count")
+    for root in args.gpqa or []:
+        for users in args.users or [8, 16]:
+            print(json.dumps(sample_gpqa(root, users, args.seed, args.samples)))
+    if args.swe:
+        tasks = [single_task(d) for d in args.swe]
+        for users in args.users or [8]:
+            for slots in args.slots:
+                print(json.dumps(Agents(tasks, users, slots, args.seed).run()), flush=True)
+
+
+if __name__ == "__main__":
+    main()

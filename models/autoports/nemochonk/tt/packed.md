@@ -223,3 +223,16 @@ arrival pattern and requires a large trace for both greedy and seeded
 tests. It keeps separate evidence for any fragmented waves. Of 51 CPU
 checks, all passed with TT and vLLM imports blocked. Device timing
 and exact equivalence remain to be verified.
+
+At 12:40 UTC, job 1797597506 on b0c4755119 used 138,518,528 trace
+bytes per chip, leaving 21,520,384 bytes. All checks reported zero
+differences, including every logit, state and cache, and the first and
+last expert observations for full-length prompts. Times below are
+two-trial medians with the same model resident, in ms.
+
+| Requests | Serial | Four lanes | Sixteen lanes |
+| --- | ---: | ---: | ---: |
+| 16 × 128 | 987.60 | 574.96 | 461.75 |
+| 15 × 128 | 925.48 | 572.51 | 459.94 |
+| 14 × 128 | 867.15 | 555.45 | 459.14 |
+| 14 × 5–127 | 735.88 | 525.85 | 460.57 |

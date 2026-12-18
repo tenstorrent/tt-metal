@@ -692,3 +692,57 @@ valid 448 hit on its own 449-token prompt. Every A diverged at generated
 index 180 and differed on all 44 remaining positions. All B tokens were
 exact. The individual span and replay assertions passed before the final
 comparison. The HTTP server closed cleanly.
+
+## Long evaluation capacity and session replay
+
+Estimated 0.17 agent h at 12:38 UTC, 0.06 agent h through CPU checks
+and dry run at 12:41 UTC. The analysis preceding implementation took
+0.07 agent h. No benchmark score is inferred from the projections.
+
+Run `serving.project_eval --gpqa "$gpqa_early" "$gpqa_latest" --swe
+"$easy" "$hard"` with job directories 1797563443, 1797592235,
+1797567445 and 1797570113 in order. Times exclude startup, verification
+and preemptions. They use measured 1797594523 short HTTP batch timings,
+an 8.2 ms single-user estimate, ~6.5% slowdown by 32K and extension
+latencies from 1797596132. Each prefill occupies the device exclusively.
+Cold 128-row groups on GPQA get no packing credit. There is no device
+or network access from this calculation.
+
+With seed 0, drawing 120 queues of 198 completions from each ten-question
+sample gives B16 median 1.31 and 1.07 h respectively, versus 1.77 and
+1.48 h at B8. The underfilled B16 tail alone costs 904 and 500 s at
+the median. B16 p90 peak active tokens are 558,036 and 326,289. Six and
+zero queues exceed the 589,312-token pool. These are workload scenarios.
+The question mix and rare very long completions remain uncertain.
+
+For SWE, replay 50 copies apiece of each agent, including measured
+tool pauses with deterministic ±5% jitter. Each uses its own first ID
+to prevent any cross-task hits. Real snapshot matching, pin lifetimes
+and replacement run on CPU. Physical KV availability is optimistic.
+The measured single-task records used 1,171,648 cached tokens out of
+1,281,511. Every available full prompt page was reused. Generated
+pages remain private. At B8 with 524,288 BF16 KV slots, the projection
+peaks at 458–459K live tokens. With longer trajectories this may cross
+the pool. Monitor actual preemptions, saved and skipped states,
+recomputed work and tool time.
+
+| Snapshots | MiB per chip | Calls losing some reuse out of 2,000 | Excess tokens | Prefill s | Decode s | Agent h |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 108.375 | 466 | 10,442,944 | 3661 | 5116 | 2.45 |
+| 24 | 162.5625 | 125 | 2,704,928 | 2118 | 5185 | 2.04 |
+| 32 | 216.75 | 28 | 472,096 | 1676 | 5212 | 1.92 |
+
+Even without skipped saves, fast agents can displace a paused agent's
+last usable snapshot. At B8 the extra 108.375 MiB from 16 to 32 slots
+may matter more than a small kernel gain. Verify with actual overlap,
+especially if scaling to longer histories.
+
+Use `serving.check_turns --load-log "$hard" --cache "$cache"` to test
+turnover at B8 with 32 snapshots. Each wave submits eight copies of
+one pydata__xarray-3993 recorded turn. Copy zero is unchanged and
+copies one through seven prepend that many start IDs for independent
+cache keys. These are unscored completions. Five waves provide 40
+different prompts from the recorded trajectory, including its original
+tool feedback. Submit each prompt again alone and cold. Require exact
+greedy tokens, all 144,640 expected warm tokens restored, more than
+32 saves, resident device sampling and no redundant prefill.

@@ -1,4 +1,4 @@
-Current item: Measure served sixteen-way prefill and audit SWE short | Started 2026-12-18T12:40:56Z | Next: Balance NoC traffic for 4096 routed prompts | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Measure per-bank expert weight starvation across both projections | Started 2026-12-18T12:42:09Z | Next: Map stalls onto chip coordinates and evaluate prompt scheduling | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -745,3 +745,5 @@ B1 projection reader trials. Check original vs two reader schedules with identic
 12:40 UTC. 1797597506 b0c4755119 16,15,14 full-size short requests then 14 varied 5–127. Pure serial, groups of four, groups of sixteen in ms each 987.6/575.0/461.8, 925.5/572.5/459.9, 867.2/555.4/459.1 and 735.9/525.8/460.6. 36 packed trace replays across widths, all logits and caches agree. Trace allocation 138518528 bytes. Estimate 0.06 h to check HTTP with 16-way admission and compare bursts.
 
 SWE replay estimate 0.17 h. CPU measurements from two tasks repeated with independently jittered tool delays predict at B8 × 524288 BF16 token slots the 16/24/32 recurrent snapshot limits restore 75.13/87.21/90.69% of total text, 466/125/28 misses over 2000 calls. Another 108.4 MiB per chip buys roughly 1985 s of avoided prompt work if these tasks were representative. Check restores under 8 concurrent sessions with feedback before using 32.
+
+12:42 UTC. Estimate 0.13 h for weight RISC counters. For L5 at T4096, 1535 physical × 2 × 768 × 1024 × 17/16 bytes gives a 5.01 ms floor for expert reads alone. Actual routing through W2 retirement cost ≈8.57 ms. Splitting weight and activation traffic across the two NoCs by lane on T2048 previously cost at least 393 µs (1797585927), and permuting W2 alone saved at most 18 µs (1797586452). Sample CB reservation, issue and read completion per slot, bank and rank to locate the longest chains. Planning upper bound 0.47 ms for matching all lanes to the current mean. Active probe only.
