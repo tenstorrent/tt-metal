@@ -221,15 +221,22 @@ PipePlan plan_pipe(const PipeShape& s) {
         // behind it (a 4 B multicast write); its NIU sends while it receives (the two directions), so the last block
         // leaves after the slower of the reads and the sends, plus one block's multicast; the first flit reaches the
         // far corner mc_hops later. Block 0: its reads, its bytes in, its multicast and count, the trip.
+        // After block 0 (alone: the first ack waits for it) the sender multicasts G landed blocks per write, G = the
+        // blocks one packet holds (PKT_MAX; at most the reads in flight, 8, and at least 1): the path reservation and
+        // the count are paid once per group.
         const double H = double(s.mc_hops);
         const double ablk_b = double(s.MR) * s.KB * s.a_tb;
-        const double mcb = noc::mc_unlinked(ablk_b, H, double(s.R - 1)) +
-                           noc::mc_packet(4.0, H, double(s.R - 1), true, false);
+        const uint32_t G = std::clamp<uint32_t>(uint32_t(double(noc::PKT_MAX) / ablk_b), 1u, std::min(8u, s.NB));
+        auto mc_of = [&](double nbytes) {
+            return noc::mc_unlinked(nbytes, H, double(s.R - 1)) + noc::mc_packet(4.0, H, double(s.R - 1), true, false);
+        };
+        const double mcb = mc_of(ablk_b), mcg = mc_of(G * ablk_b);
         double rd_mc = std::max(tiles * noc::C_ISS_FLOOR, a_bytes / noc::LINK_B + tiles);
         if (s.in0_dram) {
             rd_mc = std::max(rd_mc, a_bytes / (8.0 * noc::CH_GBPS / f));
         }
-        const double mc_all = lat0 + std::max(rd_mc, double(s.NB) * mcb) + mcb + noc::lat_oneway(H);
+        const double ngrp = std::ceil(double(s.NB - 1) / G);
+        const double mc_all = lat0 + std::max(rd_mc + mcg, mcb + ngrp * mcg) + noc::lat_oneway(H);
         const double mc0 = lat0 + double(s.MR) * s.KB * noc::C_ISS_FLOOR + ablk_b / noc::LINK_B + mcb +
                            noc::lat_oneway(H);
         const bool mc_ok = s.n_rects == 1 && s.R >= 2 && s.mc_hops > 0;
@@ -259,6 +266,7 @@ PipePlan plan_pipe(const PipeShape& s) {
             a0 = dir0;
         } else if (pick == 2) {
             p.in0_direct = 2;
+            p.in0_mcg = G;
             in0_cyc = mc_all;
             res_cyc = std::max(mc_all + c_block, mc0 + comp) + pack;
             a0 = mc0;

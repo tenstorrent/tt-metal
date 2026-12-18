@@ -80,6 +80,7 @@ struct PipePlan {
     // reads in flight (0: the kernel's 8). GCB6: in0_direct 2 = MCAST (worker 0 reads every block once and multicasts
     // it to the workers' rectangle, DESIGN.md 2.88)
     uint32_t in0_direct = 0, in0_win = 0;
+    uint32_t in0_mcg = 1;  // GCB6 MCAST: blocks per multicast after block 0 (pipe_in0 IN0_MC_G)
     // GCB6: activation block 0 on every worker (cycles from the kernels' start): it gates compute's first block and so
     // the pipe's first ack (the stream starts at the later of it and the first entry)
     double t_a0_cyc = 0;

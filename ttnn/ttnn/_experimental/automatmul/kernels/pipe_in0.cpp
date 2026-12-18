@@ -24,8 +24,8 @@
 // MCAST (ct arg 13 == 2, GCB6, DESIGN.md 2.88; MODE 1 resident, the workers one rectangle; the host picks it by price):
 //   one worker (the sender: the rectangle's corner its NoC leaves from) reads every block from the banks once, K
 //   order, IN0_WIN blocks in flight, and multicasts each landed block to the workers' rectangle (one non-linked,
-//   path-reserving multicast write per block to the same in0 offset on every worker, sender excluded: R - 1
-//   destinations), lets it leave L1 (writes flushed), then
+//   path-reserving multicast write to the same in0 offset on every worker, sender excluded: R - 1 destinations;
+//   block 0 alone, then IN0_MC_G contiguous landed blocks per write), lets it leave L1 (writes flushed), then
 //   multicasts the landed count b + 1 into semaphore SEM0 of every other worker (a 4 B multicast write from its own
 //   SEM0 word, same NoC, VC and tree as the data, so it lands after the block). The others read nothing: they wait
 //   for their landed count and push the K-order prefix. One broadcasting chain per program (K6 holds by construction:
@@ -71,6 +71,9 @@
 
 #ifndef IN0_WIN
 #define IN0_WIN 8  // blocks / owners in flight (transaction ids 1 .. IN0_WIN)
+#endif
+#ifndef IN0_MC_G
+#define IN0_MC_G 1  // MCAST: landed blocks per multicast after block 0 (the host's price: a packet's worth)
 #endif
 
 void kernel_main() {
@@ -247,19 +250,27 @@ void kernel_main() {
             for (uint32_t b = 0; b < WIN; ++b) {
                 issue(b);
             }
+            static_assert(IN0_MC_G >= 1, "pipe_in0: MCAST group");
+            uint32_t sent = 0;  // blocks multicast so far (a K-order prefix)
             for (uint32_t b = 0; b < NB; ++b) {
                 noc_async_read_barrier_with_trid((b % WIN) + 1);
                 landed[b] = true;
                 if (b + WIN < NB) {
                     issue(b + WIN);
                 }
-                const uint32_t src = base + b * ablk_b;
-                noc_async_write_multicast(src, get_noc_multicast_addr(mx0, my0, mx1, my1, src), ablk_b, R - 1, false);
-                // the block (and the previous count) leave L1 before the count word changes and is multicast behind
-                // the block on the same NoC / VC / tree (in0d_mc.cpp's order)
-                noc_async_writes_flushed();
-                *cnt_p = b + 1;
-                noc_semaphore_set_multicast(cnt_addr, mc_cnt, R - 1);
+                // block 0 alone (the first ack waits for it), then IN0_MC_G landed blocks per multicast (contiguous in
+                // the in0 DFB: one write and one count per group, the path reservation paid once per group)
+                if (b == 0 || b + 1 - sent >= IN0_MC_G || b + 1 == NB) {
+                    const uint32_t src = base + sent * ablk_b;
+                    noc_async_write_multicast(
+                        src, get_noc_multicast_addr(mx0, my0, mx1, my1, src), (b + 1 - sent) * ablk_b, R - 1, false);
+                    // the blocks (and the previous count) leave L1 before the count word changes and is multicast
+                    // behind them on the same NoC / VC / tree (in0d_mc.cpp's order)
+                    noc_async_writes_flushed();
+                    *cnt_p = b + 1;
+                    noc_semaphore_set_multicast(cnt_addr, mc_cnt, R - 1);
+                    sent = b + 1;
+                }
                 push_prefix();
             }
             noc_async_read_set_trid(0);

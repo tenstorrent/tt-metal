@@ -1258,6 +1258,7 @@ void bind_automatmul(nb::module_& mod) {
             d["in0_direct"] = info.plan.in0_direct;
             d["in0_win"] = info.plan.in0_win;
             d["mc_hops"] = info.shape.mc_hops;
+            d["in0_mcg"] = info.plan.in0_mcg;
             d["t_a0_us"] = info.plan.t_a0_cyc / (info.plan.f_ghz * 1e3);
             d["n_rects"] = info.shape.n_rects;
             d["t_disp_us"] = info.plan.t_disp_us;

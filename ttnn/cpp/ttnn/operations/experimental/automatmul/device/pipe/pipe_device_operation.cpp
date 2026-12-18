@@ -309,6 +309,9 @@ ProgramDescriptor build_descriptor(
     } else if (p.in0_direct && p.in0_win) {  // DIRECT's priced reads in flight
         k0.defines.emplace_back("IN0_WIN", std::to_string(p.in0_win));
     }
+    if (p.in0_direct == 2 && p.in0_mcg > 1) {  // GCB6 MCAST: blocks per multicast after block 0
+        k0.defines.emplace_back("IN0_MC_G", std::to_string(p.in0_mcg));
+    }
     if (debug::get("PIPE_B0FIRST") == std::optional<std::string>("1")) {  // GCB5 A/B hook: DIRECT's block 0 alone first
         k0.defines.emplace_back("AMM_IN0_B0FIRST", "1");
     }
@@ -1018,7 +1021,8 @@ Tensor pipe_matmul(
                        uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
-                       uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win)}) {
+                       uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects), uint64_t(attrs.plan.in0_win),
+                       uint64_t(attrs.plan.in0_mcg), uint64_t(s.mc_hops)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {
