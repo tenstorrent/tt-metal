@@ -284,24 +284,20 @@ class Generator:
                 self.prefix.save(lane, history[i, :boundary])
                 chunk = chunk[boundary - start :]
                 start = boundary
-            if packed is not None and i not in outputs and count - i >= 3:
-                stop = i
-                while stop < min(count, i + packed.width):
-                    if (
-                        starts[stop]
-                        or ends[stop] > original[stop]
-                        or not final[stop]
-                        or not 4 < len(chunks[stop]) <= packed.segment
-                    ):
-                        break
-                    stop += 1
-                group = packed.select(stop - i)
+            if packed is not None and not outputs and count - i >= 3:
+                group, indices = packed.gather(i, chunks, starts, ends, original, final)
                 if group is not None:
-                    stop = min(stop, i + group.width)
-                    projected = group.run(chunks[i:stop], lanes[i:stop], table[i:stop])
-                    outputs.update(zip(range(i, stop), projected, strict=True))
+                    # Packed heads have private output buffers. A skipped
+                    # prompt may use the serial head while those are live.
+                    # Drain all outputs before a later group can reuse them.
+                    if indices[-1] == i + len(indices) - 1:
+                        rows = slice(i, indices[-1] + 1)
+                        projected = group.run(chunks[rows], lanes[rows], table[rows])
+                    else:
+                        projected = group.run([chunks[j] for j in indices], [lanes[j] for j in indices], table[indices])
+                    outputs.update(zip(indices, projected, strict=True))
                     self.packed_groups += 1
-                    self.packed_rows += stop - i
+                    self.packed_rows += len(indices)
             if replay:
                 cut = max(0, prompt_end - start)
                 if cut:

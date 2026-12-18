@@ -62,6 +62,10 @@ def flags(args):
         value = getattr(args, key)
         if value is not None:
             result.extend(["--" + key.replace("_", "-"), str(value)])
+    for key in ("pack_gdp", "pack_mixed"):
+        value = getattr(args, key, None)
+        if value is not None:
+            result.append(("--" if value else "--no-") + key.replace("_", "-"))
     if getattr(args, "pack_prefill", None) is not None:
         result.extend(["--pack-prefill", str(args.pack_prefill)])
     return result
@@ -265,6 +269,9 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
+            for key in ("pack_gdp", "pack_mixed"):
+                if getattr(args, key, None) is not None:
+                    info[key] = getattr(args, key)
             if getattr(args, "coalesce_ms", None) is not None:
                 info["coalesce_ms"] = args.coalesce_ms
             if getattr(args, "prefill_1024", False):

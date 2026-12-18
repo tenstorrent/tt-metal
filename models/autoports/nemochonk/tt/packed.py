@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent short prompts sharing only the token-local projection programs."""
 
+import os
+
 import torch
 
 
 class Packed:
     segment = 128
-    pack_gdp = False
+    pack_gdp = os.getenv("NEMO_PACK_GDP") == "1"
+    pack_mixed = os.getenv("NEMO_PACK_MIXED") == "1"
 
     def __init__(self, model, cache, width):
         from .gdp.mixer import ProjectionPair
@@ -78,11 +81,27 @@ class Packed:
         rt.sync()
 
     def select(self, count):
-        # A larger trace may substitute for width-four groups and at
-        # most two serial requests. Keep it idle below this occupancy.
-        if self.width > 4 and count < self.width - 2:
+        # The segmented GDP program can replace two whole groups and
+        # one or more additional users. Keep the original occupancy
+        # threshold when either experimental feature is disabled.
+        minimum = 9 if self.width == 16 and self.pack_gdp and self.pack_mixed else self.width - 2
+        if self.width > 4 and count < minimum:
             return self.fallback.select(count)
         return self if count >= 3 else None
+
+    def gather(self, first, chunks, starts, ends, original, final):
+        """Pick only independent cold final prompts in scheduler order."""
+        indices = []
+        for i in range(first, len(chunks)):
+            if starts[i] or ends[i] > original[i] or not final[i] or not 4 < len(chunks[i]) <= self.segment:
+                if not self.pack_mixed or not indices:
+                    break
+                continue
+            indices.append(i)
+            if len(indices) == self.width:
+                break
+        group = self.select(len(indices))
+        return (group, indices[: group.width]) if group is not None else (None, [])
 
     def inputs(self, chunks, lanes, table):
         self.host.zero_()

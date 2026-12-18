@@ -88,7 +88,8 @@ def trial(model, data, trials):
     assert group is not None
     width = group.width
     random = torch.Generator().manual_seed(123)
-    all_tables = (1 + torch.randperm(4 * width, generator=random, dtype=torch.int32)).reshape(width, 4)
+    blocks = 8 if group.pack_mixed else 4
+    all_tables = (1 + torch.randperm(blocks * width, generator=random, dtype=torch.int32)).reshape(width, blocks)
     slots = [3, 1, 2, 0] if width == 4 else [*torch.randperm(width - 1, generator=random).add(1).tolist(), 0]
     cases = ([128] * 4, [127, 5, 33, 83], [128] * 3, [17, 61, 113])
     if width == 8:
@@ -98,6 +99,13 @@ def trial(model, data, trials):
     if group.gdp is not None:
         assert width == 16 and group.fallback.gdp is None
         cases += ([5, 128, 7, 8, 9, 10, 15, 16, 17, 119, 120, 121, 122, 123, 126, 127],)
+    if group.pack_mixed:
+        assert width == 16 and group.gdp is not None
+        cases += tuple([128] * n for n in range(9, 14))
+        cases += (
+            [128] * 7 + [193] + [128] * 8,
+            [32, 129, 45, 255, 90, 157, 17, 165, 95, 8, 136, 128, 205, 19, 156, 122],
+        )
     expected_groups = expected_rows = 0
     for lengths in cases:
         count = len(lengths)
@@ -107,6 +115,8 @@ def trial(model, data, trials):
         full = g._table(table, count, count)
         chunks = [torch.roll(data, i * 47)[:n].clone() for i, n in enumerate(lengths)]
         assert all(len(v) == n for v, n in zip(chunks, lengths))
+
+        short = sum(4 < n <= group.segment for n in lengths)
 
         def measure(trace):
             g.model.packed = trace
@@ -143,9 +153,9 @@ def trial(model, data, trials):
             for key, value in state.items():
                 assert not compare("width-four cache " + key, value, old_state[key])
             del old_state
-            extra = int(count % 4 >= 3)
-            expected_groups += count // 4 + extra
-            expected_rows += count // 4 * 4 + extra * (count % 4)
+            extra = int(short % 4 >= 3)
+            expected_groups += short // 4 + extra
+            expected_rows += short // 4 * 4 + extra * (short % 4)
         # Make omission of a lane's writes visible even on a reused arena.
         save = g.model.packed
         g.model.packed = None
@@ -155,12 +165,14 @@ def trial(model, data, trials):
             g.model.packed = save
         actual, new_state = measure(group)
         expected_groups += 1
-        expected_rows += count
+        expected_rows += short
         issues = compare("logits", expected, actual)
         for key, value in state.items():
             issues += compare("cache " + key, value, new_state[key])
         print("last tokens", expected.argmax(-1).flatten().tolist(), actual.argmax(-1).flatten().tolist(), flush=True)
-        if lengths[1] == 128:
+        # Layer-local checks drive only the 128-row segmented program.
+        # Mixed schedules are checked above with full logits and caches.
+        if lengths[1] == 128 and short == count:
             baseline = layers(g, chunks, lanes, full, packed=False)
             result = layers(g, chunks, lanes, full, packed=True)
             for key, value in baseline.items():
@@ -176,6 +188,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--pack-prefill", type=int, choices=(4, 8, 16), default=4)
     p.add_argument("--pack-gdp", action="store_true", help="Run one segmented GDP program at width 16")
+    p.add_argument("--pack-mixed", action="store_true", help="Test padded groups and mixed long/short requests")
     p.add_argument("--mode", type=int, help="GDP mode for both serial and packed checks")
     p.add_argument("--trace-bytes", type=int)
     p.add_argument("--trials", type=int, default=3)
@@ -187,7 +200,10 @@ def main():
     width = args.pack_prefill
     if args.pack_gdp and width != 16:
         p.error("--pack-gdp requires --pack-prefill 16")
+    if args.pack_mixed and not args.pack_gdp:
+        p.error("The mixed direct probe requires --pack-gdp")
     Packed.pack_gdp = args.pack_gdp
+    Packed.pack_mixed = args.pack_mixed
     if args.mode is not None:
         Prefill.gdp_mode = args.mode
     print("pack GDP", Packed.pack_gdp, "mode", Prefill.gdp_mode, flush=True)
@@ -196,6 +212,9 @@ def main():
     os.environ["NEMO_PACK_PREFILL"] = str(width)
     tokens = load(args.folder, "tokens")["input_ids"].flatten()
     assert len(tokens) >= 128 and args.trials >= 1
+    context = 256 if args.pack_mixed else 128
+    if len(tokens) < context:
+        tokens = tokens.repeat(2)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(
@@ -205,7 +224,7 @@ def main():
         worker_l1_size=worker_l1_size(args.ring_kib),
     )
     try:
-        model = initialize(mesh, width, 128, args.cache, pool=4 * width)
+        model = initialize(mesh, width, context, args.cache, pool=(context // 32) * width)
         try:
             trial(model, tokens, args.trials)
         finally:

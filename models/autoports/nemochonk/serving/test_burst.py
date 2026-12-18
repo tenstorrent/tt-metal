@@ -166,6 +166,32 @@ class BurstTests(unittest.TestCase):
             self.assertEqual(effective.count("--coalesce-ms"), 1)
             self.assertEqual(launch.options(effective).coalesce_ms, ms)
 
+    def test_packing_switches(self):
+        from . import spec_sweep
+
+        for name in ("params.json", "tekken.json"):
+            (self.root / name).touch()
+        for flags, expected in (
+            ([], ("0", "0")),
+            (["--pack-gdp", "--pack-mixed"], ("1", "1")),
+            (["--no-pack-gdp", "--pack-mixed", "--pack-prefill", "4"], ("0", "1")),
+            (["--pack-gdp", "--no-pack-mixed"], ("1", "0")),
+        ):
+            with (
+                patch.object(sys, "argv", ["spec_sweep", str(self.root), "--dry-run", *flags]),
+                redirect_stdout(io.StringIO()) as handle,
+            ):
+                spec_sweep.main()
+            effective = json.loads(handle.getvalue())["flags"]
+            settings = launch.options(["--path", str(self.root), *effective])
+            directory = self.root / "".join(expected)
+            directory.mkdir()
+            env, _ = launch.command(settings, directory)
+            self.assertEqual((env["NEMO_PACK_GDP"], env["NEMO_PACK_MIXED"]), expected)
+        for bad in (["--pack-gdp", "--pack-prefill", "4"], ["--pack-mixed", "--pack-prefill", "0"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                launch.options(bad)
+
     def test_launch(self):
         for name in ("params.json", "tekken.json"):
             (self.root / name).touch()

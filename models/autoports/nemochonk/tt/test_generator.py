@@ -506,6 +506,47 @@ class GeneratorTest(unittest.TestCase):
             group.release()
             self.assertEqual(runtime.traces, before)
 
+        model, gen, runtime, backend = engine(16, 256)
+        for width, calls_for_9, calls_for_8 in ((16, [16], [4, 4]), (8, [8], [8]), (4, [4, 4], [4, 4])):
+            group = bind(width)
+            group.pack_gdp = width == 16
+            group.pack_mixed = True
+            group.capture()
+            for shorts, expected_calls in [(9, calls_for_9), (8, calls_for_8)]:
+                backend.reset(gen.cache)
+                lanes = [(i * 7) % 16 for i in range(16)]
+                table = torch.arange(128, 0, -1).view(16, 8)
+                chunks = [
+                    torch.arange(128 if not i % 2 or (i == 1 and shorts == 9) else 133 + i) + i for i in range(16)
+                ]
+                args = chunks, [0] * 16, table, lanes, gen.cache, [True] * 16
+                backend.packed = None
+                reference = gen.prefill(*args)
+                state = list(backend.state)
+                pages = gen.cache.clone()
+                backend.reset(gen.cache)
+                backend.packed = group
+                calls.clear()
+                self.assertTrue(torch.equal(gen.prefill(*args), reference))
+                self.assertEqual(calls, expected_calls)
+                self.assertEqual(backend.state, state)
+                self.assertTrue(torch.equal(gen.cache, pages))
+            group.release()
+
+    def test_mixed_packing_excludes_continuations_and_generated_replays(self):
+        group = Packed.__new__(Packed)
+        group.width = 4
+        group.pack_mixed = True
+        chunks = [range(n) for n in (128, 8, 4, 128, 9, 7, 10, 12)]
+        starts = [0, 32, 0, 0, 0, 0, 0, 0]
+        ends = [s + len(c) for s, c in zip(starts, chunks, strict=True)]
+        original = [128, 40, 4, 127, 32, 7, 10, 12]
+        final = [True, True, True, True, False, True, True, True]
+        self.assertEqual(group.gather(0, chunks, starts, ends, original, final), (group, [0, 5, 6, 7]))
+        self.assertEqual(group.gather(1, chunks, starts, ends, original, final), (None, []))
+        group.pack_mixed = False
+        self.assertEqual(group.gather(0, chunks, starts, ends, original, final), (None, []))
+
     def test_serial_prefill_preserves_each_final_row(self):
         model, gen, runtime, backend = engine(4)
         table = torch.arange(1, 13).reshape(4, 3)

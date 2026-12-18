@@ -337,3 +337,38 @@ both gate formats and checked state/history addresses, panel count,
 and CB26 release across 74,304 segments including empty ones. The
 device trial must still match serial logits, all cache bytes and
 expert probes at shuffled slots, including the new ragged case.
+
+## Mixed short and long requests
+
+Estimate 0.10 agent h, actual 0.08 to 90 CPU test passes. The optional
+`--pack-mixed` selects eligible independent cold requests anywhere in
+one scheduler step, in their original order. The compact page table is
+indexed in the same order as the input and recurrent slot lists. The
+serial prompt head has its own output buffer. During a mixed group
+the scheduler order still governs the serial calls, sampling, all logits
+readbacks and delivery. Drain every independent packed head before
+reusing the trace. Prefix sharing stays off. Single-user workloads
+cannot trigger this path. A long request, continuation, generated replay,
+nonfinal row or input of at most four tokens is never in the short group.
+
+On width sixteen, adding both `--pack-gdp --pack-mixed` lowers the
+occupancy threshold from fourteen to nine. Use `--no-pack-gdp` or
+`--no-pack-mixed` to retain the previous threshold. Two groups of four
+plus one serial T128 cost about 345 ms, compared with the estimated
+310 ms segmented cost. At thirteen rows the difference may reach
+180 ms. Seven short requests, one long and eight short previously
+used four four-lane groups, about 570 ms before the long request.
+There is no evidence for a larger arrival window. In 1797609147
+all five B16 waves reached width sixteen, with a mean 2.20 ms queue
+time over 48 timed requests, 454.48 ms engine and 460.12 ms client
+TTFT. First response spread was 0.41–0.66 ms within each timed wave.
+
+CPU scheduling tests cover alternating longer inputs with permuted
+slots, inactive suffixes, reuse of a narrower trace, generated replays,
+continuations and unchanged serial results. C++ mock runs additionally
+checked prepare reads, final history publication and scan CB counts,
+including the direct W1 schedule's five preparer groups. The direct probe
+`tt.check_packed --pack-prefill 16 --pack-gdp --pack-mixed --trials 2`
+adds the 9–13 range and interleaved lengths up to 255, while preserving
+the original examples, slot checks and assertions. In an HTTP sweep
+the same pair of switches enables the optional paths.

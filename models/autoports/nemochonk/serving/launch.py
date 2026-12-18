@@ -24,6 +24,16 @@ TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 def interleave_options(parser):
     parser.add_argument(
+        "--pack-gdp",
+        action=argparse.BooleanOptionalAction,
+        help="Share GDP projections across sixteen independent cold segments",
+    )
+    parser.add_argument(
+        "--pack-mixed",
+        action=argparse.BooleanOptionalAction,
+        help="Gather cold requests across longer rows. With --pack-gdp, use width 16 from nine eligible requests",
+    )
+    parser.add_argument(
         "--coalesce-ms",
         type=int,
         help="At idle, allow this many ms for concurrent short arrivals. Defaults to 8 for width 16 with "
@@ -112,6 +122,10 @@ def options(argv=None):
         parser.error(
             f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
         )
+    if args.pack_gdp and args.pack_prefill != 16:
+        parser.error("--pack-gdp needs --pack-prefill 16")
+    if args.pack_mixed and not args.pack_prefill:
+        parser.error("--pack-mixed needs short prompt packing")
     if args.coalesce_ms is None:
         eligible = (
             args.pack_prefill == 16 and args.chunk >= 2048 and not (args.device_penalties or args.audit_prefix_pages)
@@ -195,6 +209,8 @@ def command(args, directory):
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
+        "NEMO_PACK_GDP": str(int(bool(args.pack_gdp))),
+        "NEMO_PACK_MIXED": str(int(bool(args.pack_mixed))),
         "NEMO_PREFILL_1024": str(int(args.prefill_1024)),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
         "NEMO_DEVICE_SEEDED_COMPANIONS": str(int(args.device_seeded_companions)),
