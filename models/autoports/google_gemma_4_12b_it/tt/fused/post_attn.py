@@ -489,6 +489,7 @@ def build_program(
                 core_ranges=wcrs,
                 compile_time_args=cp_ct,
                 runtime_args=cp_rt,
+                defines=[d for d in pdef if d[0].startswith("P4_ABL")],
                 config=cfg_c,
             ),
             ttnn.KernelDescriptor(
