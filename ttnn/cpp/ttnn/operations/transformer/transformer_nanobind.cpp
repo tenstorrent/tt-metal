@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <tt_stl/reflection.hpp>
 
 #include <nanobind/nanobind.h>
@@ -28,28 +29,49 @@ namespace ttnn::operations::transformer {
 void py_module(nb::module_& mod) {
     nb::class_<SDPAProgramConfig>(mod, "SDPAProgramConfig")
         .def(
-            nb::init<
-                tt::tt_metal::CoreCoord,
-                std::optional<tt::tt_metal::CoreRangeSet>,
-                std::size_t,
-                std::size_t,
-                std::optional<bool>,
-                uint32_t,
-                uint32_t,
-                std::optional<tt::tt_metal::MathFidelity>,
-                bool,
-                std::optional<uint32_t>>(),
+            "__init__",
+            [](SDPAProgramConfig* self,
+               tt::tt_metal::CoreCoord compute_with_storage_grid_size,
+               std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids,
+               std::size_t q_chunk_size,
+               std::optional<std::size_t> k_chunk_size,
+               std::optional<bool> exp_approx_mode,
+               uint32_t max_cores_per_head_batch,
+               uint32_t k_splits,
+               std::optional<tt::tt_metal::MathFidelity> matmul_math_fidelity,
+               bool segmented_accumulation,
+               std::optional<uint32_t> min_blocked_pack_tiles,
+               bool streaming_fp32_dest,
+               std::optional<uint32_t> ccl_row_sdpa_start_x) {
+                new (self) SDPAProgramConfig{
+                    compute_with_storage_grid_size,
+                    std::move(sub_core_grids),
+                    q_chunk_size,
+                    k_chunk_size.value_or(0),
+                    exp_approx_mode,
+                    max_cores_per_head_batch,
+                    k_splits,
+                    matmul_math_fidelity,
+                    segmented_accumulation,
+                    min_blocked_pack_tiles,
+                    streaming_fp32_dest,
+                    ccl_row_sdpa_start_x};
+            },
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("q_chunk_size").noconvert(),
-            nb::arg("k_chunk_size").noconvert(),
+            nb::arg("k_chunk_size").noconvert() = nb::none(),
             nb::arg("exp_approx_mode") = nb::none(),
             nb::arg("max_cores_per_head_batch") = 16,
             nb::arg("k_splits") = 1,
             nb::arg("matmul_math_fidelity") = nb::none(),
             nb::arg("segmented_accumulation") = false,
-            nb::arg("min_blocked_pack_tiles") = nb::none())
+            nb::arg("min_blocked_pack_tiles") = nb::none(),
+            nb::arg("streaming_fp32_dest") = false,
+            nb::arg("ccl_row_sdpa_start_x") = nb::none(),
+            "k_chunk_size: optional, default None, stored as 0 (unset). sparse_ring_sdpa then derives the K chunk; "
+            "the other SDPA ops treat 0 as before.")
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)
@@ -60,11 +82,14 @@ void py_module(nb::module_& mod) {
         .def_rw("matmul_math_fidelity", &SDPAProgramConfig::matmul_math_fidelity)
         .def_rw("segmented_accumulation", &SDPAProgramConfig::segmented_accumulation)
         .def_rw("min_blocked_pack_tiles", &SDPAProgramConfig::min_blocked_pack_tiles)
+        .def_rw("streaming_fp32_dest", &SDPAProgramConfig::streaming_fp32_dest)
+        .def_rw("ccl_row_sdpa_start_x", &SDPAProgramConfig::ccl_row_sdpa_start_x)
         .def("__repr__", [](const SDPAProgramConfig& config) {
             return fmt::format(
                 "SDPAProgramConfig(compute_with_storage_grid_size={}, sub_core_grids={}, q_chunk_size={}, "
                 "k_chunk_size={}, exp_approx_mode={}, max_cores_per_head_batch={}, k_splits={}, "
-                "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={})",
+                "matmul_math_fidelity={}, segmented_accumulation={}, min_blocked_pack_tiles={}, "
+                "streaming_fp32_dest={}, ccl_row_sdpa_start_x={})",
                 config.compute_with_storage_grid_size,
                 config.sub_core_grids,
                 config.q_chunk_size,
@@ -74,7 +99,9 @@ void py_module(nb::module_& mod) {
                 config.k_splits,
                 config.matmul_math_fidelity,
                 config.segmented_accumulation,
-                config.min_blocked_pack_tiles);
+                config.min_blocked_pack_tiles,
+                config.streaming_fp32_dest,
+                config.ccl_row_sdpa_start_x);
         });
 
     nb::class_<PagedCacheGeometryOverride>(mod, "PagedCacheGeometryOverride")

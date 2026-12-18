@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Metal 2.0 version of writer_unswizzle.cpp: named runtime args and a DataflowBuffer binding "in" (consumer).
+// Metal 2.0 unswizzle writer: named runtime args and a DataflowBuffer binding "in" (consumer).
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"

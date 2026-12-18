@@ -86,7 +86,7 @@ def test_msa_sp_sharded(mesh_device, device_params, chunk_local, reset_seeds):
         chunk_start_idx=0,
         scale=scale,
         block_size=BLOCK,
-        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024, head_group_size=0),
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=1024),
         seq_shard_axes=[sp_axis],
     )
     bs_dev = ttnn.get_device_tensors(block_scores)
