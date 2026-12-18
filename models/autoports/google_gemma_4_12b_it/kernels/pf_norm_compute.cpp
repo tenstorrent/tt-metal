@@ -29,7 +29,7 @@ constexpr uint32_t K = get_named_compile_time_arg_val("k");
 constexpr uint32_t P = get_named_compile_time_arg_val("p");
 constexpr uint32_t SCALAR = get_named_compile_time_arg_val("scalar_bits");
 constexpr uint32_t INV_W = get_named_compile_time_arg_val("inv_w_bits");
-constexpr uint32_t EPS = get_named_compile_time_arg_val("eps_bits");
+constexpr uint32_t EPS_B = get_named_compile_time_arg_val("eps_bits");
 constexpr uint32_t NT = K * T;
 constexpr uint32_t CH = 4;            // tiles per DST round
 constexpr uint32_t D_T = 6, D_S = 7;  // DST slots: temporary, row scale
@@ -96,7 +96,7 @@ static void row_scale(uint32_t parts) {
     }
     binop_with_scalar_tile_init();
     mul_unary_tile(0, INV_W);
-    add_unary_tile(0, EPS);
+    add_unary_tile(0, EPS_B);
     rsqrt_tile_init();
     rsqrt_tile(0);
     tile_regs_commit();
