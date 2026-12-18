@@ -34,3 +34,5 @@
 | 30 | latency: fasth (opt-in): pass 1 with 4 score loads in flight | 0.2 | 0.1 | expected -2..-3 us (7K ticks for 256 keys now); check queued |
 | 31 | latency (spec): the leader computes the tie quotas (reads b2's slice owner's inbox) and puts them with the result | 0.3 | 0.3 | expected -2 us; check queued |
 | 32 | B=16 fused placement: framework mqa_placement gives G=2 (63 free cores); test_mqa_decode explicit placement cases + JSON placement in the time test | 0.3 | 0.3 | check queued (r_b16g2, tb16) |
+| 33 | relaunch after the session loss: state recovery, host-only construction check (tests/host_mqa_decode.py: ttnn stand-in; CB / semaphore ids, runtime args, CB bytes vs L1 top - 320 KB for every NEMO_MQA_EXP path), checks requeued | 0.3 | 0.6 | HEAD PASS on host; device checks queued (mqa_b16g2_diag, mqa_flags, mqa_times) |
+| 34 | latency: mcomb (opt-in): mesh combine distributed over the combiners (each copies the leader's landing, combines and writes its d tiles) | 0.5 | 0.4 | expected -5..-6 us at b1/32K (leader mesh combine 9.3K + output 4K ticks serial); check queued |
