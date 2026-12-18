@@ -496,6 +496,9 @@ class TTSampling(LightweightModule):
         # (sampling values bf16 TILE, global indices uint32 ROW_MAJOR). It must do what the global-index ops,
         # _apply_min_p (with the bound watch) and _adjust_values_for_tiebreak do. Used only without logprobs.
         self.candidate_stage = None
+        # Optional model-provided per-shard top-k on the multi-device path (None = ttnn.topk): local_topk(x bf16
+        # [1,1,B,W] TILE, k) -> (values bf16 [1,1,B,k] TILE, indices uint16/uint32 [1,1,B,k] TILE, within the shard).
+        self.local_topk = None
 
         # Stores changing packed grammar bits.
         self.grammar_bitmask_tensor = None
@@ -1519,7 +1522,7 @@ class TTSampling(LightweightModule):
             use_routed_topk = self.sub_core_grid_topk is None and topk_would_route_to_large_indices(
                 x_bf16, self.max_top_k
             )
-            topk_values, topk_indices = ttnn.topk(
+            topk_values, topk_indices = self.local_topk(x_bf16, self.max_top_k) if self.local_topk else ttnn.topk(
                 x_bf16,
                 k=self.max_top_k,
                 dim=-1,
