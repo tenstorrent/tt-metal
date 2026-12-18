@@ -3,6 +3,9 @@
 #include "io.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#ifdef PAIRED_COUNTS
+#include "paired_counts.hpp"
+#endif
 
 namespace pf {
 constexpr bool profile = get_compile_time_arg_val(6) != 0;
@@ -474,9 +477,26 @@ inline bool compact(
     [[maybe_unused]] uint32_t scratch) {
     auto counts = words(hist);
     uint32_t bin = 2047, kept = 0;
+#ifdef PAIRED_COUNTS
+    auto hits = paired_counts::sum(counts[bin]);
+    while (kept + hits < TOP) {
+        kept += hits;
+        hits = paired_counts::sum(counts[--bin]);
+    }
+    // The fast path only needs the crossing bin. A zero digit falls
+    // back to the complete selector and needs all original counts.
+    if (!bin) {
+        for (uint32_t i = 0; i < 2048; ++i) {
+            counts[i] = paired_counts::sum(counts[i]);
+        }
+        return false;
+    }
+    counts[bin] = hits;
+#else
     while (kept + counts[bin] < TOP) {
         kept += counts[bin--];
     }
+#endif
     if (kept + counts[bin] + 1024 > n || !bin) {
 #ifdef ADAPTIVE_COMPACT
         if (bin) {
@@ -720,8 +740,16 @@ inline void consume(
         }
 #endif
         clear(hist);
-        for (uint32_t j = 0; j < size; ++j) {
-            add(hist, words(keys)[j]);
+#ifdef PAIRED_COUNTS
+        static_assert(capacity == 4096);
+        if (!last) {
+            paired_counts::build(words(keys), reinterpret_cast<volatile tt_l1_ptr uint16_t*>(hist), size);
+        } else
+#endif
+        {
+            for (uint32_t j = 0; j < size; ++j) {
+                add(hist, words(keys)[j]);
+            }
         }
 #ifdef COMPACT_INDEX
         if (!last && compact(keys, ids, hist, size, threshold, scratch)) {

@@ -121,6 +121,7 @@ def run(
     fifth_cutoff,
     spaced_cutoff,
     adaptive_compact,
+    paired_counts,
     parallel_select,
     dual_sender,
     fast_scatter,
@@ -301,6 +302,7 @@ def run(
         fifth_cutoff=fifth_cutoff,
         spaced_cutoff=spaced_cutoff,
         adaptive_compact=adaptive_compact,
+        paired_counts=paired_counts,
         parallel_select=parallel_select,
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
@@ -633,7 +635,7 @@ def check_case(mesh, args, ckpt, path):
         variants = [(False, False, False), (True, a.spaced_cutoff, a.adaptive_compact)]
     else:
         variants = [(a.global_cutoff, a.spaced_cutoff, a.adaptive_compact)]
-    if a.sample_threshold or a.fast_compact or a.third_direct or (a.paired and a.screen_rows):
+    if a.paired_counts or a.sample_threshold or a.fast_compact or a.third_direct or (a.paired and a.screen_rows):
         a.check_transport = True
     if a.compare_fast_tiles:
         assert a.short_direct and a.queries == a.shards == 4
@@ -730,6 +732,7 @@ def check_case(mesh, args, ckpt, path):
                 a.fifth_cutoff and global_cutoff,
                 spaced_cutoff,
                 adaptive_compact,
+                a.paired_counts if adaptive_compact else 0,
                 a.parallel_select,
                 a.dual_sender,
                 a.fast_scatter,
@@ -777,6 +780,7 @@ def main():
     parser.add_argument("--fifth-cutoff", action="store_true")
     parser.add_argument("--spaced-cutoff", action="store_true")
     parser.add_argument("--adaptive-compact", action="store_true")
+    parser.add_argument("--paired-counts", type=int, choices=(0, 1, 2), default=0)
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--regions", type=Path, help="Project six non-overlapping segments from two golden inputs")
     cases.add_argument(

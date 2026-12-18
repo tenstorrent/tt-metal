@@ -111,6 +111,7 @@ def bind(
     fifth_cutoff=False,
     spaced_cutoff=False,
     adaptive_compact=False,
+    paired_counts=0,
     parallel_select=False,
     dual_sender=False,
     fast_scatter=False,
@@ -484,6 +485,9 @@ def bind(
     if spaced_cutoff:
         assert global_cutoff and align_cutoff
         cache_options.append(("SPACED_CUTOFF", "1"))
+    if paired_counts:
+        assert adaptive_compact and paired_counts in (1, 2)
+        cache_options.append(("PAIRED_COUNTS", str(paired_counts)))
     if adaptive_compact:
         assert compact and split_index and queries == 8 and shards == 6 and canonical
         cache_options.append(("ADAPTIVE_COMPACT", "1"))
