@@ -1096,7 +1096,8 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), base_in + 8);
         tr.mark(9);
-        // fm tiles (fp32, column 0, row r = 4c + h): M_c[h], M[h] = max_c M_c[h], l_c[h]; rows >= 4 ND zero
+        // fm tiles (fp32, row 0, column r = 4c + h): M_c[h], M[h] = max_c M_c[h], l_c[h]; columns >= 4 ND zero
+        // (row form: the mesh weights come out as the row the U broadcast reads, no transpose)
         cb_reserve_back(cb_M, 3);
         const uint32_t fb = get_write_ptr(cb_M);
         for (uint32_t r = 0; r < 32; ++r) {
@@ -1111,9 +1112,9 @@ void kernel_main() {
                 }
                 mm = okey_inv(best);
             }
-            L1W(fb + tofs(r, 0, 4))[0] = mc;
-            L1W(fb + 4096 + tofs(r, 0, 4))[0] = mm;
-            L1W(fb + 8192 + tofs(r, 0, 4))[0] = lc;
+            L1W(fb + tofs(0, r, 4))[0] = mc;
+            L1W(fb + 4096 + tofs(0, r, 4))[0] = mm;
+            L1W(fb + 8192 + tofs(0, r, 4))[0] = lc;
         }
         cb_push_back(cb_M, 3);
         cb_push_back(cb_land, LPAGES);
@@ -1856,7 +1857,8 @@ void kernel_main() {
     //      w_r = l_c exp(M_c - M); out_k = (U x o_k) / (U x ONES) with U[h, r] = w_r (r % 4 == h)
     if (g == 0) {
         NL_cb_wait_front(cb_M, 3);
-        // w -> cb_corr
+        // wT (row 0) = exp(M_c - M) l_c: the subtract on the FPU (tf32-exact operands: FPU max-reduce outputs), exp
+        // and the product with l in fp32 on the SFPU
         NL_reconfig_data_format(cb_M, cb_M);
         NL_pack_reconfig_data_format(cb_cm);
         sub_init(cb_M, cb_M);
@@ -1865,39 +1867,16 @@ void kernel_main() {
         sub_tiles(cb_M, cb_M, 0, 1, 0);
         NL_exp_tile_init();
         NL_exp_tile(0);
+        NL_copy_init(cb_M);
+        NL_copy_tile(cb_M, 2, 1);
+        NL_mul_binary_tile_init();
+        NL_mul_binary_tile(0, 1, 0);
         NL_tile_regs_commit();
         NL_tile_regs_wait();
         NL_pack_tile(0, cb_cm, 0);
         NL_tile_regs_release();
         NL_cb_push_back(cb_cm, 1);
-        NL_cb_wait_front(cb_cm, 1);
-        NL_reconfig_data_format(cb_cm, cb_M);
-        NL_pack_reconfig_data_format(cb_corr);
-        mul_init(cb_cm, cb_M);
-        NL_cb_reserve_back(cb_corr, 1);
-        NL_tile_regs_acquire();
-        mul_tiles(cb_cm, cb_M, 0, 2, 0);
-        NL_tile_regs_commit();
-        NL_tile_regs_wait();
-        NL_pack_tile(0, cb_corr, 0);
-        NL_tile_regs_release();
-        NL_cb_push_back(cb_corr, 1);
-        NL_cb_pop_front(cb_cm, 1);
         NL_cb_pop_front(cb_M, 3);
-        NL_cb_wait_front(cb_corr, 1);
-        // wT: row 0 = w_r (P0 x w^T, P0[0, 0] = 1)
-        NL_reconfig_data_format(cb_corr, cb_const);
-        NL_pack_reconfig_data_format(cb_cm);
-        NL_matmul_init(cb_const, cb_corr, 1);
-        NL_cb_reserve_back(cb_cm, 1);
-        NL_tile_regs_acquire();
-        NL_matmul_tiles(cb_const, cb_corr, K_P0, 0, 0);
-        NL_tile_regs_commit();
-        NL_tile_regs_wait();
-        NL_pack_tile(0, cb_cm, 0);
-        NL_tile_regs_release();
-        NL_cb_push_back(cb_cm, 1);
-        NL_cb_pop_front(cb_corr, 1);
         NL_cb_wait_front(cb_cm, 1);
         // U = Sel4 (x) bcast_rows(wT): U[h, r] = w_r if r % 4 == h, rounded to bf16 (the FPU multiplies it exactly;
         // numerator U x o_k and denominator U x ONES use the same rounded weights, so the normalization is exact)
