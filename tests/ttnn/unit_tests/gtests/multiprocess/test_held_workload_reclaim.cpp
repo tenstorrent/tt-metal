@@ -435,29 +435,22 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, GatedWorkloadSurvivesPeriodicWatermarkR
     EXPECT_EQ(read_local_words(owned_addr), std::vector<uint32_t>(mesh_device_->get_device_ids().size(), 1u));
 }
 
-// Synthetic fault-injection test: injects a single-rank internal::hold_until_complete() solely to verify that
-// quiesce_devices() and sub-device manager transitions still enter the cross-host drain barrier unconditionally on
-// every active rank without deadlocking. Asymmetric holds are not a supported multi-host state for periodic watermark
-// reclaim, which requires active ranks to invoke uncached dispatches and holds collectively in lockstep.
-TEST_F(MultiHostHeldWorkloadReclaimTest, DivergentHeldStateDoesNotDeadlockQuiesceOrSubDeviceSwitch) {
+// When no workloads are held, sub-device manager switches and quiesce_devices() must skip the cross-host drain
+// barrier; when workloads are held collectively on active ranks, they drain cleanly on every rank.
+TEST_F(MultiHostHeldWorkloadReclaimTest, SubDeviceSwitchSkipsBarrierWhenNoWorkloadsHeld) {
     struct DummySharedVars {};
-    const auto hold_dummy_on_rank0 = [&] {
-        const auto& world = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
-        if (*world->rank() == 0) {
-            tt::tt_metal::distributed::MeshWorkload empty_workload;
-            tt::tt_metal::program_cache::detail::CachedProgramFactory owner(
-                tt::tt_metal::program_cache::detail::CachedMeshWorkload<DummySharedVars>(
-                    tt::tt_metal::distributed::MeshWorkload{}, DummySharedVars{}),
-                /*program_factory_index=*/0);
-            tt::tt_metal::internal::hold_until_complete(
-                *mesh_device_, mesh_device_->mesh_command_queue(), empty_workload, std::move(owner));
-            EXPECT_EQ(num_pending(), 1u);
-        } else {
-            EXPECT_EQ(num_pending(), 0u);
-        }
+    const auto hold_dummy_collectively = [&] {
+        tt::tt_metal::distributed::MeshWorkload empty_workload;
+        tt::tt_metal::program_cache::detail::CachedProgramFactory owner(
+            tt::tt_metal::program_cache::detail::CachedMeshWorkload<DummySharedVars>(
+                tt::tt_metal::distributed::MeshWorkload{}, DummySharedVars{}),
+            /*program_factory_index=*/0);
+        tt::tt_metal::internal::hold_until_complete(
+            *mesh_device_, mesh_device_->mesh_command_queue(), empty_workload, std::move(owner));
+        EXPECT_EQ(num_pending(), 1u);
     };
 
-    hold_dummy_on_rank0();
+    hold_dummy_collectively();
     mesh_device_->quiesce_devices();
     EXPECT_EQ(num_pending(), 0u);
 
@@ -470,11 +463,21 @@ TEST_F(MultiHostHeldWorkloadReclaimTest, DivergentHeldStateDoesNotDeadlockQuiesc
         tt::tt_metal::SubDevice(std::array{CoreRangeSet(CoreRange(kOtherCore))})};
     const auto manager_id = mesh_device_->create_sub_device_manager(sub_devices, kSubDeviceLocalL1Size);
 
-    hold_dummy_on_rank0();
+    // With no workloads held, switching on rank 0 alone must not enter a cross-host barrier (which would deadlock).
+    const auto& world = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
+    if (*world->rank() == 0) {
+        mesh_device_->load_sub_device_manager(manager_id);
+        mesh_device_->clear_loaded_sub_device_manager();
+    }
+    world->barrier();
+
+    // With workloads held collectively (even if the program cache is enabled), switches still drain across all ranks.
+    mesh_device_->enable_program_cache();
+    hold_dummy_collectively();
     mesh_device_->load_sub_device_manager(manager_id);
     EXPECT_EQ(num_pending(), 0u);
 
-    hold_dummy_on_rank0();
+    hold_dummy_collectively();
     mesh_device_->clear_loaded_sub_device_manager();
     EXPECT_EQ(num_pending(), 0u);
 

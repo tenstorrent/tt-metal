@@ -1524,13 +1524,21 @@ void MeshDeviceImpl::drain_held_workloads_nolock(ReleasedWorkloads& released) {
     // Neither caller has waited for these workloads: switching sub-device managers drains only the stall group, and
     // not at all on the last command queue, and quiesce's wait_for_completion does nothing in slow dispatch.
     // Wait locally only on queues that actually hold workloads so unused queues stay idle (in_use_ stays false).
+    bool any_held = false;
     for (auto& command_queue : mesh_command_queues_) {
         if (command_queue->has_held_workloads_nolock()) {
             command_queue->wait_for_held_workloads_nolock();
+            any_held = true;
         }
     }
-    // On a mesh that spans active hosts, enter the barrier unconditionally so ranks never deadlock if their local held
-    // state differs, and every active host frees lockstep allocations together.
+    // Skip the cross-host barrier when no workloads are held: active ranks hold and reclaim uncached workloads in
+    // lockstep, so checking `any_held` avoids paying an MPI barrier on every sub-device manager switch on the normal
+    // cached path.
+    if (!any_held) {
+        return;
+    }
+    // On a mesh that spans active hosts, barrier after local waits so every active host frees lockstep allocations
+    // together once all ranks' devices have finished the held workloads.
     if (!local_devices_.empty() && active_distributed_context_ != nullptr && *active_distributed_context_->size() > 1) {
         active_distributed_context_->barrier();
     }
