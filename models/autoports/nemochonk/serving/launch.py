@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from ..tt.cache_size import CacheSize
+from ..tt.dispatch import ring_option, worker_l1_size
 
 BASE = Path(__file__).resolve().parent
 ROOT = BASE.parents[3]
@@ -31,6 +32,7 @@ def options(argv=None):
     parser.add_argument("--users", type=int, default=16)
     parser.add_argument("--kv-tokens", type=int, help="shared token budget before plugin output reservation")
     parser.add_argument("--chunk", type=int, default=2048)
+    ring_option(parser)
     parser.add_argument("--trace-bytes", type=int, default=50000000)
     parser.add_argument(
         "--prefix-slots", type=int, choices=range(33), default=0, help="Enable vLLM APC and this many GDP snapshots"
@@ -93,6 +95,7 @@ def command(args, directory):
         "prefill_chunk_alignment": 32 if args.prefix_slots else 0,
         "fabric_config": "FABRIC_1D_RING",
         "l1_small_size": 24576,
+        "worker_l1_size": worker_l1_size(args.ring_kib),
     }
     # Keep the original snapshot for the tokenizer and weights. The separate
     # config exposes only the text model dimensions needed by the scheduler.

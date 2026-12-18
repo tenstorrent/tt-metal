@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 
 import torch
 
+from ..tt.dispatch import ring_option
 from .check_server import server
 from .launch import NAME
 
@@ -137,6 +138,7 @@ def options(argv=None):
     p.add_argument("--chunk", type=int, default=32)
     p.add_argument("--kv-tokens", type=int)
     p.add_argument("--cache", type=Path)
+    ring_option(p)
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--lengths", type=int, nargs="+", default=[31, 32, 33, 65, 129])
     p.add_argument("--generate", type=int, default=12)
@@ -177,6 +179,8 @@ def main():
                 *map(str, args.lengths),
                 "--trace-bytes",
                 str(args.trace_bytes),
+                "--ring-kib",
+                str(args.ring_kib),
                 "--out",
                 str(args.compare),
                 *cache_flags,
@@ -199,6 +203,8 @@ def main():
         str(args.kv_tokens or args.users * args.context),
         "--trace-bytes",
         str(args.trace_bytes),
+        "--ring-kib",
+        str(args.ring_kib),
         *cache_flags,
     ]
     with server(flags, ready_timeout=args.ready_timeout, stats=path) as base:

@@ -15,6 +15,7 @@ import ttnn
 from ..reference.fp32 import snapshot_path
 from ..reference.score import score
 from ..tt.cache_size import CacheSize
+from ..tt.dispatch import ring_option, worker_l1_size
 from .adapter import NemoChonkForCausalLM
 from .session import fixed, session, trajectory
 from .trajectory import load_turns, options
@@ -122,6 +123,7 @@ def main():
     p.add_argument("--context", type=int, default=33792)
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--chunk", type=int, default=128)
+    ring_option(p)
     p.add_argument("--trace-bytes", type=int, default=256000000)
     a = p.parse_args()
     if not a.directories and not a.load_log:
@@ -153,7 +155,12 @@ def main():
             p.error("Increase --context to fit the recorded prompts and forced continuations")
     torch.set_num_threads(5)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=a.trace_bytes, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=a.trace_bytes,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(a.ring_kib),
+    )
     try:
         model = initialize(mesh, a.capacity, a.context, a.cache, pool=pool)
         try:

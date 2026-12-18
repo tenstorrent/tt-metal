@@ -15,6 +15,7 @@ from ..floors import BANDWIDTH, decode
 from ..reference.fp32 import Checkpoint, snapshot_path
 from ..serving.sampler.reference import VOCAB, pack
 from .dense import flat, ring
+from .dispatch import UNRESERVED, ring_option, worker_l1_size
 from .dsa.check import seed_cache
 from .model import Model
 from .moe.check_multi import unpack
@@ -207,11 +208,12 @@ def main():
     p.add_argument("--profile", type=int, default=0, help="Number of untimed boundary timing samples")
     p.add_argument("--compact", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--contexts", type=int, nargs="+", default=[4096, 32768])
-    p.add_argument("--ring-kib", type=int, default=69, help="Blackhole kernel config reservation")
+    ring_option(p)
     a = p.parse_args()
     torch.set_num_threads(6)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    worker = ttnn.get_max_worker_l1_unreserved_size() - 1024 * a.ring_kib
+    assert ttnn.get_max_worker_l1_unreserved_size() == UNRESERVED
+    worker = worker_l1_size(a.ring_kib)
     print("worker L1", worker, "config KiB", a.ring_kib, flush=True)
     mesh = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 4), trace_region_size=128000000, l1_small_size=24576, worker_l1_size=worker

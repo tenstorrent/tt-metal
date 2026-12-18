@@ -85,7 +85,7 @@ void kernel_main() {
     reconfig_data_format<SrcOrder::Reverse>(3, 19);
 #ifdef NEMO_PACK_STRIPES
     matmul_block_init<true>(3, 19, 0, 1, 1, chunk);
-    pack_untilize_dest_init<down>(16);
+    pack_untilize_dest_init<down>(17);
 #else
     matmul_block_init<true>(3, 19, 0, 1, n, chunk);
 #endif
@@ -94,16 +94,16 @@ void kernel_main() {
         cb_wait_front(3, n * chunk);
 #ifdef NEMO_PACK_STRIPES
         for (uint32_t i = 0; i < n; ++i) {
-            cb_reserve_back(16, down);
+            cb_reserve_back(17, down);
             tile_regs_acquire();
             for (uint32_t c = 0; c < down; ++c) {
                 matmul_block_k<true>(3, 19, i * chunk, c * chunk, c, 0, 1, 1, chunk, chunk, 1);
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_untilize_dest<down>(16);
+            pack_untilize_dest<down>(17);
             tile_regs_release();
-            cb_push_back(16, down);
+            cb_push_back(17, down);
         }
 #else
         for (uint32_t c = 0; c < down; ++c) {
@@ -122,7 +122,7 @@ void kernel_main() {
         cb_pop_front(3, n * chunk);
     }
 #ifdef NEMO_PACK_STRIPES
-    pack_untilize_uninit(16);
+    pack_untilize_uninit(17);
 #endif
     cb_pop_front(19, down * chunk);
 }

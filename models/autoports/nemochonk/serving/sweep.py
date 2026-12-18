@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import collect_metrics, counter_delta
+from ..tt.dispatch import ring_option
 from .check_server import server
 from .launch import NAME
 
@@ -25,13 +26,14 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--kv-tokens", type=int)
     parser.add_argument("--chunk", type=int, default=128)
+    ring_option(parser)
     parser.add_argument("--trace-bytes", type=int, default=256000000)
     parser.add_argument("--ready-timeout", type=int, default=1800)
 
 
 def flags(args):
     result = []
-    for key in ("context", "users", "cache", "kv_tokens", "chunk", "trace_bytes"):
+    for key in ("context", "users", "cache", "kv_tokens", "chunk", "trace_bytes", "ring_kib"):
         value = getattr(args, key)
         if value is not None:
             result.extend(["--" + key.replace("_", "-"), str(value)])

@@ -11,6 +11,7 @@ import torch
 import ttnn
 
 from ..reference.fp32 import snapshot_path
+from ..tt.dispatch import ring_option, worker_l1_size
 from ..tt.generator import Generator
 from .check_model import fixtures
 from .sampler.reference import VOCAB
@@ -47,6 +48,7 @@ def main():
     p.add_argument("--lengths", type=int, nargs="+", default=[31, 32, 33, 65, 129])
     p.add_argument("--context", type=int, default=4096)
     p.add_argument("--generate", type=int, default=12)
+    ring_option(p)
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--cache", type=Path)
     p.add_argument("--out", type=Path, default=Path("direct.json"))
@@ -56,7 +58,12 @@ def main():
     assert 0 < min(args.lengths) <= max(args.lengths) <= len(ids)
     assert args.generate > 0 and args.generate + max(args.lengths) <= args.context
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=args.trace_bytes, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=args.trace_bytes,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(args.ring_kib),
+    )
     try:
         gen = Generator(
             mesh_device=mesh,

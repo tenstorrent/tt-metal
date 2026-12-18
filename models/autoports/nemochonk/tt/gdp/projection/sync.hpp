@@ -13,12 +13,12 @@ inline void await_input(uint32_t idx) {
     }
 }
 
-inline void signal_next(uint32_t idx, uint32_t amount = 1) {
+inline void signal_next(uint32_t idx, uint32_t amount = 1, uint32_t offset = 0) {
     const uint32_t n = get_arg_val<uint32_t>(idx + 3);
     if (!n) {
         return;
     }
-    const uint32_t addr = get_semaphore(get_arg_val<uint32_t>(idx + 2));
+    const uint32_t addr = get_semaphore(get_arg_val<uint32_t>(idx + 2) + offset);
     for (uint32_t k = 0; k < n; ++k) {
         const uint32_t xy = get_arg_val<uint32_t>(idx + 4 + k);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), amount);
@@ -38,9 +38,9 @@ inline void publish_panel(uint32_t idx, uint32_t panel, uint32_t prior = 0) {
     const bool leader = get_arg_val<uint32_t>(peers);
     const uint32_t count = get_arg_val<uint32_t>(peers + 1);
     if (count == 0) {
-        // For up to four panels, arrival counts fit into separate bytes.
-        // The first panel is the most significant byte.
-        signal_next(idx, 1u << (8 * (4 - panel)));
+        // Four independent bytes per word. Panels 5-8 use a second word
+        // six semaphore slots later. First panel is the high byte.
+        signal_next(idx, 1u << (8 * ((8 - panel) % 4)), panel > 4 ? 6 : 0);
         return;
     }
     panel += prior;
@@ -66,6 +66,11 @@ inline void await_panel(uint32_t idx, uint32_t panel) {
     uint32_t addr = get_semaphore(get_arg_val<uint32_t>(idx));
     const uint32_t producers = get_arg_val<uint32_t>(idx + 1);
     if (producers > 1) {
+        if (panel > 4) {
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), producers * 0x01010101u);
+            addr = get_semaphore(get_arg_val<uint32_t>(idx) + 6);
+            panel -= 4;
+        }
         // All earlier bytes must be full. Later panels cannot carry into
         // those bytes, even when producers run at different speeds.
         panel = producers * (0x01010101u & (~0u << (8 * (4 - panel))));

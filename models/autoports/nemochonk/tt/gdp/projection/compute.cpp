@@ -26,9 +26,16 @@ void kernel_main() {
             constexpr uint32_t source = 2;
 #endif
             {
-#ifdef NEMO_GDP_FAST_TILIZE
+#if defined(NEMO_GDP_FAST_TILIZE) && defined(NEMO_BFP_UP)
+                // Both unpackers must leave the mixed BF16/BFP8_B matmul
+                // formats for the BF16 activation tilize.
+                fast_tilize_init_with_dt<true>(0, kt, source);
+#elif defined(NEMO_GDP_FAST_TILIZE)
                 fast_tilize_init<true>(0, kt, source);
 #else
+#ifdef NEMO_BFP_UP
+                reconfig_data_format(0, 0);
+#endif
                 tilize_init<true>(0, kt, source);
 #endif
                 for (uint32_t i = 0; i < m; ++i) {

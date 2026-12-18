@@ -1,4 +1,4 @@
-Current item: Adopt larger dispatch buffer and test timing with early MoE selection | Started 2026-12-18T03:40:58Z | Next: Prefix and window checks | B1 32768 decode DRAM utilization: 53.875% forward, 53.683% with sampling (seeded KV)
+Current item: Stream expert activations for larger prompt chunks | Started 2026-12-18T03:43:11Z | Next: Measure 512–2048 rows and check prefix consistency | B1 32768 decode DRAM utilization: 53.875% forward, 53.683% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -222,3 +222,9 @@ bf823b16bb striped activation movement B2/4/8/16 116.688/121.211/135.364/181.782
 - Next window and prefix checks estimated 0.25 h. Target exact aligned prefix logits, reduced expert rereads as the window grows.
 
 1797565141 at 2ac0347ef7 passes the 50% gate, 03:39:56 UTC. Worker ring reservation 69 to 101 KiB cuts 1.9436 ms of the 3.09 ms bound, leaving GDP/DSA/dense/E at 126.49/154.01/91.55/148.95 µs. 4096 forward 10.4364 ms (54.349%), feedback 10.4802 (54.121%). 32768 forward 10.7411 ms (53.875%), feedback 10.7794 (53.683%). Probe 133 KiB (0.05 h) for residual 0.88 ms GDP gaps before settling on the server value. Retain early gate selection only on positive step measurement and correctness. 1797565205 failed experimental mode 2043 GDP prompt update at 256 rows, pending CB wrap fix.
+
+### Larger prompt chunks
+
+1797565246 full 2ac0347ef7 128 rows mode 251 at 86.73–88.73 ms, 256 rows 147.71–148.15 ms, exact logits for both 256-row continuations vs two aligned 128-row chunks. KL < 0.0034 on all tested splits. Nonaligned 17+111 and 1+127 differ from cold by up to 0.193 and 0.792 logits respectively. Subprogram traces (ms) I/M/dense/DSA/E/head at 128 are 0.122/17.888/2.313/4.806/65.465/0.906, 256 are 0.238/27.995/4.965/8.986/110.076/0.910. Standalone captures include extra dispatch. Target expert time first. 1797565313 BFP8 prompt failed GDP assertion after mixed-format matmul, keep BF16 and recheck fixed tilize.
+
+Plan 0.5 h. For first 512 teacher rows on layer 5, 464 distinct experts. 852, 582 or 485 weight loads for groups of 8, 16 or 32, vs ~1116 for two 256-row programs. M32 can save ~2.06 ms of weight traffic minimum but needs to transmit 4× the data per group vs M8. At 2048 rows (four copies of teacher), 852 M32 loads vs ~4464 M8 planned across eight calls, potential 11.79 ms saving. Use a credit-limited circular buffer and recycle latent and activation storage after peer reads. Compare bitwise to small groups, including repeated traces.

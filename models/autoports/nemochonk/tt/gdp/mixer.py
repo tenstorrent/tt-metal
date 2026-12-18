@@ -48,7 +48,7 @@ def allocate(mesh, rows, width):
 class Sync:
     """Disjoint phase dependencies within one program."""
 
-    def __init__(self, mesh, counters=False):
+    def __init__(self, mesh, counters=0):
         self.counters = counters
         self.mesh = mesh
         self.needs = {}
@@ -69,6 +69,9 @@ class Sync:
             # Byte counters use the actual number of producers. A zero
             # peer count selects this mode for each sender.
             assert 1 < len(producers) < 256
+            if self.counters == 2:
+                slot = self.needs[target][0]
+                self.cores[slot + 6] = self.cores[slot]
             self.peers[source] = producers[0], []
         else:
             self.needs[target][1] = 1
@@ -153,10 +156,14 @@ class ProjectionPair:
                 self.layout._cb(1, wt_type, 1088 if pair.bfp8 else 2048, 2 * chunk * pair.cols),
                 cb(grid, [2], 2 * 4 * chunk, BF16),
                 cb(grid, [3], 2 * k, BF16),
-                cb(grid, [16], 15 if self.mode & 1024 else 8, BF16),
+                cb(grid, [16], 10 if self.mode & 1024 else 8, BF16),
                 cb(grid, [18], 4 * pair.cols),
                 cb(grid, [19], down * k, BF16),
             ]
+            if self.mode & 1024:
+                # Keep five-tile and three-tile stripes in separate rings.
+                # Their pointer positions are not mutually aligned.
+                cbs.append(cb(grid, [17], 6, BF16))
         elif tiled is not None:
             assert not self.dsa and k == 12
             # Separate producer pointers for the same storage: the NoC reader
@@ -312,7 +319,8 @@ class ProjectionPair:
         mixed = temp("mixed", 32 * stage.out_k // self.pages, self.pages)
         partial = temp("mixer_partial", 3072)
         args = x, projected, mixed, partial, rows
-        sync = Sync(self.mesh, counters=bool(self.mode & 256) and rows <= 256)
+        counter_words = math.ceil(rows / 256) if self.mode & 256 and rows <= WINDOW else 0
+        sync = Sync(self.mesh, counters=counter_words)
         grid = self.layout.cores
         if wide is not None:
             exchange, res, update, out = wide
