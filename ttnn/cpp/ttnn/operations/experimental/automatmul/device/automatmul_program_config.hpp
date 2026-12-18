@@ -97,6 +97,11 @@ inline constexpr uint32_t BL1_N0 = 16;
 // links every response to them then shares; column-major spreads a row's readers over gy rows. A few rectangles (one
 // dispatch core range per column). Not with INPLACE (the shard cores). Priced per placement (cost2d l1_link_flits).
 inline constexpr uint32_t BL1_COL = 32;
+// L1SAT (PV-1g): column-major over every other column first (columns 0, 2, 4, ... then 1, 3, ...): core i at
+// (c(i / gy), i mod gy), c(j) = 2 j for j < ceil(gx / 2), else 2 (j - ceil(gx / 2)) + 1. A row's readers spread over
+// the die's width instead of its west half; one dispatch core range per column. Probe only (AMM_BL1) until
+// measured (PV-1g); priced per placement when forced.
+inline constexpr uint32_t BL1_COLS = 128;
 // L1SAT (probe only, not planned): the batched program's cores strided over the rows: core i = j gx + x at (x, (st j + x) mod gy), st =
 // gy / ceil(n / gx) for n cores, so a column's readers sit st rows apart (NoC0 brings responses down the reader's
 // column) and a row's readers spread over the columns (NoC1 along the reader's row). Not with INPLACE.

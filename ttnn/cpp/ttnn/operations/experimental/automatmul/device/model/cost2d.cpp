@@ -5736,7 +5736,8 @@ static double l1_wormhole(const std::vector<L1Links::Flow>& flows) {
 }
 static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t Nt, int64_t B, int64_t pcn, int64_t G,
                      int64_t ibw, bool w_l1i, bool in_l1i, bool out_l1i, bool split, bool trb, double w_tb, double atb,
-                     double ocb, int n0, bool on_shards, int64_t gy = 0, bool diag = false, bool strd = false) {
+                     double ocb, int n0, bool on_shards, int64_t gy = 0, bool diag = false, bool strd = false,
+                     bool cols = false) {
     if (!kw.l1_bank_core || kw.l1_bank_core->empty() || !kw.gx) {
         return {};
     }
@@ -5774,6 +5775,11 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
         if (shc && size_t(i) < shc->size()) {
             const auto& c = (*shc)[size_t(i)];
             return std::pair<int, int>{px[size_t(c.first) % px.size()], int(c.second) + 2};
+        }
+        // L1SAT BL1_COLS: column-major over every other column first (mm2d_program.cpp)
+        if (cols && gy > 0) {
+            const int64_t j = i / gy, h = (gx + 1) / 2;
+            return std::pair<int, int>{px[size_t(j < h ? 2 * j : 2 * (j - h) + 1)], int(i % gy) + 2};
         }
         // L1SAT BL1_COL: program core i column-major (mm2d_program.cpp)
         if (diag && gy > 0) {
@@ -5898,7 +5904,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     }
     const uint32_t bl1 = f_bl1 >= 0 ? uint32_t(f_bl1) : 0u;
     const bool inplace = (bl1 & BL1_INPLACE) && kw.l1bps > 0;
-    std::map<std::tuple<int64_t, int64_t, int64_t, bool, bool, bool, bool, bool>, L1Links> link_cache;  // NWT-3: l1_link_flits
+    std::map<std::tuple<int64_t, int64_t, int64_t, bool, bool, bool, bool, bool, bool>, L1Links> link_cache;  // NWT-3: l1_link_flits
     // PV: an L1 weight's tie preference (DESIGN §2.0 "Ties": a measured preference): within TIE, more cores. At a
     // die-wide bound (the links, their wormhole occupancy) the candidates price the same; measured, the one on more cores is faster every
     // time: GDN B384 SPLIT on 96 cores 28.4 us (286156, 289046) vs 64 cores 30.8 (288959); P V and Q K^T at 32 heads,
@@ -5912,7 +5918,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     // 291402, P V 32 heads d 64 pcn 1 ibw 4: 12.59 vs 8.16 us, d 128 pcn 2 ibw 4: 16.74 vs 11.68; NoC0 brings its
     // responses down the reader's column, which column-major fills; rank 3 there)
     auto vrank = [](uint32_t v) {
-        if (v & BL1_COL) {
+        if (v & (BL1_COL | BL1_COLS)) {
             return (v & BL1_SPLIT) && (v & BL1_N0) ? 3 : 1;
         }
         return (v & BL1_SPLIT) && (v & BL1_N0) ? 0 : (!(v & BL1_N0) && !(v & BL1_SPLIT)) ? 1 : 2;
@@ -5962,7 +5968,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     //  INPLACE: no in1 read (the shard is the CB).
                     //  out: Mt pcn tiles injected (wr_flits each); acked per subblock (L_PAGE_L1 round trip each)
                     //    unless WFLUSH.
-                    auto price_l1 = [&](bool v_in, bool v_split, bool v_tt2, bool v_wf, bool v_n0, bool v_dg, bool v_st) -> double {
+                    auto price_l1 = [&](bool v_in, bool v_split, bool v_tt2, bool v_wf, bool v_n0, bool v_dg, bool v_st, bool v_cs) -> double {
                         const double lat = noc::at_clock_us(C::L_PAGE_L1, 0.0, fk / 1e3) * fk;
                         const double fw = double(noc::flits(double(w_tb)));
                         const double fa = double(noc::flits(atb));
@@ -6028,7 +6034,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         if (!best || batched_period(tc, fk, uint32_t(cores), 4) < best->first * (1 - TIE)) {
                             // (SPLIT's odd tiles, (k mod ibw) pcn + n odd, depend on ibw only when pcn and ibw are both odd)
                             const auto key = std::make_tuple(pcn, G, (v_split && pcn % 2 && ibw % 2) ? ibw : 0, v_split, v_in,
-                                                             v_n0, v_dg, v_st);
+                                                             v_n0, v_dg, v_st, v_cs);
                             auto it = link_cache.find(key);
                             if (it == link_cache.end()) {
                                 // (PV: a batch-sharded weight read by TT2 / SPLIT is routed from its shard cores)
@@ -6037,7 +6043,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                                            !io.din && !io.in_mh, !io.dout, v_split,
                                                                            kw.trb, double(w_tb), atb, ocb,
                                                                            v_n0 ? 0 : 1, v_in, int64_t(grid.second),
-                                                                           v_dg, v_st)).first;
+                                                                           v_dg, v_st, v_cs)).first;
                             }
                             // the cores run their batches in step (one program launch, the same block schedule):
                             // per batch a read phase (its share of the reads' busiest link, the compute of all but
@@ -6062,7 +6068,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     // NWT-3: an L1 weight is priced per variant (BL1_*): AMM_BL1 forces one; else every variant its
                     // layout admits (INPLACE only for a batch-sharded weight on its shard cores). A DRAM weight keeps
                     // its price and variant 0 (its paths are not touched).
-                    uint32_t vs[8] = {bl1, 0, 0, 0, 0, 0, 0, 0};
+                    uint32_t vs[12] = {bl1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
                     int nv = 1;
                     if (kw.l1b && f_bl1 < 0) {
                         if (kw.l1bps && pcn == int64_t(Nt) && q == int64_t(kw.l1bps)) {
@@ -6112,6 +6118,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const bool v_n0 = kw.l1b && (v & BL1_N0);
                     const bool v_dg = kw.l1b && (v & BL1_COL) && !v_in;  // L1SAT: column-major placement
                     const bool v_st = kw.l1b && (v & BL1_STRIDE) && !v_in && !v_dg;  // L1SAT: strided placement
+                    const bool v_cs = kw.l1b && (v & BL1_COLS) && !v_in;  // L1SAT: every other column first
                     // L1SAT-1 (DESIGN 2.43 L1SAT, open): a TT2 / SPLIT block's reads are issued together and the
                     // wormhole bound does not see the burst; above 16 weight tiles per block a core's read measured
                     // 1.1-2.0x slower than the same streams in smaller blocks (QB2 291402: Q K^T 32 heads S 4096 d 128
@@ -6128,7 +6135,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     }
                     double t = 0.0;
                     if (kw.l1b) {
-                        t = price_l1(v_in, v_split, v_tt2, v_wf, v_n0, v_dg, v_st);
+                        t = price_l1(v_in, v_split, v_tt2, v_wf, v_n0, v_dg, v_st, v_cs);
                     } else {
                         // NAT-15: both readers run one block ahead (AMM_IN1_PIPE, the in0 sender's prefetch), so a block
                         // costs each reader its own work, not a read latency: in1 the block's issue and its requests

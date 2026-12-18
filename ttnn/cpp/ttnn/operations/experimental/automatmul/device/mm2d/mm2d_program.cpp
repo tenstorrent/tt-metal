@@ -110,6 +110,7 @@ Mm2dProgram build_batched_program(
     // the door of the NoC it travels on (KRN's audit reads the NoC from these descriptors)
     const bool n0 = (c.bl1 & BL1_N0) && w_l1;
     const bool col = (c.bl1 & BL1_COL) && w_l1;
+    const bool cols = (c.bl1 & BL1_COLS) && w_l1;
     const bool strd = (c.bl1 & BL1_STRIDE) && w_l1 && !col;
     const uint32_t st = std::max<uint32_t>(1u, w.gy / std::max<uint32_t>(1u, (s * G + w.gx - 1) / w.gx));
     if (inplace) {
@@ -131,6 +132,8 @@ Mm2dProgram build_batched_program(
         // NWT-3: on the shard cores; L1SAT BL1_COL: column-major; BL1_STRIDE (probe): strided rows
         // (automatmul_program_config.hpp)
         cores.push_back(inplace ? w.l1_shard_cores[i]
+                        : cols  ? Core{(i / w.gy) < (w.gx + 1) / 2 ? 2 * (i / w.gy) : 2 * (i / w.gy - (w.gx + 1) / 2) + 1,
+                                       i % w.gy}
                         : col   ? Core{i / w.gy, i % w.gy}
                         : strd  ? Core{i % w.gx, (st * (i / w.gx) + i % w.gx) % w.gy}
                                 : Core{i % w.gx, i / w.gx});
