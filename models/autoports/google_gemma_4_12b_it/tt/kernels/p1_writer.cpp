@@ -141,24 +141,26 @@ void kernel_main() {
 
     // ---- outputs, head-transposed into the users' shards
     for (uint32_t u = 0; u < U; ++u) {
-        const uint32_t nout = kind[u] == 3 ? 4 : 2;
-        cb_wait_front(cb_out, nout);
-        const uint32_t src0 = get_read_ptr(cb_out);
-        for (uint32_t o = 0; o < nout; ++o) {
-            // tensor: q / k / v; kv writes V first, then K
-            const uint32_t tsel = kind[u] == 3 ? (o < 2 ? 2 : 1) : kind[u];
-            const uint32_t j = pair[u] + ((o & 1) ? HALF : 0);
-            const uint32_t dst0 = out_addr[tsel] + j * 2048 + head[u] * 32;
-            const uint32_t src = src0 + o * T16;
-            for (uint32_t b = 0; b < B; ++b) {
-                const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * b);
-                const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * b + 1);
-                noc_async_write(src + b * 32, get_noc_addr(ux, uy, dst0), 32);
-                noc_async_write(src + TH * 32 + b * 32, get_noc_addr(ux, uy, dst0 + 512), 32);
+        // kv units produce 4 tiles (V pair, then K pair); take them 2 at a time so reads never wrap the CB
+        const uint32_t npairs = kind[u] == 3 ? 2 : 1;
+        for (uint32_t pr = 0; pr < npairs; ++pr) {
+            cb_wait_front(cb_out, 2);
+            const uint32_t src0 = get_read_ptr(cb_out);
+            const uint32_t tsel = kind[u] == 3 ? (pr == 0 ? 2 : 1) : kind[u];
+            for (uint32_t o = 0; o < 2; ++o) {
+                const uint32_t j = pair[u] + (o ? HALF : 0);
+                const uint32_t dst0 = out_addr[tsel] + j * 2048 + head[u] * 32;
+                const uint32_t src = src0 + o * T16;
+                for (uint32_t b = 0; b < B; ++b) {
+                    const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * b);
+                    const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * b + 1);
+                    noc_async_write(src + b * 32, get_noc_addr(ux, uy, dst0), 32);
+                    noc_async_write(src + TH * 32 + b * 32, get_noc_addr(ux, uy, dst0 + 512), 32);
+                }
             }
+            noc_async_write_barrier();
+            cb_pop_front(cb_out, 2);
         }
-        noc_async_write_barrier();
-        cb_pop_front(cb_out, nout);
     }
     cb_pop_front(cb_pos, 1);
 }
