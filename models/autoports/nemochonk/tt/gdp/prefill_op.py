@@ -72,6 +72,7 @@ def stage(
     panels=False,
     local_gate=None,
     down_workers=None,
+    batch_gate=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -130,11 +131,14 @@ def stage(
         cb(sg, [30], 1, BF16),
         cb(sg, [31], 1),
         cb(sg, [32], 4, BF16),
-        cb(sg, [33], 2),
+        cb(sg, [33], 4 if batch_gate else 2),
         cb(sg, [34], 3, BF16),
         cb(sg, [35], 7),
     ]
 
+    if batch_gate:
+        assert diagnostic is None and local_gate is not None and panels
+        cbs.append(cb(sg, [43], 2))
     if metadata is not None:
         assert tuple(metadata.shape) == (1, 32) and metadata.dtype == ttnn.int32
         cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
@@ -162,6 +166,8 @@ def stage(
             flags.append(("NEMO_GDP_PANELS", "1"))
         if local_gate is not None and name == "scan_write":
             flags.append(("NEMO_L1_GATE", "1"))
+        if batch_gate and not is_prep:
+            flags.append(("NEMO_BATCH_GATE", "1"))
         if profile is not None and name == "scan_write":
             flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
         return ttnn.KernelDescriptor(

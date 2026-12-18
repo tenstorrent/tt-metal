@@ -34,7 +34,7 @@ inline uint32_t ordered_key(int64_t value) {
 inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup) {
     int64_t mixed = 0;
     for (uint32_t h = 0; h < 4; ++h) {
-        const auto a = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(q + 1024 * h);
+        const auto a = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(q + 256 * PITCH * h);
         const auto b = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(k);
         int64_t dot = 0;
         for (uint32_t j = 0; j < 128; ++j) {
@@ -54,7 +54,7 @@ inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup)
             dot += (x ^ y) & 0x8000 ? -mag : mag;
         }
         if (dot > 0) {
-            const uint32_t w = words(weights + 128 * h)[0] & 65535;
+            const uint32_t w = words(weights + 4 * mix_offset(PITCH * h))[0] & 65535;
             const int shift = int((w >> 7) & 255) - 134;
             if (shift > 1) {
                 return backup;

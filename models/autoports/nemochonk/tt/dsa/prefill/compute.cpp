@@ -65,14 +65,18 @@ ALWI void pack_result() {
 #ifdef TRISC_MATH
 template <uint32_t W>
 inline void blend() {
-    // Two SFPU registers span four rows of each 16-wide face. Rows
-    // h*4 through h*4+3 hold adjacent queries for index head h.
-#pragma GCC unroll 2
-    for (uint32_t i = 0; i < 2; ++i) {
+    // Two rows per SFPU register. With eight queries the last two
+    // index heads occupy the bottom two faces of each tile.
+    constexpr uint32_t second = PITCH / 2;
+    constexpr uint32_t third = QUERIES == 8 ? 16 : 4;
+#pragma GCC unroll 4
+    for (uint32_t i = 0; i < second; ++i) {
         auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W]);
-        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[2]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + 2]) + v;
-        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + 4]) + v;
-        sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[6]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + 6]) + v;
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[second]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + second]) + v;
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[third]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + third]) + v;
+        sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[third + second]), 0.0f) *
+                               sfpi::vFloat(sfpi::dst_reg[W + third + second]) +
+                           v;
         sfpi::dst_reg++;
     }
 }

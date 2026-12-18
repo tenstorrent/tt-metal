@@ -26,6 +26,7 @@ from .terminal import Embedding, Head
 
 class Model:
     head_precision = "bf16"
+    wide_fp32 = False
 
     def __init__(self, mesh, ckpt, capacity, max_seq_len, *, cache_dir=None):
         assert tuple(mesh.shape) == (1, 4) and 1 <= capacity <= 16
@@ -62,7 +63,7 @@ class Model:
         self.prefill_trace = None
         self.prompt = None
         self.bucket = 1 << (capacity - 1).bit_length()
-        self.boundary = Boundary(mesh, self.bucket) if self.bucket > 1 else None
+        self.boundary = Boundary(mesh, self.bucket, wide_fp32=self.wide_fp32) if self.bucket > 1 else None
         self.head_scratch = self.boundary.projection if self.boundary else flat(mesh, 3)
         sites = self.boundary.sites if self.boundary is not None else None
         self.moe_exchange = MoeExchange(mesh, sites)
@@ -86,7 +87,16 @@ class Model:
             self.moe_exchange._buffers.update(
                 {(i, n): buf for i, (n, buf) in enumerate(zip((3, 3, 3, 3, 1, 1, 1, 1, 10, -4), values))}
             )
-        self.residuals = [flat(mesh, 9) for _ in range(3)]
+        if self.wide_fp32:
+            # One CQ, so the leader shard can hold the B1 path too.
+            self.residuals = (
+                self.boundary.residuals
+                if self.boundary is not None
+                else [flat(mesh, 9, dtype=ttnn.float32) for _ in range(3)]
+            )
+            self.single_io = flat(mesh, 9)
+        else:
+            self.residuals = [flat(mesh, 9) for _ in range(3)]
         ttnn.synchronize_device(mesh)
         print(f"model loaded in {time.monotonic()-start:.2f}s", flush=True)
 
@@ -122,18 +132,25 @@ class Model:
         # Attention never touches a position beyond the current causal prefix.
         ttnn.synchronize_device(self.mesh)
 
+    def residual_path(self, batch):
+        buf = self.residuals if batch == 1 else self.boundary.residuals
+        path = [buf[i % 3] for i in range(len(self.layers) + 1)]
+        if self.wide_fp32:
+            assert self.pattern[1] != "E" and len(self.layers) > 2
+            path[0] = path[-1] = self.single_io if batch == 1 else self.boundary.endpoint
+        return path
+
     def bind_decode(self, cache, tokens, positions, page_table, state_ids, batch, *, include_head=True):
         assert batch in (1, 2, 4, 8, 16) and batch <= self.bucket
         if batch > 1:
             assert include_head
             return self.bind_batch(cache, tokens, positions, page_table, state_ids, batch)
-        res = self.residuals
+        res = self.residual_path(1)
         ops = [self.embedding.bind(tokens, res[0], batch)]
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
-            src = res[i % 3]
-            dst = res[(i + 1) % 3]
+            src, dst = res[i], res[i + 1]
             if kind == "E":
-                run, _ = layer.bind(self.moe_exchange, i % 2, res[(i - 1) % 3], src, dst)
+                run, _ = layer.bind(self.moe_exchange, i % 2, res[i - 1], src, dst)
             else:
                 if kind == "*":
                     layer.stage.cache = (positions, page_table, *cache[i])
@@ -142,7 +159,7 @@ class Model:
                     layer.stage.routing = (state_ids, positions)
                 run, _, _ = layer.bind(self.exchange, i % 2, src, dst)
             ops.append(run)
-        project, logits = self.head.bind(res[len(self.layers) % 3], batch, scratch=self.head_scratch)
+        project, logits = self.head.bind(res[-1], batch, scratch=self.head_scratch)
         if include_head:
             ops.append(project)
 
@@ -157,17 +174,17 @@ class Model:
 
     def bind_batch(self, cache, tokens, positions, page_table, state_ids, batch):
         b = self.boundary
-        ops = [self.embedding.bind(tokens, b.residuals[0], batch, boundary=b)]
+        res = self.residual_path(batch)
+        ops = [self.embedding.bind(tokens, res[0], batch, boundary=b)]
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
-            src = b.residuals[i % 3]
-            dst = b.residuals[(i + 1) % 3]
+            src, dst = res[i], res[i + 1]
             site = i % 2
             if kind == "E":
                 run, _ = bind_moe(
                     layer,
                     b,
                     site,
-                    b.residuals[(i - 1) % 3],
+                    res[i - 1],
                     src,
                     dst,
                     batch,
@@ -184,9 +201,7 @@ class Model:
                     layer.stage.routing = (state_ids, positions)
                 run, _, _ = bind_mixer(layer, b, site, src, dst, batch)
             ops.append(run)
-        project, logits = self.head.bind(
-            b.residuals[len(self.layers) % 3], batch, scratch=self.head_scratch, boundary=b
-        )
+        project, logits = self.head.bind(res[-1], batch, scratch=self.head_scratch, boundary=b)
         ops.append(project)
 
         def step():

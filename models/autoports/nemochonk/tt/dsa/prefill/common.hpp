@@ -4,6 +4,8 @@
 
 namespace pf {
 constexpr uint32_t QUERIES = get_compile_time_arg_val(8);
+constexpr uint32_t PITCH = QUERIES == 8 ? 8 : 4;
+constexpr uint32_t mix_offset(uint32_t row) { return (row / 16) * 256 + (row % 16) * 8; }
 constexpr bool KEY_NORM = get_compile_time_arg_val(7) != 0;
 constexpr uint32_t TOKENS = get_compile_time_arg_val(0), WORKERS = get_compile_time_arg_val(1);
 constexpr uint32_t RANKS = get_compile_time_arg_val(9);
@@ -23,9 +25,14 @@ constexpr uint32_t OWNERS = WORKERS / SPLIT;
 constexpr bool owns_heads(uint32_t id) { return id % SHARDS < QUERIES; }
 constexpr uint32_t owner_worker(uint32_t i) { return SPLIT == 2 ? i + i / QUERIES * QUERIES : i; }
 constexpr uint32_t HEADS = ALL_HEADS ? 16 : 4;
-constexpr uint32_t ID_PAGES = 4 * (ALL_HEADS ? QUERIES + LOCAL_ROWS : ID_ROWS);
+// Eight-query compaction uses the idle per-row histograms for the
+// local winners and needs just LOCAL_ROWS slots after the merge.
+constexpr uint32_t ID_SLOTS = QUERIES == 8 ? LOCAL_ROWS : QUERIES;
+constexpr uint32_t ID_PAGES = 4 * (ALL_HEADS ? ID_SLOTS + LOCAL_ROWS : ID_ROWS);
 constexpr uint32_t heads(uint32_t base, uint32_t row, uint32_t rank) { return base + (4 * row + rank) * 2048; }
-constexpr uint32_t inbox(uint32_t base, uint32_t row, uint32_t rank) { return heads(base + QUERIES * 8192, row, rank); }
+constexpr uint32_t inbox(uint32_t base, uint32_t row, uint32_t rank) {
+    return heads(base + ID_SLOTS * 8192, row, rank);
+}
 static_assert(WORKERS % SHARDS == 0 && QUERIES * SPLIT % SHARDS == 0);
 static_assert(SHARDS == 1 || RANKS == 4);
 constexpr uint32_t EPOCH = GROUP * WORKERS;

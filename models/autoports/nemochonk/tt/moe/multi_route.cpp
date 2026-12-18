@@ -26,7 +26,12 @@ void kernel_main() {
     cb_reserve_back(6, 1);
     cb_reserve_back(14, 3);
     for (uint32_t u = 0; u < rows; ++u) {
-        noc_async_read(addr(u, 1), get_write_ptr(3) + u * 18432, 18432);
+#ifdef NEMO_FP32_IN
+        constexpr uint32_t size = 36864;
+#else
+        constexpr uint32_t size = 18432;
+#endif
+        noc_async_read(addr(u, 1), get_write_ptr(3) + u * size, size);
     }
     noc_async_read(gamma.get_noc_addr(0), get_write_ptr(5), 6144);
     auto buffer = get_write_ptr(14);

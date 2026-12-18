@@ -285,7 +285,8 @@ inline void probe(uint32_t origin, uint32_t k, uint32_t row) {
     const auto trace = TensorAccessor(pa, get_arg_val<uint32_t>(13 + WORKERS), 512);
     const auto dst = trace.get_noc_addr((origin + k) / 32);
     for (uint32_t h = 0; h < 4; ++h) {
-        const auto src = get_read_ptr(LOGITS) + (4 * h + row) * 64;
+        const auto y = PITCH * h + row;
+        const auto src = get_read_ptr(LOGITS) + (y / 16) * 2048 + (y % 16) * 64;
         noc_async_write(src, dst + h * 128, 64);
         noc_async_write(src + 1024, dst + h * 128 + 64, 64);
     }
@@ -319,7 +320,12 @@ inline void index(
 #endif
         return r < half ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes;
     };
-    const auto scratch = hist + QUERIES * 8192;
+    // Compact selection only needs the first histogram. For eight
+    // simultaneous rows its unused neighbours hold temporary positions.
+    if constexpr (QUERIES == 8) {
+        positions = hist + 8192;
+    }
+    const auto scratch = hist + (QUERIES + (QUERIES == 8)) * 8192;
     uint32_t sizes[QUERIES] = {};
 #ifdef PRUNE_INDEX
     // Retain explicit positions for the survivors. Once a row fills and
@@ -497,10 +503,16 @@ inline void index(
 #endif
     if constexpr (SHARDS > 1) {
         // Compact winning keys and their absolute IDs into SORT. Row zero
-        // is already in place and all other source rows lie beyond 64 KiB.
-        static_assert(QUERIES * TOP * 8 <= bytes);
+        // is already in place. For eight queries, the destination of
+        // row 2 overlaps the source of row 1. Finish early reads first.
+        static_assert(QUERIES * TOP * 8 <= (QUERIES == 8 ? 64 * 2048 : bytes));
         for (uint32_t r = 1; r < nr; ++r) {
             noc_async_read(get_noc_addr(row_addr(r)), data + r * TOP * 8, TOP * 4);
+            if constexpr (QUERIES == 8) {
+                if (r < 4) {
+                    noc_async_read_barrier();
+                }
+            }
         }
         for (uint32_t r = 0; r < nr; ++r) {
             auto target = words(data + r * TOP * 8 + TOP * 4);

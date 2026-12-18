@@ -31,7 +31,7 @@ def ranges(workers):
 class Boundary:
     """Shared nonoverlapping CQ0 workspace for B2, B4, B8 and B16."""
 
-    def __init__(self, mesh, capacity=16, links=2):
+    def __init__(self, mesh, capacity=16, links=2, *, wide_fp32=False):
         if tuple(mesh.shape) != (1, 4) or capacity not in (2, 4, 8, 16) or links not in (1, 2):
             raise ValueError("Expected a TP4 mesh, 1 or 2 links and a decode capacity of 2, 4, 8 or 16")
         self.mesh_device = mesh
@@ -43,7 +43,9 @@ class Boundary:
         self.cores = ranges(self.workers)
         self.rows = coords(mesh, self.workers)
         self.noc_xy = (self.rows[0] >> 16, self.rows[0] & 65535)
-        self.residuals = [self.alloc(9) for _ in range(3)]
+        self.residuals = [self.alloc(9, dtype=ttnn.float32 if wide_fp32 else BF16) for _ in range(3)]
+        if wide_fp32:
+            self.endpoint = self.alloc(9)
         self.x, self.update = self.alloc(3), self.alloc(3)
         # MoE writes 768 values into the last page. Keep the other 256 zero.
         self.partial = self.alloc(4, torch.zeros(capacity, 4096))
@@ -63,15 +65,15 @@ class Boundary:
             self._edge = flat(self.mesh_device, 9 * self.capacity)
         return self._edge
 
-    def alloc(self, pages, value=None):
-        """One contiguous flat BF16 shard of the supplied page count per row."""
+    def alloc(self, pages, value=None, *, dtype=BF16):
+        """One contiguous flat shard of the supplied page count per row."""
         cfg = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
             ttnn.BufferType.L1,
             ttnn.ShardSpec(self.cores, (32, 32 * pages), ttnn.ShardOrientation.ROW_MAJOR),
         )
         shape = [1, 1, 32, 32 * pages * self.capacity]
-        kwargs = dict(dtype=BF16, layout=ttnn.TILE_LAYOUT, device=self.mesh_device, memory_config=cfg)
+        kwargs = dict(dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh_device, memory_config=cfg)
         if value is None:
             return ttnn.empty(shape, **kwargs)
         if value.numel() > pages * self.capacity * 1024:
@@ -114,7 +116,7 @@ class Boundary:
             )
 
         cbs = [
-            cb(3, 9, None if incoming else res),
+            cb(3, 9, None if incoming else res, res.dtype),
             cb(4, 16 if moe else 12, recv),
             cb(5, 3),
             cb(6, 1),
@@ -123,7 +125,7 @@ class Boundary:
             cb(9, 1, dtype=ttnn.float32),
             cb(10, 3, self.x),
             cb(11, 3, dtype=ttnn.float32),
-            cb(12, 9, None if outgoing else out),
+            cb(12, 9, None if outgoing else out, out.dtype),
             cb(13, 3, self.update),
         ]
         if moe:
@@ -166,7 +168,9 @@ class Boundary:
             compile_time_args=[],
             runtime_args=cm,
             config=compute(),
-            defines=[("MOE", "1")] if moe else [],
+            defines=([("MOE", "1")] if moe else [])
+            + ([("NEMO_FP32_IN", "1")] if res.dtype == ttnn.float32 else [])
+            + ([("NEMO_FP32_OUT", "1")] if out.dtype == ttnn.float32 else []),
         )
         return cbs, [reader, mix]
 

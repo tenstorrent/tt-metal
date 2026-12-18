@@ -31,6 +31,37 @@ void kernel_main() {
     }
     Markers stamps;
     for (uint32_t start = 0; start < rows; start += 8) {
+#ifdef NEMO_BATCH_GATE
+        // The scan has already computed the elementwise gate in FP32.
+        // Move the eight query rows to consecutive rows for one RMSNorm.
+        cb_wait_front(33, 2);
+        if (start < 128) {
+            stamps.mark(start / 8);
+        }
+        if (start % 32 == 0) {
+            cb_reserve_back(43, 2);
+        }
+        const uint32_t act = get_read_ptr(33);
+        noc_async_read_one_packet_set_state(get_noc_addr(act), 64);
+        for (uint32_t t = 0; t < 8; ++t) {
+            uint32_t row = t * 4 + 3;
+            uint32_t target = start % 32 + t;
+            for (uint32_t j = 0; j < 4; ++j) {
+                uint32_t common = (j / 2) * 4096 + (j % 2) * 1024;
+                uint32_t src = act + common + (row / 16) * 2048 + (row % 16) * 64;
+                uint32_t dst = get_write_ptr(43) + common + (target / 16) * 2048 + (target % 16) * 64;
+                noc_async_read_one_packet_with_state(src, dst);
+            }
+        }
+        noc_async_read_barrier();
+        cb_pop_front(33, 2);
+        if ((start + 8) % 32 == 0 || start + 8 >= rows) {
+            cb_push_back(43, 2);
+            cb_wait_front(52, 2);
+            // This program never wraps the packed-output allocation.
+            cb_pop_front(52, 2);
+        }
+#else
         cb_wait_front(32, 2);
         if (start < 128) {
             stamps.mark(start / 8);
@@ -52,6 +83,7 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(32, 2);
+#endif
 #ifdef NEMO_GDP_PANELS
         if ((start + 8) % 64 == 0 || start + 8 >= rows) {
             publish_panel(9, 1 + start / 64);

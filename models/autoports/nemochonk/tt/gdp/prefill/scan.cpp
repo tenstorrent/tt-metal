@@ -68,7 +68,7 @@ ALWI void update_state(uint32_t prev, bool last) {
     }
 }
 
-ALWI void gate_output(bool dump) {
+ALWI void gate_output(bool dump, bool flush) {
     if (dump) {
         cb_reserve_back(35, 7);
         record(corrections, 2);
@@ -88,20 +88,28 @@ ALWI void gate_output(bool dump) {
     cb_pop_front(corrections, 2);
     cb_pop_front(input, 13);
     cb_pop_front(payload, 13);
-    cb_wait_front(gated, 2);
-    inverse_norm<true, square, statistic, scaler>(gated, 0);
+#ifdef NEMO_BATCH_GATE
+    if (!flush) {
+        return;
+    }
+    constexpr uint32_t source = 43, dest = 52;
+#else
+    constexpr uint32_t source = gated, dest = output;
+#endif
+    cb_wait_front(source, 2);
+    inverse_norm<true, square, statistic, scaler>(source, 0);
     if (dump) {
-        record(gated, 2);
+        record(source, 2);
         record(statistic, 1);
         record(gamma_w, 2);
         cb_push_back(35, 7);
     }
-    cb_reserve_back(output, 2);
+    cb_reserve_back(dest, 2);
     tile_regs_acquire();
-    reconfig_data_format(gated, statistic);
-    mul_bcast_cols_init(gated, statistic);
+    reconfig_data_format(source, statistic);
+    mul_bcast_cols_init(source, statistic);
     for (uint32_t i = 0; i < 2; ++i) {
-        mul_tiles_bcast_cols(gated, statistic, i, 0, i);
+        mul_tiles_bcast_cols(source, statistic, i, 0, i);
     }
     reconfig_data_format_srca(gamma_w);
     copy_init(gamma_w);
@@ -110,9 +118,9 @@ ALWI void gate_output(bool dump) {
     mul_binary_tile_init();
     mul_binary_tile(0, 2, 0);
     mul_binary_tile(1, 3, 1);
-    emit(output, 2);
-    cb_push_back(output, 2);
-    cb_pop_front(gated, 2);
+    emit(dest, 2);
+    cb_push_back(dest, 2);
+    cb_pop_front(source, 2);
     cb_pop_front(statistic, 1);
 }
 }  // namespace
@@ -127,7 +135,7 @@ void kernel_main() {
         cb_wait_front(payload, 13);
         read_state(i ? state : initial);
         update_state(i ? exact : original, i + 1 == chunks);
-        gate_output(i == 0 && get_arg_val<uint32_t>(1));
+        gate_output(i == 0 && get_arg_val<uint32_t>(1), (i + 1) % 4 == 0 || i + 1 == chunks);
     }
     cb_pop_front(scaler, 1);
     cb_pop_front(gamma_w, 2);

@@ -5,6 +5,7 @@ import argparse
 import runpy
 import sys
 
+from ..model import Model
 from . import MoE
 from .prompt.front import Prompt
 from .prompt.grouped import Pipeline
@@ -12,6 +13,7 @@ from .prompt.grouped import Pipeline
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--wide-fp32", action="store_true", default=Model.wide_fp32)
     p.add_argument("--reuse", type=int, default=MoE.reuse)
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
@@ -37,6 +39,7 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    Model.wide_fp32 = a.wide_fp32
     MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
     Pipeline.group_rows = a.group_rows
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue

@@ -1,4 +1,4 @@
-Current item: Bound expert weight reuse and inter-core transfer savings | Started 2026-12-18T04:46:19Z | Next: Validate streamed windows and full prompt | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Measure accuracy with FP32 storage in all decode residuals | Started 2026-12-18T04:48:39Z | Next: Cross-batch equivalence and streamed prompt speed | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -416,3 +416,9 @@ Estimate 0.15 h to verify the sparse projections and full window output when a q
 At 8f320b5eb8, 1797569076, 1M sparse refinement restored all 2048 selected IDs at every sampled query (257.54 µs/token). TP4 exact verification against the unpruned equivalent passed on direct 512-row prompts through 32768 (1797569058). 1797569046 improved shortcut SFPU accumulation corrected the layer 5 position 0 set but not positions 17 or layer 27 position 511. On actual device inputs these all select the correct sets. CPU fp32 margins 0.000021 and 0.000084.
 
 04:46 UTC. Estimate 0.15 h for expert throughput probes. Actual layer 5 synthetic T2048 M16 1456 groups × 2 × 768 × 1024 × 17/16 requires 4.75 ms reads with no reuse, 1.51 ms if each of 464 experts is read once. FPU critical column is 1456 × 32 tiles × 32 HiFi4 cycles at 1.35 GHz, 1.10 ms without stalls. 2.29 GB of activations cross between columns. Isolate weight loads, L1 exchange and FPU costs in a separate timing-only experiment with the original group schedule.
+
+### Served checkpoint 0a830ad7c9
+
+1797569121, 128 in / 128 out, three repetitions per point. B1 mean TTFT 103.361 ms, 9.2474 ms per decode, 108.138 per user and 108.143 aggregate tok/s. 5.625 ms DRAM floor (60.83%), meets complete tier. B4 308.354 ms, 15.726 ms, 63.591 per user and 234.557 aggregate. B16 1361.651 ms, 39.556 ms, 25.281 per user and 323.816 aggregate. Wall throughputs 100.165, 221.944, 320.539 tok/s. No preemptions or host sampling (0/381 each). 1797568899 warm and cold replies identical, 19616 tokens restored over four requests. The generated continuation warm elapsed 0.187 s vs 8.046 s cold, 0/776 host steps.
+
+04:48 UTC. The layer 1 wide dense test passed in 1797569113. Integrate the FP32 residual option for teacher tests (estimated 0.8 h above). Store embedding and final residual in a single BF16 allocation per boundary because the vocabulary matmul consumes BF16 and no shortcut points back to the embedding after layer 1. Use the leader shard for intermediate B1 residuals if batching is enabled. Prefill still uses BF16, so measure long positions too.

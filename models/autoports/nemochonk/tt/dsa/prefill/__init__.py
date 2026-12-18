@@ -52,7 +52,9 @@ def bind(
     assert timing is None or (timing.shape[-1] == 16 and timing.shape[-2] >= tokens)
     assert selected is None or (selected.shape[-1] == 2048 and selected.shape[-2] >= tokens)
     grid = mesh.compute_with_storage_grid_size()
-    assert queries in (1, 2, 4)
+    assert queries in (1, 2, 4, 8)
+    if queries == 8:
+        assert compact and shards in (4, 8)
     pt_bytes = table.shape[-1] * 4
     assert shards in (1, 2, 4, 8) and shards <= 2 * queries
     if shards > 1:
@@ -111,10 +113,12 @@ def bind(
             total_size=tiles * page, core_ranges=shared if index == 9 else cores, format_descriptors=formats
         )
 
-    stripe = {1: 30720, 2: 26624, 4: 14336}[queries]
+    stripe = {1: 30720, 2: 26624, 4: 14336, 8: 6144}[queries]
+    local_rows = max(1, queries // shards)
+    slots = local_rows if queries == 8 else queries
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
-        cb(9, 4 * (queries + max(1, queries // shards) if own_queries else max(ranks, group_size))),
+        cb(9, 4 * (slots + local_rows if own_queries else max(ranks, group_size))),
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),

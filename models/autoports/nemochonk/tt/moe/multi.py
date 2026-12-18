@@ -153,7 +153,7 @@ class Routes:
         rows = batch // n
         cb = self._cb
         cbs = [
-            cb(3, rows * 18432),
+            cb(3, rows * (36864 if old.dtype == ttnn.float32 else 18432), old.dtype),
             cb(5, 6144),
             cb(6, 2048),
             cb(7, 12288, ttnn.float32) if layer.precise else cb(7, 6144),
@@ -175,8 +175,10 @@ class Routes:
                 *workers,
             ]
             cm[c.x][c.y] = r.scalars
+        wide = [("NEMO_FP32_IN", "1")] if old.dtype == ttnn.float32 else []
         read = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "multi_route.cpp"),
+            defines=wide,
             core_ranges=self.cores,
             compile_time_args=[batch, n]
             + ttnn.TensorAccessorArgs(r.gamma).get_compile_time_args()
@@ -188,7 +190,7 @@ class Routes:
             kernel_source=str(HERE.parent / "terminal/readout.cpp"),
             core_ranges=self.cores,
             compile_time_args=[rows],
-            defines=[("EXACT_MIX", "1")] if layer.precise else [],
+            defines=wide + ([("EXACT_MIX", "1")] if layer.precise else []),
             runtime_args=cm,
             config=compute(),
         )

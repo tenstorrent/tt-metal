@@ -36,9 +36,14 @@ void kernel_main() {
     // in a spare scaler row before distributing 32-byte half rows locally.
     noc_async_read(params.get_noc_addr(head) + 2816 * 2, ones + 64, 128);
     noc_async_read_barrier();
-    // Scatter gamma to each query row only, matching gate placement.
+    // Match the normalized gate's layout. Compact readouts occupy
+    // every row, while the original layout uses one row in four.
+#ifdef NEMO_BATCH_GATE
+    for (uint32_t row = 0; row < 32; ++row) {
+#else
     for (uint32_t n = 0; n < 8; ++n) {
         uint32_t row = n * 4 + 3;
+#endif
         for (uint32_t i = 0; i < 4; ++i) {
             uint32_t dst = gamma + (i / 2) * 2048 + (i % 2) * 512 + (row / 16) * 1024 + (row % 16) * 32;
             noc_async_read(get_noc_addr(ones + 64 + i * 32), dst, 32);

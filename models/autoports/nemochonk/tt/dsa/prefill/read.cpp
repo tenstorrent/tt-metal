@@ -125,14 +125,14 @@ void kernel_main() {
             invalidate_l1_cache();
             for (uint32_t r = 0; r < nr; ++r) {
                 for (uint32_t h = 0; h < 4; ++h) {
-                    const auto row = h * 4 + r;
+                    const auto row = h * PITCH + r;
                     noc_async_read(x.get_noc_addr(i + r) + 3072 + h * 256, get_write_ptr(IQ_RM) + row * 256, 256);
                     const uint32_t mix = (words(tmp + 64 * r)[h / 2] >> (16 * (h % 2))) & 65535;
                     const uint32_t pair = (mix << 16) | mix;
                     auto p = words(get_write_ptr(WEIGHTS));
                     for (uint32_t c = 0; c < 8; ++c) {
-                        p[8 * row + c] = pair;
-                        p[128 + 8 * row + c] = pair;
+                        p[mix_offset(row) + c] = pair;
+                        p[128 + mix_offset(row) + c] = pair;
                     }
                 }
             }

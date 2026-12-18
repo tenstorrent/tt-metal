@@ -434,6 +434,7 @@ class ProjectionPair:
                 sync=sync,
                 workers=self.workers,
                 down_workers=helper_outputs,
+                batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
                 lane=lane,
                 start=start,
                 metadata=metadata,
