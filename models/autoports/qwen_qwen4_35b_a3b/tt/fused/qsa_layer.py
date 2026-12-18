@@ -293,7 +293,11 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
         la.add(name, fmt, n, cores)
     if RES:
         res_place_shared_id(la, HC, "o")  # wd/wu at gdn_layer.RES_OFF on the HC cores, after all their other CBs
-    print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB)")
+    print(
+        f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB, "
+        f"HC+PROJ core 0 {la.top[0]/1024:.1f} KB, HC core 60 {la.top[60]/1024:.1f} KB, "
+        f"core 64 {la.top[64]/1024:.1f} KB)"
+    )
     la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "qsa_layer")
     sems = dict(
         sem_ss=0,
@@ -479,6 +483,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
                     ("QSA_PLIST", os.environ.get("QSA_PLIST", "1")),  # chunk plans walk the selected list
                     ("QSA_STREAM", "1" if STREAM else "0"),  # fixed-size candidate buffer (L1 independent of MB)
                     ("QSA_XREAD2K", os.environ.get("QSA_XREAD2K", "0")),  # bound experiment only
+                    ("QSA_KVPROF", os.environ.get("QSA_KVPROF", "0")),  # profiling: K/V chunk loop split
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
                 common_runtime_args=k.common_runtime_args,

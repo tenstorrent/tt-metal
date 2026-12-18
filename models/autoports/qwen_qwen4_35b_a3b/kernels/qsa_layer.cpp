@@ -615,6 +615,40 @@ struct Plan {
     }
 };
 
+// QSA_KVPROF (profiling only): cycles of the K (NCRISC) / V (BRISC) chunk loop by part, written to timestamp slots
+// 200..204 of the RISC's tile: 0 CB reserve waits, 1 read barriers, 2 per-block emit (read issue + bias), 3 chunk end
+// (flush, zero fill, bias tile, push), 4 whole loop
+#ifndef QSA_KVPROF
+#define QSA_KVPROF 0
+#endif
+struct KvProf {
+    uint64_t t[5] = {0, 0, 0, 0, 0};
+    uint64_t m = 0;
+    FORCE_INLINE void beg() {
+        if constexpr (QSA_KVPROF) {
+            m = get_timestamp();
+        }
+    }
+    FORCE_INLINE void end(uint32_t i) {
+        if constexpr (QSA_KVPROF) {
+            t[i] += get_timestamp() - m;
+        }
+    }
+    template <uint32_t cb_ts>
+    FORCE_INLINE void write() const {
+        if constexpr (QSA_KVPROF) {
+#if defined(COMPILE_FOR_NCRISC)
+            constexpr uint32_t half = 0;
+#else
+            constexpr uint32_t half = 1;
+#endif
+            for (uint32_t i = 0; i < 5; i++) {
+                reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_write_ptr(cb_ts) + half * 2048)[200 + i] = t[i];
+            }
+        }
+    }
+};
+
 // chunk gather from a paged K or V cache (TILE [nblk, 1, 64, 256] bf16): full tile-row or one 4-token block
 #ifndef QSA_KV_SPLIT
 #define QSA_KV_SPLIT 0
@@ -1108,11 +1142,17 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
         cb_push_back(cb_b, 1);
     };
     RunGather rg;
+    KvProf pf;
+    const uint64_t pf0 = QSA_KVPROF ? get_timestamp() : 0;
     pl.run(
         [&](uint32_t p, uint32_t tr) {
+            pf.beg();
             cb_reserve_back(cb_k, 8);
+            pf.end(0);
             gather_full(kc, p32(pt)[p], tr, get_write_ptr(cb_k));
+            pf.beg();
             noc_async_read_barrier();
+            pf.end(1);
             cb_push_back(cb_k, 8);
             for (uint32_t s = 0; s < 8; s++) {
                 set_bias(s, 4);
@@ -1121,26 +1161,42 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
         },
         [&](uint32_t p, uint32_t tr, uint32_t i, uint32_t slot, uint32_t nv) {
             if (!open) {
+                pf.beg();
                 cb_reserve_back(cb_k, 8);
+                pf.end(0);
                 open = true;
             }
+            pf.beg();
             rg.add(kc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_k), nv);
             set_bias(slot, nv);
+            pf.end(2);
         },
         [&](uint32_t ns) {
             if (!open) {
+                pf.beg();
                 cb_reserve_back(cb_k, 8);
+                pf.end(0);
             }
+            pf.beg();
             rg.flush();
             zero_slots(get_write_ptr(cb_k), ns);
             for (uint32_t s = ns; s < 8; s++) {
                 set_bias(s, 0);
             }
+            pf.end(3);
+            pf.beg();
             kv_barrier();
+            pf.end(1);
+            pf.beg();
             cb_push_back(cb_k, 8);
             put_bias();
+            pf.end(3);
             open = false;
         });
+    if constexpr (QSA_KVPROF) {
+        pf.t[4] = get_timestamp() - pf0;
+        pf.write<cb_ts>();
+    }
     stamp<cb_ts>(26);
 }
 #endif
@@ -1232,7 +1288,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         auto wsel = [&](uint32_t& gt) -> uint32_t {
             uint32_t* const lq = lbuf_ptr();
             uint32_t T0 = 0;
-            if (nk > 2048) {
+            if (nk > 1024) {  // (r78: nk 1025..2048 without a threshold quickselected in L1, 106 us at B=32 8K)
                 const uint32_t st = (nk + 1023) / 1024;
                 uint32_t ns = 0;
                 for (uint32_t e = 0; e < nk; e += st) {
@@ -2130,32 +2186,54 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         }
     };
     RunGather rg;
+    KvProf pf;
+    const uint64_t pf0 = QSA_KVPROF ? get_timestamp() : 0;
     pl.run(
         [&](uint32_t p, uint32_t tr) {
             wait_tail(p, tr);
+            pf.beg();
             cb_reserve_back(cb_v, 8);
+            pf.end(0);
             gather_full(vc, p32(pt)[p], tr, get_write_ptr(cb_v));
+            pf.beg();
             noc_async_read_barrier();
+            pf.end(1);
             cb_push_back(cb_v, 8);
         },
         [&](uint32_t p, uint32_t tr, uint32_t i, uint32_t slot, uint32_t nv) {
             wait_tail(p, tr);
             if (!open) {
+                pf.beg();
                 cb_reserve_back(cb_v, 8);
+                pf.end(0);
                 open = true;
             }
+            pf.beg();
             rg.add(vc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_v), nv);
+            pf.end(2);
         },
         [&](uint32_t ns) {
             if (!open) {
+                pf.beg();
                 cb_reserve_back(cb_v, 8);
+                pf.end(0);
             }
+            pf.beg();
             rg.flush();
             zero_slots(get_write_ptr(cb_v), ns);
+            pf.end(3);
+            pf.beg();
             kv_barrier();
+            pf.end(1);
+            pf.beg();
             cb_push_back(cb_v, 8);
+            pf.end(3);
             open = false;
         });
+    if constexpr (QSA_KVPROF) {
+        pf.t[4] = get_timestamp() - pf0;
+        pf.write<cb_ts>();
+    }
     stamp<cb_ts>(22);
     // max exchange: local m (rows 0..7 of face 0) -> leader slot j; leader computes M and sends it to the group
     cb_wait_front(cb_mloc, 1);

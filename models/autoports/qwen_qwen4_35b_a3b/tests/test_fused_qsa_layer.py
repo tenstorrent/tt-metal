@@ -771,6 +771,13 @@ def main():
                         f"chip{c} per-core us: att rows {spread(0, 22)} | scan {spread(0, 24)} | keys {spread(1, 20)} | "
                         f"selected {spread(1, 21)} | K chunks {spread(0, 26)} | V chunks {spread(1, 22)}"
                     )
+                if os.environ.get("QSA_KVPROF", "0") == "1":  # K (NCRISC) / V (BRISC) chunk loop split, us
+                    for r, nm in ((0, "K"), (1, "V")):
+                        pv = [round(float(st[A, r, 200 + i].max()) / 1350, 1) for i in range(5)]
+                        print(
+                            f"chip{c} {nm} loop us (max over cores): reserve waits {pv[0]}, read barriers {pv[1]}, "
+                            f"block emit {pv[2]}, chunk end {pv[3]}, loop {pv[4]}"
+                        )
                 if G == 1:  # per-core selection split (local select stamps 28 sample, 29 collected, 31 done), us
                     sel_us = lambda a, b: round(float((st[A, 1, b] - st[A, 1, a]).max()) / 1350, 1)  # noqa: E731
                     print(
