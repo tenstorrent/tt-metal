@@ -116,7 +116,7 @@ TEST_F(MeshWatcherFixture, QuasarWatcherInlineWriteByteEnableAihwe6388) {
         GTEST_SKIP() << "Quasar-only check";
     }
     this->RunTestOnDevice(
-        [](MeshWatcherFixture* f, std::shared_ptr<distributed::MeshDevice> d) {
+        [](MeshWatcherFixture* f, const std::shared_ptr<distributed::MeshDevice>& d) {
             run_errata_check(f, d, "ERRATA_AIHWE_6388_INLINE_WRITE_BYTE_ENABLE", !on_ttsim());
         },
         this->devices_[0]);
@@ -130,7 +130,7 @@ TEST_F(MeshWatcherFixture, QuasarWatcherSnoopPacketTagAihwe4616Aihwe6502) {
         GTEST_SKIP() << "Quasar-only check";
     }
     this->RunTestOnDevice(
-        [](MeshWatcherFixture* f, std::shared_ptr<distributed::MeshDevice> d) {
+        [](MeshWatcherFixture* f, const std::shared_ptr<distributed::MeshDevice>& d) {
             run_errata_check(f, d, "ERRATA_AIHWE_4616_6502_SNOOP_TAG");
         },
         this->devices_[0]);
@@ -144,7 +144,7 @@ TEST_F(MeshWatcherFixture, QuasarWatcherAddrgenRegRangeAihwe6064) {
         GTEST_SKIP() << "Quasar-only check";
     }
     this->RunTestOnDevice(
-        [](MeshWatcherFixture* f, std::shared_ptr<distributed::MeshDevice> d) {
+        [](MeshWatcherFixture* f, const std::shared_ptr<distributed::MeshDevice>& d) {
             run_errata_check(f, d, "ERRATA_AIHWE_6064_ADDRGEN_REG_RANGE", !on_ttsim());
         },
         this->devices_[0]);
