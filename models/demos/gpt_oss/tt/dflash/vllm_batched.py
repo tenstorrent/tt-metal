@@ -363,23 +363,12 @@ LOOKUP_KX = int(os.environ.get("DFLASH_LOOKUP_K", "0") or 0)
 LOOKUP_UP = int(os.environ.get("DFLASH_LOOKUP_UP", "0") or 0)
 assert LOOKUP_KX in (0, 2 * K + 1), f"DFLASH_LOOKUP_K: 0 or {2 * K + 1} (two {K + 1}-row slots)"
 KQ = LOOKUP_KX or K  # vLLM's draft length (the verify call's width - 1)
-# (DFLASH_B1_LOOK16, with DFLASH_LOOKUP_K=15) batch-1 lookup rounds verify all 15 lookup tokens in one 16-row verify
-# pass (dflash/runner.py lookup16_pass: host acceptance, the drafter context of all 16 rows) instead of the first 7
-B1_LOOK16 = "1" in (os.environ.get("DFLASH_B1_LOOK16", "0"), os.environ.get("DFLASH_B1_K15", "0"))
 # (img_b1k) DFLASH_B1_V4=1: batch-1 drafter rounds verify 4 rows ([last, d1 .. d3], the drafter still drafts 8) when
 # the row's drafter acceptance EMA (_dema, tokens per round) < DFLASH_B1_V4_T (default 2.5; 99: every drafter round);
 # lookup rounds keep 8 rows. A 4-row round that accepts all 3 drafts updates _dema with DFLASH_B1_V4_FULL (default 5).
 B1_V4 = os.environ.get("DFLASH_B1_V4", "0") == "1"
 B1_V4_T = float(os.environ.get("DFLASH_B1_V4_T", "2.5"))
 B1_V4_FULL = float(os.environ.get("DFLASH_B1_V4_FULL", "5"))
-# (img_b1k DFLASH_B1_K15 = DFLASH_B1_LOOK16) which lookup rounds go 16-row: DFLASH_B1_K15_BM (default 0) the shortest
-# backward match, DFLASH_B1_K15_PREV=1 only after a lookup round of the row that accepted every draft (8 or 16 rows),
-# DFLASH_B1_K15_OR=1: either condition (default both). The rest run the 8-row lookup round with the first 7 tokens.
-K15_BM = int(os.environ.get("DFLASH_B1_K15_BM", "0"))
-K15_PREV = os.environ.get("DFLASH_B1_K15_PREV", "0") == "1"
-K15_OR = os.environ.get("DFLASH_B1_K15_OR", "0") == "1"
-L16_ROUNDS = os.environ.get("DFLASH_L16_ROUNDS", "1") == "1"  # (diagnosis) 0: build the 16-row verify, never use it
-assert not B1_LOOK16 or LOOKUP_KX == 2 * K + 1, "DFLASH_B1_LOOK16 needs DFLASH_LOOKUP_K=15"
 # (diagnosis, host counters) lookup distance buckets: how far back the copied text sits (L - best in _lookup)
 DIST_EDGES = (256, 1024, 2048, 4096, 8192, 16384, 65536)
 DIST_NAMES = ("<256", "256-1K", "1-2K", "2-4K", "4-8K", "8-16K", "16-64K", ">64K")
@@ -1217,20 +1206,12 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._b1_draft_table(self._spare)
         self._b1.draft.set_draft_inputs(int(self._b1.draft.mask_token_id), 0)
         self._b1.verify.set_positions(0)
-        if getattr(self._b1, "verify16", None) is not None:  # (DFLASH_B1_LOOK16)
-            self._b1.verify16.set_positions(0)
         if SWR:  # (the sliding layers too: an eager or capture pass otherwise writes into the last request's ring)
             v = self._b1.verify
             host = ttnn.from_torch(torch.zeros(v.M, self._dflash_pt_width, dtype=torch.int32), dtype=ttnn.int32,
                                    mesh_mapper=ttnn.ReplicateTensorToMesh(v.mesh))  # fmt: skip
             ttnn.copy_host_to_device_tensor(host, v.swa_page_table)
-            v16 = getattr(self._b1, "verify16", None)
-            if v16 is not None:  # (DFLASH_B1_LOOK16)
-                host = ttnn.from_torch(torch.zeros(v16.M, self._dflash_pt_width, dtype=torch.int32), dtype=ttnn.int32,
-                                       mesh_mapper=ttnn.ReplicateTensorToMesh(v16.mesh))  # fmt: skip
-                ttnn.copy_host_to_device_tensor(host, v16.swa_page_table)
             self._b1_swp = None
-        self._v16_pt = self._v16_sw = None  # (DFLASH_B1_K15: _v16_tables rewrites them)
 
     def _b1tab_alloc(self):
         v, d = self._b1.verify, self._b1.draft
@@ -1276,36 +1257,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._b1_swp = p
         if TABSTAT:
             self._tabstat("tab_sw", t_)
-
-    def _k15_gate(self, u):
-        """(DFLASH_B1_K15) whether row u's lookup round (its candidate just found by _lookup) goes 16-row."""
-        if not K15_BM and not K15_PREV:
-            return True
-        bm_ok = K15_BM > 0 and getattr(self, "_lkd", None) is not None and u in self._lkd and self._lkd[u][1] >= K15_BM
-        prev_ok = K15_PREV and getattr(self, "_lfull", None) is not None and self._lfull.get(u, False)
-        if K15_OR:
-            return bm_ok or prev_ok
-        return (bm_ok or not K15_BM) and (prev_ok or not K15_PREV)
-
-    def _v16_tables(self, u):
-        """(DFLASH_B1_K15) the 16-row verify's page table (row u's, 16 rows) and sliding ring rows, host-written when they
-        differ from what it holds (the 8-row verify's B1TAB device copies do not reach it)."""
-        v16 = self._b1.verify16
-        row = self._pt[u]
-        if getattr(self, "_v16_pt", None) is None or not torch.equal(row, self._v16_pt):
-            host = ttnn.from_torch(row.reshape(1, -1).int().repeat(v16.M, 1), dtype=ttnn.int32,
-                                   mesh_mapper=ttnn.ReplicateTensorToMesh(v16.mesh))  # fmt: skip
-            ttnn.copy_host_to_device_tensor(host, v16.page_table)
-            self._v16_pt = row.clone()
-            self._lstat["l16_ptw"] = self._lstat.get("l16_ptw", 0) + 1
-        if SWR and getattr(self, "_swr", None) is not None:
-            p = self._phys[u]
-            if getattr(self, "_v16_sw", None) != p:
-                host = ttnn.from_torch(self._swr.rows[p].reshape(1, -1).repeat(v16.M, 1).int(), dtype=ttnn.int32,
-                                       mesh_mapper=ttnn.ReplicateTensorToMesh(v16.mesh))  # fmt: skip
-                ttnn.copy_host_to_device_tensor(host, v16.swa_page_table)
-                self._v16_sw = p
-                self._lstat["l16_sww"] = self._lstat.get("l16_sww", 0) + 1
 
     def _b1_page_table(self, row, u=None):
         if self._b1_pt is not None and torch.equal(row, self._b1_pt):
@@ -2185,31 +2136,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._b1_swa(self._phys[u])
         self._samp_b1(u)
         look = self._lookup_pre(u, int(anchor), int(pos)) if LOOKUP and r.lookup_trace is not None else None
-        if (
-            B1_LOOK16
-            and L16_ROUNDS
-            and look is not None
-            and getattr(r, "verify16", None) is not None
-            and len(look) >= LOOKUP_KX
-            and self._k15_gate(u)
-            and self._allocated_drafts(u, int(pos)) >= LOOKUP_KX
-        ):
-            # (DFLASH_B1_K15 / DFLASH_B1_LOOK16) all 15 lookup tokens in one 16-row round; no device-written next inputs
-            self._v16_tables(u)
-            self._b1_dev = None
-            self._b1_seq += 1
-            self._bstats["rounds"] += 1
-            self._t_coll = None
-            if getattr(self, "_l16", None) is None:
-                self._l16 = set()
-            self._l16.add(self._b1_seq)
-            self._lstat["l16"] = self._lstat.get("l16", 0) + 1
-            t_e16 = time.perf_counter()
-            host, event = r._enqueue_lookup16([int(anchor)] + look[:LOOKUP_KX], int(pos))
-            z_ = self._lstat.setdefault("l16_enq", [0.0, 0])  # (host ms of the 16-row round's enqueue)
-            z_[0] += (time.perf_counter() - t_e16) * 1e3
-            z_[1] += 1
-            return u, host, event, self._b1_seq, 1 + self._lsrc
         if LOOKUP_KX and look is not None:  # (the batch-1 runner's 8-row verify: the first 7 lookup tokens)
             look = look[:K]
         if look is not None:
@@ -2328,30 +2254,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._t_coll = time.perf_counter()
                     self._bstats["t_wait"] += self._t_coll - t_w
                 res = ttnn.to_torch(ttnn.get_device_tensors(host)[0]).reshape(-1).long().tolist()
-                l16 = getattr(self, "_l16", None)
-                if l16 and seq in l16:  # (DFLASH_B1_LOOK16) [16 block tokens, 16 target argmaxes], host acceptance
-                    l16.discard(seq)
-                    anchor, pos = pending["rows"][u]
-                    assert res[0] == anchor, f"batch-1 16-row lookup round anchor {res[0]} != {anchor} (row {u})"
-                    out[u] = RetainedProposal(anchor, pos, res[1:16], res[16:32])
-                    a = out[u].accepted() + 1
-                    self._dtaken(u, a)
-                    self._lstat["lr"] += 1
-                    self._lstat["la"] += a
-                    self._lstat["l16a"] = self._lstat.get("l16a", 0) + a
-                    if getattr(self, "_lfull", None) is None:
-                        self._lfull = {}
-                    self._lfull[u] = a >= 16  # (DFLASH_B1_K15_PREV)
-                    h16_ = self._lstat.setdefault("l16h", [0] * 17)  # (tokens per 16-row round, 1 .. 16)
-                    h16_[min(a, 16)] += 1
-                    e = self._lema[u]
-                    e[look - 1] += 0.25 * (a - e[look - 1])
-                    self._rq[u][0] += 1
-                    self._rq[u][1] += a
-                    self._rq[u][4], self._rq[u][9] = time.perf_counter(), 1
-                    if seq == self._b1_seq:
-                        self._b1_dev = None  # (no device-written next inputs)
-                    continue
                 v4s_ = getattr(self, "_v4seq", None)
                 v4_ = bool(v4s_) and seq in v4s_
                 if v4_:  # (DFLASH_B1_V4) [4 block tokens, 4 target argmaxes]
@@ -2410,12 +2312,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._dtaken(u, a)
                     self._lstat["lr"] += 1
                     self._lstat["la"] += a
-                    if B1_LOOK16:  # (DFLASH_B1_K15_PREV: this 8-row lookup round accepted every draft)
-                        if getattr(self, "_lfull", None) is None:
-                            self._lfull = {}
-                        self._lfull[u] = a >= K + 1
-                        h8_ = self._lstat.setdefault("l8h", [0] * (K + 2))  # (tokens per 8-row lookup round)
-                        h8_[min(a, K + 1)] += 1
                     e = self._lema[u]
                     e[look - 1] += 0.25 * (a - e[look - 1])
                     self._rq[u][0] += 1
@@ -2931,8 +2827,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     )
                     self._plen[int(s)] = int(n)
                     self._dema[int(s)], self._lema[int(s)], self._lskip[int(s)] = 3.0, [4.0, 4.0], 0
-                    if getattr(self, "_lfull", None) is not None:
-                        self._lfull.pop(int(s), None)
                     self._rq[int(s)] = [0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
                     self._post[int(s)] = False
                     if DEFIDX:  # (indexed right after this prompt's prefill is dispatched, while the device runs it)
