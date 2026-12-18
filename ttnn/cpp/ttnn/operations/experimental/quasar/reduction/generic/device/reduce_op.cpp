@@ -76,8 +76,8 @@ Tensor reduce(
         return reduce_min(input_tensor, reduce_dim, scaler, output_mem_config, compute_kernel_config, sub_core_grids);
     }
 
-    // prim::qsr::reduce rejects negate on every path (the fused-negate compute kernel needs the negative_tile
-    // LLK, which is unported on Quasar), so compute -reduce(MAX, -x) with the regular reduce kernel instead.
+    // prim::qsr::reduce rejects fused negation on every path, so compute -reduce(MAX, -x) with separate negations
+    // around the regular reduce instead.
     if (negate) {
         // A ROW_MAJOR input is tilized before ttnn::neg, which would otherwise pad it with 0. MAX of -x needs its
         // padding at -inf, so x is padded with +inf.
