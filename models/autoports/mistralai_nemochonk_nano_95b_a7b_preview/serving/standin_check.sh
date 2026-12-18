@@ -16,7 +16,7 @@ for i in $(seq 1 360); do
 done
 source /home/ttuser/bringup-nemochonk-claude/tt-metal/python_env/bin/activate
 curl -s http://127.0.0.1:$PORT/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"IFM/K2-Horizon-7B","messages":[{"role":"user","content":"What is 2+3? Answer briefly."}],"max_tokens":400,"temperature":0}' | tee $OUT/chat.json | head -c 1500; echo
-python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model IFM/K2-Horizon-7B --json-out $OUT/point128.json point128 2>&1 | tee $OUT/point128.log
-bash $M/tools/api_tests.sh $PORT IFM/K2-Horizon-7B $OUT/api 2>&1 | tee $OUT/api.log
+  -d '{"model":"meta-llama/Llama-3.1-8B-Instruct","messages":[{"role":"user","content":"What is 2+3? Answer briefly."}],"max_tokens":400,"temperature":0}' | tee $OUT/chat.json | head -c 1500; echo
+python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model meta-llama/Llama-3.1-8B-Instruct --json-out $OUT/point128.json point128 2>&1 | tee $OUT/point128.log
+bash $M/tools/api_tests.sh $PORT meta-llama/Llama-3.1-8B-Instruct $OUT/api 2>&1 | tee $OUT/api.log
 echo CHECK_DONE
