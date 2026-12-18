@@ -344,7 +344,7 @@ def main():
         default=[Prompt.shared_ahead],
         help="Prefetch packed shared W2 (1), expansion (2), or both (3), with 0 as the comparison",
     )
-    p.add_argument("--early-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.early_shared)])
+    p.add_argument("--early-shared", type=int, nargs="+", choices=(0, 1, 2), default=[int(Prompt.early_shared)])
     p.add_argument("--packed-shared", type=int, nargs="+", choices=(0, 1), default=[Prompt.packed_shared])
     p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1, 2), default=[int(Prompt.split_shared)])
     p.add_argument("--pipeline-input", type=int, nargs="+", choices=(0, 1), default=[Prompt.pipeline_input])

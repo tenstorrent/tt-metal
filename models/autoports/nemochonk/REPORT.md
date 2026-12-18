@@ -1,4 +1,4 @@
-Current item: Test a 983040-token BF16 pool against longer SWE conversations | Started 2026-12-18T21:56:27Z | Next: Isolate split weight accuracy and verify the 1M keys | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Parallelize both MoE input reads over 24 cores each | Started 2026-12-18T22:03:26Z | Next: Check cold prefill, W1 precision and long key replay | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1266,3 +1266,36 @@ Pool extension estimated 0.09 h and 0.075 h device. 1797630712 after B16 trace c
 1797630978 at 20b303fd8a on the one-user BF16 million service, shadow V and 24 rounded shared W1, failed agent KL p95 .0104214, mean .0024301, top-1 99.61%. In the 512 agent rows 2 top choices differed vs standard B16 capacity 1797627990, and all predictions had changed logits starting at 33811. The remaining 1408 logits rows on the two short tests and long_32768 were exactly equal. CPU recomputation of the four gates and comparison 0.012 h. Selection on long prompts changes to a six-shard reduction layout above 32768 under the million-token profile, so check both profiles.
 
 87cf1e18de0 trial 38-worker T128 GDP W1 implementation 0.12 h including hooks vs estimate 0.30 h. CPU simulations include actual W1 source and 38 readers in all six schedule and precision variants. 624640 bytes per worker at depth 12. Await on-device timing with --short-w1-depths 0 4 8 12.
+
+22:03 UTC. 1797631059 at 20b303fd8a, B16 standard capacity and split experts with BF16 shared W1. All 1920 teacher rows checked. Shadow V passes all four tests, so advance this before considering the rest. Report calculation 0.006 h, board 0.026 h.
+
+### 1797631059-20b303fd8a
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 0 | 482 | 0.0016642 | 0.0038365 | 98.96% | pass |
+| short | 0–127 | 128 | 0.0026166 | 0.0033630 | 98.44% |  |
+| short | 128–255 | 105 | 0.0025753 | 0.0099184 | 99.05% |  |
+| short | 256–383 | 121 | 0.0009388 | 0.0034765 | 99.17% |  |
+| short | 384–511 | 128 | 0.0006501 | 0.0016888 | 99.22% |  |
+| short | all from 128 | 354 | 0.0014090 | 0.0047416 | 99.15% | pass |
+| short | 128–255 | 105 | 0.0029556 | 0.0184196 | 100.00% |  |
+| short | 256–383 | 121 | 0.0010928 | 0.0038084 | 97.52% |  |
+| short | 384–511 | 128 | 0.0004393 | 0.0017897 | 100.00% |  |
+| long_32768 | all from 32768 | 482 | 0.0019413 | 0.0050703 | 98.34% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0043971 | 0.0106544 | 98.44% |  |
+| long_32768 | 32896–33023 | 98 | 0.0017950 | 0.0098157 | 96.94% |  |
+| long_32768 | 33024–33151 | 128 | 0.0006794 | 0.0023577 | 97.66% |  |
+| long_32768 | 33152–33279 | 128 | 0.0008596 | 0.0033161 | 100.00% |  |
+| agent_33811 | all from 33811 | 512 | 0.0024422 | 0.0088837 | 99.02% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0023194 | 0.0097710 | 97.25% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0028956 | 0.0085167 | 100.00% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0032469 | 0.0086668 | 100.00% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0014921 | 0.0057918 | 98.44% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0010716 | 0.0057013 | 100.00% |  |
+
+Estimate 0.20 agent h and 0.05 h board. T4096 MoE 1797628401 starts shared W1 after 1415 µs, the last gate projection releases after 1750 µs. Each of 16 workers reads 256 rows of a residual. In 1797617767 assisting only on the shortcut advanced W2 but regressed the last sum. Use 24 workers per input to reduce both times, preserving precise RMS and all panel order. Max 85 rows per worker saved ×5.4 µs ≈459 µs/layer, 12.85 ms at T4096. Aim 150–300 µs/layer after contention. Keep the larger B16 workload and existing TP paths unchanged.
+
+22:04 UTC. Shared and shortcut readout schedule --early-shared 2 implemented in 0.029 h for T4096, off by default. Eight shared workers per input join 16 readout workers, each participating in credits for 16 panels of 256 rows. Host checked each of 8192 row assignments and 32 panel counts. Same normalization kernel and scalar arguments as the two principal groups, 229+7 host tests passed. Device replay compares with local plans, probes both L5 and L27 and retains full exact comparison.
+
+1797631154 at 85c2e168a8 diagnostic packed and interleaved HTTP with rejected precision. TTFTs at B1 128/4096/32768 means 67.043/492.517/4226.385 ms. B16 287.220/5825.812/42945.071 ms and 49.768/27.721/29.200 tokens/s/user. No preemptions, no repeated prompt chunks, 0 host steps of 4431 (including B1 2048 and 8192). No host first tokens. 0.065 h board. T32768 runs 2032 decode steps for 16×127 continuations. User speed benefits but barely overlaps completions. Preempting those steps every 16 verges on sequential service here.

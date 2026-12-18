@@ -74,7 +74,10 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(5, 3);
         auto x = TensorAccessor(a, get_arg_val<uint32_t>(3 + pass), 6144);
-#if defined(NEMO_TWIN_MAIN) || defined(NEMO_TWIN_SPARE) || (defined(NEMO_EARLY_SHARED) && defined(NEMO_SHORTCUT_ONLY))
+#if NEMO_EARLY_SHARED == 2
+        static_assert(helpers == 16 && rows == 4096);
+        constexpr uint32_t input_workers = 24;
+#elif defined(NEMO_TWIN_MAIN) || defined(NEMO_TWIN_SPARE) || (defined(NEMO_EARLY_SHARED) && defined(NEMO_SHORTCUT_ONLY))
         constexpr uint32_t input_workers = 2 * helpers;
 #else
         constexpr uint32_t input_workers = helpers;
@@ -166,7 +169,10 @@ void kernel_main() {
     for (uint32_t base = 0; base < rows; base += shared_panel) {
         const uint32_t p = base / shared_panel;
 #ifdef NEMO_EARLY_SHARED
-        const uint32_t ready = 0x10101010u & (~0u << (8 * (3 - p % 4)));
+        // The paired input path also receives eight completions per
+        // panel from the workers that will later consume the tiles.
+        constexpr auto sources = NEMO_EARLY_SHARED == 2 ? 24 : 16;
+        const uint32_t ready = (sources * 0x01010101u) & (~0u << (8 * (3 - p % 4)));
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4 + p / 4)), ready);
 #endif
         if (base >= 512) {

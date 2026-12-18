@@ -38,7 +38,11 @@ void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
     // Earlier bytes must be complete and later counts cannot
     // carry into this byte. All earlier groups were consumed.
 #if defined(NEMO_SIDE_SHORTCUT) || defined(NEMO_TWIN_INPUTS)
+#if NEMO_TWIN_INPUTS == 2
+    const uint32_t producers = (sem == 8 && role == 24) ? 24 : 16;
+#else
     const uint32_t producers = (sem == 8 && role == 24) ? 32 : 16;
+#endif
 #else
     constexpr uint32_t producers = 16;
 #endif
@@ -97,7 +101,12 @@ void distribute(uint32_t index) {
             await_readers(panel - 512 / input_panel);
         }
 #if defined(NEMO_SIDE_SHORTCUT) || defined(NEMO_TWIN_INPUTS)
+#if NEMO_TWIN_INPUTS == 2
+        static_assert(batch == 4096);
+        await_panel(start, 8, 24);
+#else
         await_panel(start, 8, batch - start < 32 ? batch - start : 32);
+#endif
 #else
         await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
 #endif

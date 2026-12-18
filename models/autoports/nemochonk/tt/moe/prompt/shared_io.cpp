@@ -35,7 +35,11 @@ static void shortcut() {
         cb_push_back(3, 9);
     };
     const uint32_t first = get_arg_val<uint32_t>(0);
-#ifdef NEMO_EARLY_SHARED
+#if NEMO_EARLY_SHARED == 2
+    static_assert(shared_workers == 16 && batch == 4096);
+    constexpr auto stride = 24;
+    const auto begin = first < 8 ? 16 : 8;
+#elif defined(NEMO_EARLY_SHARED)
     constexpr auto stride = 2 * shared_workers;
     constexpr auto begin = shared_workers;
 #else
@@ -59,6 +63,13 @@ static void shortcut() {
         cb_pop_front(10, 3);
         if (row % panel_rows + stride >= panel_rows || row + stride >= batch) {
             const auto panel = row / panel_rows;
+#if NEMO_EARLY_SHARED == 2
+            if (first >= 8) {
+                // The spare workers stage normalized shared W1 panels.
+                signal(shared + shared_workers, 16, 4 + panel / 4, 1u << (8 * (3 - panel % 4)));
+                continue;
+            }
+#endif
             signal(base + 3, 16, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
         }
     }

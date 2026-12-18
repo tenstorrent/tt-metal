@@ -210,6 +210,9 @@ class Prompt:
             self.packed_shared = pieces
         if self.w1_pieces is None:
             self.w1_pieces = 4 if pieces else 0
+        if self.early_shared == 2:
+            # A 24-row stride leaves exactly 16 rows in the final round.
+            assert rows == 4096 and self.h == 16
         if self.early_shared:
             assert rows in (2048, 4096) and self.stage_shared and self.packed_shared and not self.side
             assert self.paired_shared == 2 and not self.split_shared and self.pipeline_input
@@ -300,19 +303,24 @@ class Prompt:
             wr[c.x][c.y] = [i, *[0] * 35, *self.io_args(i, 0)]
             if side:
                 router = self.layer.router
+                # Eight of these 16 workers consume the post-mixer readout
+                # instead of the shortcut before joining the shared MLP.
+                post = self.early_shared == 2 and i >= 8
                 wr[c.x][c.y] = [
                     i,
                     *[0] * 35,
                     *self.io_args(i, 0),
-                    self.old.buffer_address(),
-                    router.gamma.buffer_address(),
-                    self.mem["shortcut"].buffer_address(),
+                    (self.res if post else self.old).buffer_address(),
+                    (self.layer.wide.gamma if post else router.gamma).buffer_address(),
+                    self.mem["x" if post else "shortcut"].buffer_address(),
                     *coords(self.mesh, self.tilers),
                 ]
                 cm[c.x][c.y] = [
                     1,
-                    *router.scalars,
-                    ceil((self.rows - i) / (len(workers) * (2 if self.early_shared else 1))),
+                    *(self.layer.wide.scalars[:3] if post else router.scalars),
+                    self.rows // 24
+                    if self.early_shared == 2
+                    else ceil((self.rows - i) / (len(workers) * (2 if self.early_shared else 1))),
                 ]
             else:
                 cm[c.x][c.y] = [1]
@@ -598,9 +606,9 @@ class Prompt:
         if self.early_shared:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "wide_io.cpp", "wide.cpp"}:
-                    k.defines = [*k.defines, ("NEMO_EARLY_SHARED", "1")]
+                    k.defines = [*k.defines, ("NEMO_EARLY_SHARED", str(int(self.early_shared)))]
                 if role(k) == "exchange.cpp":
-                    k.defines = [*k.defines, ("NEMO_TWIN_INPUTS", "1")]
+                    k.defines = [*k.defines, ("NEMO_TWIN_INPUTS", str(int(self.early_shared)))]
         if self.paired_shared == 3:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "exchange.cpp"}:
