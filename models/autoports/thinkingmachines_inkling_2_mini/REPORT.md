@@ -1,4 +1,4 @@
-Current item: trace high-KL positions through attention residuals and expert selection | started 2026-12-18 18:10:18 UTC | next: check live hybrid adapter and exact cold-reuse behavior | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
+Current item: compare the highest precision full path at 32K | started 2026-12-18 18:13:07 UTC | next: diagnose early expert divergence and verify scaled cache precision | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -783,3 +783,19 @@ QOGXA
 | 16 | 32,768 | 14793 / 1157 / 13636 | 17477 / 10040 / 7437 | 4677 / 88 / 4590 | 23723 / 13741 / 9982 | 962 / 450 / 512 |
 
 The first 128 logits include a high-confidence fp32 prediction at position 79 (top-two margin 6.388 nats, entropy 0.015). Across the first 15 precision variants, its KL ranged from near zero to 6.46. Other recurrent large differences include positions 64, 67, 70, 76, 80 and 94. Trace intermediate activations and selected expert sets across visits at the same positions, before modifying precision again. Estimate 0.10 h.
+
+### Long-context precision decision
+
+53bd63a9bd9 (0.026 h device) ran the O candidate on a real shuffled 32K history. Added group setup, row vector changes, tiled pairs and ordered fast expert and front pipelines. Measured seconds 0.12759 / 2.57678 / 25.02629 with FPU utilization 1.54 / 2.60 / 2.46% at 128 / 4096 / 32768. Compared with 507ef48ec7a the gains were 43.19 ms / 0.766 s / 6.073 s respectively. All three suffix replay methods gave identical final logits.
+
+O on 436 scored long tokens had 0.02771 mean KL, 0.11373 p95, 94.50% top-1. The long top-1 loss of 2.97 percentage points versus its short check, with more than triple the p95, rejects O as a default. Position buckets below. Estimate 0.03 h device to retest QOGXA at 32K with the same schedules.
+
+| Positions | Count | KL mean | KL p95 | Top-1 % |
+|---|---:|---:|---:|---:|
+|32767|1|.06215|.06215|100|
+|32768–32895|128|.07661|.35191|87.50|
+|32896–33023|128|.00608|.03108|96.88|
+|33024–33151|127|.00860|.04734|97.64|
+|33152–33279|52|.00661|.03045|98.08|
+
+90c335cb69f is also measuring O on immutable forks for direct speed attribution only. The corrected production configuration must be measured again.
