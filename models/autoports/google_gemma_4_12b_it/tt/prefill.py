@@ -41,8 +41,9 @@ ALIGN = 128  # segment start alignment: SDPA q/k chunk, full-group block
 MM_IN0_BLOCK_W = 8  # tiles of K per block: fixed for every M, so a row's sum order (fp32) does not depend on M
 
 
-# 2D grid (gx, gy) per weight shape (K, N), from scripts/probe/prefill_mm_fixed.py; others: searched below
-MM_GRID = {}
+# 2D grid (gx, gy) per weight shape (K, N): best summed time at M = 1024, 2048, 4096 (prefill_mm_fixed.py GRIDS);
+# others use the full grid
+MM_GRID = {(4096, 3840): (10, 10), (15360, 3840): (10, 10), (8192, 3840): (10, 10)}
 
 
 def _mm_blocks(pm, pn, bw):
@@ -88,17 +89,7 @@ def mm_program(M, K, N, gx_max, gy_max, grid=None):
             fused_activation=None,
             mcast_in0=True,
         )
-    grid = grid or MM_GRID.get((K, N))
-    if grid is None:
-        best = None
-        for gx in range(gx_max, max(1, gx_max - 4), -1):
-            for gy in range(gy_max, max(1, gy_max - 3), -1):
-                pm, pn = -(-Mt // gy), -(-Nt // gx)
-                obh, obw, sh, sw = _mm_blocks(pm, pn, bw)
-                score = (pm * pn / ((sh * sw) ** 0.25), gx * pn - Nt + gy * pm - Mt)
-                if best is None or score < best[0]:
-                    best = (score, gx, gy)
-        grid = best[1:]
+    grid = grid or MM_GRID.get((K, N)) or (gx_max, gy_max)
     gx, gy = grid
     pm, pn = -(-Mt // gy), -(-Nt // gx)
     obh, obw, sh, sw = _mm_blocks(pm, pn, bw)
@@ -273,11 +264,15 @@ class Gemma4Prefill:
             self.timer(name)
 
     def _sdpa_prog(self, full, rows):
-        """SDPA program: K chunk fixed per layer kind (a row's result does not depend on the pass); Q chunk drops to
-        128 when the query rows are not a whole number of Q chunks (short prompts are not padded to 256)."""
-        qc, kc = self.sdpa_chunks[full]
+        """SDPA program: K chunk fixed per layer kind, so a row's result does not depend on the pass (outputs are
+        bit-identical across Q chunk sizes: prefill_sdpa_sweep.py). Q chunk by the rows of the call, so that
+        heads x Q chunks fill the grid: 512 rows at 4K-32K run 1.6-1.8x faster at Q 64 than at 128 (sliding 256)."""
+        qmax, kc = self.sdpa_chunks[full]
+        qc = qmax
+        while qc > 64 and (rows % qc or (rows // qc) * self.cfg.n_heads < self.grid.x * self.grid.y):
+            qc //= 2
         if rows % qc:
-            qc = ALIGN
+            qc = 32
         key = (full, qc)
         if key not in self._sdpa_progs:
             self._sdpa_progs[key] = ttnn.SDPAProgramConfig(
