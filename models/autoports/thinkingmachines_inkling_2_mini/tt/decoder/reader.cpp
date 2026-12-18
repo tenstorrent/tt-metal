@@ -57,6 +57,11 @@ void kernel_main() {
         TensorAccessor(a, get_arg_val<uint32_t>(args + 9)),
         TensorAccessor(g, get_arg_val<uint32_t>(args + 10)),
         TensorAccessor(a, get_arg_val<uint32_t>(args + 11)),
+#ifdef INK_MOE_OUTER
+        TensorAccessor(a, get_arg_val<uint32_t>(args + 12)),
+        TensorAccessor(g, get_arg_val<uint32_t>(args + 13)));
+#else
         TensorAccessor(a, get_arg_val<uint32_t>(args + 12)));
+#endif
     fabric_reader(link, 1);
 }

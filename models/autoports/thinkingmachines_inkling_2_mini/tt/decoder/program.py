@@ -135,9 +135,16 @@ def descriptor(
         w["mlp_taps"],
     ]
     assert len(wr) == 27
+    scaled = "factors" in w
+    if scaled:
+        r.append(w["factors"])
+    elif any(flag in variant for flag in ("INK_MOE_LOW_X", "INK_MOE_LOW_A", "INK_MOE_OUTER")):
+        raise ValueError("Two-term MoE variants require separately scaled expert weights")
     read_args = [t.buffer_address() for t in r]
     dual = "INK_MOE_DUAL" in variant
     compute_flags = [(name, "1") for name in variant]
+    if scaled and "INK_MOE_OUTER" not in variant:
+        compute_flags.append(("INK_MOE_OUTER", "1"))
     if dual:
         compute_flags.append(("INK_MOE_WRITER_ROWS", "3"))
     flags = compute_flags.copy()
