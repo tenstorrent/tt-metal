@@ -1,4 +1,4 @@
-Current item: measure loading already packed expert tiles from owned memory | started 2026-12-18 17:23:16 UTC | next: verify wide activation correction and alignment | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: verify wide activation correction and alignment | started 2026-12-18 17:27:08 UTC | next: measure joint precision and stage gaps at 32K | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -398,3 +398,19 @@ Estimate 0.10 h. TTI showed sustained periods with three active users at ~19 tok
 ### Checkpoint traffic during validation
 
 Estimate 0.06 h. The cached two-step uploader takes 1.7–2.7 seconds per physical layer in recent validation runs. Each layer uploads ~2 GiB, nominal 65 ms at 32 GB/s aggregate or 250 ms at 8 GB/s. Avoid CPU untilize and retilize by sending cached 2048-byte pages in row layout after cloning to owned memory. Expect to save ~1 s per physical layer. Compare layer outputs exactly on both weight formats and both expert quantizations. This probe is isolated from serving and uses the usual watchdog.
+
+### Async server with parallel filtering and pinned plugin sentinel handling
+
+**a767dbbaff3**, same 22-case suite at 024254b3abed6b4e428c56d08ef9e5f17a483182. **22/22 passed**, no failures, 602.68 s. Report 1797613893864080525. Host sampled 6,058/8,957 steps (67.63%), including the penalty workloads. The device sampled 2,891 full and 8 filtered steps. Uncached prefill 3,464 tokens. Wall time including startup, tests and speed ~0.22 h.
+
+| Users | Input per user | Output per user | Mean TTFT s | Decode per user | Total decode | Total including prefill | Host steps |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 128 | 0.4071 | 83.00 | 83.00 | 65.34 | 0/381 |
+| 16 | 128 | 128 | 5.4926 | 16.07 | 257.10 | 152.52 | 0/127 |
+| 1 | 4096 | 128 | 12.8132 | 78.58 | 78.58 | 8.87 | 0/127 |
+
+At 128/128 one user, 40.02% of the 207.41 tokens/s ceiling, 17.27× the 23.57 ms TTFT ceiling. Below FUNCTIONAL on TTFT (235.71 ms limit). A 12.05 ms served step spends 41.50% of its time at the 5.00 ms DRAM floor. The 54.78 ms TTFT planning floor represents 13.46% of measured time. Async and direct kernels together lifted throughput 2.35× over 31fee0bef95. The 16-row prompt path leaves the largest gap.
+
+### Wide activation correction
+
+Estimate 0.08 h. The narrow 59f72534bd1 probe passed all ten checks in 0.006 h of device time, at visits 0, 5, 18, 23, 47 respectively 204,199,247,247,203 μs single row and 938,932,1222,1156,919 μs for 16. Extend scaled weights and activation residuals to wide prompts for the same precision at both sides of a chunk boundary. An extra 4,608 bytes/token per visit written and reread costs at least 0.11 ms at 128 tokens and 1.77 ms at 2,048. The extra projection work may cost more. Polynomial attention saved 0.59–0.83 ms/visit at 2048 in the isolated probe. Test both together for exact equality to serial inference on irregular chunks.

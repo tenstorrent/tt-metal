@@ -143,7 +143,12 @@ if __name__ == "__main__":
     p.add_argument("--trace", action="store_true")
     p.add_argument("--parts", action="store_true")
     p.add_argument("--scaled", action="store_true")
-    p.add_argument("--variant", nargs="+", choices=("INK_STRIPE_VECTOR", "INK_STRIPE_RATIONAL"), default=())
+    p.add_argument(
+        "--variant",
+        nargs="+",
+        choices=("INK_STRIPE_VECTOR", "INK_STRIPE_RATIONAL", "INK_MOE_LOW_X", "INK_MOE_LOW_A", "INKLING_POLY_EXP"),
+        default=(),
+    )
     args = p.parse_args()
     if args.scaled and not args.exact:
         p.error("--scaled needs --exact")

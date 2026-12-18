@@ -40,7 +40,14 @@ void kernel_main() {
             result.wait_front(3);
             if (p.mlp) {
                 for (unsigned j = 0; j < 16; ++j) {
+#ifdef INK_MOE_LOW_X
+                    auto bottom = TensorAccessor(b, get_arg_val<uint32_t>(41));
+                    auto address = result.get_read_ptr() + j * 384;
+                    noc_async_write(address, dst.get_noc_addr(row + j, p.local * 192), 192);
+                    noc_async_write(address + 192, bottom.get_noc_addr(row + j, p.local * 192), 192);
+#else
                     noc_async_write(result.get_read_ptr() + j * 192, dst.get_noc_addr(row + j, p.local * 192), 192);
+#endif
                 }
             } else {
                 // Each sender supplies three half-tiles. Rotate peers to avoid synchronized incast.

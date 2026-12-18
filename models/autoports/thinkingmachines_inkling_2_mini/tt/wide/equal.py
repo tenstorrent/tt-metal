@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replay an unaligned sequence of variable-length chunks against a separate narrow page table."""
 
+import argparse
 import logging
 import os
 from pathlib import Path
@@ -19,15 +20,15 @@ from ..roofline import VISITS
 from .graph import Prompt
 
 
-def check(mesh):
+def check(mesh, variant):
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
     ids = torch.load(root / "ids.pt", map_location="cpu", weights_only=True)
-    net = Backbone(mesh, Checkpoint(CHECKPOINT))
+    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in variant)
     pages = (len(ids) + 127) // 128
     cache = [cache_pages(mesh, 2 * pages) for _ in VISITS]
     tables = torch.randperm(2 * pages, generator=torch.Generator().manual_seed(719)).int().view(2, pages)
-    small = Plan(net, cache, 16, 65536, chunk=True, variant=VARIANT)
-    wide = Prompt(net, cache, 128, 65536, dynamic=True)
+    small = Plan(net, cache, 16, 65536, chunk=True, variant=variant)
+    wide = Prompt(net, cache, 128, 65536, dynamic=True, variant=variant)
 
     def get(t):
         return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
@@ -119,6 +120,11 @@ def check(mesh):
 
 
 if __name__ == "__main__":
+    from ..decoder.variants import VARIANTS
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--variant", nargs="+", choices=VARIANTS, default=VARIANT)
+    opts = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
@@ -126,7 +132,7 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=384 << 20
     )
     try:
-        check(mesh)
+        check(mesh, opts.variant)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

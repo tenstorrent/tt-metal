@@ -51,7 +51,7 @@ static __attribute__((noinline)) void finish_rows(
         auto inv = rms_inv(combine(rows + 64 * z, stride));
         for (unsigned r = 0; r < count; ++r) {
             auto src = reinterpret_cast<const float*>(input + 3840 * r);
-            auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stride * 192));
+            auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stripe_bytes(low, stride)));
             auto scale = lane(inv, r);
             for (unsigned j = 0; j < width; j += lanes) {
                 auto y = mul(read(src + (7 + z) * width + j), scale);

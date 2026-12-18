@@ -14,7 +14,11 @@ void kernel_main() {
     }
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         for (unsigned half = 0; half < 2; ++half) {
+#ifdef INK_MOE_LOW_X
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, p.mlp);
+#else
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp);
+#endif
         }
         if (p.mlp) {
             continue;

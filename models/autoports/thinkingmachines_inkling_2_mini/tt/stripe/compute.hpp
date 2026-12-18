@@ -49,6 +49,14 @@ inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
     }
 #endif
 }
+inline unsigned stripe_bytes(bool low, unsigned stride) {
+#ifdef INK_MOE_LOW_X
+    if (low) {
+        return 384;
+    }
+#endif
+    return stride * 192;
+}
 #include "rows.hpp"
 static __attribute__((noinline)) void mix(
     uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
@@ -276,7 +284,7 @@ inline void compute(
             normalize(
                 input + r * 3840,
                 rows + r * 64,
-                (result.get_write_ptr() << 4) + r * (tile ? 32 : 192),
+                (result.get_write_ptr() << 4) + r * (tile ? 32 : stripe_bytes(low_x, 1)),
                 false,
                 blocks == 1,
                 count,

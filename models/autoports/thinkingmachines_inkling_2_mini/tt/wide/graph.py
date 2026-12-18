@@ -30,6 +30,7 @@ class Workspace:
         self.gated = self.allocate(768, ttnn.bfloat16, tile=True)
         self.partial = self.allocate(2304, tile=True)
         self.router = self.allocate(2304, ttnn.bfloat16)
+        self.low_x = self.allocate(2304, ttnn.bfloat16) if "INK_MOE_LOW_X" in variant else None
         self.residual = self.allocate()
 
     def allocate(self, width=2304, dtype=ttnn.float32, *, tile=False):
@@ -99,6 +100,7 @@ class Workspace:
             wide=True,
             grouped=grouped,
             fixed=exact,
+            poly_exp="INKLING_POLY_EXP" in self.variant,
         )
         timed("project", project, mesh, self.gated, w["o"], self.partial)
         timed(
@@ -126,6 +128,7 @@ class Workspace:
             prior,
             self.router,
             mlp=True,
+            low_x=self.low_x,
             variant=self.variant,
         )
         timed(
@@ -135,6 +138,8 @@ class Workspace:
             [w[k] for k in ("router", "bias", "w13", "w2", "factors") if k in w],
             self.partial,
             self.rows if dynamic else valid,
+            low_x=self.low_x,
+            low_a="INK_MOE_LOW_A" in self.variant,
             exact=exact,
         )
         timed(

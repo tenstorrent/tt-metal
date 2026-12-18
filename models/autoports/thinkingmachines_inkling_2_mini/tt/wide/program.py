@@ -9,7 +9,7 @@ from ..roofline import VISITS
 from ..stripe.program import buffers
 
 
-def front(mesh, visit, w, states, prior, out, *, mlp, variant=()):
+def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
     index = VISITS[visit]
     controlled = 18 <= visit < 42
     groups = 3 if not mlp and (controlled or index % 6 == 5) else 1
@@ -20,6 +20,9 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=()):
     assert out.shape[1] == (2304 if mlp else 2240)
     qkv = w["qkv"]
     ctrl = w["controllers"]
+    if mlp and ("INK_MOE_LOW_X" in variant) != (low_x is not None):
+        raise ValueError("Missing or unexpected low X plane")
+    low = [low_x] if low_x is not None else []
     params = w["message" if controlled else "post" if mlp else "front"]
     participants = min(4, rows // 32 * groups)
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(participants * 24)]
@@ -44,6 +47,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=()):
                     *args,
                     *[t.buffer_address() for t in inputs],
                     *[x | (y << 8) for x, y in members],
+                    *[t.buffer_address() for t in low],
                 ],
             )
         )
@@ -64,5 +68,5 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=()):
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(8)],
     )
-    ttnn.generic_op([qkv, ctrl, *inputs], desc)
+    ttnn.generic_op([qkv, ctrl, *inputs, *low], desc)
     return out
