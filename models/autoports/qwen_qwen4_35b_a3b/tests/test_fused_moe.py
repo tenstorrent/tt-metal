@@ -73,6 +73,17 @@ def torch_moe(L, li, x, ids=None):
 
 def build_program(md, t, B, forced, R, KB, NBLK):
     phys = md.worker_core_from_logical_core
+    pall = [phys(core(i)) for i in range(110)]
+    print(
+        "phys x of logical columns:",
+        [pall[i].x for i in range(11)],
+        "phys y of rows:",
+        [pall[11 * i].y for i in range(10)],
+    )
+
+    def ncores_in(p0, p1):  # worker cores inside a physical rectangle (non-worker columns may lie between)
+        return sum(p0.x <= p.x <= p1.x and p0.y <= p.y <= p1.y for p in pall)
+
     cores_all = all_cores()
     # ---- roles
     dram = md.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)
@@ -97,17 +108,16 @@ def build_program(md, t, B, forced, R, KB, NBLK):
     for xa in (0, 6):
         xb = xa + (1 if R > 1 else 0)
         p0, p1 = phys(ttnn.CoreCoord(xa, 0)), phys(ttnn.CoreCoord(xb, 9))
-        rects += [p0.x, p0.y, p1.x, p1.y, (xb - xa + 1) * 10]
-        assert p1.x - p0.x == xb - xa, "expert columns are not physically adjacent"
+        rects += [p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
 
-    def xrects(x, y):
+    def xrects(x, y):  # grid minus (x, y): rows above, rows below, left of it, right of it
         out = []
         for xa, ya, xb, yb in [(0, 0, 10, y - 1), (0, y + 1, 10, 9), (0, y, x - 1, y), (x + 1, y, 10, y)]:
             if xb < xa or yb < ya:
                 out += [0, 0, 0, 0, 0]
                 continue
             p0, p1 = phys(ttnn.CoreCoord(xa, ya)), phys(ttnn.CoreCoord(xb, yb))
-            out += [p0.x, p0.y, p1.x, p1.y, (xb - xa + 1) * (yb - ya + 1)]
+            out += [p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
         return out
 
     # ---- CBs: shared ones on all cores first, then role-specific subsets
