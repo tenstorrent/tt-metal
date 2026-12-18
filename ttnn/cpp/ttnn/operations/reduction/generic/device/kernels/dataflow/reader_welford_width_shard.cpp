@@ -10,9 +10,11 @@
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/welford_width_partition.hpp"
 
 void kernel_main() {
-    const auto tiles = get_arg(args::max_tiles) - (get_arg(args::shard) < get_arg(args::short_shards));
+    constexpr ttnn::prim::WelfordWidthPartition partition{get_arg(args::max_tiles), get_arg(args::short_shards)};
+    const auto tiles = partition.tile_range(get_arg(args::shard)).count;
     constexpr uint32_t read_block_tiles = 8;
     const auto src = TensorAccessor(tensor::src);
     const Noc noc;

@@ -18,16 +18,15 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/compute/reduce_compute_common.hpp"
+#include "ttnn/cpp/ttnn/operations/reduction/generic/device/kernels/welford_width_partition.hpp"
 
 // Each of the two FP32 accumulation chains sees at most 128 samples before
 // folding. This bounds rounding both when summing shifts from an outlying
 // anchor and when adding small squared residuals after a large one.
 constexpr uint32_t width_block_tiles = 8;
 constexpr uint32_t input_dst = 0;
-constexpr uint32_t max_tiles = get_arg(args::max_tiles);
+constexpr ttnn::prim::WelfordWidthPartition partition{get_arg(args::max_tiles), get_arg(args::short_shards)};
 constexpr uint32_t last_tile_rows = get_arg(args::last_tile_rows);
-
-constexpr uint32_t tiles_in_shard(uint32_t shard) { return max_tiles - (shard < get_arg(args::short_shards)); }
 
 template <TwoPassAccumulation phase, uint32_t rows>
 inline void accumulate_width_tile() {
@@ -55,7 +54,7 @@ inline void accumulate_width_shard(DataflowBuffer& input, uint32_t tiles, bool l
             }
             accumulate_width_tile<phase, 32>();
         }
-        if constexpr (max_tiles > width_block_tiles) {
+        if constexpr (partition.max_tiles > width_block_tiles) {
             // The anchor is live in the SFPU, so DST tile 1 is free for the running total.
             two_pass_stats_fold_accumulator_block(1 /*scratch_dst_idx*/, begin == 0 /*first*/, end == tiles /*last*/);
         }
@@ -65,9 +64,9 @@ inline void accumulate_width_shard(DataflowBuffer& input, uint32_t tiles, bool l
 void kernel_main() {
     constexpr uint32_t shards = get_arg(args::shards);
     constexpr uint32_t padding = 32 - last_tile_rows;
-    constexpr bool uniform = get_arg(args::short_shards) == 0 && padding == 0;
+    constexpr bool uniform = partition.short_shards == 0 && padding == 0;
     const uint32_t shard = get_arg(args::shard);
-    const uint32_t tiles = tiles_in_shard(shard);
+    const uint32_t tiles = partition.tile_range(shard).count;
     const bool last_shard = shard + 1 == shards;
 
     // Count only valid columns. Precompute both reciprocals to keep FP32 division off the TRISCs.
@@ -80,7 +79,7 @@ void kernel_main() {
         std::array<Population, shards> values{};
         uint32_t total = 0;
         for (uint32_t i = 0; i < shards; ++i) {
-            const uint32_t count = tiles_in_shard(i) * 32 - (i + 1 == shards ? padding : 0);
+            const uint32_t count = partition.tile_range(i).count * 32 - (i + 1 == shards ? padding : 0);
             total += count;
             values[i] = {
                 __builtin_bit_cast(uint32_t, 1.0f / count),
@@ -106,7 +105,7 @@ void kernel_main() {
     accumulate_width_shard<TwoPassAccumulation::CentredM2>(input, tiles, last_shard);
     input.pop_front(tiles + 1);
     // When the longest shard needs multiple blocks, even a one-block shard folds both accumulators.
-    constexpr bool dual_m2 = max_tiles <= width_block_tiles;
+    constexpr bool dual_m2 = partition.max_tiles <= width_block_tiles;
     two_pass_stats_save_compact_state<dual_m2>(mean_dst);
     tile_regs_commit();
     partial.reserve_back(1);

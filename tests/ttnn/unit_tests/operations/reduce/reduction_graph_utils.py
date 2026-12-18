@@ -27,13 +27,13 @@ def core_count(core_range_set_str):
     return total
 
 
-def assert_width_shard_placement(device, data, shards, op):
+def assert_width_shard_placement(device, data, shards, op, *, sub_core_grids=None, correction=False):
     # Observe the selected program's worker count, independent of how its core ranges are partitioned.
     workers = prod(tuple(data.padded_shape)[:-1]) // 32 * shards
     grid = device.compute_with_storage_grid_size()
     if workers > grid.x * grid.y:
         pytest.skip(f"Need {workers} cores for the {shards}-shard regression")
-    trace = captured_graph(lambda: op(data, dim=-1, keepdim=True, correction=False))
+    trace = captured_graph(lambda: op(data, dim=-1, keepdim=True, correction=correction, sub_core_grids=sub_core_grids))
     buffers = [n["params"] for n in trace if n["node_type"] == "dataflow_buffer_allocate"]
     counts = {core_count(buf["core_range_set"]) for buf in buffers}
     assert counts == {workers}, f"Expected {workers} workers for {shards} shards per tile row, got {counts}"

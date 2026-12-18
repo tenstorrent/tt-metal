@@ -14,6 +14,11 @@ from tests.ttnn.unit_tests.operations.reduce.test_reduction import enabled_progr
 from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import assert_width_shard_placement
 
 
+def _single_core_grid():
+    origin = ttnn.CoreCoord(0, 0)
+    return ttnn.CoreRangeSet({ttnn.CoreRange(origin, origin)})
+
+
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b])
 @pytest.mark.parametrize("correction", [False, True])
 @pytest.mark.parametrize(
@@ -138,7 +143,7 @@ def test_fp32_width_shard_statistics(device, enabled_program_cache, shards, widt
     data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
     if width % 32:
         data = ttnn.fill_implicit_tile_padding(data, -65536.0)
-    one_core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    one_core = _single_core_grid()
     for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
         assert_width_shard_placement(device, data, shards, tt_op)
         for correction in (False, True):
@@ -165,6 +170,44 @@ def test_fp32_width_shard_weighted_delta(device):
         ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
         actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False))
         torch.testing.assert_close(actual.double(), ref, rtol=1e-5, atol=0)
+
+
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@pytest.mark.parametrize(
+    "single_core",
+    [
+        pytest.param(True, id="single_core"),
+        pytest.param(
+            False,
+            id="width_shards",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="FP32 squared residuals around the shard mean can flush to zero before the Welford merge",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("torch_op,tt_op", [(torch.var, ttnn.var), (torch.std, ttnn.std)], ids=["var", "std"])
+@pytest.mark.parametrize(
+    "pattern,exponent,scalar",
+    [
+        pytest.param([3, 5], 64, 1.0, id="partial_loss"),
+        pytest.param([1, 1, 1, -1], 63, 1.0, id="minimum_normal"),
+        pytest.param([1, 1, 1, -1], 63, 2.0**63, id="scaled"),
+    ],
+)
+def test_fp32_width_shard_small_residuals(device, single_core, torch_op, tt_op, pattern, exponent, scalar):
+    # Alternating signs by quarter give a global mean of zero. Within a shard,
+    # the smaller residuals are 2^-64, whose squares fall below FP32's normal range.
+    signs = torch.tensor([1.0, -1.0, 1.0, -1.0]).repeat_interleave(256)
+    row = torch.tensor(pattern).repeat(signs.numel() // len(pattern)) * signs * (2.0**-exponent)
+    values = row.repeat(32, 1)
+    data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    grid = _single_core_grid() if single_core else None
+    actual = tt_op(data, dim=-1, keepdim=True, correction=False, scalar=scalar, sub_core_grids=grid)
+    reference = torch_op(values.double() * scalar, dim=-1, keepdim=True, correction=0)
+    torch.testing.assert_close(ttnn.to_torch(actual).double(), reference, rtol=1e-5, atol=0)
 
 
 @pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
@@ -312,8 +355,10 @@ def test_var_fp32_large_reduction_translation_stability(device, shape, dim):
     assert_numeric_metrics(torch_ref, actual, rtol=1e-3, atol=1e-3, frobenius_threshold=2e-3, check_pcc=False)
 
 
-def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_cache):
+@pytest.mark.parametrize("shards", [8, 1], ids=["default_grid", "single_core"])
+def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_cache, shards):
     torch.manual_seed(20260731)
+    options = dict(correction=True, sub_core_grids=_single_core_grid() if shards == 1 else None)
     # This FP32 row requires 512 KiB of replay storage.
     torch_input = (torch.randn((1, 1, 32, 4096), dtype=torch.float32) + 1e4).contiguous()
     warm_input = ttnn.from_torch(
@@ -324,7 +369,8 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
     for ttnn_op in (ttnn.var, ttnn.std):
-        warm_output = ttnn_op(warm_input, dim=-1, keepdim=True, correction=True)
+        assert_width_shard_placement(device, warm_input, shards, ttnn_op, **options)
+        warm_output = ttnn_op(warm_input, dim=-1, keepdim=True, **options)
         ttnn.synchronize_device(device)
         warm_output.deallocate(force=True)
     warm_input.deallocate(force=True)
@@ -364,7 +410,7 @@ def test_std_var_fp32_w_l1_replay_respects_occupied_l1(device, enabled_program_c
 
     for torch_op, ttnn_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
         reference = torch_op(torch_input.to(torch.float64), dim=-1, keepdim=True, correction=1)
-        actual = ttnn.to_torch(ttnn.from_device(ttnn_op(tt_input, dim=-1, keepdim=True, correction=True)))
+        actual = ttnn.to_torch(ttnn.from_device(ttnn_op(tt_input, dim=-1, keepdim=True, **options)))
 
         assert torch.isfinite(actual).all()
         assert_numeric_metrics(reference, actual, rtol=1e-3, atol=1e-3, frobenius_threshold=2e-3, check_pcc=False)
@@ -387,7 +433,7 @@ def test_std_var_fp32_w_l1_replay_preserves_l1_small(device, enabled_program_cac
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
-    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    core_grid = _single_core_grid()
     # Ignoring the reservation would admit 1 MiB of one-core replay at 8192,
     # or 556 KiB per core for eight shards at 32768. Neither fits ordinary L1.
     kwargs = dict(dim=-1, keepdim=True, correction=True, sub_core_grids=core_grid if width == 8192 else None)

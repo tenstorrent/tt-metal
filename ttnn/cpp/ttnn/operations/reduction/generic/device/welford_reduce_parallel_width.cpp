@@ -4,10 +4,10 @@
 
 #include "welford_reduce_device_operation.hpp"
 
-#include <algorithm>
 #include <bit>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include "kernels/welford_width_partition.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
@@ -18,9 +18,8 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_parallel_width
     const WelfordReducePlan& plan, const operation_attributes_t& attributes, const Tensor& input, Tensor& output) {
     using namespace tt::tt_metal;
     const auto shards = plan.width_shards;
-    // Give the extra tiles to the last shards so the partial tile shares the longer assignment.
     const auto max_tiles = tt::div_up(plan.Wt, shards);
-    const auto short_shards = shards * max_tiles - plan.Wt;
+    const WelfordWidthPartition partition{max_tiles, shards * max_tiles - plan.Wt};
     const auto last_tile_rows = plan.W - (plan.Wt - 1) * plan.tile_width;
     const auto num_cores = plan.num_work_units * shards;
     const auto& device = input.mesh_tensor().device();
@@ -56,7 +55,7 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_parallel_width
         .source = kernel_dir + "dataflow/reader_welford_width_shard.cpp",
         .dfb_bindings = {{in, "in", produce}},
         .tensor_bindings = {{src, "src"}},
-        .compile_time_args = {{"max_tiles", max_tiles}, {"short_shards", short_shards}},
+        .compile_time_args = {{"max_tiles", max_tiles}, {"short_shards", partition.short_shards}},
         .runtime_arg_schema = {.runtime_arg_names = {"row_start", "shard_start", "shard"}},
         .hw_config = ttnn::create_reader_datamovement_config()});
     spec.kernels.push_back(KernelSpec{
@@ -84,7 +83,7 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_parallel_width
              {out, "out", produce}},
         .compile_time_args =
             {{"max_tiles", max_tiles},
-             {"short_shards", short_shards},
+             {"short_shards", partition.short_shards},
              {"last_tile_rows", last_tile_rows},
              {"shards", shards},
              {"is_std", plan.is_std},
@@ -97,7 +96,7 @@ WelfordReduceDeviceOperation::WelfordReduceProgramFactory::create_parallel_width
     for (uint32_t i = 0; i < num_cores; ++i) {
         const auto row = i / shards;
         const auto shard = i % shards;
-        const auto offset = shard * max_tiles - std::min(shard, short_shards);
+        const auto offset = partition.tile_range(shard).start;
         const auto root = device.worker_core_from_logical_core(cores[i - shard]);
         AddRuntimeArgsForNode(
             r.runtime_arg_values,
