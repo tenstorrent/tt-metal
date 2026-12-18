@@ -375,6 +375,7 @@ def main():
     p.add_argument("--normalize-half", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.normalize_half)])
     p.add_argument("--expand-rows", type=int, nargs="+", choices=(0, 32, 64), default=[Prompt.expand_rows])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
+    p.add_argument("--dual-rows", type=int, nargs="+", choices=range(4), default=[Pipeline.dual_rows])
     p.add_argument("--w2-quarters", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.w2_quarters)])
     p.add_argument("--publish-rows", type=int, nargs="+", choices=(1, 2, 4, 8), default=[Prompt.publish_rows])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
@@ -390,6 +391,8 @@ def main():
     experiments = controls(a)
     if a.rows is None:
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
+    if any(a.dual_rows) and (a.dual_rows[0] or not a.dual or 2 not in a.phases or a.fast_dual != [1]):
+        p.error("Use --dual-rows 0 1 2 3 with --dual --phases 2 --fast-dual 1")
     if any(a.fourth_start) and (
         a.fourth_start[0]
         or a.rows != [4096]
@@ -476,6 +479,7 @@ def main():
                     routing,
                     diagonals,
                     expand_rows,
+                    dual_rows,
                     w2_quarters,
                     publish_rows,
                     tiled_hidden,
@@ -523,6 +527,7 @@ def main():
                     a.routing,
                     a.diagonals,
                     a.expand_rows,
+                    a.dual_rows,
                     a.w2_quarters,
                     a.publish_rows,
                     a.tiled_hidden,
@@ -612,6 +617,9 @@ def main():
                     print("routing", routing, flush=True)
                     Prompt.diagonals = diagonals
                     print("diagonals", diagonals, flush=True)
+                    Pipeline.dual_rows = dual_rows if phases == 2 else 0
+                    if any(a.dual_rows):
+                        print("dual rows", Pipeline.dual_rows, flush=True)
                     Prompt.w2_quarters = bool(w2_quarters)
                     Prompt.publish_rows = publish_rows
                     if any(a.w2_quarters) or a.publish_rows != [1]:

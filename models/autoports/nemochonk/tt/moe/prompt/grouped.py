@@ -22,6 +22,7 @@ class Pipeline:
     prompt_activation = True
     phases = 4
     fast_dual = False
+    dual_rows = 0
     assemble_up = False
     networks = 0
     lane_networks = 0

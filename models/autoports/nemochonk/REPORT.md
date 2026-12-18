@@ -1,4 +1,4 @@
-Current item: Overlap expert collective sends with earlier W2 windows | Started 2026-12-18T19:13:43Z | Next: Measure producer, transport and consumer stalls on the 4096-row expert path | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
+Current item: Reuse each activation across three or four split expert columns | Started 2026-12-18T19:16:44Z | Next: Time dual-plane row MOP and check bit equality through full prompt layer | B1 32768 decode DRAM utilization: 71.913% forward, 71.075% sampled (1797621339, BF16 W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1864,3 +1864,11 @@ Stage update 0.02 h estimated, 0.014 h elapsed. Reported prompt tables now inclu
 19:15 UTC. Implementation plus host checks 0.024 h. No burst crosses a heartbeat, ring end, pull batch or 128-row window in 55296 sender rows at 2048/4096. In 1000 randomly staggered completion orders all 256000 quarter-ready tests matched the slowest producer. The puller already understands the four-byte counter used by split-shared mode 2. That mode uses different workers, so this test adds an independent W2 flag to preserve the single-worker sequence of W1, W2 and expansion.
 
 1797621090 B16 L5 at C32768 prefetch 0/4/8/12/16 keys, 311.793/306.625/304.100/308.254/315.658 µs, best gain 7.69 µs. At 4096 215.194/214.863/215.351/216.577/215.131 µs. Matched KV checks. 1797621161 dual BF16 million KV profile with 4096-row prompts, one user, 96 MB trace reservation, 318892032 bytes free per chip and 39772160 trace bytes free after warmup. Mean/p95 KL over short, suffix, long_32768 and agent_33811 were .001816/.005437, .001103/.004095, .002937/.006580, .001770/.007231. No shadow V or W1 compression in this control. Million-position fp32 comparison pending.
+
+### Reuse-row MOP for prompt experts
+
+19:16 UTC. Estimate 0.20 h engineering and CPU checks, 0.06 h device. On 1797617535 with two phases and VC one, the 3 lanes take ~7.2 ms after planning to finish ~510 groups each, about 14.1 µs/group. Each worker receives a 32-row activation panel and 192 transposed tiles (96 per plane). At 32 cycles each the math floor is 4.55 µs/group, and aggregate cold weight floor is 2.688 µs × ~1530 groups = 4.11 ms. Reuse activations across all four W1 or three W2 outputs in a single MOP per K. This reduces activation unpacks and unpack-context releases from 192 to 48 or 64, without any change to weight format or K order. Removing even three exposed cycles per tile buys 0.43 µs/group, ~218 µs on routed scatter. Estimate 0–130 µs exposed with shared W2 prefetch. The full-tile only row MOP requires DEST reset to the current tile base during the skip to fidelity phase 2. Reset the weight stride separately for each plane.
+
+1797621272 moved the final local ranking of the busy DSA shard to the reducers and matched all eight captured 811008-prefix results. The scan took 15.30 vs 16.30 and end of index 17.40 vs 18.04 µs/query. Whole attention was 24.146 vs 24.110 (1797617615). Leave off pending a repeat with the faster scan.
+
+19:17 UTC. Dual row prototype 0.024 h through host check. All four weight traversals reproduce the 96 original addresses and per-output accumulation order. All strides fit the hardware field. Test W2, W1 and both on full real T4096 layers including the four-phase inherited-VC control. 1797621339 BF16 W1 schedule 2276528135 C4096/32768 sampled 7.3391/7.6230 ms with 22400 identical route IDs vs its control. At C32768 forward 7.5343 ms, 71.913%, sampled 71.075%.

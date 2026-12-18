@@ -56,9 +56,15 @@ void kernel_main() {
     UNPACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
-    constexpr bool blocked = (MOE_BLOCK & (k == 24 ? 1 : 2)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
-    constexpr bool strided = (MOE_BLOCK & (k == 24 ? 4 : 8)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
+    [[maybe_unused]] constexpr bool blocked =
+        (MOE_BLOCK & (k == 24 ? 1 : 2)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
+    [[maybe_unused]] constexpr bool strided =
+        (MOE_BLOCK & (k == 24 ? 4 : 8)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
     auto init = [](uint32_t activation) {
+#ifdef NEMO_DUAL_ROWS
+        static_assert(!MOE_BLOCK && !MOE_PAIRS && !NEMO_TIMING_MASK);
+        dual_math::row_init<k>(activation);
+#else
         if constexpr (strided) {
             // The bank layout is [output column][K]. The replay buffer
             // advances by K tiles for each column sharing the same input.
@@ -72,6 +78,7 @@ void kernel_main() {
             dual_math::init<NEMO_EXPERT_PHASES>(activation, 1);
 #endif
         }
+#endif
     };
     init(0);
     constexpr bool stream_columns = MOE_COLUMN_READS & (k == 24 ? 1 : 2);
@@ -107,6 +114,9 @@ void kernel_main() {
         }
 #endif
         tile_regs_acquire();
+#ifdef NEMO_DUAL_ROWS
+        dual_math::row_plane<k, 1>(x);
+#else
         for (uint32_t j = 0; j < (strided ? 1 : cols); ++j) {
             if constexpr (stream_columns) {
                 cb_wait_front(1, k);
@@ -133,6 +143,7 @@ void kernel_main() {
                 cb_pop_front(1, k);
             }
         }
+#endif
 #ifdef NEMO_DUAL_EXPERT
         // Retain the high products in DST across the source change. All
         // low products contribute before activation or BF16 packing.
@@ -149,6 +160,9 @@ void kernel_main() {
         dual_math::init<NEMO_EXPERT_PHASES>(x, 2);
 #endif
 #endif
+#ifdef NEMO_DUAL_ROWS
+        dual_math::row_plane<k, 2>(x);
+#else
         for (uint32_t j = 0; j < cols; ++j) {
             for (uint32_t i = 0; i < k; ++i) {
 #ifdef NEMO_EXPERT_PHASES
@@ -158,6 +172,7 @@ void kernel_main() {
 #endif
             }
         }
+#endif
         cb_pop_front(2, 96);
         cb_pop_front(x, k);
 #else
@@ -224,9 +239,13 @@ void kernel_main() {
         }
 #endif
     }
+#ifdef NEMO_DUAL_ROWS
+    UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(1, 1)));
+#else
     if constexpr (strided) {
         UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(1, 1)));
     }
+#endif
     if constexpr (pack_rows) {
         pack_untilize_uninit(y);
     }

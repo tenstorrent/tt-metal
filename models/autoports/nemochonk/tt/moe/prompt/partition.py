@@ -409,6 +409,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 group_rows=m,
             )
         )
+        if Pipeline.dual_rows & (1 if k == 24 else 2):
+            assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
+            kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_ROWS", "1")]
         if layer.dual:
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_EXPERT", "1")]
             if Pipeline.fast_dual:
