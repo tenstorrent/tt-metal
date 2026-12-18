@@ -11,11 +11,12 @@ import torch
 
 import ttnn
 
-from ...reference.model import self_attention
+from ...reference.model import clip, self_attention
 from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
 from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
 from .prefill import run
+from .work import costs
 
 
 def upload(mesh, data, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT):
@@ -32,8 +33,8 @@ def host(t):
     return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
 
-def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False):
-    print("wide prefill", visit, start, valid, flush=True)
+def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False, grouped=False):
+    print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
     w = checkpoint.layer(visit, experts=None)
     length = start + valid
@@ -77,6 +78,7 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False):
             full=full,
             wide=wide,
             audit=audit,
+            grouped=grouped,
         )
 
     launch()
@@ -100,7 +102,19 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False):
             idx = torch.arange(max(first * 128, 0 if full else pos - 1023), min(page * 128 + 128, pos + 1))
             if idx.numel():
                 expected = g["k"][idx, head // 3] @ g["q"][pos, head] * 128**-0.5
-                bias = g["rel"][pos, head] @ w["attn.rel_logits_proj.proj"]
+                if "rel" in g:
+                    relative = g["rel"][pos, head]
+                else:
+                    cfg = checkpoint.config
+                    r = (w["attn.wr_du.weight"] @ g["q_input"][pos]).reshape(24, 16)
+                    relative = clip(r * w["attn.rel_l2_clip.scale"], cfg["rel_l2_clip_threshold"])[head]
+                    if full:
+                        relative *= (
+                            1
+                            + cfg["log_scaling_alpha"]
+                            * torch.tensor((pos + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
+                        )
+                bias = relative @ w["attn.rel_logits_proj.proj"]
                 valid_bias = pos - idx < 1024
                 expected[valid_bias] += bias[pos - idx[valid_bias]]
                 print(
@@ -128,7 +142,10 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False):
                 assert (v - ideal).norm() / ideal.norm() < 0.005
     assert rel.max() < 0.04 and abs(gain - 1) < 0.015
     if start % 128 == 0:
+        if wide:
+            print("wide costs", costs(start, valid, full, grouped), flush=True)
         print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=8), "us", flush=True)
+    return result
 
 
 def main():
@@ -136,7 +153,11 @@ def main():
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--long", action="store_true")
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--grouped", action="store_true")
+    parser.add_argument("--compare", action="store_true")
     args = parser.parse_args()
+    if (args.compare or args.audit or args.grouped) and not args.wide:
+        parser.error("These options require --wide")
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -153,7 +174,12 @@ def main():
         for visit in (0, 5):
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
             for start, valid in cases:
-                check(mesh, ckpt, g, visit, start, valid, args.wide, args.audit)
+                if args.compare:
+                    independent = check(mesh, ckpt, g, visit, start, valid, True, args.audit, False)
+                    grouped = check(mesh, ckpt, g, visit, start, valid, True, args.audit, True)
+                    torch.testing.assert_close(grouped, independent, atol=0, rtol=0)
+                else:
+                    check(mesh, ckpt, g, visit, start, valid, args.wide, args.audit, args.grouped)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

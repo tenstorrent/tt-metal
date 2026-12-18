@@ -9,7 +9,9 @@ from ..rectangles import cover
 from .buffers import attention_buffers
 
 
-def run(mesh, x, coeff, raw, pages, kv, profiles, out, *, start, valid_rows, full, wide=False, audit=False):
+def run(
+    mesh, x, coeff, raw, pages, kv, profiles, out, *, start, valid_rows, full, wide=False, audit=False, grouped=False
+):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
     x is a tiled FP32 [padded_rows, 2240] tensor per rank in projection column order.
@@ -27,7 +29,7 @@ def run(mesh, x, coeff, raw, pages, kv, profiles, out, *, start, valid_rows, ful
     if wide:
         from .wide import launch
 
-        return launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid_rows, full, audit)
+        return launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid_rows, full, audit, grouped)
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
     cfg = ttnn.ComputeConfigDescriptor(

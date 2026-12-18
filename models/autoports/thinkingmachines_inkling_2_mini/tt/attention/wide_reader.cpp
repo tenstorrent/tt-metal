@@ -82,6 +82,17 @@ void kernel_main() {
     }
     unit.push_back(1);
     wait_for(2);
+#ifdef INKLING_GROUPED
+    // All workers in a triple process the same page range, including boundary pages,
+    // and reserve the same slot in their double-buffered K and V streams.
+    auto remote = [](unsigned i, unsigned addr) {
+        unsigned xy = get_arg_val<uint32_t>(10 + i);
+        return get_noc_addr(xy & 255, xy >> 8, addr);
+    };
+    unsigned epoch = 0;
+    unsigned flag = get_semaphore(2);
+    auto counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag);
+#endif
     for (unsigned task = p.worker; task < p.q_count(); task += cores) {
         QueryTask t(p, task);
         DataflowBuffer q(q_input);
@@ -115,6 +126,16 @@ void kernel_main() {
             unsigned head = t.head / 3;
             k.reserve_back(16);
             v.reserve_back(16);
+#ifdef INKLING_GROUPED
+            ++epoch;
+            if (p.worker % 3) {
+                noc_semaphore_inc(remote(0, flag), 1);
+                noc_semaphore_wait_min(counter, epoch);
+                k.push_back(16);
+                v.push_back(16);
+                continue;
+            }
+#endif
             for (unsigned j = 0; j < 16; ++j) {
                 noc_async_read(
                     kv.get_noc_addr(kv_tile(physical, head, 0) + j),
@@ -141,6 +162,17 @@ void kernel_main() {
                 }
                 noc.write_zeros_l1_barrier();
             }
+#ifdef INKLING_GROUPED
+            noc_semaphore_wait_min(counter, 2 * epoch);
+            for (unsigned i = 1; i <= 2; ++i) {
+                noc_async_write(k.get_write_ptr(), remote(i, k.get_write_ptr()), 32768);
+                noc_async_write(v.get_write_ptr(), remote(i, v.get_write_ptr()), 32768);
+            }
+            noc_async_write_barrier();
+            for (unsigned i = 1; i <= 2; ++i) {
+                noc_semaphore_inc(remote(i, flag), 1);
+            }
+#endif
             k.push_back(16);
             v.push_back(16);
         }

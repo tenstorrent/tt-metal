@@ -8,7 +8,7 @@ from ..layer import buffer, kernel
 from ..rectangles import cover
 
 
-def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full, audit=False):
+def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full, audit=False, grouped=False):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
     xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -33,14 +33,23 @@ def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full, au
         args = [t.buffer_address() for t in tensors]
         if name == "writer":
             args.extend(multicast)
-        runtime = [(c, [i, start, valid, int(full), *args]) for i, c in enumerate(coords)]
+        runtime = []
+        for i, c in enumerate(coords):
+            peers = []
+            if name == "reader" and grouped:
+                first = i // 3 * 3
+                peers = [x | (y << 8) for x, y in xy[first : first + 3]]
+            runtime.append((c, [i, start, valid, int(full), *args, *peers]))
+        flags = [("INKLING_ROW_STATS", "1")] if audit else []
+        if grouped and name == "reader":
+            flags.append(("INKLING_GROUPED", "1"))
         return kernel(
             f"../attention/wide_{name}.cpp",
             cores,
             tensors,
             config,
             runtime,
-            defines=[("INKLING_ROW_STATS", "1")] if audit else [],
+            defines=flags,
         )
 
     f32 = ttnn.float32
@@ -78,7 +87,7 @@ def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full, au
             stage("compute", cfg, []),
         ],
         cbs=[buffer(cores, i, dtype, n) for i, (dtype, n) in enumerate(buffers)],
-        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)],
+        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(3 if grouped else 2)],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, out], desc)
     return out
