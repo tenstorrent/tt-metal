@@ -46,6 +46,14 @@ inline constexpr double T_PKT_US = 0.227, T0_US = 4.0, T_LOC_US = 0.08;
 // GCL: one 4 KB fabric packet's wire time on a 400 Gb/s Ethernet port (~52 GB/s measured line rate, X1) [A: the
 // router's own loop at the call's AICLK is not priced]
 inline constexpr double T_WIRE_US = 4160.0 / 52.0e3;
+// GCL7 (DESIGN.md 2.83): the Ethernet port's line rate in bytes per us (X1's 52 GB/s), a packet's wire time its bytes
+// (header + payload) over it; and the router's per-packet cost when it forwards a multicast packet (receiver channel:
+// local write + hand-off to the next hop's sender channel), in AICLK cycles [H: test_tt_fabric, one sender, Linear,
+// hops 1 / n - 1, small payloads where the per-packet cost alone binds]
+inline constexpr double ETH_B_PER_US = 52.0e3;
+double fab_fwd_cyc();
+// the busiest link's time per packet of a multicast stream crossing it at AICLK f GHz: max(wire, router)
+double mc_link_us(uint32_t pkt_bytes, double f_ghz);
 // X9: FusedAG's workers (gather mode) priced with the gather's own loops
 inline constexpr double XAG_SND_US = 0.161, XAG_RD_US = 0.21;
 inline constexpr std::array<double, 2> XAG_RET_US{0.0, 0.0};
@@ -150,7 +158,15 @@ struct McWorker {
     bool farhalf = false;
 };
 McWorker mc_worker(const RingGeo& g, uint32_t r, uint32_t d);
-bool mc_ok(const RingGeo& g);
+// GCL7 (DESIGN.md 2.83): which gathers FusedAG may run on group g, given x's tile bytes tb: {store-and-forward,
+// multicast}. Multicast on a general group's line (a ring keeps store-and-forward: GCL-1, the multicast gather measured
+// slower on the Galaxy ring's compute-bound shapes and not re-measured), 2- or 4-tile packets (an fp32 x's 1-tile
+// packets: store-and-forward). price_ag prices both where both may run and FusedAG runs the cheaper. Debug hook CCL_MC
+// (A / B only): 0 store-and-forward only, 1 multicast wherever the general gather runs (rings too)
+struct GatherKinds {
+    bool sf = true, mc = false;
+};
+GatherKinds gather_kinds(const RingGeo& g, uint32_t tb);
 // the fused programs' matmul grid: the full grid less its last row (QB2 11 x 9, Galaxy 12 x 9)
 std::pair<uint32_t, uint32_t> mm_grid(const RingGeo* g);
 uint32_t default_kbw(uint32_t Ktl, uint32_t cap = 12);
@@ -249,6 +265,7 @@ struct AgPrice {
     // one-chunk plan) and its gather's tiles per packet; plan_fused_ag builds this plan
     std::optional<Plan2D> plan;
     uint32_t tpp = 2;
+    bool mc = false;  // GCL7 (DESIGN.md 2.83): the fused path's gather is the multicast one
 };
 // ring nullptr: offline (T_PKT_US); else the FusedAG placement's packet time (choose_workers with the XAG_* loops)
 AgPrice price_ag(

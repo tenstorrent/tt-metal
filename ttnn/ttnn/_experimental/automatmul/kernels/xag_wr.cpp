@@ -95,6 +95,10 @@ void kernel_main() {
 #endif
 
     const uint64_t arr_noc = safe_get_noc_addr(my_x[0], my_y[0], arr_addr, FAB_NOC);
+#if defined(XAG_MC) && defined(XAG_TPP) && XAG_TPP == 4
+    // GCL7: this rank's counter (the same core and address on every die; xag_rd.cpp's fused increments use it too)
+    [[maybe_unused]] const uint64_t mc_arr_noc = safe_get_noc_addr(my_x[0], my_y[0], MC_CNT[MC_RANK], FAB_NOC);
+#endif
     bool gate_a = !GATES, gate_b = !GATES;
     auto raise = [&](uint32_t sem_id) {
         const uint32_t a = get_semaphore(sem_id);
@@ -336,11 +340,20 @@ void kernel_main() {
             }
             conn.wait_for_empty_write_slot();
             conn.send_payload_flush_non_blocking_from_address(slot + POFF - HSZ, HSZ + PKT);
-            if (const uint32_t inc = lc[LC_INC]) {
+            if (const uint32_t iw = lc[LC_INC]) {
                 // two increment headers in turn (the ready header, sent and flushed before the loop, and hdr2): the
                 // one packet j uses was last sent with packet j - 2 or earlier, whose writes left L1 above
+                const uint32_t inc = iw & 0xffffu;
+#ifdef XAG_MC
+                // GCL7 (DESIGN.md 2.83): the multicast gather's increment, to this rank's counter on every die of the
+                // data packet's range (bits 16..23)
+                fabric_multicast_noc_unicast_atomic_inc(
+                    &conn, (j & 1) ? hdr2 : hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{mc_arr_noc, inc, true}, 1,
+                    static_cast<uint8_t>(iw >> 16));
+#else
                 fabric_unicast_noc_unicast_atomic_inc(
                     &conn, (j & 1) ? hdr2 : hdr, tt::tt_fabric::NocUnicastAtomicIncCommandHeader{arr_noc, inc, true}, 1);
+#endif
             }
             if constexpr (LOCAL_COPY) {
                 if (lc[0] != 0xffffffffu) {

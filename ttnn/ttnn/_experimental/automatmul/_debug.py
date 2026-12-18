@@ -19,7 +19,8 @@ ones this package applies (the ops' arguments):
   CCL_SWAP=0|1        C++: the gather workers' RISCs swapped (fabric sender on NoC0 / NoC1): the gate-race test
   CCL_LINE=1          C++ (GCL): a collective weight prepared under it runs its axis' groups as lines even where the
                       fabric closes them into rings (the line schedule's test on a torus-cabled Galaxy)
-  CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
+  CCL_MC=0|1          C++ (GCL / GCL7): FusedAG's gather kind on a Galaxy group: 0 store-and-forward only, 1 fabric
+                      multicast wherever the general gather runs (rings too); unset: priced (multicast offered on lines)
   CCL_OCHUNK=1        C++ (GCL4): all_gather_matmul chunks written natively by the 2D program (off: wrong data on QB2
                       291947, diagnosis only); chunked calls slice the one output otherwise
   CCL_OCHUNK_FUSED=1  C++ (GCL4): the fused AG program writes all_gather_matmul chunks natively (unchecked: diagnosis only)

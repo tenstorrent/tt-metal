@@ -790,8 +790,9 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         if (!p.planned) {
             return {{"fused", p.fused}, {"split", p.split}, {"gather", p.gather}};
         }
+        // GCL7 (DESIGN.md 2.83): "mc" 1 when the fused path's gather is the multicast one
         return {{"fused", p.fused}, {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
-                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}};
+                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}, {"mc", p.mc ? 1.0 : 0.0}};
     }
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);
@@ -1121,7 +1122,9 @@ Tensor all_gather_matmul(
     // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55): a float32 x is gathered by automatmul's gather
     // in 1-tile packets (fused or split, priced); only under the multicast debug hook (CCL_MC, 2-tile packets) does it
     // keep GCL2's tt-metal all_gather
-    const bool x32 = ring.geo.L == 0 || (idt == prim::Dt::FP32 && ccl::mc_ok(ring.geo));
+    // GCL7 (DESIGN.md 2.83): an fp32 x is gathered store-and-forward (1-tile packets) whatever the gather kinds; only a
+    // 2D fabric config takes tt-metal's all_gather
+    const bool x32 = ring.geo.L == 0;
     if (x32 && !w.natural) {
         throw std::invalid_argument(std::string("automatmul: ") +
                                     (ring.geo.L == 0 ? "under a 2D fabric config" : "a float32 x under CCL_MC") +
