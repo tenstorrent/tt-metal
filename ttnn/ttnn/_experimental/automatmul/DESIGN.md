@@ -8111,8 +8111,14 @@ ttnn.sparse_matmul (PCC), every inactive slot exactly zero.
 - **F19: output_tile.** tt-metal's get_output_tile (matmul_utilities.cpp:311-358) takes an override whose height is a's
   tile height and whose width is a multiple of in1's (32), wider than 32 only for a sharded output with th <= 16
   (anything else TT_FATAL). automatmul writes {th, 32} tiles: output_tile = [th, 32] runs, any other is a ValueError
-  (fallback=True runs ttnn.sparse_matmul). test_sparse_output_tile. Whether tt's wider sharded tiles are right on BH:
-  sp_ttprobe.py (exabox 291826 / 291827).
+  (fallback=True runs ttnn.sparse_matmul). test_sparse_output_tile. The wider sharded tiles are unreachable: ttnn.Tile([16,
+  64]) raises "Tile size is not valid for our hardware" (QB2 exabox 291827), so F19 is closed at [th, 32] (both ops
+  PCC 1.0 there).
+- **F20 prefetcher_pipes:** ttnn.sparse_matmul over the tensor prefetcher's pipes is right on BH (its own
+  test_tensor_prefetcher_sparse_matmul_pipes* 27 / 27, QB2 291827; mask mode, b-sparse, interleaved in0 and output,
+  MultiCast1D mcast_in0 only). So it is on the native bar: automatmul keeps the refusal (+ fallback) until agent GCB3's
+  pipe consumer (pipe_in1.cpp, the pipe lowering, compute's AMM_PIPE) lands, then serves it on that (coordinator,
+  2026-12-18). Open.
 - **Static request VC per bank (AutomatmulSparse::vc, AMM_SP_VCMAP):** the in1 reader-writer's weight reads (a
   DRAM-interleaved weight, page t in bank t % 8) on static VC bank & 3 as the strips (mode1d strip_vcmap), instead of
   the one default read VC every door shares (agent GDDR's request-side head-of-line lead). A plan field forced by

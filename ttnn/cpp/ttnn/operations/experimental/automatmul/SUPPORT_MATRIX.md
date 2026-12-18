@@ -495,7 +495,8 @@ Not filed upstream.
 | indexed (`indices`) with more than one outer batch of a, e.g. a [1, 2, 32, K], 3 ids | hangs: the in0 sender multicasts batchA x k batches, the compute consumes k | native: every outer batch takes the k slots |
 | experts in transposed 32 x 32 tiles (`ttnn.Tile((32, 32), transpose_tile=True)`), bf8 / bf4, any mode | runs, wrong result (PCC 0.03-0.04) | PCC >= 0.998 |
 | block-float output in 16 x 32 tiles (bf8 activation in 16 x 32 tiles, or a bf8 output) | some inactive slots not zero; a bf4 16 x 32 output fails in the zero fill's host copy ("Host tensor has different page config") | inactive slots exactly zero |
-| `output_tile` | an override of a's tile height and a width that is a multiple of 32 (wider than 32 only with a sharded output and th <= 16); anything else TT_FATAL | `[th, 32]` (the output's tiles); any other override: ValueError (`fallback=True` runs ttnn.sparse_matmul) |
+| `output_tile` | get_output_tile admits an override of a's tile height and a width that is a multiple of 32 (wider than 32 only with a sharded output and th <= 16), but ttnn cannot construct a wider tile: `ttnn.Tile([16, 64])` raises "Tile size is not valid for our hardware" (QB2 exabox 291827), so the only reachable override is [th, 32] | `[th, 32]` (the output's tiles), identical results (291827: PCC 1.0 both); any other override: ValueError (`fallback=True` runs ttnn.sparse_matmul) |
+| `prefetcher_pipes` (mask mode, b-sparse, interleaved in0 / output, MultiCast1D mcast_in0) | runs and is right on BH: its own `test_tensor_prefetcher_sparse_matmul_pipes*` 27 / 27 (QB2 exabox 291827) | refused (ValueError; `fallback=True` runs ttnn.sparse_matmul) until GCB3's pipe consumer lands; then native on it (SPM4, open) |
 
 ## Collective entry points (owned by the GCL agent)
 
