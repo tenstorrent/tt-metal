@@ -43,6 +43,8 @@ def instrument(mesh, monkeypatch) -> None:
         {key}
     """,
     )
+    src = after(src, "noc_semaphore_inc(get_noc_addr(req_sem), 0u - NCHIPS);", f"sv[14]={tick};")
+    src = after(src, "noc_semaphore_inc(get_noc_addr(early_sem), 0u - NCHIPS);", f"sv[15]={tick};")
     monkeypatch.setattr(ed, "_HUB", src)
     for name, sem in [("_HASH", 1), ("_CONV", 0)]:
         body = getattr(ed, name).rstrip()

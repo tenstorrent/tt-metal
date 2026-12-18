@@ -306,6 +306,7 @@ def compare_trace(mesh, lookup, inputs, load, weights, method: str) -> None:
                 verify(outputs, name)
             for batch in (1,) if probe else (1, 16):
                 samples = {"eager": [], "trace": []}
+                boundaries = {"eager": [], "trace": []}
                 modes = [("eager", eager), ("trace", replay)]
                 for n in range(-4, 12 if probe else 30):
                     for mode, fn in modes[:: (-1 if n % 2 else 1)]:
@@ -320,6 +321,15 @@ def compare_trace(mesh, lookup, inputs, load, weights, method: str) -> None:
                         if probe:
                             clocks = [s.flatten().long().tolist() for s in read_shards(lookup.status)]
                             assert all(not any(x[:8]) for x in clocks)
+                            critical = max(clocks, key=lambda x: (x[13] - x[8]) % 2**32)
+                            if lookup.direct:
+                                boundaries[mode].append(
+                                    [
+                                        (critical[14] - critical[10]) % 2**32,
+                                        (critical[11] - (critical[15] if lookup.early_tokens else critical[11]))
+                                        % 2**32,
+                                    ]
+                                )
                             samples[mode].append(
                                 [[(b - a) % 2**32 for a, b in zip(x[8:13], x[9:14])] for x in clocks]
                             )
@@ -331,6 +341,7 @@ def compare_trace(mesh, lookup, inputs, load, weights, method: str) -> None:
                     stage=stage,
                     batch=batch,
                     unit="cycles" if probe else "us",
+                    boundaries=boundaries,
                     samples=samples,
                 )
                 verify(outputs, "first")

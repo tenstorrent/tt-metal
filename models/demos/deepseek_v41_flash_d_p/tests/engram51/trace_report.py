@@ -39,6 +39,14 @@ def summarize(path: Path) -> dict:
                 assert a.shape == (12, 32, 5)
                 stages = a[np.arange(len(a)), a.sum(axis=2).argmax(axis=1)] / 1350
                 times = stages.sum(axis=1)
+                bounds = x.get("boundaries", {}).get(mode)
+                if bounds:
+                    intervals = np.asarray(bounds) / 1350
+                    assert intervals.shape == (12, 2)
+                    assert (intervals.sum(axis=1) <= stages[:, 2]).all()
+                    summary["mean_request_us"], summary["mean_overlap_window_us"] = (
+                        intervals.mean(axis=0).round(3).tolist()
+                    )
                 summary["mean_critical_stages_us"] = stages.mean(axis=0).round(3).tolist()
                 summary["link_pct"] = round(
                     100
