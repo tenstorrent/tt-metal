@@ -74,7 +74,7 @@ def report(profile, dual):
     )
 
 
-def check(mesh, root, visit, sizes, modes, share, long, reuse, dual):
+def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
         golden = Path(os.environ["INKLING_LOCAL"]) / "moe_2048"
@@ -93,71 +93,89 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse, dual):
         print("visit", visit, "mode", mode, flush=True)
         expected, reference = decode(mesh, weights, hi, lo, mode)
         assert torch.equal(reference, reference[0].expand_as(reference))
-        for rows in sizes:
-            padded = (rows + 31) // 32 * 32
-            select = torch.arange(rows) % len(x)
+        variants = [(dual, reuse, share, spread)]
+        if sweep and mode == "S":
+            variants = [
+                (False, "", False, False),
+                (True, "", False, False),
+                (True, "", False, True),
+                (True, "down", False, True),
+                (True, "both", False, True),
+            ]
+        elif sweep and mode == "XA":
+            variants = [(False, "", False, False), (False, "", True, False), (False, "both", True, False)]
+        for dual, reuse, share, spread in variants:
+            print("variant", dual, reuse, share, spread, flush=True)
+            for rows in sizes:
+                padded = (rows + 31) // 32 * 32
+                select = torch.arange(rows) % len(x)
 
-            def input_rows(src):
-                dense = torch.zeros(padded, 2304, dtype=torch.bfloat16)
-                dense[:rows] = src[select]
-                return ttnn.to_device(
-                    ttnn.from_torch(
-                        dense,
-                        dtype=ttnn.bfloat16,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-                    ),
-                    mesh,
+                def input_rows(src):
+                    dense = torch.zeros(padded, 2304, dtype=torch.bfloat16)
+                    dense[:rows] = src[select]
+                    return ttnn.to_device(
+                        ttnn.from_torch(
+                            dense,
+                            dtype=ttnn.bfloat16,
+                            layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                        ),
+                        mesh,
+                    )
+
+                inputs = input_rows(hi)
+                out = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([padded, 2304]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
                 )
-
-            inputs = input_rows(hi)
-            out = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([padded, 2304]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-            )
-            records = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([padded // 32 + 72, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-            )
-            residual = input_rows(lo) if "X" in mode else None
-            extra = [] if residual is None else [residual]
-            desc = program(
-                inputs,
-                weights,
-                out,
-                rows,
-                records=records,
-                exact=True,
-                low_x=residual,
-                low_a="A" in mode,
-                share=share,
-                reuse=reuse,
-                dual=dual,
-            )
-            tensors = [inputs, *weights, *extra, records, out]
-            us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
-            partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
-            routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
-            report(routes[:, -72:], dual)
-            routes = routes[:, :-72]
-            actual = (
-                routes.reshape(4, -1, 2, 16, 2, 16)
-                .transpose(3, 4)
-                .reshape(4, -1, 64, 16)[:, :, :32]
-                .reshape(4, -1, 16)[:, :rows]
-            )
-            assert torch.equal(actual, reference[:, select])
-            assert not torch.count_nonzero(partials[:, rows:])
-            data = partials[:, :rows]
-            changes = (actual[0, :, :8].sort(1).values != g["router_ids"][select].sort(1).values).any(1)
-            result = (data[0] + data[1]) + (data[2] + data[3])
-            err, gain = stats(result, g["moe"][select])
-            aligned = stats(result[~changes], g["moe"][select][~changes])[0]
-            delta = float((data - expected[:, select]).abs().max())
-            print(
-                f"rows {rows} trace {us:.2f} us delta {delta:.6g} route changes {int(changes.sum())} FP32 {err:.6g} gain {gain:.7g} same-route {aligned:.6g}",
-                flush=True,
-            )
-            torch.testing.assert_close(data, expected[:, select], rtol=0, atol=0)
-            assert aligned < 0.015
+                records = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([padded // 32 + 72, 32, 32]),
+                    ttnn.uint32,
+                    ttnn.TILE_LAYOUT,
+                    mesh,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                residual = input_rows(lo) if "X" in mode else None
+                extra = [] if residual is None else [residual]
+                desc = program(
+                    inputs,
+                    weights,
+                    out,
+                    rows,
+                    records=records,
+                    exact=True,
+                    low_x=residual,
+                    low_a="A" in mode,
+                    share=share,
+                    reuse=reuse,
+                    dual=dual,
+                    spread=spread,
+                )
+                tensors = [inputs, *weights, *extra, records, out]
+                us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
+                partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+                routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
+                report(routes[:, -72:], dual)
+                routes = routes[:, :-72]
+                actual = (
+                    routes.reshape(4, -1, 2, 16, 2, 16)
+                    .transpose(3, 4)
+                    .reshape(4, -1, 64, 16)[:, :, :32]
+                    .reshape(4, -1, 16)[:, :rows]
+                )
+                assert torch.equal(actual, reference[:, select])
+                assert not torch.count_nonzero(partials[:, rows:])
+                data = partials[:, :rows]
+                changes = (actual[0, :, :8].sort(1).values != g["router_ids"][select].sort(1).values).any(1)
+                result = (data[0] + data[1]) + (data[2] + data[3])
+                err, gain = stats(result, g["moe"][select])
+                aligned = stats(result[~changes], g["moe"][select][~changes])[0]
+                delta = float((data - expected[:, select]).abs().max())
+                print(
+                    f"rows {rows} trace {us:.2f} us delta {delta:.6g} route changes {int(changes.sum())} FP32 {err:.6g} gain {gain:.7g} same-route {aligned:.6g}",
+                    flush=True,
+                )
+                torch.testing.assert_close(data, expected[:, select], rtol=0, atol=0)
+                assert aligned < 0.015
 
 
 def main():
@@ -169,6 +187,8 @@ def main():
     ap.add_argument("--long", action="store_true")
     ap.add_argument("--reuse", choices=["down", "pair", "both"], default="")
     ap.add_argument("--dual", action="store_true")
+    ap.add_argument("--spread", action="store_true")
+    ap.add_argument("--sweep", action="store_true")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -181,7 +201,19 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, root, visit, args.rows, args.modes, args.share, args.long, args.reuse, args.dual)
+            check(
+                mesh,
+                root,
+                visit,
+                args.rows,
+                args.modes,
+                args.share,
+                args.long,
+                args.reuse,
+                args.dual,
+                args.spread,
+                args.sweep,
+            )
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

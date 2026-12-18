@@ -10,7 +10,19 @@ from ..program import FP32_COPIES
 
 
 def program(
-    x, weights, out, rows, *, records=None, exact=False, low_x=None, low_a=False, share=False, reuse="", dual=False
+    x,
+    weights,
+    out,
+    rows,
+    *,
+    records=None,
+    exact=False,
+    low_x=None,
+    low_a=False,
+    share=False,
+    reuse="",
+    dual=False,
+    spread=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -38,6 +50,10 @@ def program(
         flags.append(("INK_MOE_LOW_X", "1"))
     if low_a:
         flags.append(("INK_MOE_LOW_A", "1"))
+    if spread and rows <= 1024:
+        if split:
+            raise ValueError("Distributed top-k requires one router pass")
+        flags.append(("INK_MOE_ROUTE_GROUP", str(2 if rows <= 128 else 4 if rows <= 256 else 8 if rows <= 512 else 16)))
     if share:
         if not split:
             raise ValueError("Shared reads require 16-token groups")

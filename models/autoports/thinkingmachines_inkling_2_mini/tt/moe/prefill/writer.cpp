@@ -112,6 +112,71 @@ void kernel_main() {
     noc.write_zeros_l1_barrier();
     meta.reserve_back(plan_pages);
     const auto plan = reinterpret_cast<Schedule>(meta.get_write_ptr());
+#ifdef INK_MOE_ROUTE_GROUP
+    // The router projection uses 32 rows per worker. Distribute its
+    // scalar top-k work over 64 workers for shorter prompts.
+    constexpr uint32_t prior_arrivals = 72;
+    constexpr uint32_t owned = INK_MOE_ROUTE_GROUP;
+    if (worker < blocks) {
+        scores.wait_front(8);
+    }
+    arrivals.up(noc, x0, y0, 1);
+    if (worker == 0) {
+        arrivals.wait_min(72);
+        release(1);
+    } else {
+        epoch.wait_min(1);
+    }
+    const uint32_t first_token = worker * owned;
+    if (first_token < rows) {
+        const uint32_t count = rows - first_token < owned ? rows - first_token : owned;
+        const uint32_t sx = x0 + column(first_token / 32);
+        const uint32_t sy_peer = y0 + first_token / 288;
+        for (uint32_t start = 0; start < count; start += 2) {
+            for (uint32_t r = 0; r < 2; ++r) {
+                const uint32_t i = (first_token + start + r) % 32;
+                for (uint32_t col = 0; col < 4; ++col) {
+                    for (uint32_t b = 0; b < 2; ++b) {
+                        for (uint32_t half = 0; half < 2; ++half) {
+                            const uint32_t src = (col * 2 + b) * 4096 + (i / 16) * 2048 + half * 1024 + (i % 16) * 64;
+                            noc.async_read(
+                                UnicastEndpoint{},
+                                scratch,
+                                64,
+                                {.noc_x = sx, .noc_y = sy_peer, .addr = scores.get_read_ptr() + src},
+                                {.offset_bytes = r * 1024 + b * 512 + col * 128 + half * 64});
+                        }
+                    }
+                }
+            }
+            noc.async_read_barrier();
+            for (uint32_t r = 0; r < 2 && start + r < count; ++r) {
+                route(storage + r * 256, storage + 512 + 16 * (start + r));
+            }
+        }
+#ifdef INK_MOE_RECORDS
+        constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+        const auto debug = TensorAccessor(c, get_arg_val<uint32_t>(4));
+        noc.async_write(
+            scratch,
+            debug,
+            64 * count,
+            {.offset_bytes = 2048},
+            {.page_id = first_token / 32, .offset_bytes = 64 * (first_token % 32)});
+#endif
+        noc.async_write(
+            scratch,
+            UnicastEndpoint{},
+            64 * count,
+            {.offset_bytes = 2048},
+            {.noc_x = x0, .noc_y = y0, .addr = gathered.get_write_ptr() + first_token * 64});
+        noc.async_write_barrier();
+    }
+    if (worker < blocks) {
+        scores.pop_front(8);
+    }
+#else
+    constexpr uint32_t prior_arrivals = 0;
     if (worker < blocks) {
         const uint32_t remaining = rows - worker * 32;
         for (uint32_t part = 0; part < 32 && part < remaining; part += group_size) {
@@ -160,10 +225,11 @@ void kernel_main() {
             {.noc_x = x0, .noc_y = y0, .addr = gathered.get_write_ptr() + worker * 2048});
         noc.async_write_barrier();
     }
+#endif
     mark(3);
     arrivals.up(noc, x0, y0, 1);
     if (worker == 0) {
-        arrivals.wait_min(72);
+        arrivals.wait_min(prior_arrivals + 72);
         make_plan(reinterpret_cast<Words>(gathered.get_write_ptr()), plan, rows, storage, storage + 128);
         constexpr uint32_t header = 64 + 8 * capacity;
         const uint32_t bytes = header + 8 * sizeof(Entry) * group_size * plan->waves;
@@ -321,7 +387,7 @@ void kernel_main() {
         gathered.reserve_back(72);
         arrivals.up(noc, x0, y0, 1);
         if (worker == 0) {
-            arrivals.wait_min(72 * (wave + 2));
+            arrivals.wait_min(prior_arrivals + 72 * (wave + 2));
             release(3 + wave);
         } else {
             epoch.wait_min(3 + wave);
