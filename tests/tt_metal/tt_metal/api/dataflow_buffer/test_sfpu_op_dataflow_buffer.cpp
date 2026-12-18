@@ -466,7 +466,9 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
         const double expected = test_case.expected(in_value, in1_value);
         const uint32_t out_element = element_at(output, data.out, i);
         const double out_value = from_element(data.out, out_element);
-        const bool matches = is_integer(data.out) ? out_element == to_element(data.out, expected)
+        // Sign-magnitude has two zeros, +0 and -0 (the sign bit alone): both match an expected zero.
+        const bool matches = is_integer(data.out) ? out_element == to_element(data.out, expected) ||
+                                                        (out_value == 0.0 && expected == 0.0)
                                                   : float_result_matches(test_case, out_value, expected, in1_value);
         if (!matches && mismatches++ < 8) {
             ADD_FAILURE() << "tile " << i / elements_per_tile << " element " << i % elements_per_tile << ": in "
