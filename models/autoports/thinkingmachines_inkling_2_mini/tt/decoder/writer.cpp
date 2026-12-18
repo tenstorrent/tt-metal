@@ -38,6 +38,40 @@ struct Rows {
     }
 };
 
+#ifdef INK_FACECAST
+// Send each live tile face directly to the matmul inputs. All workers
+// reserve 72 tiles even when only part of each face is written.
+inline void scatter_faces(unsigned index, unsigned src, unsigned dst, unsigned rows, bool split) {
+    unsigned count = get_arg_val<uint32_t>(index);
+    for (unsigned rect = 0; rect < count; ++rect) {
+        auto bounds = get_arg_val<uint32_t>(index + 1 + rect);
+        unsigned l = bounds & 255, t = bounds >> 8 & 255, r = bounds >> 16 & 255, b = bounds >> 24;
+        unsigned n = (r - l + 1) * (b - t + 1);
+        bool self = my_x[0] >= l && my_x[0] <= r && my_y[0] >= t && my_y[0] <= b;
+        constexpr bool reverse = noc_index != 0;
+        auto addr = get_noc_multicast_addr(reverse ? r : l, reverse ? b : t, reverse ? l : r, reverse ? t : b, dst);
+        const auto send = [&](unsigned off, unsigned bytes) {
+            if (n == 1) {
+                noc_async_write(src + off, get_noc_addr(l, t, dst + off), bytes);
+            } else if (self) {
+                noc_async_write_multicast_loopback_src(src + off, addr + off, bytes, n);
+            } else {
+                noc_async_write_multicast<2048>(src + off, addr + off, bytes, n);
+            }
+        };
+        for (unsigned j = 0; j < 3; ++j) {
+            if (rows == 16) {
+                send(j * 2048, split ? 2048 : 1024);
+            } else {
+                for (unsigned face = 0; face < (split ? 4u : 2u); ++face) {
+                    send(j * 2048 + face * 512, rows * 32);
+                }
+            }
+        }
+    }
+}
+#endif
+
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
     auto params = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(args + 17 + mlp));
@@ -48,7 +82,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     const unsigned branch = p.worker / 24;
     Group grid(routes);
 #ifdef INK_DIRECT
-#ifdef INK_HALF_FACES
+#if defined(INK_HALF_FACES) || defined(INK_FACECAST)
     DataflowBuffer landing(0), result(7);
 #else
     DataflowBuffer landing(p.rows == 16 ? 0 : 2), result(7);
@@ -62,6 +96,15 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
             local, n, p.control, mlp && p.control ? 3u : branch, {peers + p.worker - local}, states, params, p.rows);
         result.wait_front(3);
 #ifdef INK_DIRECT
+#ifdef INK_FACECAST
+        const unsigned group = groups == 1 ? 0 : branch + 1;
+        scatter_faces(
+            grid.first + get_arg_val<uint32_t>(grid.first + group),
+            result.get_read_ptr(),
+            landing.get_write_ptr() + local * 6144,
+            p.rows,
+            split_input(mlp));
+#else
         const unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
         const unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
         control::Group all{peers};
@@ -88,6 +131,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
                 peer = begin;
             }
         }
+#endif
 #else
         for (unsigned r = 0; r < p.rows; ++r) {
             grid.send(result.get_read_ptr() + r * 192, r, groups == 1 ? 0 : branch + 1, local * 192, 192);

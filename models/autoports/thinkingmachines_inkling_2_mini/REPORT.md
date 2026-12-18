@@ -1,4 +1,4 @@
-Current item: compare 32K output projection precision and coordinated prompt improvements | started 2026-12-18 18:04:49 UTC | next: decide production kernel selection and launch API checks | latest B1 32768 DRAM utilization: 45.39% at 87ec43e484f QO
+Current item: remove per-worker retiling by multicasting active faces | started 2026-12-18 18:06:23 UTC | next: measure hybrid per-user and joint speed through vLLM | latest B1 32768 DRAM utilization: 45.39% at 87ec43e484f QO
 
 # Inkling 2 Mini on QB2
 
@@ -716,3 +716,9 @@ QOXA
 S B1 32K at 12.1324 ms reduces the gap to 50% to 0.9276 ms. The TP vector and local synchronization changes collectively removed 0.305 ms relative to c0545647df2 at 32K. Differences in the union of active experts change the floor at B16.
 
 Estimate 0.07 h for the O long-context check with grouped attention setup, controller tiles, vector reuse, ordered experts and residual overlap. Expect the measured 128-token expert improvement to outweigh the extra output projection pass. Require equality between serial decoding, cold prefill and a branch inside the suffix.
+
+### Direct delivery of live faces
+
+3aa27256d62 verified all five decode buckets, seven dynamic prompt widths and ten sampler traces with 9232 blocks at context 1,048,576. Page-only refresh at 128 agreed with forced greedy logits for 4/8 active noncontiguous slots at positions 127, 128 and 129. Per-chip usage after replay 28,501,103,616 bytes, free 5,140,756,480 bytes. Trace bytes 21,233,664 narrow, 53,936,128 including wide and 54,673,408 with samplers (52.14 MiB). Device 0.0211 h. Keep 128 MiB for the production trace region to cover program changes while freeing additional cache capacity.
+
+Estimate 0.08 h plus device. B1 MLP layout accounts for 130.5 μs, and the QKV variant can also expose that cost. Distribute six 32-byte faces from each producing stripe straight to their final positions in the activation tiles. For the full group that is 12 multicast requests instead of 72 unicast writes per sender. At B16 it is six multicast requests of 1024 bytes instead of 216 unicast writes per sender. Use the 72-worker completion broadcast. Expect at least 0.2 ms improvement for B1 and a larger B16 effect. Require identical outputs including inactive slots checked by the existing probe.

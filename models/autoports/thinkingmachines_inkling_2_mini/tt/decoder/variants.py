@@ -9,6 +9,7 @@ VARIANTS = (
     "INKLING_LOW_WO",
     "INK_TP_CONV",
     "INK_FAST_RELEASE",
+    "INK_FACECAST",
     "INK_LOCAL_SYNC",
     "INK_MULTICAST",
     "INK_DIRECT",
