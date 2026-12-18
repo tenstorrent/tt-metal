@@ -1,3 +1,4 @@
 .work/
 _local/
 __pycache__/
+!device_jobs.csv

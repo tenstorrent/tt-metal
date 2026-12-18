@@ -1,4 +1,4 @@
-Current item: Multicast expert inputs and isolate the million-token index error | Started 2026-12-18T04:31:46Z | Next: Consolidate exact schedules, serve SWE hard | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Correct the SFPU build and measure the first 2048 combined schedule | Started 2026-12-18T04:35:12Z | Next: Hard SWE session, direct prefix and 32K accuracy checks | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -323,3 +323,80 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 9b83f4aadc rotation 1/7 slowed the M32 group test at T2048 by 0.46/0.13 ms instead of saving 0.4–1.0. Two groups per barrier slower by 2.38 ms. Leave both off. Estimate 0.4 h to test multicast. For M16 T2048, 1456 groups, each column travels to 32 up workers. Source traffic in one direction 1.145 GB. Multicast brings it to 35.8 MB. A saturated source worker would spend 1.104 ms on unicasts vs 0.035 ms launching multicasts at 43.2 GB/s. Try 0.7 ms savings on the measured 7.83 ms standalone path. Use a two-burst input ring, ensuring every member of the multicast group has unpacked the original before overwrite.
 
 9b83f4aadc 1797568330. M8 projections at B4/8/16 310.77/505.37/891.95 µs on layer 5 vs 315.84/521.44/949.11. Saving at B16 57.16 µs vs estimated 40–55, output identical. Assertion again fired on the layer 27 unmodified B4 path. 1797568314 early gate B1 BF16 98.24/98.33 µs at layers 0/70. Recurrence tail 15.48 µs vs 20.90, saving 5.42 vs expected 3–5. 1797568287 overlapping 128-row TP windows passed T128,257,513,2048. T2048 with parallel routing 18.314 ms vs 19.520 ms (saving 1.206 vs predicted 0.9). 649b6c0273 / 1797568076 BF16 flush-columns B16 GDP passed at 173.057 µs. 3432118551 / 1797568382 validated M32 starting point 12.39 ms at 2048.
+
+<!-- cost-start -->
+## Time and API-equivalent cost
+
+Snapshot at 2026-12-18 04:34:52 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 260 completed attempts, including 54 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+
+$332.4113 API-equivalent · 600,590,507 tokens
+
+3.3848 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+
+| Model | input | cached | writes | output | total | USD | hours |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| gpt-6.3-astra | 596604199 | 591133800 | 0 | 1289969 | 597894168 | 331.8155 | 16.7273 |
+| gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
+| Total (elapsed) | 599281758 | 593737532 | 0 | 1308749 | 600590507 | 332.4113 | 3.3848 |
+
+| Agent | input | cached | writes | output | total | USD | hours |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| main | 193023909 | 191471541 | 0 | 315660 | 193339569 | 101.6340 | 3.3848 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 132745449 | 131523676 | 0 | 330254 | 133075703 | 75.5938 | 3.3740 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 143464639 | 141926216 | 0 | 350268 | 143814907 | 83.0886 | 3.3738 |
+| 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 127370202 | 126212367 | 0 | 293787 | 127663989 | 71.4991 | 3.2316 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.3631 |
+| Total (elapsed) | 599281758 | 593737532 | 0 | 1308749 | 600590507 | 332.4113 | 3.3848 |
+
+| Work item | input | cached | writes | output | total | USD | hours |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| (before first status) | 0 | 0 | 0 | 0 | 0 | 0.0000 | 0.0000 |
+| host checks and fused model study | 3163997 | 2956429 | 0 | 13371 | 3177368 | 2.9484 | 0.0546 |
+| QB2 bandwidth and dispatch probe | 5000232 | 4903810 | 0 | 26903 | 5027135 | 3.1085 | 0.0425 |
+| dense FFN fusion | 23082562 | 22753139 | 0 | 68199 | 23150761 | 13.8071 | 0.1376 |
+| GDP recurrence and fused projection | 12899504 | 12797770 | 0 | 37061 | 12936565 | 7.4154 | 0.0720 |
+| DSA projections and indexer normalization | 30688009 | 30488487 | 0 | 46015 | 30734024 | 15.6322 | 0.1152 |
+| shortcut MoE program | 41964707 | 41571319 | 0 | 103306 | 42068013 | 23.9079 | 0.2555 |
+| full stack teacher forcing | 26298848 | 26020384 | 0 | 62342 | 26361190 | 15.1295 | 0.2088 |
+| B1 decode profile and serving | 17528097 | 17402657 | 0 | 41119 | 17569216 | 9.6093 | 0.0934 |
+| batched decode | 81333425 | 80727223 | 0 | 142292 | 81475717 | 42.8322 | 0.3851 |
+| grouped prompt MoE | 58038449 | 57495502 | 0 | 131150 | 58169599 | 32.5878 | 0.3502 |
+| traced prompt integration | 17900137 | 17758691 | 0 | 35049 | 17935186 | 9.6370 | 0.0853 |
+| adapter accuracy and warm HTTP checkpoint | 12802631 | 12667533 | 0 | 26524 | 12829155 | 7.2088 | 0.0779 |
+| MoE critical path profiling and HTTP concurrency | 15002877 | 14891151 | 0 | 25112 | 15027989 | 7.8547 | 0.0626 |
+| GPQA-10 and measured stage bounds | 18152685 | 18030767 | 0 | 38727 | 18191412 | 9.7367 | 0.0940 |
+| MoE gate traffic and projection overlap during GPQA-10 | 5801260 | 5715922 | 0 | 17668 | 5818928 | 3.6758 | 0.0493 |
+| B16 MoE pipelining during GPQA-10 | 8164986 | 8026535 | 0 | 20885 | 8185871 | 5.1536 | 0.0540 |
+| configuration buffer and sparse TP4 checks during GPQA-10 | 3519742 | 3483973 | 0 | 10121 | 3529863 | 2.0846 | 0.0274 |
+| router precision diagnosis during GPQA-10 | 10370273 | 10276379 | 0 | 31688 | 10401961 | 6.1292 | 0.0690 |
+| warm validation cache and two-user serving | 9726763 | 9655694 | 0 | 21349 | 9748112 | 5.2848 | 0.0603 |
+| 256-token fused prompt expert pipeline | 9332337 | 9280812 | 0 | 17499 | 9349836 | 4.8245 | 0.0444 |
+| profile decode and validate scheduling changes | 26109385 | 25883190 | 0 | 46032 | 26155417 | 14.0041 | 0.1338 |
+| Check prompt windows, dispatch buffers and prefix reuse | 2902105 | 2870484 | 0 | 6023 | 2908128 | 1.6421 | 0.0136 |
+| Adopt larger dispatch buffer and test timing with early MoE selection | 6022181 | 5942170 | 0 | 13363 | 6035544 | 3.5515 | 0.0370 |
+| Stream expert activations for larger prompt chunks | 14169532 | 14031495 | 0 | 30387 | 14199919 | 7.9324 | 0.0914 |
+| Validate 133 KiB dispatch capacity and larger prompt windows | 8507921 | 8426921 | 0 | 24525 | 8532446 | 4.9998 | 0.0614 |
+| Profile expert stages and compare output head layouts | 3679596 | 3645932 | 0 | 6224 | 3685820 | 1.9766 | 0.0167 |
+| Validate serving at 133 KiB and check protected value columns | 9896730 | 9793943 | 0 | 21829 | 9918559 | 5.6130 | 0.0508 |
+| Repair delayed release and prefix copy initialization | 1720343 | 1706305 | 0 | 7195 | 1727538 | 1.0826 | 0.0149 |
+| Measure true cold prefill and check the served adapter | 9331117 | 9276782 | 0 | 12886 | 9344003 | 4.6608 | 0.0314 |
+| Reduce expert startup with parallel routing | 17698218 | 17598597 | 0 | 31367 | 17729585 | 9.0911 | 0.0846 |
+| Validate larger embedding and FFN windows, prepare SWE checkpoint | 5423089 | 5347853 | 0 | 8888 | 5431977 | 3.0965 | 0.0201 |
+| Isolate score rounding in near-tied routing and replay real API requests | 10147569 | 10080675 | 0 | 16130 | 10163699 | 5.2126 | 0.0391 |
+| Reuse repeated expert weights within a decode batch | 8440702 | 8399523 | 0 | 14426 | 8455128 | 4.2663 | 0.0511 |
+| Overlap expert tile exchange with the next group and measure projections | 4568367 | 4474088 | 0 | 10749 | 4579116 | 2.9738 | 0.0619 |
+| Account for mixed precision and test protected GDP and head accuracy | 5571512 | 5490055 | 0 | 11998 | 5583510 | 3.3276 | 0.0378 |
+| Desynchronize expert column reads and profile in-flight group transfers | 2457142 | 2425036 | 0 | 6425 | 2463567 | 1.4839 | 0.0151 |
+| Serve SWE easy with recurrent prefix reuse and audit the run | 4532753 | 4480051 | 0 | 12604 | 4545357 | 2.7178 | 0.0310 |
+| Overlap prompt MoE fabric delivery with latent expansion during SWE | 5358581 | 5297482 | 0 | 18062 | 5376643 | 3.3303 | 0.0393 |
+| Pack batch MoE gate and latent inputs into row tiles | 2787413 | 2752638 | 0 | 11583 | 2798996 | 1.8426 | 0.0200 |
+| Add a held-out fp32 check on model-written SWE tokens | 9110515 | 9038417 | 0 | 24631 | 9135146 | 5.1774 | 0.0463 |
+| Test generated prefix reuse against cold replay and overlap GDP output | 3349611 | 3335446 | 0 | 5025 | 3354636 | 1.6485 | 0.0133 |
+| Correct shortcut RMS reduction and separate cache effects from baseline route errors | 3082035 | 3062347 | 0 | 5792 | 3087827 | 1.6141 | 0.0158 |
+| Trace full-model time and routing with in-batch expert reuse | 12200726 | 12100597 | 0 | 24215 | 12224941 | 6.6099 | 0.0678 |
+| Multicast expert inputs and isolate the million-token index error | 11443094 | 11373328 | 0 | 22010 | 11465104 | 5.9879 | 0.0515 |
+| Total (elapsed) | 599281758 | 593737532 | 0 | 1308749 | 600590507 | 332.4113 | 3.3848 |
+<!-- cost-end -->
+
+Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
