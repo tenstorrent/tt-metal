@@ -357,9 +357,9 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     kw.rem = a.rem;
     kw.amm_only = true;
     kw.one_chunk = a.one_chunk;  // GCL3
-    // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU) or output chunks: neither has a device
-    // check on a transposed collective program yet (GCL4, 2026-12-18)
-    kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk;
+    // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU), output chunks or the fused addcmul:
+    // none has a device check on a transposed collective program yet (GCL4, GCL5, 2026-12-18)
+    kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk && !epi.tern;
     if (a.tr_only && !kw.tr) {
         return std::nullopt;
     }
