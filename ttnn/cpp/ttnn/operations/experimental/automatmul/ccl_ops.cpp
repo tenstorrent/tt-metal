@@ -785,8 +785,10 @@ std::vector<std::pair<std::string, double>> ccl_prices(
         if (!p.planned) {
             return {{"fused", p.fused}, {"split", p.split}, {"gather", p.gather}};
         }
-        return {{"fused", p.fused}, {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
-                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk}};
+        // GCL6: "tr" 1 where the fused path's 2D plan is transposed (in0 senders / gate cores in row 0)
+        const bool tr = p.plan && !p.plan->chunks.empty() && p.plan->chunks[0].cfg.tr;
+        return {{"fused", p.fused},       {"split", p.split},       {"gather", p.gather}, {"stall", p.stall},
+                {"amm_full", p.amm_full}, {"amm_grid", p.amm_grid}, {"clk", p.clk},       {"tr", tr ? 1.0 : 0.0}};
     }
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
     const auto geo = cost::geometry(L);

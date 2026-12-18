@@ -357,7 +357,9 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     kw.rem = a.rem;
     kw.amm_only = true;
     kw.one_chunk = a.one_chunk;  // GCL3
-    kw.tr = a.tr;                // GCL6: transposed candidates (FusedAG)
+    // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU) or output chunks: neither has a device
+    // check on a transposed collective program yet (GCL4, 2026-12-18)
+    kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk;
     kw.ochunk = epi.ochunk;      // GCL4 (C8): output chunks (the fused AG's chunk writes)
     // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
