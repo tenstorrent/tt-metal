@@ -1,0 +1,120 @@
+"""NemoChonk-Nano on a 1x4 QB2 mesh: model-level assembly.
+
+Prefill runs the ttnn-op path (glue + stage prefill functions); decode runs one fused program per block
+(tt/fused, assembled in tt/decode.py). Both share the caches/states owned by the stages:
+- GDP: conv + fp32 recurrent state per (slot, block)  -> tt/gdp
+- MQA: paged KV + indexer key caches                  -> tt/mqa
+Weight prep is per stage (prepare_<stage>_weights), cached on disk under ckpt.CACHE.
+"""
+from __future__ import annotations
+
+import importlib
+import math
+
+import torch
+
+import ttnn
+
+from . import ckpt
+from .common import all_reduce, heartbeat
+from .glue import DenseFFN, Embedding, LMHead, Streams, norm_weight, read_factors, write_factors
+
+PKG = __name__.rsplit(".", 1)[0]
+
+
+def _stage(name):
+    return importlib.import_module(f"{PKG}.{name}")
+
+
+class BlockGlue:
+    """Per-block reads/writes/norms (the wide-residual connections around mixer and FFN)."""
+
+    def __init__(self, mesh, b: ckpt.Block):
+        m = f"layers.{b.mixer_sub}."
+        self.b = b
+        self.mix_read = read_factors(m + "attention_connection.reader.read_logit")
+        self.mix_norm = norm_weight(mesh, m + "attention_norm.weight")
+        self.mix_write = write_factors(m + "attention_connection.")
+        if b.ffn != "none":
+            f = f"layers.{b.ffn_sub}."
+            self.ffn_read = read_factors(f + "ffn_connection.reader.read_logit")
+            self.ffn_norm = norm_weight(mesh, f + "ffn_norm.weight")
+            self.ffn_write = write_factors(f + "ffn_connection.")
+        if b.ffn == "moe":
+            self.sc_read = read_factors(m + "shortcut_moe_reader.read_logit")
+            self.sc_norm = norm_weight(mesh, m + "shortcut_moe_pre_norm.weight")
+
+
+class NemoChonk:
+    def __init__(self, mesh, *, max_slots: int, caches=None, layers=None):
+        """layers: optional subset of block indices (tests)."""
+        self.mesh = mesh
+        self.blocks = [b for b in ckpt.blocks() if layers is None or b.idx in layers]
+        gdp, mqa, moe = _stage("gdp"), _stage("mqa"), _stage("moe")
+        self.gdp, self.mqa, self.moe = gdp, mqa, moe
+        with heartbeat("model weights"):
+            self.embed = Embedding(mesh)
+            self.head = LMHead(mesh)
+            self.glue, self.mixer_w, self.ffn_w = [], [], []
+            for b in self.blocks:
+                print(f"[model] block {b.idx} {b.mixer}/{b.ffn}", flush=True)
+                self.glue.append(BlockGlue(mesh, b))
+                self.mixer_w.append(
+                    gdp.prepare_gdp_weights(mesh, b) if b.mixer == "gdp" else mqa.prepare_mqa_weights(mesh, b)
+                )
+                if b.ffn == "dense":
+                    self.ffn_w.append(DenseFFN(mesh, b))
+                elif b.ffn == "moe":
+                    self.ffn_w.append(moe.prepare_moe_weights(mesh, b))
+                else:
+                    self.ffn_w.append(None)
+        self.max_slots = max_slots
+        self.caches = caches  # set by allocate_caches()
+
+    # ---------------------------------------------------------------- caches / state
+    def allocate_caches(self, num_kv_blocks: int, block_size: int):
+        gdp_blocks = [b for b in self.blocks if b.mixer == "gdp"]
+        mqa_blocks = [b for b in self.blocks if b.mixer == "mqa"]
+        self.caches = {
+            "gdp": self.gdp.allocate_gdp_state(self.mesh, gdp_blocks, self.max_slots),
+            "mqa": self.mqa.allocate_mqa_caches(self.mesh, mqa_blocks, num_kv_blocks, block_size),
+        }
+        return self.caches
+
+    # ---------------------------------------------------------------- prefill (one row)
+    def prefill_row(self, ids: torch.Tensor, start: int, slot: int, page_table_row: torch.Tensor, want_logits=True):
+        """Compute ids[start:] (absolute positions start..len-1) for one sequence; returns fp32 logits of the last
+        position [V] (host) if want_logits."""
+        T = ids.shape[-1] - start
+        Tp = max(32, math.ceil(T / 32) * 32)
+        chunk = torch.zeros(1, Tp, dtype=torch.int32)
+        chunk[0, :T] = ids[start:].int()
+        idt = ttnn.from_torch(chunk, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                              mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+        X = Streams.from_embedding(self.embed(idt))
+        gstate, mcache = self.caches["gdp"], self.caches["mqa"]
+        for b, gl, mw, fw in zip(self.blocks, self.glue, self.mixer_w, self.ffn_w):
+            h = X.read(gl.mix_read, gl.mix_norm)
+            u = X.read(gl.sc_read, gl.sc_norm) if b.ffn == "moe" else None
+            if b.mixer == "gdp":
+                y = self.gdp.gdp_prefill(mw, h, gstate[b.idx], slot, start, T)
+            else:
+                y = self.mqa.mqa_prefill(mw, h, mcache[b.idx], page_table_row, start, T)
+            ttnn.deallocate(h)
+            y = all_reduce(y)
+            X.write(gl.mix_write, y)
+            ttnn.deallocate(y)
+            if b.ffn != "none":
+                g = X.read(gl.ffn_read, gl.ffn_norm)
+                z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u)
+                z = all_reduce(z)
+                X.write(gl.ffn_write, z)
+                ttnn.deallocate(z)
+                ttnn.deallocate(g)
+                if u is not None:
+                    ttnn.deallocate(u)
+        if not want_logits:
+            return None
+        last = Streams([ttnn.slice(x, (0, 0, T - 1, 0), (1, 1, T, ckpt.D)) for x in X.xs])
+        lg = self.head(last)  # [1,1,1,V/4] per chip, fp32
+        return torch.cat([ttnn.to_torch(t).float().reshape(-1) for t in ttnn.get_device_tensors(lg)])

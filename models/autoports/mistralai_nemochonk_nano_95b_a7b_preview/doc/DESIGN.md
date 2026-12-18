@@ -76,3 +76,8 @@ the decode layout.
   - MQA: `mqa_prefill(w, h, caches, page_table_row, start_pos)`.
   - MoE: `moe_prefill(w, g, u)` (routed + shared partials summed; the routed latent all-reduce is internal).
   - Weight prep per stage: `prepare_<stage>_weights(mesh, block) -> w` (cached on disk).
+- Cache/state allocation (lead's `tt/model.py` calls these):
+  `allocate_gdp_state(mesh, gdp_blocks, max_slots) -> {block_idx: state}` and
+  `allocate_mqa_caches(mesh, mqa_blocks, num_kv_blocks, block_size) -> {block_idx: caches}`; the per-block object
+  is what `gdp_prefill` / `mqa_prefill` and the decode stages receive. Prefill gets `n_valid` (rows beyond it are
+  padding and must not touch state or caches).
