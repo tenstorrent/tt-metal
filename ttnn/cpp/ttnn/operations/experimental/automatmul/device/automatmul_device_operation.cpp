@@ -242,7 +242,7 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
             const auto& sp = *k.sparse;
             for (uint64_t v : {uint64_t(0x5BA25E), uint64_t(sp.T), uint64_t(sp.E), uint64_t(sp.D0), uint64_t(sp.pages),
                                uint64_t(sp.page_bytes), uint64_t(sp.k), uint64_t(sp.a_sparse), uint64_t(sp.zero_fill),
-                               uint64_t(sp.cap), uint64_t(sp.res)}) {
+                               uint64_t(sp.cap), uint64_t(sp.res), uint64_t(sp.in1_slots), uint64_t(sp.mc)}) {
                 combine(h, v);
             }
         }
@@ -259,6 +259,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
     // nothing, so the default key is unchanged
     if (L.fabric) {
         combine(h, 0xFAB1ULL);
+    }
+    // NAT5: in0_column_offset's window (none adds nothing: the default key is unchanged)
+    if (L.epi.ktf) {
+        combine(h, (uint64_t(L.epi.koff) << 32) | L.epi.ktf);
     }
     if (L.epi.act.has_value()) {
         combine(h, std::hash<std::string>{}(L.epi.act->op));
