@@ -292,6 +292,29 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
                 tiles = torch.stack([torch.cat([torch.cat([v[0], v[1]], 1), torch.cat([v[2], v[3]], 1)], 0)
                                      for v in vals])  # faces 0..3 -> [32, 32]
                 Ot, lt, oc = tiles[0][:16], tiles[1][:16], tiles[2][:16]
+                f32 = lambda a: a.to(torch.int32).view(torch.float32).double()  # noqa: E731
+                b16 = lambda a: (torch.stack([a & 0xFFFF, a >> 16], 1).reshape(-1).to(torch.int32) << 16  # noqa: E731
+                                 ).view(torch.float32).double()
+                lw = raw[u * dec.G]
+                fm = f32(lw[272:296]).reshape(3, 8)
+                U = [f32(lw[296 + 64 * p_: 360 + 64 * p_]).reshape(4, 16)[:, : 4 * nd] for p_ in range(2)]
+                stk = b16(lw[424:488]).reshape(8, 16)[: 4 * nd]
+                ot = b16(lw[488:520]).reshape(4, 16)
+                print(f"    DBGO chip {c} leader fm M_c {fm[0, :4*nd].tolist()} M {fm[1, :4*nd].tolist()} "
+                      f"l_c {fm[2, :4*nd].tolist()}", flush=True)
+                for p_ in range(2):
+                    print(f"    DBGO chip {c} leader cb_m page {p_} rows 0..3: {U[p_].tolist()}", flush=True)
+                    ex = (U[p_] @ stk) / U[p_].sum(1, keepdim=True)
+                    print(f"    DBGO chip {c}   page {p_}: (U o)/(U 1) d<16 vs dev out: maxdiff "
+                          f"{float((ex - ot).abs().max()):.3g}; per-head dev/expected "
+                          + " ".join(f"{float((ot[h] * ex[h]).sum() / (ex[h] * ex[h]).sum()):.4f}" for h in range(4)),
+                          flush=True)
+                print(f"    DBGO chip {c} leader stack rows (o of rows 4c+h, d<4) {stk[:, :4].tolist()}", flush=True)
+                print(f"    DBGO chip {c} leader out vs ref (d<16) per head "
+                      + " ".join(f"{float((ot[h] * full[4 * c + h, :16]).sum() / (full[4 * c + h, :16] ** 2).sum()):.4f}"
+                                 for h in range(4)) + f" | stack rows of chip 0 vs ref per head "
+                      + " ".join(f"{float((stk[h] * full[4 * c + h, :16]).sum() / (full[4 * c + h, :16] ** 2).sum()):.4f}"
+                                 for h in range(4)), flush=True)
                 selc = dbgs[c][u][0]
                 if len(selc) == 0:
                     print(f"    DBGO chip {c}: no keys", flush=True)

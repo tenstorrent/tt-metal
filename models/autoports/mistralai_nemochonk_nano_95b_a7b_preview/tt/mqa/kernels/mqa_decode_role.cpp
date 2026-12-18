@@ -168,7 +168,9 @@ constexpr bool EXP_MCOMB = NAMED("EXP_MCOMB") != 0;
 // keys when they live there)
 constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
 // diagnosis (debug runs, t < 512): core g = 0 also dumps its partial tiles O~_0, l~ and its combiner output o_0 into
-// the debug page, words [528, 2064) (bf16 tiles)
+// the debug page, words [528, 2064) (bf16 tiles); the leader also its mesh-combine inputs into words [272, 520): fm
+// row 0 (M_c, M, l_c: 8 columns each), U rows 0..3 x cols 0..15 of both cb_m pages (fp32), stack tile 0 face 0 rows
+// 0..7 (bf16), out tile 0 face 0 rows 0..3 (bf16)
 constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
 constexpr uint32_t s_nsp = NAMED("s_nsp");        // NCRISC -> BRISC: score tiles done (+1 once its histogram is in L1)
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
@@ -1574,6 +1576,11 @@ void kernel_main() {
             L1W(fb + tofs(0, r, 4))[0] = mc;
             L1W(fb + 4096 + tofs(0, r, 4))[0] = mm;
             L1W(fb + 8192 + tofs(0, r, 4))[0] = lc;
+            if (EXP_DBGO && g == 0 && r < 8) {
+                L1W(dm(o_sel) + 4 * (272 + r))[0] = mc;
+                L1W(dm(o_sel) + 4 * (280 + r))[0] = mm;
+                L1W(dm(o_sel) + 4 * (288 + r))[0] = lc;
+            }
         }
         cb_push_back(cb_M, 3);
         cb_push_back(cb_land, LPAGES);
@@ -1582,6 +1589,16 @@ void kernel_main() {
         cb_wait_front(cb_cout, nout);
         cbarrier();
         const uint32_t cb0 = get_read_ptr(cb_cout);
+        if (EXP_DBGO && g == 0 && carg(A_DBG)) {  // mesh-combine inputs (TRISC has packed U and the stack by now)
+            l1copy(dm(o_sel) + 4 * 296, base_of(cb_m), 256);
+            l1copy(dm(o_sel) + 4 * 360, base_of(cb_m) + 4096, 256);
+            l1copy(dm(o_sel) + 4 * 424, base_of(cb_stack), 256);
+            l1copy(dm(o_sel) + 4 * 488, cb0, 128);
+            noc_async_read_barrier();
+            const InterleavedAddrGen<true> dg{.bank_base_address = carg(A_DBG), .page_size = 4 * (16 + SELCAP)};
+            noc_async_write(dm(o_sel) + 4 * 272, dg.get_noc_addr(u * G + g) + 4 * 272, 4 * 248);
+            noc_async_write_barrier();
+        }
         if constexpr (IN_LAND) {  // face rows straight into the relay's landing: head h, d tile k -> tile 8h + k, row u % RR
             const uint32_t oxy = carg(A_OUTXY);
             const uint32_t lo = carg(A_LOUT) + (u / RR) * LOUT_RT + (u % RR) * 32;
