@@ -81,7 +81,6 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
 )
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
-
 PCC_THRESHOLD = 0.99
 TRACE_PCC_THRESHOLD = 0.97
 TRACE_PCC_THRESHOLD_HOST = 0.96
