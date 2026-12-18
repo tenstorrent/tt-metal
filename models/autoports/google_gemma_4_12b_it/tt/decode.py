@@ -150,3 +150,89 @@ class DecodeLayer:
         ttnn.experimental.nlp_concat_heads_decode(ys, num_heads=8, output_tensor=bk.attn[self.kind])
         ttnn.deallocate(ys)
         ttnn.generic_op(io4, pr4)
+
+
+class DecodeModel:
+    """48 decode layers + embedding + LM head + device sampler. One step (traceable, no host work):
+    embed(tok) -> layers -> LM head (logits + per-worker top-64) -> sampler -> tok; pos += 1."""
+
+    def __init__(self, mesh, cfg: Gemma4Config = None, layers=None, max_pos=262144 + 1024, wdtype=ttnn.bfloat8_b):
+        import time
+
+        from .fused import lm_head as lm
+        from .kv_cache import vllm_layer_groups
+
+        self.mesh = mesh
+        self.cfg = cfg = cfg or Gemma4Config()
+        self.layer_ids = list(range(cfg.n_layers)) if layers is None else list(layers)
+        self.groups = vllm_layer_groups(cfg)
+        t0 = time.time()
+        self.layers = [DecodeLayer(mesh, cfg, i, wdtype=wdtype) for i in self.layer_ids]
+        t1 = time.time()
+        self.table = lm.load_embedding(mesh)
+        self.lm = lm.LMHeadWeights(mesh, cfg)
+        from . import weights
+
+        self.ropes = {}
+        for kind in ("sliding", "global"):
+            cos, sin = weights.rope_tables(cfg, kind, max_pos)
+            self.ropes[kind] = p1.rope_table(mesh, cos, sin)
+        self.ready = ttnn.create_global_semaphore(mesh, crs([p4.F_CORE]), 0)
+        self.sampler = lm.Sampler(mesh, cfg)
+        self.buckets = {}
+        self.load_s = (t1 - t0, time.time() - t1)
+
+    def bucket(self, B):
+        from .fused import lm_head as lm
+
+        if B not in self.buckets:
+            th = 16 if B <= 16 else 32
+            bk = make_bucket(self.mesh, self.cfg, B, th)
+            bk.tok = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 32, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+            bk.logits = lm.logits_tensor(self.mesh, self.cfg)
+            bk.cand = lm.candidate_tensors(self.mesh, B)
+            bk.p_embed = lm.build_embed_program(self.mesh, self.table, bk.tok, bk.xf[0], bk.xb[0], B, th)
+            bk.io_embed = [bk.tok, self.table, bk.xf[0], bk.xb[0]]
+            par = len(self.layer_ids) % 2
+            bk.p_lm = lm.build_lm_program(self.mesh, self.lm, bk.xb[par], bk.logits, bk.cand, th, self.cfg)
+            bk.io_lm = [bk.xb[par], self.lm.w, bk.logits, bk.cand[0], bk.cand[1]]
+            self.buckets[B] = bk
+        return self.buckets[B]
+
+    def set_inputs(self, bk, tok, pos):
+        """Host -> device: tok [B] ints, pos [B] ints (-1 = inactive slot)."""
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        t = torch.zeros(1, 1, 1, 32, dtype=torch.int32)
+        t.view(-1)[: len(tok)] = torch.as_tensor(tok, dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), bk.tok
+        )
+        p = torch.as_tensor(pos, dtype=torch.int32).reshape(bk.B)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(p, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), bk.pos
+        )
+
+    def layers_forward(self, bk, cache, tables):
+        for j, L in enumerate(self.layers):
+            lc = cache.layer(L.i)
+            L.forward(bk, self.ropes[L.kind], self.ready, j % 2, lc.k, lc.v, tables[lc.group])
+
+    def step(self, bk, cache, tables, sample=True):
+        """tables: group id -> device page table [B, n] int32. Leaves the next tokens in bk.tok, pos advanced."""
+        ttnn.generic_op(bk.io_embed, bk.p_embed)
+        self.layers_forward(bk, cache, tables)
+        ttnn.generic_op(bk.io_lm, bk.p_lm)
+        if sample:
+            self.sampler(bk.cand, out=bk.tok)
+            ttnn.plus_one(bk.pos, skip_negative_entries=True)
+
+    def logits_host(self, bk):
+        lg = ttnn.to_torch(bk.logits, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=3)).float()
+        return lg.reshape(32, -1)[: bk.B]

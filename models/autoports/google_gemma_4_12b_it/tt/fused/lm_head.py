@@ -34,8 +34,15 @@ def _ta(t):
 
 
 # ---------------------------------------------------------------------------------------------- embedding
-def build_embed_program(mesh, table, ids, xf, xb, B, th):
-    ws, _ = workers()
+EMBED_CORES = [(x, y) for y in range(6) for x in range(10)]
+
+
+def build_embed_program(mesh, table, ids, xf, xb, B, th, cfg: Gemma4Config = None):
+    """table: raw bf16 embedding [V, H] row-major (load_embedding); scale sqrt(H) applied exactly in fp32."""
+    import math
+
+    cfg = cfg or Gemma4Config()
+    ws = EMBED_CORES
     nc = KTX // len(ws)
     assert nc * len(ws) == KTX
     CB_SCR = 0
@@ -54,7 +61,11 @@ def build_embed_program(mesh, table, ids, xf, xb, B, th):
         kernel_source=f"{KDIR}/embed.cpp",
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=crs(ws),
-        compile_time_args=[CB_SCR, th, B, nc] + _ta(ids) + _ta(table) + _ta(xf) + _ta(xb),
+        compile_time_args=[CB_SCR, th, B, nc, f32_bits(math.sqrt(cfg.hidden))]
+        + _ta(ids)
+        + _ta(table)
+        + _ta(xf)
+        + _ta(xb),
         runtime_args=rt,
         config=ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
@@ -63,12 +74,13 @@ def build_embed_program(mesh, table, ids, xf, xb, B, th):
     return ttnn.ProgramDescriptor(kernels=[k], cbs=cbs, semaphores=[])
 
 
-def load_embedding(mesh, cache_root="/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"):
-    """The prefill model's cached table ([V, H] bf16 row-major, replicated), shared file."""
-    base = os.path.join(cache_root, "embed_scaled")
+def load_embedding(mesh, cache_root=CACHE_ROOT):
+    """Raw bf16 embedding table [V, H] row-major, replicated (the scale is applied in the embedding kernel)."""
+    os.makedirs(cache_root, exist_ok=True)
+    base = os.path.join(cache_root, "embed_raw")
     path = f"{base}_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin"
     t = ttnn.as_tensor(
-        None if os.path.isfile(path) else W.embedding_scaled(),
+        None if os.path.isfile(path) else W._file().get_tensor(W.P + "embed_tokens.weight"),
         dtype=ttnn.bfloat16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=None,

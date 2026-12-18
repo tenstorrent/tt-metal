@@ -1,0 +1,124 @@
+"""Full decode model: teacher-forced decode over a golden text from position 0 (B=1), logits vs the fp32 golden
+logits (KL, top-1 per position bucket), then traced step timing at given contexts and batch sizes.
+env: DM_TEXT (gpqa), DM_STEPS (all), DM_TIME ("1:4096,1:32768,16:4096" batch:context pairs; empty = skip)
+"""
+import json
+import os
+import sys
+import time
+
+import torch
+from safetensors import safe_open
+
+import ttnn
+from models.autoports.google_gemma_4_12b_it.reference import accuracy as acc
+from models.autoports.google_gemma_4_12b_it.tt import decode as dm
+from models.autoports.google_gemma_4_12b_it.tt import kv_cache as kvc
+
+GOLD = "/home/ttuser/bringup-gemma4-12b-p300/goldens"
+
+
+def tables_for(mesh, B, ctx, cfg, share=False):
+    """Block ids per group: user b of group g gets its own contiguous range (share: all users the same range, for
+    timing only); returns (num_blocks, {group: tensor})."""
+    ns = (ctx + kvc.SLIDING_BLOCK - 1) // kvc.SLIDING_BLOCK
+    ng = (ctx + kvc.GLOBAL_BLOCK - 1) // kvc.GLOBAL_BLOCK
+    nxt = 1
+    host = {}
+    for g in range(6):
+        n = ng if g == 5 else ns
+        t = torch.zeros(B, n, dtype=torch.int32)
+        for b in range(B):
+            t[b] = torch.arange(nxt, nxt + n)
+            if not share or b == B - 1:
+                nxt += n
+            else:
+                t[b] = torch.arange(nxt, nxt + n)
+        host[g] = t
+    dev = {
+        g: ttnn.from_torch(
+            t,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        for g, t in host.items()
+    }
+    return nxt, dev
+
+
+def main():
+    text = os.environ.get("DM_TEXT", "gpqa")
+    steps = os.environ.get("DM_STEPS", "")
+    timing = os.environ.get("DM_TIME", "1:4096,1:32768,16:4096")
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
+    try:
+        t0 = time.time()
+        M = dm.DecodeModel(mesh, max_pos=32768 + 1024)
+        print(f"load {time.time()-t0:.0f}s (layers {M.load_s[0]:.0f}s, rest {M.load_s[1]:.0f}s)", flush=True)
+        cfg = M.cfg
+        if text:
+            f = safe_open(f"{GOLD}/{text}.safetensors", "pt")
+            ids = f.get_tensor("ids")
+            role = torch.tensor(json.load(open(f"{GOLD}/{text}.json"))["role"])
+            S = ids.shape[0] if not steps else min(int(steps), ids.shape[0])
+            nb, tabs = tables_for(mesh, 1, S + 64, cfg)
+            cache = kvc.allocate(mesh, nb, cfg)
+            bk = M.bucket(1)
+            out = torch.zeros(S, cfg.vocab)
+            t1 = time.time()
+            for p in range(S):
+                M.set_inputs(bk, [int(ids[p])], [p])
+                M.step(bk, cache, tabs, sample=False)
+                out[p] = M.logits_host(bk)[0]
+            print(f"teacher-forced {S} steps {time.time()-t1:.0f}s", flush=True)
+            ref = f.get_tensor("logits")[:S].float()
+            rep = acc.compare_logits(out, ref, role=role, offset=0)
+            print(acc.format_report(rep), flush=True)
+            # greedy agreement with the golden's next tokens on model-written rows
+            nxt = ids[1 : S + 1]
+            m = role[1 : S + 1] == 1
+            print(
+                f"device argmax == written token on model rows: {(out[: len(nxt)].argmax(-1)[m[: len(nxt)]] == nxt[m[: len(nxt)]]).float().mean():.4f}"
+                f" (ref argmax: {(ref[: len(nxt)].argmax(-1)[m[: len(nxt)]] == nxt[m[: len(nxt)]]).float().mean():.4f})",
+                flush=True,
+            )
+            cache.deallocate()
+        for spec in [s for s in timing.split(",") if s]:
+            B, ctx = (int(v) for v in spec.split(":"))
+            nb, tabs = tables_for(mesh, B, ctx + 256, cfg, share=True)
+            cache = kvc.allocate(mesh, nb, cfg)
+            bk = M.bucket(B)
+            M.set_inputs(bk, [1] * B, [ctx - 1] * B)
+            M.step(bk, cache, tabs)
+            M.set_inputs(bk, [1] * B, [ctx - 1] * B)
+            n = 16
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            for _ in range(n):
+                M.step(bk, cache, tabs)
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            M.set_inputs(bk, [1] * B, [ctx - n - 1] * B)
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            M.set_inputs(bk, [1] * B, [ctx - n - 1] * B)
+            ts = []
+            for _ in range(3):
+                t = time.perf_counter()
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                ts.append((time.perf_counter() - t) / n)
+                M.set_inputs(bk, [1] * B, [ctx - n - 1] * B)
+            ttnn.release_trace(mesh, tid)
+            ms = sorted(ts)[1] * 1e3
+            print(f"TIME B={B} ctx={ctx}: {ms:.2f} ms/step  {B/ms*1e3:.1f} tok/s total", flush=True)
+            cache.deallocate()
+            for t in tabs.values():
+                ttnn.deallocate(t)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
