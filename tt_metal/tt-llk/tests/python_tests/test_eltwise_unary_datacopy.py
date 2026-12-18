@@ -366,6 +366,11 @@ _WAIT_RES_MATH_SRCB_VLD = {
     ChipArchitecture.WORMHOLE: (1 << 7) | (1 << 11),
     ChipArchitecture.BLACKHOLE: (1 << 4) | (1 << 8),
 }
+# wait_res bits for "math pipe idle" and "SrcA valid".
+_WAIT_RES_MATH_SRCA_VLD = {
+    ChipArchitecture.WORMHOLE: (1 << 7) | (1 << 10),
+    ChipArchitecture.BLACKHOLE: (1 << 4) | (1 << 7),
+}
 _SETRWC_CLR_AB = 0b11  # clear_ab_vld: release both SrcA and SrcB
 _SETRWC_SET_AB = 0b11  # BitMask: reset the SrcA and SrcB counters
 
@@ -393,7 +398,8 @@ def _decode_setrwc(word):
     reason="The SrcB wait is in the Wormhole and Blackhole A2D math MOPs.",
 )
 def test_a2d_srcb_release_order():
-    """A2D MOVA2D MOPs must wait for SrcB valid before SETRWC CLR_AB releases both banks.
+    """A2D MOVA2D MOPs must wait for SrcB valid, and the B2D SCALAR MOVB2D MOP for SrcA valid,
+    before SETRWC CLR_AB releases both banks.
 
     This checks the end ops the real MOP builders program; it does not run the MOP.
     """
@@ -421,27 +427,53 @@ def test_a2d_srcb_release_order():
     )
 
     words = [int(word) & 0xFFFFFFFF for word in configuration.run().result]
-    expected_wait = {
-        "opcode": _STALLWAIT_OPCODE,
-        "stall_res": _STALL_RES_MATH,
-        "wait_res": _WAIT_RES_MATH_SRCB_VLD[get_chip_architecture()],
-    }
-    expected_release = {
-        "opcode": _SETRWC_OPCODE,
-        "clear_ab_vld": _SETRWC_CLR_AB,
-        "rwc": 0,
-        "bitmask": _SETRWC_SET_AB,
-    }
-    paths = ("MOVA2D DEST_NORM", "MOVA2D DEST_32B_LOW")
-    for index, path in enumerate(paths):
+    arch = get_chip_architecture()
+
+    def expected_wait(wait_res):
+        return {
+            "opcode": _STALLWAIT_OPCODE,
+            "stall_res": _STALL_RES_MATH,
+            "wait_res": wait_res,
+        }
+
+    def expected_release(bitmask):
+        return {
+            "opcode": _SETRWC_OPCODE,
+            "clear_ab_vld": _SETRWC_CLR_AB,
+            "rwc": 0,
+            "bitmask": bitmask,
+        }
+
+    # (path, waited source, expected STALLWAIT, expected SETRWC), in the order the kernel records them.
+    paths = (
+        (
+            "MOVA2D DEST_NORM",
+            "SRCB_VLD",
+            expected_wait(_WAIT_RES_MATH_SRCB_VLD[arch]),
+            expected_release(_SETRWC_SET_AB),
+        ),
+        (
+            "MOVA2D DEST_32B_LOW",
+            "SRCB_VLD",
+            expected_wait(_WAIT_RES_MATH_SRCB_VLD[arch]),
+            expected_release(_SETRWC_SET_AB),
+        ),
+        (
+            "MOVB2D SCALAR",
+            "SRCA_VLD",
+            expected_wait(_WAIT_RES_MATH_SRCA_VLD[arch]),
+            expected_release(0),
+        ),
+    )
+    for index, (path, source, wait, release) in enumerate(paths):
         end_op0, end_op1 = words[2 * index : 2 * index + 2]
-        assert _decode_stallwait(end_op0) == expected_wait, (
+        assert _decode_stallwait(end_op0) == wait, (
             f"{path} end op 0 is {hex(end_op0)} = {_decode_stallwait(end_op0)}; "
-            f"expected STALLWAIT(STALL_MATH, MATH | SRCB_VLD) = {expected_wait}"
+            f"expected STALLWAIT(STALL_MATH, MATH | {source}) = {wait}"
         )
-        assert _decode_setrwc(end_op1) == expected_release, (
+        assert _decode_setrwc(end_op1) == release, (
             f"{path} end op 1 is {hex(end_op1)} = {_decode_setrwc(end_op1)}; "
-            f"expected SETRWC(CLR_AB, 0, 0, 0, 0, SET_AB) = {expected_release}"
+            f"expected SETRWC(CLR_AB, 0, 0, 0, 0, {release['bitmask']}) = {release}"
         )
 
 
