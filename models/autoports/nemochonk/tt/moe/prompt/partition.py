@@ -184,6 +184,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         raw(plan, 22, 128 * (full.route_rows if rows == 8192 else rows) + 2048),
         raw(all_workers, 24, (16 if Pipeline.assemble_up or subpanels or rows == 8192 else 8) * 16),
     ]
+    if lane_plan and full.lane_reuse:
+        cbs.append(raw(workers, 31, 8192))
     if full:
         if not large:
             cbs.append(raw(workers, 22, 4224))
@@ -410,6 +412,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if lane_plan:
                 for op in kernels[-2:]:
                     op.defines = [*op.defines, *plan_flags]
+                    if full.lane_reuse:
+                        op.defines = [*op.defines, ("NEMO_LANE_REUSE", str(full.lane_reuse))]
+                if full.tilize_latent:
+                    kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
             if configure_vc:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:
@@ -461,6 +467,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
             assert Pipeline.prompt_activation == 1 and not Pipeline.pairs
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_PACK_ACT", str(Pipeline.pack_activation))]
+        if k == 32 and lane_plan and full.tilize_latent:
+            kernels[-1].defines = [*kernels[-1].defines, ("NEMO_TILIZE_LATENT", "1")]
         if Pipeline.dual_rows & (1 if k == 24 else 2):
             assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and m == 32
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_ROWS", "1")]

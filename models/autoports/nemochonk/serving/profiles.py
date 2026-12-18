@@ -49,6 +49,7 @@ class Profile:
             "--rolling-gdp",
             "--short-projection",
             "--row-decode",
+            "--early-experts",
         ]
         if self.users == 16:
             args += ["--batch-route", "both14", "--deep-experts"]

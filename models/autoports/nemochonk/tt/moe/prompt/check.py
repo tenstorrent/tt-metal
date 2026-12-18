@@ -20,6 +20,7 @@ from ...probe import traced_us
 from ...runtime import Runtime
 from ...store_trials import controls
 from .. import MoE
+from . import pipeline_cases
 from .front import Prompt
 from .grouped import Pipeline, placement
 
@@ -168,9 +169,14 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         times = rank_times.median(0).values
         if prompt.side or prompt.paired_shared == 2:
             times[0, 1] = times[56, 1]
-        if prompt.split_shared:
+        if prompt.split_shared or prompt.packed_split:
             times[4, 3:5] = times[57, 3:5]
         if Prompt.profile_stalls:
+            if prompt.lane_reuse:
+                hits = pipeline_cases.reuse_hits(ids.flatten().tolist(), prompt.lane_reuse, prompt.lane_bias)
+                actual = ticks[:, 64:112, 31].reshape(len(ticks), 2, 8, 3)
+                assert (actual == torch.tensor(hits)).all(), (actual, hits)
+                print("weight reuse by lane", hits, "groups", sum(hits), flush=True)
             times_us = ticks[:, 1, 24:30].float().median(0).values / 1350
             print(
                 "planner us first/waits/issue/read/build/clear",
@@ -416,7 +422,24 @@ def main():
         "--short-fourth", action="store_true", help="Compare T128 fourth-lane cuts against the normal three streams"
     )
     p.add_argument("--late-vc", nargs="+", choices=read_channels.CHANNELS)
+    p.add_argument(
+        "--expert-pipeline",
+        nargs="+",
+        choices=pipeline_cases.schedules(),
+        help="Compare packed split, latent tilization and local slot reuse on the all_late2 schedule",
+    )
     a = p.parse_args()
+    if a.expert_pipeline and (
+        a.expert_pipeline[0] != "all_late2"
+        or a.tail_plan != [0]
+        or a.compare_wide
+        or a.late_vc
+        or any(a.lane_bias + a.dram_reorder + a.pack_activation + a.dual_rows + a.split_shared)
+        or a.prompt_activation != [1]
+        or a.guard_projection
+        or (a.stalls and not a.profile)
+    ):
+        p.error("Use --expert-pipeline all_late2 ... with a clean --tail-plan 0 baseline and --profile for --stalls")
     if a.late_vc and (a.tail_plan != [0] or a.compare_wide or any(a.lane_bias) or any(a.dram_reorder)):
         p.error("--late-vc requires a clean --tail-plan 0 baseline")
     if a.short_fourth and not (
@@ -808,6 +831,34 @@ def main():
                         if a.dual or a.input_groups:
                             mode = "dual" if a.dual else "input groups"
                             print(mode, "snapshots exact", i, n, fast_dual, phases, flush=True)
+                    if a.expert_pipeline and tail_plan == 0:
+                        assert phases == 2 and expert_vc == "one"
+                        base = read_channels.channel_schedules()["all_late2"]
+                        for name in a.expert_pipeline:
+                            options, pack, first = pipeline_cases.schedules()[name]
+                            settings = dict(
+                                local_reads={**base, **options}, first_norm_rows=first, normalize_half=first < 128
+                            )
+                            with patch.multiple(Prompt, **settings), patch.object(Pipeline, "pack_activation", pack):
+                                print("expert pipeline", name, Prompt.local_reads, pack, first, flush=True)
+                                candidate = run(
+                                    mesh,
+                                    layer,
+                                    b,
+                                    gold,
+                                    ckpt(f"layers.{i}.router_biases"),
+                                    n,
+                                    lambda key: ckpt(f"layers.{i}." + key),
+                                    a.profile,
+                                )
+                                assert candidate.keys() == control.keys()
+                                for key in control:
+                                    assert torch.equal(control[key], candidate[key]), (i, name, key)
+                                    assert torch.equal(
+                                        control[key].contiguous().view(torch.uint8),
+                                        candidate[key].contiguous().view(torch.uint8),
+                                    ), (i, name, key)
+                                print("expert pipeline snapshots exact", i, name, flush=True)
                     if a.late_vc and tail_plan == 0:
                         assert phases == 2 and expert_vc == "one"
                         for vc in a.late_vc:

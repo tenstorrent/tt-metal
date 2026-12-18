@@ -127,7 +127,7 @@ def configure_weights():
         if os.getenv("NEMO_EARLY_EXPERTS") == "1":
             from ..tt.moe import LATENT
 
-            MoE.ahead = (72000, 64, LATENT)
+            MoE.ahead = (64000, 80, LATENT) if os.getenv("NEMO_ROW_DECODE") == "1" else (72000, 64, LATENT)
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
 

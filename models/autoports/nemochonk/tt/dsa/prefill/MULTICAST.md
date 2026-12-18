@@ -1061,3 +1061,97 @@ tests do not exercise hardware. Estimated 0.25 h analysis, 0.35–0.50 h
 implementation and 0.04 h device time. Actual CPU work was about
 0.14 h analysis and 0.19 h implementation and checks. Board results
 are pending.
+
+Standalone run 1797636088 at 451244eab4 passed all eight configurations
+on all ranks. The relative score error against CPU was 0.0003233.
+Paired control, resident, resident with peer exchange and resident with
+exchange and DRAM took 691.1, 702.3, 712.4 and 753.9 cycles per page
+respectively. The last corresponds to 4.54 µs/query at P811008.
+
+The comparison changed with relay replay 1797635704. Its wall time was
+15.705 µs/query and the shared stream 8.597, including about 2 µs of
+terminal selection that the handoff option can move off the critical
+path. A follow-up CPU event model used 128 queries from each of the
+eight 811008 captures, FP32 proxy scores, 36–48 cycles per prospective
+hit, 25–33 per active row and up to 220000 per intermediate compaction.
+It accounted for pair production, peer readiness, three slots, both
+selector movers, and checkpoint boundaries. At 754 cycles the resident
+stream cost 5.37–5.89 µs/query before histogram work. Swapping two
+rows per mover between the sparse second and dense sixth shards gave
+4.95–5.20 before that work. At least three full exchanges of candidates
+and updated masks would be needed to preserve the original checkpoint
+and tie order. An integration plan reusing TEMP for the 16 IQ groups
+after private reads and adding a 32 KiB packed weight bank approaches
+750 KiB of CB storage. The estimated benefit over relay with handoff
+is only about 0.1–0.7 µs/query, with substantial scheduling risk and
+0.9 h projected implementation time. Keep this as a standalone probe.
+
+## Overlapping two groups of peer reads
+
+The opt-in `--relay-prefetch` requires `--relay-ring --peer-signals`
+and both prefetch and lookahead. Only the reader kernel acquires a
+new define. No CB, semaphore, persistent state or launch is added.
+Slot order, key addresses and chronological consumption are unchanged.
+The unmodified path handles private reads, partial or empty windows,
+and short prefixes.
+
+NCRISC fetches six-page groups. It waits for group zero, publishes it
+and starts group one. At the third page of group g, two-page lookahead
+has consumed the last score through g−1. TRISC has already unpacked
+and retired that score's inputs. Group g+2 may reuse the slot of g−1,
+allowing ten pages before its publication. A cumulative reservation
+includes all of g+1 and the live pages of g+2. The previous reservation
+and the new one can span a ring wrap, but each DMA group is contiguous.
+Only the last group can be partial. Parity tags 1 and 2 isolate the
+two pending groups and the read command resets to tag 0 between
+groups. An unrelated read barrier may drain a later group early.
+Publication still waits on the oldest tag and pushes its pages first.
+Credits follow publication exactly as before. The loader's 64-page
+lead covers up to 15 pages of inter-query skew, two lookahead pages,
+and all 18 physical pages including a partial upcoming relay block.
+
+In 1797635704, the slowest shard spent 1.714 µs/query issuing reads
+and 0.785 waiting for scores. The compute floor at 4160 pages is
+1.54 µs/query. With 735–775 cycles per math page and 4100–4800 cycles
+per six-page delivery, a simulation including the two output queues,
+checkpoint rendezvous and read lookahead predicted a central gain of
+0.2–0.6 µs/query. This corresponds to 1–3 s at a million tokens for
+eight attention layers if the benefit scales with context above
+262144. Splitting alternate groups across both movers saved only
+another 0.01 µs/query in that model.
+
+A randomized C++ mock used the actual loader and reader code with
+out-of-order completion, old-slot poisoning and undefined behavior
+sanitization. For 32-, 64- and 128-token blocks, 4182 unicast
+schedules delivered 42706560 pages and restored 41952 tables. Of
+these schedules 1560 had no common interval. Another 3066 mixed
+rectangle schedules delivered 36378688 pages. A separate liveness
+model covered 696 start/rank combinations over all 96 workers,
+166212 cutoff checks and 182918144 score pages. A host descriptor
+comparison checked 640 rank programs, including prompt widths 512
+and 4096, and preserved existing controls. No device action was
+part of these CPU checks.
+
+Use the four-rank job wrapper with these arguments. Omit only
+`--relay-prefetch` for the control. Keep the external clock and the
+existing ID, output, cache and event checks.
+
+```sh
+M=models/autoports/nemochonk
+python -m models.autoports.nemochonk.tt.dsa.prefill.check "$M/reference/_local/gold_32768" \
+  --fabric --own-queries --tokens 512 --queries 8 --shards 6 --trim-merge --compact \
+  --canonical --refine --scan-profile --split-index --expand-replay --share-cutoff \
+  --fine-cutoff --prefetch-index --split-merge --ordered-bits --split-kv --lookahead \
+  --fast-refine --four-head-refine --local-refine --check-transport --screen-rows \
+  --multicast-after 32768 --align-cutoff --global-cutoff --replay "$M/.work/1797603235-a1a634d6b3" \
+  --repeats 1 --overlap-loader --adaptive-compact --screen-bands --scan-epochs \
+  --sample-blocks 4 --fast-cutoff --paired-counts 1 --blend-and-screen --block-qk \
+  --dual-sender --pilot-carry --pilot-tail 81920 --early-stream --pilot-bins \
+  --striped-tail --shared-tiles --key-masks --aligned-loaders --local-pilot \
+  --ring-pairs 3 --flow-ring --pair-stream --window-stream --relay-ring \
+  --peer-signals --handoff-tail --relay-prefetch
+```
+
+Estimated 0.25–0.40 h design, 0.18–0.25 h for the tagged reader and
+0.04 h device time. Actual CPU work from 23:22 to 23:39 UTC was
+approximately 0.20 h design and 0.08 h implementation and validation.

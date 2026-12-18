@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+"""T4096 prompt trials and independent host checks of local slot reuse."""
+
+
+def schedules():
+    both = dict(packed_split=True, tilize_latent=True)
+    all_three = dict(both, lane_reuse=96)
+    # The last two columns select the W1 activation and first normalized panel.
+    return {
+        "all_late2": ({}, 0, 128),
+        "split": (dict(packed_split=True), 0, 128),
+        "tilize": (dict(tilize_latent=True), 0, 128),
+        "reuse": (dict(lane_reuse=96), 0, 128),
+        "split-reuse": (dict(packed_split=True, lane_reuse=96), 0, 128),
+        "both": (both, 0, 128),
+        "both-pack": (both, 2, 128),
+        "all-three": (all_three, 0, 128),
+        "all-three-pack": (all_three, 2, 128),
+        "all-three-half": (all_three, 0, 64),
+    }
+
+
+def lane_order(experts, lookahead):
+    """Search unconsumed records directly, without the firmware's link table."""
+    pending = list(range(len(experts)))
+    previous = [None, None]
+    order = []
+    hits = 0
+    while pending:
+        i = len(order)
+        slot = i % 2
+        first = pending[0]
+        window = min(lookahead, max(0, len(experts) - 64 - first))
+        pick = first
+        if i - first <= window // 2:
+            for j in pending:
+                if j > first + window:
+                    break
+                if experts[j] == previous[slot]:
+                    pick = j
+                    break
+        pending.remove(pick)
+        hits += previous[slot] == experts[pick]
+        previous[slot] = experts[pick]
+        order.append(pick)
+    return order, hits
+
+
+def reuse_hits(ids, lookahead, bias):
+    """Rebuild the three lists from the actual router choices in creation order."""
+    lanes = [[], [], []]
+    counts = [0] * 512
+    groups = 0
+    for e in ids:
+        if counts[e] % 32 == 0:
+            phase = groups % (3 * bias + 1) if bias else groups
+            lanes[phase % 3].append(e)
+            groups += 1
+        counts[e] += 1
+    return [lane_order(lane, lookahead)[1] for lane in lanes]

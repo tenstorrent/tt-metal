@@ -47,6 +47,9 @@ class Prompt:
     expert_channel = None
     lane_bias = 0
     lane_plan = 0
+    lane_reuse = 0
+    tilize_latent = False
+    packed_split = False
     feed = 0
     packed_shared = None
     shared_ahead = 0
@@ -112,6 +115,11 @@ class Prompt:
         if self.route_rows is None:
             self.route_rows = 280 if rows > 2048 else (112 if rows >= 512 else 224)
         self.old, self.res, self.out = old, res, out
+        # These schedules use the 4096-row activation and plan aliases.
+        # Leave every smaller bucket and the wide plan on its own path.
+        for name in ("lane_reuse", "tilize_latent", "packed_split"):
+            value = (self.local_reads or {}).get(name, getattr(self, name))
+            setattr(self, name, value if rows == 4096 else 0)
         self.up, self.down, self.shared, other = placement(self.mesh)
         self.plan = other[0]
         if self.projection_lead:
@@ -226,6 +234,18 @@ class Prompt:
             assert self.l1 and self.precise_read and self.precise_stat and not self.fused_mix
         if self.shared_ahead:
             assert self.shared_ahead in (1, 2, 3) and self.packed_shared and self.stage_shared and not self.split_shared
+        if self.lane_reuse or self.tilize_latent or self.packed_split:
+            assert rows == 4096 and self.local_plans and self.lane_plan == 3 and self.planner == 4
+            assert layer.dual and Pipeline.fast_dual and Pipeline.phases == 2 and Pipeline.balance == 0
+            assert self.dram_reorder == 3 and self.lane_reuse in (0, 64, 96, 128)
+            assert Pipeline.ahead == 8 and Pipeline.packed(32) and Pipeline.prompt_activation == 1
+            assert not (Pipeline.pairs or Pipeline.latent_push or Pipeline.assemble_up or Pipeline.dual_rows)
+            assert self.stream_tail and self.overlap_sum and self.packed_shared and self.w1_pieces == 4
+            assert self.pipeline_input and self.stage_shared and self.paired_shared == 2 and self.shared_ahead == 1
+            assert self.w2_quarters and self.expand_rows == 64 and self.h == 16 and self.links == 2
+            assert self.precise_read and self.precise_stat and self.projection_ahead == 4
+            assert not (self.tiled_hidden or self.early_shared or self.fused_mix or self.guard_projection)
+            assert not (self.split_shared or self.slot_reuse or self.fourth_start or self.reader_store)
         if self.packed_shared:
             assert self.l1 and self.paired_shared and not self.share_tiles and not Pipeline.shared_network
         if self.split_shared == 2:
@@ -365,7 +385,7 @@ class Prompt:
         if self.packed_shared:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_PACK_SHARED", "1")]
-        if self.split_shared:
+        if self.split_shared or self.packed_split:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_SPLIT_SHARED", "2" if down else "1")]
                 if down:
@@ -374,10 +394,10 @@ class Prompt:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
             # CBs 25–28 hold the shared expert projection. CBs 3–11
             # implement the same precise shortcut read as on the helpers.
-            sizes = ((3, 18 if self.split_shared == 2 else 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
+            staged = self.split_shared == 2 or self.packed_split
+            sizes = ((3, 18 if staged else 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
             # The tiler and W2 share storage, with a separate counter
             # for each consumer. BRISC retires CB24, unpack retires CB27.
-            staged = self.split_shared == 2
             projection = (
                 [
                     cb(grid, [25], 32, BF16),
@@ -600,7 +620,8 @@ class Prompt:
             ks.extend(extra)
             cbs.extend(buf)
         if self.spares:
-            extra, buf = self.shared_kernels(down=True) if self.split_shared else self.wide_kernels(shortcut=True)
+            separate = self.split_shared or self.packed_split
+            extra, buf = self.shared_kernels(down=True) if separate else self.wide_kernels(shortcut=True)
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.spares + self.senders + [self.plan])
@@ -650,9 +671,12 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_W2_QUARTERS", "1")]
                 if role(k) == "pull.cpp":
                     k.defines = [*k.defines, ("NEMO_STREAM_SHARED", str(self.rows))]
-        if self.split_shared == 2:
+        if self.split_shared == 2 or self.packed_split:
             for k in ks:
-                if role(k) in {"shared_io.cpp", "shared_compute.cpp", "pull.cpp"}:
+                # The packed path already configures the puller above.
+                if role(k) in {"shared_io.cpp", "shared_compute.cpp"} or (
+                    role(k) == "pull.cpp" and not self.packed_split
+                ):
                     k.defines = [*k.defines, ("NEMO_STREAM_SHARED", str(self.rows))]
         if self.prefetch:
             assert self.l1

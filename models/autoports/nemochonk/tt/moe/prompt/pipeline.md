@@ -1,0 +1,77 @@
+# T4096 expert pipeline trials
+
+All variants start with `all_late2`, a local three-lane plan, two expert
+phases, BF16 shared weights, packed shared outputs and a 128-row tail.
+They change one fused program. No extra dispatch or tensor is needed.
+Smaller buckets and T8192 keep their existing schedules.
+
+## Budget
+
+The 28-layer `all_late2` comparison in job 1797636349 took 255.751 ms,
+or 9.13 ms per MoE layer. Profiles of earlier schedules showed two
+independent limits. A lane takes about 12.7 µs per group. Meanwhile
+the TP exchange must wait for both its routed sum and its quarter of
+the shared down projection.
+
+Using all 28 FP32 router lists, model each successive 128-row receive
+as the later of the preceding receive plus 122 µs or the last required
+group plus 180 µs for sum and receive. Include 110 µs to finish
+combining and a measured residual of about 295 µs. With a first routed
+group near 1.99 ms and shared release near 4.97 ms this predicts about
+9.28 ms. Moving the shared release to 3.9 ms and routed cadence to
+11–11.5 µs predicts 8.23–8.44 ms. If the receive interval rises to
+128 µs and shared release slips to 4.2 ms the estimate is 8.70 ms.
+These are estimates for selecting trials. Only a paired full-stack
+measurement can establish a gain.
+
+## Independent changes
+
+* `split` runs shared W2 on the 16 tilers after all shared W1
+  stores have drained. The original workers can start the latent
+  expansion as soon as its first normalized panel arrives. Each W1
+  reader acknowledges a 256-row input panel after its writes complete.
+  Together the final acknowledgments protect the CB24/CB27 alias.
+  Shared W1 keeps four pieces and the two projections keep packed
+  triples, W2 prefetch and quarter release. A separate CB30 holds six
+  pages on the tilers.
+* `tilize` gathers each 192-byte latent stripe into W2 CB25, retiring
+  the projection first. This removes six 32-byte local reads per live
+  row. The W2 compute kernel tilizes three pages and publishes them
+  in CB16. Its first eight groups prime W1. Gathering W1 group g and
+  latent group g+8 shares one read barrier. Tiling g+8 precedes W2
+  GEMM g. The W1 and latent rings hold 24 and 32 groups, respectively.
+  Before writing g+8, each W2 worker has read g from all eight W1
+  peers, so every W1 peer has finished reading latent g. The fourth
+  CB25 page is padding for a four-page stride in the 64-page ring.
+* `reuse` builds identical permutations privately on the 16 workers
+  in each lane. The 96-record lookahead prefers the expert already
+  resident in the same parity slot. It contracts near the last 64
+  groups. Each worker updates its local deadlines to cover all groups
+  in the original panel prefix. Both weight planes still reserve and
+  publish both slots. A hit skips only their DMA. Mean predicted
+  reuse on the FP32 lists is 358.54 groups, about 0.49 GB of avoided
+  reads per chip, with 8 KiB of extra scratch per worker.
+
+## Checks
+
+Run `python3 -B -S tt/moe/prompt/verify_pipeline.py` from the model
+directory. It compiles the actual local ordering code with ASan and
+UBSan and compares all panel deadlines and offsets with an independent
+search. The standalone device check below also verifies DMA hits on
+all 48 weight workers on every rank against the device-selected IDs.
+It retains the inherited four-phase control, FP32, rank equality,
+inactive rows, eager/traced and snapshot checks. Route this through
+the device job wrapper with M set to the model directory.
+
+```sh
+tt.audit --layouts tt.moe.prompt.check "$M/reference/_local/fp4096" \
+  --cache "$M/.work/cache" --rows 4096 --layers 5 27 --profile --stalls \
+  --dual --fast-dual 1 --phases 2 --balance 0 --expert-vc one --tail-plan 0 \
+  --expert-pipeline all_late2 split reuse tilize both all-three all-three-pack
+```
+
+`both` combines split and tilization. `all-three` adds reuse. The
+`-pack` variants move the W1 activation to PACK. `all-three-half`
+releases the first 64 normalized rows early. Class attributes
+`Prompt.packed_split`, `Prompt.tilize_latent`, and `Prompt.lane_reuse`
+or the same keys in `Prompt.local_reads` select these options.

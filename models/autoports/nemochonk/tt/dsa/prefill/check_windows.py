@@ -49,6 +49,8 @@ def check(mesh, ckpt, args):
     _, kv, _, ik, _ = projections(gold["attention_input"], lambda key: ckpt(f"layers.{args.layer}.attention." + key))
     arena = (blocks + 1) * 32
 
+    sibling = []
+
     def setup(n, control):
         stage = DSA.from_decode(layer.stage)
         if control:
@@ -171,14 +173,18 @@ def check(mesh, ckpt, args):
         return src, dst, cache, run, (update, normalized)
 
     variants = [setup(piece, True), setup(rows, False)]
+    if args.paired_scatter:
+        assert DSA.four_scatter and DSA.fast_scatter and not args.parts
+        with patch.object(DSA, "four_scatter", False):
+            sibling.append(setup(rows, False))
     for index, x in enumerate((kv, ik)):
         data = torch.full((arena, x.shape[1]), 0.125, dtype=torch.bfloat16)
         data[slots] = extend(x, len(slots)).bfloat16()
         if args.compressed and index == 0:
             data = pack_cache(data)
-        for which, (_, _, cache, _, _) in enumerate(variants):
+        for which, (_, _, cache, _, _) in enumerate(variants + sibling):
             rt.put(cache[index], kv_format.pack_index(data) if which and index == 1 else data)
-    for _, _, _, op, _ in variants:
+    for _, _, _, op, _ in variants + sibling:
         op()
     rt.sync()
 
@@ -188,7 +194,7 @@ def check(mesh, ckpt, args):
         rt.put(meta, value)
 
     def outputs(i, count):
-        _, dst, _, _, (update, normalized) = variants[i]
+        _, dst, _, _, (update, normalized) = (variants + sibling)[i]
         out = []
         for tensor, n in ((dst, 3 * count), (update, count), (normalized, count)):
             values = [ttnn.to_torch(t)[:n].clone() for t in ttnn.get_device_tensors(tensor)]
@@ -199,7 +205,7 @@ def check(mesh, ckpt, args):
 
     traces = []
     try:
-        for _, _, _, op, _ in variants:
+        for _, _, _, op, _ in variants + sibling:
             traces.append(rt.capture(op))
         if args.parts:
             for op in variants[1][3].parts:
@@ -210,6 +216,11 @@ def check(mesh, ckpt, args):
                 rt.replay(traces[1])
                 rt.sync()
                 whole = outputs(1, valid)
+                if sibling:
+                    rt.replay(traces[2])
+                    rt.sync()
+                    for x, y in zip(whole, outputs(2, valid), strict=True):
+                        assert torch.equal(x, y), ("unmodified scatter", prefix, valid)
                 for offset in range(0, valid, piece):
                     count = min(piece, valid - offset)
                     set_input(prefix + offset, count)
@@ -233,14 +244,20 @@ def check(mesh, ckpt, args):
                     if index == 1:
                         got = kv_format.unpack_index(got)
                     assert torch.equal(got.view(torch.uint8), ttnn.to_torch(b).view(torch.uint8))
+                if sibling:
+                    alt = ttnn.get_device_tensors(sibling[0][2][index])
+                    for a, b in zip(full, alt, strict=True):
+                        assert torch.equal(ttnn.to_torch(a).view(torch.uint8), ttnn.to_torch(b).view(torch.uint8))
             print("identical caches", rows, prefix, flush=True)
 
             tests = [("control", piece), ("candidate", rows)]
+            if sibling:
+                tests.append(("two movers", rows))
             if args.parts:
                 tests.extend((name, rows) for name in ("input projection", "attention", "output projection"))
             for i, (name, n) in enumerate(tests):
                 set_input(prefix, n)
-                rt.put(variants[min(i, 1)][0], input_rows[: 3 * n])
+                rt.put((variants + sibling)[i if sibling else min(i, 1)][0], input_rows[: 3 * n])
                 rt.sync()
                 times = []
                 for _ in range(4):
@@ -259,6 +276,9 @@ def check(mesh, ckpt, args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("goldens", type=Path)
+    p.add_argument(
+        "--paired-scatter", action="store_true", help="Check and time the two-mover baseline on the same full window"
+    )
     p.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
     p.add_argument("--table-width", type=int, default=0)
     p.add_argument("--compressed", action="store_true")

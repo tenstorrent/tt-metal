@@ -36,7 +36,15 @@ constexpr uint32_t tile_bytes = 393216;
 constexpr uint32_t tile_bytes = 196608;
 #endif
 constexpr uint32_t ring = tile_bytes / (4 * MOE_GROUP * 64), readers = 96 / k;
+#ifdef NEMO_TILIZE_LATENT
+// All the projected columns are in DRAM. CB16 on W2 can therefore
+// use the entire former CB27 region for a rolling three-tile output.
+constexpr uint32_t latent_ring = tile_bytes / (3 * MOE_GROUP * 64);
+static_assert(latent_ring == 32 && ring == 24 && lead == 8 && rows == 4096);
+static_assert(NEMO_LANE_PLAN == 3 && !MOE_ASSEMBLE_UP && !MOE_PAIRS && !MOE_LATENT_PUSH);
+#else
 constexpr uint32_t latent_ring = 65536 / (3 * MOE_GROUP * 64);
+#endif
 #ifdef NEMO_MOE_LARGE
 #ifdef NEMO_WIDE_PLAN
 static_assert(rows == 8192 && MOE_LANES == 3 && MOE_GROUP == 32 && !MOE_PAIRS && !MOE_READ_MODE);
@@ -67,6 +75,9 @@ uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy
 
 #include "partition_probe.hpp"
 #include "assignment.hpp"
+#ifdef NEMO_LANE_REUSE
+#include "lane_reuse.hpp"
+#endif
 #ifdef NEMO_READER_STORE
 #include "reader_store.hpp"
 #endif
@@ -215,6 +226,13 @@ void kernel_main() {
     const uint32_t stream = lane;
 #endif
     const uint32_t groups = assignment::size(stream, records[0]);
+#ifdef NEMO_LANE_REUSE
+    static_assert(NEMO_LANE_PLAN == 3 && rows == 4096 && sum_panels::rows == 128 && MOE_GROUP == 32);
+    auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(31));
+    lane_reuse::plan<NEMO_LANE_REUSE>(stream, groups, records, order);
+    // The weight RISC invalidates its cache after semaphore 2.
+    asm volatile("fence" ::: "memory");
+#endif
 #ifdef NEMO_READER_STORE
     noc_semaphore_set(reader_store::signal(), 0);
 #endif
@@ -247,7 +265,7 @@ void kernel_main() {
     constexpr uint32_t slots_x = latent_ring;
     const uint32_t x_base = tiles;
 #ifdef MOE_PAYLOAD
-    const uint32_t column = tiles + 65536;
+    [[maybe_unused]] const uint32_t column = tiles + 65536;
 #else
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
 #endif
@@ -255,6 +273,8 @@ void kernel_main() {
 #ifdef NEMO_SLOT_REUSE
     const auto order = slot_order::offsets<sum_panels::extra>(records);
     auto record = [&](uint32_t g) { return records + order[assignment::index(stream, g)]; };
+#elif defined(NEMO_LANE_REUSE)
+    auto record = [&](uint32_t g) { return records + order[g]; };
 #elif defined(NEMO_LANE_PLAN)
     auto record = [&](uint32_t g) { return records + stride * (lane_plan::header + g); };
 #else
@@ -295,6 +315,35 @@ void kernel_main() {
 #endif
     static_assert(lead <= 3 && !MOE_ASSEMBLE_UP && MOE_GROUP == 32);
 #endif
+#ifdef NEMO_TILIZE_LATENT
+#if defined(NEMO_DRAM_REORDER)
+    static_assert(k == 32 && NEMO_DRAM_REORDER == 3);
+#else
+    static_assert(k == 24);
+#endif
+    // The projection is over. Its former output space (CB28) is now
+    // the input CB25. A 64-page ring uses four pages per transaction
+    // with three live pages. Every DRAM packet begins on a 64-byte line.
+    auto issue_latent = [&](uint32_t g) {
+        auto entry = record(g);
+        const uint32_t n = entry[1];
+        cb_reserve_back(25, 4);
+        const uint32_t dst = get_write_ptr(25);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t row = entry[2 + i] / 10;
+            noc_async_read_one_packet(latent.get_noc_addr(row) + 192 * bank, dst + 192 * i, 192);
+        }
+    };
+    auto reorder = [&](uint32_t) {
+        // A prior read barrier covers both input streams. W2 has
+        // gathered every W1 result through g-lead before publishing g.
+        // This also protects the old remote reads of the same CB16 slot.
+        cb_push_back(25, 4);
+        cb_wait_front(16, 3);
+        cb_pop_front(16, 3);
+        publish(4, 0, bank);
+    };
+#else
 #ifdef MOE_PAYLOAD
     auto column_address = [&](uint32_t row) {
 #ifdef NEMO_MOE_LARGE
@@ -469,8 +518,9 @@ void kernel_main() {
 #endif
         publish(MOE_ASSEMBLE_UP ? 17 : 4, 0, bank);
     };
+#endif
     if constexpr (k == producer) {
-#ifndef NEMO_EARLY_COLUMN
+#if !defined(NEMO_EARLY_COLUMN) && !defined(NEMO_TILIZE_LATENT)
         for (uint32_t r = 0; r < rows; ++r) {
 #ifdef NEMO_DRAM_REORDER
             if (from_dram(r)) {
@@ -510,6 +560,10 @@ void kernel_main() {
 #endif
 #endif
         for (uint32_t g = 0; g < lead && g < groups; ++g) {
+#ifdef NEMO_TILIZE_LATENT
+            issue_latent(g);
+            noc_async_read_barrier();
+#endif
             reorder(g);
         }
     }
@@ -672,6 +726,15 @@ void kernel_main() {
             }
             cb_reserve_back(0, k);
             stalls.charge(0);
+#ifdef NEMO_TILIZE_LATENT
+            if constexpr (k == producer) {
+                if (g + lead < groups) {
+                    // Immutable rows can be prefetched before waiting
+                    // for W1. Publication stays after the common fence.
+                    issue_latent(g + lead);
+                }
+            }
+#endif
 #ifdef NEMO_FEED
             if constexpr (k == 24) {
                 for (uint32_t j = 0; j < 4; ++j) {

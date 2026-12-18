@@ -81,6 +81,13 @@ void kernel_main() {
     static_assert(MOE_BALANCE == 0 && NEMO_SLOT_BALANCE == 0 && banks == 1 && stride == slot_order::stride);
     const auto order = slot_order::offsets<sum_panels::extra>(records);
     uint32_t last[2] = {512, 512};
+#elif defined(NEMO_LANE_REUSE)
+    static_assert(NEMO_LANE_PLAN == 3 && banks == 1 && stride == 34);
+    const auto order = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(31));
+    uint32_t last[2] = {512, 512};
+#ifdef NEMO_WEIGHT_STALLS
+    uint32_t hits = 0;
+#endif
 #endif
     static_assert(!MOE_READ_MODE && !MOE_COLUMN_READS && !MOE_PAIRS && MOE_GROUP == 32);
 #ifdef NEMO_READER_STORE
@@ -103,10 +110,13 @@ void kernel_main() {
 #else
         const uint32_t g = assignment::index(first, i);
 #endif
-#ifdef NEMO_SLOT_REUSE
+#if defined(NEMO_SLOT_REUSE) || defined(NEMO_LANE_REUSE)
         const uint32_t id = records[order[g]];
         const bool fetch = last[i & 1] != id;
         last[i & 1] = id;
+#if defined(NEMO_LANE_REUSE) && defined(NEMO_WEIGHT_STALLS)
+        hits += !fetch;
+#endif
 #else
 #ifdef NEMO_WIDE_PLAN
         const uint32_t id = records[(g + lane_plan::header) * stride];
@@ -281,6 +291,9 @@ void kernel_main() {
     // RISC may overwrite the other's counters, even on the final group.
     static_assert(banks == 1 && MOE_LANES == 3);
     waits.finish(groups, 128);
+#ifdef NEMO_LANE_REUSE
+    audit[31] = hits;
+#endif
     auto dst = get_noc_addr_from_bank_id<true>(0, NEMO_WEIGHT_STALLS);
     const auto line = (get_compile_time_arg_val(0) == 24 ? 64 : 88) + bank * 3 + lane;
     noc_async_write_one_packet(get_write_ptr(29) + 128, dst + 128 * line, 128);

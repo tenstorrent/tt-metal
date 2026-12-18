@@ -80,21 +80,51 @@ void kernel_main() {
         }
 #endif
     };
-    init(0);
     constexpr bool stream_columns = MOE_COLUMN_READS & (k == 24 ? 1 : 2);
     static_assert(!stream_columns || !MOE_BLOCK);
     constexpr bool pack_rows = MOE_PACK_ROWS && k == 32;
+    constexpr uint32_t banks = assignment::banks;
+#ifdef NEMO_TILIZE_LATENT
+    static_assert(k == 32 && pack_rows && MOE_GROUP == 32 && MOE_AHEAD == 8 && banks == 1);
+    static_assert(NEMO_EXPERT_PHASES == 2 && !MOE_PAIRS && !NEMO_TIMING_MASK);
+    static_assert(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE);
+    if (!count) {
+        return;
+    }
+#else
+    init(0);
     if constexpr (pack_rows) {
         static_assert(!pack_rows || MOE_GROUP == 32);
         pack_untilize_dest_init<3>(y);
     }
+#endif
 #ifdef NEMO_PACK_ACT
     static_assert(k == 24 && cols == 4 && MOE_GROUP == 32 && NEMO_PROMPT_ACTIVATION == 1);
     static_assert(NEMO_EXPERT_PHASES == 2 && !MOE_PAIRS && !NEMO_TIMING_MASK);
     static_assert(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE);
 #endif
-    constexpr uint32_t banks = assignment::banks;
     for (uint32_t g = 0; g < count * banks; ++g) {
+#ifdef NEMO_TILIZE_LATENT
+        // The first eight groups must reach W1 before we can wait on
+        // its first result. Then each W1 gather releases one more group.
+        if (!g || g + MOE_AHEAD < count) {
+            if (g) {
+                pack_untilize_uninit(y);
+            }
+            fast_tilize_init_with_dt<true>(25, 3, 16);
+            for (uint32_t i = g ? g + MOE_AHEAD : 0; i <= g + MOE_AHEAD && i < count; ++i) {
+                cb_wait_front(25, 4);
+                cb_reserve_back(16, 3);
+                fast_tilize_block<true>(25, 3, 16);
+                cb_push_back(16, 3);
+                cb_pop_front(25, 4);
+            }
+            fast_tilize_uninit<true>(25, 16, 3);
+            reconfig_data_format<SrcOrder::Reverse>(0, 1);
+            init(0);
+            pack_untilize_dest_init<3>(y);
+        }
+#endif
         constexpr uint32_t x = MOE_PAIRS >= 2 && k == 24 ? 17 : 0;
         if constexpr (x == 17) {
             if (g % banks == 0) {
