@@ -65,7 +65,22 @@ G_CORE = (10, 6)
     CB_ONES,
     CB_PROF,
 ) = range(19)
-SEM_IN0, SEM_REM, SEM_RINV, SEM_X, SEM_H, SEM_FG, SEM_RD, SEM_GO, SEM_RP, SEM_XG, SEM_HG, SEM_RG, SEM_SF = range(13)
+(
+    SEM_IN0,
+    SEM_REM,
+    SEM_RINV,
+    SEM_X,
+    SEM_H,
+    SEM_FG,
+    SEM_RD,
+    SEM_GO,
+    SEM_RP,
+    SEM_XG,
+    SEM_HG,
+    SEM_RG,
+    SEM_SF,
+    SEM_GH,
+) = range(14)
 
 
 def f32_bits(v):
@@ -266,7 +281,7 @@ def build_program(
         cbd(CB_ONES, bf, 2048, 1, wcrs, tiny=False),
         cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs.merge(fcrs).merge(gcrs).merge(rcrs), tiny=False),
     ]
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(13)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(14)]
 
     rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     wcoords = []
@@ -379,7 +394,9 @@ def build_program(
         [prof.buffer_address(), NW] if prof is not None else []
     )
     fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar, CB_PROF, SEM_SF]
-    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG, th] + (ta(prof) if prof is not None else [])
+    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG, th, 0, SEM_GH]
+    g_ct += ta(prof) if prof is not None else []
+    g1_ct = g_ct[:10] + [1, SEM_GH] + g_ct[12:]
     g_rt = ttnn.RuntimeArgs()
     g_rt[G_CORE[0]][G_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect] + (
         [prof.buffer_address(), NW + 1] if prof is not None else []
@@ -470,6 +487,15 @@ def build_program(
                 runtime_args=g_rt,
                 defines=pdef,
                 config=DM(processor=P0, noc=N1),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_gather.cpp",
+                source_type=FILE,
+                core_ranges=gcrs,
+                compile_time_args=g1_ct,
+                runtime_args=g_rt,
+                defines=pdef,
+                config=DM(processor=P1, noc=N0),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{KDIR}/p4_red_dm.cpp",

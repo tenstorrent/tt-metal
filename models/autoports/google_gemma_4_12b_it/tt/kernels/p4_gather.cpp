@@ -20,8 +20,16 @@ constexpr uint32_t cb_prof = get_compile_time_arg_val(7);
 constexpr uint32_t sem_rg_id = get_compile_time_arg_val(8);  // R -> G: rinv round 2 multicast done
 constexpr uint32_t TH = get_compile_time_arg_val(9);
 constexpr uint32_t T16 = TH * 64, KTX = 120, KTH = 240;
+// ROLE 0 (BRISC, NOC1): first half of each buffer, then the semaphore multicast once both halves landed.
+// ROLE 1 (NCRISC, NOC0): second half of each buffer, then sets the local sem_gh to the round (1: x, 2: h).
+// One multicast per NoC: the two halves travel on separate links (one NoC's multicast measured ~24 GB/s).
+constexpr uint32_t ROLE = get_compile_time_arg_val(10);
+constexpr uint32_t sem_gh_id = get_compile_time_arg_val(11);
 #ifdef P4_PROF
-#define STAMP(i) prof[i] = get_timestamp_32b()
+#define STAMP(i)                       \
+    if constexpr (ROLE == 0) {         \
+        prof[i] = get_timestamp_32b(); \
+    }
 #else
 #define STAMP(i)
 #endif
@@ -33,8 +41,19 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
     return get_noc_multicast_addr(x1, y1, x0, y0, addr);
 }
 
-FORCE_INLINE void bcast(uint32_t src, uint32_t bytes, uint32_t sem_id, uint64_t mc_data, uint64_t mc_sem, uint32_t n) {
-    noc_async_write_multicast(src, mc_data, bytes, n);
+FORCE_INLINE void bcast(
+    uint32_t src, uint32_t bytes, uint32_t sem_id, uint64_t mc_data, uint64_t mc_sem, uint32_t n, uint32_t round) {
+    const uint32_t half = bytes / 2;
+    volatile tt_l1_ptr uint32_t* gh = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_gh_id));
+    if constexpr (ROLE == 1) {
+        noc_async_write_multicast(src + half, mc_data + half, bytes - half, n);
+        noc_async_write_barrier();
+        *gh = round;
+        return;
+    }
+    noc_async_write_multicast(src, mc_data, half, n);
+    noc_async_write_barrier();
+    noc_semaphore_wait_min(gh, round);
     const uint32_t s = get_semaphore(sem_id);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s) = 1;
     noc_semaphore_set_multicast(s, mc_sem, n);
@@ -69,7 +88,8 @@ void kernel_main() {
         sem_x_id,
         mcast_addr(mx0, my0, mx1, my1, x_base),
         mcast_addr(mx0, my0, mx1, my1, get_semaphore(sem_x_id)),
-        n_rect);
+        n_rect,
+        1);
 
     STAMP(3);
     volatile tt_l1_ptr uint32_t* hg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_hg_id));
@@ -81,11 +101,12 @@ void kernel_main() {
         sem_h_id,
         mcast_addr(mx0, my0, mx1, my1, a_base),
         mcast_addr(mx0, my0, mx1, my1, get_semaphore(sem_h_id)),
-        n_rect);
+        n_rect,
+        2);
     STAMP(5);
 #ifdef P4_PROF
-    {
-        constexpr auto prof_args = TensorAccessorArgs<10>();
+    if constexpr (ROLE == 0) {
+        constexpr auto prof_args = TensorAccessorArgs<12>();
         const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(5), 256);
         noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(6)), 256);
         noc_async_write_barrier();
