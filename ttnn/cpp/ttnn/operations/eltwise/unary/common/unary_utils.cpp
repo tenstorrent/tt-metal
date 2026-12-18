@@ -7,11 +7,13 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -20,6 +22,32 @@
 #include <numeric>
 
 namespace ttnn::operations::unary {
+
+RmPageUnits get_rm_page_units(const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec) {
+    const uint32_t in_elem = tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_spec.data_type()));
+    const uint32_t out_elem = tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(output_spec.data_type()));
+    const uint32_t in_width = input_spec.compute_page_size_bytes() / in_elem;
+    const uint32_t out_width = output_spec.compute_page_size_bytes() / out_elem;
+    const uint32_t unit_width = std::gcd(in_width, out_width);
+    if (unit_width == 0) {
+        return {};
+    }
+
+    RmPageUnits units{
+        .input_units_per_page = in_width / unit_width,
+        .output_units_per_page = out_width / unit_width,
+        .input_unit_bytes = unit_width * in_elem,
+        .output_unit_bytes = unit_width * out_elem,
+    };
+    auto alignment = [](const tt::tt_metal::TensorSpec& spec) {
+        return spec.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
+                   ? tt::tt_metal::hal::get_dram_alignment()
+                   : tt::tt_metal::hal::get_l1_alignment();
+    };
+    units.aligned = (units.input_units_per_page == 1 || units.input_unit_bytes % alignment(input_spec) == 0) &&
+                    (units.output_units_per_page == 1 || units.output_unit_bytes % alignment(output_spec) == 0);
+    return units;
+}
 
 const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal::TensorSpec& tensor_spec) {
     return tensor_spec.memory_config().shard_spec();
@@ -88,7 +116,7 @@ enum class OpCost : uint8_t {
 
 // Whether parameter index of op selects its fast variant.
 bool is_fast_variant(const EltwiseUnaryWithParam& op, size_t index) {
-    return op.get_param_if<float>(index).value_or(0.0f) == 1.0f;
+    return op.get_param_as<float>(index).value_or(0.0f) == 1.0f;
 }
 
 OpCost op_cost(const EltwiseUnaryWithParam& op) {
@@ -523,7 +551,7 @@ DramReadPlan get_dram_read_plan(
 }
 
 std::optional<UnaryShardSpecs> get_shard_specs(
-    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec) {
+    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec, uint32_t l1_alignment) {
     const bool input_sharded = input_spec.memory_config().is_sharded();
     const bool output_sharded = output_spec.memory_config().is_sharded();
 
@@ -541,12 +569,11 @@ std::optional<UnaryShardSpecs> get_shard_specs(
     // Each shard row is its own page, padded up to the L1 alignment, so the dense tile pages the
     // borrowed DFB walks only line up with the buffer when that padding is zero.
     if (input_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR) {
-        auto fits_borrowed_dfb = [](const tt::tt_metal::TensorSpec& spec) {
+        auto fits_borrowed_dfb = [l1_alignment](const tt::tt_metal::TensorSpec& spec) {
             const auto& shard = *get_shard_spec(spec);
             const auto tile_hw = spec.tile().get_tile_hw();
             const uint64_t shard_elements = static_cast<uint64_t>(shard.shape[0]) * shard.shape[1];
-            return shard_elements % tile_hw == 0 &&
-                   spec.compute_page_size_bytes() % tt::tt_metal::hal::get_l1_alignment() == 0;
+            return shard_elements % tile_hw == 0 && spec.compute_page_size_bytes() % l1_alignment == 0;
         };
 
         if ((input_sharded && !fits_borrowed_dfb(input_spec)) || (output_sharded && !fits_borrowed_dfb(output_spec))) {
@@ -746,6 +773,7 @@ tt::tt_metal::ShardSpec generate_output_shard_spec(
             static_cast<uint64_t>(padded_out_shape[-1]),
             compute_grid_size,
             memory_layout,
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
             ttnn::operations::data_movement::common::RmPageAlignmentMode::Lenient);
     }
     log_debug(tt::LogOp, "Unary: Generated shard spec over {} populated cores", spec.grid.num_cores());

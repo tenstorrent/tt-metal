@@ -15,51 +15,48 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/layernorm.h"
 #include "api/debug/dprint_pages.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr uint32_t input_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t reduce_scalar_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t intermediate_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t output_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t num_tile_cols = get_compile_time_arg_val(4);
-    constexpr uint32_t block_size = get_compile_time_arg_val(5);
+    constexpr uint32_t num_tile_cols = get_arg(args::num_tile_cols);
+    constexpr uint32_t block_size = get_arg(args::block_size);
 
-    uint32_t num_tile_rows_to_process = get_arg_val<uint32_t>(0);
+    uint32_t num_tile_rows_to_process = get_arg(args::num_tile_rows_to_process);
     constexpr uint32_t onetile = 1;
 
-    CircularBuffer cb_input(input_cb);
-    CircularBuffer cb_reduce_scalar(reduce_scalar_cb);
-    CircularBuffer cb_intermediate(intermediate_cb);
+    DataflowBuffer dfb_input(dfb::input);
+    DataflowBuffer dfb_reduce_scalar(dfb::reduce_scalar);
+    DataflowBuffer dfb_intermediate(dfb::intermediate);
 
-    compute_kernel_hw_startup(input_cb, input_cb, intermediate_cb);
+    compute_kernel_hw_startup(dfb::input, dfb::input, dfb::intermediate);
 
     for (uint32_t tile_row_num = 0; tile_row_num < num_tile_rows_to_process; tile_row_num++) {
         /*
          * x**2
          */
-        reconfig_data_format(input_cb, input_cb);
-        pack_reconfig_data_format(intermediate_cb);
+        reconfig_data_format(dfb::input, dfb::input);
+        pack_reconfig_data_format(dfb::intermediate);
 
         // Disable L1 accumulation when starting a new row
         PACK((llk_pack_reconfig_l1_acc(0)));
 
-        mul_init(input_cb, input_cb);
-        cb_intermediate.reserve_back(onetile);
+        mul_init(dfb::input, dfb::input);
+        dfb_intermediate.reserve_back(onetile);
         for (uint32_t col_tile = 0; col_tile < num_tile_cols; col_tile += block_size) {
-            cb_input.wait_front(block_size);
+            dfb_input.wait_front(block_size);
 
             tile_regs_acquire();
             for (uint32_t i = 0; i < block_size && col_tile + i < num_tile_cols; i++) {
-                mul_tiles(input_cb, input_cb, i, i, i);
+                mul_tiles(dfb::input, dfb::input, i, i, i);
             }
             tile_regs_commit();
 
             tile_regs_wait();
             for (uint32_t i = 0; i < block_size && col_tile + i < num_tile_cols; i++) {
-                // Pack tiles onto each other in the intermediate_cb
-                pack_tile<true>(i /*index into DST*/, intermediate_cb, 0 /*index into intermediate CB*/);
+                // Pack tiles onto each other in dfb::intermediate
+                pack_tile<true>(i /*index into DST*/, dfb::intermediate, 0 /*index into intermediate DFB*/);
 
                 if (col_tile == 0 && i == 0) {
                     // After packing the first tile in this row, enable L1 accumulation
@@ -68,9 +65,9 @@ void kernel_main() {
             }
             tile_regs_release();
 
-            cb_input.pop_front(block_size);
+            dfb_input.pop_front(block_size);
         }
-        cb_intermediate.push_back(onetile);
+        dfb_intermediate.push_back(onetile);
 
         // Disable L1 accumulation
         PACK((llk_pack_reconfig_l1_acc(0)));
@@ -78,8 +75,9 @@ void kernel_main() {
         /*
          * sum(x**2)
          */
-        compute_kernel_lib::reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, intermediate_cb, reduce_scalar_cb, output_cb>(
-            compute_kernel_lib::ReduceInputBlockShape::single());
+        compute_kernel_lib::
+            reduce<PoolType::SUM, ReduceDim::REDUCE_ROW, dfb::intermediate, dfb::reduce_scalar, dfb::output>(
+                compute_kernel_lib::ReduceInputBlockShape::single());
     }
-    cb_reduce_scalar.pop_front(onetile);
+    dfb_reduce_scalar.pop_front(onetile);
 }

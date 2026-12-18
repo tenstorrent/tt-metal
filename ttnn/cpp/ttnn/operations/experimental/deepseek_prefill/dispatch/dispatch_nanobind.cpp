@@ -14,7 +14,7 @@
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "dispatch.hpp"
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 namespace ttnn::operations::experimental::deepseek_prefill::dispatch::detail {
@@ -126,7 +126,7 @@ void bind_dispatch(nb::module_& mod) {
         nb::arg("scales_tensor") = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("subdevice_id") = nb::none(),
-        nb::arg("cluster_axis") = nb::none(),
+        nb::arg("cluster_axis") = 0,
         nb::arg("num_links") = 1,
         nb::arg("topology") = nb::cast(tt::tt_fabric::Topology::Linear),
         nb::arg("use_l1_small_for_semaphores") = false,
