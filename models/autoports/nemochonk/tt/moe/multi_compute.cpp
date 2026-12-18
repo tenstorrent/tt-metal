@@ -20,6 +20,18 @@
 #include "../terminal/readout.hpp"
 #endif
 
+template <uint32_t x, uint32_t w, uint32_t tiles>
+inline void expert_stripe(uint32_t offset) {
+#ifdef NEMO_STRIPE_UNPACK
+    UNPACK((llk_unpack_AB_custom_mm(x, w, 0, offset, tiles)));
+    MATH((llk_math_matmul<dual_math::fidelity<2>, MM_THROTTLE>(0, 1, 1, tiles)));
+#else
+    for (uint32_t k = 0; k < tiles; ++k) {
+        expert_tile(x, w, k, offset + k);
+    }
+#endif
+}
+
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
 #if NEMO_REUSE
@@ -34,9 +46,7 @@ void dot() {
 #else
     constexpr uint32_t tiles = kt;
 #endif
-    for (uint32_t k = 0; k < tiles; ++k) {
-        expert_tile(x, w, k, offset + k);
-    }
+    expert_stripe<x, w, tiles>(offset);
 #ifdef NEMO_SPLIT_EXPERT
     // Both tiles unpack to the same exponent family, transpose and geometry.
 #ifdef NEMO_FAST_DUAL
@@ -45,9 +55,7 @@ void dot() {
     reconfig_data_format<SrcOrder::Reverse>(x, 14);
     expert_init(x, 14, 1);
 #endif
-    for (uint32_t k = 0; k < tiles; ++k) {
-        expert_tile(x, 14, k, offset + k);
-    }
+    expert_stripe<x, 14, tiles>(offset);
 #ifdef NEMO_FAST_DUAL
     reconfig_data_format_srca_skip_int8(w);
 #else

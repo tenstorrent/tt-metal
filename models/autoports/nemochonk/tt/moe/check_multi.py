@@ -120,6 +120,7 @@ def main():
     p.add_argument("--compare-native-w1", action="store_true")
     p.add_argument("--plane-reads", nargs="+", type=int, choices=range(10), default=[MoE.plane_reads])
     p.add_argument("--steady-up", nargs="+", type=int, choices=(0, 1, 2), default=[MoE.steady_up])
+    p.add_argument("--stripe-unpack", nargs="+", type=int, choices=range(4), default=[MoE.stripe_unpack])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
@@ -177,6 +178,7 @@ def main():
                         level,
                         credits,
                         routing,
+                        stripe_unpack,
                         fast_dual,
                         phases,
                         plane_reads,
@@ -198,6 +200,7 @@ def main():
                         a.cache_level,
                         a.credits,
                         a.routing,
+                        a.stripe_unpack,
                         a.fast_dual,
                         ([4, 2] if a.compare_input_passes else a.dual_phases),
                         a.plane_reads,
@@ -216,6 +219,8 @@ def main():
                         else:
                             model.dual_phases = phases
                             print("dual phases", phases, flush=True)
+                        model.stripe_unpack = stripe_unpack
+                        print("stripe unpack", stripe_unpack, flush=True)
                         model.fast_dual = bool(fast_dual)
                         print("fast_dual", fast_dual, flush=True)
                         MoE.batch_routing = routing

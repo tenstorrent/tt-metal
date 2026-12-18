@@ -261,6 +261,7 @@ class MoE:
     input_groups = False
     dual = False
     fast_dual = False
+    stripe_unpack = 0
     dual_phases = 4
     input_phases = 4
 

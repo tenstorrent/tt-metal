@@ -126,6 +126,10 @@ class Group:
         if alias:
             assert striped and reuse
         dual = layer.dual and role != SHARED
+        stripe_unpack = role != SHARED and layer.stripe_unpack & (1 if up else 2)
+        if stripe_unpack:
+            assert layer.input_groups and reuse and layer.expert_phases == 2
+            assert not dual or layer.fast_dual
         if layer.steady_up:
             assert layer.row_activation and (not dual or layer.fast_dual)
             assert layer.steady_up in (1, 2)
@@ -181,6 +185,7 @@ class Group:
                     if role != SHARED and name == "compute" and layer.expert_phases != 4
                     else []
                 )
+                + ([("NEMO_STRIPE_UNPACK", "1")] if stripe_unpack and name == "compute" else [])
                 + ([("NEMO_FAST_DUAL", "1")] if dual and layer.fast_dual else [])
                 + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias and not dual else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
