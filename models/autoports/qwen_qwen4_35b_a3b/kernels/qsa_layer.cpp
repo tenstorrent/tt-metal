@@ -316,7 +316,7 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #define QSA_GRP_MCAST 1
 #endif
 #ifndef QSA_GSEL_HIST
-#define QSA_GSEL_HIST 1
+#define QSA_GSEL_HIST 0
 #endif
 #ifndef QSA_LDM
 #define QSA_LDM 1

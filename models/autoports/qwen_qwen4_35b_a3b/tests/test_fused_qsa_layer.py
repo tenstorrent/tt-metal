@@ -733,6 +733,18 @@ def main():
                     f"reducers in {r(st[RD,0,12].max())}, h sent {r(st[RD,1,5].max())}, hub h mcast {r(st[HUB,1,1])}, "
                     f"HC h in {r(st[HC,0,13].max())}"
                 )
+                if B == 1:  # per-core spread of the attention-core stages (att rows 22, scan 24, keys 20, selected 21)
+
+                    def spread(risc, k):
+                        import numpy as np
+
+                        v = (st[A, risc, k].astype("int64") - int(t0c)) / 1350
+                        return f"min {v.min():.1f} med {float(np.median(v)):.1f} max {v.max():.1f} (core {A[int(v.argmax())]})"
+
+                    print(
+                        f"chip{c} per-core us: att rows {spread(0, 22)} | scan {spread(0, 24)} | keys {spread(1, 20)} | "
+                        f"selected {spread(1, 21)} | K chunks {spread(0, 26)} | V chunks {spread(1, 22)}"
+                    )
                 if G == 1:  # per-core selection split (local select stamps 28 sample, 29 collected, 31 done), us
                     sel_us = lambda a, b: round(float((st[A, 1, b] - st[A, 1, a]).max()) / 1350, 1)  # noqa: E731
                     print(
