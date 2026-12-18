@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -61,6 +62,7 @@ std::vector<CoreCoord> lanes_output_cores(const Plan& plan) {
         return lanes_holders(plan);
     }
     std::vector<CoreCoord> cores;
+    cores.reserve(plan.lanes_out_cores.size());
     for (const auto& [x, y] : plan.lanes_out_cores) {
         cores.emplace_back(static_cast<std::size_t>(x), static_cast<std::size_t>(y));
     }

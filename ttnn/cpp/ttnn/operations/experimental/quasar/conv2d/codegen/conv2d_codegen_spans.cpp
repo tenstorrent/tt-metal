@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/assert.hpp>
 

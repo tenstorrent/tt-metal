@@ -358,7 +358,7 @@ std::optional<tt::tt_metal::MemoryConfig> native_output_memory_config_of(const C
         c.out_channels,
         parallel.shard_orientation,
         matmul);
-    const tt::tt_metal::MemoryConfig memory = conv::create_sharded_memory_config_from_parallel_config(
+    tt::tt_metal::MemoryConfig memory = conv::create_sharded_memory_config_from_parallel_config(
         ttnn::Shape(
             {1, 1, c.batch_size * out_height * out_width, static_cast<std::uint32_t>(route_ceil32(c.out_channels))}),
         output_parallel,

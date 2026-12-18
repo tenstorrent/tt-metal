@@ -26,6 +26,7 @@ namespace ttnn::operations::experimental::quasar::conv2d_codegen {
 
 tt::tt_metal::MemoryConfig columns_output_memory_config(const Plan& plan) {
     std::vector<CoreCoord> holders;
+    holders.reserve(plan.geo.in_shard_cores.size());
     for (const auto& [x, y] : plan.geo.in_shard_cores) {
         holders.emplace_back(static_cast<std::size_t>(x), static_cast<std::size_t>(y));
     }
@@ -80,6 +81,7 @@ std::vector<Column> columns_of(const Plan& plan, const CoreCoord& grid) {
         grid.x,
         grid.y);
     std::vector<Column> columns;
+    columns.reserve(grid.x);
     for (std::size_t j = 0; j < grid.x; ++j) {
         columns.push_back(Column{
             .injector = CoreCoord(j, grid.y - 1),
@@ -151,6 +153,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenColumnsProgramFactory::cre
     // The shards: the input's (a tile-row each at stride 1, whole tile-rows at stride 2) and the output's, a
     // tile-row each, on the grid's first cores row by row; the store on every core.
     std::vector<CoreCoord> holders;
+    holders.reserve(geo.in_shard_cores.size());
     for (const auto& [x, y] : geo.in_shard_cores) {
         holders.emplace_back(static_cast<std::size_t>(x), static_cast<std::size_t>(y));
     }

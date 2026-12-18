@@ -113,6 +113,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenColumnsS2ProgramFactory::c
     // The shards: the input's, whole tile-rows each, and the output's, a tile-row each, both on the grid's first
     // cores row by row (shard h of either on the core of shard h of the store, which is on every core).
     std::vector<CoreCoord> holders;
+    holders.reserve(geo.in_shard_cores.size());
     for (const auto& [x, y] : geo.in_shard_cores) {
         holders.emplace_back(static_cast<std::size_t>(x), static_cast<std::size_t>(y));
     }
