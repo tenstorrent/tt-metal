@@ -88,6 +88,7 @@ struct PipeCall {
     uint32_t per_core_M = 1;
     uint32_t per_core_N = 1;
     uint32_t grid_x = 1, grid_y = 1;
+    bool untilize_out = false;  // GCB4: a row-major output, untilized natively (compute.cpp AMM_UNTILIZE)
 };
 
 struct PipeInfo {

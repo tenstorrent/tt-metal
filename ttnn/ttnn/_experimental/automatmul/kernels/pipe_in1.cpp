@@ -106,6 +106,35 @@ void kernel_main() {
         const uint32_t o_addr = get_arg_val<uint32_t>(3);
         const uint32_t page0 = get_arg_val<uint32_t>(4);
         const uint32_t src0 = get_read_ptr(get_compile_time_arg_val(5));
+#ifdef AMM_OUT_RM
+        // GCB4 untilize_out: the out DFB holds MR x 32 rows of W x 32 datums (compute's untilize pass); page = one row
+        // of the output (aligned bytes OROW), this worker's columns at byte col0 x 32 datums; rows past the output's
+        // MROWS (tile padding) are not written. Same doors / posted + fence as the tile pages.
+        {
+            constexpr uint32_t OROW = get_compile_time_arg_val(13);
+            constexpr uint32_t MROWS = get_compile_time_arg_val(14);
+            constexpr uint32_t cb = otb / 32;  // bytes of one tile column in a row (32 datums)
+            const uint32_t rows = MR * 32 < MROWS ? MR * 32 : MROWS;
+            const uint32_t seg = wreal * cb;
+            if constexpr (OUT_DRAM) {
+                AmmOwFence fence;
+                for (uint32_t r = 0; r < rows; ++r) {
+                    fence.write(src0 + r * W * cb,
+                                get_noc_addr_from_bank_id<true>(r % NBK, o_addr + (r / NBK) * OROW + col0 * cb), seg,
+                                r % NBK, NOC_UNICAST_WRITE_VC);
+                }
+                fence.finish(src0);
+            } else {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    noc_async_write(src0 + r * W * cb,
+                                    get_noc_addr_from_bank_id<false>(r % NBK, o_addr + (r / NBK) * OROW + col0 * cb), seg);
+                }
+                noc_async_write_barrier();
+            }
+        }
+        (void)page0;
+        (void)Nt;
+#else
         if constexpr (OUT_DRAM) {
             AmmOwFence fence;
             for (uint32_t t = 0; t < MR; ++t) {
@@ -127,6 +156,7 @@ void kernel_main() {
             }
             noc_async_write_barrier();
         }
+#endif
     }
 #endif
     // pop_front acks the sender with non-posted NoC atomics: retire them before the kernel exits

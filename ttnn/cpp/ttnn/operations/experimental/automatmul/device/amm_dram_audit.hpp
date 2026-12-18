@@ -654,7 +654,12 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             // GCB3 (DESIGN.md 2.69): the pipe's credits are atomics to the sender's L1; AMM_PIPE_OUT_IL with OUT_DRAM
             // (ct 6): one posted write of ct 8 bytes per output tile through amm_ow_fence.h (its 64 B fence reads)
             if (has_def(k, "AMM_PIPE_OUT_IL") && ct_at(k, 6) == 1) {
-                c.write(ct_at(k, 8), ALL_BANKS, has_def(k, "AMM_OUT_POSTED"), "output tiles (pipe_in1.cpp P_OUT)");
+                if (has_def(k, "AMM_OUT_RM")) {  // GCB4 untilize_out: one write per row, W x 32 datums (<= W tiles' bytes / 32)
+                    c.write(ct_at(k, 9) * ct_at(k, 8) / 32, ALL_BANKS, has_def(k, "AMM_OUT_POSTED"),
+                            "output rows (pipe_in1.cpp P_OUT AMM_OUT_RM)");
+                } else {
+                    c.write(ct_at(k, 8), ALL_BANKS, has_def(k, "AMM_OUT_POSTED"), "output tiles (pipe_in1.cpp P_OUT)");
+                }
             }
             // AMM_PIPE_BIAS with BIAS_DRAM (ct 11): the bias tiles (ct 12 bytes each) by bank id, before the stream
             if (has_def(k, "AMM_PIPE_BIAS") && ct_at(k, 11) == 1) {

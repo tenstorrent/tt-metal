@@ -53,6 +53,9 @@ struct PipeShape {
     bool out_sharded = true;    // the output in place (L1 width-sharded on the workers); else interleaved pages
     bool out_dram = false;
     uint32_t Nt = 0;            // the output's columns in tiles (interleaved writer: row pitch, real columns)
+    bool untilize = false;      // GCB4: tt-metal's untilize_out (a row-major output, compute.cpp AMM_UNTILIZE)
+    uint32_t o_row_b = 0;       // untilize, interleaved: the output's aligned page (row) bytes
+    uint32_t m_rows = 0;        // untilize, interleaved: the output's rows (pages); padded tile rows past it are not written
     bool bias = false;          // mcast_in0's fused bias (row tile 0 of an interleaved [.., N] bias)
     bool bias_dram = false;
     uint32_t b_tb = 2048;

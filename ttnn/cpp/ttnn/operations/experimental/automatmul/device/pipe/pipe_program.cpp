@@ -86,6 +86,9 @@ PipePlan plan_pipe(const PipeShape& s) {
         pack = cost::C::C_PACK_ACC * out_tiles * double(s.NB) + cost::C::C_COPY * out_tiles + cost::C::C_COPY_PASS;
     }
     pack += hw::act_cycles(s.epi.act, 0) * out_tiles;
+    if (s.untilize) {  // GCB4: the untilize pass (each tile copied back into Dst, packed untilized: one pass per tile row)
+        pack += cost::C::C_COPY * out_tiles + cost::C::C_COPY_PASS * s.MR + cost::C::C_PACK_BF16 * out_tiles;
+    }
 
     // the activation on one worker (it ingests all of it through its NIU at a flit per cycle, a header flit per packet,
     // reads issued back to back at C_ISS_FLOOR)
@@ -135,8 +138,10 @@ PipePlan plan_pipe(const PipeShape& s) {
     // the interleaved output: one write per real tile, posted, then the fence's round trip to each bank
     double out_cyc = 0;
     if (!s.out_sharded) {
-        const double wt = out_tiles;
-        out_cyc = std::max(wt * noc::C_ISS_FLOOR, wt * s.o_tb / noc::LINK_B + wt) + (s.out_dram ? noc::DOOR_LAT_CYC : rt);
+        // tiles, or (untilize) one write per real row of this worker's W columns
+        const double wt = s.untilize ? double(s.m_rows ? std::min(s.m_rows, s.MR * 32) : s.MR * 32) : out_tiles;
+        const double wb = s.untilize ? double(s.W) * s.o_tb / 32.0 : double(s.o_tb);
+        out_cyc = std::max(wt * noc::C_ISS_FLOOR, wt * wb / noc::LINK_B + wt) + (s.out_dram ? noc::DOOR_LAT_CYC : rt);
     }
     p.t_in0_us = in0_cyc / (f * 1e3);
     p.t_compute_us = (comp + pack) / (f * 1e3);

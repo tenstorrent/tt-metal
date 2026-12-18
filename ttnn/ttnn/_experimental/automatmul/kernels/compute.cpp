@@ -41,6 +41,15 @@
 // AMM_PIPE_PLANT (race-test hook, pipe programs only, SPILL 0): the planted race: each weight block is popped (its
 // pipe entry handed back to the sender) before the unpacker reads it, which then reads the slot behind the moved
 // read pointer; the race test must catch it.
+// AMM_MATH_ACT (host define, GCB4, DESIGN.md 2.69 "Native epilogue"; pipe programs): any other ttnn unary op, by
+// tt-metal's own SFPU defines (unary_op_utils get_defines, id ACTIVATION, idst i_): SFPU_OP_INIT_ACTIVATION once after
+// the hw startup, SFPU_OP_FUNC_ACTIVATION on the math thread over the final Dst tiles before their commit (after the
+// fused bias), as minimal_matmul's fused activation. Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU.
+// AMM_UNTILIZE (host define = the row-major output CB's index, GCB4, DESIGN.md 2.69 "Native epilogue"; pipe programs):
+// tt-metal's untilize_out. The body packs its tilized [MR][W] result (epilogue applied) into cb_out (ct arg 2, then an
+// L1 staging CB) as always; a last pass copies each tile row's W tiles back into Dst, AMM_UNT_B at a time
+// (AMM_UNT_B divides W, <= 4), and pack_untilize_dest<AMM_UNT_B, W> writes them as 32 rows of W x 32 datums into the
+// row-major CB (reserve / push W tiles' bytes per tile row), as tt-metal's reblock_and_untilize.
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -69,6 +78,7 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
+#include "amm_epi.h"  // AMM_MATH_EPI / AMM_MATH_EPI_INIT (AMM_MATH_ACT), amm_epi::untilize_rows (AMM_UNTILIZE)
 #if defined(AMM_SWIGLU)
 // the pack thread waits for the math thread's Dst, folds every gate / up pair into its gate tile, packs those
 #define AMM_OUT_STEP 2
@@ -107,6 +117,7 @@ inline void bias_copy_out(uint32_t srca_cb, uint32_t srcb_cb, uint32_t cb_part, 
     reconfig_data_format(srca_cb, cb_part, srcb_cb, cb_bias);
     pack_reconfig_data_format(cb_part, cb_out);
     add_bcast_rows_init(cb_part, cb_bias);
+    AMM_MATH_EPI_INIT();
     cb_reserve_back(cb_out, outn);
     AMM_RELU_ON();
     for (uint32_t t0 = 0; t0 < n_tiles; t0 += 8) {  // (SwiGLU never has a bias: no pair alignment needed)
@@ -115,6 +126,7 @@ inline void bias_copy_out(uint32_t srca_cb, uint32_t srcb_cb, uint32_t cb_part, 
         for (uint32_t i = 0; i < n; ++i) {
             add_tiles_bcast_rows(cb_part, cb_bias, t0 + i, (t0 + i) % W, i);
         }
+        AMM_MATH_EPI(n);
         tile_regs_commit();
         AMM_PACK_OUT(n, cb_out);
         tile_regs_release();
@@ -169,6 +181,9 @@ inline void body() {
     amm_act::init();  // before the hw startup, as tt-metal's bmm kernels
 #endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_in1, cb_out);
+#ifdef AMM_MATH_ACT
+    SFPU_OP_INIT_ACTIVATION
+#endif
 #ifdef AMM_SWIGLU
     amm_act::swiglu_init();  // after the hw startup, as minimal_matmul's fused SwiGLU
 #endif
@@ -236,6 +251,9 @@ inline void body() {
                 cb_pop_front(cb_in0, ablk);
             }
         }
+#ifndef AMM_BIAS
+        AMM_MATH_EPI(MR * W);  // (with a bias: after it, in bias_copy_out)
+#endif
         tile_regs_commit();
 #ifdef AMM_BIAS
         // Dst -> the fp32 partials, then partials + bias -> cb_out
@@ -381,6 +399,7 @@ inline void body() {
         reconfig_data_format_srca(srca_cb, cb_part);
         pack_reconfig_data_format(cb_part, cb_out);
         copy_init(cb_part);
+        AMM_MATH_EPI_INIT();
         cb_reserve_back(cb_out, OUTN);
         AMM_RELU_ON();
         // chunks of 8 Dst tiles: with SwiGLU every chunk holds whole pairs (W even, so pairs start at even indices)
@@ -390,6 +409,7 @@ inline void body() {
             for (uint32_t i = 0; i < n; ++i) {
                 copy_tile(cb_part, t0 + i, i);
             }
+            AMM_MATH_EPI(n);
             tile_regs_commit();
             AMM_PACK_OUT(n, cb_out);
             tile_regs_release();
@@ -399,6 +419,9 @@ inline void body() {
         cb_pop_front(cb_part, MR * W);
 #endif
     }
+#ifdef AMM_UNTILIZE
+    amm_epi::untilize_rows<AMM_UNT_B, W>(cb_out, AMM_UNTILIZE, MR);
+#endif
     if constexpr (W_RES) {
         cb_pop_front(cb_in1, NB * wblk);
     }
@@ -414,9 +437,15 @@ void kernel_main() {
 #ifdef AMM_PIPE
     // the Metal 2.0 DFB ids are the ct CB indices (declaration order), and the relay's TRISC pointers start at the
     // pipe's durable cursor (the constructor aligns them; nothing else is done with the object)
+#ifdef AMM_UNTILIZE
+    static_assert(uint32_t(dfb::in0) == get_compile_time_arg_val(0) && uint32_t(dfb::in1) == get_compile_time_arg_val(1) &&
+                      uint32_t(dfb::tl) == get_compile_time_arg_val(2) && uint32_t(dfb::out) == AMM_UNTILIZE,
+                  "AMM_PIPE: DFB ids differ from the ct CB indices");
+#else
     static_assert(uint32_t(dfb::in0) == get_compile_time_arg_val(0) && uint32_t(dfb::in1) == get_compile_time_arg_val(1) &&
                       uint32_t(dfb::out) == get_compile_time_arg_val(2),
                   "AMM_PIPE: DFB ids differ from the ct CB indices");
+#endif
     { DataflowBuffer relay_align(dfb::in1); }
 #endif
     if (get_arg_val<uint32_t>(1) == 0) {

@@ -34,6 +34,7 @@
 #include "../amm_debug.hpp"
 #include "../amm_dram_audit.hpp"
 #include "../amm_hw.hpp"
+#include "../amm_unary.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "../arg_tables.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -85,8 +86,8 @@ CBFormatDescriptor cbfmt(uint32_t index, tt::DataFormat f, uint32_t page) {
 }
 
 // CB / DFB indices (declaration order) and names
-inline constexpr uint32_t kIn0 = 0, kIn1 = 1, kOut = 2, kPart = 3, kBias = 4;
-const char* const kDfbName[5] = {"in0", "in1", "out", "part", "bias"};
+inline constexpr uint32_t kIn0 = 0, kIn1 = 1, kOut = 2, kPart = 3, kBias = 4, kTl = 5;
+const char* const kDfbName[6] = {"in0", "in1", "out", "part", "bias", "tl"};
 inline constexpr uint32_t kKin0 = 0, kKin1 = 1, kKcomp = 2;  // kernel order
 const char* const kKName[3] = {"in0", "in1", "compute"};
 
@@ -191,6 +192,13 @@ ProgramDescriptor build_descriptor(
         d.format_descriptors.push_back(cbfmt(kPart, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
         pd.cbs.push_back(std::move(d));
     }
+    if (s.untilize) {  // GCB4: the tilized result the untilize pass reads (out then holds the row-major rows)
+        CBDescriptor d;
+        d.total_size = s.MR * s.W * s.o_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(kTl, o_fmt, s.o_tb));
+        pd.cbs.push_back(std::move(d));
+    }
     if (s.bias) {  // this core's bias tiles (W)
         CBDescriptor d;
         d.total_size = s.W * s.b_tb;
@@ -238,12 +246,16 @@ ProgramDescriptor build_descriptor(
     k1.source_type = KernelDescriptor::SourceType::FILE_PATH;
     k1.core_ranges = wk;
     k1.compile_time_args = {s.NB,       s.KB * s.W, p.win,    s.MR * s.W,           kIn1,      kOut, uint32_t(s.out_dram),
-                            s.Nt,       s.o_tb,     s.W,      s.bias ? kBias : 0u, uint32_t(s.bias_dram), s.b_tb};
+                            s.Nt,       s.o_tb,     s.W,      s.bias ? kBias : 0u, uint32_t(s.bias_dram), s.b_tb,
+                            s.o_row_b,  s.m_rows};
     if (s.bias) {
         k1.defines.emplace_back("AMM_PIPE_BIAS", "1");
     }
     if (!s.out_sharded) {
         k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
+        if (s.untilize) {
+            k1.defines.emplace_back("AMM_OUT_RM", "1");  // GCB4: row-major pages (one per row)
+        }
         if (s.out_dram) {
             k1.defines.emplace_back("AMM_OUT_POSTED", "1");  // (the audit's record: its DRAM writes are posted + fenced)
         }
@@ -259,7 +271,7 @@ ProgramDescriptor build_descriptor(
     ck.source_type = KernelDescriptor::SourceType::FILE_PATH;
     ck.core_ranges = wk;
     const uint32_t cb_recv = p.spill ? kPart : kOut;  // (ks_role 0: never used; an id the program has)
-    ck.compile_time_args = {kIn0, kIn1, kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
+    ck.compile_time_args = {kIn0, kIn1, s.untilize ? kTl : kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
                             1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
     for (uint32_t i = 0; i < s.R; ++i) {
         ck.runtime_args.emplace_back(attrs.workers[i], std::vector<uint32_t>{1u, 0u, 0u, 0u, s.ring_order ? i : 0u});
@@ -268,6 +280,16 @@ ProgramDescriptor build_descriptor(
     ck.defines.emplace_back("AMM_PIPE", "1");
     if (s.bias) {
         ck.defines.emplace_back("AMM_BIAS", std::to_string(kBias));
+    }
+    if (s.untilize) {
+        uint32_t ub = 1;
+        for (uint32_t d = 1; d <= 4; ++d) {
+            if (s.W % d == 0) {
+                ub = d;
+            }
+        }
+        ck.defines.emplace_back("AMM_UNTILIZE", std::to_string(kOut));
+        ck.defines.emplace_back("AMM_UNT_B", std::to_string(ub));
     }
     if (s.KV < s.NB * s.KB) {
         ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));
@@ -281,8 +303,21 @@ ProgramDescriptor build_descriptor(
         }
         ck.defines.emplace_back("AMM_PIPE_PLANT", "1");
     }
-    const auto ad = hw::act_defines(s.epi.act, hw::act_half(s.epi.act, s.MR * 32, 32));
-    ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
+    if (hw::is_unary_key(s.epi.act)) {
+        // GCB4 (DESIGN.md 2.69 "Native epilogue"): any other ttnn unary op (tt-metal runs it as a separate
+        // ttnn.unary_chain after its matmul): tt-metal's own SFPU defines, applied on the math thread to the final Dst
+        // tiles before they are packed (compute.cpp AMM_MATH_ACT, as minimal_matmul's fused activation)
+        hw::Defines ud;
+        try {
+            ud = hw::unary_act_defines(*s.epi.act, s.epi.odt);
+        } catch (const std::invalid_argument& e) {
+            refuse(e.what());
+        }
+        ck.defines.insert(ck.defines.end(), ud.begin(), ud.end());
+    } else {
+        const auto ad = hw::act_defines(s.epi.act, hw::act_half(s.epi.act, s.MR * 32, 32));
+        ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
+    }
     ComputeConfigDescriptor cc;
     cc.math_fidelity = fidelity(s.fid);
     cc.fp32_dest_acc_en = d32;
@@ -738,13 +773,23 @@ Tensor pipe_matmul(
                std::to_string(s.R) + " K blocks of " + std::to_string(entry) + " B, it holds " +
                std::to_string(s.ring_blocks) + " (as tt-metal)");
     }
+    if (call.untilize_out) {  // GCB4: tt-metal's untilize_out (validate_matmul_untilize_out: bf16 / fp32 only)
+        if (s.epi.odt != Dt::BF16 && s.epi.odt != Dt::FP32) {
+            refuse("untilize_out needs a bfloat16 or float32 output (as tt-metal)");
+        }
+        if (hw::is_pair(hw::act_key(activation))) {
+            refuse("untilize_out with SwiGLU");
+        }
+        s.untilize = true;
+    }
     s.fid = fid_of(fidelity_name);
     s.dst32 = dst_fp32;
     const auto key = hw::act_key(activation);
     if (hw::is_pair(key)) {
         refuse("SwiGLU needs automatmul's paired weight; the pipes deliver tt-metal's");
     }
-    s.epi.act = hw::act_variant(key, s.epi.odt, act_exact);
+    // a generic unary op (KEY:UNARY:..., the package's form of an activation tt-metal does not fuse) keeps its key
+    s.epi.act = hw::is_unary_key(key) ? key : hw::act_variant(key, s.epi.odt, act_exact);
     attrs.plan = plan_pipe(s);
     attrs.workers = workers;
     attrs.prefetcher_pipes = pipes;
@@ -760,7 +805,8 @@ Tensor pipe_matmul(
     oshape[oshape.rank() - 1] = N;
     const TensorSpec ospec(
         oshape,
-        TensorLayout(amm::data_type_of(s.epi.odt), PageConfig(Layout::TILE, Tile({32, 32})), omc));
+        TensorLayout(amm::data_type_of(s.epi.odt),
+                     s.untilize ? PageConfig(Layout::ROW_MAJOR) : PageConfig(Layout::TILE, Tile({32, 32})), omc));
     if (output_tensor.has_value()) {
         if (output_tensor->tensor_spec() != ospec) {
             refuse("output_tensor's spec differs from the call's output spec");
@@ -768,6 +814,24 @@ Tensor pipe_matmul(
         out = *output_tensor;
     } else {
         out = ttnn::create_device_tensor(ospec, dev);
+    }
+    if (s.untilize && !s.out_sharded) {  // the row-major pages: one per row of every lead batch
+        s.o_row_b = uint32_t(out.buffer()->aligned_page_size());
+        const uint64_t rows = out.padded_shape().volume() / out.padded_shape()[-1];
+        const uint64_t lead = rows / std::max<uint32_t>(1u, oshape[-2]);
+        if (lead > 1 && oshape[-2] % 32 != 0) {
+            refuse("untilize_out with a batched interleaved output needs M % 32 == 0 (the padded tile rows interleave "
+                   "the batches' rows)");
+        }
+        s.m_rows = uint32_t(rows);
+        if (attrs.page0 != 0) {
+            refuse("untilize_out with an output page offset");
+        }
+        attrs.plan = plan_pipe(s);  // (the row count prices the row writes)
+        if (info != nullptr) {
+            info->shape = s;
+            info->plan = attrs.plan;
+        }
     }
     uint64_t h = 0x91FEULL;
     for (uint64_t v : {uint64_t(s.form), uint64_t(s.R), uint64_t(s.MR), uint64_t(s.KB), uint64_t(s.NB), uint64_t(s.KV),
@@ -777,7 +841,8 @@ Tensor pipe_matmul(
                        uint64_t(s.out_dram), uint64_t(s.Nt), uint64_t(s.fid), uint64_t(s.dst32), uint64_t(s.epi.odt),
                        uint64_t(s.epi.idt), uint64_t(s.bias), uint64_t(s.bias_dram), uint64_t(s.b_tb),
                        uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
-                       uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric)}) {
+                       uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
+                       uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

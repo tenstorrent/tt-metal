@@ -979,6 +979,17 @@ def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_e
     return y
 
 
+def _unary_key(u):
+    """GCB4 (DESIGN.md 2.69 "Native epilogue"): a ttnn.UnaryWithParam automatmul's own epilogue does not implement ->
+    the C++ key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 = the parameters' fp32 bits): the
+    pipe programs run tt-metal's SFPU op for it on the final Dst tiles."""
+    params = [float(x) for x in (getattr(u, "params", ()) or ())]
+    if len(params) > 2:
+        raise ValueError(f"automatmul: activation {u} has more than two parameters")
+    bits = [_f32_bits(x) for x in params] + [0, 0]
+    return "KEY:UNARY:%d:%d:%d" % (int(u.op_type) | (len(params) << 16), bits[0], bits[1])
+
+
 def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias,
                  transpose_a, transpose_b, memory_config, output_tensor, sub_device_id, in0_column_offset,
                  output_tile):
@@ -1016,30 +1027,24 @@ def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, ds
     act = _act_arg(activation)
     if _is_swiglu(act):
         raise ValueError('automatmul: prefetcher_pipes: activation="swiglu" needs automatmul\'s paired weight')
+    if trail is not None:  # GCB4: fused natively (tt-metal's SFPU op on the final Dst tiles), not a unary_chain after
+        act = _unary_key(trail)
+        trail = None
     g = _grid_xy(getattr(pc, "compute_with_storage_grid_size", None)) or (1, 1)
-    out_mm = output_tensor if trail is None else None
+    out_mm = output_tensor
     y, info = _op().automatmul_pipe_matmul(
         a, w, pipes, gather=gather, stream_in1=bool(getattr(pc, "stream_in1", False)),
         in0_block_w=int(getattr(pc, "in0_block_w", 1)), per_core_M=int(getattr(pc, "per_core_M", 1)),
         per_core_N=int(pc.per_core_N), grid_x=int(g[0]), grid_y=int(g[1]), activation=act, dtype=dtype,
         memory_config=memory_config, output_tensor=out_mm, bias=bias,
         fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
-        act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id)
-    io = []
-    if trail is not None:
-        z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
-        ttnn.deallocate(y)
-        y = z
-        io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
-    if getattr(pc, "untilize_out", False):  # tt-metal's 1D config with a row-major output
-        r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(y)
-        y = r
-        io.append("untilize_out: ttnn.to_layout after the call (converted)")
+        act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id,
+        untilize_out=bool(getattr(pc, "untilize_out", False)))
+    # GCB4: the activation (any ttnn unary op) and untilize_out run inside the program: no op before or after it
     info = dict(info)
-    info["io"] = io
+    info["io"] = []
     _note_raw(w, info)
-    if output_tensor is not None and trail is None and not getattr(pc, "untilize_out", False):
+    if output_tensor is not None:
         return output_tensor
     return y
 
