@@ -94,34 +94,100 @@ FORCE_INLINE void heap_merge(uint32_t heap, uint32_t in, bool sorted) {
     }
 }
 
-// Merge L lists (256 B each, consecutive at `lists`) into a sorted best-K list at `out`. The heap lives on the stack
-// (RISC local memory: much faster than L1 for the sift loops).
+// Merge L lists (256 B each, consecutive at `lists`) into a sorted best-K list at `out`.
+// sorted lists: k-way merge with a heap of the L list heads (K pops); unsorted (heap-ordered) lists: threshold
+// selection into a K-heap. Heaps live on the stack.
 FORCE_INLINE void merge_lists(uint32_t out, uint32_t lists, uint32_t L, bool sorted) {
+    int32_t* ok = reinterpret_cast<int32_t*>(out);
+    uint32_t* oi = reinterpret_cast<uint32_t*>(out + 128);
+    if (sorted) {
+        // max-heap of heads: hk/hi = head key/id, hl = list index, hp = position in its list
+        constexpr uint32_t LMAX = 128;
+        int32_t hk[LMAX];
+        uint32_t hi[LMAX], hl[LMAX], hp[LMAX];
+        uint32_t n = 0;
+        auto lk = [&](uint32_t l, uint32_t p) { return reinterpret_cast<const int32_t*>(lists + l * LIST_BYTES)[p]; };
+        auto li = [&](uint32_t l, uint32_t p) {
+            return reinterpret_cast<const uint32_t*>(lists + l * LIST_BYTES + 128)[p];
+        };
+        auto down = [&](uint32_t pos) {
+            const int32_t k0 = hk[pos];
+            const uint32_t i0 = hi[pos], l0 = hl[pos], p0 = hp[pos];
+            while (true) {
+                uint32_t c = 2 * pos + 1;
+                if (c >= n) {
+                    break;
+                }
+                if (c + 1 < n && better(hk[c + 1], hi[c + 1], hk[c], hi[c])) {
+                    c++;
+                }
+                if (!better(hk[c], hi[c], k0, i0)) {
+                    break;
+                }
+                hk[pos] = hk[c];
+                hi[pos] = hi[c];
+                hl[pos] = hl[c];
+                hp[pos] = hp[c];
+                pos = c;
+            }
+            hk[pos] = k0;
+            hi[pos] = i0;
+            hl[pos] = l0;
+            hp[pos] = p0;
+        };
+        for (uint32_t l = 0; l < L && l < LMAX; l++) {
+            hk[n] = lk(l, 0);
+            hi[n] = li(l, 0);
+            hl[n] = l;
+            hp[n] = 0;
+            n++;
+        }
+        for (int32_t q = (int32_t)n / 2 - 1; q >= 0; q--) {
+            down(q);
+        }
+        for (uint32_t o = 0; o < K; o++) {
+            ok[o] = hk[0];
+            oi[o] = hi[0];
+            const uint32_t l = hl[0], p = hp[0] + 1;
+            if (p < K) {
+                hk[0] = lk(l, p);
+                hi[0] = li(l, p);
+                hp[0] = p;
+            } else {
+                hk[0] = KEY_MIN;
+                hi[0] = 0xFFFFFFFFu;
+            }
+            down(0);
+        }
+        return;
+    }
     int32_t k[K];
     uint32_t id[K];
     for (uint32_t i = 0; i < K; i++) {
         k[i] = KEY_MIN;
         id[i] = 0xFFFFFFFFu;
     }
+    // every list's worst entry (heap root) bounds the global K-th from below
+    int32_t t0 = KEY_MIN;
+    for (uint32_t l = 0; l < L; l++) {
+        const int32_t r = reinterpret_cast<const int32_t*>(lists + l * LIST_BYTES)[0];
+        t0 = r > t0 ? r : t0;
+    }
     for (uint32_t l = 0; l < L; l++) {
         const int32_t* ik = reinterpret_cast<const int32_t*>(lists + l * LIST_BYTES);
         const uint32_t* ii = reinterpret_cast<const uint32_t*>(lists + l * LIST_BYTES + 128);
+        int32_t thr = k[0] > t0 ? k[0] : t0;
         for (uint32_t i = 0; i < K; i++) {
             const int32_t kk = ik[i];
-            if (kk < k[0]) {
-                if (sorted) {
-                    break;
-                }
+            if (kk < thr) {
                 continue;
             }
             const uint32_t v = ii[i];
             if (!better(kk, v, k[0], id[0])) {
-                if (sorted) {
-                    break;
-                }
                 continue;
             }
             sift_root(k, id, kk, v);
+            thr = k[0] > t0 ? k[0] : t0;
         }
     }
     for (uint32_t end = K - 1; end > 0; end--) {
@@ -131,8 +197,6 @@ FORCE_INLINE void merge_lists(uint32_t out, uint32_t lists, uint32_t L, bool sor
         id[end] = id[0];
         sift_root(k, id, kk, ii, end);
     }
-    int32_t* ok = reinterpret_cast<int32_t*>(out);
-    uint32_t* oi = reinterpret_cast<uint32_t*>(out + 128);
     for (uint32_t i = 0; i < K; i++) {
         ok[i] = k[i];
         oi[i] = id[i];

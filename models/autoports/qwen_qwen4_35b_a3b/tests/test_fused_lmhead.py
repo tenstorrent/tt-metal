@@ -217,12 +217,16 @@ def bank_rows(md, R, noc):
         b, y = (int(v) for v in kv.split(":"))
         rows[b] = y
     assert len(set(rows.values())) == len(rows)
+    rb = {b: R for b in range(len(opt))}
+    for kv in filter(None, os.environ.get("RB", "").split(",")):  # readers per bank override, e.g. "0:10"
+        b, n = (int(v) for v in kv.split(":"))
+        rb[b] = n
     out = {}
     for b, w in enumerate(opt):
         xs = [x for x in range(GRID_X) if (x, rows[b]) != HUB]
         xs.sort(key=lambda x: (abs(x - w.x), x))
-        assert len(xs) >= R
-        out[b] = [(x, rows[b]) for x in xs[:R]]
+        assert len(xs) >= rb[b]
+        out[b] = [(x, rows[b]) for x in xs[: rb[b]]]
     return out
 
 
@@ -239,9 +243,10 @@ class Plan:
         readers = place(md, R, ttnn.NOC.NOC_0 if rnoc == 0 else ttnn.NOC.NOC_1)
         self.lm = []  # (x, y, bank, c0, ncol)
         for b in range(nbank):
+            rb = len(readers[b])
             for i, (x, y) in enumerate(readers[b]):
-                c0 = self.cpb * i // R
-                c1 = self.cpb * (i + 1) // R
+                c0 = self.cpb * i // rb
+                c1 = self.cpb * (i + 1) // rb
                 self.lm.append((x, y, b, c0, c1 - c0))
         lm_set = {(x, y) for x, y, *_ in self.lm}
         allc = [(x, y) for y in range(GRID_Y) for x in range(GRID_X)]
