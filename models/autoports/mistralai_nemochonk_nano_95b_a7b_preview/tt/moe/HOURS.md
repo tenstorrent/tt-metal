@@ -27,3 +27,9 @@
 | compute-tick bug (wrong L1 store) found, removed, re-measured | - | 0.5 | slowed later ttnn ops in the process (shared 1.7 -> 3.0 ms) |
 | L1 contract: experts CBs 1.28 -> 1.03 MB (W2 2-wide, list window, budget checks, test under reserve_decode_l1) | 0.6 | 0.7 | experts +0.23 ms, moe_prefill unchanged |
 | shared-expert bias: host emulation (bfp8 conversion, bf16 chain, polynomial tanh), device stage diag, accurate-tanh act pass | 0.5 | 0.6 | cause: bf16 ttnn tanh polynomial (+0.16%) |
+| prefill matmul configs pinned under the decode L1 reservation (bench_moe_mm), fused gate|down linear + split kernel | 0.6 | 0.7 | moe_prefill 11.35 -> 11.09 ms at T=8192 (gate+down 0.937 -> 0.790 ms; on at T >= 4096) |
+| decode moe_ffn critical path in the whole step (diag_moe_step marks dump, per-role milestones, 28 programs x 4 chips) | 1.0 | 1.0 | head 26.5 / experts 46.3 / tail 22.8 us at B=1 |
+| decode MoE landings as program landings + entry handshake (red ANNOUNCE / ENTRY / SIGNAL ops), test fallbacks | 1.0 | 0.8 | -102 KB of residents at B=16; accuracy unchanged |
+| moe_ffn layout: expert workers per bank parameter, streamer fallback placement, host layout mock | 0.5 | 0.6 | EPB=4: experts -3.3 us but head +3 us (gate streamers off the bank rows): kept at 2 |
+| router K-split (4 sub-routers per token at B=1), red/combine init hoists, direct route multicast | 1.5 | 0.9 | in-step moe_ffn 96.1 -> 93.0 us (head 26.5 -> 23.4) |
+| SFPU passes over occupied rows only (opt-in), bfp4 expert emulation (rejected: 25% of values change) | 0.5 | 0.4 | pending device check |
