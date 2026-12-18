@@ -960,7 +960,8 @@ Mm2dProgram build_mm2d_program(
     // weight (untransposed in place measured up to 0.9 % slower: dt_up bf16 x bf16, NoC0's crossings differ), "4" the
     // default. Not for the collectives' programs (extra.posted false: their other streams' VCs are unchecked against the
     // map, §2.18 L1), nor with a segment over one NoC packet (the VC path issues one_packet reads: K17)
-    if (!il && extra.posted) {
+    // (the collectives' programs are built posted since KRN; Mm2dExtra::collective keeps them off the map)
+    if (!il && extra.posted && !extra.collective) {
         const std::string vk = debug::get_or("2D_I1VC", "4");
         const bool inplace = w.out_perm != 0;
         if (vk == "2" || (vk == "1" && tr) || (vk == "3" && inplace) || (vk == "4" && tr && inplace)) {
