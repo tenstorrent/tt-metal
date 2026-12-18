@@ -15,6 +15,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/endpoints.h"
 #include "api/semaphore.h"
+#include "tp_clock.hpp"
 #endif
 
 namespace ink {
@@ -62,6 +63,7 @@ inline void fabric_writer(uint32_t arg, uint32_t phase = 0) {
     Semaphore<> submit(3);
     DataflowBuffer src(16);
     src.wait_front(1);
+    tp_clock(phase, 3);
     submit.wait_min(1);
     const uint32_t addr = submit.value() + phase_offset(phase, bytes) + (rank * 36 + slot) * bytes;
 #ifdef INK_HALF_FACES
@@ -83,6 +85,7 @@ inline void fabric_writer(uint32_t arg, uint32_t phase = 0) {
     src.pop_front(1);
     submit.up(noc, x, y, 1);
     noc.async_atomic_barrier();
+    tp_clock(phase, 4);
 }
 
 inline void fabric_reader(uint32_t arg, uint32_t phase) {
@@ -92,11 +95,14 @@ inline void fabric_reader(uint32_t arg, uint32_t phase) {
     Semaphore<> submit(3), ready(4);
     DataflowBuffer dst(4);
     dst.reserve_back(4);
+    tp_clock(phase, 0);
 #if defined(INK_TP_EARLY) || defined(INK_TP_LATE)
     ready.wait_min(1);
+    tp_clock(phase, 1);
     const uint32_t local = get_arg_val<uint32_t>(arg + 3);
 #else
     ready.wait(1);
+    tp_clock(phase, 1);
     ready.set(0);
 #endif
     const auto scratch = submit.value() + phase_offset(phase, bytes);
@@ -140,6 +146,7 @@ inline void fabric_reader(uint32_t arg, uint32_t phase) {
 #endif
     }
     noc.async_read_barrier();
+    tp_clock(phase, 2);
     if (phase + 1 == get_arg_val<uint32_t>(arg + 5)) {
         submit.set(0);
     }

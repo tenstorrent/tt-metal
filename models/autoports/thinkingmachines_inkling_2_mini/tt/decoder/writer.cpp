@@ -613,7 +613,8 @@ void kernel_main() {
         state(24),
         TensorAccessor(f, get_arg_val<uint32_t>(args + 26)),
         pos,
-        pages);
+        pages,
+        1);
     mark(13);
 #ifdef INK_PROFILE
     constexpr auto g = TensorAccessorArgs<f.next_compile_time_args_offset()>();

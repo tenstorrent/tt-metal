@@ -1,4 +1,4 @@
-Current item: verify TTI and HTTP trajectory capture while preparing SWE100 images | started 2026-12-18 21:00:32 UTC | next: review projection and reduction timing and arithmetic drift | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: profile both reductions inside the full decoder including read, compute and store overlap | started 2026-12-18 21:02:55 UTC | next: isolate the next largest critical path and verify real chat drift | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1711,3 +1711,7 @@ TTI 024254b3abed6b4e428c56d08ef9e5f17a483182 passed **22/22** in 580.34 s. Test 
 Implementation at 58a49a49c88 took 0.035 h through the hook. In a separate host build the actual scheduler header mapped all 73,920 assignments once over 64 grids. Hardware A/B jobs are queued. No service changes.
 
 The 100 SWE recipe tags are checked in order. Pull missing images singly, logging each new image. Existing tags remain untouched. Starting available disk 959.5 GiB. At 15–60 s per image, preparation estimate 0.42–1.67 h, stop before using the remaining working space for trajectories and trial containers.
+
+### Timing both in-layer TP exchanges
+
+The B1 32K clock at 17e95aa29d1 indicates 0.560 ms for attention reduction after publishing and 0.402 ms for the expert sum including publication. At B16 these cost 1.614 and 2.295 ms. Capture per-worker clocks for the source, release from peers, on-chip gather, concurrent history/parameter reads, combination, and writeback. This bounds the gain from overlapping any given transfer and records how much of the history cost is actually exposed. Require valid monotone marks on both timelines at all 48 visits. A phase can finish receiving before its local writer observes the final atomic completion, in which case durations relative to that observation can be slightly negative. Estimate 0.045 h setup and 0.04 device h.

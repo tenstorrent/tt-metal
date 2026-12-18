@@ -18,7 +18,7 @@ from ..roofline import VISITS, decode
 from .graph import Backbone, Plan, cache_pages
 
 
-def telemetry(plan, batch, context):
+def telemetry(plan, batch, context, variant=()):
     # Timestamps come from the same clock on the 72 workers of one chip.
     data = torch.stack([ttnn.to_torch(ttnn.get_device_tensors(dst)[0]).long() for dst in plan.stats])
     directory = Path(os.environ["INKLING_LOCAL"]) / "timings"
@@ -73,6 +73,31 @@ def telemetry(plan, batch, context):
             label,
             dict(zip(names, [round(v, 4) for v in (spans[mask].sum(0) / 1000).tolist()])),
         )
+    if "INK_TP_CLOCK" in variant:
+        for phase in range(2):
+            start = 740 + phase * 14
+            points = delta(data[:, :, start : start + 10])
+            # NC waits for complete rows in parallel with BR fetching the
+            # convolution inputs. Join the two ordered timelines at PACK.
+            for left, right in ((0, 1), (1, 2), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (2, 8), (8, 9)):
+                if not (points[:, :, left] <= points[:, :, right]).all():
+                    raise ValueError(("Out-of-order TP timestamps", phase, left, right))
+            peak = points.max(dim=1).values
+            issued = peak[:, 3]
+            both = torch.maximum(peak[:, 7], peak[:, 2])
+            chain = torch.stack([issued, peak[:, 4], peak[:, 1], peak[:, 2], both, peak[:, 8], peak[:, 9]], dim=1)
+            names = ("publish", "peers", "gather", "remaining_input", "combine", "write")
+            paths = torch.stack([issued, peak[:, 4], peak[:, 5], peak[:, 6], peak[:, 7]], dim=1)
+            print(
+                "tp_ms",
+                batch,
+                context,
+                phase,
+                dict(zip(names, [round(x, 4) for x in (chain.diff(dim=1).sum(0) / 1000).tolist()])),
+                "parallel_writer",
+                [round(x, 4) for x in (paths.diff(dim=1).sum(0) / 1000).tolist()],
+                flush=True,
+            )
     print("floor_ms", batch, context, {k: round(v / 512e6, 4) for k, v in count.items()})
     return sum(count.values()) / 512e6
 
@@ -128,7 +153,7 @@ def point(net, cache, ids, batch, contexts, variant):
             ms = median(times)
             torch.testing.assert_close(net.tail.to_host(plans[0].logits), reference, rtol=0, atol=0)
             checked.append(reference.clone())
-            floor = telemetry(plans[1], batch, context)
+            floor = telemetry(plans[1], batch, context, variant)
             print(
                 "point",
                 batch,

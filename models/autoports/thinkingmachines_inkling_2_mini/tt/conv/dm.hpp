@@ -3,6 +3,7 @@
 #pragma once
 #include "../kernels/stream.hpp"
 #include "shape.hpp"
+#include "../kernels/tp_clock.hpp"
 namespace ink::conv {
 inline uint32_t slot(volatile tt_l1_ptr Input* a, unsigned user, unsigned pos) {
     return a->pages[user][pos / 128 % 16] * 3 + (pos % 128) % 3;
@@ -18,7 +19,8 @@ inline void convolve(
     const X& cache,
     const Taps& taps,
     const Index& positions,
-    const Pages& pages) {
+    const Pages& pages,
+    unsigned phase = 0) {
     DataflowBuffer in(32), dst(33);
     in.reserve_back(3);
     auto a = reinterpret_cast<volatile tt_l1_ptr Input*>(in.get_write_ptr());
@@ -26,6 +28,7 @@ inline void convolve(
     noc_async_read(positions.get_noc_addr(0), reinterpret_cast<uint32_t>(a->pos), 64);
     noc_async_read(taps.get_noc_addr(worker), reinterpret_cast<uint32_t>(a->taps), 512);
     noc_async_read_barrier();
+    tp_clock(phase, 5);
     for (unsigned i = 0; i < rows; ++i) {
         auto p = a->pos[i];
         if (p == UINT32_MAX) {
@@ -47,6 +50,7 @@ inline void convolve(
         }
     }
     noc_async_read_barrier();
+    tp_clock(phase, 6);
     for (unsigned i = 0; i < rows; ++i) {
         unsigned pos = a->pos[i];
         if (pos == UINT32_MAX) {
@@ -59,7 +63,9 @@ inline void convolve(
     }
     noc_async_read_barrier();
     in.push_back(3);
+    tp_clock(phase, 7);
     dst.wait_front(1);
+    tp_clock(phase, 8);
     auto y = reinterpret_cast<volatile tt_l1_ptr Output*>(dst.get_read_ptr());
     for (unsigned i = 0; i < rows; ++i) {
         auto p = a->pos[i];
@@ -73,5 +79,6 @@ inline void convolve(
     }
     noc_async_write_barrier();
     dst.pop_front(1);
+    tp_clock(phase, 9);
 }
 }  // namespace ink::conv
