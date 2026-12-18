@@ -65,7 +65,9 @@ void kernel_main() {
 #if defined(INK_TP_EARLY) || defined(INK_TP_LATE)
     // The final release is immutable and distinct from the first. A
     // worker that arrives after both writes observes both completions.
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(complete + 4) = 2;
+    // Match the low address bits of the remote semaphore for both
+    // NoC writes. The completion page is separate from the payload.
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(complete + 32) = 2;
 #endif
 #else
     for (uint32_t c = 0; c < workers; ++c) {
@@ -200,7 +202,7 @@ void kernel_main() {
         handshake.wait(4);
         handshake.set(0);
 #if defined(INK_TP_EARLY) || defined(INK_TP_LATE)
-        ink::attn::broadcast<true>(coordinates, complete + 4, get_semaphore(4));
+        ink::attn::broadcast<true>(coordinates, complete + 32, get_semaphore(4));
 #elif defined(INK_TP_FANOUT)
         ink::attn::broadcast<true>(coordinates, complete, get_semaphore(4));
 #else
