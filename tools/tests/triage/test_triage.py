@@ -32,6 +32,7 @@ sys.path.insert(0, triage_home)
 
 import triage
 from triage import CheckType, run_script, ScriptArguments
+from triage_session import get_triage_session
 from triage_hw_utils import device_has_firmware
 from serializers import strip_rich_markup
 from ttexalens.context import Context
@@ -669,7 +670,8 @@ class TestTriage:
                 assert info in message, error.formatted_message
 
     def test_check_cb_inactive(self):
-        self.run_triage_script("check_cb_inactive.py")
+        # Like check_noc_locations.py, it checks each tensix and eth block once per NOC
+        self.run_block_check_script("check_cb_inactive.py", ["tensix", "eth"], checks_per_block=2)
 
     def test_check_core_magic(self):
         self.run_triage_script("check_core_magic.py")
@@ -681,7 +683,8 @@ class TestTriage:
         self.run_triage_script("check_eth_status.py")
 
     def test_check_noc_locations(self):
-        self.run_triage_script("check_noc_locations.py")
+        # It checks each tensix and eth block once per NOC
+        self.run_block_check_script("check_noc_locations.py", ["tensix", "eth"], checks_per_block=2)
 
     def test_check_noc_status(self):
         self.run_triage_script("check_noc_status.py", assert_failure_checks=False)
@@ -973,6 +976,30 @@ class TestTriage:
         assert reader.runtime_args == []
         assert [arg.name for arg in reader.common_runtime_args] == ["tensor::in0", "tensor::in1"]
         assert (compute.compile_time_args, compute.runtime_args, compute.common_runtime_args) == ([], [], [])
+
+    def run_block_check_script(self, script_name: str, block_types: list[str], checks_per_block: int) -> None:
+        """Run a script that checks blocks one at a time, and fail if it checked none of them.
+
+        run_per_block_check logs a "Skipping" warning for each check that raises and goes on, and run_per_device_check
+        passes over a device triage marked broken, so a script that can read nothing it checks logs no error and would
+        pass. A block counts as checked if it is on a device that is not broken and not every check of it was skipped.
+        """
+        run_checks = self.run_triage_script("run_checks.py")
+        blocks = [
+            location
+            for device in run_checks.devices
+            for block_type in block_types
+            for location in run_checks.block_locations[device][block_type]
+        ]
+        self.run_triage_script(script_name)
+        warnings = [check for check in triage.CHECKS if check.type is CheckType.WARNING]
+        skipped = Counter(check.location for check in warnings if check.message.startswith("Skipping:"))
+        session = get_triage_session()
+        reachable = [location for location in blocks if not session.is_device_broken(location.device)]
+        assert any(skipped[location] < checks_per_block for location in reachable), (
+            f"{script_name} checked none of its {len(blocks)} blocks, {len(blocks) - len(reachable)} of them on a "
+            f"broken device: {[check.formatted_message for check in warnings[:4]]}"
+        )
 
     def compute_core_rows(self, result: list, location: OnChipCoordinate) -> list:
         """The rows of the compute cores at location, after checking there is one for each core of the NEO that ran
