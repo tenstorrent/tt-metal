@@ -171,13 +171,16 @@ separate and still go to the trace dir, not here.)
 ### `DEEPSEEK_V3_MLA_REF_CACHE`  (`variant.mla_ref_cache_env`)
 MLA-layer reference cache dir. Primarily exercised by `test_mla.py`, defined on the variant.
 
+### `TT_PREFILL_PCC_PLOTS`
+Set to `1` to render PCC plot PNGs into the trace dir (opt-in; off by default). Only takes effect
+when a trace dir was resolved and `GITHUB_ACTIONS` is unset.
+
 ---
 
 ## Tier 3 — CI-only (no effect on a normal local run)
 
 ### `GITHUB_ACTIONS`
-When **unset** and a trace dir exists, the test does an extra local-only branch
-(line 826). Set by CI.
+When set, suppresses the PCC-plot branch even if `TT_PREFILL_PCC_PLOTS=1`. Set by CI.
 
 ### `EXPECT_NUM_TESTS`
 Optional guardrail: warns (never fails) if collected test count ≠ this. Inert unless set.
