@@ -135,12 +135,16 @@ class UniPCSolver(Solver):
         clean_preds[state.oldest_idx] = clean_pred
         oldest_idx = (state.oldest_idx + 1) % self.order
         self._transient_state = _State(tuple(clean_preds), corrected, oldest_idx)
-        return self._predict(
+        predicted = self._predict(
             order=_taper(self.order, step, len(self.sigmas) - 1),
             latent=corrected,
             step=step,
             clean_preds=_ordered_clean_preds(self._transient_state.clean_preds, oldest_idx),
         )
+        if step == len(self.sigmas) - 2:
+            # Last step: release the run's tensors instead of holding them until the next run.
+            self._transient_state = None
+        return predicted
 
     def _predict(
         self, *, order: int, latent: ttnn.Tensor, step: int, clean_preds: Sequence[ttnn.Tensor]
