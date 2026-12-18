@@ -158,14 +158,16 @@ ends inside the reasoning, or the stop string occurs inside it. None is a defect
   ("... bowl plate dish fork knife teaspoon ...") and never closes it (6/6) — the expected effect of a 1.5
   repetition penalty, which also penalises the prompt's tokens; penalties are applied by vLLM's host sampler on
   the device logits (those steps are host-sampled). The repetitive-story baseline that loops ("The door did not
-  open." ×50) does what the prompt asks.
+  open." ×50) does what the prompt asks. At the default effort (high) the reasoning is longer: 14/18 penalty-test
+  replies end inside it at 1024 tokens (2 with a repetitive-story loop), both seeding cases at 50 tokens, the
+  stop case again inside the reasoning; with max_tokens 1024 the seeding and no-stop cases answer.
 
 ## Fused MQA decode, whole step (job decode_mqaf32k2 at f6dccd5; B=1, ctx 32768)
 KL 5.06e-4 vs the 1-token prefill reference, top-1 match, greedy 4/4; 6.216 ms/step = 160.9 tok/s/user, DRAM util
 0.631 (floor 3.925 ms). Interim MQA at the same context: 7.98 ms, KL 3.7e-4. Fused becomes the default wherever the
 decode layout places it (B=1); B=16 falls back to the interim mixer (no placement with 2 experts/bank + MQA rows).
 
-## Served speed with fused MQA (16:40Z, job served_probe1 at 5ce3f695519; B=1 server, fused traced decode, fused MQA)
+## Served speed with fused MQA (16:40Z, job served_probe1 at 2460bb7d6cd; B=1 server, fused traced decode, fused MQA)
 128 in / 128 out, 1 user (5 repeats): TTFT 100.1 ms (max 106.5), 6.57 ms/token = **152.2 tok/s/user** (137.0 total).
 Tier: 152.2 / 160 = 95% of the decode ceiling, TTFT 1.18x its 84.8 ms ceiling: COMPLETE. Floors: decode 3.76
 ms/step (share 0.57), TTFT 52.8 ms (share 0.53).
