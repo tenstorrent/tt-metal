@@ -238,6 +238,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 22:1xZ MQA decode small-t gain defect root-caused: at t < 32 one chip holds every key; the leader computes
+  o * w * tf32(1/w) = o(1 +- 2^-11) on bf16 partials, then rounds to bf16 with ties away from zero, so every tie of a
+  head moves the same way (-0.28 % / +0.30 % per head). Fix (snap to bf16 first, ties to even) opt-in
+  (NEMO_MQA_EXP=r7even, 7cf5cf7f6ee, check mqa_r7e); goes default after the RC snapshot. Served prompts never reach
+  t < 32 after the chat template, so the RC's evals are unaffected.
 - 22:0xZ MQA prefill gain defect cause: HiFi2 operand truncation (half projections, half SDPA). vs fp32 at block 3,
   1100 fresh: hifi2/hifi2 gain 0.9847 (today), hifi4/hifi4 1.0003 (in bound), PCC 0.99993 -> 0.99998; cost at 8K
   +10 % per MQA layer (23.66 -> 26.01 ms). Going default (accuracy fix). Residual past 2048 keys (gain 0.994 at
