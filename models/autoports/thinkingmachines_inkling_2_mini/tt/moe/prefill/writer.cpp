@@ -58,13 +58,18 @@ void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(3);
     const uint32_t blocks = (rows + 31) / 32;
 #ifdef INK_MOE_DUAL_WEIGHT
+#ifdef INK_MOE_LOW_X
+    constexpr uint32_t extra_input = 1;
+#else
+    constexpr uint32_t extra_input = 0;
+#endif
 #ifdef INK_MOE_RECORDS
     constexpr auto dbg = TensorAccessorArgs<b.next_compile_time_args_offset()>();
     constexpr auto w2 = TensorAccessorArgs<dbg.next_compile_time_args_offset()>();
-    const auto down = TensorAccessor(w2, get_arg_val<uint32_t>(5));
+    const auto down = TensorAccessor(w2, get_arg_val<uint32_t>(5 + extra_input));
 #else
     constexpr auto w2 = TensorAccessorArgs<b.next_compile_time_args_offset()>();
-    const auto down = TensorAccessor(w2, get_arg_val<uint32_t>(4));
+    const auto down = TensorAccessor(w2, get_arg_val<uint32_t>(4 + extra_input));
 #endif
     DataflowBuffer weights(48);
 #endif
@@ -129,11 +134,23 @@ void kernel_main() {
     meta.reserve_back(plan_pages);
     const auto plan = reinterpret_cast<Schedule>(meta.get_write_ptr());
 #ifdef INK_MOE_ROUTE_GROUP
-    // The router projection uses 32 rows per worker. Distribute its
+    // Each worker projects one router tile. Distribute its
     // scalar top-k work over 64 workers for shorter prompts.
     constexpr uint32_t prior_arrivals = 72;
     constexpr uint32_t owned = INK_MOE_ROUTE_GROUP;
-    if (worker < blocks) {
+    if (worker * router_rows < rows) {
+#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
+        dense.reserve_back(72);
+        for (uint32_t row = 0; row < 16; ++row) {
+            const uint32_t token = worker * 16 + row;
+            noc.async_read(x, dense, 4608, {.page_id = token}, {.offset_bytes = 4608 * row});
+#ifdef INK_MOE_LOW_X
+            noc.async_read(low, dense, 4608, {.page_id = token}, {.offset_bytes = 4608 * (16 + row)});
+#endif
+        }
+        noc.async_read_barrier();
+        dense.push_back(72);
+#endif
         scores.wait_front(8);
     }
     arrivals.up(noc, x0, y0, 1);
@@ -146,11 +163,11 @@ void kernel_main() {
     const uint32_t first_token = worker * owned;
     if (first_token < rows) {
         const uint32_t count = rows - first_token < owned ? rows - first_token : owned;
-        const uint32_t sx = x0 + column(first_token / 32);
-        const uint32_t sy_peer = y0 + first_token / 288;
+        const uint32_t sx = x0 + column(first_token / router_rows);
+        const uint32_t sy_peer = y0 + first_token / (9 * router_rows);
         for (uint32_t start = 0; start < count; start += 2) {
             for (uint32_t r = 0; r < 2; ++r) {
-                const uint32_t i = (first_token + start + r) % 32;
+                const uint32_t i = (first_token + start + r) % router_rows;
                 for (uint32_t col = 0; col < 4; ++col) {
                     for (uint32_t b = 0; b < 2; ++b) {
                         for (uint32_t half = 0; half < 2; ++half) {
@@ -188,7 +205,7 @@ void kernel_main() {
             {.noc_x = x0, .noc_y = y0, .addr = dispatch.get_write_ptr() + first_token * 64});
         noc.async_write_barrier();
     }
-    if (worker < blocks) {
+    if (worker * router_rows < rows) {
         scores.pop_front(8);
     }
 #else

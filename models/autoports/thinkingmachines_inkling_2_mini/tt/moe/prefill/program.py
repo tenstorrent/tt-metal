@@ -61,8 +61,6 @@ def program(
     if parallel and (not spread or rows > 1024):
         flags.append(("INK_MOE_PARALLEL", "1"))
     if spread and rows <= 1024:
-        if split:
-            raise ValueError("Distributed top-k requires one router pass")
         flags.append(("INK_MOE_ROUTE_GROUP", str(2 if rows <= 128 else 4 if rows <= 256 else 8 if rows <= 512 else 16)))
     if share:
         flags.append(("INK_MOE_SHARE_INPUT", "1"))
@@ -99,14 +97,16 @@ def program(
         extra.append(low_x.buffer_address())
     gate_pages, down_pages = (32 if pair else 16), 18
     if dual:
-        if split or not exact:
-            raise ValueError("Dual weight reads are tested with exact, single-term input")
+        if not exact or (split and not share):
+            raise ValueError("Dual reads require exact accumulation and shared inputs for low terms")
+        if low_a and blocks > 32:
+            raise ValueError("Two FP32 accumulators leave too little space for dual reads beyond 1024 positions")
         flags.append(("INK_MOE_DUAL_WEIGHT", "1"))
         debug.append(weights[3])
         extra.append(addresses[3])
         if share:
             # Reuse space from the persistent X stripes for longer weight prefetch.
-            gate_pages, down_pages = (144, 108) if blocks <= 16 else (96, 72)
+            gate_pages, down_pages = (144, 108) if blocks * (2 if low_a else 1) <= 16 else (96, 72)
         else:
             gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
     if paired:

@@ -33,6 +33,11 @@ struct Plan {
 constexpr uint32_t plan_pages = group_size == 64 ? 49 : 42;
 constexpr uint32_t row_tiles = group_size == 64 ? 2 : 1;
 constexpr uint32_t active_rows = group_size == 16 ? 16 : 32;
+#ifdef INK_MOE_ROUTE_GROUP
+constexpr uint32_t router_rows = active_rows;
+#else
+constexpr uint32_t router_rows = 32;
+#endif
 constexpr uint32_t router_input = group_size == 64 ? 54 : 0;
 static_assert(sizeof(Plan) <= plan_pages * 4096);
 }  // namespace ink::moe::prefill
