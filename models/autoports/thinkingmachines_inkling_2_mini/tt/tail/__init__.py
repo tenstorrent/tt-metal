@@ -3,6 +3,7 @@
 """TT kernels at the entrance and exit of the 48-layer text backbone."""
 
 import logging
+import operator
 from pathlib import Path
 
 import torch
@@ -85,14 +86,14 @@ class Tail:
         )
 
     def embed(self, ids, rows, *, out=None):
-        """Read IDs from replicated int32 [1,32]. Return replicated FP32 [rows,2304]."""
-        if rows not in range(1, 33):
+        """Read IDs from replicated int32 [1,round_up(rows,32)]. Return replicated FP32 [rows,2304]."""
+        if rows < 1:
             raise ValueError(rows)
         if out is None:
             out = self.allocate(rows)
-        _check(ids, [1, 32], ttnn.int32)
+        _check(ids, [1, ((rows + 31) // 32) * 32], ttnn.int32)
         _check(out, [rows, 2304], ttnn.float32)
-        coords, cores = workers(rows)
+        coords, cores = workers(min(rows, 72))
         table, scale = self.embed_table, self.embed_gamma
         desc = ttnn.ProgramDescriptor(
             kernels=[
@@ -102,7 +103,16 @@ class Tail:
                     [ids, table[0], scale],
                     ttnn.ReaderConfigDescriptor(),
                     [
-                        (c, [ids.buffer_address(), i, scale.buffer_address(), *[t.buffer_address() for t in table]])
+                        (
+                            c,
+                            [
+                                i,
+                                rows,
+                                ids.buffer_address(),
+                                scale.buffer_address(),
+                                *[t.buffer_address() for t in table],
+                            ],
+                        )
                         for i, c in enumerate(coords)
                     ],
                 ),
@@ -111,9 +121,9 @@ class Tail:
                     cores,
                     [out],
                     ttnn.WriterConfigDescriptor(),
-                    [(c, [out.buffer_address(), i]) for i, c in enumerate(coords)],
+                    [(c, [i, rows, out.buffer_address()]) for i, c in enumerate(coords)],
                 ),
-                kernel(EMBED, cores, [], _compute()),
+                kernel(EMBED, cores, [], _compute(), [(c, [i, rows]) for i, c in enumerate(coords)]),
             ],
             cbs=[
                 _row_buffer(cores, 0, ttnn.bfloat16, 4608),
@@ -126,15 +136,19 @@ class Tail:
         ttnn.generic_op([ids, *table, scale, out], desc)
         return out
 
-    def project(self, states, rows, *, out=None, hidden=None):
-        """Five independent residual buffers to local logits [rows,50016]. Optional FP32 hidden dump."""
+    def project(self, states, rows, *, out=None, hidden=None, last_indices=None):
+        """Produce local logits [rows,50016]. Host last_indices selects source rows in the five buffers."""
         if rows not in range(1, 33) or len(states) != 5:
             raise ValueError((rows, len(states)))
         if out is None:
             out = self.allocate(rows, LOCAL)
         _check(out, [rows, LOCAL], ttnn.float32)
+        source_rows = rows if last_indices is None else states[0].shape[0]
+        selected = list(range(rows)) if last_indices is None else list(map(operator.index, last_indices))
+        if len(selected) != rows or min(selected) < 0 or max(selected) >= source_rows:
+            raise ValueError((selected, source_rows))
         for state in states:
-            _check(state, [rows, 2304], ttnn.float32)
+            _check(state, [source_rows, 2304], ttnn.float32)
         aux = []
         if hidden is not None:
             _check(hidden, [rows, 2304], ttnn.float32)
@@ -145,7 +159,6 @@ class Tail:
             self.params.buffer_address(),
             hidden.buffer_address() if aux else 0,
             out.buffer_address(),
-            *self.routes,
         ]
         desc = ttnn.ProgramDescriptor(
             kernels=[
@@ -161,7 +174,7 @@ class Tail:
                     cores,
                     [states[0], self.params, out],
                     ttnn.WriterConfigDescriptor(),
-                    [(c, [i, rows, *rt]) for i, c in enumerate(coords)],
+                    [(c, [i, rows, *rt, selected[i] if i < rows else 0, *self.routes]) for i, c in enumerate(coords)],
                 ),
                 kernel(PROJECT, cores, [], _compute(), [(c, [i, rows]) for i, c in enumerate(coords)]),
             ],

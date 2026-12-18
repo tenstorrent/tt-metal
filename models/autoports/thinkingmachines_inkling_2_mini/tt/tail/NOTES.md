@@ -25,3 +25,7 @@ At 150bd0480ce, the C++17-compatible header from e0564fceb57 built successfully.
 | 32 | 22.193 | 814.914 | 282.82 | 7.63e-6 | 3.05e-5 | 0.03773 | 6.38e-7 | 2.11e-6 | 1.00 |
 
 Logits were bitwise equal across batch sizes on the shared prefix and on eager versus replay. A CPU control rounding only the golden hidden tensor to BF16 before FP32 projection measured KL mean 5.92e-7, p95 2.01e-6 and 100% top-1 over all 32 rows. The injected layer states isolate the output program from any decoder errors.
+
+## Wide prefill
+
+Plan one core per embedding row up to 72 cores, repeating over the input in strides of 72 for wider prefill. Each token still reads a 128-byte aligned page of 32 IDs. The DRAM bound scales linearly to 92.67 µs at 2,048 rows. The projection uses per-core runtime arguments to pick one arbitrary source row for each requested output. Estimate 0.08 h to implement and test on the same 32-token goldens repeated across input pages.

@@ -42,13 +42,14 @@ void deliver_hidden(uint32_t i, uint32_t rows) {
     constexpr auto qa = TensorAccessorArgs<sa.next_compile_time_args_offset()>();
     DataflowBuffer in(6), mixed(7), landing(2);
     const Noc noc;
-    ink::Group grid(10);
+    ink::Group grid(11);
     landing.reserve_back(72);
     if (i < rows) {
+        const uint32_t source = get_arg_val<uint32_t>(10);
         in.reserve_back(7);
         for (uint32_t b = 0; b < 5; ++b) {
             const auto state = TensorAccessor(sa, get_arg_val<uint32_t>(2 + b));
-            noc.async_read(state, in, 9216, {.page_id = i}, {.offset_bytes = b * 9216});
+            noc.async_read(state, in, 9216, {.page_id = source}, {.offset_bytes = b * 9216});
         }
         const auto params = TensorAccessor(qa, get_arg_val<uint32_t>(7));
         for (uint32_t j = 0; j < 2; ++j) {

@@ -69,6 +69,29 @@ def probe(mesh, tail, root, rows, repeats):
     return eager
 
 
+def wide(mesh, tail, root, repeats, golden):
+    def load(name):
+        return torch.load(root / f"{name}.pt", weights_only=True)
+
+    ids = load("ids").int().reshape(1, 32)
+    x = load("layer_00")["input"]
+    for rows in (131, 2048):
+        tokens = tail.replicate(ids.repeat(1, (rows + 31) // 32), ttnn.int32)
+        out = tail.allocate(rows)
+        elapsed = traced_us(mesh, lambda: tail.embed(tokens, rows, out=out), repeats=repeats)
+        got = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).reshape(4, rows, 2304)
+        target = x[torch.arange(rows) % 32].unsqueeze(0).expand_as(got)
+        torch.testing.assert_close(got, target, rtol=1e-5, atol=1e-4)
+        assert torch.equal(got, got[0].expand_as(got))
+        print(f"wide embedding {rows=} {elapsed=:.3f} us max_abs={(target-got).abs().max().item():.7g}", flush=True)
+    last = load("layer_47")
+    states = [tail.replicate(x.repeat(5, 1)) for x in (*last["blocks"].unbind(1), last["output"])]
+    for indices in ([0, 1, 2, 3], [159, 32, 73, 121], [121, 121, 2, 3], [159]):
+        result = tail.to_host(tail.project(states, len(indices), last_indices=indices))
+        assert torch.equal(result, golden[torch.tensor(indices) % 32])
+    print("Selected final rows in wide projection matched narrow logits", flush=True)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--rows", type=int, nargs="+", default=[1, 16, 32])
@@ -92,6 +115,8 @@ if __name__ == "__main__":
             if previous is not None:
                 assert torch.equal(previous, current[: len(previous)])
             previous = current
+        if 32 in args.rows:
+            wide(mesh, tail, args.artifact, args.repeats, previous)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
