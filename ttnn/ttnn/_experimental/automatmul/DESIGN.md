@@ -13129,6 +13129,17 @@ segment over one NoC packet (K17). Static VCs only; the doors are unchanged. Off
 is identical to without it fabric off and on (857 programs OK, 0 exposed); the price does not change (2D prices no
 request head-of-line). Device A / B, race and per-request zones: §4 R2D6-1.
 
+**Measured (exabox 292363, Galaxy a09u08 die 10, 0.80 GHz, tree 4c6f0522135; `r2d6/vtab.py`, us, off a / b vs on a / b
+with 2D_I1VC=2, the transposed pick 3/7/16 ibw 16).** In place: dt_dn bf8 x bf8 133.26 / 133.26 vs 131.49 / 131.49
+(0.987), bf16 x bf8 133.60 / 133.56 vs 131.79 / 131.80 (0.987), bf16 x bf16 136.70 / 136.70 vs 134.84 / 134.81 (0.986).
+Prepared: 0.997-0.998 (the prepared strips cross less). Forced ibw 8: 1.000 / 0.999. Race (p_race_r2d6.py, the hooked
+forced R in place and prepared): 100k producer calls each, 0 bad words on both consumer NoCs, comparator check 1. Zones
+(prvb2 per block, R 16 off / on): the east-door rows' block-0 issue loop ends at 2.8-3.0 k instead of 6.9-7.3 k (the
+request backpressure is gone), their block 0 ends at 8.0-9.9 k instead of 10.8-11.6 k, and the TRISC end's max falls
+105.1 -> 102.3 k (the slow-row lag ~4.2 k -> ~2 k cycles). ibw 16 stays 4.0 % (in place) / 3.2 % (prepared) slower than
+ibw 8 on these cells: the rest of R2D-2 is FIT4's per-block overhead (2D_BLKMAX orders them) and a ~2 k residual block-0
+lag on y 5, 8, 9 (bank-shared doors, unpriced).
+
 **OWL1's in-place miss (R2D-1 (b)) is per-writer release skew interacting with the wormhole hold.** The QB2 bs_rm_m1024
 zones (291749, u 4/6/8 and t 3/7/16, in place / prepared; `owlrel2.py`, `whb.py`). The release-time bound of the
 L1-sharded output writes (per link: the latest t + the flits of the subblocks released at or after t, each writer's
