@@ -114,7 +114,7 @@ class Gemma4Prefill:
             gelu_approx = os.environ.get("GEMMA4_PREFILL_GELU_APPROX", "0") == "1"
         self.gelu_approx = gelu_approx
         if qkv_fp32 is None:
-            qkv_fp32 = os.environ.get("GEMMA4_PREFILL_QKV_FP32", "1") == "1"
+            qkv_fp32 = os.environ.get("GEMMA4_PREFILL_QKV_FP32", "0") == "1"
         # q/k/v projections, heads, norms and RoPE in fp32: K/V then round once, fp32 -> bfp8 (unbiased; bf16-valued
         # inputs hit rounding ties that the device breaks away from zero: +0.3% K/V gain)
         self.qkv_dtype = ttnn.float32 if qkv_fp32 else ttnn.bfloat16
@@ -157,6 +157,8 @@ class Gemma4Prefill:
         # sliding layers: SDPA page table starts one window before the segment (the fp32-accumulating kernel walks
         # every K chunk up to the diagonal; the streaming one narrows to the window itself)
         self.sliding_shift = os.environ.get("GEMMA4_PREFILL_SL_SHIFT", "1") == "1"
+        self.sliding_qsplit = int(os.environ.get("GEMMA4_PREFILL_SL_QSPLIT", "1024"))
+        assert self.sliding_qsplit % self.align == 0
         # segment start alignment: SDPA needs chunk_start % q_chunk == chunk_start % k_chunk == 0
         self.align = max([ALIGN] + [c for qk in self.sdpa_chunks.values() for c in qk])
         assert all(self.align % c == 0 for qk in self.sdpa_chunks.values() for c in qk)
@@ -338,24 +340,34 @@ class Gemma4Prefill:
         if seg.start > seg.c0:
             h1 = -(-seg.start // TILE)
             head = fill[: h1 - t0]
-        # SDPA: native blocks covering [base, c0 + P); blocks past the row's allocation point at a valid block
-        base = 0
-        if window is not None and self.sliding_shift:
-            base = max(0, (seg.c0 - window) // self.align * self.align)
-        b0 = base // bs
-        need = -(-(seg.c0 + seg.P) // bs) - b0
-        width = _pow2_at_least(need)
-        sd = torch.empty(width, dtype=torch.int64)
-        n_own = n_alloc - b0
-        sd[:n_own] = pt[b0:n_alloc]
-        sd[n_own:] = pt[n_alloc - 1]
+        # SDPA: one call per query part [q0, q1) of the segment, over native blocks covering [base, c0 + q1); blocks
+        # past the row's allocation point at a valid block. Sliding layers start the table at `base` (a multiple of
+        # the alignment, at most window + align before the part), so the kernel walks only keys the window reaches,
+        # and split long segments into parts of `sliding_qsplit` rows (the fp32-accumulating kernel walks every K
+        # chunk from the table start to the diagonal).
+        qs = seg.P
+        if window is not None and self.sliding_qsplit:
+            qs = self.sliding_qsplit
+        parts = []
+        for q0 in range(0, seg.P, qs):
+            q1 = min(seg.P, q0 + qs)
+            base = 0
+            if window is not None and self.sliding_shift:
+                base = max(0, (seg.c0 + q0 - window) // self.align * self.align)
+            b0 = base // bs
+            need = -(-(seg.c0 + q1) // bs) - b0
+            width = _pow2_at_least(need)
+            sd = torch.empty(width, dtype=torch.int64)
+            n_own = min(n_alloc, b0 + width) - b0
+            sd[:n_own] = pt[b0 : b0 + n_own]
+            sd[n_own:] = pt[n_alloc - 1]
+            parts.append((q0, q1, self._i32(sd[None]), seg.c0 + q0 - base))
         return {
             "fill": self._i32(fill[None]),
             "fill_len": int(fill.shape[0]) * TILE,
             "head_ids": head,
             "head": self._i32(head[None]) if head is not None else None,
-            "sdpa": self._i32(sd[None]),
-            "sdpa_start": seg.c0 - base,
+            "sdpa_parts": parts,
         }
 
     # ------------------------------------------------------------------- rope
@@ -457,22 +469,30 @@ class Gemma4Prefill:
         ttnn.deallocate(v8)
         self._t("kv_fill")
         for seg, tb in zip(segs, tables):
-            qs = ttnn.slice(qr, (0, 0, seg.off, 0), (1, nq, seg.off + seg.P, hd), memory_config=DRAM) if multi else qr
-            a = ttnn.transformer.chunked_scaled_dot_product_attention(
-                qs,
-                kc,
-                vc,
-                tb["sdpa"],
-                tb["sdpa_start"],
-                scale=1.0,
-                sliding_window_size=None if full else cfg.window,
-                program_config=self.sdpa_prog[full],
-                compute_kernel_config=self.sdpa_cfg[full],
-                memory_config=DRAM,
-            )
-            if multi:
-                ttnn.deallocate(qs)
-            outs.append(a)
+            parts = tb["sdpa_parts"]
+            for q0, q1, table, start in parts:
+                whole = not multi and len(parts) == 1
+                qs = (
+                    qr
+                    if whole
+                    else ttnn.slice(qr, (0, 0, seg.off + q0, 0), (1, nq, seg.off + q1, hd), memory_config=DRAM)
+                )
+                a = ttnn.transformer.chunked_scaled_dot_product_attention(
+                    qs,
+                    kc,
+                    vc,
+                    table,
+                    start,
+                    scale=1.0,
+                    sliding_window_size=None if full else cfg.window,
+                    program_config=self.sdpa_prog[full],
+                    compute_kernel_config=self.sdpa_cfg[full],
+                    memory_config=DRAM,
+                )
+                if not whole:
+                    ttnn.deallocate(qs)
+                outs.append(a)
+        multi = len(outs) > 1
         ttnn.deallocate(qr)
         attn = ttnn.concat(outs, dim=2, memory_config=DRAM) if multi else outs[0]
         if multi:
