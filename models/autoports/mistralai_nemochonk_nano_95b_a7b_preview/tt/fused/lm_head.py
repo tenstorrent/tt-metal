@@ -10,7 +10,7 @@ from __future__ import annotations
 import ttnn
 
 from .hub import D, Hub, ResidualState
-from .program import FusedProgram, cb_addr, tile_bytes
+from .program import KERNEL_DIR, FusedProgram, Role, Variant, cb_addr, tile_bytes
 from .streamer import Dest, Job, Streamers, dram_tiles_dest, noc_xy
 
 
@@ -59,11 +59,17 @@ class LMHead:
         def dests(chip, ci, core):
             return [dram_tiles_dest(logits, ci * nt, 0, nt, mesh)]
 
-        st.add_job(Job("lm", list(weight_slices), act, s_act, p.H, out, ct=ct, dests=dests, hifi=True))  # bf16 ckpt
+        st.add_job(Job("lm", list(weight_slices), act, s_act, 1, out, ct=ct, dests=dests))
         nbox = len(box)
-        hub.act_dests.append(
-            lambda chip, h, core: [Dest(1, bx0, by0, bx1, by1, cb_addr(act, h * p.F * 2048), s_act, nbox, 1, 0, 0,
-                                        96 * tb_act)])
+        # relay: a free core of the box; the hub's slices land there, one multicast to the box
+        used = {(c.x, c.y) for c in allc}
+        relay = next(c for c in box if (c.x, c.y) not in used)
+        s_relay = prog.sem("relay_act", [relay])
+        wait1 = hub.act_via_relay(relay, lambda off: cb_addr(act, off), s_relay)
+        act_dest = Dest(1, bx0, by0, bx1, by1, cb_addr(act), s_act, nbox, 1, 0, 0, 0)
+        relay_args = [1] + wait1 + [cb_addr(act), 1, RT * kt * tb_act, 1] + act_dest.words()
+        prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay])],
+                           per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
         from ..common import heartbeat
 
         with heartbeat("lm_head weights", every=20):

@@ -133,11 +133,15 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
 FORCE_INLINE void writer(ArgCursor pc, Tracer& tr) {
     using C = Cfg;
     if constexpr (C::do_read) {
-        Dest pd;
-        pd.load(pc);
+        // the partial to every hub core's parts landing (unicasts: H multicasts serialised at ~4 us each at B=16)
+        const uint32_t npd = pc.next();
         cb_wait_front(C::part, C::RT);
-        pd.write(get_read_ptr(C::part), 0, C::RT * 4096);
-        pd.signal();
+        for (uint32_t d = 0; d < npd; ++d) {
+            Dest pd;
+            pd.load(pc);
+            pd.write(get_read_ptr(C::part), 0, C::RT * 4096);
+            pd.signal();
+        }
         cb_pop_front(C::part, C::RT);
         tr.mark(0x20);
         const uint32_t nd = pc.next();

@@ -43,7 +43,7 @@ def default_cores(mesh, per_bank, hubs):
 
 class DenseFFN:
     def __init__(self, mesh, state: ResidualState, w1, w2, *, gamma, read_logits, write_logits, retention_logits,
-                 placement, ccl_core, relay_core, parity=0, block_tiles=8, ring_blocks=6, max_inflight=2, noc1_share=0.0,
+                 placement, ccl_core, relay_core, parity=0, block_tiles=8, ring_blocks=24, max_inflight=2, noc1_share=0.0,
                  trace=True, weight_tensor=None):
         self.mesh = mesh
         self.state = state
@@ -122,15 +122,17 @@ class DenseFFN:
                                 p.F * 4096))
             return out
 
-        st.add_job(Job("w1", w1c, act1, s_act1, p.H, out1, epi=EPI_CLAMPED_SQ_RELU | EPI_ROUND, ct=ct1, dests=d1))
+        st.add_job(Job("w1", w1c, act1, s_act1, 1, out1, epi=EPI_CLAMPED_SQ_RELU | EPI_ROUND, ct=ct1, dests=d1))
         st.add_job(Job("w2", w2c, act2, s_act2, 1, out2, ct=ct2, dests=d2))
+        # the hub's activation goes through the relay too (one multicast instead of H)
+        s_relay_act = prog.sem("relay_act", [relay_core])
+        wait1 = hub.act_via_relay(relay_core, lambda off: cb_addr(act1, off), s_relay_act)
+        act1_dest = Dest(1, bx0, by0, bx1, by1, cb_addr(act1), s_act1, nbox, 1, 0, 0, 0)
         relay_dest = Dest(1, bx0, by0, bx1, by1, cb_addr(act2), s_act2, nbox, 1, 0, 0, kt2 * tb_act)
-        relay_args = [1, s_relay, S, cb_addr(act2), RT, kt2 * tb_act, 1] + relay_dest.words()
+        relay_args = ([2] + wait1 + [cb_addr(act1), 1, RT * kt1 * tb_act, 1] + act1_dest.words()
+                      + [s_relay, S, cb_addr(act2), RT, kt2 * tb_act, 1] + relay_dest.words())
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
-        hub.act_dests.append(
-            lambda chip, h, core: [Dest(1, bx0, by0, bx1, by1, cb_addr(act1, h * p.F * 2048), s_act1, nbox, 1, 0, 0,
-                                        96 * tb_act)])
         hub.zcount = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
         cc.ready_count = ccl_entries
         if weight_tensor is not None:  # (tensor, core_offset) of another parity's program over the same weights

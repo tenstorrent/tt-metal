@@ -231,6 +231,18 @@ class Hub:
         p = self.plan
         return self.state.z[self.parity].buffer_address() + (chip_rank * p.RT * p.F + rt * p.F + f) * 4096
 
+    def act_via_relay(self, relay_core, land_addr, relay_sem):
+        """Route the activation through `relay_core`: every hub core unicasts its slice into the relay's copy of the
+        landing (land_addr(byte offset) -> address, same layout as the consumers'), one `relay_sem` increment each;
+        the relay then multicasts the whole landing once (relay_stage). Several hub multicasts to a large rectangle
+        serialise (~1.5-4 us each)."""
+        p = self.plan
+        rx, ry = noc_xy(self.prog.mesh, relay_core)
+        tb = 64 * p.R  # bf16 [R, 32] tile
+        self.act_dests.append(lambda chip, h, core: [Dest(0, rx, ry, rx, ry, land_addr(h * p.F * 2048), relay_sem, 1,
+                                                          0, 0, 0, (D // 32) * tb)])
+        return [relay_sem, p.H]
+
     @property
     def zsem(self):
         return self.state.zsem[self.parity]
@@ -241,10 +253,6 @@ class Hub:
         hx = [noc_xy(mesh, c) for c in p.cores]
         xs = [c.x for c in p.cores]
         ys = [c.y for c in p.cores]
-        rect = (len(set(xs)) * len(set(ys)) == p.H)
-        assert rect, "hub cores must form a rectangle (parts multicast)"
-        x0, y0 = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
-        x1, y1 = noc_xy(mesh, ttnn.CoreCoord(max(xs), max(ys)))
         named = dict(hub_cb_x=self.cb_x, hub_cb_xo=self.cb_xo, hub_cb_z=self.cb_z, hub_cb_gamma=self.cb_gamma,
                      hub_cb_a=self.cb_a, hub_cb_sq=self.cb_sq, hub_cb_part=self.cb_part, hub_cb_parts=self.cb_parts,
                      hub_cb_j=self.cb_j, hub_cb_p=self.cb_p, hub_cb_rs=self.cb_rs, hub_cb_act=self.cb_act,
@@ -263,11 +271,9 @@ class Hub:
             h = cidx[(core.x, core.y)]
             if not self.do_read:
                 return []
-            if p.H == 1:
-                pd = Dest(0, *hx[0], *hx[0], cb_addr(self.cb_parts, 0), self.s_parts)
-            else:
-                pd = Dest(1, x0, y0, x1, y1, cb_addr(self.cb_parts, h * p.RT * 4096), self.s_parts, p.H, 1)
-            words = pd.words()
+            words = [p.H]
+            for k in range(p.H):
+                words += Dest(0, *hx[k], *hx[k], cb_addr(self.cb_parts, h * p.RT * 4096), self.s_parts).words()
             ds = [d for fn in self.act_dests for d in fn(chip, h, core)]
             words.append(len(ds))
             for d in ds:

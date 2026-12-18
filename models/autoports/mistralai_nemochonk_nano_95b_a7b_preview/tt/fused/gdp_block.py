@@ -85,19 +85,39 @@ def dests_to(mesh, cores, addr, sem, first, count, row_stride=0, rt_mask=0):
 
 
 def default_layout(mesh, B, upc, per_bank=4, hubs=None):
-    """(streamer placement, hub cores, ccl core, relay core, GDP placement map)."""
-    from .dense_ffn import default_cores
+    """(streamer placement, hub cores, ccl core, relay core, GDP placement map): streamers next to the banks, then
+    the first hub rectangle (squarest first, every position) that leaves room for the GDP rectangles."""
+    from .streamer import dram_bank_cores
 
     hubs = hubs or (3 if B <= 8 else 12)
-    placement, hub, ccl, relay = default_cores(mesh, per_bank, hubs)
-    taken = {(c.x, c.y) for _, c in placement} | {(c.x, c.y) for c in hub} | {(ccl.x, ccl.y), (relay.x, relay.y)}
-    return placement, hub, ccl, relay, gdp_placement(mesh, B, upc, taken)
+    grid = mesh.compute_with_storage_grid_size()
+    placement = dram_bank_cores(mesh, per_bank)
+    taken0 = {(c.x, c.y) for _, c in placement}
+    shapes = sorted(((w, hubs // w) for w in range(1, hubs + 1)
+                     if hubs % w == 0 and w <= grid.x and hubs // w <= grid.y),
+                    key=lambda s: (abs(s[0] - s[1]), -s[0]))
+    for w, h in shapes:
+        for y0 in range(grid.y - h + 1):
+            for x0 in range(grid.x - w + 1):
+                run = [(x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
+                if any(c in taken0 for c in run):
+                    continue
+                taken = taken0 | set(run)
+                free = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
+                ccl, relay = free[0], free[1]
+                try:
+                    gmap = gdp_placement(mesh, B, upc, taken | {ccl, relay})
+                except RuntimeError:
+                    continue
+                cc = lambda c: ttnn.CoreCoord(*c)  # noqa: E731
+                return placement, [cc(c) for c in run], cc(ccl), cc(relay), gmap
+    raise RuntimeError(f"no layout for B={B} upc={upc} per_bank={per_bank} hubs={hubs}")
 
 
 class GdpMixer:
     def __init__(self, mesh, state: ResidualState, landings: Landings, gdp_resident, consts, slot_tab, weights, *,
                  gamma, read_logits, write_logits, retention_logits, placement, ccl_core, relay_core,
-                 users_per_core=1, parity=0, block_tiles=12, ring_blocks=8, max_inflight=2, trace=True,
+                 users_per_core=1, parity=0, block_tiles=12, ring_blocks=16, max_inflight=2, trace=True,
                  weight_tensor=None, wdtype=ttnn.bfloat8_b):
         """weights: tt/gdp/decode.py GdpWeights of the block (host fp32); consts: its GdpDecode (head constants +
         the layer's GdpState); gdp_resident: tt/gdp/role.py GdpResident (placement map, landing, constants);
@@ -163,7 +183,7 @@ class GdpMixer:
                     land_counts[(c.x, c.y)] = land_counts.get((c.x, c.y), 0) + 1
         st = self.streamers = Streamers(prog, "gdp", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
                                         ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype)
-        st.add_job(Job("proj", w_proj, act, s_act, p.H, out_p, epi=EPI_NONE, ct=1,
+        st.add_job(Job("proj", w_proj, act, s_act, 1, out_p, epi=EPI_NONE, ct=1,
                        dests=lambda chip, ci, core: [d for d, _ in proj_entries(ci)], split=split_p, hifi=True))
 
         # wo: [3072, 384] per chip, 96 output tiles
@@ -211,12 +231,14 @@ class GdpMixer:
         # relay: waits for the 6 B item signals, then one multicast of the [B, 384] landing to the grid
         row_bytes = (WO_K // 32) * tb_act
         relay_dest = Dest(1, gx0, gy0, gx1, gy1, L_wo.buffer_address(), s_wo, len(grid), 1, 0, 0, row_bytes)
-        relay_args = [1, s_relay, gd.H_LOCAL * B, L_wo.buffer_address(), RT, row_bytes, 1] + relay_dest.words()
+        # the hub's activation goes through the relay (one multicast to the grid instead of H)
+        s_relay_act = prog.sem("relay_act", [relay_core])
+        wait1 = hub.act_via_relay(relay_core, lambda off: L_act.buffer_address() + off, s_relay_act)
+        act_dest = Dest(1, gx0, gy0, gx1, gy1, L_act.buffer_address(), s_act, len(grid), 1, 0, 0, 0)
+        relay_args = ([2] + wait1 + [L_act.buffer_address(), 1, RT * (D // 32) * tb_act, 1] + act_dest.words()
+                      + [s_relay, gd.H_LOCAL * B, L_wo.buffer_address(), RT, row_bytes, 1] + relay_dest.words())
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
-        hub.act_dests.append(
-            lambda chip, h, core: [Dest(1, gx0, gy0, gx1, gy1, L_act.buffer_address() + h * p.F * 2048, s_act,
-                                        len(grid), 1, 0, 0, (D // 32) * tb_act)])
         hub.zcount = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
         cc.ready_count = ccl_entries
 
