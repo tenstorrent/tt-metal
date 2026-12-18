@@ -73,7 +73,7 @@ def check_bounds(stats, routing):
 
 
 class Harness:
-    def __init__(self, md, forced, nl=None, B=1, pt="scrambled"):
+    def __init__(self, md, forced, nl=None, B=1, pt="scrambled", nb=None):
         from qwen4_ref import Qwen4Ref
         from tt.fused.decoder import Qwen4Decoder
         from tt.fused.lmhead import LmHead
@@ -91,7 +91,7 @@ class Harness:
         self.W, self.cfg = W, W.cfg
         # pages for every position a slot reaches: qsa_pos advances on device every step, also for slots past the
         # end of the text in a lockstep B > 1 run (start <= 624 + 1478 steps < 3072)
-        nb = 32 if B == 1 else 48
+        nb = nb or (32 if B == 1 else 48)
         self.B = B
         self.st = Qwen4State(md, W.cfg, num_blocks=nb * B, max_blocks_per_user=nb)
         for s in range(B):  # slot s: blocks in a slot-specific scrambled order
@@ -102,9 +102,21 @@ class Harness:
         # one decoder per process (each owns its shared L1 receive slots); the decoder's own LM head is replaced by
         # one that also writes the full logits (dbg_logits), on the same final hyper state / params / tokens
         self.is_forced = forced
-        self.dec = Qwen4Decoder(md, W.L, self.st, B=B, n_layers=nl, lm_head=False, forced=forced)
+        # ACC_TRACE=1: served path, traced (decoder's own LM head + its logits variant; exec_a / PLE upload /
+        # exec_b(logits=True) / read_logits). Captured here, before any prefill: capture runs 3 steps on slot 0,
+        # whose state the handoff / reset_slot of each run then replaces.
+        self.trace = os.environ.get("ACC_TRACE") == "1" and nl is None
+        self.dec = Qwen4Decoder(
+            md, W.L, self.st, B=B, n_layers=nl, lm_head=self.trace, forced=forced, logits_variant=self.trace
+        )
         d = self.dec
-        self.lm = LmHead(d.sh, W.L, B, d.h_final, d.params, d.tokens, dbg_logits=True) if nl is None else None
+        self.lm = None
+        if self.trace:
+            d.write_page_table(self.st.page_table.copy())
+            d.write_positions([0 if s < B else -1 for s in range(32)])
+            d.capture()
+        elif nl is None:
+            self.lm = LmHead(d.sh, W.L, B, d.h_final, d.params, d.tokens, dbg_logits=True)
         self.ple = PleHost(self.ref, li=self.cfg.ple_layers[0], ctx=self.st.ple_ctx)
         used, tot = dram_used_per_chip(md)
         print(
@@ -154,6 +166,9 @@ class Harness:
 
     def logits(self):
         ttnn = self.ttnn
+        if self.trace:
+            lg = self.dec.read_logits()
+            return lg[0].float()
         lg = ttnn.to_torch(self.lm.lg, mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=0))
         return torch.cat([lg[0], lg[32]]).float()  # chip c holds vocab half c
 
@@ -165,7 +180,7 @@ class Harness:
         d, T = self.dec, len(toks)
         t0 = time.time()
         if p0 > 0:
-            self.P.prefill(toks[:p0], 0, 0)
+            self.pf_last = self.P.prefill(toks[:p0], 0, 0)
         else:
             self.reset_slot(0)
         self.handoff({0: p0})
@@ -205,12 +220,17 @@ class Harness:
                     if any(nan):
                         print(f"    pos {p} {name}: NaN in row 0 (chip0, chip1) {nan}", flush=True)
                         break
+            elif self.trace:
+                d.exec_a()
+                self.ttnn_write_emb(d, {0: int(toks[p])})
+                d.exec_b(logits=True)
             else:
                 d.run_a()
                 self.ttnn_write_emb(d, {0: int(toks[p])})
                 d.run_b()
-            if self.lm is not None:
-                self.lm.run(0)
+            if self.lm is not None or self.trace:
+                if self.lm is not None:
+                    self.lm.run(0)
                 tr = time.time()
                 out[p] = self.logits()
                 tw += time.time() - tr
@@ -228,6 +248,7 @@ class Harness:
     def run_batch(self, toks, routing, p0s, gl, routes=None, steps=None):
         """B slots in lockstep, slot s prefilled to p0s[s], then teacher-forced; KL / top-1 computed per step on the
         host (all 32 logits rows of the LM head). Returns {slot: (kl [T], agree [T], scored [T])}."""
+        assert not self.trace, "ACC_TRACE: B=1 runs only"
         ttnn = self.ttnn
         forced = routing == "forced"
         assert forced == self.is_forced
@@ -349,6 +370,13 @@ def main():
     ap.add_argument("--B", type=int, default=1, help="B > 1: one lockstep run, slot s prefilled to P + s * stride")
     ap.add_argument("--stride", type=int, default=16)
     ap.add_argument("--pt", default="scrambled", help="page tables of slots > 0: scrambled | identity")
+    ap.add_argument(
+        "--long",
+        default=None,
+        help="token json (reference/ref_logits.py long): prefill --long-p tokens chunked as served, then --steps "
+        "teacher-forced decode steps vs the fp32 decode logits <dir>/<name>_decode_logits_fp32.pt (free routing)",
+    )
+    ap.add_argument("--long-p", type=int, default=32768)
     ap.add_argument("--diag", action="store_true", help="B slots, identical inputs: rows != row 0 after each program")
     a = ap.parse_args()
     from host_acc_study import all_stats
@@ -363,7 +391,9 @@ def main():
     runs = [(r.split(":")[0], int(r.split(":")[1])) for r in a.runs.split(",") if r]
     nl = int(os.environ["ACC_NL"]) if os.environ.get("ACC_NL") else None
     os.makedirs(OUT, exist_ok=True)
-    md = open_q4_mesh(64 << 20)
+    if a.long:
+        return long_main(a, open_q4_mesh)
+    md = open_q4_mesh((512 if os.environ.get("ACC_TRACE") == "1" else 64) << 20)
     res = {}
     dev_lg = {}
     try:
@@ -472,6 +502,62 @@ def main():
     finally:
         ttnn.close_mesh_device(md)
     with open(os.path.join(OUT, f"acc_decode{a.tag}.json"), "w") as f:
+        json.dump(res, f, indent=1)
+
+
+def long_main(a, open_q4_mesh):
+    """Long position: prefill P = --long-p tokens (Qwen4Prefill, chunk 4096 as served), handoff, --steps decode steps
+    teacher-forced on the file's tokens; KL / top-1 vs the fp32 reference decode logits (same positions), and the
+    prefill's last-position logits vs the reference top-K at P - 1 (KL over the reference top-K support)."""
+    import ttnn
+
+    d = json.load(open(a.long))
+    name, P = d["name"], a.long_p
+    toks = torch.tensor(d["tokens"])
+    rdir = os.path.dirname(a.long)
+    ref = torch.load(os.path.join(rdir, f"{name}_decode_logits_fp32.pt"))
+    rs = torch.load(os.path.join(rdir, f"{name}_long.pt"))
+    assert int(ref["positions"][0]) == P, (ref["positions"][0], P)
+    ref["logits"] = ref["logits"].reshape(len(ref["positions"]), -1)
+    steps = min(a.steps or len(ref["positions"]), len(ref["positions"]))
+    md = open_q4_mesh((512 if os.environ.get("ACC_TRACE") == "1" else 64) << 20)
+    res = {}
+    try:
+        H = Harness(md, False, None, B=1, nb=(P + steps + 2 * 64) // 64 + 1)
+        lg = H.run(toks[: P + steps + 1], "free", P, steps)
+        kls, ags = [], []
+        for i in range(steps):
+            k, g = kl_agree(ref["logits"][i].float(), lg[P + i])
+            kls.append(k), ags.append(g)
+        kls, ags = torch.tensor(kls), torch.tensor(ags).float()
+        # prefill last position (P - 1) vs reference top-K: KL over the reference's top-K support
+        pp = rs["prefill_positions"].tolist()
+        j = pp.index(P - 1)
+        ids, rlp = rs["prefill"]["topk_ids"][j].long(), rs["prefill"]["topk_logprobs"][j].float()
+        dlp = torch.log_softmax(H.pf_last.float().reshape(-1), -1)
+        pf = dict(
+            kl_topk=float((rlp.exp() * (rlp - dlp[ids])).sum()),
+            top1=bool(int(H.pf_last.float().reshape(-1).argmax()) == int(ids[0])),
+        )
+        res = dict(
+            name=name,
+            P=P,
+            steps=steps,
+            trace=H.trace,
+            decode=dict(
+                kl_mean=float(kls.mean()),
+                kl_p95=float(kls.quantile(0.95)),
+                kl_max=float(kls.max()),
+                top1=float(ags.mean()),
+                kl_per_50=[float(x.mean()) for x in kls.split(50)],
+            ),
+            prefill_last=pf,
+        )
+        print(f"[long {name} P={P}] {json.dumps(res)}", flush=True)
+        torch.save(dict(kl=kls, agree=ags), os.path.join(OUT, f"long_{name}_{P}{a.tag}.pt"))
+    finally:
+        ttnn.close_mesh_device(md)
+    with open(os.path.join(OUT, f"acc_decode_long{a.tag}.json"), "w") as f:
         json.dump(res, f, indent=1)
 
 
