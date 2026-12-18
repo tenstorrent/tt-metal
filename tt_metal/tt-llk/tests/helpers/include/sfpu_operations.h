@@ -888,7 +888,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::add1)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_add1, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_add1, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::cast_fp32_to_fp16a)
     {
@@ -1377,7 +1377,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::softsign)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softsign, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softsign, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::sigmoid)
     {
@@ -1402,7 +1403,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::i0)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i0, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i0, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (OPERATION == SfpuType::quick_gelu)
@@ -1480,15 +1481,16 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::erfinv)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfinv, (APPROX_MODE), dst_index, VectorMode::RC);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfinv, (APPROX_MODE, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, VectorMode::RC);
     }
     else if constexpr (OPERATION == SfpuType::erf)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
+        // Match the compute API's default: resolve BF16 versus Float16 Dest at runtime.
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::erfc)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::expm1)
     {
@@ -2542,7 +2544,7 @@ void call_binary_sfpu_operation(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_logsigmoid,
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS),
+            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, DST_ACCUM_MODE, DataFormat::Invalid),
             dst_index_in0,
             dst_index_in1,
             dst_index_out,

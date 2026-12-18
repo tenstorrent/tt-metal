@@ -6,6 +6,7 @@ import math
 import re
 import struct
 import subprocess
+from fractions import Fraction
 from itertools import product
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from helpers.data_format_inference import (
     effective_dest_acc,
     unpacks_to_dest,
 )
+from helpers.device_runs import run_each
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TilizeGolden,
@@ -111,7 +113,7 @@ from helpers.tile_constants import (
     MAX_TILE_ELEMENTS,
 )
 from helpers.ulp import FLUSH_SUBNORMAL_OUTPUTS, ulp_distance
-from helpers.utils import passed_test, result_tensor
+from helpers.utils import assert_bf16_separates_rne, passed_test, result_tensor
 
 SUPPORTED_FAST_MODE_OPS = [
     MathOperation.Rsqrt,
@@ -344,6 +346,220 @@ def _skip_bh_unless_fp32(formats, dest_acc):
     reason = bh_unless_fp32_skip_reason(formats, dest_acc, TestConfig.CHIP_ARCH)
     if reason:
         pytest.skip(reason=reason)
+
+
+def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
+    """BF16 Dest gets RNE; Float16 Dest keeps its full 10-bit mantissa."""
+    if dest_format == DataFormat.Float16:
+        _skip_bh_unless_fp32(
+            InputOutputFormat(dest_format, dest_format), DestAccumulation.No
+        )
+
+    input_dimensions = [64, 64]
+    domains = {
+        MathOperation.Add1: (-4.0, 4.0),
+        MathOperation.Erf: (-4.0, 4.0),
+        MathOperation.Erfc: (-4.0, 4.0),
+        MathOperation.Erfinv: (-0.95, 0.95),
+        MathOperation.I0: (0.0, 4.0),
+        MathOperation.Softsign: (-4.0, 4.0),
+    }
+    torch_format = (
+        torch.bfloat16 if dest_format == DataFormat.Float16_b else torch.float16
+    )
+    src_A = torch.linspace(*domains[mathop], math.prod(input_dimensions)).to(
+        torch_format
+    )
+
+    def run(formats, dest_acc):
+        result = eltwise_unary_sfpu(
+            "sources/eltwise_unary_sfpu_test.cpp",
+            formats,
+            dest_acc,
+            ApproximationMode.No,
+            mathop,
+            input_dimensions=input_dimensions,
+            src_A=src_A,
+            check_golden=False,
+            # Exercise the generic body here; the whole-tile path has its own regression below.
+            iterations=8 if mathop in (MathOperation.Erf, MathOperation.Erfc) else 32,
+        )
+        return result_tensor(result, formats.output_format)
+
+    reference, result = run_each(
+        lambda: run(
+            InputOutputFormat(dest_format, DataFormat.Float32),
+            DestAccumulation.Yes,
+        ),
+        lambda: run(
+            InputOutputFormat(dest_format, dest_format),
+            DestAccumulation.No,
+        ),
+    )
+    expected = reference.to(torch_format)
+    if dest_format == DataFormat.Float16_b:
+        assert_bf16_separates_rne(reference)
+        # Numeric RNE comparison intentionally treats the zeros as equal: BH erfinv's
+        # pre-existing signed-zero behavior is independent of the 16-bit store rounding.
+        mismatch = torch.nonzero(result != expected).flatten()
+        assert mismatch.numel() == 0, (
+            f"{mathop.name} BF16 Dest differs in {mismatch.numel()} lanes; first: "
+            + ", ".join(
+                f"[{i}] x={src_A[i].item()!r} fp32={reference[i].item()!r} "
+                f"got={result[i].item()!r} expected={expected[i].item()!r}"
+                for i in mismatch[:8].tolist()
+            )
+        )
+    else:
+        # The native Float16 Dest store can differ from the FP32-output pack by one
+        # Float16 ULP. BF16 pre-rounding is much coarser (eight Float16 ULP near 1).
+        steps = ulp_distance(expected, result)
+        worst = int(steps.argmax())
+        assert int(steps.max()) <= 1, (
+            f"{mathop.name} Float16 Dest max {int(steps.max())} ULP at "
+            f"x={src_A[worst].item()!r}: got {result[worst].item()!r}, "
+            f"expected {expected[worst].item()!r}"
+        )
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "mathop",
+    [
+        MathOperation.Add1,
+        MathOperation.Erf,
+        MathOperation.Erfc,
+        MathOperation.Erfinv,
+        MathOperation.I0,
+        MathOperation.Softsign,
+    ],
+)
+@pytest.mark.parametrize("dest_format", [DataFormat.Float16_b, DataFormat.Float16])
+def test_eltwise_unary_sfpu_dest_rounding(
+    mathop: MathOperation, dest_format: DataFormat
+):
+    _check_unary_dest_rounding(mathop, dest_format)
+
+
+@skip_for_quasar
+def test_eltwise_unary_sfpu_add1_bf16_dest_rne():
+    """Single-run card regression using Add1's exact fp32 mathematical reference."""
+    input_dimensions = [64, 64]
+    src_A = torch.linspace(-4.0, 4.0, math.prod(input_dimensions)).to(torch.bfloat16)
+    reference = src_A.float() + 1.0
+    result = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        ApproximationMode.No,
+        MathOperation.Add1,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        check_golden=False,
+        iterations=32,
+    )
+    result = result_tensor(result, DataFormat.Float16_b)
+    expected = reference.to(torch.bfloat16)
+    assert_bf16_separates_rne(reference)
+    mismatch = torch.nonzero(result != expected).flatten()
+    assert mismatch.numel() == 0, (
+        f"Add1 BF16 Dest differs in {mismatch.numel()} lanes; first: "
+        f"{mismatch[:8].tolist()}"
+    )
+
+
+def _fp32_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def _fp32_fma(a: float, b: float, c: float) -> float:
+    """``a * b + c`` rounded once to fp32, nearest-even: the fused multiply-add SFPMAD does."""
+    exact = Fraction(a) * Fraction(b) + Fraction(c)
+    near = struct.unpack("<f", struct.pack("<f", float(exact)))[0]
+    if Fraction(near) == exact:
+        return near
+    # Rounding through fp64 can land on the wrong one of the two fp32 values around exact.
+    other = torch.nextafter(
+        torch.tensor(near, dtype=torch.float32),
+        torch.tensor(math.inf if Fraction(near) < exact else -math.inf),
+    ).item()
+    near_error = abs(Fraction(near) - exact)
+    other_error = abs(Fraction(other) - exact)
+    if near_error != other_error:
+        return near if near_error < other_error else other
+    return near if _fp32_bits(near) % 2 == 0 else other
+
+
+def _assert_bf16_rounding_margin(wide: torch.Tensor, ulps: int) -> None:
+    """Fail when a lane is within *ulps* fp32 ULP of a BF16 rounding midpoint.
+
+    The host model then may round a lane differently from the kernel only if it is more than
+    *ulps* fp32 ULP off, so an exact BF16 compare does not hinge on the last fp32 bit.
+    """
+    distance = ((wide.view(torch.int32) & 0xFFFF) - 0x8000).abs()
+    closest = int(distance.argmin())
+    assert int(distance[closest]) > ulps, (
+        f"fp32 reference {wide[closest].item()!r} at [{closest}] is "
+        f"{int(distance[closest])} ULP from a BF16 rounding midpoint"
+    )
+
+
+@skip_for_quasar
+def test_eltwise_unary_sfpu_erf_bf16_whole_tile_dest_rounding():
+    """Check the production ERF kernel against its own degree-7 fp32 polynomial."""
+    input_dimensions = [64, 64]
+    src_A = torch.linspace(-4.0, 4.0, math.prod(input_dimensions)).to(torch.bfloat16)
+    coefficient_bits = [
+        0x00000000,
+        0x3F904BB0,
+        0x3CECEAC4,
+        0xBF007BBA,
+        0x3E40E7F0,
+        0x3C90CFF8,
+        0xBCA6E156,
+        0x3B39F45C,
+    ]
+    coefficients = [
+        struct.unpack(">f", struct.pack(">I", bits))[0] for bits in coefficient_bits
+    ]
+    # The kernel evaluates Horner with SFPMAD, so each step rounds once, as a fused multiply-add.
+    # A 32-bit Dest cannot give the reference: it runs the generic erf kernel instead.
+    horner = {}
+    for magnitude in src_A.float().abs().unique().tolist():
+        value = coefficients[-1]
+        for coefficient in reversed(coefficients[:-1]):
+            value = _fp32_fma(value, magnitude, coefficient)
+        horner[magnitude] = value
+    reference = torch.tensor(
+        [horner[magnitude] for magnitude in src_A.float().abs().tolist()],
+        dtype=torch.float32,
+    )
+    reference = torch.copysign(reference.clamp(max=1.0), src_A.float())
+
+    result = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        ApproximationMode.No,
+        MathOperation.Erf,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        check_golden=False,
+        iterations=32,
+    )
+    result = result_tensor(result, DataFormat.Float16_b)
+    expected = reference.to(torch.bfloat16)
+    assert_bf16_separates_rne(reference)
+    # Separate fp32 multiply and add stay within 16 ULP of the fused Horner on these inputs.
+    _assert_bf16_rounding_margin(reference, ulps=16)
+    mismatch = torch.nonzero(result != expected).flatten()
+    assert mismatch.numel() == 0, (
+        f"Erf whole-tile BF16 Dest differs in {mismatch.numel()} lanes; first: "
+        f"{mismatch[:4].tolist()} x={src_A.flatten()[mismatch[:4]].float().tolist()} "
+        f"fp32={reference[mismatch[:4]].tolist()} "
+        f"got={result.flatten()[mismatch[:4]].float().tolist()} "
+        f"expected={expected.flatten()[mismatch[:4]].float().tolist()}"
+    )
 
 
 _UNARY_SWEEP_ARGNAMES = (

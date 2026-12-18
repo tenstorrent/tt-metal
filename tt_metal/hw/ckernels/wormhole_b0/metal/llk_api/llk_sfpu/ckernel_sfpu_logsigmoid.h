@@ -7,6 +7,7 @@
 #include <cstdint>
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_exp.h"
@@ -29,12 +30,27 @@ constexpr float LOGSIGMOID_D8 = -7.4961114648886e-08f;     // -c8, held in vCons
 
 // logsigmoid(x) = -softplus(-x), with exp(-x) supplied by the caller in dst_index_in1. Needs
 // logsigmoid_init first: d6..d8 are read from vConstFloatPrgm0..2, which every exp init also programs.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_logsigmoid(
     const std::uint32_t dst_index_in0,  // Index for input (x)
     const std::uint32_t dst_index_in1,  // Index for exp(-x)
     const std::uint32_t dst_index_out)  // Index for output
 {
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row.
+        if (dest_holds_bf16()) {
+            calculate_logsigmoid<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16_b>(
+                dst_index_in0, dst_index_in1, dst_index_out);
+        } else {
+            calculate_logsigmoid<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16>(
+                dst_index_in0, dst_index_in1, dst_index_out);
+        }
+        return;
+    }
     // d2..d5 stay in the four LRegs the row leaves free: sfpi re-emits a literal's SFPLOADI pair on
     // every row. d0 and d1 stay literals, since one more live value no longer fits in the LRegs.
     const sfpi::vFloat d2 = LOGSIGMOID_D2;
@@ -72,6 +88,7 @@ inline void calculate_logsigmoid(
                 sfpi::vConstFloatPrgm2);
         }
         v_endif;
+        result = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(result);
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }

@@ -33,10 +33,15 @@ ALWI void erf_tile_init() {
  * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ *
+ * | Template Parameter | Description                                                                                                                         | Type       | Valid Range                                         | Default |
+ * |--------------------|-------------------------------------------------------------------------------------------------------------------------------------|------------|-----------------------------------------------------|---------|
+ * | DEST_16BIT_FORMAT  | Format a 16-bit DST holds; BF16 results are rounded to nearest-even. Invalid reads it at runtime from the math thread's SrcB format | DataFormat | Invalid, Float16_b, Float16, Bfp8_b, Bfp4_b, Bfp2_b | Invalid |
  */
 // clang-format on
-template <bool fast_and_approx = true>
+template <bool fast_and_approx = true, DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 ALWI void erf_tile(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(if constexpr (ckernel::sfpu::erf_bf16_whole_tile && !DST_ACCUM_MODE) {
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
@@ -47,8 +52,30 @@ ALWI void erf_tile(uint32_t idst) {
             VectorMode::None);
         return;
     });
+#else
+    MATH(if constexpr (ckernel::sfpu::erf_bf16_whole_tile && !DST_ACCUM_MODE) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_erf,
+            (fast_and_approx, 32 /*ITERATIONS*/, DST_ACCUM_MODE, DEST_16BIT_FORMAT),
+            idst,
+            VectorMode::None);
+        return;
+    });
+#endif
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (fast_and_approx, 8, DST_ACCUM_MODE), idst, VectorMode::RC));
+#else
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_erf,
+        (fast_and_approx, 8, DST_ACCUM_MODE, DEST_16BIT_FORMAT),
+        idst,
+        VectorMode::RC));
+#endif
 }
 
 /************** ERFC *****************/
@@ -70,15 +97,42 @@ ALWI void erfc_tile_init() { MATH(SFPU_UNARY_INIT_FN(erfc, sfpu::erfc_init, (tru
  * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ *
+ * | Template Parameter | Description                                                                                                                         | Type       | Valid Range                                         | Default |
+ * |--------------------|-------------------------------------------------------------------------------------------------------------------------------------|------------|-----------------------------------------------------|---------|
+ * | DEST_16BIT_FORMAT  | Format a 16-bit DST holds; BF16 results are rounded to nearest-even. Invalid reads it at runtime from the math thread's SrcB format | DataFormat | Invalid, Float16_b, Float16, Bfp8_b, Bfp4_b, Bfp2_b | Invalid |
  */
 // clang-format on
+template <DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 ALWI void erfc_tile(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(if constexpr (ckernel::sfpu::erfc_bf16_whole_tile && !DST_ACCUM_MODE) {
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (32 /*ITERATIONS*/, DST_ACCUM_MODE), idst, VectorMode::None);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (32 /*ITERATIONS*/, DST_ACCUM_MODE), idst, VectorMode::None);
         return;
     });
+#else
+    MATH(if constexpr (ckernel::sfpu::erfc_bf16_whole_tile && !DST_ACCUM_MODE) {
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_erfc,
+            (32 /*ITERATIONS*/, DST_ACCUM_MODE, DEST_16BIT_FORMAT),
+            idst,
+            VectorMode::None);
+        return;
+    });
+#endif
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (8, DST_ACCUM_MODE), idst, VectorMode::RC));
+#else
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_erfc,
+        (8, DST_ACCUM_MODE, DEST_16BIT_FORMAT),
+        idst,
+        VectorMode::RC));
+#endif
 }
 
 }  // namespace ckernel

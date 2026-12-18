@@ -10,6 +10,7 @@
 #include "ckernel_defs.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 
+#include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_piecewise_rational.h"
 #include "cmath_common.h"
 
@@ -60,13 +61,27 @@ namespace ckernel::sfpu {
 
 // Whether BF16 DEST runs the generated erf kernel as one call over the whole tile.
 inline constexpr bool erf_bf16_whole_tile = true;
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
+template <
+    bool APPROXIMATION_MODE,
+    int ITERATIONS = 8,
+    bool is_fp32_dest_acc_en = true,
+    DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 inline void calculate_erf() {
     if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
         if (bf16_dest_erf()) {
             calculate_erf_bf16<ITERATIONS>();
             return;
         }
+    }
+    if constexpr (!is_fp32_dest_acc_en && DEST_16BIT_FORMAT == DataFormat::Invalid) {
+        // Resolve the Dest format once per call, not on every row. With 32 iterations a BF16 Dest
+        // already took the whole-tile kernel above.
+        if (ITERATIONS != 32 && dest_holds_bf16()) {
+            calculate_erf<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16_b>();
+        } else {
+            calculate_erf<APPROXIMATION_MODE, ITERATIONS, false, DataFormat::Float16>();
+        }
+        return;
     }
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
@@ -83,6 +98,7 @@ inline void calculate_erf() {
         // up to ~3e-8 (FP32) / ~2e-4 (BF16 LUT) in the tail. Persists in FP32
         // dest register and biases downstream ops (e.g. decomposed GELU in CLIP).
         result = sfpi::clamp(result, -1.0f, +1.0f);
+        result = round_to_dest_rne<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(result);
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }

@@ -4,6 +4,8 @@
 #pragma once
 #include <cstdint>
 
+#include "ckernel_sfpu_conversions.h"
+
 namespace ckernel::sfpu {
 struct ErfBf16Config {
     static constexpr uint32_t kDegree = 7u;
@@ -37,6 +39,7 @@ inline void calculate_erf_bf16_body() {
 // The constants stock's init also sets hold the kernel's own values for its call only.
 // Each call records replay slots 0-31, overwriting what an init recorded there (from 16).
 // The slots are the compiled call's, the SFPI compiler's own replay records included.
+// The generated body explicitly rounds its final fp32 result to BF16 with RNE.
 template <int ITERATIONS = 32>
 __attribute__((noinline)) inline void calculate_erf_bf16() {
     sfpi::vConstFloatPrgm0 = __builtin_bit_cast(float, 0xbb39f45cu);

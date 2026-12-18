@@ -7,6 +7,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu::bf16::erf {
@@ -91,9 +92,10 @@ template <typename Config>
 sfpi_inline sfpi::vFloat signed_abs_nan_finish(sfpi::vFloat x, sfpi::vFloat negated) {
     sfpi::vFloat bound = -signed_abs_fp32_from_bits(Config::kClampMaxBits);
     sfpi::vFloat bounded = sfpi::min_max(bound, negated).second;
-    sfpi::vFloat result = sfpi::convert<sfpi::vFloat16b>(bounded, sfpi::RoundMode::Nearest);
-    // Narrowing drops a zero's sign. Restore it before the multiply-add, which is an
-    // identity on finite values, including -0, and regenerates +NaN from a NaN or Inf.
+    sfpi::vFloat result = float32_to_bf16_rne(bounded);
+    // The negated polynomial is never positive, so take the sign from x (erf is odd, and -0 stays -0).
+    // Do it before the multiply-add, which is an identity on finite values, including -0, and
+    // regenerates +NaN from a NaN or Inf.
     result = sfpi::copysgn(result, x);
     result = result * 0.0f + result;
     return result;

@@ -23,9 +23,15 @@ namespace ckernel {
  * | idst_in0       | Index of tile in DST with input (x)               | uint32_t | Must be less than the size of the DST register buffer | True     |
  * | idst_in1       | Index of tile in DST with exp(-x)                 | uint32_t | Must be less than the size of the DST register buffer | True     |
  * | idst_out       | Index of tile in DST for output                   | uint32_t | Must be less than the size of the DST register buffer | True     |
+ *
+ * | Template Parameter | Description                                                                                                                         | Type       | Valid Range                                         | Default |
+ * |--------------------|-------------------------------------------------------------------------------------------------------------------------------------|------------|-----------------------------------------------------|---------|
+ * | DEST_16BIT_FORMAT  | Format a 16-bit DST holds; BF16 results are rounded to nearest-even. Invalid reads it at runtime from the math thread's SrcB format | DataFormat | Invalid, Float16_b, Float16, Bfp8_b, Bfp4_b, Bfp2_b | Invalid |
  */
 // clang-format on
+template <DataFormat DEST_16BIT_FORMAT = DataFormat::Invalid>
 ALWI void logsigmoid_tile(uint32_t idst_in0, uint32_t idst_in1, uint32_t idst_out) {
+#ifdef ARCH_QUASAR
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -35,6 +41,17 @@ ALWI void logsigmoid_tile(uint32_t idst_in0, uint32_t idst_in1, uint32_t idst_ou
         idst_in1,
         idst_out,
         VectorMode::RC)));
+#else
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_logsigmoid,
+        (APPROX, 8 /* ITERATIONS */, DST_ACCUM_MODE, DEST_16BIT_FORMAT),
+        idst_in0,
+        idst_in1,
+        idst_out,
+        VectorMode::RC)));
+#endif
 }
 
 /**

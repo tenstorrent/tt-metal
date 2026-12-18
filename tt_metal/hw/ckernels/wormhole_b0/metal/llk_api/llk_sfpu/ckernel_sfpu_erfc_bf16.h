@@ -135,6 +135,16 @@ inline void calculate_erfc_bf16_scheduled() {
         TTI_SFPSETCC(0, 1, 0, 6);
         TTI_SFPMOV(0, 9, 0, 0);
         TTI_SFPENCC(3, 0, 0, 0xa);
+        // Round LReg0 to BF16, ties to even: add 0x7fff plus the BF16 LSB, then clear the low 16 bits.
+        // LReg0 holds the value; LReg1/LReg2 are scratch (dead here); sfpi code would not know LReg7 holds the mask.
+        TTI_SFPMOV(0, 0, 1, 0);               // LReg1 = bits
+        TTI_SFPSHFT(15, 0, 1, 1);             // LReg1 <<= 15
+        TTI_SFPLOADI(2, 2, 0x7fff);           // LReg2 = 0x7fff
+        TTI_SFPSHFT((-31) & 0xfff, 0, 1, 1);  // LReg1 >>= 31: bit 16, the BF16 LSB
+        TTI_SFPIADD(0, 2, 0, 4);              // bits += 0x7fff
+        TTI_SFPIADD(0, 1, 0, 4);              // bits += LSB
+        TTI_SFPSHFT((-16) & 0xfff, 0, 0, 1);  // clear the low 16 bits
+        TTI_SFPSHFT(16, 0, 0, 1);
         TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
         TTI_SFPSTORE(0, 0, 3, 0);
         TTI_INCRWC(0, 2, 0, 0);

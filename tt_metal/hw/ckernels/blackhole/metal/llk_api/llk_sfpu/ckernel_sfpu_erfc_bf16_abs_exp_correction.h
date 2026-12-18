@@ -5,6 +5,7 @@
 #include <limits>
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_erfc_bf16_min_max.h"
@@ -38,7 +39,7 @@ inline void calculate_abs_exp_correction() {
             v_if(encoded == sfpi::vUInt(0x00ffu)) { result = Config::kPositiveInfinityConstant; }
             v_endif;
         }
-        result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        result = float32_to_bf16_rne(result);
         sfpi::dst_reg[row] = result;
     }
 }

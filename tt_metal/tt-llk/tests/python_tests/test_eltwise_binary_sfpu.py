@@ -15,6 +15,7 @@ from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.data_format_inference import effective_dest_acc, unpacks_to_dest
+from helpers.device_runs import run_each
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
@@ -1414,6 +1415,41 @@ def test_eltwise_binary_sfpu_xlogy_denormal(mathop, dest_acc):
     formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
     spec_A, spec_B = _xlogy_denormal_stimuli_specs()
     sfpu_binary(formats, dest_acc, mathop, spec_A=spec_A, spec_B=spec_B)
+
+
+@skip_for_quasar
+def test_eltwise_binary_sfpu_logsigmoid_dest_rounding():
+    """Compare the BF16 Dest result with the FP32 Dest run of the same kernel, rounded by RNE."""
+    input_dimensions = [64, 32]
+    elements_per_tile = math.prod(input_dimensions) // 2
+    src_A = torch.linspace(-4.0, 4.0, elements_per_tile).to(torch.bfloat16)
+    src_B = torch.exp(-src_A.float()).to(torch.bfloat16)
+    src = torch.cat((src_A, src_B))
+
+    def run(formats, dest_acc):
+        return sfpu_binary(
+            formats,
+            dest_acc,
+            MathOperation.SfpuLogsigmoid,
+            src_A_override=src,
+            input_dimensions=input_dimensions,
+            check_contract=False,
+        )[0][:elements_per_tile]
+
+    # The same inputs and instructions with a 32-bit Dest: only the final store's rounding differs.
+    reference, result = run_each(
+        lambda: run(
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+            DestAccumulation.Yes,
+        ),
+        lambda: run(
+            InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+            DestAccumulation.No,
+        ),
+    )
+    expected = reference.to(torch.bfloat16)
+    assert_bf16_separates_rne(reference)
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
 @parametrize(**LOGSIGMOID_SWEEP)
