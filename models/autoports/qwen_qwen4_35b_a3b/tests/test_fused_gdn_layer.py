@@ -141,9 +141,11 @@ def main():
         cs = dev(conv_state.reshape(2 * 96, 4096), md, shard=True)
         # MASK=1: random active-slot mask (slot 0 always active); inactive slots must keep S and conv rows bit-identical
         act = torch.ones(32, dtype=torch.bool)
-        if os.environ.get("MASK", "0") == "1":
+        if os.environ.get("MASK", "0") == "1" or os.environ.get("MASKN"):
             act = torch.rand(32, generator=torch.Generator().manual_seed(1)) < 0.5
             act[0] = True
+            if os.environ.get("MASKN"):  # MASKN=n: the first n slots active
+                act = torch.arange(32) < int(os.environ["MASKN"])
             at = active_tensor(md)
             write_active(at, act.tolist(), md)
             emb_kw["active"] = at

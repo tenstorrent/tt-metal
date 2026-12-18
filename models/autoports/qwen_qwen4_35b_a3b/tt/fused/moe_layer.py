@@ -121,12 +121,18 @@ def hc_banks(md):
     return near_banks([(core(j).x, core(j).y) for j in HC], [(c.x, c.y) for c in opt])
 
 
+_HC_BLOB_MEMO = {}  # (mesh, key) -> (device blob, p0): shared by every MoeLayer of the process (decode buckets)
+
+
 def hc_blob(L, li, md):
     fn = _hc_blob_host_raw if dp_raw() else _hc_blob_host
     PACK_CACHE = pack_dir(fn)  # cache dir keyed by the packing code (tt/fused/pack_key.py)
     banks = hc_banks(md)
     key = f"L{li}.moe_hc.hw" + ("" if banks is None else ".near1")
     pt, pm = os.path.join(PACK_CACHE, key + ".tensorbin"), os.path.join(PACK_CACHE, key + ".meta.pt")
+    mk = (id(md), pt)
+    if mk in _HC_BLOB_MEMO:
+        return _HC_BLOB_MEMO[mk]
     if os.path.exists(pt) and os.path.exists(pm):
         host, p0 = ttnn.load_tensor(pt), torch.load(pm)
     else:
@@ -138,7 +144,8 @@ def hc_blob(L, li, md):
         ttnn.dump_tensor(pt + ".tmp.tensorbin", host)
         os.replace(pt + ".tmp.tensorbin", pt)
         torch.save(p0, pm)
-    return ttnn.to_device(host, md, memory_config=ttnn.DRAM_MEMORY_CONFIG), p0
+    _HC_BLOB_MEMO[mk] = (ttnn.to_device(host, md, memory_config=ttnn.DRAM_MEMORY_CONFIG), p0)
+    return _HC_BLOB_MEMO[mk]
 
 
 RT_ROUTES = "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/acc_text_router_ids.pt"

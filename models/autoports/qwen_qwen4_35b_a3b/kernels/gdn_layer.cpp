@@ -157,6 +157,13 @@ FORCE_INLINE uint32_t read_active() {
     return m;
 }
 
+// GDN cores: users that run the per-user state step. Active users only; if none of the B users is active, user 0
+// runs (its S is not written back) so that the out-norm still gets an O tile. The same rule on all three RISCs.
+FORCE_INLINE uint32_t gdn_users(uint32_t m, uint32_t B) {
+    const uint32_t mb = B >= 32 ? m : (m & ((1u << B) - 1));
+    return mb ? mb : 1u;
+}
+
 // Row runs of a row mask in a bf16 tile: row r = 32 B in faces 2*(r/16) and 2*(r/16)+1 at row r%16 (as ple_layer)
 struct RowRuns {
     uint32_t n = 0;
@@ -785,11 +792,38 @@ void kernel_main() {
         cb_push_back(cb_adt, 2);
         cb_push_back(cb_gnw, 4);
         stamp<cb_ts>(1);
+        // active mask page -> cb_act for BRISC (S writes) and TRISC (which users run); all ones without a mask
+        cb_reserve_back(cb_act, 1);
+        uint32_t act = 0xFFFFFFFFu;
+        {
+            volatile tt_l1_ptr int32_t* v = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_act));
+            if (CA(A_ACT) != 0) {
+                const InterleavedAddrGen<true> ga{.bank_base_address = CA(A_ACT), .page_size = 128};
+                noc_async_read(ga.get_noc_addr(0), get_write_ptr(cb_act), 128);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                act = 0;
+                for (uint32_t b = 0; b < 32; b++) {
+                    act |= (v[b] != 0 ? 1u : 0u) << b;
+                }
+            } else {
+                for (uint32_t b = 0; b < 32; b++) {
+                    v[b] = 1;
+                }
+            }
+        }
+        cb_push_back(cb_act, 1);
+        const uint32_t users = gdn_users(act, B);
+        bool first = true;
         for (uint32_t b = 0; b < B; b++) {
+            if (!((users >> b) & 1u)) {  // inactive user: no S read, no state step (its S stays in DRAM)
+                continue;
+            }
             cb_reserve_back(cb_S, 16);
             const uint32_t s_l1 = get_write_ptr(cb_S);
             read_pages(CA(A_S), cb_S, 0, (b * 16 + h) * 16, 16, 1);
-            if (b == 0) {
+            if (first) {
+                first = false;
                 wait_sem(get_semaphore(SEM_GX), gdn::NX);
                 cb_reserve_back(cb_gx, gdn::NX);
                 cb_push_back(cb_gx, gdn::NX);
@@ -994,9 +1028,22 @@ void kernel_main() {
     }
     if constexpr (Role::gdn) {
         const uint32_t h = idx - GDN0;
-        const uint32_t act = read_active();
+        cb_wait_front(cb_act, 1);  // filled by NCRISC
+        uint32_t act = 0;
+        {
+            invalidate_l1_cache();
+            const volatile tt_l1_ptr int32_t* v =
+                reinterpret_cast<const volatile tt_l1_ptr int32_t*>(get_read_ptr(cb_act));
+            for (uint32_t b = 0; b < 32; b++) {
+                act |= (v[b] != 0 ? 1u : 0u) << b;
+            }
+        }
+        const uint32_t users = gdn_users(act, B);
         stamp<cb_ts>(1);
         for (uint32_t b = 0; b < B; b++) {
+            if (!((users >> b) & 1u)) {
+                continue;
+            }
             cb_wait_front(cb_sn, 16);
             if ((act >> b) & 1u) {  // inactive slot: its S stays as it is in DRAM
                 write_pages(CA(A_S), cb_sn, 0, (b * 16 + h) * 16, 16, 1);
@@ -1077,7 +1124,18 @@ void kernel_main() {
         cb_wait_front(cb_qk, 8);
         cb_wait_front(cb_gb, 2);
         gdn::dec_tile<cb_gb, cb_t1>();
+        cb_wait_front(cb_act, 1);  // active mask (NCRISC): only these users run
+        uint32_t act = 0;
+        for (uint32_t b = 0; b < 32; b++) {
+            act |= (read_tile_value(cb_act, 0, b) != 0 ? 1u : 0u) << b;
+        }
+        const uint32_t mb = B >= 32 ? act : (act & ((1u << B) - 1));
+        const uint32_t users = mb ? mb : 1u;  // as gdn_users (DM)
+        bool first = true;
         for (uint32_t b = 0; b < B; b++) {
+            if (!((users >> b) & 1u)) {
+                continue;
+            }
             gdn::user_step2<
                 cb_qk,
                 cb_gy,
@@ -1093,7 +1151,8 @@ void kernel_main() {
                 cb_kc,
                 cb_gr,
                 cb_sn,
-                cb_O>(b, b == 0);
+                cb_O>(b, first);
+            first = false;
         }
         cb_pop_front(cb_t1, 1);
         Q4_TS(4);
