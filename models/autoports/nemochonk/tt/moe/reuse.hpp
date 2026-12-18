@@ -60,12 +60,22 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                 }
                 uint64_t src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch + id / 64));
                 src += (n * (id % 64) + r) * bytes;
-                uint32_t dst = base + index * bytes;
-                for (uint32_t j = 0; j < bytes; j += 4352) {
-                    noc_async_read_one_packet(src + j, dst + j, 4352);
+#ifdef NEMO_HOT_STRIPE_PROBE
+                if (i == 0) {
+                    index = 0;
+#endif
+                    uint32_t dst = base + index * bytes;
+                    for (uint32_t j = 0; j < bytes; j += 4352) {
+                        noc_async_read_one_packet(src + j, dst + j, 4352);
+                    }
+                    noc_async_read_barrier();
+#ifdef NEMO_HOT_STRIPE_PROBE
                 }
-                noc_async_read_barrier();
+#endif
             }
+#ifdef NEMO_HOT_STRIPE_PROBE
+            index = 0;
+#endif
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(8)) = index * kt;
             asm volatile("fence" ::: "memory");
             cb_push_back(8, 1);

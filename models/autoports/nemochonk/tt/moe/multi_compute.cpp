@@ -36,7 +36,12 @@ void dot() {
         const uint32_t ptr = get_local_cb_interface(8).fifo_rd_ptr << 4;
         offset = *reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ptr);
     }));
-    for (uint32_t k = 0; k < kt; ++k) {
+#ifdef NEMO_ONE_K_PROBE
+    constexpr uint32_t tiles = 1;
+#else
+    constexpr uint32_t tiles = kt;
+#endif
+    for (uint32_t k = 0; k < tiles; ++k) {
         matmul_tiles(x, w, k, offset + k, 0);
     }
     cb_pop_front(8, 1);
@@ -128,7 +133,9 @@ void kernel_main() {
                     matmul_init(2, 3);
                     tile_regs_acquire();
                     dot<2, 3, 24>();
+#ifndef NEMO_SKIP_SFPU_PROBE
                     activate();
+#endif
                     uint32_t score = 0;
                     MATH(score = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
                     binop_with_scalar_tile_init();
