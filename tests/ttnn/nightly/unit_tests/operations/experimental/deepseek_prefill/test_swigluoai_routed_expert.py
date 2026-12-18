@@ -27,7 +27,7 @@ from loguru import logger
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import Moe3072x1536
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from tests.ttnn.utils_for_testing import comp_pcc
 
@@ -156,8 +156,8 @@ def test_swigluoai_routed_expert(mesh_device, device_params, num_tokens):
     run_swigluoai_routed_expert(
         mesh_device,
         num_tokens=num_tokens,
-        emb_dim=MiniMaxM27Config.EMB_SIZE,
-        hidden_dim=MiniMaxM27Config.MOE_INTERMEDIATE_SIZE,
+        emb_dim=Moe3072x1536.EMB_SIZE,
+        hidden_dim=Moe3072x1536.MOE_INTERMEDIATE_SIZE,
         activation=ttnn.RoutedExpertActivation.SwiGluOai,
     )
 
@@ -199,8 +199,8 @@ def test_silu_routed_expert_unchanged(mesh_device, device_params):
     run_swigluoai_routed_expert(
         mesh_device,
         num_tokens=128,
-        emb_dim=MiniMaxM27Config.EMB_SIZE,
-        hidden_dim=MiniMaxM27Config.MOE_INTERMEDIATE_SIZE,
+        emb_dim=Moe3072x1536.EMB_SIZE,
+        hidden_dim=Moe3072x1536.MOE_INTERMEDIATE_SIZE,
         activation=ttnn.RoutedExpertActivation.Silu,
     )
 

@@ -107,10 +107,10 @@ int main() {
 ## 4. Avoid Dynamic Allocations in Frequently Called Functions
 
 ### Practice
-Try to avoid dynamic allocations in functions that are called every time a user runs an operation. If the vector size is known, use `std::array` or `std::tuple`. `ttnn::small_vector`(not implemented yet) is a good replacement for `std::vector` in 99% of use cases.
+Try to avoid dynamic allocations in functions that are called every time a user runs an operation. If the vector size is known, use `std::array` or `std::tuple`. `ttsl::SmallVector` (`#include <tt_stl/small_vector.hpp>`) is a good replacement for `std::vector` in 99% of use cases.
 
 ### Explanation
-Dynamic allocations can be costly in terms of performance, especially in functions that are called frequently. Using fixed-size containers like `std::array` or `std::tuple` can significantly reduce overhead. `ttnn::small_vector` provides a performance-optimized alternative to `std::vector` for most scenarios.
+Dynamic allocations can be costly in terms of performance, especially in functions that are called frequently. Using fixed-size containers like `std::array` or `std::tuple` can significantly reduce overhead. `ttsl::SmallVector` provides a performance-optimized alternative to `std::vector` for most scenarios.
 
 ### Motivation
 - **Performance**: Reduces the overhead associated with dynamic memory allocation.

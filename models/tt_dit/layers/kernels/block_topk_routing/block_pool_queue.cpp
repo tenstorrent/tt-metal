@@ -10,7 +10,7 @@
 // has at most one request outstanding, so a reply word is rewritten only after the core has read the previous reply.
 // The page is zeroed by the sender kernel of this core, which then sets QUEUE_GO_SEM.
 //
-// Compile-time args: 0 H, 1 RT, 2 NBPT, 3 NCORES.
+// Compile-time args: 0 H, 1 NBPT, 2 NCORES. Common runtime args: 0 NG, the call's groups (block_pool_units.hpp).
 
 #include <cstdint>
 
@@ -20,12 +20,11 @@
 
 void kernel_main() {
     constexpr uint32_t H = get_compile_time_arg_val(0);
-    constexpr uint32_t RT = get_compile_time_arg_val(1);
-    constexpr uint32_t NBPT = get_compile_time_arg_val(2);
-    constexpr uint32_t NCORES = get_compile_time_arg_val(3);
-    using Layout = block_pool::Layout<H, RT, NBPT>;
-    using Page = block_pool::SenderPage<Layout::KV_UNITS, NCORES>;
-    constexpr uint32_t UNITS = Layout::UNITS;
+    constexpr uint32_t NBPT = get_compile_time_arg_val(1);
+    constexpr uint32_t NCORES = get_compile_time_arg_val(2);
+    using Layout = block_pool::Layout<H, NBPT>;
+    using Page = block_pool::SenderPage<Layout::KV_UNITS_MAX, NCORES>;
+    const uint32_t UNITS = Layout::units(get_common_arg_val<uint32_t>(0));
     constexpr uint32_t cb_page = 3;
 
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(block_pool::QUEUE_GO_SEM)), 1);

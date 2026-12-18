@@ -935,6 +935,23 @@ def test_sharded_concat_rank3_width_multicore(device, layout, num_inputs, shape)
     )
 
 
+def test_sharded_concat_height_unaligned_shard_rows(device):
+    """A height concat of width-sharded RM tensors whose 40-byte shard rows are not 16-byte aligned copies whole rows
+    (their padding included), so it is accepted."""
+    _run_sharded_concat(
+        device,
+        ttnn.ROW_MAJOR_LAYOUT,
+        ttnn.bfloat16,
+        (1, 1, 16, 40),
+        2,
+        -2,
+        ttnn.ShardStrategy.WIDTH,
+        (16, 20),
+        (32, 20),
+        num_cores=2,
+    )
+
+
 # Ragged height sharding: the flattened row count (prod of dims[:-1]) is not a multiple of the
 # shard height, so the last core runs a partial arg set. ConcatS2SRMProgramFactory sized that
 # from padded_shape()[-2], which under-counts as soon as the leading dims are not all 1 -- the
