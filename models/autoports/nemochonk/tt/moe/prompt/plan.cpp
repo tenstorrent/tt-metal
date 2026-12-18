@@ -4,6 +4,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "route_slice.hpp"
 #include "sum_panels.hpp"
+#ifdef NEMO_SLOT_REUSE
+#include "slot_order.hpp"
+#endif
 #include "events.hpp"
 #ifndef NEMO_PLANNER
 #define NEMO_PLANNER 0
@@ -118,6 +121,17 @@ void kernel_main() {
         }
         stalls.charge(4);
     }
+#ifdef NEMO_SLOT_REUSE
+    static_assert(rows == 4096 && stride == slot_order::stride);
+    slot_order::plan<NEMO_SLOT_REUSE, NEMO_SLOT_REUSE * 3 / 2>(
+        groups,
+        records,
+        slot_order::offsets<sum_panels::extra>(records),
+        records + sum_panels::mark(rows),
+        rows / sum_panels::rows,
+        slots,
+        table);
+#endif
 #ifdef NEMO_STREAM_PLAN
     // Every destination counter must be cleared before we release the plan.
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), NEMO_PLAN_WORKERS);

@@ -52,6 +52,7 @@ class Prompt:
     overlap_sum = True
     sum_ahead = 0
     subpanels = False
+    slot_reuse = 0
     half_sum = None  # choose the panel length from the physical prompt bucket
     stream_tail = True
     stream_plan = True
@@ -89,6 +90,7 @@ class Prompt:
             )
             if self.half_sum:
                 self.window = 64
+        self.slot_reuse = self.slot_reuse if rows == 4096 else 0
         self.subpanels = bool(self.subpanels and rows > 2048)
         self.panels = rows > 256 or self.partitioned
         self.prefetch = self.projection_ahead == 1 and self.partitioned
@@ -638,10 +640,16 @@ class Prompt:
             assert window == 128 and not self.pair_tail and self.stage_mix == 4 and self.l1
             assert Pipeline.group_rows == 32 and not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.stages)
             assert Pipeline.lanes == 3 and Pipeline.latent_push == 0
+            if self.slot_reuse:
+                assert self.rows == 4096 and not (l.dual or self.feed or Pipeline.column_reads or Pipeline.pairs)
+                assert Pipeline.balance in (None, 5) and self.slot_reuse in (128, 256)
+                for k in ks:
+                    if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp"}:
+                        k.defines = [*k.defines, ("NEMO_SLOT_REUSE", str(self.slot_reuse))]
             if self.subpanels:
                 assert self.links * self.pull_rows <= 64 and 64 % (self.links * self.pull_rows) == 0
                 for k in ks:
-                    if role(k) in {"plan.cpp", "exchange.cpp", "pull.cpp"}:
+                    if role(k) in {"plan.cpp", "exchange.cpp", "pull.cpp", "weights.cpp"}:
                         k.defines = [*k.defines, ("NEMO_SUM_SUBPANELS", "1")]
             for k in ks:
                 if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp", "pull.cpp", "wide_io.cpp"}:

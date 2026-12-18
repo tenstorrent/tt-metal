@@ -6,6 +6,10 @@
 
 #include "partition_probe.hpp"
 #include "events.hpp"
+#ifdef NEMO_SLOT_REUSE
+#include "slot_order.hpp"
+#include "sum_panels.hpp"
+#endif
 #include "assignment.hpp"
 void kernel_main() {
     constexpr uint32_t packet = MOE_PACKET_TILES * 1088;
@@ -99,6 +103,11 @@ void kernel_main() {
     constexpr uint32_t bytes = tiles * 1088;
     static_assert(bytes % packet == 0);
     const uint32_t start = get_write_ptr(1);
+#ifdef NEMO_SLOT_REUSE
+    static_assert(MOE_BALANCE == 5 && tiles == 96 && banks == 1 && stride == slot_order::stride);
+    const auto order = slot_order::offsets<sum_panels::extra>(records);
+    uint32_t last[2] = {512, 512};
+#endif
     uint32_t pending = 0;
     if constexpr (tagged) {
         reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
@@ -109,7 +118,14 @@ void kernel_main() {
         const uint32_t g = assignment::index(first, i);
         for (uint32_t b = 0; b < banks; ++b) {
             const uint32_t source = assignment::source(bank, b);
+#ifdef NEMO_SLOT_REUSE
+            const uint32_t id = records[order[g]];
+            const bool load_stripe = last[i & 1] != id;
+            last[i & 1] = id;
+#else
             const uint32_t id = records[(g + 1) * stride];
+            constexpr bool load_stripe = true;
+#endif
             uint64_t src =
                 get_noc_addr_from_bank_id<true>(source, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 1088;
             for (uint32_t j = 0; j < 96 / tiles; ++j) {
@@ -123,7 +139,7 @@ void kernel_main() {
                 if constexpr (tagged) {
                     noc_async_read_set_trid(tag);
                 }
-                if (!(NEMO_TIMING_MASK & (1 | (k == 24 ? 512 : 1024))) || i < 2) {
+                if (load_stripe && (!(NEMO_TIMING_MASK & (1 | (k == 24 ? 512 : 1024))) || i < 2)) {
                     for (uint32_t off = 0; off < bytes; off += packet) {
 #if MOE_READ_MODE >= 2
                         noc_async_read_one_packet_with_state<true, true>(

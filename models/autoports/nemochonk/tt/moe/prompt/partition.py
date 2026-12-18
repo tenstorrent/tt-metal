@@ -118,6 +118,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         # Each record holds an expert ID, a count and up to 32 row IDs.
         # Only the transfer size, not each record, needs NoC alignment.
         size = ((capacity + 1) * 68 + 31) // 32 * 32
+    if large and full.slot_reuse:
+        assert capacity == 1776
+        size += 2 * capacity
     if subpanels:
         size += 128  # 64 halfword readiness marks following the last group
     page = m * 64

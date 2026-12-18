@@ -3,6 +3,9 @@
 // latent group g+lead only after consuming every W1 column of group g.
 // This provides backpressure in both directions without a global barrier.
 #include "api/dataflow/dataflow_api.h"
+#ifdef NEMO_SLOT_REUSE
+#include "slot_order.hpp"
+#endif
 #include "sum_panels.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -149,7 +152,13 @@ void kernel_main() {
 #endif
         return;
     }
-    constexpr uint32_t list_bytes = (2 * stride * (capacity + 1) + sum_panels::extra + 31) / 32 * 32;
+#ifdef NEMO_SLOT_REUSE
+    static_assert(MOE_BALANCE == 5 && capacity == slot_order::capacity);
+    constexpr uint32_t map_bytes = 2 * capacity;
+#else
+    constexpr uint32_t map_bytes = 0;
+#endif
+    constexpr uint32_t list_bytes = (map_bytes + 2 * stride * (capacity + 1) + sum_panels::extra + 31) / 32 * 32;
     noc_async_read(remote(planner, list), list, list_bytes);
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -195,7 +204,12 @@ void kernel_main() {
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
 #endif
 #endif
+#ifdef NEMO_SLOT_REUSE
+    const auto order = slot_order::offsets<sum_panels::extra>(records);
+    auto record = [&](uint32_t g) { return records + order[assignment::index(stream, g)]; };
+#else
     auto record = [&](uint32_t g) { return records + stride * (1 + assignment::index(stream, g)); };
+#endif
 #if !MOE_PAIRS
     constexpr bool deferred_ack = (MOE_ASYNC_NOTIFY & (k == 24 ? 1 : 2)) != 0;
     // Blackhole forces even nominally posted atomics to be nonposted.

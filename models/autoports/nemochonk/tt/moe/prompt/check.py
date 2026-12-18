@@ -292,6 +292,7 @@ def main():
     p.add_argument("--side-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.side_shortcut)])
     p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.reader_mode])
+    p.add_argument("--slot-reuse", type=int, nargs="+", choices=(0, 128, 256), default=[0])
     p.add_argument("--subpanels", type=int, nargs="+", choices=(0, 1), default=[0])
     p.add_argument("--half-sum", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.half_sum])
     p.add_argument("--paired-shared", type=int, nargs="+", choices=(0, 1, 2, 3), default=[Prompt.paired_shared])
@@ -440,6 +441,7 @@ def main():
                     move_readers,
                     fast_dual,
                     phases,
+                    slot_reuse,
                     subpanels,
                     fused_mix,
                 ) in product(
@@ -479,9 +481,12 @@ def main():
                     a.move_readers,
                     a.fast_dual,
                     a.phases,
+                    a.slot_reuse,
                     a.subpanels,
                     a.fused_mix,
                 ):
+                    Prompt.slot_reuse = slot_reuse
+                    print("slot reuse", slot_reuse, flush=True)
                     Prompt.subpanels = subpanels
                     print("subpanels", subpanels, flush=True)
                     Prompt.fused_mix = fused_mix
