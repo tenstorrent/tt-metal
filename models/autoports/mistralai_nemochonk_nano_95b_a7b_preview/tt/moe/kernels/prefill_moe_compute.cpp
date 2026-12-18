@@ -16,10 +16,14 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/softcap.h"
+#ifndef PF_ROUND
+#define PF_ROUND 0  // 1: H rounded to 1+6 mantissa bits (LoFi experts; x comes rounded from latent_x)
+#endif
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_tanh.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "../../fused/kernels/sfpu_round.h"
 namespace ckernel::sfpu {
 template <bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_nemo_moe_act_pf2() {
@@ -28,6 +32,9 @@ inline void calculate_nemo_moe_act_pf2() {
         v_if(t < 0.0f) { t = 0.0f; }
         v_endif;
         sfpi::vFloat r = t * t;
+#if PF_ROUND
+        r = ncf_sfpu::round_srcb(r);  // LoFi W2: H is the srcB operand, exact at 1+6 mantissa bits
+#endif
         if constexpr (!is_fp32_dest_acc_en) {
             r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
         }

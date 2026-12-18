@@ -429,7 +429,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
                                                                        noc=ttnn.NOC.NOC_0)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_compute.cpp"), core_ranges=crs,
                               compile_time_args=[CB_CTL, CB_XRM, CB_X2, CB_WT, CB_W1, CB_W2, CB_H2, CB_YRM, MT2, CB_TK],
-                              runtime_args=cr,
+                              defines=[("PF_ROUND", "1")] if w.fidelity == "lofi" else [], runtime_args=cr,
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=SEM_IN, core_ranges=crs, initial_value=0),
@@ -572,9 +572,49 @@ def router_logits(w: MoEWeights, u):
     return out
 
 
+def round_program(xin, xout, cores):
+    """xout (bf16 TILE) = xin (fp32 TILE) rounded to 1+6 mantissa bits (exact LoFi srcB operand); same shape."""
+    n = math.prod(xin.shape) // 1024  # tiles (T * 6 / 32 per chip: even)
+    assert n % 2 == 0
+    per = math.ceil(n / len(cores) / 2) * 2
+    use = cores[:math.ceil(n / per)]
+    crs = merged_crs(use)
+    CB_I, CB_O = 0, 1
+    cbs = [_cbd(crs, CB_I, ttnn.float32, 4096, 8, [32, 32]), _cbd(crs, CB_O, ttnn.bfloat16, 2048, 8, [32, 32])]
+    rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for i, c in enumerate(use):
+        t0 = i * per
+        k = min(per, n - t0)
+        rr[c.x][c.y] = [xin.buffer_address(), t0, k]
+        cr[c.x][c.y] = [k]
+        wr[c.x][c.y] = [xout.buffer_address(), t0, k]
+    u2d = [ttnn.UnpackToDestMode.Default] * 64
+    u2d[CB_I] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_round_reader.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_I] + _tacc(xin), runtime_args=rr,
+                              config=ttnn.ReaderConfigDescriptor()),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_round_compute.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_I, CB_O], runtime_args=cr, config=_cc_u2d(u2d)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_round_writer.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_O] + _tacc(xout), runtime_args=wr,
+                              config=ttnn.WriterConfigDescriptor()),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
 def latent_x(w: MoEWeights, u):
-    """latent x = W_down u [1,1,T,768] bf16, replicated: each chip its 192 columns, then all-gather."""
-    xc = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
+    """latent x = W_down u [1,1,T,768] bf16, replicated: each chip its 192 columns, then all-gather. With LoFi experts
+    the fp32 result is rounded to 1+6 mantissa bits first (exact srcB operand of the experts' first matmul)."""
+    lofi = w.fidelity == "lofi"
+    xc = ttnn.linear(u, w.down_t, dtype=ttnn.float32 if lofi else ttnn.bfloat16,
+                     compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
+    if lofi:
+        xr = ttnn.empty(list(xc.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=w.mesh,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.generic_op([xc, xr], round_program(xc, xr, expert_cores(w.mesh)))
+        ttnn.deallocate(xc)
+        xc = xr
     out = all_gather(xc, dim=3)
     ttnn.deallocate(xc)
     return out
