@@ -15,6 +15,7 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 namespace {
 
@@ -64,6 +65,7 @@ Tensor moreh_clip_grad_norm(
             "`error_if_nonfinite=False`",
             norm_type);
     }
+    ttnn::operations::check_tensor_on_device(inputs.at(0), "moreh_clip_grad_norm", "inputs[0]");
     auto* device = inputs.at(0).device();
     // fp32 accumulation by default. Wormhole then defaults to HiFi3, as the generic reduce does: HiFi4 with fp32 dest
     // can give wrong results there (#38306).

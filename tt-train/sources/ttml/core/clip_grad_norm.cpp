@@ -37,11 +37,9 @@ void validate_grad(
     const ttnn::Tensor& grad,
     const std::string& reference_name,
     const ttnn::Tensor& reference) {
-    if (grad.logical_shape().rank() != 4U) {
-        throw std::logic_error(fmt::format(
-            "clip_grad_norm: gradients must be 4D, but the gradient of {} has rank {}",
-            name,
-            grad.logical_shape().rank()));
+    if (grad.logical_shape().rank() == 0U) {
+        throw std::logic_error(
+            fmt::format("clip_grad_norm: gradients must have rank 1 or more, but the gradient of {} has rank 0", name));
     }
     if (grad.dtype() != ttnn::DataType::BFLOAT16 && grad.dtype() != ttnn::DataType::FLOAT32) {
         throw std::logic_error(fmt::format(

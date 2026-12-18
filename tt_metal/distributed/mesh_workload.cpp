@@ -219,14 +219,16 @@ std::shared_ptr<const PerDeviceRuntimeArgs> snapshot_per_device_runtime_args(
 void per_device_runtime_args_patches(
     const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
     uint32_t coord_index,
-    std::vector<RtaPatch>& patches) {
+    std::vector<RtaPatch>& patches,
+    bool committed) {
     patches.clear();
     patches.reserve(resolved.size());
     for (const auto& [location, field] : resolved) {
-        const bool present = field->present[coord_index] != 0;
+        const auto& values = committed ? field->committed_values : field->values;
+        const bool present = (committed ? field->committed_present : field->present)[coord_index] != 0;
         patches.push_back(
             {location,
-             present ? field->values.data() + static_cast<size_t>(coord_index) * field->num_words : location,
+             present ? values.data() + static_cast<size_t>(coord_index) * field->num_words : location,
              field->num_words});
     }
 }
@@ -557,6 +559,27 @@ bool equals_committed(const PerDeviceRuntimeArgsField& field) {
     }
     return true;
 }
+
+// Commits `field`'s values, writing only the devices whose words changed: threads that read the committed values (the
+// dispatch workers) keep the cache lines of the others.
+void commit_changed_devices(PerDeviceRuntimeArgsField& field) {
+    if (field.committed_values.size() != field.values.size() ||
+        field.committed_present.size() != field.present.size()) {
+        field.committed_values = field.values;
+        field.committed_present = field.present;
+        return;
+    }
+    for (size_t index = 0; index < field.present.size(); index++) {
+        if (field.committed_present[index] != field.present[index]) {
+            field.committed_present[index] = field.present[index];
+        }
+        const auto values = field.values.begin() + index * field.num_words;
+        const auto committed = field.committed_values.begin() + index * field.num_words;
+        if (!std::equal(values, values + field.num_words, committed)) {
+            std::copy_n(values, field.num_words, committed);
+        }
+    }
+}
 }  // namespace
 
 void MeshWorkloadImpl::apply_per_device_run_arg_drops(const MeshCoordinateRange& program_range) {
@@ -637,7 +660,8 @@ void MeshWorkloadImpl::set_per_device_named_runtime_args(
     per_device->dirty = true;
 }
 
-const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const MeshCoordinateRange& program_range) {
+const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(
+    const MeshCoordinateRange& program_range, bool commit_changed_devices_only) {
     if (per_device_runtime_args_.empty()) {
         return nullptr;
     }
@@ -694,11 +718,16 @@ const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const Mesh
             continue;
         }
         field->dirty = false;
-        if (!equals_committed(*field)) {
+        if (equals_committed(*field)) {
+            continue;
+        }
+        if (commit_changed_devices_only) {
+            commit_changed_devices(*field);
+        } else {
             field->committed_values = field->values;
             field->committed_present = field->present;
-            changed = true;
         }
+        changed = true;
     }
     if (changed) {
         per_device.values_version++;
@@ -707,12 +736,7 @@ const PerDeviceRuntimeArgs* MeshWorkloadImpl::per_device_runtime_args(const Mesh
 }
 
 namespace {
-// Emulated devices launch each program through the slow-dispatch path (tt-emule's queue), as slow dispatch does,
-// so their workloads carry per-program configs rather than the FD workload finalization.
-bool uses_fd_program_configs(MetalEnvImpl& env) {
-    return env.get_rtoptions().get_fast_dispatch() &&
-           env.get_cluster().get_target_device_type() != tt::TargetDevice::Emule;
-}
+bool uses_fd_program_configs(MetalEnvImpl& env) { return env.get_rtoptions().get_fast_dispatch(); }
 }  // namespace
 
 void MeshWorkloadImpl::compile_program(const MeshCoordinateRange& device_range, MeshDevice* mesh_device) {
@@ -752,7 +776,18 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
         }
         mesh_device->wait_for_thread_pool();
     }
-    finalize_offsets(mesh_device);
+    if (uses_fd_program_configs(mesh_device->impl().metal_env())) {
+        finalize_offsets(mesh_device);
+    } else {
+        // Slow dispatch lays out and launches each program on its own and finds its kernels by their own handles, so
+        // the workload-wide layout, which tags each program's kernel groups with its device range, is fast dispatch's.
+        fits_kernel_config_window_ = true;
+        for (auto& [_, program] : programs_) {
+            program.impl().finalize_offsets(mesh_device);
+            fits_kernel_config_window_ &= tt::tt_metal::detail::ProgramImpl::fits_kernel_config_window(
+                mesh_device->impl().get_context_id(), mesh_device, program.impl());
+        }
+    }
     for (auto& [device_range, program] : programs_) {
         if (!device_specific_runtime_args_.contains(device_range)) {
             install_device_specific_runtime_args(device_range, program, *mesh_device);
@@ -1158,6 +1193,13 @@ void MeshWorkloadImpl::throw_kernel_config_window_overflow(MeshDevice* mesh_devi
     // finalize_offsets records an empty workload as fitting, so callers that checked the block does not fit have
     // programs.
     TT_ASSERT(!programs_.empty(), "An empty MeshWorkload fits the KERNEL_CONFIG window");
+    if (!is_finalized()) {
+        // Slow dispatch laid out each program on its own (see compile).
+        for (auto& [_, program] : programs_) {
+            program.impl().check_kernel_config_fits(mesh_device, /*kernel_config_buffer=*/nullptr);
+        }
+        TT_THROW("throw_kernel_config_window_overflow called for a MeshWorkload that fits the KERNEL_CONFIG window");
+    }
     tt::tt_metal::detail::KernelsGetter kernels_getter =
         [this](uint32_t index) -> std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>& {
         return this->get_kernels(index);
@@ -1201,8 +1243,11 @@ void SetRuntimeArgsPerDevice(
 }
 
 bool ArePerDeviceRuntimeArgsSupported(MeshDevice& mesh_device, const MeshCoordinateRange& program_range) {
+    // An emulated chip in slow dispatch launches one program per device itself; in fast dispatch it runs metal's
+    // per-device runtime-arg commands like silicon.
+    const auto& cluster = mesh_device.impl().metal_env().get_cluster();
     return !program_range.wraparound_shape().has_value() && !LightMetalCaptureContext::get().is_tracing() &&
-           mesh_device.impl().metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Emule;
+           (cluster.get_target_device_type() != tt::TargetDevice::Emule || cluster.runs_dispatch_firmware());
 }
 
 const std::unordered_map<MeshCoordinateRange, Program>& MeshWorkload::get_programs() const {
@@ -1296,7 +1341,7 @@ ResolvedNamedArgs resolve_named_args(const Program& program, const ProgramRunArg
         "programs use distributed::SetRuntimeArgsPerDevice");
     TT_FATAL(
         args.tensor_args.empty() && args.dfb_run_overrides.empty() && args.advanced_options.sram_arena_args.empty() &&
-            args.advanced_options.prefetcher_pipe_args.empty(),
+            args.advanced_options.prefetcher_pipe_args.empty() && args.advanced_options.mesh_socket_args.empty(),
         "Per-device run args hold named kernel run args only (no tensor args, DFB overrides or advanced program "
         "args)");
     ResolvedNamedArgs out;

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include <algorithm>
 #include <array>

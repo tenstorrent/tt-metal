@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,7 +36,7 @@ inline constexpr double kNormRtol = 1e-6;
 inline constexpr float kPaddingPoison = 1000.0F;
 
 // Gradient shapes that fill their tiles; leave rows, columns (fewer or more than a face's 16) or both of their last
-// tiles as padding; batch 2D slices; or are one row of tiles (a norm weight).
+// tiles as padding; batch 2D slices; are one row of tiles (a norm weight); or have 1, 2, 3 or 5 dims.
 inline const std::vector<std::vector<uint32_t>> kMixedGradShapes = {
     {1U, 1U, 32U, 32U},
     {1U, 1U, 64U, 128U},
@@ -44,6 +45,10 @@ inline const std::vector<std::vector<uint32_t>> kMixedGradShapes = {
     {1U, 3U, 5U, 7U},
     {2U, 1U, 96U, 33U},
     {1U, 1U, 1U, 4096U},
+    {100U},
+    {40U, 70U},
+    {3U, 20U, 50U},
+    {2U, 1U, 2U, 33U, 40U},
 };
 
 // A test-name suffix for a gradient dtype.
@@ -51,10 +56,19 @@ inline std::string dtype_name(ttnn::DataType dtype) {
     return dtype == ttnn::DataType::FLOAT32 ? "fp32" : "bf16";
 }
 
-// A gradient of values uniform in [-1, 1), stored as `dtype`, with kPaddingPoison in its tile padding.
+// A gradient of values uniform in [-1, 1), stored as `dtype` in tiles, with kPaddingPoison in its tile padding. The
+// padding is filled as the values are tiled, which, unlike fill_implicit_tile_padding, works for 1D gradients too.
 inline ttnn::Tensor make_padded_grad(const std::vector<uint32_t>& shape, ttnn::DataType dtype, uint32_t seed) {
     const auto values = make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed);
-    return ttnn::fill_implicit_tile_padding(to_device(values, dtype), kPaddingPoison);
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape(ttsl::make_const_span(shape)),
+        tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    return ttnn::Tensor::from_vector(
+        std::vector<float>(values.begin(), values.end()),
+        spec,
+        &ttml::autograd::ctx().get_device(),
+        std::nullopt,
+        kPaddingPoison);
 }
 
 // Sum[|v|^p] in fp64.
