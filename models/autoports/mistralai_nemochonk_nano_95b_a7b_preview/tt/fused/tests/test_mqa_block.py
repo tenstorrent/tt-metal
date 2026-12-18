@@ -128,6 +128,21 @@ def main():
         changed = sum(int((p != q).any(1).sum()) for p, q in
                       zip(kv_before, [ttnn.to_torch(x) for x in ttnn.get_device_tensors(cache.kv)]))
         print(f"RES appended cache rows {changed} (active users {sum(active)})", flush=True)
+        if changed != sum(active):  # where: (block, row) -> (user, position) through the page tables
+            after = [ttnn.to_torch(x) for x in ttnn.get_device_tensors(cache.kv)]
+            owner = {blkid: (u, j) for u in range(B) for j, blkid in enumerate(pts[u])}
+            p0, q0 = kv_before[0], after[0]
+            print(f"DIAG kv cache shape {tuple(p0.shape)}", flush=True)
+            rows = (p0 != q0).reshape(-1, p0.shape[-1]).any(1).nonzero().flatten().tolist()
+            per_blk = p0.numel() // p0.shape[-1] // p0.shape[0]
+            desc = []
+            for r in rows[:40]:
+                blkid, rr = divmod(r, per_blk)
+                u, j = owner.get(blkid, (-1, -1))
+                pos = j * BS + rr if u >= 0 else -1
+                d = float((p0.reshape(-1, p0.shape[-1])[r].float() - q0.reshape(-1, q0.shape[-1])[r].float()).abs().max())
+                desc.append(f"b{blkid}r{rr}:u{u}p{pos}(d{d:.2g})")
+            print("DIAG changed rows (chip0) " + " ".join(desc), flush=True)
 
         # ---- reference (device model: bfp8 streamer weights, 1+6-rounded h, bf16 stage inputs)
         a_ = torch.einsum("s,bsd->bd", torch.sigmoid(rl).double(), Xin)
