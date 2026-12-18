@@ -103,10 +103,15 @@ class MBuffers:
     def restore(self, dev):
         """Re-allocate (no data written) in the same order; the allocator returns the same addresses as long as nothing
         else holds L1 meanwhile. Decode programs and traces have those addresses baked in, so a move is fatal."""
-        ts = [
-            ttnn.allocate_tensor_on_device(ttnn.TensorSpec(sh, dt, ly, memory_config=mc, tile=tl), dev)
-            for sh, dt, ly, mc, tl in self._spec
-        ]
+        from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
+
+        # These are the decode traces' own working buffers (rewritten every step), re-allocated at their captured
+        # addresses: trace replay writing them is intended, so they are acknowledged to the trace allocation tracker.
+        with corruptible_allocation_scope(dev):
+            ts = [
+                ttnn.allocate_tensor_on_device(ttnn.TensorSpec(sh, dt, ly, memory_config=mc, tile=tl), dev)
+                for sh, dt, ly, mc, tl in self._spec
+            ]
         self.xn, self.big, self.x = ts
         if self.addresses() != self._addr:
             raise RuntimeError(f"decode L1 buffers moved after prefill: {self._addr} -> {self.addresses()}")
