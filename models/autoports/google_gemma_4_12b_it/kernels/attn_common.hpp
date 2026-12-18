@@ -32,6 +32,7 @@ constexpr uint32_t CT_NKVH = 9;     // kv H cores (k and v H cores signalling th
 constexpr uint32_t CT_RPH = 10;     // reducers per q head (each owns HDT / RPH output tiles)
 constexpr uint32_t CT_TH = 11;      // M activation tile height (2/4/8/16): q/k/v in and attn out are [TH, 32] tiles
 constexpr uint32_t CT_PSMIN = 13;   // fewest chunks per piece
+constexpr uint32_t CT_KVBF = 16;    // K/V cache dtype: 1 bf16 (2048 B tiles), 0 bfp8_b (1088 B)
 constexpr uint32_t CT_RB = 14;      // reducer stack ring blocks (32 slots each)
 constexpr uint32_t CT_RBS = 15;     // ring blocks the credit schedule assumes (<= CT_RB; < CT_RB only to test)
 constexpr uint32_t CT_NPU =
@@ -87,9 +88,10 @@ constexpr uint32_t SEM_OUT = 12;  // hub: reducers' output tiles landed on the M
 constexpr uint32_t SEM_ATTN = 0;
 
 constexpr uint32_t NQH = 16;                // q heads
-constexpr uint32_t KV_TILE = 1088;          // bfp8 32x32 tile
-constexpr uint32_t BF_TILE = 2048;          // bf16 32x32 tile
-constexpr uint32_t VOFF = 16 * KV_TILE;     // V tiles in the kvp buffer
+constexpr bool KV_BF16 = get_compile_time_arg_val(CT_KVBF) == 1;
+constexpr uint32_t KV_TILE = KV_BF16 ? 2048 : 1088;  // K/V cache tile (bf16 or bfp8_b 32x32)
+constexpr uint32_t BF_TILE = 2048;                   // bf16 32x32 tile
+constexpr uint32_t VOFF = 16 * KV_TILE;              // V tiles in the kvp buffer
 constexpr uint32_t EPS_BITS = 0x358637BDu;  // 1e-6f
 
 // circular buffers

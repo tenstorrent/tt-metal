@@ -314,9 +314,13 @@ def make_cache(nblocks, kvh, bs, hd):
     return torch.zeros(nblocks, kvh, bs, hd)
 
 
+KV_DTYPE = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b}[os.environ.get("ATTN_KV_DTYPE", "bf16")]
+KV_TB = 2048 if KV_DTYPE == ttnn.bfloat16 else 1088  # bytes per cache tile
+
+
 def to_dev_cache(dev, t):
     return ttnn.from_torch(
-        t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        t, dtype=KV_DTYPE, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
 
@@ -425,7 +429,7 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
             log("  ", line)
     if os.environ.get("ATTN_DUMP"):
         dump(H, full, raw, qf, new_k, new_v, sorted(hist_k))
-    kv_bytes = sum((pos[b] + 1 - (0 if full else max(0, pos[b] - 1023))) for b in hist_k) * G * hd * 2 * 1088 / 1024
+    kv_bytes = sum((pos[b] + 1 - (0 if full else max(0, pos[b] - 1023))) for b in hist_k) * G * hd * 2 * KV_TB / 1024
     res = dict(
         lat_us=round(lat, 1),
         dram_floor_us=round(kv_bytes / 480e3, 1),

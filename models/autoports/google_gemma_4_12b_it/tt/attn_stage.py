@@ -89,8 +89,7 @@ HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
 SEM_QKV, SEM_H, SEM_HUB, SEM_FREE, SEM_OUT = 8, 9, 10, 11, 12
 SEM_ATTN = 0
-KV_TILE = 1088
-VOFF = 16 * KV_TILE
+KV_TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}  # K/V cache tile (dtype of the cache)
 BMAXU = 16  # users per batch (plan tables)
 # most pieces (partial softmaxes) per user and kv group: the split of a user's keys into pieces depends only on its
 # position (batch invariance); a reducer combines a user's pieces in the user's own 32-slot stack blocks
@@ -109,15 +108,14 @@ OFF_HIN = OFF_COMMON_END  # H: 16 x 2 KB slots, raw [TH,32] head tiles from the 
 OFF_QROWS = OFF_HIN + 32768  # H: q rows [32 users, hd] bf16
 OFF_KVP = OFF_QROWS + 32768  # H: K (16 tiles) then V (16), in the cache dtype
 OFF_H_END = OFF_KVP + 32 * 2048
-RING = int(os.environ.get("ATTN_RING", "8"))  # reducer stack: ring of RING 32-slot blocks (users' blocks in order)
+# reducer stack: ring of RING 32-slot blocks (users' blocks in order); 15 leaves the reducer cores 2 bf16 K/V chunks
+RING = int(os.environ.get("ATTN_RING", "15"))
 PMAX = RING * 32  # reducer stack rows
 RB_MAX = 384  # reducer stack row bytes ((HD / RPH + 64) * 2)
 OFF_OSTK = OFF_COMMON_END  # R: reducer stack, PMAX rows
 OFF_R_END = OFF_OSTK + PMAX * RB_MAX
-KV_CHUNK = 32 * 1088
-KVD_MAX = 3
 ARENA_BYTES = 491520
-ARENA_NEED = OFF_R_END + 2 * KV_CHUNK  # >= 1 chunk (K + V) on every role
+ARENA_NEED = OFF_H_END + 2 * 2 * 32 * 2048  # >= 2 chunks (K + V) of bf16 tiles on every role
 ARENA_SHAPE = (16, 15360)  # bf16, 491520 B per core (MBuffers.ARENA_BYTES)
 MAXP_K = 48  # kernels/attn_common.hpp MAXP
 _CW_CHECKED = set()
@@ -184,7 +182,7 @@ def full_q_only_skip(full):
 
 
 def _cb(idx, crs, ntiles, dtype=ttnn.bfloat16, tensor=None, offset=0, page=None):
-    page = page or {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: KV_TILE}[dtype]
+    page = page or {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}[dtype]
     fmt = ttnn.CBFormatDescriptor(
         buffer_index=idx,
         data_format=dtype,
@@ -395,9 +393,7 @@ class AttnStage:
         Per-core read rates differ with the core's place on the NoC (measured: on NOC0 the rows nearest below the
         DRAM endpoints read up to ~2.5x faster than the top rows), so cores get work in proportion to their rate.
         ATTN_WEIGHTS: off | path of a json {"x,y": weight}; default READ_WEIGHTS."""
-        src = os.environ.get(
-            "ATTN_WEIGHTS", "off"
-        )  # off: measured faster with the fixed-size pieces (b16 full 32K 1628 vs 2046 us)
+        src = os.environ.get("ATTN_WEIGHTS", "off")  # off: faster with fixed-size pieces (b16 full 32K 1628 vs 2046 us)
         if src == "off":
             return [0] * (nplan + 1)
         table = READ_WEIGHTS if src == "default" else {k: float(v) for k, v in json.load(open(src)).items()}
@@ -459,7 +455,9 @@ class AttnStage:
         BST = k_cache.shape[2] // 32  # tile rows per KV block
         assert page_table.memory_config().buffer_type == ttnn.BufferType.DRAM
         assert positions.memory_config().buffer_type == ttnn.BufferType.DRAM
-        assert k_cache.dtype == ttnn.bfloat8_b and v_cache.dtype == ttnn.bfloat8_b
+        kvdt = k_cache.dtype
+        assert kvdt in KV_TILE_BYTES and v_cache.dtype == kvdt, (k_cache.dtype, v_cache.dtype)
+        KV_TILE = KV_TILE_BYTES[kvdt]
         pt_page = page_table.shape[-1] * 4
         q, k, v, red = self.roles(full)
         hub = self.N - 1
@@ -543,6 +541,7 @@ class AttnStage:
             psmin,
             RING,
             int(os.environ.get("ATTN_RING_SCHED", RING)),
+            int(kvdt == ttnn.bfloat16),
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
@@ -596,7 +595,9 @@ class AttnStage:
                         fp32_dest_acc_en=True,
                         # K/V rows: fp32 dest -> bfp8 through an fp32 pack source (round to nearest); the default
                         # bfp8 pack source measured +0.2..0.35% magnitude bias on the written rows
-                        bfp8_pack_precise=(r == "H" and os.environ.get("ATTN_BFP8_PRECISE", "1") == "1"),
+                        bfp8_pack_precise=(
+                            r == "H" and kvdt == ttnn.bfloat8_b and os.environ.get("ATTN_BFP8_PRECISE", "1") == "1"
+                        ),
                         dst_full_sync_en=False,
                         math_approx_mode=False,
                     ),
@@ -656,11 +657,11 @@ class AttnStage:
             if not any(role[i] == rr for i in range(self.N)):
                 continue
             d = min(KVD, (ARENA_BYTES - start) // (2 * CT * KV_TILE))
-            assert d >= 1, (rr, start, CT, KV_TILE)
+            assert d >= 2, (rr, start, CT, KV_TILE)  # the reader keeps a chunk in flight while compute holds one
             self.kvd[rr] = d
             kvcbs += [
-                _cb(CB_K, rc, d * CT, b8, tensor=self.arena, offset=start),
-                _cb(CB_V, rc, d * CT, b8, tensor=self.arena, offset=start + d * CT * KV_TILE),
+                _cb(CB_K, rc, d * CT, kvdt, tensor=self.arena, offset=start, page=KV_TILE),
+                _cb(CB_V, rc, d * CT, kvdt, tensor=self.arena, offset=start + d * CT * KV_TILE, page=KV_TILE),
             ]
         W = HDTR + 2  # reducer stack tiles per 32-slot block
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
@@ -693,8 +694,8 @@ class AttnStage:
             _cb(CB_XN, hcrs, HDT),
             _cb(CB_QT, hcrs, HDT),
             _cb(CB_QROWS, hcrs, HDT, tensor=self.arena, offset=OFF_QROWS),
-            _cb(CB_KOUT, hcrs, HDT, b8, tensor=self.arena, offset=OFF_KVP),
-            _cb(CB_VOUT, hcrs, HDT, b8, tensor=self.arena, offset=OFF_KVP + VOFF),
+            _cb(CB_KOUT, hcrs, HDT, kvdt, tensor=self.arena, offset=OFF_KVP, page=KV_TILE),
+            _cb(CB_VOUT, hcrs, HDT, kvdt, tensor=self.arena, offset=OFF_KVP + 16 * KV_TILE, page=KV_TILE),
             _cb(CB_OSTK, rcrs, RING * W, tensor=self.arena, offset=OFF_OSTK),
             # the reducer streams the stack one 32-slot block at a time
             _cb(CB_STK, rcrs, 2 * W),

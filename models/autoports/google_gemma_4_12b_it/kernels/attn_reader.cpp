@@ -204,38 +204,64 @@ void kernel_main() {
             const uint32_t hk = get_common_arg_val<uint32_t>(get_arg_val<uint32_t>(RA_KB) + (SLIDING ? g : 0));
             const uint32_t hv = get_common_arg_val<uint32_t>(get_arg_val<uint32_t>(RA_VB) + (SLIDING ? g : 0));
             noc_async_read_set_trid(TR_MISC);
-            for (uint32_t kv = 0; kv < 2; ++kv) {
-                const uint32_t hc = kv ? hv : hk;
-                for (uint32_t dt = 0; dt < HDT; ++dt) {
-                    const uint32_t src = kvp + (kv ? VOFF : 0) + dt * KV_TILE;
-                    const uint32_t d = pat + (kv * HDT + dt) * 64;
-                    noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), src), d, 32);
-                    noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), src + 64 + b * 16), d + 32, 16);
-                    noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), src + 64 + 256 + b * 16), d + 48, 16);
+            const uint32_t jl = t1 - T0, rr = ps & 31;
+            if constexpr (KV_BF16) {
+                // bf16: row b of the H core's tile (faces 0 and 1, 32 B each) straight into row rr of the cached tile
+                for (uint32_t kv = 0; kv < 2; ++kv) {
+                    const uint32_t hc = kv ? hv : hk;
+                    const uint32_t wbase = kv ? c.wv : c.wk;
+                    for (uint32_t dt = 0; dt < HDT; ++dt) {
+                        const uint32_t src = kvp + (kv ? VOFF : 0) + dt * KV_TILE;
+                        const uint32_t tile = wbase + (jl * HDT + dt) * KV_TILE;
+                        for (uint32_t f = 0; f < 2; ++f) {
+                            const uint32_t F = (rr >> 4) * 2 + f;
+                            noc_async_read(
+                                get_noc_addr(xy_x(hc), xy_y(hc), src + f * 512 + b * 32),
+                                tile + F * 512 + (rr & 15) * 32,
+                                32);
+                        }
+                    }
+                }
+                noc_async_read_barrier_with_trid(TR_MISC);
+                stamp(dbg, 25);
+            } else {
+                for (uint32_t kv = 0; kv < 2; ++kv) {
+                    const uint32_t hc = kv ? hv : hk;
+                    for (uint32_t dt = 0; dt < HDT; ++dt) {
+                        const uint32_t src = kvp + (kv ? VOFF : 0) + dt * KV_TILE;
+                        const uint32_t d = pat + (kv * HDT + dt) * 64;
+                        noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), src), d, 32);
+                        noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), src + 64 + b * 16), d + 32, 16);
+                        noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), src + 64 + 256 + b * 16), d + 48, 16);
+                    }
+                }
+                noc_async_read_barrier_with_trid(TR_MISC);
+                stamp(dbg, 25);
+                for (uint32_t kv = 0; kv < 2; ++kv) {
+                    const uint32_t wbase = kv ? c.wv : c.wk;
+                    for (uint32_t dt = 0; dt < HDT; ++dt) {
+                        const uint32_t tile = wbase + (jl * HDT + dt) * KV_TILE;
+                        const uint32_t sp = pat + (kv * HDT + dt) * 64;
+                        volatile uint8_t* exps = reinterpret_cast<volatile uint8_t*>(sp);
+                        for (uint32_t f = 0; f < 2; ++f) {
+                            const uint32_t F = (rr >> 4) * 2 + f;
+                            reinterpret_cast<volatile uint8_t*>(tile)[F * 16 + (rr & 15)] = exps[f * 16 + b];
+                            volatile uint32_t* dm =
+                                reinterpret_cast<volatile uint32_t*>(tile + 64 + F * 256 + (rr & 15) * 16);
+                            volatile uint32_t* sm = reinterpret_cast<volatile uint32_t*>(sp + 32 + f * 16);
+                            dm[0] = sm[0];
+                            dm[1] = sm[1];
+                            dm[2] = sm[2];
+                            dm[3] = sm[3];
+                        }
+                    }
                 }
             }
-            noc_async_read_barrier_with_trid(TR_MISC);
-            stamp(dbg, 25);
-            const uint32_t jl = t1 - T0, rr = ps & 31;
             for (uint32_t kv = 0; kv < 2; ++kv) {
                 const uint32_t wbase = kv ? c.wv : c.wk;
+                const auto& gen = kv ? vc : kc;
                 for (uint32_t dt = 0; dt < HDT; ++dt) {
-                    const uint32_t tile = wbase + (jl * HDT + dt) * KV_TILE;
-                    const uint32_t sp = pat + (kv * HDT + dt) * 64;
-                    volatile uint8_t* exps = reinterpret_cast<volatile uint8_t*>(sp);
-                    for (uint32_t f = 0; f < 2; ++f) {
-                        const uint32_t F = (rr >> 4) * 2 + f;
-                        reinterpret_cast<volatile uint8_t*>(tile)[F * 16 + (rr & 15)] = exps[f * 16 + b];
-                        volatile uint32_t* dm =
-                            reinterpret_cast<volatile uint32_t*>(tile + 64 + F * 256 + (rr & 15) * 16);
-                        volatile uint32_t* sm = reinterpret_cast<volatile uint32_t*>(sp + 32 + f * 16);
-                        dm[0] = sm[0];
-                        dm[1] = sm[1];
-                        dm[2] = sm[2];
-                        dm[3] = sm[3];
-                    }
-                    const auto& gen = kv ? vc : kc;
-                    noc_async_write(tile, gen.get_noc_addr(c.tid[jl] + dt), KV_TILE);
+                    noc_async_write(wbase + (jl * HDT + dt) * KV_TILE, gen.get_noc_addr(c.tid[jl] + dt), KV_TILE);
                 }
             }
             stamp(dbg, 26);
