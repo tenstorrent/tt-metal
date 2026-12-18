@@ -5,7 +5,11 @@
 
 void kernel_main() {
     constexpr uint32_t rows = get_compile_time_arg_val(0);
-    constexpr auto a = TensorAccessorArgs<1>();
+    constexpr uint32_t helpers = get_compile_time_arg_val(1);
+    if constexpr (helpers) {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), helpers);
+    }
+    constexpr auto a = TensorAccessorArgs<2>();
     const auto ids = TensorAccessor(a, get_arg_val<uint32_t>(0), 128);
     const uint32_t dst = get_write_ptr(20);
     const uint32_t tmp = get_write_ptr(22);

@@ -18,10 +18,16 @@ void publish() {
     }
     noc_async_atomic_barrier();
 }
+#ifdef MOE_PAYLOAD
+#include "projection_io.hpp"
+#endif
 void kernel_main() {
+#ifdef MOE_PAYLOAD
+    projection::run();
+#endif
     uint32_t slot = get_arg_val<uint32_t>(0);
     uint32_t planner = get_arg_val<uint32_t>(1);
-    constexpr auto a = TensorAccessorArgs<3>();
+    constexpr auto a = TensorAccessorArgs<5>();
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
@@ -86,6 +92,7 @@ void kernel_main() {
         }
         if constexpr (k == 24) {
             cb_wait_front(16, start + count);
+#ifndef MOE_PAYLOAD
             if (slot == 0) {
                 for (uint32_t g = start; g < start + count; ++g) {
                     auto entry = records + 16 * (g + 1);
@@ -99,6 +106,7 @@ void kernel_main() {
                 }
                 noc_async_write_barrier();
             }
+#endif
             publish();
         } else {
             for (uint32_t i = 0; i < count; ++i) {
@@ -107,11 +115,13 @@ void kernel_main() {
                 uint32_t n = entry[1];
                 for (uint32_t r = 0; r < n; ++r) {
                     auto dst = out.get_noc_addr(entry[2 + r]) + slot * 64;
+#ifndef MOE_PAYLOAD
                     if (slot == 0) {
                         uint32_t x = tiles + 512 * (start + i) + r * 32;
                         noc_async_write_one_packet(x, dst + 1536, 32);
                         noc_async_write_one_packet(x + 256, dst + 1568, 32);
                     }
+#endif
                     auto src = get_read_ptr(17) + r * 32;
                     noc_async_write_one_packet(src, dst, 32);
                     noc_async_write_one_packet(src + 256, dst + 32, 32);
@@ -121,4 +131,9 @@ void kernel_main() {
             }
         }
     }
+#ifdef MOE_PAYLOAD
+    if constexpr (k == 32) {
+        projection::signal(projection::workers, projection::helpers, 6);
+    }
+#endif
 }

@@ -8,10 +8,19 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 
+#ifdef MOE_PAYLOAD
+#include "projection.hpp"
+#endif
 void kernel_main() {
+#ifdef MOE_PAYLOAD
+    projection::run();
+#endif
     constexpr uint32_t k = get_compile_time_arg_val(0);
     constexpr uint32_t y = k == 24 ? 16 : 17;
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, y);
+#ifdef MOE_PAYLOAD
+    pack_reconfig_data_format(y);
+#endif
     uint32_t groups;
     UNPACK(groups = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(groups = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));

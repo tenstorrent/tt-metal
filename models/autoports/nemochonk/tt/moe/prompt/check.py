@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validate the complete routed TP4 prompt sublayer against teacher activations."""
+
+import argparse
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ....reference.fp32 import Checkpoint, snapshot_path
+from ...gdp.check_connection import upload
+from ...gdp.connection import Exchange
+from ...gdp.mixer import allocate
+from ...probe import traced_us
+from .. import MoE
+from .front import bind_prompt
+
+
+def host(t):
+    values = [ttnn.to_torch(s) for s in ttnn.get_device_tensors(t)]
+    assert all(torch.equal(v.view(torch.int16), values[0].view(torch.int16)) for v in values)
+    return values[0]
+
+
+def run(mesh, layer, b, gold, bias, n):
+    old = upload(mesh, gold["input"][:n].reshape(-1, 3072))
+    res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
+    out = allocate(mesh, n * 3, 3072)
+    op, view = bind_prompt(layer, b, old, res, out, n)
+    print("launch", n, flush=True)
+    op()
+    ttnn.synchronize_device(mesh)
+    print("complete", flush=True)
+    record = host(view["selected"])[:n]
+    ids = record.view(torch.int32)[:, :10].long()
+    scores = host(view["scores"])[:n].view(torch.float32)
+    expected = gold["expert_ids"][:n]
+    print("ids", ids[0].tolist(), "expected", expected[0].tolist(), "scores", scores[0, :6].tolist())
+    same = (ids.sort(-1).values == expected.sort(-1).values).all(1)
+    print("sets", same.sum().item(), n, flush=True)
+    good = torch.equal(ids.sort(-1).values, (scores + bias).topk(10).indices.sort(-1).values)
+    if good:
+        prob = scores.gather(1, ids)
+        good &= torch.allclose(
+            prob / prob.sum(-1, keepdim=True) * 3.16, record.view(torch.float32)[:, 16:26], rtol=0.0005, atol=0.0001
+        )
+    old_out = None
+    for key in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
+        ref = gold[key][:n].reshape(n, -1)
+        pred = host(view[key]).float().reshape(-1, ref.shape[-1])[:n]
+        error = (pred - ref).norm() / ref.norm()
+        corr = torch.corrcoef(torch.stack([pred.flatten(), ref.flatten()]))[0, 1]
+        print(
+            key,
+            "rel",
+            error.item(),
+            "pcc",
+            corr.item(),
+            "first",
+            pred[0, :5].tolist(),
+            "ref",
+            ref[0, :5].tolist(),
+            flush=True,
+        )
+        good &= bool(error < 0.04 and corr > 0.999)
+        if key == "output":
+            old_out = pred
+    assert good
+    us = traced_us(mesh, op, group=2)
+    assert torch.equal(host(out).reshape(n, -1), old_out)
+    print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("folder", type=Path)
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
+    p.add_argument("--layers", type=int, nargs="+", default=[5])
+    a = p.parse_args()
+    torch.set_num_threads(4)
+    ckpt = Checkpoint(snapshot_path())
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        b = Exchange(mesh, links=2).reserve(max(a.rows))
+        for i in a.layers:
+            gold = torch.load(a.folder / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
+            layer = MoE(mesh, ckpt, i, a.cache)
+            for n in a.rows:
+                run(mesh, layer, b, gold, ckpt(f"layers.{i}.router_biases"), n)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

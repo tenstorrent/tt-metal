@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "api/dataflow/dataflow_api.h"
+namespace projection {
+constexpr uint32_t role = get_compile_time_arg_val(0);
+constexpr uint32_t batch = get_compile_time_arg_val(2);
+constexpr uint32_t helpers = get_compile_time_arg_val(3);
+constexpr uint32_t links = get_compile_time_arg_val(4);
+constexpr uint32_t blocks = role == 0 ? 2 : 1;
+constexpr auto accessor = TensorAccessorArgs<5>();
+// After the 36 expert arguments: x, intermediate, partial, normalized,
+// expanded, followed by the row helpers, senders and shared workers.
+constexpr uint32_t workers = 41, fabric = workers + helpers, shared = fabric + links;
+void signal(uint32_t first, uint32_t n, uint32_t sem) {
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t xy = get_arg_val<uint32_t>(first + i);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1);
+    }
+    noc_async_atomic_barrier();
+}
+void run() {
+    uint32_t index = get_arg_val<uint32_t>(0);
+    if constexpr (role == 24) {
+        if (index % 4 >= 2) {
+            return;
+        }
+        index = index / 4 * 2 + index % 4;
+    }
+    for (uint32_t pass = 0; pass < (role == 0 ? 3 : 1); ++pass) {
+        const uint32_t stripes = pass == 0 ? 3 : 1;
+        const uint32_t cols = pass == 0 ? 1 : 3;
+        const uint32_t offset = pass == 2 ? 39 : 36 + pass;
+        const uint32_t page = role == 24 ? 2048 : (role == 32 ? 1536 : (pass == 0 ? 2048 : (pass == 1 ? 8192 : 6144)));
+        constexpr uint32_t half = role == 24 ? 64 : 32;
+        auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(offset), stripes * 2048);
+        auto y = TensorAccessor(accessor, get_arg_val<uint32_t>(offset + 1), page);
+        const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
+        noc_semaphore_wait(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), pass == 1 ? 32 : helpers);
+        for (uint32_t start = 0; start < batch; start += blocks * 32) {
+            for (uint32_t b = 0; b < blocks; ++b) {
+                for (uint32_t s = 0; s < stripes; ++s) {
+                    cb_reserve_back(25, 32);
+                    uint32_t tile = get_write_ptr(25);
+                    for (uint32_t r = 0; r < 32 && start + b * 32 + r < batch; ++r) {
+                        auto src = x.get_noc_addr(start + b * 32 + r) + s * 2048;
+                        noc_async_read_one_packet(src, tile + r * 2048, 2048);
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(25, 32);
+                }
+            }
+            for (uint32_t c = 0; c < cols; ++c) {
+                cb_wait_front(28, blocks);
+                uint32_t tile = get_read_ptr(28);
+                for (uint32_t r = 0; r < blocks * 32 && start + r < batch; ++r) {
+                    uint32_t src = tile + ((r / 16) * 32 + r % 16) * half;
+                    auto dst = y.get_noc_addr(start + r) + (index * cols + c) * 2 * half;
+                    noc_async_write_one_packet(src, dst, half);
+                    noc_async_write_one_packet(src + 16 * half, dst + half, half);
+                }
+                noc_async_write_barrier();
+                cb_pop_front(28, blocks);
+            }
+        }
+        if constexpr (role != 0) {
+            signal(workers, helpers, 4);
+        } else if (pass == 0) {
+            signal(shared, 32, 4);
+        } else if (pass == 1) {
+            signal(fabric, links, 6);
+        } else {
+            signal(workers, helpers, 7);
+        }
+    }
+}
+}  // namespace projection

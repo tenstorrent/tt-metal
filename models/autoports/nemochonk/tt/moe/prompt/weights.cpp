@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#ifdef MOE_PAYLOAD
+#include "projection_reader.hpp"
+#endif
 void kernel_main() {
+#ifdef MOE_PAYLOAD
+    read_projection();
+#endif
     constexpr uint32_t k = get_compile_time_arg_val(0);
     constexpr uint32_t readers = 96 / k;
     uint32_t bank = get_arg_val<uint32_t>(0);

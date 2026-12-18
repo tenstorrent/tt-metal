@@ -36,16 +36,22 @@ def raw(cores, index, size):
     )
 
 
-def kernel(name, grid, config, ct, rt):
+def kernel(name, grid, config, ct, rt, moe=False):
     return ttnn.KernelDescriptor(
-        kernel_source=str(HERE / name), core_ranges=grid, compile_time_args=ct, runtime_args=rt, config=config
+        kernel_source=str((HERE / name).resolve()),
+        defines=[("MOE_PAYLOAD", "1")] if moe else [],
+        core_ranges=grid,
+        compile_time_args=ct,
+        runtime_args=rt,
+        config=config,
     )
 
 
-def expert_parts(layer, rows, ids, latent, out):
+def expert_parts(layer, rows, ids, latent, out, full=None):
     assert 1 <= rows <= 256
     mesh = layer.mesh
     up, down, _, other = placement(mesh)
+    h, links = (full.h, full.links) if full else (0, 0)
     plan = other[0]
     planner = ranges([plan])
     workers = ranges(up + down)
@@ -62,14 +68,14 @@ def expert_parts(layer, rows, ids, latent, out):
             "plan.cpp",
             planner,
             ttnn.ReaderConfigDescriptor(),
-            [rows, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
+            [rows, h, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
             args(plan, [ids.buffer_address(), *coords(mesh, up + down)]),
         )
     ]
     for group, peers, weights in [(up, down, layer.up), (down, up, layer.down)]:
         k = len(peers)
         readers = 96 // k
-        wr, rd = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        wr, rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         common.cores = cores = ranges(group)
         cb = common._cb
         cbs.extend([cb(0, BF16, 512, k * 4, tiny=True, rows=8), cb(1, ttnn.bfloat8_b, 1088, k * 4)])
@@ -81,17 +87,37 @@ def expert_parts(layer, rows, ids, latent, out):
         for i, c in enumerate(group):
             rd[c.x][c.y] = [*divmod(i, readers), *[w.buffer_address() for w in weights]]
             wr[c.x][c.y] = [i, address, latent.buffer_address(), out.buffer_address(), *endpoints]
+            if full:
+                bank, reader = divmod(i, readers)
+                rd[c.x][c.y] = [
+                    bank,
+                    reader,
+                    *[w.buffer_address() for w in weights],
+                    layer.dense[1 if k == 24 else 2].buffer_address(),
+                ]
+                wr[c.x][c.y] = [
+                    i,
+                    address,
+                    latent.buffer_address(),
+                    out.buffer_address(),
+                    *endpoints,
+                    *[0] * (32 - k),
+                    *full.io_args(i, k),
+                ]
+                cm[c.x][c.y] = [int(k == 32 or reader < 2)]
+        ct = [k, groups, rows, h, links]
         kernels.extend(
             [
-                kernel("weights.cpp", cores, ttnn.ReaderConfigDescriptor(), [k], rd),
+                kernel("weights.cpp", cores, ttnn.ReaderConfigDescriptor(), ct, rd, moe=full is not None),
                 kernel(
                     "exchange.cpp",
                     cores,
                     ttnn.WriterConfigDescriptor(),
-                    [k, groups, rows, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
+                    [*ct, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
                     wr,
+                    moe=full is not None,
                 ),
-                kernel("experts.cpp", cores, compute(), [k], []),
+                kernel("experts.cpp", cores, compute(), ct, cm if full else [], moe=full is not None),
             ]
         )
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 3]]

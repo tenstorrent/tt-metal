@@ -1,0 +1,223 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Projection, routing and rank reduction within the grouped prompt program."""
+
+from math import ceil
+
+import ttnn
+
+from ...dense import BF16, args, coords
+from ...gdp.connection import Port
+from ...gdp.prefill_op import cb
+from ...terminal.head import compute
+from .. import ranges
+from .grouped import expert_parts, kernel, placement
+
+
+def buffers(grid, k):
+    return [
+        cb(grid, [i], n, ttnn.float32 if i == 28 and k == 24 else BF16)
+        for i, n in ((25, 32), (26, 16), (27, 192 if k == 0 else 96), (28, 4 if k == 0 else 2))
+    ]
+
+
+class Prompt:
+    def __init__(self, layer, b, old, res, out, rows):
+        assert 1 <= rows <= 256
+        self.mesh = layer.mesh
+        self.layer, self.b, self.rows = layer, b, rows
+        self.old, self.res, self.out = old, res, out
+        self.up, self.down, self.shared, other = placement(self.mesh)
+        self.plan = other[0]
+        self.helpers = other[1 : 1 + rows]
+        self.senders = b.senders[:rows]
+        self.h = len(self.helpers)
+        self.links = len(self.senders)
+        self.gate = [c for i, c in enumerate(self.up) if i % 4 < 2]
+        names = (
+            "x",
+            "shortcut",
+            "scores",
+            "selected",
+            "latent",
+            "products",
+            "hidden",
+            "partial",
+            "normed",
+            "routed",
+            "update",
+        )
+        widths = (3072, 3072, 1024, 64, 768, 1024, 1024, 4096, 1024, 3072, 3072)
+        self.mem = {
+            n: b.scratch("moe/" + n, rows, w, pages=10 if n == "products" else 1) for n, w in zip(names, widths)
+        }
+        self.xy = coords(self.mesh, self.helpers + self.senders + self.shared)
+
+    def io_args(self, slot, k):
+        v = self.mem
+        buf = (
+            [v["x"], v["hidden"], v["partial"], v["normed"], v["routed"]]
+            if not k
+            else [v["shortcut"], v["scores" if k == 24 else "latent"]]
+        )
+        return [*[t.buffer_address() for t in buf], *[0] * (5 - len(buf)), *self.xy]
+
+    def shared_kernels(self):
+        grid = ranges(self.shared)
+        rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, c in enumerate(self.shared):
+            rd[c.x][c.y] = [*divmod(i, 4), *[0] * 8, self.layer.dense[0].buffer_address()]
+            wr[c.x][c.y] = [i, *[0] * 35, *self.io_args(i, 0)]
+            cm[c.x][c.y] = [1]
+        ct = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
+        ks = [
+            kernel("shared_reader.cpp", grid, ttnn.ReaderConfigDescriptor(), ct, rd),
+            kernel("shared_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, wr),
+            kernel("shared_compute.cpp", grid, compute(), ct, cm),
+        ]
+        return ks, buffers(grid, 0)
+
+    def wide_kernels(self):
+        grid = ranges(self.helpers)
+        both = grid.merge(ranges(self.senders))
+        n = self.rows
+        b = self.b
+        l = self.layer
+        v = self.mem
+        ios = [
+            self.old,
+            self.res,
+            v["shortcut"],
+            v["x"],
+            l.router.gamma,
+            l.wide.gamma,
+            l.router.bias,
+            v["scores"],
+            v["selected"],
+            v["products"],
+            v["partial"],
+            v["normed"],
+            v["routed"],
+            v["update"],
+            self.out,
+            l.gamma,
+        ]
+        peers = coords(self.mesh, [b.core, *self.senders, self.plan, *self.gate, *self.down, *self.shared])
+        rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, c in enumerate(self.helpers):
+            rd[c.x][c.y] = [i, *[t.buffer_address() for t in ios], *peers]
+            cm[c.x][c.y] = [*l.wide.scalars, ceil((n - i) / self.h), *l.router.scalars]
+        ct = [n, self.h, self.links, ceil(8192 / b.chunk), *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
+        ks = [
+            kernel("wide_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, rd),
+            kernel("wide.cpp", grid, compute(), ct, cm),
+        ]
+        recv = cb(both, [4], ceil(n / self.h) * 16, BF16)
+        sizes = [
+            (3, 9),
+            (5, 3),
+            (6, 1),
+            (7, 3),
+            (8, 1),
+            (9, 1),
+            (10, 3),
+            (11, 3),
+            (12, 9),
+            (13, 3),
+            (14, 3),
+            (15, 1),
+            (16, 1),
+            (17, 1),
+            (18, 10),
+            (19, 1),
+            (21, 3),
+        ]
+        cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in (8, 9, 11) else BF16) for i, count in sizes]
+        partial = v["partial"]
+        senders = ranges(self.senders)
+        pr = ttnn.RuntimeArgs()
+        for j, c in enumerate(self.senders):
+            pr[c.x][c.y] = [partial.buffer_address(), n, j, self.links, 6, 32 + self.h]
+        ks.append(
+            kernel(
+                "../../gdp/connection/pull.cpp",
+                senders,
+                ttnn.ReaderConfigDescriptor(),
+                ttnn.TensorAccessorArgs(partial).get_compile_time_args(),
+                pr,
+                moe=True,
+            )
+        )
+        cbs.append(cb(senders, [15], 16, BF16))
+        return ks, cbs
+
+    def bind(self):
+        b = self.b
+        v = self.mem
+        l = self.layer
+        ks, cbs, _, _ = expert_parts(l, self.rows, v["selected"], v["latent"], v["products"], self)
+        for grid, k in [(self.up, 24), (self.down, 32)]:
+            cbs.extend(buffers(ranges(grid), k))
+        for f in (self.shared_kernels, self.wide_kernels):
+            extra, buf = f()
+            ks.extend(extra)
+            cbs.extend(buf)
+        grid = ranges(self.up + self.down + self.shared + self.helpers + self.senders + [self.plan])
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
+        program = ttnn.MeshProgramDescriptor()
+        for rank in range(4):
+            pos = ttnn.MeshCoordinate(0, rank)
+            desc = ttnn.ProgramDescriptor(kernels=ks, cbs=cbs, semaphores=sems)
+            for link, core in enumerate(self.senders):
+                xy = self.mesh.worker_core_from_logical_core(core)
+                rt = args(
+                    core,
+                    [
+                        rank,
+                        self.rows,
+                        ttnn.get_global_semaphore_address(b.barrier),
+                        xy.x,
+                        xy.y,
+                        *coords(self.mesh, self.helpers),
+                    ],
+                )
+                sender = kernel(
+                    "../../gdp/connection/publish.cpp",
+                    ranges([core]),
+                    ttnn.WriterConfigDescriptor(),
+                    [self.h, b.chunk, link, self.links],
+                    rt,
+                    moe=True,
+                )
+                Port(self.mesh, core)._add_sender(pos, desc, sender, link)
+            program[ttnn.MeshCoordinateRange(pos, pos)] = desc
+        tensors = [
+            self.old,
+            self.res,
+            l.wide.gamma,
+            l.router.gamma,
+            l.router.bias,
+            l.gamma,
+            *l.dense,
+            *l.up,
+            *l.down,
+            *v.values(),
+            self.out,
+        ]
+
+        def run():
+            if b.barrier is not None:
+                ttnn.generic_op(tensors, program)
+
+        return run, dict(
+            shortcut=v["shortcut"],
+            ffn_input=v["x"],
+            routed_output=v["routed"],
+            ffn_output=v["update"],
+            output=self.out,
+            selected=v["selected"],
+            scores=v["scores"],
+        )
+
+
+def bind_prompt(layer, exchange, old, res, out, rows):
+    return Prompt(layer, exchange, old, res, out, rows).bind()
