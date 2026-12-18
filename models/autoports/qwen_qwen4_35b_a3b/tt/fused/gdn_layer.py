@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fused GDN decode layer, attention half (kernels/gdn_layer.cpp): roles, bank-packed weights, program builder.
+
+GdnShared holds what all layer programs share (const tiles, timestamp tensor, all-reduce receive slots and global
+semaphores, debug outputs). GdnAttnLayer(shared, L, li, B, S, cs, hin, hout) builds the two parity programs of one
+layer; run(par) launches one. Parity 0 is the attention all-reduce of a layer, parity 1 the MoE all-reduce.
+"""
+import os
+
+import torch
+from tt.fused.common import LayoutAlloc, const_tiles, core, crs, f32_bits, ts_tensor
+from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
+
+import ttnn
+from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
+    PerCoreRuntimeArgsDescriptor,
+    UnifiedCompileTimeCoreDescriptor,
+    UnifiedKernelDescriptor,
+)
+
+KSRC = "models/autoports/qwen_qwen4_35b_a3b/kernels/gdn_layer.cpp"
+EPS = 1e-6
+HC = list(range(64))
+LEAD = list(range(0, 64, 8))
+HUB = 109
+PROJ = list(range(93))
+GDN = list(range(93, 109))
+HCR = list(range(66))  # rectangle (0,0)-(10,5)
+XFR = list(range(99))  # rectangle (0,0)-(10,8)
+PACK_CACHE = os.environ.get("QWEN4_PACK_CACHE", "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_tt/packed_v1")
+
+
+def dev(t, md, fmt=ttnn.bfloat16, shard=False, layout=ttnn.TILE_LAYOUT):
+    mapper = ttnn.ShardTensorToMesh(md, dim=0) if shard else ttnn.ReplicateTensorToMesh(md)
+    x = ttnn.from_torch(t, dtype=fmt, layout=layout, mesh_mapper=mapper)
+    return ttnn.to_device(x, md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def cached(key, md, build):
+    """build() -> (host tensor, meta); host tensors cached as tensorbin + meta as .pt."""
+    os.makedirs(PACK_CACHE, exist_ok=True)
+    pt, pm = os.path.join(PACK_CACHE, key + ".tensorbin"), os.path.join(PACK_CACHE, key + ".meta.pt")
+    if os.path.exists(pt) and os.path.exists(pm):
+        host, meta = ttnn.load_tensor(pt), torch.load(pm)
+    else:
+        host, meta = build()
+        ttnn.dump_tensor(pt + ".tmp.tensorbin", host)
+        os.replace(pt + ".tmp.tensorbin", pt)
+        torch.save(meta, pm)
+    return ttnn.to_device(host, md, memory_config=ttnn.DRAM_MEMORY_CONFIG), meta
+
+
+def _packed_host(L, li, md):
+    """Bank-packed blobs: HC (wd | wu per HC core, replicated), projection (per proj core, per chip),
+    out-proj (column j per HC core, per chip). Returns device tensors and first pages per core."""
+    pa = f"layers.{li}.attn_hyper_connection."
+    wdT = torch.zeros(8192, 288)
+    wdT[:, :256] = L.raw(pa + "input_mix_weight_down.weight").float().T
+    wdT[:, 256:260] = L.raw(pa + "block_inject_weight.weight").float().T
+    td = tiles_of(wdT)  # [256, 9]
+    tu = tiles_of(L.raw(pa + "input_mix_weight_up.weight").float().T.contiguous())  # [8, 256]
+    hb = []
+    for j in HC:
+        a = [td[s * 64 + j, n] for s in range(4) for n in range(9)]
+        b = [tu[k, s * 64 + j] for s in range(4) for k in range(8)]
+        hb.append(torch.stack(a + b))
+    hw, p_hw = pack_blobs(hb, balanced_banks([x.shape[0] for x in hb]))
+    pf = f"layers.{li}.linear_attn."
+    wqkv = L.raw(pf + "in_proj_qkv.weight").float()
+    wz = L.raw(pf + "in_proj_z.weight").float()
+    wb = L.raw(pf + "in_proj_b.weight").float()
+    wa = L.raw(pf + "in_proj_a.weight").float()
+    wout = L.raw(pf + "out_proj.weight").float()
+    wps, wos = [], []
+    for ch in range(2):
+        qi = torch.arange(1024 * ch, 1024 * ch + 1024)
+        idx = torch.cat([qi, 2048 + qi, 4096 + torch.arange(2048 * ch, 2048 * ch + 2048)])
+        wch = torch.cat(
+            [wqkv[idx], wz[2048 * ch : 2048 * ch + 2048], wb[16 * ch : 16 * ch + 16], wa[16 * ch : 16 * ch + 16]], 0
+        )
+        tp = tiles_of(wch.T.contiguous())  # [64, 193]
+        pb = []
+        for p in PROJ:
+            ns = [p + 93 * i for i in range(3) if p + 93 * i < 193]
+            pb.append(torch.cat([tp[:, n] for n in ns]))
+        if ch == 0:
+            bk_p = balanced_banks([x.shape[0] for x in pb])
+        wp, p_wp = pack_blobs(pb, bk_p)
+        to = tiles_of(wout[:, 2048 * ch : 2048 * ch + 2048].T.contiguous())  # [64, 64]
+        ob = [to[:, j] for j in HC]
+        if ch == 0:
+            bk_o = balanced_banks([x.shape[0] for x in ob])
+        wo, p_wo = pack_blobs(ob, bk_o)
+        wps.append(wp)
+        wos.append(wo)
+    t = dict(
+        hw=ttnn.from_torch(
+            hw, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
+        ),
+        wp=ttnn.from_torch(
+            torch.cat(wps), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0)
+        ),
+        wo=ttnn.from_torch(
+            torch.cat(wos), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0)
+        ),
+    )
+    return t, dict(hw=p_hw, wp=p_wp, wo=p_wo)
+
+
+def build(md, L, li, t, B, p0, par=0):
+    """Program for both chips. t: dict of device tensors."""
+    la = LayoutAlloc()
+    hcp = HC + [HUB]
+    for name, fmt, n, cores in [
+        ("xf", "bf16", 64, XFR + [HUB]),
+        ("of", "bf16", 64, HCR + [HUB]),
+        ("r", "bf16", 4, HCR + [HUB]),
+        ("h", "bf16", 8, HCR + [HUB]),
+        ("inj", "bf16", 4, HCR + [HUB]),
+        ("hcst", "bf16", 12, hcp),
+        ("x", "bf16", 4, HC),
+        ("nw", "bf16", 4, HC),
+        ("wd", "bfp8", 36, HC),
+        ("wu", "bfp8", 32, HC),
+        ("sq", "fp32", 4, HC),
+        ("ss", "fp32", 1, HC),
+        ("xn", "bf16", 4, HC),
+        ("dp", "fp32", 9, HC),
+        ("g", "bf16", 4, HC),
+        ("bin", "bf16", 1, HC),
+        ("tmp", "bf16", 4, HC),
+        ("wo", "bfp8", 64, HC),
+        ("yp", "bf16", 1, HC),
+        ("rr", "bf16", 1, HC),
+        ("ys", "fp32", 1, HC),
+        ("yi", "fp32", 4, HC),
+        ("hn", "bf16", 4, HC),
+        ("ssr", "fp32", 8, LEAD + [HUB]),
+        ("dpr", "fp32", 72, LEAD + [HUB]),
+        ("ssl", "fp32", 1, LEAD),
+        ("dl", "fp32", 9, LEAD),
+        ("hs", "fp32", 16, [HUB]),
+        ("gg", "bf16", 64, [HUB]),
+        ("wp", "bfp8", 192, PROJ),
+        ("po", "bf16", 3, PROJ),
+        ("pcs", "bf16", 9, PROJ),
+        ("pcw", "bf16", 12, PROJ),
+        ("py", "fp32", 3, PROJ),
+        ("gx", "bf16", 17, GDN),
+        ("cst", "bf16", 76, GDN),
+        ("adt", "fp32", 2, GDN),
+        ("gnw", "bf16", 4, GDN),
+        ("gy", "fp32", 12, GDN),
+        ("gsq", "fp32", 4, GDN),
+        ("rn", "fp32", 2, GDN),
+        ("qk", "fp32", 8, GDN),
+        ("t", "fp32", 3, GDN),
+        ("gb", "fp32", 2, GDN),
+        ("qkv0", "fp32", 12, GDN),
+        ("t1", "fp32", 2, GDN),
+        ("sc", "fp32", 2, GDN),
+        ("S", "fp32", 32, GDN),
+        ("sv", "fp32", 16, GDN),
+        ("vr", "fp32", 4, GDN),
+        ("u", "fp32", 4, GDN),
+        ("kc", "fp32", 4, GDN),
+        ("sn", "fp32", 32, GDN),
+        ("snv", "fp32", 16, GDN),
+        ("o0", "fp32", 4, GDN),
+        ("O", "fp32", 8, GDN),
+        ("gtmp", "fp32", 4, GDN),
+        ("out", "bf16", 4, GDN),
+    ]:
+        la.add(name, fmt, n, cores)
+    print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB")
+    sems = dict(
+        sem_ss=0,
+        sem_dp=1,
+        sem_r=2,
+        sem_h=3,
+        sem_xf=4,
+        sem_gx=5,
+        sem_cs=6,
+        sem_of=7,
+        sem_g=8,
+        sem_xg=9,
+        sem_wr=10,
+        sem_go=11,
+        sem_og=12,
+    )
+    named = la.named_args() + list(sems.items())
+    allc = list(range(110))
+    cores = crs([core(i) for i in allc])
+
+    def noc(i):
+        return md.worker_core_from_logical_core(core(i))
+
+    hc0, hc1 = noc(0), noc(65)
+    xf0, xf1 = noc(0), noc(98)
+    hub = noc(HUB)
+    common = [
+        t["hin"],
+        t["cst"],
+        t["hnw"],
+        t["hwd"],
+        t["hwu"],
+        t["wp"],
+        t["wo"],
+        t["cs"],
+        t["cw"],
+        t["adt"],
+        t["gnw"],
+        t["S"],
+        t["hout"],
+        t["dbgx"],
+        t["dbgo"],
+        t["ts"],
+    ]
+    common = [x.buffer_address() for x in common] + [B, t["rb"].buffer_address() + 2048 * par, t["gsem_addr"][par]]
+    common += [hc0.x, hc0.y, hc1.x, hc1.y, len(HCR), xf0.x, xf0.y, xf1.x, xf1.y, len(XFR), hub.x, hub.y]
+    assert len(common) == 31
+    for h in range(16):
+        c = noc(GDN[h])
+        common += [c.x, c.y]
+    for j in range(64):
+        c = noc(j)
+        common += [c.x, c.y]
+    assert len(common) == 63 + 128
+    a0, a1 = noc(0), noc(109)
+    common += [a0.x, a0.y, a1.x, a1.y, 110]
+    rt = []
+    for i in allc:
+        lead = noc((i // 8) * 8) if i < 64 else noc(0)
+        sib = noc(GDN[(i - 93) & ~1]) if i in GDN else noc(0)
+        rt.append(
+            (
+                core(i),
+                [
+                    i,
+                    lead.x,
+                    lead.y,
+                    sib.x,
+                    sib.y,
+                    p0["hw"][i] if i in HC else 0,
+                    p0["wp"][i] if i in PROJ else 0,
+                    p0["wo"][i] if i in HC else 0,
+                ],
+            )
+        )
+    trt = [(core(i), [i]) for i in allc]
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    modes[la.ids["S"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    modes[la.ids["sc"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    roles = [
+        UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_leader", crs([core(i) for i in LEAD]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_hub", crs([core(HUB)]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_proj", crs([core(i) for i in PROJ]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_gdn", crs([core(i) for i in GDN]), 1, 0),
+    ]
+    mpd = ttnn.MeshProgramDescriptor()
+    for col in range(2):
+        coord, other = ttnn.MeshCoordinate(0, col), ttnn.MeshCoordinate(0, 1 - col)
+        ukd = UnifiedKernelDescriptor(
+            kernel_source=KSRC,
+            core_ranges=cores,
+            ncrisc_named_compile_time_args=named,
+            brisc_named_compile_time_args=named,
+            trisc_named_compile_time_args=named,
+            ncrisc_common_runtime_args=common,
+            brisc_common_runtime_args=common,
+            trisc_common_runtime_args=[f32_bits(EPS), B],
+            trisc_compute_config=cfg,
+            unified_compile_time_core_descriptors=roles,
+            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+                ncrisc_args=rt, brisc_args=rt, trisc_args=trt
+            ),
+            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
+        )
+        kr = ukd.get_kernel_descriptors()
+        nohub = [i for i in allc if i != HUB]
+        sem_cores = dict(
+            sem_ss=LEAD + [HUB],
+            sem_dp=LEAD + [HUB],
+            sem_r=HCR,
+            sem_h=HCR,
+            sem_xf=XFR,
+            sem_gx=GDN,
+            sem_cs=GDN,
+            sem_of=HCR,
+            sem_g=[HUB],
+            sem_xg=[HUB],
+            sem_wr=[HUB],
+            sem_go=nohub,
+            sem_og=[HUB],
+        )
+        sem_d = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)
+            for k, i in sems.items()
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=la.descs, semaphores=sem_d)
+        g = kr.get_group_by_arg("is_hub", 1)
+        src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
+        hc_ = core(HUB)
+        for kidx, link in ((g.ncrisc_kernel_index, 0), (g.brisc_kernel_index, 1)):
+            args = prog.kernels[kidx].runtime_args[hc_.x][hc_.y]
+            args.extend([int(dst.mesh_id), int(dst.chip_id)])
+            args.extend(ttnn.setup_fabric_connection(md, src, dst, link, prog, hc_))
+        mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+    return mpd, la
+
+
+def packed_weights(L, li, md):
+    """Device tensors {hw, wp, wo} and first pages per core, cached on disk."""
+    out, meta = {}, None
+    hosts = {}
+
+    def b():
+        nonlocal hosts
+        hosts, m = _packed_host(L, li, md)
+        return None, m
+
+    keys = {k: f"L{li}.gdn_attn.{k}" for k in ("hw", "wp", "wo")}
+    if all(os.path.exists(os.path.join(PACK_CACHE, keys[k] + ".tensorbin")) for k in keys) and os.path.exists(
+        os.path.join(PACK_CACHE, f"L{li}.gdn_attn.meta.pt")
+    ):
+        meta = torch.load(os.path.join(PACK_CACHE, f"L{li}.gdn_attn.meta.pt"))
+        for k in keys:
+            out[k] = ttnn.to_device(
+                ttnn.load_tensor(os.path.join(PACK_CACHE, keys[k] + ".tensorbin")),
+                md,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return out, meta
+    os.makedirs(PACK_CACHE, exist_ok=True)
+    hosts, meta = _packed_host(L, li, md)
+    for k in keys:
+        p = os.path.join(PACK_CACHE, keys[k] + ".tensorbin")
+        ttnn.dump_tensor(p + ".tmp.tensorbin", hosts[k])
+        os.replace(p + ".tmp.tensorbin", p)
+        out[k] = ttnn.to_device(hosts[k], md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    torch.save(meta, os.path.join(PACK_CACHE, f"L{li}.gdn_attn.meta.pt"))
+    return out, meta
+
+
+class GdnShared:
+    """Tensors shared by all fused layer programs on the mesh."""
+
+    def __init__(self, md):
+        self.md = md
+        self.cst = dev(const_tiles(), md)
+        self.ts = ts_tensor(md)
+        self.dbgx = dev(torch.zeros(64, 2048), md, shard=True)
+        self.dbgo = dev(torch.zeros(64, 2048), md, shard=True)
+        rb_cfg = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(crs([core(j) for j in HC]), [64, 32], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        self.rb = ttnn.from_torch(
+            torch.zeros(64 * 64, 32, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            memory_config=rb_cfg,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        self.gsems = [ttnn.create_global_semaphore(md, crs([core(j) for j in HC]), 0) for _ in range(2)]
+        self.gsem_addr = [ttnn.get_global_semaphore_address(g) for g in self.gsems]
+
+
+class GdnAttnLayer:
+    """Attention half of GDN layer li. S: [2*32*16*128, 128] fp32 sharded; cs: [2*96, 4096] bf16 sharded;
+    hin/hout: [32, 8192] bf16 per chip (sharded [64, 8192])."""
+
+    def __init__(self, shared, L, li, B, S, cs, hin, hout):
+        md = shared.md
+        self.md = md
+        hcw_nw = None
+        from tt.weights import load_gdn, load_hc
+
+        hcw = load_hc(L, f"layers.{li}.attn_hyper_connection.", f"L{li}.attn_hc")
+        gw = load_gdn(L, li)
+        gnw = torch.zeros(32, 128)
+        gnw[0] = L.raw(f"layers.{li}.linear_attn.norm.weight").float()
+        pw, p0 = packed_weights(L, li, md)
+        t = dict(
+            hin=hin,
+            cst=shared.cst,
+            hnw=hcw.nw,
+            hwd=pw["hw"],
+            hwu=pw["hw"],
+            wp=pw["wp"],
+            wo=pw["wo"],
+            cs=cs,
+            cw=gw["dec_cw"],
+            adt=gw["dec_adt"],
+            gnw=dev(gnw, md),
+            S=S,
+            hout=hout,
+            dbgx=shared.dbgx,
+            dbgo=shared.dbgo,
+            ts=shared.ts,
+            rb=shared.rb,
+            gsem_addr=shared.gsem_addr,
+        )
+        self.t = t
+        self.progs = [build(md, L, li, t, B, p0, par) for par in range(2)]
+        self.la = self.progs[0][1]
+        self.io = [
+            t[k]
+            for k in (
+                "hin",
+                "cst",
+                "hnw",
+                "hwd",
+                "hwu",
+                "wp",
+                "wo",
+                "cs",
+                "cw",
+                "adt",
+                "gnw",
+                "S",
+                "hout",
+                "dbgx",
+                "dbgo",
+                "ts",
+                "rb",
+            )
+        ]
+
+    def run(self, par=0):
+        ttnn.generic_op(self.io, self.progs[par][0])
