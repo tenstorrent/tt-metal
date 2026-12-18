@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 from functools import cached_property
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
@@ -72,6 +73,48 @@ def lookup_preset(mesh_shape: tuple[int, ...], *, wh: dict, bh: dict, pipeline: 
     raise ValueError(f"no {pipeline} preset for mesh shape {shape}; known: {known}")
 
 
+# The pipeline config every pipeline starts from, by chip type and mesh shape: the DiT layout and its CCL settings.
+# A pipeline's own table holds only its differences.
+BASE_PIPELINE_CONFIG_BH = {
+    (1, 2): {"sp": (1, 0), "tp": (2, 1), "num_links": 2, "topology": ttnn.Topology.Linear},
+    (1, 4): {"sp": (1, 0), "tp": (4, 1), "num_links": 2, "topology": ttnn.Topology.Linear},
+    (2, 2): {"sp": (2, 0), "tp": (2, 1), "num_links": 2, "topology": ttnn.Topology.Linear},
+    (2, 4): {"sp": (2, 0), "tp": (4, 1), "num_links": 2, "topology": ttnn.Topology.Linear},
+    (4, 8): {"sp": (8, 1), "tp": (4, 0), "num_links": 2, "topology": ttnn.Topology.Linear},
+    (4, 32): {"sp": (32, 1), "tp": (4, 0), "num_links": 2, "topology": ttnn.Topology.Ring},
+}
+BASE_PIPELINE_CONFIG_WH = {
+    (1, 4): {"sp": (1, 0), "tp": (4, 1), "num_links": 1, "topology": ttnn.Topology.Linear},
+    (1, 8): {"sp": (1, 0), "tp": (8, 1), "num_links": 1, "topology": ttnn.Topology.Linear},
+    (2, 4): {"sp": (2, 0), "tp": (4, 1), "num_links": 1, "topology": ttnn.Topology.Linear},
+    (4, 4): {"sp": (4, 0), "tp": (4, 1), "num_links": 1, "topology": ttnn.Topology.Linear},
+    (4, 8): {"sp": (8, 1), "tp": (4, 0), "num_links": 4, "topology": ttnn.Topology.Linear},
+}
+
+
+def check_pipeline_config(config: dict, consumer) -> None:
+    """Raise TypeError unless every key of `config` is a named parameter of `consumer`, the function it is passed to."""
+    params = inspect.signature(consumer).parameters.values()
+    named = {p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+    unknown = config.keys() - named
+    if unknown:
+        raise TypeError(f"{consumer.__qualname__} takes no {', '.join(sorted(unknown))}")
+
+
+def lookup_pipeline_config(
+    mesh_shape: tuple[int, ...], overrides: dict, *, wh: dict, bh: dict, pipeline: str, consumer
+) -> dict:
+    """The shape's base config with the pipeline's differences (`wh`, `bh`) and a caller's overrides on top.
+
+    The shape is found as in `lookup_preset`. Every key must be a parameter of `consumer`.
+    """
+    wh = {shape: {**BASE_PIPELINE_CONFIG_WH.get(shape, {}), **differences} for shape, differences in wh.items()}
+    bh = {shape: {**BASE_PIPELINE_CONFIG_BH.get(shape, {}), **differences} for shape, differences in bh.items()}
+    config = {**lookup_preset(mesh_shape, wh=wh, bh=bh, pipeline=pipeline), **overrides}
+    check_pipeline_config(config, consumer)
+    return config
+
+
 class _Pipeline(Protocol[_R_co]):
     def __call__(
         self,
@@ -107,8 +150,11 @@ class PipelineAPIMixin:
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
         """The pipeline settings for this shape (parallel axes, links, ...), which `create_pipeline` builds from.
 
-        The shape's preset (through `lookup_preset`), with named keywords for real variants of the pipeline and
-        `**overrides` for a caller's one-off needs. Overrides must be preset keys.
+        Three layers, as for device params, through `lookup_pipeline_config`:
+        1. `BASE_PIPELINE_CONFIG_BH` / `_WH`: the DiT layout and CCL settings for the shape.
+        2. The pipeline's differences for the shape, and named keywords for real variants of the pipeline.
+        3. A caller's one-off needs as `**overrides`.
+        Every key must be a parameter of the function the config is passed to.
         """
         raise NotImplementedError(f"{cls.__name__} must define get_pipeline_config")
 

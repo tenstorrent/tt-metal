@@ -116,8 +116,7 @@ def test_flux1_pipeline_performance_speed(
     logger.info(f"  Inference steps: {num_inference_steps}")
 
     config = Flux1PipelineConfig.default(
-        mesh_shape=mesh_device.shape,
-        pipeline_config=pipeline_config,
+        **pipeline_config,
         width=image_w,
         height=image_h,
         checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
@@ -404,8 +403,7 @@ def test_flux1_pipeline_performance_accuracy(
     pipeline = Flux1Pipeline(
         device=mesh_device,
         config=Flux1PipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            pipeline_config=pipeline_config,
+            **pipeline_config,
             width=image_w,
             height=image_h,
             checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
@@ -472,8 +470,7 @@ def test_flux1_pipeline_performance_determinism(
     pipeline = Flux1Pipeline(
         device=mesh_device,
         config=Flux1PipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            pipeline_config=pipeline_config,
+            **pipeline_config,
             width=image_w,
             height=image_h,
             checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
