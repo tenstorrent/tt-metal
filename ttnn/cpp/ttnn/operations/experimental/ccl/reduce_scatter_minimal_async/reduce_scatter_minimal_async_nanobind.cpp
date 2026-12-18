@@ -28,6 +28,7 @@ void bind_reduce_scatter_minimal_async(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): multi-device tensor.
+            persistent_output_buffers (List[ttnn.Tensor], optional): Persistent intermediate and output buffers. Defaults to `None`.
             dim (int): Dimension to scatter.
             multi_device_global_semaphore (List[GlobalSemaphore]): Semaphores for synchronization.
 

@@ -31,8 +31,6 @@ void bind_strided_all_gather_async(nb::module_& mod) {
             persistent_output_buffer (ttnn.Tensor): Pre-allocated output buffer.
             dim (int): Dimension to perform operation.
             multi_device_global_semaphore (List[GlobalSemaphore]): Semaphores for synchronization.
-            cluster_axis (int): Provided a MeshTensor, the axis corresponding to MeshDevice to perform the line-all-gather operation on.
-        * cluster_axis parameter is applicable only for Linear Topology.
 
         Mesh Tensor Programming Guide : https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/Programming_Mesh_of_Devices/Programming_Mesh_of_Devices_with_TT-NN.md
 
@@ -40,6 +38,7 @@ void bind_strided_all_gather_async(nb::module_& mod) {
             num_links (int, optional): Number of links to use for the all-gather operation. Defaults to `1`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `input tensor memory config`.
             topology (ttnn.Topology, optional): The topology configuration to run the operation in. Valid options are Ring and Linear. Defaults to `ttnn.Topology.Ring`.
+            cluster_axis (int, optional): Provided a MeshTensor, the axis corresponding to MeshDevice to perform the line-all-gather operation on. Applicable only for Linear Topology. Defaults to `None`.
 
         Returns:
             ttnn.Tensor: the output tensor.
