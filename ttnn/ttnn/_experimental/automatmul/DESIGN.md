@@ -13668,7 +13668,7 @@ transaction id per read).** Class H for the quantities each part isolates.
   the wait away in the model.
 - Open: hol_waits under-prices deep same-door blocks (q36 pcn 1 ibw 16: core term 158 us against 200-217 measured).
   - Probe 291878 (above) measured the law. Pricing φ into plan_sparse is SPM4's step (§4 GDDR-1).
-### 2.72 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
+### 2.73 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
 
 **The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
 3: ttnn.linear's strings exp, sqrt, rsqrt, recip, log, log1p, log2, log10, sin, cos, sinh, cosh, abs, sign, square,
@@ -13683,7 +13683,7 @@ programs: scratchpad/nat12/inventory.md.
 fp32 bits; py `_unary_key`) and runs in the program: tt-metal's own SFPU code for it (unary_op_utils `get_defines`,
 id ACTIVATION, idst i_: the defines its unary program and its bmm / minimal_matmul kernels use) on the math thread over
 each final subblock's Dst tiles, after the fused bias, right before the commit (`amm_epi.h` AMM_MATH_EPI, shared with
-GCB4's pipes, §2.69 "Native epilogue"). Kernels: compute.cpp (BANDS, GATHER, ROWS, GCB) as GCB4 wrote it, and
+GCB4's pipes, GCB4's section "Native epilogue"). Kernels: compute.cpp (BANDS, GATHER, ROWS, GCB) as GCB4 wrote it, and
 mm2d_compute.cpp (1D, 2D, batched; the collectives' 2D programs, which GCL wires): AMM_MATH_EPI(n) runs the op's init
 then the op (BH LLK: reciprocal's, typecast's, unary max / min's, signbit's and the compare-with-zero ops' SFPU init
 reprograms ADDR_MOD_6, which mm_fast.h's row MOP also uses), and mm2d_compute re-inits the matmul (matmul_block_init +
@@ -13697,6 +13697,38 @@ the op rides in the bias add's post-activations (binary_ng runs the same SFPU co
 
 **Beyond tt.** `program_config.fused_activation` with any unary op now runs (fused) where tt-metal's matmul TT_THROWs;
 `activation=` with any op is one program where ttnn.linear runs two.
+
+**Dedicated-kernel ops (NAT13, 2026-12-18).** tt-metal's unary program runs seven ops with their own compute kernels
+(unary_op_utils `get_compute_kernel_path` / `uses_dedicated_compute_kernel`): HARDSWISH, LOGSIGMOID, LGAMMA, LOGIT and
+IDENTITY get empty defines from `get_defines` (an identity), WHERE_TSS and MAC_TSS defines over Dst tiles 1 and 2 that
+their kernels fill with the scalars first. Fused as they came, the epilogue computed x for the first four and
+overwrote the neighbouring output tiles for the last two (NAT12's tree; ttnn.linear accepts all seven as a
+UnaryWithParam activation and runs them by unary_chain). `hw::unary_act_defines` now builds them on the one Dst tile
+(amm_unary.cpp `dedicated_defines`) from tt-metal's generic SFPU ops, each op's init right before its call, as tt-metal's
+own unary chains do (SFPU_OP_CHAIN_0; SFPU_OP_INIT_ACTIVATION empty, SFPU_OP_FUNC_ACTIVATION the chain):
+- MAC_TSS(b, c) = mul_unary(b), add_unary(c) (two fp32 roundings where tt-metal's mac_tile has one);
+- WHERE_TSS(t, f) = unary_ne(0) (1 / 0), mul_unary(t - f), add_unary(f): t - f is rounded to fp32 once, so the true
+  branch is t to within one fp32 rounding of max(|t|, |f|) (exact when f = 0 or t = f);
+- LOGSIGMOID = neg, softplus(beta 1, threshold 20), neg (-softplus(-x); tt-metal's kernel uses its fast exp);
+- LOGIT(eps) = [clamp_tss(min(eps, 1 - eps), max(eps, 1 - eps)) when eps >= 0, as tt-metal], recip, add_unary(-1),
+  log, neg (-log(1 / x - 1)): one value per lane cannot hold both x and 1 - x, so near x = 1 the absolute error is
+  about u / (1 - x) (u = 2^-24) where tt-metal's x / (1 - x) keeps u; below the bf16 output rounding for 1 - x > 2^-15;
+- IDENTITY = nothing; HARDSWISH = tt-metal's hardsigmoid init (Prgm0 = 1 / 6, Prgm1 = 0.5) and one SFPU pass
+  x * _relu_max_body_(x Prgm0 + Prgm1, 1) written as a lambda in the FUNC define (`_llk_math_eltwise_unary_sfpu_params_`).
+LGAMMA's kernel needs five Dst tiles (Stirling, the reflection's sin and floor, where): no one-tile form, so the package
+runs it after the call by one ttnn.unary_chain (py `_UNARY_AFTER`, recorded in last_info io), as ttnn.linear runs every
+activation; a native form needs scratch Dst tiles beside the subblock (open). The probe measures the chains as built
+(test_unary_cycles; job 292986 used a Python mirror of these defines on the older tree,
+test_dedicated_defines_mirror checks the mirror against the C++). Accuracy: test_dedicated_ops compares each against
+torch and against tt-metal's own unary_chain on the same values (identity weight): NAT13_DED.
+
+**Parameter-only ops.** get_defines takes FILL, ROUND, RELU_MAX / MIN, POWER, POWER_ITERATIVE, HEAVISIDE, REMAINDER, FMOD,
+RDIV, RSUB, RPOW, the four *_UNARY_SFPU, the six UNARY_ compares, PRELU_SFPU, MAXIMUM / MINIMUM, CELU, SOFTCAP,
+POLYGAMMA, HARD / SOFTSHRINK, CLAMP_TSS, THRESHOLD only with parameters: the probe measures each at one representative
+parameter set (PARAM_OPS), and another set of the same op takes the dearest measured set. The bitwise and shift ops
+need an integer input (get_defines throws for a float matmul output; tt-metal's unary_chain refuses them there too).
+
+**sin against ttnn.sin.** NAT13_SIN.
 
 **Price (first principles, measured per op).** The op holds the math thread: each final subblock's math share grows by
 `tiles x tile + call` (cost2d / cost1d tails: `hw::act_cyc_arg` < 0 marks a math-thread epilogue, `act_math_part` goes
