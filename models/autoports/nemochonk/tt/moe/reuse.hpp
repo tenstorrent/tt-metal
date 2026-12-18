@@ -6,7 +6,8 @@
 template <uint32_t kt, uint32_t n>
 void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, Timeline<28, role>& tape) {
     constexpr uint32_t span = 10 * batch, ahead = 3;
-    constexpr uint32_t slots = (routed ? 17 : 13) - ahead;
+    constexpr uint32_t slots = NEMO_CACHE_DEPTH - ahead;
+    static_assert(slots > 0 && slots < 256);
     constexpr uint32_t bytes = kt * 1088;
     // Modes 0/1 use dynamic VCs. Higher pairs set the relative W2 VC.
     constexpr uint32_t packet = 4352 * (1 + (NEMO_BANK_MODE & 1));

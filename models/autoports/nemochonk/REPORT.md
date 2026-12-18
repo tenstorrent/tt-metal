@@ -1,4 +1,4 @@
-Current item: Retain single-user residuals, activate compact readout and test shared prompt keys | Started 2026-12-18T09:59:47Z | Next: Stage B16 expert cache and one-million-token timing | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Check larger expert reuse buffers on all ranks, including peak L1 | Started 2026-12-18T10:00:37Z | Next: Measure aligned compressed KV through one million tokens | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1249,3 +1249,7 @@ Trial independent sender links for alternating query owners (0.20 h, target 0.10
 Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per layer from B1 single-row result ×2). Also bound gains from extra B16 expert cache entries on 716800 saved route choices, estimate 0.05 h.
 
 09:59 UTC. 1797587870 at 20b947917f single-user depth 12, mode 31 readers, W2 deferral, retention 1, readout 3. All 44800 routes matched 1797585869. Forward 8.3164/8.6444 ms and feedback 8.3453/8.6628 ms at 4096/32768, saving 153/157 µs vs 138 expected. Enable retention 1 and readout 3 for pipelined single-user GDP. Retention applies to all non-MoE single-user residuals. 1797587931 standard T384 prefix 32384 7.230 µs/token. Input/output isolated 1.096/0.996, attention 5.580. Trial 8-way key sharing. 32K bandwidth floor reduced from 1.024 µs to 0.128 per token if perfectly shared. Estimate 0.15 h, see tt/dsa/README.md.
+
+10:00 UTC. B16 CPU replay of the four 1797582989 route tensors. Feedback C32768, default depth 13/17 (W2/W1) with horizon 64 predicts 131.498/129.385 reads per layer, or 11.9213 ms at peak. Depth 16/22 at horizons 64/96/128 gives 11.8207/11.4763/11.4140 ms. C4096 11.8246→11.3096 ms at 128. W1 gate workers also keep 192 activation tiles per eight users so cap those at depth 18. Estimate 0.16 h and 0.25–0.5 ms target. No changes to read order, accumulation or credit count. Keep the readout-mode assertion independently active by setting mode 3 on overlapping Model instances only.
+
+10:01 UTC. Add optional independent state and history comparisons in the teacher test. 1M CPU probe recomputes GDP alone from the layer 21 FP32 checkpoint and tokens for the first layer. Estimate 0.2 h code and ~1.3 h CPU recovery at low priority. Confirm one 32768-token checkpoint first.

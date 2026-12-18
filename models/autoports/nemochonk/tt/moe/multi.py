@@ -103,12 +103,21 @@ class Group:
         correction = layer.correction and role == GATE
         columns = 192 if correction else 96
 
+        if reuse and role != SHARED:
+            depth = 17 if up else 13
+            if rows == 16 and layer.cache_level:
+                # The gate also owns two 96-tile activation streams. Only
+                # the dedicated W1 columns have room for 22 entries.
+                depth = (22 if role == EXPERT and layer.cache_level == 2 else 18) if up else 16
+
         def kernel(name, config, values):
             return ttnn.KernelDescriptor(
                 kernel_source=str(HERE / ("multi_" + name + ".cpp")),
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n] + (ct if name == "traffic" else []),
-                defines=([("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [])
+                defines=(
+                    [("NEMO_REUSE", str(reuse)), ("NEMO_CACHE_DEPTH", str(depth))] if reuse and role != SHARED else []
+                )
                 + (
                     [("NEMO_TAGGED_EXPERT", "1")]
                     if name == "weight" and reuse and role != SHARED and layer.tagged_reads & (1 if up else 2)
@@ -176,7 +185,6 @@ class Group:
             )
         else:
             if reuse:
-                depth = 17 if up else 13
                 cbs.extend([cb(8, ttnn.uint32, 32, 3), cb(9, ttnn.uint32, 32, 84)])
             columns_size = depth * (24 if up else 32)
             if reuse and role in (GATE, LATENT):

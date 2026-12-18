@@ -58,6 +58,7 @@ def main():
     p.add_argument("--correction", action="store_true", default=MoE.correction)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
+    p.add_argument("--cache-level", nargs="+", type=int, choices=range(3), default=[MoE.cache_level])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[MoE.reader_mode])
     p.add_argument("--bank-mode", type=int, choices=range(10), nargs="+", default=[MoE.bank_mode])
@@ -93,7 +94,19 @@ def main():
                 args = (old, res, b.residuals[1], batch)
                 baseline = {}
                 for depth in a.depth:
-                    for pipeline, reuse, striped, tail, activation, parallel, half, tagged, mode, readers in product(
+                    for (
+                        pipeline,
+                        reuse,
+                        striped,
+                        tail,
+                        activation,
+                        parallel,
+                        half,
+                        tagged,
+                        mode,
+                        readers,
+                        level,
+                    ) in product(
                         a.pipeline,
                         a.reuse,
                         a.striped,
@@ -104,8 +117,11 @@ def main():
                         a.tagged_reads,
                         a.bank_mode,
                         a.reader_mode,
+                        a.cache_level,
                     ):
                         MoE.reader_mode = readers
+                        MoE.cache_level = level
+                        print("cache level", level, flush=True)
                         print("reader mode", readers, flush=True)
                         MoE.bank_mode = mode
                         print("bank mode", mode, flush=True)

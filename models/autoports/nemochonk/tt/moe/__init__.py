@@ -276,6 +276,7 @@ class MoE:
     tail_tiles = True
     striped = True
     reuse = 64
+    cache_level = 0
 
     def bind(self, b, site, old, res, out, profile=False):
         assert b.payload == 8192

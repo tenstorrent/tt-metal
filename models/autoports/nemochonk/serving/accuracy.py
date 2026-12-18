@@ -71,10 +71,14 @@ def decode(model, tokens, table, pos):
     )[0, 0]
 
 
-def run(model, directory, chunk, limit, prefix=None):
+def run(model, directory, chunk, limit, prefix=None, *, carry_dir=None):
     ref = load(directory, "logits")
     data = load(directory, "tokens")
     tokens = data["input_ids"]
+    if carry_dir is not None:
+        from ..tt.gdp.check_carry import Observer
+
+        observer = Observer(carry_dir, tokens)
     positions = ref["positions"]
     first = int(positions[0])
     start = first if prefix is None else prefix
@@ -89,6 +93,8 @@ def run(model, directory, chunk, limit, prefix=None):
         for i in range(0, start, chunk):
             end = min(i + chunk, start)
             admit(model, tokens, table, i, end, False)
+            if carry_dir is not None:
+                observer.at(model, end)
             if end % 4096 == 0:
                 model.generator.runtime.sync()
                 print("prefix", end, time.monotonic() - t0, flush=True)
@@ -99,6 +105,8 @@ def run(model, directory, chunk, limit, prefix=None):
         # Admit the first prompt token through the prefill API. Every
         # subsequent forced token reloads the trace with the teacher ID.
         measured[i - start] = admit(model, tokens, table, 0, 1) if i == 0 else decode(model, tokens, table, i)
+        if carry_dir is not None:
+            observer.at(model, i + 1)
         if (i + 1 - start) % 128 == 0:
             print("read", i + 1, round(time.monotonic() - t0, 3), flush=True)
     model.release_request(0)
@@ -120,6 +128,9 @@ def main():
     p.add_argument("--kv-tokens", type=int, help="Total requested pool, excluding per-user output guards")
     options(p)
     p.add_argument("--cache", type=Path)
+    p.add_argument(
+        "--carry-dir", type=Path, help="Optional GDP diagnostics from reference/carry.py on one teacher prompt"
+    )
     p.add_argument("--capacity", type=int, default=16)
     p.add_argument("--context", type=int, default=33792)
     p.add_argument("--limit", type=int, default=512)
@@ -134,6 +145,8 @@ def main():
         p.error("Pass a reference directory or --load-log")
     if (a.load_log or a.compare or a.prefix_tail or a.prefix_generated) and not a.session:
         p.error("Use --session for trajectory, comparison and snapshot options")
+    if a.carry_dir is not None and (a.session or len(a.directories) != 1):
+        p.error("--carry-dir needs a single teacher prompt without --session")
     if a.limit < 1 or a.chunk < 1:
         p.error("Use positive chunk and score lengths")
     if any(n not in (128, 256, 512, 1024, 2048) for n in a.sizes):
@@ -184,9 +197,9 @@ def main():
                     session(model, group, a.chunk, accepted=a.compare, clip=vllm_tt_plugin.prefix_hit_clip, prime=prime)
                 return
             for directory in a.directories:
-                run(model, directory, a.chunk, a.limit)
+                run(model, directory, a.chunk, a.limit, carry_dir=a.carry_dir)
                 if directory.name == "short":
-                    run(model, directory, a.chunk, a.limit, prefix=128)
+                    run(model, directory, a.chunk, a.limit, prefix=128, carry_dir=a.carry_dir)
         finally:
             model.release_persistent_capture()
     finally:

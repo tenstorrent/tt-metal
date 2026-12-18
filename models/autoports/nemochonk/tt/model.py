@@ -53,6 +53,7 @@ class Model:
                 layer.stage.compact = True
                 if overlap:
                     layer.stage.early_gate = layer.stage.pipelined = layer.stage.batch_overlap = True
+                    layer.stage.readout_mode = 3
             elif kind == "*":
                 layer = Mixer(mesh, ckpt, i, Attention, 3)
                 # CQ0 reuses the indexer normalization buffer at every sparse layer.
