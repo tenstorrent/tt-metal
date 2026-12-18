@@ -150,6 +150,7 @@ class ProjectionPair:
         tiles = 96 * pair.cols + down * k
         grid = core_set(helper_outputs) if helper_outputs else self.layout.cores
         blocked = bool(self.mode & 512) and local_gate and rows > 64 and "entry" in sync.peers
+        block_m = 2 if self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
             # The reader and compute kernel already serve the normalization
@@ -160,11 +161,11 @@ class ProjectionPair:
             wt_type = ttnn.bfloat8_b if pair.bfp8 else BF16
             cbs = [
                 self.layout._cb(1, wt_type, 1088 if pair.bfp8 else 2048, 2 * chunk * pair.cols),
-                cb(grid, [2], 2 * 4 * chunk, BF16),
+                cb(grid, [2], 2 * block_m * chunk, BF16),
                 cb(grid, [3], 2 * k, BF16),
                 cb(grid, [16], 10 if self.mode & 1024 else 8, BF16),
-                cb(grid, [18], 4 * pair.cols),
-                cb(grid, [19], 48 if pair.protect_v else down * k, BF16),
+                cb(grid, [18], block_m * pair.cols),
+                cb(grid, [19], (120 if block_m == 2 else 48) if pair.protect_v else down * k, BF16),
             ]
             if self.mode & 1024:
                 # Keep five-tile and three-tile stripes in separate rings.
@@ -263,7 +264,7 @@ class ProjectionPair:
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
-                + ([("NEMO_GDP_K_BLOCK", "1")] if blocked else [])
+                + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
                 + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name in ("compute", "block_read") else [])

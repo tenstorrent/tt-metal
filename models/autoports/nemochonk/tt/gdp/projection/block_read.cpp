@@ -7,7 +7,7 @@ template <bool protect>
 void stream() {
     constexpr uint32_t dk = get_compile_time_arg_val(1), up = get_compile_time_arg_val(2);
     constexpr uint32_t down = get_compile_time_arg_val(3), chunk = get_compile_time_arg_val(6);
-    constexpr uint32_t depth = protect ? 4 : 2 * up;
+    constexpr uint32_t depth = protect && NEMO_GDP_K_BLOCK == 4 ? 4 : 2 * up;
     constexpr uint32_t cb = protect ? 19 : 1;
     static_assert(chunk == 12 && up == 5);
 #ifdef NEMO_BFP_UP
@@ -23,7 +23,7 @@ void stream() {
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     noc_async_read_one_packet_set_state<true>(src, packet, get_arg_val<uint32_t>(4));
     uint32_t next = 1, previous = 0;
-    for (uint32_t start = 0; start < rows; start += 128) {
+    for (uint32_t start = 0; start < rows; start += 32 * NEMO_GDP_K_BLOCK) {
         for (uint32_t k = 0; k < 96; k += chunk) {
             for (uint32_t c = 0; c < up; ++c) {
                 cb_reserve_back(cb, previous ? 2 * chunk : chunk);

@@ -14,7 +14,8 @@
 void kernel_main() {
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t chunk = get_compile_time_arg_val(6);
-    constexpr uint32_t m = 4;
+    constexpr uint32_t m = NEMO_GDP_K_BLOCK;
+    static_assert(m == 2 || m == 4);
     const uint32_t rows = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(2, 1, 18);
 #ifdef NEMO_PROTECT_V

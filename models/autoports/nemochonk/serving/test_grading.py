@@ -32,6 +32,17 @@ class TestGrading(unittest.TestCase):
         self.assertNotIn("grade", longer)
         self.assertIn("ttft_share", longer)
 
+    def test_floors_follow_configured_pool_and_context(self):
+        point = dict(users=1, length=8192, outputs=128, mean_step_ms=10, mean_ttft_s=5)
+        small = report(dict(point, context=16384, kv_tokens=524288), self.limits)["floor"]
+        sharded = report(dict(point, context=65536, kv_tokens=524288), self.limits)["floor"]
+        compact = report(dict(point, context=65536, kv_tokens=819200), self.limits)["floor"]
+        self.assertGreater(small["fpu_s"], sharded["fpu_s"])
+        self.assertEqual(sharded["fpu_s"], compact["fpu_s"])
+        self.assertGreater(sharded["decode_ms"], compact["decode_ms"])
+        for length in (4096, 8192, 32768):
+            self.assertEqual(roofline(length)["ttft_lower_s"], roofline(length)["ttft_max_union_s"])
+
     def test_prompt_routes(self):
         ids = torch.arange(10).view(1, 1, 10).expand(128, 28, 10).clone()
         self.assertEqual(unique_experts(ids, 128), 280)

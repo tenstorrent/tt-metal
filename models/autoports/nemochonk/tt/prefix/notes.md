@@ -157,3 +157,26 @@ offers a 51,200-token mean live history before preemptions. A 4-user
 server at 524,288 BF16 slots offers 131,072 tokens per user. Check the
 actual distribution, since shared pool pressure can evict needed KV
 blocks even when recurrent states fit.
+
+## Device replay of generated pages
+
+Job 1797568899-7636433f2b used --prefix-generated and --prefix-tail with
+four lanes, 524,288 BF16 KV tokens and 2,048-token prompt chunks. The
+first three exact recorded requests of psf__requests-1142 were replayed
+with 128 greedy output tokens each. A separate continuation appended
+the last replay's actual sampled tokens. Each cold control followed an
+explicit vLLM prefix reset.
+
+| Case | Prompt | Restored | Tokens matching cold | Reuse elapsed s | Cold elapsed s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Turn 1 | 1,167 | 0 | 128/128 | 1.874 | 1.843 |
+| Turn 2 | 4,103 | 1,152 | 128/128 | 2.923 | 3.444 |
+| Turn 3 | 14,261 | 4,096 | 128/128 | 7.026 | 9.117 |
+| Generated continuation | 14,389 | 14,368 | 8/8 | 0.187 | 8.046 |
+
+All 19,616 restored prompt tokens were consistent between scheduler
+usage and model counters. The trace issued 776 decode steps, including
+768 resident steps, with no host sampling. The cache saved 20 generated
+pages with no dropped or skipped snapshots. These sequential checks
+reached one active user. They establish greedy token agreement on the
+listed cases, leaving distribution and concurrent checks separate.

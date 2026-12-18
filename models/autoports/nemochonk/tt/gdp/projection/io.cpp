@@ -35,7 +35,7 @@ void kernel_main() {
 #endif
     for (uint32_t pass = first; pass < stop; ++pass) {
 #ifdef NEMO_GDP_K_BLOCK
-        const uint32_t m = pass ? 2 : 4;
+        const uint32_t m = pass ? 2 : NEMO_GDP_K_BLOCK;
 #else
         constexpr uint32_t m = nominal;
 #endif
@@ -101,9 +101,10 @@ void kernel_main() {
 #ifdef NEMO_GDP_K_BLOCK
             {
                 for (uint32_t block = 0; block < 8; ++block) {
-                    cb_reserve_back(2, 48);
-                    for (uint32_t r = 0; r < 16; ++r) {
-                        uint32_t i = (index + r) % 16;
+                    constexpr uint32_t slices = 4 * NEMO_GDP_K_BLOCK;
+                    cb_reserve_back(2, 3 * slices);
+                    for (uint32_t r = 0; r < slices; ++r) {
+                        uint32_t i = (index + r) % slices;
                         uint32_t page = start / 32 + i / 4;
                         if (page * 32 >= rows) {
                             continue;
@@ -114,7 +115,7 @@ void kernel_main() {
                         noc_async_read(addr, get_write_ptr(2) + i * 6144, 6144);
                     }
                     noc_async_read_barrier();
-                    cb_push_back(2, 48);
+                    cb_push_back(2, 3 * slices);
                 }
             }
 #else
@@ -204,7 +205,7 @@ void kernel_main() {
             // The same workers and semaphore span both projections.
             publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
 #ifdef NEMO_GDP_K_BLOCK
-            if (!pass && start + 64 < rows) {
+            if (!pass && m == 4 && start + 64 < rows) {
                 publish_panel(sync, 2 + start / 64);
             }
 #endif

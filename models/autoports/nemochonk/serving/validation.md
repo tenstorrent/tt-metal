@@ -514,3 +514,29 @@ the active container, existing tags, available RAM, CPU load and disk.
 No scoring launch, daemon settings or pre-existing image changes.
 Estimated 0.10 agent hours, actual 0.04 through planning and startup.
 Background solve time remains open.
+
+## Route-based first-token floors
+
+Job 1797569121-0a830ad7c9 used three uncached repetitions of 128 input
+and 128 output tokens. One user reached 108.138 tokens/s, 9.2474 ms per
+step and 103.361 ms mean TTFT. The 5.62495 ms DRAM floor gives 60.83%
+utilization. The COMPLETE tier compares 57.49% of the 188.095 tokens/s
+ceiling and 1.2161 times the 84.993 ms TTFT ceiling with the 50% minimum
+and 2× maximum. B4 measured 63.59 tokens/s per user, 234.56 aggregate.
+B16 measured 25.28 per user and 323.82 aggregate. All three points had
+zero host sampling, preemption or prompt recomputation.
+
+Use the job runner for `serving.routes` with the same token source and
+repeats as `serving.sweep`. This separate, untimed pass reads IDs from
+each routed layer immediately after its bound program, checks all four
+replicas and compares the entire terminal logits row to traced prefill.
+It saves `routes_128.pt` and `routes_2048.pt` by default. Select additional
+whole-page lengths with `--lengths`. The floor at 4,096, 8,192 and 32,768
+tokens is FPU-bound even if every possible expert participates. No 1M
+replay is necessary to determine those shorter-prompt floors.
+
+Supply the route tensors to the CPU grading helper using `--routes`.
+For sweeps before the context and pool fields, the helper assumes BF16
+KV and uses the prompt length to infer index sharing. Match the actual
+configured table width and cache layout for final measurements.
+Estimated 0.08 agent hours, actual 0.05 through CPU checks.

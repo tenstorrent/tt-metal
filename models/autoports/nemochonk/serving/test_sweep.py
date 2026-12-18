@@ -16,6 +16,13 @@ from .replies import ReplyLog
 
 
 class TestSweep(unittest.TestCase):
+    def test_rotations(self):
+        ids = list(range(19))
+        self.assertEqual(sweep.make_prompt(ids, 4, 0), [0, 1, 2, 3])
+        self.assertEqual(sweep.make_prompt(ids, 8, 1), [13, 14, 15, 16, 17, 18, 0, 1])
+        self.assertEqual(sweep.make_prompt(ids, 3, 2, 1), [6, 7, 8])
+        self.assertEqual(sweep.make_prompt(ids, 2048, 3), [(1 + i) % 19 for i in range(2048)])
+
     def test_events(self):
         # Initial empty text is still a real generated token. The final
         # usage-only event must not count as a third token.

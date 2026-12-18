@@ -161,14 +161,19 @@ def summarize(requests):
     )
 
 
+def make_prompt(ids, length, repeat, user=0):
+    """The warmup uses repeat zero. Timed prompts start at repeat one."""
+    offset = (repeat * 13 + user * 37) % len(ids)
+    shifted = ids[offset:] + ids[:offset]
+    return (shifted * ((length + len(ids) - 1) // len(ids)))[:length]
+
+
 def run(base, args, stats, ids):
     def batch(n, length, repeat, output):
         barrier = Barrier(n, timeout=90)
 
         def worker(i):
-            offset = (repeat * 13 + i * 37) % len(ids)
-            shifted = ids[offset:] + ids[:offset]
-            prompt = (shifted * ((length + len(ids) - 1) // len(ids)))[:length]
+            prompt = make_prompt(ids, length, repeat, i)
             return stream(base, prompt, output, 1700 + 31 * repeat + i, barrier, args.timeout)
 
         with ThreadPoolExecutor(n) as pool:
@@ -192,6 +197,9 @@ def run(base, args, stats, ids):
             mean["user_tokens_per_s"] = 1000 / mean["mean_step_ms"]
             info = dict(
                 users=users,
+                context=args.context,
+                kv_tokens=args.kv_tokens,
+                capacity=args.users,
                 length=length,
                 outputs=args.generate,
                 repeats=args.repeats,
