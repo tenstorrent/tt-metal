@@ -113,12 +113,17 @@ def main():
         ysum = dy[0, :B] + dy[1, :B]
         for c in range(2):
             px = pcc(dx[c, :B], xa)
-            ph = pcc(ho[c, :B] - h[:B], hn_ref - h[:B])
+            # hout is bf16: with |h| up to ~8 its rounding step (~0.03) is as large as the MoE delta, so the delta is
+            # compared with the bf16-rounded reference; pb = what a perfect bf16 hout would score vs the fp32 delta
+            hb = hn_ref.bfloat16().float()
+            ph = pcc(ho[c, :B] - h[:B], hb - h[:B])
+            pb = pcc(hb - h[:B], hn_ref - h[:B])
+            p32 = pcc(ho[c, :B] - h[:B], hn_ref - h[:B])
             print(
-                f"chip{c}: mixed x pcc {px:.6f} | hyper delta pcc {ph:.6f} maxabs "
+                f"chip{c}: mixed x pcc {px:.6f} | hyper delta pcc vs bf16(ref) {ph:.6f} (vs fp32 ref {p32:.6f}, bf16 bound {pb:.6f}) maxabs "
                 f"{(ho[c, :B] - hn_ref).abs().max():.4f}"
             )
-            ok &= px > 0.9999 and ph > 0.999
+            ok &= px > 0.9999 and p32 > pb - 0.002 and pcc(ho[c, :B], hn_ref) > 0.99999
         py_same = pcc(ysum, y_same)
         py_ref = pcc(ysum, y_ref)
         print(
