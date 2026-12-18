@@ -55,6 +55,9 @@ class PrefillHC:
         self.ones = self._up(torch.ones(32, 32), BF16)
         self._progs = {}
         self._hcw = {}
+        # precision of the gate g and of the normalized streams xn (bf16 as in the fused decode HC, or fp32)
+        self.g_dt = FP32 if os.environ.get("QWEN4_PF_HC_G32", "0") == "1" else BF16
+        self.xn_dt = FP32 if os.environ.get("QWEN4_PF_HC_XN32", "0") == "1" else BF16
         self.cc_mm = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
             math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_PF_FIDELITY", "HiFi3")),
@@ -90,7 +93,7 @@ class PrefillHC:
 
     # -- programs --------------------------------------------------------------------------------------------------
     def _prog(self, mode, combine, Tp):
-        key = (mode, combine, Tp)
+        key = (mode, combine, Tp, self.g_dt, self.xn_dt)
         if key in self._progs:
             return self._progs[key]
         rt = Tp // 32
@@ -110,13 +113,15 @@ class PrefillHC:
 
         names = ["h", "y", "inj", "nw", "one", "hp", "ho", "sq", "r", "xn"]
         if mode == 1:
-            spec = dict(h=(BF16, 8), y=(BF16, 8), xn=(BF16, 2))
+            spec = dict(h=(self.g_dt, 8), y=(self.xn_dt, 8), xn=(BF16, 2))
         else:
             spec = dict(h=(FP32, 16), ho=(FP32, 16))
             if combine:
                 spec.update(y=(FP32, 16), inj=(FP32, 2))
             if mode == 0:
-                spec.update(nw=(BF16, 16), one=(BF16, 1), hp=(FP32, 64), sq=(BF16, 64), r=(FP32, 1), xn=(BF16, 16))
+                spec.update(
+                    nw=(BF16, 16), one=(BF16, 1), hp=(FP32, 64), sq=(BF16, 64), r=(FP32, 1), xn=(self.xn_dt, 16)
+                )
         for n in names:
             if n in spec:
                 cb(n, *spec[n])
@@ -125,10 +130,9 @@ class PrefillHC:
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        if mode != 1:
-            for n in ("h", "y", "inj", "hp", "r"):
-                if n in ids:
-                    modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        for n in ("h", "y", "inj", "hp", "r"):
+            if n in ids and spec[n][0] == FP32:
+                modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
         rta = [(cores[i], [a, b]) for i, (a, b) in enumerate(ranges)]
         ukd = UnifiedKernelDescriptor(
@@ -175,7 +179,7 @@ class PrefillHC:
     def norm(self, h, nwf, y=None, inj4=None):
         """h (+= y * inj4, in place) ; returns xn bf16 [.., Tp, 8192]."""
         Tp = h.shape[-2]
-        xn = ttnn.empty(list(h.shape), dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
+        xn = ttnn.empty(list(h.shape), dtype=self.xn_dt, layout=TILE, device=self.mesh, memory_config=DRAM)
         comb = y is not None
         nc = [
             h.buffer_address(),
@@ -204,19 +208,26 @@ class PrefillHC:
         nwf, wdp = self.weights(hc)
         xn = self.norm(h, nwf, y, inj)
         d = ttnn.matmul(xn, wdp, dtype=FP32, memory_config=DRAM, compute_kernel_config=self.cc_mm)  # [..,384]
-        gin = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], list(d.shape[:-1]) + [c.hc_lowrank]), 1.0 / c.hc))
-        g = ttnn.matmul(
-            ttnn.typecast(gin, BF16),
-            hc.Wu,
-            dtype=BF16,
-            memory_config=DRAM,
-            compute_kernel_config=self.cc_mm,
-            activation="sigmoid",
-        )
+        gin = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], list(d.shape)[:-1] + [c.hc_lowrank]), 1.0 / c.hc))
+        if self.g_dt == FP32:
+            g = ttnn.sigmoid(
+                ttnn.matmul(
+                    ttnn.typecast(gin, BF16), hc.Wu, dtype=FP32, memory_config=DRAM, compute_kernel_config=self.cc_mm
+                )
+            )
+        else:
+            g = ttnn.matmul(
+                ttnn.typecast(gin, BF16),
+                hc.Wu,
+                dtype=BF16,
+                memory_config=DRAM,
+                compute_kernel_config=self.cc_mm,
+                activation="sigmoid",
+            )
         mixed = self.prod(g, xn)
         inj4 = None
         if with_inject:
-            di = ttnn.slice(d, [0, 0, 0, 256], list(d.shape[:-1]) + [384])
+            di = ttnn.slice(d, [0, 0, 0, 256], list(d.shape)[:-1] + [384])
             inj4 = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(di, 1.0 / c.hc)), 2.0)
         for t in (xn, d, gin, g):
             ttnn.deallocate(t)

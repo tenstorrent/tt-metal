@@ -35,7 +35,9 @@ from qwen4_ref import Qwen4Ref, ngram_ids, rope_cos_sin  # noqa: E402
 from weights import TP, Qwen4Weights  # noqa: E402
 
 sys.path.insert(0, os.path.join(HERE, "..", "..", "..", ".."))  # tt-metal root (models.demos helpers)
+from prefill_conv import PrefillConv  # noqa: E402
 from prefill_hc import PrefillHC  # noqa: E402
+from prefill_moe import PrefillMoE, route_layout  # noqa: E402
 
 BF16, FP32, BFP8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
@@ -166,6 +168,15 @@ class Qwen4Prefill:
         self.gdn_exact_state = os.environ.get("QWEN4_PF_GDN_EXACT", "1") == "1"
         # HC as custom programs (tt/prefill_hc.py) with QWEN4_PF_HC=1 (default after validation)
         self.hcp = PrefillHC(mesh, self.cfg, self.cfg.eps) if os.environ.get("QWEN4_PF_HC", "0") == "1" else None
+        # routed experts as one program per layer (tt/prefill_moe.py) with QWEN4_PF_MOEK=1
+        self.moek = PrefillMoE(mesh) if os.environ.get("QWEN4_PF_MOEK", "0") == "1" else None
+        # GDN conv + silu as one program (tt/prefill_conv.py) with QWEN4_PF_CONVK=1
+        c = self.cfg
+        self.convk = (
+            PrefillConv(mesh, c.lk_heads // TP * c.lk_dim // 32, c.lv_heads // TP * c.lv_dim // 32)
+            if os.environ.get("QWEN4_PF_CONVK", "0") == "1"
+            else None
+        )
         self._prep_weights()
 
     # -- small helpers ---------------------------------------------------------------------------------------
@@ -330,7 +341,6 @@ class Qwen4Prefill:
         kd = nk * c.lk_dim
         vd = nv * c.lv_dim
         y = self.mm(xa, a["Wqkvzab"], dtype=FP32)  # [1,1,Tp,6176]
-        qkv = self.cols(y, 0, 2 * kd + vd)
         z = self.cols(y, 2 * kd + vd, 2 * kd + 2 * vd)
         ab = ttnn.to_layout(self.cols(y, 2 * kd + 2 * vd, 2 * kd + 2 * vd + 2 * nv), RM)  # [1,1,Tp,32] b|a
         b = ttnn.to_layout(self.cols(ab, 0, nv), TILE)
@@ -340,14 +350,31 @@ class Qwen4Prefill:
             ttnn.multiply(ttnn.softplus(ttnn.add(aa, a["dtb_r"]), beta=1.0, threshold=20.0), a["negA_r"]), rowmask
         )
         prev = self.read_slot_rows(self.S.gdn_conv[li], slot, fresh)
-        conv, new_rows = self.tconv(qkv, prev, a["taps"], 1, T, c.lconv - 1)
-        self.write_slot_rows(self.S.gdn_conv[li], new_rows, slot)
-        conv = ttnn.silu(conv)
-        if self.dbg is not None:
-            self.dbg.update(gdn_y=y, gdn_conv=conv, gdn_g=g, gdn_beta=beta)
-        q = ttnn.reshape(ttnn.typecast(self.cols(conv, 0, kd), BF16), [1, Tp, kd])
-        k = ttnn.reshape(ttnn.typecast(self.cols(conv, kd, 2 * kd), BF16), [1, Tp, kd])
-        v = ttnn.reshape(ttnn.typecast(self.cols(conv, 2 * kd, 2 * kd + vd), BF16), [1, Tp, vd])
+        if self.convk is not None:
+            C = 2 * kd + vd
+            pt = self.convk.zero_prev if fresh else self.convk.prev_tile(prev)
+            q, k, v = self.convk.run(y, pt, self.convk.taps_full(li, a["conv_taps"]))
+            # new conv state = last 3 rows of [prev; x[:T]]
+            take = min(T, c.lconv - 1)
+            a0 = (T - take) // 32 * 32
+            blk = ttnn.to_layout(ttnn.slice(y, [0, 0, a0, 0], [1, 1, ceil_to(T, 32), C]), RM)
+            blk = self.rows_rm(blk, T - take - a0, T - a0)
+            new_rows = blk if take == c.lconv - 1 else ttnn.concat([self.rows_rm(prev, take, c.lconv - 1), blk], dim=2)
+            self.write_slot_rows(self.S.gdn_conv[li], new_rows, slot)
+            if self.dbg is not None:
+                self.dbg.update(gdn_y=y, gdn_g=g, gdn_beta=beta)
+            q = ttnn.reshape(q, [1, Tp, kd])
+            k = ttnn.reshape(k, [1, Tp, kd])
+            v = ttnn.reshape(v, [1, Tp, vd])
+        else:
+            conv, new_rows = self.tconv(self.cols(y, 0, 2 * kd + vd), prev, a["taps"], 1, T, c.lconv - 1)
+            self.write_slot_rows(self.S.gdn_conv[li], new_rows, slot)
+            conv = ttnn.silu(conv)
+            if self.dbg is not None:
+                self.dbg.update(gdn_y=y, gdn_conv=conv, gdn_g=g, gdn_beta=beta)
+            q = ttnn.reshape(ttnn.typecast(self.cols(conv, 0, kd), BF16), [1, Tp, kd])
+            k = ttnn.reshape(ttnn.typecast(self.cols(conv, kd, 2 * kd), BF16), [1, Tp, kd])
+            v = ttnn.reshape(ttnn.typecast(self.cols(conv, 2 * kd, 2 * kd + vd), BF16), [1, Tp, vd])
         g = ttnn.reshape(g, [1, Tp, nv])
         beta = ttnn.reshape(beta, [1, Tp, nv])
         rec = self.S.gdn_rec[li]
@@ -653,6 +680,8 @@ class Qwen4Prefill:
         # host grouping: one readback of the top-8 ids and weights
         ids = self.chip0(idx).reshape(-1, K)[:T].long().numpy()
         wts = self.chip0(vals).reshape(-1, K)[:T].float().numpy()
+        if self.moek is not None:
+            return self._moe_kernel(m, xm, ids, wts, T, Tp, sh)
         flat = ids.reshape(-1)
         order = np.argsort(flat, kind="stable")
         counts = np.bincount(flat, minlength=E)
@@ -748,6 +777,33 @@ class Qwen4Prefill:
             routed = term if routed is None else ttnn.add(routed, term)
         self.T("moe_post")
         return ttnn.add(routed, sh)
+
+    def _moe_kernel(self, m, xm, ids, wts, T, Tp, sh):
+        """Routed experts in one program (expert-grouped rows), weighted sum via post_combine_reduce."""
+        c = self.cfg
+        K = c.topk
+        gidx, pos_of, items, R = route_layout(ids, c.n_experts)
+        self.T("moe_experts")
+        x_rm = ttnn.reshape(ttnn.to_layout(xm, RM), [Tp, c.hidden])
+        gi = self.up(torch.as_tensor(gidx, dtype=torch.int32).reshape(1, R), ttnn.uint32, RM)
+        xs = ttnn.reshape(ttnn.embedding(gi, x_rm, layout=TILE, dtype=BF16), [1, 1, R, c.hidden])
+        self.T("moe_e_kernel")
+        dn = self.moek.run(xs, m["Wegu"], m["Wed"], items, R)
+        self.T("moe_e_weight_gather")
+        dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
+        inv_tk = np.zeros((Tp, K), dtype=np.int64)
+        inv_tk[:T] = pos_of.reshape(T, K)
+        inv_tk[T:] = inv_tk[0]  # pad rows: valid rows with weight 0
+        ri = self.up(torch.as_tensor(inv_tk, dtype=torch.int32).reshape(1, 1, Tp, K), ttnn.uint32, RM)
+        wk = np.zeros((Tp, K), dtype=np.float32)
+        wk[:T] = wts
+        wkd = self.up(torch.as_tensor(wk).reshape(1, 1, Tp, K), BF16, RM)
+        self.T("moe_e_sum")
+        routed = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            dn_rm, wkd, expert_dim=3, output_memory_config=DRAM, combine_row_index=ri
+        )
+        self.T("moe_post")
+        return ttnn.add(ttnn.typecast(routed, FP32), sh)
 
     # -- whole model -------------------------------------------------------------------------------------------------
     def prefill(self, tokens, slot, p0, all_logits=False):
