@@ -44,7 +44,7 @@
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming_types.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <llrt/tt_cluster.hpp>
 
 #include "tt_metal/fabric/channel_trimming_export.hpp"
@@ -1381,6 +1381,13 @@ TEST(ChannelTrimmingFastPath, UsesSharedSpeedyEligibilityPredicate) {
     EXPECT_TRUE(vc0_speedy_path_enabled(4, true, info));
     info.terminal_or_source_only = false;
     EXPECT_FALSE(vc0_speedy_path_enabled(4, true, info));
+}
+
+TEST(ChannelTrimmingFastPath, Vc0TrimKeepsDeadlockAvoidanceWhereVc1Forwards) {
+    EXPECT_TRUE(deadlock_avoidance_after_trim(true, false, false));
+    EXPECT_FALSE(deadlock_avoidance_after_trim(true, true, false));  // VC0 trimmed, nothing else forwards
+    EXPECT_TRUE(deadlock_avoidance_after_trim(true, true, true));    // VC1 still forwards over the ring
+    EXPECT_FALSE(deadlock_avoidance_after_trim(false, false, true));
 }
 
 namespace {

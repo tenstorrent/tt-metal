@@ -12,6 +12,8 @@ import math
 
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 
 from models.demos.gemma4.tt import kv_pair_shard as kps
 from models.demos.gemma4.tt import mesh_orientation as mo
@@ -264,19 +266,54 @@ def test_layers_that_qualify():
 
 def test_knob_is_registered_and_off_by_default(monkeypatch):
     """GEMMA4_SDPA_PAIR_SPLIT sits in the decode-flag registry; unset it is off under every build profile except the
-    pair-qualified dense (1,8) line (GALAXY_LINE_PAIR_ON), and the env wins both ways."""
+    pair-qualified dense (1,8) line (GALAXY_LINE_PAIR_ON), and the env wins both ways. GEMMA4_SDPA_K_FROM_V is
+    registered and comes on with the pair split's profile only, and its tiles + q scale give q . K for a K=V-tied
+    layer under HF's proportional RoPE and norms (the Gemma 4 global layers' defaults: D 512, factor 0.25)."""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+    from transformers.models.gemma4.modeling_gemma4 import (
+        Gemma4RMSNorm,
+        Gemma4TextRotaryEmbedding,
+        apply_rotary_pos_emb,
+    )
+
     assert ps.PAIR_SPLIT_ENV == mo.SDPA_PAIR_SPLIT_ENV == "GEMMA4_SDPA_PAIR_SPLIT"
     assert mo.DECODE_FUSION_OFF[ps.PAIR_SPLIT_ENV] == "0"
+    assert mo.DECODE_FUSION_OFF[mo.SDPA_K_FROM_V_ENV] == "0"
+    assert ps.k_from_v_tiles(512, 0.25) == (0, 1, 8, 9)
+    assert ps.k_from_v_tiles(256, 0.5) == (0, 1, 4, 5)
+    assert ps.k_from_v_tiles(512, 1.0) is None and ps.k_from_v_tiles(512, 0.3) is None  # all rotate / not whole tiles
+    hf = Gemma4TextConfig(hidden_size=64, intermediate_size=64, num_hidden_layers=6, vocab_size=128)
+    rope_params = hf.rope_parameters["full_attention"]
+    # transformers >= 5.15 keeps the global layers' head_dim in per_layer_config, not in global_head_dim.
+    # TODO: drop the < 5.15 branch when tt_metal/python_env/requirements-dev.txt pins transformers >= 5.15 (now 5.12.1).
+    if Version(transformers.__version__) >= Version("5.15.0"):
+        D = hf.per_layer_config[hf.layer_types.index("full_attention")].head_dim
+    else:
+        D = hf.global_head_dim
+    assert rope_params["rope_type"] == "proportional"
+    tiles = ps.k_from_v_tiles(D, rope_params["partial_rotary_factor"])
+    assert tiles == (0, 1, 8, 9)
+    g = torch.Generator().manual_seed(7)
+    x, q, w_k = torch.randn(1, 1, 4, D, generator=g), torch.randn(4, D, generator=g), 0.5 + torch.rand(D, generator=g)
+    k_norm, v_norm = Gemma4RMSNorm(D, eps=hf.rms_norm_eps), Gemma4RMSNorm(D, eps=hf.rms_norm_eps, with_scale=False)
+    k_norm.weight.data = w_k
+    cos, sin = Gemma4TextRotaryEmbedding(hf)(x[0], torch.tensor([[0, 1, 4095, 70001]]), layer_type="full_attention")
+    k = apply_rotary_pos_emb(k_norm(x), cos, sin)[0, 0]  # HF's K for a K=V-tied global layer
+    from_v = v_norm(x)[0, 0].clone()
+    for t in tiles:
+        from_v[:, t * 32 : (t + 1) * 32] = k[:, t * 32 : (t + 1) * 32]
+    torch.testing.assert_close((q * ps.k_from_v_q_scale(w_k, tiles)) @ from_v.T, q @ k.T, rtol=1e-5, atol=1e-5)
     monkeypatch.delenv(ps.PAIR_SPLIT_ENV, raising=False)
+    monkeypatch.delenv(mo.SDPA_K_FROM_V_ENV, raising=False)
     monkeypatch.setattr(mo, "cluster_type_name", lambda: mo.BLACKHOLE_GALAXY_CLUSTER)  # the line's hardware
     try:
         for shape, moe in (((1, 8), False), ((1, 4), False), ((1, 4), True), ((8, 4), True)):
             mo.set_decode_fusion_profile(shape, blackhole=True, moe=moe)
-            assert not ps.pair_split_enabled()
+            assert not ps.pair_split_enabled() and not ps.k_from_v_enabled()
         mo.set_decode_fusion_profile((1, 8), blackhole=True, moe=False, kv_pairs=True)
-        assert ps.pair_split_enabled()
+        assert ps.pair_split_enabled() and ps.k_from_v_enabled()
         mo.set_decode_fusion_profile((1, 8), blackhole=True, moe=False, kv_pairs=True, galaxy=False)  # a P150x8 line
-        assert not ps.pair_split_enabled()
+        assert not ps.pair_split_enabled() and not ps.k_from_v_enabled()
         for shape, moe in (((1, 4), False), ((1, 8), True)):  # the line profile needs a dense build on (1,8)
             mo.set_decode_fusion_profile(shape, blackhole=True, moe=moe, kv_pairs=True)
             assert not ps.pair_split_enabled()

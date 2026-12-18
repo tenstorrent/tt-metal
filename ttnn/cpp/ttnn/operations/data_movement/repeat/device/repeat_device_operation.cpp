@@ -93,7 +93,7 @@ RepeatDeviceOperation::spec_return_value_t RepeatDeviceOperation::compute_output
             }
             if (!derived.has_value()) {
                 derived = operations::data_movement::repeat::generate_repeat_shard_spec(
-                    input_tensor_a, output_shape, mem_config.memory_layout());
+                    input_tensor_a, output_shape, mem_config.memory_layout(), mem_config.buffer_type());
             }
             if (derived.has_value()) {
                 mem_config = MemoryConfig(mem_config.memory_layout(), mem_config.buffer_type(), derived);

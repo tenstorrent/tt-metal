@@ -4,6 +4,7 @@
 ///
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "api/dataflow/circular_buffer.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "cpp/ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/cpp/ttnn/operations/point_to_point/device/kernels/common.hpp"
@@ -63,7 +64,6 @@ void kernel_main() {
     const uint8_t fabric_mux_channel_id = get_arg_val<uint32_t>(arg_idx++);
 
     uint32_t termination_sync_id = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t termination_sync_address = get_semaphore(termination_sync_id);
     uint32_t local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_teardown_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
@@ -102,10 +102,16 @@ void kernel_main() {
 
     tt::tt_fabric::fabric_client_connect(*mux_connection_handle);
 
+    CircularBuffer cb_l(cb_id_l);
+    CircularBuffer cb_s(cb_id_s);
+    CircularBuffer cb_m(cb_id_m);
+    CircularBuffer packet_header_cb(packet_header_cb_id);
+    CircularBuffer packet_cb(packet_cb_id);
+
     // set up packet header buffer
-    cb_reserve_back(packet_header_cb_id, 1);
-    uint32_t packet_header_addr = get_write_ptr(packet_header_cb_id);
-    cb_push_back(packet_header_cb_id, 1);
+    packet_header_cb.reserve_back(1);
+    uint32_t packet_header_addr = packet_header_cb.get_write_ptr();
+    packet_header_cb.push_back(1);
 
     auto* packet_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_addr);
     fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)packet_header_ptr, dst_num_hops);
@@ -113,35 +119,37 @@ void kernel_main() {
     const uint32_t new_payload_size_bytes =
         payload_size_bytes + 2 * aligned_page_size_bytes;  // add the extra size for s and m
 
-    cb_reserve_back(packet_cb_id, 1);
-    const uint32_t packet_base_addr = get_write_ptr(packet_cb_id);
+    packet_cb.reserve_back(1);
+    const uint32_t packet_base_addr = packet_cb.get_write_ptr();
 
     uint32_t packet_idx = 0;
     //  wait for receiver to signal it is ready
     auto local_semaphore_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive_semaphore_addr);
     noc_semaphore_wait_min(local_semaphore_ptr, 1);
     noc_semaphore_set(local_semaphore_ptr, 0);
-    cb_wait_front(cb_id_l, input_num_tiles);
-    uint32_t src_page_base_addr = get_read_ptr(cb_id_l);
+    cb_l.wait_front(input_num_tiles);
+    uint32_t src_page_base_addr = cb_l.get_read_ptr();
     tt_memmove<true, false, false, 0>(noc, packet_base_addr, src_page_base_addr, payload_size_bytes);
-    cb_pop_front(cb_id_l, input_num_tiles);
+    cb_l.pop_front(input_num_tiles);
 
-    cb_wait_front(cb_id_s, 1);
-    const uint32_t src_page_base_addr_s = get_read_ptr(cb_id_s);
+    cb_s.wait_front(1);
+    const uint32_t src_page_base_addr_s = cb_s.get_read_ptr();
     tt_memmove<true, false, false, 0>(
         noc, packet_base_addr + payload_size_bytes, src_page_base_addr_s, aligned_page_size_bytes);
-    cb_pop_front(cb_id_s, 1);
+    cb_s.pop_front(1);
 
-    cb_wait_front(cb_id_m, 1);
-    const uint32_t src_page_base_addr_m = get_read_ptr(cb_id_m);
+    cb_m.wait_front(1);
+    const uint32_t src_page_base_addr_m = cb_m.get_read_ptr();
     tt_memmove<true, false, false, 0>(
         noc,
         packet_base_addr + payload_size_bytes + aligned_page_size_bytes,
         src_page_base_addr_m,
         aligned_page_size_bytes);
-    cb_pop_front(cb_id_m, 1);
-    cb_push_back(packet_cb_id, 1);
+    cb_m.pop_front(1);
+    packet_cb.push_back(1);
 
+    // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC addresses for the fabric packet
+    // header (the intermediate tensor's shard on the receiving device, and a GlobalSemaphore address).
     const uint64_t dst_noc_addr = get_noc_addr(core_noc_x, core_noc_y, receiver_base_address);
     const uint64_t receive_sem_noc_addr = get_noc_addr(core_noc_x, core_noc_y, receive_semaphore_addr);
 
@@ -161,9 +169,8 @@ void kernel_main() {
         tt::tt_fabric::fabric_endpoint_terminate(
             fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
     } else {
-        uint64_t dest_addr =
-            safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
-        noc_semaphore_inc(dest_addr, 1);
-        noc_async_atomic_barrier();
+        Semaphore<> termination_sync(termination_sync_id);
+        termination_sync.up(noc, termination_master_noc_x, termination_master_noc_y, 1);
+        noc.async_atomic_barrier();
     }
 }

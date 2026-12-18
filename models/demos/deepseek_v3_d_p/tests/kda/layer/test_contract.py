@@ -10,17 +10,13 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    decode_tail,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     collect_mesh_accuracy_and_determinism_results,
     make_small_kda_test_config,
     random_weights,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDAProgramConfig,
     convolution_tail_shape,
@@ -169,9 +165,11 @@ def test_forward_contract(device: ttnn.Device, head_dim: int, page_channels: int
     assert next_state.convolution is not input_state.convolution
     assert input_state.recurrent.buffer_address() == recurrent_address
     assert input_state.convolution.buffer_address() == convolution_address
-    assert_bit_identical(input_recurrent_before, ttnn.to_torch(input_state.recurrent), name="input recurrent state")
-    assert_bit_identical(
-        input_convolution_before, ttnn.to_torch(input_state.convolution), name="input convolution state"
+    assert_equal(
+        input_recurrent_before, ttnn.to_torch(input_state.recurrent), name="input recurrent state", bitwise=True
+    )
+    assert_equal(
+        input_convolution_before, ttnn.to_torch(input_state.convolution), name="input convolution state", bitwise=True
     )
     assert_accurate(
         golden_output, actual_output, name="segmented layer output", pcc_threshold=0.999, nrmse_threshold=0.015

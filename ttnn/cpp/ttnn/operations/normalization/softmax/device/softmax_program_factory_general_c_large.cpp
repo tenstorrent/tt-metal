@@ -148,16 +148,29 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryGeneralCLarge::create_program_artif
     if (fp32_dest_acc_en) {
         compute_defines["FP32_DEST_ACC_EN"] = "1";
     }
+    // FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers.
+    const bool fp32_sfpu_pre_exp = data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
+    const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !attributes.fast_and_approximate_mode;
+    if (fp32_sfpu_pre_exp) {
+        compute_defines["FP32_SFPU_PRE_EXP"] = "1";
+    }
+    if (fp32_sfpu_post_exp) {
+        compute_defines["FP32_SFPU_POST_EXP"] = "1";
+    }
 
     auto make_compute_hw = [&]() {
         auto hw = ttnn::to_compute_hardware_config(compute_kernel_config);
         if (fp32_dest_acc_en) {
+            const auto accurate_mode =
+                fp32_sfpu_pre_exp ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
+            const auto sum_mode =
+                fp32_sfpu_post_exp ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc;
             hw.unpack_modes = {
-                {IN, tt::tt_metal::UnpackMode::UnpackToSrc},
+                {IN, accurate_mode},
                 {EXPS, tt::tt_metal::UnpackMode::UnpackToSrc},
-                {RECIP, tt::tt_metal::UnpackMode::UnpackToSrc},
-                {ADD, tt::tt_metal::UnpackMode::UnpackToSrc},
-                {MAX, tt::tt_metal::UnpackMode::UnpackToSrc},
+                {RECIP, sum_mode},
+                {ADD, sum_mode},
+                {MAX, accurate_mode},
                 {TMP, tt::tt_metal::UnpackMode::UnpackToSrc},
             };
         }
