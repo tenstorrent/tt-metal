@@ -41,7 +41,9 @@ class PrefillMatmul:
         v1 = self.virt[(self.gx - 1, self.gy - 1)]
         self.rect = (v0.x, v0.y, v1.x, v1.y)
         self.sender = (0, 0)
-        self.in1_noc1 = os.environ.get("GEMMA4_PMM_IN1_NOC", "1") == "1"
+        # weight reads on NOC0 (measured 352 GB/s with 110 NOC0 readers vs 233 on NOC1, logs/probe_dram2.log);
+        # activation multicast and output writes on the other NOC
+        self.in1_noc1 = os.environ.get("GEMMA4_PMM_IN1_NOC", "0") == "1"
         self._progs = {}
 
     def supports(self, K, N):
@@ -95,7 +97,9 @@ class PrefillMatmul:
             named_compile_time_args=list(named0.items()),
             runtime_args=rt0,
             common_runtime_args=[0, 0],
-            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0 if self.in1_noc1 else ttnn.NOC.NOC_1
+            ),
         )
         k1 = ttnn.KernelDescriptor(
             kernel_source=os.path.join(KDIR, "pmm_in1.cpp"),

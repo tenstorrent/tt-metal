@@ -44,8 +44,11 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
     volatile tt_l1_ptr uint32_t* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);
     const uint64_t sender_ready = get_noc_addr(sx, sy, ready_addr);
-    const uint64_t mc_data_base = get_noc_multicast_addr(x0, y0, x1, y1, 0);
-    const uint64_t mc_valid = get_noc_multicast_addr(x0, y0, x1, y1, valid_addr);
+    // NOC1 multicast takes the rectangle's corners in its own direction (start = larger coordinates)
+    const uint64_t mc_data_base =
+        noc_index == 1 ? get_noc_multicast_addr(x1, y1, x0, y0, 0) : get_noc_multicast_addr(x0, y0, x1, y1, 0);
+    const uint64_t mc_valid = noc_index == 1 ? get_noc_multicast_addr(x1, y1, x0, y0, valid_addr)
+                                             : get_noc_multicast_addr(x0, y0, x1, y1, valid_addr);
 
     for (uint32_t mb = 0; mb < NMB; ++mb) {
         for (uint32_t kb = 0; kb < NKB; ++kb) {
