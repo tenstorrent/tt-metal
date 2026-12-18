@@ -4,6 +4,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "route_slice.hpp"
 #include "sum_panels.hpp"
+#ifdef NEMO_LANE_PLAN
+#include "lane_plan.hpp"
+#endif
 #ifdef NEMO_SLOT_REUSE
 #include "slot_order.hpp"
 #endif
@@ -113,7 +116,12 @@ void kernel_main() {
                     const uint32_t count = item & 63;
                     uint32_t offset = item >> 6;
                     if (count == 0) {
+#ifdef NEMO_LANE_PLAN
+                        static_assert(stride == lane_plan::stride && rows == 4096 && sum_panels::rows == 128);
+                        offset = lane_plan::offset(groups++);
+#else
                         offset = ++groups * stride;
+#endif
                         records[offset] = e;
                         item = offset << 6;
                     }
@@ -167,6 +175,9 @@ void kernel_main() {
     stalls.finish(groups);
     events::stamp(3);
     records[0] = groups;
+#ifdef NEMO_LANE_PLAN
+    lane_plan::replicate_header(records);
+#endif
     asm volatile("fence" ::: "memory");
     for (uint32_t i = 0; i < NEMO_PLAN_WORKERS; ++i) {
         uint32_t xy = get_arg_val<uint32_t>(1 + i);

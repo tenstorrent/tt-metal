@@ -7,6 +7,9 @@
 #include "slot_order.hpp"
 #endif
 #include "sum_panels.hpp"
+#ifdef NEMO_LANE_PLAN
+#include "lane_plan.hpp"
+#endif
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
@@ -170,7 +173,14 @@ void kernel_main() {
     constexpr uint32_t map_bytes = 0;
 #endif
     constexpr uint32_t list_bytes = (map_bytes + 2 * stride * (capacity + 1) + sum_panels::extra + 31) / 32 * 32;
+#ifdef NEMO_LANE_PLAN
+    static_assert(capacity == lane_plan::capacity && stride == lane_plan::stride && MOE_BALANCE == 0 && !MOE_PAIRS);
+    static_assert(list_bytes <= 2 * lane_plan::lanes * lane_plan::words);
+    const auto bytes_per_lane = 2 * lane_plan::words;
+    noc_async_read(remote(planner, list + lane * bytes_per_lane), list, bytes_per_lane);
+#else
     noc_async_read(remote(planner, list), list, list_bytes);
+#endif
     noc_async_read_barrier();
     invalidate_l1_cache();
     events::stamp(3);
@@ -221,6 +231,8 @@ void kernel_main() {
 #ifdef NEMO_SLOT_REUSE
     const auto order = slot_order::offsets<sum_panels::extra>(records);
     auto record = [&](uint32_t g) { return records + order[assignment::index(stream, g)]; };
+#elif defined(NEMO_LANE_PLAN)
+    auto record = [&](uint32_t g) { return records + stride * (1 + g); };
 #else
     auto record = [&](uint32_t g) { return records + stride * (1 + assignment::index(stream, g)); };
 #endif
@@ -540,7 +552,12 @@ void kernel_main() {
     // W2 input then releases the next latent before draining prior W2.
     // With multiple gathers in flight CB0 backpressure is local. W1
     // launches before awaiting W2, which seeds the first lead entries.
+#ifdef NEMO_LANE_PLAN
+    static_assert(!MOE_W1_LAG && !MOE_STAGES && !MOE_DEFER_SCATTER);
+    constexpr uint32_t lag = NEMO_LANE_PLAN >= (k == 24 ? 3 : 2) ? 1 : 0;
+#else
     constexpr uint32_t lag = k == 24 && MOE_W1_LAG ? MOE_W1_LAG : ((MOE_STAGES & (k == 24 ? 1 : 2)) ? 1 : 0);
+#endif
     static_assert(lag < lead);
     static_assert(lead >= 2);
     constexpr bool pending_store = MOE_DEFER_SCATTER && k == 32;

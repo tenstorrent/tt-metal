@@ -94,7 +94,12 @@ void kernel_main() {
     events::Stalls waits;
     waits.start();
     for (uint32_t i = 0; i < groups; ++i) {
+#ifdef NEMO_LANE_PLAN
+        static_assert(!MOE_BALANCE && !MOE_PAIRS && MOE_LANES == 3);
+        const uint32_t g = i;
+#else
         const uint32_t g = assignment::index(first, i);
+#endif
 #ifdef NEMO_SLOT_REUSE
         const uint32_t id = records[order[g]];
         const bool fetch = last[i & 1] != id;

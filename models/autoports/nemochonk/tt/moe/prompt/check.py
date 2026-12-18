@@ -349,6 +349,7 @@ def main():
     p.add_argument("--diagonals", type=int, nargs="+", choices=range(4), default=[Prompt.diagonals])
     p.add_argument("--projection-lead", type=int, nargs="+", choices=range(4), default=[Prompt.projection_lead])
     p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
+    p.add_argument("--lane-plan", type=int, nargs="+", choices=range(4), default=[Prompt.lane_plan])
     p.add_argument("--planner", type=int, nargs="+", choices=range(5), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112, 280), default=[Prompt.route_rows])
     p.add_argument("--defer-scatter", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.defer_scatter)])
@@ -391,6 +392,8 @@ def main():
     experiments = controls(a)
     if a.rows is None:
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
+    if any(a.lane_plan) and (a.lane_plan[0] or not a.dual or a.balance != [0] or a.rows != [4096]):
+        p.error("Use --lane-plan 0 N with --dual --balance 0 --rows 4096")
     if any(a.dual_rows) and (a.dual_rows[0] or not a.dual or 2 not in a.phases or a.fast_dual != [1]):
         p.error("Use --dual-rows 0 1 2 3 with --dual --phases 2 --fast-dual 1")
     if any(a.fourth_start) and (
@@ -487,6 +490,7 @@ def main():
                     gate_readers,
                     projection_lead,
                     planner,
+                    lane_plan,
                     packet_tiles,
                     mode,
                     (expert_vc, phases, slot_reuse, reader_store),
@@ -535,6 +539,7 @@ def main():
                     a.gate_readers,
                     a.projection_lead,
                     a.planner,
+                    a.lane_plan,
                     a.packet_tiles,
                     a.read_mode,
                     experiments,
@@ -635,6 +640,8 @@ def main():
                     print("projection lead", projection_lead, flush=True)
                     Prompt.gate_readers = gate_readers
                     print("gate readers", gate_readers, flush=True)
+                    Prompt.lane_plan = lane_plan
+                    print("lane plan", lane_plan, flush=True)
                     Prompt.planner = planner
                     print("planner", planner, flush=True)
                     print("route rows", route_rows, flush=True)

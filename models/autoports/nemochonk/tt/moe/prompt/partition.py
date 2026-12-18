@@ -120,6 +120,18 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         # Each record holds an expert ID, a count and up to 32 row IDs.
         # Only the transfer size, not each record, needs NoC alignment.
         size = ((capacity + 1) * 68 + 31) // 32 * 32
+    lane_plan = full.lane_plan if large else 0
+    if lane_plan:
+        assert rows == 4096 and m == 32 and layer.dual and full.planner >= 2
+        assert not (
+            subpanels or full.slot_reuse or full.feed or full.fourth_start or full.reader_store or full.row_gather
+        )
+        assert not (Pipeline.stages or Pipeline.defer_scatter or Pipeline.w1_lag or Pipeline.balance)
+        assert lanes == 3 and capacity == 1776 and Pipeline.balance == 0 and lane_plan in (1, 2, 3)
+        # A common header and up to 592 records. Keep CB20 the first
+        # allocation on all cores so workers can address the planner.
+        lane_size = ((capacity // lanes + 1) * 68 + 63) // 64 * 64
+        assert lane_size == 40384
     if large and full.slot_reuse:
         assert capacity == 1776
         size += 2 * capacity
@@ -140,7 +152,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     # it as a latent staging area. In the fused layer the ring is sized
     # to the tiler. CB1 overwrites projection weights only after routing.
     cbs = [
-        raw(grid, 20, size),
+        *([raw(plan, 20, lanes * lane_size), raw(workers, 20, lane_size)] if lane_plan else [raw(grid, 20, size)]),
         raw(plan, 22, 128 * rows + 2048),
         raw(all_workers, 24, (16 if Pipeline.assemble_up or subpanels else 8) * 16),
     ]
@@ -182,6 +194,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         group_rows=m,
     )
     kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", str(len(up) + len(down) + len(bonus)))]
+    if lane_plan:
+        kplan.defines = [*kplan.defines, ("NEMO_LANE_PLAN", str(lane_plan))]
     kernels = [kplan]
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
@@ -195,16 +209,18 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if k == 24 and 1 <= Pipeline.latent_push <= 4:
                 slots = lead
             if large and k == 32:
-                # W2 drains the result before launching the next group.
+                # The original full list permits only one W2 input.
                 assert not Pipeline.stages
-                slots = 1
                 # On W2 the latent projection uses CB25 for startup only
                 # and writes CB28. After the projection and the planner
                 # barrier this becomes immutable column storage (CB23).
                 # CB22 on the other RISC is live during the projection.
                 # Its last route has been published before CB0 is used.
                 assert full.l1 and not full.share_tiles
-                for nbytes, indices in ((131072, [23, 25, 28]), (65536, [22, 0])):
+                # The compact lane plan frees room for a second W2
+                # activation without increasing peak L1 over the control.
+                slots = 2 if lane_plan >= 2 else 1
+                for nbytes, indices in ((131072, [23, 25, 28]), (slots * 65536, [22, 0])):
                     cbs.append(
                         ttnn.CBDescriptor(
                             core_ranges=active,
@@ -226,7 +242,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         if k == 32:
             if not full and not Pipeline.assemble_up:
                 cbs.append(raw(active, 23, rows * 192))
-            cbs.append(cb(17, BF16, page, 3 if large else 6, tiny=True, rows=m))
+            cbs.append(cb(17, BF16, page, 3 if large and lane_plan < 2 else 6, tiny=True, rows=m))
         assert not (Pipeline.networks and Pipeline.lane_networks)
         assert not Pipeline.lane_networks or lanes == 3
         if Pipeline.asymmetric:
@@ -362,6 +378,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             )
             if readback is not None:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC_LOG", str(readback.buffer_address()))]
+            if lane_plan:
+                for op in kernels[-2:]:
+                    op.defines = [*op.defines, ("NEMO_LANE_PLAN", str(lane_plan))]
             if configure_vc:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:

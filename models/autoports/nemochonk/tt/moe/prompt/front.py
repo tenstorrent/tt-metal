@@ -40,6 +40,7 @@ class Prompt:
     w2_quarters = False
     gate_panels = True
     planner = None
+    lane_plan = 0
     feed = 0
     packed_shared = None
     shared_ahead = 0

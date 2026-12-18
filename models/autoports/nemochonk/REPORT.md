@@ -1,4 +1,4 @@
-Current item: Carry shared W1 norm ordering into served dual layouts and teacher checks | Started 2026-12-18T19:41:14Z | Next: Profile long DSA and prompt projection candidates | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Send lane-local plans to pipeline routed W2 within the same L1 budget | Started 2026-12-18T19:43:22Z | Next: Check synchronized traffic and math stalls | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1936,3 +1936,11 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 19:41 UTC. 1797622586 logs confirm 28 sorted native shared W1 matrices in mode 2. This was the single-plane setup. Compare with split weights using the full launcher and the same 73728-capacity table. Estimated 0.1 h to carry the option through the server and 0.05 h device. Relative to keeping four shared projections in BF16 the 4 × 96 × 32 × 960 bytes saved give 23.04 µs/step at 512 GB/s per chip, excluding imbalances between banks. Require verified coverage and reference gates across all positions. B16 single-plane two-pass 1797622730 at 4096/32768 sampled 22.7029/23.8487 ms vs 22.969/24.126 at four passes, a gain of 266/277 µs.
 
 19:41 UTC. Native norm-order option 0.014 h through launcher dry run. 189 CPU tests and 7 image checks passed. Sorting is local to each TP rank during load. The adapter verifies the permutation was applied on all and only the rounded layers. The ordinary defaults remain unchanged pending qualification.
+
+### Send each lane only its own work
+
+19:43 UTC. Estimate 0.27 h and 0.06 h device. W2 has one activation buffer for 4096 rows, blocking the next input and hiding little of the ~1.9 µs scatter. In 1797621868 L5 at two passes, up and down list reads took 11.5 and 50.9 µs for representative workers. All 48 routed workers read the same 120864 bytes, but each uses every third 68-byte record. Place each lane's records together on the planner. Send the same 33-halfword header plus up to 592 records, rounded up to 40384 bytes. This saves 80480 bytes on each worker, enough for a second 65536-byte W2 activation and 6144-byte output. Aggregate list traffic saves 3863040 bytes (44.7 µs with two 43.2 GB/s ports). Once W2 can launch one gather ahead, an upper bound on exposed savings from overlapping the final wait and scatter is ~1.25 ms over 510 groups. W1 dependency and shared expert completion constrain the expected gain to 20–180 µs. Keep the original projection and worker geometry, planner ordering and panel marks. Compare compaction alone, pipelined W2, then both gathers pipelined.
+
+19:45 UTC. Implementation and host validation 0.026 h. C++ ASan/UBSan on the real planning loop and header offsets compared 104 inputs to the full plan, with all records and triplicated panel marks identical. Checked 5331 lane boundaries across 0..1776 groups and 21324 ring configurations. W2 publishes the next latent only after all eight W1 column reads complete. A lead of eight covers one group ahead on either side, with 10 latent and 24 W1 slots. Waiting for group g+1 cannot require an output from g+1 or later to seed the next latent. Neither compute kernel may issue a third input with two outstanding.
+
+1797622852 d9f3a88310 repaired binned pilot linked and matched all eight proxy cases. Mean direct time 2.366 µs/query at 811008 vs 3.55 before, about 1.18 µs saved. Through index 20.921 µs/query. Test together with striping.
