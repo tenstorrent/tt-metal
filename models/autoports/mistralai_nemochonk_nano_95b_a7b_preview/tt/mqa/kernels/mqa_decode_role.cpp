@@ -83,6 +83,7 @@ constexpr uint32_t cb_mx = NAMED("cb_mx");  // TRISC -> BRISC fp32: row maxima; 
 constexpr uint32_t cb_M = NAMED("cb_M");    // BRISC -> TRISC fp32: combiner: m, M (flat); leader: M_c, M, l_c rows
 // combiner, BRISC -> TRISC bf16: weighted selection tiles [RT <= 32]; reuses cb_qsel (32 pages, drained after scoring)
 constexpr uint32_t cb_wsc = cb_qsel;
+constexpr uint32_t NA = (G + 31) / 32;  // combiner A tiles (row maxima)
 constexpr uint32_t cb_ofin = NAMED("cb_ofin");  // TRISC -> BRISC: per d tile k, RM [32 x 64] = O_k | l (stack rows)
 constexpr uint32_t cb_stackrm = NAMED("cb_stackrm");
 constexpr uint32_t cb_stack = NAMED("cb_stack");
@@ -666,6 +667,16 @@ void kernel_main() {
     // ---- my row maxima (16 heads, fp32 bits) to the combiners: each scales the partials to the group max
     //      itself (no max exchange on the critical path)
     volatile tt_l1_ptr uint32_t* mym = X + X_MYMX;
+    if (g < 8 && G < 32) {  // combiner: rows G..31 of its A tile are padding (-3.4e38), while TRISC attends
+        uint32_t* a = reinterpret_cast<uint32_t*>(base_of(cb_M));
+        for (uint32_t r = G; r < 32; ++r) {
+            uint32_t* row = a + (r >> 4) * 512 + (r & 15) * 16;
+            for (uint32_t c = 0; c < 16; ++c) {
+                row[c] = M_EMPTY;
+                row[256 + c] = M_EMPTY;
+            }
+        }
+    }
     if (nchunk) {
         cb_wait_front(cb_mx, 1);
         const uint32_t mb = get_read_ptr(cb_mx);
@@ -676,11 +687,15 @@ void kernel_main() {
     } else {
         for (uint32_t h = 0; h < NH; ++h) mym[h] = M_EMPTY;
     }
-    // straight into the combiners' A tile (cb_M page 0, fp32, flat p = 16 g + h: row g / 2, 16 columns of one
-    // face row); covered by the s_comb increments below
-    const uint32_t a_dst = base_of(cb_M) + tofs(g >> 1, (g & 1) * 16, 4);
+    // straight into the combiners' A tiles (cb_M, fp32, row r of tile r / 32 = [m of core r | m of core r+1 mod G]:
+    // every column half holds every core, and row 2 rt is the weight row of stack tile rt); covered by the s_comb
+    // increments below
+    const uint32_t rl = (g + G - 1) % G;
+    const uint32_t a_lo = base_of(cb_M) + (g >> 5) * 4096 + tofs(g & 31, 0, 4);
+    const uint32_t a_hi = base_of(cb_M) + (rl >> 5) * 4096 + tofs(rl & 31, 16, 4);
     for (uint32_t c = 0; c < (G < 8 ? G : 8); ++c) {
-        noc_async_write(xb + 4 * X_MYMX, peer_addr(c, a_dst), 4 * NH);
+        noc_async_write(xb + 4 * X_MYMX, peer_addr(c, a_lo), 4 * NH);
+        noc_async_write(xb + 4 * X_MYMX, peer_addr(c, a_hi), 4 * NH);
     }
     const uint32_t base_in = dense ? 0 : 2 * G;  // leader inbound count after the selection
     tr.mark(6);
@@ -714,13 +729,9 @@ void kernel_main() {
 
     // ---- combiner: chip partial o_c (normalized) of d tile k; rows of chip d's heads to chip d's leader
     //      (this chip: the leader's landing; other chips: the CCL core's staging, sent as one packet per chip)
-    //      stack rows are weighted by W[16 g + h] = exp(m_g,h - M_h) inside the selection matmul (cb_wsc:
-    //      tile rt holds W[32 rt + j] at row j % 16, column j)
+    //      stack rows 16 g + h are weighted by exp(m_g,h - R_h) inside the selection matmul (R_h = max_g m_g,h;
+    //      TRISC builds the weighted selection tiles from the A tiles the cores wrote)
     if (my_ndt) {
-        constexpr uint32_t RT = SROWS / 32;
-        cb_reserve_back(cb_wsc, RT);
-        const uint32_t wsb = get_write_ptr(cb_wsc);
-        for (uint32_t rt = 0; rt < RT; ++rt) l1copy(wsb + rt * 2048, zero_tile, 2048);
         if (SROWS > NH * G) {  // zero the padding rows
             for (uint32_t kk = 0; kk < my_ndt; ++kk) {
                 volatile tt_l1_ptr uint32_t* sp = L1W(get_write_ptr(cb_stackrm) + kk * SROWS * 128 + NH * G * 128);
@@ -729,52 +740,16 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_comb)), G * my_ndt);
         cbarrier();
-        {  // reference R_h = group max per head (tf32-exact: the FPU sees it exactly; the row maxima are tf32
-           // values already, from the FPU max reduce); B row 0 = R[c % 16] -> TRISC: W = exp(A - bcast_rows(B))
-            const uint32_t ab = base_of(cb_M);
-            uint32_t best[NH];
-            for (uint32_t h = 0; h < NH; ++h) best[h] = 0;
-            for (uint32_t s = 0; s < G; ++s) {
-                const uint32_t* a = reinterpret_cast<const uint32_t*>(ab + tofs(s >> 1, (s & 1) * 16, 4));
-                for (uint32_t h = 0; h < NH; ++h) {
-                    const uint32_t k = okey(a[h]);
-                    best[h] = k > best[h] ? k : best[h];
-                }
-            }
-            cb_reserve_back(cb_M, 2);
-            uint32_t* bw = reinterpret_cast<uint32_t*>(ab + 4096);
-            for (uint32_t h = 0; h < NH; ++h) {
-                const uint32_t r = okey_inv(best[h]) & 0xFFFFE000u;
-                X[X_MAXR + h] = r;
-                bw[h] = r;        // face 0, row 0
-                bw[256 + h] = r;  // face 1, row 0
-            }
-            cbarrier();
-            cb_push_back(cb_M, 2);
-            tr.mark(0x44);
-        }
+        cb_reserve_back(cb_M, NA);  // the cores' row maxima landed (A tiles) -> TRISC: reference, weights
+        cb_push_back(cb_M, NA);
+        tr.mark(0x44);
         cb_push_back(cb_stackrm, my_ndt * (SROWS / 32) * 2);
-        {  // W (fp32) -> the weighted selection tiles (bf16, rounded to nearest)
-            cb_wait_front(cb_mx, 1);
-            noc_async_read_barrier();  // the zero fills
-            cbarrier();
-            const uint32_t* wb = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_mx));
-            // tile rt <- row rt of W: W[rt, j] to (j % 16, j), i.e. face j / 16, offset 17 (j % 16)
-            for (uint32_t rt = 0; rt < (G + 1) / 2; ++rt) {
-                const uint32_t* src = wb + (rt >> 4) * 512 + (rt & 15) * 16;
-                uint16_t* dst = reinterpret_cast<uint16_t*>(wsb + rt * 2048);
-                for (uint32_t f = 0; f < (G > 1 ? 2u : 1u); ++f) {
-                    for (uint32_t k = 0; k < 16; ++k) {
-                        const uint32_t w = src[f * 256 + k];
-                        dst[f * 256 + k * 17] = (uint16_t)((w + 0x7FFFu + ((w >> 16) & 1)) >> 16);
-                    }
-                }
-            }
-            cbarrier();
-            cb_push_back(cb_wsc, RT);
-            cb_pop_front(cb_mx, 1);
-            tr.mark(0x45);
+        cb_wait_front(cb_mx, 1);  // reference R (row 0, cols h and 16 + h)
+        if (g == 0) {
+            for (uint32_t h = 0; h < NH; ++h) X[X_MAXR + h] = L1W(get_read_ptr(cb_mx))[h];
         }
+        cb_pop_front(cb_mx, 1);
+        tr.mark(0x45);
         cb_wait_front(cb_cout, my_ndt);
         const uint32_t cb0 = get_read_ptr(cb_cout);
         const uint32_t land0 = base_of(cb_land);
@@ -1259,22 +1234,63 @@ void kernel_main() {
     const uint32_t my_ndt = (g < 8) ? ((8 - g + G - 1) / G) : 0;
     if (my_ndt) {
         constexpr uint32_t RT = SROWS / 32;
-        {  // W = exp(m - M) (flat p = 16 g + h) -> BRISC builds the weighted selection tiles
-            cb_wait_front(cb_M, 2);
-            reconfig_data_format(cb_M, cb_M);
-            pack_reconfig_data_format(cb_mx);
-            sub_bcast_rows_init(cb_M, cb_M);
+        {
+            // R = column max of the A tiles (row r: m of core r | m of core r+1; padding -3.4e38): row 0 holds R_h
+            // in columns h and 16 + h (tf32-exact: the row maxima are FPU max-reduce outputs). R -> BRISC (ML)
+            cb_wait_front(cb_M, NA);
+            reconfig_data_format(cb_M, cb_const);
+            pack_reconfig_data_format(cb_tmp);
+            reduce_init<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_M, cb_const, cb_tmp);
+            cb_reserve_back(cb_tmp, 1);
             cb_reserve_back(cb_mx, 1);
             tile_regs_acquire();
-            sub_tiles_bcast_rows(cb_M, cb_M, 0, 1, 0);
-            exp_tile_init();
-            exp_tile(0);
+            for (uint32_t i = 0; i < NA; ++i) {
+                reduce_tile<PoolType::MAX, ReduceDim::REDUCE_COL>(cb_M, cb_const, i, K_ONES, 0);
+            }
             tile_regs_commit();
             tile_regs_wait();
+            pack_tile(0, cb_tmp, 0);
+            pack_reconfig_data_format(cb_mx);
             pack_tile(0, cb_mx, 0);
             tile_regs_release();
+            reduce_uninit();
+            cb_push_back(cb_tmp, 1);
             cb_push_back(cb_mx, 1);
-            cb_pop_front(cb_M, 2);
+            cb_wait_front(cb_tmp, 1);
+            // W = exp(A - bcast_rows(R)) -> cb_relu (8 pages, drained in 4s: tiles 0, 1 do not wrap)
+            reconfig_data_format(cb_M, cb_tmp);
+            pack_reconfig_data_format(cb_relu);
+            cb_reserve_back(cb_relu, NA);
+            for (uint32_t i = 0; i < NA; ++i) {
+                sub_bcast_rows_init(cb_M, cb_tmp);
+                tile_regs_acquire();
+                sub_tiles_bcast_rows(cb_M, cb_tmp, i, 0, 0);
+                exp_tile_init();
+                exp_tile(0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_relu, i);
+                tile_regs_release();
+            }
+            cb_push_back(cb_relu, NA);
+            cb_pop_front(cb_tmp, 1);
+            cb_pop_front(cb_M, NA);
+            cb_wait_front(cb_relu, NA);
+            // weighted selection tile rt = Sel16 (x) bcast(row 2 rt of W)
+            reconfig_data_format(cb_const, cb_relu);
+            pack_reconfig_data_format(cb_wsc);
+            mul_bcast_rows_init(cb_const, cb_relu);
+            cb_reserve_back(cb_wsc, RT);
+            for (uint32_t rt = 0; rt < RT; ++rt) {
+                tile_regs_acquire();
+                mul_tiles_bcast_rows(cb_const, cb_relu, K_SEL16, (2 * rt) >> 5, 0, (2 * rt) & 31);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_wsc, rt);
+                tile_regs_release();
+            }
+            cb_push_back(cb_wsc, RT);
+            cb_pop_front(cb_relu, NA);
             tr.mark(0x40);
         }
         reconfig_data_format_srca(cb_stackrm);

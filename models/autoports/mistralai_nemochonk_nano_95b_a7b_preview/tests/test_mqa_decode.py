@@ -182,7 +182,7 @@ def main_correct():
     mesh = CM.open_mesh()
     fails = []
     try:
-        cases = [(2, [20, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16),
+        cases = [(2, [20, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16), (1, [7000], 32),
                  (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64)]
         if len(sys.argv) > 2:  # quick: the first n cases
             cases = cases[: int(sys.argv[2])]
@@ -219,7 +219,8 @@ def main_time():
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb, nd=nd)
-            dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True)
+            ncores = int(os.environ.get("MQA_NCORES", 64))  # cores for the whole batch (G = ncores / batch)
+            dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True, ncores=ncores)
             ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
             dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512), wi=torch.randn(batch, 4) * 0.01,
                              kvnew=torch.randn(batch, 512), kinew=torch.randn(batch, 128), pos=[ctx] * batch, pt=ptm)
@@ -277,7 +278,7 @@ def main_time():
                 span = max(stages.values())
             floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136) / nd  # per chip (even split)
             floor_us = floor_b / 512e3
-            print(f"TIME b{batch} ctx={ctx}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
+            print(f"TIME b{batch} ctx={ctx} G={ncores // batch}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
                   flush=True)
             print(f"  stages (max over cores, ticks since first event; span {span} ticks for one untraced run):",
                   " ".join(f"{k}={v}" for k, v in sorted(stages.items())), flush=True)
