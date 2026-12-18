@@ -282,7 +282,7 @@ Experimental shortcut change (0.15 h). Of 14336 layer-positions, BF16 inputs alo
 
 ### In-batch reuse plan
 
-Estimate 0.3 h for a bounded weight cache in each reader. The B16 32K forward and sampled trajectories in 1797566435 have 67.43 and 112.22 distinct experts per layer out of 160. At 13 down / 17 up weight slots per reader, reserving three exclusively for prefetch and retaining experts used within the next 64 routes, tt.moe.reuse predicts 91.36/79.38 DRAM loads for fixed input, 126.66/123.81 for sampled. Potential savings 6.82/3.18 ms at 512 GB/s. Pass slot offsets to UNPACK, keep accumulation order exact. Verify on all ranks vs existing schedule. Model-wide timing only after startup overhead and cache probes.
+Estimate 0.3 h for a bounded weight cache in each reader. The B16 32K forward and sampled trajectories in 1797566435 have 67.43 and 112.22 distinct experts per layer out of 160. At 13 down / 17 up weight slots per reader, reserving three exclusively for prefetch and retaining experts used within the next 64 routes, report_reuse.py predicts 91.36/79.38 DRAM loads for fixed input, 126.66/123.81 for sampled. Potential savings 6.82/3.18 ms at 512 GB/s. Pass slot offsets to UNPACK, keep accumulation order exact. Verify on all ranks vs existing schedule. Model-wide timing only after startup overhead and cache probes.
 
 ### Expert prompt pipeline
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 08:37:02 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 567 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 08:38:56 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 569 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$714.7793 API-equivalent · 1,314,393,893 tokens
+$717.6308 API-equivalent · 1,320,032,567 tokens
 
-7.4209 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.4527 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1309075546 | 1297802789 | 0 | 2622008 | 1311697554 | 714.1835 | 36.9080 |
+| gpt-6.3-astra | 1314704062 | 1303405811 | 0 | 2632166 | 1317336228 | 717.0350 | 37.0279 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1311753105 | 1300406521 | 0 | 2640788 | 1314393893 | 714.7793 | 7.4209 |
+| Total (elapsed) | 1317381621 | 1306009543 | 0 | 2650946 | 1320032567 | 717.6308 | 7.4527 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 444978100 | 441381481 | 0 | 708595 | 445686695 | 233.6693 | 7.4209 |
+| main | 448242146 | 444633805 | 0 | 711826 | 448953972 | 235.1933 | 7.4527 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 282324965 | 279750776 | 0 | 652596 | 282977561 | 158.5977 | 7.4090 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 296229918 | 293577449 | 0 | 637242 | 296867160 | 164.1404 | 7.4093 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 297716169 | 295057564 | 0 | 640667 | 298356836 | 164.9185 | 7.4356 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 285542563 | 283093083 | 0 | 623575 | 286166138 | 157.7761 | 7.2688 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.4000 |
-| Total (elapsed) | 1311753105 | 1300406521 | 0 | 2640788 | 1314393893 | 714.7793 | 7.4209 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 286420782 | 283963666 | 0 | 627077 | 287047859 | 158.3255 | 7.3007 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.4299 |
+| Total (elapsed) | 1317381621 | 1306009543 | 0 | 2650946 | 1320032567 | 717.6308 | 7.4527 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -506,8 +506,8 @@ $714.7793 API-equivalent · 1,314,393,893 tokens
 | Compare compressed and BF16 adapter accuracy after separating the two normalization buffers | 4148041 | 4117260 | 0 | 7444 | 4155485 | 2.1909 | 0.0347 |
 | Test three-phase expert matmuls on exact MXFP4 input groups during adapter validation | 2900453 | 2876917 | 0 | 4958 | 2905411 | 1.5374 | 0.0215 |
 | Isolate the B16 route replay failure and separate context inputs | 4828969 | 4789139 | 0 | 9076 | 4838045 | 2.5973 | 0.0281 |
-| Verify the normalization fix across all 28 expert layers and audit both adapter profiles | 20110869 | 19971373 | 0 | 37001 | 20147870 | 10.5846 | 0.0993 |
-| Total (elapsed) | 1311753105 | 1300406521 | 0 | 2640788 | 1314393893 | 714.7793 | 7.4209 |
+| Verify the normalization fix across all 28 expert layers and audit both adapter profiles | 25739385 | 25574395 | 0 | 47159 | 25786544 | 13.4360 | 0.1311 |
+| Total (elapsed) | 1317381621 | 1306009543 | 0 | 2650946 | 1320032567 | 717.6308 | 7.4527 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -963,3 +963,7 @@ Estimate 0.08 h for a standalone MoE handoff probe. Measure synchronization inde
 1797582917 GDP rotating synchronization 38 W1/W2/both, 32 both 2386.94/2449.29/2419.71/2396.06 µs, exact. Only 23 µs best against the default. Keep the default. B1 GDP depth 4 rebalance verified 1797582971. Batched replica trial estimated 0.13 h. The current load of 160 GDP input tiles includes 12 duplicates and one unused. Fetch 147 as on B1, saves 2555904 B/layer per chip or 159.7 µs per step at peak. The useful minimum remains 28459008 B/layer.
 
 1797582950 L5 B16 exact all 16 combinations. C32768 schedule 2 with user-sharded index only 465.83 µs, filtered 441.85, sharded all-head 353.95, all-head filtered 328.15. This projects to 4.09 ms saved per step against schedule 0 and original distribution, in line with 2.98 + 1.10 to 1.54 ms forecast. Probe tagged index pages (up to 24 µs between scan and its floor) and all-head B4/8 (18.4/36.9 µs new DRAM bounds for 32K keys and top-2048 KV vs 73.7/147.5 and fewer independent computations per query). Estimate 0.20 h. Check full-model route identities on the descending-context control.
+
+08:39 UTC. Job policy incident at 08:38:16–20 UTC on dfb1082b61. I ran the weight reuse CPU calculation via Python module resolution, which executed tt/moe/__init__.py and initialized ttnn outside the lock during startup of job 1797583095. The calculation exited and no error was observed on the board. Exclude that device run from release evidence and run it again under the lock. Moved the CPU script to [report_reuse.py](report_reuse.py) outside the device package. Estimate and actual 0.01 h to isolate this script, plus 0.08 h board time to repeat the checks.
+
+Descending-context control 1797582989 on c41417fb52, C32768 B16 sampled 32.7466 ms, 51.652%, C4096 31.4434 ms 51.720%. Saved route replay with the isolated CPU script gives 119.799 distinct, 131.50/129.38 predicted down/up reads per layer at 64. At 96 expect 131.38/126.30, only 147 µs step reduction at peak. Full reuse would save 0.972 ms of actual traffic at peak. Expert critical path remains 6.335 ms beyond the 12.326 ms ideal. B16 tile16 GDP probe 1797583076 161.4/159.3 and 160.5/161.6 µs at layers 0/70 for depths 4/12. B1 1797582971 96.47/98.20 µs at depth 4. Recheck depth 12.
