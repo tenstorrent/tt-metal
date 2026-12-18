@@ -94,30 +94,50 @@ FORCE_INLINE void cum_decay(uint32_t g_l1, uint32_t h, uint32_t* G) {
         G[t] = as_u(static_cast<float>(acc));
     }
 }
-// tile with every element of row r = rv[r] (column broadcast)
+// Broadcast tiles: RISC-V stores to L1 cost ~8 cycles each (a 1024-word tile ~6 us); the first words are stored and
+// the rest replicated by local one-packet NoC reads.
+// tile with every element of row r = rv[r] (column broadcast): 4 words per face-0/2 row, doubled to 16 by two
+// NoC passes, then faces 0 / 2 copied to faces 1 / 3
 FORCE_INLINE void fill_rows(uint32_t l1, const uint32_t* rv) {
     uint32_t* o = reinterpret_cast<uint32_t*>(l1);
     for (uint32_t r = 0; r < 32; ++r) {
         const uint32_t u = rv[r];
-        uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;  // faces (r/16)*2 + 0, 1
-#pragma GCC unroll 16
-        for (uint32_t c = 0; c < 16; ++c) {
-            p0[c] = u;
-            p0[256 + c] = u;
-        }
+        uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;
+        p0[0] = u;
+        p0[1] = u;
+        p0[2] = u;
+        p0[3] = u;
     }
+    __asm__ volatile("" ::: "memory");
+    for (uint32_t w = 16; w <= 32; w *= 2) {
+        noc_async_read_one_packet_set_state(get_noc_addr(l1), w);
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t a = l1 + (r >> 4) * 2048 + (r & 15) * 64;
+            noc_async_read_one_packet_with_state(a, a + w);
+        }
+        noc_async_read_barrier();
+    }
+    noc_async_read(get_noc_addr(l1), l1 + 1024, 1024);
+    noc_async_read(get_noc_addr(l1 + 2048), l1 + 3072, 1024);
+    noc_async_read_barrier();
 }
-// tile with every row = cv (row broadcast)
+// tile with every row = cv (row broadcast): row 0 of faces 0 / 1 stored, copied to rows 1..15, then faces 0 / 1 to
+// faces 2 / 3
 FORCE_INLINE void fill_cols(uint32_t l1, const uint32_t* cv) {
     uint32_t* o = reinterpret_cast<uint32_t*>(l1);
-    for (uint32_t r = 0; r < 32; ++r) {
-        uint32_t* p0 = o + (r >> 4) * 512 + (r & 15) * 16;
-#pragma GCC unroll 16
-        for (uint32_t c = 0; c < 16; ++c) {
-            p0[c] = cv[c];
-            p0[256 + c] = cv[16 + c];
-        }
+    for (uint32_t c = 0; c < 16; ++c) {
+        o[c] = cv[c];
+        o[256 + c] = cv[16 + c];
     }
+    __asm__ volatile("" ::: "memory");
+    noc_async_read_one_packet_set_state(get_noc_addr(l1), 64);
+    for (uint32_t r = 1; r < 16; ++r) {
+        noc_async_read_one_packet_with_state(l1, l1 + r * 64);
+        noc_async_read_one_packet_with_state(l1 + 1024, l1 + 1024 + r * 64);
+    }
+    noc_async_read_barrier();
+    noc_async_read(get_noc_addr(l1), l1 + 2048, 2048);
+    noc_async_read_barrier();
 }
 // p1 (chunk_cbs.h GX_*): GC_i[x, *] = G of row 32 i + x (token (32 i + x) / 3), GR_s[*, c] = G of row 32 s + c, GL
 FORCE_INLINE void gate_tiles_p1(uint32_t g_l1, uint32_t h, uint32_t out) {
