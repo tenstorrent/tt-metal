@@ -208,3 +208,28 @@ class LayoutAlloc:
                 if got != self.offs[name]:
                     bad.append((name, c, self.offs[name], got))
         return bad
+
+
+def active_tensor(md):
+    """Persistent active-slot mask: [1, 32] int32 ROW_MAJOR, replicated (same format as the token-id tensor).
+    Entry s = 1: slot s takes part in this decode step; 0: empty or mid-prefill, its decode-side state must not be
+    touched. All ones at creation."""
+    x = ttnn.from_torch(
+        torch.ones(1, 32, dtype=torch.int32),
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+    )
+    return ttnn.to_device(x, md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def write_active(t, mask, md):
+    """Host -> device update of the active mask (outside the trace, when batch membership changes).
+    mask: 32 truthy values (or fewer: the rest are 0)."""
+    m = torch.zeros(1, 32, dtype=torch.int32)
+    vals = [1 if v else 0 for v in list(mask)[:32]]
+    m[0, : len(vals)] = torch.tensor(vals, dtype=torch.int32)
+    host = ttnn.from_torch(
+        m, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
+    )
+    ttnn.copy_host_to_device_tensor(host, t)

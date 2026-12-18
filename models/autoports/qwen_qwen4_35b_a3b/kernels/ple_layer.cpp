@@ -40,7 +40,7 @@ constexpr uint32_t cb_cst = NCT("cb_cst"), cb_w = NCT("cb_w"), cb_h = NCT("cb_h"
                    cb_part = NCT("cb_part"), cb_gv = NCT("cb_gv"), cb_t = NCT("cb_t"), cb_cp = NCT("cb_cp"),
                    cb_wc3 = NCT("cb_wc3"), cb_ls = NCT("cb_ls"), cb_cinb = NCT("cb_cinb"), cb_out = NCT("cb_out"),
                    cb_hs = NCT("cb_hs"), cb_hx = NCT("cb_hx"), cb_hy = NCT("cb_hy"), cb_rx = NCT("cb_rx"),
-                   cb_hs2 = NCT("cb_hs2");
+                   cb_hs2 = NCT("cb_hs2"), cb_act = NCT("cb_act");
 
 constexpr uint32_t SEM_EMB = NCT("sem_emb"), SEM_PR = NCT("sem_pr"), SEM_G = NCT("sem_g"), SEM_LP = NCT("sem_lp");
 constexpr uint32_t SE = NCT("se");  // conv state read before (1) or after (0) the weight stream
@@ -76,12 +76,69 @@ enum CA : uint32_t {
     A_CHIP = 23,
     A_RX,    // hub: L1 address of the receive slot (persistent L1 buffer, parity slot) for the other chip's S
     A_GSEM,  // hub: global semaphore incremented by the other chip's packet
+    A_ACT,   // active-slot mask [1, 32] int32 RM (tt.fused.common.active_tensor); 0: every slot active
 };
 enum PA : uint32_t { P_CIDX = 0, P_J, P_RN, P_LX, P_LY, P_FAB = 5 };
 
 #if defined(DM)
 FORCE_INLINE uint32_t ca(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
 FORCE_INLINE uint32_t pa(uint32_t i) { return get_arg_val<uint32_t>(i); }
+
+// active-slot mask -> bit r = slot r active (all ones without a mask tensor)
+FORCE_INLINE uint32_t read_active() {
+    const uint32_t a = ca(A_ACT);
+    if (a == 0) {
+        return 0xFFFFFFFFu;
+    }
+    cb_reserve_back(cb_act, 1);
+    const uint32_t l1 = get_write_ptr(cb_act);
+    const InterleavedAddrGen<true> g{.bank_base_address = a, .page_size = 128};
+    noc_async_read(g.get_noc_addr(0), l1, 128);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const volatile tt_l1_ptr int32_t* v = reinterpret_cast<const volatile tt_l1_ptr int32_t*>(l1);
+    uint32_t m = 0;
+    for (uint32_t r = 0; r < 32; r++) {
+        m |= (v[r] != 0 ? 1u : 0u) << r;
+    }
+    return m;
+}
+
+// write_pages for bf16 conv-state tiles, but only the user rows (tile rows) set in `mask`: the bytes of the other
+// rows in DRAM are never written (bit-exact "unchanged"). Row r of a tile = 32 B in face 2*(r/16) and 32 B in face
+// 2*(r/16)+1 at row r%16; runs of consecutive active rows go out as one write per face.
+FORCE_INLINE void write_pages_masked(
+    uint32_t base, uint32_t cb, uint32_t slot0, uint32_t p0, uint32_t n, uint32_t stride, uint32_t mask) {
+    if (mask == 0xFFFFFFFFu) {
+        write_pages(base, cb, slot0, p0, n, stride);
+        return;
+    }
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = base, .page_size = 2048, .data_format = DataFormat::Float16_b};
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t l1 = get_read_ptr(cb) + (slot0 + i) * 2048;
+        const uint32_t page = p0 + i * stride;
+        for (uint32_t h = 0; h < 2; h++) {
+            const uint32_t m = (mask >> (16 * h)) & 0xFFFFu;
+            uint32_t a = 0;
+            while (a < 16) {
+                if (!((m >> a) & 1u)) {
+                    a++;
+                    continue;
+                }
+                uint32_t b = a + 1;
+                while (b < 16 && ((m >> b) & 1u)) {
+                    b++;
+                }
+                for (uint32_t f = 2 * h; f < 2 * h + 2; f++) {
+                    const uint32_t off = f * 512 + a * 32;
+                    noc_async_write(l1 + off, g.get_noc_addr(page, off), (b - a) * 32);
+                }
+                a = b;
+            }
+        }
+    }
+}
 
 // multicast n bytes at local `a` (same address on the receivers) + semaphore increment to every core but the hub
 FORCE_INLINE void mcast_all(uint32_t a, uint32_t n, uint32_t sem) {
@@ -276,6 +333,8 @@ void kernel_main() {
     }
     if constexpr (Role::wk) {
         const uint32_t j = pa(P_J);
+        // inactive slots (empty / mid-prefill): their conv-state rows are left exactly as they are (no shift)
+        const uint32_t act = read_active();
         wait_sem(get_semaphore(SEM_EMB), 1);
         cb_reserve_back(cb_emb, KT);
         cb_push_back(cb_emb, KT);
@@ -283,7 +342,7 @@ void kernel_main() {
         // conv state shift, part 1: rows 0..7 <- old rows 1..8 (independent of the compute)
         cb_wait_front(cb_st, 36);
         for (uint32_t r = 0; r < 8; r++) {
-            write_pages(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64);
+            write_pages_masked(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64, act);
         }
         // partial -> group leader (slot j % 8) -> hub (slot j / 8)
         if constexpr (Role::lead) {
@@ -310,7 +369,7 @@ void kernel_main() {
         stamp<cb_ts>(6);
         // state row 8 <- cin; hout
         cb_wait_front(cb_cinb, 4);
-        write_pages(ca(A_ST), cb_cinb, 0, 8 * 256 + j, 4, 64);
+        write_pages_masked(ca(A_ST), cb_cinb, 0, 8 * 256 + j, 4, 64, act);
         cb_wait_front(cb_out, 4);
         write_pages(ca(A_OUT), cb_out, 0, j, 4, 64);
         noc_async_write_barrier();

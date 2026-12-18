@@ -20,7 +20,7 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 from qwen4_ref import Qwen4Ref  # noqa: E402
-from tt.fused.common import ts_read  # noqa: E402
+from tt.fused.common import active_tensor, ts_read, write_active  # noqa: E402
 from tt.fused.gdn_layer import GdnShared  # noqa: E402
 from tt.fused.ple import HUB, PleHost, PleLayer, emb_tensor, golden_step, write_emb  # noqa: E402
 from tt.weights import WeightLoader  # noqa: E402
@@ -153,7 +153,11 @@ def main():
         hin = shard_rows(torch.zeros(32, 8192))
         hout = shard_rows(torch.zeros(32, 8192))
         emb = emb_tensor(md)
-        layer = PleLayer(sh, Lw, B, hin, hout, emb, st_dev, LI)
+        # MASK=1: active-slot mask (random per step, all ones on the last step); inactive rows must stay bit-identical
+        use_mask = os.environ.get("MASK", "0") == "1"
+        t_act = active_tensor(md) if use_mask else None
+        rng = np.random.default_rng(7)
+        layer = PleLayer(sh, Lw, B, hin, hout, emb, st_dev, LI, active=t_act)
         print(f"PleLayer: workers {layer.plan.wk[:8]}..., L1 per worker (CBs) {layer.l1_wk/1024:.0f} KB")
 
         def read_state():
@@ -180,26 +184,38 @@ def main():
                 hin,
             )
             write_emb(emb, e, md)
+            act = np.ones(32, dtype=bool)
+            if use_mask and step < nstep - 1:
+                act = rng.random(32) < 0.6
+                act[rng.integers(B)] = True  # at least one active row to check against the golden
+                write_active(t_act, act, md)
+            elif use_mask:
+                write_active(t_act, act, md)
+            ar = [r for r in range(B) if act[r]]
             layer.run(step % 2)
             ttnn.synchronize_device(md)
             o = read_rows(hout)
             s = read_state()
             g, gst = golden_step(Lw, LI, h[:B], bf(e[:B]), prev[:, :B])
-            p_ = pcc(o[0, :B], g)
-            err = (o[0, :B] - g).abs()
-            chips = bool((o[0] == o[1]).all() and (s[0] == s[1]).all())
-            shift = bool((s[0, :8] == prev[1:]).all())
-            pcin = pcc(s[0, 8, :B], gst[8])
-            cerr = (s[0, 8, :B] - gst[8]).abs().max().item()
-            ref_p = pcc(o[0, :B], out_ref[[pos[r] + step for r in range(B)]])
+            g, gst = g[ar], gst[:, ar]
+            p_ = pcc(o[0, ar], g)
+            err = (o[0, ar] - g).abs()
+            chips = bool((o[0, ar] == o[1, ar]).all() and (s[0] == s[1]).all())
+            shift = bool((s[0, :8, ar] == prev[1:, ar]).all())
+            ina = [r for r in range(32) if not act[r]]
+            frozen = bool((s[0][:, ina] == prev[:, ina]).all()) if ina else True
+            pcin = pcc(s[0, 8, ar], gst[8])
+            cerr = (s[0, 8, ar] - gst[8]).abs().max().item()
+            ref_p = pcc(o[0, ar], out_ref[[pos[r] + step for r in ar]])
             nan = bool(torch.isnan(o[0]).any() or torch.isnan(s[0]).any())
             print(
                 f"step {step}: out PCC {p_:.6f} max abs {err.max():.4f} mean {err.mean():.5f} | vs dump {ref_p:.6f} |"
                 f" cin PCC {pcin:.6f} max abs {cerr:.4f} | shift exact {shift} | chips equal {chips} | NaN {nan}"
+                f" | active {len(ar)}/{B}, inactive rows ({len(ina)}) bit-identical {frozen}"
             )
             rel = (err.max() / g.abs().max()).item()
             print(f"   out max abs err / max |golden| = {rel:.2e}; |golden| max {g.abs().max():.2f}")
-            if p_ < 0.99999 or pcin < 0.999 or not shift or not chips or nan:
+            if p_ < 0.99999 or pcin < 0.999 or not shift or not chips or nan or not frozen:
                 fails.append(f"step {step}")
         # ---- perf
         ttnn.synchronize_device(md)

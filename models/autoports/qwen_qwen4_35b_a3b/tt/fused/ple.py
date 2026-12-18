@@ -177,6 +177,7 @@ def build(md, plan, t, ts, par, rx, gsem):
     cb.add("hx", "fp32", 4, hub_crs)
     cb.add("hy", "fp32", 2, hub_crs)
     cb.add("rx", "fp32", 1, hub_crs)
+    cb.add("act", "bf16", 1, wk_crs)
     cb.add("hs2", "fp32", 1, hub_crs)
     # residual operands go straight to DEST (exact fp32: out = h + gv + silu(conv) on the SFPU)
     udest = {cb.ids[n] for n in ("hd", "gv", "cp")}
@@ -233,7 +234,12 @@ def build(md, plan, t, ts, par, rx, gsem):
     ]
     mpd = ttnn.MeshProgramDescriptor()
     for col in range(md.get_num_devices()):
-        ccom = common + [col, rx.buffer_address() + 4096 * par, ttnn.get_global_semaphore_address(gsem)]
+        ccom = common + [
+            col,
+            rx.buffer_address() + 4096 * par,
+            ttnn.get_global_semaphore_address(gsem),
+            t["active"].buffer_address() if t.get("active") is not None else 0,
+        ]
         ukd = UnifiedKernelDescriptor(
             kernel_source=KSRC,
             core_ranges=all_crs,
@@ -270,15 +276,17 @@ class PleLayer:
 
     shared: GdnShared (ts); L: WeightLoader; hin / hout: [32, 8192] fp32 TILE per chip (sharded [64, 8192]
     with identical halves, or replicated); emb: emb_tensor(md) written by the host each step; conv_state: Qwen4State.ple_conv[li]
-    ([9, 1, 32, 8192] bf16 TILE per chip, oldest row first; shifted in place)."""
+    ([9, 1, 32, 8192] bf16 TILE per chip, oldest row first; shifted in place).
+    active: optional tt.fused.common.active_tensor(md). Slots with 0 keep their conv-state rows bit-identical (no shift,
+    no new row); their hout rows are don't-care. None: every slot is active."""
 
-    def __init__(self, shared, L, B, hin, hout, emb, conv_state, li=1):
+    def __init__(self, shared, L, B, hin, hout, emb, conv_state, li=1, active=None):
         md = shared.md
         self.md, self.B = md, B
         self.plan = Plan(md)
         w = load_ple_decode(L, li)
         self.cst = _dev(ple_consts(), md, ttnn.bfloat16)
-        self.t = dict(hin=hin, hout=hout, emb=emb, st=conv_state, cst=self.cst, **w)
+        self.t = dict(hin=hin, hout=hout, emb=emb, st=conv_state, cst=self.cst, active=active, **w)
         # receive slots for the other chip's partial sums: persistent L1 on the hub (2 parity slots of 4 KB), so a
         # remote write never lands in another program's CBs; global semaphores reset by the receiver
         self.rx = ttnn.from_torch(
@@ -298,6 +306,8 @@ class PleLayer:
         self.progs = [b[0] for b in built]
         self.l1_wk = built[0][1]
         self.io = [hin, emb, w["wp"], w["wqk"], w["wc"], w["cw"], conv_state, hout, self.cst, shared.ts, self.rx]
+        if active is not None:
+            self.io.append(active)
 
     def run(self, par=0):
         """par: exchange slot. One parity is enough inside the decode (the layer all-reduces order the chips);
