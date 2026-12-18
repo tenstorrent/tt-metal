@@ -39,7 +39,7 @@ def record(g, out):
             if kind == "E":
                 data["selected"] = host(views[5, 1], 64).view(torch.int32)[:10].clone()
                 data["scores"] = host(views[4, 1], 1024).view(torch.float32)
-                data["shortcut"] = host(views[1, 3], 3072)
+                data["shortcut"] = host(views[1, 6 if (1, 6) in views else 3], 3072)
             out[i] = data
         head()
 

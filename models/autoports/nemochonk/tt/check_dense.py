@@ -13,8 +13,12 @@ from .dense import Dense, Exchange, flat, ring
 from .probe import traced_us
 
 
-def check(name, tensor, ref):
-    actual = [ring.tile_rows_to_flat(ttnn.to_torch(t).float(), ref.numel()) for t in ttnn.get_device_tensors(tensor)]
+def check(name, tensor, ref, *, halves=False):
+    def read(t):
+        data = ring.tile_rows_to_flat(ttnn.to_torch(t).float(), ref.numel() * (2 if halves else 1))
+        return data.reshape(-1, 2, 3072).sum(1).flatten() if halves else data
+
+    actual = [read(t) for t in ttnn.get_device_tensors(tensor)]
     y = ref.flatten().float()
     a = actual[0]
     pcc = torch.corrcoef(torch.stack((a, y)))[0, 1]

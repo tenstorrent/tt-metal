@@ -20,6 +20,7 @@ def main():
     p.add_argument("--reuse", type=int, default=MoE.reuse)
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
+    p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
     p.add_argument("--ahead", type=int, choices=range(24), default=Pipeline.ahead)
     p.add_argument("--rotate", type=int, default=Pipeline.rotate)
@@ -47,6 +48,7 @@ def main():
     Wide.precise, Wide.accum_update = a.precise_mix, a.accum_update
     Model.wide_fp32 = a.wide_fp32
     MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
+    MoE.correction = a.correction
     Pipeline.group_rows = a.group_rows
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
     Prompt.stream_tail = a.stream_tail

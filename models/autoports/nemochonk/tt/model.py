@@ -72,9 +72,10 @@ class Model:
             b = self.boundary
             # All buckets use one CQ. The leader's sharded pages also back B1.
             self.exchange._buffers.update({(0, 3): b.x, (1, 3): b.update, (2, 3): b.partial})
+            shortcut_pages = 6 if MoE.correction else 3
             values = [
                 b.x,
-                b.scratch("shortcut", 3),
+                b.scratch("shortcut", shortcut_pages),
                 b.routed,
                 b.update,
                 b.scratch("scores", 1),
@@ -85,7 +86,7 @@ class Model:
                 b.partial,
             ]
             self.moe_exchange._buffers.update(
-                {(i, n): buf for i, (n, buf) in enumerate(zip((3, 3, 3, 3, 1, 1, 1, 1, 10, -4), values))}
+                {(i, n): buf for i, (n, buf) in enumerate(zip((3, shortcut_pages, 3, 3, 1, 1, 1, 1, 10, -4), values))}
             )
         if self.wide_fp32:
             # One CQ, so the leader shard can hold the B1 path too.

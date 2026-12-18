@@ -66,8 +66,11 @@ class Group:
                 b.routed.buffer_address(),
                 *row_xy,
                 *peers,
-                *(self.peers if striped else []),
+                *(self.peers if striped else []) + ([("NEMO_GATE_CORRECTION", "1")] if correction else []),
             ]
+
+        correction = layer.correction and role == GATE
+        columns = 192 if correction else 96
 
         def kernel(name, config, values):
             return ttnn.KernelDescriptor(
@@ -75,7 +78,8 @@ class Group:
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n],
                 defines=([("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [])
-                + ([("NEMO_MOE_STRIPE", "1")] if striped else []),
+                + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
+                + ([("NEMO_GATE_CORRECTION", "1")] if correction else []),
                 runtime_args=values,
                 config=config,
             )
@@ -97,16 +101,16 @@ class Group:
             f32 = role == GATE
             cbs.extend(
                 [
-                    cb(0, BF16, 64 * m, 96 * groups, tiny=True, rows=m),
+                    cb(0, BF16, 64 * m, columns * groups, tiny=True, rows=m),
                     cb(1, BF16, 2048, 96),
                     cb(16, ttnn.float32 if f32 else BF16, (128 if f32 else 64) * m, groups, tiny=True, rows=m),
-                    cb(10, BF16, 2048, 3 if f32 else 2),
+                    cb(10, BF16, 2048, 6 if correction else 3 if f32 else 2),
                 ]
             )
         elif role != EXPERT:
             cbs.extend(
                 [
-                    vec(0, rows * 96),
+                    vec(0, rows * columns),
                     cb(1, BF16, 2048, 96),
                     cb(16, ttnn.float32, 128, rows, tiny=True) if role == GATE else vec(16, rows),
                 ]
@@ -159,10 +163,13 @@ class Routes:
             cb(7, 12288, ttnn.float32) if layer.precise else cb(7, 6144),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
-            cb(10, 6144),
+            cb(10, 12288 if layer.correction else 6144),
             cb(11, 12288, ttnn.float32),
             cb(14, 6144),
         ]
+        if layer.correction:
+            assert layer.precise
+            cbs.extend([cb(12, 6144), cb(13, 12288, ttnn.float32)])
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(self.workers):
             rd[c.x][c.y] = [
@@ -176,6 +183,8 @@ class Routes:
             ]
             cm[c.x][c.y] = r.scalars
         wide = [("NEMO_FP32_IN", "1")] if old.dtype == ttnn.float32 else []
+        if layer.correction:
+            wide.append(("NEMO_GATE_CORRECTION", "1"))
         read = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "multi_route.cpp"),
             defines=wide,
@@ -204,7 +213,12 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
     router = Routes(b, routers)
     producers = shared.cores.merge(down.cores)
     involved = producers.merge(gate.cores).merge(up.cores).merge(router.cores).merge(b.cores)
-    storage = [b.scratch(k, p) for k, p in zip(("shortcut", "scores", "selection", "latent", "acts"), (3, 1, 1, 1, 10))]
+    storage = [
+        b.scratch(k, p)
+        for k, p in zip(
+            ("shortcut", "scores", "selection", "latent", "acts"), (6 if layer.correction else 3, 1, 1, 1, 10)
+        )
+    ]
 
     def build():
         cbs, kernels = b.program(layer.wide, site, shared.peers, res, out, batch, gamma=layer.gamma)

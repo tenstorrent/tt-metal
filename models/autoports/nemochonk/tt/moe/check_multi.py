@@ -33,12 +33,14 @@ def validate(batch, view, gold, pos, bias):
     print("weights", weights[0].tolist())
     same = ids.sort(-1).values == expected.sort(-1).values
     print("exact sets", same.all(-1).sum().item(), "/", batch)
+    if MoE.correction:
+        good &= bool(same.all())
     good &= torch.equal(ids.sort().values, (probs + bias).topk(10).indices.sort().values)
     if good:
         raw = probs.gather(-1, ids)
         good &= torch.allclose(weights, raw / raw.sum(-1, keepdim=True) * 3.16, rtol=0.0005, atol=0.0001)
     for name in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
-        good &= bool(check(name, view[name], gold[name][pos]))
+        good &= bool(check(name, view[name], gold[name][pos], halves=MoE.correction and name == "shortcut"))
     return good
 
 
@@ -52,24 +54,27 @@ def main():
     p.add_argument("--depth", nargs="+", type=int, default=[4])
     p.add_argument("--pipeline", nargs="+", type=int, choices=[0, 1], default=[0])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
+    p.add_argument("--correction", action="store_true", default=MoE.correction)
+    p.add_argument("--wide-fp32", action="store_true")
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
     a = p.parse_args()
-    MoE.precise = a.precise
+    MoE.precise, MoE.correction = a.precise, a.correction
+    dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        b = Boundary(mesh)
+        b = Boundary(mesh, wide_fp32=a.wide_fp32)
         for index in a.layers:
             print("layer", index)
             model = MoE(mesh, ckpt, index, a.cache)
             bias = ckpt(f"layers.{index}.router_biases")
             gold = torch.load(a.folder / f"layer_{index:02d}.pt", weights_only=True, mmap=True)
             pos = torch.tensor([0, 17, 235, 511, *range(119, 131)])
-            old = b.alloc(9, gold["input"][pos])
-            res = b.alloc(9, gold["post_attention"][pos])
+            old = b.alloc(9, gold["input"][pos], dtype=dtype)
+            res = b.alloc(9, gold["post_attention"][pos], dtype=dtype)
             for batch in a.batches:
                 print("binding", batch)
                 args = (old, res, b.residuals[1], batch)

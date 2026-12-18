@@ -36,22 +36,22 @@ void scatter(uint32_t dst) {
 // transposes the 16-element faces into a contiguous M-row block.
 void stripe_inputs(uint32_t src, uint32_t slot) {
     constexpr uint32_t peers = role == gate ? 16 : 24;
-    constexpr uint32_t part = 6144 / peers, first = peer_arg + routers;
+    constexpr uint32_t part = reader_tiles * 64 / peers, first = peer_arg + routers;
     const uint32_t base = get_write_ptr(10);
-    cb_reserve_back(0, groups * 96);
+    cb_reserve_back(0, groups * reader_tiles);
     for (uint32_t u = 0; u < batch; ++u) {
         noc_async_read(row(u, src + part * slot), base + part * u, part);
     }
     noc_async_read_barrier();
     for (uint32_t u = 0; u < batch; ++u) {
-        const uint32_t dst = get_write_ptr(0) + (u / m * 6144 + part * slot) * m + (u % m) * 32;
+        const uint32_t dst = get_write_ptr(0) + (u / m * reader_tiles * 64 + part * slot) * m + (u % m) * 32;
         for (uint32_t off = 0; off < part; off += 32) {
             noc_async_write_one_packet(base + part * u + off, get_noc_addr(dst + off * m), 32);
         }
     }
     noc_async_write_barrier();
     for (uint32_t g = 0; g < groups; ++g) {
-        uint32_t p = get_write_ptr(0) + (g * 6144 + part * slot) * m;
+        uint32_t p = get_write_ptr(0) + (g * reader_tiles * 64 + part * slot) * m;
         for (uint32_t j = 1; j < peers; ++j) {
             uint32_t i = (j + slot) % peers;
             noc_async_write(p, addr(get_arg_val<uint32_t>(first + i), p), part * m);
@@ -63,7 +63,7 @@ void stripe_inputs(uint32_t src, uint32_t slot) {
     }
     noc_async_atomic_barrier();
     wait(2, peers);
-    cb_push_back(0, groups * 96);
+    cb_push_back(0, groups * reader_tiles);
 }
 
 void stripe_results(uint32_t dst) {
@@ -96,7 +96,7 @@ void kernel_main() {
 #if NEMO_MOE_STRIPE
         stripe_inputs(src, role == gate ? slot / 4 * 2 + slot % 4 : slot);
 #else
-        gather<0, 96>(src);
+        gather<0, reader_tiles>(src);
 #endif
         tape.mark(1);
     }

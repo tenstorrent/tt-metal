@@ -45,11 +45,16 @@ void kernel_main() {
     cb_push_back(3, 9 * rows);
     cb_push_back(5, 3);
     tape.mark(1);
+#ifdef NEMO_GATE_CORRECTION
+    constexpr uint32_t columns = 6;
+#else
+    constexpr uint32_t columns = 3;
+#endif
     for (uint32_t u = 0; u < rows; ++u) {
-        cb_wait_front(10, 3);
-        noc_async_write(get_read_ptr(10), addr(u, 2), 6144);
+        cb_wait_front(10, columns);
+        noc_async_write(get_read_ptr(10), addr(u, 2), columns * 2048);
         noc_async_write_barrier();
-        cb_pop_front(10, 3);
+        cb_pop_front(10, columns);
     }
     // First 24 are latent workers, followed by 32 expert-up workers.
     // The first 16 expert-up workers also own the router columns.

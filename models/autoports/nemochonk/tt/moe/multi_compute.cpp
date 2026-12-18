@@ -65,8 +65,9 @@ void reused() {
     for (uint32_t u = 0; u < batch; ++u) {
         matmul_init(x, w);
         tile_regs_acquire();
-        for (uint32_t k = 0; k < kt; ++k) {
-            matmul_tiles(x, w, transpose ? k * batch + u : u * kt + k, k, 0);
+        constexpr uint32_t columns = x == 0 ? reader_tiles : kt;
+        for (uint32_t k = 0; k < columns; ++k) {
+            matmul_tiles(x, w, transpose ? k * batch + u : u * columns + k, k % kt, 0);
         }
         if constexpr (role == shared && x == 0) {
             activate();
@@ -84,13 +85,13 @@ void kernel_main() {
     if constexpr (role != expert) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
 #if NEMO_MOE_STRIPE
-        cb_wait_front(0, groups * 96);
+        cb_wait_front(0, groups * reader_tiles);
         cb_wait_front(1, 96);
         for (uint32_t g = 0; g < groups; ++g) {
             matmul_init(0, 1);
             tile_regs_acquire();
-            for (uint32_t k = 0; k < 96; ++k) {
-                matmul_tiles(0, 1, g * 96 + k, k, 0);
+            for (uint32_t k = 0; k < reader_tiles; ++k) {
+                matmul_tiles(0, 1, g * reader_tiles + k, k % 96, 0);
             }
             if constexpr (role == gate) {
                 sigmoid_tile_init();
@@ -99,11 +100,11 @@ void kernel_main() {
             emit<16>();
         }
         cb_pop_front(1, 96);
-        cb_pop_front(0, groups * 96);
+        cb_pop_front(0, groups * reader_tiles);
 #else
-        cb_wait_front(0, batch * 96);
+        cb_wait_front(0, batch * reader_tiles);
         reused<0, 1, 96, 16>();
-        cb_pop_front(0, batch * 96);
+        cb_pop_front(0, batch * reader_tiles);
 #endif
     }
     if constexpr (role == shared) {

@@ -1,4 +1,4 @@
-Current item: Bound router delay and diagnose cached prompt replay | Started 2026-12-18T05:14:02Z | Next: Test early expert weight issue and per-reader virtual channels | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Extend corrected gate inputs to batched decode | Started 2026-12-18T05:15:29Z | Next: All-layer routing test and 32K teacher | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -475,3 +475,7 @@ Verified pydata__xarray-3993, raw and audited 1/1 [20.65%, 100%] after a further
 At 6ef4e255c8, 1797570626 streaming both planner and tail passed at 512, 513 and 2048 in 4.092, 4.149 and 11.389 ms. At 2048 first plan 2.166, last expert completion 10.773, last residual 11.272 ms. Total benefit 2.247 ms on top of the 13.636 ms result, projected 1.01 s across 32K. 1797570680 generated checkpoint at 1280 restores but fails exact cold replay, mean KL 0.002416 and 127/128 top-1. The first decode logit differs. Keep this mode off. Isolate prefill sizes and checkpoint types on the same prompts. Estimated 0.25 h.
 
 05:13 UTC. 1797570602 B1 layer 5 profiled schedule 7 at 139.866 µs, 39/55/71/135/263/519/327/775 all slower (139.907–142.331). Router input mix ready 20, gate ready 33, selected weights ready 50, last expert output 111, shared projection 124 µs. DRAM readers finish 23–94 µs (shared) and 9–35 (gate). Estimate 0.20 h. Overlap the ten 23-bit probability divisions and activation load with expert weight fetching, upper gain 17 µs, likely ~3 µs. Also vary read request VC by bank and reader to reduce skew, target 4 µs of 12 µs gap in gate completion after input receipt. Require identical rank results and fp32 checks.
+
+05:15 UTC. 3bb604febe 1797570872 precise shortcut mix, residuals and gate correction matched all 12 sets on layers 27, 5, 14 including the three failures. Layer 27 row 511 relative error after low correction 0.000818, margin 0.00008371, maximum sigmoid error 0.00005859. Extend to batched striped and direct readers (estimate 0.18 h). Each active gate worker reads another 6 KiB per row and reuses the same 96 tiles, adding 96 HiFi4 matmuls per M8 and no DRAM. Upper bandwidth cost on 16 independent readers is ~3.1 µs for each row at 32 GB/s per core, ~3.1 µs per B16 per core with 16-way striping before distribution. No extra latent matmuls.
+
+1797570820 and 0837 verified exact T2048 state and residual in modes 16379 and 81915 against 128 mode 2043, 3212.429 and 2364.281 µs. 1797570856 streamed MoE tail alone passed 512, 513 and 2048 at 4.119, 4.174 and 11.668 ms.
