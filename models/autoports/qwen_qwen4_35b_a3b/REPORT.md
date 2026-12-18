@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: whole-model decode speed (GDN, QSA agents), accuracy harness (agent), prefill speed (agent), vLLM adapter (agent) | started 2026-12-18T12:20Z | next: decode generator traced in the adapter, served checks, short evals | decode DRAM util @ b1/32K: 0.317 (13.01 ms)
+**Status:** current: one-program decoder layers (agent), long-context decode defect (harness+QSA), serving on fused decoder (adapter), prefill fast path (agent) | started 2026-12-18T16:26Z | next: served checks, 128/128, short evals | decode DRAM util @ b1/32K: 0.31 (13.4 ms)
 
 (Full report is filled in as the run progresses.)
 
@@ -269,3 +269,9 @@
   the QSA layer test with realistic caches; GDN ~0.50 ms, MoE ~0.57 ms, LM head 0.75 ms. The 98 ms step at 32K is
   therefore a test-setup artifact candidate (aliased pages and/or all-tied indexer scores on zero caches) — being
   checked; with the layer-test QSA time the step would be ~55 ms (floor 25.7 ms → util ~0.47).
+- 16:25 MoE/GDN (agent): DRAM microbenchmark (tests/bench_dram.py) — **one NOC caps a bank at 42–49 GB/s; both
+  NOCs 58–63 GB/s/bank (464–504 GB/s per chip)**: the routed stream was NOC-imbalanced (gate/up 2/3 of the bytes on
+  one NOC). gate/up blocks balanced over both NOCs: MoE B=1 100.8 → 96.5 µs, B=32 690 → 626 µs. GDN B=32: exp(g)
+  once per layer + fewer DST batches → layer −85 µs. Whole model HEAD: B=1 4K 12.11 ms (util 0.338); B=32 4K
+  ROUTES=text 46.75 ms (floor 24.54 → util 0.525). Not built (bounded): expert-tail split (≤3.7 µs), distributed hub
+  merge (8–10 µs at B=32). Next (agent): one program per decoder layer (82 → ~42 programs/step; ~24 µs per switch).
