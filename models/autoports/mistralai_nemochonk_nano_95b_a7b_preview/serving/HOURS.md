@@ -70,5 +70,5 @@ penalties note 0.3 h.
 | (this commit) README option 6 + penalties note, HOURS | tt-metal | 19:16 | 19:18 | 0.3 h | |
 | `ca5dfc8f90f` LocalTopK default (topk32 + draw2) | tt-metal | 19:56 | 19:57 | - | |
 | `e8ee3307138` zones + prof2 (broke the sampler build: compute zone without the profiler header) | tt-metal | 19:57 | 19:58 | - | job prof2 21:19: trisc build failure |
-| `9e5a92963ab` fix; `tools/check_kernels.py` (lead) | tt-metal | 21:22 | 21:35 | 0.3 h | job prof3 queued 21:25 |
+| `9e5a92963ab` fix; `tools/check_kernels.py` (lead) | tt-metal | 21:22 | 21:24 | 0.3 h | job prof3 queued 21:23 |
 
