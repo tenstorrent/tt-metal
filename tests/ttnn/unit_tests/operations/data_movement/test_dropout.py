@@ -206,14 +206,18 @@ def test_dropout_mask_differs_across_cores(device, use_per_device_seed):
 def dropout_reference_mask(seed, probability, tiles_h, tiles_w):
     """The mask of a [tiles_h * 32, tiles_w * 32] tensor: tiles are indexed in row-major tile order."""
     draw31 = reference_draw31(seed, range(tiles_h * tiles_w))
-    dropped = draw31 < int(np.float64(2**31 - 1) * probability)
+    # As the factory converts it: the float32 probability times INT_MAX, and 2^31 for p = 1 (INT_MAX is itself a draw).
+    probability = np.float32(probability)
+    threshold = 2**31 if probability >= 1.0 else int(np.float64(2**31 - 1) * np.float64(probability))
+    dropped = draw31 < threshold
     return torch.from_numpy(dropped.reshape(tiles_h, tiles_w, 32, 32).transpose(0, 2, 1, 3).reshape(tiles_h * 32, -1))
 
 
 # On Quasar dropout_keyed_tile reseeds the stream kernel per tile instead of computing the counter hash.
 @pytest.mark.skipif(is_quasar(), reason="Quasar falls back to reseeded stream kernels")
 @pytest.mark.parametrize("seed", [0, 1234, 0xFFFFFFFF])
-@pytest.mark.parametrize("probability", [0.1, 0.5])
+# 0.2498779129236368 rounds to a float32 whose threshold differs from the float64 one, which drops seed 0's first draw.
+@pytest.mark.parametrize("probability", [0.1, 0.5, 0.2498779129236368])
 def test_dropout_mask_matches_host_reference(device, seed, probability):
     """The mask of each element is a function of the seed and its position alone, reproducible on the host."""
     tiles_h, tiles_w = 3, 5
