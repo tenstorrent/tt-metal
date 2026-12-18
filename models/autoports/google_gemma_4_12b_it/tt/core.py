@@ -58,6 +58,16 @@ class Gemma4Core:
     def WEIGHT_DRAM_BYTES(self):
         return self.weight_dram_bytes()
 
+    def decode_weight_bytes(self):
+        """Bytes of weights each decode step reads: every layer matrix and the LM head at their stored dtype."""
+        bpe = {ttnn.bfloat8_b: 1.0625, ttnn.bfloat4_b: 0.5625, ttnn.bfloat16: 2}
+        n = 0
+        for L in self.w.layers:
+            for k in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
+                if k in L:
+                    n += math.prod(L[k].shape) * bpe[L[k].dtype]
+        return int(n + math.prod(self.w.lm_head.shape) * bpe[self.w.lm_head.dtype])
+
     def weight_dram_bytes(self):
         n = 0
         for L in self.w.layers:

@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Decode speed sweep: traced step at each (batch, context), DRAM floor (weights + KV read) and utilization.
+
+Every user sits at position ctx-1. Page tables as vLLM gives them: full group all ctx/128 blocks, sliding groups only
+the blocks of the last window (the rest the null block 0). KV contents are zeros (timing only).
+
+  python -m models.autoports.google_gemma_4_12b_it.tests.test_decode_sweep --points 1:4096 1:32768 16:4096
+"""
+import argparse
+import json
+import time
+
+import torch
+
+import ttnn
+
+from ..tt.core import Gemma4Core
+from ..tt.kv_layout import standalone_layout
+
+BW = 512e9
+OUT = "/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/sweep.json"
+
+
+def kv_read_bytes(ctx):
+    """Per user per step: sliding 40 layers x min(ctx, 1024) x 8 heads x 256 x (K+V); full 8 x ctx x 512 x (K+V); bfp8."""
+    return 40 * min(ctx, 1024) * 8 * 256 * 2 * 1.0625 + 8 * ctx * 512 * 2 * 1.0625
+
+
+def tables_for(layout, B, ctx):
+    tabs, nxt = [], 1
+    for g in layout.groups:
+        t = torch.zeros(32, g.table_width, dtype=torch.int32)
+        nblk = -(-ctx // g.block_size)
+        first = 0 if g.kind == "full" else max(0, (ctx - 1 - 1024) // g.block_size)
+        for r in range(B):
+            n = nblk - first
+            t[r, first:nblk] = torch.arange(nxt, nxt + n, dtype=torch.int32)
+            nxt += n
+        tabs.append(t)
+    return tabs, nxt
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--points", nargs="+", default=["1:4096", "1:32768", "16:4096", "16:32768"])
+    ap.add_argument("--iters", type=int, default=20)
+    args = ap.parse_args()
+    pts = [tuple(int(v) for v in p.split(":")) for p in args.points]
+    max_ctx = max(c for _, c in pts)
+    dev = ttnn.open_device(device_id=0, trace_region_size=96 * 1024 * 1024)
+    results = []
+    try:
+        core = Gemma4Core(dev, max_seq_len=max_ctx, load_prefill=False)
+        wbytes = core.decode_weight_bytes()
+        need = max(tables_for(standalone_layout(1, max_ctx), B, c)[1] for B, c in pts)
+        layout = standalone_layout(num_blocks=need, max_seq_len=max_ctx)
+        kv = core.allocate_kv_cache(layout)
+        inp = core.decode_inputs(16)
+        out = ttnn.from_torch(
+            torch.zeros(1, 1, 32, 262144),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        h2d = lambda t, dt, dst: ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT), dst
+        )
+        for B, ctx in pts:
+            tabs, _ = tables_for(layout, B, ctx)
+            for g, t in enumerate(tabs):
+                h2d(t, ttnn.int32, inp["page_tables"][g])
+            pos = torch.full((32,), -1, dtype=torch.int32)
+            pos[:B] = ctx - 1
+            h2d(pos, ttnn.int32, inp["positions"])
+            tok = torch.zeros(1, 1, 1, 32, dtype=torch.int32)
+            tok[0, 0, 0, :B] = 818
+            h2d(tok, ttnn.uint32, inp["tokens"])
+            core.decode_step(kv, B, out)
+            ttnn.synchronize_device(dev)
+            tid = ttnn.begin_trace_capture(dev, cq_id=0)
+            core.decode_step(kv, B, out)
+            ttnn.end_trace_capture(dev, tid, cq_id=0)
+            ttnn.execute_trace(dev, tid, cq_id=0, blocking=True)
+            t0 = time.time()
+            for _ in range(args.iters):
+                ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(dev)
+            dt = (time.time() - t0) / args.iters
+            ttnn.release_trace(dev, tid)
+            lg = ttnn.to_torch(out).float()[0, 0, :B]
+            kvb = B * kv_read_bytes(ctx)
+            floor = (wbytes + kvb) / BW
+            r = dict(
+                batch=B,
+                ctx=ctx,
+                ms=dt * 1e3,
+                floor_ms=floor * 1e3,
+                util=floor / dt,
+                weight_gb=wbytes / 1e9,
+                kv_gb=kvb / 1e9,
+                finite=bool(torch.isfinite(lg).all()),
+            )
+            results.append(r)
+            print(
+                f"B={B} ctx={ctx}: {dt * 1e3:.2f} ms/step (traced), floor {floor * 1e3:.2f} ms "
+                f"(weights {wbytes / 1e9:.2f} GB + KV {kvb / 1e9:.2f} GB), DRAM util {floor / dt:.3f}, "
+                f"{B / dt:.1f} tok/s total, logits finite {r['finite']}",
+                flush=True,
+            )
+        json.dump(results, open(OUT, "w"), indent=1)
+    finally:
+        ttnn.close_device(dev)
+
+
+if __name__ == "__main__":
+    main()
