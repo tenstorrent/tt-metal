@@ -400,13 +400,26 @@ class Golden:
         return self._dest_to_register(cfg, Reg.SRC_B, source, into, src_format)
 
     def dest_to_l1(
-        self, cfg: OpConfig, into: Slot = Out(), source: Slot = Dest()
+        self,
+        cfg: OpConfig,
+        into: Union[Slot, Sequence[Slot]] = Out(),
+        source: Union[Slot, Sequence[Slot]] = Dest(),
     ) -> Step:
-        """Pack Dest out to the L1 buffer `into`, with the packer's effects."""
+        """Pack Dest out to the L1 buffer `into`, with the packer's effects.
+
+        Several `source` tiles pack as one buffer, as an untilize writes rows
+        that span tiles, and several `into` slots each take an equal share.
+        """
+        sources, intos = _as_slots(source), _as_slots(into)
 
         def run(regs: Registers) -> None:
-            regs[into] = self.blocks.dest_to_l1(
-                regs[source],
+            dest = (
+                regs[sources[0]]
+                if len(sources) == 1
+                else torch.cat([regs[slot].reshape(-1) for slot in sources])
+            )
+            l1 = self.blocks.dest_to_l1(
+                dest,
                 cfg.out_format,
                 cfg.dest_format,
                 relu_type=cfg.pack.relu_type,
@@ -415,8 +428,16 @@ class Golden:
                 stoch_rnd=cfg.pack.stoch_rnd,
                 geometry=cfg.geometry,
             )
+            if len(intos) == 1:
+                regs[intos[0]] = l1
+                return
+            share = len(l1) // len(intos)
+            for i, slot in enumerate(intos):
+                regs[slot] = l1[i * share : (i + 1) * share]
 
-        return Step(f"dest_to_l1({into})", run, reads=(source,), writes=(into,))
+        return Step(
+            f"dest_to_l1({_slot_names(intos)})", run, reads=sources, writes=intos
+        )
 
     def src_to_dest(
         self,

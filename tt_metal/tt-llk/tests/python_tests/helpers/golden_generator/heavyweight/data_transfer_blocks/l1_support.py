@@ -9,11 +9,14 @@ also records which architecture it belongs to, so an error can name the device.
 """
 
 from dataclasses import dataclass, replace
-from typing import FrozenSet, Optional, Sequence, Union
+from functools import lru_cache
+from typing import FrozenSet, Optional, Sequence, Tuple, Union
 
 import torch
 from helpers.chip_architecture import ChipArchitecture
 from helpers.format_config import DataFormat
+from helpers.tile_constants import FACE_C_DIM, MAX_NUM_FACES
+from helpers.tilize_untilize import tilize_block
 
 from .l1_codec import (
     MAX_FACE_R_DIM,
@@ -43,8 +46,9 @@ class Geometry:
     dest_acc: bool = False
     twos_complement: bool = False
     #: Tiles per row when the L1 holds whole rows rather than tiles. The
-    #: unpacker reorders the rows into tiles (tilize). None reads tiles as stored.
-    tilize_ct_dim: Optional[int] = None
+    #: unpacker tilizes such an L1 and the packer untilizes into it. None for
+    #: tiles as stored.
+    row_major_ct_dim: Optional[int] = None
 
     def __post_init__(self) -> None:
         # The codec tests dest_acc with a plain ``if`` and DestAccumulation has
@@ -164,3 +168,64 @@ class L1Support:
 
 
 L1Buffer = Union[Sequence[int], bytes]
+
+
+@lru_cache(maxsize=None)
+def _row_major_index(
+    rows: int, cols: int, tile_rows: int, tile_cols: int
+) -> torch.Tensor:
+    """The row-major index of each datum, in tile order.
+
+    Built from an ``arange``, since the helper casts to its format's dtype.
+    """
+    return (
+        tilize_block(
+            torch.arange(rows * cols),
+            dimensions=[rows, cols],
+            stimuli_format=DataFormat.Int32,
+            tile_dimensions=[tile_rows, tile_cols],
+        )
+        .flatten()
+        .long()
+    )
+
+
+def _row_major_order(
+    values: torch.Tensor, geometry: Geometry
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """`values` flattened, and the row-major index of each datum in tile order."""
+    tile_rows = geometry.face_r_dim * (2 if geometry.num_faces == MAX_NUM_FACES else 1)
+    tile_cols = FACE_C_DIM * (1 if geometry.num_faces == 1 else 2)
+    cols = geometry.row_major_ct_dim * tile_cols
+    flat = values.reshape(-1)
+    rows, remainder = divmod(flat.numel(), cols)
+    if remainder or rows % tile_rows:
+        raise ValueError(
+            f"{flat.numel()} datums are not whole rows of "
+            f"{geometry.row_major_ct_dim} tiles of {tile_rows}x{tile_cols}"
+        )
+    return flat, _row_major_index(rows, cols, tile_rows, tile_cols)
+
+
+def rows_to_tiles(values: torch.Tensor, geometry: Geometry) -> torch.Tensor:
+    """Whole rows read from L1, in tile order, as a tilizing unpack reads them.
+
+    Unchanged unless `geometry` says the L1 holds rows.
+    """
+    if geometry.row_major_ct_dim is None:
+        return values
+    flat, index = _row_major_order(values, geometry)
+    return flat[index]
+
+
+def tiles_to_rows(values: torch.Tensor, geometry: Geometry) -> torch.Tensor:
+    """Tiles in row order, as an untilizing pack writes them to L1.
+
+    Unchanged unless `geometry` says the L1 holds rows.
+    """
+    if geometry.row_major_ct_dim is None:
+        return values
+    flat, index = _row_major_order(values, geometry)
+    rows = torch.empty_like(flat)
+    rows[index] = flat
+    return rows
