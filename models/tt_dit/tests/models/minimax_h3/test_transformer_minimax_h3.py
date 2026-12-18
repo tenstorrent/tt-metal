@@ -34,6 +34,7 @@ from ....models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3T
 from ....models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
+from ....pipelines.minimax_h3.dbcache_minimax_h3 import MiniMaxH3CachedRequest, real_rows
 from ....pipelines.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
     MINIMAX_H3_FPS,
@@ -47,10 +48,14 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_BUCKET_LADDE
 from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, vsa_min_padded_len
 from ....utils.check import assert_quality
+from ....utils.dbcache import DBCacheConfig
+from ....utils.dbcache_runner import DBCache
 from ....utils.device_constants import WORMHOLE_COMPUTE_GRID
 from ....utils.tensor import bf16_tensor, bf16_tensor_2dshard, from_torch, local_device_to_torch
 from ....utils.test import skip_if_unsupported_num_links
+from ....utils.tracing import Tracer
 from .common import (
+    _BH_ONLY,
     GALAXY_RING,
     GALAXY_RING_AND_LINE,
     REAL_BLOCK_CONFIG,
@@ -60,6 +65,7 @@ from .common import (
     TAG_TEXT,
     TAG_VIDEO,
     TT_BLOCK_CONFIG,
+    _ring_8k,
     format_host_times,
     packed_layout,
     randomize_norm_weights,
@@ -616,6 +622,157 @@ def test_minimax_h3_transformer_dynamic_length_rejects_trace(
     )
     with expect_error(RuntimeError, "eager-only"):
         tt_model(**inputs.tt, traced=True)
+
+
+def _split_forward_model(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, dynamic_length: bool):
+    """A 3-block model (so the F1 split leaves a body of more than one block) and its inputs, static sources bound.
+    The packed length is unaligned, so the sequence has pad rows."""
+    inputs = _prepare_tt_inputs(
+        mesh_device,
+        sp_axis,
+        tp_axis,
+        num_links,
+        topology,
+        _modality_metadata(512, 256, 1344, (8, 8), ()),
+        text_dim=TEXT_DIM,
+        video_patch_dim=VIDEO_PATCH_DIM,
+        audio_channels=AUDIO_IN_CHANNELS,
+        head_dim=ATTENTION_HEAD_DIM,
+        rope_freq_dim=ROPE_FREQ_DIM,
+        rope_theta=ROPE_THETA,
+    )
+    config = {**TRANSFORMER_CONFIG, "num_layers": 3}
+    torch_model = TorchMiniMaxH3Transformer(**config, rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
+    torch_model = torch_model.to(torch.float32)
+    randomize_norm_weights(torch_model)
+    tt_model = MiniMaxH3Transformer3DModel(
+        **config,
+        mesh_device=mesh_device,
+        ccl_manager=inputs.ccl_manager,
+        parallel_config=inputs.parallel_config,
+        is_fsdp=is_fsdp,
+        **({"dynamic_length": True, "kv_gather_capacity": inputs.padded_len} if dynamic_length else {}),
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    tt_model.prepare_static_sources(**inputs.tt_static)
+    return tt_model, inputs
+
+
+def _outputs_to_torch(mesh_device: ttnn.MeshDevice, outputs) -> list[torch.Tensor]:
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=[0, 1], mesh_shape=tuple(mesh_device.shape))
+    return [ttnn.to_torch(t, mesh_composer=composer) for t in outputs]
+
+
+@GALAXY_RING
+@pytest.mark.parametrize("dynamic_length", [False, True], ids=["static", "dynamic"])
+def test_minimax_h3_transformer_split_forward(
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    num_links: int,
+    is_fsdp: bool,
+    topology: ttnn.Topology,
+    dynamic_length: bool,
+    reset_seeds,
+) -> None:
+    """`forward` equals `epilogue(*run_blocks(*prologue(...)))` over all blocks and split after block 0, as DBCache's
+    F1B0 runs it, bit for bit."""
+    skip_if_unsupported_num_links(mesh_device, num_links)
+    tt_model, inputs = _split_forward_model(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, dynamic_length)
+    n = tt_model.num_blocks
+    assert n == 3
+
+    reference = _outputs_to_torch(mesh_device, tt_model(**inputs.tt))
+
+    hidden, carry = tt_model.prologue(**inputs.tt)
+    whole = _outputs_to_torch(mesh_device, tt_model.epilogue(*tt_model.run_blocks(hidden, carry, start=0, end=n)))
+
+    hidden, carry = tt_model.prologue(**inputs.tt)
+    head, _ = tt_model.run_blocks(hidden, carry, start=0, end=1)
+    body, _ = tt_model.run_blocks(head, carry, start=1, end=n)
+    split = _outputs_to_torch(mesh_device, tt_model.epilogue(body, carry))
+
+    for name, outputs in (("whole", whole), ("split", split)):
+        for modality, expected, actual in zip(("video", "audio"), reference, outputs):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"{name} {modality} differs from forward")
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "sp_axis", "tp_axis", "num_links", "device_params", "topology", "is_fsdp"),
+    [
+        pytest.param(
+            (4, 8),
+            1,
+            0,
+            2,
+            {**_ring_8k, "trace_region_size": 200_000_000},
+            ttnn.Topology.Ring,
+            False,
+            id="4x8sp1tp0nl2_ring_is_fsdp0",
+            marks=_BH_ONLY,
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_minimax_h3_transformer_traced_forward(
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    num_links: int,
+    is_fsdp: bool,
+    topology: ttnn.Topology,
+    reset_seeds,
+) -> None:
+    """The traced `forward` (prologue, captured block loop, epilogue) matches the eager one at capture and replay."""
+    skip_if_unsupported_num_links(mesh_device, num_links)
+    tt_model, inputs = _split_forward_model(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, False)
+
+    eager = _outputs_to_torch(mesh_device, tt_model(**inputs.tt))
+    for call in ("capture", "replay"):
+        traced = _outputs_to_torch(mesh_device, tt_model(**inputs.tt, traced=True))
+        for modality, expected, actual in zip(("video", "audio"), eager, traced):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"traced {call} {modality} differs")
+    Tracer.release_all()
+
+
+@GALAXY_RING
+@pytest.mark.parametrize("dynamic_length", [False, True], ids=["static", "dynamic"])
+def test_minimax_h3_transformer_dbcache(
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    num_links: int,
+    is_fsdp: bool,
+    topology: ttnn.Topology,
+    dynamic_length: bool,
+    reset_seeds,
+) -> None:
+    """Two DBCache steps on the same inputs: step 0 computes, step 1 measures a zero difference over the masked rows,
+    caches, and its output matches the computed one."""
+    skip_if_unsupported_num_links(mesh_device, num_links)
+    tt_model, inputs = _split_forward_model(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, dynamic_length)
+    step_keys = ("video_1BVC", "audio_1BAC", "timestep")
+    request_inputs = {k: v for k, v in inputs.tt.items() if k not in step_keys}
+    step_inputs = {k: inputs.tt[k] for k in step_keys}
+    config = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=0.05, max_warmup_steps=1)
+    dbcache = DBCache([MiniMaxH3CachedRequest(tt_model, **request_inputs)], config, devices=[mesh_device])
+    diff_mask = from_torch(
+        real_rows(inputs.padded_len, inputs.seq_len, None).reshape(1, 1, inputs.padded_len, 1),
+        device=mesh_device,
+        mesh_axes=[..., sp_axis, None],
+    )
+
+    outputs = []
+    for _ in range(2):
+        dbcache.start(0, traced=False, diff_mask=diff_mask, **step_inputs)
+        (step_outputs,) = dbcache.finish()
+        outputs.append(_outputs_to_torch(mesh_device, step_outputs))
+
+    assert dbcache.cached_steps == [1]
+    assert dbcache.diffs[1] == 0.0
+    for modality, computed, cached in zip(("video", "audio"), *outputs):
+        logger.info(f"{modality}: cached vs computed")
+        assert_quality(computed, cached, pcc=0.9999)
 
 
 def test_agmm_pins_optional_layer_missing_on_wormhole(expect_error) -> None:
