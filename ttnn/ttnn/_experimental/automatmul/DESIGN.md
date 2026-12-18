@@ -14474,6 +14474,36 @@ hotfixes; device results: DEVICE_TINY2 below).
     at K 1024 (+5-10 %, 4 K blocks) on Galaxy; zones queued (QB2 293440 z_c128_4x1i4 / i8). TINY4-c: BANDS k-split
     launches (90 cores vs 8: t8_m33_k256 k2 priced 5.06 vs measured 5.47, k1 exact) beyond launch_floor's core-count fit.
     Galaxy absolute level ~10 % over on a09u20: its contour (1.19 GHz at 32 cores, 0.91 at 55) is above the default.
+    That is a node effect, not a pricing term: planning stays independent of the die / node (user, 2026-12-17).
+- **TINY5 zone reading (2026-12-18, Galaxy 294411 zones; per-core durations in each core's own clock).**
+  - (c) t8_m33_k256_n256 k1 (8 cores) vs k2 (90 cores in the bounding box, 16 working: every BANDS kernel, CB, semaphore
+    and runtime-argument set is on the whole box, 74 idle cores run 86-cycle kernels). Per-core kernel durations: k1
+    median 6373 / max 6632 cycles, k2's band-0 cores median 6470 / max 6565. The traced periods differ by 0.26 us (5.21
+    / 5.47) and the price has k2 0.14 us under k1 (kernel end 4.145 vs 4.284 us at 1.35 GHz). So ~0.1 us of the miss is
+    in the kernels (k2's band 0: own half-K compute, the partial's arrival, the copy-add, the copy-out: 1.1 k cycles
+    after P_RECV) and the rest (~0.25 us) lies outside every core's kernel span: the launch of the 90-core program (TRC:
+    in a trace the dispatch overlaps the previous program and the go waits only for its completion, so a per-core term
+    must be measured there). Galaxy 294995 replays both under the dispatch-core profiler (t5_dz.py), with M 9 K 512 k1
+    / k4 (TINY2's QB2 pair: 3.92 / 4.24 us at flat spans).
+  - (d1) t8_m1_k5120_n512_bf4 P1c1k2 swap 0 / 1 (traced 7.48 / 8.73 us). Both are weight-read bound on the device:
+    swap 0's 32 readers take 6.9-7.1 k cycles each (bf4 pages of 576 B, one page per request, 1152 B apart in the bank:
+    320 pages per bank in ~7 k cycles, 22 cycles per page per bank, 26 B / cycle); swap 1's NoC1 readers finish unevenly,
+    5.2-8.2 k cycles, its slowest 1.1 k later. Compute ends ~0.7 k cycles after each core's last weight block. The
+    price has the weight read at 3.19 / 4.94 us (43 B / cycle per bank at swap 0) and both masked by a compute end of
+    act_end + 2.00 us (every K block's compute after the whole resident activation lands: 3.54 + 2.00 / 3.49 + 2.00),
+    so the two variants price equal and the 0.06 us activation-side difference picks swap 1. Missing mechanism: the
+    per-page cost of small block-float pages at the bank (one 576 B request at a time per reader, 4 readers per bank)
+    and the NoC1 doors' per-reader spread; the compute end must follow each block's own inputs (it does in the
+    kernel). Open (§4 TINY4-d).
+  - (e) M 96 3072x4096 (Galaxy zones, 194d): the forced 2D's fill (kernel start -> first matmul) 4.4 k cycles median
+    (max 5.5 k), block period 5.2 k cycles; the 1D's fill 3.4 k, block period 3.9 k. In cycles the 2D price matches
+    (127.9 k priced vs ~127.8 k measured) and the 1D's is 3 % under (125.8 k vs ~129.5 k); Galaxy's traced times keep
+    the 1D ahead (113.7 vs 118.6 us). The 1.016 of tt is QB2's (292950: 2D 91.2 us measured, priced 98.75 at 1.284
+    GHz; the 2D's cycles at QB2's 1.35 GHz cap need <= 123 k): QB2's own zones (293440 z_96 / z_128) decide between the
+    2D's QB2 clock and its cycles there.
+  - (i8) Galaxy 294411's 1D 4x1 at ibw 4 (z_c96_4x1): fill 7.0 k cycles (the first in0 block: C_WAIT0 6.6 k), block
+    period 7.2 k (priced blk_c 8.1 us at 0.863 GHz = 7.0 k). ibw 8 zones of the regressed cells (M 128 K 2048, M 64 / 96
+    K 1024) run in Galaxy 294995.
 - **R10 diagnosis (TINY4, in progress).** Hypothesis: the packer's exponent section for an 8-row block-float tile differs
   from the host's (ttnn's tilize: one exponent per 16-datum face row, 16 B for 8x32 bf8) or the packer writes past the
   tile's raw size (272 / 144 B), so a reader at the host's layout sees shifted mantissas (deterministic PCC ~0, as
