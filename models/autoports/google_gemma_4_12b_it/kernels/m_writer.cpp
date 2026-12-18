@@ -13,6 +13,7 @@ constexpr uint32_t ATTN_FROM_DRAM = get_named_compile_time_arg_val("attn_from_dr
 constexpr uint32_t LMHEAD = get_named_compile_time_arg_val("lmhead");
 constexpr uint32_t QKV_OUT = get_named_compile_time_arg_val("qkv_out");  // 0 none, 1 to attention cores, 2 to DRAM
 constexpr uint32_t X_DBG = get_named_compile_time_arg_val("x_dbg");
+constexpr uint32_t LOG_PAGE = get_named_compile_time_arg_val("log_page");  // logits page bytes (2048: 32x32 tiles)
 
 static uint32_t own;
 static uint32_t owner_xy[N_OWNERS];
@@ -89,7 +90,8 @@ void kernel_main() {
     if constexpr (LMHEAD) {
         cb_reserve_back(CB_IN, N_OWNERS * NSL);
         cb_push_back(CB_IN, N_OWNERS * NSL);
-        const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_addr, .page_size = ATB};
+        // a [16,32] tile is the first 1 KB (faces 0, 1) of a 32x32 tile: rows 0..15 of the [32, vocab] logits
+        const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_addr, .page_size = LOG_PAGE};
         for (uint32_t i = 0; i < n_out; ++i) {
             cb_wait_front(CB_LOG, 1);
             noc_async_write(get_read_ptr(CB_LOG), get_noc_addr(get_arg_val<uint32_t>(tbl + i), gen), ATB);

@@ -10,7 +10,8 @@ using namespace g4;
 constexpr uint32_t RING = get_named_compile_time_arg_val("ring_tiles");
 constexpr uint32_t WTB = get_named_compile_time_arg_val("w_tile_bytes");
 constexpr uint32_t ATB = get_named_compile_time_arg_val("act_tile_bytes");
-constexpr uint32_t X_FROM_DRAM = get_named_compile_time_arg_val("x_from_dram");
+constexpr uint32_t X_FROM_DRAM = get_named_compile_time_arg_val("x_from_dram");  // 1: x tiles in DRAM, 2: embedding
+constexpr uint32_t EMB_PAGE = 3840 * 2;  // row-major embedding row (bf16, sqrt(hidden) folded)
 constexpr uint32_t ATTN_FROM_DRAM = get_named_compile_time_arg_val("attn_from_dram");
 constexpr uint32_t LMHEAD = get_named_compile_time_arg_val("lmhead");
 constexpr uint32_t MAX_IF = 4;  // groups in flight
@@ -117,7 +118,8 @@ void kernel_main() {
     const uint32_t half = get_arg_val<uint32_t>(a++);
     const uint32_t ones_addr = get_arg_val<uint32_t>(a++);
     const uint32_t wv_addr = get_arg_val<uint32_t>(a++);  // [16 rows, 2*3840] post_attn | post_ff, tiles [TH,32]
-    const uint32_t x_addr = get_arg_val<uint32_t>(a++);   // x_from_dram: [TH, 3840] bf16 tiles
+    const uint32_t x_addr = get_arg_val<uint32_t>(a++);   // x_from_dram 1: [TH, 3840] bf16 tiles; 2: embedding table
+    const uint32_t tok_addr = get_arg_val<uint32_t>(a++);  // x_from_dram 2: tokens uint32 [32] row-major (one page)
     const uint32_t attn_addr = get_arg_val<uint32_t>(a++);
     const uint32_t n_attn = get_arg_val<uint32_t>(a++);
     const uint32_t n_seg = get_arg_val<uint32_t>(a++);
@@ -140,8 +142,42 @@ void kernel_main() {
         // norm weight vectors: post_attn tiles at pages first_hid + 8i, post_ff at 120 + first_hid + 8i
         read_strided_tiles(CB_WV, wv_addr, ATB, first_hid, NSL);
         read_strided_tiles(CB_WV, wv_addr, ATB, 128 + first_hid, NSL);
-        if constexpr (X_FROM_DRAM) {
+        if constexpr (X_FROM_DRAM == 1) {
             read_strided_tiles(CB_XIN, x_addr, ATB, first_hid, NSL);
+        } else if constexpr (X_FROM_DRAM == 2) {
+            // embedding gather: for each user row r and own hidden tile n, the 32 values (64 B) at columns 32n..32n+31
+            // of row tokens[r]; written into the [16,32] tile faces (face0 = cols 0..15, face1 = cols 16..31).
+            const uint32_t scratch = get_write_ptr(CB_SQ);  // reader is not a CB_SQ producer; free until compute starts
+            const InterleavedAddrGen<true> tg = {.bank_base_address = tok_addr, .page_size = 128};
+            noc_async_read(get_noc_addr(0, tg), scratch, 128);
+            noc_async_read_barrier();
+            volatile tt_l1_ptr uint32_t* tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+            const InterleavedAddrGen<true> eg = {.bank_base_address = x_addr, .page_size = EMB_PAGE};
+            const uint32_t chunk = scratch + 128;  // 16 rows x 8 tiles x 64 B
+            for (uint32_t r = 0; r < 16; ++r) {
+                const uint32_t row = tok[r];
+                for (uint32_t i = 0; i < NSL; ++i) {
+                    noc_async_read(get_noc_addr(row, eg, (first_hid + 8 * i) * 64), chunk + (r * NSL + i) * 64, 64);
+                }
+            }
+            cb_reserve_back(CB_XIN, NSL);
+            noc_async_read_barrier();
+            const uint32_t xin = get_write_ptr(CB_XIN);
+            for (uint32_t r = 0; r < 16; ++r) {
+                for (uint32_t i = 0; i < NSL; ++i) {
+                    volatile tt_l1_ptr uint32_t* src =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(chunk + (r * NSL + i) * 64);
+                    volatile tt_l1_ptr uint32_t* f0 =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xin + i * ATB + r * 32);
+                    volatile tt_l1_ptr uint32_t* f1 =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xin + i * ATB + 512 + r * 32);
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        f0[w] = src[w];
+                        f1[w] = src[8 + w];
+                    }
+                }
+            }
+            cb_push_back(CB_XIN, NSL);
         } else {
             cb_reserve_back(CB_XIN, NSL);  // residual already in the persistent buffer
             cb_push_back(CB_XIN, NSL);

@@ -162,6 +162,8 @@ class DecodeLayerM:
         x_dbg=False,
         attn_units=0,
         qkv_cols=0,
+        dbg_parts=None,
+        tokens=None,
         fidelity=ttnn.MathFidelity.HiFi2,
     ):
         """Returns (kernels, cbs, semaphores) for the M cores of one layer."""
@@ -172,11 +174,12 @@ class DecodeLayerM:
             ("w_tile_bytes", WTILE_BYTES[wdt]),
             ("act_tile_bytes", ATB),
             ("part_tile_bytes", PTB),
-            ("x_from_dram", int(x_from_dram)),
+            ("x_from_dram", int(x_from_dram)),  # 0 residual in L1, 1 x tiles in DRAM (tests), 2 embedding gather
             ("attn_from_dram", int(attn_from_dram)),
             ("lmhead", 0),
             ("qkv_out", qkv_out),
             ("x_dbg", int(x_dbg)),
+            ("log_page", 2048),
         ]
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         scalar = f32_bits(L["scalar"])
@@ -190,6 +193,7 @@ class DecodeLayerM:
                 self.ones.buffer_address(),
                 wv.buffer_address(),
                 x_dram.buffer_address() if x_dram is not None else 0,
+                tokens.buffer_address() if tokens is not None else 0,
                 attn_dram.buffer_address() if attn_dram is not None else 0,
                 n_attn,
                 len(segs),
@@ -232,6 +236,7 @@ class DecodeLayerM:
             ("lmhead", 1),
             ("qkv_out", 0),
             ("x_dbg", 0),
+            ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else ATB),
         ]
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         nt = lm_head.shape[-1] // 32
@@ -239,7 +244,7 @@ class DecodeLayerM:
         for o, c in enumerate(self.cores):
             bank, half = o // 2, o % 2
             s = seg(0, lm_head.buffer_address(), 0, nt, 120, half * per, per, 8)
-            rd[c.x][c.y] = [bank, half, 0, 0, 0, 0, 0, 1] + s
+            rd[c.x][c.y] = [bank, half, 0, 0, 0, 0, 0, 0, 1] + s
             cp[c.x][c.y] = [8, 0, 0, 1] + s
             pages = [bank + 8 * (half * per + j) for j in range(per)]
             wr[c.x][c.y] = (
