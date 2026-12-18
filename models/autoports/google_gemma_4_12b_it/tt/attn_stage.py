@@ -674,7 +674,9 @@ class AttnStage:
             _cb(CB_QRM, crs, HDT),
             _cb(CB_Q, crs, HDT),
             _cb(CB_S, crs, KB, f32),
-            _cb(CB_P, crs, KB),
+            _cb(
+                CB_P, crs, KB, f32 if os.environ.get("ATTN_P_FP32", "0") == "1" else ttnn.bfloat16
+            ),  # P = exp(S - m) for PV and l
             _cb(CB_MA, crs, 1, f32),
             _cb(CB_MB, crs, 1, f32),
             _cb(CB_LA, crs, 1, f32),
