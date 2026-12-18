@@ -241,7 +241,7 @@ jobs:
           build-args: TT_METAL_COMMIT_SHA_OR_TAG=${{ github.sha }}
           pull: "true"
           no-cache: "true"
-          image-output-options: compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
+          image-output-options: compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true
           # Signing needs id-token/attestations permissions on this job. Off until granted.
           attest-sbom: "false"
           # CPython's test suite (lib/python3.X/test/) and Python packages
