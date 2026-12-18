@@ -59,6 +59,7 @@ inline void route(Words scores, Words record) {
     }
 }
 
+template <bool Profile = false>
 inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
     const Noc noc;
     Semaphore<> stripe_count(5), epoch(6), arrivals(7);
@@ -67,6 +68,12 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
     const auto storage = reinterpret_cast<Words>(base);
     const auto schedule = storage + 1024;
     const auto matrix = schedule + 256;
+    auto mark = [&](uint32_t index) {
+        if constexpr (Profile) {
+            storage[768 + index] = get_timestamp_32b();
+        }
+    };
+    mark(0);
 
     const uint32_t sx = noc.get_noc_id() ? x0 + 8 : x0;
     const uint32_t sy = noc.get_noc_id() ? y0 + 7 : y0;
@@ -89,12 +96,14 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
 
     // All workers have retired earlier uses of the shared routing scratch.
     barrier(72, 1);
+    mark(1);
     if (worker == 0) {
         noc.async_write_zeros(scratch, 128 * 32 * 4, {.offset_bytes = 5120});
         noc.write_zeros_l1_barrier();
     }
     if (worker < 4) {
         scores.wait_front(2);
+        mark(2);
         for (uint32_t row = 0; row < rows; ++row) {
             for (uint32_t tile = 0; tile < 2; ++tile) {
                 for (uint32_t face = 0; face < 2; ++face) {
@@ -117,8 +126,10 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
     }
     if (worker < rows) {
         stripe_count.wait(4);
+        mark(3);
         const uint32_t record = 1024 + worker * 64;
         route(storage, storage + record / 4);
+        mark(4);
         if (worker != 0) {
             noc.async_write(
                 scratch,
@@ -173,6 +184,7 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
         epoch.wait_min(2);
     }
 
+    mark(5);
     const uint32_t waves = schedule[0];
     for (uint32_t wave = 0; wave < waves; ++wave) {
         scales.reserve_back(1);
@@ -192,8 +204,10 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
         // while its peers are reading the previous one. The next barrier
         // covers all 72 peers' reads before a slot is reused.
         source.wait_front(1);
+        mark(6 + wave * 3);
         gathered.reserve_back(72);
         barrier(72 + rows + 72 * (wave + 1), 3 + wave);
+        mark(7 + wave * 3);
         for (uint32_t j = 0; j < 72; ++j) {
             const uint32_t peer = (j + worker) % 72;
             noc.async_read(
@@ -205,9 +219,11 @@ inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
         }
         noc.async_read_barrier();
         gathered.push_back(72);
+        mark(8 + wave * 3);
         source.pop_front(1);
     }
     barrier(72 + rows + 72 * (waves + 1), 3 + waves);
     noc.async_atomic_barrier();
+    mark(54);
 }
 }  // namespace ink::moe

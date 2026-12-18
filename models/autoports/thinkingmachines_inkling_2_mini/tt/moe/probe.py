@@ -13,17 +13,43 @@ from ..roofline import VISITS
 from .program import buffers, pack, semaphores
 
 
-def program(mesh, tensors, rows):
+def validate_grid(mesh, root):
+    """Validate the coordinates consumed by the DM kernels on every rank before issuing a multicast."""
+    import ttnn
+
+    from ..layer import buffer, kernel, workers
+
+    coords, cores = workers(72)
+    physical = [mesh.worker_core_from_logical_core(c) for c in coords]
+    print("mesh mapping", [(c.x, c.y) for c in physical])
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([72, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    path = root / "models/demos/blackhole/qwen38_flash_next/ttnn/fused/gr_read/kernels/noc_probe.cpp"
+    probe = kernel(
+        path,
+        cores,
+        [out],
+        ttnn.WriterConfigDescriptor(),
+        [(c, [out.buffer_address(), i]) for i, c in enumerate(coords)],
+    )
+    desc = ttnn.ProgramDescriptor(kernels=[probe], cbs=[buffer(cores, 0, ttnn.uint32, 1)], semaphores=[])
+    ttnn.generic_op([out, out], desc)
+    dm = torch.stack([ttnn.to_torch(t).long()[:, 0, :4] for t in ttnn.get_device_tensors(out)])
+    print("kernel mapping NoC0,NoC1", dm[0].tolist())
+    assert torch.equal(dm, dm[0].expand_as(dm))
+    origin = dm[0, 0]
+    for i, observed in enumerate(dm[0]):
+        assert tuple(observed[:2]) == (origin[0] + i % 9, origin[1] + i // 9)
+
+
+def program(tensors, rows):
     import ttnn
 
     from ..layer import buffer, kernel, workers
 
     x, *weights, out = tensors
     coords, cores = workers(72)
-    origin = mesh.worker_core_from_logical_core(coords[0])
-    for i, coord in enumerate(coords):
-        noc = mesh.worker_core_from_logical_core(coord)
-        assert (noc.x, noc.y) == (origin.x + i % 9, origin.y + i // 9)
     assert 1 <= rows <= 32
     compute = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -87,6 +113,25 @@ def stats(y, ref):
     return (float((y - ref).norm() / ref.norm()), float((y * ref).sum() / ref.square().sum()))
 
 
+def report_times(t, waves):
+    """Elapsed times on each worker for the last replay, in microseconds at 1350 MHz."""
+
+    def report(name, start, stop, workers=72):
+        dt = ((t[:, :workers, stop] - t[:, :workers, start]) % 2**32).float() / 1350
+        print(f"{name} median {dt.median():.2f} max {dt.max():.2f} us", end="  ")
+
+    report("stage", 0, 55)
+    report("route", 0, 5)
+    report("top8", 3, 4, 1)
+    print()
+    report("pair read", 64, 65)
+    report("down read", 65, 66)
+    report("pair+SiTU", 5, 6)
+    report("gather", 7, 8)
+    report("down tail", 8 + (waves - 1) * 3, 55)
+    print()
+
+
 def check(mesh, visit, batches, root):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
@@ -116,19 +161,22 @@ def check(mesh, visit, batches, root):
     for column in (2, 3):
         tensors.append(upload(mesh, torch.cat([p[column] for p in packed]), shard=True))
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([73, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     tensors.append(out)
     previous = None
     for rows in batches:
-        desc = program(mesh, tensors, rows)
+        desc = program(tensors, rows)
         union = ids[:rows].unique().numel()
         floor = (2304 * 128 + 3 * 2304 * 288 * union) * 2 / 512000
         print(f"launch rows {rows} union {union} useful DRAM floor {floor:.2f} us", flush=True)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=16)
         data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         device = data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :rows]
-        record = data[:, 72].reshape(4, 2, 16, 2, 16).transpose(2, 3).reshape(4, 64, 16)[:, 16 : 16 + rows]
+        raw = data[:, 72:].reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 64, 16)
+        record = raw[:, 0, 16 : 16 + rows]
+        times = raw.flatten(2).view(torch.int32)[:, :, 768:].long()
+        report_times(times, (union + 7) // 8)
         device_ids, device_weights = record[:, :, :8].view(torch.int32), record[:, :, 8:]
         output = device.sum(0)
         err, gain = stats(output, g["moe"][:rows])
@@ -163,6 +211,7 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
+        validate_grid(mesh, root)
         for visit in args.visits:
             check(mesh, visit, args.rows, root)
     finally:

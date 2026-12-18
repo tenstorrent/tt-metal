@@ -9,7 +9,7 @@ namespace ink::moe {
 // A wave has eight expert slots. Column c of row e in the 9x8 worker array
 // owns channels 32*c..32*c+31 of the e-th expert. All 72 workers participate
 // in the down projection, each owning one 32-channel output stripe.
-template <typename Router, typename Bias, typename Pair, typename Down>
+template <bool Profile = false, typename Router, typename Bias, typename Pair, typename Down>
 inline void reader(uint32_t worker, const Router& router, const Bias& bias, const Pair& pair, const Down& down) {
     const Noc noc;
     if (worker < 4) {
@@ -23,6 +23,11 @@ inline void reader(uint32_t worker, const Router& router, const Bias& bias, cons
     Semaphore<>(6).wait_min(2);
     const auto schedule = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_read_ptr() + 4096);
     const uint32_t waves = schedule[0];
+    auto mark = [&](uint32_t index) {
+        if constexpr (Profile) {
+            (schedule - 256)[64 + index] = get_timestamp_32b();
+        }
+    };
     DataflowBuffer meta(50), weights(48);
     meta.reserve_back(1);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr()) = waves;
@@ -30,7 +35,9 @@ inline void reader(uint32_t worker, const Router& router, const Bias& bias, cons
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const auto slots = schedule + 1 + wave * 8;
         const uint32_t expert = slots[worker / 9];
+        mark(3 * wave);
         ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+        mark(3 * wave + 1);
         // While the writer gathers the activations the reader can prefetch
         // a whole wave of down weights. Each 9-tile stripe starts on a
         // different bank for adjacent workers.
@@ -43,6 +50,7 @@ inline void reader(uint32_t worker, const Router& router, const Bias& bias, cons
             noc.async_read_barrier();
             weights.push_back(9);
         }
+        mark(3 * wave + 2);
     }
 }
 }  // namespace ink::moe
