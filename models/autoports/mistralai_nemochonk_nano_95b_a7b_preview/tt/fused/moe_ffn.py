@@ -7,8 +7,8 @@
       J_down  act_u @ down[chip latent]^T    bf16 rounded 1+6 -> the MoE red core's x landing (moe.sem_x)
       w1s     act_g @ W1s[chip hidden]^T     clamped squared ReLU, rounded -> relay (act2 [0, KS))
       w2up    act2 @ [W2s slice | 0 | W_up latent slice]^T  fp32 partial -> hub z[parity] slots + CCL
-    MoE roles (tt/moe/role.py): router, experts, combine, red -> rn slice -> relay (act2 [KS + P, K2))
-    relay: one multicast per landing (u, g, act2) to the streamers' bounding box.
+    MoE roles (tt/moe/role.py): router, experts, combine, red -> rn slice multicast to the streamers (act2 [KS + P, K2))
+    relay: one multicast per landing (u, g; act2's w1s part per row tile) to the streamers' bounding box.
 
 The FFN partial is not written here: the next program's hub writes it at its head (head_write; all decode programs
 defer their write that way, so the block-start X the shortcut reads is the one the mixer saw).
@@ -154,6 +154,11 @@ class MoEFFN:
         # u slices (H), g slices (2H), then the w1s producers and the rn slice
         s_act = prog.sem("ffn.act", box)
         s_relay = prog.sem("ffn.relay", [relay])
+        # act2: the relay's multicast of the w1s part (one per row tile) and the RED core's rn slice multicast
+        # straight to the streamers (no relay hop) both count on their own semaphore: w2up waits for RT + 1
+        s_rn = prog.sem("ffn.rn", box)
+        red_xy = (layout["red"].x, layout["red"].y)
+        red_in_box = red_xy in {(c.x, c.y) for c in box}
         out_g = prog.cb("ffn.out_g", scores, ttnn.float32, 2 * RT, tile=(R, 32))
         out_b = prog.cb("ffn.out_b", scores, ttnn.bfloat16, 2 * RT * 2, tile=(R, 32))
         out_z = prog.cb("ffn.out_z", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
@@ -186,8 +191,8 @@ class MoEFFN:
         self.moe = moe = MR.MoEDecode(
             prog, res, mw, router_cores=layout["routers"], expert_cores=layout["experts"],
             combine_cores=layout["combine"], logits_count=lambda chip, core: ng, x_count=lambda chip, core: nd,
-            up_act_dest=lambda chip: Dest(0, *noc_xy(mesh, relay), *noc_xy(mesh, relay), a_2 + (KS + P) * tb,
-                                          s_relay, 1, 0, 0, 0, K2 * tb),
+            up_act_dest=lambda chip: Dest(1, bx0, by0, bx1, by1, a_2 + (KS + P) * tb, s_rn, len(box),
+                                          int(red_in_box), 0, 0, K2 * tb),
             pos_addr=pos_addr, link=moe_link)
 
         # ---- weights per chip
@@ -265,16 +270,18 @@ class MoEFFN:
                             split=split_d))
         j1 = st.add_job(Job("w1s", w1_c, cb_g, s_act, 2, out_b, epi=EPI_CLAMPED_SQ_RELU | EPI_ROUND, ct=1,
                             dests=d_w1, split=split_1))
-        st.add_job(Job("w2up", w2up_c, cb_2, s_act, 3, out_z, ct=1, dests=d_z))
+        st.add_job(Job("w2up", w2up_c, cb_2, s_rn, RT + 1, out_z, ct=1, dests=d_z))
 
         # ---- relay: u, g, act2 (one multicast each)
         def mc(addr):
             return Dest(1, bx0, by0, bx1, by1, addr, s_act, len(box), 1, 0, 0, 0)
 
-        relay_args = ([3]
-                      + [s_relay, H, a_u, 1, RT * (D // 32) * tb, 1] + mc(a_u).words()
-                      + [s_relay, 2 * H, a_g, 1, RT * (D // 32) * tb, 1] + mc(a_g).words()
-                      + [s_relay, 2 * H + n1_cores + 1, a_2, 1, RT * K2 * tb, 1] + mc(a_2).words())
+        relay_args = [2 + RT] + [s_relay, H, a_u, 1, RT * (D // 32) * tb, 1] + mc(a_u).words() \
+            + [s_relay, 2 * H, a_g, 1, RT * (D // 32) * tb, 1] + mc(a_g).words()
+        for rt in range(RT):  # the w1s part [0, KS + P) of row tile rt (the rn part comes from RED)
+            a = a_2 + rt * K2 * tb
+            relay_args += [s_relay, 2 * H + n1_cores, a, 1, (KS + P) * tb, 1] \
+                + Dest(1, bx0, by0, bx1, by1, a, s_rn, len(box), 1, 0, 0, 0).words()
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay])],
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
 
