@@ -50,7 +50,7 @@ if [ -n "$(holders)" ]; then
   echo "[devjob] boards busy:" >&2; for p in $(holders); do ps -o pid,user,args -p $p | tail -1 >&2; done
   echo "$NAME $COMMIT $START $(date -u +%FT%TZ) rc=BUSY $LOG" >> "$JOBLOG"; exit 75
 fi
-PYTHONUNBUFFERED=1 setsid bash -c "$(printf '%q ' "$@")" > "$LOG" 2>&1 &
+PYTHONUNBUFFERED=1 PYTHONFAULTHANDLER=1 setsid bash -c "$(printf '%q ' "$@")" > "$LOG" 2>&1 &
 PID=$!
 tail -n +1 -f "$LOG" --pid=$PID &
 TAILPID=$!
@@ -65,7 +65,10 @@ while kill -0 $PID 2>/dev/null; do
 done
 if [ -n "$WHY" ]; then
   echo "[devjob] $WHY: triage + kill" | tee -a "$LOG" >&2
-  timeout 300 tt-triage >> "$LOG.triage" 2>&1 || true
+  # device state first (tt-triage: dispatch/kernel/core status), then the Python stacks of the job (SIGABRT ->
+  # faulthandler prints every thread's traceback into the log)
+  timeout 300 python "$TT_METAL_HOME/tools/tt-triage.py" --disable-progress >> "$LOG.triage" 2>&1 || true
+  for p in $(pgrep -g $PID python); do kill -ABRT $p 2>/dev/null; done; sleep 5
   kill -TERM -- -$PID 2>/dev/null; sleep 10; kill -KILL -- -$PID 2>/dev/null
   wait $PID 2>/dev/null; RC=$WHY
 else
