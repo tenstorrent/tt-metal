@@ -1,4 +1,4 @@
-Current item: Stream attention tiles from paired readers and compare row maxima | Started 2026-12-18T09:40:55Z | Next: Consolidate the fastest verified schedules for the next accuracy run | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Combine B1 expert placement, deferred W2 and larger dispatch ring on fixed trajectories | Started 2026-12-18T09:41:29Z | Next: Check tagged output columns in complete experts and update the accuracy checkpoint | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 09:22:15 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 619 completed attempts, including 88 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 09:41:29 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 638 completed attempts, including 88 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$785.2183 API-equivalent · 1,448,481,067 tokens
+$816.1360 API-equivalent · 1,506,900,812 tokens
 
-8.1745 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+8.4952 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1442925884 | 1430676105 | 0 | 2858844 | 1445784728 | 784.6224 | 40.6717 |
+| gpt-6.3-astra | 1501237203 | 1488558987 | 0 | 2967270 | 1504204473 | 815.5401 | 42.2704 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1445603443 | 1433279837 | 0 | 2877624 | 1448481067 | 785.2183 | 8.1745 |
+| Total (elapsed) | 1503914762 | 1491162719 | 0 | 2986050 | 1506900812 | 816.1360 | 8.4952 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 498808976 | 494843129 | 0 | 781105 | 499590081 | 260.9082 | 8.1745 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 296011538 | 293351712 | 0 | 677415 | 296688953 | 165.7159 | 8.1557 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 327314877 | 324457168 | 0 | 698328 | 328013205 | 180.5777 | 8.1629 |
+| main | 518956104 | 514824646 | 0 | 816282 | 519772386 | 271.6328 | 8.4952 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 307611861 | 304913252 | 0 | 692774 | 308304635 | 171.2651 | 8.4798 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 344246610 | 341316185 | 0 | 724457 | 344971067 | 188.9482 | 8.4836 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 320790493 | 318024096 | 0 | 701996 | 321492489 | 177.4207 | 8.0247 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.1539 |
-| Total (elapsed) | 1445603443 | 1433279837 | 0 | 2877624 | 1448481067 | 785.2183 | 8.1745 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 330422628 | 327504904 | 0 | 733757 | 331156385 | 183.6940 | 8.3430 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.4688 |
+| Total (elapsed) | 1503914762 | 1491162719 | 0 | 2986050 | 1506900812 | 816.1360 | 8.4952 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -526,8 +526,25 @@ $785.2183 API-equivalent · 1,448,481,067 tokens
 | Isolate the five multicast counters from the fabric sender | 7431631 | 7391676 | 0 | 8575 | 7440206 | 3.6193 | 0.0291 |
 | Run both expert residual reads concurrently using sixteen freed workers | 6354010 | 6322742 | 0 | 8272 | 6362282 | 3.1101 | 0.0350 |
 | Enable paired shared columns and filtered per-chip attention at four and eight users | 10913498 | 10825101 | 0 | 14329 | 10927827 | 5.6104 | 0.0423 |
-| Distribute expert weight reads across both NoCs by lane | 3902769 | 3867432 | 0 | 9437 | 3912206 | 2.2071 | 0.0208 |
-| Total (elapsed) | 1445603443 | 1433279837 | 0 | 2877624 | 1448481067 | 785.2183 | 8.1745 |
+| Distribute expert weight reads across both NoCs by lane | 3902769 | 3867432 | 0 | 9437 | 3912206 | 2.2071 | 0.0209 |
+| Run 16 shortcut workers alongside the 16 paired projection workers for prompts of 512 or more | 2223289 | 2201449 | 0 | 6841 | 2230130 | 1.3289 | 0.0150 |
+| Check a delayed multicast and local attention refinement at compressed long positions | 4498233 | 4470130 | 0 | 7397 | 4505630 | 2.3088 | 0.0175 |
+| Reduce the B1 expert reader skew and check GDP weight overlap | 3125428 | 3084287 | 0 | 6242 | 3131670 | 1.8125 | 0.0220 |
+| Check dispatch stalls after the B16 projection change and the B1 depth 12 control | 2285474 | 2235138 | 0 | 6131 | 2291605 | 1.5420 | 0.0201 |
+| Pair prompt workers to reduce the difference between first and last expert groups | 3786674 | 3755355 | 0 | 8295 | 3794969 | 2.0845 | 0.0178 |
+| Validate two sampling workers per core and 128-logit regions in resident B16 decode | 4153799 | 4117774 | 0 | 11010 | 4164809 | 2.3757 | 0.0238 |
+| Enable opt-in device sampling of first tokens with request-specific min-p | 3675712 | 3656325 | 0 | 5392 | 3681104 | 1.8333 | 0.0115 |
+| Reduce attention index wait with four-reader multicast groups | 2583131 | 2563729 | 0 | 4366 | 2587497 | 1.3553 | 0.0192 |
+| Check four active GDP rows and match 128-token HTTP floor to recorded expert routes | 4926992 | 4902743 | 0 | 10107 | 4937099 | 2.5594 | 0.0361 |
+| Overlap expert column reads with prompt matmuls | 1645467 | 1631515 | 0 | 3807 | 1649274 | 0.9165 | 0.0152 |
+| Check full BF16 prompt layout with a larger dispatch buffer | 2046898 | 2036243 | 0 | 3759 | 2050657 | 1.0501 | 0.0166 |
+| Prioritize gate workers and serve their shortcut from two independent L1 copies | 2416363 | 2398193 | 0 | 5737 | 2422100 | 1.3341 | 0.0148 |
+| Align sparse attention cutoffs for groups sharing index data | 3150950 | 3123427 | 0 | 5335 | 3156285 | 1.6830 | 0.0236 |
+| Use all 32 idle workers for the shortcut then the shared prompt projection | 4127189 | 4107216 | 0 | 5277 | 4132466 | 2.0138 | 0.0157 |
+| Measure cutoff alignment in four-reader groups and audit terminal sampling | 4356488 | 4330846 | 0 | 6991 | 4363479 | 2.2171 | 0.0174 |
+| Enable dual sampler with 128-value regions and pair HTTP prefill sampling against host control | 5711896 | 5687569 | 0 | 8236 | 5720132 | 2.7991 | 0.0248 |
+| Stream attention tiles from paired readers and compare row maxima | 3597336 | 3580943 | 0 | 3503 | 3600839 | 1.7036 | 0.0094 |
+| Total (elapsed) | 1503914762 | 1491162719 | 0 | 2986050 | 1506900812 | 816.1360 | 8.4952 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -1149,3 +1166,7 @@ At C1048064 in 1797586221 ~7.03 µs/token spent on cutoff. Align the final updat
 09:39 UTC. 1797586634 at 7538cf2d4d with plugin e57671b passed. Every greedy first token matches FP32 across 16 lengths 31–469. Resumed prompt, host top-k, repeated min-p, concurrent greedy and staggered seeded probes all match controls. Observed 541 decode steps across 1/2/4/8/16 buckets. Trace reserve 96010240 B with 68263936 occupied and 1370302464 free DRAM per chip. Enable dual signed sampler with 128-logit regions on all eligible device steps after standalone, penalty and full-model controls. Compare HTTP prefill with and without on-device first token. Expected 8–12 ms B1 plus a possible gain on 16 users. Estimate 0.09 h.
 
 09:41 UTC. 1797586634 served path counts were 46/541 decode steps on host (top-k probes), 2 host first tokens and 52 on device. 1797586752 46ef4ce29c integrated exact on 20 compressed windows, including cache bytes and updates at 30720/262144/524288/1047552. Synthetic full attention times 8.58/18.05/23.92/35.37 µs/token. Trapezoidal approximation 194 s for the eight DSA layers on one million tokens. Try converting shared index rows into tiles once per multicast source. Earlier estimate bounds this at 1.65 µs per token in the million-token suffix. Estimate 0.30 h with tighter row screening and the aligned cutoff, measured against exact direct-reader results.
+
+09:41 UTC. B1 layout 31 across L5/14/27/61 at 0/17/235/511 on 1797586824, bitwise down to the mixture coefficients. 131.72/131.85/132.10/132.44→125.43/125.17/124.13/124.70 µs. GDP jobs 1797586265→1797586808 layer 0/70 93.58/93.78→91.08/91.10 µs by delaying W2. Combined projected saving ~0.284 ms vs the depth 12 control. Estimate 0.05 h.
+
+1797586840 standalone grouped E L5 T2048 exact. Column releases 0/1/2/3/5/6/7 4513/4995/4677/4495/4596/4548/4413 µs. Mask 7 (both projections, two transaction IDs) saves 100 µs. Try in L5/27 with partial panels and physical short bucket. Expected at most 45 ms saved per 32768 prompt, estimate 0.05 h.
