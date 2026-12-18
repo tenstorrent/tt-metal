@@ -42,8 +42,12 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   repeats identical. On 295 real rows at T=1, at most 26 tokens passed min_p 0.005 (median 3): the top-32 bound
   lost no min_p mass. Not chosen: DEVICE_TOP_K=32 as a server default (it would truncate every top_k-unset request
   without min_p: mean 4.4e-4, max 7.1e-2 of mass beyond rank 32); instead top_k-unset rows with min_p go to the
-  device with an on-device count of rows where the bound could bite (in progress); top_k-unset rows without min_p
-  stay on the host. Known difference: on top-k ties vLLM keeps all tied tokens, ttnn.sampling exactly k.
+  device (plugin capability `supports_device_min_p_unset_top_k`) with an on-device count of draws where the bound
+  could bite; top_k-unset rows without min_p stay on the host. Measured on GPQA-style prompts (card recipe,
+  reasoning high, job minp_watch3): 482 decode steps all on device; the bound could bite in 2/2132 watched draws
+  (0.09%); host probe on the same prompts: min_p survivors median 2, p99 22, max 47, mass dropped when it bites at
+  most 2.7% of the min_p mass. Raising the bound to 64 (covers every observed row) is in progress. Prefix caching
+  with device grammar: PASS (text and tool-call turns identical warm vs cold, host share 0; job minp_prefix2). Known difference: on top-k ties vLLM keeps all tied tokens, ttnn.sampling exactly k.
 - **Inactive decode rows** write their GDP update into a dummy state slot (max_slots), chosen per step on device
   from pos < 0, so paused sequences keep their state (framework agent's option (a): one extra slot, one tiny op).
 
