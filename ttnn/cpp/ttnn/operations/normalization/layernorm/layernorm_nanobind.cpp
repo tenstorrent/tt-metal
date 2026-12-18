@@ -28,6 +28,15 @@ namespace ttnn::operations::normalization::detail {
 
 struct LayerNormProgramConfigPlaceholder {};
 
+namespace {
+
+constexpr const char* kLegacyRsqrtRemovedDoc = R"doc(
+        .. versionchanged:: 0.85
+           The ``legacy_rsqrt`` argument and attribute, which had no effect, are removed.
+        )doc";
+
+}  // namespace
+
 void bind_normalization_layernorm_types(nb::module_& mod) {
     export_enum<ttnn::prim::LayerNormType>(mod, "LayerNormType");
     export_enum<ttnn::prim::DistributedLayerNormStage>(mod, "DistributedLayerNormStage");
@@ -39,24 +48,15 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
     nb::class_<ttnn::prim::LayerNormDefaultProgramConfig>(mod, "LayerNormDefaultProgramConfig")
         .def(
             "__init__",
-            [](prim::LayerNormDefaultProgramConfig* config,
-               bool legacy_reduction,
-               bool /*legacy_rsqrt*/,
-               bool use_welford) {
+            [](prim::LayerNormDefaultProgramConfig* config, bool legacy_reduction, bool use_welford) {
                 new (config) prim::LayerNormDefaultProgramConfig{
                     .legacy_reduction = legacy_reduction, .use_welford = use_welford};
             },
             nb::kw_only(),
             nb::arg("legacy_reduction").noconvert() = false,
-            nb::arg("legacy_rsqrt").noconvert() = false,
             nb::arg("use_welford").noconvert() = false,
-            "legacy_rsqrt is deprecated, has no effect, and will be removed in a future release (issue #56336).")
+            kLegacyRsqrtRemovedDoc)
         .def_rw("legacy_reduction", &prim::LayerNormDefaultProgramConfig::legacy_reduction)
-        .def_prop_rw(
-            "legacy_rsqrt",
-            [](const prim::LayerNormDefaultProgramConfig&) { return false; },
-            [](prim::LayerNormDefaultProgramConfig&, bool) {},
-            "Deprecated no-op; always returns False and will be removed in a future release (issue #56336).")
         .def_rw("use_welford", &prim::LayerNormDefaultProgramConfig::use_welford)
         .def("__repr__", [](const ttnn::prim::LayerNormDefaultProgramConfig& config) {
             return fmt::format("{}", config);
@@ -72,7 +72,6 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
                std::size_t block_w,
                bool inplace,
                bool legacy_reduction,
-               bool /*legacy_rsqrt*/,
                bool use_welford) {
                 new (config) prim::LayerNormShardedMultiCoreProgramConfig{
                     .compute_with_storage_grid_size = compute_with_storage_grid_size,
@@ -90,9 +89,8 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
             nb::arg("block_w").noconvert(),
             nb::arg("inplace").noconvert(),
             nb::arg("legacy_reduction").noconvert() = false,
-            nb::arg("legacy_rsqrt").noconvert() = false,
             nb::arg("use_welford").noconvert() = false,
-            "legacy_rsqrt is deprecated, has no effect, and will be removed in a future release (issue #56336).")
+            kLegacyRsqrtRemovedDoc)
         .def_rw(
             "compute_with_storage_grid_size",
             &prim::LayerNormShardedMultiCoreProgramConfig::compute_with_storage_grid_size)
@@ -101,11 +99,6 @@ void bind_normalization_layernorm_program_config(nb::module_& mod) {
         .def_rw("block_w", &prim::LayerNormShardedMultiCoreProgramConfig::block_w)
         .def_rw("inplace", &prim::LayerNormShardedMultiCoreProgramConfig::inplace)
         .def_rw("legacy_reduction", &prim::LayerNormShardedMultiCoreProgramConfig::legacy_reduction)
-        .def_prop_rw(
-            "legacy_rsqrt",
-            [](const prim::LayerNormShardedMultiCoreProgramConfig&) { return false; },
-            [](prim::LayerNormShardedMultiCoreProgramConfig&, bool) {},
-            "Deprecated no-op; always returns False and will be removed in a future release (issue #56336).")
         .def_rw("use_welford", &prim::LayerNormShardedMultiCoreProgramConfig::use_welford)
         .def("__repr__", [](const ttnn::prim::LayerNormShardedMultiCoreProgramConfig& config) {
             return fmt::format("{}", config);
