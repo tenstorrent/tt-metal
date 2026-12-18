@@ -84,3 +84,16 @@ First-pass line: a wording holds when likeness >= 0.45 on at least 2 of 3 seeds,
   (`ttp detach sound2089-arms --step none -- env NO17=1 tt-project/t2089/scratch/sound2089.sh w1 'flash-word-?[W123]' arms`),
   then the table with both folders, notes FIRST and ROWS, obligation receipt, result.json
   (no_push, cells, message for chat say-8f053ed8).
+
+## 19:02 PST
+
+- Stop check passes on both: J likeness 0.02 at 281 Hz (frames equal job 432's), K likeness 0.02 at
+  203 Hz, line 9 of 11 words, 25 of 34 heard words not of the line, -11.5 LUFS, 1 sample at full
+  scale (frames equal job 491's seed 42 clip). Table: `python3 tt-project/t2089/scratch/table2089.py
+  /home/smarton/fasth3/data/t2089/out/w1/rows.jsonl /home/smarton/fasth3/data/t2089/sound/stop`.
+- Arms read started 19:00 PST, detached as `sound2089-arms` (run 8519); the 14 listening wavs are in
+  `/home/smarton/fasth3/private/t2073-flash-sound/listen/` (`flash-word-<arm>-s<seed>-raw.wav`).
+  First row: JW-s42 likeness 0.24 (whole clip). Nobody listened.
+- Next: when `sound2089-arms.rc` exists (0): table with both folders (`.../sound/stop .../sound/arms`),
+  notes FIRST and ROWS, `ttp obligation receipt o1133 "<evidence>" --milestone flash-wording-rows`,
+  result.json. If its log says `READ rc=255`: wait for the remote reader, then the same call collects.
