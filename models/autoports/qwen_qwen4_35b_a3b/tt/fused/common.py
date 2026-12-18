@@ -176,7 +176,7 @@ class LayoutAlloc:
         base = None
         for dev_ in [md] + (list(md.get_devices()) if hasattr(md, "get_devices") else []):
             try:
-                base = ttnn.GetAllocatorBaseAddress(dev_, ttnn.BufferType.L1)
+                base = ttnn.get_allocator_base_address(dev_, ttnn.BufferType.L1)
                 break
             except Exception as e:  # noqa: PERF203
                 err = e
