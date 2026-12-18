@@ -7,6 +7,10 @@ Run through tools/devjob.sh:
 --trace-check (with --warmup; run with TT_METAL_TRACE_ALLOC_TRACKING=1): after warm-up, capture a dummy trace as the
 server captures decode; after each case, replay it: the allocation tracker refuses the replay if the case left a
 device buffer alive that was allocated after the capture (an allocation outliving a request: FAIL).
+--trace-check also watches worker L1: the allocator's lowest occupied address (base + largest free block) and bytes
+allocated per bank, at Qwen4Prefill construction, after warm-up and after every case; FAIL if either changes after
+construction (a persistent L1 buffer or global semaphore allocated later moves the floor under the decoders' static
+CBs). Every ttnn call that changes L1 is listed with its call site.
 Each case runs prefill(tokens[off + p0 : off + p0 + T], slot, p0); a case with p0 > 0 continues its slot."""
 import argparse
 import functools
@@ -32,7 +36,15 @@ import ttnn  # noqa: E402
 
 GOLD = "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/long2304.pt"
 NEW = defaultdict(int)
+L1LOG = []
 STATE = {"on": False, "mesh": None, "depth": 0}
+
+
+def l1_state(mesh):
+    """(lowest occupied worker-L1 address, bytes allocated per bank): allocations are taken from the top of L1."""
+    mv = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+    base = ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1)
+    return base + mv.largest_contiguous_bytes_free_per_bank, mv.total_bytes_allocated_per_bank
 
 
 def site():
@@ -58,11 +70,16 @@ def wrap(mod, name):
         if not STATE["on"] or STATE["depth"]:
             return f(*a, **k)
         n0 = STATE["mesh"].num_program_cache_entries()
+        l0 = l1_state(STATE["mesh"]) if STATE.get("l1") else None
         STATE["depth"] += 1
         try:
             r = f(*a, **k)
         finally:
             STATE["depth"] -= 1
+        if l0 is not None:
+            l1 = l1_state(STATE["mesh"])
+            if l1 != l0 and len(L1LOG) < 200:
+                L1LOG.append(f"{site()} {name}: lowest {l0[0]:#x} -> {l1[0]:#x}, allocated {l0[1]} -> {l1[1]} B/bank")
         d = STATE["mesh"].num_program_cache_entries() - n0
         if d:
             NEW[f"{site()} {name}"] += d
@@ -121,12 +138,29 @@ def main():
             st.page_table[s] = np.arange(s * mb, (s + 1) * mb)
         P = Qwen4Prefill(mesh, W, st, max_chunk=4096)
         STATE["mesh"] = mesh
+        STATE["l1"] = a.trace_check
         install()
+        l1_c = l1_state(mesh)
+        print(f"[l1] after construction: lowest {l1_c[0]:#x}, allocated {l1_c[1]} B/bank", flush=True)
+
+        def l1_check(tag):
+            nonlocal fails
+            v = l1_state(mesh)
+            bad = a.trace_check and v != l1_c
+            print(f"[l1] {tag}: lowest {v[0]:#x}, allocated {v[1]} B/bank{' CHANGED' if bad else ''}", flush=True)
+            for e in L1LOG:
+                print(f"    {e}", flush=True)
+            L1LOG.clear()
+            fails += bool(bad)
+
         if a.warmup:
             t = time.perf_counter()
+            STATE["on"] = a.trace_check  # watch L1 during warm-up too
             P.warmup_shapes(max_ctx=a.max_ctx)
+            STATE["on"] = False
             ttnn.synchronize_device(mesh)
             print(f"[warmup] {time.perf_counter() - t:.1f} s, {mesh.num_program_cache_entries()} programs", flush=True)
+            l1_check("after warm-up")
         dummy = None
 
         def capture_dummy():
@@ -155,6 +189,7 @@ def main():
             STATE["on"] = False
             d = mesh.num_program_cache_entries() - n0
             print(f"[case {i}] slot {slot} p0 {p0} T {T} off {off}: {dt:.2f} s, {d} new programs", flush=True)
+            l1_check(f"case {i}")
             if dummy is not None:
                 try:
                     ttnn.execute_trace(mesh, dummy[0], cq_id=0, blocking=True)
