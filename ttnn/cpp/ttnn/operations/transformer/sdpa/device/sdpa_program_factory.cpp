@@ -2118,9 +2118,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // Update mcast_enabled compile-time arg now that chain construction is complete
     reader_compile_time_args[sem_args_offset + 3] = (mcast_chains > 0) ? 1 : 0;
 
-    // prefix_reuse: kernel switches, defined only when a bit is on so that 0 compiles today's kernels.
+    // prefix_reuse: kernel switches, defined only when a bit is on so that 0 compiles today's kernels. Only
+    // reader_interleaved.cpp reads them, so the writer and compute kernels reuse their prefix_reuse 0 binaries.
+    KernelDescriptor::Defines reader_defines = defines;
     if (prefix_reuse.chains) {
-        defines.emplace_back("SDPA_CHUNKED_CHAINS", "1");
+        reader_defines.emplace_back("SDPA_CHUNKED_CHAINS", "1");
     }
     if (prefix_reuse.kv_reads) {
         uint32_t dram_readers = 0;
@@ -2130,7 +2132,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             // A chain member past the injector takes all but at most one K chunk per Q chunk from its chain.
             dram_readers += (has_work && !(chain.participates && !chain.is_injector)) ? 1 : 0;
         }
-        defines.emplace_back(
+        reader_defines.emplace_back(
             "SDPA_KV_BARRIER_TILES",
             std::to_string(prefix_kv_barrier_tiles(
                 dram_readers,
@@ -2147,7 +2149,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     reader_desc.core_ranges = core_grid;
     reader_desc.compile_time_args = reader_compile_time_args;
-    reader_desc.defines = defines;
+    reader_desc.defines = reader_defines;
     reader_desc.config = ReaderConfigDescriptor{};
 
     KernelDescriptor writer_desc;
