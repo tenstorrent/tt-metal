@@ -571,6 +571,7 @@ def main():
                 (hst(torch.full((64, 2048), float("nan")), shard=True), t["dbgo"]),
             ]
             nd = 0
+            D0 = back(t["dbga"], md).view(2, NATT, DUMP_N, 1024).clone() if DBG else None
             for i in range(DETREP):
                 for hh, dd in hosts:
                     ttnn.copy_host_to_device_tensor(hh, dd)
@@ -587,6 +588,23 @@ def main():
                     f"{(o[:, :B] - dbgo[:, :B]).abs().max().item():.3e}, finite {bool(torch.isfinite(o[:, :B]).all())}, "
                     f"worst user pcc {worst:.5f}"
                 )
+                if DBG:  # which dumped buffers (per chip, attention core) differ from run 0
+                    D1 = back(t["dbga"], md).view(2, NATT, DUMP_N, 1024)
+                    dd = []
+                    for c in range(2):
+                        for a in range(B * G):
+                            k0 = 0
+                            for name, n, _ in DUMP:
+                                x0, x1 = D0[c, a, k0 : k0 + n], D1[c, a, k0 : k0 + n]
+                                if not torch.equal(x0.view(torch.int32), x1.view(torch.int32)):
+                                    nt = [
+                                        k
+                                        for k in range(n)
+                                        if not torch.equal(x0[k].view(torch.int32), x1[k].view(torch.int32))
+                                    ]
+                                    dd.append(f"c{c} a{a} {name} tiles {nt[:4]}")
+                                k0 += n
+                    print(f"   dump differences ({len(dd)}): {dd[:24]}")
             print(f"determinism: {nd}/{DETREP} reruns differ from run 0")
             ok &= nd == 0
         if DBG:
