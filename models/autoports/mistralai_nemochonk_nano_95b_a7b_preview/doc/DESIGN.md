@@ -92,3 +92,14 @@ the decode layout.
   selected positions it holds, flash-decoding combine across chips inside the fused program.
 - MoE gate (router) and latent down projection: output-column split per chip + in-program all-gather (decode reads
   ~2 MB instead of 7.9 MB per MoE block).
+
+## L1 contract between prefill and decode (lead decision, 11:00Z)
+Prefill and decode share one process in serving; the decode step's resident L1 buffers (hub residual state X/Z,
+landings, shared CCL/gather staging, prefetch rings) persist for the trace's lifetime, and tt-metal refuses any
+program whose static circular buffers overlap an allocated L1 buffer.
+- Decode residents live in the top 320 KB of every core's L1 (on any core: residents + prefetch ring ≤ 320 KB).
+- Every prefill program (generic_op kernels and the ttnn ops we configure) keeps its static CBs below
+  L1_top - 320 KB on every core it uses. Tests of prefill kernels must run with a DecodeStep built in the same
+  process (or assert the CB end address) so a regression fails in the test, not in serving.
+Why 320 KB: hub state + landings + shared staging measure ~244 KB at B=16; the rest is margin for the prefetch
+ring on streamer cores (sized to fit, measured gain at 8-16 blocks).
