@@ -127,6 +127,37 @@ def test_padded_slice_runtime_shape(device, channels):
     assert entries[1:] == [0] * (len(entries) - 1), entries
 
 
+@pytest.mark.parametrize("pad_value, accepted", [(None, True), (0.0, True), (5.0, False)])
+def test_padded_slice_runtime_shape_pad_value(device, expect_error, pad_value, accepted):
+    """With runtime_shape the reader fills past the input with zeros, so a
+    nonzero pad_value is rejected instead of being ignored."""
+    output_mem_config = _height_sharded_memory_config(device, 8, 32, 4)
+    tt_in = ttnn.from_torch(
+        _bf16_pattern((1, 6, 12, 32), 1),
+        device=device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    def run():
+        return ttnn.experimental.padded_slice(
+            tt_in,
+            [0, 4, 8, 0],
+            [1, 8, 16, 32],
+            [1, 1, 1, 1],
+            memory_config=output_mem_config,
+            pad_value=pad_value,
+            runtime_shape=True,
+        )
+
+    if accepted:
+        run()
+    else:
+        with expect_error(RuntimeError, "pads with zeros"):
+            run()
+
+
 def _last_dim_padded_slice_setup(device, begins, ends, shard_shape, core_grid):
     requested_num_cores = core_grid.num_cores()
     device_num_cores = device.compute_with_storage_grid_size().x * device.compute_with_storage_grid_size().y
