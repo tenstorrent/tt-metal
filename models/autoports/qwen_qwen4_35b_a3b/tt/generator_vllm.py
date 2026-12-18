@@ -495,7 +495,7 @@ class FusedDecodeBackend(DecodeBackend):
         self.pending = None  # last submitted output handle whose token is still only on device
         self.active = np.zeros(SLOTS, dtype=bool)
         self.counts = dict(device=0, host=0, reload=0, pt_only=0, steady=0)
-        self.last_bucket, self.bucket_steps = None, {}
+        self.last_bucket, self.bucket_steps, self.last_perm = None, {}, None
         self.by_ctx = {}  # (bucket, "dev"|"host", context bin in K) -> [steps, call seconds]
         # host time per step (s): inputs upload, token wait/read after exec_a, PLE ids+gather, PLE upload, whole call;
         # gap = wall time between the end of one decode_forward and the start of the next (outside the adapter)
@@ -603,6 +603,24 @@ class FusedDecodeBackend(DecodeBackend):
         if Bk != self.last_bucket and not reload_inputs:
             # the previous step's sampled tokens are resident in the previous bucket's token buffer only
             raise RuntimeError(f"decode bucket {self.last_bucket} -> {Bk} without reload_inputs")
+        if Bk != self.last_bucket or self.last_perm is not None:
+            # one line per bucket switch or slot remap (served_ds2 hang: SERVING_NOTES 7.11)
+            pa = np.asarray(start_pos).reshape(-1)[:B]
+            perm = self.last_perm
+            log.info(
+                "decode switch step %d: bucket %s -> %d, B %d, pos %s, remap %s, reload inputs %s pt %s params %s reset %s",
+                self.step_id,
+                self.last_bucket,
+                Bk,
+                B,
+                [int(x) for x in pa],
+                None if perm is None else perm[: max(B, 8)],
+                bool(reload_inputs),
+                bool(reload_page_table),
+                bool(reload_sampling_params),
+                bool(reset_sampling_state),
+            )
+            self.last_perm = None
         self.last_bucket = Bk
         self.bucket_steps[Bk] = self.bucket_steps.get(Bk, 0) + 1
         if d.traces is None:
@@ -1063,6 +1081,7 @@ class Qwen4ForCausalLM:
             if perm != list(range(SLOTS)):
                 self.slots.gather(perm)
                 self.backend.remap(perm)
+                self.backend.last_perm = perm
                 old = list(self.hist)
                 self.hist = [old[p] for p in perm]
         self.decode_steps += 1
