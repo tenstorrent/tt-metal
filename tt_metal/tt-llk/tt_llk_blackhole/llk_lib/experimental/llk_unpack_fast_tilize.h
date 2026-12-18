@@ -24,13 +24,13 @@ inline void _llk_unpack_fast_tilize_mop_config_()
     constexpr std::uint8_t ADDRMOD = 0b00'01'00'01;
 
     ckernel_unpack_template tmp = ckernel_unpack_template(
-        false,                                 // unpackB
-        false,                                 // unpackHalo
-        TT_OP_UNPACR_COMMON(SrcA, ADDRMOD, 0), // A0: read, no dvalid
+        false,                                         // unpackB
+        false,                                         // unpackHalo
+        TT_OP_UNPACR_COMMON(p_srcs::SrcA, ADDRMOD, 0), // A0: read, no dvalid
         TT_OP_NOP,
         TT_OP_NOP,
         TT_OP_NOP,
-        TT_OP_UNPACR_COMMON(SrcA, ADDRMOD, 1), // skipA: read WITH dvalid
+        TT_OP_UNPACR_COMMON(p_srcs::SrcA, ADDRMOD, 1), // skipA: read WITH dvalid
         TT_OP_NOP,
         TT_OP_NOP);
     tmp.program();
@@ -125,7 +125,7 @@ inline void _llk_unpack_fast_tilize_block_(
     [[maybe_unused]] const std::uint32_t unit_dim,
     [[maybe_unused]] const std::uint32_t num_faces = 4)
 {
-    // Standard BH unpacker context dance (see _llk_unpack_untilize_pass_).
+    // Standard BH unpacker context dance (same as the other BH unpack passes).
     // Programs REG3 Base_address for the current cfg context via cfg[] write,
     // then synchronises Trisc<->T6 so the MOP runs with that base in place.
     volatile std::uint32_t tt_reg_ptr* cfg = get_cfg_pointer();

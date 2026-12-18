@@ -26,7 +26,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_wormhole_b0
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.99
 
@@ -59,7 +59,7 @@ def _run(
     if is_wormhole_b0() and use_split and tuple(kernel_size) == (4, 4):
         pytest.xfail(
             "WH split-path Program A (conv_tilize_only) regular tilize_block MATH<->PACK DEST-sync deadlock on "
-            "the 4x4 stem-like geometry (LLK/HW, confirmed with llk asserts on). Not the WH model path."
+            "the 4x4 stem-like geometry (LLK/HW, confirmed with llk asserts on). Not the WH model path. (#69465)"
         )
 
     batch_size = 1

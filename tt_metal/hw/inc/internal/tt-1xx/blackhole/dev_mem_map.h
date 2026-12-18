@@ -116,10 +116,11 @@
 
 #define MEM_LLK_DEBUG_BASE (MEM_ZEROS_BASE + MEM_ZEROS_SIZE)
 
-// L1 ECC halt record and BRISC release code (l1_ecc_halt_slot_t). Nothing else may write it: the next device open
-// reads the record, and a latched BRISC runs the code before firmware starts.
-#define MEM_L1_ECC_HALT_BASE (MEM_LLK_DEBUG_BASE + MEM_LLK_DEBUG_SIZE)
-#define MEM_L1_ECC_HALT_SIZE 32
+// L1 ECC halt record and BRISC release code (l1_ecc_halt_slot_t). Only BRISC, the host and ARC write it: ARC reads
+// the record and clears its magic, the next device open reads the record, and a latched BRISC runs the code before
+// firmware starts. 512 B aligned: the PMM message carries the record address shifted right by 9.
+#define MEM_L1_ECC_HALT_BASE ((MEM_LLK_DEBUG_BASE + MEM_LLK_DEBUG_SIZE + 511) & ~511)
+#define MEM_L1_ECC_HALT_SIZE 48
 
 #define MEM_BRISC_FIRMWARE_BASE (MEM_L1_ECC_HALT_BASE + MEM_L1_ECC_HALT_SIZE)
 #define MEM_NCRISC_FIRMWARE_BASE (MEM_BRISC_FIRMWARE_BASE + MEM_BRISC_FIRMWARE_SIZE)
@@ -234,8 +235,9 @@
 #define MEM_ERISC_FABRIC_ROUTING_PATH_SIZE_1D ROUTING_PATH_SIZE_1D
 #define MEM_ERISC_FABRIC_ROUTING_PATH_SIZE ROUTE_TABLE_SIZE_2D  // Union size
 #define MEM_ERISC_MAILBOX_SIZE 12768
-// Must fit the largest erisc kernel config: the 2D-torus fabric_erisc_router needs 25680B.
-#define MEM_ERISC_KERNEL_CONFIG_SIZE (26 * 1024)
+// Must fit the largest erisc kernel config: a multi-mesh 2D-torus fabric_erisc_router, 24656 B, or 29376 B with the
+// streaming profiler on (TT_METAL_STREAMING_PROFILER=1). test_streaming_profiler_torus_routers_fit checks it.
+#define MEM_ERISC_KERNEL_CONFIG_SIZE (29 * 1024)
 #define MEM_ERISC_BASE 0
 
 // From the top of L1. Common.
@@ -326,8 +328,12 @@
 
 /////////////
 // DRAM (DRISC) memory map
-// DRISC has 128KB L1 at private address 0x0 (NOC address 0x2000000000)
+// DRISC has 128KB L1 at private address 0x0
 // Private data memory is 8KB at 0xFFB00000
+
+// DRISC L1 through a NOC2AXI-mode NIU, whose low 8 GB is GDDR. A stream-mode NIU maps every address to L1 at
+// addr mod 128 KB, so the same offset reaches L1 there too.
+#define MEM_DRISC_L1_NOC_OFFSET 0x2000000000ULL
 
 #define MEM_DRISC_LOCAL_SIZE MEM_BRISC_LOCAL_SIZE  // 8KB private data at MEM_LOCAL_BASE (0xFFB00000)
 #define MEM_DRISC_RESERVED_SIZE 64                 // Reserved at address 0 for corruption detection
