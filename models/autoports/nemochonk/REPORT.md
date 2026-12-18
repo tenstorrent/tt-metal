@@ -1,4 +1,4 @@
-Current item: Shorten final route group construction on full prompt panels | Started 2026-12-18T19:37:50Z | Next: Recover routed expert bandwidth in overlapped weight reads | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Repair prefetch guard and retest exact B1 history pages | Started 2026-12-18T19:40:13Z | Next: Compare all native sorted W1 with protected W1 | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1928,3 +1928,5 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 19:39 UTC. Plan loop changes and host validation 0.022 h. Recompiled the actual route grouping section with ASan/UBSan for all five planner modes. All 104 comparisons matched the entire record array from mode 0, covering 1–4096 rows with uneven tails, repeated groups and 10–512 active experts.
 
 1797622586 215b1189c7 short, after 128, long, agent KL mean .001800/.001027/.002792/.002420, p95 .004103/.004222/.008438/.009227 and top-1 98.13/99.44/98.96/99.22% with all W1 in BFP8_B sorted by norm, ordered GDP with V protection. Check this exact choice with full serving weight layouts. No new default from a single bucket.
+
+19:40 UTC. 1797622720 ae76703517, B1 standalone page lookahead, control ran then an internal descriptor assertion at dsa/__init__.py:205 before the first prefetch trial. The requested all_digits selector had already lowered to the shared dual layout before validation. Preserve the exact selector and require both all_digits on input and dual, eight-query digits after lowering. All mode, tiling, block, stream and size restrictions remain. CPU check 288 mode/length/layout combinations, estimate 0.025 h, actual 0.013 h. Recheck the same scope on device.

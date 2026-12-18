@@ -108,6 +108,9 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    # Lowering shares the dual worker layout across distinct selectors.
+    # Validate the requested selector as well as its lowered flags.
+    requested_index_mode = index_mode
     ordinal = index_mode == "tp_ordinal"
     padded_bitmap = ordinal or index_mode == "tp_bitmap_pad"
     if padded_bitmap:
@@ -202,7 +205,8 @@ def bind(
         cache_options.extend([("NEMO_KEY_BURST", str(key_burst)), ("NEMO_KEY_ROWS", str(ik_cache.shape[-2]))])
     if prefetch_keys:
         if batch == 1:
-            assert index_mode == "all_digits" and not (stream or tp_digits or tagged)
+            assert requested_index_mode == "all_digits" and not (stream or tp_digits or tagged)
+            assert index_mode == "dual" and digits and query_group == 8
             assert groups == 1 and block_size == 32 and not cache.TILED_INDEX
             cache_options.append(("NEMO_SINGLE_HISTORY", "1"))
         else:
