@@ -149,7 +149,13 @@ def test_matmul_rank_5_padded_middle_batch_dim_is_rejected(device, expect_error)
     """At rank > 4 the rebuild folds the batch dims into one, which needs the dims between the first and the last
     four unpadded; a padded middle batch dim is rejected with a matmul error."""
     torch.manual_seed(0)
-    torch_a = torch.randn([2, 2, 1, 64, 96]).bfloat16()
+    host = ttnn.reshape(
+        ttnn.from_torch(torch.randn([2, 3, 1, 64, 96]).bfloat16(), layout=ttnn.TILE_LAYOUT),
+        ttnn.Shape([2, 2, 1, 64, 96]),
+        ttnn.Shape([2, 3, 1, 64, 96]),
+    )
+    a = ttnn.to_device(host, device)
+    assert list(a.padded_shape) == [2, 3, 1, 64, 96]
     b = _plain(device, torch.randn([96, 64]).bfloat16())
     with expect_error(RuntimeError, "padded in batch dim 1"):
-        ttnn.matmul(_padded(device, torch_a, [2, 3, 1, 64, 96]), b)
+        ttnn.matmul(a, b)
