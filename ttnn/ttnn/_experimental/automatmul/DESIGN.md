@@ -306,6 +306,16 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
 - **K15. No telemetry polling while kernels run.** It knocked dies off PCIe on exabox. Take AICLK from the kernel wall clock instead (§2.10). [BV2; BRIEF_MEASURE Safety]
   - 44 polling RISCs had no clock effect, so the rule is about safety, not accuracy. [CP s3]
 - **K17. A 1D strip segment (one K row of one core's columns in one strip) is one read request and must fit one NoC packet (16 KB):** with the per-door VC map (AMM_IN1_VCMAP, default) it is issued by `noc_async_read_one_packet_*`. `_mode1d.candidates` drops pcn x tile bytes > 16 KB (bf8 pcn <= 15, bf16 <= 8). The vocabulary head 5120 x 62080 bf8 M=128 1D at pcn 27 hung p04t03 on its first call (N14, §2.18). [M; N14]
+- **K18. An in0 multicast's credit handshake must balance (HANG1, 2026-12-17).** Every in0 sender waits each block for
+  ndests receiver credits (compile-time arg 17 of tt_mm2d_in0_sender / in0s_tt_wr / mm2d_in0_sender / in0s_wr /
+  xfu_in0_sender / in0d_mc); each receiver (tt_mm2d_in0_receiver / in0r_wr / in0r_il / xrs_in0_receiver) credits the
+  sender named by its runtime args 0 / 1. Fewer distinct receiver cores than ndests is a hang at the first block; it
+  happens when a placement puts two slices on one core (the map of per-core runtime args keeps one). K7 does not see it
+  (the rectangle's destination count is right). exabox 290810 (§2.58): ndests 31, 23 cores.
+  - Enforced at launch: `guard::check_program` (`amm_guard.hpp` handshake_violation, every built program, independent of
+    hook K6): receivers grouped by the sender they name must give one group per multicasting sender core with sizes equal
+    to the senders' ndests (as multisets, no coordinate map), no core in two groups. build_1d_program also refuses a
+    placement with two slices on one core or a slice outside the grid.
 - **K16. Run discipline:**
   - one device process at a time (`flock /tmp/dev.lock`);
   - each case under a timeout ≤ 120 s;
@@ -11449,7 +11459,7 @@ il_q27_inproj / tra_m32 / wl1 / wl1ws / sub86o prep (290747, piece 10), and Gala
 - **290810's rows arms hung.** sub86o_m32 prep forced 1D pcn 2 ibw 8 1 x 2 tt rows (AMM_1D_PLACE=rows) on the [2,2]-[9,7]
   sub-device hung both arms (the 12-min hang guard, a / b, a reset between). No pick on the 830 is a rows layout on a
   sub-device, but the planner priced rows candidates there (sub86o prep 2/16 rows 12.72 us, within 1 % of the pick).
-  Guarded in piece 12 (no rows on a sub-device, planner and launch); root cause open, §4 FIT2-5.
+  Guarded in piece 12 (no rows on a sub-device, planner and launch); root cause and fix: HANG1, §2.58 (the guard removed).
 
 **FIT2 piece 13 (2026-12-18): the 1-tile FASTBLK block at its stamped 95 cycles by default; the Galaxy piece 7 ABBA.**
 Exabox 290811 (bh-glx-110 chip 10, 0x3ffb, tree 0fbc1c2aa6a; piece 7 default vs 2D_CBLK=0, sustained us, new / old):
@@ -12584,6 +12594,56 @@ doors x the channel rate x door_hol_frac(4), rows by merge order, the stock read
 ibw 4 95 vs 50.0 (16 readers in 2 rows, issue-bound, the column not backed up). Open: the column's rate under the stock
 reader's bursts (b, b, b, b + 1 .. per reader) and the in-row merges.
 
+### 2.58 The 1D rows placement on a sub-device: one slice per core (HANG1, 2026-12-17)
+
+**The hang (exabox 290810, QB2 p03t06 d0, FIT2's tree; §2.48 piece 11, §4 FIT2-5).** sub86o_m32 prep (M 32,
+K 2048, N 2048, bf8 strips, HiFi2) forced to 1D pcn 2 ibw 8 1 x 2 tt rows (AMM_1D_PLACE=rows) on the sub-device
+[2,2]-[9,7] hung both arms (12-min guard, reset between). Root-caused statically (krn audit, no device repro needed):
+- The rows branch (mode1d_program.cpp place_slices; cost1d layout_impl the same) put bank b's slices in row
+  clamp(EP_NOC0[b].y - 2, 0, gy - 1) on its side of the DRAM column, each bank starting at that row's first core. On the
+  full die (gy 10, oy 0) the rows are 9 / 0 / 7 / 3 west and 9 / 1 / 6 / 4 east: distinct per side. On the 8 x 6 view the
+  clamp sends banks 0 and 2 (west) and 4 and 6 (east) all to view row 5 (and the die row was not shifted by the view's
+  origin oy). Banks 0 and 2 each took the same 4 west cores of row 5, 4 and 6 the same 4 east ones: 8 of the 32 slices
+  sat on cores another slice held. The per-core runtime-arg maps kept the later bank's (the audit's door set had no
+  NoC0 read of banks 0 and 4), and the tt in0 sender waited for n - 1 = 31 receiver credits from 23 distinct cores: a
+  deterministic hang at the first block, as both arms showed.
+- Checked and not involved: the in0 multicast rectangle is the slice box [0, bx) x [0, by) of the view (inside the
+  sub-device; its non-slice cores carry the CBs and semaphores, as near / blind); K5-K7 pass on the column model and the
+  die's columns; the sender is the box's SE corner; the receivers name the sender's die NoC coordinate (the view's co);
+  doors and the response-VC lock are clean (posted output writes, NoC0 reads).
+- FIT2's suspect (the missing oy) is part of it but not the hang by itself: with oy the west rows are 7 / -2 / 5 / 1 ->
+  5 / 0 / 5 / 1, still a shared row; a row of the box with no slice core is harmless.
+
+**Fix.** The bank's row in the view's rows (die row - oy), clamped into the view, and one cursor per (row, side): banks
+whose rows clamp to the same view row share its cores; a layout needing more cores than the row has is refused (no
+candidate). 290810's pcn 2 has no rows layout any more (8 slices for 4 cores); pcn 8 (one slice per bank) does, with
+banks 0 and 2 in view row 5's first and second west cores. Full die: unchanged (each (row, side) has one bank).
+Launch-time: build_1d_program's TT_FATAL (one slice per core, inside the grid) and K18 (§1.2) in guard::check_program,
+which would have refused 290810's program before launch ("in0 senders wait for [31] credits, receivers per sender
+[23]").
+
+**Offline.** krn audit (stub headers, the real builders, grd=1) of a forced-1D sweep: 43680 configs (QB2 and Galaxy column
+models, the full die and 1089 sub-device rectangles at origins 0-5, N 1024-4096 prep / in-place strips, pcn 1 / 2 / 4 / 8,
+rows / near / blind): before the fix 1968 rows programs break K18 (all on sub-devices; none on the full die), after it
+none; the planted old program is caught. 892 audit cases (cases.txt, cases_dd.txt, cases_cov.txt incl. 2D, BANDS, MLP,
+GCB, collectives) fabric off and on: K18 0 refusals, outputs identical to the base. 830 / 332 picks: 0 move, every price
+identical (no rows sub-device candidate was a pick; the planner's rows candidates there are now correct ones or gone).
+Planning time unchanged (the layout memo).
+
+**FIT2's guard (FIT2 piece 12, 18a047f5c84: no rows on a sub-device in the planner, TT_FATAL in build_1d_program, test
+test_io_sub_device_no_rows).** Removed (coordinator, 2026-12-17): the rows layout on a sub-device is correct by
+construction and K18 checks every program; the guard moved 0 picks and dropping it moves 0. test_io_sub_device_rows /
+test_io_sub_device_rows_refused replace test_io_sub_device_no_rows. 
+**Device check (exabox 291486, QB2 qb2-120-p03t06 d0, tree 142e722258b = this section on 9e26fd386bd, reset first and
+last).** test_automatmul_io -k sub_device 17 / 17 (NAT-4's 8, test_io_sub_device_rows 8: [2,2]-[9,7] pcn 8 / 4,
+[0,0]-[7,5] pcn 8, [1,1]-[10,8] pcn 2, M 32 / 128; _rows_refused 1: 290810's pcn 2 refused, the unforced call correct).
+Race (p_race_sdr.py, the producer the forced 1D rows plan on the sub-device, the consumer on the rectangle's cores on
+NoC0 and NoC1 right after it in one trace, planted check 1 / 1 every case): 6 cases x 100 000 producer calls ([2,2]-[9,7]
+M 32 pcn 8 in0 planner's / tt / amm, M 128 pcn 4; [0,0]-[7,5] pcn 8; [1,1]-[10,8] pcn 2 in0 amm), 0 mismatching words on
+either NoC, PCC 0.99996, 20-52 us per producer + consumer pair, no hang. K18 on every launch of the suites, 0 refusals:
+test_automatmul_1d 82, _guard 5, _io 624 (1 skipped, mesh deselected), test_automatmul 177 (2 skipped), _epi 118, _mlp 17,
+_l1s 81 (2 skipped), all passed.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -12705,6 +12765,11 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
+- **HANG1-1 (2026-12-17, §2.58): the 1D placement's routes ignore a sub-device view's origin row.** cost1d layout_impl's
+  `phys` (the response-link paths: link_max, shared) and the near placement's hops (layout_impl and place_slices
+  alike) use die row y + 2 for view row y; Geo::phys and l1_resp_link use y + 2 + oy. Placement and price agree with
+  each other (no hang, no mismatch), but on a sub-device with oy > 0 the near choice and the link terms are computed
+  oy rows off. Fixing it moves sub-device picks (sub86o / sub84 near): needs its own ABBA; not release-blocking.
 - **PLN-1: the door model's two stand-ins (open).** door_kresp's closed form (§2.50) keeps N14's model: the active pair
   drawn by bytes (a stationary stand-in for the queue order) and K_RESP = 2, which N14 found 9-12 % light on blind's
   gating door (N14-2); the closed form adds max over links of E[1 / share] (<= E[max]) and the competitors at their
@@ -14749,8 +14814,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   the other way (pcn 1 ibw 16 1.0 % slower, §2.33 NTQ-1), priced 13.75 / 13.55. Next (FIT2): zone stamps of both
   configs on QB2 d0 and the Galaxy (the reader's per-block issue and landing, the compute's in1 waits, the first block's
   fill) to find which 1D cycle term flips with the platform.
-- **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810); guarded, root cause
-  open.** What is known:
+- **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.58):
+  two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32
     Dst, bf16 DRAM output), sub-device rectangle [2,2]-[9,7] (8 x 6 workers, the view's oy = 2), forced
     AMM_1D=1 AMM_1D_CORNER=1 AMM_1D_PCN=2 AMM_1D_IBW=8 AMM_1D_SUB=1x2 AMM_1D_IN0=tt AMM_1D_PLACE=rows (32 slice cores,

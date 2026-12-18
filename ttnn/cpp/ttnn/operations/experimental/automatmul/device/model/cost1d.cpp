@@ -238,10 +238,14 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
     // rows: each bank's slices in its NoC0 endpoint's row (die row = NoC y - 2), on its side of the DRAM column (x 9),
     // east first, so its responses share no link where the slices align with the banks (DESIGN §2.5, NOC-27)
     if (place == Place::Rows) {
+        // HANG1 (DESIGN.md §4 FIT2-5): the die row in the view's rows (- oy), one cursor per (row, side): banks whose rows
+        // clamp to one view row share its cores (mode1d_program.cpp place_slices, the same rule; 290810's hang was two
+        // banks' slices on the same cores)
         std::vector<std::optional<Core>> holder(n);
+        std::map<std::pair<int64_t, bool>, size_t> used;
         for (int b = 0; b < 8; ++b) {
             const auto [ex, ey] = noc::EP_NOC0[b];
-            const int64_t row = std::min<int64_t>(std::max(ey - 2, 0), gyg - 1);
+            const int64_t row = std::clamp<int64_t>(int64_t(ey) - 2 - geo.oy, 0, gyg - 1);
             std::vector<Core> cores;
             for (int64_t x = 0; x < gxg; ++x) {
                 const Core c{uint32_t(x), uint32_t(row)};
@@ -257,12 +261,14 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
                     mine.push_back(i);
                 }
             }
-            if (mine.size() > cores.size()) {
+            size_t& k0 = used[{row, ex == 0}];
+            if (k0 + mine.size() > cores.size()) {
                 return std::nullopt;
             }
             for (size_t k = 0; k < mine.size(); ++k) {
-                holder[mine[k]] = cores[k];
+                holder[mine[k]] = cores[k0 + k];
             }
+            k0 += mine.size();
         }
         uint32_t mx = 0, my = 0;
         for (const auto& c : holder) {
@@ -1285,11 +1291,6 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                             const std::vector<Place> places =
                                 kw.w_interleaved ? std::vector<Place>{Place::Blind} : kw.places;
                             for (const Place place : places) {
-                                // FIT2-5 (DESIGN.md 2.48 / §4): no rows layout on a sub-device: a forced 2 / 8 rows
-                                // plan on [2,2]-[9,7] hung the device (exabox 290810); build_1d_program refuses it too
-                                if (place == Place::Rows && kw.subdev) {
-                                    continue;
-                                }
                                 const auto lp = layout_ptr(kw.geo, Nt, pcn, w_tb, segs, place, corner);
                                 if (!lp->has_value() || (place != Place::Blind && !corner)) {
                                     continue;
