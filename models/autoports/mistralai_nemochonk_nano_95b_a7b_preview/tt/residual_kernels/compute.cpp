@@ -44,6 +44,7 @@ void kernel_main() {
             cb_reserve_back(CB_A, NR * NCOL);
             cb_reserve_back(CB_SQ, NR * NCOL);
         }
+        pack_reconfig_data_format(WR ? CB_XO : CB_A);  // pass 1 and the stats pack fp32 only (XO A SQ TMP PART RS)
         for (uint32_t ch = 0; ch < NCH; ++ch) {
             cb_wait_front(CB_X, 3 * B);
             if constexpr (WR) {
@@ -70,15 +71,12 @@ void kernel_main() {
                 tile_regs_commit();
                 tile_regs_wait();
                 if constexpr (WR) {
-                    pack_reconfig_data_format(CB_XO);
                     for (uint32_t s = 0; s < 3; ++s) {
                         pack_tile<true>(s, CB_XO, s * B + b);
                     }
                 }
                 for (uint32_t q = 0; q < NR; ++q) {
-                    pack_reconfig_data_format(CB_A);
                     pack_tile<true>(4 + q, CB_A, q * NCOL + c);
-                    pack_reconfig_data_format(CB_SQ);
                     pack_tile<true>(6 + q, CB_SQ, q * NCOL + c);
                 }
                 tile_regs_release();
@@ -140,7 +138,6 @@ void kernel_main() {
                     if (!last) {
                         cb_reserve_back(CB_TMP, 1);
                     }
-                    pack_reconfig_data_format(ocb);
                     pack_tile<true>(0, ocb, last ? q : 0);
                     tile_regs_release();
                     if (!last) {
@@ -165,7 +162,6 @@ void kernel_main() {
                 }));
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_reconfig_data_format(CB_RS);
                 pack_tile<true>(0, CB_RS, q);
                 tile_regs_release();
             }
@@ -174,6 +170,7 @@ void kernel_main() {
             // ---------------- pass 2: h = bf16(a * rs * gamma)
             cb_wait_front(CB_A, NR * NCOL);
             cb_wait_front(CB_RS, NR);
+            pack_reconfig_data_format(CB_H);  // bf16 until the next tile-row's pass 1
             for (uint32_t q = 0; q < NR; ++q) {
                 for (uint32_t ch = 0; ch < NCH; ++ch) {
                     cb_reserve_back(CB_H, B);
@@ -192,7 +189,6 @@ void kernel_main() {
                         }
                         tile_regs_commit();
                         tile_regs_wait();
-                        pack_reconfig_data_format(CB_H);
                         pack_tile<true>(0, CB_H, b);
                         tile_regs_release();
                     }

@@ -42,11 +42,21 @@ Data movement: NCRISC reads X_s/u in chunks of 4 column tiles (3 chunks of buffe
 partials; compute in full-sync DEST (8 fp32 tiles: X_s, u, a_q, a_q^2).
 
 ## Precision (tests/test_residual.py, fp64 golden)
-RESULTS_PRECISION
+Job resid4 (block 3's real coefficients and gammas, random X with outlier channels, bf16 u; T = 32, 77, 8192):
+
+| check | bar | measured (worst over the cases read1, read2, wr1, wr2, w and T) |
+|---|---|---|
+| X after a write, L2 rel err vs fp64 | <= 1e-6 | 2.6e-8 |
+| h PCC vs fp64 | >= 0.99999 | 0.9999986 (the bf16 rounding floor: the bf16-rounded golden has the same PCC) |
+| h gain-1 vs fp64 | < 1e-4 | <= 3.8e-5 (most cases < 1e-5) |
+| h vs the fp64 golden rounded to bf16 (nearest even) | | 0-4 of 98k..237k elements differ at T <= 77; 272-763 of 25.2M at 8192, max 1-2 ulp except a few near-zero values |
+| chips equal | | yes (every case) |
+| ttnn op path on the same inputs (reference) | | PCC 0.9999984, gain-1 -6.5e-4 .. -9.9e-4 |
 
 The first version took the row sums with a matmul against a ones tile at HiFi4 (sq rounded to tf32 first): gain
-+0.8e-4..1.3e-4, per-row scale std 1.5e-4, *independent of the operand's mantissa bits* (sweep 10..6 bits: same
-bias) -> the FPU's accumulation loses ~2^-12 per row. The SFPU-only fp32 reduction replaced it.
++0.8e-4..+1.3e-4 (two cases over the 1e-4 bar) and ~2% of h elements 1 ulp off the bf16-rounded golden, the same
+bias for sq rounded to 10, 9, 8, 7 or 6 mantissa bits (job resid2) -> it is the FPU's accumulation (~2^-12 per row),
+not the operand. The SFPU-only fp32 reduction replaced it (0-4 elements off at T <= 77).
 For reference, the ttnn path (ttnn.rms_norm HiFi4 + typecast) measured gain -6.5e-4..-9.9e-4 on the same inputs.
 
 ## Speed

@@ -29,24 +29,33 @@ FORCE_INLINE sfpi::vFloat round_bf16(sfpi::vFloat v) {
     return sfpi::as<sfpi::vFloat>(u);
 }
 
-template <bool WRITE, uint32_t NR>
-inline void pass1_face(const rk::Coef* k) {
+// pass 1, one SFPU call per output so the coefficients stay in registers for the whole face:
+// write<S>: (base tile S) X_S <- X_S ret + u wr, u at tile 3
+template <uint32_t S>
+inline void write_face(uint32_t ret, uint32_t wr) {
+    const sfpi::vFloat r = bits(ret);
+    const sfpi::vFloat w = bits(wr);
 #pragma GCC unroll 0
     for (int d = 0; d < 8; d++) {
-        if constexpr (WRITE) {
-            sfpi::vFloat u = sfpi::dst_reg[3 * T];
-            sfpi::dst_reg[0 * T] = sfpi::dst_reg[0 * T] * bits(k->ret[0]) + u * bits(k->wr[0]);
-            sfpi::dst_reg[1 * T] = sfpi::dst_reg[1 * T] * bits(k->ret[1]) + u * bits(k->wr[1]);
-            sfpi::dst_reg[2 * T] = sfpi::dst_reg[2 * T] * bits(k->ret[2]) + u * bits(k->wr[2]);
-        }
-#pragma GCC unroll 2
-        for (uint32_t q = 0; q < NR; ++q) {
-            sfpi::vFloat a = sfpi::dst_reg[0 * T] * bits(k->c[q][0]);
-            a = a + sfpi::dst_reg[1 * T] * bits(k->c[q][1]);
-            a = a + sfpi::dst_reg[2 * T] * bits(k->c[q][2]);
-            sfpi::dst_reg[(4 + q) * T] = a;
-            sfpi::dst_reg[(6 + q) * T] = a * a;
-        }
+        sfpi::vFloat x = sfpi::dst_reg[0] * r;
+        sfpi::dst_reg[0] = sfpi::dst_reg[(3 - S) * T] * w + x;
+        sfpi::dst_reg++;
+    }
+}
+
+// read<Q>: (base tile 0) a = c0 X_0 + c1 X_1 + c2 X_2 -> tile 4 + Q, a^2 -> tile 6 + Q
+template <uint32_t Q>
+inline void read_face(uint32_t c0, uint32_t c1, uint32_t c2) {
+    const sfpi::vFloat k0 = bits(c0);
+    const sfpi::vFloat k1 = bits(c1);
+    const sfpi::vFloat k2 = bits(c2);
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat a = sfpi::dst_reg[0] * k0;
+        a = sfpi::dst_reg[1 * T] * k1 + a;
+        a = sfpi::dst_reg[2 * T] * k2 + a;
+        sfpi::dst_reg[(4 + Q) * T] = a;
+        sfpi::dst_reg[(6 + Q) * T] = a * a;
         sfpi::dst_reg++;
     }
 }
@@ -132,7 +141,17 @@ inline void init() { ::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unu
 
 template <bool WRITE, uint32_t NR>
 inline void pass1(const rk::Coef& k) {
-    _llk_math_eltwise_unary_sfpu_params_(pass1_face<WRITE, NR>, 0, VectorMode::RC, &k);
+    if constexpr (WRITE) {
+        _llk_math_eltwise_unary_sfpu_params_(write_face<0>, 0, VectorMode::RC, k.ret[0], k.wr[0]);
+        _llk_math_eltwise_unary_sfpu_params_(write_face<1>, 1, VectorMode::RC, k.ret[1], k.wr[1]);
+        _llk_math_eltwise_unary_sfpu_params_(write_face<2>, 2, VectorMode::RC, k.ret[2], k.wr[2]);
+    }
+    if constexpr (NR >= 1) {
+        _llk_math_eltwise_unary_sfpu_params_(read_face<0>, 0, VectorMode::RC, k.c[0][0], k.c[0][1], k.c[0][2]);
+    }
+    if constexpr (NR >= 2) {
+        _llk_math_eltwise_unary_sfpu_params_(read_face<1>, 0, VectorMode::RC, k.c[1][0], k.c[1][1], k.c[1][2]);
+    }
 }
 template <uint32_t N>
 inline void sum() {
