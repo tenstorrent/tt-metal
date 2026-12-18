@@ -77,3 +77,30 @@ def col_split_to_host(mesh, t: ttnn.Tensor, start: int) -> torch.Tensor:
     out = torch.empty_like(x)
     out[sp_order(start, x.shape[0], tuple(mesh.shape)[0])] = x
     return out
+
+
+def col_split_to_device(mesh, x: torch.Tensor, start: int) -> ttnn.Tensor:
+    """[T, H] -> per chip [1, 1, blk, H/TP] bf16: the SP row's positions, column c's hidden slice."""
+    sp, _ = tuple(mesh.shape)
+    T, H = x.shape
+    x = x[sp_order(start, T, sp)].reshape(1, 1, T, H)
+    return ttnn.from_torch(
+        x.to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3)),
+    )
+
+
+def residual_to_host(mesh, t: ttnn.Tensor, start: int, streams: int) -> torch.Tensor:
+    """per chip [1, 1, blk, S x H/TP] -> reference [T * S, H] fp32, token-major, chunk order."""
+    sp, tp = tuple(mesh.shape)
+    x = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3)))
+    T, W = x.shape[-2], x.shape[-1]
+    hs = W // (tp * streams)
+    x = x.reshape(T, tp, streams, hs).permute(0, 2, 1, 3).reshape(T, streams, tp * hs).float()
+    out = torch.empty_like(x)
+    out[sp_order(start, T, sp)] = x
+    return out.reshape(T * streams, tp * hs)

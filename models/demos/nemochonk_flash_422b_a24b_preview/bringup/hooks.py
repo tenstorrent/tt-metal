@@ -17,6 +17,12 @@ _READS = {
     "shortcut_norm": ("attn", "shortcut_moe_reader.read_logit", "shortcut_moe_pre_norm.weight"),
 }
 
+# The wide-residual writes: step -> (sublayer, connection); the dense FFN's (h_mid, mlp_out) only.
+_WRITES = {
+    "attn_residual": ("attn", "attention_connection"),
+    "ffn_residual": ("ffn", "ffn_connection"),
+}
+
 
 def _checkpoint(spec):
     from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import Checkpoint
@@ -42,6 +48,25 @@ class _Boundary:
         x = layout.residual_to_device(self.mesh, h, dctx.start, self.streams)
         out = self.module(x)
         return layout.full_row_to_host(self.mesh, out, dctx.start)
+
+
+class _WriteBoundary:
+    """fn(dctx, h, u) for a residual write: reference [T * S, H] and [T, H] -> device -> module -> [T * S, H]."""
+
+    def __init__(self, mesh, module, streams: int):
+        self.mesh, self.module, self.streams = mesh, module, streams
+
+    def __call__(self, dctx, h, u):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import layout
+
+        hd = layout.residual_to_device(self.mesh, h, dctx.start, self.streams)
+        ud = layout.col_split_to_device(self.mesh, u, dctx.start)
+        out = self.module(hd, ud)
+        ttnn_free(hd)
+        ttnn_free(ud)
+        host = layout.residual_to_host(self.mesh, out, dctx.start, self.streams)
+        ttnn_free(out)
+        return host
 
 
 class _StatefulBoundary:
@@ -74,6 +99,18 @@ def ttnn_free(t) -> None:
 
 
 def device_component(mesh, spec, layer, step):
+    if step in _WRITES:
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.residual import TtWideWrite
+
+        ck = _checkpoint(spec)
+        which, conn = _WRITES[step]
+        if step == "ffn_residual" and ck.config["ffn_layer_types"][layer] != "dense":
+            raise NotImplementedError(f"implement stage: no device module for the MoE {step} yet")
+        p = _sublayer_prefix(ck.config, layer, which) + conn + ".writer."
+        mod = TtWideWrite(
+            mesh, ck[p + "write_logit"], ck[p + "discount.retention_logit"], ck.config["wide_residual_max_forget"]
+        )
+        return _WriteBoundary(mesh, mod, ck.config["num_residual_streams"])
     if step in _READS:
         from models.demos.nemochonk_flash_422b_a24b_preview.tt.norm import TtWideRead
 

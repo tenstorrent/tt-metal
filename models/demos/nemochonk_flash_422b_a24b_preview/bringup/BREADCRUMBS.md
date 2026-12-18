@@ -43,3 +43,17 @@
 - Not done: pad rows (actual_end: beta / g = 0), starts not a multiple of 640 (asserted), slots (one state on the
   module, `TtGdpState`, `state.to_torch()` in the reference layout).
 - Re-run: `bfw job check --task C.linear_dense.attention --gate-only`.
+
+## C.linear_dense.attn_residual (2026-12-18)
+
+- `tt/residual.py:TtWideWrite`: the wide-residual write. out_s = stream_s * retention_s + u * write_s. It runs in fp32
+  on the chip's [640, 3 x 1408] residual and its [640, 1408] column-split sublayer output: typecast, then per stream a
+  slice, two scalar multiplies and an add, then concat and a cast to bf16. retention_s = 1 - max_forget *
+  sigmoid(-retention_logit_s) and write_s = 2 sigmoid(write_logit_s) are fp32 Python scalars computed at load time.
+  There is no collective.
+- `tt/layout.py`: adds `col_split_to_device` (u in the attention's output layout) and `residual_to_host` (the
+  inverse of `residual_to_device`). `bringup/hooks.py:_WRITES` / `_WriteBoundary` also map the dense layer's
+  ffn_residual (ffn_connection under the FFN prefix). That mapping is untested until its task. MoE ffn_residual raises.
+- Gate: pcc 0.999998, rel vs CPU 0.0017 (limit 0.0048), auto_margin_min 2.91, 16 ttnn ops, host FLOPs 0,
+  deterministic.
+- Re-run: `bfw job check --task C.linear_dense.attn_residual --gate-only`.
