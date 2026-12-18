@@ -233,7 +233,8 @@ class Harness:
         print(f"  [{routing}:B{B}] prefill {t_pf:.0f} s; {nsteps} steps {dt:.0f} s ({dt / nsteps * 1e3:.0f} ms/step)")
         return kl, agree, scored
 
-    def diag_rows(self, toks, p0, nsteps=3):
+    def diag_rows(self, toks, p0, nsteps=None):
+        nsteps = nsteps or int(os.environ.get("DIAG_STEPS", "3"))
         """B slots with identical inputs (all prefilled to p0, same tokens): after every program of the step, rows
         that differ from row 0 (both chips) in the program's output hyper state. Identical inputs on identical math
         must give bit-identical rows; the first program with a differing row localizes a per-user defect."""
@@ -244,6 +245,25 @@ class Harness:
             else:
                 self.reset_slot(s)
             self.P.decode_handoff(s, p0)
+        # caches after the prefills: every slot's logical pages must equal slot 0's (identical inputs)
+        st = self.st
+        npg = (p0 + 63) // 64
+        for name, caches in (("k", st.k), ("v", st.v), ("idx_raw", st.idx_raw), ("idx_comp", st.idx_comp)):
+            for li in sorted(caches)[:2]:
+                c = ttnn.to_torch(caches[li], mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=1)).float()
+                pg = lambda s_: torch.stack([c[int(st.page_table[s_][j])] for j in range(npg)])  # noqa: E731
+                ref = pg(0)
+                bad = [s_ for s_ in range(B) if not torch.equal(pg(s_), ref)]
+                print(f"  cache {name}[{li}] after prefill: slots != slot 0: {bad}", flush=True)
+        for name, caches in (("gdn_rec", st.gdn_rec), ("gdn_conv", st.gdn_conv)):
+            li = sorted(caches)[0]
+            c = ttnn.to_torch(ttnn.get_device_tensors(caches[li])[0]).float()
+            sl = (lambda s_: c[s_]) if name == "gdn_rec" else (lambda s_: c[:, :, s_])
+            bad = [s_ for s_ in range(B) if not torch.equal(sl(s_), sl(0))]
+            print(f"  {name}[{li}] after prefill: slots != slot 0: {bad}", flush=True)
+        qp = ttnn.to_torch(ttnn.get_device_tensors(st.qsa_pos)[0]).reshape(-1)[:B].tolist()
+        rb = ttnn.to_torch(ttnn.get_device_tensors(st.idx_rawbuf[sorted(st.idx_rawbuf)[0]])[0]).float().reshape(32, -1)
+        print(f"  qsa_pos {qp}; idx_rawbuf rows != row 0: {[s_ for s_ in range(B) if not torch.equal(rb[s_], rb[0])]}")
         progs = d.prog_a + d.prog_b
         last = None
         for i in range(nsteps):
