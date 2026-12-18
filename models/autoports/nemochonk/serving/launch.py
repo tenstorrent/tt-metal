@@ -13,7 +13,8 @@ BASE = Path(__file__).resolve().parent
 ROOT = BASE.parents[3]
 SPEC = json.loads((BASE.parent / "run_spec.json").read_text())
 NAME = SPEC["hf_model"]
-DEFAULT_PATH = ROOT.parent / "hf/hub" / ("models--" + NAME.replace("/", "--")) / "snapshots" / SPEC["hf_revision"]
+HF = Path(os.getenv("HF_HOME", Path(os.getenv("TT_METAL_HOME", ROOT)).parent / "hf"))
+DEFAULT_PATH = HF / "hub" / ("models--" + NAME.replace("/", "--")) / "snapshots" / SPEC["hf_revision"]
 ARCH = "NemoChonkForCausalLM"
 TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
@@ -70,6 +71,8 @@ def command(args, directory):
         "trace_region_size": args.trace_bytes,
         "sample_on_device_mode": "decode_only",
         "enable_model_warmup": True,
+        "fabric_config": "FABRIC_1D_RING",
+        "l1_small_size": 24576,
     }
     # Keep the original snapshot for the tokenizer and weights. The separate
     # config exposes only the text model dimensions needed by the scheduler.
