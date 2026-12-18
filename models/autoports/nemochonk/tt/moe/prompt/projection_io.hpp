@@ -134,9 +134,15 @@ void run() {
             }
 #endif
             if (pass == 2 && start % NEMO_MOE_WINDOW == 0) {
+#ifdef NEMO_PAIR_TAIL
+                const auto norm = sem + start / NEMO_MOE_WINDOW % 2;
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(norm)), (1 + start / 256) * helpers);
+#else
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)),
                     (1 + start / NEMO_MOE_WINDOW) * helpers);
+#endif
             }
             if constexpr (role == 0) {
                 if (start == 0) {
@@ -222,7 +228,11 @@ void run() {
                     }
                 }
 #endif
+#ifdef NEMO_PAIR_TAIL
+                signal(workers, helpers, 7 - start / NEMO_MOE_WINDOW % 2);
+#else
                 signal(workers, helpers, 7);
+#endif
             }
         }
         if constexpr (role == 0) {

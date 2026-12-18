@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    pair_tail = False
     pull_rows = 1
     gate_panels = True
     share_tiles = False
@@ -263,6 +264,12 @@ class Prompt:
             for k in ks:
                 if role(k) in {"exchange.cpp", "experts.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_OVERLAP_SUM", "1")]
+        pair_tail = self.pair_tail and self.rows > 512
+        if pair_tail:
+            assert self.overlap_sum and tail
+            for k in ks:
+                if role(k) in {"shared_io.cpp", "wide_io.cpp", "wide.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_PAIR_TAIL", "1")]
         if timeline is not None:
             # A union across different CB layouts can allocate inside the
             # shared workers' last output CB. Match each producer's range.
@@ -307,6 +314,8 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if pair_tail:
+                    sender.defines = [*sender.defines, ("NEMO_PAIR_TAIL", "1")]
                 Port(self.mesh, core)._add_sender(pos, desc, sender, link)
             program[ttnn.MeshCoordinateRange(pos, pos)] = desc
         tensors = [

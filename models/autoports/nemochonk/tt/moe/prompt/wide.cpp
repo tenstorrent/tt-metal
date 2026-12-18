@@ -80,16 +80,26 @@ void kernel_main() {
 #endif
     cb_wait_front(gamma_latent, 1);
     constexpr uint32_t panel = NEMO_MOE_WINDOW / 16;
-    for (uint32_t base = 0; base < count; base += panel) {
-        const uint32_t window = count - base < panel ? count - base : panel;
+#ifdef NEMO_PAIR_TAIL
+    // Two adjacent windows occupy exactly one turn of CB4. Normalize
+    // the second while expansion consumes the first.
+    constexpr uint32_t group = 2 * panel;
+#else
+    constexpr uint32_t group = panel;
+#endif
+    for (uint32_t base = 0; base < count; base += group) {
+        const uint32_t window = count - base < group ? count - base : group;
 #if defined(NEMO_STREAM_TAIL) && !defined(NEMO_OVERLAP_SUM)
         for (uint32_t i = 0; i < window; ++i) {
             sum_projections();
         }
 #endif
-        cb_wait_front(received, 16 * window);
-        for (uint32_t i = 0; i < window; ++i) {
-            normalize_latent(i);
+        for (uint32_t start = 0; start < window; start += panel) {
+            const uint32_t end = start + panel < window ? start + panel : window;
+            cb_wait_front(received, 16 * end);
+            for (uint32_t i = start; i < end; ++i) {
+                normalize_latent(i);
+            }
         }
         compute_kernel_hw_startup(received, res, out);
         for (uint32_t i = 0; i < window; ++i) {

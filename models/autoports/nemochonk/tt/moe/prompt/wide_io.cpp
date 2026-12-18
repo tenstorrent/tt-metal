@@ -138,7 +138,7 @@ void kernel_main() {
     notify(senders, links, 6);
 #endif
     constexpr uint32_t panel = NEMO_MOE_WINDOW;
-    for (uint32_t base = 0; base < rows; base += panel) {
+    auto normalize = [&](uint32_t base) {
         const uint32_t end = base + panel < rows ? base + panel : rows;
         const uint32_t completed = (end + helpers - 1 - first) / helpers;
         const uint32_t window = completed - base / helpers;
@@ -184,11 +184,23 @@ void kernel_main() {
                 events::stamp(8 + base / panel);
             }
         }
+#ifdef NEMO_PAIR_TAIL
+        notify(shared, 32, 6 + slot);
+#else
         notify(shared, 32, 6);
+#endif
         if (base == 0) {
             events::stamp(last + 3);
         }
+    };
+    auto combine = [&](uint32_t base) {
+        const uint32_t end = base + panel < rows ? base + panel : rows;
+#ifdef NEMO_PAIR_TAIL
+        const uint32_t slot = base % 256 / panel;
+        wait(7 - slot, 32 * (1 + base / 256));
+#else
         wait(7, 32 * (1 + base / panel));
+#endif
         for (uint32_t row = base + first; row < end; row += helpers) {
             cb_reserve_back(14, 3);
             noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
@@ -208,7 +220,25 @@ void kernel_main() {
             }
         }
         if (base + 256 < rows) {
+#ifdef NEMO_PAIR_TAIL
+            notify(senders, links, 5 + 2 * slot);
+#else
             notify(senders, links, 5);
+#endif
+        }
+    };
+#ifdef NEMO_PAIR_TAIL
+    static_assert(panel == 128);
+    constexpr uint32_t group = 2 * panel;
+#else
+    constexpr uint32_t group = panel;
+#endif
+    for (uint32_t base = 0; base < rows; base += group) {
+        for (uint32_t w = base; w < base + group && w < rows; w += panel) {
+            normalize(w);
+        }
+        for (uint32_t w = base; w < base + group && w < rows; w += panel) {
+            combine(w);
         }
     }
     events::stamp(last + 4);

@@ -157,6 +157,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
     p.add_argument("--profile", action="store_true")
     p.add_argument("--guard-projection", action="store_true")
@@ -188,7 +189,9 @@ def main():
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
                 control = None
-                for burst in a.pull_rows:
+                for burst, pair in ((b, p) for b in a.pull_rows for p in a.pair_tail):
+                    print("paired tail", pair, flush=True)
+                    Prompt.pair_tail = bool(pair)
                     print("pull rows", burst, flush=True)
                     Prompt.pull_rows = burst
                     output = run(

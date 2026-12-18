@@ -48,7 +48,16 @@ void kernel_main() {
             // any rank may overwrite its 16 receive slots in n+1.
             constexpr uint32_t window = NEMO_MOE_WINDOW;
             if (i >= 256 && i % window < links) {
+#ifdef NEMO_PAIR_TAIL
+                // Consume credits separately so faster helpers cannot
+                // advance another slot's barrier.
+                constexpr auto odd = 7;
+                const bool second = i % 256 >= window;
+                auto credits = second ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(odd)) : registered;
+                noc_semaphore_wait_min(credits, workers * (i / 256 + !second));
+#else
                 noc_semaphore_wait_min(registered, workers * (2 + (i - 256) / window));
+#endif
             }
 #endif
             for (uint32_t j = 0; j < 2; ++j) {

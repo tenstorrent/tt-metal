@@ -1,4 +1,4 @@
-Current item: Integrate exact decoder and prompt schedules | Started 2026-12-18T06:45:17Z | Next: Measure the combined server and isolate MoE tail stalls | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Pipeline prompt latent normalization with the next window | Started 2026-12-18T06:46:32Z | Next: Check integrated defaults against fp32 and HTTP | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -654,3 +654,7 @@ Prompt dense pipeline (~0.45 agent h) targets 2650 µs at T2048 from 7740 µs us
 At 06:44 UTC, 1797576068-2e438dd497 B16 with pipeline, row activation, exact tail tiles, parallel shortcut and overlapped GDP reached 25.583/26.803 ms forward and 31.451/32.805 ms sampled at 4096/32768 (51.707/50.783% sampled). This saves 5.831 ms at 32K from 38.636 ms. All four 179200-ID comparisons match 1797574407. Integration took about 0.20 h. Next budget 0.12 h concurrent for GDP placements (worker 24 last on 49 of 64 panels) and dual-NoC readers for dense prompt projections (single test, 2.117 ms at T2048, 0.1355 s projected at T32768).
 
 06:45 UTC. 1797576188 without parallel shortcut at B16 C32768 sampled ~34.56 ms vs 32.805 ms with it, E stage 19.13 vs 17.38 ms per step. Candidate defaults include this change, panel routing, GDP 2047995, DSA mode 3 with split KV/direct selection, and dense prompt pipeline 1 (1797576147 L1 T128/512/2048 374/708/2117 µs, exact). Expect to remove ~0.36 s dense, 0.30 s GDP, 0.16 s MoE and ~0.4 s DSA from T32K. Allow 0.25 h including serving checks.
+
+06:46 UTC. Estimate 0.16 h for two-window prompt tail. At 1797576170 L27 the final twelve 128-row stripes recur at 140 µs, normalization to expansion is ~50 µs, expansion to combine ~70 µs. Pipeline the next normalization during expansion and the next expansion during combine. At most 6 × 50 µs can be hidden on this tail, expect 150 µs per T2048 E with uneven arrivals (~67 ms at T32K). Preserve independent even/odd credits through every stage. No additional receive storage.
+
+1797576269 mixed head, protected V and ordered GDP only at layer 0, 32K prefix 7.1415 s. KL mean/p95 and top-1 short 0.002202/0.004356/98.13%, long 0.002771/0.006810/98.13%, agent 0.002143/0.008375/99.41%. Near mean bound on long and ~50% above best teacher KL, keep separate from schedule defaults until isolated gain. 1797576396 at 6adbf3b054 T2048 gate panels plus row pack 8186/8235/8044 µs at L5/14/27 vs 9105/9143/8908, ~0.40 s T32K if retained.
