@@ -4,7 +4,7 @@
 
 #include "../kernels/stream.hpp"
 #include "api/semaphore.h"
-#ifdef INK_MOE_PUSH
+#if defined(INK_MOE_PUSH) || defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
 #include "overlap.hpp"
 #endif
 
@@ -113,14 +113,23 @@ inline void reader(
 #endif
         {
             mark(3 * wave);
-#ifdef INK_MOE_W13
-            // The projection and its down weights have one producer
-            // and one consumer in identical order. Both 72-tile halves
-            // of the pair and each complete down wave wrap CB48 exactly.
-            ink::stream<48, 144, 24>(pair, (expert * 9 + worker % 9) * 144);
-#else
-            ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+#if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
+            if (split_w13(worker)) {
+                // The up weights wrap this buffer once. W2 can advance
+                // as soon as the first group is consumed.
+                ink::stream<48, 72, 24>(pair, (expert * 9 + worker % 9) * 144 + 72);
+            } else
 #endif
+            {
+#ifdef INK_MOE_W13
+                // The projection and its down weights have one producer
+                // and one consumer in identical order. Both 72-tile halves
+                // of the pair and each complete down wave wrap CB48 exactly.
+                ink::stream<48, 144, 24>(pair, (expert * 9 + worker % 9) * 144);
+#else
+                ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+#endif
+            }
             mark(3 * wave + 1);
         }
         mark(48 + wave);

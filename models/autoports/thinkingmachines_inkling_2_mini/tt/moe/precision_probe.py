@@ -35,6 +35,11 @@ def phase_times(timing, flags):
     coordinator = delta[:, 0].median(0).values
     route = coordinator[4] - coordinator[3]
     prefix = delta[:, :, 7].amin(1).median()
+    if {"TANDEM", "TWIN"}.intersection(flags):
+        split_end = 45 if "TWIN" in flags else 36
+        parts = delta[:, 27:split_end, [128, 65, 6, 66]].amax(1).median(0).values
+        print(f"split us gate {parts[0]:.2f} up {parts[1]:.2f} SiTU {parts[2]:.2f} W2 {parts[3]:.2f}", flush=True)
+        last[65] = max(parts[0], last[65])
     if "PUSH" in flags:
         dispatched = [0, 1, 2, 6, 7, 5] if "SIX" in flags else [0, 1, 2, 6, 7]
         workers = [i for i in range(72) if i // 9 in dispatched]
@@ -52,7 +57,7 @@ def phase_times(timing, flags):
     )
 
 
-def wave_times(timing, selected):
+def wave_times(timing, selected, flags):
     # All participating workers use the same timestamp counter per rank.
     delta = ((timing - timing[:, :1, :1] + 2**31) % 2**32 - 2**31).float() / 1350
     delta -= delta[:, :, 0].amax(1).view(-1, 1, 1)
@@ -61,6 +66,9 @@ def wave_times(timing, selected):
     for i in range((selected + 7) // 8):
         active = 9 * min(8, selected - 8 * i)
         gate = delta[:, :active, 65 + 3 * i].amax(1)
+        if active > 27 and {"TANDEM", "TWIN"}.intersection(flags):
+            split_end = min(active, 45 if "TWIN" in flags else 36)
+            gate = torch.maximum(gate, delta[:, 27:split_end, 128 + i].amax(1))
         ready = delta[:, :, 6 + 3 * i].amax(1)
         barrier = delta[:, :, 7 + 3 * i].amax(1)
         done = delta[:, :, 8 + 3 * i].amax(1)
@@ -139,7 +147,7 @@ def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_
                 if rows == 1:
                     phase_times(timing, flags)
                 else:
-                    wave_times(timing, dev_ids[0].unique().numel())
+                    wave_times(timing, dev_ids[0].unique().numel(), flags)
                 if baseline is None:
                     baseline = (partials, record)
                 else:
@@ -176,7 +184,15 @@ def main():
         exchanges = {"RELAY", "ROWCAST", "ROWSEND"}
         if len(flags & exchanges) > 1:
             ap.error("Select only one of RELAY, ROWCAST and ROWSEND")
-        if flags - exchanges - {"PUSH", "SIX", "SPLIT", "SEVEN", "PACKET", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}:
+        readers = {"TANDEM", "TWIN"}
+        if len(flags & readers) > 1:
+            ap.error("Select only one of TANDEM and TWIN")
+        if (
+            flags
+            - exchanges
+            - readers
+            - {"PUSH", "SIX", "SPLIT", "SEVEN", "PACKET", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}
+        ):
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"

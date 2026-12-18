@@ -68,6 +68,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 21:44 | Offload one W2 copy using local NoC | 0.25 | 0.10 | Compiled J and K for all five processors. Simulated 266240 row copies and 16380 batch sequences. |
 | 21:50 | Share one router stream over paired inputs | 0.17 | 0.07 | Native builds with and without input scattering, all 2048 cache ownership checks and the old instruction streams passed. |
 | 21:57 | Start down projection before the last nine activation stripes | 0.11 | 0.04 | Five native builds passed, with unchanged default instructions. Host simulation checked 124416 face transfers. |
+| 22:00 | Split gate and up reads between networks | 0.16 | 0.04 | Native builds passed for one and two rows. Simulated 1452 FIFO interleavings. |
 
 ### Device results on 8f3296e606b
 
@@ -397,3 +398,9 @@ H also sends each live high and low row to its cache owner before the input can 
 At 32768 cached positions the 2c8aaec2bc trace reached SiTU output last on rows 5, 4 and 3 at roughly 67, 72 and 75 µs. The PUSH gather ran until 81 µs and the last W2 arrived near 80 µs. Releasing the first 45 stripes by the 73 µs mark leaves about 3 µs for the next 18 while the last nine stripes finish SiTU. Expect no more than 2.5 µs per visit improvement with this change alone, about 0.12 ms per decode.
 
 SEVEN under PUSH assigns physical rows 3 and 4 to sorted expert slots 7 and 6. It waits on 63 producers before the first release. PACKET optionally reuses NoC command state across four 32-byte faces. Both leave multi-token schedules and all prior options unchanged. Hardware timings pending.
+
+### Split W13 reader placement
+
+The B1 critical path at 2c8aaec2bc ended with row 3 finishing W13 and W2 at 73.26 and 79.55 µs. Writer rows 0–2 finished W13 at 56.85 µs. TANDEM assigns the first 72 tiles of each row 3 weight stripe to the writer while the reader fetches the next 72 tiles concurrently. TWIN includes both rows 3 and 4. The gate uses CB51 and the up projection uses CB48, in the same order as before.
+
+BRISC W13 traffic per wave rises from 7.96 MB to 9.29 or 10.62 MB, leaving 22.56 or 21.23 MB for NCRISC. The DRAM bound remains 63.36 µs including one router. The target is a 1–3 µs improvement in the last down-weight arrival and a 2–5 µs earlier release of the activation gather. The host checks covered 8–128 selected experts, three schedules and both W2 burst lengths. The first offline MATH build lacked INK_MOE_EARLY in its local command. Recompilation with the same flags as the diagnostic passed.

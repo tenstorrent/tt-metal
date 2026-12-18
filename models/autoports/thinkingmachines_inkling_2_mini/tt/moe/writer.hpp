@@ -7,7 +7,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/semaphore.h"
-#ifdef INK_MOE_PUSH
+#if defined(INK_MOE_PUSH) || defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
 #include "overlap.hpp"
 #endif
 
@@ -326,6 +326,14 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
                 mark(65 + 3 * wave);
             }
+#if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
+            if (split_w13(worker)) {
+                const uint32_t expert = schedule[1 + wave * 8 + stripe / 9];
+                // Gate only. The up weights occupy CB48 on the reader.
+                ink::stream<51, 72, 8>(pair, (expert * 9 + worker % 9) * 144);
+                mark(128 + wave);
+            }
+#endif
 #endif
 #endif
             scales.reserve_back(1);

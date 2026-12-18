@@ -4,6 +4,23 @@
 #include <stdint.h>
 
 namespace ink::moe {
+#if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
+#if !defined(INK_MOE_EARLY) || !defined(INK_MOE_WRITER_ROWS)
+#error "A split gate and up projection needs the writer weight stream"
+#endif
+// The first reader row (TANDEM), or the first two (TWIN), splits
+// one W13 stripe between BRISC and NCRISC. All rows use the same
+// channel order and FP32 accumulation as the unsplit projection.
+inline bool split_w13(uint32_t worker) {
+#ifdef INK_MOE_TWIN
+    constexpr uint32_t split = 2;
+#else
+    constexpr uint32_t split = 1;
+#endif
+    return worker >= 9 * INK_MOE_WRITER_ROWS && worker < 9 * (INK_MOE_WRITER_ROWS + split);
+}
+#endif
+
 #ifdef INK_MOE_SIX
 constexpr uint32_t pushed = 6 * 9;
 #else

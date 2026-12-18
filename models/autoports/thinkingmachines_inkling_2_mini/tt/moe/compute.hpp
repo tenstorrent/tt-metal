@@ -16,7 +16,7 @@
 #ifdef INK_MOE_OUTER
 #include "precision.hpp"
 #endif
-#ifdef INK_MOE_PUSH
+#if defined(INK_MOE_PUSH) || defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
 #include "overlap.hpp"
 #endif
 
@@ -144,6 +144,15 @@ inline void compute(uint32_t worker) {
 #ifdef INK_MOE_WRITER_ROWS
             if (worker < 9 * INK_MOE_WRITER_ROWS) {
                 gate_and_up<51>();
+#if defined(INK_MOE_TANDEM) || defined(INK_MOE_TWIN)
+            } else if (split_w13(worker)) {
+                // Both weight streams have the same BF16 tile format.
+                reconfig_data_format<SrcOrder::Reverse>(0, 51);
+                matmul_block_init(0, 51);
+                tile_regs_acquire();
+                project_into<0, 51, 8>(0);
+                project_into<0, 48, 24>(1);
+#endif
             } else
 #endif
             {
