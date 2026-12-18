@@ -1,4 +1,4 @@
-Current item: Validate tiled index-cache storage and inactive lanes in cold prompt groups | Started 2026-12-18T07:40:29Z | Next: Apply passing expert schedules and verify end-to-end prefill | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Fix the 128-token layer 61 routing error with the original fp32 check | Started 2026-12-18T07:42:03Z | Next: Revalidate expert blocks and paired short and long teachers | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -800,3 +800,7 @@ W1 workers now wait 11–12 µs for results while W2 workers assemble the next l
 07:40 UTC. Estimate 0.4 h for tiled index pages. 1797579138 halved index DRAM reads yet score time only reduced by 0.45 µs per token. A pre-tiled index using the same 256 BF16 bytes per token could avoid ~400 cycles per page (3.16 µs/token at 1M). Require logical page parity, scattered appends, causal masking and trace replays across noncontiguous tables. [DSA notes](tt/dsa/README.md).
 
 Estimate 0.12 h for padding a three-user cold group to four, predicted 34–48 ms savings versus ~222 ms sequential, inactive state and pages must remain untouched. Two requests stay sequential as ~148 ms is faster than the 174–188 ms measured for four rows.
+
+07:42 UTC. Open defect. 1797579437 a8cd5dd7b4 passed through layer 59 including 25 paired T128/T512/T2048 tests and full replay with exact intermediate checks. Layer 61 control T128 failed routed output relative 0.048996, PCC 0.998798 vs <0.04 and >0.999 required, final relative 0.01114. Four rows selected a different set of experts vs fp32. This control precedes the faster candidate in the same process. Estimate 0.26 h for isolating the contribution of rounding BF16 residuals, normalized vector, scores and mix. Test FP32 mix and variance first. Keep the existing check and all rows.
+
+07:43 UTC. L61/T128 CPU ablation. Rounding only the residual input to BF16 changed one expert set, row 106. Rounding the mixed vector and shortcut as well changed rows 82, 84, 87 and 106. At those rows the simulated contribution to relative routed error is 0.021315, below the measured 0.048996. Add diagnostics for the actual tenth and eleventh scores and per-row residual contributions without changing the gate. A qualified replacement image for a stock SWE build now also requires a digest-bound failure log.

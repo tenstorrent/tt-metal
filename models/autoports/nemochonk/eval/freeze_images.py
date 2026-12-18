@@ -65,6 +65,20 @@ def find_stock(root, stage, name, image, dockerfile):
     raise ValueError(f"No local build log matching {name} and {image.id}")
 
 
+def failed_smoke(root, stock, evidence):
+    """Allow replacing a local build only if that exact digest fails a documented import probe."""
+    probe = root / "solver-dry-run"
+    require("failed_stock_log" in evidence, f"Use the available stock image for {stock['source']}")
+    path = (probe / evidence["failed_stock_log"]).resolve()
+    require(path.is_relative_to(probe), "Unexpected smoke log path")
+    lines = path.read_text(errors="replace").splitlines()
+    expected = [stock["source"], stock["id"]]
+    require(lines and lines[0].split()[-2:] == expected, "Smoke log does not identify the stock digest")
+    failures = [line for line in lines if line.startswith("import failure ")]
+    require(failures and lines[-1].endswith("smoke exit 1"), "No failed stock import")
+    return dict(stock, failures=failures, smoke_sha=digest(path))
+
+
 def collect(root, fixes, chosen, metadata, lookup, spec_for):
     images = {
         "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -84,15 +98,19 @@ def collect(root, fixes, chosen, metadata, lookup, spec_for):
             ("instance", spec.instance_image_key, spec.instance_dockerfile),
         ):
             current = lookup(source)
+            replacement = dict(fixes.get(source, {}))
             if current is not None:
-                require(source not in fixes, f"Use the available stock image for {source}")
                 evidence = find_stock(root, stage, source, current, dockerfile)
-            elif source in fixes:
-                evidence = dict(fixes[source])
-            else:
+                stock = accept(root, stage, source, evidence)
+                if not replacement:
+                    result[stage] = stock
+                    continue
+                replacement["rejected_stock"] = failed_smoke(root, stock, replacement)
+            if not replacement.get("source"):
                 pending.append(source)
                 break
-            result[stage] = accept(root, stage, source, evidence)
+            require(replacement["source"] != source, "Replacement must have a distinct private source")
+            result[stage] = accept(root, stage, source, replacement)
         else:
             images["tasks"][item] = result
     print(f"Qualified candidates {len(images['tasks'])}/{len(chosen)}. Missing images {sorted(set(pending))}.")

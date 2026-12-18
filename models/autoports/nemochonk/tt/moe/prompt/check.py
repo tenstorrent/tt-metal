@@ -64,6 +64,22 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     print("ids", ids[0].tolist(), "expected", expected[0].tolist(), "scores", scores[0, :6].tolist())
     same = (ids.sort(-1).values == expected.sort(-1).values).all(1)
     print("sets", same.sum().item(), n, flush=True)
+    missed = torch.nonzero(~same, as_tuple=True)[0]
+    if len(missed):
+        true_scores = (gold["shortcut"][missed] @ w("gate.weight").T).sigmoid() + bias
+        choices = (scores[missed] + bias).topk(11)
+        truth = true_scores.topk(11)
+        print(
+            "miss rows",
+            missed[:16].tolist(),
+            "TT boundary",
+            choices.indices[:16, 9:].tolist(),
+            "fp32 boundary",
+            truth.indices[:16, 9:].tolist(),
+            "fp32 margin",
+            (truth.values[:16, 9] - truth.values[:16, 10]).tolist(),
+            flush=True,
+        )
     good = torch.equal(ids.sort(-1).values, (scores + bias).topk(10).indices.sort(-1).values)
     if good:
         prob = scores.gather(1, ids)
@@ -108,6 +124,17 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         )
         good &= bool(error < 0.04 and corr > 0.999)
         snapshots[key] = pred
+        if key == "routed_output":
+            contributions = (pred - ref).norm(dim=1) / ref.norm()
+            largest = contributions.topk(min(8, n))
+            print(
+                "routed error contribution",
+                largest.indices.tolist(),
+                largest.values.tolist(),
+                "same-set contribution",
+                contributions[same].norm().item(),
+                flush=True,
+            )
         if key == "output":
             old_out = pred
     assert good

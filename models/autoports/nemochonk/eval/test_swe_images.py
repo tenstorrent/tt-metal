@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import swe_images
-from freeze_images import publish
+from freeze_images import failed_smoke, publish
 
 
 class LocalImage:
@@ -131,6 +131,25 @@ class Images(unittest.TestCase):
         self.registry[self.task["env"]["name"]] = self.registry[self.base]
         with self.assertRaisesRegex(ValueError, "Digest mismatch"):
             swe_images.check_run(self.root, run, self.registry.get)
+
+    def test_replacement_requires_specific_failed_import(self):
+        probe = self.root / "solver-dry-run"
+        probe.mkdir()
+        log = probe / "failure.log"
+        evidence = dict(failed_stock_log=log.name)
+        original = dict(source=self.source["env"], id=self.task["env"]["id"])
+        first = original["source"] + " " + original["id"]
+        with self.assertRaisesRegex(ValueError, "available stock"):
+            failed_smoke(self.root, original, {})
+        log.write_text(first + "\nsmoke exit 1\n")
+        with self.assertRaisesRegex(ValueError, "failed stock import"):
+            failed_smoke(self.root, original, evidence)
+        log.write_text(first + "\nimport failure distributed ModuleNotFoundError\nsmoke exit 1\n")
+        result = failed_smoke(self.root, original, evidence)
+        self.assertEqual(result["failures"], ["import failure distributed ModuleNotFoundError"])
+        original["id"] = self.task["instance"]["id"]
+        with self.assertRaisesRegex(ValueError, "stock digest"):
+            failed_smoke(self.root, original, evidence)
 
     def test_stock_stays_independent(self):
         swe_images.check_run(self.root, dict(image_tag=swe_images.STOCK), lambda key: self.fail(key))
