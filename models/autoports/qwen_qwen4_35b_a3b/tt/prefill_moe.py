@@ -86,6 +86,8 @@ class PrefillMoE:
             ("out", ttnn.bfloat16, 2048, 2 * 8),
             ("xrm", ttnn.bfloat16, 2048, 2 * 64),
             ("gi", ttnn.float32, 4096, 1),
+            ("it", ttnn.uint32, 512, 1),
+            ("itb", ttnn.uint32, 512, 1),
         ]
         cbs, ids = [], {}
         for i, (n, dt, page, nt) in enumerate(spec):
@@ -94,21 +96,24 @@ class PrefillMoE:
             cbs.append(ttnn.CBDescriptor(total_size=page * nt, core_ranges=crs, format_descriptors=[f]))
         return cbs, ids
 
-    def run(self, xs, wegu, wed, items, R, gidx=None):
+    def run(self, xs, wegu, wed, items, R, gidx=None, items_dev=None):
         """xs [1, 1, R, 2048] bf16 TILE -> dn [1, 1, R, 2048] bf16 TILE; or (gidx given: [R/32, 32] uint32 RM)
         xs = x_rm [Tp, 2048] bf16 ROW_MAJOR, row r of the expert-grouped layout = x_rm[gidx[r]]."""
-        per = assign(items)
-        assert max(len(p) for p in per) <= MAXI, "too many items per core"
         cores = [_core(i) for i in range(NCORES)]
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(GX - 1, GY - 1))])
         cbs, ids = self._cbs(crs)
         rta = []
-        for i, p in enumerate(per):
-            a = [len(p)]
-            for it in p:
-                a += list(it)
-            a += [0] * (1 + 3 * MAXI - len(a))
-            rta.append((cores[i], a))
+        if items_dev is not None:  # item table on the device (tt/prefill_route.py): per-core arg = its row
+            rta = [(cores[i], [i]) for i in range(NCORES)]
+        else:
+            per = assign(items)
+            assert max(len(p) for p in per) <= MAXI, "too many items per core"
+            for i, p in enumerate(per):
+                a = [len(p)]
+                for it in p:
+                    a += list(it)
+                a += [0] * (1 + 3 * MAXI - len(a))
+                rta.append((cores[i], a))
         dn = ttnn.empty(
             [1, 1, R, 2048],
             dtype=ttnn.bfloat16,
@@ -116,7 +121,11 @@ class PrefillMoE:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        named = [(f"cb_{n}", i) for n, i in ids.items()] + [("ablate", self.ablate), ("gather", int(gidx is not None))]
+        named = (
+            [(f"cb_{n}", i) for n, i in ids.items()]
+            + [("ablate", self.ablate), ("gather", int(gidx is not None))]
+            + [("devitems", int(items_dev is not None))]
+        )
         ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=self.fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
         ccfg.dst_full_sync_en = True
         ukd = UnifiedKernelDescriptor(
@@ -130,6 +139,7 @@ class PrefillMoE:
                 wegu.buffer_address(),
                 wed.buffer_address(),
                 gidx.buffer_address() if gidx is not None else 0,
+                items_dev.buffer_address() if items_dev is not None else 0,
             ],
             brisc_common_runtime_args=[dn.buffer_address()],
             trisc_common_runtime_args=[],
@@ -139,5 +149,6 @@ class PrefillMoE:
             ),
         )
         prog = ttnn.ProgramDescriptor(kernels=ukd.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
-        ttnn.generic_op([xs, wegu, wed] + ([gidx] if gidx is not None else []) + [dn], prog)
+        extra = ([gidx] if gidx is not None else []) + ([items_dev] if items_dev is not None else [])
+        ttnn.generic_op([xs, wegu, wed] + extra + [dn], prog)
         return dn

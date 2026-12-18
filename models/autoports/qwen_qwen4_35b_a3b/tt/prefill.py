@@ -38,8 +38,12 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "..", ".."))  # tt-metal root 
 from prefill_combine import PrefillCombine  # noqa: E402
 from prefill_conv import PrefillConv  # noqa: E402
 from prefill_hc import PrefillHC  # noqa: E402
+from prefill_moe import MAXI as MOE_MAXI  # noqa: E402
+from prefill_moe import MT as MOE_MT  # noqa: E402
+from prefill_moe import NCORES as MOE_NCORES  # noqa: E402
 from prefill_moe import PrefillMoE, route_layout  # noqa: E402
 from prefill_pagecopy import PrefillPageCopy  # noqa: E402
+from prefill_route import PrefillRoute  # noqa: E402
 
 BF16, FP32, BFP8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
@@ -177,6 +181,10 @@ class Qwen4Prefill:
         # routed experts as one program per layer (tt/prefill_moe.py) with QWEN4_PF_MOEK=1
         self.combk = PrefillCombine(mesh, self.cfg.topk) if os.environ.get("QWEN4_PF_COMBK", "0") == "1" else None
         self.moek = PrefillMoE(mesh) if os.environ.get("QWEN4_PF_MOEK", "0") == "1" else None
+        # route layout on the device (no routing readback; needs MOEK + COMBK and Tp buckets)
+        self.devroute = None
+        if os.environ.get("QWEN4_PF_DEVROUTE", "0") == "1" and self.moek is not None and self.combk is not None:
+            self.devroute = PrefillRoute(mesh, self.cfg.n_experts, self.cfg.topk, MOE_NCORES, MOE_MAXI, MOE_MT)
         # GDN conv + silu as one program (tt/prefill_conv.py) with QWEN4_PF_CONVK=1
         c = self.cfg
         self.convk = (
@@ -879,6 +887,8 @@ class Qwen4Prefill:
         sh = ttnn.multiply(ttnn.silu(self.cols(sgu, 0, I)), self.cols(sgu, I, 2 * I))
         sh = self.mm(ttnn.typecast(sh, BF16), m["Wsd"], dtype=FP32)
         sh = ttnn.multiply(sh, sg)
+        if self.devroute is not None and self.bucketing():
+            return self._moe_devroute(m, xm, idx, vals, Tp, sh)
         self.T("moe_route_host")
         # host grouping: one readback of the top-8 ids (exact in fp32) and weights
         iv = self.chip0(ttnn.concat([ttnn.typecast(idx, FP32), vals], dim=-1)).reshape(-1, 2 * K)[:T].float()
@@ -1009,6 +1019,31 @@ class Qwen4Prefill:
         self.T("moe_e_sum")
         out = self.combk.run(g, wkd, sh)
         for t in (dn_rm, g, wkd):
+            ttnn.deallocate(t)
+        return out
+
+    def _moe_devroute(self, m, xm, idx, vals, Tp, sh):
+        """MOEK + COMBK with the route layout built on the device (kernels/prefill_route.cpp): every row of the
+        padded chunk is routed (padding rows too: rows are independent, the real rows are bit-identical)."""
+        c = self.cfg
+        K = c.topk
+        R = self.moek_rows(Tp)
+        self.T("moe_route_dev")
+        ids = ttnn.reshape(ttnn.to_layout(ttnn.typecast(idx, ttnn.uint32), RM), [1, Tp * K])
+        gi, inv, items = self.devroute.run(ids, Tp, R)
+        self.T("moe_experts")
+        x_rm = ttnn.reshape(ttnn.to_layout(xm, RM), [Tp, c.hidden])
+        self.T("moe_e_kernel")
+        dn = self.moek.run(x_rm, m["Wegu"], m["Wed"], None, R, gidx=gi, items_dev=items)
+        self.T("moe_e_weight_gather")
+        dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
+        g = ttnn.reshape(ttnn.embedding(inv, dn_rm, layout=TILE, dtype=BF16), [K, 1, Tp, c.hidden])
+        wk = ttnn.to_layout(
+            ttnn.pad(ttnn.to_layout(ttnn.typecast(vals, FP32), RM), [(0, 0), (0, 0), (0, 0), (0, 32 - K)], 0.0), TILE
+        )
+        self.T("moe_e_sum")
+        out = self.combk.run(g, wk, sh)
+        for t in (ids, gi, inv, items, dn, dn_rm, g, wk):
             ttnn.deallocate(t)
         return out
 

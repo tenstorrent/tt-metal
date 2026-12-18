@@ -13,6 +13,8 @@
 // Bank rotation: expert e's gate/up tiles of column n all sit in DRAM bank n % 8 (and its down tiles of column pair
 //   ng in banks 2ng, 2ng+1), so every core walking n (ng) in the same order hit one bank at a time; each item starts
 //   at n = e % 8 (ng = e % 32) instead.
+// DEVITEMS=1: the item list is row core_index (per-core runtime arg 0) of a uint32 [NC, 128] DRAM table written by
+//   kernels/prefill_route.cpp (no host routing); NCRISC reads it once into cb_it (TRISC) and cb_itb (BRISC).
 // GATHER=1: instead of xs, the token rows are read in place from x_rm [Tp, 2048] bf16 ROW_MAJOR by gidx
 //   ([R/32, 32] uint32, token of each row) and tilized on TRISC (no gathered copy of the rows in DRAM).
 #include "common.hpp"
@@ -23,6 +25,8 @@
 using namespace q4;
 
 constexpr uint32_t GATHER = NCT("gather");
+constexpr uint32_t DEVITEMS = NCT("devitems");
+constexpr uint32_t cb_it = NCT("cb_it"), cb_itb = NCT("cb_itb");
 constexpr uint32_t cb_xrm = NCT("cb_xrm"), cb_gi = NCT("cb_gi");
 constexpr uint32_t cb_x = NCT("cb_x"), cb_w = NCT("cb_w"), cb_act = NCT("cb_act"), cb_wd = NCT("cb_wd"),
                    cb_out = NCT("cb_out");
@@ -32,8 +36,39 @@ constexpr uint32_t NI = 8;   // local intermediate 256 / 32
 constexpr uint32_t KC = 16;  // K tiles per weight chunk (gate/up)
 constexpr uint32_t NG = 32;  // down output column pairs (2048 / 64)
 
+#if defined(COMPILE_FOR_TRISC)
+#define IV(j) (DEVITEMS ? read_tile_value(cb_it, 0, (j)) : get_arg_val<uint32_t>(j))
+#else
+#define IV(j) (DEVITEMS ? itp[(j)] : get_arg_val<uint32_t>(j))
+#endif
+
 void kernel_main() {
-    const uint32_t n_items = get_arg_val<uint32_t>(0);
+#if defined(COMPILE_FOR_NCRISC)
+    volatile tt_l1_ptr uint32_t* itp = nullptr;
+    if constexpr (DEVITEMS) {
+        const uint32_t a_it = get_common_arg_val<uint32_t>(4), ci = get_arg_val<uint32_t>(0);
+        const InterleavedAddrGen<true> g{.bank_base_address = a_it, .page_size = 512};
+        cb_reserve_back(cb_it, 1);
+        cb_reserve_back(cb_itb, 1);
+        noc_async_read(get_noc_addr(ci, g), get_write_ptr(cb_it), 512);
+        noc_async_read(get_noc_addr(ci, g), get_write_ptr(cb_itb), 512);
+        noc_async_read_barrier();
+        itp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_it));
+        cb_push_back(cb_it, 1);
+        cb_push_back(cb_itb, 1);
+    }
+#elif defined(COMPILE_FOR_BRISC)
+    volatile tt_l1_ptr uint32_t* itp = nullptr;
+    if constexpr (DEVITEMS) {
+        cb_wait_front(cb_itb, 1);
+        itp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_itb));
+    }
+#else
+    if constexpr (DEVITEMS) {
+        cb_wait_front(cb_it, 1);
+    }
+#endif
+    const uint32_t n_items = IV(0);
 #if defined(COMPILE_FOR_NCRISC)
     const uint32_t a_x = get_common_arg_val<uint32_t>(0), a_wgu = get_common_arg_val<uint32_t>(1),
                    a_wd = get_common_arg_val<uint32_t>(2), a_gi = get_common_arg_val<uint32_t>(3);
@@ -45,8 +80,7 @@ void kernel_main() {
     const InterleavedAddrGenFast<true> gd{
         .bank_base_address = a_wd, .page_size = twd, .data_format = get_dataformat(cb_wd)};
     for (uint32_t it = 0; it < n_items; it++) {
-        const uint32_t rt0 = get_arg_val<uint32_t>(1 + 3 * it), e = get_arg_val<uint32_t>(2 + 3 * it),
-                       mt = get_arg_val<uint32_t>(3 + 3 * it);
+        const uint32_t rt0 = IV(1 + 3 * it), e = IV(2 + 3 * it), mt = IV(3 + 3 * it);
         if constexpr (GATHER) {
             const InterleavedAddrGen<true> gg{.bank_base_address = a_gi, .page_size = 128};
             const InterleavedAddrGen<true> gr{.bank_base_address = a_x, .page_size = KT * 64};
@@ -116,8 +150,7 @@ void kernel_main() {
     const InterleavedAddrGenFast<true> go{
         .bank_base_address = a_out, .page_size = to, .data_format = get_dataformat(cb_out)};
     for (uint32_t it = 0; it < n_items; it++) {
-        const uint32_t rt0 = get_arg_val<uint32_t>(1 + 3 * it), e = get_arg_val<uint32_t>(2 + 3 * it),
-                       mt = get_arg_val<uint32_t>(3 + 3 * it);
+        const uint32_t rt0 = IV(1 + 3 * it), e = IV(2 + 3 * it), mt = IV(3 + 3 * it);
         for (uint32_t gi_ = 0; gi_ < NG; gi_++) {
             const uint32_t ng = (gi_ + e) % NG;
             cb_wait_front(cb_out, 8);
@@ -133,7 +166,7 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_TRISC)
     compute_kernel_hw_startup(cb_x, cb_w, cb_act);
     for (uint32_t it = 0; it < n_items; it++) {
-        const uint32_t mt = get_arg_val<uint32_t>(3 + 3 * it), e = get_arg_val<uint32_t>(2 + 3 * it);
+        const uint32_t mt = IV(3 + 3 * it), e = IV(2 + 3 * it);
         if constexpr (GATHER) {
             for (uint32_t m = 0; m < 4; m++) {
                 cb_reserve_back(cb_x, KT);
