@@ -72,20 +72,24 @@ def main():
         torch.manual_seed(0)
         h = torch.randn(Tp, 8192) * torch.linspace(0.3, 4.0, 8192)
         y = torch.randn(Tp, 2048) * 2
-        inj = torch.rand(Tp, 4) * 2
-        inj4 = inj.repeat_interleave(32, dim=1)  # [Tp, 128]
+        inj = torch.rand(Tp, 4) * 1.8 + 0.1
+        # the combine takes inj as the previous mix's d [Tp, 384]: inj_s = 2 sigmoid(d[:, 256 + 32 s] / 4)
+        dpre = torch.zeros(Tp, 384)
+        dpre[:, 256:] = (4 * torch.logit(inj / 2)).repeat_interleave(32, dim=1)
+        inj = 2 * torch.sigmoid(dpre[:, 256::32] / 4)
+        inj4 = dpre
         pfx = "layers.0.attn_hyper_connection."
         # 1) mix without combine
         hd = up(h.reshape(1, 1, Tp, 8192), ttnn.float32)
         mixed, injd = P.mix(hc, hd)
         _, gm, ginj = golden(L, pfx, h)
         r1 = stats(host(mixed)[0, 0], gm)
-        r1i = stats(host(injd)[0, 0].reshape(Tp, 4, 32)[:, :, 0], ginj)
+        r1i = stats(2 * torch.sigmoid(host(injd)[0, 0][:, 256::32] / 4), ginj)
         print("mix:", r1, "inj:", r1i, flush=True)
         # 2) combine + mix (in place in h)
         hd = up(h.reshape(1, 1, Tp, 8192), ttnn.float32)
         mixed, injd = P.mix(
-            hc, hd, up(y.reshape(1, 1, Tp, 2048), ttnn.float32), up(inj4.reshape(1, 1, Tp, 128), ttnn.float32)
+            hc, hd, up(y.reshape(1, 1, Tp, 2048), ttnn.float32), up(inj4.reshape(1, 1, Tp, 384), ttnn.float32)
         )
         gh, gm, ginj = golden(L, pfx, h, y, inj)
         hh = host(hd)[0, 0]
@@ -94,7 +98,7 @@ def main():
         print(f"combine h' maxabs vs fp32 torch {exact:.3e};", "mix:", r2, flush=True)
         # 3) combine only
         hd = up(h.reshape(1, 1, Tp, 8192), ttnn.float32)
-        P.combine(hd, up(y.reshape(1, 1, Tp, 2048), ttnn.float32), up(inj4.reshape(1, 1, Tp, 128), ttnn.float32))
+        P.combine(hd, up(y.reshape(1, 1, Tp, 2048), ttnn.float32), up(inj4.reshape(1, 1, Tp, 384), ttnn.float32))
         print(f"combine-only maxabs {float((host(hd)[0, 0] - gh).abs().max()):.3e}", flush=True)
         ok = r1["pcc"] > 0.9999 and r2["pcc"] > 0.9999 and exact < 1e-4 and r1i["pcc"] > 0.9999
         print("PASS" if ok else "FAIL", flush=True)
@@ -102,8 +106,8 @@ def main():
         Tt = a.time
         hd = up(torch.randn(1, 1, Tt, 8192), ttnn.float32)
         yd = up(torch.randn(1, 1, Tt, 2048), ttnn.float32)
-        i4 = up(torch.rand(1, 1, Tt, 128), ttnn.float32)
         nwf, wdp = P.weights(hc)
+        i4 = up(torch.randn(1, 1, Tt, 384), ttnn.float32)
         for it in range(3):
             ts = {}
             ttnn.synchronize_device(md)
@@ -116,17 +120,7 @@ def main():
             ttnn.synchronize_device(md)
             ts["Wd"] = time.perf_counter() - t0
             t0 = time.perf_counter()
-            gin = ttnn.typecast(
-                ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], [1, 1, Tt, 256]), 0.25)), ttnn.bfloat16
-            )
-            ttnn.synchronize_device(md)
-            ts["silu"] = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            g = ttnn.matmul(gin, hc.Wu, dtype=ttnn.bfloat16, compute_kernel_config=P.cc_mm, activation="sigmoid")
-            ttnn.synchronize_device(md)
-            ts["Wu"] = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            P.prod(g, xn)
+            P.prod(d, hc.Wu, xn)
             ttnn.synchronize_device(md)
             ts["prod"] = time.perf_counter() - t0
             t0 = time.perf_counter()

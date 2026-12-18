@@ -4,10 +4,10 @@
 One HC boundary (the previous block's combine fused with the next mix), per chip, replicated:
   norm   (custom, 110 cores): h' = h + y * inj (exact fp32, in place in h), xn = rmsnorm_s(h') * (1 + w_s)  (bf16)
   d'     = xn @ Wd'  [Tp, 384] fp32   (Wd' = Wd with the 4 inject columns each repeated over a 32-column tile)
-  g      = sigmoid(silu(d'[:, :256] / 4) @ Wu)  bf16 [Tp, 8192] (sigmoid fused in the matmul)
-  inj4   = 2 sigmoid(d'[:, 256:384] / 4)  fp32 [Tp, 128] (tile s = inj_s in every column)
-  prod   (custom, 110 cores): mixed = mean_s(g_s * xn_s)  bf16 [Tp, 2048]
-Precision as in the fused decode HC (bf16 xn and g); the residual stream h stays exact fp32.
+  prod   (custom, 104 cores): g = sigmoid(silu(d'[:, :256] / 4) @ Wu) (matmul into DEST, never stored),
+         mixed = mean_s(g_s * xn_s)  bf16 [Tp, 2048]
+  inj_s  = 2 sigmoid(d'[:, 256 + 32 s] / 4) is computed from d' by the next combine (norm or combine program).
+g is fp32 (DEST); xn bf16, or fp32 with QWEN4_PF_HC_XN32=1; the residual stream h stays exact fp32.
 """
 
 from __future__ import annotations
@@ -23,7 +23,8 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import PerCoreRuntime
 KSRC = "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill_hc.cpp"
 GX, GY = 11, 10
 NCORES = GX * GY
-TB = {ttnn.float32: 4096, ttnn.bfloat16: 2048}
+TB = {ttnn.float32: 4096, ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}
+JG = 8  # prod: output column tiles per core group (kernel constant)
 BF16, FP32, BFP8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -55,8 +56,7 @@ class PrefillHC:
         self.ones = self._up(torch.ones(32, 32), BF16)
         self._progs = {}
         self._hcw = {}
-        # precision of the gate g and of the normalized streams xn (bf16 as in the fused decode HC, or fp32)
-        self.g_dt = FP32 if os.environ.get("QWEN4_PF_HC_G32", "0") == "1" else BF16
+        # precision of the normalized streams xn (bf16 as in the fused decode HC, or fp32)
         self.xn_dt = FP32 if os.environ.get("QWEN4_PF_HC_XN32", "0") == "1" else BF16
         self.cc_mm = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
@@ -93,13 +93,18 @@ class PrefillHC:
 
     # -- programs --------------------------------------------------------------------------------------------------
     def _prog(self, mode, combine, Tp):
-        key = (mode, combine, Tp, self.g_dt, self.xn_dt)
+        key = (mode, combine, Tp, self.xn_dt)
         if key in self._progs:
             return self._progs[key]
         rt = Tp // 32
-        nunits = rt * 64 if mode == 1 else rt * 4
-        ncores = min(NCORES, nunits)
-        ranges = _split(nunits, ncores)
+        if mode == 1:
+            per = min(NCORES // (64 // JG), rt)
+            ncores = per * (64 // JG)
+            ranges = [(jg, a, b) for jg in range(64 // JG) for (a, b) in _split(rt, per)]
+        else:
+            nunits = rt * 4
+            ncores = min(NCORES, nunits)
+            ranges = [(a, b, 0) for (a, b) in _split(nunits, ncores)]
         cores = [_core(i) for i in range(ncores)]
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         cbs = []
@@ -111,9 +116,9 @@ class PrefillHC:
             f = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=TB[dt])
             cbs.append(ttnn.CBDescriptor(total_size=TB[dt] * n, core_ranges=crs, format_descriptors=[f]))
 
-        names = ["h", "y", "inj", "nw", "one", "hp", "ho", "sq", "r", "xn"]
+        names = ["h", "y", "inj", "nw", "one", "hp", "ho", "sq", "r", "xn", "wu", "d", "gin", "o"]
         if mode == 1:
-            spec = dict(h=(self.g_dt, 8), y=(self.xn_dt, 8), xn=(BF16, 2))
+            spec = dict(wu=(BFP8, 4 * JG * 8), d=(FP32, 8), gin=(BF16, 8), y=(self.xn_dt, 8), o=(BF16, 2))
         else:
             spec = dict(h=(FP32, 16), ho=(FP32, 16))
             if combine:
@@ -130,11 +135,12 @@ class PrefillHC:
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for n in ("h", "y", "inj", "hp", "r"):
+        for n in ("h", "y", "inj", "hp", "r", "d"):
             if n in ids and spec[n][0] == FP32:
                 modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
-        rta = [(cores[i], [a, b]) for i, (a, b) in enumerate(ranges)]
+        ccfg.dst_full_sync_en = mode == 1  # 6 fp32 DEST tiles
+        rta = [(cores[i], list(r)) for i, r in enumerate(ranges)]
         ukd = UnifiedKernelDescriptor(
             kernel_source=KSRC,
             core_ranges=crs,
@@ -143,7 +149,12 @@ class PrefillHC:
             trisc_named_compile_time_args=named,
             ncrisc_common_runtime_args=[0, 0, 0, 0, 0],
             brisc_common_runtime_args=[0, 0],
-            trisc_common_runtime_args=[f32_bits(self.eps), f32_bits(1.0 / self.cfg.hidden), f32_bits(0.25)],
+            trisc_common_runtime_args=[
+                f32_bits(self.eps),
+                f32_bits(1.0 / self.cfg.hidden),
+                f32_bits(0.25),
+                f32_bits(2.0),
+            ],
             trisc_compute_config=ccfg,
             per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
                 ncrisc_args=rta, brisc_args=rta, trisc_args=rta
@@ -163,72 +174,59 @@ class PrefillHC:
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=[]))
 
     # -- public ------------------------------------------------------------------------------------------------
-    def combine(self, h, y, inj4):
-        """h += y * inj (in place, exact fp32)."""
+    def combine(self, h, y, d):
+        """h += y * inj (in place, exact fp32); inj from the mix's d."""
         Tp = h.shape[-2]
         self._run(
             2,
             True,
             Tp,
-            [h.buffer_address(), y.buffer_address(), inj4.buffer_address(), 0, 0],
+            [h.buffer_address(), y.buffer_address(), d.buffer_address(), 0, 0],
             [h.buffer_address(), 0],
-            [y, inj4, h],
+            [y, d, h],
         )
         return h
 
-    def norm(self, h, nwf, y=None, inj4=None):
-        """h (+= y * inj4, in place) ; returns xn bf16 [.., Tp, 8192]."""
+    def norm(self, h, nwf, y=None, d=None):
+        """h (+= y * inj, in place; inj from the previous mix's d) ; returns xn [.., Tp, 8192]."""
         Tp = h.shape[-2]
         xn = ttnn.empty(list(h.shape), dtype=self.xn_dt, layout=TILE, device=self.mesh, memory_config=DRAM)
         comb = y is not None
         nc = [
             h.buffer_address(),
             y.buffer_address() if comb else 0,
-            inj4.buffer_address() if comb else 0,
+            d.buffer_address() if comb else 0,
             nwf.buffer_address(),
             self.ones.buffer_address(),
         ]
-        io = [h, nwf, self.ones] + ([y, inj4] if comb else []) + [xn]
+        io = [h, nwf, self.ones] + ([y, d] if comb else []) + [xn]
         self._run(0, comb, Tp, nc, [h.buffer_address(), xn.buffer_address()], io)
         return xn
 
-    def prod(self, g, xn):
-        Tp = g.shape[-2]
-        shp = list(g.shape)
+    def prod(self, d, wu, xn):
+        Tp = xn.shape[-2]
+        shp = list(xn.shape)
         shp[-1] = self.cfg.hidden
         out = ttnn.empty(shp, dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
         self._run(
-            1, False, Tp, [g.buffer_address(), xn.buffer_address(), 0, 0, 0], [0, out.buffer_address()], [g, xn, out]
+            1,
+            False,
+            Tp,
+            [wu.buffer_address(), xn.buffer_address(), d.buffer_address(), 0, 0],
+            [0, out.buffer_address()],
+            [wu, xn, d, out],
         )
         return out
 
-    def mix(self, hc, h, y=None, inj=None, with_inject=True):
-        """(optional combine) + mix. Returns (mixed bf16 [..,Tp,2048], inj4 fp32 [..,Tp,128] or None)."""
-        c = self.cfg
+    def mix(self, hc, h, y=None, d_prev=None, with_inject=True):
+        """(optional combine of the previous block: h += y * inj(d_prev)) + mix.
+        Returns (mixed bf16 [..,Tp,2048], d fp32 [..,Tp,384] (carries this block's inj) or None)."""
         nwf, wdp = self.weights(hc)
-        xn = self.norm(h, nwf, y, inj)
+        xn = self.norm(h, nwf, y, d_prev)
         d = ttnn.matmul(xn, wdp, dtype=FP32, memory_config=DRAM, compute_kernel_config=self.cc_mm)  # [..,384]
-        gin = ttnn.silu(ttnn.multiply(ttnn.slice(d, [0, 0, 0, 0], list(d.shape)[:-1] + [c.hc_lowrank]), 1.0 / c.hc))
-        if self.g_dt == FP32:
-            g = ttnn.sigmoid(
-                ttnn.matmul(
-                    ttnn.typecast(gin, BF16), hc.Wu, dtype=FP32, memory_config=DRAM, compute_kernel_config=self.cc_mm
-                )
-            )
-        else:
-            g = ttnn.matmul(
-                ttnn.typecast(gin, BF16),
-                hc.Wu,
-                dtype=BF16,
-                memory_config=DRAM,
-                compute_kernel_config=self.cc_mm,
-                activation="sigmoid",
-            )
-        mixed = self.prod(g, xn)
-        inj4 = None
-        if with_inject:
-            di = ttnn.slice(d, [0, 0, 0, 256], list(d.shape)[:-1] + [384])
-            inj4 = ttnn.multiply(ttnn.sigmoid(ttnn.multiply(di, 1.0 / c.hc)), 2.0)
-        for t in (xn, d, gin, g):
-            ttnn.deallocate(t)
-        return mixed, inj4
+        mixed = self.prod(d, hc.Wu, xn)
+        ttnn.deallocate(xn)
+        if not with_inject:
+            ttnn.deallocate(d)
+            d = None
+        return mixed, d
