@@ -533,6 +533,51 @@ FORCE_INLINE void kv_barrier() {
         noc_async_read_barrier(1 - noc_index);
     }
 }
+// QSA_COAL: consecutive selected 4-token blocks of one tile row that land in consecutive chunk slots are read as one
+// run (up to 4 blocks = 16 rows of one face per read) instead of one 128 B read per block and face half: the K/V row
+// reads are bound by the chip-wide DRAM request rate (about 3 ns per request), not by bytes.
+#ifndef QSA_COAL
+#define QSA_COAL 0
+#endif
+struct RunGather {
+    uint32_t cache = 0, pg = 0, tr = 0, i0 = 0, s0 = 0, n = 0, dst = 0;
+    bool on = false;
+    FORCE_INLINE void flush() {
+        if (!on) {
+            return;
+        }
+        on = false;
+        const InterleavedAddrGenFast<true> g{
+            .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
+        const uint32_t so = qsa::row_off16(4 * i0), dofs = qsa::row_off16(4 * s0), nb = n * 128;
+        for (uint32_t d = 0; d < 8; d++) {
+            const uint64_t a = g.get_noc_addr(pg * 16 + tr * 8 + d);
+            noc_async_read(a + so, dst + d * 2048 + dofs, nb);
+            noc_async_read(a + so + 512, dst + d * 2048 + dofs + 512, nb);
+        }
+    }
+    FORCE_INLINE void add(uint32_t c, uint32_t p, uint32_t t, uint32_t i, uint32_t sl, uint32_t d, uint32_t nv) {
+        if (QSA_COAL && nv == 4) {
+            if (on && c == cache && p == pg && t == tr && d == dst && i == i0 + n && sl == s0 + n && i / 4 == i0 / 4 &&
+                sl / 4 == s0 / 4) {
+                n++;
+                return;
+            }
+            flush();
+            on = true;
+            cache = c;
+            pg = p;
+            tr = t;
+            i0 = i;
+            s0 = sl;
+            n = 1;
+            dst = d;
+            return;
+        }
+        flush();
+        gather_blk(c, p, t, i, sl, d, nv);
+    }
+};
 FORCE_INLINE void zero_slots(uint32_t dst, uint32_t s0) {
     for (uint32_t s = s0; s < 8; s++) {
         const uint32_t o = qsa::row_off16(4 * s);
@@ -871,6 +916,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
         }
         cb_push_back(cb_b, 1);
     };
+    RunGather rg;
     pl.run(
         [&](uint32_t p, uint32_t tr) {
             cb_reserve_back(cb_k, 8);
@@ -887,13 +933,14 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
                 cb_reserve_back(cb_k, 8);
                 open = true;
             }
-            gather_blk(kc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_k), nv);
+            rg.add(kc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_k), nv);
             set_bias(slot, nv);
         },
         [&](uint32_t ns) {
             if (!open) {
                 cb_reserve_back(cb_k, 8);
             }
+            rg.flush();
             zero_slots(get_write_ptr(cb_k), ns);
             for (uint32_t s = ns; s < 8; s++) {
                 set_bias(s, 0);
@@ -1046,7 +1093,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // gather select (QSA_GSEL): few keys per group (nb <= 2048) -> every core sends its valid keys to the leader's
         // mailbox slot, the leader finds the TOPK-th largest by quickselect and returns T once (one round instead of
         // up to 4). Same selected set {key >= T} as the radix select.
-        const bool gsel = QSA_GSEL && c.G > 1 && c.nb <= 2048 && c.nown * 16 <= 271;
+        // measured (r46, outputs bit-identical to the radix): B=1 4K -7 us, B=2 4K -6, B=4 4K -10, B=8 4K (G=5) +10,
+        // nb = 2048 +41 us (quickselect on BRISC). Used where it gains: nb <= 1024 and two-level radix groups.
+        const bool gsel = QSA_GSEL && c.G > RS && c.nb <= 1024 && c.nown * 16 <= 271;
         if (gsel) {
             const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
             uint32_t n = 0;
@@ -1211,6 +1260,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             flag_wait(SEM_FTAIL);
         }
     };
+    RunGather rg;
     pl.run(
         [&](uint32_t p, uint32_t tr) {
             wait_tail(p, tr);
@@ -1225,12 +1275,13 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 cb_reserve_back(cb_v, 8);
                 open = true;
             }
-            gather_blk(vc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_v), nv);
+            rg.add(vc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_v), nv);
         },
         [&](uint32_t ns) {
             if (!open) {
                 cb_reserve_back(cb_v, 8);
             }
+            rg.flush();
             zero_slots(get_write_ptr(cb_v), ns);
             kv_barrier();
             cb_push_back(cb_v, 8);

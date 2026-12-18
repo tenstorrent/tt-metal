@@ -553,6 +553,38 @@ def main():
                 nties += len(ties)
             same_sel = torch.equal(dbgs[0, u, :nb], dbgs[1, u, :nb]) and int(dbgt[0, u, 0]) == int(dbgt[1, u, 0])
             ok &= same_sel
+        if dsel_all:  # K/V read-cost bound for the chip (chip 0 selections): 3 ns per request + 4.3 us per MB
+            RQ, BY = 3.0e-3, 4.3e-6  # us per request, us per byte
+
+            def cost(nreq, nbytes):
+                return 2 * (nreq * RQ + nbytes * BY)  # K and V
+
+            cur = runs = best = 0.0
+            nrun = nblk = 0
+            for (c, u), sel in dsel_all.items():
+                if c:
+                    continue
+                rows = {}
+                for b in sel:
+                    rows.setdefault(b // 8, []).append(b % 8)
+                for r, bl in rows.items():
+                    bl = sorted(bl)
+                    if len(bl) == 8:  # whole tile row: 8 x 2 KB today
+                        cur += cost(8, 8 * 2048)
+                        runs += cost(8, 8 * 2048)
+                        best += cost(8, 8 * 2048)
+                        continue
+                    nblk += len(bl)
+                    cur += cost(16 * len(bl), 16 * 128 * len(bl))
+                    nr = sum(1 for k, b in enumerate(bl) if k == 0 or b != bl[k - 1] + 1 or b % 4 == 0)
+                    nrun += nr
+                    rc = cost(16 * nr, 16 * 128 * len(bl))
+                    runs += rc
+                    best += min(rc, cost(8, 8 * 2048))
+            print(
+                f"K/V read bound (chip 0, model 3 ns/request + 4.3 us/MB): row reads {cur:.0f} us, face-run coalesced "
+                f"{runs:.0f} us ({nblk} partial blocks in {nrun} runs), + whole tiles where cheaper {best:.0f} us"
+            )
         print(f"selection: {nmis} non-tie differences, {nties} near-tie differences (both chips)")
         # second pass rule: attention over the device's own selection (what is left is compute error; the
         # near-tie selection effect is judged at the logits level, not here)
