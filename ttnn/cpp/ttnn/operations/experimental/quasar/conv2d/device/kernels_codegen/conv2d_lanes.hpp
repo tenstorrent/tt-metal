@@ -49,6 +49,15 @@
 // sender hart sends its lane to the one sender alone. A second sender hart of the one sender forwards that lane: it
 // sends a slot once the mark that proves it whole in its own store has landed there.
 //
+// A COLUMN (the host's column streams, conv2d_codegen_stream.hpp: built with LANES_BANK_ROW_TILES). The program's
+// channel tiles are then a slice of the call's: a bank's tiles of a K tile are LANES_BANK_ROW_TILES tiles, of which
+// the program's are those from tile `bank_tile` on, a runtime argument of its reader. A column's parts are both
+// banks' tiles, and it may have several GROUPS of them: group u is tiles u * run_tiles and up of the column's tiles
+// of each bank, and the stream sends group after group, so that an engine sums a column's channel tiles in as many
+// sweeps along K, each following its own group. Everything else is as it is for a program that takes the call's every
+// channel tile: the slots, the marks, what a mark proves. With LANES_SEND_UNICAST a sender hart sends a slot's packet
+// to each core of its rectangle as a unicast write instead of one multicast (conv2d_lanes_send.cpp): a core's packets
+// still follow one another on one channel, so its marks arrive in the slots' order.
 //
 // THE SPREAD (the host's Plan::lanes_spread; two lanes that both reach every core by multicast). For every group of
 // its lanes (spread_groups: all of a lane's) a core then also computes FOREIGN tile-rows, rows of other cores' shards:
@@ -78,7 +87,11 @@ constexpr uint32_t part_tiles = get_arg(args::part_tiles);  // a part's tiles
 constexpr uint32_t part_banks = get_arg(args::part_banks);  // the banks a part's tiles come from
 constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
 constexpr uint32_t num_banks = 2;
+#ifdef LANES_BANK_ROW_TILES
+constexpr bool column = true;
+#else
 constexpr bool column = false;
+#endif
 static_assert(streams == 1 || streams == num_banks, "a stream a bank, or one stream");
 static_assert(
     part_banks == 1 || (part_banks == num_banks && streams == 1 && (bank_groups == 1 || column)),
@@ -182,8 +195,12 @@ constexpr uint32_t channel_tile(uint32_t stream, uint32_t u, uint32_t j) {
 constexpr uint32_t run_bank(uint32_t stream, uint32_t u, uint32_t r) {
     return part_banks == num_banks ? r : bank_of(stream, u);
 }
-// (A bank's tiles of a K tile: the program's own, bank_row_tiles.)
+// (A bank's tiles of a K tile: the program's own, or with a column the call's, bank_row_tiles.)
+#ifdef LANES_BANK_ROW_TILES
+constexpr uint32_t bank_row_tiles = LANES_BANK_ROW_TILES;
+#else
 constexpr uint32_t bank_row_tiles = part_banks == num_banks ? run_tiles : bank_groups * part_tiles;
+#endif
 static_assert(
     bank_row_tiles >= bank_groups * (part_banks == num_banks ? run_tiles : part_tiles),
     "a bank's tiles of a K tile hold the program's");
@@ -191,7 +208,33 @@ static_assert(
 constexpr uint32_t bias_bank_tile(uint32_t u) {
     return part_banks == num_banks ? u * run_tiles : bank_group_of(u) * part_tiles;
 }
+// THE TAPS BY BAND (LANES_TAP_TILES: a column of a 3x3 window at stride 2, conv2d_columns.hpp; the K tiles of a
+// tap). The engines of such a column read one of four bands of the input for a tap, and the bands come in one after
+// the other. So the stream brings a group's K tiles tap by tap in the order of the taps' bands, not in the
+// weight's: the taps of the first band, (0, 0), (0, 2), (2, 0), (2, 2), then those of the second, (0, 1), (2, 1),
+// of the third, (1, 0), (1, 2), and the one tap of the last, (1, 1), whose band is then needed last. Slot
+// part_slot(u, p) holds the weight tiles of K tile stream_k(p); without the define (tap_tiles 0) a slot's K tile is
+// its place.
+#ifdef LANES_TAP_TILES
+constexpr uint32_t tap_tiles = LANES_TAP_TILES;
+constexpr uint32_t tap_at(uint32_t turn) {
+    return turn == 0   ? 0
+           : turn == 1 ? 2
+           : turn == 2 ? 6
+           : turn == 3 ? 8
+           : turn == 4 ? 1
+           : turn == 5 ? 7
+           : turn == 6 ? 3
+           : turn == 7 ? 5
+                       : 4;
+}
+static_assert(k_tiles == 9 * tap_tiles, "nine taps of tap_tiles K tiles each");
+constexpr uint32_t stream_k(uint32_t place) { return tap_at(place / tap_tiles) * tap_tiles + place % tap_tiles; }
+#else
+constexpr uint32_t tap_tiles = 0;
+constexpr uint32_t tap_at(uint32_t turn) { return turn; }
 constexpr uint32_t stream_k(uint32_t place) { return place; }
+#endif
 // (the weight tiles of a group's K tile at place k of the stream)
 constexpr uint32_t part_bank_tile(uint32_t u, uint32_t k) { return stream_k(k) * bank_row_tiles + bias_bank_tile(u); }
 // The spread: the index of K tile k of the input of the core's foreign row f, and of channel tile n of its output,

@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// conv2d at stride 2 on a tiled input (the LanesPlan at stride 2, conv2d_lanes_s2_compute.cpp): THE PASS of the engines
-// of a core that holds a shard of the input, which the plan's compute kernel runs before anything else.
+// conv2d at stride 2 on a tiled input (the LanesPlan at stride 2, conv2d_lanes_s2_compute.cpp, and the
+// ColumnsPlan at stride 2, conv2d_columns_s2_compute.cpp): THE PASS of the engines of a core that holds a shard of
+// the input, which both plans' compute kernels run before anything else.
 //
 // A window at stride 2 on even image sides reads sticks of one parity of a shard of whole tile-rows (a stick's parity
 // in its shard is its column's), and the sticks of one parity of a tile are every second row of its faces: a fixed

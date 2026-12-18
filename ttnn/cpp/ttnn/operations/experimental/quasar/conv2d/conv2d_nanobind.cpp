@@ -259,6 +259,23 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["spread"] = plan.lanes_spread;
                         result["spread_groups"] = plan.lanes_spread_groups;
                     }
+                    if (plan.kind == cg::PlanKind::Columns) {
+                        result["delivery"] = cg::columns_delivery_name(plan.columns_delivery);
+                        result["strided"] = plan.columns_strided;
+                        result["chain"] = plan.columns_chain;
+                        result["chain_block_sticks"] = plan.columns_chain_block_sticks();
+                        result["twin_tiles"] = plan.columns_twin_tiles();
+                        result["sweeps"] = plan.columns_sweeps();
+                        result["column_tiles"] = plan.columns_column_tiles();
+                        result["padded_tile_rows"] = plan.columns_tile_rows();
+                        result["part_rows"] = plan.columns_part_rows();
+                        result["slots"] = plan.columns_slots();
+                        result["stream_tiles"] = plan.columns_stream_tiles();
+                        result["band_tiles"] = plan.columns_band_tiles();
+                        result["store_tiles"] = plan.columns_store_tiles();
+                        result["read_window"] = plan.lanes_read_window;
+                        result["send_window"] = plan.lanes_send_window;
+                    }
                     if (plan.kind == cg::PlanKind::Spans) {
                         result["rows"] = plan.spans_rows;
                         result["neo_rows"] = plan.spans_neo_rows();
@@ -334,10 +351,21 @@ void bind_conv2d_route(nb::module_& mod) {
                 - scope_refusal (str): why the codegen path does not take the call; empty if it does.
                 - demoted (bool): the call is kept on the native op because it would run slower (none today).
                 - design (str or None): the plan the codegen path would run: "Plan" (the base design), "PadPlan",
+                  "PlanesPlan", "NeoChannelsPlan", "KsplitPlan", "LanesPlan", "SpansPlan" or "ColumnsPlan"; None if
+                  the call is off Quasar, out of scope or has no plan.
                 - plan_refusal (str): why no plan fits, or that the plan's output shards are not the native op's;
                   empty if the call has a plan. Only for a call on Quasar and in scope.
                 - the fields of that plan that decide its program, which depend on the design (for a "PadPlan" also
                   its STAIR and head-first wave choices).
+                - static_l1_bytes (int): the L1 that plan's program takes in a cluster from the allocator's L1 base up.
+                  The answer does not depend on what L1 holds: the call itself runs another plan, or the native op,
+                  where a tensor in L1 lies below that.
+                - output_through_writer (bool): that plan's clusters pack other shards than the native op's and its
+                  writers send what they pack to the native op's shards within the plan's program.
+                - native_output_memory_config (MemoryConfig or None): for a call on Quasar and in scope, the memory
+                  config the native op returns the call's output in, where it returns it sharded in L1 (by height,
+                  or in blocks for a matrix product that asks for them) and the codegen path does too; a routed
+                  call's output has it.
         )doc");
 }
 

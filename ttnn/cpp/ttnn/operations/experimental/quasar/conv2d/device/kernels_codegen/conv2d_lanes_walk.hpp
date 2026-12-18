@@ -15,6 +15,12 @@
 // a K tile, which lie in SrcA's two banks. Here are the sweep's loads for an engine of LANES, whose weight tiles of a
 // K tile lie side by side in the store, and its lead channel tile.
 //
+// The walk of one K tile (k_step_in) is what the engines of the column streams take, which write the Dest address and
+// release the source registers a product: the products go in a snake, so that consecutive products share one operand
+// and the fresh side alternates: each unpacker loads one tile for every two products. A path and the same path from
+// its other end are taken in turn, K tile by K tile, so that both unpackers stay equally busy across a K tile's end;
+// three tile-rows have a walk A of their own, one tile-row a single walk.
+//
 // Both threads run the same loop: the unpack thread issues the loads, the math thread the products.
 
 #pragma once
@@ -34,6 +40,56 @@ namespace lanes_walk {
 
 constexpr uint32_t kCols = 2;      // an engine's channel tiles
 constexpr uint32_t kMostRows = 4;  // rows x kCols accumulators are half of DEST at most
+// SETRWC's clear masks: the source register(s) a product releases for the next one's load.
+constexpr uint32_t kReleaseWeight = 1, kReleaseInput = 2, kReleaseBoth = 3;
+
+// A PATH is the order in which a walk takes an engine's accumulators: its `cells`, cell j the accumulator
+// (row(j), col(j)); `holds` says which accumulators the engine has, and `input_first` which unpacker loads first
+// for the path's first product, which takes both operands fresh: the one that did not load the last tile of the path
+// before it.
+
+// Walk A of three tile-rows: across to the second channel tile, down its tile-rows, across again and back up.
+constexpr uint32_t kThreeRowsWalkA[6][2] = {{0, 0}, {0, 1}, {1, 1}, {2, 1}, {2, 0}, {1, 0}};
+
+// The path over `rows` tile-rows: walk A, or walk B, the same snake from its other end. (Walk A follows a walk B,
+// which ends on a weight load: the input first.)
+template <uint32_t rows, bool walk_a>
+struct Rows {
+    static constexpr uint32_t cells = rows * kCols;
+    static constexpr bool input_first = walk_a;
+    static constexpr bool holds(uint32_t i, uint32_t d) { return i < rows && d < kCols; }
+    static constexpr uint32_t row(uint32_t j) {
+        if (rows == 3 && walk_a) {
+            return kThreeRowsWalkA[j][0];
+        }
+        return (walk_a ? (j + 1) >> 1 : j >> 1) % rows;
+    }
+    static constexpr uint32_t col(uint32_t j) {
+        if (rows == 3 && walk_a) {
+            return kThreeRowsWalkA[j][1];
+        }
+        return (walk_a ? j >> 1 : (j + 1) >> 1) % kCols;
+    }
+};
+
+// Whether the path takes each of the engine's accumulators once, every product sharing exactly one operand with the
+// one before it.
+template <typename Path>
+constexpr bool is_snake() {
+    uint32_t taken = 0;
+    for (uint32_t j = 0; j < Path::cells; ++j) {
+        const uint32_t i = Path::row(j), d = Path::col(j);
+        const uint32_t bit = 1u << (i * kCols + d);
+        if (!Path::holds(i, d) || (taken & bit)) {
+            return false;
+        }
+        taken |= bit;
+        if (j != 0 && (Path::row(j - 1) != i) == (Path::col(j - 1) != d)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // SrcB <- the tile `tile` of the buffer on unpacker 1's descriptor `bfd` (a buffer in tile layout).
 // LLK direct: no compute-API call loads a TILED in0 tile at a tile index for a product that releases one register
@@ -89,6 +145,69 @@ ALWI void load_weight(uint32_t tile) {
 #ifdef TRISC_UNPACK
     _llk_unpack_matmul_tilize_in0_load_in1_(ckernel::trisc::BFD_ID_UNP0, tile);
 #endif
+}
+
+// DEST tile `idst` += SrcB . SrcA, then the register(s) in `release` are freed for the next load.
+ALWI void product(uint32_t idst, uint32_t release) {
+#ifdef TRISC_MATH
+    _llk_math_matmul_reuse_tile_(idst, release);
+#endif
+}
+
+// The products of one K tile along a path: the input tiles from `in`, the weight tiles w0 + d (channel tile d).
+template <typename Path, typename In>
+ALWI void walk(const In& in, uint32_t w0) {
+    static_assert(is_snake<Path>(), "the walk does not take every accumulator once as a snake");
+    constexpr uint32_t P = Path::cells;
+    if constexpr (Path::input_first) {
+        in.load(Path::row(0));
+        load_weight(w0 + Path::col(0));
+    } else {
+        load_weight(w0 + Path::col(0));
+        in.load(Path::row(0));
+    }
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < P; ++j) {
+        const uint32_t i = Path::row(j), d = Path::col(j);
+        if (j + 1 == P) {
+            product(i * kCols + d, kReleaseBoth);
+        } else if (Path::row(j + 1) != i) {
+            in.load(Path::row(j + 1));
+            product(i * kCols + d, kReleaseInput);
+        } else {
+            load_weight(w0 + Path::col(j + 1));
+            product(i * kCols + d, kReleaseWeight);
+        }
+    }
+}
+
+// One K tile of an engine with `rows` tile-rows, `turn` the K tiles walked before.
+template <uint32_t rows, typename In>
+ALWI void k_step_of(uint32_t turn, const In& in, uint32_t w0) {
+    constexpr bool has_a = is_snake<Rows<rows, true>>();
+    constexpr bool has_b = is_snake<Rows<rows, false>>();
+    static_assert(has_a || has_b, "no walk takes every accumulator once");
+    if constexpr (has_a && has_b) {
+        if (turn & 1) {
+            walk<Rows<rows, false>>(in, w0);
+        } else {
+            walk<Rows<rows, true>>(in, w0);
+        }
+    } else if constexpr (has_a) {
+        walk<Rows<rows, true>>(in, w0);
+    } else {
+        walk<Rows<rows, false>>(in, w0);
+    }
+}
+
+template <typename In>
+ALWI void k_step_in(uint32_t rows, uint32_t turn, const In& in, uint32_t w0) {
+    switch (rows) {
+        case 1: k_step_of<1>(turn, in, w0); break;
+        case 2: k_step_of<2>(turn, in, w0); break;
+        case 3: k_step_of<3>(turn, in, w0); break;
+        default: k_step_of<4>(turn, in, w0); break;
+    }
 }
 
 // --- A sweep: a pass's products along K (conv2d_sweep.hpp), for an engine whose weight tiles of a K tile lie side by

@@ -12,9 +12,9 @@
 
 namespace ttnn::prim {
 
-// One call of the codegen conv2d on its plan, whichever design the plan is of (cg::PlanKind). The route allocates the
-// output (and a LanesPlan's or a SpansPlan's store, and puts a host input on the device) before the launch, so the
-// output is one of the tensor arguments.
+// One call of the codegen conv2d on its plan, whichever design the plan is of (cg::PlanKind). The route allocates
+// the output (and a LanesPlan's, a SpansPlan's or a ColumnsPlan's store, and puts a host input on the device) before
+// the launch, so the output is one of the tensor arguments.
 struct Conv2dCodegenDeviceOperation {
     using operation_attributes_t = Conv2dCodegenParams;
     using tensor_args_t = Conv2dCodegenInputs;
@@ -30,7 +30,9 @@ struct Conv2dCodegenDeviceOperation {
         Conv2dCodegenLanesProgramFactory,
         Conv2dCodegenLanesS2ProgramFactory,
         Conv2dCodegenLanesLocalProgramFactory,
-        Conv2dCodegenSpansProgramFactory>;
+        Conv2dCodegenSpansProgramFactory,
+        Conv2dCodegenColumnsProgramFactory,
+        Conv2dCodegenColumnsS2ProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);

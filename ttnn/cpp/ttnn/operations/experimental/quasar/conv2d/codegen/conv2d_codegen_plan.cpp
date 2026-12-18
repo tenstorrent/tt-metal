@@ -19,6 +19,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_cell_runs.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_columns_grid.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_padgrid_stair.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_planes_rows.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_taps_spans.hpp"
@@ -748,6 +749,14 @@ const char* lanes_mode_name(LanesMode mode) {
     return "";
 }
 
+const char* columns_delivery_name(ColumnsDelivery delivery) {
+    switch (delivery) {
+        case ColumnsDelivery::Multicast: return "multicast";
+        case ColumnsDelivery::Relay: return "relay";
+    }
+    return "";
+}
+
 const char* plan_kind_name(PlanKind kind) {
     switch (kind) {
         case PlanKind::Base: return "Plan";
@@ -757,6 +766,7 @@ const char* plan_kind_name(PlanKind kind) {
         case PlanKind::Pad: return "PadPlan";
         case PlanKind::Lanes: return "LanesPlan";
         case PlanKind::Spans: return "SpansPlan";
+        case PlanKind::Columns: return "ColumnsPlan";
     }
     return "Plan";
 }
@@ -1024,6 +1034,7 @@ i64 Plan::out_entries() const {
         }
         case PlanKind::Lanes: return 0;  // no ring: the output is packed into its shard
         case PlanKind::Spans: return 0;  // no ring: the output is packed into its shard
+        case PlanKind::Columns: return 0;  // no ring: the output is packed into the store and brought home
     }
     return 0;
 }
@@ -1060,6 +1071,7 @@ bool Plan::out_through_writer() const {
 i64 Plan::out_shard_rows() const {
     switch (kind) {
         case PlanKind::Lanes: return lanes_strided ? lanes_out_rows * kTile : geo.in_shard_rows;
+        case PlanKind::Columns: return columns_strided ? kTile : geo.in_shard_rows;
         case PlanKind::NeoChannels:
         case PlanKind::Ksplit: return rounds_per_group * m_b * kTile;
         case PlanKind::Pad: {
@@ -1238,6 +1250,7 @@ i64 Plan::ring_bytes() const {
                                                     (geo.in_untilize ? kRowPassReadyEntries : 0));
         case PlanKind::Lanes: return lanes_store_tiles() * geo.tile_bytes;  // no ring: the store
         case PlanKind::Spans: return spans_store_tiles() * geo.tile_bytes;  // no ring: the store
+        case PlanKind::Columns: return columns_store_tiles() * geo.tile_bytes;  // no ring: the store
     }
     return 0;
 }
@@ -1259,6 +1272,7 @@ i64 Plan::footprint_bytes() const {
         case PlanKind::Pad:
         case PlanKind::Lanes:
         case PlanKind::Spans:
+        case PlanKind::Columns:
             return ring_bytes() + geo.in_shard_bytes + out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes;
         case PlanKind::Ksplit:
             return ring_bytes() + band_entries() * geo.tile_bytes +
@@ -1269,7 +1283,7 @@ i64 Plan::footprint_bytes() const {
 }
 
 i64 Plan::static_bytes() const {
-    if (kind == PlanKind::Lanes || kind == PlanKind::Spans) {
+    if (kind == PlanKind::Lanes || kind == PlanKind::Spans || kind == PlanKind::Columns) {
         return 0;  // no ring and no scratchpad: the store is a tensor, which ring_bytes counts for the footprint
     }
     if (kind != PlanKind::Base) {
@@ -1513,6 +1527,14 @@ LimitTerms Plan::limit_terms() const {
             // and its lanes' parts only.
             terms.engine =
                 static_cast<double>(lanes_holder_rows() * g.n_t() * g.k_t()) / static_cast<double>(C()) * kWMmSnake;
+            terms.part = static_cast<double>(g.k_t() * g.n_t()) * kWDramPart;
+            return terms;
+        }
+        case PlanKind::Columns: {
+            // A ColumnsPlan is not ranked against the other plans either (columns_choice takes its one form): a
+            // cluster's engines' term and the banks' time for the call's weight tiles.
+            terms.engine = static_cast<double>(columns_part_rows() * columns_column_tiles() * g.k_t()) /
+                           static_cast<double>(C()) * kWMmSnake;
             terms.part = static_cast<double>(g.k_t() * g.n_t()) * kWDramPart;
             return terms;
         }
@@ -3579,11 +3601,298 @@ std::optional<Plan> lanes_choice(const Geometry& geo, const PlanInputs& inputs) 
     return plan;
 }
 
+// --- COLUMNS ---
+
+// The padded grid of a call's OUTPUT positions (conv2d_columns_grid.hpp; at stride 1 they are the input's): the
+// kernels' arithmetic, which is 32 bits.
+conv2d_columns::Grid columns_grid(const Geometry& geo) {
+    return conv2d_columns::Grid{
+        static_cast<std::uint32_t>(geo.n),
+        static_cast<std::uint32_t>(geo.h_out),
+        static_cast<std::uint32_t>(geo.w_out)};
+}
+
 // Whether the pass of the plans at stride 2 takes the input's channel tiles: the engines of a core that holds a shard
-// copy them in units of half of DEST (device/kernels_codegen/conv2d_s2_pass.hpp, which the LanesPlan's compute kernels
-// at stride 2 run), so a tile-row of the input is one unit or whole units.
+// copy them in units of half of DEST (device/kernels_codegen/conv2d_s2_pass.hpp, which the LanesPlan's and the
+// ColumnsPlan's compute kernels at stride 2 all run), so a tile-row of the input is one unit or whole units.
 bool pass_units_are_whole(const Geometry& geo) {
     return geo.c_in_t() <= kColumnsPassUnitTiles || geo.c_in_t() % kColumnsPassUnitTiles == 0;
+}
+
+// Whether the real rows of every tile-row of the output lie in as few parts as the core of the tile-row's shard reads
+// them home from (conv2d_columns_grid.hpp: the movers of conv2d_columns_move.cpp have a source for each of
+// kMostHomeParts).
+bool columns_rows_come_home(const Geometry& geo) {
+    return conv2d_columns::most_home_parts(columns_grid(geo), static_cast<std::uint32_t>(kColumnsGridY)) <=
+           conv2d_columns::kMostHomeParts;
+}
+
+// What keeps a call from the ColumnsPlan: it takes one form only. A 3x3 window at stride 1 with one zero of padding
+// on every side, a bias and bfloat16 operands on whole channel tiles; the input on the device in tile layout in L1,
+// height-sharded one tile-row a shard on the grid's first cores in row-major order, which then hold the output's
+// shards too; a pair of the output's channel tiles a column of the grid the map is made for; a tile-row of the input
+// in as many tiles a NEO as one section of DEST holds; a part of the padded tile-rows in one pass a NEO; and the
+// real rows of every tile-row of the output in two parts at most.
+bool columns_reason(const Geometry& geo, const PlanInputs& inputs) {
+    if (inputs.host || inputs.is_matmul || inputs.out_dram || inputs.request == OutputRequest::Block) {
+        return true;
+    }
+    if (geo.kh != conv2d_columns::kWindow || geo.kw != conv2d_columns::kWindow || geo.sh != 1 || geo.sw != 1 ||
+        geo.dh != 1 || geo.dw != 1 || geo.pt != 1 || geo.pb != 1 || geo.pl != 1 || geo.pr != 1) {
+        return true;
+    }
+    if (!geo.tiled || geo.source != Source::Shard || geo.c_in % kTile || geo.in_w_stride != geo.w) {
+        return true;
+    }
+    if (!geo.has_bias || geo.fp32_dest_acc_en || !inputs.weight_bf16 || geo.elem_bytes != 2 ||
+        geo.tile_bytes != kTile * kTile * geo.elem_bytes) {
+        return true;
+    }
+    if (inputs.grid_x != kColumnsGridX || inputs.grid_y != kColumnsGridY) {
+        return true;
+    }
+    // a column's channel tiles: a pair, one of each bank, for every sweep
+    if (geo.n_t() % (kLanes * kColumnsGridX) || geo.n_t() / (kLanes * kColumnsGridX) > kColumnsMostSweeps) {
+        return true;
+    }
+    // a NEO's tiles of a tile-row of the input, in the twin pass
+    if (geo.c_in_t() % kCompute || geo.c_in_t() / kCompute > kRowPassSectionTiles) {
+        return true;
+    }
+    if (geo.in_shard_rows != kTile) {
+        return true;
+    }
+    const i64 holders = geo.m_t();
+    if (holders != static_cast<i64>(geo.in_shard_cores.size()) || holders > kColumnsGridX * kColumnsGridY) {
+        return true;
+    }
+    for (i64 m = 0; m < holders; ++m) {
+        if (geo.in_shard_cores[m] != std::pair<i64, i64>{m % kColumnsGridX, m / kColumnsGridX}) {
+            return true;
+        }
+    }
+    // a part's tile-rows: one pass of every NEO
+    const i64 part_rows = ceil_div(static_cast<i64>(columns_grid(geo).tile_rows()), kColumnsGridY);
+    if (ceil_div(part_rows, kCompute) > kLanesMostRows) {
+        return true;
+    }
+    return !columns_rows_come_home(geo);
+}
+
+std::optional<Plan> columns_choice(const Geometry& geo, const PlanInputs& inputs) {
+    if (columns_reason(geo, inputs)) {
+        return std::nullopt;
+    }
+    Plan plan;
+    plan.kind = PlanKind::Columns;
+    plan.geo = geo;
+    plan.g_m = kColumnsGridY;  // the parts: a column's clusters
+    plan.g_n = kColumnsGridX;  // the columns
+    plan.rounds_per_group = plan.columns_part_rows();
+    plan.m_b = 1;
+    plan.weight_mcast = true;
+    plan.grid_x = inputs.grid_x;
+    plan.lanes_read_window = kColumnsReadWindow;
+    plan.lanes_send_window =
+        plan.columns_delivery == ColumnsDelivery::Multicast ? kColumnsSendWindow : kColumnsUnicastSendWindow;
+    // a slot's index in a byte of its mark (conv2d_lanes.hpp)
+    if (plan.columns_slots() >= 0xFF) {
+        return std::nullopt;
+    }
+    // The plan's tensors in a cluster's L1, the input's shard, the output's and the store, fit an L1 that holds
+    // nothing else. What L1 holds beside them at the call is the call's to check (the route's run).
+    if (plan.footprint_bytes() > inputs.l1_budget) {
+        return std::nullopt;
+    }
+    return plan;
+}
+
+// --- COLUMNS at stride 2 ---
+
+// What keeps a call from the ColumnsPlan at stride 2: it takes one form only. A 1x1 window at stride 2 without
+// padding on even image sides, a bias and bfloat16 operands on whole channel tiles; the input on the device in tile
+// layout in L1, height-sharded in shards of whole tile-rows on the grid's first cores in row-major order; the output
+// returned by the native op a tile-row a shard on those same cores, which the plan fills; as many pairs of the
+// output's channel tiles a column of the grid as a NEO counts sweeps; the input's channel tiles in whole units of
+// the pass; and a part of the output's tile-rows in one pass a NEO.
+bool columns_s2_reason(const Geometry& geo, const PlanInputs& inputs) {
+    if (inputs.host || inputs.is_matmul || inputs.out_dram || inputs.request == OutputRequest::Block) {
+        return true;
+    }
+    if (geo.kh != 1 || geo.kw != 1 || geo.sh != 2 || geo.sw != 2 || geo.dh != 1 || geo.dw != 1 || geo.pt || geo.pb ||
+        geo.pl || geo.pr || geo.h % 2 || geo.w % 2) {
+        return true;
+    }
+    // (a tiled tensor that keeps the image's [N, H, W, C] shape pads every image row to whole tiles, and its
+    // tile-rows are then not the call's sticks back to back, which the pass and the gather take them for)
+    if (!geo.tiled || geo.source != Source::Shard || geo.c_in % kTile || geo.in_w_stride != geo.w) {
+        return true;
+    }
+    if (!geo.has_bias || geo.fp32_dest_acc_en || !inputs.weight_bf16 || geo.elem_bytes != 2 ||
+        geo.tile_bytes != kTile * kTile * geo.elem_bytes) {
+        return true;
+    }
+    if (inputs.grid_x != kColumnsGridX || inputs.grid_y != kColumnsGridY) {
+        return true;
+    }
+    // a column's channel tiles: pairs, one of each bank, a sweep each
+    if (geo.n_t() % (kLanes * kColumnsGridX) || geo.n_t() / (kLanes * kColumnsGridX) > kColumnsStridedMostSweeps) {
+        return true;
+    }
+    if (!pass_units_are_whole(geo)) {
+        return true;
+    }
+    // the input's shards: whole tile-rows on the grid's first cores, row by row, every stick in one of them
+    const i64 holders = static_cast<i64>(geo.in_shard_cores.size());
+    if (geo.in_shard_rows % kTile || geo.in_shard_rows < kTile || holders < 1 ||
+        holders > kColumnsGridX * kColumnsGridY || holders * geo.in_shard_rows < geo.n * geo.h * geo.w) {
+        return true;
+    }
+    for (i64 m = 0; m < holders; ++m) {
+        if (geo.in_shard_cores[m] != std::pair<i64, i64>{m % kColumnsGridX, m / kColumnsGridX}) {
+            return true;
+        }
+    }
+    // the output's shards: the native op's, a tile-row each on the input's cores
+    if (inputs.native_out_rows != 1 || inputs.native_out_cores != geo.in_shard_cores || geo.m_t() != holders) {
+        return true;
+    }
+    // a part's tile-rows: one pass of every NEO
+    const i64 part_rows = ceil_div(geo.m_t(), kColumnsGridY);
+    return ceil_div(part_rows, kCompute) > kLanesMostRows;
+}
+
+std::optional<Plan> columns_s2_choice(const Geometry& geo, const PlanInputs& inputs) {
+    if (columns_s2_reason(geo, inputs)) {
+        return std::nullopt;
+    }
+    Plan plan;
+    plan.kind = PlanKind::Columns;
+    plan.columns_strided = true;
+    plan.columns_chain = true;  // the band down a chain along each grid row
+    plan.geo = geo;
+    plan.g_m = kColumnsGridY;  // the parts: a column's clusters
+    plan.g_n = kColumnsGridX;  // the columns
+    plan.rounds_per_group = plan.columns_part_rows();
+    plan.m_b = 1;
+    plan.weight_mcast = true;
+    plan.grid_x = inputs.grid_x;
+    // The stream's delivery. A relayed packet enters a core through its unicast inlet, as the core's band does, and a
+    // core passes a slot on only once it is whole in its own store. Where a core's band is more than a group of its
+    // column's stream (a sweep's slots), the stream would stand behind the band at every core of the column's line:
+    // the plan then names the multicast delivery. A smaller band is in before the first group has passed, and the
+    // plan relays.
+    const i64 band_bytes = plan.columns_part_rows() * kTile * geo.stick_bytes();
+    const i64 group_bytes = (geo.k_t() + 1) * (kColumnsMarkBytes + plan.columns_tiles() * geo.tile_bytes);
+    plan.columns_delivery = band_bytes > group_bytes ? ColumnsDelivery::Multicast : ColumnsDelivery::Relay;
+    plan.lanes_read_window = kColumnsReadWindow;
+    plan.lanes_send_window =
+        plan.columns_delivery == ColumnsDelivery::Multicast ? kColumnsSendWindow : kColumnsUnicastSendWindow;
+    // a slot's index in a byte of its mark (conv2d_lanes.hpp)
+    if (plan.columns_slots() >= 0xFF) {
+        return std::nullopt;
+    }
+    // The plan's tensors in a cluster's L1, the input's shard, the output's and the store, fit an L1 that holds
+    // nothing else. What L1 holds beside them at the call is the call's to check (the route's run).
+    if (plan.footprint_bytes() > inputs.l1_budget) {
+        return std::nullopt;
+    }
+    return plan;
+}
+
+// --- COLUMNS, the 3x3 window at stride 2 ---
+
+// What keeps a call from the ColumnsPlan with its 3x3 window at stride 2: it takes one form only. A 3x3 window at
+// stride 2 with one zero of padding on every side on even image sides, a bias and bfloat16 operands on whole channel
+// tiles; the input on the device in tile layout in L1, height-sharded in shards of whole tile-rows on the grid's
+// first cores in row-major order, its tile-rows the call's sticks back to back; the output returned by the native
+// op a tile-row a shard on those same cores, which the plan fills; a pair of the output's channel tiles a column of
+// the grid the map is made for; the input's channel tiles in whole units of the pass; a part of the padded
+// tile-rows in one pass a NEO; and the real rows of every tile-row of the output in two parts at most.
+bool columns_window_s2_reason(const Geometry& geo, const PlanInputs& inputs) {
+    if (inputs.host || inputs.is_matmul || inputs.out_dram || inputs.request == OutputRequest::Block) {
+        return true;
+    }
+    if (geo.kh != conv2d_columns::kWindow || geo.kw != conv2d_columns::kWindow || geo.sh != 2 || geo.sw != 2 ||
+        geo.dh != 1 || geo.dw != 1 || geo.pt != 1 || geo.pb != 1 || geo.pl != 1 || geo.pr != 1 || geo.h % 2 ||
+        geo.w % 2) {
+        return true;
+    }
+    // (a tiled tensor that keeps the image's [N, H, W, C] shape pads every image row to whole tiles, and its
+    // tile-rows are then not the call's sticks back to back, which the pass and the bands' runs take them for)
+    if (!geo.tiled || geo.source != Source::Shard || geo.c_in % kTile || geo.in_w_stride != geo.w) {
+        return true;
+    }
+    if (!geo.has_bias || geo.fp32_dest_acc_en || !inputs.weight_bf16 || geo.elem_bytes != 2 ||
+        geo.tile_bytes != kTile * kTile * geo.elem_bytes) {
+        return true;
+    }
+    if (inputs.grid_x != kColumnsGridX || inputs.grid_y != kColumnsGridY) {
+        return true;
+    }
+    // a column's channel tiles: a pair, one of each bank, for every sweep
+    if (geo.n_t() % (kLanes * kColumnsGridX) || geo.n_t() / (kLanes * kColumnsGridX) > kColumnsMostSweeps) {
+        return true;
+    }
+    if (!pass_units_are_whole(geo)) {
+        return true;
+    }
+    // the input's shards: whole tile-rows on the grid's first cores, row by row, every stick in one of them
+    const i64 holders = static_cast<i64>(geo.in_shard_cores.size());
+    if (geo.in_shard_rows % kTile || geo.in_shard_rows < kTile || holders < 1 ||
+        holders > kColumnsGridX * kColumnsGridY || holders * geo.in_shard_rows < geo.n * geo.h * geo.w) {
+        return true;
+    }
+    for (i64 m = 0; m < holders; ++m) {
+        if (geo.in_shard_cores[m] != std::pair<i64, i64>{m % kColumnsGridX, m / kColumnsGridX}) {
+            return true;
+        }
+    }
+    // the output's shards: the native op's, a tile-row each on the input's cores
+    if (inputs.native_out_rows != 1 || inputs.native_out_cores != geo.in_shard_cores || geo.m_t() != holders) {
+        return true;
+    }
+    // a part's padded tile-rows: one pass of every NEO
+    const i64 part_rows = ceil_div(static_cast<i64>(columns_grid(geo).tile_rows()), kColumnsGridY);
+    if (ceil_div(part_rows, kCompute) > kLanesMostRows) {
+        return true;
+    }
+    return !columns_rows_come_home(geo);
+}
+
+std::optional<Plan> columns_window_s2_choice(const Geometry& geo, const PlanInputs& inputs) {
+    if (columns_window_s2_reason(geo, inputs)) {
+        return std::nullopt;
+    }
+    Plan plan;
+    plan.kind = PlanKind::Columns;
+    plan.columns_strided = true;
+    // A core's bands are every stick of its part's images: they come down a chain, and the engines take them band
+    // by band as they come.
+    plan.columns_chain = true;
+    plan.geo = geo;
+    plan.g_m = kColumnsGridY;  // the parts: a column's clusters
+    plan.g_n = kColumnsGridX;  // the columns
+    plan.rounds_per_group = plan.columns_part_rows();
+    plan.m_b = 1;
+    plan.weight_mcast = true;
+    plan.grid_x = inputs.grid_x;
+    // The stream's delivery: a core's bands are more than its column's stream, and a relayed packet would enter a
+    // core through the inlet that takes them (as columns_s2_choice weighs it).
+    plan.columns_delivery = ColumnsDelivery::Multicast;
+    plan.lanes_read_window = kColumnsReadWindow;
+    plan.lanes_send_window =
+        plan.columns_delivery == ColumnsDelivery::Multicast ? kColumnsSendWindow : kColumnsUnicastSendWindow;
+    // a slot's index in a byte of its mark (conv2d_lanes.hpp)
+    if (plan.columns_slots() >= 0xFF) {
+        return std::nullopt;
+    }
+    // The plan's tensors in a cluster's L1, the input's shard, the output's and the store, fit an L1 that holds
+    // nothing else. What L1 holds beside them at the call is the call's to check (the route's run).
+    if (plan.footprint_bytes() > inputs.l1_budget) {
+        return std::nullopt;
+    }
+    return plan;
 }
 
 // --- SPANS in place ---
@@ -3870,6 +4179,40 @@ std::optional<Plan> lanes_local_choice(const Geometry& geo, const PlanInputs& in
 
 }  // namespace
 
+// A ColumnsPlan's padded tile-rows, those of its largest part, and its band's tiles of the store: the largest part's
+// sticks (conv2d_columns_grid.hpp), a tile-row of the input a stick wide.
+// (With the 1x1 window at stride 2 the tile-rows are the output's own, a band is a stick a position of the largest
+// part, and a twin has a stick for every even stick of a shard of the input, in whole tile-rows. With the 3x3
+// window at stride 2 the tile-rows are the padded output grid's, a twin has both parities of a shard's sticks, and
+// the band region is four bands, a parity class of the input each: the largest part's sticks and a halo ahead of
+// them, each band from a chain block's first stick on: device/kernels_codegen/conv2d_columns.hpp.)
+i64 Plan::columns_tile_rows() const {
+    return columns_strided && geo.kh == 1 ? geo.m_t() : static_cast<i64>(columns_grid(geo).tile_rows());
+}
+
+i64 Plan::columns_part_rows() const { return ceil_div(columns_tile_rows(), g_m); }
+
+i64 Plan::columns_twin_tiles() const {
+    if (!columns_strided) {
+        return geo.c_in_t();
+    }
+    return (geo.kh == 1 ? 1 : 2) * ceil_div(geo.in_shard_rows / kTile, 2) * geo.c_in_t();
+}
+
+i64 Plan::columns_band_tiles() const {
+    if (columns_strided && geo.kh == 1) {
+        return columns_part_rows() * geo.c_in_t();
+    }
+    const conv2d_columns::Grid grid = columns_grid(geo);
+    i64 sticks = static_cast<i64>(grid.band_sticks(static_cast<std::uint32_t>(columns_part_rows())));
+    if (columns_strided) {
+        const i64 band = columns_part_rows() * kTile + static_cast<i64>(grid.halo());
+        const i64 pitch = ceil_div(band, columns_chain_block_sticks()) * columns_chain_block_sticks();
+        sticks = (kColumnsStridedBands - 1) * pitch + band;
+    }
+    return ceil_div(sticks * geo.stick_bytes(), geo.tile_bytes);
+}
+
 // The store of a LanesPlan's core, in tiles: a signal page, then each stream's slots, a slot being a tile of room for
 // its mark and a part's tiles (conv2d_lanes.hpp).
 i64 Plan::lanes_stream_store_tiles() const { return 1 + lanes_streams() * lanes_slots() * (lanes_part_tiles() + 1); }
@@ -4070,6 +4413,16 @@ PlanChoice plan_of(const PlanInputs& inputs) {
         if (auto lanes = lanes_s2_choice(geos.front(), inputs)) {
             return {lanes, ""};
         }
+    }
+    // The forms the ColumnsPlan takes: a 3x3 window at stride 1, and at stride 2 a 1x1 and a 3x3 window.
+    if (auto columns = columns_choice(geos.front(), inputs)) {
+        return {columns, ""};
+    }
+    if (auto columns = columns_s2_choice(geos.front(), inputs)) {
+        return {columns, ""};
+    }
+    if (auto columns = columns_window_s2_choice(geos.front(), inputs)) {
+        return {columns, ""};
     }
     auto plan_for = [&](const Geometry& geo) -> BaseResult {
         return choose_plan(geo, num_clusters, budget_of(geo), inputs.out_dram, true, inputs.grid_x, taps, spans);

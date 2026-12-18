@@ -387,6 +387,7 @@ _DESIGNS = {
     "PadPlan": "Pad",
     "LanesPlan": "Lanes",
     "SpansPlan": "Spans",
+    "ColumnsPlan": "Columns",
     None: "Native",  # a call in the route's scope that no design has a plan for
 }
 # Why the route leaves a call to the native op whose plan would pack the output into other shards than the native op
@@ -647,12 +648,13 @@ CASES = {
         ),
         "Lanes",
     ),
-    # The model's other calls on the forms its forward gives them. Its first 1x1 takes the pool's output, row-major over
-    # every cluster, which the block keeps as its residual; the first module's downsample takes the same tensor and
-    # gives it up. A strided 3x3 takes the output of its layer's first 1x1; the native op returns a strided call's
-    # output on its input's cores, so layer 2's 392 tile-rows come on 32 cores in shards of 13, the last shard without
-    # rows, and the widening 1x1 after it takes them so. Layer 3's strided 3x3 has the one Conv2dConfig of these that
-    # reshards. A LanesPlan takes the strided 3x3 calls at stride 2, as it takes the downsamples below.
+    # The model's other calls on the forms its forward gives them. Its first 1x1 takes the pool's output, row-major
+    # over every cluster, which the block keeps as its residual; the first module's downsample takes the same tensor
+    # and gives it up. A strided 3x3 takes the output of its layer's first 1x1; the native op returns a strided
+    # call's output on its input's cores, so layer 2's 392 tile-rows come on 32 cores in shards of 13, the last shard
+    # without rows, and the widening 1x1 after it takes them so. Layer 3's strided 3x3 has the one Conv2dConfig of
+    # these that reshards. A LanesPlan takes the strided 3x3 calls at stride 2, as it takes the downsamples below.
+    # Layer 4's 3x3 takes 25 shards of one tile-row.
     "resnet50_layer1_m1_conv1_b16_model": (
         _resnet(56, 56, 64, 64, (1, 1), reshard_if_not_optimal=False, act_block_h_override=0, **KEPT_RESIDUAL),
         "Lanes",
@@ -672,6 +674,10 @@ CASES = {
     "resnet50_layer3_m1_conv2_b16_model": (
         _resnet(28, 28, 256, 256, (3, 3), (2, 2), (1, 1), **{**_model_input(416), "reshard_if_not_optimal": True}),
         "Lanes",
+    ),
+    "resnet50_layer4_conv2_b16_model": (
+        _resnet(7, 7, 512, 512, (3, 3), (1, 1), (1, 1), **_model_input(32)),
+        "Columns",
     ),
     # The 1x1 at stride 2 beside the first block of layers 2 and 3 (the downsample) as the model's graph makes it: on
     # the block's residual in tile layout, in the shards the layer before leaves it in (layer 1's 32 shards of 49
@@ -694,6 +700,47 @@ CASES = {
             **{**_model_input(416), "reshard_if_not_optimal": True},
         ),
         "Lanes",
+    ),
+    # Layer 4's, where the weights are more than a core's L1 (the native op cannot make the call at all): the
+    # ColumnsPlan at stride 2, the output's channel tiles dealt to the grid's columns in four sweeps a NEO.
+    "resnet50_layer4_m1_downsample_b16_model": (
+        _resnet(
+            14, 14, 1024, 2048, (1, 1), (2, 2), activation=None, **{**_model_input(128), "reshard_if_not_optimal": True}
+        ),
+        "Columns",
+    ),
+    # The same convolution at batch 4: seven shards of the input, two tile-rows of the output a part, so a core's band
+    # is less than a group of its column's stream and the plan relays the stream down its columns.
+    "columns_s2_relay_1x1_1024_2048_14_b4": (
+        _resnet(
+            14,
+            14,
+            1024,
+            2048,
+            (1, 1),
+            (2, 2),
+            activation=None,
+            n=4,
+            **{**_model_input(128), "reshard_if_not_optimal": True},
+        ),
+        "Columns",
+    ),
+    # Layer 4's 3x3 at stride 2 as the model's graph makes it: on the block's first 1x1's output in tile layout, in
+    # layer 3's shards of four tile-rows, which the call frees, with the resharding its Conv2dConfig asks for. Its
+    # weights are more than a core's L1 as well: the ColumnsPlan with its 3x3 window at stride 2, four parity bands
+    # of the input on the padded output grid that come down a chain along each grid row.
+    "resnet50_layer4_m1_conv2_b16_model": (
+        _resnet(
+            14,
+            14,
+            512,
+            512,
+            (3, 3),
+            (2, 2),
+            (1, 1),
+            **{**_model_input(128, act_block_h_override=0), "reshard_if_not_optimal": True},
+        ),
+        "Columns",
     ),
     "yolov8l_3x3_256_256_80": (_yolo(80, 256, 256, 3), "Planes"),
     "yolov8l_3x3_256_64_80": (_yolo(80, 256, 64, 3), "Planes"),
@@ -999,16 +1046,35 @@ SHAPE_CASES = {
         _resnet(16, 16, 512, 256, (3, 3), (2, 2), (1, 1), n=4, **{**_model_input(32), "reshard_if_not_optimal": True}),
         "Base",
     ),
+    # and on one shard of four tile-rows, with 16 channel tiles of output, that plan would have more slots than a
+    # mark counts: the ColumnsPlan's, with its 3x3 window at stride 2.
+    "columns_s2_3x3_256_512_8_b2": (
+        _resnet(8, 8, 256, 512, (3, 3), (2, 2), (1, 1), n=2, **_model_input(128)),
+        "Columns",
+    ),
+    # A 3x3 window at stride 2 whose base plan of one N group would take, with the call's own shards, more of a
+    # core's L1 than the allocator hands out: the rule takes two N groups, whose rings are smaller, and the call runs
+    # that plan,
+    "base_3x3s2_512_64_28_b1_4x7": (
+        _resnet(28, 28, 512, 64, (3, 3), (2, 2), (1, 1), n=1, **_model_input(224, cores=4)),
+        "Base",
+    ),
     # and where no plan fits beside the input's shards of 16 tile-rows the route leaves the call to the native op.
     "native_3x3s2_512_64_32_b1_2x16": (
         _resnet(32, 32, 512, 64, (3, 3), (2, 2), (1, 1), n=1, **_model_input(512, cores=2)),
         "Native",
     ),
+    # COLUMNS with two pairs of channel tiles a column: every NEO sums them in two sweeps along K, each following its
+    # own group of the column's stream.
+    "columns_two_sweeps_3x3_128_1024_7_b16": (
+        _resnet(7, 7, 128, 1024, (3, 3), (1, 1), (1, 1), **_model_input(32)),
+        "Columns",
+    ),
 }
 ALL_CASES = {**CASES, **GRID_CASES, **SHAPE_CASES}
 
 # The designs the route takes to the codegen path; a call of any other design stays on the native op.
-ROUTED = {"Base", "Pad", "Planes", "NeoChannels", "Ksplit", "Lanes", "Spans"}
+ROUTED = {"Base", "Pad", "Planes", "NeoChannels", "Ksplit", "Lanes", "Spans", "Columns"}
 
 BASE_CASES = [name for name, (_, design) in CASES.items() if design == "Base"]
 # The calls the route takes, on the full device and on the merge gate's device.
@@ -1319,6 +1385,11 @@ CACHE_CASES = [
     # LANES at stride 2: the second call's sources and holders take their own nonce in their READY and PROGRESS words
     "resnet50_layer3_m1_downsample_b16_model",
     "resnet50_layer3_m1_conv2_b16_model",  # and with a 3x3 window, where the input lies: its bands and home rows
+    "resnet50_layer4_conv2_b16_model",  # COLUMNS: a store at another place, its twins, bands and marks again
+    "columns_two_sweeps_3x3_128_1024_7_b16",  # and with two sweeps a NEO
+    "resnet50_layer4_m1_downsample_b16_model",  # COLUMNS at stride 2: the twins of four tile-rows, four sweeps
+    "columns_s2_relay_1x1_1024_2048_14_b4",  # and on the relayed streams: the relay's nonce too
+    "resnet50_layer4_m1_conv2_b16_model",  # and with the 3x3 window: both exports of the twins, four bands, a chain
 ]
 
 
@@ -1407,6 +1478,14 @@ REPEATED_CASES = [
     # SPANS in place: the store of the call before lies where this call's does, with its weights and its words
     "spans_in_place_4x4_16_64_19x51_b16",
     "spans_staged_4x4_16_64_19x51_b16",  # and with the call before's input rows
+    # COLUMNS: the store of the call before lies where this call's does, with its marks, its ready words, its bands
+    # and its staged output
+    "resnet50_layer4_conv2_b16_model",
+    "columns_two_sweeps_3x3_128_1024_7_b16",  # two sweeps: the second sweep's slots and staged tiles too
+    "resnet50_layer4_m1_downsample_b16_model",  # COLUMNS at stride 2: the twins' and the sweeps' words too
+    "columns_s2_relay_1x1_1024_2048_14_b4",  # and the relayed slots' marks
+    # and with the 3x3 window: the counts of a chain's blocks, own and told, which a tap's tiles wait for
+    "resnet50_layer4_m1_conv2_b16_model",
 ]
 
 
@@ -1498,7 +1577,10 @@ def test_output_memory_follows_the_native_op(device, shape, shard_layout):
 # The routed call whose input the native op cannot read (shards of another height than it computes from the rows and
 # the shard count), so that the native op's output shards are stated here: the input's cores, the even height.
 NATIVE_CANNOT_READ = ("row_pass_3x3_64_64_56_b16_31x52",)
-NATIVE_CANNOT_RUN = ()
+# The model call that the native op cannot make at all (it holds the call's weights as one ring, more than a core's
+# L1): its output shards are stated the same way, a tile-row a shard on the input's cores, and are what the route
+# says the native op's would be.
+NATIVE_CANNOT_RUN = ("resnet50_layer4_m1_downsample_b16_model", "columns_s2_relay_1x1_1024_2048_14_b4")
 
 
 @quasar_only
@@ -1605,6 +1687,7 @@ THROUGH_WRITER_CASES = [
     "resnet50_layer3_conv2_full",  # several N groups: every cluster sends
     "resnet50_layer4_conv2_b16",
     "base_3x3s2_512_256_16_b4",  # a 3x3 window at stride 2 on a tiled input
+    "base_3x3s2_512_64_28_b1_4x7",  # and with rings that leave the call's shards their room in a core's L1
     "resnet50_layer3_downsample_lofi",  # (the merge gate's)
     "yolov8l_1x1_1280_512_20_height",
     "yolov8l_1x1_1280_512_40_height",
@@ -2323,6 +2406,9 @@ UNDER_L1_CASES = [
     ("spans_in_place_4x4_16_64_27x51_b3", False),
     ("spans_staged_4x4_16_64_19x51_b16", False),
     ("spans_staged_4x4_16_64_27x51_b3", False),
+    ("resnet50_layer4_conv2_b16_model", False),  # COLUMNS has no program below the tensors either
+    ("resnet50_layer4_m1_downsample_b16_model", False),  # nor at stride 2
+    ("resnet50_layer4_m1_conv2_b16_model", False),  # with either window
 ]
 
 
@@ -2572,6 +2658,14 @@ def test_call_with_a_kept_weight_under_a_tensor_in_l1(device, expect_error, name
 # design one case at least in each of the forms its plan tells apart (EXPECTED_PLANS), the smaller calls of a form
 # where it has several.
 EXACT_CASES = LANES_CASES + [
+    # COLUMNS: the 3x3 at stride 1 on relayed streams, one sweep a NEO and two; the 1x1 at stride 2 with 64 channel
+    # tiles, on multicast streams and on relayed ones, its band down a chain; the 3x3 at stride 2: four parity bands
+    # of the input down a chain, the taps in the order of their bands.
+    "resnet50_layer4_conv2_b16_model",
+    "columns_two_sweeps_3x3_128_1024_7_b16",
+    "resnet50_layer4_m1_downsample_b16_model",
+    "columns_s2_relay_1x1_1024_2048_14_b4",
+    "resnet50_layer4_m1_conv2_b16_model",
     # PADGRID with the row pass (a tiled input): one pass a NEO (STAIR), and in blocks two, two on a grid whose last
     # core is empty, and four; on the merge gate's device.
     "resnet50_layer3_conv2_b16_model",
@@ -2844,10 +2938,312 @@ def test_routed_call_gives_the_inputs_its_weight_selects(device, name):
     )
 
 
+# What L1 has free under its lowest tensor at the two calls of ResNet-50 at batch 16 that take the ColumnsPlan
+# (layer4_module2.conv2 and layer4_module3.conv2, once the plan's output is placed): the block's residual lies above.
+COLUMNS_MODEL_FREE_L1 = (3179968, 3409344)
+
+
+@quasar_only
+@pytest.mark.parametrize("free", COLUMNS_MODEL_FREE_L1)
+def test_columns_call_under_the_models_residual(device, free):
+    """A ColumnsPlan's program has nothing in L1 but its store, a tensor that the call allocates on every core. With
+    a tensor where the model's residual ends, as much of L1 free under it as at the model's call, the store lies
+    under that tensor and the call runs the plan: no new program, the plan's own shards, the same output bit for
+    bit."""
+    name = "resnet50_layer4_conv2_b16_model"
+    skip_unless_device_of(name)
+
+    def call():
+        arguments, x, weight, bias = build(name, device)
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        expected = expected_of(arguments, x, weight, bias)
+        got = ttnn.to_torch(output)
+        assert_convolution(name, got.double().reshape(expected.shape), expected)
+        free_input(arguments)
+        for t in (output, *prepared):
+            ttnn.deallocate(t)
+        return got
+
+    arguments, *_ = build(name, device)
+    route = codegen_route(**query_arguments(arguments))
+    free_input(arguments)
+    assert route["design"] == "ColumnsPlan" and route["static_l1_bytes"] == 0, route
+    store = route["store_tiles"] * TILE * TILE * 2
+    alone = call()
+    entries = device.num_program_cache_entries()
+    base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+    bank = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+    assert bank - free - L1_PAGE_BYTES < store <= free, "the store has room under the tensor only"
+    parked = park_in_l1(device, base + free)
+    try:
+        got = call()
+        assert device.num_program_cache_entries() == entries, "another program than the ColumnsPlan's ran"
+        assert torch.equal(got, alone)
+    finally:
+        ttnn.deallocate(parked)
+
+
+# What L1 holds when ResNet-50 at batch 16 calls layer4_module1.downsample: the block's residual, which is the call's
+# input (its lowest tensor), and above it the output of the block's first 1x1, which the model has just made and its
+# 3x3 takes next: so many bytes a bank at the top of L1.
+COLUMNS_S2_MODEL_L1_ABOVE_THE_INPUT = 131072
+
+
+@quasar_only
+def test_columns_stride_2_call_as_the_model_makes_it(device):
+    """The one call of ResNet-50 that the native op cannot make (layer4_module1.downsample: its weights as one ring are
+    more than a core's L1) runs its ColumnsPlan as the model makes it: L1 holding the first 1x1's output at the top and
+    the call's input under it, the plan's output and store allocated below, and the weight and bias float32 on the
+    host. The route gives the plan, no other program runs, and the output equals the call's in an empty L1 bit for bit;
+    with the model's float32 weights it equals the output for the same tensors converted on the host first."""
+    name = "resnet50_layer4_m1_downsample_b16_model"
+    skip_unless_device_of(name)
+
+    def call(float32=None):
+        arguments, x, weight, bias = build(name, device)
+        if float32 is not None:
+            float32_weights(arguments, weight, bias, converted=float32 == "converted")
+        route = codegen_route(**query_arguments(arguments))
+        assert route["routes"] and route["design"] == "ColumnsPlan" and route["strided"], route
+        assert route["static_l1_bytes"] == 0, route
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        got = ttnn.to_torch(output)
+        if float32 is None:
+            expected = expected_of(arguments, x, weight, bias)
+            assert_convolution(name, got.double().reshape(expected.shape), expected)
+        free_input(arguments)
+        for t in (output, *prepared):
+            ttnn.deallocate(t)
+        return got
+
+    alone = call()
+    entries = device.num_program_cache_entries()
+    # The first 1x1's output first: it takes the top of every bank, and the call's input comes under it.
+    above = l1_pages(device, COLUMNS_S2_MODEL_L1_ABOVE_THE_INPUT)
+    try:
+        base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+        bank = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+        assert device.lowest_occupied_compute_l1_address() == base + bank - COLUMNS_S2_MODEL_L1_ABOVE_THE_INPUT
+        got = call()
+        assert device.num_program_cache_entries() == entries, "another program than the ColumnsPlan's ran"
+        assert torch.equal(got, alone)
+        model = call(float32="model")
+        converted = call(float32="converted")
+        assert device.num_program_cache_entries() == entries, "the model's weights ran another program"
+        assert torch.equal(model, converted), "the output is not the converted tensors'"
+    finally:
+        ttnn.deallocate(above)
+
+
+# What ResNet-50's L1 holds beside layer4_module1.conv2's input when the model makes that call at batch 16: the
+# downsample's output, which the model has moved under the input (the first 1x1's output, at the top of every bank).
+COLUMNS_WINDOW_S2_MODEL_L1_UNDER_THE_INPUT = 131072
+
+
+@quasar_only
+def test_columns_window_stride_2_call_as_the_model_makes_it(device):
+    """ResNet-50's 3x3 at stride 2 of layer 4 runs its ColumnsPlan as the model makes the call: L1 holding the call's
+    input at the top of every bank and the downsample's output under it, the plan's output and its store allocated
+    below, and the weight and bias float32 on the host. The route gives the plan, no other program runs, and the
+    output equals the call's in an empty L1 bit for bit; with the model's float32 weights it equals the output for
+    the same tensors converted on the host first."""
+    name = "resnet50_layer4_m1_conv2_b16_model"
+    skip_unless_device_of(name)
+
+    def call(float32=None, under=0):
+        arguments, x, weight, bias = build(name, device)
+        parked = l1_pages(device, under) if under else None
+        try:
+            if under:
+                base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+                bank = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+                shard = arguments["input_tensor"].memory_config().shard_spec.shape
+                held = shard[0] * shard[1] * 2 + under
+                assert device.lowest_occupied_compute_l1_address() == base + bank - held
+            if float32 is not None:
+                float32_weights(arguments, weight, bias, converted=float32 == "converted")
+            route = codegen_route(**query_arguments(arguments))
+            assert route["routes"] and route["design"] == "ColumnsPlan" and route["strided"], route
+            assert route["chain"] and route["static_l1_bytes"] == 0, route
+            output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+            got = ttnn.to_torch(output)
+            if float32 is None:
+                expected = expected_of(arguments, x, weight, bias)
+                assert_convolution(name, got.double().reshape(expected.shape), expected)
+            for t in (output, *prepared):
+                ttnn.deallocate(t)
+        finally:
+            free_input(arguments)
+            if parked is not None:
+                ttnn.deallocate(parked)
+        return got
+
+    device.clear_program_cache()
+    alone = call()
+    entries = device.num_program_cache_entries()
+    got = call(under=COLUMNS_WINDOW_S2_MODEL_L1_UNDER_THE_INPUT)
+    assert device.num_program_cache_entries() == entries, "another program than the ColumnsPlan's ran"
+    assert torch.equal(got, alone)
+    model = call(float32="model", under=COLUMNS_WINDOW_S2_MODEL_L1_UNDER_THE_INPUT)
+    converted = call(float32="converted", under=COLUMNS_WINDOW_S2_MODEL_L1_UNDER_THE_INPUT)
+    assert device.num_program_cache_entries() == entries, "the model's weights ran another program"
+    assert torch.equal(model, converted), "the output is not the converted tensors'"
+
+
+@quasar_only
+def test_columns_call_without_room_for_its_store(device, expect_error):
+    """Where L1 has no free block of the size of a ColumnsPlan's store, the plan does not run and leaves nothing in
+    L1: the call is the native op's. For this call the native op's own program needs more of L1 under the tensors
+    than the store's size, so it refuses the call there as it does when it is asked directly: no L1 in which the
+    native op runs this call lacks the room for the store. The route's answer does not depend on what L1 holds, and
+    with the room back the call runs the ColumnsPlan again, from the cache."""
+    name = "resnet50_layer4_conv2_b16_model"
+    skip_unless_device_of(name)
+
+    def route():
+        arguments, *_ = build(name, device)
+        answer = dict(codegen_route(**query_arguments(arguments)))
+        free_input(arguments)
+        return answer
+
+    def call():
+        arguments, x, weight, bias = build(name, device)
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        expected = expected_of(arguments, x, weight, bias)
+        got = ttnn.to_torch(output)
+        assert_convolution(name, got.double().reshape(expected.shape), expected)
+        free_input(arguments)
+        for t in (output, *prepared):
+            ttnn.deallocate(t)
+        return got
+
+    def allocated():
+        return ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+
+    roomy = route()
+    assert roomy["design"] == "ColumnsPlan" and roomy["static_l1_bytes"] == 0, roomy
+    store = roomy["store_tiles"] * TILE * TILE * 2
+    # (the programs counted are this test's: an earlier test of the session may have cached the native op's)
+    device.clear_program_cache()
+    alone = call()
+    entries = device.num_program_cache_entries()
+    # Pages a store's size apart from the allocator's base up: less than the store free under, between and above them.
+    base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+    bank = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+    parked = [park_in_l1(device, base + store - L1_PAGE_BYTES)]
+    try:
+        for address in range(base + 2 * store - L1_PAGE_BYTES, base + bank - L1_PAGE_BYTES, store):
+            filler = l1_pages(device, base + bank - address - L1_PAGE_BYTES)
+            parked.append(l1_pages(device, L1_PAGE_BYTES))
+            ttnn.deallocate(filler)
+            assert parked[-1].buffer_address() == address
+        assert ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank < store
+        assert route() == roomy
+        crowded = allocated()
+        for conv in (force_native, ttnn.experimental.quasar.conv2d):
+            arguments, *_ = build(name, device)
+            try:
+                with expect_error(RuntimeError, "clash with L1 buffers"):
+                    conv(**arguments)
+            finally:
+                free_input(arguments)
+        # (the native op's program is cached before L1 is checked for it)
+        crowded_entries = device.num_program_cache_entries()
+        assert (
+            crowded_entries == entries + 1
+        ), "more than the native op's program: one of the route's, without its store?"
+        assert allocated() == crowded, "the call left something in L1"
+    finally:
+        for t in parked:
+            ttnn.deallocate(t)
+    again = call()
+    assert device.num_program_cache_entries() == crowded_entries, "another program than the ColumnsPlan's ran"
+    assert torch.equal(again, alone)
+
+
+@quasar_only
+def test_columns_stride_2_call_without_room_for_its_store(device, expect_error):
+    """Where L1 has no free block of the size of its store, the ColumnsPlan at stride 2 does not run and leaves
+    nothing in L1: the call is the native op's. This call the native op cannot make in any L1 (it holds the weights as
+    one ring, more than a core's L1), so there the caller gets the native op's own refusal, the one that
+    `conv2d_force_native` gives. The route's answer does not depend on what L1 holds, and with the room back the call
+    runs the plan again, from the cache."""
+    name = "resnet50_layer4_m1_downsample_b16_model"
+    skip_unless_device_of(name)
+
+    def route():
+        arguments, *_ = build(name, device)
+        answer = dict(codegen_route(**query_arguments(arguments)))
+        free_input(arguments)
+        return answer
+
+    def call():
+        arguments, x, weight, bias = build(name, device)
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        expected = expected_of(arguments, x, weight, bias)
+        got = ttnn.to_torch(output)
+        assert_convolution(name, got.double().reshape(expected.shape), expected)
+        free_input(arguments)
+        for t in (output, *prepared):
+            ttnn.deallocate(t)
+        return got
+
+    def allocated():
+        return ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_allocated_per_bank
+
+    roomy = route()
+    assert roomy["design"] == "ColumnsPlan" and roomy["strided"] and roomy["static_l1_bytes"] == 0, roomy
+    store = roomy["store_tiles"] * TILE * TILE * 2
+    alone = call()
+    # Pages a store's size apart from the allocator's base up: less than the store free under, between and above them.
+    base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+    bank = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+    parked = [park_in_l1(device, base + store - L1_PAGE_BYTES)]
+    try:
+        for address in range(base + 2 * store - L1_PAGE_BYTES, base + bank - L1_PAGE_BYTES, store):
+            filler = l1_pages(device, base + bank - address - L1_PAGE_BYTES)
+            parked.append(l1_pages(device, L1_PAGE_BYTES))
+            ttnn.deallocate(filler)
+            assert parked[-1].buffer_address() == address
+        assert ttnn.get_memory_view(device, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank < store
+        assert route() == roomy
+        crowded = allocated()
+        for conv in (force_native, ttnn.experimental.quasar.conv2d):
+            arguments, *_ = build(name, device)
+            with expect_error(RuntimeError, "ring size"):
+                conv(**arguments)
+            free_input(arguments)
+            assert allocated() == crowded, "the call left something in L1"
+    finally:
+        for t in parked:
+            ttnn.deallocate(t)
+    entries = device.num_program_cache_entries()
+    again = call()
+    assert device.num_program_cache_entries() == entries, "another program than the ColumnsPlan's ran"
+    assert torch.equal(again, alone)
+
+
+@quasar_only
+def test_columns_stride_2_rule_refuses_a_tiled_image_with_padded_rows(device):
+    """The ColumnsPlan at stride 2 takes a tile-row for 32 sticks, as the LanesPlan at stride 2 does (IMAGE_ROWS_CASES
+    has that plan's two calls): layer4_module1.downsample's shapes on a tensor that keeps the image's shape (W = 14:
+    padded rows), in 25 shards whose output the native op would put a tile-row a shard on the same cores, are not its
+    call. Only the route is asked: nothing else makes this call (the native op holds its weights as one ring, more
+    than a core's L1)."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    x, weight, bias = random_values(16, 14, 14, 1024, 2048, (1, 1), nhwc=True)
+    arguments = _image_rows_arguments(device, x, weight, bias, 1, 2, 25, 288)
+    route = codegen_route(**query_arguments(arguments))
+    free_input(arguments)
+    assert route["design"] != "ColumnsPlan", route
+
+
 # A 1x1 window at stride 2 whose input's channel tiles are no whole units of the pass that the plans at stride 2 start
 # with: the engines of a core that holds a shard copy them in units of eight (half of DEST), and ten or twelve channel
 # tiles are neither one unit nor whole units. The calls are layer 4's downsample with such an input: asked for height
-# shards the LanesPlan's rule at stride 2 meets them. (C_in, C_out, the call asks for height shards.)
+# shards the LanesPlan's rule at stride 2 meets them, asked for no shard layout the ColumnsPlan's does. (C_in, C_out,
+# the call asks for height shards.)
 PASS_UNIT_CASES = {
     "320_height": (320, 512, True),
     "384_height": (384, 512, True),
@@ -2871,6 +3267,48 @@ def test_stride_2_plans_leave_channel_tiles_that_are_no_whole_pass_units(device,
     arguments["compute_config"] = device_config(device, arguments["compute_config"])
     route = dict(codegen_route(**query_arguments(arguments)))
     assert route["design"] not in ("LanesPlan", "ColumnsPlan"), route
+    output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+    expected = expected_of(arguments, x, weight, bias)
+    got = ttnn.to_torch(output).double().reshape(expected.shape)
+    free_input(arguments)
+    for t in (output, *prepared):
+        ttnn.deallocate(t)
+    assert pcc(got, expected) >= MIN_PCC and relative_rms(got, expected) <= MAX_RELATIVE_RMS, route
+
+
+# The ColumnsPlan's 3x3 window: the core of a shard of the output reads its tile-row's real rows home from the cores of
+# the parts they lie in, and has room for two parts. A part is a share of the padded grid's tile-rows; on small images
+# at a small batch it is a tile-row or two, and the 32 positions of one tile-row of the output, with the grid's zero
+# columns and rows between them, then lie in three parts. (The window's stride, the image's side, the batch, the rows
+# of a shard of the input, and whether the call is the ColumnsPlan's.)
+COLUMNS_HOME_PARTS_CASES = {
+    # the padded grid's 6 tile-rows are 2, 2, 1 and 1 a part: the fourth tile-row of the output lies in three
+    "3x3_7_b3": (1, 7, 3, 32, False),
+    # the same grid, as the output's of the window at stride 2
+    "3x3s2_14_b3": (2, 14, 3, 128, False),
+    # 8 tile-rows, 2 a part: every tile-row of the output lies in two parts at most
+    "3x3_7_b4": (1, 7, 4, 32, True),
+}
+
+
+@quasar_only
+@pytest.mark.parametrize("name", list(COLUMNS_HOME_PARTS_CASES))
+def test_columns_plan_takes_a_call_whose_rows_come_home_from_two_parts(device, name):
+    """The ColumnsPlan takes a 3x3 call only where the real rows of every tile-row of the output lie in two parts at
+    most: the route gives a call where they lie in three to another design or to the native op, the call next to it
+    in size stays the plan's, and each gives the convolution."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    stride, side, n, shard_rows, columns = COLUMNS_HOME_PARTS_CASES[name]
+    if stride == 1:
+        where = _model_input(shard_rows)
+    else:
+        where = {**_model_input(shard_rows, act_block_h_override=0), "reshard_if_not_optimal": True}
+    builder = _resnet(side, side, 512, 512, (3, 3), (stride, stride), (1, 1), n=n, **where)
+    arguments, x, weight, bias = builder(device)
+    arguments["compute_config"] = device_config(device, arguments["compute_config"])
+    route = dict(codegen_route(**query_arguments(arguments)))
+    assert (route["design"] == "ColumnsPlan") == columns, route
     output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
     expected = expected_of(arguments, x, weight, bias)
     got = ttnn.to_torch(output).double().reshape(expected.shape)
@@ -3006,6 +3444,19 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 32,
+        "window_in_place": False,
+    },
+    "base_3x3s2_512_64_28_b1_4x7": {
+        "design": "Plan",
+        "g_m": 2,
+        "g_n": 2,
+        "rounds_per_group": 1,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 224,
         "window_in_place": False,
     },
     "native_3x3s2_512_64_32_b1_2x16": {
@@ -3761,6 +4212,170 @@ EXPECTED_PLANS = {
         "store_tiles": 1086,
         "read_window": 6,
         "send_window": 4,
+    },
+    "resnet50_layer4_conv2_b16_model": {
+        "design": "ColumnsPlan",
+        "chain": False,
+        "chain_block_sticks": 0,
+        "g_m": 4,
+        "g_n": 8,
+        "rounds_per_group": 8,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 32,
+        "delivery": "relay",
+        "sweeps": 1,
+        "column_tiles": 2,
+        "padded_tile_rows": 32,
+        "part_rows": 8,
+        "slots": 146,
+        "stream_tiles": 439,
+        "band_tiles": 137,
+        "store_tiles": 608,
+        "read_window": 5,
+        "send_window": 2,
+        "static_l1_bytes": 0,
+    },
+    "columns_s2_relay_1x1_1024_2048_14_b4": {
+        "design": "ColumnsPlan",
+        "chain": True,
+        "chain_block_sticks": 8,
+        "g_m": 4,
+        "g_n": 8,
+        "rounds_per_group": 2,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 128,
+        "delivery": "relay",
+        "strided": True,
+        "sweeps": 4,
+        "column_tiles": 8,
+        "padded_tile_rows": 7,
+        "part_rows": 2,
+        "slots": 133,
+        "stream_tiles": 400,
+        "band_tiles": 64,
+        "twin_tiles": 64,
+        "store_tiles": 544,
+        "read_window": 5,
+        "send_window": 2,
+        "static_l1_bytes": 0,
+    },
+    "resnet50_layer4_m1_downsample_b16_model": {
+        "design": "ColumnsPlan",
+        "chain": True,
+        "chain_block_sticks": 8,
+        "g_m": 4,
+        "g_n": 8,
+        "rounds_per_group": 7,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 128,
+        "delivery": "multicast",
+        "strided": True,
+        "sweeps": 4,
+        "column_tiles": 8,
+        "padded_tile_rows": 25,
+        "part_rows": 7,
+        "slots": 133,
+        "stream_tiles": 400,
+        "band_tiles": 224,
+        "twin_tiles": 64,
+        "store_tiles": 744,
+        "read_window": 5,
+        "send_window": 4,
+        "static_l1_bytes": 0,
+    },
+    "resnet50_layer4_m1_conv2_b16_model": {
+        "design": "ColumnsPlan",
+        "g_m": 4,
+        "g_n": 8,
+        "rounds_per_group": 8,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 128,
+        "delivery": "multicast",
+        "strided": True,
+        "chain": True,
+        "chain_block_sticks": 16,
+        "sweeps": 1,
+        "column_tiles": 2,
+        "padded_tile_rows": 32,
+        "part_rows": 8,
+        "slots": 146,
+        "stream_tiles": 439,
+        "band_tiles": 541,
+        "twin_tiles": 64,
+        "store_tiles": 1060,
+        "read_window": 5,
+        "send_window": 4,
+        "static_l1_bytes": 0,
+    },
+    "columns_s2_3x3_256_512_8_b2": {
+        "design": "ColumnsPlan",
+        "g_m": 4,
+        "g_n": 8,
+        "rounds_per_group": 1,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 128,
+        "delivery": "multicast",
+        "strided": True,
+        "chain": True,
+        "chain_block_sticks": 32,
+        "sweeps": 1,
+        "column_tiles": 2,
+        "padded_tile_rows": 2,
+        "part_rows": 1,
+        "slots": 74,
+        "stream_tiles": 223,
+        "band_tiles": 58,
+        "twin_tiles": 32,
+        "store_tiles": 315,
+        "read_window": 5,
+        "send_window": 4,
+        "static_l1_bytes": 0,
+    },
+    "columns_two_sweeps_3x3_128_1024_7_b16": {
+        "design": "ColumnsPlan",
+        "chain": False,
+        "chain_block_sticks": 0,
+        "g_m": 4,
+        "g_n": 8,
+        "rounds_per_group": 8,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 32,
+        "delivery": "relay",
+        "sweeps": 2,
+        "column_tiles": 4,
+        "padded_tile_rows": 32,
+        "part_rows": 8,
+        "slots": 75,
+        "stream_tiles": 226,
+        "band_tiles": 35,
+        "store_tiles": 297,
+        "read_window": 5,
+        "send_window": 2,
+        "static_l1_bytes": 0,
     },
     "yolov8l_3x3_256_256_80": {
         "design": "PlanesPlan",
