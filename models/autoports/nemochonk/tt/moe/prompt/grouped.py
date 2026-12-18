@@ -17,6 +17,7 @@ class Pipeline:
     pairs = 0
     balance = 0
     prompt_activation = False
+    assemble_up = False
     networks = 0
     block = 0
     stages = 0
@@ -88,6 +89,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_PACK_ROWS", str(int(Pipeline.packed(group_rows)))),
                 ("MOE_PAIRS", str(int(Pipeline.pairs))),
                 ("MOE_BALANCE", str(Pipeline.balance)),
+                ("MOE_ASSEMBLE_UP", str(int(Pipeline.assemble_up))),
                 ("MOE_BLOCK", str(Pipeline.block)),
                 ("MOE_STAGES", str(Pipeline.stages)),
                 ("MOE_MCAST", str(int(Pipeline.multicast))),

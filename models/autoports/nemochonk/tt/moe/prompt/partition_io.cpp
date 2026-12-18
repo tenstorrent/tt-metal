@@ -46,7 +46,7 @@ void kernel_main() {
     constexpr auto a = TensorAccessorArgs<5>();
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
-    for (uint32_t i = 0; i < 8; ++i) {
+    for (uint32_t i = 0; i < (MOE_ASSEMBLE_UP ? 16 : 8); ++i) {
         noc_semaphore_set(count(i), 0);
     }
 #ifdef NEMO_OVERLAP_SUM
@@ -103,16 +103,27 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
+    constexpr uint32_t producer = MOE_ASSEMBLE_UP ? 24 : 32;
+#if MOE_ASSEMBLE_UP
+    // After every peer has published group g each has consumed g-lead.
+    // A double-length ring permits the owner to assemble g+lead now.
+    constexpr uint32_t slots_x = 2 * lead;
+    const uint32_t x_base = k == 24 ? get_write_ptr(23) : 0;
+    const uint32_t column = x_base + slots_x * 3 * bytes;
+#else
+    constexpr uint32_t slots_x = latent_ring;
+    const uint32_t x_base = tiles;
 #ifdef MOE_PAYLOAD
     const uint32_t column = tiles + 65536;
 #else
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
 #endif
+#endif
     auto record = [&](uint32_t g) { return records + stride * (1 + assignment::index(stream, g)); };
 #if !MOE_PAIRS
-    auto publish = [&]() {
+    auto publish = [](uint32_t peers, uint32_t first, uint32_t id) {
         for (uint32_t c = 0; c < 8; ++c) {
-            noc_semaphore_inc(remote(get_arg_val<uint32_t>(4 + c), get_write_ptr(24) + 16 * bank), 1);
+            noc_semaphore_inc(remote(get_arg_val<uint32_t>(peers + c), get_write_ptr(24) + 16 * (first + id)), 1);
         }
         noc_async_atomic_barrier();
     };
@@ -121,7 +132,7 @@ void kernel_main() {
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t row = entry[2 + i] / 10;
-            const uint32_t dst = tiles + (g % latent_ring) * 3 * bytes + row_offset(i);
+            const uint32_t dst = x_base + (g % slots_x) * 3 * bytes + row_offset(i);
             for (uint32_t j = 0; j < 3; ++j) {
 #ifdef MOE_PAYLOAD
                 auto src = remote(get_arg_val<uint32_t>(12 + j), column + 64 * row);
@@ -133,9 +144,9 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        publish();
+        publish(MOE_ASSEMBLE_UP ? 17 : 4, 0, bank);
     };
-    if constexpr (k == 32) {
+    if constexpr (k == producer) {
         for (uint32_t r = 0; r < rows; ++r) {
 #ifdef MOE_PAYLOAD
             noc_async_read_one_packet(latent.get_noc_addr(r) + (3 * bank + lane) * 64, column + r * 64, 64);
@@ -296,19 +307,37 @@ void kernel_main() {
             stalls.charge(0);
             constexpr uint32_t cols = k / 8;
             uint32_t dst = get_write_ptr(0);
-            uint32_t base = tiles + (g % (k == 24 ? latent_ring : ring)) * cols * bytes;
+            uint32_t base = (k == 24 ? x_base : tiles) + (g % (k == 24 ? slots_x : ring)) * cols * bytes;
+            constexpr uint32_t peers = MOE_ASSEMBLE_UP && k == 24 ? 17 : 4;
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t c = (j + bank) % 8;
                 noc_semaphore_wait_min(count(c), g + 1);
                 if (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2) {
-                    noc_async_read(remote(get_arg_val<uint32_t>(4 + c), base), dst + c * cols * bytes, cols * bytes);
+                    noc_async_read(
+                        remote(get_arg_val<uint32_t>(peers + c), base), dst + c * cols * bytes, cols * bytes);
                 }
             }
             stalls.charge(1);
             noc_async_read_barrier();
+#if MOE_ASSEMBLE_UP
+            // Each gather frees one slot in the W1 output ring. Keep
+            // this channel separate from the W1-to-W1 row readiness.
+            if constexpr (k == 24) {
+                if (g >= ring) {
+                    for (uint32_t c = 0; c < 8; ++c) {
+                        noc_semaphore_wait_min(count(8 + c), g + 1 - ring);
+                    }
+                }
+            }
+#endif
             cb_push_back(0, k);
-            stalls.charge(2);
+#if MOE_ASSEMBLE_UP
             if constexpr (k == 32) {
+                publish(4, 8, bank);
+            }
+#endif
+            stalls.charge(2);
+            if constexpr (k == producer) {
                 if (g + lead < groups) {
                     reorder(g + lead);
                 }
@@ -321,7 +350,7 @@ void kernel_main() {
         if constexpr (k == 24) {
             cb_wait_front(16, 4);
             stalls.charge(4);
-            publish();
+            publish(4, 0, bank);
             cb_pop_front(16, 4);
         } else {
             const auto g = t - lag;

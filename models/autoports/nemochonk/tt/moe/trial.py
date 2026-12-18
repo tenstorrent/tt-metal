@@ -40,6 +40,7 @@ def main():
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
     p.add_argument("--stage-mix", type=int, choices=range(8), default=Prompt.stage_mix)
     p.add_argument("--prompt-activation", action=argparse.BooleanOptionalAction, default=Pipeline.prompt_activation)
+    p.add_argument("--assemble-up", action=argparse.BooleanOptionalAction, default=Pipeline.assemble_up)
     p.add_argument("--networks", type=int, choices=range(4), default=Pipeline.networks)
     p.add_argument("--block", type=int, choices=range(4), default=Pipeline.block)
     p.add_argument("--long-layout", action=argparse.BooleanOptionalAction, default=Prefill.long_layout)
@@ -100,6 +101,7 @@ def main():
     MoE.tail_tiles = a.tail_tiles
     MoE.correction = a.correction
     Pipeline.prompt_activation = a.prompt_activation
+    Pipeline.assemble_up = a.assemble_up
     Pipeline.networks = a.networks
     Pipeline.block = a.block
     Pipeline.pairs = a.pairs

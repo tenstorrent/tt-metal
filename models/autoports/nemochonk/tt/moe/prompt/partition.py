@@ -10,6 +10,8 @@ from .grouped import Pipeline, kernel, placement, raw
 
 def parts(layer, rows, ids, latent, out, m, full=None):
     assert m in (16, 32) and (not Pipeline.packed(m) or m == 32)
+    if Pipeline.assemble_up:
+        assert not Pipeline.pairs
     if Pipeline.pairs:
         assert m == 32 and Pipeline.packed(m) and Pipeline.stages == 0 and Pipeline.ahead == 8
     assert not Pipeline.multicast and not Pipeline.combined_writes
@@ -37,7 +39,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     cbs = [
         raw(grid, 20, size),
         raw(plan, 22, 128 * rows + 2048),
-        raw(workers, 24, 8 * 16),
+        raw(workers, 24, (16 if Pipeline.assemble_up else 8) * 16),
     ]
     if full:
         cbs.append(raw(workers, 22, 4224))
@@ -74,13 +76,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             cbs.extend(cb(i, BF16, page, k, tiny=True, rows=m) for i in (0, 17))
         else:
             cbs.append(cb(0, BF16, page, 2 * k, tiny=True, rows=m))
+        if k == 24 and Pipeline.assemble_up:
+            cbs.append(raw(active, 23, 2 * lead * 3 * page + rows * (64 if full else 192)))
         if k == 32:
-            if not full:
+            if not full and not Pipeline.assemble_up:
                 cbs.append(raw(active, 23, rows * 192))
             cbs.append(cb(17, BF16, page, 6, tiny=True, rows=m))
         rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         endpoints = coords(mesh, [c for i, c in enumerate(peers) if not full or k == 24 or i % 4 < 3])
-        sources = coords(mesh, down)
+        assembly = [c for i, c in enumerate(up) if not full or i % 4 < 3] if Pipeline.assemble_up else down
+        sources = coords(mesh, assembly)
         cm = ttnn.RuntimeArgs()
         for i, c in enumerate(cores):
             bank, lane = divmod(i, 96 // k if full else 3)
@@ -102,6 +107,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 ),
             ]
             dest = endpoints[lane::3] if lane < 3 else [0] * 8
+            own = sources[lane::3] if Pipeline.assemble_up and lane < 3 else []
             wr[c.x][c.y] = [
                 i,
                 address,
@@ -110,9 +116,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 *dest,
                 *sources[bank * 3 : bank * 3 + 3],
                 *(
-                    [ids.buffer_address(), full.mem["partial"].buffer_address()] + [0] * 19 + full.io_args(i, k)
+                    [ids.buffer_address(), full.mem["partial"].buffer_address()]
+                    + own
+                    + [0] * (19 - len(own))
+                    + full.io_args(i, k)
                     if full
-                    else []
+                    else ([0, 0] + own if own else [])
                 ),
             ]
             cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3), (rows + 7 - bank) // 8]
