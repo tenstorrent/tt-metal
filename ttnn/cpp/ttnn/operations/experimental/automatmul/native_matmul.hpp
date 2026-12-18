@@ -67,6 +67,17 @@ Tensor matmul(
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
 bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
+// GCL4: matmul() runs a bias its plan does not fuse (without it and without the activation that follows it) only
+// inside this scope, which a caller that adds both after the call opens (matmul_io, through last_bias_fused). Outside
+// it such a call is a TT_FATAL before anything runs, so a bias / activation is never dropped silently (the collectives'
+// split paths called matmul() directly and did: REL side finding 1). Every other caller goes through matmul_io.
+class BiasAfterScope {
+public:
+    BiasAfterScope();
+    ~BiasAfterScope();
+    BiasAfterScope(const BiasAfterScope&) = delete;
+    BiasAfterScope& operator=(const BiasAfterScope&) = delete;
+};
 // NAT-4: the last call recorded on a sub-device view, recorded on its weight too (last_info of the weight)
 void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
                 const ttnn::experimental::prim::automatmul::WeightLayout& to);

@@ -561,6 +561,11 @@ Tensor launch(
 
 }  // namespace
 
+// GCL4: open BiasAfterScopes on this thread (a named variable: the unity build's anonymous namespaces collide)
+static thread_local int amm_bias_after_depth = 0;
+BiasAfterScope::BiasAfterScope() { ++amm_bias_after_depth; }
+BiasAfterScope::~BiasAfterScope() { --amm_bias_after_depth; }
+
 Tensor matmul(
     const Tensor& a,
     const Tensor& w,
@@ -770,6 +775,12 @@ Tensor matmul(
     }
     // NAT: the call, and whether its bias was fused (recorded on the weight's last call for matmul_io)
     auto launch_rec = [&](const Entry& en) {
+        // GCL4: a bias the plan does not fuse is run without it and without the activation; only a caller that adds
+        // both after (matmul_io's BiasAfterScope) may get that (checked before anything runs)
+        TT_FATAL(!bias.has_value() || bias_fusable(en, activation) || amm_bias_after_depth > 0,
+                 "automatmul: internal: plan {} does not fuse the bias and the caller does not add it after (only "
+                 "matmul_io may pass matmul() a bias its plan cannot fuse; route the call through matmul_io)",
+                 en.l1s ? std::string("L1S") : en.call.plan.mode);
         Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
                           koff, ktf);
         if (bias.has_value()) {

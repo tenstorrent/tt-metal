@@ -12265,6 +12265,63 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   the L1S conversion route above M = 256 where no native 2D plan fits, and block-float outputs in 8x32 tiles.
   None of them has a call site in models/ (grep 2026-12-17).
 
+### 2.58 The collectives' split paths through matmul_io; matmul() never drops a bias (GCL4, 2026-12-18)
+
+(Number: the next free one at the time of writing; renumber at merge.)
+
+**The bug (REL side finding 1; confirmed offline here, the device evidence at the end of this section).** `all_gather_matmul`'s split path and
+`matmul_reduce_scatter`'s split path (every non-"plain" call: a bias, a ttnn weight read in place, a dtype or
+memory_config, a 2D fabric) called the native `matmul()` with the caller's bias and activation. `launch()` runs a plan
+that does not fuse a bias (ROWS before NAT5, the L1S conversion route, SwiGLU) without the bias and without the
+activation, and only `matmul_io` re-applied them (through `last_bias_fused`). So a split call whose matmul picked such
+a plan returned `x W` for `act(x W + b)`, with no error. Offline (pharn on the split matmul's own shape, bias on):
+every in-place bf8 weight with N' = 256 and K = 2048 at a gathered S of 4096 / 8192 prices to ROWS on QB2 and Galaxy,
+and prepared narrow weights (N' 32-256, K 1024-8192) at S >= 4096 do too (scratchpad gcl4/h/grid.txt: 22 of 96 QB2
+points, the same on Galaxy); every Qwen / Llama collective shape of the GCL benches prices to 2D / BANDS / 1D, so the
+benched shapes were not affected.
+
+**The fix.** The three split-path matmuls (AG split; RS split with options; RS "split" program) call `matmul_io`, the
+entry `amm.matmul` uses, with the call's dtype, memory_config, persistent output and bias. Every matmul-side route and
+fix therefore applies to them too: a bias the plan cannot fuse is added after with the activation (one ttnn.add, as
+`amm.matmul`; recorded in the weight's `last_info()["io"]`), and NAT5's ROWS bias fusion / NAT6's L1S bias fusion make
+it fused there as well when they land, with no change here. Side effects: the AG split path's DRAM-sharded
+memory_config, refused by `matmul()` before, is converted by matmul_io's R11a route (tt-metal refuses a DRAM-sharded
+matmul output: beyond tt; recorded in the collective weight's `last_info()["io"]`, the split matmul's io).
+
+**A persistent output with a bias stays in place.** Before GCL4 the split path wrote the caller's output in place when
+the plan fused the bias (and dropped the bias when it did not). matmul_io wrote an output_tensor in place only without
+a bias (R12a). It now writes it in place also with a bias it may fuse (`bias_try`); when the plan then fuses it, nothing
+else runs (no copy in io: the call is the one it was before); when it does not, the bias and the activation are added
+after (one ttnn.add into a temporary) and the sum copied in. The same holds for `amm.matmul` / `linear` with an
+output_tensor and a fusable bias (R12a's fused half; the unfused half stays a copy until NAT6).
+
+**The guard.** `matmul()` takes a bias its plan cannot fuse only inside a `BiasAfterScope`, which `matmul_io` opens
+around its call (it adds the bias after). Any other caller gets a TT_FATAL before anything runs, so a bias and its
+activation can never be dropped silently again. (The plan check runs per launch, so it covers a re-planned call too.)
+
+**The reduce-scatter's output, native (C5, C6, C7).** The RS split path (and `ccl_tt_rs`, the tt-metal RS signatures'
+second half) ran tt-metal's `reduce_scatter_minimal_async` into DRAM interleaved bf16, then up to three ops: `typecast`
+to a bf8_b / bf4_b output, `to_memory_config` to a sharded placement, `copy` into a persistent output. Now:
+- C5: the matmul writes its partials in the output's dtype and the RS reduces them in it, as tt-metal's fused RS ops do
+  (their `dtype` is the matmul's, which the RS reduces); no typecast.
+- C6: the RS writes the requested placement itself (`reduce_scatter_minimal_async` takes L1 / DRAM width-, height-,
+  L1 block- and ND-sharded output configs). A placement it refuses (its validation runs before anything is enqueued)
+  falls back to DRAM + `to_memory_config`, recorded in the weight's `last_info()["io"]` ("rs out: ...").
+- C7: a persistent output is the RS's own output (`persistent_output_buffers` = the intermediate the op would allocate
+  itself, then the caller's tensor; the ring's contiguous staging pair from
+  `reduce_scatter_minimal_async_create_intermediate_buffer`), so nothing is copied.
+
+**C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
+bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
+shape. GCL3's ABBA (exabox 290786 Galaxy 8 x 4 ring, 290788 QB2 (1, 4); `scratchpad/gcl3/exa`, gcl3_an.py), the split
+path against tt's best of tt_mmrs (minimal_matmul_strided_reduce_scatter_async, its H3 config and QB2 placement
+variants), tt_split and tt_split_mm: Galaxy q_down 0.70-0.91, q_wo 0.68-0.78, l70_ff1 0.50-0.73 of tt; QB2 q4_down
+0.57-0.85, q4_wo 0.62-0.85 (S 128-4096). tt's fused op on QB2 places only with the variant offsets (the H3 (0, 8) offset
+fails to place there).
+
+**Test hook.** `CCL_MM_PLAN=ROWS|2D|BANDS|1D` forces the split matmul's plan (through matmul_io's `plan=`), so every
+plan kind is checked with a bias and an activation (`test_automatmul_ccl_bias.py`, QB2 and Galaxy).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
