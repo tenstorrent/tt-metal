@@ -10,8 +10,9 @@ import torch
 import ttnn
 
 from ...reference.fp32 import Checkpoint, gdp, snapshot_path, write
+from ...reference.value_columns import shadow_source_columns
 from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
-from ..mixer import Mixer
+from ..mixer import GDP, Mixer
 from ..probe import traced_us
 from ..runtime import Runtime
 from .check import verify
@@ -109,6 +110,24 @@ def report(tape, workers, detail):
             )
 
 
+def verify_shadows(layer, index):
+    """Compare every appended BF16 column with the unpacked native BFP8_B stream."""
+    assert layer.shadow_v
+    total = 0
+    for rank, (low, high) in enumerate(
+        zip(ttnn.get_device_tensors(layer.weights), ttnn.get_device_tensors(layer.projection_weights[2]))
+    ):
+        original = ttnn.to_torch(low).reshape(15, 3072, 8, 32)
+        copies = ttnn.to_torch(high).reshape(8, 3072, 8, 32)[5:]
+        for bank in range(8):
+            expected = original[list(shadow_source_columns(bank)), :, bank, :]
+            actual = copies[:, :, bank, :]
+            assert torch.equal(expected, actual), (index, rank, bank, (expected != actual).sum().item())
+            total += expected.numel()
+    assert total == 4 * 8 * 3 * 32 * 3072
+    print("native shadows exact", index, total, flush=True)
+
+
 @torch.inference_mode()
 def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=False, stalls=False):
     folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
@@ -125,17 +144,19 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     expected = gdp(normalized, weight, {})
     final = write(residual, expected, weight, "attention")
     layer = Mixer(mesh, ckpt, layer_id)
+    if layer.shadow_v:
+        verify_shadows(layer, layer_id)
     layer.stage.reset(torch.zeros(2, 24, 3, 704), torch.zeros(2, 24, 128, 64))
     cache = layer.stage.history, layer.stage.state
     exchange = Exchange(mesh, links=2).reserve(rows)
     tape = None
     if stalls:
-        assert (mode >> 27) & 3 == 2 and mode & 1048576 and not mode & (1 << 42) and not layer.bfp8
+        assert (mode >> 27) & 3 == 2 and mode & 1048576 and not mode & (1 << 42) and (not layer.bfp8 or layer.shadow_v)
         profile = True
     if profile:
         assert mode & 65536 and rows == 2048
         tape = ttnn.empty(
-            [456 if stalls else 416 if mode & 262144 and not layer.bfp8 else 128, 16],
+            [456 if stalls else 416 if mode & 262144 and (not layer.bfp8 or layer.shadow_v) else 128, 16],
             device=mesh,
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -208,6 +229,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", type=int, default=2048)
     parser.add_argument("--layer", type=int, default=0)
+    parser.add_argument("--verify-shadows", action="store_true", help="Only check native storage on every mixed layer")
     parser.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
     parser.add_argument("--mode", type=int, nargs="+", default=[251])
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
@@ -229,6 +251,12 @@ def main():
         worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
     )
     try:
+        if args.verify_shadows:
+            assert GDP.shadow_v and GDP.bfp8_from is not None
+            for i, kind in enumerate(ckpt.config["hybrid_layer_pattern"]):
+                if kind == "M" and i >= GDP.bfp8_from:
+                    verify_shadows(Mixer(mesh, ckpt, i), i)
+            return
         for mode in args.mode:
             check(mesh, ckpt, args.layer, args.rows, mode, args.piece, args.piece_mode, args.profile, args.stalls)
     finally:

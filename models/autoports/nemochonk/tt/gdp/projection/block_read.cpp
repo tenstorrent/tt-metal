@@ -7,7 +7,11 @@ template <bool protect>
 void stream() {
     constexpr uint32_t dk = get_compile_time_arg_val(1), up = get_compile_time_arg_val(2);
     constexpr uint32_t down = get_compile_time_arg_val(3), chunk = get_compile_time_arg_val(6);
-#ifdef NEMO_ORDERED_K
+#ifdef NEMO_MIXED_W1
+    // Three slots per stream keep two reads outstanding and one
+    // complete K chunk available to UNPACK on either worker type.
+    constexpr uint32_t depth = 3;
+#elif defined(NEMO_ORDERED_K)
     constexpr uint32_t depth = 4;
 #else
     constexpr uint32_t depth = protect && NEMO_GDP_K_BLOCK == 4 ? 4 : 2 * up;
@@ -93,10 +97,18 @@ void stream() {
                 const uint32_t column = i / steps, group = i % steps;
 #endif
                 if constexpr (up == 4) {
+#ifdef NEMO_MIXED_W1
+                    // Each group is homogeneous. The two groups using the
+                    // protected stream wrap around its five-column prefix
+                    // and three low-precision copies. The others are linear.
+                    const uint32_t physical = protect ? (offset + column) % 8 : offset + column;
+                    address = (physical * 96 + group * chunk) * tile;
+#else
                     // Offset indexes the first column of this reader.
                     // Skip 36 down tiles after every five up columns.
                     const uint32_t physical = offset + column;
                     address = (physical * 96 + (physical / 5) * 36 + group * chunk) * tile;
+#endif
                 } else {
                     address = offset + (column * 96 + group * chunk) * tile;
                 }

@@ -55,6 +55,7 @@ class GDP:
     tiled_readout = True
     bfp8_from = None
     protect_v = False
+    shadow_v = False
     early_gate = False
     pipelined = False
     inflight = 2
@@ -141,12 +142,17 @@ class Mixer(stream._BankStreamOp):
             up = up.view(4, 32, 160, 3072)[:, order].reshape_as(up)
             down = [w.reshape(32, 96, 384)[order].reshape_as(w) for w in down]
         self.protect_v = self.bfp8 and GDP.protect_v
+        self.shadow_v = self.protect_v and GDP.shadow_v
         if self.protect_v:
             assert readers == 4 and self.cols == 5
             workers = up.reshape(4, 8, 4, 160, 3072)
             keep = torch.nn.functional.one_hot(torch.tensor(VALUE_SLOTS), num_classes=4).bool()
             low = workers[:, ~keep].reshape(4, 8 * 3 * 160, 3072)
             high = workers[:, keep].reshape(4, 8 * 160, 3072)
+            if self.shadow_v:
+                from ..reference.value_columns import append_shadows
+
+                high = append_shadows(low, high)
             self.weights = upload(low, None, ttnn.bfloat8_b, 3)
             self.projection_weights = [self.weights, upload(None, down, BF16), upload(high, None, BF16, 1)]
         elif self.bfp8:

@@ -13,6 +13,9 @@ from ..terminal.plan import PRECISIONS
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protect-v", action="store_true", help="keep one stripe of V columns per bank in BF16")
+    parser.add_argument(
+        "--shadow-v", action="store_true", help="Protect V and keep three rounded copies per bank for ordered prompts"
+    )
     parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
     parser.add_argument(
         "--short-compact", action="store_true", help="round only active rows of compact GDP with overlapped input"
@@ -52,7 +55,10 @@ def main():
     Model.head_precision = args.head
     print(f"LM head {args.head}", flush=True)
     GDP.bfp8_from = args.first
-    GDP.protect_v = args.protect_v
+    GDP.shadow_v = args.shadow_v
+    GDP.protect_v = args.protect_v or args.shadow_v
+    if GDP.shadow_v:
+        print("Ordered mixed GDP with three BFP8_B shadows per bank", flush=True)
     if GDP.protect_v:
         print("One BF16 stripe per bank", flush=True)
     sys.argv = [args.check, *args.arguments]

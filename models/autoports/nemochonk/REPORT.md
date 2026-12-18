@@ -1,4 +1,4 @@
-Current item: Replay identical expert programs alongside both GDP modes in the same arena | Started 2026-12-18T15:48:06Z | Next: Select an integrated 32K prompt configuration and run byte-exact trials | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Validate ordered GDP prompt shadows on all 31 protected layers | Started 2026-12-18T15:48:44Z | Next: Enable long-table bitmap selection and update the checkpoint | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1353,3 +1353,7 @@ T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-ro
 Shared projection preread estimate 0.13 h. 1797608368 L5 shared W2 took 1836 µs vs 1165 FPU, expansion ~250 µs per 256 tokens vs ~73 FPU. Hide 197–340 µs W2 and 146–255 µs expansion read delay by fetching into CB25 before draining stores. Most of the gain could be hidden until lane 0 gets fewer expert groups. CPU check covered 24 schedules, no storage growth. Probe paired.
 
 15:48 UTC. Estimate 0.14 h paired diagnostics. Isolate the additional ~22 ms of MoE time per 4096, which offsets the ~9 ms saved in GDP. Bind both modes before capture, keep exactly the same other programs including every expert binding. Check final logits and individually replay each layer on identical inputs and resident weights. Repeat with allocation order reversed. Additional isolated E runs are diagnostic only and excluded from the uninterrupted and synchronized step measurements.
+
+15:49 UTC. 1797608762 c3083cee13 standard bitmap passed C1048575 429.150 vs dual filter 478.516 µs. Padded bitmap in 1797608784 c3083cee13 at 1048576 matched all 22400 IDs from 1797604561. Forward 10.6430 ms (59.384%), sampled 10.6865 ms (59.142%), saving 338.2 µs vs 350 µs projected. At 811008 on natural scores, earlier L30 bitmap 345.176 µs vs 398.567 µs for digits.
+
+GDP ordered shadow implementation actual 0.06 h to host guard, checks estimate 0.13 h plus integrated tests. Matched 292,552,704 copied values across 31 mixed layers in host test. Keep unchanged decode layout and copy only the rounded neighboring stripes needed for homogeneous 4-column workers. Device check includes all 31 shadows and alignment control with prompt mode 27. Opt-in only.

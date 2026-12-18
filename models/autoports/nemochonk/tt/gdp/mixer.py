@@ -5,6 +5,7 @@ import math
 
 import ttnn
 
+from ...reference.value_columns import shadow_panel
 from ..attention import Attention
 from ..dense import BF16, coords, stream
 from ..dsa.prefill.paired_up import PairedUp
@@ -164,7 +165,7 @@ class ProjectionPair:
         self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1), (0, 2)))
         self.workers = [a[0] for a in self.layout.assignments]
         self.up_layout = None
-        if mode & (2097152 | 4194304) and not (self.dsa or decode.bfp8 or decode.head_waves):
+        if mode & (2097152 | 4194304) and not (self.dsa or (decode.bfp8 and not decode.shadow_v) or decode.head_waves):
             assert mode & 393216 == 393216 and decode.readers == 4 and decode.cols == 5
             readers = 5 if mode & 2097152 else 4
             exclude = ((0, 1), (0, 2))
@@ -221,7 +222,8 @@ class ProjectionPair:
         ordered = blocked and bool(self.mode & 131072)
         if ordered:
             assert self.mode & 1024
-        dedicated = ordered and not pair.bfp8 and stop == 1
+        shadow = ordered and pair.shadow_v and stop == 1
+        dedicated = ordered and (not pair.bfp8 or shadow) and stop == 1
         cached = dedicated and rows >= 512 and bool(self.mode & 262144)
         assert up_layout is None or cached
         paired = bool(cached and self.mode & 1048576)
@@ -263,7 +265,11 @@ class ProjectionPair:
         elif dedicated:
             # The helper cores own all of the down-projection storage.
             cbs = [
-                cb(grid, [1], 4 * chunk, BF16),
+                *(
+                    [layout._cb(1, ttnn.bfloat8_b, 1088, 3 * chunk), cb(grid, [19], 3 * chunk, BF16)]
+                    if shadow
+                    else [cb(grid, [1], 4 * chunk, BF16)]
+                ),
                 cb(grid, [2], 2 * block_m * chunk if cached else 2 * 96, BF16),
                 cb(grid, [16], block_m * up_cols, BF16),
             ]
@@ -329,7 +335,13 @@ class ProjectionPair:
                 assert lower % (32 * pair.cols) == upper % (32 * pair.cols) == 0
                 if lower <= index * pair.cols * 32 < upper:
                     src = self.stage.normalized_x
-            base, slot, high = pair.up_weight(b, r)
+            if shadow and up_cols == 4:
+                high, start = shadow_panel(b, r)
+                base = pair.projection_weights[2 if high else 0].buffer_address()
+                slot = 0
+            else:
+                base, slot, high = pair.up_weight(b, r)
+                start = r * up_cols
             if blocked:
                 # An offset past the final slice selects direct DRAM only.
                 cache_start = 9 * r if up_cols == 5 else 40 if r < 2 else 9 * (r - 2)
@@ -338,7 +350,7 @@ class ProjectionPair:
                 rt[c.x][c.y] = [
                     base,
                     b,
-                    r * up_cols if up_layout and up_cols == 4 else up,
+                    start if up_layout and up_cols == 4 else up,
                     rows,
                     vc,
                     pair.projection_weights[int(pair.bfp8)].buffer_address(),
@@ -431,7 +443,10 @@ class ProjectionPair:
                     if paired and share == 2 and self.profile is not None and self.profile.shape[0] == 456
                     else []
                 )
-                + ([("NEMO_W1_REMOTE", "1")] if cache_xy and name == "block_read" else [])
+                # Preserve the direct ring address on preparers. The mixed
+                # weights stream from DRAM without filling the remote cache.
+                + ([("NEMO_MIXED_W1", "1")] if shadow and name == "block_read" else [])
+                + ([("NEMO_W1_REMOTE", "1")] if cache_xy and not shadow and name == "block_read" else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + ([("NEMO_DIRECTED_X", "1")] if directed and name == "io" else [])
                 + ([("NEMO_HEAD_READY", "1")] if head_ready and name == "io" else [])
@@ -450,7 +465,11 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_DIRECT_CACHE", "1")] if name == "io" and cache_xy and sync.direct_groups else [])
-                + ([("NEMO_W1_PREFETCH", "1")] if cached and self.mode & 8388608 and name == "block_read" else [])
+                + (
+                    [("NEMO_W1_PREFETCH", "1")]
+                    if cached and not shadow and self.mode & 8388608 and name == "block_read"
+                    else []
+                )
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + (
                     [("NEMO_TWIN_X", "1")]
@@ -761,7 +780,8 @@ class ProjectionPair:
             direct = streaming and bool(self.mode & (1 << 43))
             sync.head_ready = direct and bool(self.mode & (1 << 56))
             if direct:
-                assert self.mode & 16777216 and self.mode & 262144 and helper_outputs and not self.decode.bfp8
+                assert self.mode & 16777216 and self.mode & 262144 and helper_outputs
+                assert not self.decode.bfp8 or self.decode.shadow_v
             body = prefill_op.stage(
                 self.mesh,
                 *state,
