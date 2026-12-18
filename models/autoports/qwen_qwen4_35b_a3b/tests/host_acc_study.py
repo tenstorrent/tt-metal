@@ -329,6 +329,18 @@ CONFIGS = {
     "n_hc_noise1e-3_fixroute": {"hc_noise": 1e-3, "seed": 0, "fixroute": True},  # routing forced to fp32 ref's
     "n_hyper_bf16_fixroute": {"hyper_bf16": True, "fixroute": True},
     "a_all_bfp8_fixroute": {"dense": {c: B8 for c in DENSE}, "experts": B8, "fixroute": True},
+    "b_exp8_dense16_fixroute": {"experts": B8, "fixroute": True},
+    "c_exp4_dense16_fixroute": {"experts": B4, "fixroute": True},
+    "d_exp8_dense8_hc16_fixroute": {"dense": {c: B8 for c in DENSE if c != "hc"}, "experts": B8, "fixroute": True},
+    "e_exp8_attn8_fixroute": {"dense": {"attn": B8}, "experts": B8, "fixroute": True},
+    "x_dev_all_bfp8_fixroute": {
+        "dense": {c: B8 for c in DENSE},
+        "experts": B8,
+        "hyper_bf16": True,
+        "norm_bf16": True,
+        "fixroute": True,
+    },
+    "x_dense_bfp8_only_fixroute": {"dense": {c: B8 for c in DENSE}, "fixroute": True},
 }
 ROUTE_F = f"{GD}/acc_text_router_ids.pt"
 
@@ -543,9 +555,12 @@ def report():
         for c in cols:
             x = s.get(c)
             cells.append("-" if x is None else f"{x['kl_mean']:.4f}/{x['kl_p95']:.3f}/{100 * x['top1']:.1f}")
+        sec = " ".join(f"{s[q]['kl_mean']:.4f}" for q in ("sec_science", "sec_code", "sec_agentic"))
         print(
             f"{k} | " + " | ".join(cells) + f" | ci95 {s['headline']['kl_mean_ci95'][0]:.4f}-"
             f"{s['headline']['kl_mean_ci95'][1]:.4f} | corr {corr.get(k, float('nan')):.2f}"
+            f" | route_chg {r.get('route_set_changed_frac', float('nan')):.3f}"
+            f" | sci/code/agent KL {sec}"
         )
 
 

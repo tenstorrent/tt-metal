@@ -35,6 +35,8 @@ def sharded(t, dt, md):
 def main():
     nlink = int(os.environ.get("NLINK", "2"))
     nrep = int(os.environ.get("NREP", "20"))
+    compact = int(os.environ.get("COMPACT", "1"))
+    B = int(os.environ.get("B", "1"))
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
     try:
@@ -52,13 +54,40 @@ def main():
         cb.add("r", "bf16", 1)
         cb.add("o", "bf16", 1)
         cb.add("ts", "bf16", 2)
-        named = cb.named_args() + [("sem_g", 0), ("sem_r", 1), ("nlink", nlink)]
+        named = cb.named_args() + [("sem_g", 0), ("sem_r", 1), ("sem_rr", 2), ("nlink", nlink), ("compact", compact)]
+        # gather (rows 0..31) + receive (rows 32..63) buffer: L1 tensor on the AR core, same address on both chips
+        l1_cfg = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(crs([snd]), [64, 2048], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        t_gr = ttnn.from_torch(
+            torch.zeros(64, 2048, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            memory_config=l1_cfg,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
         sn = md.worker_core_from_logical_core(snd)
         table = []
         for j in range(64):
             c = md.worker_core_from_logical_core(core(j))
             table += [c.x, c.y]
-        common = [t_in.buffer_address(), t_out.buffer_address(), t_ts.buffer_address(), sn.x, sn.y, 0, 0, 0] + table
+        common = [
+            t_in.buffer_address(),
+            t_out.buffer_address(),
+            t_ts.buffer_address(),
+            sn.x,
+            sn.y,
+            int(os.environ.get("SPIN", "0")),
+            t_gr.buffer_address(),
+            B,
+        ] + table
+        m0 = md.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
+        m1 = md.worker_core_from_logical_core(ttnn.CoreCoord(10, 5))
+        common += [m0.x, m0.y, m1.x, m1.y, 66]
+        assert len(common) == 141
         mpd = ttnn.MeshProgramDescriptor()
         for col in range(2):
             coord = ttnn.MeshCoordinate(0, col)
@@ -84,7 +113,7 @@ def main():
                 noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
             )
             kr = ukd.get_kernel_descriptors()
-            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(2)]
+            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
             prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=cb.descs, semaphores=sems)
             g = kr.get_group_by_arg("is_snd", 1)
             src = md.get_fabric_node_id(coord)
@@ -96,15 +125,16 @@ def main():
                 args.extend([int(dst.mesh_id), int(dst.chip_id)])
                 args.extend(ttnn.setup_fabric_connection(md, src, dst, link, prog, snd))
             mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        io = [t_in, t_out, t_ts]
+        io = [t_in, t_out, t_ts, t_gr]
         t0 = time.time()
         ttnn.generic_op(io, mpd)
         ttnn.synchronize_device(md)
         print(f"first run {time.time()-t0:.2f} s")
         out = ttnn.to_torch(t_out, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).float().view(2, 32, 2048)
         gold = x[0].bfloat16().float() + x[1].bfloat16().float()
+        rows = B if compact else 32
         for c in range(2):
-            print(f"chip{c}: maxabs {(out[c]-gold).abs().max():.4f}")
+            print(f"chip{c}: maxabs {(out[c,:rows]-gold[:rows]).abs().max():.4f}")
         t0 = time.time()
         for _ in range(nrep):
             ttnn.generic_op(io, mpd)
@@ -116,7 +146,7 @@ def main():
             rel = lambda v: (v - t0)
             print(
                 f"chip{c} (ticks from first HC start): sender start {rel(ts[c,108,0,0])}, gathered {rel(ts[c,108,0,1])}, "
-                f"link0 done {rel(ts[c,108,0,2])}, link1 done {rel(ts[c,108,1,2])}; HC: local ready max {rel(ts[c,:64,0,1].max())}, "
+                f"link0 done {rel(ts[c,108,0,2])}, link1 done {rel(ts[c,108,1,2])}, all recv {rel(ts[c,108,1,3])}; HC: local ready max {rel(ts[c,:64,0,1].max())}, "
                 f"remote recv min/max {rel(ts[c,:64,0,2].min())}/{rel(ts[c,:64,0,2].max())}, out ready max {rel(ts[c,:64,1,2].max())}"
             )
     finally:

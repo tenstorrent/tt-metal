@@ -4,6 +4,7 @@
 // (fused write + semaphore increment). Each core then adds local + remote. NCRISC uses link 0 (tiles 0..31), BRISC
 // link 1 (tiles 32..63).
 #include "common.hpp"
+#include "allreduce.hpp"
 #if defined(DM)
 #include <type_traits>
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -20,6 +21,8 @@ struct Role {
 constexpr uint32_t cb_p = NCT("cb_p"), cb_g = NCT("cb_g"), cb_r = NCT("cb_r"), cb_o = NCT("cb_o"), cb_ts = NCT("cb_ts");
 constexpr uint32_t SEM_G = NCT("sem_g"), SEM_R = NCT("sem_r");
 constexpr uint32_t NLINK = NCT("nlink");
+constexpr uint32_t COMPACT = NCT("compact");
+constexpr uint32_t SEM_RR = NCT("sem_rr");
 
 #if defined(DM)
 // Send tiles [t0, t1) of cb_g to core j's cb_r slot 0 on the neighbour chip; per-core rt args from arg_idx:
@@ -70,19 +73,50 @@ void kernel_main() {
         wait_sem(get_semaphore(SEM_R), 1);
         stamp<cb_ts>(2);
         cb_reserve_back(cb_r, 1);
+        if constexpr (COMPACT) {
+            ar::hc_pull_rows(
+                get_write_ptr(cb_r),
+                get_common_arg_val<uint32_t>(7),
+                j,
+                sx,
+                sy,
+                get_common_arg_val<uint32_t>(6) + 32 * 4096);
+        }
         cb_push_back(cb_r, 1);
     }
     if constexpr (Role::snd) {
+        const uint32_t spin = get_common_arg_val<uint32_t>(5);
+        if (spin) {  // clock calibration: busy-wait `spin` wall-clock ticks
+            const uint64_t t = get_timestamp();
+            while (get_timestamp() - t < spin) {
+            }
+        }
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(1);
-        fabric_send_tiles(0, NLINK == 2 ? 32 : 64, 2);
+        if constexpr (COMPACT) {
+            const uint32_t gb = get_common_arg_val<uint32_t>(6);
+            ar::ar_send_rows(get_common_arg_val<uint32_t>(7), 0, NLINK, gb, gb + 32 * 4096, get_semaphore(SEM_RR), 2);
+        } else {
+            fabric_send_tiles(0, NLINK == 2 ? 32 : 64, 2);
+        }
         stamp<cb_ts>(2);
     }
     ts_flush<cb_ts>(a_ts, cidx);
 #elif defined(COMPILE_FOR_BRISC)
     if constexpr (Role::hc) {
         cb_wait_front(cb_p, 1);
-        send_tiles(cb_p, 0, 1, sx, sy, cb_g, j, get_semaphore(SEM_G));
+        if constexpr (COMPACT) {
+            ar::hc_push_rows(
+                get_read_ptr(cb_p),
+                get_common_arg_val<uint32_t>(7),
+                j,
+                sx,
+                sy,
+                get_common_arg_val<uint32_t>(6),
+                get_semaphore(SEM_G));
+        } else {
+            send_tiles(cb_p, 0, 1, sx, sy, cb_g, j, get_semaphore(SEM_G));
+        }
         stamp<cb_ts>(1);
         cb_wait_front(cb_o, 1);
         stamp<cb_ts>(2);
@@ -93,8 +127,27 @@ void kernel_main() {
         if constexpr (NLINK == 2) {
             wait_sem(get_semaphore(SEM_G), 64);
             stamp<cb_ts>(1);
-            fabric_send_tiles(32, 64, 2);
+            if constexpr (COMPACT) {
+                const uint32_t gb = get_common_arg_val<uint32_t>(6);
+                ar::ar_send_rows(get_common_arg_val<uint32_t>(7), 1, 2, gb, gb + 32 * 4096, get_semaphore(SEM_RR), 2);
+            } else {
+                fabric_send_tiles(32, 64, 2);
+            }
             stamp<cb_ts>(2);
+        }
+        if constexpr (COMPACT) {
+            wait_sem(get_semaphore(SEM_RR), get_common_arg_val<uint32_t>(7));
+            stamp<cb_ts>(3);
+            noc_semaphore_inc_multicast(
+                mc_addr(
+                    get_common_arg_val<uint32_t>(136),
+                    get_common_arg_val<uint32_t>(137),
+                    get_common_arg_val<uint32_t>(138),
+                    get_common_arg_val<uint32_t>(139),
+                    get_semaphore(SEM_R)),
+                1,
+                get_common_arg_val<uint32_t>(140));
+            noc_async_atomic_barrier();
         }
     }
     ts_flush<cb_ts>(a_ts, cidx);
