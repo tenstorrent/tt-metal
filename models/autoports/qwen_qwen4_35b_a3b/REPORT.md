@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: fused GDN decode layer (S1: qkvzab proj + GDN core) | started 2026-12-18T05:28Z | next: MoE stage, all-reduce, QSA layer | decode DRAM util @ b1/32K: n/a
+**Status:** current: fused GDN layer attention half (HC mix → proj → GDN → out-proj → all-reduce → combine); MoE stage and LM head+sampler by subagents | started 2026-12-18T08:00Z | next: MoE integration, QSA layer, generator | decode DRAM util @ b1/32K: n/a
 
 (Full report is filled in as the run progresses.)
 

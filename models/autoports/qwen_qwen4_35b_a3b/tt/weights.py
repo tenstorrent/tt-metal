@@ -183,8 +183,23 @@ def load_gdn(L: WeightLoader, li: int) -> dict:
     def b_out(ch):
         return L.raw(pf + "out_proj.weight").float().T[ch * nv * vd : (ch + 1) * nv * vd].contiguous()
 
+    def b_dec_cw(ch):  # decode: tap i of the conv weight in row 0 of tile row i -> [4*32, 4096]
+        out = torch.zeros(4 * 32, nk * kd * 2 + nv * vd)
+        w = b_conv(ch)
+        for i in range(4):
+            out[i * 32] = w[:, i]
+        return out
+
+    def b_dec_adt(ch):  # decode: [32, 64] fp32, row 0: [16:32] dt_bias, [48:64] -exp(A_log) (local heads)
+        out = torch.zeros(32, 64)
+        out[0, 16:32] = L.raw(pf + "dt_bias").float()[ch * nv : (ch + 1) * nv]
+        out[0, 48:64] = -L.raw(pf + "A_log").float()[ch * nv : (ch + 1) * nv].exp()
+        return out
+
     key = f"L{li}.gdn"
     return dict(
+        dec_cw=L.put(f"{key}.dec_cw", lambda: _chips(b_dec_cw), BF16, True),
+        dec_adt=L.put(f"{key}.dec_adt", lambda: _chips(b_dec_adt), FP32, True),
         Wqkvzab=L.put(f"{key}.Wqkvzab", lambda: _chips(b_qkvzab), BFP8, True),
         conv_w=L.put(f"{key}.conv_w", lambda: _chips(b_conv), BF16, True),
         conv_taps=L.put(f"{key}.conv_taps", lambda: _chips(b_taps), FP32, True),

@@ -123,3 +123,57 @@ def ts_read(t, mesh, ncores=110):
     """-> int64 numpy [chip, core, risc(0 NCRISC, 1 BRISC), 256] wall-clock stamps."""
     x = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).contiguous()
     return x.view(torch.int64).view(mesh.get_num_devices(), ncores, 2, 256).numpy()
+
+
+class LayoutAlloc:
+    """CBs placed per role, with L1 offsets known on the host.
+
+    tt-metal allocates a CB on a set of single-core ranges at max(top of those cores), then bumps each core's top
+    (program_allocation_support.cpp allocate_dfb; every range here is a single core, so regions never intersect).
+    The first CB ("ts", on every core) sits at the common base, so a remote core's CB address is
+    get_write_ptr(cb_ts) + off_<name>: senders need not declare the receiver's CBs. Named args: cb_<name>, off_<name>.
+    """
+
+    ALIGN = 64
+
+    def __init__(self, ncores=NUM_CORES):
+        self.ncores = ncores
+        self.top = [0] * ncores
+        self.ids, self.offs, self.descs, self.where = {}, {}, [], {}
+        self.add("ts", "bf16", 2, range(ncores))
+
+    def add(self, name, fmt, ntiles, cores):
+        cores = sorted(set(cores))
+        idx = len(self.ids)
+        assert idx < 64, "out of CB ids"
+        page = TILE_BYTES[fmt]
+        off = max(self.top[c] for c in cores)
+        off = (off + self.ALIGN - 1) // self.ALIGN * self.ALIGN
+        for c in cores:
+            self.top[c] = off + page * ntiles
+        self.ids[name], self.offs[name], self.where[name] = idx, off, cores
+        f = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=DF[fmt], page_size=page)
+        self.descs.append(
+            ttnn.CBDescriptor(
+                total_size=page * ntiles, core_ranges=crs([core(c) for c in cores]), format_descriptors=[f]
+            )
+        )
+        return idx
+
+    def named_args(self):
+        return [(f"cb_{k}", v) for k, v in self.ids.items()] + [(f"off_{k}", v) for k, v in self.offs.items()]
+
+    def peak_kb(self):
+        return max(self.top) / 1024
+
+    def check(self, cbptr):
+        """cbptr: [ncores, 64] write pointers read back from the device (kernel stores get_write_ptr(i) for i<64).
+        Returns a list of mismatches (name, core, expected offset, got offset)."""
+        bad = []
+        for name, cores in self.where.items():
+            i = self.ids[name]
+            for c in cores:
+                got = int(cbptr[c][i]) - int(cbptr[c][0])
+                if got != self.offs[name]:
+                    bad.append((name, c, self.offs[name], got))
+        return bad

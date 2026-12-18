@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fused GDN decode layer, attention half (one program per chip, 110 cores):
+//   HC mix (64 HC cores + 8 leaders + hub 109) -> x multicast to proj cores -> qkvzab projection (cores 0..92,
+//   2-3 N tiles each, full K) -> tiles to the 16 GDN cores (93..108, one local v-head each) -> GDN core ->
+//   GDN output multicast to HC cores -> out-proj (HC core j: column tile j) -> 2-chip all-reduce (gather to the
+//   hub, fabric to the other chip's HC cores) -> HC combine h + y * inj -> hyper state out.
+// CB placement is per role; remote CB addresses = base (cb_ts) + host-computed offsets (LayoutAlloc).
+#include "hc_mix.hpp"
+#include "gdn.hpp"
+#if defined(DM)
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#endif
+
+using namespace q4;
+
+struct Role {
+    static constexpr bool hc = NCT("is_hc") == 1;
+    static constexpr bool leader = NCT("is_leader") == 1;
+    static constexpr bool hub = NCT("is_hub") == 1;
+    static constexpr bool proj = NCT("is_proj") == 1;
+    static constexpr bool gdn = NCT("is_gdn") == 1;
+};
+
+// shared
+constexpr uint32_t cb_ts = NCT("cb_ts"), cb_xf = NCT("cb_xf"), cb_of = NCT("cb_of");
+// HC mix
+constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
+                   cb_wu = NCT("cb_wu"), cb_sq = NCT("cb_sq"), cb_ss = NCT("cb_ss"), cb_ssr = NCT("cb_ssr"),
+                   cb_ssl = NCT("cb_ssl"), cb_r = NCT("cb_r"), cb_xn = NCT("cb_xn"), cb_dp = NCT("cb_dp"),
+                   cb_dpr = NCT("cb_dpr"), cb_dl = NCT("cb_dl"), cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"),
+                   cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
+// out-proj, all-reduce, combine
+constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"),
+                   cb_yi = NCT("cb_yi"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
+// projection
+constexpr uint32_t cb_wp = NCT("cb_wp"), cb_po = NCT("cb_po");
+// GDN core
+constexpr uint32_t cb_gx = NCT("cb_gx"), cb_cst = NCT("cb_cst"), cb_cs = NCT("cb_cs"), cb_cw = NCT("cb_cw"),
+                   cb_adt = NCT("cb_adt"), cb_gnw = NCT("cb_gnw"), cb_y = NCT("cb_y"), cb_gsq = NCT("cb_gsq"),
+                   cb_rn = NCT("cb_rn"), cb_qk = NCT("cb_qk"), cb_t = NCT("cb_t"), cb_gb = NCT("cb_gb"),
+                   cb_qkv0 = NCT("cb_qkv0"), cb_t1 = NCT("cb_t1"), cb_sc = NCT("cb_sc"), cb_S = NCT("cb_S"),
+                   cb_sv = NCT("cb_sv"), cb_vr = NCT("cb_vr"), cb_u = NCT("cb_u"), cb_kc = NCT("cb_kc"),
+                   cb_sn = NCT("cb_sn"), cb_snv = NCT("cb_snv"), cb_o0 = NCT("cb_o0"), cb_O = NCT("cb_O"),
+                   cb_gtmp = NCT("cb_gtmp"), cb_out = NCT("cb_out");
+
+constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
+                   SEM_XF = NCT("sem_xf"), SEM_GX = NCT("sem_gx"), SEM_CS = NCT("sem_cs"), SEM_OF = NCT("sem_of"),
+                   SEM_G = NCT("sem_g");
+
+constexpr uint32_t NPROJ = 93;  // projection cores 0..92
+constexpr uint32_t NPT = 193;   // projection N tiles (6176 / 32)
+constexpr uint32_t GDN0 = 93;   // first GDN core
+
+// common args (DM)
+enum : uint32_t {
+    A_HIN = 0,
+    A_CST,
+    A_HNW,
+    A_HWD,
+    A_HWU,
+    A_WP,
+    A_WO,
+    A_CS,
+    A_CW,
+    A_ADT,
+    A_GNW,
+    A_S,
+    A_HOUT,
+    A_DBGX,
+    A_DBGO,
+    A_TS,
+    A_B,
+    A_RB,
+    A_GSEM,
+    A_HCR = 19,   // HC rect noc x0 y0 x1 y1, n (cores 0..65)
+    A_XFR = 24,   // XF rect noc x0 y0 x1 y1, n (cores 0..98)
+    A_HUB = 29,   // hub noc x y
+    A_GDNT = 31,  // 16 x (x, y)
+    A_HCT = 63,   // 64 x (x, y)
+};
+#define CA(i) get_common_arg_val<uint32_t>(i)
+
+#if defined(DM)
+FORCE_INLINE uint32_t base() { return get_write_ptr(cb_ts); }
+FORCE_INLINE uint32_t raddr(uint32_t off) { return base() + off; }
+
+// conv channel tile (0..11 = q4 k4 v4) -> local channel tile in the 128-tile conv layout
+FORCE_INLINE uint32_t ch_tile(uint32_t c, uint32_t h) {
+    const uint32_t kh = h / 2;
+    return c < 4 ? kh * 4 + c : (c < 8 ? 32 + kh * 4 + (c - 4) : 64 + h * 4 + (c - 8));
+}
+
+FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem) {
+    noc_async_write(src, get_noc_addr(x, y, dst), nbytes);
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
+}
+
+// Tile j of cb_gg -> HC core j of the other chip (receive buffer rb, global semaphore), tiles [t0, t1).
+FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
+    arg_idx += 2;  // dst_mesh, dst_chip (1D fabric, one hop: unused)
+    auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
+    conn.open();
+    auto rid = PacketHeaderPool::allocate_header_n(1);
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
+    fabric_set_unicast_route<false>(hdr, 1);
+    const uint32_t tsz = get_tile_size(cb_gg);
+    const uint32_t src0 = get_read_ptr(cb_gg);
+    const uint32_t rb = CA(A_RB), gsem = CA(A_GSEM);
+    for (uint32_t j = t0; j < t1; j++) {
+        const uint32_t x = CA(A_HCT + 2 * j), y = CA(A_HCT + 2 * j + 1);
+        hdr->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
+            tsz);
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_without_header_non_blocking_from_address(src0 + j * tsz, tsz);
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+    }
+    conn.close();
+    noc_async_full_barrier();
+}
+#endif
+
+#if defined(TRISC)
+// out[i] = sum_k a[k] @ w[i*64 + k] for i < nt (one output tile per push)
+template <uint32_t cb_a, uint32_t cb_w, uint32_t cb_o>
+ALWI void mm_cols(uint32_t nt) {
+    cb_wait_front(cb_a, 64);
+    cb_wait_front(cb_w, nt * 64);
+    cfg_mm(cb_a, cb_w, cb_o);
+    matmul_init(cb_a, cb_w);
+    for (uint32_t i = 0; i < nt; i++) {
+        cb_reserve_back(cb_o, 1);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < 64; k++) {
+            matmul_tiles(cb_a, cb_w, k, i * 64 + k, 0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_o, 0);
+        tile_regs_release();
+        cb_push_back(cb_o, 1);
+    }
+}
+
+// ys = yp + rr; yi_s = ys * inj_s[col 0]; hn_s = x_s + yi_s
+ALWI void combine() {
+    cb_wait_front(cb_yp, 1);
+    cb_wait_front(cb_rr, 1);
+    cb_reserve_back(cb_ys, 1);
+    cfg_bin(cb_yp, cb_rr, cb_ys);
+    add_init(cb_yp, cb_rr);
+    tile_regs_acquire();
+    add_tiles(cb_yp, cb_rr, 0, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_ys, 0);
+    tile_regs_release();
+    cb_push_back(cb_ys, 1);
+
+    cb_wait_front(cb_ys, 1);
+    cb_wait_front(cb_inj, 4);
+    cb_reserve_back(cb_yi, 4);
+    cfg_bin(cb_ys, cb_inj, cb_yi);
+    mul_bcast_cols_init(cb_ys, cb_inj);
+    for (uint32_t s = 0; s < 4; s++) {
+        tile_regs_acquire();
+        mul_tiles_bcast_cols(cb_ys, cb_inj, 0, s, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_yi, s);
+        tile_regs_release();
+    }
+    cb_push_back(cb_yi, 4);
+
+    cb_wait_front(cb_yi, 4);
+    cb_reserve_back(cb_hn, 4);
+    cfg_bin(cb_x, cb_yi, cb_hn);
+    add_init(cb_x, cb_yi);
+    for (uint32_t s = 0; s < 4; s++) {
+        tile_regs_acquire();
+        add_tiles(cb_x, cb_yi, s, s, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_hn, s);
+        tile_regs_release();
+    }
+    cb_push_back(cb_hn, 4);
+}
+#endif
+
+void kernel_main() {
+#if defined(DM)
+    const uint32_t idx = get_arg_val<uint32_t>(0);
+    const uint32_t B = CA(A_B);
+    stamp<cb_ts>(0);
+#endif
+#if defined(COMPILE_FOR_NCRISC)
+    {  // CB placement check: write pointers of all CB ids (host compares with LayoutAlloc)
+        volatile tt_l1_ptr uint64_t* p = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_write_ptr(cb_ts));
+        for (uint32_t i = 0; i < 64; i++) {
+            p[192 + i] = get_write_ptr(i);
+        }
+    }
+    const uint32_t nt = Role::proj ? (idx < NPT - 2 * NPROJ ? 3 : 2) : 0;
+    if constexpr (Role::hc) {
+        const uint32_t j = idx;
+        cb_reserve_back(cb_hcst, 12);
+        read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
+        cb_reserve_back(cb_x, 4);
+        read_pages(CA(A_HIN), cb_x, 0, j, 4, 64);
+        cb_reserve_back(cb_nw, 4);
+        read_pages(CA(A_HNW), cb_nw, 0, j, 4, 64);
+        noc_async_read_barrier();
+        cb_push_back(cb_hcst, 12);
+        cb_push_back(cb_x, 4);
+        cb_push_back(cb_nw, 4);
+        cb_reserve_back(cb_wd, 36);
+        for (uint32_t s = 0; s < 4; s++) {
+            read_pages(CA(A_HWD), cb_wd, s * 9, (s * 64 + j) * 9, 9, 1);
+        }
+        cb_reserve_back(cb_wu, 32);
+        for (uint32_t s = 0; s < 4; s++) {
+            read_pages(CA(A_HWU), cb_wu, s * 8, s * 64 + j, 8, 256);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_wd, 36);
+        cb_push_back(cb_wu, 32);
+        stamp<cb_ts>(1);
+        // prefetch: out-proj column j, then (below) projection columns
+        cb_reserve_back(cb_wo, 64);
+        read_pages(CA(A_WO), cb_wo, 0, j, 64, 64);
+    } else if constexpr (Role::hub) {
+        cb_reserve_back(cb_hcst, 12);
+        read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
+        noc_async_read_barrier();
+        cb_push_back(cb_hcst, 12);
+    }
+    if constexpr (Role::proj) {
+        cb_reserve_back(cb_wp, nt * 64);
+        for (uint32_t i = 0; i < nt; i++) {
+            read_pages(CA(A_WP), cb_wp, i * 64, idx + NPROJ * i, 64, NPT);
+        }
+    }
+    if constexpr (Role::leader || Role::hub) {
+        wait_sem(get_semaphore(SEM_SS), 8);
+        cb_reserve_back(cb_ssr, 8);
+        cb_push_back(cb_ssr, 8);
+    }
+    if constexpr (Role::hc) {
+        wait_sem(get_semaphore(SEM_R), 1);
+        cb_reserve_back(cb_r, 4);
+        cb_push_back(cb_r, 4);
+    }
+    if constexpr (Role::leader || Role::hub) {
+        wait_sem(get_semaphore(SEM_DP), 8);
+        cb_reserve_back(cb_dpr, 72);
+        cb_push_back(cb_dpr, 72);
+    }
+    if constexpr (Role::hc) {
+        wait_sem(get_semaphore(SEM_H), 1);
+        cb_reserve_back(cb_h, 8);
+        cb_push_back(cb_h, 8);
+        cb_reserve_back(cb_inj, 4);
+        cb_push_back(cb_inj, 4);
+    }
+    if constexpr (Role::proj || Role::hc) {
+        noc_async_read_barrier();
+        if constexpr (Role::hc) {
+            cb_push_back(cb_wo, 64);
+        }
+        if constexpr (Role::proj) {
+            cb_push_back(cb_wp, nt * 64);
+        }
+        stamp<cb_ts>(2);
+        wait_sem(get_semaphore(SEM_XF), 64);
+        cb_reserve_back(cb_xf, 64);
+        cb_push_back(cb_xf, 64);
+        stamp<cb_ts>(3);
+    }
+    if constexpr (Role::hc) {
+        wait_sem(get_semaphore(SEM_OF), 16);
+        cb_reserve_back(cb_of, 64);
+        cb_push_back(cb_of, 64);
+        stamp<cb_ts>(4);
+        // all-reduce receive: remote partial tile lands in rb (persistent L1), global semaphore
+        volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CA(A_GSEM));
+        noc_semaphore_wait_min(gs, 1);
+        noc_semaphore_set(gs, 0);
+        cb_reserve_back(cb_rr, 1);
+        noc_async_read(get_noc_addr(CA(A_RB)), get_write_ptr(cb_rr), get_tile_size(cb_rr));
+        noc_async_read_barrier();
+        cb_push_back(cb_rr, 1);
+        stamp<cb_ts>(5);
+    }
+    if constexpr (Role::hub) {
+        wait_sem(get_semaphore(SEM_G), 64);
+        stamp<cb_ts>(1);
+        fabric_send_tiles(0, 32, 5);
+        stamp<cb_ts>(2);
+    }
+    if constexpr (Role::gdn) {
+        const uint32_t h = idx - GDN0;
+        const uint32_t sx = get_arg_val<uint32_t>(3), sy = get_arg_val<uint32_t>(4);
+        cb_reserve_back(cb_cst, 76);
+        read_pages(CA(A_CST), cb_cst, 0, 0, 76, 1);
+        cb_reserve_back(cb_cs, 3 * gdn::NC);
+        cb_reserve_back(cb_cw, 4 * gdn::NC);
+        for (uint32_t c = 0; c < gdn::NC; c++) {
+            const uint32_t ch = ch_tile(c, h);
+            for (uint32_t i = 0; i < 3; i++) {
+                read_pages(CA(A_CS), cb_cs, i * gdn::NC + c, i * 128 + ch, 1, 1);
+            }
+            for (uint32_t i = 0; i < 4; i++) {
+                read_pages(CA(A_CW), cb_cw, i * gdn::NC + c, i * 128 + ch, 1, 1);
+            }
+        }
+        cb_reserve_back(cb_adt, 2);
+        read_pages(CA(A_ADT), cb_adt, 0, 0, 2, 1);
+        cb_reserve_back(cb_gnw, 4);
+        read_pages(CA(A_GNW), cb_gnw, 0, 0, 4, 1);
+        noc_async_read_barrier();
+        if (h & 1) {
+            noc_semaphore_inc(get_noc_addr(sx, sy, get_semaphore(SEM_CS)), 1);
+        }
+        cb_push_back(cb_cst, 76);
+        cb_push_back(cb_cs, 3 * gdn::NC);
+        cb_push_back(cb_cw, 4 * gdn::NC);
+        cb_push_back(cb_adt, 2);
+        cb_push_back(cb_gnw, 4);
+        stamp<cb_ts>(1);
+        for (uint32_t b = 0; b < B; b++) {
+            cb_reserve_back(cb_S, 16);
+            read_pages(CA(A_S), cb_S, 0, (b * 16 + h) * 16, 16, 1);
+            if (b == 0) {
+                wait_sem(get_semaphore(SEM_GX), gdn::NX);
+                cb_reserve_back(cb_gx, gdn::NX);
+                cb_push_back(cb_gx, gdn::NX);
+                stamp<cb_ts>(2);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_S, 16);
+        }
+        noc_async_atomic_barrier();
+    }
+    ts_flush<cb_ts>(CA(A_TS), idx);
+#elif defined(COMPILE_FOR_BRISC)
+    const uint32_t s_ss = get_semaphore(SEM_SS), s_dp = get_semaphore(SEM_DP), s_r = get_semaphore(SEM_R),
+                   s_h = get_semaphore(SEM_H), s_xf = get_semaphore(SEM_XF), s_gx = get_semaphore(SEM_GX),
+                   s_of = get_semaphore(SEM_OF), s_g = get_semaphore(SEM_G);
+    const uint32_t hub_x = CA(A_HUB), hub_y = CA(A_HUB + 1);
+    if constexpr (Role::hc) {
+        const uint32_t j = idx;
+        const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
+        cb_wait_front(cb_ss, 1);
+        send_to(get_read_ptr(cb_ss), 4096, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss);
+        if constexpr (Role::leader) {
+            cb_wait_front(cb_ssl, 1);
+            send_to(get_read_ptr(cb_ssl), 4096, hub_x, hub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss);
+        }
+        cb_wait_front(cb_dp, 9);
+        send_to(get_read_ptr(cb_dp), 9 * 4096, lx, ly, raddr(NCT("off_dpr")) + (j % 8) * 9 * 4096, s_dp);
+        if constexpr (Role::leader) {
+            cb_wait_front(cb_dl, 9);
+            send_to(get_read_ptr(cb_dl), 9 * 4096, hub_x, hub_y, raddr(NCT("off_dpr")) + (j / 8) * 9 * 4096, s_dp);
+        }
+        // mixed x tile j -> every projection core (rect of cores 0..98, this core included)
+        cb_wait_front(cb_bin, 1);
+        {
+            const uint32_t src = get_read_ptr(cb_bin);
+            const uint32_t dst = raddr(NCT("off_xf")) + j * 2048;
+            noc_async_write_multicast_loopback_src(
+                src, mc_addr(CA(A_XFR), CA(A_XFR + 1), CA(A_XFR + 2), CA(A_XFR + 3), dst), 2048, CA(A_XFR + 4));
+            noc_async_write_barrier();
+            // atomic multicast excludes the source: count it locally
+            noc_semaphore_inc_multicast(
+                mc_addr(CA(A_XFR), CA(A_XFR + 1), CA(A_XFR + 2), CA(A_XFR + 3), s_xf), 1, CA(A_XFR + 4) - 1);
+            noc_semaphore_inc(get_noc_addr(s_xf), 1);
+            noc_async_atomic_barrier();
+        }
+        write_pages(CA(A_DBGX), cb_bin, 0, j, 1, 1);
+        stamp<cb_ts>(1);
+    }
+    if constexpr (Role::hub) {
+        cb_wait_front(cb_r, 4);
+        mcast_tiles(cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), s_r);
+        cb_wait_front(cb_h, 8);
+        cb_wait_front(cb_inj, 4);
+        {
+            const uint32_t th = get_tile_size(cb_h), ti = get_tile_size(cb_inj);
+            const uint32_t ah = get_read_ptr(cb_h), ai = get_read_ptr(cb_inj);
+            const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
+                           n = CA(A_HCR + 4);
+            noc_async_write_multicast(ah, mc_addr(x0, y0, x1, y1, ah), 8 * th, n);
+            noc_async_write_multicast(ai, mc_addr(x0, y0, x1, y1, ai), 4 * ti, n);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_h), 1, n);
+            noc_async_atomic_barrier();
+        }
+        stamp<cb_ts>(1);
+        wait_sem(s_g, 64);
+        fabric_send_tiles(32, 64, 5);
+        stamp<cb_ts>(2);
+    }
+    if constexpr (Role::proj) {
+        const uint32_t nt = idx < NPT - 2 * NPROJ ? 3 : 2;
+        const uint32_t gx_off = NCT("off_gx");
+        for (uint32_t i = 0; i < nt; i++) {
+            cb_wait_front(cb_po, i + 1);
+            const uint32_t src = get_read_ptr(cb_po) + i * 2048;
+            const uint32_t n = idx + NPROJ * i;
+            uint32_t h0, h1, slot;  // destination GDN heads [h0, h1)
+            if (n < 64) {
+                const uint32_t kh = (n % 32) / 4;
+                h0 = 2 * kh;
+                h1 = h0 + 2;
+                slot = (n < 32 ? 0 : 4) + n % 4;
+            } else if (n < 128) {
+                h0 = (n - 64) / 4;
+                h1 = h0 + 1;
+                slot = 8 + n % 4;
+            } else if (n < 192) {
+                h0 = (n - 128) / 4;
+                h1 = h0 + 1;
+                slot = 12 + n % 4;
+            } else {
+                h0 = 0;
+                h1 = 16;
+                slot = 16;
+            }
+            for (uint32_t h = h0; h < h1; h++) {
+                noc_async_write(
+                    src, get_noc_addr(CA(A_GDNT + 2 * h), CA(A_GDNT + 2 * h + 1), raddr(gx_off) + slot * 2048), 2048);
+            }
+            noc_async_write_barrier();
+            for (uint32_t h = h0; h < h1; h++) {
+                noc_semaphore_inc(get_noc_addr(CA(A_GDNT + 2 * h), CA(A_GDNT + 2 * h + 1), s_gx), 1);
+            }
+        }
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(2);
+    }
+    if constexpr (Role::hc) {
+        const uint32_t j = idx;
+        cb_wait_front(cb_yp, 1);
+        send_to(get_read_ptr(cb_yp), 2048, hub_x, hub_y, raddr(NCT("off_gg")) + j * 2048, s_g);
+        stamp<cb_ts>(3);
+        cb_wait_front(cb_hn, 4);
+        for (uint32_t s = 0; s < 4; s++) {
+            write_pages(CA(A_HOUT), cb_hn, s, s * 64 + j, 1, 1);
+        }
+        noc_async_write_barrier();
+        stamp<cb_ts>(4);
+    }
+    if constexpr (Role::gdn) {
+        const uint32_t h = idx - GDN0;
+        cb_wait_front(cb_y, gdn::NC);
+        if (!(h & 1)) {
+            wait_sem(get_semaphore(SEM_CS), 1);
+        }
+        for (uint32_t c = (h & 1) ? 8 : 0; c < gdn::NC; c++) {
+            const uint32_t ch = ch_tile(c, h);
+            write_pages(CA(A_CS), cb_cs, 1 * gdn::NC + c, 0 * 128 + ch, 1, 1);
+            write_pages(CA(A_CS), cb_cs, 2 * gdn::NC + c, 1 * 128 + ch, 1, 1);
+            write_pages(CA(A_CS), cb_gx, c, 2 * 128 + ch, 1, 1);
+        }
+        stamp<cb_ts>(1);
+        for (uint32_t b = 0; b < B; b++) {
+            cb_wait_front(cb_sn, 16);
+            write_pages(CA(A_S), cb_sn, 0, (b * 16 + h) * 16, 16, 1);
+            noc_async_write_barrier();
+            cb_pop_front(cb_sn, 16);
+        }
+        stamp<cb_ts>(2);
+        cb_wait_front(cb_out, 4);
+        {
+            const uint32_t src = get_read_ptr(cb_out);
+            const uint32_t dst = raddr(NCT("off_of")) + h * 4 * 2048;
+            const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
+                           n = CA(A_HCR + 4);
+            noc_async_write_multicast(src, mc_addr(x0, y0, x1, y1, dst), 4 * 2048, n);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_of), 1, n);
+            noc_async_atomic_barrier();
+        }
+        stamp<cb_ts>(3);
+        write_pages(CA(A_DBGO), cb_out, 0, h * 4, 4, 1);
+        noc_async_write_barrier();
+    }
+    ts_flush<cb_ts>(CA(A_TS), idx);
+#elif defined(COMPILE_FOR_TRISC)
+    const uint32_t eps_bits = get_common_arg_val<uint32_t>(0), B = get_common_arg_val<uint32_t>(1);
+    const uint32_t idx = get_arg_val<uint32_t>(0);
+    if constexpr (Role::gdn) {
+        compute_kernel_hw_startup(cb_cs, cb_cw, cb_y);
+    } else if constexpr (Role::hc) {
+        compute_kernel_hw_startup(cb_x, cb_x, cb_sq);
+    } else if constexpr (Role::hub) {
+        compute_kernel_hw_startup(cb_ssr, cb_ssr, cb_hs);
+    } else if constexpr (Role::proj) {
+        compute_kernel_hw_startup(cb_xf, cb_wp, cb_po);
+    }
+    if constexpr (Role::hc) {
+        hc::hc_sumsq<cb_x, cb_hcst, cb_sq, cb_ss>();
+    }
+    if constexpr (Role::leader) {
+        cb_wait_front(cb_ssr, 8);
+        cb_reserve_back(cb_ssl, 1);
+        hc::sum_tiles(cb_ssr, 8, 1, 0, cb_ssl, 0);
+        cb_push_back(cb_ssl, 1);
+    }
+    if constexpr (Role::hub) {
+        hc::hub_norm<cb_ssr, cb_hs, cb_hcst, cb_r>(eps_bits);
+    }
+    if constexpr (Role::hc) {
+        hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
+        hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
+    }
+    if constexpr (Role::leader) {
+        cb_wait_front(cb_dpr, 72);
+        cb_reserve_back(cb_dl, 9);
+        for (uint32_t n = 0; n < 9; n++) {
+            hc::sum_tiles(cb_dpr, 8, 9, n, cb_dl, n);
+        }
+        cb_push_back(cb_dl, 9);
+    }
+    if constexpr (Role::hub) {
+        hc::hub_down<cb_dpr, cb_hs, cb_hcst, cb_h, cb_inj>();
+    }
+    if constexpr (Role::hc) {
+        hc::hc_up_gate<cb_h, cb_wu, cb_g, cb_xn, cb_bin>();
+    }
+    if constexpr (Role::proj) {
+        mm_cols<cb_xf, cb_wp, cb_po>(idx < NPT - 2 * NPROJ ? 3 : 2);
+    }
+    if constexpr (Role::gdn) {
+        const uint32_t h = idx - GDN0;
+        gdn::conv<cb_gx, cb_cs, cb_cw, cb_y>();
+        gdn::qk_norm<cb_y, cb_cst, cb_gsq, cb_rn, cb_qk>(eps_bits);
+        gdn::gates<cb_gx, cb_adt, cb_cst, cb_t, cb_gb>(h);
+        cb_wait_front(cb_qk, 8);
+        cb_wait_front(cb_y, gdn::NC);
+        cb_wait_front(cb_gb, 2);
+        for (uint32_t b = 0; b < B; b++) {
+            gdn::user_step<
+                cb_qk,
+                cb_y,
+                cb_cst,
+                cb_gb,
+                cb_qkv0,
+                cb_t1,
+                cb_sc,
+                cb_S,
+                cb_sv,
+                cb_vr,
+                cb_u,
+                cb_kc,
+                cb_sn,
+                cb_snv,
+                cb_o0,
+                cb_O>(b, b == 0);
+        }
+        gdn::out_norm<cb_O, cb_gx, cb_cst, cb_gsq, cb_rn, cb_gnw, cb_gtmp, cb_out>(eps_bits);
+    }
+    if constexpr (Role::hc) {
+        mm_cols<cb_of, cb_wo, cb_yp>(1);
+        combine();
+    }
+#endif
+}
