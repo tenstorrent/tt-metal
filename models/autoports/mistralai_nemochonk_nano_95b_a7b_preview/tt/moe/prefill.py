@@ -58,6 +58,7 @@ class MoEWeights:
     bias_t: object = None  # [1,1,32,512] fp32 tile, every row = router_biases (device router)
     fidelity: str = "hifi2"  # routed-expert matmuls
     timings: dict = field(default_factory=dict)
+    gd_t: object = None  # [1,1,3072,320] bf16 per chip: [gate_c (128) | down_c (192)], one fused linear (gate_down)
 
 
 def upload_experts(mesh, block_idx, fmt="bfp8"):
@@ -96,7 +97,17 @@ def prepare_moe_weights(mesh, block, fmt="bfp8", fidelity="hifi2") -> MoEWeights
     bias_t = cached(mesh, f"{tag}_bias_rows", lambda: bias.reshape(1, 1, 1, -1).expand(1, 1, 32, -1).contiguous(), rep,
                     ttnn.float32)
     experts = upload_experts(mesh, block.idx, fmt)
-    return MoEWeights(mesh, block, fmt, gate_t, bias, down_t, experts, norm, up_t, s1_t, s2_t, bias_t, fidelity)
+
+    def gd():  # chip c's columns: gate experts 128c.. | latent 192c..
+        gt, dt = lin_t("gate")(), lin_t("routed_expert_down_proj")()
+        ng, nx = gt.shape[-1] // L.TP, dt.shape[-1] // L.TP
+        return torch.cat([torch.cat([gt[..., c * ng:(c + 1) * ng], dt[..., c * nx:(c + 1) * nx]], dim=-1)
+                          for c in range(L.TP)], dim=-1)
+
+    gd_t = cached(mesh, f"{tag}_gd_c", gd, col, ttnn.bfloat16)
+    w = MoEWeights(mesh, block, fmt, gate_t, bias, down_t, experts, norm, up_t, s1_t, s2_t, bias_t, fidelity)
+    w.gd_t = gd_t
+    return w
 
 
 # ----------------------------------------------------------------------------------------------- routing (host)
@@ -562,16 +573,17 @@ def _mark(mesh, name):
         PROF["_t"] = now
 
 
-def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
+def routed_v2(w: MoEWeights, u, x_rm, T, debug=None, logits=None):
     """Device router + bucketing + experts. Returns ys: row-major bf16 [10*T, 768] (weighted, slot-major), this chip's
     hidden-slice partial."""
     mesh = w.mesh
     cores = expert_cores(mesh)
     G = len(cores)
     capr, n_rc = router_layout(T, G)
-    _mark(mesh, "pre")
-    logits = router_logits(w, u)
-    _mark(mesh, "router_logits")
+    if logits is None:
+        _mark(mesh, "pre")
+        logits = router_logits(w, u)
+        _mark(mesh, "router_logits")
     route_t = _rm(mesh, [T, 32], ttnn.uint32)
     bcnt = _rm(mesh, [n_rc, G * 16 + 16], ttnn.uint32)  # group counts + touched bitmap per router range
     blist = _rm(mesh, [n_rc * L.E, capr * 2], ttnn.uint32)
@@ -641,6 +653,62 @@ def slot_sum(w: MoEWeights, ys, T):
                      memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.generic_op([ys, acc], slotsum_program(ys, acc, T, expert_cores(w.mesh)))
     return acc
+
+
+def split_program(y, lc, xc, cores, round_x):
+    """y [T, 320] fp32 (fused gate|down linear, per chip) -> lc [T, 128] fp32 and xc [T, 192] bf16 (TILE)."""
+    T = y.shape[-2]
+    NG, NX = lc.shape[-1] // 32, xc.shape[-1] // 32
+    n_tr = T // 32
+    per, n_c = _tile_split(n_tr, len(cores))
+    use = cores[:n_c]
+    crs = merged_crs(use)
+    CB_I, CB_G, CB_X = 0, 1, 2
+    cbs = [_cbd(crs, CB_I, ttnn.float32, 4096, 2 * (NG + NX), [32, 32]),
+           _cbd(crs, CB_G, ttnn.float32, 4096, 2 * NG, [32, 32]), _cbd(crs, CB_X, ttnn.bfloat16, 2048, 2 * NX, [32, 32])]
+    check_cbs(y.device(), "split", cbs)
+    rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for i, c in enumerate(use):
+        tr0 = i * per
+        k = max(0, min(per, n_tr - tr0))
+        rr[c.x][c.y] = [y.buffer_address(), tr0, k]
+        cr[c.x][c.y] = [k]
+        wr[c.x][c.y] = [lc.buffer_address(), xc.buffer_address(), tr0, k]
+    u2d = [ttnn.UnpackToDestMode.Default] * 64
+    u2d[CB_I] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_split_reader.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_I, NG, NX] + _tacc(y), runtime_args=rr,
+                              config=ttnn.ReaderConfigDescriptor()),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_split_compute.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_I, CB_G, CB_X, NG, NX],
+                              defines=[("PF_ROUND", "1" if round_x else "0")], runtime_args=cr, config=_cc_u2d(u2d)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_split_writer.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_G, CB_X, NG, NX] + _tacc(lc) + _tacc(xc), runtime_args=wr,
+                              config=ttnn.WriterConfigDescriptor()),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+GD_FUSED = os.environ.get("NEMO_MOE_GD_FUSED", "1") == "1"
+
+
+def gate_down(w: MoEWeights, u):
+    """One fused linear u [T,3072] x [gate_c | down_c] (fp32 out), split on device into the chip's fp32 router logits
+    and bf16 latent x (rounded to 1+6 bits with LoFi experts), then the two all-gathers. Returns (logits [1,1,T,512]
+    fp32, x [1,1,T,768] bf16), replicated."""
+    T = u.shape[-2]
+    y = lin(u, w.gd_t, ttnn.float32, compute_cfg("hifi4", packer_l1_acc=True))
+    mk = lambda n, dt: ttnn.empty([1, 1, T, n], dtype=dt, layout=ttnn.TILE_LAYOUT, device=w.mesh,  # noqa: E731
+                                  memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    lc, xc = mk(L.E // L.TP, ttnn.float32), mk(L.LATENT // L.TP, ttnn.bfloat16)
+    ttnn.generic_op([y, lc, xc], split_program(y, lc, xc, expert_cores(w.mesh), _round_acts(w)))
+    ttnn.deallocate(y)
+    logits = all_gather(lc, dim=3)
+    ttnn.deallocate(lc)
+    x = all_gather(xc, dim=3)
+    ttnn.deallocate(xc)
+    return logits, x
 
 
 def router_logits(w: MoEWeights, u):
@@ -730,11 +798,16 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
         PROF = {"_T": T}
         _CALLS.append(PROF)
     _mark(mesh, "pre")
-    x = latent_x(w, u)  # [1,1,T,768]
+    if GD_FUSED and w.gd_t is not None:
+        logits, x = gate_down(w, u)
+        _mark(mesh, "gate_down")
+    else:
+        logits = None
+        x = latent_x(w, u)  # [1,1,T,768]
     x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
     ttnn.deallocate(x)
     _mark(mesh, "latent_x")
-    ys = routed_v2(w, u, x_rm, T, dbg)
+    ys = routed_v2(w, u, x_rm, T, dbg, logits=logits)
     ttnn.deallocate(x_rm)
     acc = slot_sum(w, ys, T)  # [1,1,T,768] fp32 chip partial
     ttnn.deallocate(ys)
