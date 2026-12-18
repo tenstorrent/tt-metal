@@ -381,7 +381,7 @@ output lattice**, which a golden that only casts dtypes is not.
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python
-MatmulGolden(math_fidelity=MathFidelity.HiFi4, transpose_srcA=Transpose.No, arch=None, blocks=None)
+MatmulGolden(math_fidelity=MathFidelity.HiFi4, transpose_srcA=Transpose.No, arch=None, blocks=None, register_format_hint=None)
 ```
 
 A matmul decomposes into fidelity phases exactly as an element-wise multiply
@@ -395,15 +395,16 @@ in Dest. The only difference is that the partial product is a *matrix* product.
 | `models_fidelity(cfg)` | The FPU's answer for this input format: its split has to be modelled, and the datums have to be floats. All three architectures model it, so `False` means an integer input, where the exact product is what the device gives too. |
 | `_product(srcA, srcB, layout, k_face)` | The one place operand order lives, so a subclass inverting it overrides neither `apply` nor `partial_product`. `k_face` picks the 16-wide slice of the inner dimension. Arranges the two registers into matrices and hands them to `blocks.fpu_sum_of_products`. |
 | `operand_geometry`, `output_geometry` | Each operand's tile shape from `MatmulLayout`, see "Tiny tiles". |
+| `_default_src_format`, `_resolve_dest_format` | The hint's family for both src registers and a 16-bit Dest, see "MxFp4_2x". Without a hint, the base class's. |
 
 Module functions in `pipelines/matmul.py`, not class members, since no
 architecture overrides them:
 
 | Function | Notes |
 |---|---|
-| `k_faces(tile_dims_A)` | How many MVMULs cover one tile's inner dimension: A's columns over 16, since SrcA's face is 16x16. 2 for a 32-wide K, 1 for a 16x16 tile. One Dest write each. |
+| `k_faces(tile_dims_A, k_face_dim=16)` | How many MVMULs cover one tile's inner dimension: A's columns over 16, since SrcA's face is 16x16. 2 for a 32-wide K, 1 for a 16x16 tile, 1 with a 2x register format (`k_face_dim=32`). One Dest write each. |
 | `face_order_permutation(dims)` | Index maps between a tile's face order and its logical matrix, for any tile shape. |
-| `k_face_indices(tile_dims_A, tile_dims_B, k_face)` | The 16-wide window of A's columns and 16-tall window of B's rows one MVMUL reads. |
+| `k_face_indices(tile_dims_A, tile_dims_B, k_face, k_face_dim=16)` | The `k_face_dim`-wide window of A's columns and `k_face_dim`-tall window of B's rows one MVMUL reads. |
 
 ### Accumulation: exact within one MVMUL, rounded at every Dest write
 
@@ -496,6 +497,31 @@ not modelled.
 
 A transposed SrcA needs a full B tile. The unpack refuses a partial one, as
 the kernel's assert does, and `test_matmul_tiny` only transposes 32x32 B tiles.
+
+### MxFp4_2x
+
+`MatmulSpec(MathFidelity.LoFi, register_format_hint=DataFormat.MxFp4_2x_A)`
+is the harness's `register_format_hint`. Without it an MxFp4 input unpacks to
+Float16_b like every MX format. With it both src registers hold the 2x format,
+which changes three things:
+
+| | Plain MxFp4 | `MxFp4_2x_A` | `MxFp4_2x_B` |
+|---|---|---|---|
+| src family | Float16_b | Float16 | Float16_b |
+| 16-bit Dest | Float16_b | Float16 | Float16_b |
+| Dest writes per K tile | 2 | 1 | 1 |
+
+SrcA expands two datums per element, so one MVMUL contracts the whole 32-wide
+K and the kernel runs 8 MVMULs per tile instead of 16. Each K tile is then one
+exact sum rounded once into Dest. With fp4 operands a Float16 Dest holds both
+halves' sums exactly, so only 2x_B shows the single rounding, and only 2x_A
+shows the wider Dest.
+
+The golden refuses what the 2x path cannot run: a fidelity other than LoFi, a
+transposed SrcA, a non-MxFp4 input, a tile other than 32x32, and a 16-bit
+`dest_format` outside the hint's family. With `dest_acc` Dest is Float32 as
+usual. `MxFp4_2x_A/B` stay out of the architecture's L1 and src tables. The
+pipeline asks for the family instead.
 
 ### Multi-tile operands
 
