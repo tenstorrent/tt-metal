@@ -33,7 +33,10 @@ constexpr uint32_t GU_TILES = 128;  // per item per bank
 constexpr uint32_t DN_TILES = 64;   // per item per bank
 constexpr uint32_t BFP8 = 1088;
 constexpr uint32_t NPEER = 8;
-constexpr uint32_t D_HX = 4;    // h all-gather ring depth (items)
+#ifndef Q4_MOE_D_HX
+#define Q4_MOE_D_HX 4
+#endif
+constexpr uint32_t D_HX = Q4_MOE_D_HX;  // h all-gather ring depth (items); cb_hx = D_HX * 8 tiles
 constexpr uint32_t N_RT = 36;   // router cores (9 N tiles x 4 K quarters)
 constexpr uint32_t RT_KQ = 16;  // K tiles per router core
 constexpr uint32_t N_CST = 33;  // cst CB: [0] E0 (ones in col 0), [1+s] P32_s (col s -> col 0)
