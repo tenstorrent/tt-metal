@@ -1,0 +1,275 @@
+"""The latent shortcut MoE FFN sublayer as one fused program per chip (TP = mesh columns).
+
+    hub: pre-read u = norm_sc(read_sc(X)) -> relay -> act_u (streamers)
+         head write of the mixer's partials (z[1-parity]) -> read g = norm_ffn(read(X')) -> relay -> act_g
+    streamers, in table order:
+      J_gate  act_u @ gate[chip experts]^T   fp32 -> the MoE router cores' logits landing (moe.sem_logits)
+      J_down  act_u @ down[chip latent]^T    bf16 rounded 1+6 -> the MoE red core's x landing (moe.sem_x)
+      w1s     act_g @ W1s[chip hidden]^T     clamped squared ReLU, rounded -> relay (act2 [0, KS))
+      w2up    act2 @ [W2s slice | 0 | W_up latent slice]^T  fp32 partial -> hub z[parity] slots + CCL
+    MoE roles (tt/moe/role.py): router, experts, combine, red -> rn slice -> relay (act2 [KS + P, K2))
+    relay: one multicast per landing (u, g, act2) to the streamers' bounding box.
+
+The FFN partial is not written here: the next program's hub writes it at its head (head_write; all decode programs
+defer their write that way, so the block-start X the shortcut reads is the one the mixer saw).
+
+act2 holds K2 = KS + P + S tiles per row tile: the shared hidden slice (KS), P zero tiles (the w1s job's zero weight
+rows; they keep K2 a multiple of the streamer's K block) and the chip's rn slice (S).
+"""
+from __future__ import annotations
+
+import torch
+
+import ttnn
+
+from ..moe import role as MR
+from .ccl import LineAllGather
+from .hub import D, Hub, ResidualState
+from .program import KERNEL_DIR, FusedProgram, Role, Variant, tile_bytes
+from .streamer import EPI_CLAMPED_SQ_RELU, EPI_ROUND, Dest, Job, Streamers, dram_bank_cores, noc_xy
+
+E, LATENT, SHARED = 512, 768, 4096
+
+
+def rect_of(free, n, grid, prefer_w=None):
+    """The first free w x h rectangle of n cores (squarest first), else None."""
+    shapes = sorted(((w, n // w) for w in range(1, n + 1) if n % w == 0 and w <= grid.x and n // w <= grid.y),
+                    key=lambda s: (abs(s[0] - s[1]), -s[0]))
+    for w, h in shapes:
+        for y0 in range(grid.y - h + 1):
+            for x0 in range(grid.x - w + 1):
+                run = [(x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
+                if all(p in free for p in run):
+                    return run
+    return None
+
+
+def moe_layout(mesh, B, hub_cores, per_bank=4, nc=24):
+    """Cores of the MoE FFN program around fixed hub cores: experts (2 per bank, next to the banks), streamers (the
+    next per_bank per bank), router rectangle (B cores), red, CCL, relay, combine (nc, fewer if the grid is short)."""
+    grid = mesh.compute_with_storage_grid_size()
+    experts = dram_bank_cores(mesh, 2)
+    streamers = dram_bank_cores(mesh, per_bank, skip=2)
+    taken = {(c.x, c.y) for _, c in experts + streamers} | {(c.x, c.y) for c in hub_cores}
+    free = {(x, y) for y in range(grid.y) for x in range(grid.x)} - taken
+    run = rect_of(free, B, grid)
+    if run is None:
+        raise RuntimeError(f"no router rectangle of {B} cores")
+    free -= set(run)
+    order = sorted(free, key=lambda p: (p[1], p[0]))
+    red, ccl, relay = order[:3]
+    rest = order[3:]
+    while nc > len(rest) or 24 % nc:
+        nc -= 1
+    cc = lambda p: ttnn.CoreCoord(*p)  # noqa: E731
+    return dict(experts=experts, streamers=streamers, routers=[cc(p) for p in run], red=cc(red), ccl=cc(ccl),
+                relay=cc(relay), combine=[cc(p) for p in rest[:nc]])
+
+
+class MoEWeights:
+    """Torch weights of one MoE block's FFN (deployed values) and its connection parameters."""
+
+    def __init__(self, block):
+        from .. import ckpt
+
+        p = ckpt.sub(block, "ffn")
+        self.block = block
+        self.gate = ckpt.linear(p + "gate").float()  # [512, 3072]
+        self.down = ckpt.linear(p + "routed_expert_down_proj").float()  # [768, 3072]
+        self.up = ckpt.linear(p + "routed_expert_up_proj").float()  # [3072, 768]
+        self.w1s = ckpt.linear(p + "shared_experts.w1").float()  # [4096, 3072]
+        self.w2s = ckpt.linear(p + "shared_experts.w2").float()  # [3072, 4096]
+        self.gamma = ckpt.vec(p + "ffn_norm.weight")
+        self.read = ckpt.vec(p + "ffn_connection.reader.read_logit")
+        self.write = ckpt.vec(p + "ffn_connection.writer.write_logit")
+        self.ret = ckpt.vec(p + "ffn_connection.writer.discount.retention_logit")
+        self.gamma_sc = ckpt.vec(p + "shortcut_moe_pre_norm.weight")
+        self.read_sc = ckpt.vec(p + "shortcut_moe_reader.read_logit")
+
+
+class MoEFFN:
+    def __init__(self, mesh, state: ResidualState, landings, res: MR.MoEResident, mw: MR.MoEDecodeWeights,
+                 w: MoEWeights, layout, *, prev_write_logits, prev_retention_logits, parity=0, zcount_prev=None,
+                 block_tiles=8, ring_blocks=24, max_inflight=2, pos_addr=0, moe_link=None, trace=True,
+                 weight_tensor=None):
+        """layout: moe_layout(); prev_*: the write of the previous sublayer (the mixer), applied at the head;
+        zcount_prev: per hub core, the partial-entry count of that sublayer's program (None: 0, host-written)."""
+        self.mesh, self.state = mesh, state
+        p = self.plan = state.plan
+        R, RT, H = p.R, p.RT, p.H
+        TP = int(mesh.shape[1])
+        EPC, S = E // TP, (LATENT // 32) // TP
+        KS = SHARED // TP // 32
+        P = (-(KS + S)) % block_tiles
+        K2 = KS + P + S
+        self.K2, self.KS, self.P, self.S = K2, KS, P, S
+        self.prog = prog = FusedProgram(mesh, f"moe_ffn.p{parity}")
+        st_place = layout["streamers"]
+        scores = [c for _, c in st_place]
+        SC = len(scores)
+        relay, ccl = layout["relay"], layout["ccl"]
+        tb = tile_bytes(ttnn.bfloat16, R)
+        tb32 = tile_bytes(ttnn.float32, R)
+
+        # ---- landings (grid tensors: absolute addresses, writable from any role) and their CBs on the streamers
+        L_u = landings.get("act", D // 32)
+        L_g = landings.get("act_b", D // 32)
+        L_2 = landings.get(f"moe_act2_{TP}", K2)
+        a_u, a_g, a_2 = L_u.buffer_address(), L_g.buffer_address(), L_2.buffer_address()
+        cb_u = prog.cb("ffn.u", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_u)
+        cb_g = prog.cb("ffn.g", scores, ttnn.bfloat16, RT * (D // 32), tile=(R, 32), tensor=L_g)
+        cb_2 = prog.cb("ffn.a2", scores, ttnn.bfloat16, RT * K2, tile=(R, 32), tensor=L_2)
+        box_c = scores + [relay]
+        xs, ys = [c.x for c in box_c], [c.y for c in box_c]
+        box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
+        bx0, by0 = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
+        bx1, by1 = noc_xy(mesh, ttnn.CoreCoord(max(xs), max(ys)))
+        # one cumulative semaphore per consumer: streamers see u at 1, g at 2, act2 at 3; the relay counts the hub's
+        # u slices (H), g slices (2H), then the w1s producers and the rn slice
+        s_act = prog.sem("ffn.act", box)
+        s_relay = prog.sem("ffn.relay", [relay])
+        out_g = prog.cb("ffn.out_g", scores, ttnn.float32, 2 * RT, tile=(R, 32))
+        out_b = prog.cb("ffn.out_b", scores, ttnn.bfloat16, 2 * RT * 2, tile=(R, 32))
+        out_z = prog.cb("ffn.out_z", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
+
+        # ---- hub
+        hub = self.hub = Hub(prog, state, gamma=w.gamma, read_logits=w.read.tolist(),
+                             write_logits=list(prev_write_logits), retention_logits=list(prev_retention_logits),
+                             parity=parity, head_write=True, tail_write=False, pre_gamma=w.gamma_sc,
+                             pre_read_logits=w.read_sc.tolist())
+        hub.act_via_relay(relay, lambda off: a_u + off, s_relay, pre=True)
+        hub.act_via_relay(relay, lambda off: a_g + off, s_relay)
+        self.ccl = cc = LineAllGather(prog, ccl, hub)
+
+        # ---- job splits
+        ng, nd, n1 = EPC // 32, S, KS + P
+        assert ng + nd <= SC, "gate and down tiles on distinct streamer cores"
+        split_g = [1 if i < ng else 0 for i in range(SC)]
+        split_d = [1 if ng <= i < ng + nd else 0 for i in range(SC)]
+        split_1 = [n1 // SC + (1 if i < n1 % SC else 0) for i in range(SC)]
+        n1_cores = sum(1 for v in split_1 if v)
+        nz = D // 32
+        assert nz % SC == 0
+        nt_z = nz // SC
+
+        # ---- MoE roles (their reduce-scatter on the second fabric link when there is one: the CCL core has link 0)
+        if moe_link is None:
+            from .mesh import line
+
+            moe_link = 1 if line(mesh).links > 1 else 0
+        self.moe = moe = MR.MoEDecode(
+            prog, res, mw, router_cores=layout["routers"], expert_cores=layout["experts"],
+            combine_cores=layout["combine"], logits_count=lambda chip, core: ng, x_count=lambda chip, core: nd,
+            up_act_dest=lambda chip: Dest(0, *noc_xy(mesh, relay), *noc_xy(mesh, relay), a_2 + (KS + P) * tb,
+                                          s_relay, 1, 0, 0, 0, K2 * tb),
+            pos_addr=pos_addr, link=moe_link)
+
+        # ---- weights per chip
+        def chip_rows(t, c, n):
+            return t[c * n:(c + 1) * n]
+
+        gate_c = [chip_rows(w.gate, c, EPC) for c in range(TP)]
+        down_c = [chip_rows(w.down, c, S * 32) for c in range(TP)]
+        w1_c = [torch.cat([chip_rows(w.w1s, c, KS * 32), torch.zeros(P * 32, D)]) for c in range(TP)]
+        w2up_c = [torch.cat([w.w2s[:, c * KS * 32:(c + 1) * KS * 32], torch.zeros(D, P * 32),
+                             w.up[:, c * S * 32:(c + 1) * S * 32]], dim=1) for c in range(TP)]
+
+        st = self.streamers = Streamers(prog, "ffn", st_place, rows=R, row_tiles=RT, block_tiles=block_tiles,
+                                        ring_blocks=ring_blocks, max_inflight=max_inflight)
+        routers = layout["routers"]
+
+        def d_gate(chip, ci, core):
+            if not split_g[ci]:
+                return []
+            addr = res.addr("logits") + res.logits_off(st.n0(jg, ci), 0)
+            out = []
+            for d in MR.rect_dests(mesh, routers, addr, moe.sem_logits):
+                d.first, d.count, d.row_stride = 0, 1, res.LT * tb32
+                out.append(d)
+            return out
+
+        rx, ry = noc_xy(mesh, res.red)
+
+        def d_down(chip, ci, core):
+            if not split_d[ci]:
+                return []
+            n = st.n0(jd, ci)
+            return [Dest(0, rx, ry, rx, ry, res.addr("x") + res.x_off(chip[1], n, 0), moe.sem_x, 1, 0, 0, 1,
+                         24 * tb)]
+
+        lx, ly = noc_xy(mesh, relay)
+
+        def d_w1(chip, ci, core):
+            if not split_1[ci]:
+                return []
+            return [Dest(0, lx, ly, lx, ly, a_2 + st.n0(j1, ci) * tb, s_relay, 1, 0, 0, split_1[ci], K2 * tb)]
+
+        hx = [noc_xy(mesh, c) for c in p.cores]
+        cx = noc_xy(mesh, ccl)
+        PH = p.rtiles_per_hub
+        local_entries = [0] * H
+        ccl_entries = 0
+
+        def zsplit(ci):
+            lo0, hi0 = ci * nt_z, (ci + 1) * nt_z
+            for h in range(H):
+                lo, hi = max(lo0, h * PH), min(hi0, (h + 1) * PH)
+                if lo < hi:
+                    yield h, lo, hi, lo0
+
+        for ci in range(SC):
+            for h, *_ in zsplit(ci):
+                local_entries[h] += 1
+                ccl_entries += 1
+
+        def d_z(chip, ci, core):
+            out = []
+            rank = chip[1]
+            for h, lo, hi, lo0 in zsplit(ci):
+                m = lo - h * PH
+                out.append(Dest(0, *hx[h], *hx[h], hub.z_slot_addr(rank) + m * tb32, hub.zsem, 1, 0, lo - lo0, hi - lo,
+                                p.F * 4096))
+                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb32, cc.sem, 1, 0, lo - lo0, hi - lo, p.F * 4096))
+            return out
+
+        from .program import NO_SEM
+
+        jg = st.add_job(Job("gate", gate_c, cb_u, s_act, 1, out_g, ct=1, dests=d_gate, split=split_g, pop_act=False))
+        jd = st.add_job(Job("down", down_c, cb_u, NO_SEM, 0, out_b, epi=EPI_ROUND, ct=1, dests=d_down,
+                            split=split_d))
+        j1 = st.add_job(Job("w1s", w1_c, cb_g, s_act, 2, out_b, epi=EPI_CLAMPED_SQ_RELU | EPI_ROUND, ct=1,
+                            dests=d_w1, split=split_1))
+        st.add_job(Job("w2up", w2up_c, cb_2, s_act, 3, out_z, ct=1, dests=d_z))
+
+        # ---- relay: u, g, act2 (one multicast each)
+        def mc(addr):
+            return Dest(1, bx0, by0, bx1, by1, addr, s_act, len(box), 1, 0, 0, 0)
+
+        relay_args = ([3]
+                      + [s_relay, H, a_u, 1, RT * (D // 32) * tb, 1] + mc(a_u).words()
+                      + [s_relay, 2 * H, a_g, 1, RT * (D // 32) * tb, 1] + mc(a_g).words()
+                      + [s_relay, 2 * H + n1_cores + 1, a_2, 1, RT * K2 * tb, 1] + mc(a_2).words())
+        prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay])],
+                           per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
+
+        hub.zcount = list(zcount_prev) if zcount_prev is not None else [0] * H
+        cc.ready_count = ccl_entries
+        self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(H)]
+        if weight_tensor is not None:
+            st.weight_tensor, st.core_offset = weight_tensor
+            prog.io_tensors.append(st.weight_tensor)
+        else:
+            from ..common import heartbeat
+
+            with heartbeat("moe_ffn weights", every=20):
+                st.build_weights()
+        self.weights = (st.weight_tensor, st.core_offset)
+        st.role()
+        hub.role()
+        cc.role()
+        if trace:
+            prog.enable_trace()
+        self.floor_bytes = st.weight_bytes_per_chip()
+
+    def run(self):
+        return self.prog.run()
