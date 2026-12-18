@@ -3,7 +3,8 @@
 Files:
 - `kernels/lmhead.hpp` (namespace `q4::lm`): top-32 heaps, list merges and the integer sampler.
 - `kernels/test_lmhead.cpp`: the program (one `.cpp` for NCRISC, BRISC and TRISC).
-- `tests/test_fused_lmhead.py`: placement, program build, and the accuracy, distribution and perf tests.
+- `tt/fused/lmhead.py`: placement, program build, `LmHead` class, params helpers, host sampler model.
+- `tests/test_fused_lmhead.py`: accuracy, distribution, perf and API tests.
 
 The stage includes `kernels/hc_mix.hpp` for the final hyper-connection mixer and does not change it.
 
@@ -176,10 +177,24 @@ the fp32 softmax of the device top-32:
 
 ## Integration API
 
-Construction (once, for a given B bucket): build `plan = Plan(md, R=8, W=4, NBUF=2, rnoc=0)`, then
-`build(md, plan, B, ts, tens, dbg_logits, gsems)` → `[MeshProgramDescriptor parity0, parity1]`. Both are in
-`tests/test_fused_lmhead.py`; move them to `tt/fused/lmhead.py` when integrating. The defaults are the measured best:
-DFL=4, GATE=1, KC=8, BANKROWS 0:2,4:5, RNB 0:1.
+Python API: `tt/fused/lmhead.py`.
+
+```python
+from tt.fused.gdn_layer import GdnShared
+from tt.fused.lmhead import LmHead, make_params, params_tensor, tokens_tensor, write_params
+
+shared = GdnShared(md)                       # cst, ts
+t_par, t_tok = params_tensor(md), tokens_tensor(md)
+head = LmHead(shared, L, B, hin, t_par, t_tok, dbg_topk=False, dbg_logits=False)   # L: WeightLoader
+write_params(t_par, make_params(B, temperature=0.6, top_k=20, top_p=0.95, seeds=[...]), md)   # on batch change
+head.run()                                   # per step, inside the decode trace
+```
+
+`hin` is the final hyper state as the layers write it: [32, 8192] bf16 TILE per chip (replicated, or sharded [64, 8192]
+with identical halves). `LmHead` makes its own fabric global semaphores (on the xc core), and its `dbg` / `lg`
+debug tensors. `Plan` / `build` (placement and program descriptors) live in the same module. The defaults are the
+measured best: DFL=4, GATE=1, KC=8, BANKROWS 0:2,4:5, RNB 0:1 (env overrides for experiments).
+`tests/test_fused_lmhead.py MODE=api` runs this path.
 
 Tensors (all persistent, replicated unless noted; I/O list order for `ttnn.generic_op`):
 

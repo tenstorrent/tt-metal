@@ -63,6 +63,7 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
 constexpr uint32_t NPT = 193;   // projection N tiles (6176 / 32)
 constexpr uint32_t GDN0 = 93;   // first GDN core
+constexpr uint32_t VOCAB = 248320;
 
 // common args (DM)
 enum : uint32_t {
@@ -91,7 +92,10 @@ enum : uint32_t {
     A_GDNT = 31,   // 16 x (x, y)
     A_HCT = 63,    // 64 x (x, y)
     A_ALLR = 191,  // whole grid rect noc x0 y0 x1 y1, n
+    A_TOK = 196,   // EMB: token ids [1, 32] int32 row-major (one 128 B page)
+    A_EMB = 197,   // EMB: embedding table [vocab, 2048] bf16 row-major (4 KB pages)
 };
+constexpr bool EMB = NCT("emb") != 0;  // layer 0: hyper state = 4 copies of embed(token), built in L1
 #define CA(i) get_common_arg_val<uint32_t>(i)
 
 #if defined(DM)
@@ -128,6 +132,43 @@ FORCE_INLINE uint32_t read_conv_inputs(uint32_t idx, uint32_t nt) {
         }
     }
     return ci;
+}
+
+// EMB: column tile j of the hyper state for all 4 streams: row b = embed(tok_b)[32j : 32j + 32] (bf16).
+// Staging: tokens (128 B) then 32 x 64 B row segments, in tile slot 1 of cb_x (rewritten as stream copy 1 below).
+FORCE_INLINE void embed_tiles(uint32_t j) {
+    const uint32_t x0 = get_write_ptr(cb_x);
+    const uint32_t stg = x0 + 2048;
+    noc_async_read(
+        get_noc_addr(0, InterleavedAddrGen<true>{.bank_base_address = CA(A_TOK), .page_size = 128}), stg, 128);
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg);
+    uint32_t ids[32];
+    for (uint32_t b = 0; b < 32; b++) {
+        const uint32_t t = tok[b];
+        ids[b] = t < VOCAB ? t : 0;
+    }
+    const InterleavedAddrGen<true> g{.bank_base_address = CA(A_EMB), .page_size = 4096};
+    for (uint32_t b = 0; b < 32; b++) {
+        noc_async_read(get_noc_addr(ids[b], g, j * 64), stg + 128 + b * 64, 64);
+    }
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg + 128);
+    volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x0);
+    for (uint32_t b = 0; b < 32; b++) {
+        const uint32_t f = b < 16 ? 0 : 2;
+        const uint32_t o0 = (f * 512 + (b % 16) * 32) / 4, o1 = o0 + 512 / 4;
+        for (uint32_t w = 0; w < 8; w++) {
+            dst[o0 + w] = src[b * 16 + w];
+            dst[o1 + w] = src[b * 16 + 8 + w];
+        }
+    }
+    for (uint32_t s = 1; s < 4; s++) {
+        volatile tt_l1_ptr uint32_t* d = dst + s * 512;
+        for (uint32_t w = 0; w < 512; w++) {
+            d[w] = dst[w];
+        }
+    }
 }
 
 FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem) {
@@ -373,7 +414,11 @@ void kernel_main() {
         cb_reserve_back(cb_hcst, 12);
         read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
         cb_reserve_back(cb_x, 4);
-        read_pages(CA(A_HIN), cb_x, 0, j, 4, 64);
+        if constexpr (EMB) {
+            embed_tiles(j);
+        } else {
+            read_pages(CA(A_HIN), cb_x, 0, j, 4, 64);
+        }
         cb_reserve_back(cb_nw, 4);
         read_pages(CA(A_HNW), cb_nw, 0, j, 4, 64);
         noc_async_read_barrier();

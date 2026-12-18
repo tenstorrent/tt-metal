@@ -18,7 +18,7 @@ sys.path.insert(0, MODEL)
 from qwen4_ref import gdn_recurrent, l2norm  # noqa: E402
 from tt.fused.common import ts_read  # noqa: E402
 from tt.fused.gdn_layer import GDN, HC, HUB, LEAD, PROJ, GdnAttnLayer, GdnShared, dev  # noqa: E402
-from tt.weights import WeightLoader  # noqa: E402
+from tt.weights import WeightLoader, load_embed  # noqa: E402
 
 EPS = 1e-6
 
@@ -106,13 +106,30 @@ def main():
     md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
     try:
         L = WeightLoader(md)
+        emb_kw = {}
+        if os.environ.get("EMB", "0") == "1":
+            toks = torch.randint(0, 248320, (32,), dtype=torch.int32)
+            toks[B:] = 0
+            e = L.raw("embed_tokens.weight")[toks.long()].float()
+            h = torch.cat([e] * 4, dim=1)
+            emb_kw = dict(
+                tokens=ttnn.from_torch(
+                    toks.reshape(1, 32),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=md,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+                ),
+                emb_table=load_embed(L),
+            )
         gold = golden(L, li, h, conv_state, rec, B)
         sh = GdnShared(md)
         hin = dev(torch.cat([h, h]), md, shard=True)
         hout = dev(torch.zeros(64, 8192), md, shard=True)
         S = dev(rec.reshape(2 * 32 * 16 * 128, 128), md, ttnn.float32, shard=True)
         cs = dev(conv_state.reshape(2 * 96, 4096), md, shard=True)
-        lay = GdnAttnLayer(sh, L, li, B, S, cs, hin, hout)
+        lay = GdnAttnLayer(sh, L, li, B, S, cs, hin, hout, **emb_kw)
         t = dict(lay.t)
         mpd, la = lay.progs[0]
         mpd1 = lay.progs[1][0]

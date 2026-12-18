@@ -571,7 +571,51 @@ def main():
         def read_par():
             return read_i32(t_par)
 
-        if mode == "acc":
+        if mode == "api":  # tt.fused.lmhead.LmHead with GdnShared, sharded [64, 8192] hin as the layers write it
+            from tt.fused.gdn_layer import GdnShared
+            from tt.fused.lmhead import LmHead, params_tensor, tokens_tensor, write_params
+
+            shared = GdnShared(md)
+            hin = ttnn.to_device(
+                ttnn.from_torch(
+                    torch.cat([h, h]).bfloat16(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
+                ),
+                md,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            t_p, t_o = params_tensor(md), tokens_tensor(md)
+            head = LmHead(shared, Lw, B, hin, t_p, t_o, dbg_topk=True)
+            gl, _ = golden_logits(Lw, h[:B])
+            ref = gl.argmax(-1)
+            top2 = gl.topk(2, dim=-1).values
+            for step in range(3):
+                if step == 1:
+                    write_params(t_p, make_params(B, temperature=0.6, seeds=list(range(32))), md)
+                head.run()
+                tok = read_i32(t_o)[:, 0, :B]
+                same = (tok[0] == tok[1]).all()
+                if step == 0:
+                    bad = [r for r in range(B) if tok[0, r] != ref[r] and top2[r, 0] - top2[r, 1] > 0.05]
+                    print(f"api greedy: chips equal {same}; mismatches beyond near-tie: {bad}")
+                    if bad:
+                        fails.append(f"api greedy {bad}")
+                else:
+                    cnt = read_i32(t_p)[:, :B, 7]
+                    print(
+                        f"api sample step {step}: chips equal {same}; counters {cnt[0, :4].tolist()}; tok {tok[0, :8]}"
+                    )
+                if not same:
+                    fails.append(f"api step {step}: chips differ")
+            ttnn.synchronize_device(md)
+            t0 = time.time()
+            for _ in range(nrep):
+                head.run()
+            ttnn.synchronize_device(md)
+            print(f"api: {nrep} launches, avg wall {(time.time()-t0)/nrep*1e6:.0f} us")
+        elif mode == "acc":
             t0 = time.time()
             gl, hs = golden_logits(Lw, h[:B])
             print(f"golden {time.time()-t0:.1f}s")

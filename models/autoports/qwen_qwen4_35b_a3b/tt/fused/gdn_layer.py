@@ -187,7 +187,7 @@ def build(md, L, li, t, B, p0, par=0):
         sem_go=11,
         sem_og=12,
     )
-    named = la.named_args() + list(sems.items())
+    named = la.named_args() + list(sems.items()) + [("emb", 1 if t.get("emb_table") is not None else 0)]
     allc = list(range(110))
     cores = crs([core(i) for i in allc])
 
@@ -227,6 +227,8 @@ def build(md, L, li, t, B, p0, par=0):
     assert len(common) == 63 + 128
     a0, a1 = noc(0), noc(109)
     common += [a0.x, a0.y, a1.x, a1.y, 110]
+    emb = t.get("emb_table") is not None
+    common += [t["tokens"].buffer_address(), t["emb_table"].buffer_address()] if emb else [0, 0]
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -376,7 +378,8 @@ class GdnAttnLayer:
     """Attention half of GDN layer li. S: [2*32*16*128, 128] fp32 sharded; cs: [2*96, 4096] bf16 sharded;
     hin/hout: [32, 8192] bf16 per chip (sharded [64, 8192])."""
 
-    def __init__(self, shared, L, li, B, S, cs, hin, hout):
+    def __init__(self, shared, L, li, B, S, cs, hin, hout, tokens=None, emb_table=None):
+        """tokens/emb_table (layer 0): build the hyper state from token ids in L1 instead of reading hin."""
         md = shared.md
         self.md = md
         hcw_nw = None
@@ -406,6 +409,8 @@ class GdnAttnLayer:
             ts=shared.ts,
             rb=shared.rb,
             gsem_addr=shared.gsem_addr,
+            tokens=tokens,
+            emb_table=emb_table,
         )
         self.t = t
         self.progs = [build(md, L, li, t, B, p0, par) for par in range(2)]

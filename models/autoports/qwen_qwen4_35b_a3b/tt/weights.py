@@ -374,3 +374,10 @@ def dram_used_per_chip(mesh):
     """(allocated, total) DRAM bytes per chip (the mesh allocator is lock-step: same on both chips)."""
     mv = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     return mv.num_banks * mv.total_bytes_allocated_per_bank, mv.num_banks * mv.total_bytes_per_bank
+
+
+def load_embed(L: WeightLoader):
+    """Token embedding [vocab, 2048] bf16 ROW_MAJOR, replicated (decode layer 0 gathers rows on device)."""
+    return L.put(
+        "embed_tokens_rm", lambda: L.raw("embed_tokens.weight").bfloat16(), ttnn.bfloat16, False, ttnn.ROW_MAJOR_LAYOUT
+    )
