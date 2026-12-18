@@ -45,6 +45,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReduceSpec,
     Registers,
     ReuseDestLayout,
+    SfpuModel,
     Typecast,
     get_golden,
     profile_for,
@@ -1558,7 +1559,7 @@ def test_l1_acc_and_the_l1_it_adds_onto_come_together(l1_acc, onto):
 # SFPU typecast
 
 
-def _typecast(values, src, dst, dest_format, trace=None):
+def _typecast(values, src, dst, dest_format, trace=None, model=SfpuModel.Granular):
     """`values` copied to Dest as `dest_format`, cast from `src` to `dst`, and
     packed to `dst`. Float16_b goes through SrcA, as its variants do."""
     direct = src != DataFormat.Float16_b
@@ -1577,6 +1578,7 @@ def _typecast(values, src, dst, dest_format, trace=None):
         dest_acc=dest_format in (DataFormat.Float32, DataFormat.Int32),
         dest_format=dest_format,
         trace=trace,
+        sfpu_model=model,
     ).flatten()
 
 
@@ -1585,7 +1587,8 @@ def _tile_repeating(values, dtype):
     return torch.tensor(values * (TILE // len(values) + 1), dtype=dtype)[:TILE]
 
 
-def test_typecast_float32_to_uint16_clamps_rounds_to_even_and_saturates():
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_float32_to_uint16_clamps_rounds_to_even_and_saturates(model):
     """The cases test_eltwise_unary_sfpu_quasar.py pins on the device for this
     pair: a negative clamps to 0, a tie goes to even, and past the range
     saturates."""
@@ -1603,11 +1606,13 @@ def test_typecast_float32_to_uint16_clamps_rounds_to_even_and_saturates():
         DataFormat.Float32,
         DataFormat.UInt16,
         DataFormat.Float32,
+        model=model,
     )
     assert out.tolist() == _tile_repeating([w for _, w in cases], torch.int64).tolist()
 
 
-def test_typecast_to_int8_in_a_32_bit_dest_packs_from_an_int32_word():
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_to_int8_in_a_32_bit_dest_packs_from_an_int32_word(model):
     """The 8-bit result is stored as a whole Int32 word, which the packer then
     narrows. Int8 is sign-magnitude, so it saturates at -127."""
     out = _typecast(
@@ -1615,28 +1620,69 @@ def test_typecast_to_int8_in_a_32_bit_dest_packs_from_an_int32_word():
         DataFormat.Float32,
         DataFormat.Int8,
         DataFormat.Float32,
+        model=model,
     )
     assert out[:3].tolist() == [-127, 2, 127]
 
 
-def test_typecast_int32_to_float16_b_rounds_ties_to_even():
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_int32_to_float16_b_rounds_ties_to_even(model):
     out = _typecast(
         _tile_repeating([257, 259, -257], torch.int32),
         DataFormat.Int32,
         DataFormat.Float16_b,
         DataFormat.Int32,
+        model=model,
     )
     assert out[:3].float().tolist() == [256.0, 260.0, -256.0]
 
 
-def test_typecast_signed_to_unsigned_integer_clamps_negatives():
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_signed_to_unsigned_integer_clamps_negatives(model):
     out = _typecast(
         _tile_repeating([-5, 7, 127], torch.int8),
         DataFormat.Int8,
         DataFormat.UInt8,
         DataFormat.Int8,
+        model=model,
     )
     assert out[:3].tolist() == [0, 7, 127]
+
+
+@pytest.mark.parametrize(
+    "src, dst, dest_format, values",
+    [
+        (
+            DataFormat.Float32,
+            DataFormat.Int32,
+            DataFormat.Float32,
+            [-1.0e9, 32767.5, -2.5, 0.49, 100000.5, float("inf")],
+        ),
+        (
+            DataFormat.Float16_b,
+            DataFormat.UInt8,
+            DataFormat.Float16_b,
+            [-3.0, 0.5, 254.5, 300.0],
+        ),
+        (DataFormat.Int32, DataFormat.UInt16, DataFormat.Int32, [-5, 0, 65535]),
+        (DataFormat.UInt16, DataFormat.UInt8, DataFormat.UInt16, [0, 255, 256, 65535]),
+        (DataFormat.Int8, DataFormat.Float16_b, DataFormat.Int8, [-127, 3, 0]),
+        (DataFormat.Int16, DataFormat.Int32, DataFormat.Int16, [-32767, 5]),
+    ],
+)
+def test_typecast_models_agree(src, dst, dest_format, values):
+    """One case per branch of the kernel: the instruction model and the
+    simplified one give the same bytes."""
+    dtype = (
+        torch.float32
+        if src in (DataFormat.Float32, DataFormat.Float16_b)
+        else torch.int64
+    )
+    tile = _tile_repeating(values, dtype)
+    granular, simplified = (
+        _typecast(tile, src, dst, dest_format, model=model) for model in SfpuModel
+    )
+    assert torch.equal(granular, simplified)
 
 
 @pytest.mark.parametrize(

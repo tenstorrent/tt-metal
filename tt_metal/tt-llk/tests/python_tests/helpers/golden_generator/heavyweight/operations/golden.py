@@ -45,7 +45,7 @@ from ..data_transfer_blocks.data_transfer_blocks import (
 from ..data_transfer_blocks.l1_codec import datums_per_tile, tile_bytes_for
 from ..data_transfer_blocks.storage import flush_output_subnormals
 from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
-from .sfpu import Typecast
+from .sfpu import SfpuModel, Typecast
 
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
@@ -92,6 +92,8 @@ class OpConfig:
     #: Instance of the op's :attr:`Golden.LAYOUT`.
     layout: object = field(default_factory=FoldLayout)
     pack: PackEffects = field(default_factory=PackEffects)
+    #: How an SFPU op runs on Dest.
+    sfpu_model: SfpuModel = SfpuModel.Granular
 
     @property
     def tiles_per_output(self) -> int:
@@ -532,7 +534,13 @@ class Golden:
         """
 
         def run(regs: Registers) -> None:
-            regs[slot] = op.apply(self.blocks, regs[slot], cfg.dest_format)
+            regs[slot] = op.apply(
+                self.blocks,
+                regs[slot],
+                cfg.dest_format,
+                cfg.geometry,
+                cfg.sfpu_model,
+            )
 
         name = f"{type(op).__name__.lower()}({slot})"
         return Step(name, run, reads=(slot,), writes=(slot,))
@@ -605,6 +613,7 @@ class Golden:
         output_tiles: int = 1,
         layout: Optional[object] = None,
         pack: Optional[PackEffects] = None,
+        sfpu_model: SfpuModel = SfpuModel.Granular,
     ) -> Tuple[List[DataFormat], OpConfig]:
         """Normalise one run's arguments into an :class:`OpConfig`.
 
@@ -630,6 +639,7 @@ class Golden:
             output_tiles=output_tiles,
             layout=layout,
             pack=pack,
+            sfpu_model=sfpu_model,
         )
         self.last_dest_format = cfg.dest_format
         return in_formats, cfg
@@ -697,6 +707,7 @@ class Golden:
         layout: Optional[object] = None,
         pack: Optional[PackEffects] = None,
         l1_acc_onto: Optional[torch.Tensor] = None,
+        sfpu_model: SfpuModel = SfpuModel.Granular,
     ) -> torch.Tensor:
         """Run the operation on stimuli and return the result values.
 
@@ -706,6 +717,9 @@ class Golden:
         the kernel's ``NUM_FACES_R_DIM``, which only a broadcast reads.
         `l1_acc_onto` is what the output buffer holds before the run, such as
         an earlier run's result, which ``PackEffects(l1_acc=Yes)`` adds onto.
+        `sfpu_model` is how an SFPU op runs. ``SfpuModel.Simplified`` skips the
+        instruction model and computes the op's result straight on Dest, for
+        an op too slow to run instruction by instruction.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
@@ -731,6 +745,7 @@ class Golden:
             dest_format=dest_format,
             dest_acc=dest_acc,
             pack=pack,
+            sfpu_model=sfpu_model,
         )
         # Only a tensor's layout needs inferring.
         dense_layout = dense_layout or all(is_l1_image(v) for v in stimuli)

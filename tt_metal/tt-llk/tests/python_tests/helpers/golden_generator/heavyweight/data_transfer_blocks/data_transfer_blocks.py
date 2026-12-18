@@ -57,7 +57,7 @@ from .storage import (  # noqa: F401
 )
 from .units.fidelity import PhaseMemo
 from .units.pack_effects import PackEdgeMask
-from .units.sfpu import Sfpu
+from .units.sfpu import DstBits, Sfpu, VectorUnit
 from .units.warn import UnmodelledHardwareWarning  # noqa: F401
 
 
@@ -355,25 +355,13 @@ class DataTransferBlocks:
             )
         return self.arch.sfpu
 
-    def sfpu_load(self, dest_values: torch.Tensor) -> torch.Tensor:
-        """SFPLOAD: Dest into an LREG, fp32 or a signed integer."""
-        return self._sfpu.load(dest_values)
+    def sfpu_dst(self) -> DstBits:
+        """A Dst of 16-bit cells for the SFPU to work on, every cell zero."""
+        return self._sfpu.dst()
 
-    def sfpu_store(self, lreg: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
-        """SFPSTORE: an LREG back into a Dest that holds `dest_format`."""
-        return self._sfpu.store(lreg, dest_format)
-
-    def sfpu_cast_int_to_float(self, lreg: torch.Tensor) -> torch.Tensor:
-        """SFPCAST: a signed integer to fp32, to nearest even."""
-        return self._sfpu.cast_int_to_float(lreg)
-
-    def sfpu_round(self, lreg: torch.Tensor, target: DataFormat) -> torch.Tensor:
-        """SFP_STOCH_RND: narrow to `target`, to nearest even, saturating."""
-        return self._sfpu.round(lreg, target)
-
-    def sfpu_relu(self, lreg: torch.Tensor) -> torch.Tensor:
-        """Negative lanes become zero."""
-        return self._sfpu.relu(lreg)
+    def sfpu_vector_unit(self, dst: DstBits, passes: int) -> VectorUnit:
+        """The SFPU in its reset state on `dst`, run as `passes` loop trips."""
+        return self._sfpu.vector_unit(dst, passes)
 
 
 # Factory functions rather than subclasses, because a subclass would bring back

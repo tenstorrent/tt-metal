@@ -35,11 +35,11 @@ overrides a transfer. See [Where an architecture plugs in](#where-an-architectur
 | `units/fidelity.py` | The multiplier's fidelity decomposition: phase tables, the mantissa split, the pre-carry denormal flush. Applied by `Fpu` and touched by no other unit. |
 | `units/pack.py` | `Pack`: Dest into L1, the pack legality table and the edge-mask polarity. |
 | `units/pack_effects.py` | ReLU, edge masking, and what stochastic rounding costs us. Applied by `Pack` and touched by no other unit. |
-| `units/sfpu.py` | `Sfpu`: Dest into an LREG and back, and the SFPU instructions the ported ops use. Quasar only. |
+| `units/sfpu.py` | `Sfpu`: Dst as 16-bit cells, the Vector Unit's LRegs and lane flags, and the SFPU instructions the ported ops use. Quasar only. |
 | `units/warn.py` | `UnmodelledHardwareWarning` and `caller_stacklevel`. Imports nothing from this package, so the three units that raise the warning need not import one another. |
 
 `units/sfpu.py` is the one optional unit. Only Quasar's SFPU is modelled, so
-`ArchGolden.sfpu` defaults to None and a `sfpu_*` call raises on Wormhole and
+`ArchGolden.sfpu` defaults to None and an `sfpu_*` call raises on Wormhole and
 Blackhole. See [`units/sfpu.py`](#unitssfpupy).
 
 **Each module has a chapter below.** The code is the reference for *what*
@@ -474,7 +474,7 @@ An empty table means **unmodelled at that level of detail**, and a weaker check
 applies instead. It is not a claim that every pair is legal. Wormhole and
 Blackhole leave the unpacker's tables empty today.
 
-`Sfpu()` takes no data yet. It is optional, and only `QuasarArch` supplies one.
+`Sfpu()` takes no data. It hands out a fresh `DstBits` and `VectorUnit` for each op run. It is optional, and only `QuasarArch` supplies one.
 
 ### Adding an architecture
 
@@ -955,23 +955,51 @@ randomises, which is what `dest_to_l1` puts in its warning.
 
 ## `units/sfpu.py`
 
-The SFPU works in place on Dest. It loads a Dest datum into a 32-bit LREG,
-computes there, and stores the LREG back. An LREG is modelled a whole tile at a
-time, as a float32 tensor for fp32 or as an int64 tensor holding the signed
-value of a sign-magnitude int32. The 2-row pass the hardware walks Dest in does
-not change an element-wise result, so it is not modelled.
+The Vector Unit, modelled register by register and instruction by
+instruction. Each instruction is the Quasar functional model from the ISA
+documentation (`tt-isa-documentation`, `TensixCoprocessor/SFP*.md`),
+transcribed lanewise onto int64 tensors of the bits the hardware keeps.
 
-| Method | Instruction | Rule |
+| State | Shape | Notes |
 |---|---|---|
-| `sfpu_load(dest_values)` | SFPLOAD | A float widens to fp32 and an integer becomes its signed value, both exactly. Int32 is two's complement in Dest and sign-magnitude in an LREG, but both hold the same value. |
-| `sfpu_store(lreg, dest_format)` | SFPSTORE | An fp32 LREG stored as Float16_b **keeps the top 16 bits**, which truncates. An integer the format cannot hold is refused, since no store mode it could take has been measured. |
-| `sfpu_cast_int_to_float(lreg)` | SFPCAST | Signed integer to fp32, to nearest even. |
-| `sfpu_round(lreg, target)` | SFP_STOCH_RND, deterministic | To Float16_b, to nearest even. To an integer format, to nearest even, then saturating to `INT_FORMAT_RANGE`, so Int8 holds [-127, 127]. An integer narrows only to Int8 or UInt8. |
-| `sfpu_relu(lreg)` | ReLU | Negative lanes become zero, as an unsigned conversion needs first. |
+| `DstBits.bits` | `[1024, 16]` 16-bit cells | Bank 0 only. A Dst32b datum is a high cell at `adj32(row)`, stored as DstEncodeBF16 lays out bf16, and a low cell 256 rows on |
+| `VectorUnit.lreg` | `[17, passes, 32]` | LReg[0..7] start at zero, LReg[8..15] hold their constants and reset values |
+| `lane_flags`, `use_lane_flags` | `[passes, 32]` | `lane_enabled()` is IsLaneEnabled, ROW_MASK included |
+| `lane_config` | `[passes, 32]` | Every group of 8 lanes alike, as SFPCONFIG writes it |
 
-The rounding and saturation rules are the ones the Quasar typecast edge-case
-tests pin on the device, and `test_heavyweight_data_transfer_blocks.py` checks
-each against those values.
+Get them from the blocks: `dst = blocks.sfpu_dst()`, then
+`vu = blocks.sfpu_vector_unit(dst, passes)`. Instruction arguments follow the
+`TT_SFP*` macros in order, with the modifiers as enums (`Mod0`, `CastMod1`,
+`StochRndMod1`, `GtMod1` and so on).
+
+| Instruction | Modelled |
+|---|---|
+| `sfpload`, `sfpstore` | Modes BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. A BF16 or FP32 store flushes denormals and canonicalises NaN. A store into INT16 or UINT16 wraps |
+| `sfploadi`, `sfpconfig` | Every SFPLOADI mode. SFPCONFIG of LReg[11..14] and LaneConfig |
+| `sfpencc`, `sfpgt`, `sfpmov`, `sfpabs` | Lane predication without the flag stack. SFPMOV without the special sources |
+| `sfpcast` | Every deterministic mode |
+| `sfpstochrnd` | All three flavours, to nearest even or toward zero |
+| `sfpnonlinear` | ReLU only |
+
+Anything else raises: stochastic rounding (it needs the PRNG), the flag stack,
+LoadMacro, and the other load and store modes.
+
+**Passes.** A kernel's SFPU loop runs its body once per pass, each 2 rows
+further into Dest. Every tensor carries a leading `passes` dimension, and each
+load and store takes one address per pass, so the passes of a tile run side by
+side rather than one after another. That is exact only for a body that carries
+nothing from one pass to the next and whose passes touch disjoint cells, and
+the op that builds the unit is responsible for that.
+
+**The boundary.** The other units keep Dest as values. `DstBits.write_values`
+lays a tile out as the unpacker or the FPU leaves it: Int32 as two's
+complement, Int16 and Int8 as sign-magnitude, Int8 and UInt8 in an FP16 cell
+with exponent 16. `read_values` reads it back as the packer does, an Int32
+word as sign-magnitude when `sign_magnitude=True`, which is how the packer
+narrows it to an 8-bit integer.
+
+`test_heavyweight_data_transfer_blocks.py` pins each instruction's edge cases:
+ties, saturation, signed zeros, NaN and the predicated move.
 
 ## What this package does not model
 
