@@ -1,4 +1,4 @@
-Current item: remove per-worker retiling by multicasting active faces | started 2026-12-18 18:06:23 UTC | next: measure hybrid per-user and joint speed through vLLM | latest B1 32768 DRAM utilization: 45.39% at 87ec43e484f QO
+Current item: measure decode on a shared text prefix with independent page leases | started 2026-12-18 18:08:40 UTC | next: check integrated accuracy and launch API suite | latest B1 32768 DRAM utilization: 45.39% at 87ec43e484f QO
 
 # Inkling 2 Mini on QB2
 
@@ -721,4 +721,8 @@ Estimate 0.07 h for the O long-context check with grouped attention setup, contr
 
 3aa27256d62 verified all five decode buckets, seven dynamic prompt widths and ten sampler traces with 9232 blocks at context 1,048,576. Page-only refresh at 128 agreed with forced greedy logits for 4/8 active noncontiguous slots at positions 127, 128 and 129. Per-chip usage after replay 28,501,103,616 bytes, free 5,140,756,480 bytes. Trace bytes 21,233,664 narrow, 53,936,128 including wide and 54,673,408 with samplers (52.14 MiB). Device 0.0211 h. Keep 128 MiB for the production trace region to cover program changes while freeing additional cache capacity.
 
-Estimate 0.08 h plus device. B1 MLP layout accounts for 130.5 μs, and the QKV variant can also expose that cost. Distribute six 32-byte faces from each producing stripe straight to their final positions in the activation tiles. For the full group that is 12 multicast requests instead of 72 unicast writes per sender. At B16 it is six multicast requests of 1024 bytes instead of 216 unicast writes per sender. Use the 72-worker completion broadcast. Expect at least 0.2 ms improvement for B1 and a larger B16 effect. Require identical outputs including inactive slots checked by the existing probe.
+Estimate 0.08 h plus device. B1 MLP layout accounts for 130.5 μs, and the QKV variant can also expose that cost. Distribute six 32-byte faces from each producing stripe straight to their final positions in the activation tiles. For the full group that is 12 multicast requests instead of 72 unicast writes per sender. At B16 it is six multicast requests of 1024 bytes instead of 216 unicast writes per sender. Use the 72-worker completion broadcast. Expect at least 0.2 ms improvement for B1 and a larger B16 effect. Require identical residuals and outputs on every live row checked by the existing probe.
+
+### Real-history replay
+
+Estimate 0.13 h plus 0.05 device h for the 32K trial. The immutable repeated-page probe models physical reads but reuses one 128-token history. Warm one causal text context, keep a shared prefix on shuffled hybrid pages and allocate six independent next-token pages per active user. Check unprofiled vs profiled and the same active row in two batch sizes. Preserve aligned replay boundaries because the three-entry convolution history rotates on each page. At maximum length measure the last page-aligned decode and the entire 1,048,576-token prefill separately.
