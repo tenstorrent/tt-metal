@@ -74,7 +74,7 @@ def check16(cell, y, ref, w=None, floor=0.999, tt_out=None, modes=("1D", "2D")):
     if w is not None:
         li = amm.last_info(w) or {}
         assert li.get("mode") in modes, f"{cell}: mode {li.get('mode')}"
-        conv = [e for e in (li.get("io") or []) if "(view)" not in e]  # (a batch fold is a view, not a conversion)
+        conv = [e for e in (li.get("io") or []) if "view)" not in e]  # (a batch fold is a view, not a conversion)
         assert not conv, f"{cell}: a conversion ran: {conv}"
     return p
 
@@ -141,14 +141,10 @@ def test_w16_placements(device, place):
 @pytest.mark.parametrize("idt", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32])
 @pytest.mark.parametrize("odt", [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b])
 def test_w16_io_dtypes(device, idt, odt):
-    """activation dtypes unpacked as given; bf16 / fp32 outputs packed natively in [32, 16] tiles; block-float outputs
-    in [32, 16] tiles refused (exabox 292041: wrong data, DESIGN.md 2.65)"""
+    """activation dtypes unpacked as given, every output dtype packed natively in [32, 16] tiles (bf8 / bf4: 544 / 288 B
+    pages at the DRAM-aligned 576 / 320 B stride in the banks, amm_out_r1.h PS; exabox 292041 before: wrong)"""
     w, wq = w16(device, 1024, 1024, "bf16")
     a, aq = act_in(device, (1, 1, 96, 1024), dt=idt)
-    if odt in (ttnn.bfloat8_b, ttnn.bfloat4_b):
-        with pytest.raises(ValueError):
-            amm.matmul(a, w, dtype=odt)
-        return
     y = amm.matmul(a, w, dtype=odt)
     assert y.dtype == odt
     floor = 0.99 if odt == ttnn.bfloat4_b else 0.999
@@ -221,6 +217,16 @@ def test_w16_forced(device, plan, M, K, N):
     except ValueError as e:  # no configuration of this family fits the shape (e.g. 1D's slices at large M)
         pytest.skip(f"no {plan} config: {e}")
     check16(f"forced_{plan}_m{M}", y, aq @ wq, w, 0.999, modes=(plan,))
+
+
+@pytest.mark.parametrize("plan", ["1D", "2D"])
+@pytest.mark.parametrize("odt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+def test_w16_bfp_out_forced(device, plan, odt):
+    """block-float outputs in [32, 16] tiles through both programs' writers (1D: amm_out_r1.h, 2D: the accessor)"""
+    w, wq = w16(device, 2048, 1040, "bf8")
+    a, aq = act_in(device, (1, 1, 128, 2048))
+    y = amm.matmul(a, w, dtype=odt, plan=plan)
+    check16(f"bfp_{plan}_{odt}", y, aq @ wq, w, 0.99 if odt == ttnn.bfloat4_b else 0.999, modes=(plan,))
 
 
 def test_w16_planning(device):
