@@ -14,6 +14,18 @@ constexpr uint32_t input = 25, weights = 26, tilized = 27, result = 28;
 
 void run() {
     if (!get_arg_val<uint32_t>(0)) {
+#ifdef NEMO_L1_PROJECTION
+        compute_kernel_hw_startup(input, weights, tilized);
+        fast_tilize_init_with_dt<true>(input, 6, tilized);
+        for (uint32_t row = 0; row < batch; row += 32) {
+            cb_wait_front(input, 8);
+            cb_reserve_back(tilized, 6);
+            fast_tilize_block<true>(input, 6, tilized);
+            cb_push_back(tilized, 6);
+            cb_pop_front(input, 8);
+        }
+        fast_tilize_uninit<true>(input, tilized, 6);
+#endif
         return;
     }
     compute_kernel_hw_startup(input, weights, tilized);
@@ -23,6 +35,11 @@ void run() {
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);
         cb_wait_front(weights, 96);
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
+#ifdef NEMO_L1_PROJECTION
+            cb_wait_front(tilized, 96);
+            matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
+            pack_untilize_dest_init<1>(result);
+#else
             pack_reconfig_data_format(tilized);
 #ifdef NEMO_FAST_PROMPT_PROJECTION
             fast_tilize_init_with_dt<true>(input, 32, tilized);
@@ -50,6 +67,7 @@ void run() {
             cb_wait_front(tilized, 32 * stripes * blocks);
             matmul_init(tilized, weights);
             pack_reconfig_data_format(result);
+#endif
 #endif
             for (uint32_t c = 0; c < cols; ++c) {
                 tile_regs_acquire();

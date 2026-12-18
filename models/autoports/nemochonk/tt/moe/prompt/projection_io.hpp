@@ -12,13 +12,71 @@ constexpr auto accessor = TensorAccessorArgs<5>();
 // After the 36 expert arguments: x, intermediate, partial, normalized,
 // expanded, followed by the row helpers, senders and shared workers.
 constexpr uint32_t workers = 41, fabric = workers + helpers, shared = fabric + links;
-void signal(uint32_t first, uint32_t n, uint32_t sem) {
+void signal(uint32_t first, uint32_t n, uint32_t sem, uint32_t amount = 1) {
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t xy = get_arg_val<uint32_t>(first + i);
-        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), amount);
     }
     noc_async_atomic_barrier();
 }
+#ifdef NEMO_SHORTCUT_PANELS
+void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
+    static_assert(helpers == 16);
+    uint32_t panel = start / 128;
+    const uint32_t shift = 8 * (3 - panel % 4);
+    // Earlier bytes must be complete and later counts cannot
+    // carry into this byte. All earlier groups were consumed.
+    const uint32_t needed = 16 * (0x01010101u & (~0u << shift)) - ((16 - active) << shift);
+    auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem + panel / 4));
+    noc_semaphore_wait_min(ready, needed);
+}
+#endif
+#ifdef NEMO_L1_PROJECTION
+constexpr uint32_t tilers = shared + 32;
+void distribute(uint32_t index) {
+    auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(36), 6144);
+    auto ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    for (uint32_t start = 0; start < batch; start += 128) {
+        uint32_t panel = start / 128;
+        if (panel >= 4) {
+            noc_semaphore_wait_min(ack, 40 * (panel - 3));
+        }
+        await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
+        uint32_t end = start + 128 < batch ? start + 128 : batch;
+        for (uint32_t row = start; row < end; row += 32) {
+            cb_reserve_back(25, 8);
+            const uint32_t buf = get_write_ptr(25);
+            for (uint32_t r = 0; r < 32 && row + r < end; ++r) {
+                noc_async_read_one_packet(x.get_noc_addr(row + r) + index * 384, buf + r * 384, 384);
+            }
+            noc_async_read_barrier();
+            cb_push_back(25, 8);
+        }
+        uint32_t ready = 6 * ((end - start + 31) / 32);
+        cb_wait_front(27, ready);
+        signal(tilers + 16, 40, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
+        // Nothing else pushes into this ring until ack releases space.
+        cb_pop_front(27, ready);
+    }
+}
+void collect(uint32_t start, uint32_t index) {
+    // CB27 is allocated jointly on the up and down workers. Every reader
+    // reserves exactly its full capacity, so its write pointer is the base.
+    cb_reserve_back(27, 96);
+    const uint32_t buf = get_write_ptr(27);
+    const uint32_t src = buf + (start / 32 % 16) * 6 * 2048;
+    for (uint32_t t = 0; t < 16; ++t) {
+        uint32_t lane = (t + index) % 16;
+        uint32_t xy = get_arg_val<uint32_t>(tilers + lane);
+        noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), buf + lane * 6 * 2048, 6 * 2048);
+    }
+    noc_async_read_barrier();
+    cb_push_back(27, 96);
+    if ((start + 32) % 128 == 0 && start + 32 + 384 < batch) {
+        signal(tilers, 16, 0);
+    }
+}
+#endif
 void run() {
     if constexpr (role == 0) {
         events::stamp(0);
@@ -26,6 +84,9 @@ void run() {
     uint32_t index = get_arg_val<uint32_t>(0);
     if constexpr (role == 24) {
         if (index % 4 >= 2) {
+#ifdef NEMO_L1_PROJECTION
+            distribute(index / 4 * 2 + index % 4 - 2);
+#endif
             return;
         }
         index = index / 4 * 2 + index % 4;
@@ -49,14 +110,11 @@ void run() {
 #ifdef NEMO_SHORTCUT_PANELS
             static_assert(role != 0 && batch <= 2048);
             if (start % 128 == 0) {
-                const uint32_t panel = start / 128;
-                const uint32_t shift = 8 * (3 - panel % 4);
-                const uint32_t active = batch - start < helpers ? batch - start : helpers;
-                // Earlier bytes must be complete and later counts cannot
-                // carry into this byte. All earlier groups were consumed.
-                const uint32_t needed = helpers * (0x01010101u & (~0u << shift)) - ((helpers - active) << shift);
-                auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + panel / 4));
-                noc_semaphore_wait_min(ready, needed);
+#ifdef NEMO_L1_PROJECTION
+                await_panel(start, 12, 16);
+#else
+                await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
+#endif
             }
 #endif
             if (pass == 2 && start % 256 == 0) {
@@ -68,6 +126,9 @@ void run() {
                     events::stamp(1 + pass * 2);
                 }
             }
+#ifdef NEMO_L1_PROJECTION
+            collect(start, index);
+#else
             for (uint32_t b = 0; b < blocks; ++b) {
                 for (uint32_t s = 0; s < stripes; ++s) {
                     cb_reserve_back(25, 32);
@@ -80,6 +141,7 @@ void run() {
                     cb_push_back(25, 32);
                 }
             }
+#endif
             for (uint32_t c = 0; c < cols; ++c) {
                 cb_wait_front(28, blocks);
                 uint32_t tile = get_read_ptr(28);

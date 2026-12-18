@@ -7,3 +7,7 @@ In the baseline T2048 run at ce6b97fbfb, 1797566279, the shortcut completed afte
 ## Overlap shortcut and gate, estimated 0.15 h starting 04:09 UTC
 
 At T2048 gate and latent cores currently wait ~765 µs for all shortcut rows before projecting the first. Release one panel per 128 rows. Sixteen steady-state panels and a first-panel startup of 765/16 ≈48 µs give a savings ceiling of 717 µs, before DRAM contention. The shared FFN still waits for its own complete input to avoid adding a second contender on the critical path. Reserve semaphore slots 8 to 11 on row helpers and projection workers only. The 16 panel arrival counts occupy independent bytes. Partial panels need only the helpers assigned at least one row. No CB changes. Target 300–500 µs at T2048.
+
+## Distribute tiled activations, estimated 0.2 h starting 04:13 UTC
+
+Sixteen idle up workers hold 192 KiB each in CB27 until expert dispatch. Each can tile 192 BF16 elements per row, then serve 40 gate and latent workers from local memory. This takes 503 MB of repeated DRAM reads down to 12.6 MB per T2048 chip. The data distribution floor at 16 × 32 B/cycle and 1.35 GHz is 728 µs versus 983 µs for the baseline DRAM transfers alone. Aim for 250 µs savings versus the panel experiment, before L1/NoC contention. Cyclic source ordering distributes the readers. Use CB27 as a ring of four 128-row panels, and acknowledge each panel from all consumers before reuse. Same CB storage plus semaphore IDs 12–15. Make this path optional for T>256 and check both partial and re-used panels.

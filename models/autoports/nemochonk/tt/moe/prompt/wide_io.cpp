@@ -64,7 +64,11 @@ void kernel_main() {
             // helpers-1. Notify once per helper whose stripe is nonempty.
             if (pass == 0 && (row % 128 + helpers >= 128 || row + helpers >= rows)) {
                 uint32_t panel = row / 128;
+#ifdef NEMO_L1_PROJECTION
+                notify(shared + 32, 16, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+#else
                 notify(gated, 40, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+#endif
             }
 #endif
         }

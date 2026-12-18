@@ -129,7 +129,9 @@ def main():
     p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
     p.add_argument("--fast-projection", action="store_true", default=Prompt.fast_projection)
     p.add_argument("--panel-projection", action="store_true", default=Prompt.panel_projection)
+    p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     a = p.parse_args()
+    Prompt.l1_projection = a.l1_projection
     Prompt.panel_projection = a.panel_projection
     Prompt.fast_projection = a.fast_projection
     Prompt.parallel = a.parallel

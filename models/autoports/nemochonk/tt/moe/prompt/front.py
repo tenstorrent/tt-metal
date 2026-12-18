@@ -26,6 +26,7 @@ class Prompt:
     parallel = False
     fast_projection = False
     panel_projection = False
+    l1_projection = False
 
     def __init__(self, layer, b, old, res, out, rows):
         assert 1 <= rows <= 2048
@@ -42,6 +43,8 @@ class Prompt:
         self.h = len(self.helpers)
         self.links = len(self.senders)
         self.gate = [c for i, c in enumerate(self.up) if i % 4 < 2]
+        self.l1 = self.l1_projection and rows > 256
+        self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
         names = (
             "x",
             "shortcut",
@@ -68,7 +71,12 @@ class Prompt:
             if not k
             else [v["shortcut"], v["scores" if k == 24 else "latent"]]
         )
-        return [*[t.buffer_address() for t in buf], *[0] * (5 - len(buf)), *self.xy]
+        rt = [*[t.buffer_address() for t in buf], *[0] * (5 - len(buf)), *self.xy]
+        if k and self.l1:
+            # The first 56 entries still name the expert workers, in the
+            # order used for panel release and tiler acknowledgement.
+            rt.extend(coords(self.mesh, self.tilers + self.gate + self.down))
+        return rt
 
     def shared_kernels(self):
         grid = ranges(self.shared)
@@ -111,6 +119,8 @@ class Prompt:
             l.gamma,
         ]
         peers = coords(self.mesh, [b.core, *self.senders, self.plan, *self.gate, *self.down, *self.shared])
+        if self.l1:
+            peers.extend(coords(self.mesh, self.tilers))
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(self.helpers):
             rd[c.x][c.y] = [i, *[t.buffer_address() for t in ios], *peers]
@@ -171,10 +181,14 @@ class Prompt:
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.senders + [self.plan])
-        if self.fast_projection:
+        if self.fast_projection or self.l1:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]
-        panels = self.panel_projection and self.rows > 256
+        if self.l1:
+            for k in ks:
+                if Path(k.kernel_source).name in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_L1_PROJECTION", "1")]
+        panels = (self.panel_projection or self.l1) and self.rows > 256
         if panels:
             for k in ks:
                 if Path(k.kernel_source).name in {"wide_io.cpp", "exchange.cpp"}:
@@ -191,7 +205,10 @@ class Prompt:
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         if panels:
             participants = ranges(self.up + self.down + self.helpers)
-            sems.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0) for i in range(8, 12))
+            sems.extend(
+                ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0)
+                for i in range(8, 16 if self.l1 else 12)
+            )
         program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
             pos = ttnn.MeshCoordinate(0, rank)
