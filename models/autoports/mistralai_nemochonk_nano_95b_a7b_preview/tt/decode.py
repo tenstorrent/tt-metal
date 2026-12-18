@@ -150,6 +150,11 @@ class DecodeStep:
         from .moe import role as MR
 
         mesh, B, lay, st = self.mesh, self.B, self.lay, self.state
+        # this step's hub-state shadow (decode buckets: the last ResidualState created is another bucket's, and
+        # residents placed in its shadow would sit outside this step's L1 map: job moe_wringbk, 362 KB at B=16)
+        from .fused.resident import use_shadow
+
+        use_shadow(mesh, B)
         progs = []
         # embedding: its own small program on the hub cores
         # embedding + the step's GDP slot table (inactive rows -> the dummy slot): one small program

@@ -186,9 +186,20 @@ def load_l1(mesh, cores, items):
     ttnn.synchronize_device(mesh)
 
 
-def set_shadow(mesh, owner_cores, spans):
-    _SHADOW[id(mesh)] = Shadow(mesh, owner_cores, spans)
-    return _SHADOW[id(mesh)]
+def set_shadow(mesh, owner_cores, spans, batch=None):
+    """Register the shadow of a hub state; per (mesh, batch): with decode buckets every bucket's ResidualState has
+    its own, and a later bucket's must not replace an earlier one's (its programs are built later)."""
+    sh = Shadow(mesh, owner_cores, spans)
+    _SHADOW[id(mesh)] = sh
+    if batch is not None:
+        _SHADOW[(id(mesh), batch)] = sh
+    return sh
+
+
+def use_shadow(mesh, batch):
+    """Make the shadow of `batch`'s hub state the current one (DecodeStep, before building its programs: with decode
+    buckets the last ResidualState created is another bucket's)."""
+    _SHADOW[id(mesh)] = _SHADOW[(id(mesh), batch)]
 
 
 def shadow(mesh):
