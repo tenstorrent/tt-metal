@@ -179,6 +179,38 @@ void kernel_main() {
 #endif
         invalidate_l1_cache();
         auto physical = [&](uint32_t token) { return words(pt)[token / block] * block + token % block; };
+#ifdef NEMO_PREFETCH_KEYS
+        // At B16 each worker handles one stripe of one owned user. Fill
+        // only its historical pages, skipping the final page whenever it
+        // contains the key still being projected. The ring is empty here
+        // and can hold all outstanding writes before the first IQ arrives.
+        static_assert(batch == 16 && N == 16 && GROUPS == 4 && block == 32);
+        uint32_t early_pages = 0;
+        if (count > TOPK) {
+            const uint32_t first = stripe_start(count, id);
+            const uint32_t tiles = stripe_tiles(count, id);
+            const auto base = get_write_ptr(IK_RM);
+            while (early_pages < NEMO_PREFETCH_KEYS && early_pages < tiles &&
+                   first + 32 * (early_pages + 1) <= absolute) {
+                const auto index = physical(first + 32 * early_pages);
+                cb_reserve_back(IK_RM, 4 * (early_pages + 1));
+                for (uint32_t j = 0; j < 8; ++j) {
+                    const auto bank = (id + j) & 7;
+                    noc_async_read(keys.get_noc_addr(index + bank), base + early_pages * 8192 + bank * 1024, 1024);
+                }
+                ++early_pages;
+                if (!(early_pages % 4)) {
+                    noc_async_read_barrier();
+                }
+            }
+            if (early_pages) {
+                noc_async_read_barrier();
+                cb_push_back(IK_RM, early_pages * 4);
+            }
+        }
+#else
+        constexpr uint32_t early_pages = 0;
+#endif
         auto publish_cache = [&](uint32_t user, uint32_t slot) {
             const uint32_t tmp = scratch + 256;
             noc_async_read(at(bx, get_arg_val<uint32_t>(68) + user * stride), tmp, 512);
@@ -344,7 +376,7 @@ void kernel_main() {
             noc_async_read_barrier();
 #endif
             cb_push_back(IQ_RM, 4);
-            const auto begin = origin + stripe_start(span, id);
+            const auto begin = origin + stripe_start(span, id) + early_pages * 32;
             const auto end = origin + stripe_start(span, id + 1);
 #ifdef TAGGED_INDEX
             // Each 8 KiB slot has one tag. Reserve space for the outstanding

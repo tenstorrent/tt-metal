@@ -134,7 +134,7 @@ def run(mesh, args, order=None):
                 expected_rows = [cache_rows(poisoned[0]), poisoned[1]]
             else:
                 expected_rows = poisoned
-        for mode, tiled, schedule, projection, queue, histogram, probability, network in product(
+        for mode, tiled, schedule, projection, queue, histogram, probability, network, prefetch in product(
             args.modes,
             indices,
             args.schedules,
@@ -143,7 +143,10 @@ def run(mesh, args, order=None):
             args.histogram,
             args.probability,
             args.key_networks,
+            args.prefetch_keys,
         ):
+            layer.stage.prefetch_keys = prefetch
+            print("prefetch keys", prefetch, flush=True)
             layer.stage.key_network = network
             print("key network", network, "linear pages", args.linear_pages, flush=True)
             layer.stage.probability = probability
@@ -158,15 +161,15 @@ def run(mesh, args, order=None):
             layer.stage.index_mode = mode
             if args.check_packed_cache:
                 assert args.compressed and not tiled
-                kv_pages, index_pages = (staged(a) for a in poisoned)
+                kv_pages, index_buffer = (staged(a) for a in poisoned)
             elif args.check_cache:
                 # A fresh allocation for each schedule prevents a previous
                 # program's writes from hiding a missing remote publication.
                 assert not (tiled or args.compressed)
-                kv_pages, index_pages = (staged(a) for a in poisoned)
+                kv_pages, index_buffer = (staged(a) for a in poisoned)
             else:
-                kv_pages, index_pages = cache, indices[tiled]
-            layer.stage.cache = (pos, table, kv_pages, index_pages, 32)
+                kv_pages, index_buffer = cache, indices[tiled]
+            layer.stage.cache = (pos, table, kv_pages, index_buffer, 32)
             with patch.object(kv_format, "TILED_INDEX", tiled):
                 op, x, update = bind(0)
                 other, _, _ = bind(1)
@@ -225,7 +228,7 @@ def run(mesh, args, order=None):
                 assert check("update", update, gold["attention_output"][row[:active]])
             if args.check_cache or args.check_packed_cache:
                 published = []
-                for index, tensor in enumerate((kv_pages, index_pages)):
+                for index, tensor in enumerate((kv_pages, index_buffer)):
                     for chip in ttnn.get_device_tensors(tensor):
                         published.append(
                             checked_rows(
@@ -317,6 +320,7 @@ def main():
     )
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
+    parser.add_argument("--prefetch-keys", type=int, nargs="+", choices=range(17), default=[0])
     parser.add_argument("--key-networks", type=int, nargs="+", choices=range(8), default=[0])
     layouts = parser.add_mutually_exclusive_group()
     layouts.add_argument("--linear-pages", action="store_true")
@@ -328,6 +332,8 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if any(args.prefetch_keys) and (args.prefetch_keys[0] or args.modes != ["heads_bins"] or args.batch != 16):
+        parser.error("Use --prefetch-keys 0 N with --modes heads_bins --batch 16")
     if args.check_cache and args.compressed:
         parser.error("--check-cache requires BF16 KV, use --check-packed-cache with --compressed")
     if args.check_packed_cache and not args.compressed:

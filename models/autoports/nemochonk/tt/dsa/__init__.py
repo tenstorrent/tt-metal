@@ -51,6 +51,7 @@ def bind(
     probability=0,
     key_vc=None,
     key_network=0,
+    prefetch_keys=0,
     log_key_vc=False,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
@@ -175,7 +176,7 @@ def bind(
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
-        cb(39, 16 if tagged or stream else 8),
+        cb(39, max(4 * prefetch_keys, 16 if tagged or stream else 8)),
         cb(40, 4),
         cb(41, 4),
         cb(42, 4, fp),
@@ -183,6 +184,10 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if prefetch_keys:
+        assert bins and batch == 16 and groups == 4 and block_size == 32 and not cache.TILED_INDEX
+        assert 0 < prefetch_keys <= 16
+        cache_options.append(("NEMO_PREFETCH_KEYS", str(prefetch_keys)))
     if key_vc is not None or log_key_vc:
         assert batch == 1 and digits and query_group and not stream
         if log_key_vc:
