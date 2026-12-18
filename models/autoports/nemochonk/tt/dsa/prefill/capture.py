@@ -33,6 +33,51 @@ def gather(cache, table, end):
     return keys, select(kv, block // 2)
 
 
+def save_native(generator, table, end, layer):
+    """After a full traced wide DSA layer, scratch holds its last window."""
+    from ...recorded import valid_cache, verify_native
+
+    p = generator.model.prompt
+
+    def read(tag, width):
+        buf = p.exchange._scratch[(tag, width, 1)]
+        result = torch.stack([ttnn.to_torch(t)[:WINDOW] for t in ttnn.get_device_tensors(buf)])
+        assert result.shape == (4, WINDOW, width) and result.dtype == torch.bfloat16
+        return result
+
+    start = time.monotonic()
+    prefix = end - WINDOW
+    projected = read("projected", 2304)
+    mixed = read("mixed", 1024)
+    projected[:, :, 2048:2112] = 0
+    projected[:, :, 2244:] = 0
+    assert mixed.isfinite().all()
+    kv, ik, block = generator.cache[layer]
+    assert block == 32
+    physical = generator._table(table, 1, 1)
+
+    def select(x):
+        return valid_cache(ttnn.to_torch(ttnn.get_device_tensors(x)[0]), physical, end)
+
+    keys = unpack_index(select(ik))
+    values = select(kv)
+    verify_native(values, keys, projected, prefix)
+    capture = dict(
+        native_bf16=True,
+        prefix=prefix,
+        layer=layer,
+        keys=keys,
+        kv=values,
+        projected=projected,
+        mixed=mixed,
+        iq=projected[0, :, 1536:2048].reshape(WINDOW, 4, 128).contiguous(),
+        mix=projected[0, :, 2240:2244].contiguous(),
+    )
+    path = Path(f"capture_{layer}_{prefix}.pt")
+    torch.save(capture, path)
+    print("saved BF16 window", path, "outside timers", time.monotonic() - start, flush=True)
+
+
 def run(model, tokens, prefix, layers):
     g = model.generator
     rt = g.runtime

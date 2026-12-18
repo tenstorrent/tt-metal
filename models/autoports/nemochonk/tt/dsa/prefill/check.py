@@ -224,8 +224,15 @@ def run(
             ik[lo:hi] = extend(source, hi - lo)
     if replay is not None:
         assert prefix >= 2048 and check_transport and prefix % block == tokens % block == 0
-        assert compressed != replay["expand_kv"]
-        assert replay["kv"].shape == (end // 2, 272) and replay["kv"].dtype == torch.int32
+        native = replay.get("native_bf16", False)
+        if native:
+            from ...recorded import verify_native
+
+            assert not compressed and not replay["expand_kv"]
+            verify_native(replay["kv"], replay["keys"], replay["projected"], prefix)
+        else:
+            assert compressed != replay["expand_kv"]
+            assert replay["kv"].shape == (end // 2, 272) and replay["kv"].dtype == torch.int32
         ik = replay["keys"].reshape(end, 128).bfloat16()
         iq = replay["iq"].reshape(tokens, 4, 128).float()
         mix = replay["mix"].reshape(tokens, 4).float()
@@ -234,7 +241,9 @@ def run(
         assert torch.equal(projected[0, :, 2240:2244], mix)
         q = projected[:, :, :1024].transpose(0, 1).reshape(tokens, 16, 256).float()
         sample = torch.arange(tokens)
-        if not compressed:
+        if native:
+            kv = replay["kv"]
+        elif not compressed:
             kv = expand_recorded_kv(replay["kv"], projected, prefix)
             projected = projected.clone()
             projected[:, :, 1024:1536] = kv[prefix:]
@@ -576,7 +585,7 @@ def run(
                         scores[changed[:10]].tolist(),
                     )
                 assert torch.equal(loc.sort().values, winners.sort().values)
-            if replay is not None:
+            if replay is not None and not replay.get("native_bf16", False):
                 pairs = cache_rows(replay["kv"][best // 2]).reshape(-1, 2, 544)
                 context = unpack_rows(pairs[torch.arange(len(best)), best % 2])
             else:

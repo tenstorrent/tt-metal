@@ -84,7 +84,9 @@ class PairedPrefill(Prefill):
         self.rt.sync()
 
 
-def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alternate=False, experts=False):
+def parts(
+    model, tokens, table, length, progress, suffix=(), repeats=3, *, alternate=False, experts=False, record_dsa=()
+):
     """Execute one more prompt, with synchronization between individual sublayer traces.
 
     Synchronizations are charged only in the breakdown. A separate uninterrupted
@@ -126,6 +128,10 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alter
                 rt.sync()
                 elapsed = time.perf_counter() - begin
                 times[kind] += elapsed
+                if kind == "*" and end in record_dsa:
+                    from .dsa.prefill.capture import save_native
+
+                    save_native(g, table, end, idx - 1)
                 if experts and kind == "E":
                     from .compare_prompt import check
 
@@ -214,7 +220,15 @@ def run(model, args, data):
             assert length in Prefill.buckets or length % max(Prefill.buckets) == 0
             suffix = args.suffix if length in args.suffix_at else ()
             row["synchronized_s"], profiled = parts(
-                model, data, table, length, args.progress, suffix, args.trials, experts=args.compare_experts
+                model,
+                data,
+                table,
+                length,
+                args.progress,
+                suffix,
+                args.trials,
+                experts=args.compare_experts,
+                record_dsa=args.record_dsa,
             )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
         if args.paired_mode is not None:
@@ -256,11 +270,33 @@ def main():
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--progress", type=int, default=4096)
     p.add_argument("--parts", action="store_true")
+    p.add_argument(
+        "--record-dsa",
+        type=int,
+        nargs="+",
+        default=[],
+        help="Save the final 512 rows at these chunk ends in a BF16 million-token profile",
+    )
     p.add_argument("--compare-experts", action="store_true", help="Compare exact T4096 split expert programs in place")
     p.add_argument("--suffix", type=int, nargs="+", default=[])
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.record_dsa and not (
+        a.parts
+        and not a.compare_experts
+        and a.paired_mode is None
+        and len(a.lengths) == 1
+        and a.capacity == 1
+        and a.context == 1048576
+        and a.chunk == max(a.sizes) == 4096
+        and os.getenv("NEMO_BF16_MILLION") == "1"
+        and all(4096 <= end <= a.lengths[0] and end % 4096 == 0 for end in a.record_dsa)
+        and len(set(a.record_dsa)) == len(a.record_dsa)
+    ):
+        p.error(
+            "--record-dsa requires full 4096-row chunk boundaries on a single BF16 million-context profile with --parts"
+        )
     if a.compare_experts and not (
         a.parts
         and not a.suffix
