@@ -142,6 +142,9 @@ struct CandKw {
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;
+    // GCL4 (C8): output chunks of ochunk tiles (tt-metal's chunks): one output block per core no wider than a chunk
+    // (its writes then reach at most two chunks, amm_och.h), one N part (0: none)
+    uint32_t ochunk = 0;
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(

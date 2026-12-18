@@ -551,6 +551,7 @@ Tensor io_impl(
     const auto core_act = (bias.has_value() && !bias_try) ? std::nullopt : activation;
     std::optional<Tensor> yc;
     try {
+        const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
                     bias_try ? bias : std::nullopt, tra_native, coff);
     } catch (const std::invalid_argument&) {
