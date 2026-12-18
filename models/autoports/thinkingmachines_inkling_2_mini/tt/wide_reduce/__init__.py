@@ -15,6 +15,7 @@ from ..fabric import (
     fp32_compute_config,
 )
 from ..layer import kernel, workers
+from .projected import all_cores, producers
 
 
 class WideReduce:
@@ -36,7 +37,7 @@ class WideReduce:
         self.counter_addrs = [int(ttnn.get_global_semaphore_address(s)) for s in self.counters]
         self.coords, _ = workers(72)
 
-    def _transport(self, step, link, blocks, connection):
+    def _transport(self, step, link, blocks, connection, extra):
         physical = self.fabric.workers[link * PER_LINK : (link + 1) * PER_LINK]
         args = [
             self.fabric.sems[step],
@@ -51,10 +52,10 @@ class WideReduce:
             [],
             ttnn.WriterConfigDescriptor() if step == 0 else ttnn.ReaderConfigDescriptor(),
             [(core, [blocks, *args])],
-            self.flags,
+            self.flags + extra,
         )
 
-    def _workers(self, rank, x, out, blocks, aux, conv):
+    def _workers(self, rank, x, out, blocks, aux, conv, extra):
         compute = fp32_compute_config(
             unpack_to_dest_fp32=(0, 1, 2, 16), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
         )
@@ -67,7 +68,9 @@ class WideReduce:
             port = self.fabric.ports[link]
             args.append((coord, [x.buffer_address(), i, blocks, slot, port.x, port.y, *self.counter_addrs]))
         return [
-            kernel("../wide_reduce/worker.cpp", WORKER_SET, [x], ttnn.ReaderConfigDescriptor(), args, self.flags),
+            kernel(
+                "../wide_reduce/worker.cpp", WORKER_SET, [x], ttnn.ReaderConfigDescriptor(), args, self.flags + extra
+            ),
             kernel(
                 "../wide_reduce/worker.cpp",
                 WORKER_SET,
@@ -99,6 +102,7 @@ class WideReduce:
         valid_rows=None,
         add_base=False,
         dynamic=False,
+        projection=None,
     ):
         rows, width = x.shape
         if rows < 32 or rows > 2048 or rows % 32 or width != 2304 or tuple(out.shape) != tuple(x.shape):
@@ -144,20 +148,32 @@ class WideReduce:
         if aux:
             cbs.extend(fp32_cb(i, n, PARTICIPANTS) for i, n in ((19, 2), (20, 1), (21, 4)))
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, PARTICIPANTS, 0) for i in (0, 1)]
+        extra = []
+        producer_kernels = []
+        if projection is not None:
+            if self.group not in (4, 8):
+                raise ValueError("Projection requires four- or eight-tile reduction groups")
+            extra = [("INK_SUM_PROJECT", "1")]
+            producer_kernels, banks = producers(self.fabric.workers, blocks, *projection)
+            # CB0 spans the full grid. The writer's local base is the remote
+            # address of CB0 on each of the two target reduction workers.
+            cbs[0] = fp32_cb(0, blocks, all_cores())
+            cbs.extend(banks)
+            sems.append(ttnn.SemaphoreDescriptor(2, ttnn.CoreType.WORKER, all_cores(), 0))
         program = ttnn.MeshProgramDescriptor()
         f = self.fabric
         for rank, coord in enumerate(f.coords):
-            local = self._workers(rank, x, out, blocks, aux, conv)
+            local = self._workers(rank, x, out, blocks, aux, conv, extra) + producer_kernels
             paths = [(step, link) for step in (0, 1) for link in range(LINKS)]
             seed = ttnn.ProgramDescriptor(
-                kernels=local + [self._transport(step, link, blocks, []) for step, link in paths],
+                kernels=local + [self._transport(step, link, blocks, [], extra) for step, link in paths],
                 cbs=cbs,
                 semaphores=sems,
             )
             for step, link in paths:
                 peer = rank ^ (1 if step == 0 else 3)
                 conn = ttnn.setup_fabric_connection(f.mesh, f.nodes[rank], f.nodes[peer], link, seed, TRANSPORT[link])
-                local.append(self._transport(step, link, blocks, conn))
+                local.append(self._transport(step, link, blocks, conn, extra))
             program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
                 kernels=local, cbs=cbs, semaphores=list(seed.semaphores)
             )
@@ -176,6 +192,7 @@ class WideReduce:
         valid_rows=None,
         add_base=False,
         dynamic=False,
+        projection=None,
     ):
         """Reduce to a tiled sum or, with history, a row-major convolved residual."""
         program = self.program(
@@ -189,7 +206,8 @@ class WideReduce:
             valid_rows=valid_rows,
             add_base=add_base,
             dynamic=dynamic,
+            projection=projection,
         )
         aux = [] if history is None else [base if base is not None else out, history, taps, pages]
-        ttnn.generic_op([x, *aux, out], program)
+        ttnn.generic_op([x, *(projection or ()), *aux, out], program)
         return out

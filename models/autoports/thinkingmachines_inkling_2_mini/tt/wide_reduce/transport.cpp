@@ -18,7 +18,14 @@ void kernel_main() {
     constexpr uint32_t stage = 0, src = 0, dst = 1;
 #else
     constexpr uint32_t stage = 1, src = 16, dst = 2;
+#ifdef INK_SUM_PROJECT
+    // First 36 markers belong to stage one. The 36 stage-zero
+    // markers at +1024 are initialized by the local workers before
+    // they release semaphore zero. Never clear their live writes.
+    noc.async_write_zeros(markers, 1024);
+#else
     noc.async_write_zeros(markers, 4096);
+#endif
     noc.write_zeros_l1_barrier();
     initialized.set(1);
 #endif
@@ -53,6 +60,13 @@ void kernel_main() {
         auto length = [&](uint32_t i) { return end - i < burst ? end - i : burst; };
         auto fetch = [&](uint32_t s, uint32_t i, uint32_t bank) {
             const uint32_t xy = get_arg_val<uint32_t>(3 + s);
+#ifdef INK_SUM_PROJECT
+            if constexpr (stage == 0) {
+                auto* published =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(markers.get_write_ptr() + 1024 + s * 16);
+                noc_semaphore_wait_min(published, end);
+            }
+#endif
             if constexpr (stage == 1) {
                 auto* marker = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(markers.get_write_ptr() + s * 16);
                 noc_semaphore_wait_min(marker, end);

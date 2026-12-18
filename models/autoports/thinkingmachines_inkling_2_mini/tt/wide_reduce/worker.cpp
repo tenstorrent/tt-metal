@@ -79,8 +79,8 @@ void kernel_main() {
 #endif
 #else
     constexpr auto args = TensorAccessorArgs<0>();
-    const auto tensor = TensorAccessor(args, get_arg_val<uint32_t>(0));
-    const uint32_t worker = get_arg_val<uint32_t>(1);
+    [[maybe_unused]] const auto tensor = TensorAccessor(args, get_arg_val<uint32_t>(0));
+    [[maybe_unused]] const uint32_t worker = get_arg_val<uint32_t>(1);
     const uint32_t blocks = get_arg_val<uint32_t>(2);
     [[maybe_unused]] const Noc noc;
 #ifdef COMPILE_FOR_NCRISC
@@ -90,12 +90,14 @@ void kernel_main() {
     x.reserve_back(blocks);
     other.reserve_back(blocks);
     pair.reserve_back(blocks);
+#ifndef INK_SUM_PROJECT
     for (uint32_t i = 0; i < blocks; ++i) {
         noc.async_read(tensor, x, 4096, {.page_id = i * 72 + worker}, {.offset_bytes = 4096 * i});
     }
     noc.async_read_barrier();
     x.push_back(blocks);
     Semaphore<>(0).up(noc, px, py, 1);
+#endif
 #ifdef INK_SUM_GROUP
     // A worker on each peer has exactly one sender on each edge.
     // Atomic increments follow their payloads on that ordered stream.
@@ -104,6 +106,23 @@ void kernel_main() {
     auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch.get_write_ptr());
     for (uint32_t first = 0; first < blocks; first += INK_SUM_GROUP) {
         uint32_t n = blocks - first < INK_SUM_GROUP ? blocks - first : INK_SUM_GROUP;
+#ifdef INK_SUM_PROJECT
+        // A single producer publishes this worker's entire immutable
+        // CB0 in four-tile groups. Only expose fully written rows.
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), first + n);
+        x.push_back(n);
+        ready[0] = first + n;
+        noc.async_write(
+            scratch,
+            UnicastEndpoint{},
+            16,
+            {},
+            {.noc_x = px, .noc_y = py, .addr = scratch.get_write_ptr() + 1024 + slot * 16});
+        noc.async_write_barrier();
+        if (!first) {
+            Semaphore<>(0).up(noc, px, py, 1);
+        }
+#endif
         noc_semaphore_wait_min(incoming, first + n);
         other.push_back(n);
         signal.wait_front(1);

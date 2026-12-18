@@ -1,4 +1,4 @@
-Current item: amortize Ethernet write acknowledgements across FP32 reduction packets | started 2026-12-18 20:30:52 UTC | next: use measured prompt stage gaps to choose the projection schedule | latest B1 32768 DRAM utilization: 49.51% on real text at 76ebb30abae
+Current item: pipeline the output projection into TP4 reduction and convolution | started 2026-12-18 20:32:42 UTC | next: compare split QKV accuracy and choose a distributed front | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
 
 # Inkling 2 Mini on QB2
 
@@ -13,31 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 20:20:04 UTC
+## Run cost at 2026-12-18 20:32:42 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$462.1638 API-equivalent · 867,131,776 tokens
+$476.5363 API-equivalent · 892,959,178 tokens
 
-4.9592 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+5.1698 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 859175972 | 852359411 | 0 | 1635631 | 860811603 | 460.9015 | 23.3653 |
+| gpt-6.3-astra | 884953107 | 877866689 | 0 | 1685898 | 886639005 | 475.2739 | 24.4284 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 865459838 | 858500704 | 0 | 1671938 | 867131776 | 462.1638 | 4.9592 |
+| Total (elapsed) | 891236973 | 884007982 | 0 | 1722205 | 892959178 | 476.5363 | 5.1698 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 336500289 | 333744303 | 0 | 596465 | 337096754 | 179.4042 | 4.9592 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 204297645 | 202659525 | 0 | 413890 | 204711535 | 110.7244 | 4.9507 |
+| main | 346530934 | 343618387 | 0 | 620143 | 347151077 | 185.5535 | 5.1698 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 211115990 | 209463916 | 0 | 418429 | 211534419 | 113.7393 | 5.1615 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 176474904 | 175192732 | 0 | 367372 | 176842276 | 95.0293 | 4.7599 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 180214035 | 178878309 | 0 | 374813 | 180588848 | 97.2297 | 4.9753 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 28059269 | 27765642 | 0 | 66448 | 28125717 | 16.1132 | 0.7878 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.9388 |
-| Total (elapsed) | 865459838 | 858500704 | 0 | 1671938 | 867131776 | 462.1638 | 4.9592 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 33248283 | 32908868 | 0 | 81057 | 33329340 | 19.1211 | 0.9990 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.1539 |
+| Total (elapsed) | 891236973 | 884007982 | 0 | 1722205 | 892959178 | 476.5363 | 5.1698 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -159,8 +159,13 @@ $462.1638 API-equivalent · 867,131,776 tokens
 | overlap TP4 prompt row communication and controller computation | 6380192 | 6358076 | 0 | 4497 | 6384689 | 2.9000 | 0.0269 |
 | handle repeated scheduling of one replay request after a passing API suite | 8856961 | 8820795 | 0 | 9923 | 8866884 | 4.2146 | 0.0308 |
 | combine exact single-row controller and B16 transfer schedules | 7159998 | 7097554 | 0 | 11556 | 7171554 | 3.8008 | 0.0389 |
-| test expert selection with eight separate K lanes | 11487319 | 11419747 | 0 | 15071 | 11502390 | 5.7113 | 0.0688 |
-| Total (elapsed) | 865459838 | 858500704 | 0 | 1671938 | 867131776 | 462.1638 | 4.9592 |
+| test expert selection with eight separate K lanes | 11487319 | 11419747 | 0 | 15071 | 11502390 | 5.7113 | 0.0690 |
+| isolate prefix sensitivity and time the multi-stage decoder | 5521329 | 5480341 | 0 | 6372 | 5527701 | 2.7749 | 0.0266 |
+| validate the final legal decode position with private copies of partial pages | 8425854 | 8294621 | 0 | 19947 | 8445801 | 5.1656 | 0.0944 |
+| isolate matrix precision in the first six QKV projections | 7559897 | 7490605 | 0 | 16175 | 7576072 | 4.1976 | 0.0589 |
+| amortize Ethernet write acknowledgements across FP32 reduction packets | 4183392 | 4155373 | 0 | 7673 | 4191065 | 2.1932 | 0.0304 |
+| pipeline the output projection into TP4 reduction and convolution | 86663 | 86338 | 0 | 100 | 86763 | 0.0411 | -0.0000 |
+| Total (elapsed) | 891236973 | 884007982 | 0 | 1722205 | 892959178 | 476.5363 | 5.1698 |
 
 <!-- /measured-costs -->
 
@@ -1550,3 +1555,52 @@ The eight-plane router at 1ca14b01af7, 0.031 device h, took 21.853 s at 32K with
 ### Reduce fabric acknowledgement frequency
 
 The busiest 2048-row link moves 9.437 MB per phase, currently 9.42 GB/s with four-tile groups vs. 50 GB/s nominal. Each packet forces the receiving Ethernet RISC to wait for write acknowledgements before incrementing the destination's counter. Send each group's packets to the same worker on one ordered link. Use one flushed atomic after the last payload to acknowledge the whole group. The stack implements this ordering in fabric/hw/inc/edm_fabric/router/router_local_delivery.hpp and fabric_edm_packet_transmission.hpp. Four tiles remove 1728 waits per link. A 100-cycle effective wait at 1350 MHz would save 128 µs at 2048, or ~12 ms per chunk. Check exact sums with changing data and all convolution, page and decoder checks. Estimate 0.06 h implementation, 0.03 device h.
+
+### Measured wide gaps on the first chunk
+
+At cee31193e94, 0.0348 device h. Duplicate one stage inside the trace on all 48 visits, retaining all other stages. Subtract the median complete-graph replay. Every duplicated-stage logit must match. Prompt measurements at 128/2048 rows took 121.161/1196.179 ms, 1.62/2.75% of useful FPU peak. The sum of stage deltas need not equal the original trace time. The expert floor counts the routed union at each visit. The table gives milliseconds, using the larger of the two floors for the final difference. Fabric transfer is additional.
+
+| Rows | Part | Measured | FPU | DRAM | Gap |
+|---:|---|---:|---:|---:|---:|
+| 128 | front_qkv | 23.655 | 0.472 | 1.579 | 22.076 |
+| 128 | attention | 17.643 | 0.016 | 0.111 | 17.532 |
+| 128 | project | 3.872 | 0.143 | 0.369 | 3.503 |
+| 128 | attn_tp_conv | 4.995 | 0.000 | 0.206 | 4.789 |
+| 128 | mlp_mix | 9.367 | 0.024 | 0.555 | 8.812 |
+| 128 | experts | 54.482 | 1.311 | 34.155 | 20.327 |
+| 128 | mlp_tp_conv | 4.689 | 0.000 | 0.225 | 4.464 |
+| 128 | other | 2.458 | 0.002 | 0.451 | 2.007 |
+| 2048 | front_qkv | 273.434 | 7.556 | 8.767 | 264.667 |
+| 2048 | attention | 241.479 | 1.738 | 1.724 | 239.741 |
+| 2048 | project | 46.754 | 2.288 | 0.922 | 44.466 |
+| 2048 | attn_tp_conv | 74.328 | 0.000 | 3.247 | 71.081 |
+| 2048 | mlp_mix | 67.856 | 0.381 | 8.020 | 59.836 |
+| 2048 | experts | 412.285 | 20.972 | 47.159 | 365.126 |
+| 2048 | mlp_tp_conv | 74.619 | 0.000 | 3.542 | 71.077 |
+| 2048 | other | 5.424 | 0.002 | 0.469 | 4.955 |
+
+### Pipeline the attention projection with its reduction
+
+At 2048 rows a projection and its corresponding TP sum take 974 + 1549 µs. With the four-tile reduction alone, expect ~1976 µs in two launches. Use the spare 36 workers to produce two output channel tiles each. A 128-row group passes directly to the 72 FP32 reduction workers while projection continues. The two Ethernet workers retain one sender per link in each direction. Each projection worker reads the full 6.29 MB of corrected contexts per chunk, plus 96 KiB of weights. Combined contexts, weights, base and output take at least 523 µs at peak DRAM bandwidth. The two-term FPU work takes ≥291 µs on 36 workers. Removing 37.75 MB of partial output traffic also saves ≥73.7 µs of bandwidth demand. Estimate 1.1–1.5 ms combined, saving 23–42 ms per chunk vs. grouped transport. Estimate 0.35 h development and 0.07 h device tests. Require exact results at all ranks with varying prompt data and metadata.
+
+### Real 32K target reached
+
+17e95aa29d1, 20:33 UTC, 0.030 device h. Priority on the controller weight reads saved 0.1779 ms vs. the 0.18 ms estimate at B1 32768. Median 11.1386 ms, 5.6024 ms minimum, 50.30% DRAM. The five samples in ms were 11.1085, 11.1193, 11.1386, 11.1625 and 11.2773. All shared first rows were identical at B1 and B16. Real prompts 128/4096/32768 took 0.124/2.419/20.810 s (about 1.6/2.8/3.0% useful FPU). A new 2048-token suffix after 32768 took 1.401 s with 5776 expert visits, 44.21 ms FPU minimum and 47.55 ms DRAM minimum. This clears the utilization gate for long evaluations. The long runs still need the reported serving setup and time for diagnosis. The table format matches the real-text comparison above, with µs measured / DRAM / difference in the second table.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 9.9881 | 5.0086 | 50.15% |
+| 1 | 4,096 | 10.5553 | 5.1437 | 48.73% |
+| 1 | 32,768 | 11.1386 | 5.6024 | 50.30% |
+| 16 | 128 | 39.7607 | 15.4772 | 38.93% |
+| 16 | 4,096 | 44.0043 | 17.4053 | 39.55% |
+| 16 | 32,768 | 50.5133 | 23.0036 | 45.54% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 2617 / 1157 / 1460 | 1697 / 354 / 1342 | 1056 / 6 / 1051 | 3969 / 3041 / 927 | 649 / 450 / 199 |
+| 1 | 4,096 | 2620 / 1157 / 1463 | 2207 / 490 / 1717 | 1019 / 6 / 1014 | 3970 / 3041 / 929 | 740 / 450 / 290 |
+| 1 | 32,768 | 2620 / 1157 / 1463 | 2820 / 948 / 1872 | 1005 / 6 / 999 | 3962 / 3041 / 920 | 732 / 450 / 282 |
+| 16 | 128 | 8523 / 1157 / 7366 | 3592 / 539 / 3053 | 3996 / 88 / 3909 | 22741 / 13244 / 9498 | 909 / 450 / 458 |
+| 16 | 4,096 | 8508 / 1157 / 7351 | 8288 / 2700 / 5587 | 4039 / 88 / 3952 | 22317 / 13010 / 9307 | 852 / 450 / 401 |
+| 16 | 32,768 | 8513 / 1157 / 7356 | 17424 / 10040 / 7383 | 4085 / 88 / 3997 | 19514 / 11268 / 8246 | 978 / 450 / 528 |
