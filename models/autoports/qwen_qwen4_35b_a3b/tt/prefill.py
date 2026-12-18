@@ -188,7 +188,8 @@ class Qwen4Prefill:
         self.hcx = PrefillHCX(mesh) if os.environ.get("QWEN4_PF_HCX", "1") == "1" else None
         # causal depthwise conv as one exact program (bit-identical to tconv's ttnn chain)
         self.convx = PrefillConvX(mesh) if os.environ.get("QWEN4_PF_CONVX", "0") == "1" else None
-        self.ropex = PrefillRopeX(mesh) if os.environ.get("QWEN4_PF_ROPEX", "0") == "1" else None
+        # RoPE as one exact program (bit-identical: test_prefill_route --switch ropex, pf_job45; T=128 169.0 -> 166.1 ms)
+        self.ropex = PrefillRopeX(mesh) if os.environ.get("QWEN4_PF_ROPEX", "1") == "1" else None
         # route layout on the device (no routing readback; needs MOEK + COMBK and Tp buckets)
         self.devroute = None
         if os.environ.get("QWEN4_PF_DEVROUTE", "1") == "1" and self.moek is not None and self.combk is not None:
