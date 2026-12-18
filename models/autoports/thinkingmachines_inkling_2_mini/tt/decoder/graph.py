@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 class Backbone:
     def __init__(self, mesh, checkpoint, *, scaled=False):
         self.mesh = mesh
+        self.scaled = scaled
         self.tail = Tail(mesh, checkpoint)
         self.weights = []
         for index in range(24):

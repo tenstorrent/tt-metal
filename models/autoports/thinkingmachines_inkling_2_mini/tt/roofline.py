@@ -6,7 +6,8 @@ import argparse
 from collections import Counter
 from pathlib import Path
 
-H, Q, K, REL, FF, VOCAB = 2304, 768, 256, 96, 288, 201024
+H, Q, K, REL, FF = 2304, 768, 256, 96, 288
+EMBED_VOCAB, HEAD_VOCAB = 201024, 4 * 50016
 VISITS = tuple(range(6)) + tuple(range(6, 18)) * 3 + tuple(range(18, 24))
 GBPS = 512
 FPU_CORES = 110
@@ -19,10 +20,10 @@ def weights(index, messages, expert_count, expert_bytes=2):
     queries = ((3 if full else 1) * bool(index) + 1 + 4 * messages) * H
     return Counter(
         {
-            "residual": 4 * queries + 2 * gains,
+            "residual": 4 * (queries + gains),
             "controllers": int(messages) * 4 * (2 * H * 64 + 64 * 2 * H) * 2,
             "qkv_gate_rel_sink": 2 * H * (2 * Q + 2 * K + REL + 6 + 16 * full),
-            "conv_clip_bias": 2 * (4 * (2 * K + 2 * H) + Q + REL + 16 * 1024),
+            "conv_clip_bias": 2 * (4 * 2 * K + Q + REL + 16 * 1024) + 4 * 4 * 2 * H,
             "output": 2 * Q * H,
             "router": 2 * H * 128 + 4 * 128,
             "gate_up": int(expert_bytes * 2 * expert_count * H * FF),
@@ -31,21 +32,24 @@ def weights(index, messages, expert_count, expert_bytes=2):
     )
 
 
-def decode(batch, context, routes=None, expert_bytes=2):
+def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False):
     if batch < 1 or context < 0:
         raise ValueError("Invalid decode shape")
     if routes is None and batch != 1:
         raise ValueError("Supply measured routes for batched decode")
     if routes is not None and tuple(routes.shape) != (len(VISITS), batch, 8):
         raise ValueError("Expected expert ids [48, B, 8]")
-    counts = Counter(embed=H * 2, head=H * VOCAB * 2 // 4, final=H * 6)
+    counts = Counter(embed=H * (2 * batch + 4), head=H * HEAD_VOCAB * 2 // 4, final=H * 8)
     for visit, index in enumerate(VISITS):
         n = 8 if routes is None else routes[visit].unique().numel()
         counts.update(weights(index, 18 <= visit < 42, n, expert_bytes))
+        if scaled:
+            # The scaled reader fetches the leading 16×16 FP32 face.
+            counts["expert_scales"] += 1024
         full = index % 6 == 5
         cached = context if full else min(1023, context)
         counts["global_kv" if full else "local_kv"] += batch * cached * 2 * K * 2
-        counts["conv_history"] += batch * min(3, context) * (2 * K + 2 * H) * 2
+        counts["conv_history"] += batch * min(3, context) * (2 * K * 2 + 2 * H * 4)
     return counts
 
 
@@ -59,7 +63,7 @@ def prefill_macs(length, start=0):
 
     pairs = triangular(start + length) - triangular(start)
     window_pairs = pairs - triangular(max(0, start + length - 1024)) + triangular(max(0, start - 1024))
-    mac = Counter(head=H * VOCAB // 4)
+    mac = Counter(head=H * HEAD_VOCAB // 4)
     for visit, index in enumerate(VISITS):
         stats = weights(index, 18 <= visit < 42, 8)
         for stage in ("controllers", "qkv_gate_rel_sink", "output", "gate_up", "down"):
@@ -105,7 +109,8 @@ def main():
         print(n, "FPU seconds", round(fpu_s(mac.total(), args.mhz, args.fidelity), 6))
     print(
         "weight storage GiB per chip",
-        (sum(weights(i, 6 <= i < 18, 128).total() for i in range(24)) + H * VOCAB * 2 * 1.25) / 2**30,
+        (sum(weights(i, 6 <= i < 18, 128).total() for i in range(24)) + H * (EMBED_VOCAB + HEAD_VOCAB // 4) * 2)
+        / 2**30,
     )
 
 

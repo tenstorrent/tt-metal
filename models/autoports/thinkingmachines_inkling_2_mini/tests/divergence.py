@@ -27,7 +27,7 @@ def run(mesh, opts):
     ids = load("ids")
     net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in opts.variant)
     n = (len(ids) + 127) // 128
-    cache = [cache_pages(mesh, 2 * n) for _ in VISITS]
+    cache = [cache_pages(mesh, max(17, 2 * n)) for _ in VISITS]
     one = Plan(net, cache, 1, 65536, variant=opts.variant)
     chunk = Plan(net, cache, 16, 65536, chunk=True, variant=opts.variant)
     tables = torch.randperm(2 * n, generator=torch.Generator().manual_seed(218)).reshape(2, n).int()
@@ -83,11 +83,20 @@ def run(mesh, opts):
     finally:
         one.close()
         chunk.close()
+    if opts.bench:
+        from ..tt.decoder.bench import point, warm
+
+        del one, chunk
+        warm(net, cache, ids, opts.variant)
+        for batch in (1, 16):
+            point(net, cache, ids, batch, opts.contexts, opts.variant)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", nargs="+", default=())
+    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--contexts", nargs="+", type=int, default=[32768, 4096, 128, 1048448])
     opts = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)

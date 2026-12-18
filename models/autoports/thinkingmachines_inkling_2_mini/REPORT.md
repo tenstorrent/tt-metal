@@ -1,4 +1,4 @@
-Current item: compare scaled experts with two-term activations in the fused layer | started 2026-12-18 17:12:47 UTC | next: check full-model KL and batch equality | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: compare two-term decode and chunked prefill, then run the same weights through timing sweeps | started 2026-12-18 17:15:32 UTC | next: reduce wide projection and expert costs | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -305,3 +305,9 @@ Inputs-only rounding on CPU changed 5,087 selected expert sets with KL mean 0.01
 At 0eac198c057 the new residual kernel passed 36 tests and B1/B16 equality. Visit 18 mix with coefficient broadcast fell 47.99→25.58 µs, controlled normalization 16.67→10.33, gate evaluation 67.81→57.62 and final norm 13.29→6.44. At B1 the gate part saved 0.65 µs. The 15% gain in gate time at B16 was smaller than predicted. Implementation ~0.04 h before queueing, device ~0.004 h.
 
 At 92ba17f7f31 all 40 isolated MoE probes passed. Deferring both weight factors and adding input and activation remainders gave median relative error 0.000706 B1 and 0.000848 B16. Deferring factors alone gave 0.002282 and 0.002133. Stage time increased from 88.56 to 92.29 µs B1 and from 507.71 to 628.61 µs B16. The integrated test will check the full accuracy effect before choosing terms. Treat the extra ~5.8 ms at B16 as an optimization target.
+
+### Joint accuracy and speed sweep
+
+Estimate 0.08 h plus queue. Reuse the backbone after a 579-position exact replay to time both batch sizes. This avoids an extra 45–90 s of host packing and upload for each integrated experiment. In CPU sensitivity analysis, rounding only router inputs caused 4,965 changed expert sets, KL mean 0.01306, p95 0.04775 and top-1 96.75%. Four CPU runs took ~0.38 elapsed h including contention, above the 0.15 h estimate. The first routing discrepancy can affect all subsequent layers, so counts do not add across experiments.
+
+Accounting correction for subsequent runs. The older floor columns counted all 201,024 checkpoint output rows, while the unembedding uses 4 × 50,016. Count the replicated input norm, FP32 final query, FP32 gains, FP32 post-reduction convolution taps and FP32 histories, BF16 raw KV history, and a 1 KiB factor read per visit for split-scale experts. The additional split activation does not increase required expert weight bytes. Earlier percentages above retain the earlier accounting for reproducibility.

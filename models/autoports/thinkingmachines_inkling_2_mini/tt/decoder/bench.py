@@ -28,7 +28,7 @@ def telemetry(plan, batch, context):
     routes = data[:, 0, 256 : 256 + 16 * batch].reshape(48, batch, 16)[:, :, :8]
     assert routes.min() >= 0 and routes.max() < 128
     assert (routes.sort().values.diff(dim=-1) > 0).all()
-    count = decode(batch, context, routes)
+    count = decode(batch, context, routes, scaled=plan.backbone.scaled)
     stamps = data[:, :, 640:654]
     zero = stamps[:, :1, :1]
 
