@@ -48,9 +48,9 @@ inline void controller_tanh_tile([[maybe_unused]] uint32_t tile) {
 }
 #ifdef INK_CTRL_SHORT
 inline void controller_tanh_row([[maybe_unused]] uint32_t tile) {
-    // The first SFPU iteration contains row zero. The LLK advances to
-    // the second top face independently of the iteration count.
-    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, controller_tanh, (1), tile, VectorMode::R));
+    // A row band has two 4x8 SFPU slots per face, even at B1.
+    // The LLK advances to the next face independently of the trip count.
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, controller_tanh, (2), tile, VectorMode::R));
 }
 #endif
 }  // namespace ckernel

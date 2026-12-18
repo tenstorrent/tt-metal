@@ -67,3 +67,65 @@ producer-push path cost 3.13 µs in the B1 uncorrected probe and 6.08 µs for
 corrected B16 in the wide v23 MLP at 32a3c87bc3. Expect 1–2 µs saved each time.
 CB16 stays reserved until every partial read is complete, using the existing
 output RMS exchange to establish completion. No additional L1 or DRAM is required.
+
+### First runs
+
+ac317cf13d6 passed all **30** whole-layer comparisons on visits 0/5/18/23/41/47
+and B1/2/4/8/16. The paired baseline includes dual softmax, both SFPU options,
+retained inputs, shared coefficients, corrected activations, LOW_REL and SITU.
+Time spent through the parallel-row commit was 0.06 agent h. Device time 0.0127 h.
+Median visit savings at B8/16 were 27.19/45.84 µs. The B16 controlled visits saved
+42.46, 53.08 and 49.23 µs. This is below the initial 55–85 µs estimate, made before
+the separate SFPU change removed much of the per-row compute. Plain B16 visits
+saved 149.03, 26.50 and 33.06 µs. At B1/2/4 the assignment is unchanged and median
+variation was −1.06/−3.16/−2.83 µs. Use the option only for B8/16.
+
+6ab2e8aa291, 0.0052 device h, 0.06 agent h including offline evaluation and hooks.
+The measured baseline adds pulled activations, fast release and MoE normalization,
+and uses the RVV gate. Both extra profiled replays exactly matched normal runs
+on visit 18. Latest worker to latest worker, µs, one capture.
+
+| B | Branch | Fetch | Products | First exchange | Mix | Norm exchange | Normalize | Pair send | Down | Return | Reduce/up/gate | Norm exchange | Finish | Send | Release and reads | Total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | QKV | 7.52 | 1.16 | 1.96 | 2.39 | 1.96 | 1.56 | 3.53 | 8.02 | 6.76 | 5.06 | 1.97 | 1.14 | 0.02 | 2.58 | 45.60 |
+| 1 | MLP | 0.62 | 1.42 | 1.83 | 2.59 | 1.97 | 1.52 | 3.29 | 1.92 | 6.74 | 4.97 | 1.97 | 1.10 | 0.02 | 2.68 | 32.62 |
+| 16 | QKV | 19.99 | 17.13 | 2.08 | 17.55 | 1.99 | 16.82 | 5.17 | 1.93 | 6.17 | 65.11 | 1.95 | 9.51 | 27.89 | 1.42 | 194.70 |
+| 16 | MLP | 1.85 | 21.25 | 1.92 | 19.15 | 1.98 | 16.79 | 5.84 | 1.92 | 5.38 | 64.86 | 1.97 | 9.49 | 31.01 | 1.39 | 184.78 |
+
+The first combined SHORT/PACKET/PULL candidate failed the B1 residual bound with
+relative L2 0.67218. The one-slot SFPU branch left half the first row untouched.
+The Blackhole `ckernel_sfpu_binary_bcast.h` layout puts four rows and eight columns
+in each slot. Two slots cover all 16 columns of those four rows. Change SHORT to
+use two iterations per top face through four rows. This saves 72 iterations per
+half-branch invocation, or 2.67 µs at the simple instruction estimate. Correctness
+and performance still need device verification.
+
+## Hiding controller reads and balancing distribution
+
+Estimate 0.15 agent h and 0.03 device h. The B1 QKV down critical path is 8.02 µs,
+well above the 36×64/1350 = 1.71 µs arithmetic floor. B16 QKV and both MLP down
+paths are within 0.23 µs of this floor. Issue all 36 QKV controller down tiles
+before starting the up tiles on those workers (INK_CTRL_STAGE). This lets the
+reads compete with QKV at issue instead of making the final six-tile reads wait
+behind the QKV stream. Potential gain about 6.1 µs. The 3.54 MB of controller reads
+and 10.32 MB of QKV projection reads already impose a 27.07 µs combined DRAM floor.
+A sub-20 µs front would move some critical time into the projection.
+
+INK_STRIPE_SHARE fetches each B1 residual once across QKV branches. For 5–7
+inputs this removes 90–126 KiB of reads on bank zero. At 64 GB/s for the bank the
+traffic reduction corresponds to 1.44–2.02 µs. Add one local exchange, at most
+2304 B per worker plus a two-peer barrier, to the 7.52 µs fetch stage. At the MLP
+mix existing retained stripes already give 0.62 µs, so no analogous change there.
+
+INK_STRIPE_TREE sends 24 residual partials per worker, then each producer signals
+four leaders who each release five other workers. For each of the three B1 gathers
+this reduces 576 atomics to 116. The 64-byte partials need 0.036 µs injection per
+sender, while the observed exchange takes ~1.95 µs per gather. Expect to save
+0.4–0.8 µs each. Use the same release pattern for down-tile reads.
+
+INK_STRIPE_MIRROR reuses the second 6144 bytes of CB7 for one copy of each matching
+Q stripe on the K and V producers. The Q/K/V producer fan-outs 52/9/11 become
+26/24/24 including the extra copies. At B16 on the controlled front, the final
+distribution took 27.89 µs. The worst injection bound falls from 7.40 µs to
+3.70 µs, and each target can receive one 6144-byte burst per source. Expect
+6–12 µs saved. No DRAM or L1 allocation change.

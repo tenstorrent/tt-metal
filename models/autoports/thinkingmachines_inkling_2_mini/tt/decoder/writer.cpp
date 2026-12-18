@@ -11,6 +11,7 @@
 #include "../stripe/partition.hpp"
 #endif
 #ifdef INK_STRIPE
+#define INK_NARROW_WRITER
 #include "../stripe/dm.hpp"
 #endif
 
@@ -104,6 +105,48 @@ static __attribute__((noinline)) void share_rows(
 }
 #endif
 
+#ifdef INK_STRIPE_MIRROR
+#if !defined(INK_STRIPE) || !defined(INK_RESIDENT) || !defined(INK_DIRECT)
+#error "Mirrored stripes need the narrow decoder's full 12 KiB CB7 and tiled delivery"
+#endif
+static __attribute__((noinline)) void mirror_queries(unsigned branch, unsigned local, unsigned src, unsigned dst) {
+    // Each K/V producer uses the second half of CB7 for the matching Q
+    // stripe. This changes the 52/9/11 fan-outs into 24/24/24, plus the
+    // two initial Q copies. The global release waits on all 72 senders.
+    control::Group all{peers};
+    constexpr unsigned stripe = 3 * 2048;
+    auto mirror = src + stripe;
+    auto send = [&](unsigned from, unsigned peer, unsigned to) {
+        auto xy = all.coord(peer);
+        noc_async_write<stripe>(from, get_noc_addr(xy & 255, xy >> 8, to), stripe);
+    };
+    auto scatter = [&](unsigned from, unsigned start, unsigned span) {
+        unsigned peer = start + local % span;
+        for (unsigned i = 0; i < span; ++i) {
+            send(from, peer, dst + local * stripe);
+            if (++peer == start + span) {
+                peer = start;
+            }
+        }
+    };
+    if (!branch) {
+        send(src, 24 + local, mirror);
+        send(src, 48 + local, mirror);
+        noc_async_write_barrier();
+        for (unsigned base : {24u, 48u}) {
+            auto xy = all.coord(base + local);
+            noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(1)), 1);
+        }
+        noc_async_atomic_barrier();
+        scatter(src, 0, 24);
+    } else {
+        scatter(src, branch == 1 ? 52 : 61, branch == 1 ? 9 : 11);
+        all.await(1, 1);
+        scatter(mirror, branch == 1 ? 24 : 39, branch == 1 ? 15 : 13);
+    }
+}
+#endif
+
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
     auto params = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(args + 17 + mlp));
@@ -173,38 +216,46 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
                 p.rows,
                 split_input(mlp));
 #else
-            unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
-            unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
+#ifdef INK_STRIPE_MIRROR
+            if (groups == 3 && p.rows >= 8 && split_input(mlp)) {
+                mirror_queries(branch, local, result.get_read_ptr(), landing.get_write_ptr());
+            } else {
+#endif
+                unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
+                unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
 #ifdef INK_STRIPE_ROWS
-            if (part.split) {
-                begin = branch * 24;
-                end = begin + 24;
-            }
+                if (part.split) {
+                    begin = branch * 24;
+                    end = begin + 24;
+                }
 #endif
-            control::Group all{peers};
-            unsigned peer = begin + local % (end - begin);
-            for (unsigned i = begin; i < end; ++i) {
-                if (p.rows == 1) {
-                    all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
+                control::Group all{peers};
+                unsigned peer = begin + local % (end - begin);
+                for (unsigned i = begin; i < end; ++i) {
+                    if (p.rows == 1) {
+                        all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
 #if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
-                    if (split_input(mlp)) {
-                        all.send(result, 192, peer, landing.get_write_ptr() + 4608 + local * 192, 192);
-                    }
+                        if (split_input(mlp)) {
+                            all.send(result, 192, peer, landing.get_write_ptr() + 4608 + local * 192, 192);
+                        }
 #endif
-                } else {
-                    for (unsigned t = 0; t < 3; ++t) {
+                    } else {
+                        for (unsigned t = 0; t < 3; ++t) {
 #if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
-                        const unsigned bytes = split_input(mlp) ? 2048 : 1024;
+                            const unsigned bytes = split_input(mlp) ? 2048 : 1024;
 #else
                         constexpr unsigned bytes = 1024;
 #endif
-                        all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, bytes);
+                            all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, bytes);
+                        }
+                    }
+                    if (++peer == end) {
+                        peer = begin;
                     }
                 }
-                if (++peer == end) {
-                    peer = begin;
-                }
+#ifdef INK_STRIPE_MIRROR
             }
+#endif
 #endif
 #else
         for (unsigned r = 0; r < p.rows; ++r) {

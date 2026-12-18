@@ -30,7 +30,22 @@ void kernel_main() {
     const auto profiles = TensorAccessor(a, get_arg_val<uint32_t>(args + 7));
     const auto o = TensorAccessor(a, get_arg_val<uint32_t>(args + 8));
     if (p.control) {
+#ifdef INK_CTRL_STAGE
+#ifndef INK_RESIDENT
+#error "A full controller read requires the 48-tile controller bank"
+#endif
+        // Read the latency-sensitive down block ahead of the longer
+        // concurrent QKV streams. At B1 the six short reads can leave
+        // the last block waiting behind QKV on the same banks.
+        unsigned local = p.worker % 24;
+        unsigned base = (p.worker / 24) * 576;
+        if (local < 8) {
+            stream<15, 36, 36>(ctrl, base + local * 36);
+        }
+        stream<15, 12, 12>(ctrl, base + 288 + local * 12);
+#else
         control::reader(p.worker % 24, p.worker / 24, ctrl);
+#endif
     }
     if (p.worker < 70) {
 #ifdef INK_RESIDENT

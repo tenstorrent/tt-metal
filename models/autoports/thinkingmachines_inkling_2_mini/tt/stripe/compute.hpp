@@ -413,7 +413,7 @@ inline void compute(
             binop_with_scalar_tile_init();
             for (unsigned t = 0; t < 3; ++t) {
 #ifdef INK_CTRL_SHORT
-                if (count == 1) {
+                if (count <= 4) {
                     controller_tanh_row(t);
                 } else
 #endif

@@ -14,6 +14,27 @@ inline void stamp(unsigned index) {
     ticks[ticks[671] + index] = get_timestamp_32b();
 #endif
 }
+#ifdef INK_STRIPE_TREE
+// Four group leaders each receive one signal per producer. A leader
+// releases its five remaining participants after all writes retire.
+// Use one semaphore for both levels, with disjoint destination sets.
+inline void ready(control::Group group, unsigned local, unsigned sem, unsigned producers) {
+    if (local < producers) {
+        group.notify(4, sem);
+    }
+    if (local < 4) {
+        group.await(sem, producers);
+#pragma GCC unroll 5
+        for (unsigned peer = local + 4; peer < 24; peer += 4) {
+            auto xy = group.coord(peer);
+            noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(sem)), 1);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        group.await(sem, 1);
+    }
+}
+#endif
 inline void exchange(
     control::Group group,
     unsigned local,
@@ -26,12 +47,28 @@ inline void exchange(
     dest.reserve_back(size);
     scratch.wait_front(1);
     stamp(phase);
+#ifdef INK_STRIPE_TREE
+    const auto src = scratch.get_read_ptr();
+    const auto dst = dest.get_write_ptr() + local * 64 * count;
+    unsigned peer = local;
+#pragma GCC unroll 4
+    for (unsigned p = 0; p < 24; ++p) {
+        auto xy = group.coord(peer);
+        noc_async_write_one_packet(src, get_noc_addr(xy & 255, xy >> 8, dst), 64 * count);
+        if (++peer == 24) {
+            peer = 0;
+        }
+    }
+    ready(group, local, sem, 24);
+    scratch.pop_front(1);
+#else
     for (unsigned p = 0; p < 24; ++p) {
         group.send(scratch, 0, p, dest.get_write_ptr() + local * 64 * count, 64 * count);
     }
     group.notify(24, sem);
     scratch.pop_front(1);
     group.await(sem, 24);
+#endif
     dest.push_back(size);
     stamp(phase + 1);
 }
@@ -76,12 +113,20 @@ inline void fetch(
     const Params& params,
     unsigned count,
     bool retain = false,
-    unsigned first_row = 0) {
+    unsigned first_row = 0,
+    [[maybe_unused]] unsigned group_arg = 0) {
     const Noc noc;
     DataflowBuffer in(6);
     in.reserve_back(11);
+#if defined(INK_STRIPE_SHARE) && defined(INK_NARROW_WRITER)
+    // Each QKV worker is responsible for one third of the state reads.
+    // The parameters belong to each branch separately.
+    const bool share = count == 1 && !retain && controlled && branch < 3;
+#else
+    constexpr bool share = false;
+#endif
     for (unsigned r = first_row; r < first_row + count; ++r) {
-        for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
+        for (unsigned b = share ? branch : 0; b < blocks + (controlled ? 2u : 0u); b += share ? 3 : 1) {
 #ifdef INK_KEEP_STRIPES
             // The narrow front uses a single 11-page bank. It reads
             // states 0..4 and prior states 5..6 without modifying them.
@@ -111,6 +156,25 @@ inline void fetch(
         }
     }
     noc.async_read_barrier();
+#if defined(INK_STRIPE_SHARE) && defined(INK_NARROW_WRITER)
+    if (share) {
+        // All branches write disjoint slots of CB6. Semaphore 1 is unused
+        // until all 72 workers are ready for the front release.
+        control::Group all{group_arg - branch * 24};
+        auto left = all.coord(((branch + 1) % 3) * 24 + local);
+        auto right = all.coord(((branch + 2) % 3) * 24 + local);
+        for (unsigned b = branch; b < blocks + 2; b += 3) {
+            auto addr = in.get_write_ptr() + (b < blocks ? b : 5 + b - blocks) * 384;
+            noc_async_write<384>(addr, get_noc_addr(left & 255, left >> 8, addr), 384);
+            noc_async_write<384>(addr, get_noc_addr(right & 255, right >> 8, addr), 384);
+        }
+        noc.async_write_barrier();
+        Semaphore<>(1).up(noc, left & 255, left >> 8, 1);
+        Semaphore<>(1).up(noc, right & 255, right >> 8, 1);
+        noc.async_atomic_barrier();
+        all.await(1, 2);
+    }
+#endif
     in.push_back(11);
 }
 
@@ -130,7 +194,7 @@ inline void writer(
     DataflowBuffer scratch(8), x(9), gather(10), norms(12), down(16);
     stamp(0);
 #ifndef INK_WIDE_PIPE
-    fetch<Separate>(local, blocks, controlled, branch, states, params, count, retain, first_row);
+    fetch<Separate>(local, blocks, controlled, branch, states, params, count, retain, first_row, group.arg);
 #endif
     stamp(1);
 #ifdef INK_STRIPE_VECTOR
@@ -235,9 +299,15 @@ inline void writer(
 #ifdef INK_CTRL_PULL
         // The eight producers publish readiness. The 24 consumers pull
         // in staggered order, before the next norm exchange retires CB16.
+    }
+#ifdef INK_STRIPE_TREE
+    ready(group, local, 7, 8);
+#else
+    if (local < 8) {
         group.notify(24, 7);
     }
     group.await(7, 8);
+#endif
     for (unsigned p = 0; p < 8; ++p) {
         unsigned peer = (local + p) % 8;
         auto xy = group.coord(peer);
