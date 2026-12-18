@@ -135,3 +135,23 @@ Next steps:
 - Next: read f1/ROWS.txt, contact sheet of the Flash frames, ROWS note, obligation receipt
   (`--milestone voice-factor-rows`), remove `/mnt/raid/smarton/fasth3-t1735/t2082` on yyz2-c31u02 by the
   message-5106 rule, `ttp machines change close 11636`, result.json.
+
+## Final state at 17:27 PST (hand-off)
+
+(The section above was written at 17:19 PST, not 17:22; the Flash read started 17:19 PST.)
+- Flash job 491 read: `/home/smarton/fasth3/data/t2080/sound/t2082/f1/ROWS.txt`. Likeness to job 432's voice.wav:
+  J:42 control 0.02 (frames sha 3531904d5342147f = job 432; -9.2 LUFS, 1 sample at full scale, 281 Hz),
+  P:42 / 43 / 44 = 0.02 / 0.06 / 0.06 (203-246 Hz, -11.4 to -11.7 LUFS, 1 sample at full scale each, line
+  9 / 10 / 11 of 11 words with invented words), K:42 (task 1785's whole request on Flash) 0.06.
+  So the prompt swap that restores the voice on HyperFlow 8 does not restore it on Flash; no request tested does.
+- Flash 17-frame rows: rail 14/14, lag17 0.95-0.96 in all five; reel low in K:42 (2/14) and P:42 (3/14).
+- Flash frames looked at: `/home/smarton/fasth3/private/t2082-look/flash-swap-sheet-0.png`.
+- ROWS note written 17:25 PST (`scratch/rows-note.txt`); receipts recorded for milestones voice-factor-rows and
+  flash-prompt-swap-rows of obligation o1133.
+- yyz2-c31u02: my folder `/mnt/raid/smarton/fasth3-t1735/t2082` removed after the message-5106 checks
+  (28 entries, all mine, no link, no mount inside, no process using it); change #11636 closed.
+- blx04 jobs used: 485 (failed in 0.5 s, script quoting, no device use), 489, 491. The 4th was not sent.
+- Left for a follow-up: (1) the prompt split Q1-Q5 on HyperFlow 8, seed 42 (arms in driveS2082.py; copy
+  driveS2082.py to the kit by rename, write job-s3.spec from job-s2.spec with clip list
+  Q1:42,Q2:42,Q3:42,Q4:42,Q5:42, send with chain2082.sh s3, read with scratch/sound2082.sh s3 hf8-swap; the
+  reader folder on yyz2-c31u02 must be set up again); (2) why Flash does not hold the voice with any request.

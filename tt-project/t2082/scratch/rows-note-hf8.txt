@@ -1,0 +1,9 @@
+HyperFlow 8 (blx04, job 489: one model load, 8 forwards, the start noise of job 478). Likeness to job 432's voice reference, 1.0 = the same voice:
+- K, [task #1785](http://127.0.0.1:18701/#task=1785)'s request as it was, seed 42: 0.76, pitch 106 Hz. Its frames are byte for byte task 1785's clip, so our tree and route did not change.
+- P, job 432's request with only the prompt swapped to task 1785's one-speaker prompt: 0.75 / 0.73 / 0.70 on seeds 42 / 43 / 44, pitch 113-119 Hz, the line read 11 of 11 words on all three; seed 44 adds invented words after the line.
+- L, only the voice lowered by 6.4 dB: 0.05 / 0.04 / 0.07, pitch 271-299 Hz.
+- E, only the two pictures in task 1785's encode: 0.08 / 0.03 / 0.04, pitch 271-296 Hz.
+- J, job 432's request unchanged, seed 42: 0.04 (frames equal to job 478's).
+- From the other side, seed 42: task 1785's request with only the prompt swapped to the two-speaker one 0.07; with only the voice file swapped 0.75; with only the pictures swapped 0.78. Job 432's request with only the voice file swapped: 0.06.
+- Every arm: no sample at full scale, loudness -13 to -23 LUFS, left against right 0.97-0.99. With the two-speaker prompt both lines are read in full (10 of 10 and 13 of 13 words) in a voice of about 270-300 Hz that is not the reference.
+What in the prompt does it is not isolated: two speakers with two lines, "cheerfully" and "in a curious way" against "in a calm voice", 23 spoken words against 11. Five prompt arms for one more 4-minute job are prepared and not run.

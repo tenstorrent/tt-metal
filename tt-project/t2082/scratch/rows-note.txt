@@ -1,0 +1,25 @@
+ROWS: On HyperFlow 8 the prompt is the request input that loses the reference voice, but the same prompt swap does not bring the voice back on Flash. Nobody listened to any clip: these are measured rows, and a recognizer's text judges no word. Likeness is to the voice reference of the complaint's request (1.0 = the same voice). All jobs ran on blx04. [task #2082](http://127.0.0.1:18701/#task=2082)
+
+HyperFlow 8 (job 489: 8 forwards, one model load, the start noise of [task #2080](http://127.0.0.1:18701/#task=2080)'s job 478), seeds 42 / 43 / 44:
+- the complaint's request unchanged: 0.04 (seed 42), pitch 296 Hz
+- only the prompt swapped to [task #1785](http://127.0.0.1:18701/#task=1785)'s one-speaker prompt: 0.75 / 0.73 / 0.70, pitch 113-119 Hz, the line read 11 of 11 words each time (seed 44 adds invented words after it)
+- only the voice lowered by 6.4 dB: 0.05 / 0.04 / 0.07
+- only the two pictures in task 1785's encode: 0.08 / 0.03 / 0.04
+- only the voice file swapped: 0.06 (seed 42)
+- task 1785's request as it was: 0.76 (seed 42; its frames are byte for byte the served clip, so the tree did not change). With only its prompt swapped to the two-speaker one: 0.07. Only its voice swapped: 0.75. Only its pictures swapped: 0.78.
+- every clip: no sample at full scale, -13 to -23 LUFS, left against right 0.97-0.99. With the two-speaker prompt both lines are read in full, in a voice near 270-300 Hz that is not the reference.
+What in the two-speaker prompt does it is not isolated (two speakers and two lines, "cheerfully" and "in a curious way" against "in a calm voice", 23 spoken words against 11). Five prompt arms for one more 4-minute job are prepared, not run.
+
+Flash, dense, 6 forwards (job 491), seeds 42 / 43 / 44:
+- the complaint's request unchanged (control; frames equal to job 432's): 0.02, pitch 281 Hz, -9.2 LUFS, 1 sample at full scale
+- only the prompt swapped to the one-speaker prompt: 0.02 / 0.06 / 0.06, pitch 203-246 Hz, -11.4 to -11.7 LUFS, 1 sample at full scale each, the line read 9 / 10 / 11 of 11 words with invented words on all three seeds (over 20 extra words on seed 42)
+- task 1785's whole request on Flash: 0.06 (seed 42), -13.2 LUFS, no sample at full scale, line 11 of 11
+- left against right 0.91-0.95 on Flash
+So Flash's likeness does not rise from 0.02 with any request tested, not even with the request that gives 0.76 on HyperFlow 8: on Flash the loss is not in the request's prompt, pictures or voice. These rows do not say whether it is the Flash weights or how our tree feeds them the voice.
+
+17-frame step: it does not fall with the input that brings the voice back. Shelf-rail region (seams that show the step, and how strongly it repeats every 17 frames): the complaint's request 14 of 14, 0.94; one-speaker prompt 13-14 of 14, 0.91-0.95; the same request with no voice at all 13 of 14, 0.94; Flash, all five clips, 14 of 14, 0.95-0.96. The hose-reel region agrees in most clips and reads low in four (one one-speaker HyperFlow 8 clip, the no-voice clip, two Flash clips) whose rail keeps the step; not explained.
+As corrected at 16:56 PST, the step is also in task 1785's served HyperFlow 8 files, and the file without it was serving's HyperFlow clip made with no voice. New: our own no-voice clip has the step, so the voice does not explain that file.
+
+Frames looked at (first, 17, 120 and last of all 21 clips): scene and both pictures held, no broken frame; the sign reads "Home & Ganden" from the first frame in every clip. Known defects of the baselines: task 1785's clip says its line twice, the second time garbled; the complaint's Flash clip is at -9.2 LUFS with a sample at full scale.
+
+No verdict here on which model to serve. Raw copies to listen to: /home/smarton/fasth3/private/t2073-flash-sound/listen/hf8-swap-*-raw.wav and flash-swap-*-raw.wav. Rows: /home/smarton/fasth3/data/t2080/sound/t2082/s2/ROWS.txt and /home/smarton/fasth3/data/t2080/sound/t2082/f1/ROWS.txt
