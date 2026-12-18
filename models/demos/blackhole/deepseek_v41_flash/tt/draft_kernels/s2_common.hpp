@@ -86,14 +86,16 @@ inline uint32_t exp_q30(uint64_t s) {
     return (uint32_t)(m >> ip);
 }
 
-// law of candidate row r: cv (bf16) / ci (IB-byte ids) are the 8 staged tiles of the gathered pair
-template <uint32_t IB>
-inline void make_law(
-    const uint16_t* cv, const uint8_t* ci, uint32_t r, uint32_t invT, uint32_t topp, uint32_t topk, Law& L) {
+// law over the 8 columns' candidates: val(c, h) = bf16 bits, lid(c, h) = column-local id of candidate h of column c
+// (each column sorted descending)
+template <typename FV, typename FI>
+inline void make_law_g(FV val, FI lid, uint32_t invT, uint32_t topp, uint32_t topk, Law& L) {
     const uint32_t k = (topk >= 1 && topk <= KC) ? topk : KC;
     uint32_t heads[NCOL] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t hk[NCOL];  // key of each column's head (-1: exhausted), recomputed only for the column that advanced
     for (uint32_t c = 0; c < NCOL; ++c) {
         heads[c] = 0;
+        hk[c] = (int32_t)bf16_key(val(c, 0));
     }
     int32_t v0 = 0;
     uint32_t e[KC] = {};
@@ -102,21 +104,16 @@ inline void make_law(
         int32_t best = -1;
         int32_t bk = -1;
         for (uint32_t c = 0; c < NCOL; ++c) {
-            const uint32_t h = heads[c];
-            if (h < KC) {
-                const int32_t kk = (int32_t)bf16_key(cv[c * 1024 + tile_el(r, h)]);
-                if (kk > bk) {
-                    best = (int32_t)c;
-                    bk = kk;
-                }
+            if (hk[c] > bk) {
+                best = (int32_t)c;
+                bk = hk[c];
             }
         }
-        const uint32_t c = (uint32_t)best, el = c * 1024 + tile_el(r, heads[c]);
-        const uint32_t b = cv[el];
-        const uint32_t lid =
-            IB == 2 ? (uint32_t)reinterpret_cast<const uint16_t*>(ci)[el] : reinterpret_cast<const uint32_t*>(ci)[el];
-        L.id[i] = c * SHARD + lid;
+        const uint32_t c = (uint32_t)best;
+        const uint32_t b = val(c, heads[c]);
+        L.id[i] = c * SHARD + lid(c, heads[c]);
         heads[c] += 1;
+        hk[c] = heads[c] < KC ? (int32_t)bf16_key(val(c, heads[c])) : -1;
         const int32_t v = bf16_q16(b);
         if (i == 0) {
             v0 = v;
@@ -149,6 +146,23 @@ inline void make_law(
     }
     L.w[0] += Q24 - sum;
     L.k = kept;
+}
+
+// law of candidate row r: cv (bf16) / ci (IB-byte ids) are the 8 staged tiles of the gathered pair
+template <uint32_t IB>
+inline void make_law(
+    const uint16_t* cv, const uint8_t* ci, uint32_t r, uint32_t invT, uint32_t topp, uint32_t topk, Law& L) {
+    make_law_g(
+        [&](uint32_t c, uint32_t h) -> uint32_t { return cv[c * 1024 + tile_el(r, h)]; },
+        [&](uint32_t c, uint32_t h) -> uint32_t {
+            const uint32_t el = c * 1024 + tile_el(r, h);
+            return IB == 2 ? (uint32_t)reinterpret_cast<const uint16_t*>(ci)[el]
+                           : reinterpret_cast<const uint32_t*>(ci)[el];
+        },
+        invT,
+        topp,
+        topk,
+        L);
 }
 
 inline uint32_t draw(const uint32_t* w, uint32_t k, uint32_t u) {

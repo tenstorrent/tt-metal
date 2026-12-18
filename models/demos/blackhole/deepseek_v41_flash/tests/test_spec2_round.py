@@ -173,8 +173,11 @@ def test_spec2_round(mesh_device):
     ok = True
     tog0 = {k_: os.environ.get(k_) for k_ in ("DSV41_DRAFT_MCHAIN", "DSV41_DRAFT_MADD")}
     for ai, arm in enumerate(ARMS):
-        on = arm == "on"
+        on = arm in ("on", "onf")
         os.environ["DSV41_SPEC2_SAMPLED"] = "1" if on else "0"
+        os.environ["DSV41_DRAFTF_CHAIN"] = (
+            "1" if arm == "onf" else "0"
+        )  # (draftf: the fused draft chain in the flag-on B2)
         for k_, v_ in tog0.items():  # (call-time flags, read at capture)
             if arm == "tog":
                 os.environ[k_] = "0"
@@ -271,13 +274,23 @@ def test_spec2_round(mesh_device):
                 for it in a["runs"]
                 if it["k"] == k and it["kind"] == kind
             ]
+            f_ = [
+                it["round_ms"]
+                for a in res["arms"]
+                if a["arm"] == "onf"
+                for it in a["runs"]
+                if it["k"] == k and it["kind"] == kind
+            ]
             if o and n_:
-                parts.append(f"{kind} {statistics.mean(o):.2f} / {statistics.mean(n_):.2f}")
-        _log(f"SUMMARY B={B} k={k} round ms off / on per kind: " + "; ".join(parts))
+                parts.append(
+                    f"{kind} {statistics.mean(o):.2f} / {statistics.mean(n_):.2f}"
+                    + (f" / {statistics.mean(f_):.2f}" if f_ else "")
+                )
+        _log(f"SUMMARY B={B} k={k} round ms off / on (/ onf) per kind: " + "; ".join(parts))
     # summary: per k the mean of the off / on arms
     summ = {}
     for k in KS:
-        for arm in ("off", "on"):
+        for arm in ("off", "on", "onf"):
             its = [it for a in res["arms"] if a["arm"] == arm for it in a["runs"] if it["k"] == k and it["kind"] == "s"]
             if its:
                 summ[f"k{k}_{arm}"] = dict(
@@ -286,7 +299,16 @@ def test_spec2_round(mesh_device):
                     tok_per_round=statistics.mean(i["tok_per_round"] for i in its),
                     alpha=[statistics.mean(i["alpha"][j] for i in its) for j in range(k)],
                 )
-        a, b = summ.get(f"k{k}_off"), summ.get(f"k{k}_on")
+        a, b, f = summ.get(f"k{k}_off"), summ.get(f"k{k}_on"), summ.get(f"k{k}_onf")
+        if a and f:
+            tps = lambda s: s["tok_per_round"] / s["round_ms"]  # noqa: E731
+            _log(
+                f"SUMMARY B={B} k={k} draftf: round ms off {a['round_ms']:.2f} onf {f['round_ms']:.2f}"
+                + (f" on {b['round_ms']:.2f}" if b else "")
+                + f"; dev ms off {a['dev_ms']:.2f} onf {f['dev_ms']:.2f}"
+                + (f" on {b['dev_ms']:.2f}" if b else "")
+                + f"; tok/ms onf/off {tps(f) / tps(a):.3f}"
+            )
         if a and b:
             tps = lambda s: s["tok_per_round"] / s["round_ms"]  # noqa: E731
             _log(
