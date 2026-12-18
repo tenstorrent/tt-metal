@@ -842,6 +842,26 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     constexpr std::uint32_t CLAMP_MIN_FP32 = 0xBF800000u; // -1.0f
     constexpr std::uint32_t CLAMP_MAX_FP32 = 0x3F800000u; //  1.0f
 
+    // UInt16 bitwise takes this path; every other format falls through to the Int32 dispatch below.
+    if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
+    {
+        if (math_format == ckernel::to_underlying(DataFormat::UInt16))
+        {
+            constexpr auto BW_U16 = (OPERATION == SfpuType::bitwise_and)  ? UnaryBitwiseOp::AND
+                                    : (OPERATION == SfpuType::bitwise_or) ? UnaryBitwiseOp::OR
+                                                                          : UnaryBitwiseOp::XOR;
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_sfpu_unary_bitwise,
+                (APPROX_MODE, BW_U16, DataFormat::UInt16, ITERATIONS),
+                dst_index,
+                vector_mode,
+                0x70FF00F5u /* scalar */);
+            return;
+        }
+    }
+
     if constexpr (OPERATION == SfpuType::abs)
     {
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
@@ -1280,34 +1300,18 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::bitwise_and || OPERATION == SfpuType::bitwise_or || OPERATION == SfpuType::bitwise_xor)
     {
-        // calculate_sfpu_unary_bitwise stores through ADDR_MOD_6; the Int32 and UInt16 layouts are separate branches.
         // The scalar matches UNARY_BITWISE_SCALAR in sfpu_dispatch_constants.py.
-        constexpr std::uint32_t BITWISE_SCALAR = 0x70FF00F5u;
-        constexpr UnaryBitwiseOp BW = (OPERATION == SfpuType::bitwise_and)  ? UnaryBitwiseOp::AND
-                                      : (OPERATION == SfpuType::bitwise_or) ? UnaryBitwiseOp::OR
-                                                                            : UnaryBitwiseOp::XOR;
-        if (math_format == ckernel::to_underlying(DataFormat::UInt16))
-        {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_sfpu_unary_bitwise,
-                (APPROX_MODE, BW, DataFormat::UInt16, ITERATIONS),
-                dst_index,
-                vector_mode,
-                BITWISE_SCALAR);
-        }
-        else
-        {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_sfpu_unary_bitwise,
-                (APPROX_MODE, BW, DataFormat::Int32, ITERATIONS),
-                dst_index,
-                vector_mode,
-                BITWISE_SCALAR);
-        }
+        constexpr auto BW = (OPERATION == SfpuType::bitwise_and)  ? UnaryBitwiseOp::AND
+                            : (OPERATION == SfpuType::bitwise_or) ? UnaryBitwiseOp::OR
+                                                                  : UnaryBitwiseOp::XOR;
+        SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_sfpu_unary_bitwise,
+            (APPROX_MODE, BW, DataFormat::Int32, ITERATIONS),
+            dst_index,
+            vector_mode,
+            0x70FF00F5u /* scalar */);
     }
     else if constexpr (OPERATION == SfpuType::logical_not_unary)
     {
