@@ -420,8 +420,12 @@ bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) 
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
         return false;  // SwiGLU: no fused bias (matmul_io adds it after)
     }
-    if (e.l1s) {
-        return e.l1s_choice.gather || e.l1s_choice.native2d;
+    if (e.l1s) {  // (NAT7: the tiny-tile 2D takes no fused bias)
+        return e.l1s_choice.gather ||
+               (e.l1s_choice.native2d && e.l1s_choice.interleaved && e.l1s_choice.interleaved->tile_h == 32);
+    }
+    if (e.call.plan.mode == "2D" && e.call.plan.tile_h != 32) {
+        return false;  // NAT7: tiny-tile 2D
     }
     const auto& m = e.call.plan.mode;
     return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d);
@@ -452,7 +456,7 @@ Tensor launch(
             // TensorAccessor, the output (sharded or interleaved) written through the writers'
             std::optional<Tensor> out = output;
             if (!out) {
-                const uint32_t th_ = 32;
+                const uint32_t th_ = th;  // (NAT7: tiny tiles: the output in th x 32 tiles, as tt-metal's 2D)
                 // (NAT7 R5: with transpose_a the input is [..., K, M])
                 const uint32_t Mrows = tra ? a.logical_shape()[-1] : a.logical_shape()[-2];
                 const uint32_t Mt = (Mrows + th_ - 1) / th_;
@@ -985,6 +989,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         ci.mode = e.l1s_choice.interleaved ? e.l1s_choice.interleaved->mode : "2D";
         if (e.l1s_choice.native2d && e.l1s_choice.interleaved) {
             ci.t_us = e.l1s_choice.interleaved->t_us;
+            ci.tile_h = e.l1s_choice.interleaved->tile_h;  // NAT7: tiny tiles
             ci.chunks = uint32_t(e.l1s_choice.interleaved->chunks.size());
             if (!e.l1s_choice.interleaved->chunks.empty()) {  // NAT-4: the first chunk's configuration (probes)
                 const auto& c = e.l1s_choice.interleaved->chunks[0].cfg;
@@ -1005,6 +1010,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         ci.half32 = e.call.half32;
         bands(bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant));
     } else if (p.mode == "2D") {
+        ci.tile_h = p.tile_h;  // NAT7: tiny tiles
         ci.chunks = uint32_t(p.chunks.size());
         if (!p.chunks.empty()) {  // NAT-4: the first chunk's configuration (pricing probes)
             const auto& c = p.chunks[0].cfg;

@@ -586,15 +586,26 @@ Mm2dProgram build_mm2d_program(
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
              "accumulation", nob, nobw);
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7
-    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt),
-                   int_tb = hw::part_tile_bytes(32, d32);
+    // NAT7: tt-metal's tiny tiles (th 8 / 16 rows): the activation, output and partials CBs hold th x 32 tiles
+    // (TileDescriptor), Mt / pcm / sh count th-row tiles; the tt in0 sender's TensorAccessor addresses the th-row pages;
+    // the compute runs matmul_block (no mm_fast.h row loop: 32-row tiles only) on whole subblocks. bf16 / fp32 pages
+    // only (whole 64 B multiples: no aligned-slot stride), no fused bias / SwiGLU / transpose_a (Planner::tiny2d_ok)
+    const uint32_t th = io.in_tile_h;
+    TT_FATAL(th == 32 || ((th == 16 || th == 8) && !c.in0_amm && !bias && !pair && !epi.tra && !rem && nobt == 1 &&
+                          !w.tr_tiles()),
+             "automatmul 2D: {}-row tiles need the tt in0 sender, whole subblocks, no bias / SwiGLU / transpose", th);
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, th), out_tb = hw::out_tile_bytes(th, epi.odt),
+                   int_tb = hw::part_tile_bytes(th, d32);
+    TT_FATAL(th == 32 || (in0_tb % 64 == 0 && out_tb % 64 == 0),
+             "automatmul 2D: {}-row tiles of {} / {} bytes are not 64 B multiples", th, in0_tb, out_tb);
+    const std::optional<uint32_t> tdesc = th == 32 ? std::nullopt : std::optional<uint32_t>(th);
     const uint32_t in1_tb = w.tb;
     TT_FATAL(in1_tb % 64 == 0, "automatmul 2D: tile size not DRAM aligned");
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
     const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
-    if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
+    if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 128 * th) +
                               pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC)
         nslot0 = dbuf;
@@ -1037,7 +1048,7 @@ Mm2dProgram build_mm2d_program(
         if (w.tr_tiles()) {  // NAT / NWT R2: transposed in1 tiles: matmul_block (no row loop, so no remainder subblock)
             TT_FATAL(!rem, "automatmul 2D: an [N, K] weight needs whole subblocks (no AMM_REM_W)");
             k.defines.emplace_back("AMM_IN1_TR", "1");
-        } else {
+        } else if (th == 32) {  // (NAT7: tiny tiles: matmul_block)
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
         if (tra) {
@@ -1059,13 +1070,14 @@ Mm2dProgram build_mm2d_program(
         pd.kernels.push_back(std::move(k));
     }
     const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
-    pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
+    pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb, tdesc));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
-    pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
+    pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb, tdesc));
     if (tra) {  // NAT-4: the transposed in0 block (one block: the pass fills it before each block's matmul)
         pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
     }
-    pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+    pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
+                        tdesc));
     if (bias) {
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
         pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb));

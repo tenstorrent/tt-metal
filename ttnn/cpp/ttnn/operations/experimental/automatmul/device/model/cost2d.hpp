@@ -65,6 +65,7 @@ struct Cfg {
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
     bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
+    uint32_t th = 32;   // NAT7: the activation / output tile's rows (8 / 16: tt-metal's tiny tiles; matmul_block)
     uint32_t bl1 = 0;         // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*)
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
     // R2D (DESIGN 2.49): an in-place interleaved weight read in natural column order (il read, out_perm 0); planned
@@ -137,6 +138,7 @@ struct CandKw {
     bool l1wil = false;  // PV: WeightLayout::l1_il (the weight's own pages on l1_bank_core; else sharded: not routed)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: WeightLayout::l1_shr / l1_shc
     bool tra = false;         // NAT-4: transpose_a (C++ only)
+    uint32_t th = 32;         // NAT7: tiny activation tiles (atb / ocb / oscale already th-row; mmb set)
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;

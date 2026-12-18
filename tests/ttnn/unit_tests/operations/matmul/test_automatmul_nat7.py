@@ -170,3 +170,30 @@ def test_nat7_transpose_a_batched(device, B, M, K, N, inp):
     io = wl.last_info["io"]
     assert not any("transpose" in s for s in io), io
     assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
+
+
+# ---------------------------------------------------------------- tiny tiles: the 2D program on th-row tiles
+@pytest.mark.parametrize("th, M, wdt", [(16, 16, ttnn.bfloat8_b), (16, 64, ttnn.bfloat8_b), (16, 256, ttnn.bfloat16),
+                                        (8, 32, ttnn.bfloat16)])
+@pytest.mark.parametrize("inp", ["dram", "l1", "ws8"])
+def test_nat7_tiny_tiles_2d(device, th, M, wdt, inp):
+    """a weight read tile by tile (N 1100: no strips) has no BANDS / GATHER plan; tiny activation tiles used to be
+    retiled to 32x32 (R13) or converted (R8 ii). Now the 2D program reads the th x 32 tiles as given and writes th x 32
+    output tiles (tt-metal's 2D on tiny tiles)."""
+    K, N = 2048, 1100
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=wdt, layout=ttnn.TILE_LAYOUT, device=device)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    g = device.compute_with_storage_grid_size()
+    mc = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG,
+          "ws8": smc(TM.WIDTH_SHARDED, ttnn.num_cores_to_corerangeset(8, g, True), (cdiv(M, th) * th, K // 8))}[inp]
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc,
+                        tile=ttnn.Tile((th, 32)))
+    y = amm.matmul(a, w)
+    wl = amm._raw_weight(w, None, False)
+    io = wl.last_info["io"]
+    assert not any("32x32" in s or s.startswith("route:") for s in io), io
+    assert wl.last_info["mode"] == "2D" and wl.last_info["tile_h"] == th, wl.last_info
+    assert y.tile.tile_shape[0] == th, y.tile.tile_shape
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= (0.998 if wdt == ttnn.bfloat8_b else 0.999)

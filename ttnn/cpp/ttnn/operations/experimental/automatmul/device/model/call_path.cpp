@@ -37,6 +37,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #endif
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
 
@@ -102,12 +103,16 @@ L1sChoice l1s_choice(
     pl.in_sg = in_sg;    // R2D2
     std::optional<PlanC> p;
     // NAT: the 2D plan on the tensors as they are (an L1-sharded input through the tt in0 sender, a sharded output
-    // through the writers' TensorAccessor); 32-row tiles only (2D's)
+    // through the writers' TensorAccessor); NAT7: on tiny tiles too (Planner::tiny2d_ok; the bias added after)
     auto native2d = [&]() -> std::optional<PlanC> {
-        if (th != 32) {
+        if (th != 32 && !pl.tiny2d_ok(th)) {
             return std::nullopt;
         }
-        return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
+        auto pn = in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw, th) : pl.plan2d(M, in_l1, out_l1, std::nullopt, th);
+        if (pn && th != 32 && epi.bias) {
+            pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
+        }
+        return pn;
     };
     // NAT7 (R8): the conversion route, the last resort where no native plan fits (and plan "1D" / "ROWS"): the
     // interleaved plan on an L1 (or DRAM) copy of the input, the output converted back; priced with the copies
@@ -162,7 +167,10 @@ L1sChoice l1s_choice(
     }
     // NAT: the native 2D plan against GATHER (above one row tile, for a weight read tile by tile at any M); NAT7 (R8):
     // also wherever GATHER does not fit (M <= 32 included). The conversion route only where neither fits
-    if (!force.has_value() && ov.empty() && (M > 32 || tiles_only || !p)) {
+    // (NAT7: on tiny tiles only where GATHER has no plan, until the tiny-tile 2D is measured against it; debug hook
+    // TINY2D=all prices both, as Planner::plan)
+    const bool tiny_vs_gather = th == 32 || !p || debug::get_or("TINY2D", "") == "all";
+    if (!force.has_value() && ov.empty() && (M > 32 || tiles_only || !p) && tiny_vs_gather) {
         if (auto pn = native2d()) {
             if (epi.bias && hw::is_pair(epi.act)) {  // NAT: the 2D plan adds a bias after the call only with SwiGLU
                 pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);

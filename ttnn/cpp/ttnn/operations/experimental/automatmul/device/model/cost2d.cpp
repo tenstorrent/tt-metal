@@ -323,7 +323,11 @@ double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w
 // (Measured: MEAS_cp s2 MB-1a), with the per-block cost moved out of that difference over MB-1a's 32 x kdepth pairs
 // (register: the normalisation, [D]). Other shapes: mm_pair_cycles.
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                   int64_t kdepth, bool mmb) {
+                   int64_t kdepth, bool mmb, uint32_t th) {
+    if (th < 32) {  // NAT7: tiny activation tiles (matmul_block on th-row tiles; the tiny-tile pair of BANDS / sparse)
+        const Fidelity fe = fid == "HiFi4" ? Fidelity::HiFi4 : (fid == "HiFi2" ? Fidelity::HiFi2 : Fidelity::LoFi);
+        return hw::mm_pair_cycles(th, uint32_t(sh), uint32_t(sw), fe, w_tb, uint32_t(kdepth), false);
+    }
     if (mmb) {  // NWT R2: the 1x1 table below was measured on the row loop's binaries; matmul_block is priced as such
         return mm_pair_cycles(sh, sw, fid, w_tb, kdepth, true);
     }
@@ -377,14 +381,16 @@ bool cmo_enabled() {
 }
 
 double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
-                  bool dst16, bool mmb) {
-    const double m = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, mmb);
+                  bool dst16, bool mmb, uint32_t th) {
+    // (NAT7: tiny tiles keep the 32-row pack bound per tile [A]: the packer moves th / 32 of the bytes, so it
+    // over-prices the pack-bound subblocks only)
+    const double m = double(sh * sw * kdepth) * pair_cycles(dtype, sh, sw, fid, w_tb, kdepth, mmb, th);
     return cmo_enabled() ? std::max(m, pack_sub_cycles(sh * sw, dst16)) : m;
 }
 
 double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                       int64_t kdepth, bool dst16, bool mmb) {
-    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16, mmb) / double(sh * sw * kdepth);
+                       int64_t kdepth, bool dst16, bool mmb, uint32_t th) {
+    return sub_cycles(dtype, sh, sw, fid, w_tb, kdepth, dst16, mmb, th) / double(sh * sw * kdepth);
 }
 
 // CMO: without AMM_FASTBLK and with L1 accumulation, the unpack thread's partials pops (C_POP each) beyond the window
@@ -406,7 +412,7 @@ double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const 
 // rest at 1 x sw, plus C_REM_SWITCH (60, [NM]) per subblock row and K block spread over the pairs (DESIGN §2.12)
 double cfg_pair_cycles(const std::string& dtype, const Cfg& cfg, const std::string& fid, uint32_t w_tb, int64_t kdepth) {
     // CMO: the pack bound
-    const double cyc = eff_pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth, cfg.dst16, cfg.mmb);
+    const double cyc = eff_pair_cycles(dtype, cfg.sh, cfg.sw, fid, w_tb, kdepth, cfg.dst16, cfg.mmb, cfg.th);
     const int64_t r = cfg.rem;
     if (!r) {
         return cyc;
@@ -1536,7 +1542,8 @@ double in0_bank_balance_calc(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
 std::string tb_name(uint32_t w_tb) { return w_tb >= 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }  // (NAT-4: fp32 as bf16)
 
 // L1 bytes per output tile: the output CB tile + a 4 KB fp32 partials tile (OUT_IN_PARTIALS off)
-double out_l1(uint32_t ocb) { return double(ocb + 4096); }  // OUT_IN_PARTIALS off
+// (NAT7: the fp32 partials tile of th rows: 4096 th / 32 bytes)
+double out_l1(uint32_t ocb, uint32_t th) { return double(ocb + 128 * th); }  // OUT_IN_PARTIALS off
 
 }  // namespace internal
 
@@ -1658,7 +1665,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     const bool ra = cfg.read_ahead;
     const int64_t nslot1 = ra ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
-    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.th) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
                              (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
@@ -3981,7 +3988,7 @@ LbCfg lb_cfg(LbGrid& G, const Cfg& cfg) {
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const int64_t nslot1 = cfg.read_ahead ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
-    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * G.w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * G.w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.th) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
                              (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
@@ -4299,7 +4306,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
                     const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0) +
                                           (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
-                    if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
+                    if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb, kw.th) +
                             double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
                         double(budget)) {
                         continue;
@@ -4337,6 +4344,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     c.l1shr = kw.l1shr;
                     c.l1shc = kw.l1shc;
                     c.tra = kw.tra;
+                    c.th = kw.th;  // NAT7: tiny activation tiles
                     c.bias_tb = kw.bias_tb;
                     c.rem = rw;
                     c.tr = tr;
@@ -4454,6 +4462,7 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
         c.sw = so.sw;
         c.rem = so.rem;
         c.dst16 = dst16;
+        c.th = kw.th;  // NAT7: tiny tiles' pair (the bound stays at or below the candidates' price)
         cyc = std::min(cyc, cfg_pair_cycles(dt, c, fid, w_tb, ibw_max));
     }
     b.cores = cores;

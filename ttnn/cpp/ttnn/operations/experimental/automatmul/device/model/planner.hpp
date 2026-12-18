@@ -65,11 +65,16 @@ public:
     // -> (pick, candidates); throws std::invalid_argument where the Python raises ValueError
     std::pair<PlanC, std::vector<PlanC>> plan(
         uint32_t M, std::optional<uint32_t> th, const Force& force, bool in_l1, bool out_l1);
-    std::optional<PlanC> plan2d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound);
+    // th (NAT7): the activation's tile height; 8 / 16 plan the 2D program on tt-metal's tiny tiles (tiny2d_ok)
+    std::optional<PlanC> plan2d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th = 32);
     // NAT: the 2D plan reading an L1-sharded input in place (shard [in_mh, in_kw] tiles; the tt in0 sender, its
     // TensorAccessor addressing the shards) and writing the output in place (L1-sharded or interleaved, the writers'
     // TensorAccessor): no conversion. nullopt where no 2D configuration fits.
-    std::optional<PlanC> plan2d_sharded(uint32_t M, bool out_l1, uint32_t in_mh, uint32_t in_kw);
+    std::optional<PlanC> plan2d_sharded(uint32_t M, bool out_l1, uint32_t in_mh, uint32_t in_kw, uint32_t th = 32);
+    // NAT7: whether the 2D program runs on th-row activation tiles for this weight / epilogue (th 16: any weight; th 8:
+    // a bf16 / fp32 weight, as tt-metal's 2D / 1D; bf16 / fp32 activation and output; no SwiGLU, no transpose_a, one
+    // weight matrix). The fused bias is not taken (added after the call, priced as ROWS's).
+    bool tiny2d_ok(uint32_t th) const;
     std::optional<PlanC> rows(uint32_t M, bool in_l1, bool out_l1);
     // _mode1d.plan (cached as the Python caches it in w._plans): the 1D candidate or nullopt
     std::optional<PlanC> plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound);
@@ -90,11 +95,12 @@ private:
     CostEpi epi_;
     std::optional<uint32_t> cb_room_;
     BandsPlanner bp_;
-    std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_, plans1d_;
-    std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
+    std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans1d_;
+    std::map<std::tuple<uint32_t, bool, bool, uint32_t>, std::optional<PlanC>> plans2d_;  // (NAT7: + th)
+    std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
     cost2d::CandKw cand_kw(bool tt_only) const;
     std::optional<PlanC> plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
-                                   uint32_t in_mh, uint32_t in_kw);
+                                   uint32_t in_mh, uint32_t in_kw, uint32_t th = 32);
 };
 
 }  // namespace ttnn::experimental::prim::automatmul::cost
