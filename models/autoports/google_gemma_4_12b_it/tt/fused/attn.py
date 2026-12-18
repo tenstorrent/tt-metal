@@ -25,7 +25,7 @@ KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
 TB = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}
 
 SPLITS = {"sliding": 8, "global": 32}  # splits per (user, kv head): fixed, so the reduction tree is too
-CHUNK = {"sliding": 2, "global": 2}  # key tiles per flash chunk (QK subblock <= 4 fp32 DEST tiles)
+CHUNK = {"sliding": 4, "global": 4}  # key tiles per flash chunk (QK subblock <= 4 fp32 DEST tiles)
 NW = 64  # max worker cores
 MAXLEV = 5  # binary-counter levels (ipw <= 16)
 MAXROUNDS = 6  # cross-worker rounds (R <= 64)
@@ -46,8 +46,11 @@ def plan(B, G, S, nw=NW):
 
 
 def worker_cores(mesh, W):
+    """W cores spread evenly over the grid (row-major): the KV reads come from all 8 banks, and readers packed into a
+    few grid rows contend on the NoC (measured: 32 workers in rows 0-2 read 5.6 GB/s each)."""
     g = mesh.compute_with_storage_grid_size()
-    return [(i % g.x, i // g.x) for i in range(W)]
+    n = g.x * g.y
+    return [((i * n // W) % g.x, (i * n // W) // g.x) for i in range(W)]
 
 
 def build_program(
@@ -66,6 +69,7 @@ def build_program(
     fidelity=ttnn.MathFidelity.HiFi4,
     splits=None,
     chunk=None,
+    v_on_writer=True,
 ):
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
@@ -111,7 +115,7 @@ def build_program(
     cb("scale", 1)
     cb("ctrl", 2, ttnn.uint32, page=64)
     cb("scr", 1, ttnn.uint32, page=MAXE * 4)  # reader: pos + page-table window
-    cb("wscr", 1, ttnn.uint32, page=256)  # writer: pos
+    cb("wscr", 1, ttnn.uint32, page=MAXE * 4)  # writer: pos + page-table window
     cb("qk", CK)
     cb("oim", DHt)
     cb("acc", DHt)
@@ -142,8 +146,8 @@ def build_program(
 
     rd_ct = [ids[n] for n in ("q", "k", "v", "ctrl", "scr")] + common + [ktb, MAXE]
     rd_ct += ta(k_cache) + ta(v_cache) + ta(page_table) + ta(pos)
-    wr_ct = [ids[n] for n in ("scale", "mask", "wscr", "io", "im", "il", "so", "sm", "sl", "fin")] + common
-    wr_ct += ta(pos)
+    wr_ct = [ids[n] for n in ("scale", "mask", "wscr", "io", "im", "il", "so", "sm", "sl", "fin", "v")] + common
+    wr_ct += [ktb, MAXE] + ta(pos) + ta(v_cache) + ta(page_table)
     cp_names = ["q", "k", "v", "mask", "scale", "ctrl", "qk", "oim", "acc", "cmax", "pmax", "csum", "psum"]
     cp_names += ["ed1", "ed2", "io", "im", "il", "so", "sm", "sl", "fin"]
     lev = []
@@ -176,9 +180,21 @@ def build_program(
             pos.buffer_address(),
             page_table.shape[-1] * 4,
         ] + ucs
-        wr_rt[c[0]][c[1]] = [w, pos.buffer_address(), out.buffer_address()] + outc + wxy
+        wr_rt[c[0]][c[1]] = (
+            [
+                w,
+                pos.buffer_address(),
+                out.buffer_address(),
+                v_cache.buffer_address(),
+                page_table.buffer_address(),
+                page_table.shape[-1] * 4,
+            ]
+            + outc
+            + wxy
+        )
         cp_rt[c[0]][c[1]] = [w]
 
+    dm_defs = [("AT_V_WRITER", "1")] if v_on_writer else []
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KDIR}/at_reader.cpp",
@@ -186,6 +202,7 @@ def build_program(
             core_ranges=wcrs,
             compile_time_args=rd_ct,
             runtime_args=rd_rt,
+            defines=dm_defs,
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
             ),
@@ -196,6 +213,7 @@ def build_program(
             core_ranges=wcrs,
             compile_time_args=wr_ct,
             runtime_args=wr_rt,
+            defines=dm_defs,
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
             ),

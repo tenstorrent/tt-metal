@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Fused decode attention (P2) reader (NCRISC): the user's position (to compute as a control word), its q tile row
 // from the user core's L1 shard, then per split and chunk the K tiles (placed d-major: slot d*CK + t, the layout
-// matmul_blocks wants for Q K^T) and the V tiles (slot t*DHt + d) through the page table.
+// matmul_blocks wants for Q K^T) and the V tiles (slot t*DHt + d) through the page table. With AT_V_WRITER the
+// writer reads V (on the other NoC) and this kernel only K.
 //
 // Compile-time args: cb_q, cb_k, cb_v, cb_ctrl, cb_scr, B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG,
 //                    ktb, MAXE, then TensorAccessor args: k, v, page_table, pos
@@ -97,9 +98,11 @@ void kernel_main() {
         const uint32_t e0 = a0 / 4;
         for (uint32_t k = 0; k < nch; ++k) {
             cb_reserve_back(cb_k, CK * DHt);
-            cb_reserve_back(cb_v, CK * DHt);
             const uint32_t kw = get_write_ptr(cb_k);
+#ifndef AT_V_WRITER
+            cb_reserve_back(cb_v, CK * DHt);
             const uint32_t vw = get_write_ptr(cb_v);
+#endif
             for (uint32_t t = 0; t < CK; ++t) {
                 uint32_t tile = start + k * CK + t;
                 if (tile >= end) {
@@ -109,12 +112,16 @@ void kernel_main() {
                 const uint32_t id0 = ((phys * NKV + g) * BT + tile % BT) * DHt;
                 for (uint32_t d = 0; d < DHt; ++d) {
                     noc_async_read(kc.get_noc_addr(id0 + d), kw + (d * CK + t) * ktb, ktb);
+#ifndef AT_V_WRITER
                     noc_async_read(vc.get_noc_addr(id0 + d), vw + (t * DHt + d) * ktb, ktb);
+#endif
                 }
             }
             noc_async_read_barrier();
             cb_push_back(cb_k, CK * DHt);
+#ifndef AT_V_WRITER
             cb_push_back(cb_v, CK * DHt);
+#endif
         }
     }
 }

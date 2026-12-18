@@ -4,9 +4,12 @@
 // lowest set bit; receive from the block 2^l above at the rounds before, into inbox slot l), and at the root the
 // scatter of the group's q-head rows into the concat-heads layout: output core n = q head n, tile row u = user u.
 //
-// Compile-time args: cb_scale, cb_mask, cb_wscr, cb_io, cb_im, cb_il, cb_so, cb_sm, cb_sl, cb_fin,
-//                    B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, then TensorAccessor args: pos
-// Runtime args: w, pos_addr, out_addr, 8 output cores (x, y), then W worker cores (x, y)
+// With AT_V_WRITER it also reads the V chunks (on its NoC, beside the reader's K reads).
+//
+// Compile-time args: cb_scale, cb_mask, cb_wscr, cb_io, cb_im, cb_il, cb_so, cb_sm, cb_sl, cb_fin, cb_v,
+//                    B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, ktb, MAXE,
+//                    then TensorAccessor args: pos, v, page_table
+// Runtime args: w, pos_addr, out_addr, v_addr, pt_addr, pt_page_bytes, 8 output cores (x, y), W worker cores (x, y)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
@@ -24,16 +27,20 @@ constexpr uint32_t cb_so = get_compile_time_arg_val(6);
 constexpr uint32_t cb_sm = get_compile_time_arg_val(7);
 constexpr uint32_t cb_sl = get_compile_time_arg_val(8);
 constexpr uint32_t cb_fin = get_compile_time_arg_val(9);
-constexpr uint32_t B = get_compile_time_arg_val(10);
-constexpr uint32_t G = get_compile_time_arg_val(11);
-constexpr uint32_t S = get_compile_time_arg_val(12);
-constexpr uint32_t DHt = get_compile_time_arg_val(13);
-constexpr uint32_t WIN = get_compile_time_arg_val(16);
-constexpr uint32_t CK = get_compile_time_arg_val(17);
-constexpr uint32_t ipw = get_compile_time_arg_val(18);
-constexpr uint32_t rounds = get_compile_time_arg_val(20);
-constexpr uint32_t HPG = get_compile_time_arg_val(22);
-constexpr uint32_t TA0 = 23;
+constexpr uint32_t cb_v = get_compile_time_arg_val(10);
+constexpr uint32_t B = get_compile_time_arg_val(11);
+constexpr uint32_t G = get_compile_time_arg_val(12);
+constexpr uint32_t S = get_compile_time_arg_val(13);
+constexpr uint32_t DHt = get_compile_time_arg_val(14);
+constexpr uint32_t BT = get_compile_time_arg_val(15);
+constexpr uint32_t NKV = get_compile_time_arg_val(16);
+constexpr uint32_t WIN = get_compile_time_arg_val(17);
+constexpr uint32_t CK = get_compile_time_arg_val(18);
+constexpr uint32_t ipw = get_compile_time_arg_val(19);
+constexpr uint32_t rounds = get_compile_time_arg_val(21);
+constexpr uint32_t HPG = get_compile_time_arg_val(23);
+constexpr uint32_t ktb = get_compile_time_arg_val(24);
+constexpr uint32_t TA0 = 26;
 constexpr uint32_t TILE = 2048;  // bf16 tile bytes
 constexpr uint32_t NEG_INF = 0xFF80u;
 
@@ -67,11 +74,18 @@ void kernel_main() {
     const uint32_t w = get_arg_val<uint32_t>(a++);
     const uint32_t pos_addr = get_arg_val<uint32_t>(a++);
     const uint32_t out_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t v_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t pt_addr = get_arg_val<uint32_t>(a++);
+    const uint32_t pt_page = get_arg_val<uint32_t>(a++);
     const uint32_t oc0 = a;
     const uint32_t wc0 = oc0 + 16;
 
     constexpr auto pos_args = TensorAccessorArgs<TA0>();
     const auto pos_t = TensorAccessor(pos_args, pos_addr, B * 4);
+    constexpr auto v_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
+    constexpr auto pt_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
+    const auto vc = TensorAccessor(v_args, v_addr, ktb);
+    const auto pt = TensorAccessor(pt_args, pt_addr, pt_page);
 
     const uint32_t item0 = w * ipw;
     const uint32_t u = item0 / (G * S);
@@ -93,7 +107,8 @@ void kernel_main() {
     const int32_t pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[u];
     const AtGeom gm = at_geom(pos, WIN, S, CK);
 
-    // masks, in the order compute consumes them
+    // masks (and with AT_V_WRITER the V chunks), in the order compute consumes them
+    volatile tt_l1_ptr int32_t* ent = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
     for (uint32_t i = 0; i < ipw; ++i) {
         const uint32_t j = j0 + i;
         if (j >= gm.nne) {
@@ -102,6 +117,15 @@ void kernel_main() {
         const uint32_t start = at_split_start(gm, j);
         const uint32_t end = at_split_end(gm, j);
         const uint32_t nch = (end - start + CK - 1) / CK;
+#ifdef AT_V_WRITER
+        const uint32_t g0 = (item0 / S) % G;
+        const uint32_t b0 = start / BT;
+        const uint32_t a0 = (b0 * 4) & ~63u;
+        const uint32_t nb = ((((end - 1) / BT) * 4 + 4 - a0) + 63) & ~63u;
+        noc_async_read(pt.get_noc_addr(u, a0), scr, nb);
+        noc_async_read_barrier();
+        const uint32_t e0 = a0 / 4;
+#endif
         for (uint32_t k = 0; k < nch; ++k) {
             if (at_masked(gm, j, k, nch)) {
                 cb_reserve_back(cb_mask, CK);
@@ -111,6 +135,23 @@ void kernel_main() {
                 }
                 cb_push_back(cb_mask, CK);
             }
+#ifdef AT_V_WRITER
+            cb_reserve_back(cb_v, CK * DHt);
+            const uint32_t vw = get_write_ptr(cb_v);
+            for (uint32_t t = 0; t < CK; ++t) {
+                uint32_t tile = start + k * CK + t;
+                if (tile >= end) {
+                    tile = end - 1;
+                }
+                const uint32_t phys = (uint32_t)ent[tile / BT - e0];
+                const uint32_t id0 = ((phys * NKV + g0) * BT + tile % BT) * DHt;
+                for (uint32_t d = 0; d < DHt; ++d) {
+                    noc_async_read(vc.get_noc_addr(id0 + d), vw + (t * DHt + d) * ktb, ktb);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_v, CK * DHt);
+#endif
         }
     }
 
