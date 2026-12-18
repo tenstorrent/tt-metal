@@ -71,7 +71,7 @@ def torch_moe(L, li, x, ids=None):
     return parts[0] + parts[1], ids, rl, parts
 
 
-def build_program(md, t, B, forced, R, KB, NBLK):
+def build_program(md, t, B, forced, R, KB, NBLK, DEPTH):
     phys = md.worker_core_from_logical_core
     pall = [phys(core(i)) for i in range(110)]
     print(
@@ -110,16 +110,6 @@ def build_program(md, t, B, forced, R, KB, NBLK):
         p0, p1 = phys(ttnn.CoreCoord(xa, 0)), phys(ttnn.CoreCoord(xb, 9))
         rects += [p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
 
-    def xrects(x, y):  # grid minus (x, y): rows above, rows below, left of it, right of it
-        out = []
-        for xa, ya, xb, yb in [(0, 0, 10, y - 1), (0, y + 1, 10, 9), (0, y, x - 1, y), (x + 1, y, 10, y)]:
-            if xb < xa or yb < ya:
-                out += [0, 0, 0, 0, 0]
-                continue
-            p0, p1 = phys(ttnn.CoreCoord(xa, ya)), phys(ttnn.CoreCoord(xb, yb))
-            out += [p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
-        return out
-
     # ---- CBs: shared ones on all cores first, then role-specific subsets
     hub_c = crs([ttnn.CoreCoord(*HUB)])
     rt_c = crs([ttnn.CoreCoord(*xy) for xy in router.values()])
@@ -134,15 +124,17 @@ def build_program(md, t, B, forced, R, KB, NBLK):
         ("pin", "fp32", R, None),
         ("out", "bf16", 1, None),
         ("ts", "bf16", 2, None),
-        ("rp", "fp32", 36, rh_c),
+        ("lg", "fp32", 9, rh_c),
         ("wr", "bf16", 16, rt_c),
         ("rpo", "fp32", 1, rt_c),
-        ("lg", "fp32", 9, hub_c),
-        ("mask", "fp32", 8, hub_c),
-        ("p", "fp32", 8, hub_c),
+        ("rq", "fp32", 3, rt_c),
+        ("sel", "fp32", 1, hub_c),
+        ("ws", "fp32", 1, hub_c),
+        ("p", "fp32", 1, hub_c),
         ("s", "fp32", 1, hub_c),
         ("fid", "bf16", 1, hub_c),
         ("tok", "bf16", 1, hub_c),
+        ("tok2", "bf16", 1, hub_c),
         ("ido", "bf16", 1, hub_c),
         ("gu", "bfp8", NBLK * 2 * KB, ex_c),
         ("dn", "bfp8", 3 * 64, ex_c),
@@ -169,8 +161,17 @@ def build_program(md, t, B, forced, R, KB, NBLK):
         else:
             l1["exp"] += sz
     print("CB L1 per core (KB):", {k: round(v / 1024, 1) for k, v in l1.items()})
-    sems = {"sem_xm": 0, "sem_rp": 1, "sem_rl": 2, "sem_rw": 3, "sem_po": 4, "sem_cnt0": 5, "sem_crd0": 9}
-    n_sems = 13
+    sems = {
+        "sem_xm": 0,
+        "sem_rp": 1,
+        "sem_rl": 2,
+        "sem_rw": 3,
+        "sem_po": 4,
+        "sem_cnt0": 5,
+        "sem_crd0": 9,
+        "sem_rq": 13,
+    }
+    n_sems = 14
     hubp = phys(ttnn.CoreCoord(*HUB))
     common = [
         t["xm"].buffer_address(),
@@ -202,16 +203,25 @@ def build_program(md, t, B, forced, R, KB, NBLK):
         for p in range(8):
             q = phys(ttnn.CoreCoord(*exp[(p, r_)])) if (x, y) in inv_exp else hubp
             peers += [q.x, q.y]
+        if (x, y) in inv_rt:  # router: peer[0] = the q = 0 core of the same N tile
+            q = phys(ttnn.CoreCoord(2, inv_rt[(x, y)] // 4))
+            peers[0:2] = [q.x, q.y]
         for m in range(8):
             q = phys(core(b_ + 8 * m))
             hct += [q.x, q.y]
-        xr = xrects(x, y) if i < 64 else [0] * 20
+        xr = [0] * 20
+        if y == 0 and x in exp_cols:  # xm column leader: all 64 tiles down the expert column
+            p0, p1 = phys(ttnn.CoreCoord(x, 1)), phys(ttnn.CoreCoord(x, 9))
+            xr[:8] = [1, 0, 64, p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
+        if y == 0 and 2 <= x <= 5:  # router column q = x - 2: K quarter q
+            p0, p1 = phys(ttnn.CoreCoord(x, 1)), phys(ttnn.CoreCoord(x, 8))
+            xr[:8] = [1, 16 * (x - 2), 16, p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
         ridx = inv_rt.get((x, y), 0)
         dm_rt.append((c, [i, i if i < 64 else 0, ridx, b_, r_] + peers + hct + xr))
         tr_rt.append((c, [ridx, r_]))
-    named = cb.named_args() + list(sems.items()) + [("gu_kb", KB)]
+    named = cb.named_args() + list(sems.items()) + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH)]
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for n_ in ("rp", "lg", "mask", "acc", "pin"):
+    for n_ in ("rq", "lg", "sel", "acc", "pin"):
         modes[cb.ids[n_]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -279,11 +289,10 @@ def report_ts(ts, roles, U, B):
         hc_i = list(range(64))
         end = us(a[:, :, 250].max())
         d = dict(
-            xm_mcast=mx(hc_i, 1, 1),
             xm_ready=mx(exp_i + rt_i, 0, 1),
             router_sent=mx(rt_i, 1, 2),
-            hub_partials=mx(hub_i, 0, 2),
-            hub_logits=mx(hub_i, 1, 3),
+            hub_logits=mx(hub_i, 0, 2),
+            topk_nc=mx(hub_i, 0, 6),
             topk_done=mx(hub_i, 1, 4),
             ids_mcast=mx(hub_i, 1, 5),
             W_mcast=mx(hub_i, 1, 6),
@@ -308,6 +317,7 @@ def main():
     R = int(os.environ.get("R", "3"))
     KB = int(os.environ.get("KB", "16"))
     NBLK = int(os.environ.get("GU_NBLK", "8"))
+    DEPTH = int(os.environ.get("GU_DEPTH", "3"))
     NREP = int(os.environ.get("NREP", "5"))
     xm_src = os.environ.get("XM", "rand")
     md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
@@ -342,7 +352,7 @@ def main():
         io = [t[k] for k in ("xm", "Wr", "Wsgu", "Wsd", "Wegu", "Wed", "cst", "fid", "ids", "out", "lg", "ts")]
 
         def run(forced, nrep=1):
-            prog, roles = build_program(md, t, B, forced, R, KB, NBLK)
+            prog, roles = build_program(md, t, B, forced, R, KB, NBLK, DEPTH)
             t1 = time.time()
             for _ in range(nrep):
                 ttnn.generic_op(io, prog)

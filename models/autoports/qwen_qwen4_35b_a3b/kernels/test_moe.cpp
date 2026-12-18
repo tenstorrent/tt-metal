@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone test program for the MoE stage (see moe.hpp, docs/MOE_STAGE.md). Runs on all 110 cores.
 // Roles (compile-time flags): is_router (36), is_hub (1), is_exp (8 banks x R), is_hc (64: output tile j).
+// xm (microtest only): column leaders read xm from DRAM and multicast it down their column (expert columns: all 64
+// tiles; router column q: tiles of K quarter q).
 #include "moe.hpp"
 
 using namespace q4;
@@ -22,8 +24,11 @@ struct C {
                               cb_po = NCT("cb_po");
 };
 constexpr uint32_t SEM_XM = NCT("sem_xm"), SEM_RP = NCT("sem_rp"), SEM_RL = NCT("sem_rl"), SEM_RW = NCT("sem_rw"),
-                   SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0");
-constexpr uint32_t KB = NCT("gu_kb");  // k-steps per gate/up block (block = 2*KB tiles)
+                   SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0"),
+                   SEM_RQ = NCT("sem_rq");
+constexpr uint32_t KB = NCT("gu_kb");           // k-steps per gate/up block (block = 2*KB tiles)
+constexpr uint32_t GU_NBLK = NCT("gu_nblk");    // gate/up ring blocks
+constexpr uint32_t GU_DEPTH = NCT("gu_depth");  // gate/up blocks in flight
 
 void kernel_main() {
 #if defined(DM)
@@ -57,7 +62,8 @@ void kernel_main() {
         xrect[i] = get_arg_val<uint32_t>(pi++);
     }
     const uint32_t s_xm = get_semaphore(SEM_XM), s_rp = get_semaphore(SEM_RP), s_rl = get_semaphore(SEM_RL),
-                   s_rw = get_semaphore(SEM_RW), s_po = get_semaphore(SEM_PO);
+                   s_rw = get_semaphore(SEM_RW), s_po = get_semaphore(SEM_PO), s_rq = get_semaphore(SEM_RQ);
+    // xm role: xrect = [leader, first tile, ntiles, x0, y0, x1, y1, n]
     stamp<C::cb_ts>(0);
 #endif
 
@@ -92,7 +98,17 @@ void kernel_main() {
     }
     // ------------------------------------------------------------------ xm arrival
     if constexpr (Role::router || Role::exp) {
-        wait_sem(s_xm, moe::KT);
+        if (xrect[0]) {
+            const uint32_t a = get_write_ptr(C::cb_xm) + xrect[1] * 2048;
+            read_pages(a_xm, C::cb_xm, xrect[1], xrect[1], xrect[2], 1);
+            noc_async_read_barrier();
+            moe::mcast_rects(xrect + 3, 1, a, xrect[2] * 2048);
+            noc_async_write_barrier();
+            moe::mcast_sem_rects(xrect + 3, 1, s_xm);
+            noc_async_atomic_barrier();
+        } else {
+            wait_sem(s_xm, 1);
+        }
         cb_reserve_back(C::cb_xm, moe::KT);
         cb_push_back(C::cb_xm, moe::KT);
         stamp<C::cb_ts>(1);
@@ -100,12 +116,35 @@ void kernel_main() {
     if constexpr (Role::router) {
         noc_async_read_barrier();
         cb_push_back(C::cb_wr, moe::RT_KQ);
+        if (ridx % 4 == 0) {
+            wait_sem(s_rq, 3);
+            cb_reserve_back(C::cb_rq, 3);
+            cb_push_back(C::cb_rq, 3);
+        }
     }
     if constexpr (Role::hub) {
-        wait_sem(s_rp, moe::N_RT);
-        cb_reserve_back(C::cb_rp, moe::N_RT);
-        cb_push_back(C::cb_rp, moe::N_RT);
+        wait_sem(s_rp, 9);
+        cb_reserve_back(C::cb_lg, 9);
+        cb_push_back(C::cb_lg, 9);
         stamp<C::cb_ts>(2);
+        // routing of odd rows (BRISC does the even rows)
+        cb_wait_front(C::cb_sel, 1);
+        if (forced) {
+            cb_wait_front(C::cb_fid, 1);
+        }
+        moe::route_rows(
+            1,
+            2,
+            B,
+            forced,
+            get_read_ptr(C::cb_lg),
+            get_read_ptr(C::cb_sel),
+            get_read_ptr(C::cb_fid),
+            get_write_ptr(C::cb_ido),
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_ido) + 264 * 4));
+        cb_reserve_back(C::cb_tok2, 1);
+        cb_push_back(C::cb_tok2, 1);
+        stamp<C::cb_ts>(6);
     }
     // ------------------------------------------------------------------ expert: down stream + h all-gather
     if constexpr (Role::exp) {
@@ -181,21 +220,13 @@ void kernel_main() {
     ts_flush<C::cb_ts>(a_ts, core_idx);
 
 #elif defined(COMPILE_FOR_BRISC)
-    // ------------------------------------------------------------------ xm: HC core j owns tile j, multicasts it
-    if constexpr (Role::hc) {
-        const uint32_t a = get_write_ptr(C::cb_xm) + j * 2048;
-        read_pages(a_xm, C::cb_xm, j, j, 1, 1);
-        noc_async_read_barrier();
-        moe::mcast_rects(xrect, 4, a, 2048);
-        noc_async_write_barrier();
-        moe::mcast_sem_rects(xrect, 4, s_xm);
-        moe::sem_inc_self(s_xm);
-        noc_async_atomic_barrier();
-        stamp<C::cb_ts>(1);
-    }
     if constexpr (Role::router) {
         cb_wait_front(C::cb_rpo, 1);
-        send_tiles(C::cb_rpo, 0, 1, hub_x, hub_y, C::cb_rp, ridx, s_rp);
+        if (ridx % 4 == 0) {
+            send_tiles(C::cb_rpo, 0, 1, hub_x, hub_y, C::cb_lg, ridx / 4, s_rp);
+        } else {
+            send_tiles(C::cb_rpo, 0, 1, peer[0], peer[1], C::cb_rq, ridx % 4 - 1, s_rq);
+        }
         stamp<C::cb_ts>(2);
     }
     if constexpr (Role::hub) {
@@ -205,18 +236,27 @@ void kernel_main() {
         moe::mcast_rects(exp_rects, 2, a_c, 32 * 2048);
         cb_wait_front(C::cb_lg, 9);
         stamp<C::cb_ts>(3);
-        cb_wait_front(C::cb_mask, 8);
+        cb_wait_front(C::cb_sel, 1);
         if (forced) {
             cb_wait_front(C::cb_fid, 1);
         }
-        moe::route(
+        const uint32_t a_ido = get_write_ptr(C::cb_ido);
+        moe::route_rows(
+            0,
+            2,
             B,
             forced,
             get_read_ptr(C::cb_lg),
-            get_read_ptr(C::cb_mask),
+            get_read_ptr(C::cb_sel),
             get_read_ptr(C::cb_fid),
-            get_write_ptr(C::cb_ido),
-            get_read_ptr(C::cb_rt));
+            a_ido,
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4));
+        cb_wait_front(C::cb_tok2, 1);
+        invalidate_l1_cache();
+        moe::union_list(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 264 * 4),
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt)));
         cb_reserve_back(C::cb_tok, 1);
         cb_push_back(C::cb_tok, 1);
         stamp<C::cb_ts>(4);
@@ -226,6 +266,8 @@ void kernel_main() {
         noc_async_atomic_barrier();
         stamp<C::cb_ts>(5);
         cb_wait_front(C::cb_W, 9);
+        cb_wait_front(C::cb_ws, 1);
+        moe::scatter_weights(B, get_read_ptr(C::cb_ws), a_ido, get_read_ptr(C::cb_W));
         moe::mcast_rects(exp_rects, 2, get_read_ptr(C::cb_W), 9 * 4096);
         noc_async_write_barrier();
         moe::mcast_sem_rects(exp_rects, 2, s_rw);
@@ -234,23 +276,24 @@ void kernel_main() {
         // debug outputs: routing ids [B, 8] and logits (9 fp32 tiles)
         {
             const InterleavedAddrGen<true> g{.bank_base_address = a_ids, .page_size = 1024};
-            noc_async_write(get_write_ptr(C::cb_ido), get_noc_addr(0, g), 1024);
+            noc_async_write(a_ido, get_noc_addr(0, g), 1024);
         }
         write_pages(a_lg, C::cb_lg, 0, 0, 9, 1);
         noc_async_write_barrier();
     }
     if constexpr (Role::exp) {
+        constexpr uint32_t BT = 2 * KB;
+        moe::ReadPipe gp;
+        reset_noc_trid_barrier_counter();
+        moe::rp_init(gp, C::cb_gu, BT, GU_NBLK, GU_DEPTH);
         auto stream_gu = [&](uint32_t base, uint32_t off) {
-            constexpr uint32_t BT = 2 * KB;
             for (uint32_t k0 = 0; k0 < moe::GU_TILES; k0 += BT) {
-                cb_reserve_back(C::cb_gu, BT);
-                moe::read_bank(b, base, off + k0, get_write_ptr(C::cb_gu), BT);
-                noc_async_read_barrier();
-                cb_push_back(C::cb_gu, BT);
+                moe::rp_issue(gp, b, base + (off + k0) * moe::BFP8);
             }
         };
         if (r == 0) {
             stream_gu(a_sgu, 0);
+            moe::rp_flush(gp);
         }
         wait_sem(s_rl, 1);
         volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_rt));
@@ -259,6 +302,7 @@ void kernel_main() {
             const moe::Item it = moe::item_of(r + t * R, rt, a_sgu, a_sd, a_egu, a_ed);
             stream_gu(it.gu_base, it.gu_off);
         }
+        moe::rp_flush(gp);
         stamp<C::cb_ts>(7);
         cb_wait_front(C::cb_po, 8);
         for (uint32_t m = 0; m < 8; m++) {
@@ -279,14 +323,12 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_TRISC)
     const uint32_t R = get_common_arg_val<uint32_t>(0);
     const uint32_t ridx = get_arg_val<uint32_t>(0), r = get_arg_val<uint32_t>(1);
-    compute_kernel_hw_startup(C::cb_xm, C::cb_xm, C::cb_rpo);
+    compute_kernel_hw_startup(C::cb_xm, C::cb_xm, C::cb_out);
     if constexpr (Role::router) {
         moe::router_partial<C>(ridx % 4);
     }
     if constexpr (Role::hub) {
-        moe::hub_zero_mask<C>();
-        moe::hub_logits<C>();
-        moe::hub_weights<C>();
+        moe::hub_compute<C>();
     }
     if constexpr (Role::exp) {
         moe::expert_compute<C, KB>(r, R);

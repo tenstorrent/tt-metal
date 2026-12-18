@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // MoE stage of one decode layer (per chip, TP=2 on the expert intermediate dim). See docs/MOE_STAGE.md.
 //
-//   logits = xm @ Wr (bf16, HiFi4, fp32 acc; 36 router cores = 9 N tiles x 4 K quarters, exact fp32 sum on the hub)
-//   hub: top-8 per row on BRISC (integer compare of fp32 keys) or forced ids from DRAM -> 0/1 mask rows;
-//        W = exp(l) * mask / rowsum (SFPU/FPU), shared gate sigmoid(l[:,256]) -> W tile 8.
+//   logits = xm @ Wr (bf16, HiFi4, fp32 dest; 36 router cores = 9 N tiles x 4 K quarters; the q=0 core of each N
+//   tile adds the other 3 partials exactly (unpack-to-dest + SFPU) and writes the logit tile into the hub's cb_lg)
+//   hub: top-8 per row on BRISC + NCRISC (rows split, integer compare of fp32 keys) or forced ids from DRAM;
+//        selected logits -> compact tile sel [B, 8] -> ws = softmax over the 8 (exp, FPU row sum, recip) -> scattered
+//        by BRISC into the dense, pre-zeroed W [B, 256] (8 fp32 tiles); W tile 8 = sigmoid(l[:, 256]) (shared gate).
 //   expert cores (b, r): bank b in 0..7, r in 0..R-1. Items = [shared, union experts ascending]; core takes items
 //   i = r (mod R). Per item: gate/up column tile b (bank-b-local contiguous 128 tiles) -> h = silu(g)*u*w (one tile)
 //   -> all-gather of the 8 h tiles among the 8 cores (b', r) -> down rows: out tiles j = b + 8m (bank-b-local
@@ -88,20 +90,22 @@ FORCE_INLINE uint32_t f32_off(uint32_t b, uint32_t c) {
 }
 
 // Top-8 of row b over 256 logits (8 fp32 tiles at lg). ids sorted by descending logit; ties keep the lower id.
-FORCE_INLINE void topk_row(const volatile tt_l1_ptr uint32_t* lg, uint32_t b, uint32_t* ids) {
+FORCE_INLINE void topk_row(const uint32_t* lg, uint32_t b, uint32_t* ids, uint32_t* vals) {
     uint32_t kk[TOPK];
     for (uint32_t i = 0; i < TOPK; i++) {
         kk[i] = 0;
         ids[i] = 0;
     }
+    uint32_t thr = 0;
     const uint32_t fr = (b >> 4) << 1, rr = (b & 15) * 16;
     for (uint32_t t = 0; t < 8; t++) {
         for (uint32_t h = 0; h < 2; h++) {
-            const volatile tt_l1_ptr uint32_t* p = lg + t * 1024 + (fr + h) * 256 + rr;
+            const uint32_t* p = lg + t * 1024 + (fr + h) * 256 + rr;
             const uint32_t c0 = t * 32 + h * 16;
+#pragma GCC unroll 16
             for (uint32_t c = 0; c < 16; c++) {
                 const uint32_t k = fkey(p[c]);
-                if (k > kk[TOPK - 1]) {
+                if (k > thr) {
                     uint32_t j = TOPK - 1;
                     while (j > 0 && kk[j - 1] < k) {
                         kk[j] = kk[j - 1];
@@ -110,47 +114,62 @@ FORCE_INLINE void topk_row(const volatile tt_l1_ptr uint32_t* lg, uint32_t b, ui
                     }
                     kk[j] = k;
                     ids[j] = c0 + c;
+                    thr = kk[TOPK - 1];
                 }
             }
         }
     }
+    for (uint32_t i = 0; i < TOPK; i++) {
+        vals[i] = lg[(ids[i] >> 5) * 1024 + f32_off(b, ids[i] & 31)];
+    }
 }
 
-// Hub routing: rows b < B. Writes 1.0 at the selected ids into the (pre-zeroed) fp32 mask tiles, the ids
-// (row-major [B, 8] uint32) into ido, and the union list into rt (rt[0] = U, rt[1..U] ascending ids).
-FORCE_INLINE void route(
+// Routing of rows b = b0, b0 + step, ... < B: selected logits -> sel tile row b (cols 0..7), ids -> ido[b*8 + i],
+// union bitmap (8 words) -> bm.
+FORCE_INLINE void route_rows(
+    uint32_t b0,
+    uint32_t step,
     uint32_t B,
     bool forced,
     uint32_t a_lg_l1,
-    uint32_t a_mask_l1,
+    uint32_t a_sel_l1,
     uint32_t a_fid_l1,
     uint32_t a_ido_l1,
-    uint32_t a_rt_l1) {
-    const volatile tt_l1_ptr uint32_t* lg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_lg_l1);
-    volatile tt_l1_ptr uint32_t* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_mask_l1);
+    volatile tt_l1_ptr uint32_t* bm_out) {
+    invalidate_l1_cache();
+    const uint32_t* lg = reinterpret_cast<const uint32_t*>(a_lg_l1);
+    volatile tt_l1_ptr uint32_t* sel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_sel_l1);
     const volatile tt_l1_ptr uint32_t* fid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_fid_l1);
     volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido_l1);
-    volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_rt_l1);
     uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint32_t ids[TOPK];
-    for (uint32_t b = 0; b < B; b++) {
+    uint32_t ids[TOPK], vals[TOPK];
+    for (uint32_t b = b0; b < B; b += step) {
         if (forced) {
             for (uint32_t i = 0; i < TOPK; i++) {
                 ids[i] = fid[b * TOPK + i] & 255;
+                vals[i] = lg[(ids[i] >> 5) * 1024 + f32_off(b, ids[i] & 31)];
             }
         } else {
-            topk_row(lg, b, ids);
+            topk_row(lg, b, ids, vals);
         }
         for (uint32_t i = 0; i < TOPK; i++) {
             const uint32_t e = ids[i];
             ido[b * TOPK + i] = e;
-            mask[(e >> 5) * 1024 + f32_off(b, e & 31)] = 0x3f800000u;
+            sel[f32_off(b, i)] = vals[i];
             bm[e >> 5] |= 1u << (e & 31);
         }
     }
+    for (uint32_t w = 0; w < 8; w++) {
+        bm_out[w] = bm[w];
+    }
+}
+
+// union of two bitmaps -> rt (rt[0] = U, rt[1..U] ascending ids)
+FORCE_INLINE void union_list(
+    const volatile tt_l1_ptr uint32_t* bm0, const volatile tt_l1_ptr uint32_t* bm1, volatile tt_l1_ptr uint32_t* rt) {
     uint32_t U = 0;
     for (uint32_t w = 0; w < 8; w++) {
-        uint32_t m = bm[w];
+        uint32_t m = bm0[w] | bm1[w];
         while (m) {
             const uint32_t bit = __builtin_ctz(m);
             m &= m - 1;
@@ -159,6 +178,67 @@ FORCE_INLINE void route(
         }
     }
     rt[0] = U;
+}
+
+// dense W[b, ids[b][i]] = ws[b, i] (W pre-zeroed by TRISC)
+FORCE_INLINE void scatter_weights(uint32_t B, uint32_t a_ws_l1, uint32_t a_ido_l1, uint32_t a_W_l1) {
+    invalidate_l1_cache();
+    const volatile tt_l1_ptr uint32_t* ws = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ws_l1);
+    const volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido_l1);
+    volatile tt_l1_ptr uint32_t* W = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_W_l1);
+    for (uint32_t b = 0; b < B; b++) {
+        for (uint32_t i = 0; i < TOPK; i++) {
+            const uint32_t e = ido[b * TOPK + i];
+            W[(e >> 5) * 1024 + f32_off(b, e & 31)] = ws[f32_off(b, i)];
+        }
+    }
+}
+
+// Pipelined reads of fixed-size blocks into a ring CB (transaction ids 1..depth; up to `depth` blocks in flight).
+struct ReadPipe {
+    uint32_t cb, bt, bytes, base, end, wr, pending, issued, retired, depth;
+};
+FORCE_INLINE void rp_init(ReadPipe& p, uint32_t cb, uint32_t bt, uint32_t ring_blocks, uint32_t depth) {
+    p.cb = cb;
+    p.bt = bt;
+    p.bytes = bt * BFP8;
+    p.base = get_write_ptr(cb);
+    p.end = p.base + ring_blocks * p.bytes;
+    p.wr = p.base;
+    p.pending = p.issued = p.retired = 0;
+    p.depth = depth;
+}
+FORCE_INLINE void rp_retire(ReadPipe& p) {
+    noc_async_read_barrier_with_trid((p.retired % p.depth) + 1);
+    cb_push_back(p.cb, p.bt);
+    p.pending--;
+    p.retired++;
+}
+constexpr uint32_t PKT = 8 * BFP8;  // read packet (8 tiles, <= NOC_MAX_BURST_SIZE)
+FORCE_INLINE void rp_issue(ReadPipe& p, uint32_t bank, uint32_t addr) {
+    if (p.pending == p.depth) {
+        rp_retire(p);
+    }
+    cb_reserve_back(p.cb, (p.pending + 1) * p.bt);
+    const uint32_t trid = (p.issued % p.depth) + 1;
+    const uint64_t src = get_noc_addr_from_bank_id<true>(bank, addr);
+    noc_async_read_set_trid(trid);
+    noc_async_read_one_packet_set_state(src, PKT);
+    for (uint32_t o = 0; o < p.bytes; o += PKT) {
+        noc_async_read_one_packet_with_state_with_trid((uint32_t)src, o, p.wr + o, trid);
+    }
+    p.wr += p.bytes;
+    if (p.wr >= p.end) {
+        p.wr = p.base;
+    }
+    p.pending++;
+    p.issued++;
+}
+FORCE_INLINE void rp_flush(ReadPipe& p) {
+    while (p.pending) {
+        rp_retire(p);
+    }
+    noc_async_read_set_trid(0);
 }
 #endif
 
@@ -176,17 +256,30 @@ ALWI void mm_f(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t ds
     MATH((llk_math_matmul<F, MM_THROTTLE>(dst)));
 }
 
-// ---- router core: partial logits over K tiles [16q, 16q+16) for one N tile -> cb_rpo (fp32)
+// ---- router core: partial logits over K tiles [16q, 16q+16) for one N tile. The q = 0 core adds the 3 other
+// partials (cb_rq, fp32, exact via unpack-to-dest + SFPU add) -> cb_rpo = logit tile.
 template <class C>
 ALWI void router_partial(uint32_t q) {
     cb_wait_front(C::cb_xm, KT);
     cb_wait_front(C::cb_wr, RT_KQ);
     cb_reserve_back(C::cb_rpo, 1);
+    tile_regs_acquire();
     cfg_mm(C::cb_xm, C::cb_wr, C::cb_rpo);
     matmul_init(C::cb_xm, C::cb_wr);  // kernel fidelity: HiFi4
-    tile_regs_acquire();
     for (uint32_t k = 0; k < RT_KQ; k++) {
         matmul_tiles(C::cb_xm, C::cb_wr, q * RT_KQ + k, k, 0);
+    }
+    if (q == 0) {
+        cb_wait_front(C::cb_rq, 3);
+        cfg_un(C::cb_rq, C::cb_rpo);
+        copy_init(C::cb_rq);
+        for (uint32_t i = 0; i < 3; i++) {
+            copy_tile(C::cb_rq, i, 1 + i);
+        }
+        add_binary_tile_init();
+        add_binary_tile(1, 2, 1);
+        add_binary_tile(0, 3, 0);
+        add_binary_tile(0, 1, 0);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -195,102 +288,33 @@ ALWI void router_partial(uint32_t q) {
     cb_push_back(C::cb_rpo, 1);
 }
 
-// ---- hub: zero mask tiles (BRISC then writes the selected entries)
+// ---- hub: (1) W tiles 0..7 = 0 and sel = -1e30 (BRISC/NCRISC then write the selected entries);
+// (2) W tile 8 = sigmoid(l[:, 256]) once the logits arrived; push W (BRISC scatters into it before the multicast);
+// (3) after the routing token: ws = exp(sel) / rowsum(exp(sel)) -> cb_ws.
 template <class C>
-ALWI void hub_zero_mask() {
-    cb_reserve_back(C::cb_mask, 8);
-    pack_reconfig_data_format(C::cb_mask);
+ALWI void hub_compute() {
+    cb_reserve_back(C::cb_W, 9);
+    pack_reconfig_data_format(C::cb_W);
     for (uint32_t t = 0; t < 8; t++) {
         tile_regs_acquire();
         fill_tile_init();
         fill_tile(0, 0.0f);
         tile_regs_commit();
         tile_regs_wait();
-        pack_to(0, C::cb_mask, t);
-        tile_regs_release();
-    }
-    cb_push_back(C::cb_mask, 8);
-}
-
-// ---- hub: logits = exact fp32 sum of the 4 K-quarter partials per N tile (unpack-to-dest + SFPU add)
-template <class C>
-ALWI void hub_logits() {
-    cb_wait_front(C::cb_rp, 4 * 9);
-    cb_reserve_back(C::cb_lg, 9);
-    for (uint32_t n = 0; n < 9; n++) {
-        tile_regs_acquire();
-        cfg_un(C::cb_rp, C::cb_lg);
-        copy_init(C::cb_rp);
-        for (uint32_t q = 0; q < 4; q++) {
-            copy_tile(C::cb_rp, n * 4 + q, q);
-        }
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
-        add_binary_tile(2, 3, 2);
-        add_binary_tile(0, 2, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, C::cb_lg, n);
-        tile_regs_release();
-    }
-    cb_push_back(C::cb_lg, 9);
-}
-
-// ---- hub: W[t] = exp(l_t) * mask_t / rowsum (t < 8), W[8] = sigmoid(l_8) (column 0 = shared gate)
-template <class C>
-ALWI void hub_weights() {
-    cb_wait_front(C::cb_tok, 1);
-    cb_wait_front(C::cb_mask, 8);
-    cb_wait_front(C::cb_lg, 9);
-    cb_wait_front(C::cb_cst, 1);
-    cb_reserve_back(C::cb_p, 8);
-    for (uint32_t t = 0; t < 8; t++) {
-        tile_regs_acquire();
-        cfg_un(C::cb_lg, C::cb_p);
-        copy_init(C::cb_lg);
-        copy_tile(C::cb_lg, t, 0);
-        exp_tile_init();
-        exp_tile(0);
-        cfg_un(C::cb_mask, C::cb_p);
-        copy_init(C::cb_mask);
-        copy_tile(C::cb_mask, t, 1);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, C::cb_p, t);
-        tile_regs_release();
-    }
-    cb_push_back(C::cb_p, 8);
-    cb_wait_front(C::cb_p, 8);
-    cb_reserve_back(C::cb_s, 1);
-    cfg_mm(C::cb_p, C::cb_cst, C::cb_s);
-    matmul_init(C::cb_p, C::cb_cst);
-    tile_regs_acquire();
-    for (uint32_t t = 0; t < 8; t++) {
-        matmul_tiles(C::cb_p, C::cb_cst, t, 0 /*E0*/, 0);
-    }
-    binop_with_scalar_tile_init();
-    add_unary_tile(0, 0x0da24260u);  // 1e-30: rows without experts -> 0 weights, not NaN
-    recip_tile_init();
-    recip_tile(0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_to(0, C::cb_s, 0);
-    tile_regs_release();
-    cb_push_back(C::cb_s, 1);
-    cb_wait_front(C::cb_s, 1);
-    cb_reserve_back(C::cb_W, 9);
-    cfg_bin(C::cb_p, C::cb_s, C::cb_W);
-    mul_bcast_cols_init(C::cb_p, C::cb_s);
-    for (uint32_t t = 0; t < 8; t++) {
-        tile_regs_acquire();
-        mul_tiles_bcast_cols(C::cb_p, C::cb_s, t, 0, 0);
-        tile_regs_commit();
-        tile_regs_wait();
         pack_to(0, C::cb_W, t);
         tile_regs_release();
     }
+    cb_reserve_back(C::cb_sel, 1);
+    pack_reconfig_data_format(C::cb_sel);
+    tile_regs_acquire();
+    fill_tile_init();
+    fill_tile(0, -1e30f);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, C::cb_sel, 0);
+    tile_regs_release();
+    cb_push_back(C::cb_sel, 1);
+    cb_wait_front(C::cb_lg, 9);
     tile_regs_acquire();
     cfg_un(C::cb_lg, C::cb_W);
     copy_init(C::cb_lg);
@@ -302,6 +326,48 @@ ALWI void hub_weights() {
     pack_to(0, C::cb_W, 8);
     tile_regs_release();
     cb_push_back(C::cb_W, 9);
+    // weights of the selected experts
+    cb_wait_front(C::cb_tok, 1);
+    cb_wait_front(C::cb_sel, 1);
+    cb_wait_front(C::cb_cst, 1);
+    cb_reserve_back(C::cb_p, 1);
+    tile_regs_acquire();
+    cfg_un(C::cb_sel, C::cb_p);
+    copy_init(C::cb_sel);
+    copy_tile(C::cb_sel, 0, 0);
+    exp_tile_init();
+    exp_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, C::cb_p, 0);
+    tile_regs_release();
+    cb_push_back(C::cb_p, 1);
+    cb_wait_front(C::cb_p, 1);
+    cb_reserve_back(C::cb_s, 1);
+    cfg_mm(C::cb_p, C::cb_cst, C::cb_s);
+    matmul_init(C::cb_p, C::cb_cst);
+    tile_regs_acquire();
+    matmul_tiles(C::cb_p, C::cb_cst, 0, 0 /*E0: row sums -> column 0*/, 0);
+    binop_with_scalar_tile_init();
+    add_unary_tile(0, 0x0da24260u);  // 1e-30: rows >= B -> weight 0, not NaN
+    recip_tile_init();
+    recip_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, C::cb_s, 0);
+    tile_regs_release();
+    cb_push_back(C::cb_s, 1);
+    cb_wait_front(C::cb_s, 1);
+    cb_reserve_back(C::cb_ws, 1);
+    cfg_bin(C::cb_p, C::cb_s, C::cb_ws);
+    mul_bcast_cols_init(C::cb_p, C::cb_s);
+    tile_regs_acquire();
+    mul_tiles_bcast_cols(C::cb_p, C::cb_s, 0, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, C::cb_ws, 0);
+    tile_regs_release();
+    cb_push_back(C::cb_ws, 1);
 }
 
 // ---- expert core: gate/up of one item for intermediate column tile b -> h = silu(g) * u * w -> cb_h (bf16)
