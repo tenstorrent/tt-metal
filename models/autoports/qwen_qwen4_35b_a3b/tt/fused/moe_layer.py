@@ -40,13 +40,24 @@ def roles(md, R):
     """Expert cores (b, r) near bank b's NOC1-optimal worker, all in rows 0..8 (inside the xm multicast rect)."""
     dram = md.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)
     exp = {}
-    for b in range(8):
-        x0, y0 = dram[b].x, dram[b].y
-        offs = [(0, 0), (1, 0), (0, 1), (1, 1)][:R]
-        if y0 == 8:  # keep row 9 free
-            offs = [(0, 0), (1, 0), (0, -1), (1, -1)][:R]
-        for r, (dx, dy) in enumerate(offs):
-            exp[(b, r)] = (x0 + dx, y0 + dy)
+    if R <= 3:
+        for b in range(8):
+            x0, y0 = dram[b].x, dram[b].y
+            offs = [(0, 0), (1, 0), (0, 1), (1, 1)][:R]
+            if y0 == 8:  # keep row 9 free
+                offs = [(0, 0), (1, 0), (0, -1), (1, -1)][:R]
+            for r, (dx, dy) in enumerate(offs):
+                exp[(b, r)] = (x0 + dx, y0 + dy)
+    else:  # R = 4: the nearest free cells of the bank's column pair (rows 0..8, no leaders), banks in row order
+        lead_xy = {(i % 11, i // 11) for i in LEAD}
+        used = set()
+        for b in sorted(range(8), key=lambda b: (dram[b].x, dram[b].y)):
+            x0, y0 = dram[b].x, dram[b].y
+            cells = [(x, y) for x in (x0, x0 + 1) for y in range(9) if (x, y) not in lead_xy and (x, y) not in used]
+            cells.sort(key=lambda c: (abs(c[0] - x0) + abs(c[1] - y0), c[1], c[0]))
+            for r in range(R):
+                exp[(b, r)] = cells[r]
+                used.add(cells[r])
     assert len(set(exp.values())) == 8 * R
     assert all(y <= 8 and x in (0, 1, 6, 7) for x, y in exp.values()), exp
     router = {}
