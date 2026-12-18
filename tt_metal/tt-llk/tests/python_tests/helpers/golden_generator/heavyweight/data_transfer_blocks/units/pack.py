@@ -14,7 +14,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import PackerReluType, StochasticRounding
 
-from ..l1_support import Geometry, L1Support
+from ..l1_support import Geometry, L1Support, tiles_to_rows
 from ..storage import (
     DEST_32_BIT_FORMATS,
     INT_FORMAT_RANGE,
@@ -245,4 +245,5 @@ class Pack:
             # The packer saturates a narrowing integer, where the L1 codec's
             # cast would wrap: an Int32 Dest of 1000 lands as 255 in UInt8.
             values = saturate_to_integer(values, values.dtype, l1_format)
-        return self.l1.write(values, l1_format, geometry)
+        # Last, since the effects above work on tile positions.
+        return self.l1.write(tiles_to_rows(values, geometry), l1_format, geometry)
