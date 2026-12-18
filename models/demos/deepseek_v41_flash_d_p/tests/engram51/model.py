@@ -78,4 +78,4 @@ def generate(raw_name: str, probe_name: str) -> dict:
 
 
 if __name__ == "__main__":
-    print(json.dumps(generate("raw1.json", "probe1.json"), indent=2))
+    print(json.dumps(generate("raw1.json", "probe1.json") | generate("raw2.json", "probe2.json"), indent=2))

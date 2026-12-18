@@ -49,3 +49,18 @@ python "$T/model.py" > "$T/results/model.json"
 ```
 
 The CSV supplies the 1,350 MHz clock. On each chip use the interval from first kernel start to final kernel end, take the slowest of 32 per repetition, discard the first two calls, then take the median of ten. No cross-chip absolute timestamps. Allocation reserves room for up to 66 workers on baseline. The profiler actually sees 65. The projection uses 100 of 120 workers. Hardware constants come from RA.1_roofline.py at 554541d6bae in the demo's galaxy_8x4-full ledger and tech_reports/CCLs/CCL_bandwidth.md. Utilization is useful payload divided by peak capacity during measured device time. No bus counters. The model assumes one projection weight read, minimum row traffic, two active links per direction and the programmed routing plane across hops. It excludes headers, contention, retransmissions, intermediate spills and cache effects. The stage model calibrates this specific shape against an independent instrumented run. Do not extrapolate its fitted times beyond this shape.
+
+## Selecting the implementation
+
+`EngramLookup(..., direct=False, parallel=False)` preserves the original defaults. These switches are operator-level experiments and do not change the full model runner.
+
+| ENGRAM51_METHOD | direct | parallel | What runs |
+| --- | --- | --- | --- |
+| baseline | False | False | Owner hashes, sender scans all lists, hub reconstructs pointers, 24 converters |
+| range | False | True | Owner hashes, sender visits only its lists, 48 converters reconstruct their own pointers |
+| direct | True | False | Requester hashes and plans, explicit grouped requests and ordered replies, 24 converters |
+| direct48 | True | True | Same request protocol with 48 converters |
+
+A logical table is one hash function's contiguous interval of rows. A physical shard is the consecutive range assigned to a device. A physical shard intersects at most two logical tables per layer. A logical table intersects at most three physical shards. The specialized paths check these assumptions and require 8 × 4, 5,120 tokens and two layers. The new range path assigns each converter a single layer and logical table. That worker reads metadata only from the two or three possible owners, checks the count, and packs five 32-token groups. Every source can return at most 2 × 2 × 160 rows to one chip. At four bytes per row plus a count, that metadata fits one 4,160-byte packet. The sender fast path uses the one-to-one mapping from the 32 hash cores to the 32 destination chips. Neither optimization changes the representation of the 272-byte table rows.
+
+Use the earlier native command with `ENGRAM51_METHOD=range,direct48` and a different profiler directory, then run timeline.py with `--methods range,direct48`. For a complete clean comparison, unset ENGRAM51_TIMELINE, ENGRAM51_PAGES, ENGRAM51_PROBE, TT_METAL_DEVICE_PROFILER, and set `ENGRAM51_METHOD=baseline,direct48,range,direct`.
