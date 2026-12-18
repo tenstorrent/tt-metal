@@ -1,0 +1,103 @@
+# Chunked paged SDPA on the full-attention shape (16 q heads, 1 KV head, head dim 512, block 128, bf16 cache,
+# fp32 accumulation, HiFi2, k chunk 128, q chunk by prefill's rule) at several (rows @ chunk start) cases, with a
+# shuffled page table. Saves every output to OUT/<tag>.pt and, when OUT/<ref>.pt exists, prints max|d| against it.
+# K/V chains for chunked calls are switched by TTNN_SDPA_CHUNKED_KV_CHAINS (read when a program is built, so run the
+# chained and unchained variants in separate processes).
+#   TAG=ref python sdpa_chain_probe.py ; TTNN_SDPA_CHUNKED_KV_CHAINS=1 TAG=chain REF=ref python sdpa_chain_probe.py
+import os
+import time
+
+import torch
+
+import ttnn
+
+CASES = os.environ.get(
+    "CASES", "256@1024,512@0,512@4096,512@32768,768@512,2048@32768,4096@0,4096@4096,4096@28672,32768@0"
+).split(",")
+OUT = os.environ.get("OUT", "/home/ttuser/bringup-gemma4-12b-p150/work/prefill/chains")
+TAG = os.environ.get("TAG", "ref")
+REF = os.environ.get("REF", "")
+REPS = int(os.environ.get("REPS", "5"))
+NQ, NKV, HD, BS, KC, QMAX = 16, 1, 512, 128, 128, 128
+D = ttnn.DRAM_MEMORY_CONFIG
+os.makedirs(OUT, exist_ok=True)
+
+dev = ttnn.open_device(device_id=0)
+grid = dev.compute_with_storage_grid_size()
+cfg = ttnn.init_device_compute_kernel_config(
+    dev.arch(),
+    math_fidelity=ttnn.MathFidelity.HiFi2,
+    math_approx_mode=False,
+    fp32_dest_acc_en=True,
+    packer_l1_acc=False,
+)
+
+
+def qchunk(rows):  # tt/prefill.py _sdpa_prog
+    qc = QMAX
+    while qc > 64 and (rows % qc or (rows // qc) * NQ < grid.x * grid.y):
+        qc //= 2
+    return 32 if rows % qc else qc
+
+
+cases = [tuple(int(v) for v in c.split("@")) for c in CASES]
+maxlen = max(r + s for r, s in cases)
+nb = -(-maxlen // BS) + 8
+g = torch.Generator().manual_seed(1234)
+perm = torch.randperm(nb, generator=g)  # logical block i lives in physical block perm[i]
+Kt = torch.randn(nb, NKV, BS, HD, generator=g)
+Vt = torch.randn(nb, NKV, BS, HD, generator=g)
+K = ttnn.from_torch(Kt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=D)
+V = ttnn.from_torch(Vt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=D)
+ref = torch.load(f"{OUT}/{REF}.pt") if REF and os.path.exists(f"{OUT}/{REF}.pt") else {}
+res = {}
+print(f"tag={TAG} chains_env={os.environ.get('TTNN_SDPA_CHUNKED_KV_CHAINS', '')} ref={REF or '-'}", flush=True)
+for rows, c0 in cases:
+    qc = qchunk(rows)
+    need = -(-(c0 + rows) // BS)
+    width = 1 << (need - 1).bit_length()
+    ids = perm[torch.arange(width).clamp(max=need - 1)]
+    pt = ttnn.from_torch(
+        ids.to(torch.int32)[None], dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=D
+    )
+    qt = 0.05 * torch.randn(1, NQ, rows, HD, generator=torch.Generator().manual_seed(rows * 7919 + c0))
+    q = ttnn.from_torch(qt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=D)
+    pc = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=grid, q_chunk_size=qc, k_chunk_size=KC, exp_approx_mode=False
+    )
+    run = lambda: ttnn.transformer.chunked_scaled_dot_product_attention(
+        q, K, V, pt, c0, scale=1.0, program_config=pc, compute_kernel_config=cfg, memory_config=D
+    )
+    o = run()
+    ttnn.synchronize_device(dev)
+    out = ttnn.to_torch(o).to(torch.bfloat16)
+    o.deallocate()
+    ts = []
+    for _ in range(REPS):
+        t = time.perf_counter()
+        o = run()
+        ttnn.synchronize_device(dev)
+        ts.append(time.perf_counter() - t)
+        o.deallocate()
+    o = run()
+    again = ttnn.to_torch(o).to(torch.bfloat16)
+    o.deallocate()
+    key = f"{rows}@{c0}"
+    res[key] = out
+    rep = float((again.float() - out.float()).abs().max())
+    line = f"{key:>12} q{qc} k{KC}: {sorted(ts)[len(ts) // 2] * 1e3:8.3f} ms (min {min(ts) * 1e3:.3f})  repeat max|d| {rep}"
+    if key in ref:
+        line += f"  vs {REF} max|d| {float((out.float() - ref[key].float()).abs().max())}"
+    # host fp32 check of a few rows of head 0 (catches a wrong K/V block, which a self-comparison would not)
+    kk = Kt[perm[:need]].reshape(-1, HD)[: c0 + rows].float()
+    vv = Vt[perm[:need]].reshape(-1, HD)[: c0 + rows].float()
+    rr = torch.tensor([0, rows // 2, rows - 1])
+    s = qt[0, 0, rr].bfloat16().float() @ kk.bfloat16().float().T
+    s = s.masked_fill(torch.arange(c0 + rows)[None, :] > (c0 + rr)[:, None], float("-inf"))
+    gold = torch.softmax(s, -1) @ vv.bfloat16().float()
+    line += f"  vs host {float((out[0, 0, rr].float() - gold).abs().max()):.4f}"
+    print(line, flush=True)
+    q.deallocate()
+    pt.deallocate()
+torch.save(res, f"{OUT}/{TAG}.pt")
+ttnn.close_device(dev)
