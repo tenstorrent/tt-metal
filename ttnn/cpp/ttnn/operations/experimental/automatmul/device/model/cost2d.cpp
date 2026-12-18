@@ -310,14 +310,15 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
 // mmb (NWT R2): transposed in1 tiles run matmul_block whatever the subblock shape (the row loop does not transpose).
 // NAT8 (DESIGN §2.65): tw = 16, a 32x16 weight tile (matmul_block on the LLK's in1 32x16 MOP, llk_math_matmul.h
 // matmul_configure_mop is_in1_32x16): the output tile is 2 faces, so 4 row groups x 1 column face x 2 K faces = 8
-// MVMULs per phase (half of 16, the hardware's count, not a fit); the in1 tile's SrcA unpack is one UNPACR of 2 faces
-// (llk_unpack_AB_matmul.h unpB x_end = num_faces x 256 - 1): half the datums at the unpacker's datum rate (the measured
-// 16 / 17 cycles per 32x32 tile do not depend on the format, so they are the SrcA write rate of 1024 datums, not L1
-// bytes). The activation's re-unpack (+9, 16 + 9 / sh) is of the 32x32 in0 tile, as before. w_tb: the 32 x tw tile.
+// MVMULs per phase (half of 16, the hardware's count, not a fit). The in1 tile's SrcA unpack (one UNPACR of 2 faces,
+// llk_unpack_AB_matmul.h) keeps the measured 16 / 17 cycles of a 4-face tile, a bound: the measurement does not split
+// them into per-tile and per-datum parts, and the device shows the per-tile part dominates (exabox 292040 QB2, 1D 1 x 1
+// subblocks, M 512 K = N 4096 bf8 HiFi2: 212.7 us measured against 157.9 priced with half the unpack). The activation's
+// re-unpack (+9, 16 + 9 / sh) is of the 32x32 in0 tile, as before. w_tb: the 32 x tw tile.
 double mm_pair_cycles(int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth, bool mmb = false,
                       int64_t tw = 32) {
     const double mv = double(4 * 4 * phases(fid) * tw / 32);
-    const double ua = (int64_t(w_tb) * 32 / tw >= 2048 ? 17.0 : 16.0) * double(tw) / 32.0;
+    const double ua = int64_t(w_tb) * 32 / tw >= 2048 ? 17.0 : 16.0;
     const double call = hw::C_SUB_CALL / double(std::max<int64_t>(1, sh * sw * kdepth));
     if (!mmb && sw >= sh) {
         const double un = ua + (sw == 1 ? 9.0 : 0.0);

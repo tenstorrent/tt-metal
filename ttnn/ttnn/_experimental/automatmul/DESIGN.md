@@ -12886,9 +12886,11 @@ weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts
   output_tensor / output_tile take [32, 16] (native_matmul, matmul_io, the Python output_tile check).
 - **Pricing, from what the FPU does (cost2d / cost1d, Cfg::tw).** Per tile pair the in1 32x16 MOP issues 8 MVMULs per
   fidelity phase (4 8-row groups x 1 output face column x 2 K faces; 16 for 32x32): mv = 8 x phases, the hardware's
-  count. The in1 tile's SrcA unpack is one UNPACR of 2 faces (llk_unpack_AB_matmul.h: x_end = faces x 256 - 1): the
-  measured 16 / 17 cycles per 32x32 tile are format-independent, i.e. the unpacker's datum rate, so a 2-face tile takes
-  half (8 / 8.5). The activation's re-unpack (+9; 16 + 9 / sh) is of the 32x32 in0 tile, unchanged; matmul_block's
+  count. The in1 tile's SrcA unpack (one UNPACR of 2 faces, llk_unpack_AB_matmul.h) keeps the measured 16 / 17 cycles
+  of a 4-face tile, a bound: the measurement does not split them into per-tile and per-datum parts. (First priced at
+  half, a datum rate; exabox 292040 QB2 measured the 1D 1 x 1 subblock pick of M 512, K = N = 4096 bf8 HiFi2 at 212.7 us
+  against 157.9 priced and 192.7 for tt-metal's best (1.10): the per-tile part dominates. With the bound the pick moves
+  to 4 x 1 subblocks, which reuse the in1 tile down the column.) The activation's re-unpack (+9; 16 + 9 / sh) is of the 32x32 in0 tile, unchanged; matmul_block's
   C_MMB_PAIR and the subblock call C_SUB_CALL are per call, unchanged. The FPU duty of the TDP activity (kernel_busy,
   busy_1d, the grids' busy_lo) counts 8 MVMULs per pair. Output pages are half a 32x32 tile's bytes (oscale x 16 / 32:
   every output byte, page and door term), the partials CB tile 32 x 16 fp32 (2048 B). Bounds, not fits: the pack
