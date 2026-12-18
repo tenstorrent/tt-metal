@@ -16,7 +16,7 @@
 #include <optional>
 #include <stack>
 #include <string>
-#include <unordered_map>
+#include <tuple>
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
@@ -80,11 +80,12 @@ struct OpProfileData {
 
 // ---------------------------------------------------------------------------
 // Non-template assembly function — defined in op_profiler_json.cpp.
-// Builds JSON, updates caches, returns the formatted Tracy message string.
+// Builds and emits JSON, then publishes the compact record's cache entry.
 // ---------------------------------------------------------------------------
-std::string assemble_device_op_json(
+void emit_device_op_json(
     const OpProfileData& data,
     ttsl::hash::hash_t program_hash,
+    std::optional<ttsl::hash::hash_t> metadata_hash,
     ChipId device_id,
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     bool program_cache_hit,
@@ -92,37 +93,34 @@ std::string assemble_device_op_json(
 
 #if defined(TRACY_ENABLE)
 
-class thread_safe_cached_ops_map {
-    using OP_INFO_MAP = std::unordered_map<ttsl::hash::hash_t, std::string>;
-    using DEVICE_OP_MAP = std::unordered_map<uint32_t, OP_INFO_MAP>;
-
+class OpMetadataCache {
 public:
-    DEVICE_OP_MAP::iterator find(uint32_t device_id) {
-        std::scoped_lock<std::mutex> lock(map_mutex);
-        return map.find(device_id);
+    // Device, compiled program, and the current tensor metadata fingerprint.
+    using Key = std::tuple<ChipId, ttsl::hash::hash_t, ttsl::hash::hash_t>;
+
+    std::optional<std::string> find(const Key& key) {
+        std::scoped_lock lock(mutex_);
+        const auto it = prefixes_.find(key);
+        if (it == prefixes_.end()) {
+            return std::nullopt;
+        }
+        return it->second;
     }
-    DEVICE_OP_MAP::iterator end() {
-        std::scoped_lock<std::mutex> lock(map_mutex);
-        return map.end();
-    }
-    OP_INFO_MAP& at(uint32_t device_id) {
-        std::scoped_lock<std::mutex> lock(map_mutex);
-        return map.at(device_id);
-    }
-    void emplace(uint32_t device_id, OP_INFO_MAP&& device_op_entry) {
-        std::scoped_lock<std::mutex> lock(map_mutex);
-        map.emplace(device_id, device_op_entry);
+
+    void insert(const Key& key, std::string prefix) {
+        std::scoped_lock lock(mutex_);
+        prefixes_.try_emplace(key, std::move(prefix));
     }
 
 private:
-    std::mutex map_mutex;
-    DEVICE_OP_MAP map;
+    std::mutex mutex_;
+    std::map<Key, std::string> prefixes_;
 };
 
 // Zone nesting is inherently per-thread (Tracy's own ZoneScopedN uses a per-thread stack
 // internally); a single shared stack here would let two threads pop each other's context and
 // silently corrupt zone durations, so this stack must stay thread_local rather than mutex-shared.
-inline thread_safe_cached_ops_map cached_ops{};
+inline OpMetadataCache cached_ops{};
 inline thread_local std::stack<TracyCZoneCtx> call_stack;
 inline bool op_profiler_is_enabled = false;
 
@@ -318,12 +316,14 @@ static inline TensorMeta make_tensor_meta(const ttnn::Tensor& tensor) {
 }
 
 // ---------------------------------------------------------------------------
-// op_meta_data_serialized_json<device_operation_t>
+// emit_device_op_metadata<device_operation_t>
 // Template shim: extracts plain data, delegates JSON assembly to .cpp
 // ---------------------------------------------------------------------------
 
+ttsl::hash::hash_t hash_profile_tensor(ttsl::hash::hash_t seed, const ttnn::Tensor& tensor);
+
 template <typename device_operation_t>
-inline std::string op_meta_data_serialized_json(
+inline void emit_device_op_metadata(
     const device_operation_t& /*operation*/,
     uint32_t operation_id,
     auto device_id,
@@ -334,58 +334,65 @@ inline std::string op_meta_data_serialized_json(
     auto& tensor_return_value,
     bool program_cache_hit = false) {
     if (!is_op_profiler_env_var_set()) {
-        return {};
+        return;
     }
-    const bool useCachedOps = std::getenv("TT_METAL_PROFILER_NO_CACHE_OP_INFO") == nullptr;
-    auto program_hash = compute_program_hash<device_operation_t>(operation_attributes, tensor_args);
-
-    if (!useCachedOps || (cached_ops.find(device_id) == cached_ops.end()) ||
-        (cached_ops.at(device_id).find(program_hash) == cached_ops.at(device_id).end())) {
-        // --- Cache miss: build OpProfileData and delegate JSON assembly ---
-
-        OpProfileData data;
-        data.operation_id = operation_id;
-
-        // Op name
-        auto as_string = [](std::string_view v) -> std::string { return {v.data(), v.size()}; };
-        data.op_name = as_string(ttsl::get_type_name<device_operation_t>());
-        if constexpr (requires { device_operation_t::get_type_name(operation_attributes); }) {
-            data.op_name = device_operation_t::get_type_name(operation_attributes);
+    const ttsl::hash::hash_t program_hash = compute_program_hash<device_operation_t>(operation_attributes, tensor_args);
+    std::optional<ttsl::hash::hash_t> metadata_hash;
+    if (std::getenv("TT_METAL_PROFILER_NO_CACHE_OP_INFO") == nullptr) {
+        const auto hash_tensors = [](const auto& tensors) {
+            auto hash = ttsl::hash::DEFAULT_SEED;
+            ttsl::reflection::visit_object_of_type<ttnn::Tensor>(
+                [&hash](const ttnn::Tensor& tensor) { hash = hash_profile_tensor(hash, tensor); }, tensors);
+            return hash;
+        };
+        metadata_hash = ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<device_operation_t>, hash_tensors(tensor_args), hash_tensors(tensor_return_value));
+        if (const auto prefix = cached_ops.find({device_id, program_hash, *metadata_hash})) {
+            auto opname = program_hash_to_opname_.find_if_exists({device_id, program_hash});
+            runtime_id_to_opname_.insert({device_id, program.get_runtime_id()}, std::move(opname));
+            tracy_message(fmt::format("{}{}, {}, {}`", *prefix, program_cache_hit, operation_id, *metadata_hash));
+            return;
         }
-        std::replace(data.op_name.begin(), data.op_name.end(), ',', ';');
-
-        // Attributes as string key-value pairs
-        for (auto&& [name, value] : ttsl::reflection::get_attributes(operation_attributes)) {
-            data.attributes.emplace_back(fmt::format("{}", name), fmt::format("{}", value));
-        }
-
-        // Input tensors → TensorMeta (no JSON)
-        ttsl::reflection::visit_object_of_type<ttnn::Tensor>(
-            [&data](auto&& tensor) { data.input_tensors.push_back(make_tensor_meta(tensor)); }, tensor_args);
-
-        // Output tensors → TensorMeta (no JSON)
-        ttsl::reflection::visit_object_of_type<ttnn::Tensor>(
-            [&data](auto&& tensor) { data.output_tensors.push_back(make_tensor_meta(tensor)); }, tensor_return_value);
-
-        // Performance model — use if constexpr to avoid depending on OpPerformanceModel type
-        if constexpr (requires { device_operation_t::create_op_performance_model; }) {
-            auto perfModel =
-                device_operation_t::create_op_performance_model(operation_attributes, tensor_args, tensor_return_value);
-            data.perf_compute_ns = perfModel.get_compute_ns();
-            data.perf_ideal_ns = perfModel.get_ideal_ns();
-            data.perf_bandwidth_ns = perfModel.get_bandwidth_ns();
-            data.perf_input_bws = perfModel.get_input_bws();
-            data.perf_output_bws = perfModel.get_output_bws();
-        }
-        // else: default values (1, 1, 1, {}, {}) match OpPerformanceModel default constructor
-
-        return assemble_device_op_json(data, program_hash, device_id, mesh_device, program_cache_hit, program);
     }
 
-    // --- Cache hit: fast path, no JSON needed ---
-    auto opname = program_hash_to_opname_.find_if_exists({device_id, program_hash});
-    runtime_id_to_opname_.insert({device_id, program.get_runtime_id()}, std::move(opname));
-    return fmt::format("{}{}, {}`", cached_ops.at(device_id).at(program_hash), program_cache_hit, operation_id);
+    // Cache miss: build OpProfileData and delegate JSON assembly.
+    OpProfileData data;
+    data.operation_id = operation_id;
+
+    // Op name
+    auto as_string = [](std::string_view v) -> std::string { return {v.data(), v.size()}; };
+    data.op_name = as_string(ttsl::get_type_name<device_operation_t>());
+    if constexpr (requires { device_operation_t::get_type_name(operation_attributes); }) {
+        data.op_name = device_operation_t::get_type_name(operation_attributes);
+    }
+    std::replace(data.op_name.begin(), data.op_name.end(), ',', ';');
+
+    // Attributes as string key-value pairs
+    for (auto&& [name, value] : ttsl::reflection::get_attributes(operation_attributes)) {
+        data.attributes.emplace_back(fmt::format("{}", name), fmt::format("{}", value));
+    }
+
+    // Input tensors → TensorMeta (no JSON)
+    ttsl::reflection::visit_object_of_type<ttnn::Tensor>(
+        [&data](auto&& tensor) { data.input_tensors.push_back(make_tensor_meta(tensor)); }, tensor_args);
+
+    // Output tensors → TensorMeta (no JSON)
+    ttsl::reflection::visit_object_of_type<ttnn::Tensor>(
+        [&data](auto&& tensor) { data.output_tensors.push_back(make_tensor_meta(tensor)); }, tensor_return_value);
+
+    // Performance model — use if constexpr to avoid depending on OpPerformanceModel type
+    if constexpr (requires { device_operation_t::create_op_performance_model; }) {
+        auto perfModel =
+            device_operation_t::create_op_performance_model(operation_attributes, tensor_args, tensor_return_value);
+        data.perf_compute_ns = perfModel.get_compute_ns();
+        data.perf_ideal_ns = perfModel.get_ideal_ns();
+        data.perf_bandwidth_ns = perfModel.get_bandwidth_ns();
+        data.perf_input_bws = perfModel.get_input_bws();
+        data.perf_output_bws = perfModel.get_output_bws();
+    }
+    // else: default values (1, 1, 1, {}, {}) match OpPerformanceModel default constructor
+
+    emit_device_op_json(data, program_hash, metadata_hash, device_id, mesh_device, program_cache_hit, program);
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +417,9 @@ inline std::string op_meta_data_serialized_json(
                 ZoneScopedN("TT_DNN_DEVICE_OP");                                                                      \
                 auto device_id = devices.front()->id();                                                               \
                 auto op_id = tt::tt_metal::detail::EncodePerDeviceProgramID(base_program_id, device_id, false);       \
-                std::string op_message = tt::tt_metal::op_profiler::op_meta_data_serialized_json(                     \
+                std::string op_text = fmt::format("id:{}", op_id);                                                    \
+                ZoneText(op_text.c_str(), op_text.size());                                                            \
+                tt::tt_metal::op_profiler::emit_device_op_metadata(                                                   \
                     operation,                                                                                        \
                     op_id,                                                                                            \
                     device_id,                                                                                        \
@@ -420,9 +429,6 @@ inline std::string op_meta_data_serialized_json(
                     tensor_args,                                                                                      \
                     tensor_return_value,                                                                              \
                     program_cache_hit);                                                                               \
-                std::string op_text = fmt::format("id:{}", op_id);                                                    \
-                ZoneText(op_text.c_str(), op_text.size());                                                            \
-                tt::tt_metal::op_profiler::tracy_message(op_message);                                                 \
             }                                                                                                         \
         }                                                                                                             \
     }

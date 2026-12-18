@@ -5,11 +5,60 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import csv
+import json
 from pathlib import Path
 
 import pytest
 
 from tracy import process_ops_logs
+
+
+def test_cached_tracy_metadata_keeps_each_shape_for_one_program_hash(tmp_path):
+    program_hash = 42
+
+    def full_message(call_id, dims, metadata_hash=None):
+        shape = {axis: f"{size}[{size}]" for axis, size in zip("YX", dims)}
+        data = {
+            "device_id": 0,
+            "global_call_count": call_id,
+            "op_hash": program_hash,
+            "input_tensors": [{"shape": shape}],
+            "output_tensors": [{"shape": shape}],
+        }
+        if metadata_hash is not None:
+            data["op_metadata_hash"] = metadata_hash
+        return f"TT_DNN_DEVICE_OP: Unary, {program_hash}, 0, 0, {call_id} ->\n{json.dumps(data)}"
+
+    def cached_message(call_id, metadata_hash=None):
+        base = f"TT_DNN_DEVICE_OP: Unary, {program_hash}, 0, 1, {call_id}"
+        return base if metadata_hash is None else f"{base}, {metadata_hash}"
+
+    shape_a, shape_b, legacy_shape = (512, 2048), (1024, 1024), (2048, 512)
+    messages = [
+        full_message(1, legacy_shape),
+        full_message(2, shape_a, metadata_hash=11),
+        full_message(3, shape_b, metadata_hash=12),
+        cached_message(4, metadata_hash=11),
+        cached_message(5, metadata_hash=12),
+        cached_message(6),
+    ]
+    with (tmp_path / process_ops_logs.TRACY_OPS_DATA_FILE_NAME).open("w", newline="") as log:
+        writer = csv.writer(log, delimiter=";", quotechar="`")
+        writer.writerow(["MessageName", "total_ns"])
+        writer.writerows((message, call * 100) for call, message in enumerate(messages, 1))
+
+    (tmp_path / process_ops_logs.TRACY_OPS_TIMES_FILE_NAME).write_text(
+        "name,zone_text,special_parent_text,exec_time_ns\n"
+    )
+    ops, _, _ = process_ops_logs.import_tracy_op_logs(tmp_path)
+
+    for call, dims in enumerate([legacy_shape, shape_a, shape_b, shape_a, shape_b, legacy_shape], 1):
+        expected_shape = {axis: f"{size}[{size}]" for axis, size in zip("YX", dims)}
+        assert ops[call]["op_hash"] == program_hash
+        assert ops[call]["input_tensors"][0]["shape"] == expected_shape
+        assert ops[call]["output_tensors"][0]["shape"] == expected_shape
+        if call >= 4:
+            assert ops[call]["program_cache_hit"] is True
 
 
 # class for mocking creation of npe data

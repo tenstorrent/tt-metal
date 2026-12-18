@@ -29,6 +29,18 @@ namespace tt::tt_metal::op_profiler {
 
 #if defined(TRACY_ENABLE)
 
+ttsl::hash::hash_t hash_profile_tensor(ttsl::hash::hash_t seed, const ttnn::Tensor& tensor) {
+    const auto storage_type = tensor.storage_type();
+    auto hash = ttsl::hash::hash_objects(
+        seed, tensor.logical_shape(), tensor.padded_shape(), tensor.layout(), tensor.dtype(), storage_type);
+    if (storage_type == ttnn::StorageType::DEVICE) {
+        const auto& memory_config = tensor.memory_config();
+        hash = ttsl::hash::hash_objects(
+            hash, tensor.device()->id(), memory_config.buffer_type(), memory_config.memory_layout());
+    }
+    return hash;
+}
+
 static json tensor_meta_to_json(const TensorMeta& m) {
     json ret;
     if (m.is_device) {
@@ -118,13 +130,13 @@ static json get_kernels_json(distributed::MeshDevice& mesh_device, const Program
 #endif  // TRACY_ENABLE
 
 // ---------------------------------------------------------------------------
-// assemble_device_op_json — non-template, compiled once
-// Builds the full JSON string, updates global caches, returns Tracy message.
+// emit_device_op_json — non-template, compiled once
 // ---------------------------------------------------------------------------
 
-std::string assemble_device_op_json(
+void emit_device_op_json(
     [[maybe_unused]] const OpProfileData& data,
     [[maybe_unused]] ttsl::hash::hash_t program_hash,
+    [[maybe_unused]] std::optional<ttsl::hash::hash_t> metadata_hash,
     [[maybe_unused]] ChipId device_id,
     [[maybe_unused]] tt::tt_metal::distributed::MeshDevice& mesh_device,
     [[maybe_unused]] bool program_cache_hit,
@@ -157,6 +169,9 @@ std::string assemble_device_op_json(
     j["op_type"] = enchantum::to_string(OpType::tt_dnn_device);
     j["device_id"] = device_id;
     j["op_hash"] = program_hash;
+    if (metadata_hash) {
+        j["op_metadata_hash"] = *metadata_hash;
+    }
     j["program_cache_hit"] = program_cache_hit;
     j["kernel_info"] = get_kernels_json(mesh_device, program);
 
@@ -176,13 +191,6 @@ std::string assemble_device_op_json(
     std::string cached_prefix =
         fmt::format("`TT_DNN_DEVICE_OP: {}, {}, {}, ", j["op_code"].dump(), program_hash, device_id);
     std::string short_str = fmt::format("{}{}, ", cached_prefix, program_cache_hit);
-
-    if (cached_ops.find(device_id) == cached_ops.end()) {
-        cached_ops.emplace(
-            device_id, (std::unordered_map<ttsl::hash::hash_t, std::string>){{program_hash, cached_prefix}});
-    } else {
-        cached_ops.at(device_id).emplace(program_hash, cached_prefix);
-    }
 
     // Tracy hard limit is uint16_t::max bytes including null terminator.
     // The message is wrapped in backticks which serve as the CSV quotechar.
@@ -231,11 +239,13 @@ std::string assemble_device_op_json(
             device_id,
             tracy_limit,
             msg.size());
-        return {};
+        return;
     }
-    return msg;
-#else
-    return {};
+    tracy_message(msg);
+    if (metadata_hash) {
+        // Publish after emitting the full record so another thread cannot refer to it before it is emitted.
+        cached_ops.insert({device_id, program_hash, *metadata_hash}, std::move(cached_prefix));
+    }
 #endif
 }
 
