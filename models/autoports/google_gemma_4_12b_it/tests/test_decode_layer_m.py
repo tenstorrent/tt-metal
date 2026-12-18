@@ -66,6 +66,9 @@ def main():
             wv = eng.wv_tensor(L["post_attn"], L["post_ff"])
             qkv_cols = (8192 + 512) if full else (4096 + 2048 + 2048)
             dbg = tt(torch.zeros(TH, qkv_cols + (384 + 480) * 32))
+            dbg_parts = ttnn.from_torch(
+                torch.zeros(TH, 64 * 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=ACT_TILE, device=dev
+            )
             kern, cbs, sems = eng.build(
                 L,
                 li,

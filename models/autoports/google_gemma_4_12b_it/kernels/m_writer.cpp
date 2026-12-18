@@ -40,12 +40,22 @@ static void wait_sem(uint32_t sem_id, uint32_t count) {
 }
 
 // own partial (CB_PART) -> parts CB of every owner; then make the gathered parts visible to compute
+static uint32_t dbg_parts_addr = 0, dbg_parts_page = 0;  // debug: dump gathered partials (owner 0 only)
+
 static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
     const uint32_t base = get_write_ptr(parts_cb);  // same layout on every M core
     cb_wait_front(CB_PART, 1);
     all_gather(get_read_ptr(CB_PART), base, PTB, sem_id);
     cb_pop_front(CB_PART, 1);
     wait_sem(sem_id, N_OWNERS);
+    if (dbg_parts_addr && own == 0 && dbg_parts_page < 64) {
+        const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_parts_addr, .page_size = PTB};
+        for (uint32_t i = 0; i < N_OWNERS; ++i) {
+            noc_async_write(base + i * PTB, get_noc_addr(dbg_parts_page + i, gen), PTB);
+        }
+        noc_async_write_barrier();
+        dbg_parts_page += N_OWNERS;
+    }
     cb_reserve_back(parts_cb, N_OWNERS);
     cb_push_back(parts_cb, N_OWNERS);
 }
@@ -72,6 +82,9 @@ void kernel_main() {
     const uint32_t dbg_addr = get_arg_val<uint32_t>(a++);  // DRAM tensor for debug outputs (qkv / x / logits)
     const uint32_t n_out = get_arg_val<uint32_t>(a++);     // number of qkv (or logit) tiles
     const uint32_t tbl = a;                                // n_out entries: (noc_xy, l1 addr) or DRAM page
+    if constexpr (X_DBG) {
+        dbg_parts_addr = get_arg_val<uint32_t>(tbl + 2 * n_out + 3);
+    }
 
     if constexpr (LMHEAD) {
         cb_reserve_back(CB_IN, N_OWNERS * NSL);
