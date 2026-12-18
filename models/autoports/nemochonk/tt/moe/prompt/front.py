@@ -46,13 +46,15 @@ class Prompt:
         self.plan = other[0]
         # 16 helpers x 16 rows x 32 KiB, with one fabric barrier per
         # window before a sender may reuse another rank's receive slots.
-        self.helpers = other[1:17] if rows > 256 else other[1 : 1 + rows]
-        assert rows <= 256 or len(self.helpers) == 16
+        self.partitioned = Pipeline.partition and (rows > 512 or (rows >= 128 and bool(Pipeline.small_groups)))
+        self.panels = rows > 256 or self.partitioned
+        self.helpers = other[1:17] if self.panels else other[1 : 1 + rows]
+        assert not self.panels or len(self.helpers) == 16
         self.senders = b.senders[:rows]
         self.h = len(self.helpers)
         self.links = len(self.senders)
         self.gate = [c for i, c in enumerate(self.up) if i % 4 < 2]
-        self.l1 = self.l1_projection and rows > 256
+        self.l1 = self.l1_projection and self.panels
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
         names = (
             "x",
@@ -100,7 +102,7 @@ class Prompt:
             kernel("shared_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, wr),
             kernel("shared_compute.cpp", grid, compute(), ct, cm),
         ]
-        if self.share_tiles and self.rows > 256:
+        if self.share_tiles and self.panels:
             assert self.l1 or self.fast_projection
             for k in ks:
                 if Path(k.kernel_source).name in {"shared_io.cpp", "shared_compute.cpp"}:
@@ -179,7 +181,7 @@ class Prompt:
                 j,
                 self.links,
                 6,
-                32 if self.stream_tail and self.rows > 256 else 32 + self.h,
+                32 if self.stream_tail and self.panels else 32 + self.h,
             ]
         ks.append(
             kernel(
@@ -192,7 +194,7 @@ class Prompt:
             )
         )
         assert self.pull_rows in (1, 2, 4, 8, 16) and self.links in (1, 2)
-        burst = self.pull_rows if n > 256 else 1
+        burst = self.pull_rows if self.panels else 1
         if burst > 1:
             ks[-1].defines = [*ks[-1].defines, ("NEMO_PULL_ROWS", str(burst))]
         cbs.append(cb(senders, [15], max(16, burst * 8), BF16))
@@ -212,14 +214,14 @@ class Prompt:
         l = self.layer
         ks, cbs, _, _ = expert_parts(l, self.rows, v["selected"], v["latent"], v["products"], self)
         for grid, k in [(self.up, 24), (self.down, 32)]:
-            cbs.extend(buffers(ranges(grid), k, Pipeline.partition and self.rows > 512, self.l1))
+            cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1))
         for f in (self.shared_kernels, self.wide_kernels):
             extra, buf = f()
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.senders + [self.plan])
         # Distinct arrival counters protect overlapping receive slots.
-        window = self.window if self.rows > 256 else 256
+        window = self.window if self.panels else 256
         assert window in (64, 128, 256)
         for k in ks:
             if role(k) in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
@@ -231,7 +233,7 @@ class Prompt:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:
                     k.defines = [*k.defines, ("NEMO_L1_PROJECTION", "1")]
-        panels = (self.panel_projection or self.l1) and self.rows > 256
+        panels = (self.panel_projection or self.l1) and self.panels
         if panels:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp"}:
@@ -240,24 +242,24 @@ class Prompt:
             for k in ks:
                 if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PARALLEL_ROUTE", "1")]
-        early = self.stream_plan and self.rows > 256
+        early = self.stream_plan and self.panels
         if early:
             assert self.parallel and panels
             for k in ks:
                 if role(k) in {"weights.cpp", "plan.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_PLAN", "1")]
-        if self.gate_panels and self.rows > 512:
+        if self.gate_panels and self.partitioned:
             assert Pipeline.partition and early
             for k in ks:
                 if role(k) in {"exchange.cpp", "weights.cpp"}:
                     k.defines = [*k.defines, ("NEMO_GATE_PANELS", "1")]
-        tail = self.stream_tail and self.rows > 256
+        tail = self.stream_tail and self.panels
         if tail:
             assert window == 128 and panels and self.parallel
             for k in ks:
                 if role(k) in {"exchange.cpp", "plan.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_TAIL", "1")]
-        if self.overlap_sum and self.rows > 512:
+        if self.overlap_sum and self.partitioned:
             assert Pipeline.partition and self.l1 and tail
             tilers = ranges(self.tilers[1::2])
             cbs.extend([cb(tilers, [i], size, BF16) for i, size in ((18, 10), (19, 1), (21, 1))])

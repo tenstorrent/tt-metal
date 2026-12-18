@@ -130,11 +130,21 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         for i, (name, count) in enumerate(
             [("wide", 8 if Prompt.parallel else 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]
         ):
-            if name == "wide" and Prompt.overlap_sum and n > 512:
+            if (
+                name == "wide"
+                and Prompt.overlap_sum
+                and Pipeline.partition
+                and (n > 512 or (n >= 128 and Pipeline.small_groups))
+            ):
                 times[i, 4] = times[5, 4]
                 print("events", n, "sum tiler start/first/last", times[5, 3:6].tolist(), flush=True)
             print("events", n, name, " ".join(f"{x:.2f}" for x in times[i, :count]), flush=True)
-        if Prompt.overlap_sum and n > 512 and not Prompt.guard_projection:
+        if (
+            Prompt.overlap_sum
+            and Pipeline.partition
+            and (n > 512 or (n >= 128 and Pipeline.small_groups))
+            and not Prompt.guard_projection
+        ):
             if Pipeline.partition:
                 down = placement(mesh)[1]
                 print("W2 placement", [(c.x, c.y) for c in down])
@@ -167,6 +177,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
@@ -200,7 +211,9 @@ def main():
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
                 control = None
-                for burst, pair, balance in product(a.pull_rows, a.pair_tail, a.balance):
+                for burst, pair, balance, small in product(a.pull_rows, a.pair_tail, a.balance, a.small_groups):
+                    print("small groups", small, flush=True)
+                    Pipeline.small_groups = small
                     Pipeline.balance = balance
                     print("balance", balance, flush=True)
                     print("paired tail", pair, flush=True)

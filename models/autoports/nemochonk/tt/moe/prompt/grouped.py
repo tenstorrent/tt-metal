@@ -24,6 +24,7 @@ class Pipeline:
     def packed(cls, m):
         return cls.partition and m == 32 if cls.pack_rows is None else cls.pack_rows
 
+    small_groups = 0
     group_rows = 32
     multicast = False
     ahead = 8
@@ -97,8 +98,10 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
 def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     assert 1 <= rows <= 2048
     m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else Pipeline.group_rows)
+    if full and full.partitioned and rows <= 512:
+        m = Pipeline.small_groups
     assert m in (8, 16, 32)
-    if Pipeline.partition and (full is None or rows > 512):
+    if Pipeline.partition and (full is None or full.partitioned):
         from .partition import parts
 
         return parts(layer, rows, ids, latent, out, m, full)

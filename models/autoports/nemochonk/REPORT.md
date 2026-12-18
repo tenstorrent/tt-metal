@@ -1,4 +1,4 @@
-Current item: Compare native sparse selection and recurrent rounding at million capacity | Started 2026-12-18T07:12:09Z | Next: Verify the lowest divergence layout and optimize the cold prompt | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Move 128 and 512 row expert layers onto three concurrent pipelines | Started 2026-12-18T07:14:37Z | Next: Compare exact short prompt schedules and retime live TTFT | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -728,3 +728,7 @@ SWE build support, 0.15 h budget plus unattended local builds. 41/100 instances 
 07:11 UTC. Estimate 0.18 h. On short layer goldens CPU attention output error from compact KV vs BF16 ~0.00965. Hardware packs ties away from zero, amplifying the largest quantized channels. Correct ties to even at insertion (~0.00870 projected error), unchanged bytes. Require exact encoder comparison on board plus end-to-end fp32. Also probe neighboring GDP workers sharing alternating K blocks to save 0.15–0.35 ms per T2048 (~0.2 h).
 
 07:12 UTC. 1797577807 4f6c44fa78 B1 BF16 cache with 262144 context and six-way canonical scheduling at 32K KL 0.002873/0.006391 and top1 98.96%. Only 0.000334 below compressed million capacity, 0.001041 above BF16 normal scheduling. First 128 mean 0.00778. Test native radix ordering in the million table with compressed KV on its own and test GDP rounding independently. Estimate 0.11 h. 1797577891 ordered mode 69156859 passed layer-equivalence at T2048 in 2849 µs, within 0.6% of 2047995.
+
+07:14 UTC. 1797577912 normal scheduling at 34816 context with 600000 compressed slots, KL 0.002784/0.006634 and 98.96% at 32K. 1797577983 bitwise compact row check passed. 1797577990 rounded mode 69156859 input normalization, projection and history exact at layers 0/32/70. 1797578005 T2048 4812/5059/6267/6728/7007 µs for control then 8/4/2/1 W1 workers per group, no gain, exact.
+
+Next estimate 0.18 h. 1797577250 at T128 averages 234 distinct experts per layer, 303.5/254.4/238.9 groups for M8/16/32. Weight floors per chip for these schedules 991/830/780 µs. T512 L5 took 4092 µs while T513 reached 3575 µs. Probe M16 and M32 with three pipelines in the T128/T512 buckets. Target 100–250 µs per layer at T128 (2.8–7 ms cold TTFT) and 0.5 ms at T512. Require identical final tensors.
