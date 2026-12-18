@@ -103,6 +103,17 @@ inline void zero4_rows() {
     }
 }
 
+// 3 consecutive slots -> 0.0 (real zeros: see idx_pass.cpp on unpack-to-dest and DEST zero flags)
+inline void zero3_rows() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::dst_reg[0] = sfpi::vFloat(0.0f);
+        sfpi::dst_reg[TS] = sfpi::vFloat(0.0f);
+        sfpi::dst_reg[2 * TS] = sfpi::vFloat(0.0f);
+        sfpi::dst_reg++;
+    }
+}
+
 inline void sfpu_init() { ::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {}); }
 
 template <int SH, int NS>
@@ -113,6 +124,7 @@ template <int NS>
 inline void classify(uint32_t dst0) {
     _llk_math_eltwise_unary_sfpu_params_(classify_rows<NS>, dst0, VectorMode::RC);
 }
+inline void zero3(uint32_t dst0) { _llk_math_eltwise_unary_sfpu_params_(zero3_rows, dst0, VectorMode::RC); }
 inline void zero4(uint32_t dst0) { _llk_math_eltwise_unary_sfpu_params_(zero4_rows, dst0, VectorMode::RC); }
 
 }  // namespace sp_sfpu

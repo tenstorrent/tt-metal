@@ -548,6 +548,11 @@ void kernel_main() {
                         copy_tile(cb_acc, g, 3 + g);
                     }
                     cb_pop_front(cb_acc, 4);
+                    // a 32-bit unpack to DEST tile t re-clears the zero flags of tile t % 4 (the LLK assumes 4-tile
+                    // banks; this kernel runs full sync with 8): the copies to slots 4..6 expose stale data in
+                    // slots 0..2, which the score matmuls would accumulate onto -> write real zeros there
+                    MATH((sp_sfpu::sfpu_init()));
+                    MATH((sp_sfpu::zero3(0)));
                 }
             } else {
                 reconfig_data_format_srca(cb_par);
