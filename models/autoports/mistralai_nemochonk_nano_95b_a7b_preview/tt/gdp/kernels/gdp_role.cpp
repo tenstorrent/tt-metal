@@ -127,6 +127,12 @@ void kernel_main() {
         tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE, 0, ROWS_W1);
     }
     tr.mark(0x604);
+    // the gate stage's head constants again for the later items before waiting for wave 2: every item's gate stage
+    // (cb_hf) runs on wave 1 (one-wave flow: after x, below)
+    for (uint32_t k = 1; k < NI; ++k) {
+        cb_reserve_back(cb_hf, 2);
+        cb_push_back(cb_hf, 2);
+    }
     // wave 2 (v, z): z, then a second x tile per item with the v rows (the compute's v stage)
     noc_semaphore_wait_min(ncf::sem_ptr(land_sem2), land_count2);
     tr.mark(0x606);
@@ -186,10 +192,12 @@ void kernel_main() {
     // the head constants again for the later items (same L1, contents unchanged: one item per CB cycle). cb_hf
     // first: the compute pops cb_hc only in the state updates, which come after every item's p (their head
     // constants are the same pages)
+#if GDP_WAVES != 2
     for (uint32_t k = 1; k < NI; ++k) {
         cb_reserve_back(cb_hf, 2);
         cb_push_back(cb_hf, 2);
     }
+#endif
     for (uint32_t k = 1; k < NI; ++k) {
         cb_reserve_back(cb_hc, 6);
         cb_push_back(cb_hc, 6);
