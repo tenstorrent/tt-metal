@@ -32,6 +32,8 @@ def bench(device, vocab, mode, version, ref):
     x = torch.randn((32, vocab), generator=generator).clamp_(-4, 4).bfloat16()
     ids = (torch.arange(32)[None, :] * (vocab // 32) + torch.arange(32)[:, None] * 137) % vocab
     x.scatter_(1, ids, (5 + torch.arange(32) * 0.0625).bfloat16().expand(32, -1))
+    if device.get_num_devices()==4:
+        x=torch.nn.functional.pad(x,(0,131072-vocab),value=-float("inf"))
     logits = put(device, x.view(1, 1, 32, -1), 3, True)
     greedy = (0, 1, 0, 0)
     k32 = (32, 1, 1, 0)

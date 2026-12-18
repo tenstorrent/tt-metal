@@ -58,10 +58,43 @@ def make_bounded(device, logits, vocab, params):
         max_top_k=32,
         cluster_shape=shape,
         sampling_all_gather_axis=1,
+        pad_logits_to_power_of_2=True,
     )
-    sampler = TTSampling(
+    impl=TTSampling
+    ccl=None
+    if shape[1]==4:
+        from models.common.tt_ccl import TT_CCL
+        class QB2Sampling(TTSampling):
+            """Common selection algorithm over the four-device QB2 ring."""
+        
+            def _perform_all_gather(self, tensor, dim, cluster_axis, memory_config, num_links, buffer_key=None):
+                return ttnn.experimental.all_gather_async(
+                    tensor,
+                    dim=dim,
+                    multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(),
+                    barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(),
+                    num_links=2,
+                    topology=ttnn.Topology.Ring,
+                    memory_config=memory_config,
+                    chunks_per_sync=1,
+                    num_workers_per_link=1,
+                    num_buffers_per_channel=2,
+                )
+        
+            def _get_force_argmax_all_gather_config(self, cluster_axis):
+                # The common <8-device heuristic forces Linear even when configured
+                # Ring. QB2 preserves the same qualified route for both algorithms.
+                return 2, ttnn.Topology.Ring
+        
+        
+
+        impl=QB2Sampling
+        ccl=TT_CCL(device)
+        args.model_config={"SAMPLING_AG_CONFIG":{"allow_force_argmax":False,"num_links":2,"topology":ttnn.Topology.Ring}}
+    print("PADDED_BASELINE",impl.__name__,width,padded,args.pad_logits_to_power_of_2,flush=True)
+    sampler = impl(
         mesh_device=device,
-        tt_ccl=None,
+        tt_ccl=ccl,
         args=args,
         k=torch.tensor(k, dtype=torch.int64),
         p=torch.tensor(p, dtype=torch.float32),
