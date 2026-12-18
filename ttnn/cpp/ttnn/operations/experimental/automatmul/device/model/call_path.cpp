@@ -76,6 +76,17 @@ CallPlan plan_call(
         // NAT13 (DESIGN.md "Row-major output"; nothing slower than the head's route): the tiled route (the best plan of
         // any family, then to_layout) is planned first; the native 1D / 2D row-major walk is bounded by its price, so
         // only a cheaper row-major plan is priced in full. A tie keeps the native one (no op after the call).
+        // NAT17: a forced plan runs its family's row-major program (as a forced plan always fuses a UNARY op): the
+        // tiled route only where that family has no row-major plan (QB2 293494: forced 1D ragged took the tiled route)
+        if (!std::holds_alternative<std::monostate>(force)) {
+            try {
+                CostEpi e = epi;
+                e.half32 = false;
+                Planner pl(w, e, cb_room);
+                return CallPlan{pl.plan(M, th, force, in_l1, out_l1).first, false, false};
+            } catch (const std::invalid_argument&) {
+            }
+        }
         CostEpi et = epi;
         et.rm = false;
         std::optional<CallPlan> tiled;
