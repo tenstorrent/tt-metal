@@ -332,8 +332,18 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     storage.wait_front(ordered_pages);
 #endif
     result.reserve_back(output_tiles);
+#ifdef INK_CAPTURE_CONTEXT
+    DataflowBuffer tap(26);
+    tap.reserve_back(4);
+    [[maybe_unused]] auto captured = reinterpret_cast<float*>(tap.get_write_ptr() << 4);
+#else
+    [[maybe_unused]] constexpr float* captured = nullptr;
+#endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    combine_ordered(p, t, context, src, reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4));
+    combine_ordered(p, t, context, src, reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4), captured);
+#endif
+#ifdef INK_CAPTURE_CONTEXT
+    tap.push_back(4);
 #endif
     result.push_back(output_tiles);
 #ifdef INKLING_SFPU_ACCUM

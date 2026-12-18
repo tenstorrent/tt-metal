@@ -13,7 +13,9 @@ inline void wait_for(unsigned epoch) {
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), epoch);
 }
 inline void rendezvous(unsigned worker, unsigned epoch) {
-#ifdef INKLING_LOW_WO
+#ifdef INK_CAPTURE_CONTEXT
+    constexpr unsigned peers = 9;
+#elif defined(INKLING_LOW_WO)
     constexpr unsigned peers = 8;
 #else
     constexpr unsigned peers = 7;

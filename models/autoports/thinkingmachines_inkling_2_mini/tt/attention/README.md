@@ -373,3 +373,18 @@ On cf0381d4da4, `rounding --half` found exactly 148 Q and 146 K/V differences pe
 | Native half narrowing | .01 | .003 | Failed only the optional native tie cases on all four chips. |
 | Combined schedule and accuracy check | .04 | .03 | Matched host projection GEMM shapes after CPU comparison found 1992 and 2004 differing FP32 words on visits 0 and 5 between GEMV and GEMM. |
 | Aligned half shift and masked microprobe | .06 | .03 | CPU verified 520,077,312 integer shifts. Offline TRISC disassembly uses shift 16 for both operands. |
+
+The a4228656915 hardware check ran for 27.5 s (.008 h vs .02 estimated). The ordinary unmasked GEMM failed the original threshold. Using the same rounded source words, four groups of random data gave relative errors of .000316 and .000323 for the two eight-channel products, comparable to .000316 and .000318 for 32 channels. All paired attention comparisons passed with eight planes. The aggregate test exited 1 for the unmasked GEMM alone.
+
+| Visit | Gated mean at 128 | Gated mean at 125 + 47 | Gated mean at 512 | Ordinary BF16 pair at 512 | Gated B16 |
+|---|---:|---:|---:|---:|---:|
+| 0 | 3.005e-6 | 3.106e-6 | 3.022e-6 | 4.678e-4 | 3.109e-6 |
+| 5 | 2.774e-6 | 2.856e-6 | 2.904e-6 | 4.041e-4 | 2.923e-6 |
+
+Serial and wide matched exactly in all six cases. B1 and B16 matched at 0, 127, 128, 256 and 511 on both visits. The first row matched across all schedules.
+
+CPU evaluation with the 579-row short goldens over 48 visits measured 3.11e-7 mean relative gated error from paired half Q, K, V and probabilities. Adding the paired BF16 relative query raised this to 8.07e-7. The two BF16 context terms raised the total to 2.59e-6 with p95 2.94e-6. The output terms alone caused 2.44e-6 mean. This estimate excludes hardware multiplication errors. Estimate .04 h, actual .02 h.
+
+### Isolating QK and PV accumulation
+
+The standalone `tt.attention.slope` test records the FP32 context before gating and WO rounding on the final 32 queries of 1 through 256 physical pages of the visit-5 long fixture. Its RVV control reconstructs the scaled values of both signed half terms and takes FP32 dot products directly. The 8-plane and RVV comparisons use the same encoded inputs. Switching one operation at a time isolates QK and PV errors against the common reference. Only the recorded path allocates a 16 KiB output buffer per worker. Estimate .20 h, actual .10 h for the direct-product kernels and capture. All four RVV variants passed offline compilation and spill checks.

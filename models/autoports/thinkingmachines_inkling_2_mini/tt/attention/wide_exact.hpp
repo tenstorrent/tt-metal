@@ -339,7 +339,12 @@ __attribute__((noinline)) inline void fold_four(Ordered& state, unsigned row, un
 }
 #endif
 inline void combine_ordered(
-    const Parameters& p, const QueryTask& t, Ordered& state, const QueryData& input, uint16_t* out) {
+    const Parameters& p,
+    const QueryTask& t,
+    Ordered& state,
+    const QueryData& input,
+    uint16_t* out,
+    [[maybe_unused]] float* captured = nullptr) {
     for (unsigned i = 0; i < 32; ++i) {
         if (i >= t.rows) {
             for (unsigned j = 0; j < 128; j += lanes) {
@@ -420,6 +425,9 @@ inline void combine_ordered(
 #endif
 #else
             auto hi = g;
+#endif
+#ifdef INK_CAPTURE_CONTEXT
+            save(captured + offset(i, j), mul(acc, inv));
 #endif
             store_context(out + offset(i, j), mul(mul(acc, inv), hi), 4096);
         }

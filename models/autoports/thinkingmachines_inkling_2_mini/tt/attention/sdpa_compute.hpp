@@ -10,6 +10,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "clock.hpp"
+#if defined(INK_RVV_QK) || defined(INK_RVV_PV)
+#include "vector_product.hpp"
+#endif
 #if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
 #include "high_product.hpp"
 #endif
@@ -20,6 +23,18 @@
 namespace ink::attn {
 template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
 inline void matmul_four(unsigned start = 0, [[maybe_unused]] bool paired_tiles = false) {
+#ifdef INK_RVV_QK
+    if constexpr (K == 4 && Transpose) {
+        vector_product<A, B, Out, Transpose>();
+        return;
+    }
+#endif
+#ifdef INK_RVV_PV
+    if constexpr (K == 4 && !Transpose) {
+        vector_product<A, B, Out, Transpose>();
+        return;
+    }
+#endif
     DataflowBuffer b(B), out(Out);
     matmul_block_init(A, B, Transpose, 4, 1, K);
 #if defined(INKLING_FP16_KV) && (!defined(INK_PAIRED_ATTN) || defined(INK_FLOAT_ATTN))

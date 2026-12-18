@@ -52,6 +52,8 @@ def launch(
     fresh=False,
     bias_tiles=False,
     float_attn=False,
+    capture=None,
+    direct=(),
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
@@ -80,6 +82,9 @@ def launch(
 
     float_ring = raw.dtype == ttnn.float32
     output_tensors = [out] if low_wo is None else [out, low_wo]
+
+    if capture is not None:
+        output_tensors.append(capture)
 
     def stage(name, config, tensors):
         args = [t.buffer_address() for t in tensors]
@@ -133,6 +138,10 @@ def launch(
             flags.append(("INKLING_SFPU_SHIFT", "1"))
         if low_rel:
             flags.append(("INK_LOW_REL", "1"))
+        if capture is not None:
+            flags.append(("INK_CAPTURE_CONTEXT", "1"))
+            for op in direct:
+                flags.append(("INK_RVV_" + op, "1"))
         if float_attn:
             flags.append(("INK_FLOAT_ATTN", "1"))
         if paired:
@@ -220,6 +229,8 @@ def launch(
         cbs.append(buffer(cores, 25, ttnn.uint32, 1))
     if float_attn:
         cbs.append(buffer(cores, 59, b16, 8))
+    if capture is not None:
+        cbs.append(buffer(cores, 26, f32, 4))
     desc = ttnn.ProgramDescriptor(
         kernels=[
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),

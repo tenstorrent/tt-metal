@@ -55,6 +55,8 @@ def run(
     fresh=False,
     bias_tiles=False,
     float_attn=False,
+    capture=None,
+    direct=(),
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -86,6 +88,17 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if direct and (capture is None or not set(direct).issubset({"QK", "PV"})):
+        raise ValueError("Direct products require QK or PV with a captured context")
+    if capture is not None and not (
+        wide
+        and float_attn
+        and capture.dtype == ttnn.float32
+        and valid_rows % 32 == 0
+        and capture.layout == ttnn.TILE_LAYOUT
+        and tuple(capture.shape)[-2:] == tuple(out.shape)[-2:]
+    ):
+        raise ValueError("Capture requires an aligned wide control and a matching FP32 output")
     if float_attn:
         if sfpu_exp or not all(
             (fixed, paired, fp16_kv, precise_history, float_ring, low_rel, low_gate, low_wo is not None, poly_exp)
@@ -195,6 +208,8 @@ def run(
             fresh=fresh,
             bias_tiles=bias_tiles,
             float_attn=float_attn,
+            capture=capture,
+            direct=direct,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

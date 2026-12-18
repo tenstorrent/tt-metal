@@ -78,6 +78,8 @@ def check(
     tail=False,
     physical_kv=False,
     float_attn=False,
+    contexts=None,
+    direct=(),
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -149,6 +151,10 @@ def check(
         else None
     )
 
+    capture = None
+    if contexts is not None:
+        capture = upload(mesh, torch.zeros(rows, 768), ttnn.float32, ttnn.TILE_LAYOUT)
+
     def launch():
         return run(
             mesh,
@@ -169,6 +175,8 @@ def check(
             low_rel=low_rel,
             paired=paired,
             float_attn=float_attn,
+            capture=capture,
+            direct=direct,
             precise_history=precise_history,
             dense=dense,
             sfpu_exp=sfpu_exp,
@@ -199,6 +207,8 @@ def check(
     launch()
     ttnn.synchronize_device(mesh)
     output = host(out)
+    if capture is not None:
+        contexts[direct] = host(capture).transpose(0, 1).reshape(rows, -1)
     result = output[:, :rows].transpose(0, 1).reshape(rows, -1)
     if low_wo:
         low = host(low_out)[:, :rows]
