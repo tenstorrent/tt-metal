@@ -231,6 +231,7 @@ def main():
     p.add_argument(
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
+    p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112), default=[Prompt.route_rows])
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
     p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
@@ -295,6 +296,7 @@ def main():
                     (burst, pair, balance, small, stage, networks, activation),
                     ahead,
                     lag,
+                    route_rows,
                     packet_tiles,
                     mode,
                     side,
@@ -310,6 +312,7 @@ def main():
                     modes,
                     a.projection_ahead,
                     a.w1_lag,
+                    a.route_rows,
                     a.packet_tiles,
                     a.read_mode,
                     a.side_shortcut,
@@ -340,6 +343,8 @@ def main():
                     Pipeline.packet_tiles = packet_tiles
                     print("packet tiles", packet_tiles, flush=True)
                     Prompt.projection_ahead = ahead
+                    Prompt.route_rows = route_rows
+                    print("route rows", route_rows, flush=True)
                     Pipeline.w1_lag = lag
                     print("W1 lag", lag, flush=True)
                     print("projection ahead", ahead, flush=True)

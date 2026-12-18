@@ -33,6 +33,7 @@ class Prompt:
     pair_tail = False
     pull_rows = 8
     gate_panels = True
+    route_rows = 224
     share_tiles = False
     paired_shared = None
     overlap_sum = True
@@ -399,6 +400,11 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_STREAM_PLAN", "1")]
         if self.gate_panels and (self.rows > 512 or self.partitioned):
             assert Pipeline.partition and early
+            if self.route_rows != 224:
+                assert self.route_rows in (112, 168)
+                for k in ks:
+                    if role(k) in {"exchange.cpp", "weights.cpp", "plan.cpp"}:
+                        k.defines = [*k.defines, ("NEMO_ROUTE_ROWS", str(self.route_rows))]
             for k in ks:
                 if role(k) in {"exchange.cpp", "weights.cpp"}:
                     k.defines = [*k.defines, ("NEMO_GATE_PANELS", "1")]

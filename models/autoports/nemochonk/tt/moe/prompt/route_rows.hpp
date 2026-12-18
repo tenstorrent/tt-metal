@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/dataflow/dataflow_api.h"
+#include "route_slice.hpp"
 #ifdef MOE_PAYLOAD
 #include "projection_reader.hpp"
 #include "../topk.hpp"
@@ -25,17 +26,14 @@ void route_rows() {
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 16);
 #endif
 #ifdef NEMO_STREAM_PLAN
-    for (uint32_t base = 0; base < rows; base += 224) {
+    for (uint32_t base = 0; base < rows; base += route_slice::rows) {
 #ifdef NEMO_GATE_PANELS
         static_assert(rows <= 2048);
-        // Bytes fill from most significant to least. At most 16 writers
-        // increment any byte. Semaphores 4-6 are private to route panels
-        // on the input and output expert workers.
-        const uint32_t p = base / 224;
-        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4 + p / 4));
-        noc_semaphore_wait_min(flag, 16u * (0x01010101u & (~0u << (8 * (3 - p % 4)))));
+        const uint32_t p = base / route_slice::rows;
+        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4 + p / route_slice::slots));
+        noc_semaphore_wait_min(flag, 16u * route_slice::prefix(p));
 #endif
-        const uint32_t end = base + 224 < rows ? base + 224 : rows;
+        const uint32_t end = base + route_slice::rows < rows ? base + route_slice::rows : rows;
         for (uint32_t row = base + first; row < end; row += 56) {
 #else
     for (uint32_t row = first; row < rows; row += 56) {
@@ -47,9 +45,10 @@ void route_rows() {
             noc_async_write_barrier();
         }
 #ifdef NEMO_STREAM_PLAN
-        const uint32_t batch = base / 224;
+        const uint32_t batch = base / route_slice::rows;
         noc_semaphore_inc(
-            get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8 + batch / 4)), 1u << (8 * (3 - batch % 4)));
+            get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8 + batch / route_slice::slots)),
+            1u << route_slice::shift(batch));
     }
 #else
     noc_semaphore_inc(get_noc_addr(planner >> 16, planner & 65535, get_semaphore(4)), 1);

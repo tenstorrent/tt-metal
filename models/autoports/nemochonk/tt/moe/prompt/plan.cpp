@@ -2,6 +2,7 @@
 // Build a compact list of tiles. Each tile holds at most MOE_GROUP destinations
 // (token * 10 + route within token) for one of the 512 experts.
 #include "api/dataflow/dataflow_api.h"
+#include "route_slice.hpp"
 #include "sum_panels.hpp"
 #include "events.hpp"
 #ifndef NEMO_PLAN_WORKERS
@@ -35,7 +36,7 @@ void kernel_main() {
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);
     uint32_t groups = 0;
 #ifdef NEMO_STREAM_PLAN
-    constexpr uint32_t chunk = 224;
+    constexpr uint32_t chunk = route_slice::rows;
 #else
     constexpr uint32_t chunk = rows;
 #endif
@@ -43,9 +44,8 @@ void kernel_main() {
         const uint32_t end = base + chunk < rows ? base + chunk : rows;
 #ifdef NEMO_STREAM_PLAN
         const uint32_t batch = base / chunk;
-        const uint32_t shift = 8 * (3 - batch % 4);
-        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + batch / 4));
-        noc_semaphore_wait_min(ready, 56 * (0x01010101u & (~0u << shift)));
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + batch / route_slice::slots));
+        noc_semaphore_wait_min(ready, 56 * route_slice::prefix(batch));
         if (!base) {
             events::stamp(1);
         }

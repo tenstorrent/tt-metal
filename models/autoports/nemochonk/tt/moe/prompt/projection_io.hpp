@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/dataflow/dataflow_api.h"
+#include "route_slice.hpp"
 #include "shared_width.hpp"
 #include "events.hpp"
 namespace projection {
@@ -291,11 +292,12 @@ void run() {
             }
 #ifdef NEMO_GATE_PANELS
             if constexpr (role == 24) {
-                // A route panel contains four rows for each of the 56
-                // consumers. The score writes above have already drained.
-                if ((start + 32) % 224 == 0 || start + 32 >= batch) {
-                    const uint32_t p = start / 224;
-                    signal(shared + shared_workers, 56, 4 + p / 4, 1u << (8 * (3 - p % 4)));
+                // Release each newly complete slice. A partial final tile
+                // may cross one boundary and finish a second short slice.
+                constexpr uint32_t n = route_slice::rows;
+                const uint32_t ready = start + 32 >= batch ? (batch + n - 1) / n : (start + 32) / n;
+                for (uint32_t p = start / n; p < ready; ++p) {
+                    signal(shared + shared_workers, 56, 4 + p / route_slice::slots, 1u << route_slice::shift(p));
                 }
             }
 #endif
