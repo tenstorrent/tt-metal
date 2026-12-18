@@ -25,6 +25,7 @@ def program(
     spread=False,
     exchange="full",
     parallel=False,
+    pipeline=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -76,6 +77,11 @@ def program(
         sem_ids.append(5)
     if pair:
         sem_ids.extend((3, 4))
+    if pipeline:
+        if not pair:
+            raise ValueError("Overlapped broadcasts require gate/up reuse")
+        sem_ids.extend((0, 1))
+        flags.append(("INK_MOE_PIPELINE", "1"))
     times = records is not None and tuple(records.shape) == (blocks + 72, 32, 32)
     if times:
         flags.append(("INK_MOE_TIMES", "1"))

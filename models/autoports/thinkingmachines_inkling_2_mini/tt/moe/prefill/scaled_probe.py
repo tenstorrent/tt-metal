@@ -75,7 +75,9 @@ def report(profile, dual):
     )
 
 
-def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep, exchanges, parallel, fast):
+def check(
+    mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep, exchanges, parallel, fast, pipeline
+):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
         golden = Path(os.environ["INKLING_LOCAL"]) / "moe_2048"
@@ -90,11 +92,12 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, swe
     x = g["mlp_input"][: max(sizes)]
     hi = x.bfloat16()
     lo = (x - hi.float()).bfloat16()
+    configured = (dual, reuse, share, spread)
     for mode in modes:
         print("visit", visit, "mode", mode, flush=True)
         expected, reference = decode(mesh, weights, hi, lo, mode)
         assert torch.equal(reference, reference[0].expand_as(reference))
-        variants = [(dual, reuse, share, spread)]
+        variants = [configured]
         if sweep and mode == "S":
             variants = [
                 (False, "", False, False),
@@ -162,6 +165,7 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, swe
                     spread=spread,
                     exchange=exchange,
                     parallel=parallel,
+                    pipeline=pipeline,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -205,6 +209,7 @@ def main():
     ap.add_argument("--exchanges", nargs="+", choices=["full", "compact", "columns"], default=["full"])
     ap.add_argument("--parallel", action="store_true")
     ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--pipeline", action="store_true")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -232,6 +237,7 @@ def main():
                 args.exchanges,
                 args.parallel,
                 args.fast,
+                args.pipeline,
             )
     finally:
         ttnn.close_mesh_device(mesh)
