@@ -61,7 +61,9 @@ template <
     bool zero_output = false,
     bool skip_addrmod_config = false,
     bool skip_packer_strides = false>
-inline void llk_pack_init(const std::uint32_t num_tiles = 1) {
+inline void llk_pack_init(
+    const std::uint32_t num_tiles = 1,
+    [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(OUT_DESC.format, is_fp32_dest_acc_en);
     constexpr bool is_input_8bit_format = IS_8BIT_FORMAT(static_cast<std::uint32_t>(IN_DESC.format));
     llk_pack_init_impl<pack_mode, zero_output, skip_addrmod_config, skip_packer_strides>(
@@ -122,4 +124,10 @@ inline void llk_pack_reconfig_data_format() {
         DESC.shape.total_col_dim(),
         DESC.shape.total_num_faces(),
         false /* partial_face */);
+}
+
+// Tilize pack uninit: back to the default (non-tilize) pack config for OUT_DESC.
+template <ckernel::experimental::LLKMemDescriptor OUT_DESC, bool is_fp32_dest_acc_en = false>
+inline void llk_pack_tilize_uninit() {
+    llk_pack_init<OUT_DESC, is_fp32_dest_acc_en, PackMode::Default>();
 }
