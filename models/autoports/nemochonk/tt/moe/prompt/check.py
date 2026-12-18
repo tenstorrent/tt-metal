@@ -192,6 +192,8 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
+    p.add_argument("--stage-mix", type=int, nargs="+", choices=range(4), default=[Prompt.stage_mix])
+    p.add_argument("--networks", type=int, nargs="+", choices=range(4), default=[Pipeline.networks])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
@@ -227,7 +229,12 @@ def main():
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
                 control = None
-                for burst, pair, balance, small in product(a.pull_rows, a.pair_tail, a.balance, a.small_groups):
+                for burst, pair, balance, small, stage, networks in product(
+                    a.pull_rows, a.pair_tail, a.balance, a.small_groups, a.stage_mix, a.networks
+                ):
+                    Prompt.stage_mix = stage
+                    Pipeline.networks = networks
+                    print("stage mix", stage, "networks", networks, flush=True)
                     print("small groups", small, flush=True)
                     Pipeline.small_groups = small
                     Pipeline.balance = balance

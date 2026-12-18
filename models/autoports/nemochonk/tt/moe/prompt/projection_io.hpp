@@ -19,7 +19,7 @@ void signal(uint32_t first, uint32_t n, uint32_t sem, uint32_t amount = 1) {
     }
     noc_async_atomic_barrier();
 }
-#ifdef NEMO_SHORTCUT_PANELS
+#if defined(NEMO_SHORTCUT_PANELS) || defined(NEMO_SHARED_PANELS)
 void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
     static_assert(helpers == 16);
     uint32_t panel = start / 128;
@@ -117,7 +117,11 @@ void run() {
         auto y = TensorAccessor(accessor, get_arg_val<uint32_t>(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
 #ifndef NEMO_SHORTCUT_PANELS
+#ifdef NEMO_SHARED_PANELS
+        if (pass == 1) {
+#else
         if (pass != 2) {
+#endif
             noc_semaphore_wait(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), pass == 1 ? 32 : helpers);
         }
@@ -131,6 +135,11 @@ void run() {
 #else
                 await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
 #endif
+            }
+#endif
+#ifdef NEMO_SHARED_PANELS
+            if (pass == 0 && start % 128 == 0) {
+                await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
             }
 #endif
             if (pass == 2 && start % NEMO_MOE_WINDOW == 0) {

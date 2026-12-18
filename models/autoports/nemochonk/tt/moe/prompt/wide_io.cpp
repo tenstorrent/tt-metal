@@ -55,11 +55,28 @@ void kernel_main() {
         cb_push_back(5, 3);
         auto x = TensorAccessor(a, get_arg_val<uint32_t>(3 + pass), 6144);
         for (uint32_t row = first; row < rows; row += helpers) {
+#ifdef NEMO_MIX_PIPELINE
+            // CB3 holds two rows. Let math consume this row while
+            // the writer fetches the next, including all residual planes.
+            if (row == first) {
+                read_res(get_arg_val<uint32_t>(1 + pass), row);
+            }
+            if (row + helpers < rows) {
+                read_res(get_arg_val<uint32_t>(1 + pass), row + helpers);
+            }
+#else
             read_res(get_arg_val<uint32_t>(1 + pass), row);
+#endif
             cb_wait_front(10, 3);
             noc_async_write(get_read_ptr(10), x.get_noc_addr(row), 6144);
             noc_async_write_barrier();
             cb_pop_front(10, 3);
+#ifdef NEMO_SHARED_PANELS
+            if (pass == 1 && (row % 128 + helpers >= 128 || row + helpers >= rows)) {
+                const uint32_t p = row / 128;
+                notify(shared, 32, 8 + p / 4, 1u << (8 * (3 - p % 4)));
+            }
+#endif
 #ifdef NEMO_SHORTCUT_PANELS
             // The final producer for a partial panel need not have index
             // helpers-1. Notify once per helper whose stripe is nonempty.
@@ -79,7 +96,9 @@ void kernel_main() {
             notify(gated, 40, 0);
 #endif
         } else {
+#ifndef NEMO_SHARED_PANELS
             notify(shared, 32, 0);
+#endif
         }
     }
 #ifndef NEMO_PARALLEL_ROUTE

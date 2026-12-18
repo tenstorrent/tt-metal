@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    stage_mix = 0
     profile_stalls = False
     pair_tail = False
     pull_rows = 8
@@ -153,7 +154,7 @@ class Prompt:
         fp32 = (7, 8, 9, 11) if b.precise else (8, 9, 11)
         recv = cb(both, [4], min(16, ceil(n / self.h)) * 16, BF16)
         sizes = [
-            (3, 9),
+            (3, 18 if self.stage_mix & 2 else 9),
             (5, 3),
             (6, 1),
             (7, 3),
@@ -239,6 +240,14 @@ class Prompt:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp"}:
                     k.defines = [*k.defines, ("NEMO_SHORTCUT_PANELS", "1")]
+        if self.stage_mix & 1 and panels:
+            for k in ks:
+                if role(k) in {"wide_io.cpp", "shared_io.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_SHARED_PANELS", "1")]
+        if self.stage_mix & 2:
+            for k in ks:
+                if role(k) == "wide_io.cpp":
+                    k.defines = [*k.defines, ("NEMO_MIX_PIPELINE", "1")]
         if self.parallel:
             for k in ks:
                 if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
@@ -289,7 +298,13 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_GUARD_PROJECTION", "1")]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         if panels:
-            participants = ranges(self.up + self.down + self.helpers + ([self.plan] if early else []))
+            participants = ranges(
+                self.up
+                + self.down
+                + self.helpers
+                + ([self.plan] if early else [])
+                + (self.shared if self.stage_mix & 1 else [])
+            )
             sems.extend(
                 ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0)
                 for i in range(8, 16 if self.l1 else 12)
