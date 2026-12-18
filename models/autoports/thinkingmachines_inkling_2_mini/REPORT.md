@@ -1,4 +1,4 @@
-Current item: estimate evaluation throughput under the SWE-bench task deadline | started 2026-12-18 21:30:39 UTC | next: select concurrency from intermediate served rates | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: index all device timings including unsuccessful runs by commit | started 2026-12-18 21:33:02 UTC | next: finish teacher replay and isolate the remaining accuracy gap | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -10,6 +10,20 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 - At entry, 224 GiB available RAM and 1.2 TiB local free disk. All four device nodes idle. Idle AICLK 800 MHz.
 - Codex 0.179.0 gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty, installed version file has no commit. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
 - No changes outside this model directory.
+
+## Measured checkpoints
+
+**Development in progress.** The production selection and experiment results are separate below. All measurements are on TP4. The target was first reached on a real 32,768-token history at 20:33 UTC. Long evaluations are eligible on the release candidate.
+
+| Outcome | Observation | Scope |
+|---|---|---|
+| Decode | 11.1386 ms at B1 with 32,768 cached tokens, 5.6024 ms DRAM minimum, **50.30%**. B16 at that context took 50.5133 ms, 45.54%. | 17e95aa29d1, scheduled decoder. Repeated at b1cc009daea with 50.15% B1. [Breakdown](#real-32k-target-reached) |
+| Prefill | At 128, 4096 and 32768 tokens, 0.124, 2.419 and 20.810 s. Useful FPU utilization ~1.6%, 2.8% and 3.0%. | 17e95aa29d1. The [initial 2048-row gaps](#measured-wide-gaps-on-the-first-chunk) are largest in experts, input projection and attention. |
+| HTTP | **87.60 tokens/s** for one user, 190.8 ms TTFT at 128/128, FUNCTIONAL. 306.85 tokens/s total for 16 users. One-user 4096/32768 TTFT 3.142/29.007 s. Host samples 0% in this sweep. | 4b7a2a12817. **22/22 API cases passed.** A staggered long-generation, batch and reuse check passed. These results precede the latest kernel experiments. |
+| FP32 | Matched 436 positions at short and 32K prefix lengths gave mean KL 0.00569/0.01855, p95 0.01852/0.06314 and top-1 97.48/96.10%. Long KL remains outside the short-context bound. | Adapter, initial serving selection. [Historical substitution](#prefix-history-intervention-results) and [FP32 order control](#how-much-the-fp32-order-changes-results) measure possible causes. Neither changes the acceptance criteria. |
+| Evaluations | [SWE smoke](#served-swe-bench-verified-checkpoint-at-4b7a2a12817) 2/2 raw and audited, Wilson 95% interval 34.24–100%, card 79.2%. 1465 s total. | GPQA anonymous dataset access denied (401), no retry. Terminal-Bench subset and SWE-100 pending. The two SWE tasks cannot establish parity. |
+
+All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
 <!-- measured-costs -->
 
@@ -1784,3 +1798,16 @@ An opt-in dynamic control field uses a 16-bit request-start mask and a byte of p
 Plan a cold serving check at 2, 4 and 8 users on 4K prompts to budget concurrent evaluation (0.03 h harness, ~0.05 device h). Also measure the context boundary separately. With 128 outputs, 1,048,448 input tokens are the largest request at context 1,048,576. The initial 9232-block pool on 8a98e57bd17 cannot serve 16 such requests. Sixteen independent 65,408-token prompts plus 128 outputs need 8192 global pages, 5 × 16 × 9 active local pages and space for chunk allocation and the null block. Only attempt this point with sufficient headroom for a full 2048-row chunk and the hybrid allocator.
 
 601ca0035c2 (0.085 h to commit with one formatter correction) queues the integrated packed cache and logits checks. db6db974623 (0.031 h through hooks) queues the historical extent test, with three CPU tests passed. For the cold HTTP suite add an independent engine-histogram measurement and preemption counts. Require exactly one time-to-first-token observation and 127 inter-token observations per completion, while continuing to measure streamed response times. Isolate cold prompts using distinct cache salts and still require zero cached tokens. The histogram unit test rejects extra TTFT or inter-token observations. The archived SWE run has matching 139 and 58,013 counts.
+
+### Deadline and image preparation for SWE-100
+
+From 21:00:32 through 21:30:36 UTC the serial image preflight took 0.501 h. All 100 distinct specified base tags are available, one already present and 99 pulled. Free space on the Docker volume went from 959.51 to 804.62 GiB. This step only fetched the containers and ran no tasks. Do not remove pre-existing images.
+
+At 0dc28d9332a (0.037 h through hooks) the intermediate timing client and exact counter checks are ready. Estimate 0.03 h to model concurrency. On the initial server, the two SWE trials spent about 227 s each outside the measured engine times, including setup and verification. Use the observed mean 77.23 decode tokens/s and 659 fresh prompt tokens/s, scaling decode with measured batch throughput and prefill with measured 4K TTFT. Assume prefill times add across users and charge all time outside the engine to each deadline. New tokens per task are 30K/13K prefill/decode in the recipe, compared with 85,245/29,076 for the short pair. The simultaneous 90th percentile input estimates are stress scenarios, not empirical 90th percentile wall times.
+
+| Active | Recipe hours | Short mean hours | Mean trial s | 33K output, 4M summed input s | 46K output, 5.6M summed input s |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 12.26 | 20.38 | 734 | 815 | 1047 |
+| 16 | 2.99 | 6.97 | 4017 | 4733 | 6524 |
+
+B16 here scales only by 128-token rates and is at risk of exceeding the 3000 s agent limit even for a trial like the short pair. Choose the highest measured bucket with sufficient margin on the candidate stack, leaving a full re-run in the budget. Use `tools/eval_budget.py` with the original and candidate served logs to recompute.
