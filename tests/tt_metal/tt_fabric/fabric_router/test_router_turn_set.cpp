@@ -264,15 +264,21 @@ TEST_F(RouterTurnSetTest, IntermeshVCDisabled_OnlyNorthSouthGetTheZSenderSlot) {
 }
 
 TEST_F(RouterTurnSetTest, IntermeshVCDisabled_ExpressBoundaryChipKeepsTheExpressWidth) {
-    // On an express mesh N and S keep the express VC0 width, whose Z producer slot (a chord's
-    // elsewhere) takes the boundary's landed packets.
-    for (const auto facing : {RoutingDirection::N, RoutingDirection::S}) {
-        const auto shape = router_vc_shape(
-            Topology::Torus, facing, chip_with_z(EdgeCapability::INTERMESH), ExpressAxis::Y, &k_intermesh_vc_disabled);
-        const auto z_slot = builder::get_downstream_sender_channel_for_vc(
-            true, 0, eth_chan_directions::Z, builder::routing_direction_to_eth_direction(facing));
-        EXPECT_EQ(shape.sender_counts[0], express_vc0_sender_count()) << "facing " << enchantum::to_string(facing);
-        EXPECT_GT(shape.sender_counts[0], z_slot) << "facing " << enchantum::to_string(facing);
+    const auto caps = chip_with_z(EdgeCapability::INTERMESH);
+    for (const auto axis : {ExpressAxis::X, ExpressAxis::Y}) {
+        SCOPED_TRACE(enchantum::to_string(axis));
+        const auto turns =
+            turn_set_for_router(Topology::Torus, RoutingDirection::Z, caps, axis, &k_intermesh_vc_disabled);
+        EXPECT_EQ(target_directions(turns, 0), (std::set<RoutingDirection>{RoutingDirection::N, RoutingDirection::S}));
+        EXPECT_TRUE(turns[1].empty());
+        for (const auto facing : k_all_cardinals) {
+            SCOPED_TRACE(enchantum::to_string(facing));
+            const auto shape = router_vc_shape(Topology::Torus, facing, caps, axis, &k_intermesh_vc_disabled);
+            const auto z_slot = builder::get_downstream_sender_channel_for_vc(
+                true, 0, eth_chan_directions::Z, builder::routing_direction_to_eth_direction(facing));
+            EXPECT_EQ(shape.sender_counts[0], express_vc0_sender_count());
+            EXPECT_GT(shape.sender_counts[0], z_slot);
+        }
     }
 }
 
