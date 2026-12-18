@@ -454,6 +454,45 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     return ys
 
 
+def slotsum_program(ys, acc, T, cores):
+    """acc[t] = sum over the 10 slots of ys rows (s*T + t), fp32 TILE [1,1,T,768]."""
+    n_tr = T // 32
+    rpc, n_c = router_layout(T, len(cores))
+    use = cores[:n_c]
+    crs = merged_crs(use)
+    CB_RM, CB_T, CB_O = 0, 1, 2
+    cbs = [_cbd(crs, CB_RM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32]),
+           _cbd(crs, CB_T, ttnn.bfloat16, 2048, L.TOPK * 24, [32, 32]),
+           _cbd(crs, CB_O, ttnn.float32, 4096, 8, [32, 32])]
+    rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for i, c in enumerate(use):
+        tr0 = i * rpc
+        n = max(0, min(rpc, n_tr - tr0))
+        rr[c.x][c.y] = [ys.buffer_address(), T, tr0, n]
+        cr[c.x][c.y] = [n]
+        wr[c.x][c.y] = [acc.buffer_address(), tr0, n]
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_slotsum_reader.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_RM, L.TOPK] + _tacc(ys), runtime_args=rr,
+                              config=ttnn.ReaderConfigDescriptor()),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_slotsum_compute.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_RM, CB_T, CB_O, L.TOPK], runtime_args=cr,
+                              config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                                  fp32_dest_acc_en=True)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_slotsum_writer.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_O] + _tacc(acc), runtime_args=wr,
+                              config=ttnn.WriterConfigDescriptor()),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def slot_sum(w: MoEWeights, ys, T):
+    acc = ttnn.empty([1, 1, T, L.LATENT], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=w.mesh,
+                     memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.generic_op([ys, acc], slotsum_program(ys, acc, T, expert_cores(w.mesh)))
+    return acc
+
+
 def router_logits(w: MoEWeights, u):
     """fp32 router logits [1,1,T,512], replicated: each chip its 128 experts, then all-gather."""
     lc = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=compute_cfg("hifi4"))
@@ -483,12 +522,8 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     _mark(mesh, "latent_x")
     ys = routed_v2(w, u, x_rm, T, dbg)
     ttnn.deallocate(x_rm)
-    yt = ttnn.to_layout(ttnn.reshape(ys, (1, L.TOPK, T, L.LATENT)), ttnn.TILE_LAYOUT)
+    acc = slot_sum(w, ys, T)  # [1,1,T,768] fp32 chip partial
     ttnn.deallocate(ys)
-    y32 = ttnn.typecast(yt, ttnn.float32)
-    ttnn.deallocate(yt)
-    acc = ttnn.sum(y32, dim=1, keepdim=True, compute_kernel_config=hi4)  # [1,1,T,768] fp32 chip partial
-    ttnn.deallocate(y32)
     _mark(mesh, "slot_sum")
     acc = all_reduce(acc)
     _mark(mesh, "all_reduce_latent")
@@ -512,7 +547,9 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     return z
 
 
-def shared_expert(w: MoEWeights, g, fidelity="hifi2", s1=None, s2=None):
+def shared_expert(w: MoEWeights, g, fidelity="hifi4", s1=None, s2=None):
+    # HiFi4: HiFi2 truncates the activations and biases the output by -0.65% (gain 0.9935 vs fp32; HiFi4 1.0016),
+    # and no norm follows the shared expert
     hi2 = compute_cfg(fidelity)
     h = ttnn.linear(g, w.s1_t if s1 is None else s1, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
     t = ttnn.tanh(ttnn.multiply(h, 1.0 / 16.0), fast_and_approximate_mode=False)
