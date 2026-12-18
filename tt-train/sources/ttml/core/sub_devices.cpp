@@ -329,6 +329,10 @@ void install_launch_guard() {
     }
 }
 
+constexpr std::string_view kScopeClosedElsewhere =
+    "a scope was closed on a thread other than the one that loaded the split, which can't close it there, so it stays "
+    "open. Scopes close on the loading thread.";
+
 // The size of `cores`, which must be a rectangle starting at core (0, 0).
 CoreCoord origin_grid(const CoreRangeSet& cores) {
     const CoreRange box = cores.bounding_box();
@@ -457,7 +461,7 @@ void SubDeviceSplit::unpublish() {
 
 void SubDeviceSplit::check_unloadable() const {
     TT_FATAL(
-        m_scopes.empty() || m_failure.has_value(),
+        m_scopes.empty() || failure().has_value(),
         "Close the sub-device scopes that are still open before unloading the split.");
 }
 
@@ -511,8 +515,19 @@ void SubDeviceSplit::check_thread() const {
     }
 }
 
+std::optional<std::string> SubDeviceSplit::failure() const {
+    if (m_failure.has_value()) {
+        return m_failure;
+    }
+    if (m_scope_closed_elsewhere.load()) {
+        return std::string(kScopeClosedElsewhere);
+    }
+    return std::nullopt;
+}
+
 void SubDeviceSplit::check_not_failed() const {
-    TT_FATAL(!m_failure.has_value(), "The sub-device split failed, so unload it: {}", m_failure.value_or(""));
+    const auto failure = this->failure();
+    TT_FATAL(!failure.has_value(), "The sub-device split failed, so unload it: {}", failure.value_or(""));
 }
 
 std::optional<std::string> SubDeviceSplit::close_scope(const SubDeviceScope& scope) {
@@ -535,6 +550,18 @@ std::optional<std::string> SubDeviceSplit::close_scope(const SubDeviceScope& sco
         m_failure = failure;
     }
     return failure;
+}
+
+std::optional<std::string> SubDeviceSplit::fail_scope_closed_elsewhere(SubDeviceManagerId manager) {
+    // Holding the lock keeps the split from being destroyed meanwhile: its destructor unpublishes it under the lock.
+    const std::lock_guard lock(g_load_mutex);
+    auto* split = g_split.load();
+    if (split == nullptr || split->m_manager != manager) {
+        return std::nullopt;
+    }
+    // Only the loading thread may read m_failure, so this thread names its own reason.
+    split->m_scope_closed_elsewhere.store(true);
+    return std::string(kScopeClosedElsewhere);
 }
 
 SubDeviceId SubDeviceSplit::current_sub_device() const {
@@ -649,15 +676,15 @@ void SubDeviceScope::close() {
         return;
     }
     auto* split = split_serving_this_thread();
-    if (split == nullptr || split->m_manager != m_split) {
-        // The scope outlived its split (the device closed while it was open), or another thread is closing it. Other
-        // threads can't touch the split, so the scope stays open and the split can't be unloaded.
-        if (g_split_device.load() != nullptr && g_split_manager.load() == *m_split) {
-            log_error(tt::LogAlways, "A sub-device scope was closed on a thread other than the one that opened it.");
-        }
-        return;
+    std::optional<std::string> failure;
+    if (split != nullptr && split->m_manager == m_split) {
+        failure = split->close_scope(*this);
+    } else {
+        // Another thread is closing the scope, which fails its split, or the scope outlived its split (the device
+        // closed while it was open), which leaves nothing to close.
+        failure = SubDeviceSplit::fail_scope_closed_elsewhere(m_split);
     }
-    if (const auto failure = split->close_scope(*this)) {
+    if (failure.has_value()) {
         TT_THROW("The sub-device split failed, so unload it: {}", *failure);
     }
 }

@@ -1016,12 +1016,27 @@ TEST_F(SubDeviceSplitTest, ASubmeshOfTheSplitDeviceIsRefused) {
     m_device->quiesce_devices();
 }
 
-TEST_F(SubDeviceSplitTest, AScopeClosedOnAnotherThreadStaysOpen) {
-    // Only the loading thread can touch the split, so the scope stays open, and the split can't be unloaded.
+TEST_F(SubDeviceSplitTest, AScopeClosedOnAnotherThreadFailsTheSplit) {
+    // Only the loading thread can touch the split's scopes, so the scope stays open. The split fails, as when a scope
+    // closes out of order, rather than running this thread's work where the scope said until the device closes.
+    const ttnn::Shape shape({1, 1, 64, 64});
+    const auto a = placed_from_vector(counting(shape.volume()), shape, m_device);
     auto scope = std::make_unique<core::SubDeviceScope>(SubDeviceId{1});
     std::thread([&] { scope.reset(); }).join();
-    EXPECT_EQ(core::current_sub_device(*m_device), SubDeviceId{1});
-    EXPECT_THAT(thrown_message([] { autograd::ctx().unload_sub_devices(); }), HasSubstr("scopes that are still open"));
+    EXPECT_THAT(
+        thrown_message([&] { (void)placed_add(a, a); }),
+        HasSubstr("closed on a thread other than the one that loaded the split"));
+    EXPECT_THAT(
+        thrown_message([] { core::SubDeviceScope scope(SubDeviceId{1}); }), HasSubstr("closed on a thread other than"));
+    autograd::ctx().unload_sub_devices();
+    autograd::ctx().load_sub_devices(m_cores);
+    EXPECT_EQ(core::current_sub_device(*m_device), SubDeviceId{0});
+    EXPECT_NO_THROW((void)placed_add(a, a));
+    // close(), unlike the destructor, throws.
+    scope = std::make_unique<core::SubDeviceScope>(SubDeviceId{1});
+    std::string message;
+    std::thread([&] { message = thrown_message([&] { scope->close(); }); }).join();
+    EXPECT_THAT(message, HasSubstr("closed on a thread other than"));
 }
 
 TEST_F(SubDeviceSplitTest, ABufferCoversItsMemory) {

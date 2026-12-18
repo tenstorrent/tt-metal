@@ -162,9 +162,10 @@ With more than one sub-device, the split also refuses work that would escape its
 
 ## Threads
 
-The split belongs to the thread that loaded it: only that thread can open scopes or ask where its work runs. Work from
-other threads or outside TTNN ops (such as socket services and command-list replays) isn't checked or ordered, and can
-race the loading thread's work.
+The split belongs to the thread that loaded it: only that thread can open and close scopes or ask where its work runs.
+Closing a scope on another thread fails the split, as closing one out of order does. Work from other threads or outside
+TTNN ops (such as socket services and command-list replays) isn't checked or ordered, and can race the loading thread's
+work.
 
 Another thread may unload the split or close the device, but only while the loading thread makes no ttml or TTNN
 calls.

@@ -232,8 +232,8 @@ void py_module(nb::module_& m) {
         nb::arg("sub_device"),
         "A context manager that runs this thread's work on a sub-device of the loaded split, given as a "
         "ttnn.SubDeviceId (as current_sub_device returns it) or a number. Scopes nest, the innermost one wins, and "
-        "they close innermost first: closing one while a scope opened after it is still open raises and fails the "
-        "split, which then refuses work until it is unloaded.");
+        "they close innermost first, on the loading thread: closing one while a scope opened after it is still open, "
+        "or on another thread, raises and fails the split, which then refuses work until it is unloaded.");
     m.def(
         "sub_device",
         [](uint8_t sub_device) { return SubDeviceScopeContext(tt::tt_metal::SubDeviceId{sub_device}); },

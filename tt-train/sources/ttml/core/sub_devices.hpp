@@ -121,10 +121,17 @@ private:
 
     // Throws unless the split is loaded, the calling thread loaded it, and Metal still has its sub-devices loaded.
     void check_thread() const;
-    // Throws if a scope closed out of order.
+    // Why the split refuses work, if it failed.
+    [[nodiscard]] std::optional<std::string> failure() const;
+    // Throws if the split failed.
     void check_not_failed() const;
     // Closes `scope`. If a scope opened after it is still open, fails the split and returns why.
     [[nodiscard]] std::optional<std::string> close_scope(const SubDeviceScope& scope);
+    // Called when a thread that didn't load the split closes a scope of the split `manager` names. That thread can't
+    // touch the split's scopes, so the scope stays open, and the split fails. Returns why, or nothing if that split is
+    // no longer loaded.
+    [[nodiscard]] static std::optional<std::string> fail_scope_closed_elsewhere(
+        tt::tt_metal::SubDeviceManagerId manager);
     // Takes the split out of the registry that ttml's hooks read, if it is there. Needs g_load_mutex held.
     void unpublish();
 
@@ -144,14 +151,17 @@ private:
     std::vector<std::pair<const SubDeviceScope*, tt::tt_metal::SubDeviceId>> m_scopes;
     // Why the split refuses work: a scope closed while one opened after it was still open.
     std::optional<std::string> m_failure;
+    // Whether another thread closed one of the split's scopes, which fails the split too. Atomic, since that thread
+    // sets it while the loading thread may read it.
+    std::atomic<bool> m_scope_closed_elsewhere = false;
     // Whether the split is loaded: from a successful load until unload takes Metal off its sub-devices. Atomic, since
     // any thread may call serves_calling_thread while another unloads.
     std::atomic<bool> m_loaded = false;
 };
 
 // Runs the loading thread's work on `sub_device` until the scope closes. Scopes nest, the innermost wins, and they
-// close innermost first. Closing one while a scope opened after it is still open fails the split: it then refuses
-// work and new scopes until it is unloaded.
+// close innermost first, on the loading thread. Closing one while a scope opened after it is still open, or on another
+// thread, fails the split: it then refuses work and new scopes until it is unloaded.
 //
 // A scope affects only work issued while it is open: backward() runs on whichever sub-device is current when it is
 // called. The split can't be unloaded while scopes are open, unless it failed. Closing the device ends it anyway, and
@@ -161,7 +171,8 @@ public:
     explicit SubDeviceScope(tt::tt_metal::SubDeviceId sub_device);
     // Closes the scope if close() hasn't. Logs errors instead of throwing.
     ~SubDeviceScope();
-    // Closes the scope. Throws if it wasn't the innermost one, after failing the split. Does nothing the second time.
+    // Closes the scope. Throws if it wasn't the innermost one or this thread didn't load the split, after failing the
+    // split. Does nothing the second time.
     void close();
     SubDeviceScope(const SubDeviceScope&) = delete;
     SubDeviceScope& operator=(const SubDeviceScope&) = delete;
