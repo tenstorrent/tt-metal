@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Build a compact list of tiles. Each tile holds at most eight destinations
+// Build a compact list of tiles. Each tile holds at most MOE_GROUP destinations
 // (token * 10 + route within token) for one of the 512 experts.
 #include "api/dataflow/dataflow_api.h"
 
@@ -9,6 +9,11 @@ void kernel_main() {
     if constexpr (helpers) {
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), helpers);
     }
+#if MOE_GROUP > 8
+    // No ready count may arrive before all column counters are cleared.
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 56);
+#endif
+    constexpr uint32_t stride = ((MOE_GROUP + 17) / 16) * 16;
     constexpr auto a = TensorAccessorArgs<2>();
     const auto ids = TensorAccessor(a, get_arg_val<uint32_t>(0), 128);
     const uint32_t dst = get_write_ptr(20);
@@ -29,14 +34,14 @@ void kernel_main() {
         for (uint32_t j = 0; j < 10; ++j) {
             uint32_t e = slots[32 * i + j];
             uint32_t item = table[e];
-            uint32_t g = item >> 4, count = item & 15;
+            uint32_t g = item >> 6, count = item & 63;
             if (count == 0) {
                 g = ++groups;
-                records[g * 16] = e;
+                records[g * stride] = e;
             }
-            records[g * 16 + 1] = count + 1;
-            records[g * 16 + 2 + count] = 10 * i + j;
-            table[e] = g * 16 + ((count + 1) & 7);
+            records[g * stride + 1] = count + 1;
+            records[g * stride + 2 + count] = 10 * i + j;
+            table[e] = g * 64 + ((count + 1) & (MOE_GROUP - 1));
         }
     }
     records[0] = groups;

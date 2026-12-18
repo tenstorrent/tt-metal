@@ -17,16 +17,17 @@ from .. import MoE, layout
 from .grouped import bind_experts
 
 
-def run(mesh, layer, gold, w, rows, raw):
+def run(mesh, layer, gold, w, rows, raw, group_rows):
     rt = Runtime(mesh, sampler=False)
-    ids = gold["expert_ids"][:rows]
+    take = torch.arange(rows) % len(gold["expert_ids"])
+    ids = gold["expert_ids"][take]
     data = torch.zeros(rows, 32, dtype=torch.int32)
     data[:, :10] = ids
-    data[:, 16:26] = gold["expert_weights"][:rows].view(torch.int32)
+    data[:, 16:26] = gold["expert_weights"][take].view(torch.int32)
     selected = rt.zeros(rows, 32)
     rt.put(selected, data)
-    x = F.linear(gold["shortcut"][:rows], w("routed_expert_down_proj.weight"))
-    op, out = bind_experts(layer, rows, selected, upload(mesh, x))
+    x = F.linear(gold["shortcut"][take], w("routed_expert_down_proj.weight"))
+    op, out = bind_experts(layer, rows, selected, upload(mesh, x), group_rows)
     print("launch", rows, flush=True)
     op()
     rt.sync()
@@ -55,7 +56,7 @@ def run(mesh, layer, gold, w, rows, raw):
     combined = (parts.sum(0).reshape(rows, 10, 768) * gold["expert_weights"][:rows, :, None]).sum(1)
     reduced = rms(combined, w("routed_expert_norm.weight"))
     actual = F.linear(reduced, w("routed_expert_up_proj.weight"))
-    expected = gold["routed_output"][:rows]
+    expected = gold["routed_output"][take]
     relative = (actual - expected).norm() / expected.norm()
     print(
         "rank norms",
@@ -98,12 +99,14 @@ def run(mesh, layer, gold, w, rows, raw):
     assert torch.equal(parts, get())
     counts = ids.flatten().bincount(minlength=512)
     distinct = (counts > 0).sum().item()
-    groups = ((counts + 7) // 8).sum().item()
+    groups = ((counts + group_rows - 1) // group_rows).sum().item()
     floor = distinct * 2 * 768 * 1024 * 17 / 16 / 512000
     print(
-        f"{rows} rows, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
+        f"{rows} rows, M{group_rows}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
         flush=True,
     )
+
+    return parts
 
 
 def main():
@@ -112,6 +115,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layer", type=int, default=5)
+    p.add_argument("--groups", type=int, nargs="+", default=[8])
     a = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -125,7 +129,12 @@ def main():
     try:
         layer = MoE(mesh, ckpt, a.layer, a.cache)
         for rows in a.rows:
-            run(mesh, layer, gold, w, rows, lambda name: ckpt.raw(f"layers.{a.layer}." + name))
+            prior = None
+            for group in a.groups:
+                actual = run(mesh, layer, gold, w, rows, lambda name: ckpt.raw(f"layers.{a.layer}." + name), group)
+                if prior is not None:
+                    assert torch.equal(prior, actual)
+                prior = actual
     finally:
         ttnn.close_mesh_device(mesh)
 

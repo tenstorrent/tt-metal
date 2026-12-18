@@ -1,19 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Each down core stores one column of tiled latent inputs. Up cores each
-// produce one column of activations. Neither buffer is recycled until return.
+// produce one column of activations. In streaming mode, down cannot publish
+// burst n+1 before all up producers publish n. Up cannot publish n+1 until
+// all down consumers finish n. Two bursts suffice to protect remote reads.
 #include "api/dataflow/dataflow_api.h"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 constexpr uint32_t k = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
 constexpr uint32_t burst = 4;
+constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
+constexpr uint32_t bytes = MOE_GROUP * 64;
+constexpr uint32_t right = MOE_GROUP == 8 ? 256 : 512;
+constexpr bool rolling = MOE_GROUP > 8;
+constexpr uint32_t column_tiles = 196608 / bytes;
+constexpr uint32_t tile_offset(uint32_t g) { return (rolling ? g % column_tiles : g) * bytes; }
+constexpr uint32_t row_offset(uint32_t r) { return r / 16 * 1024 + (r % 16) * 32; }
+auto counter(uint32_t c) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * c); }
 uint64_t remote(uint32_t xy, uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); }
 void publish() {
     for (uint32_t i = 0; i < k; ++i) {
         uint32_t xy = get_arg_val<uint32_t>(4 + i);
         // A fast column may complete the next burst before peers finish
         // this one. Keep a monotonically increasing count per producer.
-        uint32_t address = k == 24 ? get_write_ptr(24) + 16 * get_arg_val<uint32_t>(0) : get_semaphore(3);
+        uint32_t address = rolling || k == 24 ? get_write_ptr(24) + 16 * get_arg_val<uint32_t>(0) : get_semaphore(3);
         noc_semaphore_inc(remote(xy, address), 1);
     }
     noc_async_atomic_barrier();
@@ -27,12 +37,19 @@ void kernel_main() {
 #endif
     uint32_t slot = get_arg_val<uint32_t>(0);
     uint32_t planner = get_arg_val<uint32_t>(1);
+    if constexpr (rolling) {
+        for (uint32_t c = 0; c < k; ++c) {
+            noc_semaphore_set(counter(c), 0);
+        }
+        noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
+        noc_async_atomic_barrier();
+    }
     constexpr auto a = TensorAccessorArgs<5>();
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
     uint32_t list = get_write_ptr(20);
-    noc_async_read(remote(planner, list), list, 32 * (1 + capacity));
+    noc_async_read(remote(planner, list), list, 2 * stride * (1 + capacity));
     noc_async_read_barrier();
     invalidate_l1_cache();
     const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list);
@@ -43,25 +60,21 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
     const uint32_t tiles = get_write_ptr(16);
-    if constexpr (k == 32) {
-        for (uint32_t c = 0; c < 32; ++c) {
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * c), 0);
-        }
-        constexpr uint32_t rows = get_compile_time_arg_val(2);
-        const uint32_t column = get_write_ptr(23);
-        for (uint32_t i = 0; i < rows; ++i) {
-            noc_async_read_one_packet(latent.get_noc_addr(i) + slot * 64, column + i * 64, 64);
-        }
-        noc_async_read_barrier();
-        for (uint32_t g = 0; g < groups; ++g) {
-            auto entry = records + 16 * (g + 1);
+#if MOE_GROUP > 8 && defined(MOE_PAYLOAD)
+    // CB26 is idle once the latent projection has completed.
+    const uint32_t column = get_write_ptr(26);
+#else
+    const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
+#endif
+    auto reorder = [&](uint32_t start, uint32_t count) {
+        for (uint32_t g = start; g < start + count; ++g) {
+            auto entry = records + stride * (g + 1);
             uint32_t n = entry[1];
             for (uint32_t i = 0; i < n; ++i) {
-                uint32_t row = entry[2 + i] / 10;
-                auto src = get_noc_addr(column + row * 64);
-                uint32_t dst = tiles + 512 * g + i * 32;
+                auto src = get_noc_addr(column + 64 * (entry[2 + i] / 10));
+                uint32_t dst = tiles + tile_offset(g) + row_offset(i);
                 noc_async_read_one_packet(src, dst, 32);
-                noc_async_read_one_packet(src + 32, dst + 256, 32);
+                noc_async_read_one_packet(src + 32, dst + right, 32);
             }
             if ((g & 15) == 15) {
                 noc_async_read_barrier();
@@ -69,62 +82,82 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         publish();
-    } else {
+    };
+    if constexpr (k == 32) {
+        if constexpr (!rolling) {
+            for (uint32_t c = 0; c < 32; ++c) {
+                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * c), 0);
+            }
+        }
+        constexpr uint32_t rows = get_compile_time_arg_val(2);
+        for (uint32_t i = 0; i < rows; ++i) {
+            noc_async_read_one_packet(latent.get_noc_addr(i) + slot * 64, column + i * 64, 64);
+        }
+        noc_async_read_barrier();
+        if constexpr (!rolling) {
+            reorder(0, groups);
+        }
+    } else if constexpr (!rolling) {
         noc_semaphore_wait(ready, 24);
     }
     for (uint32_t start = 0; start < groups; start += burst) {
-        if constexpr (k == 32) {
-            for (uint32_t c = 0; c < 32; ++c) {
-                noc_semaphore_wait_min(
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + 16 * c), 1 + start / burst);
+        const uint32_t count = groups - start < burst ? groups - start : burst;
+        if constexpr (rolling && k == 32) {
+            reorder(start, count);
+        }
+        if constexpr (rolling || k == 32) {
+            for (uint32_t c = 0; c < k; ++c) {
+                noc_semaphore_wait_min(counter(c), 1 + start / burst);
             }
         }
-        const uint32_t count = groups - start < burst ? groups - start : burst;
         for (uint32_t i = 0; i < count; ++i) {
             cb_reserve_back(0, k);
             uint32_t dst = get_write_ptr(0);
             for (uint32_t c = 0; c < k; ++c) {
                 uint32_t xy = get_arg_val<uint32_t>(4 + c);
-                noc_async_read_one_packet(remote(xy, tiles + 512 * (start + i)), dst + c * 512, 512);
+                noc_async_read_one_packet(remote(xy, tiles + tile_offset(start + i)), dst + c * bytes, bytes);
             }
             noc_async_read_barrier();
             cb_push_back(0, k);
         }
         if constexpr (k == 24) {
-            cb_wait_front(16, start + count);
+            cb_wait_front(16, rolling ? count : start + count);
 #ifndef MOE_PAYLOAD
             if (slot == 0) {
                 for (uint32_t g = start; g < start + count; ++g) {
-                    auto entry = records + 16 * (g + 1);
+                    auto entry = records + stride * (g + 1);
                     for (uint32_t i = 0; i < entry[1]; ++i) {
-                        auto src = tiles + 512 * g + i * 32;
+                        auto src = tiles + tile_offset(g) + row_offset(i);
                         auto dst = out.get_noc_addr(entry[2 + i]) + 1600;
                         noc_async_write_one_packet(src, dst, 32);
-                        noc_async_write_one_packet(src + 256, dst + 32, 32);
-                        noc_async_write_one_packet(list + 32 * (g + 1), dst + 64, 32);
+                        noc_async_write_one_packet(src + right, dst + 32, 32);
+                        noc_async_write_one_packet(list + 2 * stride * (g + 1), dst + 64, 32);
                     }
                 }
                 noc_async_write_barrier();
             }
 #endif
             publish();
+            if constexpr (rolling) {
+                cb_pop_front(16, count);
+            }
         } else {
             for (uint32_t i = 0; i < count; ++i) {
                 cb_wait_front(17, 1);
-                auto entry = records + 16 * (1 + start + i);
+                auto entry = records + stride * (1 + start + i);
                 uint32_t n = entry[1];
                 for (uint32_t r = 0; r < n; ++r) {
                     auto dst = out.get_noc_addr(entry[2 + r]) + slot * 64;
 #ifndef MOE_PAYLOAD
                     if (slot == 0) {
-                        uint32_t x = tiles + 512 * (start + i) + r * 32;
+                        uint32_t x = tiles + tile_offset(start + i) + row_offset(r);
                         noc_async_write_one_packet(x, dst + 1536, 32);
-                        noc_async_write_one_packet(x + 256, dst + 1568, 32);
+                        noc_async_write_one_packet(x + right, dst + 1568, 32);
                     }
 #endif
-                    auto src = get_read_ptr(17) + r * 32;
+                    auto src = get_read_ptr(17) + row_offset(r);
                     noc_async_write_one_packet(src, dst, 32);
-                    noc_async_write_one_packet(src + 256, dst + 32, 32);
+                    noc_async_write_one_packet(src + right, dst + 32, 32);
                 }
                 noc_async_write_barrier();
                 cb_pop_front(17, 1);

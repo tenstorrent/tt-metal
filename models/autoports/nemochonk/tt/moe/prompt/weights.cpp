@@ -16,7 +16,7 @@ void kernel_main() {
     const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(20));
     const uint32_t groups = records[0];
     for (uint32_t g = 0; g < groups; ++g) {
-        const uint32_t id = records[(1 + g) * 16];
+        const uint32_t id = records[(1 + g) * ((MOE_GROUP + 17) / 16) * 16];
         uint64_t src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64));
         src += (readers * (id % 64) + r) * k * 1088;
         cb_reserve_back(1, k);

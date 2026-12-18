@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build and execute grouped M8 expert tiles in device routing order."""
+"""Build and execute grouped expert tiles in device routing order."""
 
 from pathlib import Path
 
@@ -36,10 +36,10 @@ def raw(cores, index, size):
     )
 
 
-def kernel(name, grid, config, ct, rt, moe=False):
+def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
     return ttnn.KernelDescriptor(
         kernel_source=str((HERE / name).resolve()),
-        defines=[("MOE_PAYLOAD", "1")] if moe else [],
+        defines=([("MOE_PAYLOAD", "1")] if moe else []) + ([("MOE_GROUP", str(group_rows))] if group_rows else []),
         core_ranges=grid,
         compile_time_args=ct,
         runtime_args=rt,
@@ -47,8 +47,14 @@ def kernel(name, grid, config, ct, rt, moe=False):
     )
 
 
-def expert_parts(layer, rows, ids, latent, out, full=None):
-    assert 1 <= rows <= 256
+def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
+    assert 1 <= rows <= 2048
+    m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else 32)
+    assert m in (8, 16, 32)
+    page = m * 64
+    record = 32 * ((m + 17) // 16)
+    streaming = m != 8
+    assert streaming or rows <= 256
     mesh = layer.mesh
     up, down, _, other = placement(mesh)
     h, links = (full.h, full.links) if full else (0, 0)
@@ -56,9 +62,9 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
     planner = ranges([plan])
     workers = ranges(up + down)
     grid = workers.merge(planner)
-    # One incomplete tile per expert, plus eight rows per additional tile.
-    groups = min(10 * rows, (10 * rows + 7 * 512) // 8)
-    cbs = [raw(grid, 20, (groups + 1) * 32), raw(planner, 22, 128 * rows + 2048)]
+    # One incomplete tile per expert, plus m rows per additional tile.
+    groups = min(10 * rows, (10 * rows + (m - 1) * 512) // m)
+    cbs = [raw(grid, 20, (groups + 1) * record), raw(planner, 22, 128 * rows + 2048)]
     common = stream._BankStreamOp.__new__(stream._BankStreamOp)
     common.cores = workers
     cbs.append(raw(workers, 24, 32 * 16))
@@ -67,18 +73,18 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
         # projection tilizer storage, rounded to a full 96-tile panel.
         cbs.append(
             ttnn.CBDescriptor(
-                total_size=((groups + 383) // 384) * 384 * 512,
+                total_size=196608 if streaming else ((groups + 383) // 384) * 384 * 512,
                 core_ranges=workers,
                 format_descriptors=[
                     ttnn.CBFormatDescriptor(
-                        buffer_index=16, data_format=BF16, page_size=512, tile=ttnn.TileDescriptor(ttnn.Tile([8, 32]))
+                        buffer_index=16, data_format=BF16, page_size=page, tile=ttnn.TileDescriptor(ttnn.Tile([m, 32]))
                     ),
                     ttnn.CBFormatDescriptor(buffer_index=27, data_format=BF16, page_size=2048),
                 ],
             )
         )
     else:
-        cbs.append(common._cb(16, BF16, 512, groups, tiny=True, rows=8))
+        cbs.append(common._cb(16, BF16, page, 96 if streaming else groups, tiny=True, rows=m))
     kernels = [
         kernel(
             "plan.cpp",
@@ -86,6 +92,7 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
             ttnn.ReaderConfigDescriptor(),
             [rows, h, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
             args(plan, [ids.buffer_address(), *coords(mesh, up + down)]),
+            group_rows=m,
         )
     ]
     for group, peers, weights in [(up, down, layer.up), (down, up, layer.down)]:
@@ -95,10 +102,11 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
         common.cores = cores = ranges(group)
         cb = common._cb
         depth = 2 if full else 4
-        cbs.extend([cb(0, BF16, 512, k * depth, tiny=True, rows=8), cb(1, ttnn.bfloat8_b, 1088, k * depth)])
+        cbs.extend([cb(0, BF16, page, k * depth, tiny=True, rows=m), cb(1, ttnn.bfloat8_b, 1088, k * depth)])
         if k == 32:
-            cbs.append(raw(cores, 23, rows * 64))
-            cbs.append(cb(17, BF16, 512, 4, tiny=True, rows=8))
+            if not (streaming and full):
+                cbs.append(raw(cores, 23, rows * 64))
+            cbs.append(cb(17, BF16, page, 4, tiny=True, rows=m))
         address = coords(mesh, [plan])[0]
         endpoints = coords(mesh, peers)
         for i, c in enumerate(group):
@@ -125,7 +133,7 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
         ct = [k, groups, rows, h, links]
         kernels.extend(
             [
-                kernel("weights.cpp", cores, ttnn.ReaderConfigDescriptor(), ct, rd, moe=full is not None),
+                kernel("weights.cpp", cores, ttnn.ReaderConfigDescriptor(), ct, rd, moe=full is not None, group_rows=m),
                 kernel(
                     "exchange.cpp",
                     cores,
@@ -133,15 +141,16 @@ def expert_parts(layer, rows, ids, latent, out, full=None):
                     [*ct, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
                     wr,
                     moe=full is not None,
+                    group_rows=m,
                 ),
-                kernel("experts.cpp", cores, compute(), ct, cm if full else [], moe=full is not None),
+                kernel("experts.cpp", cores, compute(), ct, cm if full else [], moe=full is not None, group_rows=m),
             ]
         )
-    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 3]]
+    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 3, 5]]
     return kernels, cbs, sems, [ids, latent, *layer.up, *layer.down, out]
 
 
-def bind_experts(layer, rows, ids, latent):
+def bind_experts(layer, rows, ids, latent, group_rows=None):
     out = ttnn.empty(
         [10 * rows, 1024],
         device=layer.mesh,
@@ -149,6 +158,6 @@ def bind_experts(layer, rows, ids, latent):
         layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    kernels, cbs, sems, tensors = expert_parts(layer, rows, ids, latent, out)
+    kernels, cbs, sems, tensors = expert_parts(layer, rows, ids, latent, out, group_rows=group_rows)
     pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
     return lambda: ttnn.generic_op(tensors, pd), out
