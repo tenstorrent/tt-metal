@@ -615,8 +615,9 @@ def _round_acts(w):
     return f == "1" if f in ("0", "1") else w.fidelity == "lofi"
 
 
-def round_program(xin, xout, cores):
-    """xout (bf16 TILE) = xin (fp32 TILE) rounded to 1+6 mantissa bits (exact LoFi srcB operand); same shape."""
+def round_program(xin, xout, cores, act=False):
+    """xout (bf16 TILE) = xin (fp32 TILE) rounded to 1+6 mantissa bits (exact LoFi srcB operand); same shape.
+    act=True: xout = relu(16 tanh(xin/16))^2 (fp32-accurate tanh) instead."""
     n = math.prod(xin.shape) // 1024  # tiles (T * 6 / 32 per chip: even)
     assert n % 2 == 0
     per = math.ceil(n / len(cores) / 2) * 2
@@ -624,7 +625,7 @@ def round_program(xin, xout, cores):
     crs = merged_crs(use)
     CB_I, CB_O = 0, 1
     cbs = [_cbd(crs, CB_I, ttnn.float32, 4096, 8, [32, 32]), _cbd(crs, CB_O, ttnn.bfloat16, 2048, 8, [32, 32])]
-    check_cbs(xin.device(), "round", cbs)
+    check_cbs(xin.device(), "act" if act else "round", cbs)
     rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, c in enumerate(use):
         t0 = i * per
@@ -639,7 +640,8 @@ def round_program(xin, xout, cores):
                               compile_time_args=[CB_I] + _tacc(xin), runtime_args=rr,
                               config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_round_compute.cpp"), core_ranges=crs,
-                              compile_time_args=[CB_I, CB_O], runtime_args=cr, config=_cc_u2d(u2d)),
+                              compile_time_args=[CB_I, CB_O], defines=[("PF_ACT", "1" if act else "0")],
+                              runtime_args=cr, config=_cc_u2d(u2d)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_round_writer.cpp"), core_ranges=crs,
                               compile_time_args=[CB_O] + _tacc(xout), runtime_args=wr,
                               config=ttnn.WriterConfigDescriptor()),
@@ -717,12 +719,13 @@ def shared_expert(w: MoEWeights, g, fidelity="hifi4", s1=None, s2=None, cfg=None
     # HiFi4: HiFi2 truncates the activations and biases the output by -0.65% (gain 0.9935 vs fp32; HiFi4 1.0016),
     # and no norm follows the shared expert
     hi2 = compute_cfg(fidelity, packer_l1_acc=True) if cfg is None else cfg
-    h = ttnn.linear(g, w.s1_t if s1 is None else s1, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
-    t = ttnn.tanh(ttnn.multiply(h, 1.0 / 16.0), fast_and_approximate_mode=False)
+    # h in fp32, activation in one SFPU pass with the fp32-accurate tanh (the bf16 ttnn tanh chain biased the output
+    # by +0.16%: its polynomial tanh has ~1e-3 relative error, squared by the activation)
+    h = ttnn.linear(g, w.s1_t if s1 is None else s1, dtype=ttnn.float32, compute_kernel_config=hi2)
+    a = ttnn.empty(list(h.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=w.mesh,
+                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ttnn.generic_op([h, a], round_program(h, a, expert_cores(w.mesh), act=True))
     ttnn.deallocate(h)
-    t = ttnn.relu(ttnn.multiply(t, 16.0))
-    a = ttnn.multiply(t, t)
-    ttnn.deallocate(t)
     out = ttnn.linear(a, w.s2_t if s2 is None else s2, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
     ttnn.deallocate(a)
     return out
