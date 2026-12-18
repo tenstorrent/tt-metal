@@ -15,7 +15,7 @@ import torch
 
 import ttnn
 
-from ..tt.attn_stage import AttnStage, _l1_rm
+from ..tt.attn_stage import OFF_HIN, OFF_KVP, OFF_QROWS, AttnStage, _l1_rm
 from ..tt.cores import m_cores
 from ..tt.weights import Checkpoint, Gemma4Config, rope_cos_sin
 
@@ -151,7 +151,7 @@ class Harness:
         sems.append(ttnn.SemaphoreDescriptor(id=0, core_ranges=colcrs, initial_value=0))
         pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         times = []
-        st.reset_dbg()
+        st.reset_dbg(garbage=os.environ.get("ATTN_ZERO_ARENA") != "1")
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(
                 torch.zeros(tuple(self.mdbg.shape), dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
@@ -249,9 +249,9 @@ def dump(H, full, raw, qf, new_k, new_v, rows):
     st = H.st
     q, k, v, red = st.roles(full)
     hd = st.geom(full)["hd"]
-    hin = st.shard(st.h_in, q[0])[:1024].view(torch.bfloat16).float()
+    hin = st.shard(OFF_HIN, 1024, q[0]).view(torch.bfloat16).float()
     log("dump h_in q0 tile0 maxdiff", (unface(hin) - raw["q"][:, :32].bfloat16().float()).abs().max().item())
-    qr = st.shard(st.q_rows, q[0]).view(torch.bfloat16).float().reshape(32, 512)
+    qr = st.shard(OFF_QROWS, 32768, q[0]).view(torch.bfloat16).float().reshape(32, 512)
     for b in rows[:2]:
         log(
             f"dump q_rows b={b}",
@@ -261,9 +261,9 @@ def dump(H, full, raw, qf, new_k, new_v, rows):
             "maxdiff",
             (qr[b, :hd] - qf[b][0]).abs().max().item(),
         )
-    kv = st.shard(st.kvp, k[0])
+    kv = st.shard(OFF_KVP, 34816, k[0])
     kt = bfp8_decode(kv[:1088])
-    vv = st.shard(st.kvp, v[0])
+    vv = st.shard(OFF_KVP, 34816, v[0])
     vt = bfp8_decode(vv[16 * 1088 : 17 * 1088])
     for b in rows[:2]:
         log(f"dump K b={b}", kt[b, :6].tolist(), "exp", new_k[b][0, :6].tolist())

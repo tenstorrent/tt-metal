@@ -172,6 +172,11 @@ void kernel_main() {
         const uint32_t nblk = (ptot + 1 + 31) / 32;
         const uint32_t ostk = get_arg_val<uint32_t>(RA_OSTK);
         volatile uint32_t* sem_part = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_PART));
+        // stack rows past the dummy slot are never written: zero them (L1 holds arbitrary data, and a NaN there
+        // would survive the zero weight in the matmul)
+        if (nblk * 32 > ptot + 1) {
+            zero_l1(ostk + (ptot + 1) * RBR, (nblk * 32 - ptot - 1) * RBR);
+        }
         noc_semaphore_wait_min(sem_part, ptot);
         stamp(dbg, DBG_W_RIN);
         cb_reserve_back(CB_MREF, nblk);
@@ -214,10 +219,6 @@ void kernel_main() {
             if (!(r < 16 && (has >> r) & 1)) {
                 sel[(ptot >> 5) * 1024 + tidx(r, ptot & 31)] = 0x3F80;
             }
-        }
-        // unused rows: m = 0 (Mref is 0) so exp() stays finite; their Sel column is 0
-        for (uint32_t i = ptot + 1; i < nblk * 32; ++i) {
-            *mptr(i) = 0;
         }
         cb_push_back(CB_MREF, nblk);
         cb_push_back(CB_SEL, nblk);
