@@ -560,6 +560,34 @@ def test_rm_untilize_out(device, case, odt, out):
     assert p >= 0.999, (case, odt, out, p, info.get("mode"))
 
 
+RM_EPI = {"2d": (256, 2048, 2048, "2D"), "1d": (128, 2048, 4096, "1D"), "bands": (32, 2048, 2048, "BANDS"),
+          "bands_spill": (64, 2560, 4160, "P1c1k1"), "rows": (4096, 2560, 256, "ROWS")}
+RM_ACT = {None: lambda x: x, "relu": torch.relu, "silu": torch.nn.functional.silu, "exp": torch.exp}
+
+
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("act", list(RM_ACT))
+@pytest.mark.parametrize("case", list(RM_EPI))
+def test_rm_bias_act(device, case, act, bias):
+    """NAT19: the untilize fused into each family's final pack, with every epilogue form: none, the packer's ReLU, a
+    pack-thread SFPU activation (silu), a math-thread one (exp: tt-metal's unary op), each with and without a bias"""
+    M, K, N, plan = RM_EPI[case]
+    torch.manual_seed(6)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    b_t = torch.randn(1, 1, 1, N) * 0.2 if bias else torch.zeros(1, 1, 1, N)
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat16, math_fidelity="HiFi4")
+    kw = dict(bias=ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)) if bias else {}
+    y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), activation=act, plan=plan, **kw)
+    assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+    io = (amm.last_info(w) or {}).get("io") or []
+    assert not any("to_layout" in s for s in io), io
+    ref = RM_ACT[act](a_t.float() @ w_t.float() + b_t.float())
+    p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
+    assert p >= 0.999, (case, act, bias, p)
+
+
 @pytest.mark.parametrize("case", ["2d", "1d_ragged", "default_m32"])
 def test_rm_output_tensor(device, case):
     """a ROW_MAJOR output_tensor written in place (+ bias + an activation)"""

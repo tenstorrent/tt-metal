@@ -484,6 +484,9 @@ Mode1DProgram build_1d_program(
                                  {"AMM_RM_ROWS", std::to_string(Mt) + "u"},
                                  {"AMM_RM_W", std::to_string(pcno) + "u"}};
         (wr_r1 ? ow_def : in1_def).insert((wr_r1 ? ow_def : in1_def).end(), rm_def.begin(), rm_def.end());
+        if (debug::get_or("RM_ROT", "1") == "0") {  // NAT19: the probe's A / B of the writer's bank rotation
+            (wr_r1 ? ow_def : in1_def).emplace_back("AMM_RM_NOROT", "1");
+        }
     }
 
     // ILNOC1 (DESIGN.md 2.33 round 12; default on since INT4, device A/Bs 272080 QB2 / 272081 Galaxy; debug hook
@@ -749,9 +752,10 @@ Mode1DProgram build_1d_program(
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's dtype (NAT)
     pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb, tile_w));
-    pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb, tile_w));
-    if (epi.rm) {  // NAT12b: two tile rows of the row-major block
-        pd.cbs.push_back(cb(2 * pcno * otb, box, CB_RM, out_fmt, otb));
+    // (NAT19: a row-major output packs into CB_RM, the whole block, never refilled; CB 4 keeps one tile, its format)
+    pd.cbs.push_back(cb((epi.rm ? 1 : Mt * pcno) * otb, box, 4, out_fmt, otb, tile_w));
+    if (epi.rm) {
+        pd.cbs.push_back(cb(Mt * pcno * otb, box, CB_RM, out_fmt, otb));
     }
     // ISR-7: the partials in the Dst's format; INT: a fused bias's scratch (NAT) too (a bf16 Dst packs bf16 tiles)
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());

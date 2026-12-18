@@ -165,6 +165,8 @@ ones this package applies (the ops' arguments):
                       200 per application) instead of being refused: for the probe job that measures the table.
   BIAS_NOFUSE=1       C++: every plan runs without its bias and activation and matmul_io adds both after (one ttnn.add,
                       into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
+  RM_ROT=0            C++ (NAT19, DESIGN.md 2.82): a row-major output's writers take the banks in the same order on
+                      every core (no per-block rotation; amm_rm.h AMM_RM_NOROT): the probe's A / B only
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
@@ -209,7 +211,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM", "PIPE_IN0W", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK", "CCL_ROW4", "UNARY_BOUND"})
+                   "PIPE_STREAM", "PIPE_IN0W", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK", "CCL_ROW4", "UNARY_BOUND", "RM_ROT"})
 
 
 def _check(names, where):

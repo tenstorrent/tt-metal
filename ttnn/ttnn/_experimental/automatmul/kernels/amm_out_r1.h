@@ -77,11 +77,8 @@ inline void amm_out_r1(uint32_t rt0) {
     int* fp = nullptr;
 #endif
     amm_rm::block(AMM_OUT_RM, tile0, AMM_RM_ROWS, AMM_RM_W, NF, nsbh > 0 && nsbw > 0,
-                  [](uint32_t p) { return AMM_OPAGE_R1(p, NF); },
-                  [&](uint32_t src, uint32_t row, uint32_t off, uint32_t bytes) {
-                      amm_rm::write_row(fp, addr, src, row, off, bytes, [](uint32_t r) {
-                          return (AMM_OW_DRAM && (r % NB) >= 4) ? 3u : uint32_t(NOC_UNICAST_WRITE_VC);
-                      });
+                  [](uint32_t p) { return AMM_OPAGE_R1(p, NF); }, fp, addr, [](uint32_t b) {
+                      return (AMM_OW_DRAM && (b % NB) >= 4) ? 3u : uint32_t(NOC_UNICAST_WRITE_VC);
                   });
 #ifdef AMM_OUT_POSTED
     fence.finish(get_write_ptr(AMM_OUT_RM));

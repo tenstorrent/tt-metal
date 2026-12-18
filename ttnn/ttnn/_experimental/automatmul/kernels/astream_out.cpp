@@ -451,10 +451,8 @@ void kernel_main() {
 #endif
         amm_rm::block(
             AMM_OUT_RM, mt0 * Nt_out + c0, m_r, ow, Nt_out, !no_out && c0 < Nt_out,
-            [](uint32_t p) { return (p / Nt_out) * Nt_out + AMM_OCOL(p % Nt_out); },
-            [&](uint32_t src, uint32_t row, uint32_t off, uint32_t bytes) {
-                amm_rm::write_row(FENCEPTR, out_addr, src, row, off, bytes, [](uint32_t r) { return AMM_WVC(r); });
-            });
+            [](uint32_t p) { return (p / Nt_out) * Nt_out + AMM_OCOL(p % Nt_out); }, FENCEPTR, out_addr,
+            [](uint32_t b) { return uint32_t(AMM_WVC(b)); });
 #ifdef AMM_OUT_POSTED
         fence.finish(get_write_ptr(AMM_OUT_RM));  // every row popped: the CB's free space takes the fence reads
 #endif

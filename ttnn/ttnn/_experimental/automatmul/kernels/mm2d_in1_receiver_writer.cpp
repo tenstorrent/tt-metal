@@ -230,10 +230,7 @@ void kernel_main() {
                 amm_rm::block(
                     AMM_OUT_RM, out_tensor_current_w_dim_block_tile_id, AMM_RM_ROWS, AMM_RM_W, out_tensor_stride_h,
                     bh < num_blocks_h_dim_ && bw < num_blocks_w_dim_, [](uint32_t p) { return AMM_OPAGE(p, out_tensor_stride_h); },
-                    [&](uint32_t src, uint32_t row, uint32_t off, uint32_t bytes) {
-                        amm_rm::write_row(FENCEPTR, out_tensor_addr, src, row, off, bytes,
-                                      [](uint32_t r) { return AMM_RM_VC(r); });
-                    });
+                    FENCEPTR, out_tensor_addr, [](uint32_t b) { return uint32_t(AMM_RM_VC(b)); });
 #else
                 uint32_t out_tensor_sbh_start_tile_id = out_tensor_current_w_dim_block_tile_id;
                 for (uint32_t sbh = 0; sbh < out_num_nonzero_subblocks_h_; ++sbh) {

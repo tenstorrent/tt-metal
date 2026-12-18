@@ -109,6 +109,13 @@ struct AmmOwFence {
         vc[bank] = static_cast<uint8_t>(v);
         mask |= 1u << bank;
     }
+    // NAT19: row segments the caller issued (amm_rm.h: posted, set_state / with_state on static VC v through bank b's
+    // door); last_blk = the NoC address of the 64 B block holding the last byte of its last write to the bank
+    FORCE_INLINE void note_rm(uint64_t last_blk, uint32_t bank, uint32_t v) {
+        last[bank] = last_blk;
+        vc[bank] = static_cast<uint8_t>(v);
+        mask |= 1u << bank;
+    }
     // the slot can be reused once the posted data has left L1
     FORCE_INLINE void flushed() const { noc_async_posted_writes_flushed(); }
 #ifdef AMM_FENCE_EARLY
