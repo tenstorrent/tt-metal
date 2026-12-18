@@ -1,0 +1,311 @@
+"""Decode embedding and LM head programs.
+
+Embedding (one program): each of the 24 workers gathers 5 hidden column tiles of rows ids[b] from the pre-scaled bf16
+table and writes layer 0's input (bf16 copy and fp32 residual, [TH, 3840] in [TH, 32] tiles).
+
+LM head (one program): F multicasts the final hidden rows (bf16, [TH, 3840]) to the 24 DRAM workers; each computes
+the final-norm 1/rms itself (sum of squares by a ones matmul), streams its vocab column slice of W' (final-norm
+gamma folded in, bfp8, bank-stacked) and writes softcapped fp32 logits (30 * tanh(z / 30)) to [32, V/2] per chip.
+"""
+import os
+
+import torch
+
+import ttnn
+
+from .. import weights as W
+from ..model_config import Gemma4Config
+from .post_attn import F_CORE, RECT, bank_stack, f32_bits, workers
+from .smm import KDIR, TILE_BYTES, crs
+
+KTX = 120
+CACHE_ROOT = "/home/ttuser/bringup-gemma4-12b-p300/ttcache/decode"
+
+
+def _cbd(cb_id, dtype, page, ntiles, cores, tile=None):
+    fd = ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page)
+    if tile is not None:
+        fd = ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page, tile=tile)
+    return ttnn.CBDescriptor(total_size=page * ntiles, core_ranges=cores, format_descriptors=[fd])
+
+
+def _ta(t):
+    return ttnn.TensorAccessorArgs(t).get_compile_time_args()
+
+
+# ---------------------------------------------------------------------------------------------- embedding
+def build_embed_program(mesh, table, ids, xf, xb, B, th):
+    ws, _ = workers()
+    nc = KTX // len(ws)
+    assert nc * len(ws) == KTX
+    CB_SCR = 0
+    scr = 64 + 64 + B * nc * 64 + nc * th * 64 + nc * th * 128
+    cbs = [_cbd(CB_SCR, ttnn.bfloat16, scr, 1, crs(ws))]
+    rt = ttnn.RuntimeArgs()
+    for i, c in enumerate(ws):
+        rt[c[0]][c[1]] = [
+            i * nc,
+            ids.buffer_address(),
+            table.buffer_address(),
+            xf.buffer_address(),
+            xb.buffer_address(),
+        ]
+    k = ttnn.KernelDescriptor(
+        kernel_source=f"{KDIR}/embed.cpp",
+        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+        core_ranges=crs(ws),
+        compile_time_args=[CB_SCR, th, B, nc] + _ta(ids) + _ta(table) + _ta(xf) + _ta(xb),
+        runtime_args=rt,
+        config=ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
+        ),
+    )
+    return ttnn.ProgramDescriptor(kernels=[k], cbs=cbs, semaphores=[])
+
+
+def load_embedding(mesh, cache_root="/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"):
+    """The prefill model's cached table ([V, H] bf16 row-major, replicated), shared file."""
+    base = os.path.join(cache_root, "embed_scaled")
+    path = f"{base}_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin"
+    t = ttnn.as_tensor(
+        None if os.path.isfile(path) else W.embedding_scaled(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=None,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        cache_file_name=base,
+    )
+    return ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+# ---------------------------------------------------------------------------------------------- LM head
+class LMHeadWeights:
+    def __init__(self, mesh, cfg: Gemma4Config = None, wdtype=ttnn.bfloat8_b, cache_root=CACHE_ROOT):
+        cfg = cfg or Gemma4Config()
+        ws, banks = workers()
+        self.nt = cfg.vocab // cfg.tp // 32  # column tiles per chip
+        # per bank 512 columns, split 171/171/170 over its 3 workers
+        self.ncols, self.col0 = [], []
+        per_bank = self.nt // 8
+        seen = {}
+        for b in banks:
+            r = seen.get(b, 0)
+            seen[b] = r + 1
+            base, rem = divmod(per_bank, 3)
+            n = base + (1 if r < rem else 0)
+            self.ncols.append(n)
+            self.col0.append(b * per_bank + sum(base + (1 if q < rem else 0) for q in range(r)))
+        offs, tpb = [], 0
+        per = [0] * 8
+        for n, b in zip(self.ncols, banks):
+            offs.append(per[b])
+            per[b] += n * KTX
+        tpb = max(per)
+        self.offs, self.tpb, self.wdtype = offs, tpb, wdtype
+        os.makedirs(cache_root, exist_ok=True)
+        dn = {ttnn.bfloat8_b: "BFLOAT8_B", ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat16: "BFLOAT16"}[wdtype]
+        base = os.path.join(cache_root, f"lm_head_bankstack_{dn}")
+        path = f"{base}_dtype_{dn}_layout_TILE.tensorbin"
+
+        def make():
+            per_chip = []
+            for chip in range(cfg.tp):
+                w = W.lm_head(cfg, chip)  # [3840, V/2] fp32
+                seqs = [
+                    torch.cat([w[:, n * 32 : (n + 1) * 32] for n in range(c0, c0 + nc)])
+                    for c0, nc in zip(self.col0, self.ncols)
+                ]
+                st, o, t = bank_stack(seqs, banks)
+                assert o == offs and t == tpb
+                per_chip.append(st)
+                del w, seqs
+            return torch.stack(per_chip)
+
+        dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+        mem = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.DRAM,
+            ttnn.ShardSpec(dram_grid, [tpb * 32, 32], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        t = ttnn.as_tensor(
+            None if os.path.isfile(path) else make(),
+            dtype=wdtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=None,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            cache_file_name=base,
+        )
+        self.w = ttnn.to_device(t, mesh, memory_config=mem)
+
+
+def logits_tensor(mesh, cfg: Gemma4Config = None):
+    """[1, 1, 32, V/2] fp32 per chip (chip c holds vocab [c*V/2, (c+1)*V/2)); rows >= TH stay zero."""
+    cfg = cfg or Gemma4Config()
+    return ttnn.from_torch(
+        torch.zeros(1, 1, 32, cfg.vocab),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=3),
+    )
+
+
+def build_lm_program(mesh, LW: LMHeadWeights, x, logits, th, cfg: Gemma4Config = None, block_tiles=20, num_bufs=6):
+    cfg = cfg or Gemma4Config()
+    ws, banks = workers()
+    tb = TILE_BYTES[LW.wdtype]
+    block_bytes = block_tiles * tb
+    pages = 1
+    while block_bytes // pages > 16384 or block_bytes % pages:
+        pages += 1
+    (rx0, ry0), (rx1, ry1) = RECT
+    rect = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(rx0, ry0), ttnn.CoreCoord(rx1, ry1))})
+    n_rect = (rx1 - rx0 + 1) * (ry1 - ry0 + 1)
+    rect_f = rect.merge(crs([F_CORE]))
+    wk = crs(ws)
+    v = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+    m0, m1 = v((rx0, ry0)), v((rx1, ry1))
+    T16, T32 = th * 64, th * 128
+    tt = ttnn.TileDescriptor(th, 32, False)
+    CB_X, CB_W, CB_SQ, CB_ONES, CB_RINV, CB_LG, CB_PART = range(7)
+    CH = 8
+    cbs = [
+        _cbd(CB_X, ttnn.bfloat16, T16, KTX, rect_f, tt),
+        _cbd(CB_W, LW.wdtype, tb, block_tiles * num_bufs, wk),
+        _cbd(CB_SQ, ttnn.float32, T32, CH, wk, tt),
+        _cbd(CB_ONES, ttnn.bfloat16, 2048, 1, wk),
+        _cbd(CB_RINV, ttnn.float32, T32, 1, wk, tt),
+        _cbd(CB_LG, ttnn.float32, T32, 2, wk, tt),
+        _cbd(CB_PART, ttnn.float32, T32, KTX // CH, wk, tt),
+    ]
+    SEM_IN = 0
+    sems = [ttnn.SemaphoreDescriptor(id=SEM_IN, core_ranges=rect_f, initial_value=0)]
+    rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    w_addr, lg_addr = LW.w.buffer_address(), logits.buffer_address()
+    for i, c in enumerate(ws):
+        nblocks = LW.ncols[i] * KTX // block_tiles
+        rd_rt[c[0]][c[1]] = [banks[i], w_addr + LW.offs[i] * tb, nblocks, (banks[i] + i) & 3, block_bytes]
+        wr_rt[c[0]][c[1]] = [LW.ncols[i], LW.col0[i], lg_addr]
+        cp_rt[c[0]][c[1]] = [LW.ncols[i]]
+    hub_rt = ttnn.RuntimeArgs()
+    hub_rt[F_CORE[0]][F_CORE[1]] = [x.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/smm_reader.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=wk,
+            compile_time_args=[CB_W, block_tiles, tb, block_bytes // pages, pages, num_bufs],
+            runtime_args=rd_rt,
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_0_default
+            ),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/lm_writer.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=wk,
+            compile_time_args=[CB_X, CB_ONES, CB_LG, th, KTX, SEM_IN] + _ta(logits),
+            runtime_args=wr_rt,
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_1_default
+            ),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/lm_compute.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=wk,
+            compile_time_args=[
+                CB_X,
+                CB_W,
+                CB_SQ,
+                CB_ONES,
+                CB_RINV,
+                CB_LG,
+                block_tiles,
+                KTX,
+                f32_bits(1.0 / cfg.hidden),
+                f32_bits(cfg.eps),
+                f32_bits(1.0 / cfg.final_softcap),
+                f32_bits(cfg.final_softcap),
+                CB_PART,
+            ],
+            runtime_args=cp_rt,
+            config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/p1_hub.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=crs([F_CORE]),
+            compile_time_args=[CB_X, KTX, SEM_IN, th] + _ta(x),
+            runtime_args=hub_rt,
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_1_default
+            ),
+        ),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+
+
+# ---------------------------------------------------------------------------------------------- sampler
+class Sampler:
+    """Device sampler over the two chips' fp32 logits: per chip fp32 top-64 over its 131072 columns, gather to
+    [32, 128] on both chips, subtract the row max (so the bf16 values ttnn.sampling takes are exact near the top),
+    then ttnn.sampling (per-user top-k <= 64, top-p, temperature, seed). Stock ops: a sampler stage is a
+    reduction across both chips' vocab that has no overlap with the LM head stream it follows."""
+
+    K = 64
+
+    def __init__(self, mesh, cfg: Gemma4Config = None):
+        self.mesh = mesh
+        cfg = cfg or Gemma4Config()
+        self.vc = cfg.vocab // cfg.tp
+        off = torch.stack([torch.full((1, 1, 32, self.K), c * self.vc, dtype=torch.int32) for c in range(cfg.tp)])
+        self.off = ttnn.from_torch(
+            off.reshape(cfg.tp, 1, 32, self.K),
+            dtype=ttnn.int32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        )
+        self.set_params(torch.ones(32, dtype=torch.int32), torch.zeros(32), torch.ones(32), None)
+
+    def set_params(self, k, p, temp, seed):
+        """Per user (32 rows): k int (<1 or >64 = 64), p, temperature T (0 = greedy), seed int or None.
+        ttnn.sampling multiplies the values by its temp input, so it gets 1/T; greedy is (k=1, 1/T=1)."""
+        k = torch.as_tensor(k).to(torch.int64).reshape(32)
+        temp = torch.as_tensor(temp, dtype=torch.float32).reshape(32)
+        k = torch.where((k < 1) | (k > self.K), torch.full_like(k, self.K), k)
+        k = torch.where(temp == 0, torch.ones_like(k), k)
+        inv = torch.where(temp == 0, torch.ones_like(temp), 1.0 / temp.clamp(min=1e-6))
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        mk = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, mesh_mapper=rep)
+        self.k = mk(k.to(torch.int32), ttnn.uint32)
+        self.p = mk(torch.as_tensor(p, dtype=torch.float32).reshape(32), ttnn.bfloat16)
+        self.t = mk(inv, ttnn.bfloat16)
+        seeds = torch.as_tensor(seed if seed is not None else torch.arange(32)).to(torch.int64).reshape(32) & 0x7FFFFFFF
+        self.seeds = mk(seeds.to(torch.int32), ttnn.uint32)
+        self.uids = mk(torch.arange(32, dtype=torch.int32), ttnn.uint32)
+
+    def candidates(self, logits):
+        """-> (values fp32 [1,1,32,128] gathered, indices int32 [1,1,32,128] global), on both chips."""
+        vals, idx = ttnn.topk(logits, k=self.K, dim=-1, largest=True, sorted=True)
+        idx = ttnn.typecast(idx, ttnn.int32) if idx.dtype != ttnn.int32 else idx
+        idx = ttnn.add(idx, self.off)
+        gv = ttnn.all_gather(vals, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
+        gi = ttnn.all_gather(idx, dim=3, cluster_axis=1, topology=ttnn.Topology.Linear)
+        ttnn.deallocate(vals)
+        ttnn.deallocate(idx)
+        return gv, gi
+
+    def __call__(self, logits, out=None):
+        gv, gi = self.candidates(logits)
+        mx = ttnn.max(gv, dim=-1, keepdim=True)
+        rel = ttnn.subtract(gv, mx)
+        relb = ttnn.typecast(rel, ttnn.bfloat16)
+        gi_rm = ttnn.to_layout(gi, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.manual_seed(seeds=self.seeds, user_ids=self.uids)
+        tok = ttnn.sampling(relb, gi_rm, k=self.k, p=self.p, temp=self.t, output_tensor=out)
+        for t in (gv, gi, mx, rel, relb, gi_rm):
+            ttnn.deallocate(t)
+        return tok
