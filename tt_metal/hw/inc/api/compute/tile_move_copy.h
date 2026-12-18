@@ -38,7 +38,7 @@ namespace ckernel {
  * leaks into them.
  *
  * transpose_within_16x16_face must be 0 when the CB is unpacked to DST (32-bit data with UnpackToDestEn);
- * use transpose_init for a 32-bit transpose.
+ * use transpose_init for a 32-bit transpose. Within-face transpose also needs 16-row faces.
  *
  * Return value: None
  *
@@ -46,7 +46,7 @@ namespace ckernel {
  * |-----------------------------|---------------------------------------------------|----------|--------------------------------------------------------------------|----------|
  * | cbid                        | The identifier of the input circular buffer (CB)  | uint32_t | 0 to 31                                                            | True     |
  * | transpose                   | Flag to perform transpose on SrcA                 | uint32_t | Any positive value will indicate transpose is set                  | False    |
- * | transpose_within_16x16_face | Flag to perform transpose within 16x16 face       | uint32_t | Any positive value will indicate transpose within 16x16 face is set | False    |
+ * | transpose_within_16x16_face | Flag to perform transpose within 16x16 face       | uint32_t | Any positive value sets it; needs 16-row faces, no unpack to DST    | False    |
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
