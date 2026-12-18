@@ -54,7 +54,7 @@ class Profile:
         if self.users == 16:
             args += ["--batch-route", "both14", "--deep-experts", "--four-scatter", "--retain-batch"]
         if self.name == "million":
-            args += ["--bf16-million", "--page-order", "xor", "--million-scan", "ring", "--protect-gdp", "half"]
+            args += ["--bf16-million", "--page-order", "xor", "--million-scan", "peers_hand", "--protect-gdp", "half"]
         elif self.snapshots:
             args += ["--conversation-pool", "--prefill-1024"]
         elif self.users == 16:
