@@ -73,6 +73,7 @@ template <
     bool dense_tiles = false>
 ALWI void reduce_init(
     std::uint32_t icb, std::uint32_t icb_scaler, std::uint32_t ocb, std::uint32_t call_line = __builtin_LINE()) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     // REDUCE_ROW SUM/AVG uses MVMUL with swapped operands (scaler→SrcA, data→SrcB)
     // Caller must call reconfig_data_format(icb_scaler, icb) before reduce_init for this path.
     constexpr bool swap_operands = (reduce_dim == ReduceDim::REDUCE_ROW) && (reduce_type != PoolType::MAX);
