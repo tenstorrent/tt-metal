@@ -45,7 +45,7 @@ def main():
         t0 = time.time()
         M = Gemma4ForCausalLM.initialize_vllm_model(None, mesh, 2, 8192)
         cfg = M.cfg
-        Nb = 400
+        Nb = 800
         groups = kvc.vllm_layer_groups(cfg)
         specs = []
         for i in range(cfg.n_layers):
@@ -67,8 +67,8 @@ def main():
             for g in range(6):
                 t = torch.zeros(len(users), W, dtype=torch.int32)
                 for r, u in enumerate(users):
-                    base = 1 + (g * 4 + u) * 16
-                    t[r, :16] = torch.arange(base, base + 16)
+                    base = 1 + (g * 4 + u) * 32
+                    t[r, :32] = torch.arange(base, base + 32)
                 per_group[g] = t
             return [per_group[groups[i][0]] for i in range(cfg.n_layers)]
 
@@ -136,6 +136,24 @@ def main():
         print(
             f"after capture: chunked vs at-once prefill (rows 2,3) KL {kc[0].tolist()} top1 {kc[1].tolist()}",
             flush=True,
+        )
+        # 4b. one call, row 0 eager (a 1500-token chunk: no trace for its bucket) then row 1 traced (200 tokens):
+        # no device output of row 0 may be alive at row 1's replay (TT_METAL_TRACE_ALLOC_TRACKING raises otherwise)
+        ltok = ids.repeat(1 + 1500 // len(ids))[:1500].reshape(1, -1)
+        o = M.prefill_forward(
+            torch.cat([ltok, ltok]),
+            prompt_lens=[1500, 200],
+            start_pos=[0, 0],
+            empty_slots=[2, 3],
+            page_tables_per_layer=tables([2, 3]),
+            **pre,
+        )
+        solo = M.prefill_forward(
+            ltok, prompt_lens=[200], start_pos=[0], empty_slots=[3], page_tables_per_layer=tables([3]), **pre
+        )
+        kb = acc.kl_top1(o[1:2, 0], solo[:, 0])
+        print(
+            f"mixed eager+traced rows in one call: row 1 vs solo KL {kb[0].tolist()} top1 {kb[1].tolist()}", flush=True
         )
         # 5. time a 128-token prefill (device-sampled first token, as TTFT) and a 900-token suffix on a cached prefix
         for label, (s5, e5) in (("prefill 128", (0, 128)), ("suffix 128 at 448", (448, 576))):

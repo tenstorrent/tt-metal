@@ -624,7 +624,14 @@ class PrefillModel:
             x = self.forward_chunk(chunk_ids, cache, row_tables, a, s0, e=e)
             if e == end:
                 r = e - 1 - a
-                last = (self._bf(self._dyn_slice(x, "slab", r // 32 * 32, 2, 32)), r % 32)  # [1,1,32,H], row
+                slab = self._bf(self._dyn_slice(x, "slab", r // 32 * 32, 2, 32))  # [1,1,32,H], row r % 32
+                if self.traces:
+                    # served path: no device output may outlive this row, since the next row of the same batch
+                    # can replay a trace (TT_METAL_TRACE_ALLOC_TRACKING found the slab alive at that replay)
+                    h = ttnn.to_torch(ttnn.get_device_tensors(slab)[0]).reshape(32, -1).to(torch.bfloat16)
+                    ttnn.deallocate(slab)
+                    slab = h
+                last = (slab, r % 32)
             ttnn.deallocate(x)
         return last
 
