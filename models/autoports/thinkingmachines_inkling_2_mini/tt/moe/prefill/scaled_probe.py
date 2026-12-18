@@ -41,7 +41,7 @@ def decode(mesh, weights, hi, lo, mode):
     return torch.cat(all_partials, 1), torch.cat(all_records, 1)
 
 
-def report(profile):
+def report(profile, dual):
     # Reader fields are gate/up start and finish, down finish. Writer
     # fields are gather input, SiTU, row barrier, gather activation.
     raw = profile.reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 1024).long()
@@ -63,7 +63,7 @@ def report(profile):
             plan=tick(t[:, :, 4]),
             wave=tick(latency) if waves > 1 else 0,
             pair=tick(w[:, :, :, 1] - w[:, :, :, 0]),
-            down=tick(w[:, :, :, 2] - w[:, :, :, 1]),
+            down=tick(w[:, :, :, 2] - w[:, :, :, 3 if dual else 1]),
             input=tick(w[:, :, :, 3] - input_start),
             situ=tick(w[:, :, :, 4] - w[:, :, :, 3]),
             barrier=tick(w[:, :, :, 5] - w[:, :, :, 4]),
@@ -74,7 +74,7 @@ def report(profile):
     )
 
 
-def check(mesh, root, visit, sizes, modes, share, long, reuse):
+def check(mesh, root, visit, sizes, modes, share, long, reuse, dual):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
         golden = Path(os.environ["INKLING_LOCAL"]) / "moe_2048"
@@ -130,12 +130,13 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse):
                 low_a="A" in mode,
                 share=share,
                 reuse=reuse,
+                dual=dual,
             )
             tensors = [inputs, *weights, *extra, records, out]
             us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
             partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
             routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
-            report(routes[:, -72:])
+            report(routes[:, -72:], dual)
             routes = routes[:, :-72]
             actual = (
                 routes.reshape(4, -1, 2, 16, 2, 16)
@@ -167,6 +168,7 @@ def main():
     ap.add_argument("--share", action="store_true")
     ap.add_argument("--long", action="store_true")
     ap.add_argument("--reuse", choices=["down", "pair", "both"], default="")
+    ap.add_argument("--dual", action="store_true")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -179,7 +181,7 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, root, visit, args.rows, args.modes, args.share, args.long, args.reuse)
+            check(mesh, root, visit, args.rows, args.modes, args.share, args.long, args.reuse, args.dual)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

@@ -53,6 +53,17 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(2);
     const uint32_t rows = get_arg_val<uint32_t>(3);
     const uint32_t blocks = (rows + 31) / 32;
+#ifdef INK_MOE_DUAL_WEIGHT
+#ifdef INK_MOE_RECORDS
+    constexpr auto dbg = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+    constexpr auto w2 = TensorAccessorArgs<dbg.next_compile_time_args_offset()>();
+    const auto down = TensorAccessor(w2, get_arg_val<uint32_t>(5));
+#else
+    constexpr auto w2 = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+    const auto down = TensorAccessor(w2, get_arg_val<uint32_t>(4));
+#endif
+    DataflowBuffer weights(48);
+#endif
     const Noc noc;
     Semaphore<> epoch(6), arrivals(7);
     DataflowBuffer dense(7), output(16), scratch(42), scores(44), scales(45), source(46), gathered(47), meta(50);
@@ -280,6 +291,31 @@ void kernel_main() {
             }
         }
         scales.push_back(1);
+#ifdef INK_MOE_DUAL_WEIGHT
+        // Stream down stripes on NoC1 while NoC0 prefetches gate/up.
+#ifdef INK_MOE_REUSE_DOWN
+        constexpr uint32_t slots = 1;
+#else
+        constexpr uint32_t slots = 2;
+#endif
+        for (uint32_t col = wave * 8; col < wave * 8 + 8; col += slots) {
+#ifdef INK_MOE_REUSE_DOWN
+            if (col != wave * 8 && plan->expert[col] == plan->expert[col - 1]) {
+                continue;
+            }
+#endif
+            weights.reserve_back(9 * slots);
+            for (uint32_t k = 0; k < slots; ++k) {
+                const uint32_t first = (plan->expert[col + k] * 72 + worker) * 9;
+                for (uint32_t j = 0; j < 9; ++j) {
+                    noc.async_read(down, weights, 2048, {.page_id = first + j}, {.offset_bytes = (k * 9 + j) * 2048});
+                }
+            }
+            noc.async_read_barrier();
+            weights.push_back(9 * slots);
+        }
+        mark(18 + wave * 7);
+#endif
         source.wait_front(1);
         mark(20 + wave * 7);
         gathered.reserve_back(72);

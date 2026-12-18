@@ -9,7 +9,9 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low_a=False, share=False, reuse=""):
+def program(
+    x, weights, out, rows, *, records=None, exact=False, low_x=None, low_a=False, share=False, reuse="", dual=False
+):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
     if not 1 <= rows <= 2048 or tuple(x.shape) != (32 * blocks, 2304) or tuple(out.shape) != tuple(x.shape):
@@ -66,6 +68,14 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
     extra = [r.buffer_address() for r in debug]
     if low_x is not None:
         extra.append(low_x.buffer_address())
+    gate_pages, down_pages = (32 if pair else 16), 18
+    if dual:
+        if split or not exact:
+            raise ValueError("Dual weight reads are tested with exact, single-term input")
+        flags.append(("INK_MOE_DUAL_WEIGHT", "1"))
+        debug.append(weights[3])
+        extra.append(addresses[3])
+        gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -82,7 +92,7 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
                 [x, out, *debug],
                 ttnn.WriterConfigDescriptor(),
                 [(c, [x.buffer_address(), out.buffer_address(), i, rows, *extra]) for i, c in enumerate(coords)],
-                flags + ([("INK_MOE_RECORDS", "1")] if debug else []),
+                flags + ([("INK_MOE_RECORDS", "1")] if records is not None else []),
             ),
             kernel(
                 "../moe/prefill/compute.cpp",
@@ -95,7 +105,7 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
-            buffer(cores, 1, ttnn.bfloat16, 32 if pair else 16),
+            buffer(cores, 1, ttnn.bfloat16, gate_pages),
             *([] if split else [buffer(cores, 6, ttnn.bfloat16, 72)]),  # persistent 32-token row-major X stripe
             buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
             buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
@@ -105,7 +115,7 @@ def program(x, weights, out, rows, *, records=None, exact=False, low_x=None, low
             buffer(cores, 45, ttnn.float32, 1),
             buffer(cores, 46, ttnn.bfloat16, 2),
             buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
-            buffer(cores, 48, ttnn.bfloat16, 18),
+            buffer(cores, 48, ttnn.bfloat16, down_pages),
             buffer(cores, 49, ttnn.float32, 1 if exact else 8),
             *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),

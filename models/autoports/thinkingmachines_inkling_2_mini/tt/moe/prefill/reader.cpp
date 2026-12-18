@@ -72,7 +72,7 @@ void kernel_main() {
     const auto router = TensorAccessor(a, get_arg_val<uint32_t>(0));
     const auto bias = TensorAccessor(b, get_arg_val<uint32_t>(1));
     const auto pair = TensorAccessor(c, get_arg_val<uint32_t>(2));
-    const auto down = TensorAccessor(d, get_arg_val<uint32_t>(3));
+    [[maybe_unused]] const auto down = TensorAccessor(d, get_arg_val<uint32_t>(3));
     const uint32_t worker = get_arg_val<uint32_t>(4);
     const uint32_t rows = get_arg_val<uint32_t>(5);
     const Noc noc;
@@ -117,7 +117,7 @@ void kernel_main() {
     }
     factors.push_back(1);
 #endif
-    DataflowBuffer weights(48);
+    [[maybe_unused]] DataflowBuffer weights(48);
     for (uint32_t wave = 0; wave < waves; ++wave) {
         mark(16 + wave * 7);
         const uint32_t slot = wave * 8 + worker / 9;
@@ -140,9 +140,14 @@ void kernel_main() {
         } else
 #endif
         {
+#ifdef INK_MOE_DUAL_WEIGHT
+            ink::stream<1, 144, 16>(pair, base);
+#else
             ink::stream<1, 144, 8>(pair, base);
+#endif
         }
         mark(17 + wave * 7);
+#ifndef INK_MOE_DUAL_WEIGHT
         for (uint32_t col = wave * 8; col < wave * 8 + 8; ++col) {
 #ifdef INK_MOE_REUSE_DOWN
             if (col != wave * 8 && plan->expert[col] == plan->expert[col - 1]) {
@@ -158,6 +163,7 @@ void kernel_main() {
             weights.push_back(9);
         }
         mark(18 + wave * 7);
+#endif
     }
 #ifdef INK_MOE_REUSE_PAIR
     noc.async_atomic_barrier();
