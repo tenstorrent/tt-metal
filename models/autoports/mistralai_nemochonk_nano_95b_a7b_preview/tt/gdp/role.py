@@ -133,7 +133,11 @@ class GdpResident:
                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
         self.land_bytes = LAND_SLOTS * self.R * 64
-        self.landing = sharded(None, [1, self.land_bytes // 2], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        from ..fused.resident import LANDING_MODE
+
+        # resident landing only for NCF_LANDINGS=resident (fused programs otherwise declare a program landing)
+        self.landing = (sharded(None, [1, self.land_bytes // 2], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+                        if LANDING_MODE != "cb" else None)
         cb = gd.const_tiles_bf16()  # [14*32, 32]
         cf = gd.const_tiles_fp32()  # [2*32, 32]
         self.ccb = sharded(torch.cat([cb] * n), [cb.shape[0], 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
@@ -176,8 +180,17 @@ class GdpRole:
         self.res = resident or GdpResident(mesh, batch, users_per_core=users_per_core, placement_map=self.core)
         assert self.res.matches(batch, users_per_core, self.core), "GdpResident placement differs"
         self.cores = list(self.res.cores)
-        self.landing, self.land_bytes = self.res.landing, self.res.land_bytes
-        prog.io_tensors += [self.landing, self.res.ccb, self.res.ccf, consts.st.conv, consts.st.rec, consts.hcb,
+        self.land_bytes = self.res.land_bytes
+        if self.res.landing is None:
+            assert hasattr(prog, "landing"), "GdpRole outside a FusedProgram needs NCF_LANDINGS=resident"
+            # written by this program's projection streamers, read by its GDP cores: a program landing (L1 contract)
+            self.landing = None
+            self.land_base = prog.landing(f"{name}.landing", ttnn.uint32, 1, page=self.land_bytes)[1]
+        else:
+            self.landing = self.res.landing
+            self.land_base = self.landing.buffer_address()
+            prog.io_tensors.append(self.landing)
+        prog.io_tensors += [self.res.ccb, self.res.ccf, consts.st.conv, consts.st.rec, consts.hcb,
                             consts.hcf, slot_tab]
         self.land_sem = prog.sem(f"{name}.land", self.cores)
 
@@ -203,7 +216,7 @@ class GdpRole:
         rd_addr = [st.conv.buffer_address(), st.rec.buffer_address(), c.hcb.buffer_address(), c.hcf.buffer_address(),
                    slot_tab.buffer_address()]
         hg = {(v.x, v.y): k for k, v in self.core.items()}
-        land = self.landing.buffer_address()
+        land = self.land_base
 
         def ncrisc(chip, core):
             h, g = hg[(core.x, core.y)]
@@ -235,4 +248,4 @@ class GdpRole:
         return [c for h in range(gd.H_LOCAL) for c in self.column(h, rt)]
 
     def land_addr(self, slot: int) -> int:
-        return self.landing.buffer_address() + slot * self.R * 64
+        return self.land_base + slot * self.R * 64

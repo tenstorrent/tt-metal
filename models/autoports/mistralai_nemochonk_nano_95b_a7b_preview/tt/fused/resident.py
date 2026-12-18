@@ -112,3 +112,55 @@ def entry_sem(mesh, cores):
         h = _t.create_global_semaphore(mesh, crs(cores), 0)
         _ENTRY[key] = (h, int(_t.get_global_semaphore_address(h)))
     return _ENTRY[key][1]
+
+
+_SHADOW = {}
+
+
+class Shadow:
+    """Address ranges reserved on every core by residents that live on a few cores only. L1 is allocated in lockstep,
+    so the hub state (X, Z per parity: ~176 KB at B=16 on the hub cores) reserves its range on all cores; on every
+    other core that range is free memory no allocator will hand out. `take` places a resident of other, disjoint
+    cores there (raw address users; no host upload). The L1 contract then counts it once."""
+
+    def __init__(self, mesh, owner_cores, spans):
+        self.mesh = mesh
+        self.owner = {(c.x, c.y) for c in owner_cores}
+        spans = sorted(spans)
+        merged = []
+        for a, n in spans:
+            if merged and merged[-1][0] + merged[-1][1] == a:
+                merged[-1][1] += n
+            else:
+                merged.append([a, n])
+        self.base, self.size = max(merged, key=lambda m: m[1])
+        self.fill = {}  # core -> bytes used from base
+        self.named = {}  # name -> (address, bytes, cores)
+
+    def take(self, name, cores, nbytes):
+        """Address of `nbytes` on `cores` (disjoint from the owner's), the same for every call with `name`; None if
+        it does not fit (callers then allocate their own resident)."""
+        mine = {(c.x, c.y) for c in cores}
+        assert not mine & self.owner, f"shadow {name}: cores overlap the owner's"
+        if name in self.named:
+            a, n, cs = self.named[name]
+            if nbytes <= n and mine <= cs:
+                return a
+            raise ValueError(f"shadow {name}: re-taken with {nbytes} B on other cores or more bytes ({n})")
+        off = max((self.fill.get(k, 0) for k in mine), default=0)
+        off = -(-off // 64) * 64
+        if off + nbytes > self.size:
+            return None
+        for k in mine:
+            self.fill[k] = off + nbytes
+        self.named[name] = (self.base + off, nbytes, mine)
+        return self.base + off
+
+
+def set_shadow(mesh, owner_cores, spans):
+    _SHADOW[id(mesh)] = Shadow(mesh, owner_cores, spans)
+    return _SHADOW[id(mesh)]
+
+
+def shadow(mesh):
+    return _SHADOW.get(id(mesh))

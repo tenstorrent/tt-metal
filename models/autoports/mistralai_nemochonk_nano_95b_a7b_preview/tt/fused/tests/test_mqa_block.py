@@ -193,7 +193,7 @@ def main():
                 o = (s @ V).reshape(-1)  # [nh * 256]
                 if model == "dev":
                     o_model[u] = (Q, Kn, Vn, o)
-                    o = round_srcb(bf(o).float()).double()
+                    o = round_srcb(o.float()).double()  # one rounding, as the MQA stage (fp32 DST -> 1+6 bits)
                 y[u] = o @ Wo_[:, :nh * 256].T
         for u in range(B):
             if not active[u] or a.fused:

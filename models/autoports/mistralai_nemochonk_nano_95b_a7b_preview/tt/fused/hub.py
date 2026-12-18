@@ -110,6 +110,12 @@ class ResidualState:
         allc = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
         self.zsem_handles = [ttnn.create_global_semaphore(mesh, allc, 0) for _ in range(2)]
         self.zsem = [int(ttnn.get_global_semaphore_address(s)) for s in self.zsem_handles]
+        # X and Z reserve their range on every core (lockstep L1): other cores may use it (resident.Shadow)
+        from .resident import set_shadow
+
+        fb = p.RT * p.F * 4096
+        self.shadow = set_shadow(mesh, p.cores, [(self.x.buffer_address(), NSTREAM * fb)]
+                                 + [(z.buffer_address(), NCHIP * fb) for z in self.z])
 
     # ------------------------------------------------------------------ host access (tests)
     def x_layout(self, X):
