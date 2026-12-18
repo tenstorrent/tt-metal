@@ -42,6 +42,9 @@ class Geometry:
     use_srcs: bool = False
     dest_acc: bool = False
     twos_complement: bool = False
+    #: Tiles per row when the L1 holds whole rows rather than tiles. The
+    #: unpacker reorders the rows into tiles (tilize). None reads tiles as stored.
+    tilize_ct_dim: Optional[int] = None
 
     def __post_init__(self) -> None:
         # The codec tests dest_acc with a plain ``if`` and DestAccumulation has

@@ -41,14 +41,19 @@ class DataCopySpec:
     """``Op.DataCopy``.
 
     `data_copy_type` names the src register the copy goes through. None goes
-    straight to Dest wherever the harness unpacks to Dest.
+    straight to Dest wherever the harness unpacks to Dest. `tilize_ct_dim`
+    says the input holds whole rows of that many tiles, which the unpacker
+    tilizes.
     """
 
     data_copy_type: Optional[DataCopyType] = None
+    tilize_ct_dim: Optional[int] = None
     OP: ClassVar[Op] = Op.DataCopy
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(self.data_copy_type, arch=arch)
+        return pipeline(
+            self.data_copy_type, arch=arch, tilize_ct_dim=self.tilize_ct_dim
+        )
 
 
 @dataclass(frozen=True)

@@ -1014,6 +1014,79 @@ def test_a_datacopy_rounds_where_the_mov_is_unmeasured():
     assert out.flatten().float().tolist() == [1.0 + 2**-7] * TILE
 
 
+@pytest.mark.parametrize(
+    "data_copy_type, tile_dimensions",
+    [
+        (DataCopyType.A2D, (32, 32)),
+        (DataCopyType.B2D, (32, 32)),
+        (DataCopyType.A2D, (1, 32)),
+        (DataCopyType.A2D, (8, 32)),
+    ],
+    ids=["A2D-32x32", "B2D-32x32", "A2D-1x32", "A2D-8x32"],
+)
+def test_a_tilize_copy_reorders_whole_rows_into_tiles(data_copy_type, tile_dimensions):
+    """Two rows of two tiles, held row-major in L1, come out tile by tile."""
+    tile_rows, tile_cols = tile_dimensions
+    num_faces = 4 if tile_rows == 32 else 2
+    face_r_dim = tile_rows // 2 if num_faces == 4 else tile_rows
+    dims = [2 * tile_rows, 2 * tile_cols]
+    rows = torch.arange(dims[0] * dims[1], dtype=torch.float32)
+    golden = get_golden(DataCopySpec(data_copy_type, tilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli(
+        [rows], DataFormat.Float16_b, num_faces=num_faces, face_r_dim=face_r_dim
+    )
+    out = golden.run(
+        image,
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        num_faces=num_faces,
+        face_r_dim=face_r_dim,
+    )
+    expected = tilize_block(
+        rows.to(torch.bfloat16).float(),
+        dims,
+        stimuli_format=DataFormat.Float32,
+        tile_dimensions=list(tile_dimensions),
+    )
+    assert torch.equal(out.flatten().float(), expected.flatten())
+
+
+def test_a_tilize_of_32_bit_unpacks_straight_to_dest():
+    """Float32 at dest_acc tilizes on its way to Dest and keeps every bit."""
+    rows = torch.arange(2 * TILE, dtype=torch.float32) + 2**-20
+    golden = get_golden(DataCopySpec(tilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli([rows], DataFormat.Float32)
+    out = golden.run(image, DataFormat.Float32, DataFormat.Float32, dest_acc=True)
+    assert golden.last_chain.steps[0].name == "l1_to_dest(in0..in0_t1)"
+    expected = tilize_block(rows, [32, 64], stimuli_format=DataFormat.Float32)
+    assert torch.equal(out.flatten(), expected.flatten())
+
+
+def test_a_tilize_keeps_each_mx_datum_on_its_stored_row_scale():
+    """An MX block shares a scale across 32 datums of one stored row. Tilizing
+    reads each datum with its own row's scale, so a row of large values does not
+    coarsen the small ones that land beside them in a tile."""
+    rows = torch.full((32, 64), 0.0078125)
+    rows[0, :32] = 96.0
+    golden = get_golden(DataCopySpec(DataCopyType.A2D, tilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli([rows.flatten()], DataFormat.MxFp8R)
+    dest = []
+    golden.run(image, DataFormat.MxFp8R, DataFormat.Float16_b, dest_out=dest)
+    tiles = torch.cat(dest).reshape(2, 32, 32)
+    # Tile 0 face 0 row 0 holds the large values, row 1 the small ones intact.
+    assert tiles[0, 0, :16].tolist() == [96.0] * 16
+    assert tiles[0, 0, 16:32].tolist() == [0.0078125] * 16
+
+
+def test_a_tilize_refuses_an_input_that_is_not_whole_rows():
+    golden = get_golden(DataCopySpec(DataCopyType.A2D, tilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli([torch.ones(3 * TILE)], DataFormat.Float16_b)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="not whole rows"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b)
+
+
 def test_a_second_operand_a_chain_never_reads_is_refused():
     """The single-tile path checks this the way run_l1 and the blocked path do."""
     with pytest.raises(  # allow-pytest.raises: host-only test

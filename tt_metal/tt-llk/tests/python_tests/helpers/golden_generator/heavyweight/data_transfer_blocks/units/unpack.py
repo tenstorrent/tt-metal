@@ -9,11 +9,14 @@ too, because Dest takes the format the unpacker landed in. See `README.md`,
 "units/unpack.py".
 """
 
+from functools import lru_cache
 from typing import FrozenSet, Mapping, Optional, Union
 
 import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import DestAccumulation
+from helpers.tile_constants import FACE_C_DIM, MAX_NUM_FACES
+from helpers.tilize_untilize import tilize_block
 
 from ..l1_support import Geometry, L1Buffer, L1Support
 from ..storage import (
@@ -269,7 +272,7 @@ class Unpack:
                     f"{sorted(str(f) for f in SRC_STORAGE_FORMATS)}."
                 )
             )
-        values = self.l1.read(l1_bytes, l1_format, geometry)
+        values = tilize(self.l1.read(l1_bytes, l1_format, geometry), geometry)
         return to_src_storage(values, src_format, self.src_mantissa(src_format))
 
     def l1_to_srcs(
@@ -339,7 +342,10 @@ class Unpack:
                 )
         # The argument pins the layout read, the way l1_to_srcs pins its own:
         # one dest_acc, not one in the signature and another in the geometry.
-        values = self.l1.read(l1_bytes, l1_format, geometry.but(dest_acc=dest_acc))
+        values = tilize(
+            self.l1.read(l1_bytes, l1_format, geometry.but(dest_acc=dest_acc)),
+            geometry,
+        )
         # Truncate here. Unlike the FPU's write to Dest, this path has no
         # rounding stage, and a plain cast would round.
         keep = DEST_MANTISSA_BITS.get(dest_format)
@@ -438,3 +444,42 @@ class Unpack:
                 f"as None to derive it from the input format."
             )
         return dest_format
+
+
+@lru_cache(maxsize=None)
+def _tilize_order(rows: int, cols: int, tile_rows: int, tile_cols: int) -> torch.Tensor:
+    """Row-major index of each datum in tile order.
+
+    Built from an ``arange``, since the helper casts to its format's dtype.
+    """
+    return (
+        tilize_block(
+            torch.arange(rows * cols),
+            dimensions=[rows, cols],
+            stimuli_format=DataFormat.Int32,
+            tile_dimensions=[tile_rows, tile_cols],
+        )
+        .flatten()
+        .long()
+    )
+
+
+def tilize(values: torch.Tensor, geometry: Geometry) -> torch.Tensor:
+    """Reorder whole rows of L1 into tiles, where `geometry` says the L1 holds rows.
+
+    Each datum is decoded from its own L1 position first, so an MX datum keeps
+    the block scale of the row it was stored in.
+    """
+    if geometry.tilize_ct_dim is None:
+        return values
+    tile_rows = geometry.face_r_dim * (2 if geometry.num_faces == MAX_NUM_FACES else 1)
+    tile_cols = FACE_C_DIM * (1 if geometry.num_faces == 1 else 2)
+    cols = geometry.tilize_ct_dim * tile_cols
+    flat = values.reshape(-1)
+    rows, remainder = divmod(flat.numel(), cols)
+    if remainder or rows % tile_rows:
+        raise ValueError(
+            f"{flat.numel()} datums are not whole rows of {geometry.tilize_ct_dim} "
+            f"tiles of {tile_rows}x{tile_cols}"
+        )
+    return flat[_tilize_order(rows, cols, tile_rows, tile_cols)]
