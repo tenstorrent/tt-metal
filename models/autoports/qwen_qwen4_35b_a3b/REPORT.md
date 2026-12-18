@@ -39,3 +39,18 @@
   fabric connection args. Gather is the larger part; better split planned (receive directly into HC cores).
 - Tooling: `tt-triage` binary absent → devjob uses tools/tt-triage.py; first device open right after a reset failed
   once with "Expected 2 eth links" (transient; rerun after a further wait passed).
+- 08:00–10:00 fused GDN layer, attention half, one program per chip (kernels/gdn_layer.cpp,
+  tests/test_fused_gdn_layer.py): HC mix → x gathered at hub, one 128 KB multicast → qkvzab projection on cores 0..92
+  (bank-packed weight blobs, one DRAM read per core) → tiles to 16 GDN cores → GDN out gathered at hub, multicast to HC
+  cores → out-proj on HC core j → fabric all-reduce (global semaphores decremented, receive slots by parity) → combine.
+  PASS at B=1 and B=32 on real layer-0 weights: mixed-x PCC 0.99997, GDN out 0.99996–0.99998, state 0.999998, hyper
+  delta 0.99987, both chips bit-identical. Time (device ticks, 1.35 GHz assumed): B=1 ≈240k ≈178 µs; B=32 ≈1.06M ≈785 µs.
+  Half-layer DRAM floor ≈23.5 MB/chip ≈49 µs. Steps and measured effect:
+  64 per-core multicasts of x → hub gather + one multicast: −170 µs; DRAM priority for HC-mix inputs (bulk prefetch
+  waits for a go after the 64 HC cores have their mix weights): HC weights in at 30k instead of 107k ticks;
+  mix semaphores polled between bulk reads + bank-packed blobs: mix chain −45k ticks; GDN output via hub instead of 16
+  concurrent multicasts: −50k ticks. Lessons: many concurrent multicasts with path reservation are slow (µs each),
+  one large multicast from one core is fast; a RISC that issues hundreds of single-tile reads stalls for tens of µs.
+  Remaining gaps (largest first): GDN core compute 25 µs conv/norm/gates + 20–24 µs per user + 10 µs out-norm (fp32
+  per-head on one core; plan: conv+gates on projection cores, state split by v-column over 4 cores); DRAM ≈370 GB/s
+  with ~110 readers vs ~480 with ~32 bank-adjacent readers; hub_down 18 µs; projection FPU at HiFi4.
