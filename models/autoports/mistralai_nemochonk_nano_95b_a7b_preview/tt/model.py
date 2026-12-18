@@ -71,6 +71,7 @@ class NemoChonk:
                 else:
                     self.ffn_w.append(None)
         self.max_slots = max_slots
+        self.prof = {}  # NEMO_TRACE=2: seconds per prefill part (synchronized; for breakdowns only)
         self.caches = caches  # set by allocate_caches()
 
     # ---------------------------------------------------------------- caches / state
@@ -96,17 +97,26 @@ class NemoChonk:
         X = Streams.from_embedding(self.embed(idt))
         ttnn.deallocate(idt)
         gstate, mcache = self.caches["gdp"], self.caches["mqa"]
-        trace = os.environ.get("NEMO_TRACE") == "1"
+        trace = os.environ.get("NEMO_TRACE", "0")
+        prof = self.prof if trace == "2" else None
+        t_last = [time.time()]
 
         def mark(what, b):
-            if trace:
-                ttnn.synchronize_device(self.mesh)
-                print(f"[prefill] block {b.idx} {what} {time.time():.3f}", flush=True)
+            if trace == "0":
+                return
+            ttnn.synchronize_device(self.mesh)
+            now = time.time()
+            if prof is not None:
+                prof[what] = prof.get(what, 0.0) + now - t_last[0]
+            else:
+                print(f"[prefill] block {b.idx} {what} {now:.3f}", flush=True)
+            t_last[0] = now
 
+        mark("embed", self.blocks[0])
         for b, gl, mw, fw in zip(self.blocks, self.glue, self.mixer_w, self.ffn_w):
-            mark("start", b)
             h = X.read(gl.mix_read, gl.mix_norm)
             u = X.read(gl.sc_read, gl.sc_norm) if b.ffn == "moe" else None
+            mark("reads", b)
             if b.mixer == "gdp":
                 y = self.gdp.gdp_prefill(mw, h, gstate[b.idx], slot, start, T)
             else:
@@ -114,14 +124,19 @@ class NemoChonk:
             ttnn.deallocate(h)
             mark(b.mixer, b)
             y = all_reduce(y)
+            mark("all_reduce", b)
             X.write(gl.mix_write, y)
-            mark("mixer all-reduce+write", b)
+            mark("writes", b)
             ttnn.deallocate(y)
             if b.ffn != "none":
                 g = X.read(gl.ffn_read, gl.ffn_norm)
+                mark("reads", b)
                 z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u)
+                mark(b.ffn, b)
                 z = all_reduce(z)
+                mark("all_reduce", b)
                 X.write(gl.ffn_write, z)
+                mark("writes", b)
                 ttnn.deallocate(z)
                 ttnn.deallocate(g)
                 if u is not None:

@@ -52,9 +52,13 @@ def main():
             ids = torch.randint(1000, 200000, (L,), generator=g)
             with heartbeat(f"prefill {L} warm-up"):
                 run(m, mesh, ids, pt)
+            m.prof.clear()
             with heartbeat(f"prefill {L}"):
                 ts = run(m, mesh, ids, pt)
             tot = sum(ts)
+            if m.prof:
+                print("RES breakdown (synchronized):", {k: round(v, 3) for k, v in sorted(m.prof.items(), key=lambda kv: -kv[1])}, flush=True)
+                m.prof.clear()
             print(f"RES prefill L={L}: {tot:.3f} s ({L / tot:.0f} tok/s); chunks {[round(t, 3) for t in ts]} | "
                   f"{floor(L)}", flush=True)
     finally:
