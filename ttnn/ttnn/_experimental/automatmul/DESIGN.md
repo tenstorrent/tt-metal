@@ -10948,6 +10948,31 @@ axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.76
   fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The
   program's offline audit is clean and identical to one that ran clean in 290786 / 289179.
 
+
+**INT's merge check of 803d378f256 (2026-12-18).** The collective audit against 136a073784a showed 15 Galaxy split -> fused
+moves (fused-at-own-clock price + the counted reader; QB2 0 moves). Each mapped to a measured fused / split pair (us,
+a09u14): from 292068, l70_ff2 bf8 512 / 1024 / 2048 70.96 / 121.13 / 230.7 vs split 70.16 / 127.1 / 250.46 (tt 80.8 /
+134.7 / 256.9); q_gdn_out bf8 2048 / 4096 262.07 / 541.98 vs 334.7 / 668.2 (tt 297.8 / 555.3); l70_ff2 bf16 512 84.53
+vs 84.02 (tt 90.3; this one moves only with the fabric off). **l70_ff2 bf8 S 512: fused 1 % over split (70.96 vs
+70.16), inside the noise, 0.878 of tt: accepted.** The three without a pair, ABBA 295155 (f s t t s f, fabric on, tree
+803d378f256):
+
+| case | fused | split | tt best | fused / tt |
+|---|---|---|---|---|
+| q_attn_qkv bf16 S 512 (ring 8) | 144.2, 146.6 | 166.9, 166.9 | tt_fused 176.9, 176.8 | 0.822 |
+| ring 4, S 512, K 3584, N 512, x bf8 | 57.7, 57.7 | 58.3, 58.3 | tt_fused 61.7, 61.8 | 0.934 |
+| line 8 (FABRIC_1D), S 1024, K 5120, N 1024, x bf8 | 213.4, 213.0 | 266.3, 266.7 | tt_fused 193.1, 193.3 | 1.104 |
+
+Landed (items 42 / 43, head c6975aa95ee); 295140 (the post-hoc bf8 confirmation) cancelled: 292068 and 295155 measured
+the programs the price picks.
+- **GCL3-L8 (open, release blocker): the Galaxy line of 8 under FABRIC_1D.** tt-metal accepts Topology.Linear, so a line
+  is on the bar. At the line-8 point above automatmul's fused AG is 1.104 of tt's fused AG (its split 1.38). Model view:
+  on a line the store-and-forward gather's longest worker (die n - 2's forward worker) sends n - 1 = 7 segments against
+  3.5 on a ring; the offline prices of the Qwen / Llama shapes on a line of 8 / 4 are 1.3-1.9x their ring prices
+  (q_gdn_out bf16 4096 1500 vs 783 us). tt's fused AG on a line is not measured beyond this point. Next: per-worker
+  zone stamps (XG_SEND0 / XG_SENT / XG_TAIL) line vs ring, a Linear-topology bench of every AG shape vs tt, and the
+  multicast gather (GCL-1) for natural-weight lines (the routers forward; each worker sends its own slice once).
+
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
