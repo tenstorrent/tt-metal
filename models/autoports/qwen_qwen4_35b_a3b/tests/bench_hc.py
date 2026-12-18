@@ -69,6 +69,21 @@ def main():
             t_mix, _ = timeit(md, lambda: hcp.mix(hc, h, y, d))
             t_base_mix, (_, inj) = timeit(md, lambda: P.hc_mix(hc, h))
             t_base_comb, _ = timeit(md, lambda: P.hc_combine(h, y, inj))
+            # numerics vs the ttnn chain on the same h (no pending combine)
+            host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+            m_hc, d_hc = hcp.mix(hc, h)
+            m_b, inj_b = P.hc_mix(hc, h)
+            mh, mb_ = host(m_hc), host(m_b)
+            rel = ((mh - mb_).norm() / mb_.norm()).item()
+            ib = host(inj_b)[..., :4]
+            ih = 2 * torch.sigmoid(host(d_hc)[..., 256::32][..., :4] / 4)
+            reli = ((ih - ib).norm() / ib.norm()).item()
+            bfr = ((mb_.bfloat16().float() - mb_).norm() / mb_.norm()).item()
+            print(
+                f"[hc-num] Tp={Tp} xn {hcp.xn_dt} sq {hcp.sq_dt}: mixed rel err vs ttnn chain {rel:.3e} "
+                f"(bf16 rounding of the chain's own output: {bfr:.3e}), inj rel err {reli:.3e}",
+                flush=True,
+            )
             mb = Tp * 8192 * 4 / 2**20
             print(
                 f"[hc] Tp={Tp}: fused norm {t_norm:.3f} ms, norm+combine {t_normc:.3f}, Wd' matmul {t_mm:.3f}, "

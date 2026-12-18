@@ -58,6 +58,8 @@ class PrefillHC:
         self._hcw = {}
         # precision of the normalized streams xn (bf16 as in the fused decode HC, or fp32)
         self.xn_dt = FP32 if os.environ.get("QWEN4_PF_HC_XN32", "0") == "1" else BF16
+        # precision of the squares the norm sums (on the FPU: bf16, or fp32 unpacked as tf32)
+        self.sq_dt = FP32 if os.environ.get("QWEN4_PF_HC_SQ32", "0") == "1" else BF16
         self.cc_mm = ttnn.init_device_compute_kernel_config(
             mesh.arch(),
             math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_PF_FIDELITY", "HiFi3")),
@@ -93,7 +95,7 @@ class PrefillHC:
 
     # -- programs --------------------------------------------------------------------------------------------------
     def _prog(self, mode, combine, Tp):
-        key = (mode, combine, Tp, self.xn_dt)
+        key = (mode, combine, Tp, self.xn_dt, self.sq_dt)
         if key in self._progs:
             return self._progs[key]
         rt = Tp // 32
@@ -125,7 +127,7 @@ class PrefillHC:
                 spec.update(y=(FP32, 16), inj=(FP32, 2))
             if mode == 0:
                 spec.update(
-                    nw=(BF16, 16), one=(BF16, 1), hp=(FP32, 64), sq=(BF16, 64), r=(FP32, 1), xn=(self.xn_dt, 16)
+                    nw=(BF16, 16), one=(BF16, 1), hp=(FP32, 64), sq=(self.sq_dt, 64), r=(FP32, 1), xn=(self.xn_dt, 16)
                 )
         for n in names:
             if n in spec:
