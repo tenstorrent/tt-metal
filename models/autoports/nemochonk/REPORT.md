@@ -1,4 +1,4 @@
-Current item: configuration buffer and sparse TP4 checks during GPQA-10 | Started 2026-12-18T03:20:03Z | Next: profile full step and prefix reuse, API | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: router precision diagnosis during GPQA-10 | Started 2026-12-18T03:21:42Z | Next: profile full step and prefix reuse, API | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -177,3 +177,9 @@ Estimate 0.22 h. Position 16 layer test reads 160 experts, 522.24 µs of expert 
 Estimated 0.15 h for the configuration buffer probe. Blackhole HAL reserves 69 KiB on Tensix, and worker_l1_size directly selects how much of the 1.5 MiB is usable for kernels and tensors. Derive the bound from the rest of the forward step above the 10.5 ms sum at short contexts, up to roughly 1.5 ms. Test 101 KiB to increase overlap during sublayer transitions. This spends 32 KiB of space for circular buffers, so require successful full B16 binding too.
 
 e40d734ce7 queues optional TP4 indexing tests. Replicating the index scan costs at least 524.288 µs per DSA layer at 1M. Dividing among four ranks could save 393.216 µs in the DRAM floor per layer if the exchange of 2048 candidates and global selection are cheap enough. Separately evaluate GDP input-only BFP8, BF16 output. Projected savings up to 0.834 ms B1 DRAM floor. See [CPU sensitivity study](reference/notes.md).
+
+## Router precision
+
+Estimate 0.10 h for isolating rounding boundaries on the 14,336 original short golden row/layer pairs. Compare exact expert sets with rounding only the input residuals, mixed vector, shortcut, and combinations. A complete switch to FP32 residuals alone doubles residual storage, another 55,296 bytes per boundary core. Consider alternatives that keep the residual precision gain with less L1. In a92665ee36 the largest KL positions 49 and 227 measured 0.32206 and 0.10284 respectively. Five short positions contribute 54.0% of KL. All short top-token differences have fp32 logit margins below 0.15. Largest long positions 32799, 32768 and 32769 measured 0.17253, 0.14984 and 0.12280. Five contribute 42.8%. Check divergence on the same tokens for precision changes.
+
+CPU rounding diagnosis, 0.009 h. Exact sets match 14,336/14,336 without rounding. Rounding only original residuals, only mixed residuals, only shortcut, then all three changed 143, 136, 139, 272 expert sets respectively. Each mismatch replaced one expert. Mixed rounding alone reproduced the position 511 miss on layer 27. Keeping the mix at FP32 removes 83/272 changes in aggregate when the other two terms are still BF16. Test a shortcut reader that computes both gamma-scaled activations and squares from FP32 registers. 0.15 h planned. Keep the baseline for comparison until validating every bucket.

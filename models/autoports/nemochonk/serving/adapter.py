@@ -72,7 +72,7 @@ class NemoChonkForCausalLM:
         self.vocab_size = vocab_size
         self.cache = None
         self.prefix_slots = 0
-        self.buckets = tuple(b for b in (1, 4, 8) if b < capacity) + (capacity,)
+        self.buckets = tuple(b for b in (1, 2, 4, 8) if b < capacity) + (capacity,)
         self.stats = open(os.environ["NEMO_STATS"], "a", buffering=1) if os.getenv("NEMO_STATS") else None
 
     def _record(self, start, **data):
@@ -193,6 +193,13 @@ class NemoChonkForCausalLM:
             reload_sampling_params=reload_sampling_params,
             reset_sampling_state=reset_sampling_state,
         )
+        detail = {}
+        if self.stats and hasattr(self.generator, "active"):
+            # Plugin tensors can be stale under async decode. The model
+            # advances only active physical lanes, after each submission.
+            positions = [self.generator.ends[i] - 1 for i in self.generator.active]
+            if positions:
+                detail = dict(active=len(positions), context_min=min(positions), context_max=max(positions))
         self._record(
             start,
             step="decode",
@@ -200,6 +207,7 @@ class NemoChonkForCausalLM:
             bucket=len(tokens),
             reload=reload_inputs,
             page_only=reload_page_table,
+            **detail,
         )
         if read_from_device:
             handles, events = self.read_decode_output(output, async_read=False)

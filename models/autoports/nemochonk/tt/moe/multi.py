@@ -137,7 +137,7 @@ class Routes:
             cb(3, rows * 18432),
             cb(5, 6144),
             cb(6, 2048),
-            cb(7, 6144),
+            cb(7, 12288, ttnn.float32) if layer.precise else cb(7, 6144),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
             cb(10, 6144),
@@ -169,6 +169,7 @@ class Routes:
             kernel_source=str(HERE.parent / "terminal/readout.cpp"),
             core_ranges=self.cores,
             compile_time_args=[rows],
+            defines=[("EXACT_MIX", "1")] if layer.precise else [],
             runtime_args=cm,
             config=compute(),
         )

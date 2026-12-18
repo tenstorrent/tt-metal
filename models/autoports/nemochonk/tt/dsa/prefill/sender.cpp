@@ -54,7 +54,10 @@ void kernel_main() {
     uint32_t seen = 0;
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(READY));
-        noc_semaphore_wait(ready, WORKERS);
+        noc_semaphore_wait_min(ready, WORKERS);
+        if (ready[0] > WORKERS) {
+            break;
+        }
         noc_semaphore_set(ready, 0);
         // No remote writes to a worker until every rank's sender has seen
         // all its workers finish using the preceding epoch's IDs.

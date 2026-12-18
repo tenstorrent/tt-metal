@@ -201,10 +201,13 @@ def main():
             print("all probes", step_counts(notices), flush=True)
             return
         offset = notices.stat().st_size
+        start = time.time_ns()
         try:
             harness(args, base)
         finally:
+            end = time.time_ns()
             counts = step_counts(notices, offset)
+            counts.update(task=args.task, start_ns=start, end_ns=end, step_offset=offset)
             dump(Path("accounting.json"), counts)
             print("evaluation step counts", counts, flush=True)
 

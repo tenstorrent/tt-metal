@@ -52,6 +52,7 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 constexpr uint32_t RANK_ARG = 10 + WORKERS;
 constexpr uint32_t SENDER_ARG = 11 + WORKERS;
 constexpr uint32_t READY = 2, DELIVERED = 3;
+constexpr bool exchange_needed(uint32_t start, uint32_t live) { return RANKS > 1 && live && start + live > TOP; }
 constexpr uint32_t index_tiles(uint32_t n) { return (n + 31) / 32; }
 constexpr uint32_t groups(uint32_t n) { return (length(n) + 255) / 256; }
 }  // namespace pf

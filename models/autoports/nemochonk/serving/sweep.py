@@ -40,27 +40,40 @@ def flags(args):
 
 def step_counts(path, offset=0):
     """Return iteration counts, avoiding assumptions about overlapping CQ submissions."""
+    # A long agent run can log millions of steps. Retain only counters.
+    buckets = Counter()
+    decode = sampled = resident = page_only = chunks = continued = prompt = reused = saved = skipped = 0
     with path.open() as f:
         f.seek(offset)
-        records = [json.loads(line) for line in f]
-    prefill = [r for r in records if r["step"] == "prefill"]
-    decode = [r for r in records if r["step"] == "decode"]
-    buckets = Counter(r["bucket"] for r in decode)
-    prompt = sum(end - start for r in prefill for start, end in zip(r["starts"], r["ends"]))
-    sampled = sum(r["host"] for r in decode)
+        for line in f:
+            row = json.loads(line)
+            if row["step"] == "decode":
+                buckets[row["bucket"]] += 1
+                decode += 1
+                sampled += row["host"]
+                resident += not row["reload"]
+                page_only += row["page_only"]
+            elif row["step"] == "prefill":
+                chunks += 1
+                for start, end in zip(row["starts"], row["ends"], strict=True):
+                    continued += start > 0
+                    prompt += end - start
+                reused += row.get("reused", 0)
+                saved += row.get("saved", 0)
+                skipped += row.get("skipped", 0)
     return dict(
-        decode_steps=len(decode),
+        decode_steps=decode,
         decode_buckets=dict(buckets),
         host_steps=sampled,
-        host_fraction=sampled / len(decode) if decode else None,
-        resident_steps=sum(not r["reload"] for r in decode),
-        page_only_steps=sum(r["page_only"] for r in decode),
-        prefill_steps=len(prefill),
-        continued_rows=sum(start > 0 for r in prefill for start in r["starts"]),
+        host_fraction=sampled / decode if decode else None,
+        resident_steps=resident,
+        page_only_steps=page_only,
+        prefill_steps=chunks,
+        continued_rows=continued,
         computed_prompt_tokens=prompt,
-        restored_prompt_tokens=sum(r.get("reused", 0) for r in prefill),
-        saved_snapshots=sum(r.get("saved", 0) for r in prefill),
-        skipped_snapshots=sum(r.get("skipped", 0) for r in prefill),
+        restored_prompt_tokens=reused,
+        saved_snapshots=saved,
+        skipped_snapshots=skipped,
     )
 
 

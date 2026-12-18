@@ -140,13 +140,13 @@ class Router:
         assert offsets.abs().max() < 2**30
         self.bias = upload(offsets.int(), ttnn.int32)
 
-    def fragment(self, b, old, shortcut, scores, selected, peers):
+    def fragment(self, b, old, shortcut, scores, selected, peers, precise):
         cb = self._cb
         cbs = [
             cb(3, 18432),
             cb(5, 6144),
             cb(6, 2048),
-            cb(7, 6144),
+            cb(7, 12288, ttnn.float32) if precise else cb(7, 6144),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
             cb(10, 6144),
@@ -170,6 +170,7 @@ class Router:
             kernel_source=str(HERE.parent / "terminal/readout.cpp"),
             core_ranges=self.cores,
             compile_time_args=[1],
+            defines=[("EXACT_MIX", "1")] if precise else [],
             runtime_args=args(self.core, self.scalars),
             config=compute(),
         )
@@ -206,6 +207,7 @@ class MoE:
         self.up, self.down = layout.experts(mesh, index, raw, cache)
 
     schedule = 0
+    precise = False
 
     def bind(self, b, site, old, res, out, profile=False):
         assert b.payload == 8192
@@ -225,7 +227,11 @@ class MoE:
                 cbs.extend(fragment[0])
                 kernels.extend(fragment[1])
 
-            add(self.router.fragment(b, old, shortcut, scores, selected, latent.peers + gate.peers + expert.peers))
+            add(
+                self.router.fragment(
+                    b, old, shortcut, scores, selected, latent.peers + gate.peers + expert.peers, self.precise
+                )
+            )
             for worker, wt, extra, src, dst in zip(
                 self.workers,
                 [*self.dense, None],

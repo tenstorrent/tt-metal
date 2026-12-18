@@ -81,7 +81,7 @@ def run(mesh, args):
                 baseline_update = ring.tile_rows_to_flat(
                     ttnn.to_torch(ttnn.get_device_tensors(update)[0]), 3072
                 ).float()
-            elif p >= 65535 and ((mode == "tp") != (baseline_mode == "tp")):
+            elif p >= 65535 and (mode.startswith("tp") != baseline_mode.startswith("tp")):
                 # The distributed selection can permute the same IDs within
                 # each 32-way softmax partial, changing BF16 rounding.
                 assert check("vs baseline update", update, baseline_update)
@@ -96,7 +96,10 @@ def main():
     parser.add_argument("--layer", type=int, default=5)
     parser.add_argument("--positions", nargs="+", type=int, default=[511, 4096, 32768])
     parser.add_argument(
-        "--modes", nargs="+", choices=("base", "packed", "window", "dual", "tp"), default=["window", "dual"]
+        "--modes",
+        nargs="+",
+        choices=("base", "packed", "window", "dual", "tp", "shared", "tp_shared"),
+        default=["window", "dual"],
     )
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()

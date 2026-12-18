@@ -52,6 +52,9 @@ void kernel_main() {
         compute_kernel_hw_startup(cb_res, cb_res, cb_res_out);
         cb_wait_front(cb_res, 9);
         cb_reserve_back(cb_res_out, 3);
+#ifdef EXACT_MIX
+        cb_reserve_back(cb_y, 3);
+#endif
         for (uint32_t t = 0; t < tiles; ++t) {
             tile_regs_acquire();
             copy_init(cb_res);
@@ -65,8 +68,20 @@ void kernel_main() {
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
             add_binary_tile(0, 2, 0);
+#ifdef EXACT_MIX
+            // Preserve the three-way sum through both products. Repacking it
+            // to BF16 before gamma shifted near-tied top-ten decisions.
+            copy_init(cb_gamma);
+            copy_tile(cb_gamma, t, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 1);
+            mul_binary_tile(0, 0, 0);
+#endif
             tile_regs_commit();
             tile_regs_wait();
+#ifdef EXACT_MIX
+            pack_tile(1, cb_y);
+#endif
             pack_tile(0, cb_res_out);
             tile_regs_release();
         }
@@ -76,6 +91,15 @@ void kernel_main() {
         cb_wait_front(cb_res_out, tiles);
         {
             DeviceZoneScopedN("BND_C2_SQ");
+#ifdef EXACT_MIX
+            cb_push_back(cb_y, tiles);
+            compute_kernel_hw_startup(cb_res_out, cb_res_out, cb_sq);
+            tile_regs_acquire();
+            copy_init(cb_res_out);
+            for (uint32_t t = 0; t < tiles; ++t) {
+                copy_tile(cb_res_out, t, t);
+            }
+#else
             tile_regs_acquire();
             mul_init(cb_res_out, cb_gamma);
             for (uint32_t t = 0; t < tiles; ++t) {
@@ -96,6 +120,7 @@ void kernel_main() {
             for (uint32_t t = 0; t < tiles; ++t) {
                 mul_tiles(cb_res_out, cb_res_out, t, t, t);
             }
+#endif
             add_binary_tile_init();
             for (uint32_t t = 1; t < tiles; ++t) {
                 add_binary_tile(0, t, 0);

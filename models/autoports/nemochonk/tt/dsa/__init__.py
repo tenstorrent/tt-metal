@@ -93,7 +93,7 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
-    assert index_mode in ("base", "packed", "window", "dual", "tp")
+    assert index_mode in ("base", "packed", "window", "dual", "tp", "shared", "tp_shared")
     cbs = [
         cb(20, 8),
         cb(21, 16),
@@ -123,6 +123,11 @@ def bind(
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
     exchange = None
+    if index_mode in ("shared", "tp_shared"):
+        assert batch == 1 and groups == 1
+        semaphores.append(ttnn.SemaphoreDescriptor(15, ttnn.CoreType.WORKER, cores, 0))
+        cache_options.append(("SHARE_TABLE", "1"))
+        index_mode = "tp" if index_mode == "tp_shared" else "window"
     if index_mode == "tp":
         from .exchange import Exchange
 

@@ -111,7 +111,19 @@ class ProjectionPair:
         tagged = bool(self.mode & 16) and not self.dsa and tiled is None
         tiles = 96 * pair.cols + down * k
         grid = self.layout.cores
-        if tiled is not None:
+        blocked = bool(self.mode & 512) and local_gate and rows > 64 and "entry" in sync.peers
+        if blocked:
+            assert pair.cols == 5 and down == 3 and k == 12
+            wt_type = ttnn.bfloat8_b if pair.bfp8 else BF16
+            cbs = [
+                self.layout._cb(1, wt_type, 1088 if pair.bfp8 else 2048, 2 * chunk * pair.cols),
+                cb(grid, [2], 2 * 4 * chunk, BF16),
+                cb(grid, [3], 2 * k, BF16),
+                cb(grid, [16], 8, BF16),
+                cb(grid, [18], 4 * pair.cols),
+                cb(grid, [19], down * k, BF16),
+            ]
+        elif tiled is not None:
             assert not self.dsa and k == 12
             # Separate producer pointers for the same storage: the NoC reader
             # loads tiled X, then the compute kernel tilizes 384-wide mixed rows.
@@ -140,7 +152,20 @@ class ProjectionPair:
                 assert lower % (32 * pair.cols) == upper % (32 * pair.cols) == 0
                 if lower <= index * pair.cols * 32 < upper:
                     src = self.stage.normalized_x
-            rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
+            if blocked:
+                up = r * (96 * pair.cols * 1088 if pair.bfp8 else tiles * 2048)
+                output = r * down * k * 2048 if pair.bfp8 else up + 96 * pair.cols * 2048
+                rt[c.x][c.y] = [
+                    pair.weights.buffer_address(),
+                    b,
+                    up,
+                    rows,
+                    vc,
+                    pair.projection_weights[-1].buffer_address(),
+                    output,
+                ]
+            else:
+                rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
             deps = [len(helper_xy), *helper_xy] if helpers else []
             deps.extend(gate_xy)
             for i in range(first, stop):
@@ -177,7 +202,8 @@ class ProjectionPair:
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
-                + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name == "compute" else [])
+                + ([("NEMO_GDP_K_BLOCK", "1")] if blocked else [])
+                + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name in ("compute", "block_read") else [])
                 + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
                 + (
@@ -187,7 +213,9 @@ class ProjectionPair:
                 ),
             )
 
-        if pair.bfp8:
+        if blocked:
+            reader = kernel("block_read", ttnn.ReaderConfigDescriptor(), rt)
+        elif pair.bfp8:
             assert tiled is None
             reader, wcbs = pair.weight_reader(self.layout, 4, math.ceil(rows / (32 * m)))
             cbs[1:2] = wcbs
@@ -197,9 +225,13 @@ class ProjectionPair:
             reader,
             kernel("io", ttnn.WriterConfigDescriptor(), wt, ttnn.TensorAccessorArgs(x).get_compile_time_args()),
             kernel(
-                "compute",
-                ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                "block_compute" if blocked else "compute",
+                (
+                    prefill_op.compute_config([18])
+                    if blocked
+                    else ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                    )
                 ),
                 ct,
             ),
@@ -327,6 +359,7 @@ class ProjectionPair:
             if metadata is not None:
                 state.append(metadata)
             if local_gate:
+                edge.blocks = bool(self.mode & 512) and edge.panels
                 edge.local_x = edge.local_x.merge(core_set(local_gate))
             parts = [
                 (*body, [*state, self.mask]),

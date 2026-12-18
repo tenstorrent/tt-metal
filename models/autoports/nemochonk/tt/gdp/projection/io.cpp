@@ -7,7 +7,7 @@
 void kernel_main() {
     Markers stamps;
     stamps.mark(0);
-    constexpr uint32_t m = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
+    constexpr uint32_t nominal = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t first = get_compile_time_arg_val(4), stop = get_compile_time_arg_val(5);
     constexpr uint32_t groups = get_compile_time_arg_val(7), proj_width = get_compile_time_arg_val(8);
@@ -23,6 +23,11 @@ void kernel_main() {
     sync += 6;
 #endif
     for (uint32_t pass = first; pass < stop; ++pass) {
+#ifdef NEMO_GDP_K_BLOCK
+        const uint32_t m = pass ? 2 : 4;
+#else
+        constexpr uint32_t m = nominal;
+#endif
         const uint32_t kgroups = pass ? groups : 1;
         const uint32_t ngroups = pass ? 1 : groups;
         const uint32_t ktiles = pass ? k_down : 96;
@@ -33,14 +38,14 @@ void kernel_main() {
         const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
         const uint32_t event = 1 + pass * 6;
 #ifdef NEMO_GDP_PANELS
-        static_assert(m == 2);
+        static_assert(nominal == 2);
 #ifdef NEMO_GDP_EDGES
         constexpr bool pipeline_both = true;
 #else
         constexpr bool pipeline_both = false;
 #endif
         if (pass || pipeline_both) {
-            await_panel(sync, 1);
+            await_panel(sync, m / 2);
         } else
 #endif
         {
@@ -50,7 +55,8 @@ void kernel_main() {
         for (uint32_t start = 0; start < rows; start += m * 32) {
 #ifdef NEMO_GDP_PANELS
             if ((pass || pipeline_both) && start) {
-                await_panel(sync, 1 + start / 64);
+                const uint32_t last = start / 64 + m / 2;
+                await_panel(sync, last * 64 <= rows ? last : (rows + 63) / 64);
             }
 #endif
 #ifdef NEMO_TILED_X
@@ -78,6 +84,26 @@ void kernel_main() {
                 cb_push_back(3, m * k_down);
             } else
 #endif
+#ifdef NEMO_GDP_K_BLOCK
+            {
+                for (uint32_t block = 0; block < 8; ++block) {
+                    cb_reserve_back(2, 48);
+                    for (uint32_t r = 0; r < 16; ++r) {
+                        uint32_t i = (index + r) % 16;
+                        uint32_t page = start / 32 + i / 4;
+                        if (page * 32 >= rows) {
+                            continue;
+                        }
+                        uint32_t helper = (block * 4 + i % 4 + page * 8) % 32;
+                        uint32_t xy = get_arg_val<uint32_t>(7 + helper);
+                        auto addr = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(52) + page * 6144);
+                        noc_async_read(addr, get_write_ptr(2) + i * 6144, 6144);
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(2, 48);
+                }
+            }
+#else
                 for (uint32_t i = 0; i < m; ++i) {
                     cb_reserve_back(0, ktiles);
                     uint32_t p = get_write_ptr(0);
@@ -107,6 +133,7 @@ void kernel_main() {
                     noc_async_read_barrier();
                     cb_push_back(0, ktiles);
                 }
+#endif
             if (!start) {
                 stamps.mark(event + 1);
             }
@@ -136,6 +163,11 @@ void kernel_main() {
 #ifdef NEMO_GDP_EDGES
             // The same workers and semaphore span both projections.
             publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
+#ifdef NEMO_GDP_K_BLOCK
+            if (!pass && start + 64 < rows) {
+                publish_panel(sync, 2 + start / 64);
+            }
+#endif
 #elif defined(NEMO_GDP_PANELS)
             if (!pass) {
                 publish_panel(sync, 1 + start / 64);

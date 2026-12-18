@@ -47,7 +47,22 @@ void kernel_main() {
             read_res(i);
             cb_wait_front(10, 3);
             noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
-#ifdef NEMO_L1_X
+#ifdef NEMO_GDP_K_BLOCK
+            // Consecutive groups of three K tiles live on different helpers.
+            // Offset by eight helpers along M for balanced slice reads.
+            uint32_t page = i / 32;
+            uint32_t dest = get_write_ptr(52) + page * 6144 + (i / 16 % 2) * 1024 + (i % 16) * 32;
+            for (uint32_t r = 0; r < 32; ++r) {
+                const uint32_t j = (r + first) % 32;
+                const uint32_t xy = get_arg_val<uint32_t>(8 + links + (j + page * 8) % 32);
+                auto dst = get_noc_addr(xy >> 16, xy & 65535, dest);
+                for (uint32_t k = 0; k < 3; ++k) {
+                    uint32_t src = get_read_ptr(10) + j * 192 + k * 64;
+                    noc_async_write(src, dst + k * 2048, 32);
+                    noc_async_write(src + 32, dst + k * 2048 + 512, 32);
+                }
+            }
+#elif defined(NEMO_L1_X)
             noc_async_write(get_read_ptr(10), get_noc_addr(get_write_ptr(52) + (i / workers) * 6144), 6144);
 #endif
 #ifdef NEMO_TILED_X
@@ -71,7 +86,11 @@ void kernel_main() {
             for (uint32_t i = start + first; i < start + 64 && i < rows; i += workers) {
                 emit(i);
             }
+#ifdef NEMO_GDP_K_BLOCK
+            publish_panel(8 + links + workers, 1 + start / 64);
+#else
             publish_panel(8 + links, 1 + start / 64);
+#endif
         }
 #else
         for (uint32_t i = first; i < rows; i += workers) {

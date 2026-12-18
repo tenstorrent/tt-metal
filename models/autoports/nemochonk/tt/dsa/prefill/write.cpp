@@ -393,6 +393,15 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, live);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, live);
 #endif
+    if constexpr (RANKS > 1) {
+        // A full launch below TOP has no IDs to exchange. One worker
+        // releases the sender, preserving the on-chip cache barrier.
+        if (!id && !exchange_needed(start, live)) {
+            const auto xy = get_arg_val<uint32_t>(SENDER_ARG);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(READY)), WORKERS + 1);
+            noc_async_atomic_barrier();
+        }
+    }
     cb_reserve_back(SORT, 1);
     cb_reserve_back(CUTOFF, 1);
     cb_reserve_back(FLAT, 1);
@@ -414,7 +423,7 @@ void kernel_main() {
         const bool sparse = owned && start + mine + owned > TOP;
         Counters perf;
         perf.entry = stamp();
-        if (RANKS > 1 || sparse) {
+        if (exchange_needed(start, live) || sparse) {
             cb_reserve_back(IDS, 4 * ID_ROWS);
             const auto dst_id = get_write_ptr(IDS);
             if (sparse) {

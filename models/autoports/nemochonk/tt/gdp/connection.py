@@ -87,6 +87,7 @@ class Boundary:
         self.profile = None
         self.local_x = None
         self.panels = False
+        self.blocks = False
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -128,6 +129,7 @@ class Boundary:
                 len(self.senders) if self.exit else 0,
                 *(coords(self.mesh, self.senders) if self.exit else []),
                 *([self.tiled.buffer_address()] if self.tiled is not None else []),
+                *(coords(self.mesh, self.helpers) if self.blocks else []),
                 *self.sync(c, "entry"),
             ]
             wts[c.x][c.y] = [*self.wide.scalars, (rows + n - 1 - i) // n]
@@ -143,6 +145,7 @@ class Boundary:
                 runtime_args=rt,
                 defines=([("NEMO_TILED_X", "1")] if self.tiled is not None else [])
                 + panel_flags
+                + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
                 config=ttnn.ReaderConfigDescriptor(),

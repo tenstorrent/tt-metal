@@ -103,7 +103,7 @@ void kernel_main() {
         const auto i = first + rank * QUERIES;
         const auto nr = rows(i, QUERIES, live);
         const auto end = start + i + nr;
-        const bool sparse = RANKS > 1 || (nr && end > TOP);
+        const bool sparse = exchange_needed(start, live) || (nr && end > TOP);
         if (nr && end > TOP) {
             cb_reserve_back(IQ_RM, 4);
             cb_reserve_back(WEIGHTS, 1);

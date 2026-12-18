@@ -50,7 +50,9 @@ def main():
     p.add_argument("--profile", action="store_true")
     p.add_argument("--depth", nargs="+", type=int, default=[4])
     p.add_argument("--pipeline", nargs="+", type=int, choices=[0, 1], default=[0])
+    p.add_argument("--precise", action="store_true", default=MoE.precise)
     a = p.parse_args()
+    MoE.precise = a.precise
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

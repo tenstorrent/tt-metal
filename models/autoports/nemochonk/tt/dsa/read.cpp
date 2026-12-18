@@ -2,6 +2,35 @@
 #include "noc.hpp"
 #include "cache_io.hpp"
 
+#ifdef SHARE_TABLE
+namespace dsa {
+constexpr uint32_t PAGE_TABLE_READY = 15;
+
+// One DRAM page contains the entire table. Split the transfer between
+// workers, then rotate the target by id so no receiver is a hot spot.
+// Aligned offsets keep the NoC reads within the user's own table row.
+inline void share_table(uint32_t id, uint64_t src, uint32_t table, uint32_t bytes) {
+    constexpr uint32_t alignment = 64;
+    const auto slice = (bytes + alignment * N - 1) / (alignment * N) * alignment;
+    const auto offset = id * slice;
+    if (offset < bytes) {
+        const auto addr = table + offset;
+        const auto n = bytes - offset < slice ? bytes - offset : slice;
+        noc_async_read(src + offset, addr, n);
+        noc_async_read_barrier();
+        for (uint32_t step = 1; step < N; ++step) {
+            noc_async_write(addr, at(peer((id + step) % N), addr), n);
+        }
+        noc_async_write_barrier();
+    }
+    for (uint32_t step = 0; step < N; ++step) {
+        signal(peer((id + step) % N), PAGE_TABLE_READY);
+    }
+    noc_async_atomic_barrier();
+}
+}  // namespace dsa
+#endif
+
 void kernel_main() {
     using namespace dsa;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
@@ -71,13 +100,28 @@ void kernel_main() {
         const uint32_t count = active ? absolute + 1 : 0;
         const auto pt = scratch + 2048;
         const auto needed = ((absolute / block + 1) * 4 + 63) & ~63u;
-        if (active) {
-            noc_async_read(table.get_noc_addr(b), pt, needed < table_bytes ? needed : table_bytes);
+        const auto bytes = needed < table_bytes ? needed : table_bytes;
+#ifdef SHARE_TABLE
+        static_assert(batch == 1 && GROUPS == 1);
+        const bool shared = active && bytes > 16384;
+        if (shared) {
+            share_table(id, table.get_noc_addr(b), pt, bytes);
+        }
+#else
+        constexpr bool shared = false;
+#endif
+        if (active && !shared) {
+            noc_async_read(table.get_noc_addr(b), pt, bytes);
         }
         cb_reserve_back(Q_RM, 8);
         const auto query = get_write_ptr(Q_RM);
         zero(query + 2048, 7 * 2048);
         noc_async_read_barrier();
+#ifdef SHARE_TABLE
+        if (shared) {
+            wait_for(PAGE_TABLE_READY, N);
+        }
+#endif
         invalidate_l1_cache();
         auto physical = [&](uint32_t token) { return words(pt)[token / block] * block + token % block; };
         if (id == 0) {

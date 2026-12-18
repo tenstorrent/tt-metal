@@ -58,7 +58,9 @@ def main():
     p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
     p.add_argument("--profile", action="store_true")
     p.add_argument("--schedules", nargs="+", type=int, default=[MoE.schedule])
+    p.add_argument("--precise", action="store_true", default=MoE.precise)
     a = p.parse_args()
+    MoE.precise = a.precise
     torch.set_num_threads(8)
     ckpt = Checkpoint(snapshot_path())
     if a.cache:

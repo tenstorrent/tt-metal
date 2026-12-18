@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in local evaluation reply capture without buffering a stream."""
 
+import json
 import os
 import time
 import uuid
@@ -17,7 +18,8 @@ class ReplyLog:
         if scope["type"] != "http" or scope["path"] not in ("/v1/completions", "/v1/chat/completions"):
             return await self.app(scope, receive, send)
 
-        path = self.directory / f"{time.time_ns()}-{uuid.uuid4().hex}.body"
+        start = time.time_ns()
+        path = self.directory / f"{start}-{uuid.uuid4().hex}.body"
         with path.open("xb") as capture, path.with_suffix(".request").open("xb") as request:
 
             async def incoming():
@@ -33,4 +35,8 @@ class ReplyLog:
                     capture.flush()
                 await send(message)
 
-            await self.app(scope, incoming, record)
+            try:
+                await self.app(scope, incoming, record)
+            finally:
+                timing = dict(start_ns=start, end_ns=time.time_ns())
+                path.with_suffix(".timing").write_text(json.dumps(timing) + "\n")
