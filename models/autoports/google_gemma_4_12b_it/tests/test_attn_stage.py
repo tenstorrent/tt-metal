@@ -540,6 +540,8 @@ def main():
         ]
         if args.cases == "inactive":
             cases = list(inactive)
+        if args.cases.startswith("inactive:"):  # inactive:i,j,... picks cases of the list
+            cases = [inactive[int(i)] for i in args.cases.split(":")[1].split(",")]
         if args.cases == "s16":
             cases = [("golden", 16, b16)]
         if args.cases == "smoke":
