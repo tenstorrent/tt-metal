@@ -48,7 +48,7 @@ The full matrix, with the serving mode, the conversion cost and the test of each
 
 | | native |
 |---|---|
-| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles at M <= 32); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard); leading dims folded into M as a view; `transpose_a` for an interleaved 32x32-tile input of one batch with an interleaved output |
+| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles at M <= 32; bf16 16x32 / 8x32 also through the 1D / 2D programs where BANDS has no plan, e.g. a weight read tile by tile); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard; GATHER, or the 2D / 1D program on the shards); leading dims folded into M as a view; `transpose_a` for a 32x32-tile input (interleaved or L1-sharded, any output; one batch, or a batched weight's batches) |
 | weight, a ttnn tensor read in place | DRAM interleaved (any N), DRAM WIDTH_SHARDED (a partial last shard too), `[N, K]` with `transpose_b=True`, 32x32 tiles stored transposed (`ttnn.Tile((32, 32), transpose_tile=True)`), L1 interleaved / WIDTH_SHARDED / BLOCK_SHARDED, bf16 / bf8 / bf4 / fp32, K not a multiple of 32 (computed on the zero-padded tile, as tt-metal) |
 | batched second operand `[..., B, K, N]` | DRAM interleaved, DRAM HEIGHT_SHARDED by batch, L1 interleaved (a GDN state, attention's K); a runtime operand re-allocated every call is wrapped and planned once per tensor spec, not per address |
 | weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
@@ -64,7 +64,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 ### Converted (one extra op each)
 
 * activation: fp32 in 8x32 / 16x32 tiles (typecast to bf16), ROW_MAJOR (tilize), bf16 / fp32 in 16x32 tiles above 256
-  rows (retile), DRAM sharded or an ND / unusual L1 shard spec (to interleaved), sharded / tiny-tile / batched `transpose_a`
+  rows (retile), DRAM sharded or an ND / unusual L1 shard spec (to interleaved), tiny-tile or leading-dim `transpose_a`
   (ttnn.transpose), `in0_column_offset` (one ttnn.slice of the K columns);
 * output: bf8 / bf4 in 8x32 tiles or with a bias added after the call (typecast), DRAM sharded (to_memory_config), a
   preallocated output of another dtype / placement / layout (copy), `untilize_out` (to_layout);
