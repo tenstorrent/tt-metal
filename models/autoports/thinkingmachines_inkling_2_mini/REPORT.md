@@ -1,4 +1,4 @@
-Current item: isolate prefix sensitivity and time the multi-stage decoder | started 2026-12-18 20:20:04 UTC | next: check full router accuracy before another served replay | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: validate the final legal decode position with private copies of partial pages | started 2026-12-18 20:21:40 UTC | next: measure the real 32K controller schedule and split router | latest B1 32768 DRAM utilization: 49.56% at 76ebb30abae repeated prefix, 47.74% latest real
 
 # Inkling 2 Mini on QB2
 
@@ -1486,3 +1486,20 @@ cee31193e94, 0.045 device h. Full 32768 prefill 20.8372 s, FPU floor 0.61465 s a
 | Original device pages restored | 0.012456 | 0.055976 | 95.64% |
 
 Every restored logit matched its initial value. Local-window error accounts for much of the p95 change. Replacing both groups closes the long-context gap on this continuation, while global-only substitution increases mean KL. These scores measure propagation through the prefix. Only the unmodified path is eligible to serve. Early CPU accumulation reversal also shows a changed extension expert set at visit 14, compared with zero across the entire short control. Continue testing precision upstream, retaining the initial reference and criteria.
+
+### Full decoder with compact gates
+
+At 76ebb30abae (0.022 h device) the six full-model A/B pairs were bitwise identical. All B1 points improved by 0.49–0.53 ms. The 32K saving was 0.510 ms vs 0.524 expected, leaving 0.100 ms to reach 50% DRAM utilization. At B16 the comparator already uses split row assignment. Extra gain 0.38–0.47 ms. A separate e384a88e3e5 layer comparison without B1-specific delivery matched across all 30 visit/shape pairs through B16.
+
+| Batch | Reused prefix | Before ms | After ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 10.6951 | 10.1653 | 5.0086 | 49.27% |
+| 1 | 4096 | 11.1730 | 10.6790 | 5.1437 | 48.17% |
+| 1 | 32768 | 11.8147 | 11.3050 | 5.6024 | 49.56% |
+| 16 | 128 | 41.0149 | 40.6363 | 15.9593 | 39.27% |
+| 16 | 4096 | 45.6016 | 45.2025 | 18.0974 | 40.04% |
+| 16 | 32768 | 54.9138 | 54.4464 | 25.4841 | 46.81% |
+
+### Final page benchmark
+
+Context 1,048,576 includes the token being processed. Use 1,048,575 existing cache entries with a final token on a private partial page. Restore its convolution and KV state from the same immutable page before each instrumented or timed call. Check all logits across restores and batch sizes and against the full prompt's last vector. Restore time is test setup, excluded from the single decode step. Keep the existing fresh-page point too. Estimate 0.09 h implementation, 0.04 device h for short checks. A 1M live prompt depends heavily on the measured global attention growth.
