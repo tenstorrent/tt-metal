@@ -1,20 +1,27 @@
-Current item: Compare exact ten-way quotient sharing on B1 expert routes | Started 2026-12-18T10:35:38Z | Next: Audit resident prefill results and individual projection timing | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Check the production 16-user arena and document program boundaries | Started 2026-12-18T10:37:47Z | Next: Compare per-layer prefill and choose GPQA-10 checkpoint | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 10:22 UTC, 18 December
+## Checkpoint at 10:37 UTC, 18 December
 
-Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block and each prompt block is one mesh program. Final release measurements will use one configuration.
+Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention uses three programs per window as detailed below. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 8.345/8.663 ms (67.97/66.80%) at 20b947917f. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 25.353/26.267 ms (62.60/62.90%) at 9aa3746191. | Close residual gaps, particularly long attention. |
+| Sampled decode on seeded KV | B1 4096/32768 took 8.345/8.663 ms (67.97/66.80%) at 20b947917f. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.572/25.504 ms (64.58/64.78%) at e4496b3e09. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | 0203fa296e T128/4096/32768 in 0.05991/0.67909/5.87085 s (4.05/11.64/10.93% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
-| Served | 0210587ae0, 128 in and 128 out at one user, 119.64 tokens/s and TTFT 71.33 ms. At 16 users 40.38 tokens/s/user and 550.16 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
+| Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](device_jobs.csv) links job IDs below to model commits, command lines, exit status and measured device hours. Time, cost and decisions follow in the experiment record.
+
+## What executes on the chips
+
+- Decode uses one MeshProgramDescriptor per layer for each physical batch 1/2/4/8/16. A layer contains its residual read, normalization, projections, recurrent or KV update where applicable, routing and expert computation where applicable, TP reduction and residual write. The shortcut reads the preceding mixer's input in parallel with the shared branch reading its output. There is no fallback graph of primitive operators.
+- The trace also includes one TP embedding lookup and exchange before layer 0 and one final residual mixture, normalization and sharded vocabulary projection after layer 71. These use their own worker layouts and exchange protocols. The projection spans 262144 logits, which must be available as a result for teacher scoring and host policies. A separate token sampler reads these shards when requested, performs the global probability calculation and updates token slots and positions. This stage varies with the requested controls. A cached prompt chunk without a final token skips the head and sampler. Device input copies, result copies, and optional recurrent snapshot save/restore depend on host admission and cache ownership, so run at request boundaries.
+- Each ordinary physical prompt chunk uses one fused GDP, dense or MoE program per corresponding layer. Sparse attention has three programs per window. The first contains residual mixing, normalization and projections. The second inserts cache rows, scores, selects keys and computes sparse attention. The third contains the output projection, TP reduction and residual. The sparse stage needs the projection workers and their L1 space for query and key data, candidate lists, and exchange. Co-residency would remove over a quarter of the search grid (see early design record). The standard 2048-token chunk uses one 512 and four 384 windows. The six-shard path uses four 512 windows. At T32768 eliminating two launches per standard window at the measured 5.88 µs gap would recover ~7.5 ms. Eliminating the write and read of 3328 BF16 projected and mixed elements per row per layer would remove ~3.49 GB/chip, or 6.82 ms of bandwidth at peak. Losing a quarter of the parallel workers for a 1.41 s stage is unlikely to pay for this. A 1-token prompt continuation uses the decode stack.
+- For three or four independent short prompts packed into 512 rows, the dense and expert programs span all four 128-row segments. Each recurrent and attention segment uses its own complete layer calculation, positions and slot mapping, preventing state and KV mixing. Unused segments suppress cache writes. The vocabulary projection selects each segment's final valid row. All study-only omissions are excluded from validation and serving.
 
 ## Environment and decisions
 
@@ -341,27 +348,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 10:21:44 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 674 completed attempts, including 89 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 10:37:47 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 686 completed attempts, including 91 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$878.7487 API-equivalent · 1,621,678,380 tokens
+$901.8036 API-equivalent · 1,666,567,621 tokens
 
-9.1660 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+9.4336 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1615797288 | 1602054679 | 0 | 3184753 | 1618982041 | 878.1529 | 45.4984 |
+| gpt-6.3-astra | 1660616332 | 1646568537 | 0 | 3254950 | 1663871282 | 901.2078 | 46.9453 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1618474847 | 1604658411 | 0 | 3203533 | 1621678380 | 878.7487 | 9.1660 |
+| Total (elapsed) | 1663293891 | 1649172269 | 0 | 3273730 | 1666567621 | 901.8036 | 9.4336 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 564857553 | 560345333 | 0 | 884686 | 565742239 | 295.6233 | 9.1660 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 326571378 | 323651923 | 0 | 729927 | 327301305 | 182.0135 | 9.0316 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 362080129 | 359006891 | 0 | 755661 | 362835790 | 198.4151 | 9.1516 |
+| main | 584717323 | 580071388 | 0 | 914070 | 585631393 | 305.7588 | 9.4336 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 332695870 | 329752082 | 0 | 737597 | 333433467 | 184.9550 | 9.4108 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 367262910 | 364157446 | 0 | 768179 | 368031089 | 201.2339 | 9.4223 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 362288228 | 359050532 | 0 | 814479 | 363102707 | 202.1009 | 9.0107 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 9.1385 |
-| Total (elapsed) | 1618474847 | 1604658411 | 0 | 3203533 | 1621678380 | 878.7487 | 9.1660 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 375940229 | 372587621 | 0 | 835104 | 376775333 | 209.2601 | 9.2830 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 9.3956 |
+| Total (elapsed) | 1663293891 | 1649172269 | 0 | 3273730 | 1666567621 | 901.8036 | 9.4336 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -571,8 +578,19 @@ $878.7487 API-equivalent · 1,621,678,380 tokens
 | Capture real layer projections and chronological keys to reproduce slow 1M attention | 10742320 | 10669891 | 0 | 15176 | 10757496 | 5.4544 | 0.0520 |
 | Compare merged index-score histograms on heterogeneous keys and captured activations | 4503294 | 4449555 | 0 | 12562 | 4515856 | 2.7122 | 0.0400 |
 | Make resident first-token sampling the serving default and re-time both batches | 3478985 | 3428715 | 0 | 7735 | 3486720 | 2.0830 | 0.0231 |
-| Measure asynchronous expert handoff in fused prompt layers | 2103253 | 2082436 | 0 | 4292 | 2107545 | 1.1712 | 0.0144 |
-| Total (elapsed) | 1618474847 | 1604658411 | 0 | 3203533 | 1621678380 | 878.7487 | 9.1660 |
+| Measure asynchronous expert handoff in fused prompt layers | 7428116 | 7368473 | 0 | 14770 | 7442886 | 4.0153 | 0.0411 |
+| Check B1 64-worker index selection with row and column prefix sums | 6024761 | 5995272 | 0 | 10402 | 6035163 | 3.0501 | 0.0322 |
+| Compare prefill scheduling for concurrent long prompts | 2694865 | 2676240 | 0 | 5025 | 2699890 | 1.4205 | 0.0199 |
+| Stream multiple expert weights concurrently for one user | 2596746 | 2583040 | 0 | 3942 | 2600688 | 1.3005 | 0.0180 |
+| Apply 112-row routing to large prompt buckets and prepare eight-layer matched attention replay | 2703207 | 2693278 | 0 | 2367 | 2705574 | 1.2514 | 0.0134 |
+| Measure full prompt with parallel sparse index selection and two senders | 4561169 | 4541746 | 0 | 4135 | 4565304 | 2.1375 | 0.0231 |
+| Enable deeper per-worker expert reuse at B16 and check recurrent state through 1M | 3587319 | 3574074 | 0 | 3528 | 3590847 | 1.6767 | 0.0179 |
+| Separate router stalls from prompt plan construction at 512 and 2048 rows | 3088930 | 3066848 | 0 | 6500 | 3095430 | 1.6634 | 0.0238 |
+| Correct multicast expert bank order after failed exact-output check | 2492029 | 2442214 | 0 | 2783 | 2494812 | 1.4867 | 0.0139 |
+| Validate column-only GDP updates for short and partial windows | 3704704 | 3677437 | 0 | 7345 | 3712049 | 1.9829 | 0.0216 |
+| Overlap GDP projection handoff and quantify router arithmetic cost | 2110340 | 2090059 | 0 | 4463 | 2114803 | 1.1768 | 0.0212 |
+| Compare exact ten-way quotient sharing on B1 expert routes | 5930111 | 5887613 | 0 | 9229 | 5939340 | 3.0642 | 0.0359 |
+| Total (elapsed) | 1663293891 | 1649172269 | 0 | 3273730 | 1666567621 | 901.8036 | 9.4336 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -1337,3 +1355,5 @@ Planner profiling, estimate 0.13 h. L5 T2048 router in 1797589565 receives first
 Router quotient bound. B1 previously about 17 µs for selecting ten of 512 and calculating probabilities. The 10×23 restoring division iterations at about 8–12 instructions per bit would cost 1.36–2.04 µs at one clock per instruction, 38–57 µs per step. Amortize one reciprocal across the ten scores with integer correction for exact equality. Estimate 0.14 h including host differential and B1 timing. No active precision change.
 
 10:35 UTC. 1797590044 global cutoff at L48 across heterogeneous synthetic key regions, 23.35/38.93/71.81 µs/token at 262144/524288/1048064, exact selected rows. Captured 64-query CPU checks over all 8 layers (134.18M scores) preserved all IDs and reduced examined tiles from 3.24M to 1.29M. Await matched timings. The CPU reciprocal test reference/check_quotient.cpp verified 335544320 remainders across every one of 83886080 reachable nonzero denominators, including zero, half and highest remainders. Compare schedule 7 and 2097159. Retain original restoring division unless faster.
+
+10:37 UTC. HTTP 1797590112 f98efb14b5 plugin e57671b, BFP8_B head and deeper B16 expert reuse. Three repetitions each of 128 in/128 out. One user 69.664 ms TTFT, 7.8325 ms/token (5.2563 ms loaded-weight floor, 67.11%), 127.673 tok/s, 120.235 including prompt. COMPLETE at 67.88% of 188.095 tok/s and 0.820× 84.993 ms TTFT tier baselines. This targeted sweep did not capture route unions, TTFT floor interval 10.50–56.38 ms. At 16 users mean TTFT 616.82 ms, 41.979 tok/s/user and 574.92 aggregate (561.28 with prompt). Both 0/381 host decode steps, all 3 and 48 first tokens on device. No preemptions or recompute. Gains vs 1797587615 +8.03/+1.60 tok/s/user and −1.67/−25.1 ms TTFT. Retain BFP8_B. Recheck all 512-row windows in the larger 73728-token serving context.
