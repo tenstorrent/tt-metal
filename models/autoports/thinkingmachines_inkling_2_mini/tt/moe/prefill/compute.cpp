@@ -25,6 +25,59 @@ inline void tilize_rows() {
     x.wait_front(72);
 }
 
+#ifdef INK_MOE_ROUTER_PAIR
+// Keep both input slabs in L1 while consuming a single router stream.
+// For each of the two accumulators the K indices and plane order are
+// the same as in the single-slab decoder.
+inline void route_pair() {
+#ifdef INK_ROUTE_PLANES
+    constexpr uint32_t planes = INK_ROUTE_PLANES;
+#else
+    constexpr uint32_t planes = 1;
+#endif
+    using namespace ink::moe;
+    DataflowBuffer weights(1), bias(43);
+    tilize_rows<7, 0>();
+    // CB57 aliases the first half of CB7, already consumed by tilize.
+    // The second slab occupies CB7's other 72 pages.
+    tilize_rows<7, 57>();
+    for (uint32_t col = 0; col < 4; ++col) {
+        reconfig_data_format<SrcOrder::Reverse>(0, 1);
+        matmul_block_init(0, 1);
+        tile_regs_acquire();
+        for (uint32_t plane = 0; plane < planes; ++plane) {
+            for (uint32_t k = 0; k < 72; k += 8) {
+                weights.wait_front(8);
+                for (uint32_t j = 0; j < 8; ++j) {
+                    matmul_block(0, 1, k + j, j, 0, 0, 1, 1, 1);
+                }
+                for (uint32_t j = 0; j < 8; ++j) {
+                    matmul_block(57, 1, k + j, j, 2, 0, 1, 1, 1);
+                }
+                weights.pop_front(8);
+            }
+        }
+        ink_residual_tile<false>(0);
+        ink_residual_tile<false>(2);
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+        sigmoid_tile(2);
+        bias.wait_front(1);
+        reconfig_data_format_srca(43);
+        copy_init(43);
+        copy_tile(43, 0, 1);
+        copy_tile(43, 0, 3);
+        bias.pop_front(1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 1);
+        add_binary_tile(2, 3, 3);
+        store_tiles<44, 4>();
+    }
+    DataflowBuffer(0).pop_front(72);
+    DataflowBuffer(57).pop_front(72);
+}
+#endif
+
 #ifdef TRISC_PACK
 #ifdef INK_MOE_EXACT
 template <bool Restore>
@@ -82,6 +135,11 @@ void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(1);
     DataflowBuffer x(0), meta(50), activation(47), weights(48), partial(49), result(16);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+#ifdef INK_MOE_ROUTER_PAIR
+    if (worker * 32 < rows) {
+        route_pair();
+    }
+#else
     for (uint32_t part = 0; part < router_rows && worker / router_parts * router_rows + part < rows;
          part += router_step) {
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A) || defined(INK_MOE_SHARE_INPUT)
@@ -106,6 +164,7 @@ void kernel_main() {
         }
         DataflowBuffer(router_input).pop_front(72);
     }
+#endif
 #ifdef INK_MOE_RESIDENT
     resident::compute((rows + 31) / 32);
 #else

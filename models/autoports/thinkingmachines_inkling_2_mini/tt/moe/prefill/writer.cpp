@@ -179,7 +179,9 @@ void kernel_main() {
     }
 #endif
     DataflowBuffer dispatch(47);
-#ifdef INK_MOE_RESIDENT
+#ifdef INK_MOE_SCATTER_INPUT
+    DataflowBuffer(6).reserve_back(resident::x_pages);
+#elif defined(INK_MOE_RESIDENT)
     resident::cache_input(worker, rows, x, low);
 #else
     // The output is written directly by TRISC2 after it sees the schedule.
@@ -282,6 +284,10 @@ void kernel_main() {
     if (worker < blocks) {
         const uint32_t remaining = rows - worker * 32;
         for (uint32_t part = 0; part < 32 && part < remaining; part += router_step) {
+#ifdef INK_MOE_ROUTER_PAIR
+            resident::paired_input(worker, rows, dense, x, low);
+            scores.wait_front(16);
+#else
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
             dense.reserve_back(72);
             for (uint32_t row = 0; row < 16; ++row) {
@@ -295,11 +301,16 @@ void kernel_main() {
             dense.push_back(72);
 #endif
             scores.wait_front(8);
+#endif
             const auto logits = reinterpret_cast<Words>(scores.get_read_ptr());
             for (uint32_t i = 0; i < router_step && part + i < remaining; ++i) {
                 for (uint32_t col = 0; col < 4; ++col) {
                     for (uint32_t half = 0; half < 2; ++half) {
+#ifdef INK_MOE_ROUTER_PAIR
+                        const uint32_t src = (2 * col + i / 16) * 2048 + half * 256 + (i % 16) * 16;
+#else
                         const uint32_t src = col * 2048 + (i / 16) * 512 + half * 256 + (i % 16) * 16;
+#endif
                         const uint32_t dst = col * 32 + half * 16;
 #pragma GCC unroll 16
                         for (uint32_t j = 0; j < 16; ++j) {
@@ -310,7 +321,11 @@ void kernel_main() {
                 }
                 route(storage, storage + 256 + 16 * (part + i));
             }
+#ifdef INK_MOE_ROUTER_PAIR
+            scores.pop_front(16);
+#else
             scores.pop_front(8);
+#endif
         }
 #ifdef INK_MOE_RECORDS
         constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();

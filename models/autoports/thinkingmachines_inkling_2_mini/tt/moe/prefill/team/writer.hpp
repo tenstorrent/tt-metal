@@ -21,6 +21,44 @@ inline void cache_input(uint32_t worker, uint32_t rows, const Input& x, const In
     noc.async_read_barrier();
 }
 
+#ifdef INK_MOE_ROUTER_PAIR
+template <typename Input>
+inline void paired_input(
+    uint32_t worker, [[maybe_unused]] uint32_t rows, DataflowBuffer& dense, const Input& x, const Input& low) {
+    const Noc noc;
+    dense.reserve_back(144);
+    for (uint32_t r = 0; r < 32; ++r) {
+        const uint32_t t = worker * 32 + r;
+        const uint32_t pos = (r / 16 * 32 + r % 16) * 4608;
+        noc.async_read(x, dense, 4608, {.page_id = t}, {.offset_bytes = pos});
+        noc.async_read(low, dense, 4608, {.page_id = t}, {.offset_bytes = pos + 16 * 4608});
+    }
+    noc.async_read_barrier();
+#ifdef INK_MOE_SCATTER_INPUT
+    // Publish exactly one copy of each live high and low input row.
+    // The first dispatch barrier precedes all expert cache reads.
+    const uint32_t cache = DataflowBuffer(6).get_write_ptr();
+    const uint32_t base = dense.get_write_ptr();
+    for (uint32_t r = 0; r < 32 && worker * 32 + r < rows; ++r) {
+        const uint32_t t = worker * 32 + r;
+        const uint32_t peer = xy(t % workers);
+        const uint32_t pos = base + (r / 16 * 32 + r % 16) * 4608;
+        const uint32_t dst = cache + t / workers * 9216;
+        for (uint32_t h = 0; h < 2; ++h) {
+            noc.async_write(
+                UnicastEndpoint{},
+                UnicastEndpoint{},
+                4608,
+                {.addr = pos + h * 16 * 4608},
+                {.noc_x = peer & 255, .noc_y = peer >> 8, .addr = dst + h * 4608});
+        }
+    }
+    noc.async_write_barrier();
+#endif
+    dense.push_back(144);
+}
+#endif
+
 template <typename Mark>
 inline uint32_t write(
     uint32_t worker, uint32_t rows, uint32_t blocks, volatile tt_l1_ptr Full* full, Words data, Mark mark) {

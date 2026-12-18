@@ -16,7 +16,11 @@ constexpr uint32_t max_partition = 480;
 constexpr uint32_t factors_flags = 768;
 constexpr uint32_t x_pages = 88;
 constexpr uint32_t output_pages = x_pages / 2;
+#ifdef INK_MOE_ROUTER_PAIR
+constexpr uint32_t compact_pages = 16;
+#else
 constexpr uint32_t compact_pages = 15;
+#endif
 constexpr uint32_t flags_base = 896;
 static_assert(max_slots * 16 >= 2048 * 8 + 3 * 128 * 15);
 static_assert(max_partition * 16 >= 22 * 32 * 8 + 128 * 15);

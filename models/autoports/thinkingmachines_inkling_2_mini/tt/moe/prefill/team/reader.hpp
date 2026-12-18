@@ -51,8 +51,12 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
             DataflowBuffer raw(7);
             // Worker arguments 7..114 are the same validated coordinates as on the writer.
             const uint32_t cache = DataflowBuffer(6).get_write_ptr();
-            const uint32_t rows = get_arg_val<uint32_t>(5);
+            [[maybe_unused]] const uint32_t rows = get_arg_val<uint32_t>(5);
+#ifdef INK_MOE_ROUTER_PAIR
+            constexpr uint32_t half = 0;
+#else
             const uint32_t half = 32 * worker < rows && 32 * worker + 16 >= rows ? 1 : 0;
+#endif
             const uint32_t offset = ((i + half) % 2) * 72 * 2048;
             const uint32_t n = plan->length[b];
             for (uint32_t j = 0; j < n; ++j) {

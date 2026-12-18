@@ -45,7 +45,7 @@ struct Plan {
 constexpr uint32_t plan_pages = max_rows == 256 ? 9 : 42;
 constexpr uint32_t row_tiles = group_size == 64 ? 2 : 1;
 constexpr uint32_t active_rows = group_size == 16 ? 16 : 32;
-#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
+#if (defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)) && !defined(INK_MOE_ROUTER_PAIR)
 constexpr uint32_t router_step = 16;
 #else
 constexpr uint32_t router_step = 32;

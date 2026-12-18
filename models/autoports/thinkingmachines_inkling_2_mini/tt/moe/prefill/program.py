@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def resident_buffers(cores, times, team=False, transfer=False):
+def resident_buffers(cores, times, team=False, transfer=False, router_pair=False):
     """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
 
     def shared(kib, *, bf=(), fp=()):
@@ -24,16 +24,17 @@ def resident_buffers(cores, times, team=False, transfer=False):
         shared(144, bf=(0, 56)),  # tilized input, W2 activation
         shared(288, bf=(1,), fp=(50, 17)),  # router projection, dispatch plan, W13, low accumulator
         shared(176 if team else 264, bf=(6,), fp=(16,)),  # interleaved input cache, high accumulator
-        shared(288 if team else 144, bf=(7, 48)),  # row-major input, W2 weights
+        shared(288 if team else 144, bf=(7, 48, 57) if router_pair else (7, 48)),  # raw input, W2 weights
         buffer(cores, 42, ttnn.float32, 1),
         # In the 108-worker path the partial overwrites the prior in exactly
         # the same slot after it has been loaded into the destination.
         shared(4, fp=(43, 45, 55) if transfer else (43, 45)) if team else shared(16, fp=(43, 45, 49)),
-        shared(32, bf=(46,), fp=(44, 51, 49) if team else (44, 51)),
+        shared(32, bf=(46,), fp=(51, 49) if router_pair else (44, 51, 49) if team else (44, 51)),
         buffer(cores, 47, ttnn.bfloat16, 116 if team else 144),
         buffer(cores, 52, ttnn.float32, 1),
         *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-        buffer(cores, 54, ttnn.float32, 15 if team else 12),  # compact schedule
+        # Paired router scores retire before the compact schedule arrives.
+        shared(64, fp=(44, 54)) if router_pair else buffer(cores, 54, ttnn.float32, 15 if team else 12),
     ]
 
 
@@ -75,6 +76,9 @@ def program(
         if tuple(factor.shape) != (32, 32) or factor.dtype != ttnn.float32 or factor.layout != ttnn.TILE_LAYOUT:
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
     team = "T" in experiment
+    router_pair = "E" in experiment
+    if (router_pair and not team) or ("H" in experiment and not router_pair):
+        raise ValueError("E requires a 108-worker team and H requires E")
     transfer = bool(set("JK").intersection(experiment))
     if transfer and (not team or "V" not in experiment or {"J", "K"}.issubset(experiment)):
         raise ValueError("Choose one of J or K with the TV prefill experiment")
@@ -109,11 +113,13 @@ def program(
         "I": "PHASES",
         "J": "SCATTER_DM",
         "K": "RESTORE_DM",
+        "E": "ROUTER_PAIR",
+        "H": "SCATTER_INPUT",
     }
     short_flags = {"F": "COUNT8", "L": "LOOKAHEAD", "Z": "PAD_LAST", "Q": "ROUTE_QUARTERS"}
     quarters = "Q" in experiment
     if resident and set(experiment) - test_flags.keys():
-        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K")
+        raise ValueError("Expected resident XA diagnostics P M X A T U C D V G R B I J K E H")
     if experiment and not resident:
         if set(experiment) - short_flags.keys():
             raise ValueError("Expected short XA diagnostics F, L, Z or Q")
@@ -239,7 +245,7 @@ def program(
             ),
         ],
         cbs=(
-            resident_buffers(cores, times, team, transfer)
+            resident_buffers(cores, times, team, transfer, router_pair)
             if resident
             else [
                 buffer(cores, 0, ttnn.bfloat16, 72),

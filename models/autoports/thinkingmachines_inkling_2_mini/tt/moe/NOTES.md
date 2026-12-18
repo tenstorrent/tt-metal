@@ -66,6 +66,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 20:41 | Overlap short prefill and parallelize router columns | 0.22 | 0.11 | 712 schedule cases, 792 launch descriptor checks, five native builds at both one and eight planes. |
 | 21:36 | Balance resident prefill and measure PACK | 0.32 | 0.14 | Three native flag combinations, 548 Python schedules and 16384 native host cases passed. |
 | 21:44 | Offload one W2 copy using local NoC | 0.25 | 0.10 | Compiled J and K for all five processors. Simulated 266240 row copies and 16380 batch sequences. |
+| 21:50 | Share one router stream over paired inputs | 0.17 | 0.07 | Native builds with and without input scattering, all 2048 cache ownership checks and the old instruction streams passed. |
 
 ### Device results on 8f3296e606b
 
@@ -383,3 +384,9 @@ At 2048 tokens the down projection restores and saves 301989888 bytes per chip i
 Use J with TV to scatter the newly packed partials through the local NoC, or K with TV to restore them before the next projection. The copies preserve the exact FP32 bits. Each uses four 64-byte transfers per token and stripe, about 43691 packets per worker at 2048 tokens. At 32 bytes per cycle and 1350 MHz the bus floor for the payload is 65 µs per worker, before issue overhead. At an estimated ten cycles per packet the issue cost is 324 µs. The target is 0.2–0.4 ms less time in the down projection if this work overlaps another batch.
 
 CB55 shares retired scale storage and signals completion of a batch. No more than two dependent buffers are active at once. Two batches need at most eight tiles in the CB49/51 ring. They can overlap only within one expert, so their tokens are disjoint. Both paths consume every signal before switching experts or advancing to another group. A native host test used the same address and batching functions as the device with emulated local transfers. It checked all token addresses for one to 64 tile rows and all patterns of expert boundaries through twelve activation blocks. Both options passed for cyclic and contiguous partitions. Hardware timing and validation remain pending.
+
+### Paired router input
+
+E makes each of 64 active router workers project two 16-token slabs with a single weight stream. While tilizing the second slab, its output CB57 overwrites the consumed first half of CB7. The four scores per column live in CB44 until selection finishes. The same 64 KiB storage then backs the compact schedule in CB54. This brings the instrumented allocation to 1240 KiB. Every output uses the original K order and the same high and low input halves.
+
+H also sends each live high and low row to its cache owner before the input can be reused. The existing dispatch barrier ensures all cache writes complete before any projection reads. At 2048 rows E removes 38797312 bytes of router and bias traffic on the single-plane path, and H removes 18874368 bytes of duplicate input reads. Together these reduce the TMXACD bandwidth lower bounds from 1.245 and 1.299 ms to 1.132 and 1.187 ms. The target is at least 0.08 ms less router time. The two new builds compiled for all five processors. A host test checked every router output lane, the paired row-major slabs and cache ownership at all 2048 lengths. With these options and prior diagnostics disabled, TMXACD still produced identical native instructions. Device results pending.
