@@ -881,3 +881,42 @@ The earlier 1797588273 prefetched-panel trial saved about 0.1 µs on
 input projection while output was effectively unchanged at T384.
 The 1797588289 shared IK read trial passed all four prefixes but
 time to score at 32K fell only from 620 to 609 µs on a 384-row window.
+
+### Merge six score histograms at the four sparse cutoffs
+
+Estimate 0.35 h including replay and host tests. Job 1797588487 took
+13.15 s over positions 409600 to 425984. Assuming 135 µs/token for
+non-DSA work leaves 83 µs/token per layer, several times the layer-5
+profile using a uniform noisy cache. Six regions from different
+segments of the short and 32768 reference inputs reproduced the skew
+on host. For layer 48 after 32768 keys per shard, 93% of 32-key groups
+would be processed by the current lower bound vs 16% at a shared
+threshold (64 queries and a 2% score margin). Layer 64 gave 88% vs
+18%, layer 5 gave 65% vs 17%. This is a distribution study, not
+device timing. A weak shard lowers the min of all six local bounds.
+
+At the existing four checkpoints, collect a 2048-bin histogram per
+shard, split the four queries of each data mover among four reducers,
+and return the common crossing digits. Allocate four 8192-byte
+histograms plus six 4096-byte half-histogram receive slots inside each
+existing 64 KiB scratch half. A full checkpoint reads at most 48 KiB
+per reducer (1.14 µs at 32 B/cycle and 1.35 GHz), normally just the
+positive half. Four such reads cost 0.036 µs/token for T512 even if
+both data movers serialize. Do not change the candidate rescoring gap
+or tie comparison. Cap each source's contribution at 2048 and target
+2048+96 survivors before applying a stronger threshold, keeping room
+for all 96 possible rescoring changes and the original key-distance
+margin. Also compare signed score maxima on nonpositive thresholds.
+Target at least 20 µs/token in the second half of a full 1M prompt.
+
+Actual 0.09 h for implementation and host checks. A threaded C++
+harness matched the direct global clipped quantile for 2048 cutoffs
+using 7,127,775 keys. Tested 12 concurrent processors including
+coincident positive and negative keys, all four rounds, both sign
+ranges, empty and concentrated shards. Two host replay controls
+reconstructed every input and cache byte at shuffled page offsets
+and verified head ordering. The full recorded replay additionally
+requires bitwise mixed-head agreement with the capture and the old
+selector's IDs on all ranks. The new pruning bound leaves the original
+score gap intact. Check the cases in which score repair falls back
+to full selection, since local compactions can change candidate order.

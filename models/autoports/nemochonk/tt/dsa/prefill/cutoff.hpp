@@ -19,6 +19,89 @@ inline uint32_t cutoff_edge(uint32_t bin) {
     return digit ? (cutoff_anchor(sign) + digit) << 18 : sign << 31;
 }
 #endif
+#ifdef GLOBAL_CUTOFF
+// Four 8 KiB histograms and six 4 KiB half-histograms fit in each
+// processor's 64 KiB CUTOFF scratch. During this exchange the keys and
+// their position lists remain live elsewhere, unchanged and in order.
+template <uint32_t Half>
+inline void global_cutoff(
+    uint32_t id, uint32_t round, uint32_t hist, uint32_t base, uint32_t inbox_addr, uint32_t* sizes) {
+    static_assert(SHARDS == 6 && TOP == 2048);
+    const auto shard = id % SHARDS;
+    auto peer = [&](uint32_t j, uint32_t addr) {
+        const auto xy = get_arg_val<uint32_t>(9 + id - shard + j);
+        return get_noc_addr(xy >> 16, xy & 65535, addr);
+    };
+    // Two base-eight digits per round, highest first. Next-phase
+    // releases cannot satisfy a missing arrival in a higher digit.
+    auto barrier = [&](uint32_t inc) {
+        const auto sem = get_semaphore(6 + Half);
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            if (j != shard) {
+                noc_semaphore_inc(peer(j, sem), inc);
+            }
+        }
+        noc_async_atomic_barrier();
+        noc_semaphore_wait_min(words(sem), (((1u << 24) - inc) / 7) * (SHARDS - 1));
+        invalidate_l1_cache();
+    };
+    for (uint32_t r = 0; r < 4; ++r) {
+        const auto keys = words(base + r * 32768);
+        const auto row = hist + r * 8192;
+        clear(row);
+        auto counts = words(row);
+        for (uint32_t i = 0; i < sizes[r]; ++i) {
+            const auto bin = cutoff_bin(keys[i]);
+            counts[bin] = counts[bin] + 1;
+        }
+    }
+    const auto inc = 1u << (24 - 6 * round);
+    barrier(inc * 8);
+    if (shard < 4) {
+        const auto incoming = hist + 32768;
+        auto fetch = [&](uint32_t offset) {
+            for (uint32_t j = 0; j < SHARDS; ++j) {
+                const auto row = hist + shard * 8192 + offset;
+                noc_async_read(peer(j, row), incoming + 4096 * j, 4096);
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+        };
+        uint32_t seen[SHARDS] = {};
+        uint32_t bucket = 2047;
+        fetch(4096);
+        for (; bucket; --bucket) {
+            if (bucket == 1023) {
+                fetch(0);
+            }
+            uint32_t eligible = 0;
+            const auto counts = words(incoming) + (bucket & 1023);
+#pragma GCC unroll 6
+            for (uint32_t j = 0; j < SHARDS; ++j) {
+                const auto next = seen[j] + counts[j * 1024];
+                // A later local top-k can leave only TOP of these keys.
+                seen[j] = next < TOP ? next : TOP;
+                eligible += seen[j];
+            }
+            // Retain replacements even if all 96 re-evaluated keys move.
+            if (eligible >= TOP + 96) {
+                break;
+            }
+        }
+        const auto packet = inbox_addr + 32 * shard;
+        words(packet)[0] = cutoff_edge(bucket);
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            if (j != shard) {
+                noc_async_write(packet, peer(j, packet), 16);
+            }
+        }
+        noc_async_write_barrier();
+    }
+    // Both the incoming lists and all six original histograms may be
+    // reused only after every reducer has completed its broadcast.
+    barrier(inc);
+}
+#endif
 // If every shard has at least ceil(TOP/SHARDS) keys in or above a bucket,
 // the global top-k can only use that bucket and higher ones. An earlier
 // cutoff stays safe as additional keys arrive. Each processor handles
@@ -43,6 +126,9 @@ inline void share_cutoff(
     // The sender's Q packets use the inbox beyond the final IDs.
     // Until selection finishes, ID slots are free for the small bounds.
     const auto inbox_addr = get_read_ptr(IDS) + 512 * (round - 1) + 256 * Half;
+#ifdef GLOBAL_CUTOFF
+    global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes);
+#else
     const auto own = inbox_addr + 32 * (id % SHARDS);
     for (uint32_t r = 0; r < 4; ++r) {
         const auto keys = words(base + r * 32768);
@@ -88,12 +174,17 @@ inline void share_cutoff(
     noc_async_atomic_barrier();
     noc_semaphore_wait_min(words(sem), ((4096u - increment) / 7) * (SHARDS - 1));
     invalidate_l1_cache();
+#endif
     for (uint32_t r = 0; r < 4; ++r) {
+#ifdef GLOBAL_CUTOFF
+        const auto bound = words(inbox_addr + 32 * r)[0];
+#else
         uint32_t bound = 0xffffffffu;
         for (uint32_t j = 0; j < SHARDS; ++j) {
             const auto b = words(inbox_addr + 32 * j)[r];
             bound = bound < b ? bound : b;
         }
+#endif
         // Keep a margin for the higher-precision cutoff check.
         if (!bound || bound - 8193 <= threshold[r]) {
             continue;

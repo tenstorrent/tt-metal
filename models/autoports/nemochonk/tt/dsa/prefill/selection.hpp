@@ -367,8 +367,15 @@ inline uint32_t screen(uint32_t input, const uint32_t* threshold) {
 #else
         const int32_t a = p[0], b = p[1], c = p[8], d = p[9];
         const int32_t floor = threshold[j] ^ 0x80000000u;
+#ifdef GLOBAL_CUTOFF
+        // A nonpositive bound can still reject an entire 32-key group.
+        const auto any = floor < 0 ? (ordered(a) > threshold[j] || ordered(b) > threshold[j] ||
+                                      ordered(c) > threshold[j] || ordered(d) > threshold[j])
+                                   : (a > floor || b > floor || c > floor || d > floor);
+#else
         const auto any =
             uint32_t(floor < 0) | uint32_t(a > floor) | uint32_t(b > floor) | uint32_t(c > floor) | uint32_t(d > floor);
+#endif
 #endif
         rows |= any << j;
     }

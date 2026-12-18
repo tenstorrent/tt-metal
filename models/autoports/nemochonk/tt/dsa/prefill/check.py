@@ -13,7 +13,7 @@ import ttnn
 from ....reference.fp32 import Checkpoint, snapshot_path
 from ...dispatch import DEFAULT_RING_KIB, worker_l1_size
 from .. import cache as kv_format
-from ..check import compare, extend, pack_cache, projections
+from ..check import cache_rows, compare, extend, pack_cache, projections, unpack_rows
 from . import bind
 
 
@@ -71,6 +71,7 @@ def run(
     multicast_index,
     multicast_quarters,
     align_cutoff,
+    global_cutoff,
     parallel_select,
     dual_sender,
     fast_scatter,
@@ -81,6 +82,8 @@ def run(
     multicast_after,
     check_transport,
     screen_rows,
+    regions,
+    replay,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -88,34 +91,61 @@ def run(
     if ties:
         mix = torch.zeros_like(mix)
     end = prefix + tokens
-    kv = extend(kv, end)
-    ik = extend(ik, end)
+    if replay is None:
+        kv = extend(kv, end)
+        ik = extend(ik, end)
     live = torch.arange(prefix, end)
     sample = live % len(q)
-    print("prefix", prefix, "tokens", tokens, "block", block, "synthetic after", len(q))
-    host = torch.cat(
-        [
-            q[sample].reshape(tokens, 4, 1024),
-            torch.cat([kv[live], F.pad(iq[sample].flatten(1), (0, 64)), ik[live], F.pad(mix[sample], (0, 60))], dim=1)[
-                :, None, :
-            ].expand(-1, 4, -1),
-        ],
-        -1,
-    )
+    if regions is not None:
+        assert prefix >= 2048
+        for j, source in enumerate(regions):
+            lo, hi = prefix * j // 6, prefix * (j + 1) // 6
+            ik[lo:hi] = extend(source, hi - lo)
+    if replay is not None:
+        assert prefix >= 2048 and compressed and check_transport and prefix % block == tokens % block == 0
+        assert replay["kv"].shape == (end // 2, 272) and replay["kv"].dtype == torch.int32
+        ik = replay["keys"].reshape(end, 128).bfloat16()
+        iq = replay["iq"].reshape(tokens, 4, 128).float()
+        mix = replay["mix"].reshape(tokens, 4).float()
+        projected = replay["projected"].reshape(4, tokens, 2304).bfloat16().contiguous()
+        assert torch.equal(projected[0, :, 1536:2048], iq.flatten(1))
+        assert torch.equal(projected[0, :, 2240:2244], mix)
+        q = projected[:, :, :1024].transpose(0, 1).reshape(tokens, 16, 256).float()
+        sample = torch.arange(tokens)
+        print("replay prefix", prefix, "tokens", tokens, "block", block)
+    else:
+        print("prefix", prefix, "tokens", tokens, "block", block, "synthetic after", len(q))
+        host = torch.cat(
+            [
+                q[sample].reshape(tokens, 4, 1024),
+                torch.cat(
+                    [kv[live], F.pad(iq[sample].flatten(1), (0, 64)), ik[live], F.pad(mix[sample], (0, 60))], dim=1
+                )[:, None, :].expand(-1, 4, -1),
+            ],
+            -1,
+        )
     capacity = pad_to or tokens
     assert capacity >= tokens
-    host = F.pad(host, (0, 0, 0, 0, 0, capacity - tokens), value=torch.nan)
-    host = host.transpose(0, 1).reshape(4 * capacity, 2304).contiguous().bfloat16()
+    if replay is not None:
+        assert capacity == tokens
+        host = projected.view(-1, 2304)
+    else:
+        host = F.pad(host, (0, 0, 0, 0, 0, capacity - tokens), value=torch.nan)
+        host = host.transpose(0, 1).reshape(4 * capacity, 2304).contiguous().bfloat16()
     n = -(-end // block)
     permutation = torch.randperm(n)
     slots = (permutation[:, None] * block + torch.arange(block)).flatten()
     pos = torch.zeros(1, 32, dtype=torch.int32)
     pos[0, 0] = prefix
     pos[0, 2] = tokens
-    table = F.pad(permutation, (0, -n % 16)).int()[None]
-    cache = torch.full((n * block, 512), torch.nan, dtype=torch.bfloat16)
+    table = F.pad(permutation, (0, 32768 - n if replay is not None else -n % 16)).int()[None]
+    if replay is None:
+        cache = torch.full((n * block, 512), torch.nan, dtype=torch.bfloat16)
+        cache[slots[:prefix]] = kv[:prefix].bfloat16()
+    else:
+        cache = torch.zeros_like(replay["kv"])
+        cache[slots[:prefix:2] // 2] = replay["kv"][: prefix // 2]
     keys = torch.full((n * block, 128), torch.nan, dtype=torch.bfloat16)
-    cache[slots[:prefix]] = kv[:prefix].bfloat16()
     keys[slots[:prefix]] = ik[:prefix].bfloat16()
 
     def upload(x, shard=False):
@@ -128,9 +158,20 @@ def run(
 
         return ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
+    params = None
+    if replay is not None:
+        norm = [
+            w(f"indexer.{key}.{part}").repeat(n)
+            for key, n in (("q_input_norm", 1), ("k_norm", 24))
+            for part in ("weight", "bias")
+        ]
+        params = upload(torch.stack(norm).bfloat16())
     inputs = upload(host, True)
     out = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
-    state = [upload(x) for x in (pos, table, pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))]
+    state = [
+        upload(x)
+        for x in (pos, table, pack_cache(cache) if compressed and replay is None else cache, kv_format.pack_index(keys))
+    ]
     selected = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
     timing = upload(torch.zeros(capacity, 16, dtype=torch.int32)) if profile else None
     probe = None
@@ -138,6 +179,7 @@ def run(
         assert 0 <= dump_row < tokens and prefix + dump_row >= 2048
         probe = (dump_row, upload(torch.zeros((end + 31) // 32, 128, dtype=torch.int32)))
     options = dict(
+        params=params,
         worker_limit=workers,
         queries=queries,
         fabric=fabric,
@@ -188,6 +230,7 @@ def run(
         multicast_index=multicast_index,
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
+        global_cutoff=global_cutoff,
         parallel_select=parallel_select,
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
@@ -207,6 +250,10 @@ def run(
         return y[:tokens]
 
     got = read()
+    if replay is not None:
+        expected = replay["mixed"].reshape(4, tokens, 4, 256).transpose(0, 1).reshape(tokens, 16, 256)
+        assert torch.equal(got.bfloat16().view(torch.int16), expected.bfloat16().view(torch.int16))
+        print("all recorded head outputs match")
     if profile:
         data = ttnn.to_torch(ttnn.get_device_tensors(timing)[0]).float()
         data = data[data[:, 1] > 0]
@@ -240,9 +287,14 @@ def run(
         chronological_start = 32768 if early_direct else 2048
         sparse = ids[0][max(0, chronological_start - prefix) : tokens]
         assert (sparse.diff(dim=-1) > 0).all()
-    cache[slots[live]] = kv[live].bfloat16()
+    if replay is None:
+        cache[slots[live]] = kv[live].bfloat16()
+    else:
+        cache[slots[prefix::2] // 2] = replay["kv"][prefix // 2 :]
     keys[slots[live]] = ik[live].bfloat16()
-    for actual, target in zip(state[2:], (pack_cache(cache) if compressed else cache, kv_format.pack_index(keys))):
+    for actual, target in zip(
+        state[2:], (pack_cache(cache) if compressed and replay is None else cache, kv_format.pack_index(keys))
+    ):
         for t in ttnn.get_device_tensors(actual):
             torch.testing.assert_close(ttnn.to_torch(t), target, rtol=0, atol=0, equal_nan=True)
     print("caches match")
@@ -318,7 +370,11 @@ def run(
                         scores[changed[:10]].tolist(),
                     )
                 assert torch.equal(loc.sort().values, winners.sort().values)
-            context = kv[best]
+            if replay is not None:
+                pairs = cache_rows(replay["kv"][best // 2]).reshape(-1, 2, 544)
+                context = unpack_rows(pairs[torch.arange(len(best)), best % 2])
+            else:
+                context = kv[best]
         k, v = context.bfloat16().float().chunk(2, -1)
         expected = ((q[row].bfloat16().float() @ k.T) / 16).softmax(-1) @ v
         ok &= compare(f"position {p} heads", got[i], expected)
@@ -379,6 +435,7 @@ def run(
             *state,
             block,
             selected=control_ids,
+            params=params,
             worker_limit=workers,
             queries=4 if queries == 8 else queries,
             fabric=fabric,
@@ -408,6 +465,10 @@ def main():
     parser.add_argument("--multicast-index", action="store_true")
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
+    parser.add_argument("--global-cutoff", action="store_true")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--regions", type=Path, help="Project six non-overlapping segments from two golden inputs")
+    cases.add_argument("--replay", type=Path, help="Replay a captured index cache and one window of query projections")
     parser.add_argument("--parallel-select", action="store_true")
     parser.add_argument("--dual-sender", action="store_true")
     parser.add_argument("--fast-scatter", action="store_true")
@@ -468,6 +529,15 @@ def main():
         return ckpt(f"layers.{a.layer}.attention." + k)
 
     tensors = projections(gold["attention_input"], w)
+    regions = replay = None
+    if a.regions:
+        other = torch.load(a.regions / f"layer_{a.layer:02d}.pt", map_location="cpu", weights_only=True)
+        alternate = projections(other["attention_input"], w)
+        regions = torch.cat([alternate[3], tensors[3]])[:1020].chunk(6)
+    if a.replay:
+        replay = torch.load(a.replay, map_location="cpu", weights_only=True, mmap=True)
+        assert not a.ties and len(a.prefix) == 1 and a.block == 32
+        assert replay["layer"] == a.layer and replay["prefix"] == a.prefix[0]
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 4),
@@ -531,6 +601,7 @@ def main():
                 a.multicast_index,
                 a.multicast_quarters,
                 a.align_cutoff,
+                a.global_cutoff,
                 a.parallel_select,
                 a.dual_sender,
                 a.fast_scatter,
@@ -541,6 +612,8 @@ def main():
                 a.multicast_after,
                 a.check_transport,
                 a.screen_rows,
+                regions,
+                replay,
             )
     finally:
         ttnn.close_mesh_device(mesh)
