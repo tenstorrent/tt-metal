@@ -1,4 +1,4 @@
-Current item: expose the sliding window through the pinned vLLM metadata reader and rerun all 22 tests | started 2026-12-18 18:49:10 UTC | next: measure serving and compare controls then SWE-short | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: evaluate SFPU controller gates offline while the parameter suite runs | started 2026-12-18 18:50:31 UTC | next: inspect all API tests and measure serving on the frozen hybrid build | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1082,3 +1082,20 @@ The API test, speed sweep, greedy and seeded HTTP checks, and two-task SWE smoke
 ### Server startup failure at 4def4a1d25f
 
 The 22-test runner launched at 18:47:45 UTC and stopped in worker initialization before HTTP readiness, 0/22 executed, no request counts. The hybrid adapter rejected the cache specification. The generated metadata had 48 layers and sliding_window_size=1024, and the CLI logged block size 128 and disable_hybrid_kv_cache_manager=False. vLLM 0.32.0 ModelConfig.get_sliding_window reads only sliding_window. The earlier CPU planner supplied a stand-in accessor that returned 1024, hiding that discrepancy. Keep the adapter guard. Expose both names in the generated text config and check the installed accessor on the actual parsed config. No weights or inference arithmetic change. Estimate 0.04 h plus a complete suite rerun. This run and its replacement cover the same model changes.
+
+### Fresh attention partials and extra query workers
+
+2bcbb066f66, 0.0198 device h. Exact logits at all three lengths and both batches for both variants against baseline. These are repeated pages. Fresh accumulation plus early output padding gained 0.0903 ms at B1 32K, so carry it to the next speed round. The extra head workers instead lost 0.1659 ms vs fresh at B1 32K and 0.1350 ms at 4096. This is close to the extra KV floor estimated above. At 128 it saved 0.0941 ms. Retain as diagnostic only until a short-page schedule is tested.
+
+| Batch | Context | Baseline ms | Fresh partial and early pad ms | Also head workers ms |
+|---:|---:|---:|---:|---:|
+| 1 | 32768 | 12.4899 | 12.3996 | 12.5655 |
+| 1 | 4096 | 11.8536 | 11.7814 | 11.9164 |
+| 1 | 128 | 11.4477 | 11.3664 | 11.2723 |
+| 16 | 32768 | 60.7154 | 60.6705 | 60.6247 |
+| 16 | 4096 | 51.6167 | 51.3420 | 51.3792 |
+| 16 | 128 | 46.6831 | 46.6876 | 46.6534 |
+
+### Message activation on the SFPU
+
+Estimate 0.10 h plus 0.02 device h. Each 16-row paired controller used 57.62 µs from the down reduction to ready-to-exchange normalized squared sums. Moving the rational gate evaluations off the vector processor is bounded by 2.77 ms per 16-row decode or 177 ms per 2048-row prompt with four groups. Six 16×32 half tiles on a single SFPU require 96 groups of 32 lanes, roughly 50 instructions per group, ~3.6 µs at one instruction per 1350 MHz cycle before overhead. Preserve the rounding between each reciprocal product and subtraction. A helper forcing non-LTO compilation hit an internal error in rvtt_immvar_expand on both unchanged and trial inputs. Using the checkout's one-partition LTO and a native relocatable link generated the expected separate multiply and subtraction.

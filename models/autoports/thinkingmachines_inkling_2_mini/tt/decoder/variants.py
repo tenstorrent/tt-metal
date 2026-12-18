@@ -3,6 +3,7 @@
 """Explicitly selectable diagnostic builds for full and isolated decoder probes."""
 
 VARIANTS = (
+    "INK_CTRL_SFPU",
     "INK_DENSE_PAGES",
     "INK_HEAD_WORKERS",
     "INK_NEW_PARTIAL",

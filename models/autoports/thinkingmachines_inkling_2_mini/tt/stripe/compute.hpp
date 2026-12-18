@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/compute.hpp"
+#ifdef INK_CTRL_SFPU
+#include "gate_sfpu.hpp"
+#endif
 
 namespace ink::stripe {
 #if defined(INK_CORRECT_CTRL) && !defined(INK_TILED_PAIR)
@@ -197,6 +200,9 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
     for (unsigned j = 0; j < 12; ++j) {
         unsigned pos = j % 6 * lanes;
         auto addr = gates + (j / 2) * 1024 + (j % 2) * 256;
+#ifdef INK_CTRL_SFPU
+        auto v = read(addr);
+#else
         auto value = read(addr);
 #ifdef INK_CORRECT_CTRL
         value = add(value, read(addr + 512));
@@ -205,6 +211,7 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
         auto v = gate_tanh(value);
 #else
         auto v = control::soft_sign(value);
+#endif
 #endif
         auto y = src + 7 * width + pos;
         if (j < 6) {
@@ -363,6 +370,12 @@ inline void compute(
                     matmul_block(14, 15, k, half * 6 + t * 2 + k, t, 0, 1, 1, 1);
                 }
             }
+#ifdef INK_CTRL_SFPU
+            binop_with_scalar_tile_init();
+            for (unsigned t = 0; t < 3; ++t) {
+                controller_tanh_tile(t);
+            }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             for (unsigned t = 0; t < 3; ++t) {
