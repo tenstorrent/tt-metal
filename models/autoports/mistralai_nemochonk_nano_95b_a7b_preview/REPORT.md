@@ -1,4 +1,4 @@
-STATUS: current item: prefill compile fix verification (prefill_len2) + served B=16 (served_b16) | started 2026-12-18T19:00Z | next: short evals (gpqa10, swe-short) on a verified commit, then long evals at B=16 | decode DRAM util (b1, 32K): 0.674 (5.826 ms/step, decode_combo at 9edcbb3) 
+STATUS: current item: short evals (gpqa10 done 10/10; swe-short running at 2460bb7d6cd, B=1) + served B=16 (served_b16 at 9edcbb3) | started 2026-12-18T19:23Z | next: verify 336feac (new defaults), then long evals (gpqa198, swe100) at B=16 on it; B=16 step regression bisect | decode DRAM util (b1, 32K): 0.674 (5.826 ms/step, decode_combo at 9edcbb3)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
