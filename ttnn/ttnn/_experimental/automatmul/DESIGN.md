@@ -135,8 +135,9 @@ shape of `fp_model/vstt/*.jsonl`, so `vstt_an.py` / `cmp67.py` read them; `vs_re
    unrelated code change (one `nop` outside every loop) moves a call: measured 0.1-0.2 % (1D, ROWS) and up to 0.5-0.7 %
    (BANDS prepared calls, wstream's 2.1 KB loop) per call, on QB2 and the Galaxy, either direction. It is per launch and
    line-granular, not removable by restructuring (a 1D B kernel whose loop fits its cache 5x still moves 0.1-0.2 %), and
-   not priced: a ratio within +-0.5 % of 1 is inside this floor (a tie, item 7). The systemic fix is the I$ prefetcher
-   (a device setting; §2.58, §4 ICACHE-1).
+   not priced. It does not relax the bar (every pick <= tt); it sets the measurement protocol: ABBA with repeats and a
+   fresh process per arm, and a cell whose ratio lies within this floor of 1 is re-timed before it is called either way.
+   The systemic fix is the I$ prefetcher (a device setting; §2.58, §4 ICACHE-1).
 
 ## 1. Hardware constraints (hard rules)
 
@@ -12366,7 +12367,7 @@ g_lmh 1.002-1.010, qkv4k L1 0.996-0.997, gdn_inproj L1 0.994-0.995, ff1 / ff2_70
 0.994-0.995. Those are pre-KRN / pre-NAT trees; REL's Phase A on 087797f1427 is the current sweep.
 
 **Decision (coordinator, 2026-12-18).** Land the record and the hook (off). The layout effect is a known noise floor of
-the comparison (§0.1 item 9). The systemic fix is the prefetcher; its A / B is staged (`/data/tcheda/ibwx/scripts_ic3`)
+the measurement (§0.1 item 9: it sets the protocol, not the bar). The systemic fix is the prefetcher; its A / B is staged (`/data/tcheda/ibwx/scripts_ic3`)
 and waits for the user's approval (a device configuration change).
 
 ## 3. Rejected or removed: do not retry
