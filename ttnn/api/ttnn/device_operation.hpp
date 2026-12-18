@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <csignal>
+#include <cstdio>
+
 #include <concepts>
 #include <exception>
 #include <memory>
@@ -557,6 +560,13 @@ ProgramCacheLookup look_up_program_cache(
     }
     lookup.key = compute_program_cache_key<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
     lookup.hit = program_cache.contains(lookup.key);
+    if (!lookup.hit && std::getenv("SCRATCH_LOG_CACHE_MISS") != nullptr) {
+        fmt::print(stderr, "SCRATCH_CACHE_MISS {}\n", get_operation_name<mesh_device_operation_t>(operation_attributes));
+        if (std::getenv("SCRATCH_MISS_SIGNAL") != nullptr) {
+            std::fflush(stderr);
+            std::raise(SIGUSR1);
+        }
+    }
     if (!lookup.hit && !program_cache.cache_misses_allowed()) {
         auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
         TT_THROW("Device operation \"{}\": program cache miss occurred, but cache misses are forbidden", op_name);
