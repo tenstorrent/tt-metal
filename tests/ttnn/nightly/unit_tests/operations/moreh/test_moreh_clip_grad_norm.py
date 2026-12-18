@@ -148,6 +148,37 @@ def test_moreh_clip_grad_norm_special_norm_type(input_shapes, max_norm, norm_typ
         assert pass_input_i
 
 
+def test_moreh_clip_grad_norm_zero_order_counts_past_256(device):
+    """norm_type=0 counts the gradients that have a nonzero element. The count must keep growing past 256,
+    where a BFLOAT16 running count would round 257 back to 256."""
+    torch.manual_seed(2023)
+
+    num_parameters = 300
+    max_norm = 1.0
+    cpu_inputs = []
+    npu_inputs = []
+    for _ in range(num_parameters):
+        grad = torch.empty((1, 1, TILE_HEIGHT, TILE_WIDTH)).uniform_(0.5, 1.5).bfloat16().float()
+        param = torch.nn.Parameter(torch.empty_like(grad))
+        param.grad = grad
+        cpu_inputs.append(param)
+        npu_inputs.append(ttnn.from_torch(grad.bfloat16(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device))
+
+    cpu_total_norm = torch.nn.utils.clip_grad_norm_(cpu_inputs, max_norm, 0.0)
+    npu_total_norm = ttnn.operations.moreh.clip_grad_norm(npu_inputs, max_norm, 0.0)
+
+    assert cpu_total_norm.item() == num_parameters
+    assert ttnn.to_torch(npu_total_norm).reshape(1).item() == num_parameters
+
+    rtol = atol = 0.02
+    for i in (0, num_parameters - 1):
+        pass_input_i, out_input_i = comp_allclose_and_pcc(
+            cpu_inputs[i].grad, ttnn.to_torch(npu_inputs[i]), rtol=rtol, atol=atol
+        )
+        logger.debug(f"inputs[{i}]'s {out_input_i}")
+        assert pass_input_i
+
+
 @pytest.mark.parametrize("error_if_nonfinite", [True, False])
 def test_moreh_clip_grad_norm_with_error_if_nonfinite(error_if_nonfinite, device, expect_error):
     torch.manual_seed(2023)

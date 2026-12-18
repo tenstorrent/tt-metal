@@ -81,19 +81,32 @@ inline Tensor special_total_norm(
     const bool is_zero_order = norm_type == 0.0f;
     const bool is_plus_inf = norm_type > 0.0f;
 
+    // The order-0 count is accumulated in FLOAT32: BFLOAT16 holds integers exactly only up to 256, so a BFLOAT16
+    // running count would stop growing there (257 rounds back to 256).
+    const auto to_fp32 = [&](const Tensor& t) -> Tensor {
+        return t.dtype() == DataType::FLOAT32
+                   ? t
+                   : ttnn::assign(t, memory_config.value_or(t.memory_config()), DataType::FLOAT32);
+    };
+
     Tensor total = per_tensor_norm(inputs.front(), norm_type, memory_config, compute_kernel_config);
+    const DataType norm_dtype = total.dtype();
     if (is_zero_order) {
-        total = ttnn::nez(total, memory_config);
+        total = to_fp32(ttnn::nez(total, memory_config));
     }
     for (size_t i = 1; i < inputs.size(); ++i) {
         Tensor norm_i = per_tensor_norm(inputs.at(i), norm_type, memory_config, compute_kernel_config);
         if (is_zero_order) {
-            total = ttnn::add(total, ttnn::nez(norm_i, memory_config), std::nullopt, memory_config);
+            total = ttnn::add(total, to_fp32(ttnn::nez(norm_i, memory_config)), std::nullopt, memory_config);
         } else if (is_plus_inf) {
             total = ttnn::maximum(total, norm_i, std::nullopt, memory_config);
         } else {
             total = ttnn::minimum(total, norm_i, std::nullopt, memory_config);
         }
+    }
+    if (total.dtype() != norm_dtype) {
+        // Hand back the norm in the same dtype as the other norm orders.
+        total = ttnn::assign(total, memory_config.value_or(total.memory_config()), norm_dtype);
     }
 
     if (total_norm.has_value()) {
