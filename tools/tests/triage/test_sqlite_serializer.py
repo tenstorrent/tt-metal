@@ -252,6 +252,25 @@ def test_same_message_from_many_cores_groups_into_one_row(tmp_path):
     assert grouped == [("Magic value mismatch", 5)]
 
 
+def test_risc_column_names_the_neo(tmp_path):
+    # On Quasar every NEO of a tile has its own trisc0 to trisc3, so a RISC name alone does not say which core reported.
+    device = FakeDevice(0)
+    location = FakeLocation(device, "tensix", "0-1 (0,0)")
+    con = write(
+        tmp_path / "t.db",
+        "check_binary_integrity.py",
+        None,
+        checks=[
+            CheckEntry("mismatch", CheckType.ERROR, device=device, location=location, risc_name="trisc0", neo_id=2),
+            error("mismatch", device=device, location=location, risc_name="brisc"),
+        ],
+    )
+    assert con.execute(f'SELECT "RISC" FROM {quote_identifier(DIAGNOSTICS_TABLE)}').fetchall() == [
+        ("trisc0 (NEO 2)",),
+        ("brisc",),
+    ]
+
+
 def test_failed_script_is_recorded_as_error(tmp_path):
     con = write(
         tmp_path / "t.db",

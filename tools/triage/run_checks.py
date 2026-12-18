@@ -462,10 +462,10 @@ class RunChecks:
                 except RiscHaltError as e:
                     self._session.add_broken_core(risc_debug.risc_location)
                     if print_broken_cores:
-                        log_warning_risc(risc_name, location, f"Broken: {e}.")
+                        log_warning_risc(risc_name, location, f"Broken: {e}.", neo_id)
                     continue
                 except Exception as e:
-                    log_warning_risc(risc_name, location, f"Skipping: {str(e)}")
+                    log_warning_risc(risc_name, location, f"Skipping: {str(e)}", neo_id)
                     continue
 
                 # Use the common result collection helper

@@ -91,8 +91,9 @@ def check_elf_integrity(
     """Log a check error for each verified section of the ELF whose bytes in L1 differ from the ELF."""
     location = risc_location.location
     risc_name = risc_location.risc_name
+    neo_id = risc_location.neo_id
     elf_exists = os.path.exists(elf_path)
-    log_check_risc(risc_name, location, elf_exists, f"{description} ELF file {elf_path} does not exist.")
+    log_check_risc(risc_name, location, elf_exists, f"{description} ELF file {elf_path} does not exist.", neo_id)
     if not elf_exists:
         return
 
@@ -101,7 +102,9 @@ def check_elf_integrity(
     for section_name in sections_to_verify:
         section = elf_file.get_section_by_name(section_name)
         if section is None:
-            log_check_risc(risc_name, location, False, f"Section {section_name} not found in ELF file {elf_path}.")
+            log_check_risc(
+                risc_name, location, False, f"Section {section_name} not found in ELF file {elf_path}.", neo_id
+            )
             continue
 
         # Firmware is in L1 at the address in its ELF; a kernel is loaded at load_address
@@ -115,7 +118,7 @@ def check_elf_integrity(
         message = format_mismatch_message(section_name, address, len(section.data), ranges, elf_path, kernel_name)
         if dump_mismatch:
             message += "\n" + format_mismatch_dump(ranges, section.data, read_data, address)
-        log_check_risc(risc_name, location, False, message)
+        log_check_risc(risc_name, location, False, message, neo_id)
 
 
 def check_binary_integrity(
@@ -150,6 +153,7 @@ def check_binary_integrity(
                 location,
                 False,
                 f"Kernel offset not set for ELF file {dispatcher_core_data.kernel_xip_path}.",
+                risc_location.neo_id,
             )
         else:
             check_elf_integrity(

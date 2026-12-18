@@ -108,6 +108,7 @@ def dump_callstacks(
             location,
             False,
             f"[warning]Failed to dump callstacks: {e}[/]",
+            risc_location.neo_id,
         )
         return None
 

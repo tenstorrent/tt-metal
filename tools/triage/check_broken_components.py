@@ -123,9 +123,10 @@ def verify_halted_cores(run_checks: RunChecks) -> None:
             return None
         if not risc_debug.is_halted():
             log_warning_risc(
-                risc_display_name(risc_debug.risc_location),
+                risc_debug.risc_location.risc_name,
                 location,
                 "Was halted by triage but is no longer halted - core was broken during triage.",
+                risc_debug.risc_location.neo_id,
             )
             session.add_broken_core(risc_debug.risc_location)
         return None

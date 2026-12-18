@@ -289,6 +289,7 @@ def dump_lightweight_asserts(
             location,
             False,
             f"[warning]Failed to dump lightweight asserts: {e}[/]",
+            risc_debug.risc_location.neo_id,
         )
         return None
 

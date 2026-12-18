@@ -190,6 +190,7 @@ def _collect_dispatcher_data(
             location,
             False,
             f"Failed to read dispatcher data for running operations aggregation: {e}",
+            risc_location.neo_id,
         )
         return None
 

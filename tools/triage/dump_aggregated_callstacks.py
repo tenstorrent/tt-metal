@@ -222,6 +222,7 @@ def _collect_aggregated(
                 location,
                 False,
                 f"[warning]Failed to dump callstacks: {e}[/]",
+                risc_debug.risc_location.neo_id,
             )
             return None
 

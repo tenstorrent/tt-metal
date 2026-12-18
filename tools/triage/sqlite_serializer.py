@@ -199,7 +199,7 @@ class SqliteSerializer(OutputSerializer):
                 check.type.value,
                 check.device_id,
                 check.location_str,
-                check.risc_name,
+                check.risc_str,
                 strip_rich_markup(check.message),
             )
             for check in checks

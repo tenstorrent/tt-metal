@@ -679,6 +679,7 @@ class CheckEntry:
     device: Device | None = None
     location: OnChipCoordinate | None = None
     risc_name: str | None = None
+    neo_id: int | None = None  # Set on Quasar, where every NEO of a tile has its own trisc0 to trisc3
 
     @property
     def device_id(self) -> int | None:
@@ -693,14 +694,21 @@ class CheckEntry:
         return self.location.noc_block.block_type if self.location is not None else None
 
     @property
+    def risc_str(self) -> str | None:
+        """The RISC as triage prints it: "trisc0", or "trisc0 (NEO 2)" where the name repeats per NEO."""
+        if self.risc_name is None:
+            return None
+        return f"{self.risc_name} (NEO {self.neo_id})" if self.neo_id is not None else self.risc_name
+
+    @property
     def formatted_message(self) -> str:
         prefix = ""
         if self.device is not None:
             prefix += f"Device {self.device.id}: "
         if self.location is not None:
             prefix += f"{self.block_type} [{self.location_str}]: "
-        if self.risc_name is not None:
-            prefix += f"{self.risc_name}: "
+        if self.risc_str is not None:
+            prefix += f"{self.risc_str}: "
         return f"{prefix}{self.message}"
 
 
@@ -734,7 +742,9 @@ def risc_display_name(risc_location: RiscLocation) -> str:
     return f"{risc_location.risc_name}{neo}"
 
 
-def log_check_risc(risc_name: str, location: OnChipCoordinate, success: bool, message: str) -> None:
+def log_check_risc(
+    risc_name: str, location: OnChipCoordinate, success: bool, message: str, neo_id: int | None = None
+) -> None:
     if not success:
         log_entry(
             CheckEntry(
@@ -743,6 +753,7 @@ def log_check_risc(risc_name: str, location: OnChipCoordinate, success: bool, me
                 device=location.device,
                 location=location,
                 risc_name=risc_name,
+                neo_id=neo_id,
             )
         )
 
@@ -759,7 +770,7 @@ def log_warning_location(location: OnChipCoordinate, message: str) -> None:
     log_entry(CheckEntry(message=message, type=CheckType.WARNING, device=location.device, location=location))
 
 
-def log_warning_risc(risc_name: str, location: OnChipCoordinate, message: str) -> None:
+def log_warning_risc(risc_name: str, location: OnChipCoordinate, message: str, neo_id: int | None = None) -> None:
     log_entry(
         CheckEntry(
             message=message,
@@ -767,6 +778,7 @@ def log_warning_risc(risc_name: str, location: OnChipCoordinate, message: str) -
             device=location.device,
             location=location,
             risc_name=risc_name,
+            neo_id=neo_id,
         )
     )
 

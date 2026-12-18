@@ -132,6 +132,7 @@ def get_callstack(
                             location,
                             f"PC 0x{first_pc:08X} was not in range of any provided ELF files, "
                             f"second read 0x{pc:08X} {'was' if len(cs) > 0 else 'was not either'}.",
+                            neo_id,
                         )
                 error_message = None
                 if len(cs) == 0:

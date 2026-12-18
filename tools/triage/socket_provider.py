@@ -165,7 +165,7 @@ def read_interface(core: SocketCore, callstack_provider: CallstackProvider) -> d
         except TimeoutDeviceRegisterError:
             raise
         except Exception as e:
-            log_warning_risc(risc_name, core.location, f"socket callstack: {e}")
+            log_warning_risc(risc_name, core.location, f"socket callstack: {e}", risc_debug.risc_location.neo_id)
             continue
         for frame in frames:
             for var in frame.locals + frame.arguments:
@@ -184,7 +184,9 @@ def read_interface(core: SocketCore, callstack_provider: CallstackProvider) -> d
                     except TimeoutDeviceRegisterError:
                         raise
                     except Exception as e:
-                        log_warning_risc(risc_name, core.location, f"socket interface: {e}")
+                        log_warning_risc(
+                            risc_name, core.location, f"socket interface: {e}", risc_debug.risc_location.neo_id
+                        )
                         continue
                     if values.pop("config_addr") == core.config_addr:
                         return values
