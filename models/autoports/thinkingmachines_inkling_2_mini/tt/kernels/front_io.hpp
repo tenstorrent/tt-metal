@@ -10,7 +10,7 @@ namespace ink {
 struct Group {
     uint32_t x, y, first;
     Group(uint32_t base) : x(get_arg_val<uint32_t>(base)), y(get_arg_val<uint32_t>(base + 1)), first(base + 2) {}
-    void send(uint32_t src, uint32_t row, unsigned group) const {
+    void send(uint32_t src, uint32_t row, unsigned group, uint32_t offset = 0, unsigned bytes = 4608) const {
         const Noc noc;
         DataflowBuffer landing(2);
         const auto index = first + get_arg_val<uint32_t>(first + group);
@@ -25,12 +25,12 @@ struct Group {
                 .noc_y_start = reverse ? bottom : top,
                 .noc_x_end = reverse ? left : right,
                 .noc_y_end = reverse ? top : bottom,
-                .offset_bytes = row * 4608};
+                .offset_bytes = row * 4608 + offset};
             if (my_x[0] >= left && my_x[0] <= right && my_y[0] >= top && my_y[0] <= bottom) {
                 noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
-                    CoreLocalMem<uint32_t>(src), landing, 4608, n, {}, target);
+                    CoreLocalMem<uint32_t>(src), landing, bytes, n, {}, target);
             } else {
-                noc.async_write_multicast(CoreLocalMem<uint32_t>(src), landing, 4608, n, {}, target);
+                noc.async_write_multicast(CoreLocalMem<uint32_t>(src), landing, bytes, n, {}, target);
             }
         }
     }

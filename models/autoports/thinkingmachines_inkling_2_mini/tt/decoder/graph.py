@@ -45,7 +45,7 @@ def cache_pages(mesh, count):
 
 
 class Plan:
-    def __init__(self, backbone, cache, rows, context, *, chunk=False, profile=False):
+    def __init__(self, backbone, cache, rows, context, *, chunk=False, profile=False, variant=()):
         if rows not in (1, 16) or (chunk and rows != 16) or not 0 < context <= 1048576 or len(cache) != 48:
             raise ValueError((rows, context, chunk, len(cache)))
         self.backbone = backbone
@@ -98,6 +98,7 @@ class Plan:
                     residual,
                     out,
                     chunk=chunk,
+                    variant=variant,
                     stats=self.stats[-1] if profile else None,
                 )
             )

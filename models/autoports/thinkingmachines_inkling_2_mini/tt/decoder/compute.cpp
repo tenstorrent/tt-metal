@@ -7,14 +7,24 @@
 #include "../kernels/fabric_worker.h"
 #include "../moe/compute.hpp"
 #include "args.hpp"
+#ifdef INK_STRIPE
+#include "../stripe/compute.hpp"
+#endif
 
 namespace ink::decoder {
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
+#ifdef INK_STRIPE
+    if (p.worker < 24 * (mlp ? 1 : p.groups())) {
+        stripe::compute(p.worker % 24, n, p.control, p.rows);
+    }
+    channel_input(p.worker, p.rows, n, 0);
+#else
     if (p.control && (!mlp || p.worker < 24)) {
         control::compute<true>(p.worker % 24, p.rows, n);
     }
     channel_input(p.worker, p.rows, n, p.control ? 0 : mlp ? 1 : p.groups());
+#endif
 }
 static __attribute__((noinline)) void finish(const Plan& p, bool mlp) {
     fabric_reduce();

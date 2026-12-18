@@ -15,7 +15,11 @@ from ..rectangles import front_routes
 from ..roofline import VISITS
 
 
-def buffers(cores):
+def buffers(cores, stripe=False):
+    if stripe:
+        from ..stripe.program import buffers as front_buffers
+    else:
+        front_buffers = controller_buffers
     # CB2 receives normalized activations. CB47 is used only after every worker has consumed CB2.
     shared = ttnn.CBDescriptor(
         total_size=72 * 2048,
@@ -30,7 +34,7 @@ def buffers(cores):
         buffer(cores, 1, ttnn.bfloat16, 16),
         shared,
         buffer(cores, 3, ttnn.bfloat16, 24),
-        *controller_buffers(cores),
+        *front_buffers(cores),
         buffer(cores, 16, ttnn.float32, 1),
         buffer(cores, 17, ttnn.float32, 1),
         *attention_buffers(cores),
@@ -40,7 +44,9 @@ def buffers(cores):
     ]
 
 
-def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk, stats=None):
+def descriptor(
+    fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk, stats=None, variant=()
+):
     index = VISITS[visit]
     ctrl = 18 <= visit < 42
     save = index % 6 == 0
@@ -100,9 +106,9 @@ def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, r
     ]
     assert len(wr) == 27
     read_args = [t.buffer_address() for t in r]
-    flags = []
+    flags = [(name, "1") for name in variant]
     if stats is not None:
-        flags = [("INK_PROFILE", "1")]
+        flags.append(("INK_PROFILE", "1"))
         write_tensors.append(stats)
         wr.append(stats)
     write_args = [t.buffer_address() for t in wr] + routes
@@ -128,9 +134,9 @@ def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, r
                 [(c, [*a, *write_args]) for c, a in common],
                 flags,
             ),
-            kernel("../decoder/compute.cpp", cores, [], compute, cargs),
+            kernel("../decoder/compute.cpp", cores, [], compute, cargs, [(name, "1") for name in variant]),
         ]
 
     sem = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
-    program = fabric.program(kernels, buffers(cores), sem, extra_semaphores=semaphores(cores))
+    program = fabric.program(kernels, buffers(cores, "INK_STRIPE" in variant), sem, extra_semaphores=semaphores(cores))
     return [*r, *wr, output], program

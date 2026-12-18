@@ -24,7 +24,7 @@ def allocate(mesh, shape, dtype=ttnn.float32, tile=False):
     )
 
 
-def check(fabric, weights, golden, visit):
+def check(fabric, weights, golden, visit, variant=()):
     mesh = fabric.mesh
     batch = fabric.valid_rows
     chunk = batch > 1
@@ -51,7 +51,7 @@ def check(fabric, weights, golden, visit):
     residual = allocate(mesh, [batch, 2304])
     output = allocate(mesh, [batch, 2304])
     tensors, program = descriptor(
-        fabric, visit, weights, states, prior, positions, pages, cache, residual, output, chunk=chunk
+        fabric, visit, weights, states, prior, positions, pages, cache, residual, output, chunk=chunk, variant=variant
     )
     print("launch", visit, batch)
 
@@ -90,6 +90,7 @@ def check(fabric, weights, golden, visit):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--variant", nargs="+", choices=("INK_STRIPE", "INK_MULTICAST"), default=())
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     args = ap.parse_args()
@@ -113,7 +114,7 @@ if __name__ == "__main__":
             weights = load(mesh, ckpt, VISITS[visit])
             ttnn.synchronize_device(mesh)
             print("loaded", visit)
-            samples = [check(fabric, weights, golden, visit) for fabric in fabrics]
+            samples = [check(fabric, weights, golden, visit, args.variant) for fabric in fabrics]
             for a, b in zip(samples[0], samples[-1]):
                 torch.testing.assert_close(a[0], b[0], atol=0, rtol=0)
             del weights

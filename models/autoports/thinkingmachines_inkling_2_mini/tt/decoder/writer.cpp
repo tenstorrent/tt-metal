@@ -7,6 +7,9 @@
 #include "../moe/writer.hpp"
 #include "../conv/dm.hpp"
 #include "args.hpp"
+#ifdef INK_STRIPE
+#include "../stripe/dm.hpp"
+#endif
 
 namespace ink::decoder {
 #if defined(INK_PROFILE)
@@ -23,10 +26,10 @@ inline void mark(unsigned index) {
 }
 struct Rows {
     unsigned offset;
-    void read(unsigned b, unsigned row, unsigned addr) const {
+    void read(unsigned b, unsigned row, unsigned addr, unsigned start = 0, unsigned length = 9216) const {
         constexpr auto a = TensorAccessorArgs<0>();
         auto src = TensorAccessor(a, get_arg_val<uint32_t>(offset + b));
-        noc_async_read(src.get_noc_addr(row), addr, 9216);
+        noc_async_read(src.get_noc_addr(row, start), addr, length);
     }
 };
 
@@ -34,6 +37,27 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
     auto params = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(args + 17 + mlp));
     Rows states{args + (mlp ? 7u : 0u)};
+#ifdef INK_STRIPE
+    const unsigned groups = mlp ? 1 : p.groups();
+    const unsigned local = p.worker % 24;
+    const unsigned branch = p.worker / 24;
+    Group grid(routes);
+    DataflowBuffer landing(2), result(7);
+    landing.reserve_back(72);
+    if (branch < groups) {
+        stripe::writer<true>(
+            local, n, p.control, mlp && p.control ? 3u : branch, {peers + p.worker - local}, states, params, p.rows);
+        result.wait_front(3);
+        for (unsigned r = 0; r < p.rows; ++r) {
+            grid.send(result.get_read_ptr() + r * 192, r, groups == 1 ? 0 : branch + 1, local * 192, 192);
+        }
+    }
+    grid.finish(p.worker, branch < groups, groups * 24);
+    if (branch < groups) {
+        result.pop_front(3);
+    }
+    landing.push_back(72);
+#else
     if (!p.control) {
         deliver<true>(states, params, p.worker, p.rows, n, mlp ? 1 : p.groups(), routes);
         return;
@@ -56,6 +80,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         result.pop_front(3);
     }
     landing.push_back(72);
+#endif
 }
 
 // All channel stripes must retire their writes before the MLP token owners can read a complete row.
@@ -93,6 +118,9 @@ void kernel_main() {
     const auto pos = TensorAccessor(d, get_arg_val<uint32_t>(args + 21));
     const auto pages = TensorAccessor(e, get_arg_val<uint32_t>(args + 22));
     attn::Grid grid{p.worker, peers, 0, 2};
+#ifdef INK_MULTICAST
+    grid.rectangles = routes + 6;
+#endif
     prepare(p, false);
     mark(1);
     if constexpr (profile) {

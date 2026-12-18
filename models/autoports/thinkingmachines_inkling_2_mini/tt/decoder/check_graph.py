@@ -19,7 +19,7 @@ from .graph import Backbone, Plan, cache_pages
 from .probe import check
 
 
-def check_plan(net, cache, directory, rows, chunk):
+def check_plan(net, cache, directory, rows, chunk, variant):
     def golden(name):
         return torch.load(directory / f"{name}.pt", weights_only=True, map_location="cpu")
 
@@ -27,7 +27,7 @@ def check_plan(net, cache, directory, rows, chunk):
     wanted = golden("positions")
     ref = golden("logits")
     print("prepare graph", rows, chunk)
-    plan = Plan(net, cache, rows, len(ids), chunk=chunk)
+    plan = Plan(net, cache, rows, len(ids), chunk=chunk, variant=variant)
     step = rows if chunk else 1
     page_table = torch.arange((len(ids) + 127) // 128, dtype=torch.int32)[None, :]
     result = []
@@ -81,10 +81,10 @@ def main(mesh, ckpt, opts):
 
         fabric = Fabric(mesh, 16)
         for visit, index in enumerate(VISITS):
-            check(fabric, net.weights[index], root / "micro_fp32", visit)
+            check(fabric, net.weights[index], root / "micro_fp32", visit, opts.variant)
     results = []
     for mode in opts.modes:
-        results.append(check_plan(net, cache, directory, 1 if mode == "one" else 16, mode == "chunk"))
+        results.append(check_plan(net, cache, directory, 1 if mode == "one" else 16, mode == "chunk", opts.variant))
     for test in results[1:]:
         a = results[0]
         print("batch max", float((a - test).abs().max()), "changed", int((a != test).sum()))
@@ -93,6 +93,7 @@ def main(mesh, ckpt, opts):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--variant", nargs="+", choices=("INK_STRIPE", "INK_MULTICAST"), default=())
     ap.add_argument("--dataset", choices=("micro_fp32", "short"), default="micro_fp32")
     ap.add_argument("--modes", choices=("one", "batch", "chunk"), nargs="+", default=["one", "batch", "chunk"])
     ap.add_argument("--isolate", action="store_true")

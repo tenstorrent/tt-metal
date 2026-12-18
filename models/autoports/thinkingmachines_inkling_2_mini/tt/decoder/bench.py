@@ -70,8 +70,8 @@ def telemetry(plan, batch, context):
     return sum(count.values()) / 512e6
 
 
-def warm(net, cache, ids):
-    plan = Plan(net, cache, 16, 128, chunk=True)
+def warm(net, cache, ids, variant):
+    plan = Plan(net, cache, 16, 128, chunk=True, variant=variant)
     try:
         for i in range(0, 128, 16):
             plan.update(ids[i : i + 16], torch.arange(i, i + 16), torch.zeros((1, 1), dtype=torch.int32))
@@ -85,11 +85,11 @@ def warm(net, cache, ids):
         plan.close()
 
 
-def point(net, cache, ids, batch, contexts):
+def point(net, cache, ids, batch, contexts, variant):
     plans = []
     try:
         for profile in (False, True):
-            plans.append(Plan(net, cache, batch, max(contexts) + 1, profile=profile))
+            plans.append(Plan(net, cache, batch, max(contexts) + 1, profile=profile, variant=variant))
         for i, context in enumerate(contexts):
             if context % 128:
                 raise ValueError("Expected a page-aligned context for immutable replay")
@@ -140,6 +140,7 @@ def point(net, cache, ids, batch, contexts):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
+    ap.add_argument("--variant", nargs="+", choices=("INK_STRIPE", "INK_MULTICAST"), default=())
     ap.add_argument("--contexts", nargs="+", type=int, default=[32768, 4096, 128, 1048448])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     args = ap.parse_args()
@@ -162,9 +163,9 @@ if __name__ == "__main__":
         net = Backbone(mesh, ckpt)
         print("load_seconds", perf_counter() - start)
         cache = [cache_pages(mesh, 1 + max(args.batches)) for _ in VISITS]
-        warm(net, cache, ids)
+        warm(net, cache, ids, args.variant)
         for batch in args.batches:
-            point(net, cache, ids, batch, args.contexts)
+            point(net, cache, ids, batch, args.contexts, args.variant)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

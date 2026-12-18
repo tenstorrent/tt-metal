@@ -134,3 +134,5 @@ The first API test at 31fee0bef95 started 16:21:45 UTC with 16 concurrent reques
 ### Single-row residual attention and gates
 
 Estimate 0.25 h to first result. The serial 2304-channel reduction and two controller passes cost about 190 µs per controlled branch at B1. Partition each branch among 24 workers with 96 channels apiece. Exchange partial dot products and squared norms, run the low-rank projection on eight workers, distribute its 64 outputs and merge on the 24 owners. Target 30–60 µs per controlled branch, or roughly 6–8 ms saved across 48 controlled branches per step plus savings in the earlier passes. Controller weights require 2.304 µs per branch at full chip read bandwidth.
+
+Extend the same reduction tree to 16 rows for exact batch invariance (0.04 h estimate, 0.04 h actual for the implementation). Cost bound for attention multicast is 8 µs/visit from the attention probe, or 0.384 ms per decode step. The two benchmark switches select these paths independently. The vLLM adapter still uses its initial kernels. Standalone and integrated pack-RISC compiles show no whole-vector register spills.
