@@ -400,7 +400,7 @@ def test_glm54_slot_migration(mesh_device, device_params, migration) -> None:
 @_mesh
 @pytest.mark.timeout(0)
 def test_glm54_generation_after_migration(mesh_device, device_params, migration) -> None:
-    """Greedy decode via prefill. Only the migrated prefix reveals which country was asked about.
+    """Greedy zero-shot questions via prefill, standalone and after a full window handoff.
 
     The adapter currently pairs a GLM-5.3 checkpoint with synthetic loop gates. Use the matching
     tokenizer and CPU output head, leaving the traced 106-pass device path unchanged.
@@ -415,54 +415,71 @@ def test_glm54_generation_after_migration(mesh_device, device_params, migration)
     weights = load_tensors(checkpoint, {"norm": "model.norm.weight", "head": "lm_head.weight"})
     norm, head = weights["norm"].float(), weights["head"].float()
 
-    # With this tokenizer the country ends exactly at the 128-token handoff. Both examples
-    # have the same one-token tail. Neither answer appears in the examples.
-    examples = """[gMASK]<sop>World capitals:
-The capital of Spain is Madrid.
-The capital of Portugal is Lisbon.
-The capital of Germany is Berlin.
-The capital of Japan is Tokyo.
-The capital of Canada is Ottawa.
-The capital of Norway is Oslo.
-The capital of Poland is Warsaw.
-The capital of Austria is Vienna.
-The capital of Denmark is Copenhagen.
-The capital of Greece is Athens.
-The capital of Sweden is Stockholm.
-The capital of China is Beijing.
-The capital of Ireland is Dublin.
-The capital of Finland is Helsinki.
-The capital of Egypt is Cairo.
-The capital of Australia is Canberra.
-The capital of Hungary is Budapest.
-The capital of """
-    cut = 128
-    prompts = [tokenizer.encode(examples + country + " is").ids for country in ("France", "Italy")]
-    assert all(len(ids) == cut + 1 for ids in prompts)
-    assert prompts[0][cut:] == prompts[1][cut:] and prompts[0][:cut] != prompts[1][:cut]
+    # GLM-5.3 single-turn chat format with thinking closed. The FP8 checkpoint ships
+    # tokenizer.json without a chat template. Neither prompt gives an example answer.
+    context = (
+        "The workshop opens at nine each morning. A wooden shelf by the door holds spare brushes, "
+        "folded cloths, and a roll of masking tape. At the end of each session, everyone rinses the "
+        "brushes and leaves them to dry on a rack beside the sink. The last person to leave checks "
+        "that the windows are closed and the lights are off. On Friday afternoons, volunteers sort "
+        "the remaining materials into labeled boxes and make a list of supplies for the following "
+        "week. The list is kept in a notebook on the small table next to the front door.\n\n"
+    )
 
-    def generate(slot: int, start: int, tail: list[int]) -> list[int]:
+    def prompt(country: str, background: str = "") -> list[int]:
+        return tokenizer.encode(
+            f"[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>{background}"
+            f"What is the capital of {country}?<|assistant|><think></think>"
+        ).ids
+
+    cut = 128
+    countries = {"France": "Paris", "Italy": "Rome"}
+    prompts = {country: prompt(country, context) for country in countries}
+    # Only the country differs. It must be in the transferred prefix, not in the replayed tail.
+    assert all(len(ids) == cut + 4 for ids in prompts.values())
+    assert [i for i, (a, b) in enumerate(zip(*prompts.values(), strict=True)) if a != b] == [cut - 1]
+
+    stop_ids = {tokenizer.token_to_id(t) for t in ("<|endoftext|>", "<|user|>", "<|observation|>")}
+
+    def generate(ids: list[int], overwrite: list[int] | None = None) -> list[int]:
         generated = []
-        for _ in range(2):
-            # Replay from the fixed boundary. At the second step only the oldest of the
-            # 128 history rows has been replaced, outside the first query's 127 prior keys.
-            ids = tail + generated
-            _step(mesh_device, rt, caches, sink, slot, start, ids)
-            # Both short tails fit in the first SP shard, even at start=128.
-            row = _token_rows(mesh_device, _raw(outputs["hidden"]))[len(ids) - 1]
+        slot, start = (0, 0) if overwrite is None else (1, cut)
+        for _ in range(16):
+            if overwrite is not None:
+                # Replaying a growing tail at the same offset overwrites the circular history.
+                # Restore a pristine prefix for each token and replace the source and scratch.
+                _step(mesh_device, rt, caches, sink, 0, 0, ids[:cut])
+                copy(0, 1, cut)
+                _step(mesh_device, rt, caches, sink, 0, 0, overwrite[:cut])
+            tail = ids[start:] + generated
+            _step(mesh_device, rt, caches, sink, slot, start, tail)
+            # Both the full prompt and the resumed tail fit in the first SP shard.
+            row = _token_rows(mesh_device, _raw(outputs["hidden"]))[len(tail) - 1]
             hidden = torch.nn.functional.rms_norm(row, norm.shape, norm, rt.hf_config.rms_norm_eps)
             logits = head @ hidden
             assert torch.isfinite(logits).all()
-            generated.append(int(logits.argmax()))
+            token = int(logits.argmax())
+            generated.append(token)
+            if token in stop_ids or tokenizer.decode(generated).rstrip().endswith((".", "!", "?")):
+                break
         return generated
 
-    for ids, other, answer in [(prompts[0], prompts[1], "Paris"), (prompts[1], prompts[0], "Rome")]:
-        direct = generate(0, 0, ids)
-        _step(mesh_device, rt, caches, sink, 0, 0, ids[:cut])
-        copy(0, 1, cut)
-        _step(mesh_device, rt, caches, sink, 0, 0, other[:cut])
-        resumed = generate(1, cut, ids[cut:])
-        text = tokenizer.decode(resumed)
-        print(f"prefix={cut} direct={tokenizer.decode(direct)!r} migrated={text!r} ids={resumed}", flush=True)
-        assert resumed == direct
-        assert text.strip() == answer + "."
+    results = {}
+    for country, other in (("France", "Italy"), ("Italy", "France")):
+        # A standalone question fits below the first 32-token resume boundary.
+        short = prompt(country)
+        assert len(short) < 32
+        for case, ids, overwrite in (
+            ("standalone", short, None),
+            ("full", prompts[country], None),
+            ("migrated", prompts[country], prompts[other]),
+        ):
+            tokens = generate(ids, overwrite)
+            results[country, case] = tokens
+            print(f"{country} {case} prompt={len(ids)} answer={tokenizer.decode(tokens)!r} ids={tokens}", flush=True)
+
+    for country, answer in countries.items():
+        assert results[country, "migrated"] == results[country, "full"], country
+        for case in ("standalone", "full", "migrated"):
+            text = tokenizer.decode(results[country, case])
+            assert [city for city in countries.values() if city in text] == [answer], (country, case, text)
