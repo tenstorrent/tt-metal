@@ -17,3 +17,29 @@
 - Settings: `NORM_FIDELITY` (HiFi4) and `NORM_FP32_ACC` (True), both listed in MAX_PRECISION.
 - Gate: pcc 0.999996, rel vs CPU 0.0025 (limit 0.0067), auto_margin_min 2.71, 12 ttnn ops, host FLOPs 0.
 - Re-run: `bfw job check --task C.linear_dense.attn_norm --gate-only`.
+
+## C.linear_dense.attention (2026-12-18)
+
+- `tt/gdp.py:TtGdpAttention`: Gated DeltaProduct attention, SP 8 x TP 4 (10 heads per column). One fused linear
+  [q | k | v | gate] (k / v channels reordered at load to (householder j, head, dim)), one fp32 linear for decay / beta
+  (3 x 32-wide blocks, decay weights on j = 0 only, so g = 0 on j > 0), `qkv_causal_conv1d_silu` with the served
+  conv_state on the first SP row and the previous row's last 3 pre-conv rows elsewhere (last tile row all_gathered
+  over axis 0, picked by `ttnn.embedding`). Each token becomes 3 delta-rule steps (row 3t + j; q repeated, only step
+  3t + 2's output kept) via a ROW_MAJOR reshape [T, 3W] -> [3T, W].
+- SP: the qwen36 fold (v' = [0 | v] from [I | 0]), `chain_affine_transforms` over the rows' bf16 [A - I | B] from
+  the served gdp_state (op layout [K, V] = the reference's transposed), o = O0 + U S_entry.
+- `GDP_SCAN=chunk` (default): `chunk_gated_delta_rule` runs every 32-step chunk as its own sequence (batch of chunks,
+  in groups of grid / 10 because the phased scan needs a core per head), the per-chunk transforms are composed by a
+  Hillis-Steele scan of matmuls with fp32 operands split into bf16 hi + lo (exact). Why: the op's own chunk-to-chunk
+  carry shrinks the state ~2^-11 per chunk (synthetic g = 0: A coef 0.972 after 60 chunks, 1.0002 after 1); on the
+  golden that left non-decaying heads (g ~ 0) 5-16 % low after one 5120 chunk. `GDP_SCAN=row` = one op call per row.
+  q / k are L2-normalised on the device (exact hi / lo head sums) and fed rank-4; no measurable change vs the op's
+  in-kernel norm.
+- Residual: the op's per-chunk transforms are off 0.4 % rel vs fp64 on their own inputs (prep at TF32); after one
+  chunk the state is rel 0.044 vs golden, heads 13 / 17 / 26 (g ~ 0) coef 0.96 / 0.92 / 0.94. Watch the ladder's
+  gdp_state; a fix is a fork of the op's prep (exact intra-chunk matmuls).
+- Gate: pcc 0.99993, rel vs CPU 0.0117 (limit 0.040), bias -0.0009, auto_margin_min 2.63, 281 ttnn ops, host FLOPs 0,
+  deterministic. (One op call per row: rel 0.0205, bias -0.0037, margin 1.08.)
+- Not done: pad rows (actual_end: beta / g = 0), starts not a multiple of 640 (asserted), slots (one state on the
+  module, `TtGdpState`, `state.to_torch()` in the reference layout).
+- Re-run: `bfw job check --task C.linear_dense.attention --gate-only`.

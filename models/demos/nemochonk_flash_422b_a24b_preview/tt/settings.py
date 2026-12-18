@@ -18,8 +18,25 @@ TABLE = {
         "ENGINEER rule 7: HiFi4 in the wide-residual read norms (tt/norm.py)",
     ),
     "NORM_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the read norms' rms_norm"),
+    "GDP_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: the GDP attention's matmuls (projections, fold placement, U @ S_c, o-norm, wo; tt/gdp.py)",
+    ),
+    "GDP_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the GDP attention's matmuls"),
+    "GDP_WY_INVERSE": Setting(
+        "AUTO",
+        ("AUTO", "HORNER", "FORWARD_SUBSTITUTION"),
+        "chunk_gated_delta_rule's WY inverse (AUTO: the SFPU forward substitution on Blackhole at chunk 32)",
+    ),
+    "GDP_SCAN": Setting(
+        "chunk",
+        ("chunk", "row"),
+        "chunk: per-chunk chunk_gated_delta_rule + exact matmul scan (the op's own chunk-to-chunk carry shrinks a "
+        "non-decaying state ~2^-11 per chunk); row: one op call per SP row (faster, loses that state)",
+    ),
 }
 
-MAX_PRECISION = {"NORM_FIDELITY": "HiFi4", "NORM_FP32_ACC": True}
+MAX_PRECISION = {"NORM_FIDELITY": "HiFi4", "NORM_FP32_ACC": True, "GDP_FIDELITY": "HiFi4", "GDP_FP32_ACC": True}
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)

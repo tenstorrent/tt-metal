@@ -44,6 +44,35 @@ class _Boundary:
         return layout.full_row_to_host(self.mesh, out, dctx.start)
 
 
+class _StatefulBoundary:
+    """fn(dctx, x) for a stateful step: the reference [T, H] full row -> device; the state as of dctx's prefix (the
+    zero state at start 0) -> device; the module; its [T, H] output in chunk order. The state after the chunk stays
+    on the module (module.state)."""
+
+    def __init__(self, mesh, module):
+        self.mesh, self.module = mesh, module
+
+    def __call__(self, dctx, x):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import layout
+
+        xd = layout.full_row_to_device(self.mesh, x, dctx.start)
+        if dctx.start == 0:
+            self.module.reset()
+        else:
+            self.module.load_state(dctx.extra["state_prefix"])
+        out = self.module(xd, dctx.start)
+        ttnn_free(xd)
+        host = layout.col_split_to_host(self.mesh, out, dctx.start)
+        ttnn_free(out)
+        return host
+
+
+def ttnn_free(t) -> None:
+    import ttnn
+
+    ttnn.deallocate(t)
+
+
 def device_component(mesh, spec, layer, step):
     if step in _READS:
         from models.demos.nemochonk_flash_422b_a24b_preview.tt.norm import TtWideRead
@@ -53,6 +82,29 @@ def device_component(mesh, spec, layer, step):
         p = _sublayer_prefix(ck.config, layer, which)
         mod = TtWideRead(mesh, ck[p + logit], ck[p + weight], ck.config["rms_norm_eps"])
         return _Boundary(mesh, mod, ck.config["num_residual_streams"])
+    if step == "attention":
+        ck = _checkpoint(spec)
+        if ck.config["layer_types"][layer] == "linear_attention":
+            from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp import TtGdpAttention
+
+            p = _sublayer_prefix(ck.config, layer, "attn") + "attention."
+            names = (
+                "wq.weight",
+                "wk.weight",
+                "wv.weight",
+                "wo_gate.weight",
+                "w_decay.weight",
+                "w_beta.weight",
+                "q_conv1d.weight",
+                "k_conv1d.weight",
+                "v_conv1d.weight",
+                "decay.A_log",
+                "decay.dt_bias",
+                "o_norm.weight",
+                "wo.weight",
+            )
+            mod = TtGdpAttention(mesh, ck.config, {n: ck[p + n] for n in names}, int(spec.get("target.chunk")))
+            return _StatefulBoundary(mesh, mod)
     raise NotImplementedError(f"implement stage: no device module for {step} yet")
 
 

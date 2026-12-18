@@ -9,6 +9,7 @@ in ascending order. TP column c holds hidden columns [c H/TP, (c + 1) H/TP) of e
     residual   reference [T * S, H] token-major (row t * S + s)  <->  per chip [1, 1, blk, S x H/TP] bf16, stream-major
                column blocks (stream s of column c at [s H/TP, (s + 1) H/TP))
     full row   reference [T, H]  <->  per chip [1, 1, blk, H], identical on the TP chips of an SP row
+    col split  reference [T, H]  <->  per chip [1, 1, blk, H/TP], column c holds hidden [c H/TP, (c + 1) H/TP)
 """
 
 from __future__ import annotations
@@ -51,4 +52,28 @@ def full_row_to_host(mesh, t: ttnn.Tensor, start: int) -> torch.Tensor:
     x = x.reshape(-1, tp * H)[:, :H].float()
     out = torch.empty_like(x)
     out[sp_order(start, x.shape[0], sp)] = x
+    return out
+
+
+def full_row_to_device(mesh, x: torch.Tensor, start: int) -> ttnn.Tensor:
+    """[T, H] -> per chip [1, 1, blk, H] bf16, the SP row's positions, replicated over TP."""
+    sp, _ = tuple(mesh.shape)
+    T, H = x.shape
+    x = x[sp_order(start, T, sp)].reshape(1, 1, T, H)
+    return ttnn.from_torch(
+        x.to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(2, None)),
+    )
+
+
+def col_split_to_host(mesh, t: ttnn.Tensor, start: int) -> torch.Tensor:
+    """per chip [1, 1, blk, H/TP] -> [T, H] fp32 in chunk order."""
+    x = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3)))
+    x = x.reshape(-1, x.shape[-1]).float()
+    out = torch.empty_like(x)
+    out[sp_order(start, x.shape[0], tuple(mesh.shape)[0])] = x
     return out
