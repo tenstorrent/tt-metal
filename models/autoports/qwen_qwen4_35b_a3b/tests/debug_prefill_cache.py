@@ -99,7 +99,7 @@ def main():
     ap.add_argument("--max-ctx", type=int, default=4096)
     a = ap.parse_args()
     toks = torch.load(GOLD)["tokens"].tolist()
-    toks = toks * 2
+    toks = toks * 20
     cases = [tuple(int(x) for x in c.split(":")) for c in a.cases.split(",")]
     mesh = open_q4_mesh()
     fails = 0
