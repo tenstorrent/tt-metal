@@ -37,6 +37,7 @@ class TestSweep(unittest.TestCase):
         with patch.object(sweep, "urlopen", return_value=nullcontext(raw)):
             with patch.object(sweep.time, "monotonic", side_effect=[0, 1, 1.25, 1.5, 1.6, 2]):
                 row = sweep.stream("http://127.0.0.1:8187", [1, 2, 3], 2, 42, Barrier(1), 10)
+        self.assertEqual(row["text"], "abc")
         summary = sweep.summarize([row, row])
         self.assertEqual(summary["mean_ttft_s"], 1)
         self.assertEqual(summary["mean_step_ms"], 250)

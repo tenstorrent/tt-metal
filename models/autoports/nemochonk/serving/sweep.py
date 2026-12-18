@@ -178,6 +178,7 @@ def stream(base, prompt, count, seed, barrier, timeout, *, verify_ids=False):
         "stream_options": {"include_usage": True, "continuous_usage_stats": True},
     }
     tokens = []
+    text = []
     if verify_ids:
         payload["return_token_ids"] = True
     req = Request(base + "/v1/completions", json.dumps(payload).encode(), {"Content-Type": "application/json"})
@@ -206,6 +207,7 @@ def stream(base, prompt, count, seed, barrier, timeout, *, verify_ids=False):
                     if n and (not events or n > events[-1][0]):
                         events.append((n, when))
                 for choice in value["choices"]:
+                    text.append(choice.get("text") or "")
                     if verify_ids:
                         tokens.extend(choice.get("token_ids") or [])
                     finish = choice.get("finish_reason") or finish
@@ -230,6 +232,7 @@ def stream(base, prompt, count, seed, barrier, timeout, *, verify_ids=False):
         end_s=ended,
         usage=usage,
         events=events,
+        text="".join(text),
         **({"tokens": tokens} if verify_ids else {}),
     )
 

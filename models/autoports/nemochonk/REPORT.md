@@ -1,4 +1,4 @@
-Current item: Compile and compare 8192 expert, dense, embedding and attention windows | Started 2026-12-18T21:41:24Z | Next: Measure the HTTP million-token result and isolate accuracy drift | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Integrate optional 8192-row prefill with scratch and trace limits | Started 2026-12-18T21:43:51Z | Next: Profile long DSA handoff and validate precision candidates | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -487,27 +487,28 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 21:12:23 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1195 completed attempts, including 127 nonzero exits. See entries [1–800](device_jobs.csv), 801–1195 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 21:43:30 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1211 completed attempts, including 129 nonzero exits. See entries [1–800](device_jobs.csv), 801–1211 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,807.6811 API-equivalent · 3,357,774,877 tokens
+$1,843.4955 API-equivalent · 3,424,237,767 tokens
 
-20.0101 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+20.5287 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3348901220 | 3319897002 | 0 | 6177318 | 3355078538 | 1807.0853 | 99.4075 |
+| gpt-6.3-astra | 3415253243 | 3385612320 | 0 | 6288185 | 3421541428 | 1842.8997 | 101.8640 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3351578779 | 3322500734 | 0 | 6196098 | 3357774877 | 1807.6811 | 20.0101 |
+| Total (elapsed) | 3417930802 | 3388216052 | 0 | 6306965 | 3424237767 | 1843.4955 | 20.5287 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1343602058 | 1332553304 | 0 | 2040585 | 1345642643 | 703.0348 | 20.0101 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 510610795 | 505997718 | 0 | 1028263 | 511639058 | 280.4342 | 19.6224 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 721900880 | 715664432 | 0 | 1439413 | 723340293 | 393.7339 | 19.9968 |
+| main | 1375897946 | 1364512236 | 0 | 2098403 | 1377996349 | 720.8267 | 20.5287 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 511355964 | 506739676 | 0 | 1028673 | 512384637 | 280.7731 | 20.1107 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 736790568 | 730496011 | 0 | 1464802 | 738255370 | 401.1469 | 20.1956 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 772787487 | 765681548 | 0 | 1669057 | 774456544 | 429.8824 | 19.7967 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 19.9815 |
-| Total (elapsed) | 3351578779 | 3322500734 | 0 | 6196098 | 3357774877 | 1807.6811 | 20.0101 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 783347941 | 776178845 | 0 | 1682445 | 785030386 | 435.1221 | 20.3655 |
+| 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 7860824 | 7685552 | 0 | 13862 | 7874686 | 5.0309 | 0.1964 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 20.4672 |
+| Total (elapsed) | 3417930802 | 3388216052 | 0 | 6306965 | 3424237767 | 1843.4955 | 20.5287 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1077,8 +1078,21 @@ $1,807.6811 API-equivalent · 3,357,774,877 tokens
 | Qualify a B16 BF16 conversation pool with 32 recurrent snapshots | 5183411 | 5150046 | 0 | 10688 | 5194099 | 2.7545 | 0.0273 |
 | Check protected W1 and split expert precision against the four accuracy gates | 3516897 | 3500880 | 0 | 5238 | 3522135 | 1.7380 | 0.0155 |
 | Isolate agent KL regression with split experts | 5816980 | 5780885 | 0 | 10632 | 5827612 | 3.0264 | 0.0389 |
-| Rank shared W1 precision by isolated residual error on contiguous 4K | 3280143 | 3261230 | 0 | 5584 | 3285727 | 1.6792 | 0.0186 |
-| Total (elapsed) | 3351578779 | 3322500734 | 0 | 6196098 | 3357774877 | 1807.6811 | 20.0101 |
+| Rank shared W1 precision by isolated residual error on contiguous 4K | 9471562 | 9409610 | 0 | 16999 | 9488561 | 4.9394 | 0.0757 |
+| Account for packed B16 cold prompt timing | 1898647 | 1867404 | 0 | 5005 | 1903652 | 1.1971 | 0.0198 |
+| Profile the expert critical path and estimate larger prompt chunks | 4187371 | 4149126 | 0 | 7019 | 4194390 | 2.2464 | 0.0326 |
+| Integrate staggered W2 and W1 local plans at T4096 | 652345 | 645868 | 0 | 1553 | 653898 | 0.3723 | 0.0057 |
+| Explain native 4096 BF16 projection and cache disagreement at row 2112 | 8540727 | 8482065 | 0 | 15458 | 8556185 | 4.4804 | 0.0544 |
+| Measure exposure to batched stripe readers after whole-stripe unpack | 10382839 | 10321466 | 0 | 13825 | 10396664 | 5.1726 | 0.0423 |
+| Trace tail latency from final routed rows through shared expansion | 7895072 | 7843639 | 0 | 8750 | 7903822 | 3.8989 | 0.0409 |
+| Release normalized rows and TP buffer credits in halves on the local-plan schedule | 3743014 | 3710807 | 0 | 6742 | 3749756 | 2.0117 | 0.0351 |
+| Bound the 8192-row MoE layout on Blackhole L1 | 3546514 | 3435761 | 0 | 5772 | 3552286 | 2.4912 | 0.0251 |
+| Probe a DRAM source for projected expert rows in the 8192 layout | 3401367 | 3366878 | 0 | 7536 | 3408903 | 1.9241 | 0.0270 |
+| Encode all 81920 routed destinations and 64 release marks in the lane plan | 4106329 | 4084046 | 0 | 7713 | 4114042 | 2.1204 | 0.0549 |
+| Fit 32 projection panels, TP signalling and local workspaces for 8192 rows | 8828635 | 8733353 | 0 | 15086 | 8843721 | 4.8590 | 0.0889 |
+| Compile and compare 8192 expert, dense, embedding and attention windows | 1076232 | 1057875 | 0 | 2419 | 1078651 | 0.6668 | 0.0159 |
+| Diagnose last partial prompt window at 1,048,448 served tokens | 1901512 | 1868650 | 0 | 2574 | 1904086 | 1.1133 | 0.0190 |
+| Total (elapsed) | 3417930802 | 3388216052 | 0 | 6306965 | 3424237767 | 1843.4955 | 20.5287 |
 <!-- cost-end -->
 
 ## Experiments from 20:28 UTC, 18 December
@@ -1206,3 +1220,17 @@ Batch timing probe estimate 0.09 h CPU, actual 0.037 h. 1797610541 B16 split L5 
 21:35 UTC. Planner and address reconstruction 0.052 h. A C++ host harness compiled the grouping loop in plan.cpp with the actual lane_plan.hpp and route_slice.hpp under ASan+UBSan. For 128 sets of routes at each length, all assignments and all three copies of every panel mark matched independent grouping by first use. 8192 rows 10,485,760 assignments including the exact 3056-group limit. 4096 rows 5,242,880 assignments and 1776-group limit. New code inactive on production shapes. 1797629601 mixed GDP replicas on B1 L70/36/7 measured 69.511/69.205/68.778 → 66.340/66.084/67.193 µs. All 24 comparisons unchanged vs compact control. Projected 84 µs saved over 32 layers. 1797629462 restored B16 tag protocol passed 36 probes L5 including all 12 C32768 modes (histogram 0/1/4, pipeline 0/7, prefetch 0/8). Fastest 295.574 µs at 1/7/8 vs 313.310 control.
 
 21:41 UTC. Expert binding, 32-panel coordination and f32 comparison test 0.085 h. At T8192 keep the first 3584 projected rows in two L1 buffers with the rest gathered from DRAM. Counters 8–15 cover the 32 releases on 16 tilers and 40 consumers, with parity acknowledgements on free tiler counters 0 and 3 before reuse of the 512-row input ring. Preserve all fp32 tolerances, exact expert IDs and exact stage comparisons vs two T4096 runs of the same layer. Reran sanitized planner and host tests, 226+7 passed. Embedding 548096f75be uses 96 helpers for T8192, estimate 0.30 h actual 0.058 h. Host mocks checked 32768 stripes and 24576 output addresses for each link count. Budget 0.24 h to validate these buckets on device, longer queue wait. No default changes.
+
+21:43 UTC. HTTP 1797629800 at dde5efd4a3, 0.099 h device, 0.025 h analysis vs estimate 0.04 h. BF16 million capacity, dual split, striped decode, overlapped loading, XOR, 24 shared W1 rounded and shadow V, each request with 128 outputs.
+
+| Prompt | TTFT s | TTFT floor s | Step ms | DRAM ms | Share | Tokens/s/user and total | Host steps |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+|128|0.063329|0.00886–0.04665|6.9086|4.3702|63.26%|144.747|0/127|
+|32768|4.512528|0.64638|6.7730|4.5320|66.91%|147.645|0/127|
+|1048448|260.563925|27.72772|8.5787|5.4493|63.52%|116.567|0/127|
+
+The last row filled the context to 1048576, no prefix cache hit, no preemptions. Streaming client measured 261.654 s total including prompt (0.489 outputs/s). Using serving.grading for the floor, T128 meets COMPLETE, 76.95% of BF16 decode ceiling and TTFT 0.745× the limit. Its TTFT floor is bounded by 10–512 experts per layer, no route recorder in this job. The longer two are FPU limited even at the maximum union. Checked the 381 scheduler records individually. The last call into prefill took 53.372 s because it fences all outstanding nonblocking replays. At T32768 the first seven calls returned in 0.012 s and the last took 4.473 s. End-to-end HTTP times include the fence.
+
+This sweep only recorded usage and timings. Adding response text to all future sweeps and checking the stream with a CPU test took 0.012 h vs 0.02 estimated, 226+7 passed. This precision combination remains disqualified. Job 1797629617 dc4ecffd0a restored all eight B8 sessions exactly but missed the agent p95 gate at 0.011895 even cold. The restoration test isolates cache behavior from precision.
+
+T8192 integration estimate 0.18 h after separate binding work, opt-in for the standard arena. Budget one extra prompt trace and about 606 MiB/chip. Compare with two T4096 calls at identical length, including fp32 before adoption. Retain 4096 for the million-token arena until memory is measured.
