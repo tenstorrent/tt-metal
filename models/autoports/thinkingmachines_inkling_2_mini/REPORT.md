@@ -1,4 +1,4 @@
-Current item: overlap TP4 worker reads with the two-hop transfer | started 2026-12-18 20:54:44 UTC | next: quantify reference instability and prefix error growth | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: separate sensitivity of the long FP32 reference from hardware error | started 2026-12-18 20:55:52 UTC | next: balance distributed QKV ownership and overlap its input reads | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -13,31 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 20:48:29 UTC
+## Run cost at 2026-12-18 20:55:52 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$504.2486 API-equivalent · 944,462,942 tokens
+$512.9415 API-equivalent · 959,386,202 tokens
 
-5.4329 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+5.5561 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 936354903 | 928864153 | 0 | 1787866 | 938142769 | 502.9863 | 25.7232 |
+| gpt-6.3-astra | 951239719 | 943590916 | 0 | 1826310 | 953066029 | 511.6792 | 26.1525 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 942638769 | 935005446 | 0 | 1824173 | 944462942 | 504.2486 | 5.4329 |
+| Total (elapsed) | 957523585 | 949732209 | 0 | 1862617 | 959386202 | 512.9415 | 5.5561 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 368776223 | 365716119 | 0 | 652140 | 369428363 | 196.8529 | 5.4329 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 218988886 | 217210765 | 0 | 432803 | 219421689 | 118.4214 | 5.4256 |
+| main | 373595957 | 370440014 | 0 | 668869 | 374264826 | 200.1783 | 5.5561 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 225797733 | 223970456 | 0 | 448222 | 226245955 | 122.1353 | 5.5459 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 190369429 | 188963123 | 0 | 400953 | 190770382 | 102.8738 | 5.2381 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 190983007 | 189575353 | 0 | 401535 | 191384542 | 103.1528 | 5.2434 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 44376500 | 43976937 | 0 | 110514 | 44487014 | 25.2078 | 1.2618 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.3959 |
-| Total (elapsed) | 942638769 | 935005446 | 0 | 1824173 | 944462942 | 504.2486 | 5.4329 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 47019157 | 46607884 | 0 | 116228 | 47135385 | 26.5825 | 1.3143 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.5239 |
+| Total (elapsed) | 957523585 | 949732209 | 0 | 1862617 | 959386202 | 512.9415 | 5.5561 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -169,8 +169,14 @@ $504.2486 API-equivalent · 944,462,942 tokens
 | validate the 139-reply HTTP trajectory with strict request reattachment | 4249023 | 4227867 | 0 | 6619 | 4255642 | 2.1252 | 0.0171 |
 | accelerate the inner products in decode and distributed QKV | 3891940 | 3873430 | 0 | 6814 | 3898754 | 1.9700 | 0.0263 |
 | add genuine SWE prompts and model-written continuations to FP32 controls | 4963320 | 4930804 | 0 | 10830 | 4974150 | 2.6656 | 0.0257 |
-| reduce per-packet decode overhead and broadcast completion to worker groups | 14676834 | 14553769 | 0 | 30959 | 14707793 | 8.0444 | 0.0700 |
-| Total (elapsed) | 942638769 | 935005446 | 0 | 1824173 | 944462942 | 504.2486 | 5.4329 |
+| reduce per-packet decode overhead and broadcast completion to worker groups | 14676834 | 14553769 | 0 | 30959 | 14707793 | 8.0444 | 0.0707 |
+| verify fused WO with convolution on changing inputs and page tables | 3857606 | 3817073 | 0 | 9877 | 3867483 | 2.2462 | 0.0254 |
+| split the row-distributed front end into controller, exchange, gather and projection costs | 1815201 | 1798666 | 0 | 3987 | 1819188 | 1.0112 | 0.0145 |
+| pair high and low QKV rows at replicated visits | 2734536 | 2707133 | 0 | 8330 | 2742866 | 1.6353 | 0.0239 |
+| combine measured prompt schedules with dynamic stage attribution | 1427372 | 1415489 | 0 | 3995 | 1431367 | 0.8211 | 0.0125 |
+| align HTTP prompt and reply positions with real SWE FP32 references | 3705426 | 3655488 | 0 | 7110 | 3712536 | 2.1461 | 0.0284 |
+| overlap TP4 worker reads with the two-hop transfer | 1344675 | 1332914 | 0 | 5145 | 1349820 | 0.8331 | 0.0179 |
+| Total (elapsed) | 957523585 | 949732209 | 0 | 1862617 | 959386202 | 512.9415 | 5.5561 |
 
 <!-- /measured-costs -->
 
@@ -1677,3 +1683,19 @@ Score the actual captured server distributions at replies 0, 5 and 18 against th
 ### Two-stage worker release
 
 B16 at 32K costs 4.085 ms in the two reductions with convolution and synchronization. Move three of the four reads on each of 36 workers per link into the overlap with the final diagonal transfer. The 221184 bytes per port at 50 GB/s would occupy 4.424 µs per phase, across 96 phases about 0.425 ms. B1 scales to ~27 µs before extra release overhead. Compare the extra multicast before and after issuing the diagonal send. Issue reads by local XOR 0, 1, 3, 2 and deposit by absolute rank for bitwise-identical summation. A consumer seeing the second event can proceed through both waits. Do not clear the first. Estimate 0.04 h implementation plus 0.02 device h. Stress both coalesced and per-packet acknowledgement paths.
+
+### How much the FP32 order changes results
+
+At 7f02b770c9f the long CPU control reversing the order of FP32 expert accumulation finished in 3115 s (0.8653 wall h before logit scoring). No expert set or top-1 changed on the complete short control, mean KL 1.63e-12. At 32K, 92 of 461 final-visit expert sets changed. Overall 436-position mean KL 0.005187, p95 0.025304, top-1 97.02%. All other arithmetic, routing and inputs are unchanged in the CPU program.
+
+| Position | Scored | Mean KL | p95 KL | Top-1 |
+|---|---:|---:|---:|---:|
+| 32767 | 1 | 0.004426 | 0.004426 | 100% |
+| 32768–32895 | 128 | 0.013786 | 0.050822 | 90.63% |
+| 32896–33023 | 128 | 0.000940 | 0.004140 | 100% |
+| 33024–33151 | 127 | 0.002439 | 0.004887 | 100% |
+| 33152–33279 | 52 | 0.001202 | 0.004843 | 98.08% |
+
+Twelve of the thirteen changed next tokens occur in the first full bucket. This establishes sensitivity to perturbations on the fixed long transcript. It cannot explain away the remaining deviation from the actual reference. Keep the original scoring, pursue upstream precision and run the independently chosen SWE samples in addition. Setup of the independent HTTP comparison took 0.0139 h through a1837be9f89. Three CPU tests passed, including a deliberate shift of candidate top tokens.
+
+ed3931ed4ec passed the four bound pairs. Dynamic head, unshared precision mapping, and option wiring are queued for the on-device comparison. 73faaf61a39 completed staged receive implementation in 0.015 h through the hook. Issue tests with 12 new inputs for each shape and flag set.
