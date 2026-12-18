@@ -13884,7 +13884,12 @@ weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts
   activation with a bfloat4_b output: both came out wrong on device with 32x16 weight tiles (exabox 292611 QB2: PCC
   -0.005 / 0.009; every other activation / output dtype pair right, bf4 outputs at tt-metal's own 0.984), cause not
   found (§4 NAT8-3). What tt-metal does on each: see the probe below.
-- **Block-float outputs in [32, 16] tiles: a writer fix.** exabox 292041 (Galaxy) gave PCC nan / 0.00 for bf8 / bf4
+- **Block-float outputs in [32, 16] tiles: refused (§4 NAT8-2).** After the writer fix below they matched tt on QB2
+  (292611), but on Galaxy (292436, tree d2bc9455f65) bf16-in / bf8-out came out wrong (PCC 0.004) and, under the fabric
+  bit on a 1 x 2 submesh, bf8 / bf4 outputs differed from die to die, while other bf8 / bf4-output calls were right:
+  an intermittent fault of the 544 / 288 B pages (their L1 offsets in the output CB are not 64 B-aligned) is the lead.
+  Refused before any device work until the output CB steps by aligned pages.
+- **Block-float outputs in [32, 16] tiles: a writer fix (kept).** exabox 292041 (Galaxy) gave PCC nan / 0.00 for bf8 / bf4
   outputs on the 1D plan: 1D's DRAM writer (amm_out_r1.h, the in0 RISC on NoC1) addressed page p at bank offset
   (p / 8) x tile bytes, but a [32, 16] bf8 / bf4 page is 544 / 288 B and the buffer's page stride is DRAM-aligned
   (576 / 320 B). The writer now steps by the aligned page (PS; every 32x32 tile size is a multiple of 64, so PS == TB
@@ -16258,6 +16263,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.73).** Native in the 1D / 2D programs (output in [32, 16] tiles).
   Left: the configurations §2.73 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
   batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+- **NAT8-2: block-float outputs with 32x16 weight tiles (refused, §2.73).** tt-metal serves them (bf8 0.99994, bf4
+  0.98437). Fix: output CB pages DRAM-aligned (576 / 320 B) and every writer's L1 offset by the page size; then the
+  race and a die-to-die check under the fabric bit.
 - **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles (refused, §2.73 (f) / (g)).** Wrong
   data on device (292611). Suspects: the in0 transpose pass's unpacker / packer reconfiguration back to 2-face tiles
   (transpose_init / pack_reconfig_data_format on the 4-face in0 CB), and the bf4 pack after a tf32 SrcB. Not probed on

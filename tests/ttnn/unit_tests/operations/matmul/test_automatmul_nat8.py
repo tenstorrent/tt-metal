@@ -145,7 +145,7 @@ def test_w16_io_dtypes(device, idt, odt):
     pages at the DRAM-aligned 576 / 320 B stride in the banks, amm_out_r1.h PS; exabox 292041 before: wrong)"""
     w, wq = w16(device, 1024, 1024, "bf16")
     a, aq = act_in(device, (1, 1, 96, 1024), dt=idt)
-    if idt == ttnn.float32 and odt == ttnn.bfloat4_b:  # wrong on device (exabox 292611): refused, DESIGN.md 2.73
+    if odt in (ttnn.bfloat8_b, ttnn.bfloat4_b):  # flaky on device (exabox 292436 Galaxy): refused, DESIGN.md 2.73
         with pytest.raises(ValueError):
             amm.matmul(a, w, dtype=odt)
         return
@@ -227,11 +227,11 @@ def test_w16_forced(device, plan, M, K, N):
 @pytest.mark.parametrize("plan", ["1D", "2D"])
 @pytest.mark.parametrize("odt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
 def test_w16_bfp_out_forced(device, plan, odt):
-    """block-float outputs in [32, 16] tiles through both programs' writers (1D: amm_out_r1.h, 2D: the accessor)"""
+    """block-float outputs with 32x16 weight tiles: refused through both programs (DESIGN.md 2.73, section 4 NAT8-2)"""
     w, wq = w16(device, 2048, 1040, "bf8")
     a, aq = act_in(device, (1, 1, 128, 2048))
-    y = amm.matmul(a, w, dtype=odt, plan=plan)
-    check16(f"bfp_{plan}_{odt}", y, aq @ wq, w, 0.98 if odt == ttnn.bfloat4_b else 0.999, modes=(plan,))
+    with pytest.raises(ValueError):  # refused (exabox 292436: wrong / die-dependent on some calls), DESIGN.md 2.73
+        amm.matmul(a, w, dtype=odt, plan=plan)
 
 
 def test_w16_planning(device):
