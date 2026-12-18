@@ -10,8 +10,8 @@
 #include <optional>
 #include <variant>
 #include <vector>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/program_descriptor_patching.hpp>
 #include "ttnn/distributed/types.hpp"
 
@@ -24,6 +24,17 @@ struct SparseSDPAOperation {
     using tensor_return_value_t = Tensor;
 
     struct SparseSDPAProgramFactory {
+        // The split-K choice depends on the free L1, the K slab count and the staging on it and on the cache length,
+        // so compute_program_hash hashes them.
+        struct Plan {
+            bool split_k = false;
+            uint32_t num_used = 0;     // cores that get work
+            uint32_t k_slabs = 0;      // 32-row slabs in the scaled-KV cb_k_rm (0 for BF16 / FP8 KV)
+            uint32_t stage_pages = 0;  // KV staging CB pages per core (0: no staging; see kv_stage)
+            uint32_t block_shift = 0;  // kv_stage::block_shift of the cache when staging
+        };
+        static Plan select_plan(const operation_attributes_t& attrs, const tensor_args_t& t);
+
         static tt::tt_metal::ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& t, tensor_return_value_t& output);
 
@@ -61,6 +72,7 @@ Tensor sparse_sdpa(
     std::optional<uint32_t> cache_batch_idx = std::nullopt,
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt,
     const std::optional<Tensor>& attention_sink = std::nullopt,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
 }  // namespace ttnn::prim

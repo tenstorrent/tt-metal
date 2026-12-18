@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+"""The warning this package raises, and who it blames.
+
+It imports only :mod:`..storage`, which imports nothing from this package, so
+any unit can use it without the units that raise it having to import each
+other.
+"""
+
+import inspect
+import os
+import warnings
+from typing import Optional
+
+import torch
+from helpers.format_config import DataFormat
+
+from ..storage import DEST_MANTISSA_BITS, mantissa_ties
+
+
+# RuntimeWarning, not UserWarning: pytest.ini ignores UserWarning suite-wide,
+# so one would reach nobody while pytest.warns still passed.
+class UnmodelledHardwareWarning(RuntimeWarning):
+    """A hardware behaviour this golden knowingly does not reproduce."""
+
+
+#: Frames inside the golden are plumbing, so a warning raised in one belongs to
+#: the first caller outside it. Public because the tests and the warn-site lint
+#: use the same boundary.
+HEAVYWEIGHT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+)
+
+
+def caller_stacklevel() -> int:
+    """The ``stacklevel`` that blames the first frame outside the golden.
+
+    Call it from the function that calls :func:`warnings.warn`::
+
+        warnings.warn(..., UnmodelledHardwareWarning, stacklevel=caller_stacklevel())
+
+    Counted, not hard-coded. A wrong constant does not fail, it just blames the
+    wrong file. The boundary is the whole golden, since stopping at the blocks
+    blamed ``operations/`` frames. See `README.md`, "Who a warning blames".
+    """
+    frame = inspect.currentframe()
+    if frame is None:
+        # No frame support: blame our caller, inside the unit that raised.
+        return 2
+    # f_back is the frame that will call warnings.warn, which is level 1.
+    frame, level = frame.f_back, 1
+    while frame is not None:
+        if not os.path.realpath(frame.f_code.co_filename).startswith(HEAVYWEIGHT_ROOT):
+            return level
+        frame, level = frame.f_back, level + 1
+    return level
+
+
+def warn_dest_ties_unmodelled(
+    values: torch.Tensor,
+    dest_format: DataFormat,
+    ties_away: Optional[bool],
+    arch_name: str,
+) -> None:
+    """Warn if this Dest write can observe a rounding mode nobody has measured.
+
+    ``ties_away=None`` is the deliberate "unknown". Both writers of Dest, the
+    FPU and the packer, gate on it here rather than each deciding for itself.
+    It stays quiet until it matters, since the two modes agree except on a
+    datum landing half an ULP from both neighbours.
+    """
+    if ties_away is not None:
+        return
+    keep = DEST_MANTISSA_BITS.get(dest_format)
+    if keep is None:
+        return
+    # to_dest_storage accepts a bare sequence, and this runs before it.
+    values = torch.as_tensor(values)
+    if not values.is_floating_point():
+        return
+    # Use `any` rather than a count. `warnings` dedupes on the message
+    # text, so a count that changes with the stimuli would warn on every
+    # Dest write.
+    if not bool(mantissa_ties(values, keep).any()):
+        return
+    warnings.warn(
+        f"{arch_name}'s rounding mode for a {dest_format} Dest write is "
+        f"not modelled, and at least one datum landed exactly on a tie. "
+        f"Those were rounded to nearest even, which is IEEE's rule and not "
+        f"necessarily this device's (Blackhole rounds ties away from "
+        f"zero). Treat those datums as unverified.",
+        UnmodelledHardwareWarning,
+        stacklevel=caller_stacklevel(),
+    )
+
+
+__all__ = [
+    "UnmodelledHardwareWarning",
+    "caller_stacklevel",
+    "warn_dest_ties_unmodelled",
+]

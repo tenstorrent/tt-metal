@@ -6,6 +6,9 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#ifdef TOPK_PREFETCHER_SIGNAL_ADDR
+#include "api/dataflow/tensor_prefetcher_signal.h"
+#endif
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -53,4 +56,12 @@ void kernel_main() {
             indices_dfb.pop_front(onetile);
         }  // k loop
     }  // core_loop loop
+
+#ifdef TOPK_PREFETCHER_SIGNAL_ADDR
+    // ttnn.topk(..., prefetcher_signal_id=...): this is the only core that writes the outputs, and every
+    // write above was barriered, so the indices have landed. Raise the Tensor prefetcher op signal now, so a
+    // request waiting on it can read the indices (e.g. as an index-list group selector).
+    experimental::tensor_prefetcher_signal(TOPK_PREFETCHER_SIGNAL_ADDR);
+    noc.async_atomic_barrier();
+#endif
 }

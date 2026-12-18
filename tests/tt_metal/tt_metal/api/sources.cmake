@@ -23,6 +23,7 @@ set(UNIT_TESTS_API_SOURCES
     core_coord/test_CoreRangeSet_contains.cpp
     core_coord/test_CoreRangeSet_intersects.cpp
     core_coord/test_CoreRangeSet_merge.cpp
+    core_coord/test_grid_to_cores.cpp
     dataflow_buffer/test_alias_dataflow_buffer.cpp
     dataflow_buffer/test_dataflow_buffer_apis.cpp
     dataflow_buffer/test_dataflow_buffer_base.cpp
@@ -35,6 +36,7 @@ set(UNIT_TESTS_API_SOURCES
     dataflow_buffer/test_borrowed_memory_dataflow_buffer.cpp
     dataflow_buffer/test_dfb_write_barrier_bench.cpp
     dataflow_buffer/test_dataflow_buffer_kernel_exit.cpp
+    dataflow_buffer/test_sfpu_op_dataflow_buffer.cpp
     distribution_spec/test_buffer_distribution_spec.cpp
     sram_arena/test_sram_arena.cpp
     test_kernel_thread_sync.cpp
@@ -46,6 +48,7 @@ set(UNIT_TESTS_API_SOURCES
     test_filesystem_utils.cpp
     test_simulator_target_devices.cpp
     test_tt_memory.cpp
+    test_elf_host_shared_object.cpp
     test_graph_tracking.cpp
     test_cb_statistics.cpp
     test_buffer_region.cpp
@@ -66,6 +69,7 @@ set(UNIT_TESTS_API_SOURCES
     test_host_buffer.cpp
     test_host_write_dma.cpp
     test_kernel_compile_cache.cpp
+    test_kernel_cores.cpp
     test_kernel_creation.cpp
     test_offline_kernel_compile.cpp
     test_memory_pin.cpp
@@ -87,6 +91,7 @@ set(UNIT_TESTS_API_SOURCES
     test_tile.cpp
     test_tilize_untilize.cpp
     test_worker_config_buffer.cpp
+    test_work_split.cpp
     test_blockfloat_common.cpp
     test_mx_common.cpp
     test_descriptor_patching.cpp

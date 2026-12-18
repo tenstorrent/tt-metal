@@ -6,6 +6,7 @@ Reference CPU implementation of DeepSeek V3 Multi-Latent Attention (MLA) module.
 This module can run with both downloaded weights from HuggingFace or random weights for testing.
 """
 
+import copy
 from typing import Optional, Tuple
 
 import torch
@@ -18,6 +19,25 @@ from models.demos.deepseek_v3.reference.modeling_deepseek import (
     DeepseekV3RMSNorm,
     apply_rotary_pos_emb,
 )
+
+
+class SoftmaxScaling(nn.Module):
+    """SSMax parameters of one attention layer, under HF's names (``softmax_scaling.scale`` / ``.bias``, one value
+    per head). Identity until loaded."""
+
+    def __init__(self, num_heads: int):
+        super().__init__()
+        self.scale = nn.Parameter(torch.zeros(num_heads))
+        self.bias = nn.Parameter(torch.ones(num_heads))
+
+    def forward(self, query_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        """SSMax: head h's query at position p times ``scale_h * ln(p + 1) + bias_h``. query_states is
+        [bsz, heads, seq, width]. The steps and their dtypes are HF's MistralLarge4TextSoftmaxScaling.forward:
+        ln in float32, then everything in the query dtype."""
+        log_pos = (position_ids + 1).float().log()
+        log_pos, scale, bias = (x.to(query_states.dtype) for x in (log_pos, self.scale, self.bias))
+        factor = scale[None, :, None] * log_pos[:, None, :] + bias[None, :, None]
+        return query_states * factor.unsqueeze(-1)
 
 
 class MLAReference(nn.Module):
@@ -39,9 +59,26 @@ class MLAReference(nn.Module):
         self.config = config
         self.layer_idx = layer_idx
 
+        # Per-layer NoPE (Mistral Large 4: config.no_rope_layers, one entry per layer, 1 = RoPE). As HF's
+        # MistralLarge4TextAttention builds such a layer: no rope columns at all, so q is nope only
+        # (qk_nope + qk_rope wide), kv_a_proj_with_mqa gives the kv_lora_rank latent alone and kv_b_proj maps it
+        # to heads * (qk_nope + qk_rope + v). The softmax scale's width is unchanged.
+        uses_rope = getattr(config, "no_rope_layers", None)
+        nope_layer = uses_rope is not None and not uses_rope[layer_idx]
+        attention_config = config
+        if nope_layer:
+            attention_config = copy.copy(config)
+            attention_config.qk_nope_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+            attention_config.qk_rope_head_dim = 0
+
         # Initialize the attention module for its weights and sub-modules (projections, rope, layernorms).
         # forward() is overridden below to use memory-efficient F.scaled_dot_product_attention.
-        self.attention = DeepseekV3Attention(config, layer_idx=layer_idx)
+        self.attention = DeepseekV3Attention(attention_config, layer_idx=layer_idx)
+
+        if uses_rope is not None:
+            # ML4 normalizes the KV latent with its checkpoint epsilon (1e-5). The vendored
+            # DeepseekV3Attention constructs this norm with DeepSeek's default (1e-6).
+            self.attention.kv_a_layernorm.variance_epsilon = config.rms_norm_eps
 
         # Mistral Small 4 carries a full YaRN block but applies NO mscale to the softmax scale --
         # `Mistral4Attention` sets `self.scaling = qk_head_dim ** -0.5` unconditionally and its
@@ -62,8 +99,24 @@ class MLAReference(nn.Module):
         if self.llama4_beta is not None and not self.llama4_orig_max:
             raise ValueError("llama_4_scaling_beta is set but rope_scaling has no original_max_position_embeddings")
 
-        # Kimi-K3 deltas; both absent (-> False) on every other variant.
-        self.use_nope = bool(getattr(config, "mla_use_nope", False))
+        # Mistral Large 4's SSMax and LeRoPE, as HF's MistralLarge4TextAttention / MistralLarge4TextRotaryEmbedding
+        # compute them; both absent (-> off) on every other variant. Written here from the HF source, not shared
+        # with tt/mla: this class is the reference side of the device comparison.
+        self.use_ssmax = bool(getattr(config, "ssmax_scaling", False))
+        if self.use_ssmax:
+            # On self.attention so the "model.layers.N.self_attn.*" state dict reaches it.
+            self.attention.softmax_scaling = SoftmaxScaling(config.num_attention_heads)
+        # LeRoPE's alpha is one tensor for the model, so it comes with the config; float32, outside the module's
+        # parameters, so that .to(bfloat16) leaves it alone.
+        self.lerope_alpha = None
+        if getattr(config, "lerope", False):
+            if getattr(config, "lerope_alpha", None) is None:
+                raise ValueError("config.lerope is set but config.lerope_alpha is missing")
+            self.lerope_alpha = torch.as_tensor(config.lerope_alpha).to(torch.float32)
+
+        # Kimi-K3 deltas; both absent (-> False) on every other variant. A per-layer NoPE layer has no rotation
+        # either (and, unlike Kimi-K3's, no rope columns: q_pe / k_pe below are zero wide).
+        self.use_nope = bool(getattr(config, "mla_use_nope", False)) or nope_layer
         self.use_output_gate = bool(getattr(config, "mla_use_output_gate", False))
         if self.use_output_gate:
             # On self.attention so the "model.layers.N.self_attn.*" state dict reaches it.
@@ -80,6 +133,21 @@ class MLAReference(nn.Module):
         pos = position_ids.to(torch.float32)
         scale = 1.0 + self.llama4_beta * torch.log(1.0 + torch.floor(pos / self.llama4_orig_max))
         return scale[:, None, :, None]
+
+    def lerope_cos_sin(
+        self, positions: torch.Tensor, dtype: torch.dtype, *, meta_style: bool
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """LeRoPE's cos / sin rows [len(positions), qk_rope_head_dim] in apply_rotary_pos_emb's layout:
+        YaRN's inverse frequencies times
+        ``exp(alpha)``, the angle formed in float32 and cos / sin cast to ``dtype``, as HF's
+        MistralLarge4TextRotaryEmbedding.forward does."""
+        rotary = self.attention.rotary_emb
+        # Recompute the YaRN frequencies in float32: the module's buffer follows .to(dtype).
+        rotary._set_cos_sin_cache(seq_len=1, device=self.lerope_alpha.device, dtype=torch.float32)
+        scaled_inv_freq = rotary.inv_freq.float() * self.lerope_alpha.exp()
+        freqs = positions[:, None].float() * scaled_inv_freq
+        emb = torch.stack((freqs, freqs), dim=-1).flatten(-2) if meta_style else torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(dtype), emb.sin().to(dtype)
 
     def forward(
         self,
@@ -98,7 +166,8 @@ class MLAReference(nn.Module):
 
         Args:
             hidden_states: Input tensor of shape [batch_size, seq_len, hidden_size]
-            attention_mask: Attention mask of shape [batch_size, 1, seq_len, seq_len]
+            attention_mask: Optional boolean selection [batch_size, 1, seq_len, seq_len] for full prefill.
+                Each query attends to the selected causal keys.
             position_ids: Position IDs of shape [batch_size, seq_len]
             past_key_value: Cache for past key/value states
             output_attentions: Whether to output attention weights
@@ -109,6 +178,14 @@ class MLAReference(nn.Module):
         """
         attn = self.attention
         bsz, q_len, _ = hidden_states.size()
+
+        if attention_mask is not None and (
+            attention_mask.dtype != torch.bool or attention_mask.shape != (bsz, 1, q_len, q_len)
+        ):
+            raise ValueError("attention_mask must be a boolean [batch, 1, seq, seq] selection")
+
+        if attention_mask is not None and past_key_value is not None and past_key_value.get_seq_length(attn.layer_idx):
+            raise ValueError("attention_mask is supported for a full prefill only")
 
         # Q projection
         if attn.q_lora_rank is None:
@@ -142,13 +219,26 @@ class MLAReference(nn.Module):
             kv_seq_len = k_nope.shape[-2]
             if past_key_value is not None:
                 kv_seq_len += past_key_value.get_seq_length(attn.layer_idx)
-            cos, sin = attn.rotary_emb(k_nope, seq_len=kv_seq_len, meta_style=True)
-            q_pe, k_pe = apply_rotary_pos_emb(q_pe, k_pe, cos, sin, position_ids, meta_style=True)
+            if self.lerope_alpha is None:
+                cos, sin = attn.rotary_emb(k_nope, seq_len=kv_seq_len, meta_style=True)
+                q_pe, k_pe = apply_rotary_pos_emb(q_pe, k_pe, cos, sin, position_ids, meta_style=True)
+            else:
+                if position_ids is None or not (position_ids == position_ids[:1]).all():
+                    raise ValueError("LeRoPE needs position_ids, the same for every sequence of the batch")
+                # One table row per token, at the token's own position, so any positions can be given.
+                cos, sin = self.lerope_cos_sin(position_ids[0], k_nope.dtype, meta_style=True)
+                rows = torch.arange(q_len, device=position_ids.device).expand(bsz, -1)
+                q_pe, k_pe = apply_rotary_pos_emb(q_pe, k_pe, cos, sin, rows, meta_style=True)
 
         # Assemble query_states and key_states (KVPE)
         query_states = k_pe.new_empty(bsz, attn.num_heads, q_len, attn.kv_lora_rank + attn.qk_rope_head_dim)
         query_states[:, :, :, : attn.kv_lora_rank] = q_nope
         query_states[:, :, :, attn.kv_lora_rank :] = q_pe
+        # SSMax scales the assembled query, after RoPE, as HF does.
+        if self.use_ssmax:
+            if position_ids is None:
+                raise ValueError("SSMax needs position_ids for the absolute positions")
+            query_states = attn.softmax_scaling(query_states, position_ids)
 
         key_states = k_pe.new_empty(bsz, 1, q_len, attn.kv_lora_rank + attn.qk_rope_head_dim)
         key_states[:, :, :, : attn.kv_lora_rank] = k_nope
@@ -170,7 +260,7 @@ class MLAReference(nn.Module):
         SEQ_CHUNK = 4096
         HEAD_CHUNK = 16
 
-        if q_len <= SEQ_CHUNK and attn.num_heads <= HEAD_CHUNK:
+        if attention_mask is None and q_len <= SEQ_CHUNK and attn.num_heads <= HEAD_CHUNK:
             attn_output = F.scaled_dot_product_attention(
                 query_states,
                 key_states.expand(bsz, attn.num_heads, -1, -1),
@@ -194,6 +284,8 @@ class MLAReference(nn.Module):
                     q_pos = torch.arange(seq_start, seq_end, device=q_chunk.device).unsqueeze(1)
                     k_pos = torch.arange(0, seq_end, device=q_chunk.device).unsqueeze(0)
                     causal_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+                    if attention_mask is not None:
+                        causal_mask = causal_mask & attention_mask[:, :, seq_start:seq_end, :seq_end]
                     attn_output[:, h_start:h_end, seq_start:seq_end, :] = F.scaled_dot_product_attention(
                         q_chunk,
                         k_chunk,
