@@ -74,8 +74,9 @@ def main():
     NBUF = int(os.environ.get("NBUF", "2"))
     rnoc = int(os.environ.get("RNOC", "0"))
     nrep = int(os.environ.get("NREP", "20"))
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    from tt.fused.common import open_q4_mesh
+
+    md = open_q4_mesh()
     fails = []
     try:
         plan = Plan(md, R, W, NBUF, rnoc)
