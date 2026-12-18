@@ -47,7 +47,8 @@ def run(gate, sk, h, T):
 
     # DSV41_KF_TAIL_RPF: the attention-side call_post left the router weights in L1 (tt/kft_fpf.py)
     rpf = kft_fpf.take(sk.md, "router", gate._mm_consts(gate.fused2_s())[0]) if kft_fpf.rpf_enabled() else None
-    got = gate.fused2_program(h, rc, rpf=rpf)
+    _kw = {"rpf": rpf} if rpf is not None else {}  # (switch off: the stock call)
+    got = gate.fused2_program(h, rc, **_kw)
     if got is None:
         if rpf is not None:
             ttnn.deallocate(rpf)
@@ -77,7 +78,7 @@ def run(gate, sk, h, T):
         assert not taken & {(c.x, c.y) for c in cores}, "router cores overlap the bank cores"
         if seq:
             phys = [md.worker_core_from_logical_core(ttnn.CoreCoord(c.x, c.y)) for c in cores]
-            rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs, rpf=rpf)[0]
+            rp = gate.fused2_program(h, rc, signal=(phys, SEQ_SEM), outs=routs, **_kw)[0]
             sprog = sk._program(cores, h, MT, out, wait=(SEQ_SEM, nwait))
         else:
             rp, sprog = rprog, sk._program(cores, h, MT, out)
