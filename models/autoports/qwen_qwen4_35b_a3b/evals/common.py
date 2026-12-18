@@ -135,6 +135,18 @@ def build_body(
 # vLLM: "This model's maximum context length is N tokens. However, you requested M output tokens and your prompt
 # contains at least K input tokens ..." (older: "your request has K input tokens")
 _CTX_RE2 = re.compile(r"maximum (?:context )?length is (\d+).*?(\d+) input tokens", re.S | re.I)
+# vLLM 0.32: "max_tokens=M cannot be greater than max_model_len=N" (no prompt length in the message)
+_CTX_RE3 = re.compile(r"max_tokens=(\d+) cannot be greater than max_model_len=(\d+)", re.I)
+
+
+def _prompt_tokens(base_url, api_key, body, timeout=600):
+    """Prompt length as the server counts it (vLLM POST /tokenize with the same messages and template kwargs)."""
+    root = base_url.rstrip("/")
+    root = root[: -len("/v1")] if root.endswith("/v1") else root
+    req = {k: body[k] for k in ("model", "messages", "tools", "chat_template_kwargs") if k in body}
+    req["add_generation_prompt"] = True
+    r = http_json(root + "/tokenize", api_key, req, timeout)
+    return int(r.get("count", len(r.get("tokens", []))))
 
 
 def post_chat(base_url, body, api_key=None, timeout=4 * 3600, retries=30):
@@ -156,6 +168,18 @@ def post_chat(base_url, body, api_key=None, timeout=4 * 3600, retries=30):
             txt = e.read().decode(errors="replace")[:2000]
             attempts.append(f"HTTP {e.code}: {txt[:300]}")
             if e.code == 400:
+                m3 = _CTX_RE3.search(txt)
+                if m3 and not clamped:
+                    try:
+                        n_in = _prompt_tokens(base_url, api_key, body)
+                    except Exception as te:  # noqa: BLE001
+                        attempts.append(f"tokenize failed: {te}")
+                        raise ChatError("; ".join(attempts), fatal=True)
+                    fit = int(m3.group(2)) - n_in - 1
+                    if fit > 256:
+                        body = {**body, "max_tokens": fit}
+                        clamped = True
+                        continue
                 m = _CTX_RE2.search(txt)
                 if m and not clamped:
                     fit = int(m.group(1)) - int(m.group(2)) - 1
