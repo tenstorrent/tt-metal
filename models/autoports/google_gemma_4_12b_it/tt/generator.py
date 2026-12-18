@@ -358,6 +358,10 @@ class Gemma4Generator:
             return torch.where(torch.tensor(emit), ids, torch.zeros_like(ids)).reshape(rows, 1)
 
         out = self._guarded(run)
+        tracer = getattr(getattr(self.core, "prefill_engine", None), "tracer", None)
+        if tracer is not None:
+            for k, v in tracer.stats.items():
+                self.stats["prefill_" + k] = v
         self.stats["prefill_calls"] += 1
         self.stats["prefill_tokens"] += int(sum(int(e) - int(s) for s, e in zip(starts, ends)))
         return out

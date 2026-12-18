@@ -537,7 +537,9 @@ def main(names):
     faulthandler.dump_traceback_later(480, repeat=False)
     names = names or list(TESTS)
     print("opening mesh", flush=True)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=64 << 20, l1_small_size=24576)
+    # GEMMA4_TRACE_REGION: trace region bytes (traced prefill, GEMMA4_PREFILL_TRACE=1, needs more than decode's 64 MB)
+    region = int(os.environ.get("GEMMA4_TRACE_REGION", 64 << 20))
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), trace_region_size=region, l1_small_size=24576)
     failed = []
     try:
         c = Ctx(mesh)
