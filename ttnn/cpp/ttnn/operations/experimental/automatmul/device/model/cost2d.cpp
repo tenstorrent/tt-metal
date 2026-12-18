@@ -6376,16 +6376,24 @@ double sp_alias_share(double page_bytes) {
 // 2516 cycles a block against 1592 measured, QB2 291827.)
 // SPM7: wd, the door's time per block for the reader's posted output pages (they queue at the same door); zx, the
 // reader's item boundary per block (the writer's phase, in the cycle as a delay, as the loop).
-double sp_door_period(double S, double a, double tpb, double dt, double rt, double loop, double wd = 0.0, double zx = 0.0) {
+// SPM8 (DESIGN 2.86): the readers of a door differ in their tiles there per block (tpb: the mean over the S readers,
+// tpb_own: the slowest reader's own mean per block). The MVA's queue is the door's, at the mean demand; a block of the
+// slowest reader waits behind q(N - 1) blocks of mean demand (the arrival theorem) and then has its own tiles served:
+// its period (Z + D_own + q D) / a, at least its loop. (SPM6 took the worst column part's worst K block as every
+// reader's demand: gpt decode at pcn 3 ibw 3, 2 tiles a block against a mean of 9 / 8, priced G = 4 plans 1.5x.)
+double sp_door_period(double S, double a, double tpb, double dt, double rt, double loop, double wd = 0.0, double zx = 0.0,
+                      double tpb_own = -1.0) {
     const int64_t N = std::max<int64_t>(1, int64_t(std::llround(S * a)));
     const double D = tpb * dt + wd, Z = std::max(0.0, rt - dt) + loop + zx;
-    double q = 0.0, X = 0.0;
+    const double Do = (tpb_own >= 0.0 ? tpb_own : tpb) * dt + wd;
+    double q = 0.0, qp = 0.0, X = 0.0;
     for (int64_t n = 1; n <= N; ++n) {
         const double r = D * (1.0 + q);
         X = double(n) / (Z + r);
+        qp = q;
         q = X * r;
     }
-    return std::max(loop, S / X);
+    return std::max(loop, (Z + Do + qp * D) / a);
 }
 
 // SPM4: a sparse core's reads per DRAM bank. A DRAM-interleaved expert's tile (e Kt + k) Nt + n sits in bank
@@ -6397,16 +6405,25 @@ double sp_door_period(double S, double a, double tpb, double dt, double rt, doub
 struct SpBankPat {
     std::array<double, 8> blk{};
     std::array<double, 8> parts{};
+    // SPM8 (DESIGN 2.86): per bank, the mean tiles a reading part takes there per K block (over the parts that read the
+    // bank and the item's K blocks: the door's demand per reader), and the slowest part's own mean per K block
+    std::array<double, 8> mean{};
+    std::array<double, 8> own{};
 };
 SpBankPat sp_bank_pattern(int64_t Kt, int64_t Nt, int64_t pcn, int64_t ibw, bool one_bank) {
     SpBankPat r;
     if (one_bank) {
         r.blk.fill(double(ibw * pcn));
         r.parts.fill(double(Nt / pcn));
+        r.mean.fill(double(ibw * pcn));
+        r.own.fill(double(ibw * pcn));
         return r;
     }
+    const double nbk = double(Kt / ibw);
+    std::array<double, 8> tot{};
     for (int64_t x = 0; x < Nt / pcn; ++x) {
         std::array<bool, 8> seen{};
+        std::array<double, 8> mine{};
         for (int64_t kb = 0; kb < Kt / ibw; ++kb) {
             std::array<int64_t, 8> blk{};
             for (int64_t h = 0; h < ibw; ++h) {
@@ -6418,11 +6435,17 @@ SpBankPat sp_bank_pattern(int64_t Kt, int64_t Nt, int64_t pcn, int64_t ibw, bool
             }
             for (size_t b = 0; b < 8; ++b) {
                 r.blk[b] = std::max(r.blk[b], double(blk[b]));
+                mine[b] += double(blk[b]);
             }
         }
         for (size_t b = 0; b < 8; ++b) {
             r.parts[b] += seen[b] ? 1.0 : 0.0;
+            tot[b] += mine[b];
+            r.own[b] = std::max(r.own[b], mine[b] / nbk);
         }
+    }
+    for (size_t b = 0; b < 8; ++b) {
+        r.mean[b] = r.parts[b] > 0.0 ? tot[b] / (r.parts[b] * nbk) : 0.0;
     }
     return r;
 }
@@ -6687,9 +6710,13 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                     continue;
                                 }
                                 const double S = pat.parts[size_t(b)] * double(conc);
-                                const double dt = sp_dt / sp_door_share(b, ahead * pat.blk[size_t(b)], b == 0 ? p4 : p0);
-                                iss = std::max(iss, sp_door_period(S, ahead, pat.blk[size_t(b)], dt, sp_rt, loop1, wpb * sp_wdt, zx));
-                                first = std::max(first, sp_rt + (pat.blk[size_t(b)] - 1.0) * S * dt);
+                                const double dt = sp_dt / sp_door_share(b, ahead * pat.own[size_t(b)], b == 0 ? p4 : p0);
+                                iss = std::max(iss, sp_door_period(S, ahead, pat.mean[size_t(b)], dt, sp_rt, loop1, wpb * sp_wdt, zx,
+                                                                   pat.own[size_t(b)]));
+                                // SPM8 (DESIGN 2.86): the first block's own tiles behind its round trip; the other readers'
+                                // first blocks at the door are door time the steady period already counts (SPM5 added
+                                // (tpb - 1) S dt: 3:4:15 gpt_gate 15.9 us on a 73 us call)
+                                first = std::max(first, sp_rt + (pat.blk[size_t(b)] - 1.0) * dt);
                                 r.dt = std::max(r.dt, dt);
                             }
                             r.iss = iss / fk;

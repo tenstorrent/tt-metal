@@ -14688,6 +14688,24 @@ moves to 8:4:1:0:0 (1.012 of the measured best; the head's 16:3:1 1.028, SPM6's 
   identical (stamped -0.009 / 0.064, solved +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no
   diff; sparse audit 39 / 39 doors OK fabric off and on (38 programs differ: the moved picks), with SPM7-T16's 13 32x16
   cases K18 OK, response-VC lock SAFE, fence OK on all 52 x 2; gated -Werror sandbox build of 710a74461f9 OK.
+- **SPM8 (2026-12-18): a door's demand is each reader's own, and the first block is no door queue.** Two mispricings
+  in the reader's door period (sp_door_period, sp_bank_pattern), found on SPM6's Galaxy 293261 / QB2 293262 sweeps:
+  - SPM6 took the worst column part's worst K block (blk[b]) as every reader's tiles at door b per block. At gpt decode
+    pcn 3 ibw 3 that is 2 tiles against a mean of 9 / 8, so every G = 4 plan was priced 110-125 us against 71 measured.
+    Now the door's MVA queue runs at the mean tiles a reading part takes there per K block (over the parts that read the
+    bank and the item's K blocks), and the period is the slowest part's: its block waits behind q(N - 1) blocks of mean
+    demand (the arrival theorem) and then has its own mean tiles served, (Z + D_own + q D) / a. The program runs at its
+    slowest reader (every door, every part), so the max over readers is kept; only the other readers' demand is no
+    longer their worst. The per-(source, door) depth of the H4 share is the slowest part's own (ahead x own).
+  - SPM5's first block waited behind (tpb - 1) S dt, every reader's first block at its door. That door time is the
+    steady period's own (the core adds the first block to q items of door-bound blocks): 3:4:15 gpt_gate was priced
+    15.9 us of first block on a 73 us call. Now the first block is its own tiles behind its round trip,
+    RT + (tpb - 1) dt.
+  - Offline (Spearman of price vs measured over each cell's forced plans, before -> after): Galaxy 293261 gpt_down_dec
+    -0.34 -> +0.46, gpt_gate_dec +0.05 -> +0.74, g4_dn_dec +0.57 -> +0.84, g4q_idx_dn +0.66 -> +0.79, q36_dn_b1
+    +0.78 -> +0.88, glm_dn +0.82 -> +0.83, the rest unchanged; QB2 293262 gpt_down_dec -0.27 -> +0.52, gpt_gate_dec
+    +0.19 -> +0.78, g4_dn_dec +0.66 -> +0.88, g4q_idx_dn +0.70 -> +0.80, q36_dn_b1 +0.78 -> +0.87, q36_gu_b8_t8 +0.13 ->
+    +0.09 (its pick 1.075 -> 1.054 of the measured best). No cell's best-priced plan got worse.
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
