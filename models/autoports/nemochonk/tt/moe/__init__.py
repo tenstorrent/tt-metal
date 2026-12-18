@@ -10,6 +10,7 @@ import ttnn
 from ..dense import BF16, Exchange, Wide, args, coords, flat, ring, stream
 from ..terminal.head import compute
 from . import layout
+from .reader_rows import reserve
 
 HERE = Path(__file__).resolve().parent
 SHARED, GATE, LATENT, EXPERT = range(4)
@@ -24,12 +25,29 @@ def ranges(cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 
-def placement(mesh):
+def placement(mesh, mode=0):
     grid = mesh.compute_with_storage_grid_size()
     free = {(x, y) for x in range(grid.x) for y in range(grid.y)} - {(0, 1), (1, 1)}
     banks = stream.bank_workers(mesh)
     groups = [[] for _ in READERS]
+    if mode:
+        # Assign one stripe of each bank per round. The first seven
+        # interleaved stripes read all ten selected experts. Try reserving
+        # the remaining six together, with early or late gate ownership.
+        reads = [EXPERT, LATENT] * 3 + [EXPERT]
+        extra = [SHARED] * 4 + [GATE] * 2
+        order = (
+            reads,
+            reads + extra,
+            extra[4:] + reads + extra[:4],
+            extra[:4] + reads + extra[4:],
+        )[mode // 8]
+        for lanes in reserve(free, banks, len(order), mode % 8 or 4):
+            for role, xy in zip(order, lanes):
+                groups[role].append(ttnn.CoreCoord(*xy))
     for role in (EXPERT, LATENT, SHARED, GATE):
+        if groups[role]:
+            continue
         for bank in banks:
             for _ in range(READERS[role]):
                 xy = min(free, key=lambda p: (2 * abs(p[1] - bank.y) + abs(p[0] - bank.x), p))
@@ -223,7 +241,7 @@ class MoE:
         self.wide = Wide(mesh, w, "ffn")
         self.router = Router(mesh, w)
         self.gamma = flat(mesh, 1, F.pad(w("routed_expert_norm.weight"), (0, 256)))
-        self.workers = [Workers(mesh, i, cores) for i, cores in enumerate(placement(mesh))]
+        self.assign_readers(self.single_readers)
         self.dense = [
             layout.dense(
                 mesh,
@@ -238,6 +256,12 @@ class MoE:
         self.input_groups = type(self).input_groups
         self.up, self.down = layout.experts(mesh, index, raw, cache, input_groups=self.input_groups)
 
+    def assign_readers(self, mode):
+        groups = placement(self.mesh, mode)
+        assert [len(group) for group in groups] == [8 * count for count in READERS]
+        self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
+
+    single_readers = 0
     schedule = 7
     profile_workers = False
     precise = True

@@ -110,6 +110,7 @@ def main():
     p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
     p.add_argument("--profile", action="store_true")
     p.add_argument("--profile-workers", action="store_true")
+    p.add_argument("--single-readers", type=int, choices=range(32), nargs="+", default=[MoE.single_readers])
     p.add_argument("--schedules", nargs="+", type=int, default=[MoE.schedule])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
@@ -137,7 +138,10 @@ def main():
             if a.verify_expert_storage:
                 verify_expert_storage(layer, ckpt, index)
             baseline = {}
-            for schedule, activation in product(a.schedules, a.row_activation):
+            for schedule, activation, readers in product(a.schedules, a.row_activation, a.single_readers):
+                layer.assign_readers(readers)
+                print("single readers", readers, flush=True)
+                suffix = f"_r{readers}" if len(a.single_readers) > 1 else ""
                 layer.row_activation = bool(activation)
                 print("row_activation", activation, flush=True)
                 print("schedule", schedule, flush=True)
@@ -167,7 +171,7 @@ def main():
                                 .reshape(9, 32, 16)
                             )
                             clock = (marks - marks[8, 0, 0]) / 1350
-                            torch.save(clock, f"workers_{index}_{schedule}_{rank}.pt")
+                            torch.save(clock, f"workers_{index}_{schedule}_{rank}{suffix}.pt")
                             for i, n in enumerate([32, 16, 24, 32] * 2 + [1]):
                                 finish = clock[i, :n, 15]
                                 print(

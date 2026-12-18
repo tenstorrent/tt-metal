@@ -36,6 +36,7 @@ def main():
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
+    p.add_argument("--single-readers", type=int, choices=range(32), default=MoE.single_readers)
     p.add_argument("--reader-mode", type=int, choices=range(8), default=MoE.reader_mode)
     p.add_argument("--prompt-readers", type=int, choices=range(8), default=Pipeline.reader_mode)
     p.add_argument("--bank-mode", type=int, choices=range(10), default=MoE.bank_mode)
@@ -107,6 +108,7 @@ def main():
     Model.overlap_gdp = a.overlap_gdp
     MoE.tagged_reads = a.tagged_reads
     MoE.bank_mode = a.bank_mode
+    MoE.single_readers = a.single_readers
     MoE.reader_mode = a.reader_mode
     Pipeline.reader_mode = a.prompt_readers
     MoE.half_row = a.half_row
