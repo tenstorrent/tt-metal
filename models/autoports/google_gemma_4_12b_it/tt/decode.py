@@ -147,7 +147,12 @@ class DecodeLayer:
         )
         ys = ttnn.to_memory_config(y, q.memory_config())
         ttnn.deallocate(y)
-        ttnn.experimental.nlp_concat_heads_decode(ys, num_heads=8, output_tensor=bk.attn[self.kind])
+        g = self.mesh.compute_with_storage_grid_size()
+        full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+        # sub_core_grids: B > 11 users span two grid rows, which the op only takes on its sub-grid path
+        ttnn.experimental.nlp_concat_heads_decode(
+            ys, num_heads=8, output_tensor=bk.attn[self.kind], sub_core_grids=full
+        )
         ttnn.deallocate(ys)
         ttnn.generic_op(io4, pr4)
 
