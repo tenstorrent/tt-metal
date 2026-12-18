@@ -50,12 +50,33 @@ void kernel_main() {
             result.wait_front(3);
             done.reserve_back(1);
             done.push_back(1);
-            group.send(result, 0, p.local, base + slot * 12288 + half * 6144, 6144);
+#if defined(INK_ROW_PULL)
+            if (!p.mlp) {
+                // Form the two contiguous, 32-row BF16 tiles for each K
+                // position. The receiver needs one read of this entire
+                // 12 KiB span and no interleaving pass.
+                for (unsigned j = 0; j < 3; ++j) {
+                    const auto dest = base + slot * 12288 + j * 4096 + half * 1024;
+                    group.send(result, j * 2048, p.local, dest, 1024);
+                    group.send(result, j * 2048 + 1024, p.local, dest + 2048, 1024);
+                }
+            } else
+#endif
+            {
+                group.send(result, 0, p.local, base + slot * 12288 + half * 6144, 6144);
+            }
             noc_async_write_barrier();
             result.pop_front(3);
         }
     }
     distributed::exchange(p);
+#ifdef INK_ROW_PULL
+    // CB20 is now read-only for the entire projection. Each requester
+    // manages its own CB0 and no writer ever touches a peer's CB0.
+    if (!p.mlp) {
+        distributed::barrier(group, p.local);
+    }
+#endif
     for (unsigned slot = 0; p.task(slot) < p.tasks(); ++slot) {
         if (p.mlp) {
             auto low =
@@ -69,6 +90,22 @@ void kernel_main() {
             continue;
         }
         raw.reserve_back(144);
+#ifdef INK_ROW_PULL
+        if (p.projects(slot, p.local) || p.projects(slot, p.local + 24) || p.projects(slot, p.local + 48)) {
+            const Noc noc;
+            for (unsigned j = 0; j < 24; ++j) {
+                unsigned peer = (p.local + j) % 24;
+                const unsigned xy = group.coord(peer);
+                noc.async_read(
+                    UnicastEndpoint{},
+                    raw,
+                    12288,
+                    {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = base + slot * 12288},
+                    {.offset_bytes = peer * 12288});
+            }
+            noc.async_read_barrier();
+        }
+#else
         distributed::barrier(group, p.local);
 #ifdef INK_ROW_CAST
         // Send every face to the full group, including any idle columns.
@@ -117,6 +154,7 @@ void kernel_main() {
 #endif
         noc_async_write_barrier();
         distributed::barrier(group, p.local);
+#endif
         raw.push_back(144);
         for (unsigned col = p.local; col < 72; col += 24) {
             if (!p.projects(slot, col)) {

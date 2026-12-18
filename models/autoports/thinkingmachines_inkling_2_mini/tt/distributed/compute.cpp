@@ -29,8 +29,13 @@ void kernel_main() {
             out.reserve_back(1);
             tile_regs_acquire();
             for (unsigned j = 0; j < 72; ++j) {
+#ifdef INK_ROW_PULL
+                matmul_block(0, 1, j * 2, k * 72 + j, 0, 0, 1, 1, 1);
+                matmul_block(0, 1, j * 2 + 1, k * 72 + j, 1, 0, 1, 1, 1);
+#else
                 matmul_block(0, 1, j, k * 72 + j, 0, 0, 1, 1, 1);
                 matmul_block(0, 1, j + 72, k * 72 + j, 1, 0, 1, 1, 1);
+#endif
             }
             tile_regs_commit();
             tile_regs_wait();

@@ -84,6 +84,8 @@ class RowExchange:
     def front(self, visit, w, states, prior, out, *, mlp, variant, low_x=None):
         if ("INK_ROW_CAST" in variant) != self.multicast:
             raise ValueError("Inconsistent multicast topology")
+        if self.multicast and "INK_ROW_PULL" in variant:
+            raise ValueError("Choose one QKV distribution mode")
         index = VISITS[visit]
         controlled = 18 <= visit < 42
         groups = 3 if not mlp and (controlled or index % 6 == 5) else 1
