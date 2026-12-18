@@ -19,8 +19,8 @@ namespace ckernel {
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine.
  * This operation records replay slots 0-15 when scale is finite and at least
- * 2^-95, and slots 0-16 otherwise. Callers sharing the replay buffer with other
- * SFPU operations must reinitialize it as needed.
+ * 2^-95, and slots 0-16 otherwise (slots 0-20 on Quasar). Callers sharing the
+ * replay buffer with other SFPU operations must reinitialize it as needed.
  * On Wormhole, this operation also programs LREG12 and LREG13. Callers must
  * restore those programmable constants before another SFPU operation relies on them.
  * On Wormhole and Blackhole, this operation relies on the ADDR_MOD_6 (dest incr 2)
@@ -33,6 +33,8 @@ namespace ckernel {
  * _init_sfpu_config_reg() directly; the topk ops themselves leave index tracking on at
  * exit. rand_tile_init also clears it, but reseeds the PRNG stream, so it is not the
  * tool for the seedless case above.
+ * On Quasar (no hardware PRNG), rand_tile_init also stores the seed in math-thread
+ * GPRs, which a later rand_tile with no rand_tile_init continues from.
  *
  * Return value: None
  *

@@ -8,6 +8,7 @@
 
 #include "ckernel.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_rand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_assert.h"
@@ -21,12 +22,19 @@ constexpr std::uint32_t SFPSETSGN_SIGN_POSITIVE = 0;  // imm12[0] = 0 -> sign bi
 // probability is compared signed (SFPIADD), so p = 1 is INT_MAX.
 constexpr std::uint32_t DROPOUT_PROBABILITY_MAX = 0x7FFFFFFF;
 
+// Dropout's own stream; zero (not ready) at the start of every kernel launch.
+inline RandStream dropout_stream{};
+
 // out = (rand31 <= probability) ? 0 : x * scale, for one row pair. Expects LREG1 = scale, LREG2 = probability.
-// The PRNG read honours LaneEnable, so it must stay outside the CC-narrowed region.
+// Also expects LREG4 = this pass's index, LREG7 = mixer multiplier. The hash runs before the CC-narrowed compare.
 inline void _calculate_dropout_sfp_rows_() {
     TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg */);
     TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
-    TTI_SFPMOV(sfpi::SFPCONFIG_SRC_RAND, p_sfpu::LREG3, sfpi::SFPMOV_MOD1_CONFIG);  // per-lane random, steps PRNG
+    TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG4, p_sfpu::LREG5, SFPIADD_MOD1_IMM_NO_CC);          // x = index
+    TTI_SFPSHFT(MIX_SHIFT_R8, p_sfpu::LREG5, p_sfpu::LREG6, SFPSHFT_MOD1_IMM_SRC_C);           // t = x >> 8
+    _rand_mix_<p_sfpu::LREG5, p_sfpu::LREG6, p_sfpu::LREG3>([] {                               // LREG3 = random
+        TTI_SFPIADD(RAND_INDEX_STRIDE, p_sfpu::LREG4, p_sfpu::LREG4, SFPIADD_MOD1_IMM_NO_CC);  // next pass's index
+    });
     TTI_SFPSETSGN(SFPSETSGN_SIGN_POSITIVE, p_sfpu::LREG3, p_sfpu::LREG3, SFPSETSGN_MOD1_ARG_IMM);  // rand &= 0x7FFFFFFF
     TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpiadd::MOD1_SUB_CC_GTE0);  // CC = (prob - rand >= 0)
     TTI_SFPMOV(p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
@@ -35,7 +43,7 @@ inline void _calculate_dropout_sfp_rows_() {
         p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, 0 /* dest_reg */);  // Dest += SFP_ROWS
 }
 
-// p = 0 body: out = x * scale, no PRNG compare.
+// p = 0 body: out = x * scale, no compare.
 inline void _calculate_dropout_scale_sfp_rows_() {
     TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg */);
     TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
@@ -50,14 +58,17 @@ inline void _dropout_load_u32_(const std::uint32_t lreg, const std::uint32_t val
 
 /**
  * @brief Dropout over one face of Dest; probability = p * INT_MAX, scale = fp32 bits (normally 1 / (1 - p)).
- * @note Requires @ref dropout_init. Inline body, no replay, so other ops' recorded replays stay valid.
+ * @note Requires @ref dropout_init. Inline body, no replay, so other ops' recorded replays stay valid. Clobbers
+ * LREG0-LREG7.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_dropout(const std::uint32_t probability, const std::uint32_t scale) {
     LLK_ASSERT(
         probability <= DROPOUT_PROBABILITY_MAX,
         "dropout: probability is p * INT_MAX and is compared signed; bit 31 must be clear");
+    LLK_ASSERT(dropout_stream.ready, "dropout: call dropout_init first");
     _dropout_load_u32_(p_sfpu::LREG1, scale);
+    _rand_begin_face_<p_sfpu::LREG4, ITERATIONS>(dropout_stream);
     if (probability == 0) {
         // The compare drops rand == 0 even at p = 0, so p = 0 skips it to keep every datum.
 #pragma GCC unroll 8
@@ -74,12 +85,12 @@ inline void calculate_dropout(const std::uint32_t probability, const std::uint32
 }
 
 /**
- * @brief Seed the PRNG and program ADDR_MOD_6 (Dest += SFP_ROWS on store).
+ * @brief Seed this launch's dropout stream and program ADDR_MOD_6 (Dest += SFP_ROWS on store).
  * @note Other SFPU inits that write ADDR_MOD_6 must run before this one.
  */
 template <bool APPROXIMATION_MODE>
 inline void dropout_init(const std::uint32_t seed) {
-    init_prng_seed(seed);
+    _rand_stream_seed_(dropout_stream, seed);
     addr_mod_t{
         .srca = {.incr = 0},
         .srcb = {.incr = 0},

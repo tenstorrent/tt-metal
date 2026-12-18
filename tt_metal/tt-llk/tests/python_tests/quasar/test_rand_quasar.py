@@ -319,8 +319,6 @@ def test_rand_quasar(case, format_variant, dest_sync, input_dimensions):
 
 
 _RAND_OTHER_SEED = 0x9E3779B9
-_RAND_LOCKUP_SEED = 0xFFFFFFFF  # XNOR LFSR lock-up state, repaired by init_rand
-_RAND_LOCKUP_REPAIR_SEED = 0xFFFFFFFE
 _RAND_MIN_DIFFERENT_FRACTION = 0.9
 
 
@@ -343,8 +341,6 @@ def test_rand_seed_quasar():
     seeds = (
         _RAND_DEFAULT_SEED,
         _RAND_OTHER_SEED,
-        _RAND_LOCKUP_SEED,
-        _RAND_LOCKUP_REPAIR_SEED,
     )
     configs = {
         seed: _rand_config(case, format_variant, _RAND_DEST_SYNC, _RAND_DIMS, seed)
@@ -358,10 +354,8 @@ def test_rand_seed_quasar():
     first = _run_rand(configs[_RAND_DEFAULT_SEED], format_variant, element_count)
     other = _run_rand(configs[_RAND_OTHER_SEED], format_variant, element_count)
     again = _run_rand(configs[_RAND_DEFAULT_SEED], format_variant, element_count)
-    lockup = _run_rand(configs[_RAND_LOCKUP_SEED], format_variant, element_count)
-    repair = _run_rand(configs[_RAND_LOCKUP_REPAIR_SEED], format_variant, element_count)
 
-    for values in (first, other, lockup):
+    for values in (first, other):
         _check_rand_properties(values, case, format_variant.formats.output_format)
 
     mismatched = (first != again).nonzero().flatten()
@@ -373,8 +367,4 @@ def test_rand_seed_quasar():
     assert different >= _RAND_MIN_DIFFERENT_FRACTION * element_count, (
         f"seeds {_RAND_DEFAULT_SEED:#x} and {_RAND_OTHER_SEED:#x} agree on "
         f"{element_count - different} of {element_count} elements"
-    )
-    assert torch.equal(lockup, repair), (
-        f"seed {_RAND_LOCKUP_SEED:#x} must be repaired to {_RAND_LOCKUP_REPAIR_SEED:#x}, "
-        f"but their tiles differ in {int((lockup != repair).sum())} elements"
     )
