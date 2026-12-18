@@ -76,7 +76,7 @@ void kernel_main() {
     DataflowBuffer x(0), meta(50), activation(47), weights(48), partial(49), result(16);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
     for (uint32_t part = 0; part < 32 && worker * 32 + part < rows; part += group_size) {
-#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
+#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A) || defined(INK_MOE_SHARE_INPUT)
         tilize_rows<7>();
 #else
         tilize_rows<6>();

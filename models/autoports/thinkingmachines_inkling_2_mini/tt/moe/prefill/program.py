@@ -63,8 +63,6 @@ def program(
             raise ValueError("Distributed top-k requires one router pass")
         flags.append(("INK_MOE_ROUTE_GROUP", str(2 if rows <= 128 else 4 if rows <= 256 else 8 if rows <= 512 else 16)))
     if share:
-        if not split:
-            raise ValueError("Shared reads require 16-token groups")
         flags.append(("INK_MOE_SHARE_INPUT", "1"))
     if reuse and (not scaled or not exact or reuse not in ("down", "pair", "both")):
         raise ValueError("Weight reuse is tested with exact, scaled prefill")
@@ -99,7 +97,11 @@ def program(
         flags.append(("INK_MOE_DUAL_WEIGHT", "1"))
         debug.append(weights[3])
         extra.append(addresses[3])
-        gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
+        if share:
+            # Reuse space from the persistent X stripes for longer weight prefetch.
+            gate_pages, down_pages = (144, 108) if blocks <= 16 else (96, 72)
+        else:
+            gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -130,7 +132,9 @@ def program(
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, gate_pages),
-            *([] if split else [buffer(cores, 6, ttnn.bfloat16, 72)]),  # persistent 32-token row-major X stripe
+            *(
+                [] if split or share else [buffer(cores, 6, ttnn.bfloat16, 72)]
+            ),  # persistent 32-token row-major X stripe
             buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
             buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
             buffer(cores, 42, ttnn.float32, 1),

@@ -100,8 +100,12 @@ void kernel_main() {
     const auto low = TensorAccessor(a, get_arg_val<uint32_t>(low_index));
 #endif
 #if !defined(INK_MOE_LOW_X) && !defined(INK_MOE_LOW_A)
+#ifdef INK_MOE_SHARE_INPUT
+    DataflowBuffer stripe(7);
+#else
     DataflowBuffer stripe(6);
     const uint32_t stripe_addr = stripe.get_write_ptr();
+#endif
     if (worker < blocks) {
         stripe.reserve_back(72);
         for (uint32_t row = 0; row < 32; ++row) {
@@ -376,8 +380,8 @@ void kernel_main() {
 #endif
         for (uint32_t i = first; i < last; ++i) {
             const uint32_t token = plan->items[slot][i].token;
-#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
-            // Reuse the persistent stripe's L1 for the second FP32 accumulator.
+#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A) || defined(INK_MOE_SHARE_INPUT)
+            // The old stripe memory can hold more weight tiles or a second FP32 accumulator.
             noc.async_read(x, dense, 4608, {.page_id = token}, {.offset_bytes = i * 4608});
 #ifdef INK_MOE_LOW_X
             noc.async_read(low, dense, 4608, {.page_id = token}, {.offset_bytes = (16 + i) * 4608});
