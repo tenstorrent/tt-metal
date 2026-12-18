@@ -24,7 +24,6 @@ from models.common.utility_functions import is_blackhole
 pytestmark = pytest.mark.skipif(not is_blackhole(), reason="automatmul targets Blackhole")
 
 amm = ttnn.experimental.automatmul
-CLOCKS = [1350, 1200, 1000, 900, 800]
 CLOCKS_FINE = list(range(1350, 799, -25))
 
 
@@ -38,14 +37,14 @@ def test_door_cycles_nonincreasing(device, monkeypatch, M, K, N, ibw):
     w = amm.prepare_weight(device, torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
     cyc = []
     try:
-        for mhz in CLOCKS:
+        for mhz in CLOCKS_FINE:  # PLN3 (DESIGN.md 2.61): 1D_KGRID landed, so every clock, not only the grid points
             amm.set_clock(device, mhz)
             p, _ = w.plan(M, force="1D")
             assert p.mode == "1D"
             cyc.append(p.t_us * mhz)
     finally:
         amm.set_clock(device, None)
-    for hi, lo, a, b in zip(CLOCKS, CLOCKS[1:], cyc, cyc[1:]):
+    for hi, lo, a, b in zip(CLOCKS_FINE, CLOCKS_FINE[1:], cyc, cyc[1:]):
         assert b <= a * (1 + 1e-9), f"{hi} -> {lo} MHz: {a:.0f} -> {b:.0f} cycles (all: {[round(c) for c in cyc]})"
 
 

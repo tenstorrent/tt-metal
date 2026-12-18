@@ -14,6 +14,7 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 
 namespace ttnn::experimental::prim::automatmul::bands {
@@ -25,6 +26,19 @@ int pmod(int a, int m) { return ((a % m) + m) % m; }
 uint32_t tile_h_for(uint32_t M) { return M <= 8 ? 8 : (M <= 16 ? 16 : 32); }
 
 uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+// TINY: debug hook TINY_SPILL ("native" default | "16" | "refuse"), read once per debug::set generation, per thread
+enum class TinySpill { Native, Promote, Refuse };
+TinySpill tiny_spill_mode() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local TinySpill m = TinySpill::Native;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        const auto v = debug::get_or("TINY_SPILL", "");
+        m = v == "16" ? TinySpill::Promote : (v == "refuse" ? TinySpill::Refuse : TinySpill::Native);
+        gen = g;
+    }
+    return m;
+}
 
 }  // namespace
 
@@ -350,7 +364,20 @@ std::optional<Shape5> shape5(
     for (const auto& s : G) {
         wmax = std::max(wmax, s.w);
     }
-    if (t == 8 && (ks > 1 || ceil_div(M, t) * wmax > 8)) {
+    // TINY (DESIGN.md 2.71): a given tile height is the input's own (the activation reader reads its pages, the CBs
+    // and the output carry its tile shape), so it is never changed here. The 16-row promotion of a spilling 8-row
+    // shape is kept only for the offline call without a tile height (tile_h_for's choice): applied to an 8x32-tile
+    // input it built a 16-row program over 8-row pages (PCC 0.03-0.13, NAT5's diag3, QB2 291068). Debug hook
+    // TINY_SPILL=16 restores the old promotion (the reproduction), TINY_SPILL=refuse refuses the spilling tiny shapes.
+    if (th.has_value() && t < 16 && (ks > 1 || ceil_div(M, t) * wmax > 8)) {
+        const auto mode = tiny_spill_mode();
+        if (mode == TinySpill::Refuse) {
+            return std::nullopt;
+        }
+        if (mode == TinySpill::Promote && t == 8) {
+            t = 16;
+        }
+    } else if (!th.has_value() && t == 8 && (ks > 1 || ceil_div(M, t) * wmax > 8)) {
         t = 16;
     }
     const uint32_t Mt = ceil_div(M, t);

@@ -39,9 +39,20 @@ namespace ttnn::experimental::prim::automatmul {
 
 namespace {
 
-// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]
+// [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]; GCL4 (C8): output chunks 1.. at
+// io_of_chunk(1).. (the slots up to kIoAfterChunks; the io indices after the chunks start there)
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
+    if (!t.outs.empty()) {
+        TT_FATAL(!t.w2.has_value() && t.outs.size() < kMaxOutChunks, "automatmul: {} output chunks", t.outs.size() + 1);
+        std::vector<uint32_t> v{ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
+                                t.sparsity.has_value() ? ad(*t.sparsity) : 0u};
+        v.resize(kIoAfterChunks, 0u);
+        for (size_t c = 0; c < t.outs.size(); ++c) {
+            v[io_of_chunk(uint32_t(c + 1))] = ad(t.outs[c]);
+        }
+        return v;
+    }
     if (t.w2.has_value()) {
         TT_FATAL(t.hidden.has_value(), "automatmul: a fused MLP launch needs its hidden tensor");
         return {ad(t.a), ad(t.w), ad(*t.w2), ad(*t.hidden), ad(output)};
@@ -271,6 +282,21 @@ NativeCachedProgram native_create(
     guard::dram::check_program_all_tables(pd, "program", L.fabric);
     if (L.weight->ox || L.weight->oy) {  // NAT-4: built on a sub-device view (local cores): to the die's cores
         to_sub_device(pd, io_slots, L.weight->ox, L.weight->oy);
+    }
+    // GCL4 (C8 fix, QB2 291947): the output chunks' slots (io >= kIoChunk1) hold their chunk's address + offset before
+    // the conversion, which derives each fixup's offset from the arg's value (value - addr[io]). mm2d writes the output's
+    // address there (it knows only the output's): the conversion then kept chunk 0's address in every chunk's slot, so
+    // every core wrote chunk 0 (wrong data, ARGTAB on). Other slots are written with their own address already
+    for (const auto& s : io_slots) {
+        if (s.io < kIoChunk1) {
+            continue;
+        }
+        TT_FATAL(s.io < addr.size() && s.kernel < pd.kernels.size(), "automatmul: io slot {} without an address", s.io);
+        for (auto& [c, v] : pd.kernels[s.kernel].runtime_args) {
+            if (c.x == s.core.first && c.y == s.core.second && s.index < v.size()) {
+                v[s.index] = addr[s.io] + s.offset;
+            }
+        }
     }
     NativeShared sv;
     if (L.arg_tables) {

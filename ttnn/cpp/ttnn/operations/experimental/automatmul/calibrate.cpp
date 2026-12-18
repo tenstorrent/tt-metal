@@ -94,6 +94,63 @@ const std::map<int, std::pair<uint32_t, uint32_t>>& grids() {
     return g;
 }
 
+// CAL-1 (DESIGN §2.57 item 5): a role probe (CalibrateOptions::role): the feed's extra activity per K block (kernel
+// clk_feed_role.cpp: ROLE 1 DRAM tile pages, 2 DRAM strips, 3 / 4 NoC L1 reads near / far, 5 duty), the SFPU epilogue
+// (clk_mm2d_sfpu.cpp) or the activation CB's format
+struct Role {
+    uint32_t kind = 0, xb = 0, rb = 2048, dcyc = 0;
+    uint32_t ibw = 0;          // CAL2 "blk:<ibw>": the K block's width (0: IBW); the same K (KT tiles), nb = KT / ibw
+    int sfpu = -1;            // 0: the last K block, 1: every K block
+    std::string in0 = "bf16";  // the activation CB's format
+};
+Role parse_role(const std::string& r) {
+    Role o;
+    if (r.empty()) {
+        return o;
+    }
+    const auto c = r.find(':');
+    const std::string k = r.substr(0, c), v = c == std::string::npos ? "" : r.substr(c + 1);
+    auto num = [&]() -> uint32_t {
+        try {
+            const long x = std::stol(v);
+            if (x > 0 && x <= (1L << 24)) {
+                return uint32_t(x);
+            }
+        } catch (const std::exception&) {
+        }
+        throw std::invalid_argument("automatmul.calibrate: role " + r + " needs a positive count");
+    };
+    const std::map<std::string, uint32_t> kinds{{"dram_tile", 1}, {"dram_strip", 2}, {"noc_near", 3}, {"noc_far", 4}};
+    if (auto it = kinds.find(k); it != kinds.end()) {
+        o.kind = it->second;
+        o.xb = num();
+        // reads <= 16 KB per command (K17): tile pages 2 KB, strips a bank's 16 KB, NoC 8 KB
+        o.rb = o.kind == 1 ? 2048u : (o.kind == 2 ? std::min<uint32_t>(16384, o.xb) : std::min<uint32_t>(8192, o.xb));
+        if (o.xb % o.rb != 0) {
+            throw std::invalid_argument("automatmul.calibrate: role " + r + ": bytes must be a multiple of " +
+                                        std::to_string(o.rb));
+        }
+    } else if (k == "duty") {
+        o.kind = 5;
+        o.dcyc = num();
+    } else if (k == "sfpu_last" || k == "sfpu_all") {
+        o.sfpu = k == "sfpu_all" ? 1 : 0;
+    } else if (k == "blk") {  // CAL2: the contour kernel at another K block width, the same FPU work per pass
+        o.ibw = num();
+        if (o.ibw != 2 && o.ibw != 4 && o.ibw != 8 && o.ibw != 16) {
+            throw std::invalid_argument("automatmul.calibrate: role " + r + ": ibw must be 2, 4, 8 or 16");
+        }
+    } else if (k == "in0" && (v == "fp32" || v == "bf8" || v == "bf4" || v == "bf16")) {
+        o.in0 = v;
+    } else {
+        throw std::invalid_argument("automatmul.calibrate: unknown role " + r);
+    }
+    return o;
+}
+uint32_t in0_page(const std::string& dt) { return dt == "fp32" ? 4096 : tile_bytes(dt); }
+DataType in0_dtype(const std::string& dt) { return dt == "fp32" ? DataType::FLOAT32 : dtype_of(dt); }
+tt::DataFormat in0_format(const std::string& dt) { return dt == "fp32" ? tt::DataFormat::Float32 : format_of(dt); }
+
 // a host float vector -> a [1, 1, 32, n x 32] TILE tensor in DRAM on every die (replicated; weight_prep's upload path:
 // through a bfloat16 host buffer, as ttnn.from_torch)
 Tensor upload(const std::vector<float>& host, uint32_t cols, DataType dtype, tt::tt_metal::distributed::MeshDevice* device) {
@@ -106,7 +163,7 @@ Tensor upload(const std::vector<float>& host, uint32_t cols, DataType dtype, tt:
             }
             return HostBuffer(std::move(v));
         }
-        TT_FATAL(dt == DataType::FLOAT32, "automatmul.calibrate: unexpected host dtype {}", dt);
+        TT_FATAL(dt == DataType::FLOAT32, "automatmul.calibrate: unexpected host dtype {}", dt);  // (fp32 / bf8 / bf4)
         return HostBuffer(std::vector<float>(host));
     };
     return ttnn::convert_python_tensor_to_tt_tensor(Shape({1, 1, 32, cols}), dtype, Layout::TILE, std::nullopt,
@@ -117,18 +174,25 @@ Tensor upload(const std::vector<float>& host, uint32_t cols, DataType dtype, tt:
 struct Probe {
     tt::tt_metal::distributed::MeshDevice* dev;
     std::string kdir;
-    std::map<std::string, std::pair<Tensor, Tensor>> ops;  // by weight dtype: (activation, weight)
+    std::map<std::string, std::pair<Tensor, Tensor>> ops;  // by weight dtype (| the activation's): (activation, weight)
     std::optional<Tensor> res;
+    Role role;
+    // the K blocking (CAL2 role "blk:<ibw>": ibw x nb = KT always, so a pass is the same PAIRS tile pairs)
+    uint32_t ibw() const { return role.ibw ? role.ibw : IBW; }
+    uint32_t nb() const { return KT / ibw(); }
+    uint32_t ablk() const { return role.ibw ? PCM * role.ibw : ABLK; }
+    uint32_t wblk() const { return role.ibw ? role.ibw * PCN : WBLK; }
 
     // randn operands (seeded): activation x 0.5 (bf16), weight / sqrt(K) in the precision's dtype (_Probe.operands)
     const std::pair<Tensor, Tensor>& operands(const std::string& wdt) {
-        auto it = ops.find(wdt);
+        const std::string key = (role.in0 == "bf16" ? wdt : wdt + "|" + role.in0) + "|" + std::to_string(ibw());
+        auto it = ops.find(key);
         if (it != ops.end()) {
             return it->second;
         }
         std::mt19937 gen(0);
         std::normal_distribution<float> nd(0.0f, 1.0f);
-        const uint32_t acols = NS * ABLK * 32, wcols = NS * WBLK * 32;
+        const uint32_t acols = NS * ablk() * 32, wcols = NS * wblk() * 32;
         std::vector<float> a(32 * acols), w(32 * wcols);
         for (auto& x : a) {
             x = nd(gen) * 0.5f;
@@ -137,9 +201,9 @@ struct Probe {
         for (auto& x : w) {
             x = nd(gen) * s;
         }
-        auto ta = upload(a, acols, DataType::BFLOAT16, dev);
+        auto ta = upload(a, acols, in0_dtype(role.in0), dev);
         auto tw = upload(w, wcols, dtype_of(wdt), dev);
-        return ops.emplace(wdt, std::make_pair(std::move(ta), std::move(tw))).first->second;
+        return ops.emplace(key, std::make_pair(std::move(ta), std::move(tw))).first->second;
     }
 
     Tensor& result() {
@@ -158,20 +222,28 @@ struct Probe {
         const auto& [a, w] = operands(wdt);
         const uint32_t res_addr = uint32_t(result().mesh_buffer().address());
         const uint32_t a_addr = uint32_t(a.mesh_buffer().address()), w_addr = uint32_t(w.mesh_buffer().address());
-        const uint32_t tb = tile_bytes(wdt);
+        const uint32_t tb = tile_bytes(wdt), ap = in0_page(role.in0);
         const CoreRangeSet crs(CoreRange(CoreCoord{0, 0}, CoreCoord{gx - 1, gy - 1}));
         KernelDescriptor feed, drain, comp;
-        feed.kernel_source = kdir + "/clk_feed.cpp";
+        feed.kernel_source = kdir + (role.kind ? "/clk_feed_role.cpp" : "/clk_feed.cpp");
         feed.core_ranges = crs;
         feed.compile_time_args = {0, 1};
+        if (role.kind) {
+            feed.defines = {{"ROLE", std::to_string(role.kind)}, {"XB", std::to_string(role.xb)},
+                            {"RB", std::to_string(role.rb)}, {"DCYC", std::to_string(role.dcyc)}};
+        }
         feed.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
         drain.kernel_source = kdir + "/clk_drain.cpp";
         drain.core_ranges = crs;
         drain.compile_time_args = {4, 6, 0};
         drain.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1};
-        comp.kernel_source = kdir + "/clk_mm2d.cpp";
+        comp.kernel_source = kdir + (role.sfpu >= 0 ? "/clk_mm2d_sfpu.cpp" : "/clk_mm2d.cpp");
+        if (role.sfpu >= 0) {
+            comp.defines.emplace_back("SFPU_ALL", std::to_string(role.sfpu));
+        }
         comp.core_ranges = crs;
-        comp.compile_time_args = {IBW, PCM / SH, PCM * IBW, SH * IBW, PCN / SW, PCN * IBW, PCN, NB, 1, 1, SH, SW,
+        const uint32_t ib = ibw(), nbk = nb(), ab = ablk(), wb = wblk();
+        comp.compile_time_args = {ib, PCM / SH, PCM * ib, SH * ib, PCN / SW, PCN * ib, PCN, nbk, 1, 1, SH, SW,
                                   SH * SW, 1, PCM * PCN, 0, 0, 0};
         if (!d16) {
             comp.defines.emplace_back("FP32_DEST_ACC_EN", "1");
@@ -194,8 +266,8 @@ struct Probe {
         for (uint32_t y = 0; y < gy; ++y) {
             for (uint32_t x = 0; x < gx; ++x, ++i) {
                 const CoreCoord c{x, y};
-                feed.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, NB, ABLK, WBLK, NS, NS, a_addr, w_addr,
-                                                                        2048, tb, NS * ABLK, NS * WBLK});
+                feed.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, nbk, ab, wb, NS, NS, a_addr, w_addr,
+                                                                        ap, tb, NS * ab, NS * wb});
                 drain.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, NOUT, res_addr, i, stride, 0});
                 comp.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass});
             }
@@ -215,8 +287,8 @@ struct Probe {
         pd.kernels.push_back(feed);
         pd.kernels.push_back(drain);
         pd.kernels.push_back(comp);
-        pd.cbs.push_back(cb(0, ABLK * NS * 2048, tt::DataFormat::Float16_b, 2048));
-        pd.cbs.push_back(cb(1, WBLK * NS * tb, format_of(wdt), tb));
+        pd.cbs.push_back(cb(0, ab * NS * ap, in0_format(role.in0), ap));
+        pd.cbs.push_back(cb(1, wb * NS * tb, format_of(wdt), tb));
         pd.cbs.push_back(cb(4, NOUT * 2048, tt::DataFormat::Float16_b, 2048));
         pd.cbs.push_back(d16 ? cb(5, NOUT * 2048, tt::DataFormat::Float16_b, 2048)
                              : cb(5, NOUT * 4096, tt::DataFormat::Float32, 4096));
@@ -345,7 +417,8 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     if (ns.empty()) {
         throw std::invalid_argument("automatmul.calibrate: no probe point fits this device's grid");
     }
-    cal_detail::Probe pr{device, opt.kernel_dir, {}, std::nullopt};
+    cal_detail::Probe pr{device, opt.kernel_dir, {}, std::nullopt, cal_detail::parse_role(opt.role)};
+    const bool probe_only = !opt.role.empty();  // CAL-1: a role probe's points are not a contour: never written / installed
     nlohmann::json pts = nlohmann::json::object();
     if (opt.warm_s > 0 && !precs.empty()) {  // full-grid load before the first point (a cold die reads fast, §1.8)
         pr.point(*std::max_element(ns.begin(), ns.end()), precs[0].first, precs[0].second,
@@ -370,7 +443,7 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     const auto fw = key ? firmware_version(device) : std::nullopt;
     const auto tdps = tdp_limits_w(device);
     const auto tdp = tdp_limit_w(device);
-    if (opt.merge && key) {  // the cached points of precisions not measured now (same mesh, firmware and cap)
+    if (opt.merge && key && !probe_only) {  // the cached points of precisions not measured now (same mesh, firmware and cap)
         std::ifstream f(clk::cache_path(*key));
         if (f) {
             try {
@@ -411,7 +484,8 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     rec["tdps_w"] = tj;
     rec["devices"] = device->num_devices();
     rec["created"] = cal_detail::now_utc();
-    rec["probe"] = {{"kernel", "clk_mm2d.cpp"}, {"pcm", cal_detail::PCM}, {"pcn", cal_detail::PCN}, {"ibw", cal_detail::IBW}, {"nb", cal_detail::NB},
+    rec["role"] = opt.role;
+    rec["probe"] = {{"kernel", "clk_mm2d.cpp"}, {"pcm", cal_detail::PCM}, {"pcn", cal_detail::PCN}, {"ibw", pr.ibw()}, {"nb", pr.nb()},
                     {"sub", {cal_detail::SH, cal_detail::SW}}, {"secs", {secs.first, secs.second}}, {"settle", settle}, {"init", "randn"},
                     {"by", "amm.calibrate (C++)"}};
     rec["points"] = pts;
@@ -426,7 +500,7 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     }
     rec["contour"] = cj;
     std::string src = "calibrated now (amm.calibrate)";
-    if (opt.write && key) {
+    if (opt.write && key && !probe_only) {
         const auto path = clk::cache_path(*key);
         std::filesystem::create_directories(std::filesystem::path(path).parent_path());
         const std::string tmp = path + "." + std::to_string(::getpid()) + ".tmp";
@@ -440,10 +514,10 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
         std::filesystem::rename(tmp, path);
         rec["path"] = path;
         src = "the mesh's cache record " + path + " (calibrated now)";
-    } else if (opt.write) {
+    } else if (opt.write && !probe_only) {
         log_warning(tt::LogOp, "automatmul calibrate: the chip ids cannot be read: no cache record written");
     }
-    if (opt.install && !c.empty()) {
+    if (opt.install && !c.empty() && !probe_only) {
         install_contour(device, key, c, src);
     }
     return rec.dump();

@@ -255,14 +255,16 @@ def test_sparse_prefill_dense(device):
     run_case(device, (1, 1, 512, 256), 4, 256, 256, mask_shape=(1, 1, 1, 4), kind="all_one", nnz="exact")
 
 
+@pytest.mark.parametrize("th", [32, 16, 8, 4, 1])
 @pytest.mark.parametrize("variant", ["b", "ab"])
-def test_sparse_indexed_bias(device, variant):
-    """the indexed mode's per-group bias [E, 32, N] (tile row e = expert e's row, broadcast over the slot's rows)"""
+def test_sparse_indexed_bias(device, variant, th):
+    """the indexed mode's per-group bias [E, 32, N] (tile row e = expert e's row, broadcast over the slot's rows); SPM4
+    (F18): also with the activation in th x 32 tiles (the bias tiles stay 32 x 32, their row 0 broadcast over th rows)"""
     torch.manual_seed(0)
     E, K, N, ids = 8, 256, 512, [5, 1, 6]
     k = len(ids)
-    a = torch.randn(1, k if variant == "ab" else 1, 32, K)
-    a_t = to_dev(device, a, ttnn.bfloat16)
+    a = torch.randn(1, k if variant == "ab" else 1, th, K)
+    a_t = to_dev(device, a, ttnn.bfloat16, tile=ttnn.Tile([th, 32]) if th != 32 else None)
     b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b)
     m_t = to_dev(device, torch.zeros(1, 1, 1, E, dtype=torch.bfloat16), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     ix = ttnn.from_torch(torch.tensor(ids, dtype=torch.int32).reshape(1, 1, 1, -1), dtype=ttnn.uint16,
@@ -271,13 +273,17 @@ def test_sparse_indexed_bias(device, variant):
     bias = to_dev(device, torch.cat([bias_rows, torch.zeros(E, 31, N)], dim=1), ttnn.bfloat16)
     pc = tt_cfg(device, 1, K // 32, N // 32)
     kw = dict(sparsity=m_t, indices=ix, bias=bias, program_config=pc, is_input_a_sparse=variant == "ab")
-    y = ttnn.to_torch(amm.sparse_matmul(a_t, b_t, **kw)).float()
+    yd = amm.sparse_matmul(a_t, b_t, **kw)
+    assert list(yd.tile.tile_shape) == [th, 32], yd.tile.tile_shape
+    y = ttnn.to_torch(yd).float()
     aq, bq = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
     bb = ttnn.to_torch(bias).float()[:, :1, :]
     ref = torch.stack([(aq[0, j if variant == "ab" else 0] @ bq[0, e]) + bb[e] for j, e in enumerate(ids)])
-    assert pcc(y.reshape(k, 32, N), ref) >= 0.998
+    assert pcc(y.reshape(k, th, N), ref) >= 0.998
+    # ttnn.sparse_matmul as a second reference only where it is right itself (its tiny-tile bias is unverified)
     yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float()
-    assert pcc(y, yr) >= 0.998
+    if th == 32 or pcc(yr.reshape(k, th, N), ref) >= 0.998:
+        assert pcc(y, yr) >= 0.998
 
 
 def test_sparse_fallback(device):
@@ -425,3 +431,56 @@ def test_sparse_global_cb_ignored(device):
     y1 = ttnn.to_torch(amm.sparse_matmul(a_t, b_t, global_cb=gcb, **kw))
     assert amm.last_info(b_t)["mode"] == "sparse_matmul"
     assert torch.equal(y0, y1)
+
+
+@pytest.mark.parametrize("th", [32, 16])
+def test_sparse_output_tile(device, th):
+    """SPM4 (F19): output_tile. tt-metal's get_output_tile (matmul_utilities.cpp) takes an override whose height is a's
+    tile height and whose width is a multiple of in1's 32 (wider only for a sharded output and th <= 16); automatmul
+    writes {th, 32} tiles: output_tile=[th, 32] runs, any other raises ValueError (fallback=True: ttnn.sparse_matmul)"""
+    torch.manual_seed(0)
+    E, K, N = 4, 256, 256
+    a_t = to_dev(device, torch.randn(1, 1, th, K), ttnn.bfloat16, tile=ttnn.Tile([th, 32]) if th != 32 else None)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b)
+    m_t = to_dev(device, torch.tensor([[[[1.0, 0.0, 0.5, 0.0]]]]).to(torch.bfloat16), ttnn.bfloat16,
+                 layout=ttnn.ROW_MAJOR_LAYOUT)
+    pc = tt_cfg(device, 1, K // 32, N // 32)
+    y = amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc, output_tile=ttnn.Tile([th, 32]))
+    assert list(y.tile.tile_shape) == [th, 32]
+    y0 = amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc)
+    assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(y0))
+    # (a wider override, [th, 64], is not even constructible: ttnn.Tile raises "Tile size is not valid", QB2 291827)
+    for bad in ([32 if th != 32 else 16, 32],):
+        with pytest.raises(ValueError, match="output_tile"):
+            amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc, output_tile=ttnn.Tile(bad))
+
+
+@pytest.mark.parametrize("shard", [(1, 1, 256, 256), (1, 2, 128, 256), (1, 1, 256, 128), (1, 1, 128, 128)])
+def test_sparse_nd_sharded_experts(device, shard):
+    """SPM4 (F20): experts L1-sharded by an ND shard spec (some with no 2D shard_spec equivalent), read tile by tile
+    through their accessor; against torch, and against ttnn.sparse_matmul where it runs and matches torch"""
+    torch.manual_seed(0)
+    E, K, N = 8, 256, 256
+    grid = device.compute_with_storage_grid_size()
+    crs = ttnn.num_cores_to_corerangeset(8, grid, True)
+    wmc = ttnn.MemoryConfig(ttnn.BufferType.L1, ttnn.NdShardSpec(
+        shard_shape=ttnn.Shape(list(shard)), grid=crs, orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        shard_distribution_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D))
+    a_t = to_dev(device, torch.randn(1, 1, 32, K), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b, wmc)
+    mask = torch.zeros(1, 1, 1, E)
+    mask[0, 0, 0, [1, 5, 6]] = 1.0
+    m_t = to_dev(device, mask.to(torch.bfloat16), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    pc = tt_cfg(device, 1, K // 32, N // 32)
+    kw = dict(sparsity=m_t, program_config=pc)
+    y = ttnn.to_torch(amm.sparse_matmul(a_t, b_t, **kw)).float().reshape(E, 32, N)
+    aq, bq = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
+    ref = torch.stack([(aq[0, 0] @ bq[0, e]) * mask[0, 0, 0, e] for e in range(E)])
+    assert pcc(y, ref) >= 0.998
+    try:
+        yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float().reshape(E, 32, N)
+    except Exception:  # noqa: BLE001  (ttnn.sparse_matmul's own acceptance: sp_ttprobe.py records it)
+        return
+    if pcc(yr, ref) >= 0.998:
+        assert pcc(y, yr) >= 0.998
+

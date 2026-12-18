@@ -20,6 +20,11 @@ ones this package applies (the ops' arguments):
   CCL_LINE=1          C++ (GCL): a collective weight prepared under it runs its axis' groups as lines even where the
                       fabric closes them into rings (the line schedule's test on a torus-cabled Galaxy)
   CCL_MC=1            C++ (GCL): FusedAG on a Galaxy group gathers by fabric multicast instead of store-and-forward
+  CCL_OCHUNK=1        C++ (GCL4): all_gather_matmul chunks written natively by the 2D program (off: wrong data on QB2
+                      291947, diagnosis only); chunked calls slice the one output otherwise
+  CCL_OCHUNK_FUSED=1  C++ (GCL4): the fused AG program writes all_gather_matmul chunks natively (unchecked: diagnosis only)
+  CCL_MM_PLAN=ROWS|2D|BANDS|1D  C++ (GCL4): the collectives' split-path matmul forced to that plan (through matmul_io,
+                      as amm.matmul's plan=; the bias / activation check of every plan kind; A / B only)
   FABRIC_BIT=1        C++: plan and build every call under the fabric bit (DESIGN.md 2.41 item 4: NoC1 DRAM reads
                       <= 1 KiB per command) also on one die or with fabric off (A / B only; it only adds splits)
   1D_DED=0            C++: under the fabric bit, the 1D dedicated in0 sender (in0d_rd.cpp / in0d_mc.cpp) not offered
@@ -56,19 +61,24 @@ ones this package applies (the ops' arguments):
                       (285773: per-read floor, DOOR_LAT 144; default since PRVA, DESIGN.md 2.42 PRV-10, 2.44; A / B only)
   1D_ILLATE=0         C++: DBK (a)'s in1 block = one unloaded reader block (T1) instead of the later of T1 and the latest
                       row's landing behind the busiest door's block (DESIGN.md 2.44; A / B only)
+  TINY_SPILL=16|refuse  C++ (TINY, DESIGN.md 2.71): BANDS shapes of 8-row input tiles that spill or split K: 16 builds
+                      the old 16-row program over the 8-row pages (the wrong-result reproduction), refuse drops them;
+                      default: the input's own 8-row tiles (A / B only)
   1D_TRB8=0           C++: an in-place [N, K] weight (transpose_b) read tile by tile in 1D (the earlier program and price)
                       instead of BLK's K strips (8 reads of ibw / 8 tiles per column and block; DESIGN.md 2.46)
   1D_ILSTV=0          C++: an in-place [N, K] weight's (trb) 1D read priced with DBK-1's barrier tail instead of
                       BLK-1b's share starvation (il_starve; DESIGN.md 2.46; A / B only)
-  1D_KGRID=1          C++: a 1D strip read's door factor between door_kresp's 0.1 GHz grid points from the grid point
-                      below, capped by the door time of the grid point above (non-increasing in cycles at every
-                      clock; held: DESIGN.md 2.54; A / B only)
+  1D_KGRID=0          C++: a 1D strip read's door factor between door_kresp's 0.1 GHz grid points from the nearest grid
+                      point (the saw of up to +7 % in cycles at each half step) instead of the grid point below's,
+                      capped by the door time of the grid point above (DESIGN.md 2.54, 2.61; A / B only)
   1D_STRAD=0          C++: a 1D strip read whose busiest straddled bank (every reader also reads another bank's segment)
                       priced without its block boundary (L_RD_IN1 per block; DESIGN.md 2.61 PLN3; A / B only)
   1D_HMARGIN=0|5|7    C++: a sub-device 1D candidate priced on the column model only (0), or with one west-count variant
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
                       x power_ratio (PR_LOFI_1x1) instead of clk::duty_k for every plan (DESIGN.md 2.48 FIT2 piece 10; A / B only)
+  CAL2=1              C++: the TDP activity with CAL2's role terms (DESIGN.md 2.72): compute busy x in0_k of the
+                      activation's format, the role probes' DRAM / NoC per-byte constants; default off (held, A / B)
   1D_SDOY=0           C++: a sub-device view's 1D response routes and near hops on die row y + 2 instead of
                       y + 2 + oy (the view's origin row; DESIGN.md 2.68 HANG1-1; A / B only)
   2D_CBLK=1|old       C++: FASTBLK's per-block cost and the remainder switch: 1 = FIT2c's stamped 95 / 97 / 79 / 80 and 0;
@@ -148,6 +158,11 @@ ones this package applies (the ops' arguments):
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
+  SP_FORCE=pcn:G:ibw:res:mc:s1:vc  C++: sparse_matmul's plan_sparse keeps only the candidates matching each given
+                      field ("*" or empty: any): column parts' width, groups, K block, resident activation, activation
+                      multicast, weight read-ahead slots, static VC bank & 3 for the weight reads (SPM2 / SPM4 sweeps)
+  SP_DOOR=1           C++: plan_sparse adds the per-(source, door) read term (SPM4; A / B until validated)
+  SP_FASTRD=1         C++: sparse_matmul's weight reads grouped by bank, stateful (amm_sp_in1rw AMM_SP_FASTRD; A / B)
   GCB_SWAP=1          C++ (GCB, DESIGN.md 2.64): the global_cb program's RISCs swapped (activation gather on NoC0, the
                       global CB consumer on NoC1): the race test's second arm
   GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read
@@ -168,14 +183,14 @@ and call reset_caches() after changing one in a running process (a newly prepare
 """
 import os
 
-KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
-                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
+KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
+                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "CCL_MM_PLAN", "CCL_OCHUNK", "CCL_OCHUNK_FUSED", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL"})
 
 
 def _check(names, where):

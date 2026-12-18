@@ -25,6 +25,8 @@ namespace ttnn::experimental::prim::automatmul::cost {
 inline constexpr double TIE = 5e-4;
 // BANDS only up to M = 256 unless forced: no BANDS measurement above 256 (DESIGN §2.1; §2.22 FIX-2)
 inline constexpr uint32_t BANDS_MAX_M = 256;
+// TINY (DESIGN.md 2.71): 8-row activation tiles in one band: 16 tile rows (BANDS_MAX_M's 16-row tiles' row count)
+inline constexpr uint32_t TINY8_MAX_M = 128;
 
 struct BandsVariant {
     bool swap = false;

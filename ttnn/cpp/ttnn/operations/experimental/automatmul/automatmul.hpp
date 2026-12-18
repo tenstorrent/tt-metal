@@ -109,7 +109,11 @@ Tensor automatmul_2d(
     const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
     bool transpose_a = false,   // NAT-4: a is [..., K, M] (the output [..., M, N])
     uint32_t koff = 0,          // NAT5: in0_column_offset in tiles, of an activation ktf tiles wide (0: none)
-    uint32_t ktf = 0);
+    uint32_t ktf = 0,
+    // GCL4 (C8): the output as nchunks equal column chunks, each its own tensor (tt-metal's chunks), returned in
+    // chunk_outs (the result is chunk 0); no preallocated output
+    uint32_t nchunks = 1,
+    std::vector<Tensor>* chunk_outs = nullptr);
 
 // A ROWS call built by the C++ factory.
 Tensor automatmul_rows(

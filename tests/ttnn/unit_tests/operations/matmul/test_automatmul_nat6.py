@@ -286,14 +286,15 @@ def test_nat6_tiny_tile_bias(device, th, M, activation):
 
 
 def test_nat6_tiny_input_bias32(device):
-    """a 32x32-tile bias with 16x32-tile input (tt-metal's linear fails: binary_ng takes 32x32 tiles): the call runs on
-    32x32 tiles (the 16x32 retile is exact) with the bias fused"""
+    """a 32x32-tile bias with 16x32-tile input (tt-metal's linear fails: binary_ng takes 32x32 tiles): refused before
+    the matmul runs (NAT11 hotfix 2: the 16x32 retile that ran the call on 32x32 tiles returned wrong data, SUPPORT_MATRIX
+    defect T-3); fallback=True runs ttnn.linear"""
     K, N, M = 1024, 1024, 64
     w_q, w = raw(device, K, N)
     a, a_q = tiny_act(device, M, K, 16)
     b, b_q = bias(device, (1, N))
-    y = amm.linear(a, w, bias=b, activation="silu")
-    check("tiny_input_bias32", y, ACT["silu"](a_q @ w_q + b_q))
+    with pytest.raises(ValueError, match="fused only as"):
+        amm.linear(a, w, bias=b, activation="silu")
 
 
 @pytest.mark.parametrize("kind", ["int32", "bias16_on_32", "bias32_on_8"])

@@ -96,6 +96,9 @@ uint64_t WeightLayout::content_hash() const {
                        uint64_t(subdev), uint64_t(ttr), uint64_t(l1_bps), uint64_t(dsh)}) {
         combine(h, v);
     }
+    if (tw != 32) {  // NAT8: a 32x16-tile weight (32: the hash as before)
+        combine(h, 0x7716000000000000ULL | tw);
+    }
     for (const auto& [x, y] : l1_shard_cores) {  // NWT-3: the in-place batched program runs on the shard cores
         combine(h, (uint64_t(x) << 32) | y);
     }
@@ -255,6 +258,10 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                        uint64_t(L.epi.tra)}) {
         combine(h, v);
     }
+    if (L.epi.ochunk) {  // GCL4 (C8): only when set (every other program's hash stays as it was)
+        combine(h, 0xC8C8ULL + L.epi.ochunk);
+        combine(h, uint64_t(t.outs.size()));
+    }
     // FAB (DESIGN.md 2.41 item 4): a program built without the fabric bit is never reused with it (and back); off adds
     // nothing, so the default key is unchanged
     if (L.fabric) {
@@ -316,11 +323,14 @@ Tensor automatmul_launch(
     const Tensor& a,
     const Tensor& w,
     const Tensor& output,
-    const ttnn::experimental::prim::automatmul::LaunchSpec& spec) {
+    const ttnn::experimental::prim::automatmul::LaunchSpec& spec,
+    const std::vector<Tensor>& outs) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = &spec, .mesh_spec = nullptr, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output});
+        args);
 }
 
 Tensor automatmul_native_launch(
@@ -331,9 +341,10 @@ Tensor automatmul_native_launch(
     const std::optional<Tensor>& w2,
     const std::optional<Tensor>& hidden,
     const std::optional<Tensor>& bias,
-    const std::optional<Tensor>& sparsity) {
+    const std::optional<Tensor>& sparsity,
+    const std::vector<Tensor>& outs) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity};
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, outs};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,
@@ -346,11 +357,14 @@ Tensor automatmul_mesh_launch(
     const Tensor& a,
     const Tensor& w,
     const Tensor& output,
-    const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec) {
+    const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec,
+    const std::vector<Tensor>& outs) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = nullptr, .mesh_spec = &spec, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output});
+        args);
 }
 
 }  // namespace ttnn::prim
