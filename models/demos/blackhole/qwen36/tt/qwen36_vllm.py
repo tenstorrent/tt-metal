@@ -929,7 +929,8 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
         accepted_counts = kwargs.pop("accepted_counts")
         spec_mode = kwargs.pop("spec_mode")
         asked = kwargs.pop("spec_num_logprobs", None)
-        logprobs = asked is not None and bool((torch.as_tensor(asked) >= 0).any())
+        logprob_rows = None if asked is None else torch.as_tensor(asked).reshape(-1) >= 0
+        logprobs = logprob_rows is not None and bool(logprob_rows.any())
         check_spec_side_tensors(num_valid_drafts, accepted_counts, int(tokens.shape[0]), self._SPEC_K)
         predecessor = kwargs.pop("spec_predecessor", None)
         if predecessor is not None:
@@ -957,6 +958,9 @@ class Qwen36MTPContractForCausalLM(Qwen36ForCausalLM):
             logprobs=logprobs,
             defer_sampling=defer_sampling,
         )
+        if logprobs:
+            # Only the rows that asked must answer a candidate token (PendingVerify.logprob_rows).
+            (res.step if defer_sampling else res.argmax_ids).logprob_rows = logprob_rows
         if defer_sampling:
             return res  # spec_engine.DeferredVerify, the payload sample_deferred_decode takes
         logits = res.logits if spec_mode == "logits" else None

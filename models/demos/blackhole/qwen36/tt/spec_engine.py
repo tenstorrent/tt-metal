@@ -160,6 +160,10 @@ class PendingVerify:
         # (per device, in shard order, or one replica of the whole vocabulary) that a failed row's redo draws from.
         self.cert, self.logits = cert, logits
         self.redone = None  # [B*T] bool: the rows whose token the host drew again
+        # The rows [B] bool whose logprobs a request asked for (the plugin's spec_num_logprobs >= 0), set by the
+        # adapter at submission; None: every active row. Only these rows must answer a candidate token: the others'
+        # payload entries are unread and may answer a token the candidates lack (a float32 penalized argmax).
+        self.logprob_rows = None
         self.ids = self.pack = self.drafts = self.payload = None
         # The block's tokens [B, T] (drafts in columns 1..K) and column-0 positions [B]: known at a host-staged verify,
         # filled by the predecessor's propose on a chained one.
@@ -199,7 +203,8 @@ class PendingVerify:
                         ids = redo_draws(ids, full, self.redone, self.cert, self.sample_plan.seeds, T)
                 if self.logprobs:
                     n = len(LOGPROBS_OUTPUTS)
-                    self.payload = payload_from_reads(host[k : k + n], ids, self.active, B, T, full, self.redone)
+                    asked = self.active if self.logprob_rows is None else self.active & self.logprob_rows
+                    self.payload = payload_from_reads(host[k : k + n], ids, asked, B, T, full, self.redone)
                     k += n
                 if self.plan is not None:
                     self.pack = host[k].to(torch.int64)
