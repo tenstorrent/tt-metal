@@ -62,7 +62,7 @@ def probe(mesh, rows, repeats):
             ttnn.copy_host_to_device_tensor(host(ids), tokens)
             ttnn.copy_host_to_device_tensor(host(pos), positions)
             # Replace only the descriptor source for this offline call.
-            with patch(__package__ + ".EXCHANGE", path):
+            with patch(__package__ + ".SCREEN", path):
                 for step in range(steps):
                     launch()
                     data = (

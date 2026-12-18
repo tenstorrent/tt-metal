@@ -56,7 +56,22 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--standin", action="store_true")
     parser.add_argument("--speed", action="store_true")
+    parser.add_argument("--cold-lengths", action="store_true", help="Also measure one user at 2K, 8K and 32K")
+    parser.add_argument("--speed-long", action="store_true", help="Include 32K and B16 at 4K and 32K.")
+    parser.add_argument("--controls", type=Path, help="Directory of offline generator controls.")
+    parser.add_argument("--accepted", type=Path, help="Accepted served-check directory.")
+    parser.add_argument(
+        "--evaluation",
+        type=Path,
+        action="append",
+        default=[],
+        help="JSON list of evals/run.py arguments following run.",
+    )
     args, extra = parser.parse_known_args()
+    if args.accepted and not args.controls:
+        parser.error("Use --accepted with --controls")
+    if args.standin and (args.evaluation or args.controls or args.speed or args.speed_long or args.cold_lengths):
+        parser.error("Only run measurement and evaluation on the checkpoint")
     tti = args.tti.resolve()
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tti / "tt-inference-server", text=True).strip()
     if rev != TTI_REV:
@@ -89,14 +104,71 @@ def main():
             rc = run_tests(tti, name, url, output)
             previous = read_counts(counts)
             print("TTI sampling", previous, flush=True)
-            if args.speed:
+            if args.speed or args.speed_long or args.cold_lengths:
                 from .speed import measure
 
-                for batch, length, trials in [(1, 128, 3), (16, 128, 1), (1, 4096, 1)]:
+                points = [(1, 128, 3), (16, 128, 1), (1, 4096, 1)]
+                if args.speed_long or args.cold_lengths:
+                    points.extend([(1, 2048, 1), (1, 8192, 1), (1, 32768, 1)])
+                if args.speed_long:
+                    points.extend([(16, 4096, 1), (16, 32768, 1)])
+                for batch, length, trials in points:
                     measure(url, batch, length, 128, trials)
                     current = read_counts(counts)
                     print("speed sampling", batch, length, {k: v - previous[k] for k, v in current.items()}, flush=True)
                     previous = current
+            if args.controls:
+                profile = json.loads((args.controls / "summary.json").read_text())["profile"]
+                check = [
+                    sys.executable,
+                    "-m",
+                    __package__.rpartition(".")[0] + ".tests.served",
+                    "--generator",
+                    str(args.controls),
+                    "--port",
+                    str(port),
+                    "--output",
+                    str(output / "served"),
+                    "--profile",
+                    profile,
+                ]
+                check.extend(["--accepted", str(args.accepted)] if args.accepted else ["--record"])
+                subprocess.run(check, check=True)
+                current = read_counts(counts)
+                print("controls sampling", {k: v - previous[k] for k, v in current.items()}, flush=True)
+            if args.evaluation:
+                # The same dedicated engine stays active. Exclude earlier
+                # clients from the counters in each evaluation.
+                config = output / "server.json"
+                config.write_text(
+                    json.dumps(
+                        dict(model=name, snapshot=Path.cwd().name, command=launch, tti=rev, engine_url=url), indent=2
+                    )
+                )
+                for spec in args.evaluation:
+                    argv = json.loads(spec.read_text())
+                    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+                        raise TypeError("Expect a JSON list of evals/run.py arguments")
+                    runner = Path(__file__).resolve().parents[1] / "evals" / "run.py"
+                    cmd = [
+                        sys.executable,
+                        str(runner),
+                        "run",
+                        *argv,
+                        "--upstream",
+                        url + "/v1",
+                        "--model",
+                        name,
+                        "--sampling-counts",
+                        str(counts),
+                        "--server-config",
+                        str(config),
+                    ]
+                    env = dict(os.environ, INKLING_CAPTURE_IDS="1")
+                    env.pop("OPENAI_API_KEY", None)
+                    proc = subprocess.run(cmd, env=env)
+                    print("evaluation", spec, "exit", proc.returncode, flush=True)
+                    rc = rc or proc.returncode
             return rc
         raise RuntimeError(f"Server exited before becoming ready ({server.returncode})")
     finally:

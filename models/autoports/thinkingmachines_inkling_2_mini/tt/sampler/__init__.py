@@ -19,6 +19,7 @@ from .shapes import BUCKETS, parallel_layout, partial_defines
 
 MAX_DEVICE_TOP_K = VOCAB
 EXCHANGE = Path(__file__).with_name("exchange.cpp")
+SCREEN = Path(__file__).with_name("screen.cpp")
 PARALLEL = Path(__file__).with_name("parallel.cpp")
 FINISH = Path(__file__).with_name("finish.cpp")
 
@@ -110,7 +111,7 @@ class Sampler:
         flags = [("RAW", "1")] if raw else []
         fabric = self.wide if raw else self.compact
         result = self.raw if raw else self.votes
-        path = PARALLEL if filtered else EXCHANGE
+        path = PARALLEL if filtered else EXCHANGE if raw else SCREEN
         group, _ = parallel_layout(self.rows)
         if filtered:
             flags.extend(partial_defines(self.rows))

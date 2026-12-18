@@ -1,4 +1,4 @@
-Current item: separate error in cached keys and values from downstream routing errors | started 2026-12-18 18:37:15 UTC | next: validate the hybrid adapter for server rollout | latest B1 32768 DRAM utilization: 42.84% at 313ec892ff8 QOGXAC
+Current item: validate the hybrid serving candidate on short and 32K fp32 teacher logits | started 2026-12-18 18:40:28 UTC | next: run all 22 API tests and served speed then the generator comparison and SWE smoke | latest B1 32768 DRAM utilization: 42.84% at 313ec892ff8 QOGXAC
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 18:35:14 UTC
+## Run cost at 2026-12-18 18:40:30 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$308.7531 API-equivalent · 578,683,836 tokens
+$317.3130 API-equivalent · 595,531,257 tokens
 
-3.2122 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+3.2999 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 572952534 | 568309966 | 0 | 1083267 | 574035801 | 307.7952 | 15.5552 |
+| gpt-6.3-astra | 589772168 | 585034789 | 0 | 1111054 | 590883222 | 316.3551 | 15.9468 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 577572689 | 572815865 | 0 | 1111147 | 578683836 | 308.7531 | 3.2122 |
+| Total (elapsed) | 594392323 | 589540688 | 0 | 1138934 | 595531257 | 317.3130 | 3.2999 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 203816078 | 201909306 | 0 | 388682 | 204204760 | 111.5652 | 3.2122 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 137612356 | 136501752 | 0 | 284912 | 137897268 | 74.8820 | 3.2053 |
+| main | 212125195 | 210186025 | 0 | 399704 | 212524899 | 115.5759 | 3.2999 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 142886092 | 141755614 | 0 | 292140 | 143178232 | 77.4317 | 3.2928 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 117680235 | 116901699 | 0 | 218217 | 117898452 | 61.7176 | 3.0176 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.1512 |
-| Total (elapsed) | 577572689 | 572815865 | 0 | 1111147 | 578683836 | 308.7531 | 3.2122 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 120917016 | 120095941 | 0 | 227754 | 121144770 | 63.7171 | 3.1052 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.2801 |
+| Total (elapsed) | 594392323 | 589540688 | 0 | 1138934 | 595531257 | 317.3130 | 3.2999 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -116,8 +116,10 @@ $308.7531 API-equivalent · 578,683,836 tokens
 | capture FP32 controller and attention data on the same continuation after 32K | 3222639 | 3205044 | 0 | 5740 | 3228379 | 1.6524 | 0.0229 |
 | match each 32K continuation row against instrumented narrow replay | 4978630 | 4934227 | 0 | 8727 | 4987357 | 2.6780 | 0.0439 |
 | test ties-to-even vector narrowing in the stripe projection inputs | 2952523 | 2914478 | 0 | 4774 | 2957297 | 1.6611 | 0.0175 |
-| time one-row remote activation reads and parallel prompt experts on real text | 198993 | 196696 | 0 | 631 | 199624 | 0.1223 | 0.0001 |
-| Total (elapsed) | 577572689 | 572815865 | 0 | 1111147 | 578683836 | 308.7531 | 3.2122 |
+| time one-row remote activation reads and parallel prompt experts on real text | 5436434 | 5389684 | 0 | 13596 | 5450030 | 3.0737 | 0.0337 |
+| separate error in cached keys and values from downstream routing errors | 11274224 | 11225775 | 0 | 14636 | 11288860 | 5.4633 | 0.0537 |
+| validate the hybrid serving candidate on short and 32K fp32 teacher logits | 307969 | 306060 | 0 | 186 | 308155 | 0.1451 | 0.0005 |
+| Total (elapsed) | 594392323 | 589540688 | 0 | 1138934 | 595531257 | 317.3130 | 3.2999 |
 
 <!-- /measured-costs -->
 
@@ -977,3 +979,40 @@ Also select the mask-free interior page special case for exact FP16 wide attenti
 ### Isolating prior-context drift
 
 Estimate 0.07 h for the CPU diagnostic and 0.04 h to run it. Evaluate attention on the same new queries using the complete original FP32 history, the original history rounded to the cache format, and actual device history. Preserve the relative bias, sink, sliding mask and all current-interval keys and values. Isolate history sensitivity even when the earlier visits have already diverged on the suffix. A preliminary check over the first local and global visit reproduced FP32 context within relative L2 8.7e-8 and 3.3e-8. The mean mass on the prefix was 17.8% and 51.5% respectively for every 40th query.
+
+### Two-term controller results
+
+313ec892ff8 (0.0281 device h), QOGXAC combines all six two-term activations with scaled FP16 attention and unfolded recent history. Scores cover 553 positions overall. C supplies the residual on both message controller products, and moves no additional weights. The 32K synthetic time including C was 13.077 ms, 0.167 ms slower than the b808f171748 comparison. The C trial also enables shared queries and retaining MLP source stripes.
+
+| Build | KL mean | KL p95 | Top-1 % | 0–127 mean | 0–127 p95 | 0–127 top-1 % | First 128 changed sets |
+|:---|---:|---:|---:|---:|---:|---:|---:|
+| QOGXAC | 0.01103 | 0.02878 | 96.56 | 0.03348 | 0.16751 | 92.97 | 1193 |
+| QOGC | 0.01322 | 0.04048 | 97.11 | 0.03825 | 0.17535 | 92.19 | 1455 |
+| OC | 0.01516 | 0.04483 | 97.83 | 0.04730 | 0.18031 | 95.31 | 1544 |
+| C | 0.02384 | 0.05586 | 96.56 | 0.07762 | 0.23990 | 92.19 | 1603 |
+
+QOGXAC repeated-page measurements. Stage cells in µs give measured / DRAM floor / excess.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 12.0569 | 5.0086 | 41.54% |
+| 1 | 32,768 | 13.0770 | 5.6024 | 42.84% |
+| 16 | 128 | 47.5760 | 15.9360 | 33.50% |
+| 16 | 32,768 | 61.4888 | 25.3986 | 41.31% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3914 / 1157 / 2757 | 1902 / 354 / 1547 | 1084 / 6 / 1079 | 4389 / 3041 / 1347 | 768 / 450 / 318 |
+| 1 | 32,768 | 3919 / 1157 / 2762 | 3013 / 948 / 2064 | 1038 / 6 / 1032 | 4387 / 3041 / 1346 | 720 / 450 / 270 |
+| 16 | 128 | 14471 / 1157 / 13314 | 3702 / 539 / 3163 | 4805 / 88 / 4717 | 23756 / 13702 / 10054 | 842 / 450 / 392 |
+| 16 | 32,768 | 14475 / 1157 / 13318 | 17759 / 10040 / 7719 | 4862 / 88 / 4775 | 23595 / 13663 / 9932 | 797 / 450 / 347 |
+
+The six-correction candidate at f1f159c9948 gave 0.01855 / 0.06314 / 96.10% top-1 on 436 scored positions at 32K, down 0.46 points from complete short, down 1.38 points from the identical suffix at short context (0.00569 / 0.01852 / 97.48%). Top-1 meets the long-context criterion. The KL growth remains an open defect. The paired per-layer diagnosis continues in parallel with the required API validation. Prompt times at 128, 4096 and 32768 were 0.1638 / 3.2241 / 30.3064 s. The teacher, cold and resumed final vectors matched.
+
+### Hybrid serving checkpoint
+
+Estimate 0.15 h integration plus 0.06 h teacher and 0.35 h API, speed and deterministic checks. Choose all six terms for the first hybrid checkpoint for the improved short p95 and highest observed long top-1. The 15 CPU tests, contract check including tokenizer, tools and template, and pinned vLLM planner passed on the staged adapter. That planner returned 9232 blocks per shared store, 13,991,280,640 bytes per chip, above the 8414-block minimum. Preserve the existing 16-slot wire shape with internal 1/2/4/8/16 buckets. Use independent dynamic prompt traces through 2048, shared sliding-window buffers, and screen unrestricted sampling candidates using the tested conservative threshold. The device's sampler had a 414 µs standalone gain on unrestricted B16. A one-user 4096-token prompt previously needed 12.8 s. The new traces project ~3.2 s plus vLLM and transport overhead. SWE-short projection at 90 aggregate decode and 1000 prefill tokens/s is 0.097 model h before agent and Docker overhead.
+
+At f1f159c9948 every one of the 461 replayed rows matched the teacher-forced decode vector, including all vocabulary entries. Capturing all 48 visits and cache plus the prefix, short and split probes took 0.0366 device h. At the first global visit the prefix carried 45.8% of the mean probability of the sampled queries. Holding the suffix at FP32, relative attention L2 from packing the ideal prefix was 0.000275, rising to 0.001031 with the actual prefix. The fraction of differing routed sets grew from 0.22% at visit zero to 4.34% at visit ten. Test further corrections on the intermediate history.
+
+Hardware narrowing at a373a2f6a0f passed all 25 layer comparisons across all four chips. Device time 0.0133 h. Median savings by batch 1/2/4/8/16 were −0.02 / 0.92 / 3.75 / 14.68 / 24.97 µs per visit. Individual measurements were noisy (B16 −66.64 to +68.10 µs). Enable for the hybrid timing check to test the predicted benefit to 16-row stripes.

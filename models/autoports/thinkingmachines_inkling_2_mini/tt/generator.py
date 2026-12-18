@@ -11,19 +11,63 @@ import ttnn
 
 from ..reference.weights import Checkpoint
 from .decoder.graph import Backbone, Plan, cache_pages
+from .decoder.variants import schedule
 from .hybrid_layout import BUFFER_COUNT, GROUPS, check_pages
 from .roofline import VISITS
+from .sampler.shapes import BUCKETS, select_bucket
 from .tail import LOCAL, VOCAB
+from .wide.sequence import Sequence
 
 logger = logging.getLogger(__name__)
 VARIANT = ("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS")
+
+
+SERVING_VARIANT = (
+    "INK_STRIPE",
+    "INK_MULTICAST",
+    "INK_DIRECT",
+    "INKLING_FIXED_SPLITS",
+    "INK_RESIDENT",
+    "INK_MOE_DUAL",
+    "INK_MOE_TRIM",
+    "INKLING_FAST_DECODE",
+    "INK_MOE_OUTER",
+    "INK_STRIPE_VECTOR",
+    "INK_STRIPE_RATIONAL",
+    "INKLING_TEAM_REDUCE",
+    "INKLING_PIPELINED_QK",
+    "INKLING_POLY_EXP",
+    "INK_MOE_EARLY",
+    "INKLING_DUAL_KV",
+    "INK_TP_CONV",
+    "INK_LOCAL_SYNC",
+    "INKLING_PROLOGUE_GROUPS",
+    "INK_STRIPE_REUSE",
+    "INK_TILED_PAIR",
+    "INKLING_LOW_WO",
+    "INK_LOW_QKV",
+    "INKLING_LOW_GATE",
+    "INK_MOE_LOW_X",
+    "INK_MOE_LOW_A",
+    "INKLING_FP16_KV",
+    "INK_PRECISE_HISTORY",
+    "INK_KEEP_STRIPES",
+    "INK_SHARED_COEFF",
+    "INK_WIDE_OVERLAP",
+    "INK_FAST_RELEASE",
+    "INK_PULL_STRIPES",
+    "INK_CORRECT_CTRL",
+    "INK_DENSE_PAGES",
+    "INK_RNE_PACK",
+)
+PROMPT_WIDTHS = (32, 64, 128, 256, 512, 1024, 2048)
 
 
 class Generator:
     def __init__(self, mesh_device, checkpoint: Path, max_batch_size: int, max_seq_len: int, *, model=None):
         if tuple(mesh_device.shape) != (1, 4) or not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= 1048576:
             raise ValueError("Inkling requires TP4, batch 1..16, context up to 1048576")
-        self.model = Backbone(mesh_device, Checkpoint(checkpoint)) if model is None else model
+        self.model = Backbone(mesh_device, Checkpoint(checkpoint), scaled=True, direct=True) if model is None else model
         if self.model.mesh is not mesh_device:
             raise ValueError("Backbone belongs to another mesh")
         self.mesh = mesh_device
@@ -32,6 +76,7 @@ class Generator:
         self.cache = None
         self.decode_plans = {}
         self.prefill_plan = None
+        self.sequence = None
         self.buckets = {}
 
     def allocate_cache(self, num_blocks: int, block_size: int, *, hybrid=False):
@@ -48,11 +93,28 @@ class Generator:
             self.cache = [physical[i // GROUPS] for i in range(len(VISITS))]
         else:
             self.cache = [cache_pages(self.mesh, num_blocks) for _ in VISITS]
-        self.prefill_plan = Plan(self.model, self.cache, 16, self.context, chunk=True, variant=VARIANT, hybrid=hybrid)
+        self.prefill_plan = Plan(
+            self.model, self.cache, 16, self.context, chunk=True, variant=schedule(SERVING_VARIANT, 16), hybrid=hybrid
+        )
         self.prefill_out = self.model.tail.allocate(1, LOCAL)
-        for batch in (1,) if self.max_batch_size == 1 else (1, 16):
-            self.decode_plans[batch] = Plan(self.model, self.cache, batch, self.context, variant=VARIANT, hybrid=hybrid)
-        logger.info("Inkling initialized %d KV pages per visit on TP4", num_blocks)
+        groups = GROUPS if hybrid else 1
+        widths = [w for w in PROMPT_WIDTHS if ((w + 127) // 128) * groups < num_blocks]
+        self.sequence = Sequence(
+            self.model, self.cache, self.context, variant=schedule(SERVING_VARIANT, 16), hybrid=hybrid, widths=widths
+        )
+        for batch in BUCKETS:
+            self.decode_plans[batch] = Plan(
+                self.model, self.cache, batch, self.context, variant=schedule(SERVING_VARIANT, batch), hybrid=hybrid
+            )
+            if batch >= self.max_batch_size:
+                break
+        logger.info(
+            "Inkling TP4 blocks=%d hybrid=%s prompt widths=%s decode buckets=%s",
+            num_blocks,
+            hybrid,
+            self.sequence.widths,
+            tuple(self.decode_plans),
+        )
         return self.cache
 
     def _warm_pages(self):
@@ -86,9 +148,12 @@ class Generator:
         self.model.tail.project(plan.final, 1, out=self.prefill_out, last_indices=[n - 1])
         ttnn.synchronize_device(self.mesh)
 
+        self.sequence.warm(self.num_blocks)
+
     def warmup_decode(self, *, trace: bool):
         if trace and self.prefill_plan.trace is None:
             self.prefill_plan.capture(project=False)
+            self.sequence.capture()
         for plan in self.decode_plans.values():
             if plan.trace is not None:
                 continue
@@ -114,16 +179,7 @@ class Generator:
         plan = self.prefill_plan
         output = []
         for i, (start, end) in enumerate(zip(starts.tolist(), ends.tolist())):
-            for j in range(start, end, 16):
-                stop = min(j + 16, end)
-                plan.update(tokens[i, j:stop], torch.arange(j, stop, dtype=torch.int32), page_table[i : i + 1])
-                if plan.trace is None:
-                    plan.eager(project=False)
-                else:
-                    plan.execute()
-            last = (end - start - 1) % 16
-            self.model.tail.project(plan.final, 1, out=self.prefill_out, last_indices=[last])
-            output.append(self.model.tail.to_host(self.prefill_out))
+            output.append(self.sequence.forward(tokens[i, start:end], start, page_table[i], plan, self.prefill_out))
         return torch.cat(output)
 
     def decode(self, tokens, positions, page_table, *, trace: bool):
@@ -135,7 +191,7 @@ class Generator:
         active = torch.where(pos >= 0)[0]
         if not len(active):
             return torch.zeros(len(ids), VOCAB)
-        bucket = 1 if len(active) == 1 else 16
+        bucket = select_bucket(self.decode_plans, len(active))
         self.buckets[bucket] = self.buckets.get(bucket, 0) + 1
         plan = self.decode_plans[bucket]
         if trace and plan.trace is None:
@@ -158,3 +214,5 @@ class Generator:
             plan.close()
         if self.prefill_plan is not None:
             self.prefill_plan.close()
+        if self.sequence is not None:
+            self.sequence.close()

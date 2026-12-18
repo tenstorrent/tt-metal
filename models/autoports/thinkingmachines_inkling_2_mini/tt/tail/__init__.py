@@ -196,4 +196,7 @@ class Tail:
         """Concatenate four column shards and trim to the active vocabulary."""
         rows = logits.shape[0]
         data = ttnn.to_torch(logits, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
-        return data.reshape(4, rows, LOCAL).transpose(0, 1).reshape(rows, -1)[:, :VOCAB].contiguous()
+        shards = data.reshape(4, rows, LOCAL)
+        if rows == 1:
+            return shards.reshape(1, -1)[:, :VOCAB].contiguous()
+        return torch.cat([shards[0], shards[1], shards[2], shards[3, :, : VOCAB - 3 * LOCAL]], dim=1)

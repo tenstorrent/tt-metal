@@ -18,7 +18,10 @@ SNAPSHOT = "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
 CHECKPOINT = ROOT.parent / "hf/hub/models--thinkingmachines--Inkling-2-Mini/snapshots" / SNAPSHOT
 NAME = "thinkingmachines/Inkling-2-Mini"
 ARCH = "Inkling2ForCausalLM"
-TARGET = "models.autoports.thinkingmachines_inkling_2_mini.tt.generator_vllm:" + ARCH
+UNIFORM = "models.autoports.thinkingmachines_inkling_2_mini.tt.generator_vllm:" + ARCH
+
+
+TARGET = "models.autoports.thinkingmachines_inkling_2_mini.tt.hybrid:" + ARCH
 
 
 def metadata(checkpoint, dest, standin):
@@ -41,6 +44,9 @@ def metadata(checkpoint, dest, standin):
         inkling_checkpoint=str(checkpoint),
         inkling_standin=standin,
     )
+    if not standin:
+        # All 48 logical visits follow the physical six-layer pattern.
+        config["local_layer_ids"] = [i for i in range(config["num_hidden_layers"]) if i % 6 != 5]
     dest.mkdir(exist_ok=True, parents=True)
     (dest / "config.json").write_text(json.dumps(config, indent=2) + "\n")
     for filename in (
@@ -63,12 +69,12 @@ def main():
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
     parser.add_argument("--port", type=int, default=8912)
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--context", type=int, default=65536)
+    parser.add_argument("--context", type=int, default=1048576)
     parser.add_argument("--pool", type=int, help="Total KV tokens before plugin output reservations")
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--standin", action="store_true", help="Serve random weights under a distinct model name")
     parser.add_argument("--eager", action="store_true")
-    parser.add_argument("--trace-bytes", type=int, default=256 * 1024**2)
+    parser.add_argument("--trace-bytes", type=int, default=128 * 1024**2)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.batch <= 16 or not 1 <= args.context <= 1048576:
@@ -80,7 +86,7 @@ def main():
     os.environ.update(
         MESH_DEVICE="P300x2",
         TT_METAL_TRACE_ALLOC_TRACKING="1",
-        TT_MODEL_CLASS_OVERRIDES=f"{ARCH}={TARGET}",
+        TT_MODEL_CLASS_OVERRIDES=f"{ARCH}={UNIFORM if args.standin else TARGET}",
         INKLING_KV_TOKENS=str(args.pool if args.pool is not None else args.context),
         HF_HUB_OFFLINE="1",
         HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
@@ -139,6 +145,8 @@ def main():
         "--additional-config",
         json.dumps({"tt": tt}),
     ]
+    if not args.standin:
+        cmd.append("--no-disable-hybrid-kv-cache-manager")
     print(shlex.join(cmd), flush=True)
     if not args.dry_run:
         os.execv(sys.executable, cmd)
