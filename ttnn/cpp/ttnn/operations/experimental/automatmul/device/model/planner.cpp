@@ -440,7 +440,10 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M. TINY
     // (DESIGN.md 2.69): 8-row tiles in one band of up to 16 tile rows too (M <= 128), now that their spill and K split
     // run on the 8-row tiles themselves; before, only M <= 32 without a spill. NAT7: above the caps, the tiny 1D / 2D)
-    const bool over_cap = th && ((*th == 8 && M > TINY8_MAX_M) || (*th == 16 && M > BANDS_MAX_M));
+    // (TINY2 hook TINY_P=1: tiny tiles in P > 1 BANDS bands at any M, the experiment for calls the tiny 1D / 2D cannot
+    // take: a bias, a block-float activation or output, an 8-row tile with a block-float weight)
+    const bool tiny_p = tiny && debug::get_or("TINY_P", "") == "1";
+    const bool over_cap = !tiny_p && th && ((*th == 8 && M > TINY8_MAX_M) || (*th == 16 && M > BANDS_MAX_M));
     if (over_cap && !tiny2d) {
         throw std::invalid_argument("tiny tiles above M = 128 (8-row) / 256 (16-row)");
     }
@@ -488,7 +491,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     e.idt = epi_.idt;
     e.bias = epi_.bias;
     e.bdt = epi_.bdt;
-    if ((!fnone || M <= BANDS_MAX_M) && !tiles_only && !over_cap) {
+    if ((!fnone || M <= BANDS_MAX_M || tiny_p) && !tiles_only && !over_cap) {
         const auto G = w_.live();
         for (uint32_t P = 1; P <= w_.gy; ++P) {
             if (fP && P != *fP) {
