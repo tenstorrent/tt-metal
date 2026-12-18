@@ -120,9 +120,13 @@ void kernel_main() {
         while (!claims_done && nclaimed <= i) {
             uint32_t n = 0xFFFFFFFFu;
             if (P.ntot) {
+                // the return address register persists past this kernel: restore it, or later atomics on this
+                // core (other programs' semaphore increments) would write their old values into this L1 word
+                const uint32_t saved_ret = NOC_CMD_BUF_READ_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO);
                 noc_fast_atomic_increment<noc_mode, true>(
                     noc_index, write_at_cmd_buf, claim_addr, NOC_UNICAST_WRITE_VC, 1, 31, false, false, ret);
                 noc_async_atomic_barrier();
+                NOC_CMD_BUF_WRITE_REG(noc_index, write_at_cmd_buf, NOC_RET_ADDR_LO, saved_ret);
                 invalidate_l1_cache();
                 n = *reinterpret_cast<volatile uint32_t*>(ret);
             }
