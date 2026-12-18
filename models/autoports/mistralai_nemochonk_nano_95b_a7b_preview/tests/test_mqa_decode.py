@@ -56,7 +56,9 @@ def attend_set(Q, K, V, sel):
 def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     nd = int(mesh.shape[1])
     BS = C.block_size_for(nd)
-    need = [(t + 1 + BS - 1) // BS for t in ts]
+    # t < 0: inactive row (no append, zero output); it gets the first active user's page table (a stray append
+    # would land in a live sequence)
+    need = [(t + 1 + BS - 1) // BS if t >= 0 else 0 for t in ts]
     nb = sum(need) + 4
     cache = C.allocate(mesh, nb)
     perm = torch.randperm(nb, generator=torch.Generator().manual_seed(seed)).tolist()
@@ -64,11 +66,19 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     for n in need:
         pts.append(perm[o : o + n])
         o += n
+    act0 = next(u for u, t in enumerate(ts) if t >= 0)
+    pts = [p if t >= 0 else pts[act0] for p, t in zip(pts, ts)]
     max_ctx = max(ts) + 1
     dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, ncores=ncores)
     ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[])
     hist = []
     for u, t in enumerate(ts):
+        if t < 0:
+            gi = torch.Generator().manual_seed(77 + u)
+            for k, n in (("q", 4096), ("qi", 512), ("wi", 4), ("kvnew", 512), ("kinew", 128)):
+                ins[k].append(torch.randn(n, generator=gi))
+            hist.append(None)
+            continue
         h = G.synthetic_h(W, t + 1, seed=seed * 100 + u)
         P = G.projections(W, h)
         kv = torch.cat([P["K"], P["V"]], 1)  # [t+1, 512]
@@ -95,6 +105,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
         ptm[u, : len(pts[u])] = torch.tensor(pts[u])
     dec.write_inputs(q=torch.stack(ins["q"]), qi=torch.stack(ins["qi"]), wi=torch.stack(ins["wi"]),
                      kvnew=torch.stack(ins["kvnew"]), kinew=torch.stack(ins["kinew"]), pos=ts, pt=ptm)
+    snap = lambda: [ttnn.to_torch(x).clone() for x in ttnn.get_device_tensors(cache.kv)]  # noqa: E731
+    kv_before = snap() if min(ts) < 0 else None
     t0 = time.time()
     dec.run()
     ttnn.synchronize_device(mesh)
@@ -103,8 +115,20 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     dbgs = [dec.read_dbg(c) for c in range(nd)]
     keyss = [dec.read_keys(c) for c in range(nd)]
     fails = []
+    if kv_before is not None:  # exactly one appended K|V row per active user over all chips
+        changed = sum(int((a != b).any(1).sum()) for a, b in zip(kv_before, snap()))
+        nact = sum(1 for t in ts if t >= 0)
+        print(f"RES b{batch} inactive rows: changed cache rows {changed} (active users {nact})", flush=True)
+        if changed != nact:
+            fails.append((batch, -1, -1, "inactive-append"))
     for u, t in enumerate(ts):
         P = hist[u]
+        if t < 0:
+            z = float(out[u].abs().max())
+            print(f"RES b{batch} u{u} t={t}: inactive, out max|.|={z}", flush=True)
+            if z != 0 or not torch.isfinite(out[u]).all():
+                fails.append((batch, u, t, "inactive-out"))
+            continue
         pt_dev = C.page_table_tensor(mesh, pts[u])
         kvd = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, cache, pt_dev, t + 1))[0]).float()
         tp = (t + 1 + 31) // 32 * 32
@@ -182,7 +206,8 @@ def main_correct():
     mesh = CM.open_mesh()
     fails = []
     try:
-        cases = [(2, [20, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16), (1, [7000], 32),
+        cases = [(2, [20, 40], 64), (4, [-1, 3000, -1, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16),
+                 (1, [7000], 32),
                  (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64)]
         if len(sys.argv) > 2:  # quick: the first n cases
             cases = cases[: int(sys.argv[2])]

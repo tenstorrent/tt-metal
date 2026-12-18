@@ -54,7 +54,7 @@ constexpr uint32_t X_WORDS = X_SEND + 8 * 512;
 // 256 bf16 of o_c (normalized partial), then fp32 M_c (chip max), fp32 l_c (chip sum), zero padding to 288 cols
 constexpr uint32_t LROW = 576;
 constexpr uint32_t LPAGES = 9;  // tilize width (tiles)
-constexpr uint32_t M_EMPTY = 0xFF7FFFFFu;      // -3.4e38 (fp32 bits): row max of a core with no keys
+constexpr uint32_t M_EMPTY = 0xFF7FE000u;      // -3.39e38, tf32-exact (no rounding to -inf in the unpacker): row max of a core with no keys
 constexpr uint16_t L_EMPTY = 0x0DA2;              // bf16 1e-30: l of a core with no keys (keeps 1/l finite)
 
 }  // namespace mqa

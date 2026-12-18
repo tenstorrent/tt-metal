@@ -14,7 +14,8 @@ Stage inputs (DRAM, ROW_MAJOR, one row per user; the projections' streamers writ
   wi    [B, 32]   bf16  indexer head weights x 128^-0.5 x 4^-0.5 in cols 0..3, replicated
   kvnew [B, 512]  bf16  K | V of the new token (cache row format), replicated
   kinew [B, 128]  bf16  indexer key of the new token after k-LayerNorm, replicated
-  pos   [1, 32]   int32 position t of each user (tokens already cached = t), replicated
+  pos   [B]       int32 position t of each user (tokens already cached = t), replicated; the kernel reads the first
+                        B entries of page 0. t < 0: inactive row (no cache append, no page-table use, output row 0)
   pt    [B, NPT]  int32 block table rows (blocks of 32*ND positions), replicated
 Output: out [B, 1024] bf16 per chip (attention output of the chip's 4 heads, before wo).
 """
@@ -195,8 +196,8 @@ class MQADecode:
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 2), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
             ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
-            # the leader's final tiles follow its combiner tiles without wrapping (LLK tile indices do not wrap)
-            ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, ndt_max * RT * 2 + LPAGES),
+            # stackrm: the combiners' (O | l) stack tiles, written by the cores as tile faces; stack: the leader's landing
+            ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, LPAGES),
             ("cout", bf, ndt_max + 8),
         ):
             cb["cb_" + name] = P.cb(name, cores, dt, pages)

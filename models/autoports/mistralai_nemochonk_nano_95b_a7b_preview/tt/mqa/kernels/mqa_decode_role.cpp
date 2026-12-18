@@ -84,6 +84,7 @@ constexpr uint32_t cb_M = NAMED("cb_M");    // BRISC -> TRISC fp32: combiner: m,
 // combiner, BRISC -> TRISC bf16: weighted selection tiles [RT <= 32]; reuses cb_qsel (32 pages, drained after scoring)
 constexpr uint32_t cb_wsc = cb_qsel;
 constexpr uint32_t NA = (G + 31) / 32;  // combiner A tiles (row maxima)
+constexpr uint32_t RT = SROWS / 32;       // stack tile pairs (O | l) per combiner d tile
 constexpr uint32_t cb_ofin = NAMED("cb_ofin");  // TRISC -> BRISC: per d tile k, RM [32 x 64] = O_k | l (stack rows)
 constexpr uint32_t cb_stackrm = NAMED("cb_stackrm");
 constexpr uint32_t cb_stack = NAMED("cb_stack");
@@ -226,14 +227,17 @@ void kernel_main() {
         noc_async_read_barrier();
     }
     volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
-    const uint32_t t = L1W(stage)[u];
+    // pos < 0: inactive row: no keys anywhere (every core empty: the output row is 0), no append, no page-table use
+    const uint32_t traw = L1W(stage)[u];
+    const bool active = static_cast<int32_t>(traw) >= 0;
+    const uint32_t t = active ? traw : 0;
     const uint32_t jb = t / BLK, ob = t % BLK;
     const uint32_t has_last = (ob >= 32 * rank) ? 1 : 0;      // this chip holds positions of block jb
-    const uint32_t nloc = jb + has_last;                       // local key groups with positions <= t
+    const uint32_t nloc = active ? jb + has_last : 0;          // local key groups with positions <= t
     const uint32_t jlast = nloc ? nloc - 1 : 0;
     const uint32_t lim = has_last ? ((ob - 32 * rank + 1) < 32 ? (ob - 32 * rank + 1) : 32) : 32;  // valid in jlast
     const uint32_t dense = (t + 1 <= TOPK) ? 1 : 0;
-    const uint32_t owner = (ob / 32 == rank && jb % G == g) ? 1 : 0;  // holds position t
+    const uint32_t owner = (active && ob / 32 == rank && jb % G == g) ? 1 : 0;  // holds position t
     const uint32_t ngroups = (nloc > g) ? (nloc - 1 - g) / G + 1 : 0;
     const uint32_t npush = dense ? 0 : (ngroups + 7) / 8;  // pushes of 8 key groups
     {
@@ -700,31 +704,32 @@ void kernel_main() {
     const uint32_t base_in = dense ? 0 : 2 * G;  // leader inbound count after the selection
     tr.mark(6);
 
-    // ---- send partials: per combiner (d tile k) rows 16g..16g+15 of its [SROWS x 64] bf16 stack:
-    //      cols 0..31 = O[h, 32k..32k+31] (relative to my row max), col 32 = l[h], rest 0
-    //      (TRISC untilizes them as [32 x 64] blocks; a core without keys sends zeros and l = 1e-30)
+    // ---- send partials as tile faces: per d tile k, faces 0-1 of O_k (rows = heads, relative to my row max) and
+    //      face 0 of l (col 0) into combiner k % G's stack tile pair kk RT + g / 2 (kk = k / G): my 16 rows are
+    //      faces 0-1 (g even) or 2-3 (g odd). A core without keys sends zeros and l = 1e-30
+    const uint32_t sbase = base_of(cb_stackrm) + (g & 1) * 1024;
+    uint32_t o0 = xb + 4 * X_SEND;
+    if (nchunk) {
+        cb_wait_front(cb_ofin, 9);
+        o0 = get_read_ptr(cb_ofin);
+    } else {
+        l1copy(o0, zero_tile, 1536);
+        noc_async_read_barrier();
+        for (uint32_t h = 0; h < NH; ++h) L1W(o0 + 1024)[h * 8] = L_EMPTY;
+    }
     for (uint32_t k = 0; k < 8; ++k) {
-        const uint32_t dst = get_write_ptr(cb_stackrm) + (k / G) * SROWS * 128 + NH * g * 128;
-        if (nchunk) {
-            cb_wait_front(cb_ofin, 2);
-            noc_async_write(get_read_ptr(cb_ofin), peer_addr(k % G, dst), NH * 128);
-            noc_async_writes_flushed();
-            cb_pop_front(cb_ofin, 2);
-        } else {
-            const uint32_t sb = xb + 4 * (X_SEND + k * 512);
-            if (k == 0) {  // one staging block: zeros, l = 1e-30
-                l1copy(sb, zero_tile, NH * 128);
-                noc_async_read_barrier();
-                for (uint32_t h = 0; h < NH; ++h) L1W(sb)[h * 32 + 16] = L_EMPTY;
-            }
-            noc_async_write(xb + 4 * X_SEND, peer_addr(k % G, dst), NH * 128);
-        }
+        const uint32_t dst = sbase + (((k / G) * RT + (g >> 1)) * 2) * 2048;
+        noc_async_write(nchunk ? o0 + k * 2048 : o0, peer_addr(k % G, dst), 1024);
+        noc_async_write(nchunk ? o0 + 8 * 2048 : o0 + 1024, peer_addr(k % G, dst + 2048), 512);
     }
     noc_async_write_barrier();
     for (uint32_t k = 0; k < 8; ++k) {
         noc_semaphore_inc(peer_addr(k % G, get_semaphore(s_comb)), 1);
     }
     noc_async_atomic_barrier();
+    if (nchunk) {
+        cb_pop_front(cb_ofin, 9);
+    }
     tr.mark(7);
 
     // ---- combiner: chip partial o_c (normalized) of d tile k; rows of chip d's heads to chip d's leader
@@ -732,11 +737,11 @@ void kernel_main() {
     //      stack rows 16 g + h are weighted by exp(m_g,h - R_h) inside the selection matmul (R_h = max_g m_g,h;
     //      TRISC builds the weighted selection tiles from the A tiles the cores wrote)
     if (my_ndt) {
-        if (SROWS > NH * G) {  // zero the padding rows
-            for (uint32_t kk = 0; kk < my_ndt; ++kk) {
-                volatile tt_l1_ptr uint32_t* sp = L1W(get_write_ptr(cb_stackrm) + kk * SROWS * 128 + NH * G * 128);
-                for (uint32_t i = 0; i < (SROWS - NH * G) * 32; ++i) sp[i] = 0;
+        if (G == 1) {  // rows 16..31 of the stack tiles (faces 2-3) are padding: zero
+            for (uint32_t t = 0; t < my_ndt * RT * 2; ++t) {
+                l1copy(base_of(cb_stackrm) + t * 2048 + 1024, zero_tile, 1024);
             }
+            noc_async_read_barrier();
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_comb)), G * my_ndt);
         cbarrier();
@@ -1208,23 +1213,24 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(cb_mx, 1);
         cb_pop_front(cb_m, 1);
-        // per d tile k: [O_k | l] untilized to RM [32 x 64] (BRISC sends rows 0..15 as stack rows)
+        // O_k (8 tiles) and l as bf16 tiles (BRISC sends their head rows as tile faces)
         reconfig_data_format_srca(cb_o);  // cb_o, cb_l: fp32
         pack_reconfig_data_format(cb_ofin);
-        pack_untilize_dest_init<2>(cb_ofin);
         copy_init(cb_o);
-        for (uint32_t d = 0; d < 8; ++d) {
-            cb_reserve_back(cb_ofin, 2);
+        cb_reserve_back(cb_ofin, 9);
+        for (uint32_t d = 0; d < 9; ++d) {
             tile_regs_acquire();
-            copy_tile(cb_o, d, 0);
-            copy_tile(cb_l, 0, 1);
+            if (d < 8) {
+                copy_tile(cb_o, d, 0);
+            } else {
+                copy_tile(cb_l, 0, 0);
+            }
             tile_regs_commit();
             tile_regs_wait();
-            pack_untilize_dest<2>(cb_ofin, 1, 0);
+            pack_tile(0, cb_ofin, d);
             tile_regs_release();
-            cb_push_back(cb_ofin, 2);
         }
-        pack_untilize_uninit(cb_ofin);
+        cb_push_back(cb_ofin, 9);
         cb_pop_front(cb_o, 8);
         cb_pop_front(cb_l, 1);
     }
@@ -1233,7 +1239,6 @@ void kernel_main() {
     // ---- combiner: o_k = (Sel16 x O-stack) / (Sel16 x l-stack); the leader (d tile 0) also hands BRISC the chip l
     const uint32_t my_ndt = (g < 8) ? ((8 - g + G - 1) / G) : 0;
     if (my_ndt) {
-        constexpr uint32_t RT = SROWS / 32;
         {
             // R = column max of the A tiles (row r: m of core r | m of core r+1; padding -3.4e38): row 0 holds R_h
             // in columns h and 16 + h (tf32-exact: the row maxima are FPU max-reduce outputs). R -> BRISC (ML)
@@ -1293,30 +1298,19 @@ void kernel_main() {
             cb_pop_front(cb_relu, NA);
             tr.mark(0x40);
         }
-        reconfig_data_format_srca(cb_stackrm);
-        pack_reconfig_data_format(cb_stack);
-        tilize_init(cb_stackrm, 2, cb_stack);
-        for (uint32_t i = 0; i < my_ndt * RT; ++i) {
-            cb_wait_front(cb_stackrm, 2);
-            cb_reserve_back(cb_stack, 2);
-            tilize_block(cb_stackrm, 2, cb_stack);
-            cb_push_back(cb_stack, 2);
-            cb_pop_front(cb_stackrm, 2);
-        }
-        tilize_uninit(cb_stackrm, cb_stack);
+        cb_wait_front(cb_stackrm, my_ndt * RT * 2);  // tile pairs (O | l), written by the cores as faces
         tr.mark(0x41);
-        cb_wait_front(cb_stack, my_ndt * RT * 2);
         cb_wait_front(cb_wsc, RT);
         tr.mark(0x42);
         cb_reserve_back(cb_cout, my_ndt);
         for (uint32_t kk = 0; kk < my_ndt; ++kk) {
             // dst0 = sum_rt Sel x O_rt ; dst1 = sum_rt Sel x l_rt
-            reconfig_data_format(cb_stack, cb_wsc);
-            matmul_init(cb_wsc, cb_stack, 0);
+            reconfig_data_format(cb_stackrm, cb_wsc);
+            matmul_init(cb_wsc, cb_stackrm, 0);
             tile_regs_acquire();
             for (uint32_t rt = 0; rt < RT; ++rt) {
-                matmul_tiles(cb_wsc, cb_stack, rt, (kk * RT + rt) * 2, 0);
-                matmul_tiles(cb_wsc, cb_stack, rt, (kk * RT + rt) * 2 + 1, 1);
+                matmul_tiles(cb_wsc, cb_stackrm, rt, (kk * RT + rt) * 2, 0);
+                matmul_tiles(cb_wsc, cb_stackrm, rt, (kk * RT + rt) * 2 + 1, 1);
             }
             recip_tile_init();
             recip_tile(1);
@@ -1356,7 +1350,7 @@ void kernel_main() {
             cb_pop_front(cb_tmp, 2);
         }
         cb_push_back(cb_cout, my_ndt);
-        cb_pop_front(cb_stack, my_ndt * RT * 2);
+        cb_pop_front(cb_stackrm, my_ndt * RT * 2);
         cb_pop_front(cb_wsc, RT);
     }
     tr.mark(6);
