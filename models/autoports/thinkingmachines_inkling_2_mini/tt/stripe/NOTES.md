@@ -129,3 +129,16 @@ Q stripe on the K and V producers. The Q/K/V producer fan-outs 52/9/11 become
 distribution took 27.89 µs. The worst injection bound falls from 7.40 µs to
 3.70 µs, and each target can receive one 6144-byte burst per source. Expect
 6–12 µs saved. No DRAM or L1 allocation change.
+
+8927c98e46f passed the combined native PACK, MATH, reader and writer builds including
+the controller pull and profiled paths. No whole-vector spills in PACK. A host
+coverage check instantiated the partition for 1/2/4/8/16 rows, a shared input or
+three branches, and front or MLP stages. All active rows appeared once per branch.
+Each of the 72 mirrored distribution targets receives 24 distinct stripes from
+the expected source branch. Approximately 0.12 agent h to design, compile and
+check these options, including hook and lock waits.
+
+The probe now accepts repeated `--compare` groups. Each uses the complete original
+validation, timed replays and exact comparison to the same baseline, with
+optional extra profile runs. This saves a checkpoint load per additional variant.
+Offline argument tests cover zero, one and two option groups.

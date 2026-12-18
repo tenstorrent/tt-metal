@@ -144,7 +144,14 @@ if __name__ == "__main__":
         choices=VARIANTS,
         default=(),
     )
-    ap.add_argument("--compare", nargs="+", choices=VARIANTS, default=())
+    ap.add_argument(
+        "--compare",
+        action="append",
+        nargs="+",
+        choices=VARIANTS,
+        default=[],
+        help="Repeat to verify several sets of additional options against the same baseline",
+    )
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
@@ -181,15 +188,15 @@ if __name__ == "__main__":
                 for left, right in zip(sample, samples[-1]):
                     common = min(len(left), len(right))
                     torch.testing.assert_close(left[:common], right[:common], atol=0, rtol=0)
-            if args.compare:
+            for candidate in args.compare:
                 for fabric, original in zip(fabrics, samples):
-                    print("comparing", args.compare)
+                    print("comparing", candidate)
                     result = check(
                         fabric,
                         weights,
                         golden,
                         visit,
-                        (*args.variant, *args.compare),
+                        (*args.variant, *candidate),
                         stripe_profile=args.stripe_profile,
                     )
                     for a, b in zip(original, result):
