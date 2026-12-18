@@ -154,6 +154,8 @@ class WanPipelineConfig:
 
         ``height`` and ``width`` configure that single size, and ``resolutions`` a list of
         (width, height); otherwise the sizes `policy.served_resolutions` gives for the mesh apply.
+        ``spatial_buckets_per_frame`` is used as given: a preset's are for the served sizes, so a caller naming
+        sizes leaves them out (`WanPipeline.default_config` does this).
         """
         if (height is None) != (width is None):
             msg = "pass both height and width, or neither"
