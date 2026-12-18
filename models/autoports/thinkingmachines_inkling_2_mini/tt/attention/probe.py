@@ -83,6 +83,16 @@ def check(mesh, checkpoint, directory, visit, tokens):
     values = host(out).view(4, 22, batch, 128)
     cached = host(kv).view(4, n_pages, 4, 128, 128)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
+    mask = cached.abs().sum((0, 2, 4)) > 0
+    locations = mask.nonzero().tolist()
+    print("cache pages and rows", locations[: batch + 1], flush=True)
+    print(
+        "raw history norms",
+        updated[0, int(pages[0, 0]), 0].norm(dim=-1),
+        rings[0].view(n_pages, 4, 3, 128)[int(pages[0, 0]), 0].float().norm(dim=-1),
+        flush=True,
+    )
+    print("qkv0", values[0, 12, 0, :8], g["k"][tokens[0], 0, :8], flush=True)
     for name, start, count, width in [
         ("q", 0, 6, 128),
         ("rel", 6, 6, 16),
