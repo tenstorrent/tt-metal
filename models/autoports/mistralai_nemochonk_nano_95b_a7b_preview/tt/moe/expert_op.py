@@ -36,7 +36,7 @@ def worker_cores(mesh, noc=ttnn.NOC.NOC_0, per_bank=4):
     return out
 
 
-def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0, nbuf=3):
+def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0, nbuf=3, pattern_b=False):
     """cores[b] lists the bank's workers; with W workers per bank each owns U = 4 / W consecutive hidden tiles."""
     """w: weight tensor (uint32 rows, layout.py), route: uint32 [1, 32] DRAM, x: bf16 [1, 768] ROW_MAJOR DRAM,
     out: fp32 [32, 768] ROW_MAJOR DRAM. cores: worker_cores() output."""
@@ -71,7 +71,7 @@ def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, (b, j, c) in enumerate(flat):
         rr[c.x][c.y] = [b, w.buffer_address(), j * U * L.unit_bytes(fmt), L.expert_stride(fmt),
-                        route.buffer_address(), x.buffer_address()]
+                        route.buffer_address(), x.buffer_address(), b + 8 * j]
         wr[c.x][c.y] = [out.buffer_address(), i]  # worker i = b * W + j owns hidden tiles 4b + jU .. + U-1
         cr[c.x][c.y] = []
     reader_cfg = ttnn.ReaderConfigDescriptor() if noc == ttnn.NOC.NOC_1 else ttnn.DataMovementConfigDescriptor(
@@ -79,7 +79,7 @@ def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0
     writer_cfg = ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1 if noc == ttnn.NOC.NOC_0 else ttnn.NOC.NOC_0)
     kernels = [
-        ttnn.KernelDescriptor(kernel_source=str(KDIR / "test_expert_reader.cpp"), core_ranges=crs,
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / ("test_expert_reader_b.cpp" if pattern_b else "test_expert_reader.cpp")), core_ranges=crs,
                               compile_time_args=reader_ct, runtime_args=rr, config=reader_cfg),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "test_expert_writer.cpp"), core_ranges=crs,
                               compile_time_args=writer_ct, runtime_args=wr, config=writer_cfg),
