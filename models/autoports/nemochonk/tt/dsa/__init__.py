@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One DSA fragment for ttnn.generic_op. No separate gather, top-k or cache op."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import ttnn
+
+KERNELS = Path(__file__).resolve().parent
+WORKERS = 64
+
+
+@dataclass
+class Fragment:
+    leader: int
+    cbs: list
+    kernels: list
+    semaphores: list
+
+
+def bind(
+    mesh,
+    excluded,
+    q,
+    k,
+    v,
+    iq,
+    ik,
+    mix,
+    y,
+    pos,
+    table,
+    kv,
+    ik_cache,
+    block_size,
+    batch=1,
+    input_stride=2240,
+    output_stride=1024,
+):
+    """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
+
+    pos and table are row-major int32 DRAM, one row of absolute positions and
+    one row per user respectively. kv and ik_cache are row-major BF16 DRAM,
+    one row per physical token. Inputs released by one sem 3 increment on the
+    leader. Output ready after eight sem 4 increments on the boundary.
+    """
+    boundary = ttnn.CoreCoord(0, 1)
+    if isinstance(excluded, ttnn.CoreRangeSet):
+        excluded = ttnn.corerange_to_cores(excluded, row_wise=True)
+    omit = {(c.x, c.y) for c in [boundary, *excluded]}
+    grid = mesh.compute_with_storage_grid_size()
+    workers = [ttnn.CoreCoord(i, j) for j in range(grid.y) for i in range(grid.x) if (i, j) not in omit][:WORKERS]
+    assert len(workers) == WORKERS
+    assert kv.shape[-1] == 512 and ik_cache.shape[-1] == 128
+    assert table.shape[-2] >= batch and pos.shape[-1] >= batch
+    assert 1 <= batch <= 16 and block_size > 0
+    pos_bytes, table_bytes = pos.shape[-1] * 4, table.shape[-1] * 4
+    assert pos_bytes <= 2048 and table_bytes <= 512 * 1024
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers])
+    plus_boundary = cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(boundary, boundary)]))
+
+    def packed(c):
+        p = mesh.worker_core_from_logical_core(c)
+        return (p.x << 16) | p.y
+
+    peers = list(map(packed, workers))
+    semaphores = [
+        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, plus_boundary if i <= 4 else cores, 0) for i in range(3, 8)
+    ]
+
+    # All workers reserve the same CBs. Remote writes use the sender's own
+    # base + offset, so every CB used as a mailbox has a full cycle per row.
+    def cb(index, tiles, dtype=ttnn.bfloat16):
+        page = 4096 if dtype == ttnn.float32 else 2048
+        fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)
+        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=[fmt])
+
+    fp = ttnn.float32
+    cbs = [
+        cb(20, 8),
+        cb(21, 16),
+        cb(22, 8),
+        cb(23, 16),
+        cb(24, 1, fp),
+        cb(25, 2, fp),
+        cb(26, 1),
+        cb(27, 1, fp),
+        cb(28, 2, fp),
+        cb(29, 1, fp),
+        cb(30, 2),
+        cb(31, 1),
+        cb(32, 8),
+        cb(33, 8),
+        cb(34, 1),
+        cb(35, 1),
+        cb(36, 1),
+        cb(37, 1 + (table_bytes + 2047) // 2048),
+    ]
+    read_rt, write_rt, compute_rt = (ttnn.RuntimeArgs() for _ in range(3))
+    tensors = (pos, table, kv, ik_cache)
+    common = [packed(boundary), y, *peers]
+    for i, core in enumerate(workers):
+        read_rt[core.x][core.y] = [i, *common, q, k, v, iq, ik, mix, *(a.buffer_address() for a in tensors)]
+        write_rt[core.x][core.y] = [i, *common]
+        compute_rt[core.x][core.y] = [i]
+    ct = [batch, block_size, pos_bytes, table_bytes, 2 * input_stride]
+    for tensor in tensors:
+        ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+
+    def kernel(name, compile_args, runtime_args, config):
+        return ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / name),
+            core_ranges=cores,
+            compile_time_args=compile_args,
+            runtime_args=runtime_args,
+            config=config,
+        )
+
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
+    )
+    kernels = [
+        kernel("read.cpp", ct, read_rt, ttnn.ReaderConfigDescriptor()),
+        kernel("write.cpp", [batch, 2 * output_stride], write_rt, ttnn.WriterConfigDescriptor()),
+        kernel("compute.cpp", [batch], compute_rt, cfg),
+    ]
+    return Fragment(peers[0], cbs, kernels, semaphores)

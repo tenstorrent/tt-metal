@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run DSA alone with the same boundary semaphore protocol as the full layer."""
+
+import argparse
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+import ttnn
+
+from ...reference.fp32 import Checkpoint, snapshot_path
+from ..dense import args, flat, ring
+from ..probe import traced_us
+from . import KERNELS, bind
+
+
+def compare(name, actual, expected):
+    x = actual.float().flatten()
+    y = expected.float().flatten()
+    rel = (x - y).norm() / y.norm()
+    gain = x.dot(y) / y.dot(y)
+    pcc = torch.corrcoef(torch.stack([x, y]))[0, 1]
+    print(f"{name} PCC={pcc:.7f} rel={rel:.6g} gain={gain:.6g} first={x[:4].tolist()} expected={y[:4].tolist()}")
+    return bool(pcc > 0.999 and rel < 0.04 and abs(gain - 1) < 0.02)
+
+
+def projections(x, w):
+    def ln(t, key):
+        f = "indexer." + key
+        return F.layer_norm(t, (t.shape[-1],), w(f + ".weight"), w(f + ".bias"), 1e-6)
+
+    q = F.linear(x, w("wq.weight")).reshape(-1, 16, 256)
+    kv = torch.cat([F.linear(x, w("w" + letter + ".weight")) for letter in "kv"], -1)
+    iq = F.linear(ln(x, "q_input_norm"), w("indexer.wq_b.weight")).reshape(-1, 4, 128)
+    ik = ln(F.linear(x, w("indexer.wk.weight")), "k_norm")
+    mix = F.linear(x, w("indexer.weights_proj.weight"))
+    return q, kv, iq, ik, mix
+
+
+def run(mesh, inputs, w, gold, positions, block, timing):
+    batch = len(positions)
+    q, kv, iq, ik, mix = inputs
+    rows = max(positions) + 1
+    assert 0 < rows <= len(q)
+    n = -(-rows // block)
+    perm = torch.randperm(batch * n).reshape(batch, n)
+    table = F.pad(perm, (0, -n % 16)).int()
+    pos = F.pad(torch.tensor(positions, dtype=torch.int32), (0, -batch % 16), value=-1)[None]
+    slots = (perm[:, :, None] * block + torch.arange(block)).flatten(1)
+    cache = torch.full((perm.numel() * block, 512), torch.nan, dtype=torch.bfloat16)
+    keys = torch.full((len(cache), 128), torch.nan, dtype=torch.bfloat16)
+    expected = []
+    vectors = []
+    for user, p in enumerate(positions):
+        if p == -1:
+            vectors.append(torch.zeros(4, 2240))
+            expected.append(torch.zeros(16, 256))
+            continue
+        past = slots[user, :p]
+        cache[past] = kv[:p].bfloat16()
+        keys[past] = ik[:p].bfloat16()
+        v = torch.cat((kv[p], iq[p].flatten(), ik[p], F.pad(mix[p], (0, 60))))
+        vectors.append(torch.cat([q[p].reshape(4, 1024), v.expand(4, -1)], dim=1))
+        k, value = kv[: p + 1].bfloat16().float().chunk(2, -1)
+        attention = (q[p].bfloat16().float() @ k.T / 16).softmax(-1)
+        expected.append(attention @ value)
+
+    pages = -(-(batch * 2240) // 1024)
+    buf = torch.stack([ring.flat_to_tile_rows(row, pages) for row in torch.stack(vectors, dim=1)])[:, None]
+    vectors_tt = ttnn.from_torch(
+        buf,
+        device=mesh,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=ring.flat_memory_config(mesh, 3072, pages),
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+    )
+    out = flat(mesh, batch)
+
+    def upload(x):
+        return ttnn.from_torch(
+            x,
+            device=mesh,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.int32 if x.dtype == torch.int32 else ttnn.bfloat16,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    state = list(map(upload, (pos, table, cache, keys)))
+    addrs = [vectors_tt.buffer_address() + offset * 2 for offset in (0, 1024, 1280, 1536, 2048, 2176)]
+    part = bind(mesh, [], *addrs, out.buffer_address(), *state, block, batch=batch)
+    core = ttnn.CoreCoord(0, 1)
+    send = ttnn.KernelDescriptor(
+        kernel_source=str(KERNELS / "check_boundary.cpp"),
+        core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+        compile_time_args=[],
+        runtime_args=args(core, [part.leader]),
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    program = ttnn.ProgramDescriptor(kernels=[send, *part.kernels], cbs=part.cbs, semaphores=part.semaphores)
+
+    def op():
+        ttnn.generic_op([vectors_tt, *state, out], program)
+
+    print(f"positions {positions}, block {block}")
+    op()
+
+    def result():
+        heads = [
+            ring.tile_rows_to_flat(ttnn.to_torch(t), 1024 * batch).reshape(batch, 4, 256)
+            for t in ttnn.get_device_tensors(out)
+        ]
+        return torch.cat(heads, 1).float()
+
+    got = result()
+    ok = True
+    for user, p in enumerate(positions):
+        if p < 0:
+            ok &= bool((got[user] == 0).all())
+            continue
+        ok &= compare(f"row {user} attention", got[user], expected[user])
+        projected = F.linear(got[user].flatten(), w("wo.weight"))
+        ok &= compare(f"row {user} projected", projected, gold["attention_output"][p])
+        slot = slots[user, p]
+        cache[slot] = kv[p].bfloat16()
+        keys[slot] = ik[p].bfloat16()
+    for device_cache, target in zip(state[2:], (cache, keys)):
+        for rank in ttnn.get_device_tensors(device_cache):
+            torch.testing.assert_close(ttnn.to_torch(rank), target, rtol=0, atol=0, equal_nan=True)
+    print("cache checks passed")
+    if timing and ok:
+        t = traced_us(mesh, op, group=4)
+        print(f"trace {t:.3f} us")
+        torch.testing.assert_close(result(), got, rtol=0, atol=0)
+    return ok
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("goldens", type=Path)
+    parser.add_argument("--layer", type=int, default=5)
+    parser.add_argument("--positions", type=int, nargs="+", default=[0, 17, 32, 235, 511])
+    parser.add_argument("--block", type=int, default=32)
+    parser.add_argument("--batch", action="store_true")
+    parser.add_argument("--timing", action="store_true")
+    a = parser.parse_args()
+    torch.set_num_threads(4)
+    torch.manual_seed(27)
+    ckpt = Checkpoint(snapshot_path())
+    gold = torch.load(a.goldens / f"layer_{a.layer:02d}.pt", weights_only=True, map_location="cpu")
+
+    def w(key):
+        return ckpt(f"layers.{a.layer}.attention." + key)
+
+    inputs = projections(gold["attention_input"], w)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        cases = [a.positions] if a.batch else [[p] for p in a.positions]
+        for case in cases:
+            assert run(mesh, inputs, w, gold, case, a.block, a.timing)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

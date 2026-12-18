@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "noc.hpp"
+
+void kernel_main() {
+    using namespace dsa;
+    constexpr uint32_t batch = get_compile_time_arg_val(0);
+    constexpr uint32_t block = get_compile_time_arg_val(1);
+    constexpr uint32_t pos_bytes = get_compile_time_arg_val(2), table_bytes = get_compile_time_arg_val(3);
+    constexpr uint32_t stride = get_compile_time_arg_val(4);
+    constexpr auto pa = TensorAccessorArgs<5>();
+    constexpr auto ta = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
+    constexpr auto ka = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
+    constexpr auto ia = TensorAccessorArgs<ka.next_compile_time_args_offset()>();
+    const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(73), pos_bytes);
+    const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(74), table_bytes);
+    const auto cache = TensorAccessor(ka, get_arg_val<uint32_t>(75), 1024);
+    const auto keys = TensorAccessor(ia, get_arg_val<uint32_t>(76), 256);
+    const auto id = get_arg_val<uint32_t>(0);
+    const auto bx = get_arg_val<uint32_t>(1);
+    cb_reserve_back(SCRATCH, 1);
+    const auto scratch = get_write_ptr(SCRATCH);
+    noc_async_read(pos.get_noc_addr(0), scratch, pos_bytes);
+    // Fixed coefficient tiles can be prepared while the projections run.
+    if (id < 4) {
+        cb_reserve_back(ONES, 1);
+        zero(get_write_ptr(ONES), 2048);
+    }
+    if (4 <= id && id < 12) {
+        cb_reserve_back(COMBINE, 1);
+        zero(get_write_ptr(COMBINE), 2048);
+    }
+    noc_async_read_barrier();
+    if (id < 4) {
+        auto p = words(get_write_ptr(ONES));
+        for (uint32_t f = 0; f < 4; ++f) {
+            for (uint32_t c = 0; c < 8; ++c) {
+                p[f * 128 + c] = 0x3f803f80;
+            }
+        }
+        cb_push_back(ONES, 1);
+    }
+    if (4 <= id && id < 12) {
+        // [I4 I4 ... I4] @ stacked rows. Accumulate eight such products.
+        auto p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(COMBINE));
+        for (uint32_t h = 0; h < 4; ++h) {
+            for (uint32_t c = h; c < 32; c += 4) {
+                p[(c / 16) * 256 + h * 16 + c % 16] = 0x3f80;
+            }
+        }
+        cb_push_back(COMBINE, 1);
+    }
+
+    for (uint32_t b = 0; b < batch; ++b) {
+        invalidate_l1_cache();
+        const auto absolute = words(scratch)[b];
+        const bool active = static_cast<int32_t>(absolute) >= 0;
+        const uint32_t count = active ? absolute + 1 : 0;
+        const auto pt = scratch + 2048;
+        const auto needed = ((absolute / block + 1) * 4 + 63) & ~63u;
+        if (active) {
+            noc_async_read(table.get_noc_addr(b), pt, needed < table_bytes ? needed : table_bytes);
+        }
+        cb_reserve_back(Q_RM, 8);
+        const auto query = get_write_ptr(Q_RM);
+        zero(query + 2048, 7 * 2048);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        auto physical = [&](uint32_t token) { return words(pt)[token / block] * block + token % block; };
+        if (id == 0) {
+            wait_for(3, 1 + 8 * b);
+            if (active) {
+                const uint32_t tmp = scratch + 256;
+                noc_async_read(at(bx, get_arg_val<uint32_t>(68) + b * stride), tmp, 512);
+                noc_async_read(at(bx, get_arg_val<uint32_t>(69) + b * stride), tmp + 512, 512);
+                noc_async_read(at(bx, get_arg_val<uint32_t>(71) + b * stride), tmp + 1024, 256);
+                noc_async_read_barrier();
+                const auto slot = physical(absolute);
+                noc_async_write(tmp, cache.get_noc_addr(slot), 1024);
+                noc_async_write(tmp + 1024, keys.get_noc_addr(slot), 256);
+                noc_async_write_barrier();
+            }
+            for (uint32_t worker = 1; worker < N; ++worker) {
+                signal(peer(worker), 4);
+            }
+            noc_async_atomic_barrier();
+        } else {
+            wait_for(4, b + 1);
+        }
+        if (active) {
+            noc_async_read(at(bx, get_arg_val<uint32_t>(67) + b * stride), query, 2048);
+        } else {
+            zero(query, 2048);
+        }
+        cb_reserve_back(KV_RM, 16);
+        const auto base = get_write_ptr(KV_RM);
+        const uint32_t start = id * 32;
+        const uint32_t valid = count <= start ? 0 : (count >= start + 32 ? 32 : count - start);
+        for (uint32_t i = 0; i < valid; ++i) {
+            noc_async_read(cache.get_noc_addr(physical(start + i)), base + i * 1024, 1024);
+        }
+        zero(base + valid * 1024, (32 - valid) * 1024);
+        noc_async_read_barrier();
+        cb_push_back(Q_RM, 8);
+        cb_push_back(KV_RM, 16);
+        cb_reserve_back(INFO, 1);
+        // An inactive user has one zero-valued dummy token for a finite softmax.
+        words(get_write_ptr(INFO))[0] = active || id != 0 ? valid : 1;
+        cb_push_back(INFO, 1);
+    }
+}
