@@ -150,8 +150,15 @@ def program(
     )
 
 
-def launch(x, weights, out, rows, *, exact=False, low_x=None, low_a=False):
-    desc = program(x, weights, out, rows, exact=exact, low_x=low_x, low_a=low_a)
+def launch(x, weights, out, rows, *, exact=False, low_x=None, low_a=False, fast=False):
+    """Fast uses ordered accumulation, including when falling back to the base kernels."""
+    options = {}
+    if fast and len(weights) == 5:
+        if low_x is not None:
+            options = dict(share=True, reuse="both")
+        elif not low_a:
+            options = dict(dual=True, spread=True, reuse="both", exchange="columns")
+    desc = program(x, weights, out, rows, exact=exact or fast, low_x=low_x, low_a=low_a, **options)
     extra = [] if low_x is None else [low_x]
     ttnn.generic_op([x, *weights, *extra, out], desc)
     return out

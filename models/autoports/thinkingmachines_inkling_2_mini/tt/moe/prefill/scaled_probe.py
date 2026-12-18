@@ -18,7 +18,7 @@ from ..precision_probe import scaled_pack
 from ..probe import program as decoder_program
 from ..probe import stats, upload, validate_grid
 from ..scaled import factor_tile
-from .program import program
+from .program import launch, program
 
 
 def decode(mesh, weights, hi, lo, mode):
@@ -75,7 +75,7 @@ def report(profile, dual):
     )
 
 
-def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep, exchanges, parallel):
+def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep, exchanges, parallel, fast):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
         golden = Path(os.environ["INKLING_LOCAL"]) / "moe_2048"
@@ -137,6 +137,16 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, swe
                 )
                 residual = input_rows(lo) if "X" in mode else None
                 extra = [] if residual is None else [residual]
+                if fast:
+
+                    def run():
+                        launch(inputs, weights, out, rows, low_x=residual, low_a="A" in mode, fast=True)
+
+                    us = traced_us(mesh, run, repeats=8)
+                    partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+                    torch.testing.assert_close(partials[:, :rows], expected[:, select], rtol=0, atol=0)
+                    assert not torch.count_nonzero(partials[:, rows:])
+                    print(f"fast rows {rows} trace {us:.2f} us delta 0", flush=True)
                 desc = program(
                     inputs,
                     weights,
@@ -194,6 +204,7 @@ def main():
     ap.add_argument("--sweep", action="store_true")
     ap.add_argument("--exchanges", nargs="+", choices=["full", "compact", "columns"], default=["full"])
     ap.add_argument("--parallel", action="store_true")
+    ap.add_argument("--fast", action="store_true")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -220,6 +231,7 @@ def main():
                 args.sweep,
                 args.exchanges,
                 args.parallel,
+                args.fast,
             )
     finally:
         ttnn.close_mesh_device(mesh)
