@@ -45,6 +45,9 @@ def run(mesh, args):
         if kind == "*":
             if args.schedule is not None:
                 layer.stage.batch_mode = args.schedule
+            if args.dsa_projection is not None:
+                assert batch == 1
+                layer.stage.single_projection = args.dsa_projection
             if args.index_mode is not None:
                 layer.stage.index_mode = args.index_mode
         if kind == "M":
@@ -304,6 +307,7 @@ def main():
         choices=(0, 5),
         help="Restore the diagnostic terminal KV write from profiles before 20968ea2e45",
     )
+    p.add_argument("--dsa-projection", type=int, choices=(0, 1, 2, 3), help="B1 DSA projection schedule override")
     p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="Batched DSA projection schedule override")
     p.add_argument(
         "--index-mode",
@@ -311,6 +315,8 @@ def main():
             "dual",
             "dual_filter",
             "dual_prefix",
+            "group_tags",
+            "all_digits",
             "owners",
             "owners_filter",
             "heads",

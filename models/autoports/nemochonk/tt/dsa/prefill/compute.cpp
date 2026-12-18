@@ -51,6 +51,26 @@ ALWI void tilize_rows() {
     }
 #endif
     configure(In, In, Out);
+#ifdef FAST_TILES
+    if constexpr (In == IK_RM || In == DATA) {
+        fast_tilize_init<true>(In, Width, Out);
+        cb_reserve_back(Out, Width * Height);
+        for (uint32_t i = 0; i < Height; ++i) {
+            cb_wait_front(In, Width);
+#ifdef SPLIT_KV
+            if constexpr (In == DATA) {
+                cb_wait_front(SECOND_DATA, Width);
+            }
+#endif
+            fast_tilize_block<true>(In, Width, Out, 0, i * Width);
+            cb_pop_front(In, Width);
+        }
+        fast_tilize_uninit<true>(In, Out, Width);
+        cb_push_back(Out, Width * Height);
+        cb_wait_front(Out, Width * Height);
+        return;
+    }
+#endif
     tilize_init(In, Width, Out);
     cb_reserve_back(Out, Width * Height);
     for (uint32_t i = 0; i < Height; ++i) {

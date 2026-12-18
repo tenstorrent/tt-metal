@@ -110,6 +110,7 @@ def bind(
     share_short=False,
     local_kv=False,
     local_index=0,
+    fast_tiles=False,
     half_index=False,
     half_attention=False,
     row_max=False,
@@ -366,6 +367,9 @@ def bind(
         cache_options.append(("SPLIT_DIRECT", "1"))
     if split_kv:
         cache_options.append(("SPLIT_KV", "1"))
+    if fast_tiles:
+        assert short_direct and queries == shards == 4 and not (paired or cache.TILED_INDEX)
+        cache_options.append(("FAST_TILES", "1"))
     if half_index or half_attention:
         assert short_direct and queries == shards == 4 and n == 96 and tokens == 384 and not paired
         assert reuse[3] == reuse[11] == 20
@@ -426,7 +430,7 @@ def bind(
     if dual_sender:
         assert fabric
         cache_options.append(("DUAL_SENDER", "1"))
-    if timing is not None and queries == shards == 4 and short_direct:
+    if timing is not None and queries == shards == 4 and short_direct and not scan_profile:
         cache_options.append(("SHORT_TIMING", "1"))
     if parallel_select:
         assert short_direct and split_direct and queries == shards == 4
@@ -450,8 +454,13 @@ def bind(
         assert compact and split_index and queries == 8 and shards == 6 and canonical
         cache_options.append(("ADAPTIVE_COMPACT", "1"))
     if scan_profile:
-        assert timing is not None and own_queries and queries == 8 and pos.shape[-1] <= 256
-        assert split_merge and share_cutoff and prefetch_index and not (peer_index or tagged_index or split_direct)
+        assert timing is not None and own_queries and pos.shape[-1] <= 256
+        assert not (peer_index or tagged_index)
+        if short_direct:
+            assert queries == shards == 4 and split_direct and not split_index
+            cache_options.append(("SHORT_SCAN", "1"))
+        else:
+            assert queries == 8 and split_merge and share_cutoff and prefetch_index and not split_direct
         cache_options.append(("SCAN_PROFILE", "1"))
     if prefetch_index:
         assert split_index

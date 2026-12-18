@@ -1499,3 +1499,25 @@ existing pull kernel checked 258624 row addresses and panel waits for
 each of 1, 4, 8 and 16 rows per group, including the final partial
 group, both one- and two-link layouts and capacities 64 through 512.
 Use --dsa-pull-rows 8 to evaluate the eight-row variant.
+
+### Profile the short prompt's key and score queues
+
+In job 1797600475, sharing index keys from L1 preserved all updates,
+residuals and cache data for T4096 but gave no measurable speedup.
+The latest P32384 profile in 1797594172 took 619.46 µs per worker
+for the 256 score pages and 324.23 µs for K/V gathering and attention.
+The index DRAM floor is 393.2 µs, and 256 pages of 4 HiFi4 tile products
+at 256 cycles/product take 194.2 µs. Saving 350 cycles/page of BF16
+data packing would take 66 µs off a 384-row window at this length, or
+about 23 ms across all eight layers of a 32768-token prompt assuming
+linear cost and no other bottleneck. Estimate 0.08 h to instrument
+the raw-key and two score queues and probe Blackhole fast tilization.
+
+Implementation and host checks took 0.04 h. A host mock checked
+1024 tilization sequences, covering 4-, 8- and 32-tile inputs and
+both halves of each K/V row. Use --scan-profile --compare-fast-tiles
+on a short direct split run. The nine counters show key reservation,
+issue, barrier, odd-row queue wait, odd-row processing, release,
+even-row wait, even-row processing and TP return. Hardware checks
+compare every attention head, ordered position and cache word against
+ordinary BF16 tilization for each prefix.

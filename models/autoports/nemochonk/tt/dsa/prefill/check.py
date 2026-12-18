@@ -82,6 +82,7 @@ def run(
     share_short,
     local_kv,
     local_index,
+    fast_tiles,
     half_index,
     half_attention,
     row_max,
@@ -254,6 +255,7 @@ def run(
         share_short=share_short,
         local_kv=local_kv,
         local_index=local_index,
+        fast_tiles=fast_tiles,
         half_index=half_index,
         half_attention=half_attention,
         row_max=row_max,
@@ -287,7 +289,7 @@ def run(
         us = data[:, 2:7] / data[:, 1:2] / 1350
         print("microseconds per core per query. score stream / select / ids / attention / total")
         print("p50", us.median(dim=0).values.tolist(), "max", us.amax(dim=0).tolist())
-        if queries == shards == 4 and short_direct and prefix + tokens > 2048:
+        if queries == shards == 4 and short_direct and prefix + tokens > 2048 and not scan_profile:
             detail = data[:, 7:11] / data[:, 1:2] / 1350
             print("microseconds per core per query, KV gather / wait for output / unpack / TP return")
             print("short p50", detail.median(dim=0).values.tolist(), "max", detail.amax(dim=0).tolist())
@@ -301,7 +303,9 @@ def run(
             detail = data[:, 7:16] / data[:, 1:2] / 1350
             print("microseconds per core per query, concurrent counters")
             print(
-                "key reserve / issue / barrier / score wait / consume / cutoff / refine BRISC / refine NCRISC / return"
+                "key reserve / issue / barrier / odd wait / consume / release / even wait / consume / return"
+                if short_direct
+                else "key reserve / issue / barrier / score wait / consume / cutoff / refine BRISC / refine NCRISC / return"
             )
             print("p50", detail.median(dim=0).values.tolist(), "max", detail.amax(dim=0).tolist())
     ids = [ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(selected)]
@@ -445,6 +449,7 @@ def run(
             or share_short
             or local_kv
             or local_index
+            or fast_tiles
             or half_index
             or half_attention
             or multicast_index
@@ -557,9 +562,15 @@ def check_case(mesh, args, ckpt, path):
         variants = [(False, False, False), (True, a.spaced_cutoff, a.adaptive_compact)]
     else:
         variants = [(a.global_cutoff, a.spaced_cutoff, a.adaptive_compact)]
+    if a.compare_fast_tiles:
+        assert a.short_direct and a.queries == a.shards == 4
+        a.check_transport = True
+    tests = [
+        (*v, use_fast) for v in variants for use_fast in ((False, True) if a.compare_fast_tiles else (a.fast_tiles,))
+    ]
     for p in a.prefix:
         state = torch.get_rng_state()
-        for global_cutoff, spaced_cutoff, adaptive_compact in variants:
+        for global_cutoff, spaced_cutoff, adaptive_compact, fast_tiles in tests:
             torch.set_rng_state(state)
             print(
                 "layer",
@@ -572,6 +583,8 @@ def check_case(mesh, args, ckpt, path):
                 spaced_cutoff,
                 "adaptive",
                 adaptive_compact,
+                "fast tiles",
+                fast_tiles,
                 flush=True,
             )
             run(
@@ -638,6 +651,7 @@ def check_case(mesh, args, ckpt, path):
                 a.share_short,
                 a.local_kv,
                 a.local_index,
+                fast_tiles,
                 a.half_index,
                 a.half_attention,
                 a.row_max,
@@ -693,12 +707,14 @@ def main():
     compare_modes.add_argument(
         "--compare-cutoffs", action="store_true", help="Run original then global cutoff with identical inputs"
     )
+    compare_modes.add_argument("--compare-fast-tiles", action="store_true", help="Compare BF16 tilizers on one input")
     parser.add_argument("--parallel-select", action="store_true")
     parser.add_argument("--dual-sender", action="store_true")
     parser.add_argument("--fast-scatter", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=0)
+    parser.add_argument("--fast-tiles", action="store_true")
     parser.add_argument("--half-index", action="store_true")
     parser.add_argument("--half-attention", action="store_true")
     parser.add_argument("--row-max", action="store_true")

@@ -292,8 +292,18 @@ inline void index(
             constexpr auto room = CHUNK;
 #endif
             const auto high = !direct && base + room < end ? base + room : end;
+#ifdef SHORT_SCAN
+            uint32_t stall = 0, consume_time = 0;
+#endif
             for (uint32_t k = base; k < high; k += 32) {
+#ifdef SHORT_SCAN
+                const auto before = stamp();
+#endif
                 cb_wait_front(LOGITS, 1);
+#ifdef SHORT_SCAN
+                const auto ready = stamp();
+                stall += ready - before;
+#endif
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(LOGITS));
                 for (uint32_t r = 0; r < nr; r += step) {
@@ -304,7 +314,15 @@ inline void index(
                 probe(origin, k, dump_row);
 #endif
                 cb_pop_front(LOGITS, 1);
+#ifdef SHORT_SCAN
+                consume_time += stamp() - ready;
+#endif
             }
+#ifdef SHORT_SCAN
+            auto timing = words(get_read_ptr(INFO) + 1024);
+            timing[6] = stall;
+            timing[7] = consume_time;
+#endif
             const auto done = stamp();
             if (direct) {
                 perf.gather += done - begin;
@@ -638,7 +656,12 @@ void kernel_main() {
             timing[0] += WORKERS * words(get_read_ptr(INFO) + BUSY_FLAGS)[2];
 #endif
             for (uint32_t j = 0; j < 8; ++j) {
-                timing[7 + j] = sparse && !s.early ? words(get_read_ptr(INFO) + 1024)[j] : 0;
+#ifdef SHORT_SCAN
+                const bool recorded = sparse && split_direct(start + mine + owned, owned);
+#else
+                const bool recorded = sparse && !s.early;
+#endif
+                timing[7 + j] = recorded ? words(get_read_ptr(INFO) + 1024)[j] : 0;
             }
             timing[15] = perf.attention - return_start;
 #elif defined(SHORT_TIMING)

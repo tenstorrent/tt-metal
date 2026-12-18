@@ -305,8 +305,18 @@ void kernel_main() {
                 clear(hist + 8192);
                 clear(hist + 24576);
             }
+#ifdef SHORT_SCAN
+            uint32_t reserve = 0, issue = 0, barrier = 0, stall = 0, consume_time = 0;
+#endif
             const auto consume_odd = [&](uint32_t k) {
+#ifdef SHORT_SCAN
+                const auto before = stamp();
+#endif
                 cb_wait_front(SECOND_LOGITS, 1);
+#ifdef SHORT_SCAN
+                const auto ready = stamp();
+                stall += ready - before;
+#endif
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(SECOND_LOGITS));
                 for (uint32_t j = 0; 1 + 2 * j < nr; ++j) {
@@ -319,6 +329,9 @@ void kernel_main() {
                     add_scores(1 + j * 2, start + i - lo, k - lo, hi - lo, scores, dst, hist, odd_sizes[j]);
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
+#ifdef SHORT_SCAN
+                consume_time += stamp() - ready;
+#endif
             };
 #endif
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
@@ -566,6 +579,9 @@ void kernel_main() {
                 for (; next < hi; next += 32) {
                     consume_odd(next);
                 }
+#ifdef SHORT_SCAN
+                const auto release = stamp();
+#endif
 #ifdef LOCAL_INDEX
                 // Every full-history page has passed its read barrier. Do
                 // not release either selector until all remote readers
@@ -573,6 +589,15 @@ void kernel_main() {
                 if (history) {
                     cache_barrier(id, 2);
                 }
+#endif
+#ifdef SHORT_SCAN
+                auto timing = words(get_read_ptr(INFO) + 1024);
+                timing[0] = reserve;
+                timing[1] = issue;
+                timing[2] = barrier;
+                timing[3] = stall;
+                timing[4] = consume_time;
+                timing[5] = stamp() - release;
 #endif
                 const auto gate = words(get_semaphore(4));
                 noc_semaphore_set(gate, 1);
