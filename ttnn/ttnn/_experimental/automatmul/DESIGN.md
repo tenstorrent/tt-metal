@@ -13081,6 +13081,33 @@ gives one sender at P <= 2 with natural K order), but with it the P 1 plans keep
 20-25 % light) while P 2 is light for its own reason, so the comparisons it flips are not priced from the same footing.
 GPROG (above) is the footing; GSND is re-evaluated after P 2 (§4 R2D5-2).
 
+### 2.67 The 2D strip readers' requests on per-door VCs; R2D-2's block 0 is request head-of-line (R2D6, 2026-12-18)
+
+Branch `tcheda/automatmul-r2d3` (R2D5's successor). Tools: `scratchpad/r2d6/` (`lk.py` / `fluid.py`: NoC1 response-link
+loads and a round-robin fluid model of block 0; `hol/hol2d.cpp`: noc::hol_waits on the 2D strip flows; `owlrel2.py`: the
+release-time bound of the L1-sharded output writes from the writers' zones).
+
+**R2D-2's slow rows in block 0 are request head-of-line blocking, not the response links.** dt_dn M 1024 R (tr 3/7 1x4,
+stock in1 sender, readers (1, r + 2) on NoC1; 289684 QB2 / 289685 Galaxy zones, identical in cycles): block 0's reads end
+at y 2-4 6.7-7.4 k cycles after the start, y 5 9.4, y 6 11.3, y 7-9 10.0-10.6, y 10 9.0 (ibw 16); at ibw 8 every row
+3.5-4.7 k. Neither the response links (west column 0 carries 7456 flits, the east column 9 6624: a round-robin fluid model
+of both routing orders gives no such row pattern) nor the doors (every bank serves 8 columns) explain it. The 2D program
+issues the strip reads on the default read VC (1D's strips use bank & 3, AMM_IN1_VCMAP; 2D only had the 2D_WVC trial,
+§2.18 L1, whose bank & 3 map leaves this crossing). On NoC1 a request to an east door (EP_NOC1 (9, y)) runs north up the
+reader column, then west along the door's row through the same row's west door router (0, y) (banks 0 / 4, 1 / 5, 2 / 6,
+3 / 7 share rows 1, 10, 4, 7), where it queues behind that west door's unaccepted requests (N9 P13). noc::hol_waits
+(unchanged, REQ_DOOR_ACC, merge) on these flows: r4 / r5 3.5 k, r6 3.0, r7 2.5, r8 / r9 2.0, r0-r3 0 at ibw 16 (measured
+excess over the fast rows y 6 +4.0, y 7 +3.3, y 8 +3.1, y 9 +2.7, y 10 +1.7 k); at ibw 8 it gives 1.75 k against
+0.2-0.5 k measured (open: the piece sizes).
+
+**The fix, behind debug hook `2D_I1VC` (default off; "1" transposed programs, "2" every strip program).** mm2d_program
+defines AMM_IN1_VCMAP (the kernel's existing VC path, one_packet reads, the PF2 end-of-kernel VC restore) from
+cost::door_vcs over the program's (in1 sender, bank) request routes on the sender's NoC: the dt_dn R pick maps the west
+doors to VC 0 and the east doors to VC 1 (21760). Not for the collectives' programs (extra.posted false), nor with a
+segment over one NoC packet (K17). Static VCs only; the doors are unchanged. Offline: the krn audit with the hook ("2")
+is identical to without it fabric off and on (857 programs OK, 0 exposed); the price does not change (2D prices no
+request head-of-line). Device A / B, race and per-request zones: §4 R2D6-1.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -15165,6 +15192,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **R2D5-3 (§2.66): R2D-2 on Galaxy.** dt_dn M 1024 with a bf8 weight: today's ibw 16 pick measured 3.1-5.5 % slower than
   ibw 8 (in place and prepared), bf16 weights in place 0.4-0.6 % (291750). Port BLK-1b's il_starve (R2D2-2) so the
   depth's starvation is priced; then ABBA the moves on Galaxy and QB2 (QB2 measured ibw 16 <= ibw 8 everywhere).
+- **R2D6-1 (§2.67): 2D_I1VC on the device.** Galaxy (and QB2) ABBA of dt_dn M 1024 picks and forced R ibw 16 / 8 with the
+  hook off / on, a 100k race of the hooked program on both consumer NoCs, the per-request block-0 zones off / on. If the
+  hook removes the slow rows, turn it on (every changed cell ABBA'd <= old and <= tt on both platforms) and re-check
+  whether the 2D il_starve seed (R2D5-3) is still needed.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
   compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
   zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
