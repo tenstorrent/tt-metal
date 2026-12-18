@@ -127,6 +127,31 @@ def test_nat6_bias_output_tensor(device, plan, M, N, kind, activation):
     check(f"out_bias:{plan}:{kind}:{activation}", out, ACT[activation](a_q @ w_t + b_q))
 
 
+@pytest.mark.parametrize("plan", [None, "2D", "BANDS"])
+@pytest.mark.parametrize("activation", [None, "silu", "selu"])
+@pytest.mark.parametrize("kind", ["dram_i", "folded"])
+def test_nat6_bias_output_tensor_unfused(device, plan, activation, kind):
+    """R12a's safety path: a plan that does not fuse the bias (debug hook BIAS_NOFUSE) writes output_tensor in place and
+    the add goes into it in place (same buffer, no copy), the activation as the add's post-op"""
+    from ttnn._experimental.automatmul import _debug
+
+    M, K, N = 32, 1024, 1024
+    w_t, w = prepared(device, K, N)
+    shape = (1, 2, M, K) if kind == "folded" else (1, 1, M, K)
+    a, a_q = act(device, shape)
+    b, b_q = bias(device, (1, 1, 1, N))
+    out = ttnn.from_torch(torch.zeros(*shape[:-1], N), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    addr = out.buffer_address()
+    kw = {} if plan is None else {"plan": plan}
+    with _debug.force(BIAS_NOFUSE="1"):
+        y = amm.linear(a, w, bias=b, activation=activation, optional_output_tensor=out, **kw)
+        io = info(w).get("io", [])
+    assert y is out and out.buffer_address() == addr
+    assert not any("preallocated" in s for s in io), io
+    assert any(s.startswith("bias: added after the matmul into output_tensor") for s in io), io
+    check(f"out_bias_unfused:{plan}:{activation}:{kind}", out, ACT[activation](a_q @ w_t + b_q))
+
+
 # ------------------------------------------------------------------- F7: unfused bias + selu / softplus
 @pytest.mark.parametrize("activation", ["selu", "softplus", "gelu"])
 @pytest.mark.parametrize("kind", ["full", "batched", "row"])

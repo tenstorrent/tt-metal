@@ -121,6 +121,8 @@ ones this package applies (the ops' arguments):
                       since INT4; DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
+  BIAS_NOFUSE=1       C++: every plan runs without its bias and activation and matmul_io adds both after (one ttnn.add,
+                      into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
@@ -144,7 +146,8 @@ KNOWN = frozenset({"ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_SDDOOR", "1D_FIT3", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
-                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP"})
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
+                   "BIAS_NOFUSE"})
 
 
 def _check(names, where):

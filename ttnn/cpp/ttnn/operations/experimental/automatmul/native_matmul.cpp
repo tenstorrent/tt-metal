@@ -406,6 +406,11 @@ bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) 
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
         return false;  // SwiGLU: no fused bias (matmul_io adds it after)
     }
+    // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
+    // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse
+    if (prim::debug::get_or("BIAS_NOFUSE", "") == "1") {
+        return false;
+    }
     if (e.l1s) {
         return true;  // GATHER / native 2D fuse it; the conversion route's interleaved call does (NAT6)
     }
