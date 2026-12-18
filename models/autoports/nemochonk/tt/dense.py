@@ -69,7 +69,7 @@ class Wide:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, b, site, peers, res, x, out, update):
+    def program(self, b, site, peers, res, x, out, update, mixer=(), done=0):
         recv, sem = b.sites[site]
         cb = b._cb
         cbs = [
@@ -91,8 +91,15 @@ class Wide:
             compile_time_args=[len(peers)] + ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args(),
             runtime_args=args(
                 b.core,
-                [self.gamma.buffer_address(), recv.buffer_address(), ttnn.get_global_semaphore_address(sem), *peers],
+                [
+                    self.gamma.buffer_address(),
+                    recv.buffer_address(),
+                    ttnn.get_global_semaphore_address(sem),
+                    *peers,
+                    *mixer,
+                ],
             ),
+            defines=[("MIXER", str(len(mixer))), ("MIXER_DONE", str(done))] if mixer else [],
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         compute = ttnn.KernelDescriptor(

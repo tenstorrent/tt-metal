@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: Apache-2.0
+"""A flat residual, two bank-local projections and a head-local mixer in one program."""
+
+import math
+
+import torch
+
+import ttnn
+
+from .dense import BF16, Wide, coords, flat, ring, stream
+from .gdp import op as gdp
+from .gdp.cases import parameters, state_tiles
+from .probe import KERNELS
+
+
+def packed_layouts(up, down, readers):
+    """Stack both projections per reader, input dimension contiguous within each column."""
+
+    def pack(w):
+        return w.reshape(8, readers, -1, 32, w.shape[-1]).transpose(-1, -2).flatten(2, 3)
+
+    for a, b in zip(up, down):
+        wt = torch.cat((pack(a), pack(b)), dim=2)
+        yield wt.reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
+
+
+class GDP:
+    excluded = gdp.WORKERS
+    out_k = 12
+    in_width = 6 * 784
+    done = 6
+
+    def __init__(self, mesh, w):
+        self.mesh = mesh
+        self.packed = gdp.dram(mesh, parameters(w).chunk(4), BF16)
+        self.ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.WORKERS])
+        self.reset()
+
+    def reset(self, history=None, state=None):
+        if history is None:
+            history = torch.zeros(24, 3, 704)
+            state = torch.zeros(24, 128, 64)
+        self.history = gdp.dram(self.mesh, [a.reshape(6, 2112) for a in history.chunk(4)], BF16)
+        self.state = gdp.dram(self.mesh, [state_tiles(a) for a in state.chunk(4)], ttnn.float32)
+
+    def weights(self, w):
+        names = ("wq", "wk", "wv", "w_beta", "w_decay", "wo_gate")
+        mat = torch.cat([w(k + ".weight").reshape(24, -1, 3072) for k in names], dim=1)
+        return torch.nn.functional.pad(mat, (0, 0, 0, 12)).reshape(4, self.in_width, 3072), w("wo.weight").chunk(
+            4, dim=1
+        )
+
+    def fragment(self, excluded, projected, mixed):
+        tensors = [self.packed, self.history, self.state]
+        return (*gdp.stage(self.mesh, *tensors, projected, mixed), tensors)
+
+
+class Mixer(stream._BankStreamOp):
+    def __init__(self, mesh, ckpt, index, stage=GDP, readers=4):
+        super().__init__(mesh, readers, exclude=(ring.BOUNDARY_CORE, *stage.excluded))
+        prefix = f"layers.{index}."
+        self.wide = Wide(mesh, lambda k: ckpt(prefix + k), "attention")
+        self.stage = stage(mesh, lambda k: ckpt(prefix + "attention." + k))
+        up, down = self.stage.weights(lambda k: ckpt.raw(prefix + "attention." + k))
+        workers = 8 * readers
+        self.cols = math.ceil(self.stage.in_width / (32 * workers))
+        self.padded = 32 * workers * self.cols
+        assert 96 % workers == 0
+        up = torch.nn.functional.pad(up, (0, 0, 0, self.padded - self.stage.in_width))
+        weights = list(packed_layouts(up, down, readers))
+        self.weights = stream.as_stream_tensor(mesh, weights, len(weights[0]), BF16, None)
+        self.peers = coords(mesh, [a[0] for a in self.assignments])
+
+    def bind(self, b, site, res, out):
+        x, update, partial = (flat(self.mesh_device, 3) for _ in range(3))
+        projected = flat(self.mesh_device, math.ceil(self.padded / 1024))
+        mixed = flat(self.mesh_device, math.ceil(self.stage.out_k / 32))
+        down_cols = 12 // self.readers
+        down_k = self.stage.out_k
+        chunk = math.gcd(96, down_k)
+        tiles = 96 * self.cols + down_k * down_cols
+        rt = ttnn.RuntimeArgs()
+        wt = ttnn.RuntimeArgs()
+        for core, bank, r, vc in self.assignments:
+            idx = bank * self.readers + r
+            rt[core.x][core.y] = [self.weights.buffer_address(), bank, vc, r * tiles * 2048]
+            wt[core.x][core.y] = [
+                *b.noc_xy,
+                x.buffer_address(),
+                projected.buffer_address() + 64 * self.cols * idx,
+                mixed.buffer_address(),
+                partial.buffer_address() + 64 * down_cols * idx,
+            ]
+        fragment, mem, signals, state = self.stage.fragment(self.cores.merge(b.cores), projected, mixed)
+
+        def build():
+            cb = self._cb
+            cbs = [
+                cb(0, BF16, 64, 96, tiny=True),
+                cb(1, BF16, 2048, chunk * 4),
+                cb(2, BF16, 64, down_k, tiny=True),
+                cb(16, BF16, 64, self.cols, tiny=True),
+                cb(17, BF16, 64, down_cols, tiny=True),
+            ]
+            reader = ttnn.KernelDescriptor(
+                kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
+                core_ranges=self.cores,
+                compile_time_args=[1, chunk, tiles // chunk, 2048, stream._page_bytes(chunk, 2048), 4],
+                runtime_args=rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            writer = ttnn.KernelDescriptor(
+                kernel_source=str(KERNELS / "mixer_writer.cpp"),
+                core_ranges=self.cores,
+                compile_time_args=[self.cols, down_cols, down_k],
+                runtime_args=wt,
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            compute = ttnn.KernelDescriptor(
+                kernel_source=str(KERNELS / "mixer_compute.cpp"),
+                core_ranges=self.cores,
+                compile_time_args=[self.cols, down_cols, down_k, chunk],
+                runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+            )
+            extra, kernels = self.wide.program(
+                b, site, self.peers, res, x, out, update, self.stage.ready, self.stage.done
+            )
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.cores.merge(b.cores), 0) for i in (1, 2)]
+            return ttnn.ProgramDescriptor(
+                kernels=[reader, writer, compute, *kernels, *fragment], semaphores=sems + signals, cbs=cbs + extra + mem
+            )
+
+        program = b.sending_program(build, partial, site, self.cores)
+        tensors = [
+            res,
+            self.weights,
+            self.wide.gamma,
+            x,
+            projected,
+            mixed,
+            *state,
+            partial,
+            b.sites[site][0],
+            update,
+            out,
+        ]
+        return lambda: ttnn.generic_op(tensors, program), x, update
