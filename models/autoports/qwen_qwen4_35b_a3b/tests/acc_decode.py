@@ -593,6 +593,30 @@ def long_probe(a, H, toks, P, steps, ref, rs):
     position P?); (2) decode vs prefill logits from each --long-dd start; (3) decode from P with zero caches (no
     prefill): finite / entropy (decode path mechanically sane at large positions?)."""
     res = {}
+    import ttnn
+
+    # (0) caches written by the prefill of [0, P): compressed indexer keys (16 per page) and K rows per position
+    H.P.prefill(toks[:P], 0, 0)
+    st, pt = H.st, H.st.page_table[0]
+    chip0 = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+    for li in sorted(st.idx_comp):
+        c = chip0(st.idx_comp[li])
+        nc = P // 4
+        rows = torch.stack([c[int(pt[i // 16]), 0, i % 16] for i in range(nc)])
+        bad = (~torch.isfinite(rows).all(-1)) | (rows.abs().sum(-1) == 0)
+        kc = chip0(st.k[li])
+        krows = torch.stack([kc[int(pt[q // 64]), 0, q % 64] for q in range(0, P, 61)])
+        kbad = (~torch.isfinite(krows).all(-1)) | (krows.abs().sum(-1) == 0)
+        e = dict(
+            li=li,
+            comp_bad=int(bad.sum()),
+            comp_first_bad=int(bad.nonzero()[0]) if bad.any() else None,
+            comp_norm_q=[float(rows[i * nc // 4 : (i + 1) * nc // 4].norm(dim=-1).mean()) for i in range(4)],
+            k_bad_sampled=int(kbad.sum()),
+            k_first_bad_pos=int(kbad.nonzero()[0]) * 61 if kbad.any() else None,
+        )
+        res.setdefault("caches", []).append(e)
+        print(f"[probe cache] {json.dumps(e)}", flush=True)
     H.P.prefill(toks[: P - 64], 0, 0)
     pl = H.P.prefill(toks[P - 64 : P + 64], 0, P - 64, all_logits=True).float().reshape(128, -1)
     pp = rs["prefill_positions"].tolist()
