@@ -32,6 +32,7 @@ from helpers.golden_generator.heavyweight.operations import (
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
     EltwiseBinarySpec,
+    Fill,
     FoldLayout,
     In,
     MatmulGolden,
@@ -62,6 +63,7 @@ from helpers.llk_params import (
     ReduceDimension,
     ReducePool,
     Transpose,
+    format_dict,
 )
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -1718,6 +1720,92 @@ def test_typecast_refuses_float16():
         ValueError, match="not modelled"
     ):  # allow-pytest.raises: host-only test
         Typecast(DataFormat.Float16, DataFormat.Float32)
+
+
+# SFPU fill
+
+
+def _fill(fill, dest_format, model=SfpuModel.Granular):
+    """A tile of ones unpacked to Dest as `dest_format`, filled, and packed
+    in that format."""
+    dtype = format_dict[dest_format]
+    golden = get_golden(SfpuSpec(fill), QUASAR)
+    return golden.run(
+        torch.ones(TILE, dtype=dtype),
+        dest_format,
+        dest_format,
+        dest_acc=dest_format in (DataFormat.Float32, DataFormat.Int32),
+        dest_format=dest_format,
+        sfpu_model=model,
+    ).flatten()
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "dest_format, expected",
+    [
+        (DataFormat.Float32, 1.0 + 2**-20),
+        (DataFormat.Float16_b, 1.0),
+    ],
+)
+def test_float_fill_stores_in_the_format_dest_holds(model, dest_format, expected):
+    """The store takes its format from Dest, so a Float16_b Dest keeps the top
+    16 bits of the value."""
+    out = _fill(Fill(1.0 + 2**-20), dest_format, model)
+    assert torch.equal(out.float(), torch.full((TILE,), expected))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "fmt, value",
+    [
+        (DataFormat.Int32, -(2**31) + 1),
+        (DataFormat.Int16, 32767),
+        (DataFormat.Int8, 127),
+        (DataFormat.UInt8, 255),
+    ],
+)
+def test_integer_fill_stores_the_value(model, fmt, value):
+    out = _fill(Fill(value, fmt), fmt, model)
+    assert out.tolist() == [value] * TILE
+
+
+def test_integer_fill_below_int32_loads_only_the_low_16_bits():
+    """-5 loads as 0xFFFB with no sign, so INT8 stores its low 7 bits, 123.
+    The simplified model refuses it rather than giving -5."""
+    fill = Fill(-5, DataFormat.Int8)
+    assert _fill(fill, DataFormat.Int8)[0] == 123
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified"
+    ):  # allow-pytest.raises: host-only test
+        _fill(fill, DataFormat.Int8, SfpuModel.Simplified)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_float_fill_of_an_integer_dest_is_refused(model):
+    """Mode SRCB would store the float into the integer format Dest holds."""
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="float fill of a"
+    ):  # allow-pytest.raises: host-only test
+        _fill(Fill(5.0), DataFormat.Int32, model)
+
+
+@pytest.mark.parametrize(
+    "fmt, dest_format",
+    [(DataFormat.Int32, DataFormat.Int16), (DataFormat.Int8, DataFormat.Int32)],
+)
+def test_integer_fill_of_a_dest_of_another_width_is_refused(fmt, dest_format):
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="not modelled"
+    ):  # allow-pytest.raises: host-only test
+        Fill(5, fmt).dest_format_after(dest_format)
+
+
+def test_integer_fill_takes_an_int():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="takes an int"
+    ):  # allow-pytest.raises: host-only test
+        Fill(5.0, DataFormat.Int32)
 
 
 @pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)
