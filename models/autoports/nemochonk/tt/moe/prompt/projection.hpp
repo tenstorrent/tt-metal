@@ -13,12 +13,13 @@ void run() {
     if (!get_arg_val<uint32_t>(0)) {
         return;
     }
-    compute_kernel_hw_startup(input, weights, result);
+    compute_kernel_hw_startup(input, weights, tilized);
     for (uint32_t pass = 0; pass < (kind == 0 ? 3 : 1); ++pass) {
         const uint32_t stripes = pass == 0 ? 3 : 1;
         const uint32_t cols = pass == 0 ? 1 : 3;
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
+            pack_reconfig_data_format(tilized);
             tilize_init<true>(input, 32, tilized);
             for (uint32_t i = 0; i < stripes * blocks; ++i) {
                 cb_wait_front(input, 32);

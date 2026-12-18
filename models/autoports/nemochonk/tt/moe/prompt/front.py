@@ -216,6 +216,8 @@ class Prompt:
             output=self.out,
             selected=v["selected"],
             scores=v["scores"],
+            latent=v["latent"],
+            shared=v["partial"],
         )
 
 

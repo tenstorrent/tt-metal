@@ -28,7 +28,7 @@ def host(t):
     return values[0]
 
 
-def run(mesh, layer, b, gold, bias, n):
+def run(mesh, layer, b, gold, bias, n, w):
     old = upload(mesh, gold["input"][:n].reshape(-1, 3072))
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
@@ -58,6 +58,23 @@ def run(mesh, layer, b, gold, bias, n):
         good &= torch.allclose(
             prob / prob.sum(-1, keepdim=True) * 3.16, record.view(torch.float32)[:, 16:26], rtol=0.0005, atol=0.0001
         )
+    shortcut = host(view["shortcut"])[:n].float()
+    for k, pred, expected in (
+        ("scores", scores, torch.nn.functional.linear(shortcut, w("gate.weight")).sigmoid()),
+        (
+            "latent",
+            host(view["latent"])[:n].float(),
+            torch.nn.functional.linear(shortcut, w("routed_expert_down_proj.weight")),
+        ),
+        (
+            "shared",
+            sum(ttnn.to_torch(t)[:n, :3072].float() for t in ttnn.get_device_tensors(view["shared"])),
+            gold["shared_output"][:n],
+        ),
+    ):
+        err = (pred - expected).norm() / expected.norm()
+        print(k, "rel", err.item(), "first", pred[0, :4].tolist(), expected[0, :4].tolist(), flush=True)
+        good &= bool(err < 0.02)
     old_out = None
     for key in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
         ref = gold[key][:n].reshape(n, -1)
@@ -102,7 +119,7 @@ def main():
             gold = torch.load(a.folder / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
-                run(mesh, layer, b, gold, ckpt(f"layers.{i}.router_biases"), n)
+                run(mesh, layer, b, gold, ckpt(f"layers.{i}.router_biases"), n, lambda key: ckpt(f"layers.{i}." + key))
     finally:
         ttnn.close_mesh_device(mesh)
 
