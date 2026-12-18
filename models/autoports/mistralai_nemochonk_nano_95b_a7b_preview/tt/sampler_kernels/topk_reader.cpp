@@ -2,6 +2,7 @@
 // Per-chip top-32 (sampler_fast.LocalTopK), reader (NCRISC): this core's n logits tiles [t0, t0 + n) into CB 0 in
 // groups of 8, and an all-ones bf16 scaler tile (reduce MAX) into CB 1.
 // Common args: logits address, n. Per-core args: t0.
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {

@@ -2,6 +2,7 @@
 // Per-chip top-32 (sampler_fast.LocalTopK), compute: the row maxima of every logits tile (reduce MAX over the 32
 // columns; bf16 max is exact), one output tile per input tile (column 0 = the 32 row maxima) into CB 2.
 // Common args: n (tiles of this core, a multiple of 8).
+#include "api/debug/kernel_profiler.hpp"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/reduce.h"

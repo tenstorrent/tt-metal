@@ -14,6 +14,7 @@
 // values bf16 TILE [32, 32], indices uint16 TILE [32, 32] (index within the shard).
 // Common args: n, G, logits address, out values address, out indices address. Per-core args: core index, then the
 // NoC x, y of the merge cores of rows 0..31.
+#include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
