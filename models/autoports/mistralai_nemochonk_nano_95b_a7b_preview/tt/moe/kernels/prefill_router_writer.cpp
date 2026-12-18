@@ -35,6 +35,13 @@ void kernel_main() {
     const uint32_t rc = get_arg_val<uint32_t>(5);
     const uint32_t r0 = get_arg_val<uint32_t>(6);  // this range's tokens [r0, r1) (may cover part of a tile row)
     const uint32_t r1 = get_arg_val<uint32_t>(7);
+    const uint32_t dbg_addr = get_arg_val<uint32_t>(8);  // 0: off; else 8 tick words of range rc (tests only)
+    auto wall = []() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+    // ticks: 0 wait p/key, 1 own top-k rows, 2 wait reader rows, 3 bucket append + record writes, 4 count page +
+    // list writes, 5 total
+    uint32_t tk[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const uint32_t tstart = wall();
+    uint32_t ta = tstart;
     if (n_tr == 0) {
         return;
     }
@@ -52,6 +59,8 @@ void kernel_main() {
         const uint32_t tr = tr0 + i;
         cb_wait_front(cb_p, NT);
         cb_wait_front(cb_key, NT);
+        tk[0] += wall() - ta;
+        ta = wall();
         auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_p));
         auto* key = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_key));
         noc_async_write_barrier();  // previous tile row's route records left L1
@@ -66,7 +75,11 @@ void kernel_main() {
         for (uint32_t r = a; r < mid; ++r) {
             nemo_moe::pf_row_topk(kk, pp, r, rec + r * 32);
         }
+        tk[1] += wall() - ta;
+        ta = wall();
         noc_semaphore_wait(done, i + 1);  // the reader's rows are in rec (invalidates the L1 cache while polling)
+        tk[2] += wall() - ta;
+        ta = wall();
         for (uint32_t r = a; r < b; ++r) {
             const uint32_t t = tr * 32 + r;
             volatile tt_l1_ptr uint32_t* rr = rec + r * 32;
@@ -85,6 +98,8 @@ void kernel_main() {
                 noc_async_write(out_l1 + r * 128, route.get_noc_addr(tr * 32 + r), 128);
             }
         }
+        tk[3] += wall() - ta;
+        ta = wall();
     }
     for (uint32_t g = 0; g < G; ++g) {
         const uint32_t b0 = g * E / G, b1 = (g + 1) * E / G;
@@ -108,4 +123,13 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+    tk[4] = wall() - ta;
+    tk[5] = wall() - tstart;
+    if (dbg_addr) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            counts[i] = tk[i];
+        }
+        noc_async_write(reinterpret_cast<uint32_t>(counts), get_noc_addr_from_bank_id<true>(rc % 8, dbg_addr + (rc / 8) * 32), 32);
+        noc_async_write_barrier();
+    }
 }

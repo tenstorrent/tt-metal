@@ -165,6 +165,12 @@ def main():
                       + ", ".join(f"{nm} {tk[busy, i].max():.0f}/{tk[busy, i].median():.0f}" for i, nm in enumerate(names))
                       + f"; chunks max {int(tk[:, 8].max() * 1350)}, experts/core max {int(tk[:, 10].max() * 1350)}"
                       f" median {float(tk[:, 10].median() * 1350):.0f}", flush=True)
+                if P.ROUTER_TICKS:
+                    rt = P.ROUTER_TICKS[-1].double() / 1350.0
+                    rn = ["wait p/key", "own topk", "wait reader", "bucket+rec", "lists out", "total"]
+                    print(f"RES T={T} router writer ticks (us; max / median over {rt.shape[0]} ranges): "
+                          + ", ".join(f"{nm} {rt[:, i].max():.0f}/{rt[:, i].median():.0f}" for i, nm in enumerate(rn)),
+                          flush=True)
                 cn = ["ctl idle", "tilize", "W1 phase", "W1 wait", "W2 phase", "W2 wait", "total"]
                 print(f"RES T={T} experts compute ticks (us; max / median over cores with work): "
                       + ", ".join(f"{nm} {tk[busy, 16 + i].max():.0f}/{tk[busy, 16 + i].median():.0f}"

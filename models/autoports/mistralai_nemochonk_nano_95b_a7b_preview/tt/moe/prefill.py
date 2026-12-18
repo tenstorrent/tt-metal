@@ -336,7 +336,7 @@ def _cc_u2d(u2d):
     return cc
 
 
-def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
+def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G, dbg_addr=0):
     n_tr = T // 32
     capr, n_rc = router_layout(T, len(cores))
     use = cores[:n_rc]
@@ -354,7 +354,8 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
         n = tr1 - tr0
         rr[c.x][c.y] = [logits.buffer_address(), bias_t.buffer_address(), tr0, n, r0, r1]
         cr[c.x][c.y] = [n]
-        wr[c.x][c.y] = [route_t.buffer_address(), bcnt.buffer_address(), blist.buffer_address(), tr0, n, rc, r0, r1]
+        wr[c.x][c.y] = [route_t.buffer_address(), bcnt.buffer_address(), blist.buffer_address(), tr0, n, rc, r0, r1,
+                        dbg_addr]
     u2d = [ttnn.UnpackToDestMode.Default] * 64
     u2d[CB_L] = ttnn.UnpackToDestMode.UnpackToDestFp32
     u2d[CB_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -437,6 +438,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
 
 
 PROF = None  # set to {} to get per-stage host times (synchronizes between stages; for tests only)
+ROUTER_TICKS = []  # router writer per-range phase ticks ([n_rc, 8] per call, collected with EXPERT_TICKS)
 EXPERT_TICKS = None  # set to [] to collect the experts reader's per-core phase ticks ([G, 16] per call; tests only)
 # NEMO_MOE_PROF=sync: per-stage synchronized times of every moe_prefill call; =host: per-stage host (enqueue) times,
 # no synchronization. Both print a summary at exit (mean over the second half of the calls: after the warm-up).
@@ -495,8 +497,13 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     route_t = _rm(mesh, [T, 32], ttnn.uint32)
     bcnt = _rm(mesh, [n_rc, G * 16 + 16], ttnn.uint32)  # group counts + touched bitmap per router range
     blist = _rm(mesh, [n_rc * L.E, capr * 2], ttnn.uint32)
-    ttnn.generic_op([logits, w.bias_t, route_t, bcnt, blist], router_program(logits, w.bias_t, route_t, bcnt, blist,
-                                                                               T, cores, G))
+    rdbg = _rm(mesh, [n_rc, 8], ttnn.uint32) if EXPERT_TICKS is not None else None
+    ttnn.generic_op([logits, w.bias_t, route_t, bcnt, blist] + ([rdbg] if rdbg is not None else []),
+                    router_program(logits, w.bias_t, route_t, bcnt, blist, T, cores, G,
+                                   rdbg.buffer_address() if rdbg is not None else 0))
+    if rdbg is not None:
+        ROUTER_TICKS.append(ttnn.to_torch(ttnn.get_device_tensors(rdbg)[0]).reshape(n_rc, 8).long())
+        ttnn.deallocate(rdbg)
     _mark(mesh, "router_topk_bucket")
     if debug is not None:
         debug["logits"] = ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).float().reshape(T, L.E)
