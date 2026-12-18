@@ -49,6 +49,18 @@ BLOCK_SIZE = 32  # vLLM --block-size; the full-attention group runs at 4x this
 # step, the sampler, page tables, prefill activations and the trace region keep besides weights and KV.
 DRAM_BYTES = int(os.environ.get("GEMMA4_DRAM_BYTES", 0)) or 34_111_622_144  # allocator total, 8 banks (measured)
 RESERVE_BYTES = int(os.environ.get("GEMMA4_RESERVE_BYTES", 0)) or 3 * (1 << 30)
+# DRAM_BYTES was measured with a 100 MB trace region (scripts/serve.sh). Traced prefill (GEMMA4_PREFILL_TRACE=1) needs
+# a larger region (GEMMA4_TRACE_REGION, same value as the plugin's trace_region_size: serve.sh --prefill-trace) and
+# keeps its per-length inputs (~40 MB at chunk 4096); both come out of the KV pool.
+TRACE_REGION_BASE = 100_000_000
+PREFILL_TRACE_INPUT_BYTES = 64 << 20
+
+
+def _extra_reserve():
+    extra = max(0, int(os.environ.get("GEMMA4_TRACE_REGION", TRACE_REGION_BASE)) - TRACE_REGION_BASE)
+    if os.environ.get("GEMMA4_PREFILL_TRACE", "0") == "1":
+        extra += PREFILL_TRACE_INPUT_BYTES
+    return extra
 
 
 def _core_class():
@@ -81,7 +93,7 @@ def kv_pool_blocks(max_batch: int) -> int:
         weights = core.weight_dram_bytes() if hasattr(core, "weight_dram_bytes") else int(core.WEIGHT_DRAM_BYTES)
     except AttributeError as e:  # the plugin would swallow AttributeError and fall back to a fixed budget
         raise RuntimeError(f"{core.__name__} must declare WEIGHT_DRAM_BYTES or weight_dram_bytes()") from e
-    free = DRAM_BYTES - weights - RESERVE_BYTES
+    free = DRAM_BYTES - weights - RESERVE_BYTES - _extra_reserve()
     return max(0, free // kv_bytes_per_block(BLOCK_SIZE, _kv_tile_bytes()))
 
 

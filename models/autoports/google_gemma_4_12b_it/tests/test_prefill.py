@@ -640,7 +640,7 @@ def run_trace(args):
     if args.warmup:
         u0 = dram_used()
         t0 = time.time()
-        pre_t.warmup(kv_b, lay_b)
+        pre_t.warmup(kv_b, lay_b, capture_now=True)
         log(
             f"warmup (capture {len(tr.buckets)} lengths + head) {time.time() - t0:.1f}s; DRAM +{(dram_used() - u0) / 1e6:.1f} MB"
         )

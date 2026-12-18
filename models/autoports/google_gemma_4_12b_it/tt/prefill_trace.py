@@ -21,7 +21,9 @@ written before the replay with ``copy_host_to_device_tensor``:
 
 Trace memory: every input and output tensor is allocated when the tracer is created (with the core, before any trace
 is captured), so no trace writes a tensor allocated after another trace's capture (the served path's
-``TT_METAL_TRACE_ALLOC_TRACKING=1`` refuses such a replay). Intermediates live only inside a trace's replay.
+``TT_METAL_TRACE_ALLOC_TRACKING=1`` refuses such a replay). Intermediates live only inside a trace's replay. The
+served warmup only compiles; each length is captured at its first use, after the decode warmup has made its own
+persistent allocations.
 
 Only one-row calls run traced (vLLM's batched prefill of several rows runs eagerly), through
 ``Gemma4Prefill.forward`` with a KV layout. A pass whose length has no slot, or whose tables cannot be expressed (a
@@ -395,8 +397,12 @@ class PrefillTracer:
             self.stats["captures"] += 1
         return ttnn.clone(self.logits_buf, memory_config=DRAM)
 
-    def warmup(self, kv, layout):
-        """Compile and capture every pass length on dummy inputs (all tables name block 0, the null block)."""
+    def warmup(self, kv, layout, capture_now=False):
+        """Compile every pass length and the head on dummy inputs (all tables name block 0, the null block).
+
+        capture_now=False (the served order): the traces are captured at each length's first use. The core's decode
+        warmup, which runs after this one, still allocates persistent tensors (attention stage, norm tiles), and a
+        trace captured before them could have its intermediates where they land."""
         if not self.layout_ok(layout):
             return
         key = self._kv_key(kv)
@@ -404,9 +410,13 @@ class PrefillTracer:
             if slot.tid is not None and slot.key == key:
                 continue
             self.reset(slot)
-            self._ensure_trace(slot, kv, layout, key)
-        if self.head_tid is None:
-            self._head_body()
+            if capture_now:
+                self._ensure_trace(slot, kv, layout, key)
+            else:
+                self._body(slot, kv, layout)
+                self.stats["eager_dev_passes"] += 1
+        self._head_body()
+        if capture_now and self.head_tid is None:
             self.head_tid = capture(self.dev, self._head_body)
             self.stats["captures"] += 1
         ttnn.synchronize_device(self.dev)

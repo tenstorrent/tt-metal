@@ -47,7 +47,7 @@ def main():
     log(f"KV dtype {kv[0][0].dtype}; traced {pre.tracer is not None}")
     if pre.tracer is not None:
         t0 = time.time()
-        pre.warmup(kv, layout)
+        pre.warmup(kv, layout, capture_now=True)
         log(f"trace warmup {time.time() - t0:.1f}s")
     res = {}
     for L, s0 in cases:

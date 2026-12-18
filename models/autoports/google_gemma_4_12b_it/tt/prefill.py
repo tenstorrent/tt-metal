@@ -808,10 +808,10 @@ class Gemma4Prefill:
         ttnn.deallocate(acc)
         return out
 
-    def warmup(self, kv, layout):
-        """Compile and capture the traced passes (no-op unless GEMMA4_PREFILL_TRACE=1)."""
+    def warmup(self, kv, layout, capture_now=False):
+        """Compile (capture_now: and capture) the traced passes (no-op unless GEMMA4_PREFILL_TRACE=1)."""
         if self.tracer is not None:
-            self.tracer.warmup(kv, layout)
+            self.tracer.warmup(kv, layout, capture_now=capture_now)
 
 
 def contiguous_page_tables(rows, max_len, layout, first_block=1):

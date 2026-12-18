@@ -2,6 +2,7 @@
 # Serve google/gemma-4-12B-it on this run's p150 chip with pinned flags.
 #
 #   scripts/serve.sh start [--standin] [--name TAG] [--max-num-seqs N] [--max-model-len L] [--timeout S]
+#                          [--prefill-trace]   (traced one-row prefill, GEMMA4_PREFILL_TRACE=1, 356 MB trace region)
 #   scripts/serve.sh stop  [--name TAG]
 #   scripts/serve.sh status [--name TAG]
 #
@@ -19,7 +20,7 @@ TT_METAL=$(cd "$MODEL_DIR/../../.." && pwd)
 WORK=/home/ttuser/bringup-gemma4-12b-p150/work
 PY=$TT_METAL/python_env/bin/python
 CMD=${1:-}; shift || true
-NAME=main; STANDIN=0; MAX_SEQS=16; MAX_LEN=262144; TIMEOUT=14400; THINK=default
+NAME=main; STANDIN=0; MAX_SEQS=16; MAX_LEN=262144; TIMEOUT=14400; THINK=default; PTRACE=0
 while [ $# -gt 0 ]; do
   case $1 in
     --standin) STANDIN=1 ;;
@@ -28,6 +29,7 @@ while [ $# -gt 0 ]; do
     --max-model-len) MAX_LEN=$2; shift ;;
     --timeout) TIMEOUT=$2; shift ;;
     --no-thinking) THINK=off ;;
+    --prefill-trace) PTRACE=1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -80,7 +82,8 @@ while [ "$PPORT" = "$VPORT" ]; do PPORT=$(free_port); done
 
 CORE=fused; [ $STANDIN = 1 ] && CORE=standin
 ARCH=Gemma4P150ForCausalLM
-TT_CFG='{"tt": {"sample_on_device_mode": "all", "trace_mode": "all", "trace_region_size": 100000000, "enable_model_warmup": true}}'
+TRACE_REGION=100000000; [ $PTRACE = 1 ] && TRACE_REGION=356000000
+TT_CFG='{"tt": {"sample_on_device_mode": "all", "trace_mode": "all", "trace_region_size": '$TRACE_REGION', "enable_model_warmup": true}}'
 CHAT_KW=()
 [ $THINK = off ] && CHAT_KW=(--default-chat-template-kwargs '{"enable_thinking": false}')
 ARGS=(
@@ -99,7 +102,7 @@ cat > "$LOGDIR/flags.json" <<EOF
 {"argv": $("$PY" -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${ARGS[@]}"),
  "core": "$CORE", "commit": "$(git -C "$TT_METAL" rev-parse HEAD)",
  "plugin_commit": "$(git -C /home/ttuser/bringup-gemma4-12b-p150/vllm-tt-plugin rev-parse HEAD)",
- "max_num_seqs": $MAX_SEQS, "max_model_len": $MAX_LEN, "thinking": "$THINK"}
+ "max_num_seqs": $MAX_SEQS, "max_model_len": $MAX_LEN, "thinking": "$THINK", "prefill_trace": $PTRACE}
 EOF
 
 # Idle servers log nothing: the watchdog's silence limit is the server's timeout; client-side timeouts catch hangs.
@@ -110,6 +113,7 @@ STALL_S=$TIMEOUT setsid "$HERE/devjob.sh" "$TIMEOUT" "$LOGDIR/server.log" -- env
   TTNN_NANBEIGE_SAMPLING_TOP64=1 \
   VLLM_SERVER_DEV_MODE=1 \
   GEMMA4_CORE=$CORE \
+  GEMMA4_PREFILL_TRACE=$PTRACE GEMMA4_TRACE_REGION=$TRACE_REGION \
   GEMMA4_STATS_FILE="$LOGDIR/stats.json" \
   TT_MODEL_CLASS_OVERRIDES="$ARCH=models.autoports.google_gemma_4_12b_it.tt.generator_vllm:$ARCH" \
   PYTHONPATH="$TT_METAL${PYTHONPATH:+:$PYTHONPATH}" \
