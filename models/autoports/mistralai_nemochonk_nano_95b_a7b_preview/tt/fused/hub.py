@@ -160,7 +160,7 @@ class Hub:
     """The HUB role of one sublayer program."""
 
     def __init__(self, prog, state: ResidualState, *, gamma=None, read_logits=None, write_logits=None,
-                 retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5):
+                 retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5, debug=0):
         """parity: this sublayer's; its partials land in z[parity] (z_slot_addr, zsem). The write consumes
         z[parity] (tail_write: this sublayer's update, at the end of this program) or z[1 - parity] (head_write:
         the previous sublayer's update, deferred to the head of this program and fused with the read; then
@@ -172,6 +172,7 @@ class Hub:
         mesh = prog.mesh
         self.parity = parity
         self.zin = 1 - parity if head_write else parity
+        self.debug = debug
         self.head_write, self.tail_write = head_write, tail_write
         self.do_read = gamma is not None
         hc = p.cores
@@ -224,7 +225,7 @@ class Hub:
                      hub_cb_a=self.cb_a, hub_cb_sq=self.cb_sq, hub_cb_part=self.cb_part, hub_cb_parts=self.cb_parts,
                      hub_cb_j=self.cb_j, hub_cb_p=self.cb_p, hub_cb_rs=self.cb_rs, hub_cb_act=self.cb_act,
                      hub_rt=p.RT, hub_f=p.F, hub_h=p.H, hub_r=p.R, hub_head_write=int(self.head_write),
-                     hub_tail_write=int(self.tail_write), hub_read=int(self.do_read))
+                     hub_tail_write=int(self.tail_write), hub_read=int(self.do_read), hub_debug=self.debug)
         nbanks = mesh.dram_grid_size().x
         cidx = {(c.x, c.y): i for i, c in enumerate(p.cores)}
 

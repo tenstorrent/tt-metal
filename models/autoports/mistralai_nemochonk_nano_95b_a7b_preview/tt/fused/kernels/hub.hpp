@@ -50,6 +50,8 @@ struct Cfg {
     static constexpr bool head_write = get_named_compile_time_arg_val("hub_head_write") == 1;
     static constexpr bool tail_write = get_named_compile_time_arg_val("hub_tail_write") == 1;
     static constexpr bool do_read = get_named_compile_time_arg_val("hub_read") == 1;
+    // test only: 0 normal; the activation carries 1 a, 2 rs, 3 gamma, 4 rs without the rsqrt (sum of squares)
+    static constexpr uint32_t debug = get_named_compile_time_arg_val("hub_debug");
     static constexpr uint32_t NX = 3 * RT * F;
     static constexpr uint32_t NZ = 4 * RT * F;
     static constexpr uint32_t NA = RT * F;
@@ -281,10 +283,12 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
             for (uint32_t h = 0; h < C::H; ++h) {
                 matmul_tiles(C::p, C::parts, 0, h * C::RT + r, 0);
             }
-            MATH(({
-                ncf_sfpu::rms_init();
-                ncf_sfpu::rms(w[9], w[10]);
-            }));
+            if constexpr (C::debug != 4) {
+                MATH(({
+                    ncf_sfpu::rms_init();
+                    ncf_sfpu::rms(w[9], w[10]);
+                }));
+            }
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(C::rs);
@@ -309,14 +313,17 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
                 copy_tile(C::rs, r, 1);
                 copy_init(C::gamma);
                 copy_tile(C::gamma, i, 2);
-                MATH(({
-                    ncf_sfpu::hub_sfpu_init();
-                    ncf_sfpu::scale2();
-                }));
+                if constexpr (C::debug == 0) {
+                    MATH(({
+                        ncf_sfpu::hub_sfpu_init();
+                        ncf_sfpu::scale2();
+                    }));
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format(C::act);
-                pack_tile<true>(0, C::act, i);
+                constexpr uint32_t src = C::debug == 0 ? 0 : (C::debug == 4 ? 1 : C::debug - 1);
+                pack_tile<true>(src, C::act, i);
                 tile_regs_release();
             }
         }

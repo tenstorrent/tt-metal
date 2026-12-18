@@ -44,9 +44,12 @@ def main():
         host = ttnn.from_torch(torch.cat(shards), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
                                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         ttnn.copy_host_to_device_tensor(host, state.z[0])
+        import os
+
+        dbg = int(os.environ.get("NCF_HUB_DEBUG", "0"))
         prog = FusedProgram(mesh, "hub_test")
         hub = Hub(prog, state, gamma=gamma, read_logits=ql.tolist(), write_logits=wl.tolist(),
-                  retention_logits=rl.tolist(), parity=0, head_write=False, tail_write=True)
+                  retention_logits=rl.tolist(), parity=0, head_write=False, tail_write=True, debug=dbg)
         hub.zcount = [0] * p.H
         tb = tile_bytes(ttnn.bfloat16, p.R)
         sink_t = l1_tensor(mesh, sink, (p.RT * 96 * p.R, 32), ttnn.bfloat16)
@@ -62,7 +65,10 @@ def main():
         prog.run()
         ttnn.synchronize_device(mesh)
         a = torch.einsum("s,tsd->td", torch.sigmoid(ql), X)
+        ss = a.pow(2).sum(-1, keepdim=True)
         g = a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * gamma
+        g = {0: g, 1: a, 2: torch.rsqrt(ss / D + 1e-5).expand(B, D), 3: gamma.expand(B, D), 4: ss.expand(B, D)}[dbg]
+        print(f"RES debug mode {dbg}", flush=True)
         out = ttnn.to_torch(ttnn.get_device_tensors(sink_t)[0]).float().reshape(-1)
         gd = from_rtiles(out, p.R, p.RT, D, B)
         print(f"RES B={B} H={H} norm pcc={pcc(gd, g):.6f} max|err|={float((gd - g).abs().max()):.4g} "
