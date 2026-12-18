@@ -253,6 +253,11 @@ void kernel_main() {
                 cb_wait_front(cb_rinv, 1);
             }
             cb_wait_front(cb_gu, 2);
+#ifdef P4_ABL_GELU  // timing ablation only: h = g (no rinv scale, no gelu)
+            tile_regs_acquire();
+            copy_tile_to_dst_init_short(cb_gu);
+            copy_tile(cb_gu, 0, 2);
+#else
             tile_regs_acquire();
             reconfig_data_format(cb_gu, cb_rinv);
             mul_init(cb_gu, cb_rinv);
@@ -260,6 +265,7 @@ void kernel_main() {
             mul_tiles(cb_gu, cb_rinv, 1, 0, 1);
             geglu_tanh_tile_init<true>();
             geglu_tanh_tile<true>(0, 1, 2);
+#endif
             tile_regs_commit();
             pack_reconfig_data_format(cb_h);
             cb_reserve_back(cb_h, 1);

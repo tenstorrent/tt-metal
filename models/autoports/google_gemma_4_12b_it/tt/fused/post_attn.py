@@ -383,6 +383,8 @@ def build_program(
     ]
     wr_ct += ta(xres) + ta(gam) + ta(xo) + ta(xob) + (ta(prof) if prof is not None else [])
     pdef = [("P4_PROF", "1")] if prof is not None else []
+    if os.environ.get("GEMMA4_P4_ABL"):  # timing ablations only, e.g. GELU (p4_compute.cpp P4_ABL_GELU)
+        pdef += [("P4_ABL_" + a, "1") for a in os.environ["GEMMA4_P4_ABL"].split(",")]
     rdef = pdef + ([("PRE_OUT", "1")] if pre is not None else [])
     cp_ct = [
         CB_A,
