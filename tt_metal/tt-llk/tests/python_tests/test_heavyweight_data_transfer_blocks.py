@@ -1050,3 +1050,51 @@ def test_a_multiply_runs_this_many_phases_at_each_fidelity(
     because that is the one phase a non-finite operand is carried on.
     """
     assert list(blocks.fpu_phases(math_fidelity)) == list(range(phases))
+
+
+def test_an_accumulated_dest_write_rounds_once():
+    """``sum_of_products`` accumulates wider than Dest so that the write is the
+    only rounding. Narrowing the product to fp32 first rounds twice, and a
+    Float32 Dest is where the two differ: ``2**-24 + 2**-50`` is just over half
+    an ulp of 1.0, but on its own it rounds to ``2**-24``, which then ties to
+    even and leaves Dest at 1.0 instead of ``1 + 2**-23``.
+    """
+    current = torch.tensor([1.0], dtype=torch.float32)
+    product = torch.tensor([2.0**-24 + 2.0**-50], dtype=torch.float64)
+    written = QUASAR.src_to_dest(product, DataFormat.Float32, current)
+    assert written.item() == 1.0 + 2**-23
+
+
+@pytest.mark.parametrize(
+    "srcA_format, srcB_format, expected",
+    [
+        (DataFormat.Tf32, DataFormat.Tf32, (0, 1, 2, 3)),
+        (DataFormat.Tf32, DataFormat.Float16_b, (0, 1)),
+        (DataFormat.Float16_b, DataFormat.Tf32, (0, 2)),
+        (DataFormat.Float16_b, DataFormat.Float16_b, (0,)),
+    ],
+    ids=["both_wide", "wide_srcA", "wide_srcB", "both_narrow"],
+)
+def test_quasar_issues_only_the_phases_an_operand_can_feed(
+    srcA_format, srcB_format, expected
+):
+    """Phase 1 reads srcA's low mantissa bits, phase 2 srcB's and phase 3 both,
+    so an operand carrying none drops the phase that would read it. The counts
+    mirror the static_asserts on `math_fidelity_schedule` in cmath_common.h,
+    and the asymmetry is the part a phase count alone would not catch.
+    """
+    assert (
+        tuple(QUASAR.fpu_phases(MathFidelity.HiFi4, srcA_format, srcB_format))
+        == expected
+    )
+
+
+@pytest.mark.parametrize("blocks", [WORMHOLE, BLACKHOLE], ids=_arch_id)
+def test_only_quasar_schedules_phases_by_format(blocks):
+    """`get_math_num_fidelity_phases` takes the fidelity alone here, so naming
+    the src formats changes nothing and a narrow operand still runs them all."""
+    assert list(
+        blocks.fpu_phases(
+            MathFidelity.HiFi4, DataFormat.Float16_b, DataFormat.Float16_b
+        )
+    ) == list(range(4))

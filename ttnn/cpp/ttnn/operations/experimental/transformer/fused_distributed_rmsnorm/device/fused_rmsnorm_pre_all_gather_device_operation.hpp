@@ -7,7 +7,7 @@
 #include <optional>
 #include <variant>
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 #include "fused_rmsnorm_pre_all_gather_device_operation_types.hpp"
@@ -15,7 +15,7 @@
 namespace ttnn::experimental::prim {
 
 struct FusedRMSNormPreAllGatherProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const FusedRmsnormPreAllGatherParams& operation_attributes,
         const FusedRmsnormPreAllGatherInputs& tensor_args,
         Tensor& output_tensor);

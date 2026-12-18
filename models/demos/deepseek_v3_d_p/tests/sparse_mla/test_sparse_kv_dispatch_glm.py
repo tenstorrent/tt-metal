@@ -7,8 +7,6 @@ GLM-5.3 prefill shape on the 8x4 Galaxy (SP8 x TP4, 64 heads resharded head->seq
 rope 64). Timings come from back-to-back trace replays, measured on the host.
 """
 
-import time
-
 import numpy as np
 import pytest
 import torch
@@ -18,6 +16,7 @@ import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.tests.measure.trace import segmented_traced_us
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
     GLM_1M_START,
     glm_1m_topk,
@@ -26,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import 
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPlanner
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, moe_fabric_payload_size
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
 K_DIM, V_DIM, TOPK, H = 576, 512, 2048, 64
@@ -69,7 +69,10 @@ _TORUS_XY_GLM = {
     "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
     "l1_small_size": 2048,
     "trace_region_size": 64 * 1024 * 1024,
-    "fabric_router_config": create_fabric_router_config(max_payload_size=moe_fabric_payload_size(GLM53Config)),
+    # (GLM-5.3's MoE is the MoE block: the payload the runner opens with, moe_impl.moe_block_fabric_payload_size)
+    "fabric_router_config": create_fabric_router_config(
+        max_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload_size(GLM53Config))
+    ),
 }
 LINKS, CHUNK = 2, 5120
 
@@ -188,27 +191,6 @@ def test_sparse_kv_dispatch_real_topk_matches_gather(mesh_device, layer):
     glm.planner.release()
 
 
-def _segmented_traced_us(mesh_device, fn, n=20):
-    """Mean wall time of one replay of fn(controller), captured as a segmented trace so fn may load and clear a
-    sub-device manager, over n back-to-back replays."""
-    from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
-
-    controller = SubDeviceTraceController(mesh_device)
-    fn(None)
-    ttnn.synchronize_device(mesh_device)
-    controller.begin_capture()
-    fn(controller)
-    controller.end_capture()
-    controller.replay()
-    t0 = time.perf_counter()
-    for _ in range(n):
-        controller.replay(sync=False)
-    ttnn.synchronize_device(mesh_device)
-    us = (time.perf_counter() - t0) / n * 1e6
-    controller.release()
-    return us
-
-
 # Per layer: the most each production step may take at the 1M request on one Galaxy (traced, us).
 _GLM_DISPATCH_STEPS = (
     "plan",
@@ -252,7 +234,7 @@ def test_sparse_kv_dispatch_glm_perf(mesh_device, layer):
             glm.attention_beside_prefix(controller)
         ),
     }
-    measured = {name: _segmented_traced_us(mesh_device, fn) for name, fn in steps.items()}
+    measured = {name: segmented_traced_us(mesh_device, fn) for name, fn in steps.items()}
     for name, us in measured.items():
         logger.info(f"GLM dispatch perf L{layer} {name}: {us:.1f} us")
     glm.planner.release()

@@ -8,7 +8,7 @@ Four ranks (the 2-Galaxy rr binding): rank 0 owns the first in-Galaxy 4x4 torus,
 the seam 4x4 torus (mesh_host_rank 0 owns mesh rows 0-1, 1 owns rows 2-3), rank 3 the last torus. A stage
 boundary joining a one-host and a two-host stage cannot be one service over the whole mesh, so each rank carves a
 2x4 submesh of the rows it shares with its peer and builds one D2D service per peer on that submesh
-(StageLayout.boundary_pairs). A chunk goes torus -> seam -> torus: the first rank sends the hidden-dim half of each
+(StageLayout.boundary_pairs). A chunk goes torus -> seam -> torus: the first rank sends the token half of each
 service's row block, the seam hosts forward what they drain, the last rank drains both halves and checks the
 reassembled tensor against what the first rank sent.
 
@@ -26,8 +26,7 @@ import ttnn
 from models.demos.common.prefill.runners.stage_layout import StageLayout
 
 SIDE = 4
-SP_AXIS = 1
-TOKENS_PER_COL = 64
+TOKENS_PER_ROW = 64  # SP on mesh axis 0: each mesh row holds this many tokens of the chunk
 HIDDEN = 1024
 FIFO_BYTES = 16384
 METADATA_WORDS = [7, 128, 256, 1]
@@ -54,7 +53,7 @@ def mesh():
 
 
 def _chunk() -> torch.Tensor:
-    tokens = SIDE * TOKENS_PER_COL
+    tokens = SIDE * TOKENS_PER_ROW
     return (torch.arange(tokens * HIDDEN, dtype=torch.int32) * 7 + 3).reshape(1, 1, tokens, HIDDEN)
 
 
@@ -68,9 +67,9 @@ def _submesh(mesh, rows, cache):
 
 
 def _shard_mapper(sub):
-    """Hidden (dim 3) over the submesh rows, tokens (dim 2) over the columns: per chip the shard the full 4x4
+    """Tokens (dim 2) over the submesh rows, hidden (dim 3) over the columns: per chip the shard the full 4x4
     mesh would hold for the same rows."""
-    placements = [ttnn.PlacementShard(3), ttnn.PlacementShard(2)]
+    placements = [ttnn.PlacementShard(2), ttnn.PlacementShard(3)]
     return ttnn.create_mesh_mapper(sub, ttnn.MeshMapperConfig(placements=placements))
 
 
@@ -81,9 +80,8 @@ def _replicate_mapper(sub):
 
 def _block_spec(rows):
     lo, hi = rows
-    width = HIDDEN * (hi - lo) // SIDE
     return ttnn.TensorSpec(
-        shape=ttnn.Shape([1, 1, SIDE * TOKENS_PER_COL, width]),
+        shape=ttnn.Shape([1, 1, (hi - lo) * TOKENS_PER_ROW, HIDDEN]),
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         buffer_type=ttnn.BufferType.DRAM,
@@ -115,14 +113,13 @@ def _service_kwargs(sub, rows):
 
 
 def _row_block(chunk, rows):
-    """The hidden-dim slice of the chunk that rows [lo, hi) of the mesh hold."""
+    """The token slice of the chunk that rows [lo, hi) of the mesh hold."""
     lo, hi = rows
-    width = HIDDEN // SIDE
-    return chunk[..., lo * width : hi * width]
+    return chunk[..., lo * TOKENS_PER_ROW : hi * TOKENS_PER_ROW, :]
 
 
 def _to_host(tensor, sub, rows):
-    composer = ttnn.ConcatMesh2dToTensor(sub, mesh_shape=(rows[1] - rows[0], SIDE), dims=(3, 2))
+    composer = ttnn.ConcatMesh2dToTensor(sub, mesh_shape=(rows[1] - rows[0], SIDE), dims=(2, 3))
     return ttnn.to_torch(tensor, mesh_composer=composer).to(torch.int32)
 
 
@@ -186,6 +183,6 @@ def test_d2d_across_one_host_to_two_host_seams(mesh):
     if senders:
         logger.info(f"rank {rank}: SEAM_FORWARD_OK")
         return
-    got = torch.cat(parts, dim=3)
+    got = torch.cat(parts, dim=2)
     assert torch.equal(got, chunk), "reassembled chunk differs from what the first stage sent"
     logger.info(f"rank {rank}: D2D_SEAM_OK {tuple(got.shape)} bit-exact over {len(parts)} services")

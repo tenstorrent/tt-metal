@@ -14,10 +14,10 @@ from typing_extensions import deprecated
 from .constraints import (
     _quasar_effective_sfpu_format,
     _quasar_fpu_source_format,
-    _quasar_sfpu_hardware_format,
     is_valid_quasar_fpu_path,
     is_valid_quasar_packer_conversion,
     is_valid_quasar_unpack_to_dest,
+    quasar_sfpu_hardware_format,
 )
 from .data_format_inference import _dest_acc_flag, effective_dest_acc
 from .format_config import (
@@ -601,6 +601,12 @@ class QuasarSfpuVariant:
     def uses_fpu(self) -> bool:
         return not self.unpack_to_dest
 
+    @property
+    def unpacks_fp32_into_16bit_dest(self) -> bool:
+        """fp32 unpacked straight into a 16-bit Dest: a legal pair that ttsim does not implement
+        and no kernel outside the test harness takes."""
+        return self.formats.input_format.is_32_bit() and not self.sfpu_src.is_32_bit()
+
     def apply_formats(self, formats_config: List[FormatConfig]) -> None:
         """Apply the resolved Dest-facing formats after generic inference."""
         for config in formats_config:
@@ -660,15 +666,6 @@ def _resolve_quasar_typecast_variant(
     if requires_32bit_dest != (dest_acc == DestAccumulation.Yes):
         return None
 
-    unpack_dst_format = _quasar_effective_sfpu_format(input_format)
-    if not is_valid_quasar_unpack_to_dest(
-        input_format,
-        unpack_dst_format,
-        dest_acc,
-        allow_narrow_in_32bit_dest=True,
-    ):
-        return None
-
     if (
         output_format in (DataFormat.Int8, DataFormat.UInt8)
         and dest_acc == DestAccumulation.Yes
@@ -677,11 +674,39 @@ def _resolve_quasar_typecast_variant(
         # Same rule as tt-metal's get_single_pack_src_format (#67232, #67811).
         pack_src = DataFormat.Int32
     elif output_format.is_integer():
-        pack_src = _quasar_sfpu_hardware_format(output_format)
+        pack_src = quasar_sfpu_hardware_format(output_format)
     elif dest_acc == DestAccumulation.Yes:
         pack_src = DataFormat.Float32
     else:
         pack_src = output_format
+
+    # A bf16 operand never unpacks straight to a 32-bit Dest in a real kernel
+    # (operand_fits_unpack_to_dest): copy_tile stages it through SrcA plus a datacopy, which widens
+    # it to fp32. Stage it the same way, so the SFPU reads the fp32 Dest it reads in tt-metal.
+    if input_format == DataFormat.Float16_b and dest_acc == DestAccumulation.Yes:
+        fpu_source = _quasar_fpu_source_format(input_format)
+        if not is_valid_quasar_fpu_path(
+            input_format, fpu_source, DataFormat.Float32, dest_acc
+        ):
+            return None
+        return _make_quasar_sfpu_variant(
+            formats,
+            dest_acc,
+            unpack_to_dest=False,
+            unpack_dst=fpu_source,
+            sfpu_src=input_format,
+            sfpu_dst=output_format,
+            pack_src=pack_src,
+        )
+
+    unpack_dst_format = _quasar_effective_sfpu_format(input_format)
+    if not is_valid_quasar_unpack_to_dest(
+        input_format,
+        unpack_dst_format,
+        dest_acc,
+        allow_narrow_in_32bit_dest=True,
+    ):
+        return None
 
     # SFPU consumes the narrow input representation and overwrites Dest with
     # the converted output, so widening before SFPU is not required.
@@ -753,22 +778,36 @@ def resolve_quasar_sfpu_variant(
     op: Optional[MathOperation],
     formats: InputOutputFormat,
     dest_acc: DestAccumulation,
+    *,
+    unpack_to_dest: Optional[bool] = None,
 ) -> Optional[QuasarSfpuVariant]:
-    """Resolve one exact requested external format and Dest configuration."""
+    """Resolve one exact requested external format and Dest configuration.
+
+    ``unpack_to_dest`` pins the route: None prefers Unpack-to-Dest and falls back to the FPU
+    datacopy, True and False take only that route (None when it is not valid).
+    """
     if op == MathOperation.Typecast:
-        return _resolve_quasar_typecast_variant(formats, dest_acc)
+        variant = _resolve_quasar_typecast_variant(formats, dest_acc)
+        if variant is None or unpack_to_dest is None:
+            return variant
+        # Typecast has one route per format pair; honour the pin by rejecting the other one.
+        return variant if variant.unpack_to_dest == unpack_to_dest else None
 
     # Only SFPU typecast may cross the integer/float boundary.
     if formats.input_format.is_integer() != formats.output_format.is_integer():
         return None
 
     for dest_format in _quasar_dest_candidates(formats, dest_acc):
-        variant = _resolve_quasar_direct_sfpu_variant(formats, dest_acc, dest_format)
-        if variant is not None:
-            return variant
-        variant = _resolve_quasar_fpu_sfpu_variant(formats, dest_acc, dest_format)
-        if variant is not None:
-            return variant
+        if unpack_to_dest is not False:
+            variant = _resolve_quasar_direct_sfpu_variant(
+                formats, dest_acc, dest_format
+            )
+            if variant is not None:
+                return variant
+        if unpack_to_dest is not True:
+            variant = _resolve_quasar_fpu_sfpu_variant(formats, dest_acc, dest_format)
+            if variant is not None:
+                return variant
     return None
 
 
@@ -818,6 +857,7 @@ def generate_quasar_sfpu_format_variants(
     formats_list: List[InputOutputFormat],
     *,
     full_format_route_sweep: bool = False,
+    fpu_route_input_formats: Tuple[DataFormat, ...] = (),
 ) -> List[QuasarSfpuVariant]:
     """Generate executable Quasar SFPU variants.
 
@@ -830,13 +870,31 @@ def generate_quasar_sfpu_format_variants(
         full_format_route_sweep: Include every valid input/output format
             conversion and data path (Unpack-to-Dest or FPU-to-Dest). When
             false, keep only one representative for each format seen by SFPU.
+        fpu_route_input_formats: Input formats that also keep the FPU datacopy
+            route where Unpack-to-Dest is the preferred one, as a separate
+            variant after it (``unpack_to_dest=False``). A real kernel stages
+            such an operand through SrcA when an FPU op feeds the SFPU.
+            Needs ``full_format_route_sweep``: the deduplication would drop it.
     """
+    assert (
+        full_format_route_sweep or not fpu_route_input_formats
+    ), "fpu_route_input_formats needs full_format_route_sweep=True"
     variants = []
     for formats in formats_list:
         for dest_acc in (DestAccumulation.No, DestAccumulation.Yes):
             variant = resolve_quasar_sfpu_variant(op, formats, dest_acc)
-            if variant is not None:
-                variants.append(variant)
+            if variant is None:
+                continue
+            variants.append(variant)
+            if (
+                variant.unpack_to_dest
+                and formats.input_format in fpu_route_input_formats
+            ):
+                fpu_variant = resolve_quasar_sfpu_variant(
+                    op, formats, dest_acc, unpack_to_dest=False
+                )
+                if fpu_variant is not None:
+                    variants.append(fpu_variant)
 
     if full_format_route_sweep:
         return variants
@@ -1017,6 +1075,10 @@ def generate_reduced_input_dimensions(
     return [
         [rows * num_tile_rows, columns * num_tile_cols] for rows, columns in tile_counts
     ]
+
+
+# Input sizes the WH/BH and Quasar datacopy sweeps both run, so their rows pair.
+DATACOPY_SHARED_INPUT_DIMENSIONS = [[64, 64], [32, 256], [128, 256]]
 
 
 # Dest sections a dest-depth sweep refills: 4 and 8 blocks walk both Half-sync banks several times.

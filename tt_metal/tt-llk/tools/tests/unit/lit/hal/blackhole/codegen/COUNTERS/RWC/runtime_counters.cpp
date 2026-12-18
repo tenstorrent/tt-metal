@@ -48,7 +48,7 @@ extern "C" __attribute__((noinline, used)) void runtime_advance_and_reset_dest(s
 
 extern "C" __attribute__((noinline, used)) void reference_runtime_advance_and_reset_dest(std::uint32_t d)
 {
-    TT_INCRWC(0x4 /*CR_D*/, d, 0 /*rwc_b*/, 0 /*rwc_a*/);
+    TT_SETRWC(0 /*clear_ab_vld*/, 0x4 /*CR_D*/, d, 0 /*rwc_b*/, 0 /*rwc_a*/, 0x4 /*SET_D*/);
 }
 
 extern "C" __attribute__((noinline, used)) void runtime_increment_and_save_dest(std::uint32_t d)

@@ -4,12 +4,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary.hpp"
+#include <variant>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/experimental/quasar/binary_ng/device/binary_ng_device_operation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/experimental/quasar/to_layout/to_layout_op.hpp"
@@ -345,16 +347,26 @@ inline bool is_layout_or_scalar([[maybe_unused]] unary::ScalarVariant input, [[m
     return true;
 }
 
-inline Tensor to_layout(const Tensor& input, Layout layout) {
+inline Tensor to_layout(const Tensor& input, Layout layout, const std::optional<CoreRangeSet>& sub_core_grids) {
     if (detail::is_layout_or_scalar(input, layout)) {
         return input;
     }
 
-    return ttnn::operations::experimental::quasar::to_layout(input, layout);
+    // A sharded tensor is converted where its shards live; the tilize and untilize factories reject a grid for it.
+    return ttnn::operations::experimental::quasar::to_layout(
+        input, layout, std::nullopt, std::nullopt, input.is_sharded() ? std::nullopt : sub_core_grids);
 }
 
-inline float to_layout(float input, [[maybe_unused]] Layout layout) { return input; }
-inline unary::ScalarVariant to_layout(unary::ScalarVariant input, [[maybe_unused]] Layout layout) { return input; }
+inline float to_layout(
+    float input, [[maybe_unused]] Layout layout, [[maybe_unused]] const std::optional<CoreRangeSet>& sub_core_grids) {
+    return input;
+}
+inline unary::ScalarVariant to_layout(
+    unary::ScalarVariant input,
+    [[maybe_unused]] Layout layout,
+    [[maybe_unused]] const std::optional<CoreRangeSet>& sub_core_grids) {
+    return input;
+}
 
 constexpr bool is_associative(BinaryOpType op) {
     return op == BinaryOpType::ADD || op == BinaryOpType::MUL || op == BinaryOpType::EQ || op == BinaryOpType::NE ||
@@ -530,45 +542,23 @@ inline auto invoke_binary_ng_impl(
         TT_FATAL(*dtype == out_dtype, "If both output dtype and output tensor are provided, their dtypes should match");
     }
 
-    // RM is never BFLOAT8 or BFLOAT4 so we can assume it goes in here.
-
     const auto input_a_rm =
         operations::experimental::quasar::binary::detail::is_layout_or_scalar(lhs, Layout::ROW_MAJOR);
     const auto input_b_rm =
         operations::experimental::quasar::binary::detail::is_layout_or_scalar(rhs, Layout::ROW_MAJOR);
-    const auto input_a_sharded = lhs.memory_config().is_sharded();
-    const auto input_b_sharded = [&]() {
-        if constexpr (requires { rhs.memory_config(); }) {
-            return rhs.memory_config().is_sharded();
-        } else {
-            return false;
-        }
-    }();
     // we don't support to_layout with optional output tensor
     TT_FATAL(
         !(output_preallocated && input_a_rm && input_b_rm),
         "Optional output tensor with Row Major input is not supported right now for Elementwise operations");
-    if (input_a_rm and input_b_rm and not input_a_sharded and not input_b_sharded) {
-        auto result = ttnn::prim::qsr::binary_ng(
-            lhs,
-            rhs,
-            binary_op_type,
-            out_dtype,
-            memory_config,
-            output,
-            fast_and_approximate_mode,
-            lhs_activations,
-            rhs_activations,
-            post_activations,
-            std::nullopt,
-            sub_core_grids,
-            sub_device_id);
-
-        return result;
-    }
-    // Either one or both are tiles
-    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(lhs, Layout::TILE);
-    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(rhs, Layout::TILE);
+    // MX and block-float tensors exist in TILE layout only, and two row-major inputs give a row-major result.
+    const bool tile_only_dtype = tt::tt_metal::is_mx(out_dtype) || tt::tt_metal::is_block_float(out_dtype);
+    TT_FATAL(
+        !(input_a_rm && input_b_rm && tile_only_dtype),
+        "Two row-major inputs give a row-major output, and a row-major output cannot have the dtype {}",
+        out_dtype);
+    // The device op takes TILE operands only, so a row-major operand is tilized here.
+    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(lhs, Layout::TILE, sub_core_grids);
+    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(rhs, Layout::TILE, sub_core_grids);
 
     auto result = ttnn::prim::qsr::binary_ng(
         input_a,
@@ -589,7 +579,7 @@ inline auto invoke_binary_ng_impl(
     // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
     // since it leads to better perf
     if (input_a_rm and input_b_rm) {
-        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR);
+        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR, sub_core_grids);
     }
 
     return result;
@@ -665,33 +655,12 @@ Tensor invoke_binary_ng_isclose(
 
     const auto input_a_rm = fa.layout() == Layout::ROW_MAJOR;
     const auto input_b_rm = fb.layout() == Layout::ROW_MAJOR;
-    const auto input_a_sharded = fa.memory_config().is_sharded();
-    const auto input_b_sharded = fb.memory_config().is_sharded();
 
     using BinaryOpType = ttnn::operations::experimental::quasar::binary_ng::BinaryOpType;
 
-    if (input_a_rm && input_b_rm && !input_a_sharded && !input_b_sharded) {
-        return ttnn::prim::qsr::binary_ng(
-            fa,
-            fb,
-            BinaryOpType::ISCLOSE,
-            std::nullopt,
-            memory_config,
-            output,
-            std::nullopt,
-            {},
-            {},
-            {},
-            std::nullopt,
-            sub_core_grids,
-            std::nullopt,
-            rtol,
-            atol,
-            equal_nan);
-    }
-
-    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(fa, Layout::TILE);
-    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(fb, Layout::TILE);
+    // The device op takes TILE operands only, so a row-major operand is tilized here.
+    const auto input_a = operations::experimental::quasar::binary::detail::to_layout(fa, Layout::TILE, sub_core_grids);
+    const auto input_b = operations::experimental::quasar::binary::detail::to_layout(fb, Layout::TILE, sub_core_grids);
     auto result = ttnn::prim::qsr::binary_ng(
         input_a,
         input_b,
@@ -714,7 +683,7 @@ Tensor invoke_binary_ng_isclose(
     // since there's no consensus here, avoiding the conversion if we have an excuse to is likely the best option
     // since it leads to better perf
     if (input_a_rm && input_b_rm) {
-        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR);
+        return operations::experimental::quasar::binary::detail::to_layout(result, Layout::ROW_MAJOR, sub_core_grids);
     }
     return result;
 }
@@ -868,6 +837,11 @@ Tensor binary_operation_addalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "addalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::operations::experimental::quasar::binary::detail::invoke_binary_ng(
         lhs,
@@ -890,6 +864,11 @@ Tensor binary_operation_subalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "subalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::operations::experimental::quasar::binary::detail::invoke_binary_ng(
         lhs,
@@ -947,6 +926,47 @@ template Tensor where_operation_with_scalar<BinaryOpType::WHERE_TTS>(
     const std::optional<Tensor>&,
     const std::optional<CoreRangeSet>&,
     const std::optional<tt::tt_metal::SubDeviceId>&);
+
+Tensor where(
+    const Tensor& predicate,
+    const operations::ternary::TensorScalarVariant& value_true,
+    const operations::ternary::TensorScalarVariant& value_false,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const bool true_is_tensor = std::holds_alternative<Tensor>(value_true);
+    const bool false_is_tensor = std::holds_alternative<Tensor>(value_false);
+    // Three tensors (TTT), or one tensor and two scalars (TSS): the mainline where runs both on Quasar.
+    if (true_is_tensor == false_is_tensor) {
+        return ttnn::where(predicate, value_true, value_false, memory_config, output, sub_core_grids);
+    }
+    // Two tensors and one scalar. The native gate decides what runs: a condition that is not bf16 is refused there, not
+    // converted here. As in the mainline where, the output takes memory_config, else the tensor value's memory config.
+    const auto scalar_of = [](const operations::ternary::TensorScalarVariant& value) {
+        if (std::holds_alternative<int>(value)) {
+            return static_cast<float>(std::get<int>(value));
+        }
+        return std::get<float>(value);
+    };
+    if (true_is_tensor) {
+        const Tensor& t_true = std::get<Tensor>(value_true);
+        return where_operation_with_scalar<BinaryOpType::WHERE_TTS>(
+            predicate,
+            t_true,
+            scalar_of(value_false),
+            memory_config.value_or(t_true.memory_config()),
+            output,
+            sub_core_grids);
+    }
+    const Tensor& t_false = std::get<Tensor>(value_false);
+    return where_operation_with_scalar<BinaryOpType::WHERE_TST>(
+        predicate,
+        t_false,
+        scalar_of(value_true),
+        memory_config.value_or(t_false.memory_config()),
+        output,
+        sub_core_grids);
+}
 
 }  // namespace ttnn::operations::experimental::quasar::binary
 

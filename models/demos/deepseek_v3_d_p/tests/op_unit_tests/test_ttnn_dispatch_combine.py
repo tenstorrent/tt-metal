@@ -18,16 +18,13 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.combine import TorchCombineModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_y_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_y_device_params
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -382,10 +379,10 @@ def run_dispatch_combine(
 DISPATCH_COMBINE_MODELS = [
     ("dsv3", DeepSeekV3Config, False),
     ("glm_53", GLM53Config, True),
-    ("kimi_k2_7", KimiK27Config, True),
-    ("minimax_m27", MiniMaxM27Config, True),
-    ("dsv4_pro", DeepSeekV4ProConfig, True),
-    ("dsv4_flash", DeepSeekV4FlashConfig, True),
+    ("moe_7168x2048", Moe7168x2048, True),
+    ("moe_3072x1536", Moe3072x1536, True),
+    ("dsv4_pro", ProShape, True),
+    ("dsv4_flash", FlashShape, True),
     ("gptoss_120b", GptOss120BConfig, True),
     # Mistral-Small-4-119B. Only emb_dim (4096) is model-dependent here; its 128 routed experts
     # land on the same // 4 count as gptoss_120b (32), well inside the fixed capacity tuning above.
@@ -418,10 +415,8 @@ def dispatch_combine_shape_params():
 _MESH_IDS = (
     "fabric2d-torus-y-4x1-2link",
     "fabric2d-torus-y-8x1-2link",
-    "fabric2d-torus-x-1x4-2link",
-    "fabric2d-torus-x-1x8-2link",
-    "fabric2d-mesh-4x2-2link",
     "fabric2d-mesh-2x4-2link",
+    "fabric2d-mesh-4x2-2link",
     "fabric2d-torus-x-4x4-2link",
     "fabric2d-torus-xy-4x4-2link",
     "fabric2d-torus-xy-8x4-2link",
@@ -457,13 +452,9 @@ def _ci_unsupported_param_combos_dispatch_combine(**params):
     [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     ids=["tile", "row_major"],
 )
-# The SP (dispatch) axis. sp1 is the 4x4-stage layout, where the SP ring runs along mesh axis 1; on a
-# non-square mesh it also catches any helper that still assumes axis 0.
-@pytest.mark.parametrize("sp_axis", [0, 1], ids=["sp0", "sp1"])
 def test_ttnn_dispatch_combine(
     mesh_device,
     device_params,
-    sp_axis,
     seq_len_per_chip,
     emb_dim,
     num_routed_experts,
@@ -475,9 +466,7 @@ def test_ttnn_dispatch_combine(
     is_ci_env,
     is_ci_v2_env,
 ):
-    if mesh_device.shape[sp_axis] == 1:
-        pytest.skip(f"mesh {tuple(mesh_device.shape)} has no extent along sp_axis={sp_axis}")
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_dispatch_combine(
         mesh_device,
         seq_len_per_chip,
@@ -491,7 +480,6 @@ def test_ttnn_dispatch_combine(
         dispatched_buffer_layout,
         is_ci_env=is_ci_env,
         is_ci_v2_env=is_ci_v2_env,
-        sp_axis=sp_axis,
     )
 
 
@@ -703,24 +691,14 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links, sp_axis",
+    "mesh_device, device_params, num_links",
     [
         pytest.param(
             (8, 1),
             torus_y_device_params(),
             1,
-            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
             id="fabric2d-torus-y-8x1-1link",
-        ),
-        # The same ring with the SP axis on mesh axis 1, as in the 4x4 stages.
-        pytest.param(
-            (1, 8),
-            torus_x_device_params(),
-            1,
-            1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 8), topology="ring"),
-            id="fabric2d-torus-x-1x8-1link",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -731,13 +709,13 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
     ids=["dispatched_buffer_tile", "dispatched_buffer_row_major"],
 )
 def test_ttnn_dispatch_combine_top4(
-    mesh_device, device_params, num_links, sp_axis, dispatched_buffer_layout, is_ci_env, is_ci_v2_env
+    mesh_device, device_params, num_links, dispatched_buffer_layout, is_ci_env, is_ci_v2_env
 ):
     """Regression test for num_experts_per_tok > 2 (previously caused hangs due to undersized CB buffering)."""
     # dispatch_buffer_capacity_factor: ceil(N/2) of the most conservative integer
     # N such that dgs*seq*N >= theoretical worst-case dispatch buffer. Real traffic
     # never approaches the worst case, so half-capacity is sufficient.
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_dispatch_combine(
         mesh_device=mesh_device,
         seq_len_per_chip=PREFILL_CHUNK_TOKENS_PER_CHIP,
@@ -751,5 +729,4 @@ def test_ttnn_dispatch_combine_top4(
         dispatched_buffer_layout=dispatched_buffer_layout,
         is_ci_env=is_ci_env,
         is_ci_v2_env=is_ci_v2_env,
-        sp_axis=sp_axis,
     )

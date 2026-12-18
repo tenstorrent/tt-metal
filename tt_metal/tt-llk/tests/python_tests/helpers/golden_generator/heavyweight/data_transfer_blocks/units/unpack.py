@@ -393,10 +393,10 @@ class Unpack:
                 f"the register family on its own: the unpacker may land it as "
                 f"Float16 (10 mantissa bits, 5-bit exponent, saturates outside "
                 f"~[6.1e-05, 65504]) or as Float16_b/Tf32 (full fp32 range, "
-                f"bf16's 7 mantissa bits in Dest). The harness chooses from the "
-                f"*output* format in infer_unpack_out, so pass the dest_format "
-                f"and src_format it configured, or enable dest_acc, where both "
-                f"families give a Float32 Dest."
+                f"bf16's 7 mantissa bits in Dest). Pass the dest_format the "
+                f"harness configured, which infer_unpack_out derives from the "
+                f"*output* format, or enable dest_acc, where both families "
+                f"give a Float32 Dest."
             )
         # Narrow Dest keeps the src register's exponent family.
         src = self._src_format(l1_input_format)

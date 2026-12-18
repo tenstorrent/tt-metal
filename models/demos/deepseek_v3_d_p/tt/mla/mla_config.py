@@ -844,14 +844,15 @@ def get_sdpa_config(seq_len_local: int) -> dict | list | None:
     return MLA_SDPA_CONFIG.get(seq_len_local)
 
 
-# DSA lightning-indexer scoring config, keyed by resident index-head count (index_n_heads). The
-# indexer runs indexer_score with head_group_size=0, so ALL index heads stay on-chip and the key
-# chunk is L1-bound, scaling ~1/heads. Values are measured per-model optima on Blackhole.
-# DeepSeek is flat at 64. GLM's fused ring path uses five-tile block-cyclic runs, so KC=10 avoids
-# splitting a run across work units while remaining fast at both 55K and 512K prefixes. The 320 value
-# is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before reusing it in a classic path.
+# DSA lightning-indexer scoring config, keyed by resident index-head count (index_n_heads). indexer_score
+# keeps ALL index heads on-chip (q plus a bf16 gated copy), so L1 bounds the q chunk and the key chunk.
+# Values are measured per-model optima on Blackhole. DeepSeek's 64 heads fit only one q tile-row
+# (q_chunk 32); its k_chunk 256 runs 8 key tiles per matmul pass. GLM's fused ring path uses five-tile
+# block-cyclic runs, so KC=10 avoids splitting a run across work units while remaining fast at both 55K and
+# 512K prefixes. The 320 value is L1-validated for the fused 32-head Ring Indexer; revalidate L1 before
+# reusing it in a classic path.
 DSA_INDEXER_CONFIG: dict[int, dict[str, int]] = {
-    64: {"k_chunk_size": 64},  # DeepSeek V3.2
+    64: {"k_chunk_size": 256, "max_q_chunk_size": 32},  # DeepSeek V3.2
     32: {"k_chunk_size": 320},  # GLM 5.2
 }
 
@@ -867,3 +868,8 @@ def get_indexer_key_chunk(index_n_heads: int) -> int:
             f"L1-safe k_chunk and add it to DSA_INDEXER_CONFIG (tuned: {sorted(DSA_INDEXER_CONFIG)})."
         )
     return cfg["k_chunk_size"]
+
+
+def get_indexer_q_chunk(index_n_heads: int, q_chunk: int) -> int:
+    """``q_chunk`` capped at the largest indexer_score q_chunk_size that fits L1 at this head count."""
+    return min(q_chunk, DSA_INDEXER_CONFIG.get(index_n_heads, {}).get("max_q_chunk_size", q_chunk))
