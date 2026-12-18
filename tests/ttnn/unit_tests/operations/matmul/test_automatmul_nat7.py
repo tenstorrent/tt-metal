@@ -1,0 +1,169 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+"""NAT7 (DESIGN.md "L1-sharded calls without a conversion route; transpose_a on sharded and batched inputs"):
+- R8: an L1-sharded input / output is always read / written in place (GATHER or the 2D program on the shards); no
+  call records a "route:" conversion, plan="1D" / "ROWS" on sharded io are refused (ValueError);
+- R5: transpose_a with an L1-sharded [K, M] input, a sharded output, or a batched weight's batched input is read in
+  place (no ttnn.transpose before the call), PCC vs torch."""
+import math
+
+import pytest
+import torch
+
+import ttnn
+from models.common.utility_functions import is_blackhole
+
+pytestmark = pytest.mark.skipif(not is_blackhole(), reason="automatmul targets Blackhole")
+
+amm = ttnn.experimental.automatmul
+TM, BT, RM, CM = ttnn.TensorMemoryLayout, ttnn.BufferType, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR
+
+
+def pcc(a, b):
+    a, b = a.double().flatten(), b.double().flatten()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()))
+
+
+def crs(x0, y0, x1, y1):
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))})
+
+
+def smc(lay, grid, shape, orient=RM):
+    return ttnn.MemoryConfig(lay, BT.L1, ttnn.ShardSpec(grid, shape, orient))
+
+
+def cdiv(a, b):
+    return -(-a // b)
+
+
+def no_route(w):
+    io = w.last_info["io"]
+    assert not any(s.startswith("route:") for s in io), io
+    return io
+
+
+# ---------------------------------------------------------------- R8: no conversion route
+def in_mc(device, kind, M, K):
+    Mp = cdiv(M, 32) * 32
+    g = device.compute_with_storage_grid_size()
+    if kind == "ws8":
+        return smc(TM.WIDTH_SHARDED, ttnn.num_cores_to_corerangeset(8, g, True), (Mp, K // 8))
+    if kind == "hs8":
+        return smc(TM.HEIGHT_SHARDED, ttnn.num_cores_to_corerangeset(8, g, True), (cdiv(Mp // 32, 8) * 32, K))
+    if kind == "bs8x4":
+        return smc(TM.BLOCK_SHARDED, crs(0, 0, 7, 3), (cdiv(Mp // 32, 4) * 32, K // 8))
+    if kind == "bs8x4cm":
+        return smc(TM.BLOCK_SHARDED, crs(0, 0, 7, 3), (cdiv(Mp // 32, 8) * 32, K // 4), CM)
+    return {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}[kind]
+
+
+@pytest.mark.parametrize("M", [1, 32, 64, 256, 512, 1024])
+@pytest.mark.parametrize("inp, out", [("ws8", "l1_ws"), ("hs8", "dram"), ("bs8x4", "l1"), ("bs8x4cm", "l1_ws"),
+                                      ("l1", "l1_ws")])
+def test_nat7_sharded_no_route(device, M, inp, out):
+    """every readable L1 shard spec at every M: GATHER or the 2D program on the shards, never a conversion route"""
+    if inp.startswith("hs") and M < 256:
+        pytest.skip("height shards of whole tiles over 8 cores")
+    if inp.startswith("bs") and M < 128:
+        pytest.skip("block shards of whole tiles over 4 / 8 rows")
+    K, N = 2048, 2048
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_mc(device, inp, M, K))
+    omc = {"l1_ws": ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, "dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}[out]
+    y = amm.matmul(a, w, memory_config=omc)
+    assert w.last_info["mode"] in ("L1S_GATHER", "2D"), w.last_info
+    assert not no_route(w), w.last_info["io"]
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
+
+
+@pytest.mark.parametrize("plan", ["1D", "ROWS"])
+def test_nat7_forced_interleaved_plan_refused(device, plan):
+    """R8 (iv): the interleaved-only programs are refused for sharded io (they used to run on converted copies)"""
+    K, N, M = 2048, 2048, 512
+    torch.manual_seed(0)
+    w = amm.prepare_weight(device, torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a = ttnn.from_torch(torch.randn(1, 1, M, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=in_mc(device, "ws8", M, K))
+    with pytest.raises(ValueError, match="interleaved tensors only"):
+        amm.matmul(a, w, memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, plan=plan)
+
+
+@pytest.mark.parametrize("plan", ["2D", "gather"])
+def test_nat7_forced_native_plans(device, plan):
+    """R8 (iv): plan='2D' runs the 2D program on the shards (no conversion); 'gather' GATHER"""
+    K, N, M = 2048, 2048, 64
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=in_mc(device, "ws8", M, K))
+    y = amm.matmul(a, w, memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, plan=plan)
+    assert w.last_info["mode"] == ("2D" if plan == "2D" else "L1S_GATHER"), w.last_info
+    no_route(w)
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
+
+
+# ---------------------------------------------------------------- R5: transpose_a, sharded / batched
+def tra_mc(device, kind, M, K):
+    """a stored [K, M] activation's memory config"""
+    g = device.compute_with_storage_grid_size()
+    if kind == "tws8":  # [K, M]: M split over 8 cores
+        return smc(TM.WIDTH_SHARDED, ttnn.num_cores_to_corerangeset(8, g, True), (K, cdiv(M // 32, 8) * 32))
+    if kind == "ths8":  # [K, M]: K split over 8 cores
+        return smc(TM.HEIGHT_SHARDED, ttnn.num_cores_to_corerangeset(8, g, True), (K // 8, cdiv(M, 32) * 32))
+    if kind == "tbs8x4":  # [K, M] blocks: K over the 4 rows, M over the 8 columns
+        return smc(TM.BLOCK_SHARDED, crs(0, 0, 7, 3), (K // 4, cdiv(M // 32, 8) * 32))
+    return {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}[kind]
+
+
+@pytest.mark.parametrize("M", [32, 256, 1024])
+@pytest.mark.parametrize("inp, out", [("tws8", "dram"), ("ths8", "l1"), ("tbs8x4", "dram"), ("dram", "l1_ws"),
+                                      ("ths8", "l1_ws"), ("dram", "bs8x4")])
+def test_nat7_transpose_a_sharded(device, M, inp, out):
+    if inp in ("tws8", "tbs8x4") and M < 256:
+        pytest.skip("M shards of whole tiles over 8 cores")
+    if out == "bs8x4" and M < 128:
+        pytest.skip("block shards of whole tiles over 4 rows")
+    K, N = 2048, 2048
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t.transpose(-2, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=tra_mc(device, inp, M, K))
+    omc = {"l1_ws": ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG, "dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG,
+           "bs8x4": smc(TM.BLOCK_SHARDED, crs(0, 0, 7, 3), (cdiv(M // 32, 4) * 32, N // 8))}[out]
+    y = amm.matmul(a, w, transpose_a=True, memory_config=omc)
+    assert list(y.shape) == [1, 1, M, N]
+    io = no_route(w)
+    assert not any("transpose" in s for s in io), io
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
+
+
+@pytest.mark.parametrize("B, M, K, N", [(8, 128, 512, 256), (4, 32, 1024, 1024), (2, 64, 2048, 512)])
+@pytest.mark.parametrize("inp", ["dram", "l1", "l1_hs"])
+def test_nat7_transpose_a_batched(device, B, M, K, N, inp):
+    """transpose_a with a batched weight [1, B, K, N]: each batch's [K, M] read with swapped strides by the batched
+    mode's sender, the tiles transposed in compute (as tt-metal's reuse program)"""
+    torch.manual_seed(0)
+    w_t = torch.randn(1, B, K, N) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a_t = torch.randn(1, B, M, K) * 0.5
+    mc = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG,
+          "l1_hs": smc(TM.HEIGHT_SHARDED, ttnn.num_cores_to_corerangeset(B, device.compute_with_storage_grid_size(), True),
+                       (K, M))}[inp]
+    a = ttnn.from_torch(a_t.transpose(-2, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=mc)
+    y = amm.matmul(a, w, transpose_a=True)
+    assert list(y.shape) == [1, B, M, N]
+    wl = amm._raw_weight(w, None, False)
+    assert wl.layout.batch == B
+    io = wl.last_info["io"]
+    assert not any("transpose" in s for s in io), io
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998

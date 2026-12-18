@@ -99,6 +99,10 @@ Mm2dProgram build_batched_program(
              "automatmul batched: inconsistent blocking");
     TT_FATAL(s * G <= w.gx * w.gy, "automatmul batched: {} cores > the grid", s * G);
     const uint32_t nb = Kt / ibw, pcm = Mt;
+    // NAT7 (R5): transpose_a: every batch stored [K, M]; the sender swaps its strides (AMM_IN0_TRA = Mt), compute
+    // transposes each K block's tiles (AMM_IN0_TR, cb 10), as the 2D program's tt sender path
+    const bool tra = epi.tra;
+    TT_FATAL(!tra || Mt == cdiv(io.M, 32), "automatmul batched: transpose_a needs the batch's whole M tiles");
     // NWT-3: the L1 variants (a weight / output in L1 only; DESIGN 2.43 NWT-3)
     const bool w_l1 = w.l1_banks > 0;
     const bool inplace = (c.bl1 & BL1_INPLACE) && w_l1 && w.l1_bps > 0;
@@ -207,6 +211,9 @@ Mm2dProgram build_batched_program(
         if (io.in_sharded) {
             k.defines.emplace_back("AMM_IN0_ACC", "1");
         }
+        if (tra) {
+            k.defines.emplace_back("AMM_IN0_TRA", std::to_string(Mt));  // NAT7 (R5)
+        }
         if (split) {
             k.defines.emplace_back("AMM_IN1_SPLIT", "1");
             k.defines.emplace_back("AMM_SPLIT_CT", std::to_string(split_ct));
@@ -277,12 +284,18 @@ Mm2dProgram build_batched_program(
         if (q > 1) {
             k.defines.emplace_back("XRS_NPH", std::to_string(q));  // one phase per batch
         }
+        if (tra) {
+            k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT7 (R5): the in0 transpose pass (cb 0 -> cb 10)
+        }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
     pd.cbs.push_back(cb(pcm * ibw * dbuf * in0_tb, all, 0, hw::dt_format(epi.idt), in0_tb));
+    if (tra) {  // NAT7 (R5): the transposed in0 block
+        pd.cbs.push_back(cb(pcm * ibw * in0_tb, all, 10, hw::dt_format(epi.idt), in0_tb));
+    }
     if (inplace) {  // NWT-3: the shard itself (every batch of the core), its address patched per call (native_override)
         auto d = cb(q * Kt * NF * in1_tb, all, 1, weight_format(w.wdtype), in1_tb);
         d.buffer = io.w_buffer;
@@ -644,7 +657,7 @@ Mm2dProgram build_mm2d_program(
     // strides (along K, along M, next K block, next M block) swap, compute transposes the tiles (AMM_IN0_TR)
     const bool tra = epi.tra;
     const uint32_t MtF = cdiv(io.M, 32);
-    TT_FATAL(!tra || (!c.in0_amm && !io.in_sharded), "automatmul 2D: transpose_a needs the tt in0 sender on an interleaved input");
+    TT_FATAL(!tra || !c.in0_amm, "automatmul 2D: transpose_a needs the tt in0 sender");  // (NAT7: sharded inputs too)
     if (tra) {
         in0_s_ct[0] = MtF;
         in0_s_ct[1] = 1;

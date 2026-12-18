@@ -341,22 +341,24 @@ Tensor io_impl(
                      "x32 tiles -> bfloat16 (typecast; the tiny-tile plans read bf16)");
     }
     // NAT-4: transpose_a is read in place by the 1D / 2D programs (the tt in0 sender's swapped tile strides, the tiles
-    // transposed in compute, as tt-metal's 1D / 2D) for an interleaved [K, M] input in 32x32 tiles, one batch, an
-    // interleaved output; other transposed inputs (sharded, tiny tiles, batched) are transposed first
+    // transposed in compute, as tt-metal's 1D / 2D) for a [K, M] input in 32x32 tiles. NAT7 (R5): also L1-sharded
+    // inputs and sharded outputs (the 2D program on the shards: the tt in0 sender's TensorAccessor) and a batched
+    // weight's batched input (the batched mode's sender with swapped strides), as tt-metal's 1D / 2D / reuse. Still
+    // transposed first: leading batch dims against one weight (no fold view of a [B, K, M] tensor), and tiles other
+    // than 32x32
     bool tra_native = false;
     if (transpose_a) {
         bool lead1 = true;
         for (size_t i = 0; i + 2 < a.logical_shape().rank(); ++i) {
             lead1 = lead1 && a.logical_shape()[i] == 1;
         }
-        const MemoryConfig wmc0 =
-            output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
-        tra_native = lead1 && layout->batch == 1 && !sharded(a.memory_config()) && !sharded(wmc0) &&
-                     a.tensor_spec().tile().get_height() == 32 && a.tensor_spec().tile().get_width() == 32;
+        tra_native = (lead1 || layout->batch > 1) && a.tensor_spec().tile().get_height() == 32 &&
+                     a.tensor_spec().tile().get_width() == 32 &&
+                     (!sharded(a.memory_config()) || a.memory_config().buffer_type() == BufferType::L1);
         if (!tra_native) {
             a = keep(ttnn::transpose(a, -2, -1, interleaved(a.memory_config().buffer_type())));
-            io.push_back("in0: transpose_a (transpose; native only for an interleaved 32x32-tile input of one batch "
-                         "with an interleaved output)");
+            io.push_back("in0: transpose_a (transpose; native for 32x32-tile inputs of one batch or of a batched "
+                         "weight's batches, interleaved or L1-sharded)");
         }
     }
     if (sharded(a.memory_config()) && a.memory_config().buffer_type() != BufferType::L1) {
@@ -400,6 +402,7 @@ Tensor io_impl(
     const uint32_t Mt = (Mc + th - 1) / th;
     if (sharded(a.memory_config()) &&
         (layout->batch > 1 ? a.memory_config().buffer_type() != BufferType::L1
+         : tra_native      ? !shards_ok(a.memory_config(), layout->Kt, Mt, th)  // NAT7: [K, M] shards
                            : !shards_ok(a.memory_config(), Mt, layout->Kt, th))) {
         // (NAT-13: the batched mode reads an L1-sharded activation in place through its TensorAccessor)
         try {

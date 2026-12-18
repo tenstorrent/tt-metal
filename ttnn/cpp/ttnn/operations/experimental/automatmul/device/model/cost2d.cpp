@@ -5832,7 +5832,9 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             in1 = std::max(C::C_ISS1_BLK + nreq * C::C_PG_L1, nreq * fw);
                         }
                         const double cyc = internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);
-                        const double comp = double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false);
+                        // NAT7 (R5): transpose_a's pass before each block's matmul (the 2D program's NAT-4 term)
+                        const double comp = double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false) +
+                                            (kw.tra ? tra_pass_cycles(double(Mt * ibw)) : 0.0);
                         const double blk = std::max({in1, in0, comp});
                         const double nsub = double((Mt / sh) * (pcn / sw));
                         // KRN (DESIGN.md 2.41): a DRAM output goes posted (no ack per subblock, as WFLUSH for an L1
@@ -5931,8 +5933,8 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const bool v_dg = kw.l1b && (v & BL1_DIAG) && !v_in;  // L1SAT: diagonal placement
                     const bool v_st = kw.l1b && (v & BL1_STRIDE) && !v_in && !v_dg;  // L1SAT: strided placement
                     const int64_t s1 = v_in ? 0 : (v_tt2 ? std::min<int64_t>(s0, 2) : s0);
-                    const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
-                                      double(Mt * pcn) * (ocb + 4096.0);
+                    const double cb = double(Mt * ibw * (s0 + (kw.tra ? 1 : 0))) * atb + double(pcn * ibw * s1 * w_tb) +
+                                      double(Mt * pcn) * (ocb + 4096.0);  // (NAT7 R5: + the transposed block, cb 10)
                     if (cb > double(budget)) {
                         continue;
                     }
@@ -5958,7 +5960,8 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                       : C::C_ISS0_BLK + double(Mt * ibw) * C::C_PG_L1) / fk;
                         const double cyc =
                             internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);  // CMO
-                        const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
+                        const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false) +
+                                                (kw.tra ? tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT7 (R5)
                         const double blk = std::max({in1_us, in0_us, comp_us});
                         const double act_us = double(Mt * pcn) * act_cyc / fk;
                         const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);

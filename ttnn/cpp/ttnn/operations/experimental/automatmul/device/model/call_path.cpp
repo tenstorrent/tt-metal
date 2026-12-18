@@ -113,52 +113,51 @@ L1sChoice l1s_choice(
         if (auto pn = native2d()) {
             out.interleaved = pn;
             out.native2d = true;
-            return out;
         }
+        return out;  // NAT7 (R8 iv): no 2D plan fits: none (launch refuses; no conversion route)
+    }
+    Force f = std::string("BANDS");  // _l1s.matmul: w.plan(M, force=plan if plan is not None else "BANDS")
+    if (force.has_value()) {
+        // NAT7 (R8 iv): ROWS / 1D read and write interleaved tensors only: an L1-sharded call runs GATHER (a BANDS
+        // plan reading the shards) or the 2D program on the shards; the earlier conversion route for them is gone
+        if (*force == "1D" || *force == "ROWS") {
+            throw std::invalid_argument("plan '" + *force +
+                                        "' reads and writes interleaved tensors only; an L1-sharded input or output "
+                                        "runs 'gather' (or a BANDS plan string) or '2D' on the shards as they are");
+        }
+        f = std::all_of(force->begin(), force->end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
+                    !force->empty()
+                ? Force(uint32_t(std::stoul(*force)))
+                : Force(*force);
+    }
+    // (NAT-4 / NAT7: a weight read tile by tile, transpose_a and a sub-device have no BANDS, so no GATHER)
+    const bool tiles_only = w.il || epi.tra || w.subdev;
+    if (tiles_only || (!force.has_value() && !gather_asked && M > BANDS_MAX_M)) {
+        p.reset();  // FIX-2: BANDS is priced only up to BANDS_MAX_M unless asked for (as the interleaved planner)
     } else {
-        Force f = std::string("BANDS");  // _l1s.matmul: w.plan(M, force=plan if plan is not None else "BANDS")
-        if (force.has_value()) {
-            f = std::all_of(force->begin(), force->end(), [](unsigned char c) { return std::isdigit(c) != 0; }) &&
-                        !force->empty()
-                    ? Force(uint32_t(std::stoul(*force)))
-                    : Force(*force);
+        try {
+            p = pl.plan(M, th, f, in_l1, out_l1).first;
+        } catch (const std::invalid_argument&) {
+            p.reset();
         }
-        if (!force.has_value() && !gather_asked && M > BANDS_MAX_M) {
-            p.reset();  // FIX-2: BANDS is priced only up to BANDS_MAX_M unless asked for (as the interleaved planner)
-        } else {
-            try {
-                p = pl.plan(M, th, f, in_l1, out_l1).first;
-            } catch (const std::invalid_argument&) {
-                p.reset();
+    }
+    // NAT: the native 2D plan against GATHER (above one row tile, for a weight read tile by tile at any M); NAT7 (R8):
+    // also wherever GATHER does not fit (M <= 32 included). No conversion route: where neither fits, none (launch
+    // refuses the call with the L1 room it was planned in)
+    if (!force.has_value() && ov.empty() && (M > 32 || tiles_only || !p)) {
+        if (auto pn = native2d()) {
+            if (epi.bias && hw::is_pair(epi.act)) {  // NAT: the 2D plan adds a bias after the call only with SwiGLU
+                pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
             }
-        }
-        if (!force.has_value() && ov.empty() && (M > 32 || w.il)) {
-            // NAT: the native 2D plan against GATHER; the conversion route only where no 2D plan fits (a weight read
-            // tile by tile has no GATHER: at any M)
-            if (auto pn = native2d()) {
-                if (epi.bias && hw::is_pair(epi.act)) {  // NAT: the 2D plan adds a bias after the call only with SwiGLU
-                    pn->t_us += bias_add_us(M, hw::is_pair(epi.act) ? w.n_half : w.N, epi.odt);
-                }
-                if (!p || pn->t_us < p->t_us) {
-                    out.interleaved = pn;
-                    out.native2d = true;
-                    return out;
-                }
-            } else if (auto pi = pl.plan(M, th, std::monostate{}, in_l1, out_l1).first; pi.mode != "BANDS") {
-                const uint32_t out_N = hw::is_pair(epi.act) ? w.n_half : w.N;
-                // (bytes per element of the activation / output dtype: a tile's bytes / 1024)
-                const double ib = double(hw::dt_tile_bytes(epi.idt, 32)) / 1024.0, ob = double(hw::dt_tile_bytes(epi.odt, 32)) / 1024.0;
-                const double t_conv = conversion_us(in_sharded ? double(uint64_t(M) * w.K) * ib : 0.0,
-                                                    out_sharded ? double(uint64_t(M) * out_N) * ob : 0.0);
-                if (!p || pi.t_us + t_conv < p->t_us) {
-                    p = pi;
-                }
+            if (!p || p->mode != "BANDS" || pn->t_us < p->t_us) {
+                out.interleaved = pn;
+                out.native2d = true;
+                return out;
             }
         }
     }
     if (!p || p->mode != "BANDS") {
-        out.gather = false;
-        out.interleaved = p;
+        out.gather = false;  // NAT7: no native plan fits (interleaved empty, native2d false)
         return out;
     }
     out.gather = true;

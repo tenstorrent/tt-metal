@@ -273,6 +273,13 @@ cost::Force force_of(const std::optional<std::string>& f) {
     return *f;
 }
 
+// NAT7 (R5): the activation's config as default_out_mc sees it: a transposed input [K, M] is sharded over M, not K, so
+// the derived output takes the interleaved rule (every grid core)
+tt::tt_metal::MemoryConfig a_mc_for_out(const Tensor& a, bool tra) {
+    return tra ? ttnn::L1_MEMORY_CONFIG : a.memory_config();
+}
+
+
 // the bytes per L1 bank of an output the call is about to allocate (its CB room is planned below them)
 uint32_t pending_out_bytes(
     const Tensor& a, const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t M, uint32_t th, bool out_l1,
@@ -288,7 +295,7 @@ uint32_t pending_out_bytes(
     if (!out_given && out_sh) {  // NAT: a sharded output about to be allocated (launch: default_out_mc): its shard
         const uint32_t Mt = (M + th - 1) / th;  // lowers every core's L1 bank by its size (lockstep L1 allocator)
         const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? w.Nt / 2 : w.Nt;
-        const auto mc = prim::l1s::default_out_mc(a.memory_config(), omc, w.Kt, out_Nt, Mt, th, w.gx, w.gy);
+        const auto mc = prim::l1s::default_out_mc(a_mc_for_out(a, epi.tra), omc, w.Kt, out_Nt, Mt, th, w.gx, w.gy);
         if (mc.shard_spec().has_value()) {
             const auto& sh = mc.shard_spec()->shape;
             out_pb = ((sh[0] + th - 1) / th) * ((sh[1] + 31) / 32) * prim::hw::out_tile_bytes(th, epi.odt);
@@ -318,7 +325,7 @@ Entry plan_entry(
     if (out_sh && th == 32) {
         const uint32_t Mt = (M + th - 1) / th;
         const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? w.Nt / 2 : w.Nt;
-        const auto mc = out_given ? omc : prim::l1s::default_out_mc(a.memory_config(), omc, w.Kt, out_Nt, Mt, th, w.gx, w.gy);
+        const auto mc = out_given ? omc : prim::l1s::default_out_mc(a_mc_for_out(a, epi.tra), omc, w.Kt, out_Nt, Mt, th, w.gx, w.gy);
         if (mc.buffer_type() == tt::tt_metal::BufferType::L1 && mc.shard_spec().has_value()) {
             const auto& ss = *mc.shard_spec();
             const auto bb = ss.grid.bounding_box();
@@ -331,7 +338,17 @@ Entry plan_entry(
     if (in_sh || out_sh || ov) {  // sharded input or output, or the activation-relay program forced (_l1s.matmul)
         e.l1s = true;
         uint32_t in_mh = 0, in_kw = 0;  // the input's shard in tiles (NAT: the native 2D plan's source pricing)
-        if (in_sh) {
+        if (in_sh && epi.tra) {
+            // NAT7 (R5): a transposed input [K, M]: its shard holds (shard rows) K tiles x (shard columns) M tiles; the
+            // 2D price's source terms take M rows / K columns per shard
+            try {
+                if (const auto g = prim::l1s::shard_geom(a.memory_config(), w.Kt, (M + 31) / 32, 32)) {
+                    in_mh = g->kw;
+                    in_kw = g->mh;
+                }
+            } catch (const std::exception&) {  // (a spec shard_geom does not take: priced without the source cap)
+            }
+        } else if (in_sh) {
             if (const auto g = prim::l1s::shard_geom(a.memory_config(), (M + th - 1) / th, w.Kt, th)) {
                 in_mh = g->mh;
                 in_kw = g->kw;
@@ -346,7 +363,7 @@ Entry plan_entry(
         // R2D2 (DESIGN §2.56, R2D-1): the input's shard grid for the tt in0 senders' routed shard reads
         // (cost2d::in0_l1_link_cycles); a grid not anchored at (0, 0): none
         uint64_t in_sg = 0;
-        if (in_sh && th == 32 && a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1 &&
+        if (in_sh && th == 32 && !epi.tra && a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1 &&
             a.memory_config().shard_spec().has_value()) {
             const auto& ss = *a.memory_config().shard_spec();
             const auto bb = ss.grid.bounding_box();
@@ -436,13 +453,16 @@ Tensor launch(
             std::optional<Tensor> out = output;
             if (!out) {
                 const uint32_t th_ = 32;
-                const uint32_t Mt = (a.logical_shape()[-2] + th_ - 1) / th_;
+                // (NAT7 R5: with transpose_a the input is [..., K, M])
+                const uint32_t Mrows = tra ? a.logical_shape()[-1] : a.logical_shape()[-2];
+                const uint32_t Mt = (Mrows + th_ - 1) / th_;
                 const bool pair = prim::hw::is_pair(prim::hw::act_key(activation));
                 const uint32_t out_Nt = pair ? layout->Nt / 2 : layout->Nt;
-                const auto mc = sharded(omc) ? prim::l1s::default_out_mc(a.memory_config(), omc, layout->Kt, out_Nt, Mt,
+                const auto mc = sharded(omc) ? prim::l1s::default_out_mc(a_mc_for_out(a, tra), omc, layout->Kt, out_Nt, Mt,
                                                                          th_, layout->gx, layout->gy)
                                              : omc;
                 ttnn::Shape shape = a.logical_shape();
+                shape[shape.rank() - 2] = Mrows;
                 shape[shape.rank() - 1] = pair ? layout->n_half : layout->N;
                 out = ttnn::create_device_tensor(
                     tt::tt_metal::TensorSpec(shape, tt::tt_metal::TensorLayout(data_type_of(odt),
@@ -453,58 +473,16 @@ Tensor launch(
                     a.device());
             }
             return automatmul_2d(a, w, layout, chunks_of(*c.interleaved), activation, odt, bt, e.cb_room, kernel_dir,
-                                 out, arg_tables, bias);
+                                 out, arg_tables, bias, tra);
         }
-        // prefill-sized M: the interleaved path on a converted input, the output converted back (_l1s.matmul)
-        Tensor ai = a;
-        if (sharded(a.memory_config())) {
-            try {
-                ai = ttnn::to_memory_config(a, ttnn::L1_MEMORY_CONFIG);
-            } catch (const std::exception&) {  // the shards leave no room for an L1 copy (1 MB per core): via DRAM
-                ai = ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG);
-            }
-        }
-        Tensor yi = matmul(ai, w, layout, activation, odt,
-                           sharded(omc) ? std::optional(ttnn::L1_MEMORY_CONFIG) : std::optional(omc), std::nullopt,
-                           force && *force == "2D" ? force : std::nullopt, kernel_dir, arg_tables);
-        const bool ai_l1 = ai.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
-        if (sharded(a.memory_config())) {
-            ai.deallocate(true);
-        }
-        {  // the conversion route's copies, for last_info()["io"] (the inner call recorded itself as the last call)
-            auto& cache = cache_of(*layout);
-            std::lock_guard<std::mutex> lock(cache.mu);
-            if (cache.last) {
-                if (sharded(a.memory_config())) {
-                    cache.last->io.push_back("route: in0 sharded -> " +
-                                             std::string(ai_l1 ? "L1" : "DRAM") +
-                                             " interleaved (to_memory_config; the planner's conversion route)");
-                }
-                if (sharded(omc)) {
-                    cache.last->io.push_back("route: out L1 interleaved -> sharded (to_memory_config)");
-                }
-            }
-        }
-        if (sharded(omc)) {
-            const uint32_t Mt = (a.logical_shape()[-2] + th - 1) / th;
-            const uint32_t out_Nt = prim::hw::is_pair(prim::hw::act_key(activation)) ? layout->Nt / 2 : layout->Nt;
-            const auto mc = prim::l1s::default_out_mc(a.memory_config(), omc, layout->Kt, out_Nt, Mt, th, layout->gx,
-                                                      layout->gy);
-            Tensor y = ttnn::to_memory_config(yi, mc);
-            yi.deallocate(true);
-            if (output.has_value()) {  // a preallocated output: one more copy
-                ttnn::copy(y, *output);
-                y.deallocate(true);
-                return *output;
-            }
-            return y;
-        }
-        if (output.has_value()) {
-            ttnn::copy(yi, *output);
-            yi.deallocate(true);
-            return *output;
-        }
-        return yi;
+        // NAT7 (R8, DESIGN.md): no conversion route. Neither GATHER nor the 2D program on the shards fits the L1 room
+        // the call was planned in (the caller's L1 tensors take the rest), or a forced plan has none
+        throw std::invalid_argument(
+            "automatmul: no plan reads this L1-sharded call in place" +
+            (force ? " under plan '" + *force + "'" : std::string()) + " in the L1 room left (" +
+            (e.cb_room ? std::to_string(*e.cb_room / 1024) + " KB" : std::string("full")) +
+            " of circular buffers per core); free L1 (or pass the input interleaved) and call again" +
+            (force ? ", or pass plan=None" : std::string()));
     }
     const auto& p = e.call.plan;
     if (p.mode == "BANDS") {
@@ -595,10 +573,10 @@ Tensor matmul(
     if (a.layout() != tt::tt_metal::Layout::TILE) {
         refuse("input must be in TILE layout");
     }
-    if (tra && (a.tensor_spec().tile().get_height() != 32 || sharded(a.memory_config()) ||
-                (memory_config.has_value() && sharded(*memory_config)) ||
-                (output.has_value() && sharded(output->memory_config())) || layout->batch > 1)) {
-        refuse("transpose_a is read in place on interleaved 32x32-tile inputs with an interleaved output");
+    // NAT7 (R5): sharded inputs / outputs too (the 2D program: the tt in0 sender's TensorAccessor with swapped
+    // strides, the writers' accessor) and batched weights (the batched mode's sender with swapped strides)
+    if (tra && a.tensor_spec().tile().get_height() != 32) {
+        refuse("transpose_a is read in place on 32x32-tile inputs");
     }
     const prim::Dt idt = dt_of(a.dtype());  // bf16 / fp32 / bf8 / bf4 (NAT: unpacked as given)
     const uint32_t M = tra ? shape[-1] : shape[-2];
@@ -661,7 +639,7 @@ Tensor matmul(
             const uint32_t Mt = (M + th - 1) / th;
             const uint32_t out_Nt = prim::hw::is_pair(epi.act) ? layout->Nt / 2 : layout->Nt;
             const auto mc = output.has_value() ? omc
-                                               : prim::l1s::default_out_mc(a.memory_config(), omc, layout->Kt, out_Nt,
+                                               : prim::l1s::default_out_mc(a_mc_for_out(a, tra), omc, layout->Kt, out_Nt,
                                                                            Mt, th, layout->gx, layout->gy);
             if (const auto g = prim::l1s::shard_geom(mc, Mt, out_Nt, th)) {
                 epi.out_geo = cost::OutGeo{g->mh, g->kw, g->ncol, g->cores};
@@ -958,7 +936,7 @@ std::optional<CallInfo> last_info(const prim::WeightLayout& w) {
         bands(bands_cfg(c.P, c.cs, c.ks, L->th, c.variant));
         return ci;
     }
-    if (e.l1s) {  // the native 2D plan (NAT), or the converted fallback (whose inner call records itself)
+    if (e.l1s) {  // the native 2D plan (NAT; NAT7: no converted fallback any more)
         ci.mode = e.l1s_choice.interleaved ? e.l1s_choice.interleaved->mode : "2D";
         if (e.l1s_choice.native2d && e.l1s_choice.interleaved) {
             ci.t_us = e.l1s_choice.interleaved->t_us;
