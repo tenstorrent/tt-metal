@@ -1,4 +1,4 @@
-Status: current item: 48-layer decode with the attention stage vs fp32 goldens (waiting on the attention L1 arena move) | started: 2026-12-18T05:03 | next: decode sweep b1/b16 × 4K/32K/262K, served path on the real core | decode DRAM util (b1, 32K): M-engine-only chain 0.95 (attention not yet in)
+Status: current item: decode accuracy spikes (KL 3–8 at isolated positions; bfp8 simulation running on CPU) + b16 attention throughput | started: 2026-12-18T05:15 | next: served path on the real core, API tests, gpqa10 | decode DRAM util (b1, 32K): 0.864 (29.66 ms traced, floor 25.61 ms)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -21,3 +21,4 @@ Work in progress. Sections below are filled as items finish.
 | 11 | Gemma4Core decode chain (48 layer programs + LM head, embedding in layer 0), traced | step near the weight floor | 0.5 | 0.4 | attention from DRAM: b1 26.05 ms traced vs 24.71 ms floor (12.65 GB) = 0.95; b16 27.27 ms |
 | 12 | Math fidelity HiFi2 → HiFi3 | remove gain bias | 0.2 | 0.2 | HiFi2 q/k/v gains 0.992; HiFi3 0.9998 at +4 µs/layer; HiFi4 +80 µs/layer. Default HiFi3 |
 | 13 | Norm scale and residual in fp32 on the SFPU (was FPU eltwise) | remove −0.6% row-scale bias | 0.5 | 0.4 | device row scale was below even bf16-truncated rsqrt; now x_next gain 0.9992–1.0001 (was 0.9936–0.996), +4–8 µs/layer at TH 2 |
+| 14 | Attention stage integrated (subagent kernels), L1 arena shared with the M engine | full decode | 2 | 0.5 (lead) | b1 4K 28.79 ms (0.873), b1 32K 29.66 ms (0.864), b16 4K 42.08 ms (0.746), b16 32K 55.55 ms (0.706); teacher-forced decode KL vs fp32: agentic mean 0.039 p95 0.20 top-1 92.7%, code 0.016/0.029/98.3%, reasoning 0.064/0.085/96.4% (300 positions) — spikes at isolated positions, same as prefill |
