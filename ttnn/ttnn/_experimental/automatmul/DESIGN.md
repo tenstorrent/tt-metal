@@ -14648,14 +14648,42 @@ moves to 8:4:1:0:0 (1.012 of the measured best; the head's 16:3:1 1.028, SPM6's 
   | cell | QB2 | Galaxy |
   |---|---|---|
   | g4_gu_dec | 1.000 | 1.001 |
-  | g4q_idx_gu | 1.010 | 1.010 |
-  | glm_gu | 1.020 | 1.094 |
-  | kol_idx_gu | 1.019 | 1.045 |
-  | q36_gu_b8 | 1.000 | 1.017 |
+  | g4q_idx_gu | 1.003 | 1.000 |
+  | glm_gu | 1.032 | 1.094 |
+  | kol_idx_gu | 1.005 | 1.022 |
+  | q36_gu_b8 | 1.023 | 1.016 |
+  | glm_dn (Galaxy 293261 / 293319 sweeps) | - | 1.012 / 1.011 (SPM6: 1.200 / 1.191) |
 
+  (SPM7, scratchpad/spm6/s7/ev7.py; SPM6 before the item boundary: g4q_idx_gu 1.010 / 1.010, glm_gu 1.005 / 1.094.)
   SPM5 WIP had glm 1.224 | 1.387.
-- Device: DEVICE_RESULTS.
-- Gates: GATES.
+- Device, ABBA (one process per arm, tt a / new a / head a / head b / new b / tt b; the picks forced on tree
+  56d84e6f86b, whose kernels are this branch's), new / head, Galaxy 293561 | QB2 293262 (both 2026-12-18):
+
+  | cell | new pick | new / head | new / tt |
+  |---|---|---|---|
+  | glm_dn | 8:4:1:0:0 | 0.984 \| 0.974 | 0.681 \| 0.679 |
+  | glm_gu | 2:4:4:1:0 | 0.934 \| 0.873 | 0.675 \| 0.632 |
+  | g4_gu_pd512 | 4:8:8:0:1 | 0.963 \| 0.939 | 0.538 \| 0.460 |
+  | g4q_idx_gu | 2:4:2:1:0 | 0.999 \| 0.996 | 0.910 \| 0.897 |
+  | kol_idx_gu | 2:6:2 \| 2:6:1 (1:0) | 0.885 \| 0.851 | 0.748 \| 0.751 |
+  | q36_dn_b1 | 8:14:1 \| 8:12:1 (0:0) | 0.760 \| 0.778 | 0.588 \| 0.569 |
+  | q36_gu_b1 | 4:14:1 \| 4:12:1 (1:0) | 0.984 \| 0.939 | 0.411 \| 0.402 |
+  | q36_gu_b8 | 2:4:4:1:0 | 0.815 \| 0.892 | 0.404 \| 0.409 |
+  | q36_gu_b8_t8 | 2:4:4:1:0 | 0.932 \| 0.967 | 0.494 \| 0.495 |
+  | g4_dn_dec | 2:2:2:0:0 | 0.970 \| 0.996 | 0.688 \| 0.667 |
+  | q36_gu_p512_dsh | 4:8:1:1:1 | 0.997 \| 0.989 | 0.379 \| 0.377 |
+  | g4_gu_dec | 2:2:4 \| 1:2:4 (1:0) | **1.024** \| 1.003 (the head's) | 0.844 \| 0.807 |
+  | g4q_idx_dn | 4:4:1:0:0 | **1.025 \| 1.031** | 0.850 \| 0.873 |
+  | q36_gu_p512 | 4:8:1:1:1 | **1.031 \| 1.019** | 0.366 \| 0.365 |
+  | gpt_gate_dec / gpt_down_dec / gpt_gate_ttr / l1sh_gu | the head's | 1.000 | 0.42-0.81 |
+
+  Every pick is under tt-metal. Three picks are 2-3 % over the head's (ABBA spread 0.1 %): g4_gu_dec (Galaxy),
+  g4q_idx_dn and q36_gu_p512, the SPM5 / SPM6 moves this section's pricing does not change (§4 SPM7-3). SPM6's gpt 2:2:3
+  picks (0.85-0.97 of the head) went back to the head's 1:1:3 (§4 SPM7-2). glm_dn's zones and the 40-row sweep of
+  293561 confirm the order 8:4:x <= 16:4:1 < 16:3:1 < 16:2:1.
+- Device tests on the program (unchanged by SPM7): sparse tests 87 / 87 (Galaxy 293319 plain and FABRIC_BIT=1, QB2
+  293262), the race 6 cases x 100 k producer calls, both consumer NoCs, planted check, 0 bad (Galaxy plain and FAB, QB2).
+- Gates (merge 9e6e7ef869c against origin c6975aa95ee): GATES.
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -14812,6 +14840,21 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   rank 40+.
 - **SPM6-4 (2026-12-18, §2.80): b-sparse res 0's re-read penalty above the activation's total serve** (SPM2: q36 1:2:16
   res 0 2.2-2.8x res 1; g4 1:1:x 1.42-1.64x). b-sparse picks keep res 1; a-sparse (res 0 only) is checked by sweep.
+- **SPM7-1 (2026-12-18, §2.80): a multicast group's lockstep is not priced.** glm_dn 16:2:1 mc1's items take 13.4 k cycles
+  a core (293319 zones), the own path 10.9 k: the sender multicasts a block only when every receiver has a slot, so the
+  group runs at its slowest member's item boundary (row-2 writers 5.6-6.3 k against 2.9-3.4 k elsewhere). A
+  deterministic price has no member spread; a per-position write term (the writes on the door rows' links) would be
+  the mechanism to price.
+- **SPM7-2 (2026-12-18, §2.80): gpt 1:1:3 against 2:2:3 is unpriced.** Both door-bound at the same price (81.2 us,
+  Galaxy); measured 89.3 / 75.8 us (293319). Same cores, blocks and tiles per block a core; 1:1:3 has 4 items a group
+  (2:2:3 2). SPM6's pick of 2:2:3 came from its per-item tail, which SPM7 replaced by the boundary; zones 293561
+  prof_pd113 / prof_pd223 are captured, not analysed.
+- **SPM7-3 (2026-12-18, §2.80): three SPM5 / SPM6 moves lose 2-3 % to the head's pick in ABBA.** g4_gu_dec 2:2:4 (Galaxy),
+  g4q_idx_dn 4:4:1, q36_gu_p512 4:8:1:1:1 (the table above). Zones (293561 prof_iq441 / iq222 / gd224 / gd124): the
+  slowest cores are on rows 2-3 in every config (SP_RD, the landing wait), the configs differ by 2-6 % in kernel time.
+  q36_gu_p512's head pick 4:5:4 is priced 20 % slow by the H4 share at 576 B (n 8), but limiting the share to 1088 B
+  pages (SPM6-1) misranks kol / q36_gu_b8 / gpt (offline, rejected).
+
 - **GDDR-1 (2026-12-18, §2.70): the cross-door request law, measured; priced per door in plan_sparse (SPM6, §2.80, from H4's per-door rates; SPM6-1 / SPM6-2 open).** Probe 291878 measured the law in
   isolation:
   - per source min(n B / RT, B / c_iss), with RT = lat_read + 10-33;
