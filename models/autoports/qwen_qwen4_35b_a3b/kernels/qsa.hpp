@@ -257,6 +257,17 @@ __attribute__((noinline)) void attn(
     cb_wait_front(cb_q, 8);
     for (uint32_t c = 0; c < nch; c++) {
         const bool first = c == 0;
+#if QSA_XNOCOMP
+        if (!first) {  // bound experiment (wrong results): chunk loop without the attention math
+            cb_wait_front(cb_k, 8);
+            cb_wait_front(cb_b, 1);
+            cb_pop_front(cb_k, 8);
+            cb_pop_front(cb_b, 1);
+            cb_wait_front(cb_v, 8);
+            cb_pop_front(cb_v, 8);
+            continue;
+        }
+#endif
         // S = q K^T + bias
         cb_wait_front(cb_k, 8);
         cb_wait_front(cb_b, 1);

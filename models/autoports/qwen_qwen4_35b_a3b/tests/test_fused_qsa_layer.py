@@ -726,8 +726,10 @@ def main():
                             bad.append((c, u, "pos not advanced"))
                         if not torch.isfinite(k2[c, (NPS + u) * 64 + p % 64].float()).all():
                             bad.append((c, u, "K row not written"))
-                        if pcc(o2[c, u], gold["o"][c][u]) < 0.999:
-                            bad.append((c, u, f"attn out pcc {pcc(o2[c, u], gold['o'][c][u]):.5f}"))
+                        if not torch.equal(o2[c, u], dbgo[c, u]):  # same step as run 0 (caches restored)
+                            bad.append(
+                                (c, u, f"attn out differs from the unmasked run, pcc {pcc(o2[c, u], dbgo[c, u]):.6f}")
+                            )
                     else:
                         if int(pn[c, u]) != p:
                             bad.append((c, u, "pos changed"))
@@ -741,6 +743,7 @@ def main():
                             bad.append((c, u, "raw written"))
             na = int(mask[:B].sum())
             print(f"active mask ({na} of {B} users active): " + ("OK" if not bad else f"WRONG {len(bad)}: {bad[:8]}"))
+            ttnn.copy_host_to_device_tensor(hstm(pos.view(1, 32), fmt=ttnn.int32, layout=RM), t["pos"])
         if int(os.environ.get("ADVCHK", "1")):
             mpa, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 0, adv=1)
             ttnn.generic_op(io, mpa)

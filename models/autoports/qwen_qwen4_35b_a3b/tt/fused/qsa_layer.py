@@ -405,6 +405,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                     ("QSA_TAILZERO", os.environ.get("QSA_TAILZERO", "1")),
                     ("QSA_ATTN_FID", os.environ.get("QSA_ATTN_FID", "4")),  # q.K and P.V matmul fidelity (exp.)
                     ("QSA_FOLD_FID", os.environ.get("QSA_FOLD_FID", "4")),  # fold matmul fidelity (exp.)
+                    ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
+                    ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
                 common_runtime_args=k.common_runtime_args,

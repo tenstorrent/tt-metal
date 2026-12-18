@@ -417,6 +417,9 @@ FORCE_INLINE void gather_full(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t
 // cache page holds whatever its previous owner left there: possibly NaN / Inf, which a 0 weight does not cancel)
 FORCE_INLINE void gather_blk(
     uint32_t cache, uint32_t pg, uint32_t tr, uint32_t i, uint32_t slot, uint32_t dst, uint32_t nv = 4) {
+#if QSA_XNOREAD
+    return;  // bound experiment (wrong results): chunk loop without the K/V row reads
+#endif
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
 #if !QSA_TAILZERO
