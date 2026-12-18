@@ -213,8 +213,87 @@ static void row_scale(uint32_t parts) {
     cb_pop_front(parts, N_OWNERS);
 }
 
+constexpr uint32_t NORM_SFPU = get_named_compile_time_arg_val("norm_sfpu");
+constexpr uint32_t D_S = 7, D_T = 6, CH = 4;  // DST slots: row scale, temporary; tiles per DST chunk
+
+static inline void copy_in(uint32_t cb, uint32_t t, uint32_t d) {
+    reconfig_data_format_srca(cb);
+    copy_init(cb);
+    copy_tile(cb, t, d);
+}
+
+// fp32 SFPU versions (FPU eltwise truncates operands: -0.6% on the row scale of large-magnitude rows, measured).
+// scale_rows: out[t] = a[t] * s;  residual: out[t] = (res[t] + v[t] * s * wv[wv_off + t]) * scalar.
+static void scale_rows_sfpu(uint32_t a, uint32_t out, uint32_t n) {
+    cb_wait_front(CB_S, 1);
+    pack_reconfig_data_format<true>(out);
+    cb_reserve_back(out, NSL);
+    for (uint32_t c0 = 0; c0 < n; c0 += CH) {
+        const uint32_t m = n - c0 < CH ? n - c0 : CH;
+        tile_regs_acquire();
+        copy_in(CB_S, 0, D_S);
+        for (uint32_t j = 0; j < m; ++j) {
+            copy_in(a, c0 + j, j);
+        }
+        mul_binary_tile_init();
+        for (uint32_t j = 0; j < m; ++j) {
+            mul_binary_tile(j, D_S, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < m; ++j) {
+            pack_tile(j, out);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(out, NSL);
+    cb_pop_front(CB_S, 1);
+}
+
+static void residual_sfpu(uint32_t v, uint32_t res, uint32_t wv_off, uint32_t out, uint32_t n, uint32_t scalar_bits) {
+    cb_wait_front(CB_S, 1);
+    cb_wait_front(v, NSL);
+    cb_wait_front(res, NSL);
+    pack_reconfig_data_format<true>(out);
+    cb_reserve_back(out, NSL);
+    for (uint32_t c0 = 0; c0 < n; c0 += CH) {
+        const uint32_t m = n - c0 < CH ? n - c0 : CH;
+        tile_regs_acquire();
+        copy_in(CB_S, 0, D_S);
+        for (uint32_t j = 0; j < m; ++j) {
+            copy_in(v, c0 + j, j);
+            mul_binary_tile_init();
+            mul_binary_tile(j, D_S, j);
+            copy_in(CB_WV, wv_off + c0 + j, D_T);
+            mul_binary_tile_init();
+            mul_binary_tile(j, D_T, j);
+            copy_in(res, c0 + j, D_T);
+            add_binary_tile_init();
+            add_binary_tile(j, D_T, j);
+            if (scalar_bits != 0x3F800000u) {
+                binop_with_scalar_tile_init();
+                mul_unary_tile(j, scalar_bits);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < m; ++j) {
+            pack_tile(j, out);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(out, NSL);
+    cb_pop_front(v, NSL);
+    cb_pop_front(res, NSL);
+    cb_pop_front(CB_S, 1);
+}
+
 // out[t] = a[t] * s (row scale) for n real tiles; out gets a full NSL-tile slice; a not popped.
 static void scale_rows(uint32_t a, uint32_t out, uint32_t n) {
+    if constexpr (NORM_SFPU) {
+        scale_rows_sfpu(a, out, n);
+        return;
+    }
     cb_wait_front(CB_S, 1);
     reconfig_full_operand(a, CB_S);
     pack_reconfig_data_format<true>(out);
@@ -237,6 +316,10 @@ static void scale_rows(uint32_t a, uint32_t out, uint32_t n) {
 // out[t] = (res[t] + v[t] * s * wv[wv_off + t]) * scalar for n real tiles. v (n tiles) and res (NSL) popped;
 // out gets a full NSL-tile slice.
 static void residual(uint32_t v, uint32_t res, uint32_t wv_off, uint32_t out, uint32_t n, uint32_t scalar_bits) {
+    if constexpr (NORM_SFPU) {
+        residual_sfpu(v, res, wv_off, out, n, scalar_bits);
+        return;
+    }
     cb_wait_front(CB_S, 1);
     cb_wait_front(v, NSL);
     cb_wait_front(res, NSL);

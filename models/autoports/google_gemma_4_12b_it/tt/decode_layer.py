@@ -67,12 +67,26 @@ class MBuffers:
         g = dev.compute_with_storage_grid_size()
         return [ttnn.CoreCoord(x, y) for x in xs for y in range(g.y)]
 
+    @staticmethod
+    def all_cores(dev):
+        """Column cores first, then every other worker core."""
+        cols = MBuffers.columns(dev)
+        g = dev.compute_with_storage_grid_size()
+        seen = {(c.x, c.y) for c in cols}
+        return cols + [ttnn.CoreCoord(x, y) for x in range(g.x) for y in range(g.y) if (x, y) not in seen]
+
+    # L1 allocation is lockstep across cores, so a buffer on the column cores also takes its address range on every
+    # other core. `big` is therefore sharded over ALL worker cores: on the column cores it is the M engine's
+    # attention / act buffer, on the other cores the same range (ARENA_BYTES per core at big.buffer_address()) is the
+    # attention stage's persistent arena.
+    ARENA_BYTES = TH * 8 * ACT_PB * 32 * 2
+
     @classmethod
     def create(cls, dev):
         cores = cls.columns(dev)
         return cls(
             xn=l1_sharded(dev, cores, (TH, N_OWNERS * NSL * 32)),
-            big=l1_sharded(dev, cores, (TH, 8 * ACT_PB * 32)),
+            big=l1_sharded(dev, cls.all_cores(dev), (TH, 8 * ACT_PB * 32)),
             x=l1_sharded(dev, cores, (TH, NSL * 32)),
         )
 
@@ -94,7 +108,7 @@ def cbd(idx, cores_crs, ntiles, dtype=ttnn.bfloat16, tile=ACT_TILE, tensor=None,
 
 
 def decode_fidelity():
-    f = os.environ.get("GEMMA4_DECODE_FIDELITY", "hifi2").lower()
+    f = os.environ.get("GEMMA4_DECODE_FIDELITY", "hifi3").lower()  # hifi2 biases q/k/v gains -0.8%; hifi3 +1%
     return {
         "lofi": ttnn.MathFidelity.LoFi,
         "hifi2": ttnn.MathFidelity.HiFi2,
@@ -230,6 +244,7 @@ class DecodeLayerM:
             ("log_page", 2048),
             ("ts", int(ts is not None)),
             ("rs_mode", int(os.environ.get("GEMMA4_RS_MODE", "0"))),
+            ("norm_sfpu", int(os.environ.get("GEMMA4_NORM_SFPU", "1"))),
         ]
         rd, wr, cp = _RA(), _RA(), _RA()
         scalar = f32_bits(L["scalar"])
@@ -293,6 +308,7 @@ class DecodeLayerM:
             ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else self.atb),
             ("ts", 0),
             ("rs_mode", 0),
+            ("norm_sfpu", 1),
         ]
         rd, wr, cp = _RA(), _RA(), _RA()
         nt = lm_head.shape[-1] // 32
@@ -312,6 +328,17 @@ class DecodeLayerM:
                 + pages
             )
         return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity or decode_fidelity(), lmhead=True)
+
+    @staticmethod
+    def _unpack_modes(named):
+        """CB_S (fp32 row scale) unpacks straight to DST in fp32 when the norms run on the SFPU."""
+        m = [ttnn.UnpackToDestMode.Default] * 64
+        if dict(named).get("norm_sfpu", 0):
+            m[CB_S] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        vec = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
+            ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
+        )
+        return vec(m) if vec else m
 
     def mc_for(self, o):
         """Multicast rectangles in the order of owner o's writer NOC (NOC1 for half 0: start = larger y)."""
@@ -358,7 +385,11 @@ class DecodeLayerM:
                 named_compile_time_args=named,
                 runtime_args=cp.to_ttnn(self.cores),
                 config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=fidelity, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+                    math_fidelity=fidelity,
+                    fp32_dest_acc_en=True,
+                    dst_full_sync_en=True,
+                    math_approx_mode=False,
+                    unpack_to_dest_mode=self._unpack_modes(named),
                 ),
             )
         )
