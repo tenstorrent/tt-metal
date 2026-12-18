@@ -161,7 +161,8 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--domains", nargs="+", default=["airline", "retail", "telecom"])
     ap.add_argument("--num-trials", type=int, default=1)
-    ap.add_argument("--concurrency", type=int, default=16, help="total simulations in flight, split across domains")
+    ap.add_argument("--concurrency", type=int, default=16, help="simulations in flight per domain")
+    ap.add_argument("--split-concurrency", action="store_true", help="divide --concurrency across the domains")
     ap.add_argument("--num-tasks", type=int)
     ap.add_argument("--task-ids", nargs="+")
     ap.add_argument("--max-steps", type=int, default=200, help="tau2 default")
@@ -208,7 +209,10 @@ def main(argv=None):
         ],
     }
     (out / "tau2_flags.json").write_text(json.dumps(flags, indent=1))
-    per = max(1, a.concurrency // len(a.domains))
+    # Every domain gets the full concurrency: the server queues what exceeds its batch, so the device stays full
+    # until the last domain ends.  (A static split left telecom at 5 in flight for hours once airline and retail
+    # finished: tau2 long2, 19:52Z.)  --split-concurrency restores the old split.
+    per = max(1, a.concurrency // len(a.domains)) if a.split_concurrency else a.concurrency
     env = dict(os.environ, TAU2_DATA_DIR=str(SRC / "data"), OPENAI_API_KEY=common.api_key(), LITELLM_LOG="ERROR")
     procs = []
     for d in a.domains:
