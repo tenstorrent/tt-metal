@@ -47,7 +47,7 @@ constexpr uint32_t cb_gx = NCT("cb_gx"), cb_cst = NCT("cb_cst"), cb_cs = NCT("cb
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_GX = NCT("sem_gx"), SEM_CS = NCT("sem_cs"), SEM_OF = NCT("sem_of"),
-                   SEM_G = NCT("sem_g"), SEM_XG = NCT("sem_xg");
+                   SEM_G = NCT("sem_g"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"), SEM_GO = NCT("sem_go");
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
 constexpr uint32_t NPT = 193;   // projection N tiles (6176 / 32)
@@ -74,11 +74,12 @@ enum : uint32_t {
     A_B,
     A_RB,
     A_GSEM,
-    A_HCR = 19,   // HC rect noc x0 y0 x1 y1, n (cores 0..65)
-    A_XFR = 24,   // XF rect noc x0 y0 x1 y1, n (cores 0..98)
-    A_HUB = 29,   // hub noc x y
-    A_GDNT = 31,  // 16 x (x, y)
-    A_HCT = 63,   // 64 x (x, y)
+    A_HCR = 19,    // HC rect noc x0 y0 x1 y1, n (cores 0..65)
+    A_XFR = 24,    // XF rect noc x0 y0 x1 y1, n (cores 0..98)
+    A_HUB = 29,    // hub noc x y
+    A_GDNT = 31,   // 16 x (x, y)
+    A_HCT = 63,    // 64 x (x, y)
+    A_ALLR = 191,  // whole grid rect noc x0 y0 x1 y1, n
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 
@@ -230,6 +231,9 @@ void kernel_main() {
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
         stamp<cb_ts>(1);
+        // HC mix inputs are in: tell the hub; bulk prefetch everywhere waits for its go (DRAM priority)
+        noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_WR)), 1);
+        wait_sem(get_semaphore(SEM_GO), 1);
         // prefetch: out-proj column j, then (below) projection columns
         cb_reserve_back(cb_wo, 64);
         read_pages(CA(A_WO), cb_wo, 0, j, 64, 64);
@@ -238,6 +242,9 @@ void kernel_main() {
         read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
         noc_async_read_barrier();
         cb_push_back(cb_hcst, 12);
+    }
+    if constexpr (Role::proj && !Role::hc) {
+        wait_sem(get_semaphore(SEM_GO), 1);
     }
     if constexpr (Role::proj) {
         cb_reserve_back(cb_wp, nt * 64);
@@ -250,6 +257,15 @@ void kernel_main() {
         cb_reserve_back(cb_ssr, 8);
         cb_push_back(cb_ssr, 8);
         stamp<cb_ts>(10);
+    }
+    if constexpr (Role::hub) {
+        wait_sem(get_semaphore(SEM_WR), 64);
+        noc_semaphore_inc_multicast(
+            mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
+            1,
+            CA(A_ALLR + 4) - 1);
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(14);
     }
     if constexpr (Role::hc) {
         wait_sem(get_semaphore(SEM_R), 1);
@@ -309,6 +325,7 @@ void kernel_main() {
     if constexpr (Role::gdn) {
         const uint32_t h = idx - GDN0;
         const uint32_t sx = get_arg_val<uint32_t>(3), sy = get_arg_val<uint32_t>(4);
+        wait_sem(get_semaphore(SEM_GO), 1);
         cb_reserve_back(cb_cst, 76);
         read_pages(CA(A_CST), cb_cst, 0, 0, 76, 1);
         cb_reserve_back(cb_cs, 3 * gdn::NC);
@@ -483,6 +500,7 @@ void kernel_main() {
         }
         stamp<cb_ts>(2);
         cb_wait_front(cb_out, 4);
+        stamp<cb_ts>(4);
         {
             const uint32_t src = get_read_ptr(cb_out);
             const uint32_t dst = raddr(NCT("off_of")) + h * 4 * 2048;

@@ -175,7 +175,20 @@ def build(md, L, li, t, B):
     ]:
         la.add(name, fmt, n, cores)
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB")
-    sems = dict(sem_ss=0, sem_dp=1, sem_r=2, sem_h=3, sem_xf=4, sem_gx=5, sem_cs=6, sem_of=7, sem_g=8, sem_xg=9)
+    sems = dict(
+        sem_ss=0,
+        sem_dp=1,
+        sem_r=2,
+        sem_h=3,
+        sem_xf=4,
+        sem_gx=5,
+        sem_cs=6,
+        sem_of=7,
+        sem_g=8,
+        sem_xg=9,
+        sem_wr=10,
+        sem_go=11,
+    )
     named = la.named_args() + list(sems.items())
     allc = list(range(110))
     cores = crs([core(i) for i in allc])
@@ -214,6 +227,8 @@ def build(md, L, li, t, B):
         c = noc(j)
         common += [c.x, c.y]
     assert len(common) == 63 + 128
+    a0, a1 = noc(0), noc(109)
+    common += [a0.x, a0.y, a1.x, a1.y, 110]
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -396,7 +411,7 @@ def main():
                     f"  mix: HC ss sent {r(st[HC,1,10].max())}, leaders ssr {r(st[LD,0,10].max())}, hub ssr {r(st[HUB,0,10])}, "
                     f"hub r mcast {r(st[HUB,1,10])}, HC r {r(st[HC,0,11].max())}, HC dp sent {r(st[HC,1,11].max())}, "
                     f"leaders dpr {r(st[LD,0,12].max())}, hub dpr {r(st[HUB,0,12])}, hub h mcast {r(st[HUB,1,1])}, HC h {r(st[HC,0,13].max())}; "
-                    f"hub xf mcast {r(st[HUB,1,3])}, proj-only w ready {r(st[64:93,0,2].max())}, gdn consts {r(st[GDN,0,1].max())}; "
+                    f"hub go {r(st[HUB,0,14])}, gdn out ready {r(st[GDN,1,4].max())}, hub xf mcast {r(st[HUB,1,3])}, proj-only w ready {r(st[64:93,0,2].max())}, gdn consts {r(st[GDN,0,1].max())}; "
                     f"core starts min/max {r(st[:,0,0].min())}/{r(st[:,0,0].max())}"
                 )
     finally:
