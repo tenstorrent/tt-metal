@@ -35,6 +35,13 @@ void kernel_main() {
         // The scan has already computed the elementwise gate in FP32.
         // Move the eight query rows to consecutive rows for one RMSNorm.
         cb_wait_front(33, 2);
+#ifdef NEMO_SCAN_DETAIL
+        if (start % 128 == 0) {
+            stamps.mark(16 + start / 128);
+        } else if (start % 128 == 120) {
+            stamps.mark(32 + start / 128);
+        }
+#endif
         if (start < 128) {
             stamps.mark(start / 8);
         }
@@ -92,6 +99,11 @@ void kernel_main() {
                 stamps.mark(start / 512);
             }
 #endif
+#ifdef NEMO_SCAN_DETAIL
+            if (start % 128 == 120) {
+                stamps.mark(48 + start / 128);
+            }
+#endif
             publish_panel(9, 1 + start / 64);
         }
 #endif
@@ -100,6 +112,9 @@ void kernel_main() {
     signal_next(9);
 #endif
     stamps.write(sa, 88 + head);
+#ifdef NEMO_SCAN_DETAIL
+    stamps.write(sa, 398 + 3 * head, 1, 3);
+#endif
     cb_wait_front(26, 8);
     if (!meta.count) {
         cb_pop_front(26, 8);

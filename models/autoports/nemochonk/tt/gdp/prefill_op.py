@@ -145,6 +145,10 @@ def stage(
         cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
         lane = metadata.buffer_address()
 
+    scan_detail = profile is not None and profile.shape[0] == 416 and rows == 2048 and batch_gate
+    if scan_detail:
+        assert len(workers) <= 40
+        cbs.append(cb(sg, [55], 1, BF16))
     if profile is not None:
         cbs.append(cb(sg, [51], 1, BF16))
 
@@ -171,8 +175,12 @@ def stage(
             flags.append(("NEMO_ROUND_SOURCES", "1"))
         if batch_gate and not is_prep:
             flags.append(("NEMO_BATCH_GATE", "1"))
-        if profile is not None and name == "scan_write":
+        if profile is not None and (name == "scan_write" or (scan_detail and name == "scan_read")):
             flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
+            if scan_detail:
+                flags.append(("NEMO_SCAN_DETAIL", "1"))
+                if name == "scan_read":
+                    flags.append(("NEMO_TIMED_READER", "1"))
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / "prefill" / (name + ".cpp")),
             core_ranges=pg if is_prep else sg,

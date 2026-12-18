@@ -1,4 +1,4 @@
-Current item: Overlap expert row assembly with first projection math | Started 2026-12-18T07:33:57Z | Next: Profile first projection stalls and merged shared residual readout | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Measure scan stalls and isolate long-context outliers under recurrent rounding | Started 2026-12-18T07:36:25Z | Next: Integrate the fastest passing prompt kernels and recheck cold accuracy | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 07:21:02 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 485 completed attempts, including 78 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 07:36:26 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 506 completed attempts, including 78 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$597.5127 API-equivalent · 1,095,631,443 tokens
+$625.3533 API-equivalent · 1,148,385,621 tokens
 
-6.1542 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+6.4108 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1090707099 | 1081297390 | 0 | 2228005 | 1092935104 | 596.9168 | 30.5703 |
+| gpt-6.3-astra | 1143357304 | 1133602648 | 0 | 2331978 | 1145689282 | 624.7574 | 31.8320 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1093384658 | 1083901122 | 0 | 2246785 | 1095631443 | 597.5127 | 6.1542 |
+| Total (elapsed) | 1146034863 | 1136206380 | 0 | 2350758 | 1148385621 | 625.3533 | 6.4108 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 363720703 | 360764941 | 0 | 585886 | 364306589 | 191.3875 | 6.1542 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 239923977 | 237808799 | 0 | 564928 | 240488905 | 134.6421 | 6.1438 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 251442407 | 249053884 | 0 | 567184 | 252009591 | 141.4171 | 6.1421 |
+| main | 377697506 | 374615890 | 0 | 612498 | 378310004 | 198.9992 | 6.4108 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 249668473 | 247460768 | 0 | 592914 | 250261387 | 140.3625 | 6.3990 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 265822363 | 263383656 | 0 | 588001 | 266410364 | 148.3832 | 6.3783 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 235620012 | 233669766 | 0 | 510007 | 236130019 | 129.4702 | 6.0016 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.1286 |
-| Total (elapsed) | 1093384658 | 1083901122 | 0 | 2246785 | 1095631443 | 597.5127 | 6.1542 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 250168962 | 248142334 | 0 | 538565 | 250707527 | 137.0126 | 6.2602 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.3837 |
+| Total (elapsed) | 1146034863 | 1136206380 | 0 | 2350758 | 1148385621 | 625.3533 | 6.4108 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -480,8 +480,15 @@ $597.5127 API-equivalent · 1,095,631,443 tokens
 | Move 128 and 512 row expert layers onto three concurrent pipelines | 7960843 | 7913120 | 0 | 14418 | 7975261 | 4.1238 | 0.0301 |
 | Attribute critical-path expert cycles to input, compute, and output waits | 7194611 | 7075517 | 0 | 16784 | 7211395 | 4.4543 | 0.0458 |
 | Verify rounded GDP inputs on compact decode and prompt paths | 4062347 | 4011542 | 0 | 10936 | 4073283 | 2.4485 | 0.0256 |
-| Split projection traffic between NoCs and overlap the W1 handoff | 704889 | 698317 | 0 | 3369 | 708258 | 0.4667 | 0.0051 |
-| Total (elapsed) | 1093384658 | 1083901122 | 0 | 2246785 | 1095631443 | 597.5127 | 6.1542 |
+| Split projection traffic between NoCs and overlap the W1 handoff | 7202300 | 7131595 | 0 | 16518 | 7218818 | 4.0790 | 0.0346 |
+| Pipeline prompt residual reads and start shared projections on the first panel | 7557757 | 7517853 | 0 | 11814 | 7569571 | 3.7989 | 0.0310 |
+| Qualify native early attention with long tables and four-user cold prompt packing | 4752367 | 4717729 | 0 | 11870 | 4764237 | 2.6390 | 0.0268 |
+| Overlap the final shared and routed residual transfers across rows | 1574446 | 1562273 | 0 | 4198 | 1578644 | 0.8902 | 0.0129 |
+| Reduce compact rounding work to active rows and measure end-to-end precision | 5409091 | 5374774 | 0 | 10489 | 5419580 | 2.8440 | 0.0266 |
+| Fuse the prompt expert activation into one SFPU pass | 15152486 | 15065136 | 0 | 25022 | 15177508 | 7.7257 | 0.0664 |
+| Compare selected prompt schedules across all 28 expert layers | 4054610 | 4026859 | 0 | 8623 | 4063233 | 2.1777 | 0.0224 |
+| Overlap expert row assembly with first projection math | 7652037 | 7607356 | 0 | 18808 | 7670845 | 4.1527 | 0.0410 |
+| Total (elapsed) | 1146034863 | 1136206380 | 0 | 2350758 | 1148385621 | 625.3533 | 6.4108 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -779,3 +786,7 @@ Estimate 0.13 h for paired comparison of expert bucket schedules on all layers. 
 07:34 UTC. 1797579101 short table lookahead with compressed data at prefixes 0, 2027, 30720, 31744, 126976 exactly matches T128. 1797579138 synthetic 1048064 37.660 µs/token vs 39.046 using peer index exchange. 1797579191 rotating panel release 2383 µs vs 2392, exact. Estimate 0.15 h for two-slot GDP residual pipeline, ~83 µs maximum at measured MoE savings per panel adjusted to actual payload. 1797579178 compact B16 L0/70 160.618/161.378 µs with short rounding, exact vs 168.090/167.386.
 
 W1 workers now wait 11–12 µs for results while W2 workers assemble the next latent group in ~6 µs. Transfer assembly into that W1 wait. The W1 source ring needs twice the lead to protect from different worker speeds. W2 returns credit on gathering W1. Estimate 0.23 h. Target a 2–3 µs reduction across 284 groups per lane or 0.57–0.85 ms before interference with shared work. Compare against standalone and fused controls at identical weights, activations and routes.
+
+07:36 UTC. 1797579206, compact nearest throughout decode and 354369531 in prefill. Short 0.002523/0.004276/97.93%, after 128 0.001380/0.003215/99.44%. Long 0.003210/0.005955/98.96%, agent 0.001985/0.009295/99.61%. Long mean fails. Reject rounded decode, keep original. Paired per-position KL via reference.outliers on 1797576597/1797578671/1797579206 gives 0.010934/0.174071/0.541646 at 32799 and 0.004420/0.003303/0.122189 at 32797. The single 32799 contributes 0.001124 of total 0.003210 on its own. All positions retained in metrics. Similar near-tie sensitivity to expert routing on previous long traces. Compare using the neighbor projection alone and unchanged ordered rounding.
+
+1797579323 fast refinement at synthetic 32768/131072/1048064 measured 7.394/12.089/38.637 µs per token. Agent h estimate 0.08 to profile recurrent waits per 128 rows and compare residual transfer overlap before redesign. Last W1 at 2.02 ms of 2.39, limiting unoverlapped tail improvement to 0.37 ms.

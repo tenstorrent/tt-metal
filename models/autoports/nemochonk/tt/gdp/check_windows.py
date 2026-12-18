@@ -20,7 +20,7 @@ from .connection import Exchange
 from .mixer import WINDOW, ProjectionPair, allocate
 
 
-def report(tape, workers):
+def report(tape, workers, detail):
     """Time the last worker to complete each 512-row interval."""
     for rank, t in enumerate(ttnn.get_device_tensors(tape)):
         raw = ttnn.to_torch(t).long()
@@ -45,6 +45,33 @@ def report(tape, workers):
                 "workers",
                 final.tolist(),
             )
+            if detail:
+                reader = us[368:398].reshape(6, 5, 16)
+                writer = us[398:416].reshape(6, 3, 16)
+                counts = raw[368:398].reshape(6, 5, 16)[:, 2:].double() / 1350
+                slow = writer[:, 2].argmax(0)
+
+                def select(times):
+                    return times[slow, :, torch.arange(16)]
+
+                r, w, c = map(select, [reader, writer, counts])
+                intervals = torch.stack(
+                    [
+                        r[:, 0] - stamps[:, 4].amax(0),
+                        w[:, 0] - r[:, 0],
+                        w[:, 1] - w[:, 0],
+                        w[:, 2] - w[:, 1],
+                        r[:, 1] - r[:, 0],
+                        *c.T,
+                    ],
+                    1,
+                )
+                print(
+                    f"rank {rank} scan per 128 rows prepare/first/remaining/flush us, reader span/free wait/payload wait/max payload wait us",
+                    (intervals * 10).round().div(10).tolist(),
+                    "heads",
+                    slow.tolist(),
+                )
         milestones = torch.stack([phase.amax(0) for phase in phases])
         for i, current in enumerate(milestones.T):
             print(
@@ -138,7 +165,7 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     us = traced_us(mesh, run, group=2)
     print(f"GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token", flush=True)
     if profile:
-        report(tape, len((pair.up_layout or pair.layout).assignments))
+        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 16384))
 
 
 def main():
