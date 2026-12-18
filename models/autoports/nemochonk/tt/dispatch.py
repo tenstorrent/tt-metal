@@ -19,12 +19,30 @@ if W1_MODE not in ("0", "1", "2"):
 BFP8_W1 = W1_MODE != "0"
 BATCH_BFP8_W1 = W1_MODE == "2"
 DEFAULT_TRACE_BYTES = 64_000_000
+INTERMEDIATE_TRACE_BYTES = 16_000_000
 PACKED_TRACE_BYTES = 96_000_000
 WIDE_TRACE_BYTES = 160_000_000
 TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 8: 160_000_000, 16: 192_000_000}
 
 
+def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False):
+    sizes = [128, 512, 2048]
+    if prefill_256:
+        sizes.insert(1, 256)
+    if prefill_1024:
+        sizes.insert(-1, 1024)
+    if prefill_4096:
+        sizes.append(4096)
+    return tuple(sizes)
+
+
 def service_options(parser):
+    parser.add_argument(
+        "--prefill-256",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Add an experimental trace for 129–256 prompt rows and reserve 16 MB more trace space.",
+    )
     parser.add_argument(
         "--prefill-1024",
         action="store_true",
@@ -50,7 +68,7 @@ def resolve_service(args):
     normal = not (args.standin or args.prefix_slots or args.device_penalties)
     bf16 = not CacheSize(args.kv_tokens, args.users).compact
 
-    extra = 16_000_000 if args.prefill_1024 else 0
+    extra = INTERMEDIATE_TRACE_BYTES * (bool(args.prefill_256) + bool(args.prefill_1024))
 
     def fits(size):
         return args.trace_bytes is None or args.trace_bytes >= size + extra
@@ -79,8 +97,8 @@ def resolve_service(args):
     reserve = reserves[args.pack_prefill] + extra
     if args.trace_bytes is None:
         args.trace_bytes = reserve
-    elif (args.prefill_4096 or args.prefill_1024) and args.trace_bytes < reserve:
-        profile = " ".join(f"--prefill-{n}" for n in (1024, 4096) if getattr(args, f"prefill_{n}"))
+    elif (args.prefill_4096 or extra) and args.trace_bytes < reserve:
+        profile = " ".join(f"--prefill-{n}" for n in (256, 1024, 4096) if getattr(args, f"prefill_{n}"))
         raise ValueError(f"{profile} with --pack-prefill {args.pack_prefill} needs --trace-bytes >= {reserve}")
 
 

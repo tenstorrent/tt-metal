@@ -139,6 +139,7 @@ only when the server can reuse a prefix with the matching recurrent state.
 | `--kv-tokens` | automatic | Shared KV pool before rounding and output guards |
 | `--chunk` | automatic | Scheduler budget per iteration, normally 4,096 or 2,048 |
 | `--prefill-4096` | automatic | Force the 4,096-row trace, or disable with `--no-prefill-4096` |
+| `--prefill-256` | off | Add a bucket for 129–256 rows and reserve an extra 16 MB |
 | `--prefill-1024` | off | Add an intermediate bucket for 513–1,024 rows and reserve an extra 16 MB |
 | `--trace-bytes` | automatic | Per-chip trace reserve, 64–192 MB before any intermediate bucket |
 | `--pack-prefill` | automatic | Select 4, 8 (experimental) or 16 lanes, or 0 for serial prefill |

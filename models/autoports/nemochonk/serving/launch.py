@@ -129,7 +129,7 @@ def options(argv=None):
         resolve_service(args)
     except ValueError as exc:
         parser.error(str(exc))
-    if (args.prefill_4096 or args.prefill_1024) and args.standin:
+    if (args.prefill_4096 or args.prefill_1024 or args.prefill_256) and args.standin:
         parser.error("Extra prompt traces require the real model")
     if args.pack_prefill and (args.users < args.pack_prefill or args.standin or args.prefix_slots):
         parser.error(
@@ -235,6 +235,7 @@ def command(args, directory):
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PACK_GDP": str(int(bool(args.pack_gdp))),
         "NEMO_PACK_MIXED": str(int(bool(args.pack_mixed))),
+        "NEMO_PREFILL_256": str(int(args.prefill_256)),
         "NEMO_PREFILL_1024": str(int(args.prefill_1024)),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
         "NEMO_DEVICE_SEEDED_COMPANIONS": str(int(args.device_seeded_companions)),

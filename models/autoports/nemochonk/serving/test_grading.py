@@ -47,6 +47,9 @@ class TestGrading(unittest.TestCase):
         from . import shadow
 
         self.assertEqual([shadow.columns(n) for n in (0, 1, 128, 129, 512, 4096)], [104284] * 3 + [81840] * 3)
+        self.assertEqual(
+            [shadow.columns(n, prefill_256=True) for n in (128, 129, 255, 256, 257)], [104284] * 4 + [81840]
+        )
         for length in (128, 129, 512):
             point = dict(users=1, length=length, outputs=128, mean_step_ms=8, mean_ttft_s=0.07)
             control = report(point, self.limits)["floor"]
@@ -54,6 +57,8 @@ class TestGrading(unittest.TestCase):
             self.assertEqual(mixed["fpu_s"], control["fpu_s"])
             self.assertAlmostEqual(control["decode_ms"] - mixed["decode_ms"], 0.5865975)
             narrow = roofline(length, shadow_v=True, chunk=128)
+            with_256 = report(dict(point, shadow_v=True, prefill_256=True), self.limits)["floor"]
+            self.assertEqual(with_256, narrow if length <= 256 else mixed)
             self.assertAlmostEqual(
                 mixed["ttft_max_union_s"] - narrow["ttft_max_union_s"], 0 if length <= 128 else 0.0001262475
             )

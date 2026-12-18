@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import torch
 
 from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
+from ..tt.dispatch import prompt_buckets
 from ..tt.prefix.cache import PrefixCache
 from .analyze import lines, read, stats, windows
 from .scan import scan
@@ -36,7 +37,7 @@ def step(count, context):
     return STEP_MS[bucket] * 0.001 * (1 + 0.065 * min(1.6, max(0, (context - 128) / (32768 - 128))))
 
 
-def profile(root, chunk, *, include_1024=False):
+def profile(root, chunk, *, include_256=False, include_1024=False):
     """Load the suffix trials for each physical bucket from tt.bench_prompt."""
     costs = {}
     with (root / "output.log").open() as stream:
@@ -47,7 +48,7 @@ def profile(root, chunk, *, include_1024=False):
                 if key in costs or not 0 < item["seconds"] < math.inf:
                     raise ValueError(f"Invalid suffix profile at {key}")
                 costs[key] = item["seconds"] * 1000
-    sizes = (128, 512, 1024, 2048, 4096) if include_1024 else (128, 512, 2048, 4096)
+    sizes = prompt_buckets(prefill_256=include_256, prefill_1024=include_1024, prefill_4096=chunk == 4096)
     prefixes = (4096, 32768, 65536) if (128, 65536) in costs else (4096, 32768)
     try:
         return {n: tuple(costs[n, prefix] for prefix in prefixes) for n in sizes if n <= chunk}
@@ -456,6 +457,7 @@ def main():
         default=[1],
         help="Stress prompt lengths while preserving shared prefixes",
     )
+    p.add_argument("--swe-256", action="store_true", help="Use the measured 256-row physical trace")
     p.add_argument("--swe-1024", action="store_true", help="Use the measured 1024-row physical trace")
     p.add_argument("--swe-chunk", type=int, choices=(2048, 4096), default=2048)
     p.add_argument("--swe-profile", type=Path, help="tt.bench_prompt job directory with 4K and 32K suffix trials")
@@ -464,7 +466,7 @@ def main():
     args = p.parse_args()
     if (args.swe_pressure or args.swe_prompt_scale != [1]) and not args.swe:
         p.error("Physical pressure and prompt scaling require a SWE run")
-    if (args.swe_chunk == 4096 or args.swe_1024) and not args.swe_profile:
+    if (args.swe_chunk == 4096 or args.swe_256 or args.swe_1024) and not args.swe_profile:
         p.error("Select --swe-profile with the requested suffix trials")
     if args.samples < 1 or not (args.gpqa or args.swe):
         p.error("Supply job directories and a positive sample count")
@@ -472,7 +474,11 @@ def main():
         for users in args.users or [8, 16]:
             print(json.dumps(sample_gpqa(root, users, args.seed, args.samples)))
     if args.swe:
-        costs = profile(args.swe_profile, args.swe_chunk, include_1024=args.swe_1024) if args.swe_profile else SUFFIX_MS
+        costs = (
+            profile(args.swe_profile, args.swe_chunk, include_256=args.swe_256, include_1024=args.swe_1024)
+            if args.swe_profile
+            else SUFFIX_MS
+        )
         tasks = []
         for root in args.swe:
             tasks.extend(recorded_tasks(root))

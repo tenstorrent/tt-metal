@@ -132,7 +132,11 @@ def main():
     sampling_options(p)
     interleave_options(p)
     args = p.parse_args()
-    if args.trace_bytes is None and not (args.prefill_1024 or args.prefill_4096) and args.chunk < 4096:
+    if (
+        args.trace_bytes is None
+        and not (args.prefill_256 or args.prefill_1024 or args.prefill_4096)
+        and args.chunk < 4096
+    ):
         args.trace_bytes = WIDE_TRACE_BYTES if args.pack_prefill == 16 else 128000000
     profile = plan("standard", dual=bool(args.dual), shadow_v=bool(args.shadow_v))
     profile["points"] = [point for point in profile["points"] if point["length"] == 128]

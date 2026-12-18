@@ -1,4 +1,4 @@
-Current item: Test striped DSA key distribution on eight recorded layers and boundary windows | Started 2026-12-18T17:37:49Z | Next: Qualify long-context DSA defaults and split uploads | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Qualify a 256-row prompt bucket for 118 GPQA questions | Started 2026-12-18T17:39:39Z | Next: Start shared W1 sooner by sharing shortcut work and releasing input panels | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1603,3 +1603,5 @@ T4096 GDP markers, estimate 0.10 h. Timing against the same shape. Keep all 32 p
 17:37 UTC. 1797615189 triage timed out, process killed by watchdog, recovery invoked. In 1797615001 B1 compact C1048576 VC1 forward and feedback were 10.4685/10.4911 ms (60.37/60.24%). Feedback DSA projection and key scoring averaged 47.95 and 292.57 µs vs 52.39 and 296.84 in 1797613097. The full 195 µs gain vs 1797608784 includes the new shared W1 channel. Do not assign this to index changes alone.
 
 DSA striped tail estimate 0.4 h development, 0.05 h replay. Seven staggered sources sharing the last shard among 16 workers. CPU event model predicts 2.92–3.18 µs/query gain at 811008, storage and ACK conditions in tt/dsa/prefill/MULTICAST.md. CPU randomized mock checked 42614176 page reads. In 1797615172 a separate repeated-exit schedule shortened T128 at P131072 from 47.93 to 32.41 µs/token with exact output.
+
+17:39 UTC. Recovery completed. Device lock passed at 17:38:35 to 1797615515 which exited cleanly, then 1797615525. Scheduling T256 experiment. Of 198 GPQA questions, 118 use 129–256 tokens (9/10 in the checkpoint). A 256-row trace could save 25–38 ms per eligible prompt for 16 MB of trace capacity. Estimate 0.13 h. CPU 112 checks passed. Keep off pending exact comparisons with existing schedule.

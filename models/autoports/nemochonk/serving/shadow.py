@@ -7,10 +7,10 @@ MODE = 5658840892669947
 MIXED_LAYERS = 31
 
 
-def columns(rows=0):
-    # Decode and the first physical bucket use the 32-reader layout.
+def columns(rows=0, *, prefill_256=False):
+    # Decode, T128 and the optional T256 trace use 32 readers.
     # Every larger bucket uses four-tile panels across 38 readers.
-    return MIXED_LAYERS * reduced_columns(True, shadow_panel_width=rows > 128)
+    return MIXED_LAYERS * reduced_columns(True, shadow_panel_width=rows > (256 if prefill_256 else 128))
 
 
 def configure(gdp, prefill):

@@ -43,8 +43,9 @@ def flags(args):
     result = []
     if getattr(args, "no_parser_cache", False):
         result.append("--no-parser-cache")
-    if getattr(args, "prefill_1024", False):
-        result.append("--prefill-1024")
+    for rows in (256, 1024):
+        if getattr(args, f"prefill_{rows}", False):
+            result.append(f"--prefill-{rows}")
     if getattr(args, "prefill_4096", None) is not None:
         result.append("--prefill-4096" if args.prefill_4096 else "--no-prefill-4096")
     if getattr(args, "coalesce_ms", None) is not None:
@@ -276,13 +277,14 @@ def run(base, args, stats, ids):
             if getattr(args, "shadow_v", False):
                 info.update(gdp_mode=shadow.MODE, bfp8_gdp_columns=shadow.columns(), chunk=args.chunk)
                 if users == 1:
-                    info["prompt_bfp8_gdp_columns"] = shadow.columns(min(length, args.chunk))
+                    info["prompt_bfp8_gdp_columns"] = shadow.columns(
+                        min(length, args.chunk), prefill_256=getattr(args, "prefill_256", False)
+                    )
             if getattr(args, "coalesce_ms", None) is not None:
                 info["coalesce_ms"] = args.coalesce_ms
-            if getattr(args, "prefill_1024", False):
-                info["prefill_1024"] = True
-            if getattr(args, "prefill_4096", False):
-                info["prefill_4096"] = True
+            for key in ("prefill_256", "prefill_1024", "prefill_4096"):
+                if getattr(args, key, False):
+                    info[key] = True
             if getattr(args, "interleave", None) is not None:
                 info["interleave"] = args.interleave
             info["recomputed_prompt_tokens"] = info["computed_prompt_tokens"] - users * length * args.repeats

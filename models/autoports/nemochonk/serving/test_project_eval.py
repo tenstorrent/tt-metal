@@ -150,12 +150,18 @@ class TestReplay(unittest.TestCase):
             rows = [
                 "suffix " + json.dumps(dict(prefix=p, rows=n, seconds=n * p / 65536))
                 for p in (4096, 32768, 65536)
-                for n in (128, 512, 1024, 2048, 4096)
+                for n in (128, 256, 512, 1024, 2048, 4096)
             ]
             (root / "output.log").write_text("\n".join(rows))
             regular = profile(root, 2048)
             extra = profile(root, 2048, include_1024=True)
             self.assertNotIn(1024, regular)
+            self.assertNotIn(256, extra)
+            narrow = profile(root, 2048, include_1024=True, include_256=True)
+            self.assertEqual(prefill(128, 65536, narrow), 128)
+            for n in range(129, 257):
+                self.assertEqual(prefill(n, 65536, narrow), 256)
+            self.assertEqual(prefill(257, 65536, narrow), 512)
             self.assertNotIn(4096, extra)
             self.assertEqual(prefill(513, 65536, regular), 2048)
             self.assertEqual(prefill(512, 65536, extra), 512)

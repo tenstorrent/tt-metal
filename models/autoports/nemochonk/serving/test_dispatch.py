@@ -17,6 +17,39 @@ from .sweep import flags, settings
 
 
 class TestDispatch(unittest.TestCase):
+    def test_optional_256(self):
+        from ..tt.dispatch import prompt_buckets
+
+        parser = argparse.ArgumentParser()
+        settings(parser, users=16, context=32768)
+        for narrow in (False, True):
+            for middle in (False, True):
+                for wide in (False, True):
+                    opts = ["--chunk", "4096", "--pack-prefill", "16"]
+                    if narrow:
+                        opts.append("--prefill-256")
+                    if middle:
+                        opts.append("--prefill-1024")
+                    opts.append("--prefill-4096" if wide else "--no-prefill-4096")
+                    args = options(flags(parser.parse_args(opts)))
+                    minimum = (192 if wide else 160) * 1000000 + 16000000 * (narrow + middle)
+                    self.assertEqual(args.trace_bytes, minimum)
+                    with TemporaryDirectory() as tmp:
+                        env, _ = command(args, tmp)
+                    self.assertEqual(env["NEMO_PREFILL_256"], str(int(narrow)))
+                    sizes = prompt_buckets(prefill_256=narrow, prefill_1024=middle, prefill_4096=wide)
+                    expected = [128] + [256] * narrow + [512] + [1024] * middle + [2048] + [4096] * wide
+                    self.assertEqual(list(sizes), expected)
+                    for n in range(128, 258):
+                        self.assertEqual(
+                            next(s for s in sizes if s >= n), 128 if n == 128 else 256 if narrow and n <= 256 else 512
+                        )
+                    if narrow:
+                        with patch("sys.stderr"), self.assertRaises(SystemExit):
+                            options([*opts, "--trace-bytes", str(minimum - 1)])
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            options(["--standin", "--prefill-256"])
+
     def test_physical_chunk_independent_of_admission(self):
         parser = argparse.ArgumentParser()
         settings(parser, users=4, context=8192)
@@ -434,6 +467,13 @@ class TestDispatch(unittest.TestCase):
         for args in (["--trace-bytes", "64000000"], ["--no-prefill-1024"], ["--chunk", "128"]):
             cfg = capture("swe-short", *args)
             self.assertEqual((cfg.prefill_1024, cfg.prefix_slots, cfg.trace_bytes), (False, 32, 64000000))
+        for task, mb in (("swe100", 96), ("swe-short", 96), ("gpqa10", 208), ("gpqa198", 208)):
+            self.assertFalse(capture(task).prefill_256)
+            cfg = capture(task, "--prefill-256")
+            self.assertEqual((cfg.prefill_256, cfg.trace_bytes), (True, mb * 1000000))
+        limited = capture("swe100", "--prefill-256", "--trace-bytes", "80000000")
+        self.assertTrue(limited.prefill_256)
+        self.assertFalse(limited.prefill_1024)
         self.assertEqual(capture("swe100", "--prefix-slots", "0").prefix_slots, 0)
         self.assertEqual(capture("swe100", "--chunk", "16").prefix_slots, 0)
         self.assertEqual(capture("swe100", "--pack-prefill", "4").prefix_slots, 0)

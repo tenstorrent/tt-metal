@@ -15,7 +15,7 @@ from ..eval import gpqa
 from ..eval.common import SAMPLING, dump, snapshot
 from ..reference.fp32 import snapshot_path
 from ..tt.cache_size import BLOCK, CacheSize, default_tokens, feature_flags, prefix_features
-from ..tt.dispatch import DEFAULT_TRACE_BYTES, TRACE_BYTES_4096
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, INTERMEDIATE_TRACE_BYTES, TRACE_BYTES_4096
 from .check_server import server
 from .launch import NAME
 from .launch import options as launch_options
@@ -215,7 +215,9 @@ def task_defaults(args):
     if args.prefill_1024 is None:
         # Preserve explicit trace budgets sized for the older APC control.
         base = TRACE_BYTES_4096[0] if args.prefill_4096 else DEFAULT_TRACE_BYTES
-        fits = args.trace_bytes is None or args.trace_bytes >= base + 16_000_000
+        fits = args.trace_bytes is None or args.trace_bytes >= base + INTERMEDIATE_TRACE_BYTES * (
+            1 + int(args.prefill_256)
+        )
         args.prefill_1024 = bool(swe and args.prefix_slots and args.chunk > 512 and fits)
 
 

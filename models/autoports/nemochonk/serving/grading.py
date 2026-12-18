@@ -89,6 +89,7 @@ def roofline(
     dual=False,
     shadow_v=False,
     chunk=None,
+    prefill_256=False,
 ):
     # B1 uses exactly ten experts per layer, independent of their IDs.
     ids = torch.arange(10).view(1, 1, 1, 10).expand(1, floors.MOE, 1, 10)
@@ -120,7 +121,11 @@ def roofline(
     fixed += 2 * floors.H * length // floors.TP
     if shadow_v:
         # The 38-reader prompt path serves some columns from BF16 shadows.
-        fixed += (shadow.columns() - shadow.columns(min(length, chunk or length))) * floors.H * (2 - 17 / 16)
+        fixed += (
+            (shadow.columns() - shadow.columns(min(length, chunk or length), prefill_256=prefill_256))
+            * floors.H
+            * (2 - 17 / 16)
+        )
     per_expert = floors.EXPERT * expert_bytes
     minimum = floors.MOE * 10
     maximum = floors.MOE * min(length * 10, 512)
@@ -172,6 +177,7 @@ def report(row, limits, hits=None):
         dual=row.get("dual", False),
         shadow_v=row.get("shadow_v", False),
         chunk=row.get("chunk"),
+        prefill_256=row.get("prefill_256", False),
     )
     result.update(floor=roof, decode_share=roof["decode_ms"] / row["mean_step_ms"])
     for key in ("ttft_s", "ttft_lower_s", "ttft_max_union_s"):
