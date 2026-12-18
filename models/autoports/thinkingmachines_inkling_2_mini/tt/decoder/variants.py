@@ -7,6 +7,7 @@ VARIANTS = (
     "INK_CONTEXT_RNE",
     "INK_PAIR_FIRST",
     "INK_PAIR_TWO",
+    "INK_PAIR_ALL",
     "INK_LOW_REL",
     "INK_WIDE_SFEXP",
     "INK_WIDE_SFCAST",
@@ -139,11 +140,12 @@ def paired_visits(variant):
     """Choose whole groups of six visits, matching the hybrid buffer mapping."""
     first = "INK_PAIR_FIRST" in variant
     two = "INK_PAIR_TWO" in variant
-    if first and two:
+    full = "INK_PAIR_ALL" in variant
+    if sum((first, two, full)) > 1:
         raise ValueError("Select just one paired-cache extent")
-    if (first or two) and not {"INKLING_FIXED_SPLITS", "INKLING_FP16_KV"}.issubset(variant):
+    if (first or two or full) and not {"INKLING_FIXED_SPLITS", "INKLING_FP16_KV"}.issubset(variant):
         raise ValueError("The paired schedule extends the fixed FP16 KV path")
-    return 12 if two else 6 if first else 0
+    return 48 if full else 12 if two else 6 if first else 0
 
 
 def paired_cache(variant, visit, raw, kv):

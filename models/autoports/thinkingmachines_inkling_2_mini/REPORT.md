@@ -1,4 +1,4 @@
-Current item: pipeline the output projection into TP4 reduction and convolution | started 2026-12-18 20:32:42 UTC | next: compare split QKV accuracy and choose a distributed front | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
+Current item: measure the effect of paired attention at every visit | started 2026-12-18 20:37:56 UTC | next: validate prior trajectory replay through vLLM | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1604,3 +1604,11 @@ At 2048 rows a projection and its corresponding TP sum take 974 + 1549 µs. With
 | 16 | 128 | 8523 / 1157 / 7366 | 3592 / 539 / 3053 | 3996 / 88 / 3909 | 22741 / 13244 / 9498 | 909 / 450 / 458 |
 | 16 | 4,096 | 8508 / 1157 / 7351 | 8288 / 2700 / 5587 | 4039 / 88 / 3952 | 22317 / 13010 / 9307 | 852 / 450 / 401 |
 | 16 | 32,768 | 8513 / 1157 / 7356 | 17424 / 10040 / 7383 | 4085 / 88 / 3997 | 19514 / 11268 / 8246 | 978 / 450 / 528 |
+
+### Terminal row and projection preparation
+
+At b1cc009daea the endpoint test passed at positions 127 and 4095 (0.035 h device). Both logits matched the final full-prefill row bitwise through private page replication, B1 and B16, five independent restores and a final full page rewrite. B1/B16 step times were 9.971/41.926 and 10.466/43.546 ms. No clone cost is included. The follow-up run extends to position 32767. At 353e91d77b3 the fused WO implementation took 0.051 h including commits. All three compute RISCs, both dataflow kernels, reduction reader and transport compiled in isolation. Device measurement pending.
+
+### Full two-term attention control
+
+The paired KV trial corrected only the first 6 or 12 visits. A storage-intensive diagnostic can evaluate the two-term limit on all 48 visits together with FP32 convolution history. Extra bytes per chip at 32K and B1 are 8 × (32768 + 5 × 1023) × 1024 + 48 × 3 × 1024, adding 0.606 ms to the read minimum. At a 9232-page hybrid pool the extra KV allocation would be 9.016 GiB per chip. Use a 33792-token pool for this experiment. Do not assume it fits 1M. Estimate 0.035 h for extending the layout validation, 0.08 device h for short and long scores.

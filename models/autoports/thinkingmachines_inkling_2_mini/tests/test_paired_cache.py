@@ -16,7 +16,7 @@ class TestPairedCache(unittest.TestCase):
         raw = SimpleNamespace(shape=(12 * 9232, 128))
         standard = SimpleNamespace(shape=(4 * 9232, 128, 128))
         paired = SimpleNamespace(shape=(8 * 9232, 128, 128))
-        for selection, n in [((), 0), (("INK_PAIR_FIRST",), 6), (("INK_PAIR_TWO",), 12)]:
+        for selection, n in [((), 0), (("INK_PAIR_FIRST",), 6), (("INK_PAIR_TWO",), 12), (("INK_PAIR_ALL",), 48)]:
             flags = self.base + selection
             self.assertEqual(paired_visits(flags), n)
             for i in range(48):
@@ -26,7 +26,12 @@ class TestPairedCache(unittest.TestCase):
                         paired_cache(flags, i, raw, standard)
 
     def test_bad_flags(self):
-        for f in [("INK_PAIR_TWO",), self.base + ("INK_PAIR_TWO", "INK_PAIR_FIRST")]:
+        for f in [
+            ("INK_PAIR_TWO",),
+            self.base + ("INK_PAIR_TWO", "INK_PAIR_FIRST"),
+            ("INK_PAIR_ALL",),
+            self.base + ("INK_PAIR_FIRST", "INK_PAIR_ALL"),
+        ]:
             with self.assertRaises(ValueError):
                 paired_visits(f)
 
@@ -40,6 +45,6 @@ class TestPairedCache(unittest.TestCase):
 
     def test_traffic(self):
         baseline = decode(1, 32768).total()
-        for n in (6, 12):
+        for n in (6, 12, 48):
             extra = decode(1, 32768, paired_visits=n).total() - baseline
             self.assertEqual(extra, (n // 6) * (32768 + 5 * 1023) * 1024)
