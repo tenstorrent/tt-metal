@@ -782,3 +782,51 @@ replay controls. For a dynamic window check, include prefixes near
 configuration needs detachment disabled with shared tiles. All
 hardware checks of these new flags remain pending. Estimated 0.50 h
 engineering plus 0.08 h replay. Host work took about 0.26 h.
+
+### Overlap the final shard's checkpoint with further scoring
+
+The three-pair replay at 811008 in 1797626496 measured 15.24 µs per
+query of index work, including 2.13 µs waiting for histograms on the
+last shard. That shard never reads other workers' histograms. A CPU
+proxy used all eight layers captured by 1797603235, 16 groups per
+layer and two movers per group. Splitting the measured wait in
+proportion to checkpoint time gave 0.316, 0.689 and 1.122 µs. With
+a 760-cycle minimum per 32-key page, the projected overlap for 8192,
+16384 and 20480 more keys was at most 0.81, 1.56 and 1.81 µs. Charging
+52 cycles per extra key and 40 per extra nonempty row gave 0.036,
+0.103 and 0.144 µs of additional work. The middle case reached the
+space guard in 0 of 256 mover traces, the largest in 3. These estimates
+assign all stall to non-pilot checkpoints and omit incoming scan skew.
+The working target is 0.5–1.2 µs per query at this prefix.
+
+With `--defer-tail 16384`, only the final shard sends both votes
+together after publishing its histograms. The five peers still see
+exactly one arrival and one release. Five lower digits per phase in
+base eight cannot hide a missing higher digit. The last shard polls the
+ordinary final release before reusing any histogram or receiving its
+threshold. Between polls it can append at most 4064 minus the longest
+candidate list, rounded down to a page. This prevents compaction and
+keeps all four histograms live. Filtering the entire list in order then
+removes precisely the additionally admitted keys. With key masks the
+SFPU uses the earlier conservative floor until the fixed switch, 512
+keys beyond the latest poll. Every poll completes before any subsequent
+checkpoint, final selection or handoff. Near the end the ordinary
+blocking path remains active. No new phase, L1 allocation or semaphore
+is needed.
+
+A CPU harness used the actual pilot, quantile, cutoff and selection
+code with six cooperative workers and a simulated NoC. All 1100 paired
+runs preserved the threshold and candidate order after each overlap
+window and the terminal IDs. Cases included equal scores, signed zeros,
+largest finite magnitudes, ascending runs and decreasing scores, partial
+pages, dense pressure, masked and unmasked scans, balanced intervals,
+pilot bins and handoff. The descriptor comparison covered 1920 BF16
+and compact program pairs with identical placement and allocations.
+
+For a replay, retain the flags of 1797626496, add `--flow-ring
+--pair-stream --window-stream` as a control, then repeat with
+`--defer-tail 16384`. Use the same pair for native or expanded BF16
+and retain the same masks, pilot bins and handoff flags on both sides.
+The scan profile reports the extra keys before each threshold per
+mover. Device validation pending. Estimated 0.32–0.55 h plus 0.08 h
+replay. Host work took approximately 0.19 h.

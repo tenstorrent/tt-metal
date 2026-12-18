@@ -106,6 +106,7 @@ def check(mesh, ckpt, args):
             pair.stage.shared_tiles = False
             pair.stage.share_startup = False
             pair.stage.ring_pairs = 0
+            pair.stage.defer_tail = 0
             pair.stage.pair_stream = False
             pair.stage.flow_ring = False
             pair.stage.window_stream = False

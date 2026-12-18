@@ -87,6 +87,11 @@ def report_scan(events, full):
             costs = rows[:, 1:].float().mean(dim=0) / (512 * 1350)
             per_shard.append([int(rows[0, 0]), *(round(float(v), 3) for v in costs)])
         print("ring groups, feeder, credit, broadcast, signal, table restore us/token", per_shard)
+    # The striped shard has no multicast profile. Its two movers
+    # can instead record how far they advanced past each checkpoint.
+    deferred = values[(values[:, 20] - 1) % 6 == 5, 25:31]
+    if len(deferred) and (deferred > 0).any():
+        print("extra keys before cutoff on shard five, BRISC and NCRISC", deferred.float().mean(dim=0).tolist())
     checkpoints = values[:, 32:].reshape(-1, 2, 4, 4)
     for half, counters in zip(("BRISC", "NCRISC"), checkpoints.unbind(1), strict=True):
         show(half + " histogram, sync, quantile, sync", counters.sum(dim=1))
@@ -191,6 +196,7 @@ def run(
     shared_tiles,
     share_startup,
     ring_pairs,
+    defer_tail,
     pair_stream,
     flow_ring,
     window_stream,
@@ -414,6 +420,7 @@ def run(
         shared_tiles=shared_tiles,
         share_startup=share_startup,
         ring_pairs=ring_pairs,
+        defer_tail=defer_tail,
         pair_stream=pair_stream,
         flow_ring=flow_ring,
         window_stream=window_stream,
@@ -921,6 +928,7 @@ def check_case(mesh, args, ckpt, path):
                 a.shared_tiles,
                 a.share_startup,
                 a.ring_pairs,
+                a.defer_tail,
                 a.pair_stream,
                 a.flow_ring,
                 a.window_stream,
@@ -1014,6 +1022,7 @@ def main():
     parser.add_argument("--shared-tiles", action="store_true")
     parser.add_argument("--share-startup", action="store_true")
     parser.add_argument("--ring-pairs", type=int, choices=(0, 2, 3), default=0)
+    parser.add_argument("--defer-tail", type=int, choices=(0, 8192, 16384, 20480), default=0)
     parser.add_argument("--pair-stream", action="store_true")
     parser.add_argument("--flow-ring", action="store_true")
     parser.add_argument("--window-stream", action="store_true")

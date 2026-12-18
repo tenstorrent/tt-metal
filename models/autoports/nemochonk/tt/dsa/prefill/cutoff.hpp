@@ -171,7 +171,8 @@ inline void global_cutoff(
     uint32_t base,
     uint32_t inbox_addr,
     uint32_t* sizes,
-    [[maybe_unused]] uint32_t disjoint = 0) {
+    [[maybe_unused]] uint32_t disjoint = 0,
+    [[maybe_unused]] bool defer = false) {
     static_assert(SHARDS == 6 && TOP == 2048);
     const auto shard = id % SHARDS;
     auto peer = [&](uint32_t j, uint32_t addr) {
@@ -193,6 +194,11 @@ inline void global_cutoff(
             }
         }
         noc_async_atomic_barrier();
+#ifdef DEFER_TAIL
+        if (defer) {
+            return;
+        }
+#endif
         noc_semaphore_wait_min(words(sem), (((1u << bits) - inc) / 7) * (SHARDS - 1));
         invalidate_l1_cache();
     };
@@ -224,6 +230,19 @@ inline void global_cutoff(
     const auto inc = 1u << (bits - 6 * round);
 #ifdef SCAN_EVENTS
     const auto built = stamp();
+#endif
+#ifdef DEFER_TAIL
+    if (defer) {
+        // Shard five publishes histograms but never reads its peers'
+        // counts. Post its arrival and release together. As before,
+        // all later digits sum to less than one missing earlier vote.
+        barrier(inc * 9);
+#ifdef SCAN_EVENTS
+        events[4 * (round - 1)] = built - start;
+        events[4 * (round - 1) + 1] = stamp() - built;
+#endif
+        return;
+    }
 #endif
     barrier(inc * 8);
 #ifdef SCAN_EVENTS
@@ -300,13 +319,79 @@ inline void global_cutoff(
 #endif
 }
 #endif
+#ifdef DEFER_TAIL
+// The pending histogram occupies the ordinary CUTOFF scratch. Allow
+// ordered appends to the four independent candidate lists until even
+// the densest continuation could fill one of them. Before compaction,
+// stop and apply the original bound to all candidates in place.
+struct DeferredBound {
+    uint32_t checkpoint = 0, poll = 0;
+
+    template <uint32_t Half>
+    inline bool ready(uint32_t round, uint32_t at, uint32_t current, const uint32_t* sizes) {
+        constexpr uint32_t bits = 24;
+        const auto inc = 1u << (bits - 6 * round);
+        const auto target = (((1u << bits) - inc) / 7) * (SHARDS - 1);
+        auto sem = words(get_semaphore(6 + Half));
+        invalidate_l1_cache();
+        if (sem[0] < target) {
+            uint32_t largest = 0;
+            for (uint32_t r = 0; r < 4; ++r) {
+                largest = largest < sizes[r] ? sizes[r] : largest;
+            }
+            constexpr uint32_t limit = (CHUNK + TOP) / 2 - 32;
+            const auto room = largest < limit ? (limit - largest) & ~31u : 0u;
+            const auto left = at + DEFER_TAIL - 512 - current;
+            const auto span = room < left ? room : left;
+            if (span) {
+                checkpoint = at;
+                poll = current + (span < 1024 ? span : 1024);
+                return false;
+            }
+#ifdef SCAN_EVENTS
+            const auto begin = stamp();
+#endif
+            noc_semaphore_wait_min(sem, target);
+#ifdef SCAN_EVENTS
+            auto events = words(get_read_ptr(INFO) + SCAN_EVENTS + (2 + Half) * 64);
+            auto& cycles = events[4 * (round - 1) + 1];
+            cycles = cycles + stamp() - begin;
+#endif
+        }
+        poll = 0;
+        invalidate_l1_cache();
+#ifdef SCAN_EVENTS
+        words(get_read_ptr(INFO) + SCAN_EVENTS)[25 + 3 * Half + round - 2] = current - at;
+#endif
+        return true;
+    }
+};
+#else
+struct DeferredBound;
+#endif
 // If every shard has at least ceil(TOP/SHARDS) keys in or above a bucket,
 // the global top-k can only use that bucket and higher ones. An earlier
 // cutoff stays safe as additional keys arrive. Each processor handles
 // four rows independently and uses a private monotone counter.
 template <uint32_t Half>
 inline void share_cutoff(
-    uint32_t id, uint32_t processed, uint32_t total, uint32_t rows, uint32_t* sizes, uint32_t* threshold) {
+    uint32_t id,
+    uint32_t processed,
+    uint32_t total,
+    uint32_t rows,
+    uint32_t* sizes,
+    uint32_t* threshold,
+    [[maybe_unused]] DeferredBound* pending = nullptr) {
+#ifdef DEFER_TAIL
+    const auto current = processed;
+    const auto resume = pending && pending->poll;
+    if (resume) {
+        if (processed != pending->poll) {
+            return;
+        }
+        processed = pending->checkpoint;
+    }
+#endif
     static_assert(QUERIES == 8 && (SHARDS == 4 || SHARDS == 6) && SPLIT_INDEX_ROWS && ALL_HEADS);
     if (processed % 2048 || rows != 8 || total <= SHARDS * (processed + 32)) {
         return;
@@ -347,7 +432,17 @@ inline void share_cutoff(
 #else
     constexpr uint32_t disjoint = 0;
 #endif
+#ifdef DEFER_TAIL
+    const bool later = pending && id % SHARDS == SHARDS - 1 && defer_bound(total, processed);
+    if (!resume) {
+        global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes, disjoint, later);
+    }
+    if (later && !pending->ready<Half>(round, processed, current, sizes)) {
+        return;
+    }
+#else
     global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes, disjoint);
+#endif
 #else
     const auto own = inbox_addr + 32 * (id % SHARDS);
     for (uint32_t r = 0; r < 4; ++r) {

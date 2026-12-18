@@ -149,6 +149,7 @@ def bind(
     shared_tiles=False,
     share_startup=False,
     ring_pairs=0,
+    defer_tail=0,
     pair_stream=False,
     flow_ring=False,
     window_stream=False,
@@ -663,6 +664,10 @@ def bind(
     if flow_ring:
         assert ring_pairs in (2, 3) and shared_tiles and striped_tail
         cache_options.append(("FLOW_RING", "1"))
+    if defer_tail:
+        assert defer_tail in (8192, 16384, 20480) and window_stream and fast_cutoff and screen_rows
+        assert sample_threshold == 4 and pilot_tail >= 65536 and not pilot_histogram
+        cache_options.append(("DEFER_TAIL", str(defer_tail)))
     if window_stream:
         assert ring_pairs in (2, 3) and align_cutoff and early_stream
         cache_options.append(("WINDOW_STREAM", "1"))

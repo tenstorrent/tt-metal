@@ -381,6 +381,16 @@ static_assert(FINAL_CUTOFF > THIRD_CUTOFF && FINAL_CUTOFF <= 131072 && FINAL_CUT
 #else
 constexpr uint32_t SECOND_CUTOFF = 8192, THIRD_CUTOFF = 32768, FINAL_CUTOFF = 131072;
 #endif
+#ifdef DEFER_TAIL
+// Every update must finish before the next checkpoint, final
+// selection or the SFPU's switch to the new threshold tile.
+static_assert(DEFER_TAIL % 64 == 0 && DEFER_TAIL >= 8192 && DEFER_TAIL <= 20480);
+static_assert(SECOND_CUTOFF + DEFER_TAIL < THIRD_CUTOFF && THIRD_CUTOFF + DEFER_TAIL < FINAL_CUTOFF);
+constexpr bool defer_bound(uint32_t total, uint32_t k) {
+    return total >= 262144 && k >= SECOND_CUTOFF && total > SHARDS * (k + DEFER_TAIL + 1024) &&
+           total - boundary(total, SHARDS - 1) > k + DEFER_TAIL + 1024;
+}
+#endif
 #ifdef ALIGN_CUTOFF
 // Count from each worker's first key to a fixed shared page on the
 // shard. The extra distance is at most ceil(16 * 5 / 6) = 14 pages.

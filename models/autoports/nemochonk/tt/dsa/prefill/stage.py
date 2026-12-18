@@ -97,6 +97,7 @@ class DSA:
     shared_tiles = False
     share_startup = False
     ring_pairs = 0
+    defer_tail = 0
     pair_stream = False
     flow_ring = False
     window_stream = False
@@ -287,6 +288,7 @@ class DSA:
                     shared_tiles=self.shared_tiles,
                     share_startup=self.share_startup,
                     ring_pairs=self.ring_pairs,
+                    defer_tail=self.defer_tail,
                     pair_stream=self.pair_stream,
                     flow_ring=self.flow_ring,
                     window_stream=self.window_stream,

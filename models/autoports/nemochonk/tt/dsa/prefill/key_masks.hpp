@@ -14,7 +14,21 @@ constexpr bool publish(uint32_t total, uint32_t rows, uint32_t k) {
 // BRISC and NCRISC may defer a checkpoint by at most 448 keys, and
 // NCRISC publishes an input 64 keys ahead of consuming its scores.
 constexpr uint32_t DELAY = 512;
-constexpr bool update(uint32_t total, uint32_t k) { return k > DELAY && publish(total, QUERIES, k - DELAY); }
+constexpr bool update(uint32_t total, uint32_t k, [[maybe_unused]] bool stripe = false) {
+#ifdef DEFER_TAIL
+    if (stripe) {
+        // A delayed threshold tile still describes the original
+        // checkpoint. Consume the same tiles in the same order.
+        if (k > DEFER_TAIL && publish(total, QUERIES, k - DEFER_TAIL) && defer_bound(total, k - DEFER_TAIL)) {
+            return true;
+        }
+        if (k > DELAY && defer_bound(total, k - DELAY)) {
+            return false;
+        }
+    }
+#endif
+    return k > DELAY && publish(total, QUERIES, k - DELAY);
+}
 
 // Use the next lower BF16 value for inexact negative thresholds.
 // Never narrow a negative subnormal towards zero.

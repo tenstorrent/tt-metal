@@ -404,7 +404,7 @@ ALWI void rank_scores(
     for (; k < count; k += 32) {
 #ifdef KEY_MASKS
         const bool masked = mask_total && k >= pilot;
-        if (masked && (k == pilot || key_filter::update(mask_total, k - pilot))) {
+        if (masked && (k == pilot || key_filter::update(mask_total, k - pilot, !from_ring))) {
             if (k != pilot) {
                 cb_pop_front(key_filter::FIRST, 1);
                 cb_pop_front(key_filter::SECOND, 1);

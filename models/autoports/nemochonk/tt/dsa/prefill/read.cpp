@@ -350,6 +350,9 @@ void kernel_main() {
             uint32_t sizes[4] = {}, threshold[4] = {};
             Counters counters;
 #ifdef ALIGN_CUTOFF
+#ifdef DEFER_TAIL
+            DeferredBound pending;
+#endif
             const auto lag = cutoff_lag(id, rank, end, nr);
 #endif
 #ifdef SCAN_PROFILE
@@ -442,7 +445,11 @@ void kernel_main() {
                 consume_time += after - ready;
 #endif
 #ifdef ALIGN_CUTOFF
+#ifdef DEFER_TAIL
+                share_cutoff<1>(id, k - lo + 32, end, nr, sizes, threshold, &pending);
+#else
                 aligned_cutoff<1>(id, k - lo + 32, end, nr, sizes, threshold, lag, counters);
+#endif
 #elif defined(SHARED_CUTOFF)
                 share_cutoff<1>(id, k - lo + 32, end, nr, sizes, threshold);
 #endif

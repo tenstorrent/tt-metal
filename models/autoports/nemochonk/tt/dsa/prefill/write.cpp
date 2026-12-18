@@ -297,6 +297,9 @@ inline void index(
         uint32_t threshold[QUERIES] = {};
 #ifdef ALIGN_CUTOFF
         const auto id = get_arg_val<uint32_t>(0);
+#ifdef DEFER_TAIL
+        DeferredBound pending;
+#endif
         const auto lag = cutoff_lag(id, get_arg_val<uint32_t>(RANK_ARG), origin + first + nr, nr);
 #endif
         const auto begin = stamp();
@@ -367,7 +370,11 @@ inline void index(
 #endif
             cb_pop_front(LOGITS, 1);
 #ifdef ALIGN_CUTOFF
+#ifdef DEFER_TAIL
+            share_cutoff<0>(id, k + 32, origin + first + nr, nr, sizes, threshold, &pending);
+#else
             aligned_cutoff<0>(id, k + 32, origin + first + nr, nr, sizes, threshold, lag, perf);
+#endif
 #elif defined(SHARED_CUTOFF)
             share_cutoff<0>(get_arg_val<uint32_t>(0), k + 32, origin + first + nr, nr, sizes, threshold);
 #endif
