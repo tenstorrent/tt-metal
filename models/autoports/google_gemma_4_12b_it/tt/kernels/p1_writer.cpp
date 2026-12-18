@@ -94,6 +94,15 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     cb_push_back(cb_gam, 2 * U);
+    // ---- x arrives by multicast from the hub
+    cb_reserve_back(cb_x, KTX);
+    {
+        DeviceZoneScopedN("P1W-WX");
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in_id)), 1);
+    }
+    cb_push_back(cb_x, KTX);
+    // ---- rope rows at each user's position: issued once x is released (the compute needs them only after the
+    // projection and the rinv round trip; B x U x 4 small reads took 35-60 µs at B=16 when they came first)
     volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(pos_l1);
     cb_reserve_back(cb_cos, U);
     cb_reserve_back(cb_sin, U);
@@ -115,18 +124,6 @@ void kernel_main() {
             }
         }
     }
-    noc_async_read_barrier();
-    cb_push_back(cb_cos, U);
-    cb_push_back(cb_sin, U);
-    cb_push_back(cb_pos, 1);
-
-    // ---- x arrives by multicast from the hub
-    cb_reserve_back(cb_x, KTX);
-    {
-        DeviceZoneScopedN("P1W-WX");
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in_id)), 1);
-    }
-    cb_push_back(cb_x, KTX);
 
     // ---- per-head partial sums of squares -> R's slots
     {
@@ -140,6 +137,10 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(rx, ry, get_semaphore(sem_rp_id)), NHT);
         cb_pop_front(cb_psum, NHT);
     }
+    noc_async_read_barrier();  // rope rows
+    cb_push_back(cb_cos, U);
+    cb_push_back(cb_sin, U);
+    cb_push_back(cb_pos, 1);
     cb_reserve_back(cb_rinv, NH);
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rinv_id)), 1);
     cb_push_back(cb_rinv, NH);
