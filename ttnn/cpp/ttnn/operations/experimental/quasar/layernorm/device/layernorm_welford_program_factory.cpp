@@ -53,6 +53,7 @@ struct UnitNames {
         xmm("xmm" + suffix),
         tmp("tmp" + suffix),
         shift("shift" + suffix),
+        sq("sq" + suffix),
         betat("betat" + suffix),
         pstat("pstat" + suffix),
         pall("pall" + suffix),
@@ -71,6 +72,7 @@ struct UnitNames {
     DFBSpecName xmm;    // compute self-loop: normalise / affine intermediate
     DFBSpecName tmp;    // compute self-loop: mean * rstd column, fused kernel only
     DFBSpecName shift;  // compute self-loop: mean * rstd as a whole tile, fused kernel only
+    DFBSpecName sq;     // compute self-loop: rms_norm split-row, the packer-accumulated squared tiles of a row
     DFBSpecName betat;  // compute self-loop: beta as whole tiles for the whole kernel, fused kernel only
     DFBSpecName pstat;  // compute -> reader: each NEO's mean and var, split-row kernel only
     DFBSpecName pall;   // reader -> compute: every NEO's mean and var, read whole by every NEO, split-row only
@@ -181,6 +183,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
     const bool split = threads.compute >= 2 && threads.reader == threads.compute && Wt_row % threads.compute == 0 &&
                        W_row % TILE_WIDTH == 0 && fp32_dest_acc_en &&
                        fused_fits(threads.compute, Wt_row / threads.compute);
+    const bool rms = operation_attributes.norm_type == ttnn::prim::LayerNormType::RMSNORM;
     const uint32_t Wt = split ? Wt_row / threads.compute : Wt_row;
     const uint32_t W = split ? W_row / threads.compute : W_row;
 
@@ -249,7 +252,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
 
     // ---- ProgramSpec / ProgramRunArgs ----
     ProgramSpec spec;
-    spec.name = "quasar_layernorm_welford";
+    spec.name = rms ? "quasar_rmsnorm" : "quasar_layernorm_welford";
     ProgramRunArgs run_args;
 
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
@@ -290,8 +293,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // Split-row mode was only chosen when the rings of the main plan fit, and its work units all use that plan.
         TT_FATAL(
             fused,
-            "Quasar layer_norm: a row of {} tiles is too wide: with this gamma / beta its row-sized rings do not "
+            "Quasar {}: a row of {} tiles is too wide: with this gamma / beta its row-sized rings do not "
             "fit L1 even with one compute unit per node",
+            rms ? "rms_norm" : "layer_norm",
             Wt_row);
         const uint64_t fixed_bytes = fused ? fused_fixed_bytes : base_bytes + ring_bytes(stats_df, xmm_window);
 
@@ -342,21 +346,27 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
             spec.dataflow_buffers.push_back(
                 dfb(names.beta, datatype_to_dataformat_converter(beta->dtype()), stream_window));
         }
-        if (!split) {
+        if (!split && !rms) {
             spec.dataflow_buffers.push_back(dfb(names.ex, stats_df, 1));
         }
         spec.dataflow_buffers.push_back(dfb(names.ex2pe, stats_df, 1));
         spec.dataflow_buffers.push_back(dfb(names.out, out_df, stream_window));
         if (split) {
+            if (rms) {
+                // The packer accumulates the unit's squared tiles of a row into this one tile.
+                spec.dataflow_buffers.push_back(dfb(names.sq, stats_df, 1));
+            }
             // One tile per compute unit and row: its mean and variance, as two slots of the tile.
             spec.dataflow_buffers.push_back(dfb(names.pstat, stats_df, 1));
             spec.dataflow_buffers.push_back(dfb(names.pall, stats_df, 1));
         }
         if (fused) {
-            if (!split) {
+            if (!split && !rms) {
                 spec.dataflow_buffers.push_back(dfb(names.tmp, stats_df, 1));
             }
-            spec.dataflow_buffers.push_back(dfb(names.shift, stats_df, 1));
+            if (!rms) {
+                spec.dataflow_buffers.push_back(dfb(names.shift, stats_df, 1));
+            }
             if (gamma.has_value()) {
                 spec.dataflow_buffers.push_back(dfb(names.xmm, stats_df, Wt));
             }
@@ -384,6 +394,11 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         }
         if (split) {
             affine_defines.emplace("SPLIT", "1");
+        }
+        // rms_norm: the kernels accumulate a sum of squares instead of Welford statistics and have no mean, so
+        // none of them uses dfb::ex, and the fused and split-row kernels have no shift = mean * rstd either.
+        if (rms) {
+            affine_defines.emplace("RMSNORM", "1");
         }
 
         // Reader: implicit sync on the streamed rings; eps is RISC-filled and pushed explicitly.
@@ -445,14 +460,19 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         if (split) {
             compute_dfbs.push_back(ProducerOf(names.pstat, "pstat"));
             compute_dfbs.push_back(AllConsumerOf(names.pall, "pall"));
-        } else {
+            if (rms) {
+                self_loop(names.sq, "sq");
+            }
+        } else if (!rms) {
             self_loop(names.ex, "ex");
         }
         if (fused) {
-            if (!split) {
+            if (!split && !rms) {
                 self_loop(names.tmp, "tmp");
             }
-            self_loop(names.shift, "shift");
+            if (!rms) {
+                self_loop(names.shift, "shift");
+            }
             if (gamma.has_value()) {
                 self_loop(names.xmm, "xmm");
             }
@@ -476,14 +496,16 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // would need an UnpackToSrc mode too, see tt-llk#1559.)
         if (stats_df == tt::DataFormat::Float32) {
             std::vector<DFBSpecName> fp32_rings{names.ex2pe};
-            if (!split) {
+            if (!split && !rms) {
                 fp32_rings.push_back(names.ex);
             }
             if (fused) {
-                if (!split) {
+                if (!split && !rms) {
                     fp32_rings.push_back(names.tmp);
                 }
-                fp32_rings.push_back(names.shift);
+                if (!rms) {
+                    fp32_rings.push_back(names.shift);
+                }
                 if (gamma.has_value()) {
                     fp32_rings.push_back(names.xmm);
                 }
@@ -493,6 +515,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
             } else {
                 fp32_rings.push_back(names.ex2);
                 fp32_rings.push_back(names.xmm);
+            }
+            if (split && rms) {
+                fp32_rings.push_back(names.sq);
             }
             for (const auto& name : fp32_rings) {
                 compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
