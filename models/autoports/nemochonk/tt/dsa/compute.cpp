@@ -61,12 +61,16 @@ ALWI void statistic() {
 #ifdef TRISC_MATH
 inline sfpi::vFloat weight(uint32_t bits) { return sfpi::vFloat(__builtin_bit_cast(float, bits)); }
 inline void weighted_relu(uint32_t w01, uint32_t w23) {
-    // SFPU addressing advances two tile rows per register. Only row zero
-    // of each face is consumed, so leave the paired lane and other rows dead.
-    auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * weight(w01 << 16);
-    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[2]), 0.0f) * weight(w01 & 0xffff0000) + v;
-    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[4]), 0.0f) * weight(w23 << 16) + v;
-    sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[6]), 0.0f) * weight(w23 & 0xffff0000) + v;
+    // Each adjacent register pair covers four rows of one 16-column
+    // face, with even columns in the first and odd columns in the second.
+#pragma GCC unroll 2
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * weight(w01 << 16);
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[2]), 0.0f) * weight(w01 & 0xffff0000) + v;
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[4]), 0.0f) * weight(w23 << 16) + v;
+        sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[6]), 0.0f) * weight(w23 & 0xffff0000) + v;
+        sfpi::dst_reg++;
+    }
 }
 #endif
 
