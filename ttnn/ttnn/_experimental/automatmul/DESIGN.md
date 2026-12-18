@@ -13108,6 +13108,19 @@ segment over one NoC packet (K17). Static VCs only; the doors are unchanged. Off
 is identical to without it fabric off and on (857 programs OK, 0 exposed); the price does not change (2D prices no
 request head-of-line). Device A / B, race and per-request zones: §4 R2D6-1.
 
+**OWL1's in-place miss (R2D-1 (b)) is per-writer release skew interacting with the wormhole hold.** The QB2 bs_rm_m1024
+zones (291749, u 4/6/8 and t 3/7/16, in place / prepared; `owlrel2.py`, `whb.py`). The release-time bound of the
+L1-sharded output writes (per link: the latest t + the flits of the subblocks released at or after t, each writer's
+subblocks released at its own first W_WR start + j x its uncongested subblock pace) reproduces the prepared ends: u 67.8
+vs 68.5 k cycles measured, t 61.8-62.7 vs 63.3. This is OWL1 as priced, given the right c_last. In place u it gives 68.1
+against 74.7 k measured. The late rows (y 8, 9: R2D-1's slow senders, released ~5 k after y 2, 3) write the shard row
+y 5 across every shard column (out_perm). Their writers at x 11-15 block 7-11 k on their first subblock while row 5's
+westbound links (8448 flits) run at ~50 %. L1SAT's l1_wormhole (§2.43) over the late rows' writes alone gives 13.5 k
+(plain 8.4 k): 58.4 + 1.3 + 13.5 = 73.2 k vs 74.7 measured. The same bound over every writer from one release (the
+model's single c_last) overprices prepared u (71.4 vs 68.5 k) and t (26.4 k of writes vs ~15-20 k measured). The missing
+mechanism is therefore the writers' release skew (the per-row lag, R2D-1's block 0 and transient) inside the wormhole
+fixed point. It needs per-row release times in the 2D model; 2D_OWL1 stays off (§4 R2D6-2).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -15196,6 +15209,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   hook off / on, a 100k race of the hooked program on both consumer NoCs, the per-request block-0 zones off / on. If the
   hook removes the slow rows, turn it on (every changed cell ABBA'd <= old and <= tt on both platforms) and re-check
   whether the 2D il_starve seed (R2D5-3) is still needed.
+- **R2D6-2 (§2.67): OWL1's in-place writes.** Price the L1-sharded output writes with l1_wormhole over writer groups
+  released at their own rows' last-block start (the R2D-1 per-row lag), not from one c_last; then re-run OWL1's moves.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
   compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
   zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
