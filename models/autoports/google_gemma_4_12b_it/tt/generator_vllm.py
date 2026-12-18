@@ -217,13 +217,17 @@ class Gemma4P150ForCausalLM:
             free / 1e9,
             view.largest_contiguous_bytes_free_per_bank * view.num_banks / 1e9,
         )
-        # The plugin pads block tables to min(cdiv(max_model_len, block_size), num_blocks) columns: a pool smaller than
-        # a sliding group's table would trim it and break long requests.
-        width = max(g.table_width for g in layout.groups)
-        if layout.num_blocks < width:
+        # One max-length request must fit: its full-group blocks plus, per sliding group, the window and one prefill
+        # chunk (blocks that left the window are freed). The plugin keeps sliding tables at full width (a sliding
+        # table may be wider than the pool: vllm-tt-plugin commit "sliding-window tables not clamped to the pool").
+        one = 0
+        for g in layout.groups:
+            span = self.max_seq_len if g.kind == "full" else SLIDING_WINDOW + 4096 + g.block_size
+            one += -(-span // g.block_size)
+        if layout.num_blocks < one:
             raise ValueError(
-                f"KV pool of {layout.num_blocks} blocks is smaller than one request's page table "
-                f"({width} blocks at max_model_len {self.max_seq_len}): lower --max-model-len"
+                f"KV pool of {layout.num_blocks} blocks cannot hold one request at max_model_len {self.max_seq_len} "
+                f"({one} blocks): lower --max-model-len"
             )
         if need > free - (256 << 20):
             raise ValueError(
