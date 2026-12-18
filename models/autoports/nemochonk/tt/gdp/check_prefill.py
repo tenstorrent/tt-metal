@@ -31,7 +31,7 @@ def check(mesh, w, gold, start, rows, groups, timing, dump):
     projected = dram(mesh, [a.reshape(-1, 784) for a in p.chunk(4, 1)], BF16)
     output = dram(mesh, [torch.zeros(rows * 6, 64)] * 4, BF16)
     mask = constants(mesh)
-    debug = dram(mesh, [torch.zeros(78, 1024)] * 4, FP32) if dump else None
+    debug = dram(mesh, [torch.zeros(120, 1024)] * 4, FP32) if dump else None
     kernels, cbs, sems = stage(mesh, packed, history, state, projected, output, mask, rows, groups, diagnostic=debug)
     program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
@@ -44,14 +44,24 @@ def check(mesh, w, gold, start, rows, groups, timing, dump):
     if dump:
         captured = torch.cat(
             [
-                ttnn.to_torch(t).float().reshape(6, 13, 2, 2, 16, 16).transpose(3, 4).reshape(6, 13, 32, 32)
+                ttnn.to_torch(t).float().reshape(120, 2, 2, 16, 16).transpose(2, 3).reshape(1, 120, 32, 32)
                 for t in ttnn.get_device_tensors(debug)
             ]
         )
+        result = captured[:, 78:].reshape(24, 7, 32, 32)
+        captured = captured[:, :78].reshape(24, 13, 32, 32)
         b, m, k, d = prepare(w, p[:8], h)
         gates = torch.zeros(24, 32, 64)
         gates[:, 3 : len(p[:8]) * 4 : 4] = torch.nn.functional.silu(p[:8, :, 708:772]).transpose(0, 1)
+        u = b + m @ s
+        z = -u * gates / 128**0.5
+        r = torch.rsqrt(z.square().mean(-1) + 1.0e-5)
+        gamma = w("o_norm.weight").reshape(24, 1, 64).expand(24, 8, 64)
         for name, dev, ref in [
+            ("u", torch.cat(result[:, :2].unbind(1), -1)[:, 3::4], u[:, 3::4]),
+            ("z", torch.cat(result[:, 2:4].unbind(1), -1)[:, 3::4], z[:, 3::4]),
+            ("r", result[:, 4, 3::4, 0], r[:, 3::4]),
+            ("gamma", torch.cat(result[:, 5:7].unbind(1), -1)[:, 3::4], gamma),
             ("W", torch.cat(captured[:, :4].unbind(1), -1), m),
             ("K", captured[:, 4:8].reshape_as(k), k),
             ("P", torch.cat(captured[:, 8:10].unbind(1), -1), b),
@@ -59,6 +69,7 @@ def check(mesh, w, gold, start, rows, groups, timing, dump):
             ("d", captured[:, 12, :1, :1], d),
         ]:
             print(name, "rel", float((dev - ref).norm() / ref.norm()), "max", float((dev - ref).abs().max()))
+            print(name, dev.flatten()[:4].tolist(), ref.flatten()[:4].tolist())
             if name in ("P", "W"):
                 print(
                     name,

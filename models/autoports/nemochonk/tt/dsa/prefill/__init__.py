@@ -76,19 +76,29 @@ def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
 
-    def kernel(name, args, config):
+    def kernel(name, args, config, grid=cores):
         return ttnn.KernelDescriptor(
-            kernel_source=str(KERNELS / name), core_ranges=cores, compile_time_args=ct, runtime_args=args, config=config
+            kernel_source=str(KERNELS / name), core_ranges=grid, compile_time_args=ct, runtime_args=args, config=config
         )
 
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
-    kernels = [
-        kernel("read.cpp", rt, ttnn.ReaderConfigDescriptor()),
-        kernel("write.cpp", rt, ttnn.WriterConfigDescriptor()),
-        kernel("compute.cpp", cr, cfg),
-    ]
+    kernels = [kernel("compute.cpp", cr, cfg)]
+    for group in (0, 1):
+        active = [c for c in workers if int((c.x + c.y) % 3 != 0) == group]
+        if not active:
+            continue
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in active])
+        nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
+        read, write = nocs[group], nocs[1 - group]
+        dm = ttnn.DataMovementConfigDescriptor
+        kernels.extend(
+            [
+                kernel("read.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read), grid),
+                kernel("write.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write), grid),
+            ]
+        )
     program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
     if selected is not None:
         tensors.insert(-1, selected)

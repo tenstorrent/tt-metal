@@ -11,6 +11,15 @@ void kernel_main() {
     const auto projected = TensorAccessor(xa, get_arg_val<uint32_t>(2), 1568);
     const auto out = TensorAccessor(ya, get_arg_val<uint32_t>(3), 128);
     uint32_t head = get_arg_val<uint32_t>(4), rows = get_arg_val<uint32_t>(5);
+    if (get_arg_val<uint32_t>(6)) {
+        auto dbg = TensorAccessor(sa, get_arg_val<uint32_t>(6), 4096);
+        cb_wait_front(35, 7);
+        for (uint32_t t = 0; t < 7; ++t) {
+            noc_async_write(get_read_ptr(35) + t * 4096, dbg.get_noc_addr(78 + head * 7 + t), 4096);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(35, 7);
+    }
     for (uint32_t start = 0; start < rows; start += 8) {
         cb_wait_front(32, 2);
         for (uint32_t t = 0; t < 8 && start + t < rows; ++t) {

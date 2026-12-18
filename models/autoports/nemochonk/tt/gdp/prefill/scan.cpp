@@ -5,6 +5,16 @@ namespace {
 constexpr uint32_t input = 20, payload = 21, initial = 22, original = 23, state = 24, exact = 25, final_state = 26;
 constexpr uint32_t gamma_w = 27, corrections = 28, square = 29, scaler = 30, statistic = 31, output = 32, gated = 33;
 
+ALWI void record(uint32_t source, uint32_t count) {
+    tile_regs_acquire();
+    reconfig_data_format_srca(source);
+    copy_init(source);
+    for (uint32_t i = 0; i < count; ++i) {
+        copy_tile(source, i, i);
+    }
+    emit(35, count);
+}
+
 // U = P + W S, query values have the opposite sign of the readout.
 ALWI void read_state(uint32_t prev) {
     cb_wait_front(prev, 8);
@@ -58,7 +68,11 @@ ALWI void update_state(uint32_t prev, bool last) {
     }
 }
 
-ALWI void gate_output() {
+ALWI void gate_output(bool dump) {
+    if (dump) {
+        cb_reserve_back(35, 7);
+        record(corrections, 2);
+    }
     cb_reserve_back(gated, 2);
     tile_regs_acquire();
     reconfig_data_format(corrections, input);
@@ -76,6 +90,12 @@ ALWI void gate_output() {
     cb_pop_front(payload, 13);
     cb_wait_front(gated, 2);
     inverse_norm<true, square, statistic, scaler>(gated, 0);
+    if (dump) {
+        record(gated, 2);
+        record(statistic, 1);
+        record(gamma_w, 2);
+        cb_push_back(35, 7);
+    }
     cb_reserve_back(output, 2);
     tile_regs_acquire();
     reconfig_data_format(gated, statistic);
@@ -107,7 +127,7 @@ void kernel_main() {
         cb_wait_front(payload, 13);
         read_state(i ? state : initial);
         update_state(i ? exact : original, i + 1 == chunks);
-        gate_output();
+        gate_output(i == 0 && get_arg_val<uint32_t>(1));
     }
     cb_pop_front(scaler, 1);
     cb_pop_front(gamma_w, 2);

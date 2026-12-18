@@ -99,6 +99,7 @@ def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8,
         cb(sg, [32], 4, BF16),
         cb(sg, [33], 2),
         cb(sg, [34], 3, BF16),
+        cb(sg, [35], 7),
     ]
 
     def kernel(name, config, tensors, extra):
@@ -140,9 +141,12 @@ def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8,
             lambda h, g: [g, blocks, *xy(scans[h]), h, diagnostic.buffer_address() if diagnostic is not None else 0],
         ),
         kernel("scan_read", ttnn.ReaderConfigDescriptor(), [packed, state], peers),
-        kernel("scan", compute_config([21, 23, 25]), [], lambda h, g: [blocks]),
+        kernel("scan", compute_config([21, 23, 25]), [], lambda h, g: [blocks, int(diagnostic is not None)]),
         kernel(
-            "scan_write", ttnn.WriterConfigDescriptor(), [state, history, projected, result], lambda h, g: [h, rows]
+            "scan_write",
+            ttnn.WriterConfigDescriptor(),
+            [state, history, projected, result],
+            lambda h, g: [h, rows, diagnostic.buffer_address() if diagnostic is not None else 0],
         ),
     ]
     return kernels, cbs, sems
