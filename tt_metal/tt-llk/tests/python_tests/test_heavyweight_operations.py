@@ -31,6 +31,7 @@ from helpers.golden_generator.heavyweight.operations import (
     DataCopySpec,
     EltwiseBinaryGolden,
     EltwiseBinaryReuseDestGolden,
+    EltwiseBinarySpec,
     FoldLayout,
     In,
     MatmulGolden,
@@ -45,6 +46,7 @@ from helpers.golden_generator.heavyweight.operations import (
     profile_for,
 )
 from helpers.llk_params import (
+    BroadcastType,
     DataCopyType,
     DestAccumulation,
     EltwiseBinaryReuseDestType,
@@ -1234,6 +1236,116 @@ def test_a_dest_transpose_refuses_a_tile_smaller_than_32x32():
         ValueError, match="full 32x32 tiles only"
     ):  # allow-pytest.raises: host-only test
         golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b, num_faces=2)
+
+
+def _broadcast_matrix(matrix, broadcast_type):
+    """A 32x32 matrix broadcast the way a full tile is: row 0, column 0 or
+    the first datum, repeated."""
+    if broadcast_type == BroadcastType.Row:
+        return matrix[:1].expand(32, 32)
+    if broadcast_type == BroadcastType.Column:
+        return matrix[:, :1].expand(32, 32)
+    return matrix[:1, :1].expand(32, 32)
+
+
+@pytest.mark.parametrize(
+    "broadcast_type",
+    [BroadcastType.Row, BroadcastType.Column, BroadcastType.Scalar],
+    ids=lambda b: b.name,
+)
+def test_a_broadcast_copy_repeats_one_row_column_or_datum(broadcast_type):
+    values = torch.arange(TILE, dtype=torch.float32)
+    golden = get_golden(
+        DataCopySpec(DataCopyType.B2D, broadcast=broadcast_type), QUASAR
+    )
+    (image,) = golden.pack_stimuli([values], DataFormat.Float16_b)
+    out = golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b)
+    matrix = _untilize(values.to(torch.bfloat16).float())
+    expected = _tilize(_broadcast_matrix(matrix, broadcast_type))
+    assert torch.equal(out.flatten().float(), expected)
+
+
+@pytest.mark.parametrize(
+    "num_faces_r_dim, sources", [(1, [0, 1]), (2, [0, 0])], ids=["16x32", "32x16"]
+)
+def test_a_row_broadcast_follows_the_face_grid(num_faces_r_dim, sources):
+    """Two faces side by side keep their own row 0. Stacked, the lower face
+    repeats the upper face's row 0."""
+    values = torch.arange(2 * 256, dtype=torch.float32)
+    golden = get_golden(
+        DataCopySpec(DataCopyType.B2D, broadcast=BroadcastType.Row), QUASAR
+    )
+    (image,) = golden.pack_stimuli([values], DataFormat.Float16_b, num_faces=2)
+    out = golden.run(
+        image,
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        num_faces=2,
+        num_faces_r_dim=num_faces_r_dim,
+    )
+    faces = values.to(torch.bfloat16).float().reshape(2, 16, 16)
+    expected = torch.stack([faces[s, 0].expand(16, 16) for s in sources])
+    assert torch.equal(out.flatten().float(), expected.flatten())
+
+
+def test_a_broadcast_unpacked_to_dest_keeps_every_bit():
+    """Float32 goes to Dest whole and broadcasts there, so the low mantissa
+    bits a src register would drop survive."""
+    values = torch.arange(TILE, dtype=torch.float32) + 2**-20
+    golden = get_golden(
+        DataCopySpec(
+            DataCopyType.B2D, unpack_to_dest=True, broadcast=BroadcastType.Scalar
+        ),
+        QUASAR,
+    )
+    (image,) = golden.pack_stimuli([values], DataFormat.Float32)
+    out = golden.run(image, DataFormat.Float32, DataFormat.Float32, dest_acc=True)
+    assert golden.last_chain.steps[0].name == "l1_to_dest(in0)"
+    assert out.flatten().tolist() == [2**-20] * TILE
+
+
+@pytest.mark.parametrize("acc_to_dest, expected", [(False, 3.0), (True, 5.0)])
+def test_acc_to_dest_adds_the_second_operand_or_overwrites_with_it(
+    acc_to_dest, expected
+):
+    golden = get_golden(
+        DataCopySpec(
+            DataCopyType.B2D,
+            broadcast=BroadcastType.Scalar,
+            acc_to_dest=acc_to_dest,
+        ),
+        QUASAR,
+    )
+    images = golden.pack_stimuli(
+        [torch.full((TILE,), 2.0), torch.full((TILE,), 3.0)], DataFormat.Float16_b
+    )
+    out = golden.run(images, DataFormat.Float16_b, DataFormat.Float16_b)
+    assert out.flatten().tolist() == [expected] * TILE
+
+
+def test_acc_to_dest_refuses_a_copy_straight_to_dest():
+    golden = get_golden(DataCopySpec(unpack_to_dest=True, acc_to_dest=True), QUASAR)
+    images = golden.pack_stimuli([torch.ones(TILE)] * 2, DataFormat.Float32)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="acc_to_dest adds in the FPU"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(images, DataFormat.Float32, DataFormat.Float32, dest_acc=True)
+
+
+def test_an_eltwise_broadcast_reads_srcB_broadcast():
+    """Only SrcB broadcasts, so A keeps every datum."""
+    a = torch.arange(TILE, dtype=torch.float32)
+    b = torch.arange(TILE, dtype=torch.float32) * 2
+    golden = get_golden(
+        EltwiseBinarySpec(
+            MathOperation.Elwsub, MathFidelity.LoFi, broadcast=BroadcastType.Column
+        ),
+        QUASAR,
+    )
+    images = golden.pack_stimuli([a, b], DataFormat.Float32)
+    out = golden.run(images, DataFormat.Float32, DataFormat.Float32, dest_acc=True)
+    expected = a - _tilize(_broadcast_matrix(_untilize(b), BroadcastType.Column))
+    assert torch.equal(out.flatten(), expected)
 
 
 def test_a_second_operand_a_chain_never_reads_is_refused():

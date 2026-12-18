@@ -12,6 +12,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, ClassVar, Optional, Union
 
 from helpers.llk_params import (
+    BroadcastType,
     DataCopyType,
     EltwiseBinaryReuseDestType,
     MathFidelity,
@@ -49,6 +50,10 @@ class DataCopySpec:
     ``UNPACK_TRANS_WITHIN_FACE``, which transposes every 32x32 tile.
     `transpose_dest_faces` runs the kernel's transpose_dest after the copy:
     None skips it, and otherwise it is ``MATH_TRANSPOSE_FACES``.
+    `unpack_to_dest` is the harness's flag, when the test sets it itself.
+    `broadcast` is the kernel's ``BROADCAST_TYPE``. `acc_to_dest` copies two
+    operands into one Dest, the second overwriting the first or, with True,
+    adding onto it. None copies one operand.
     """
 
     data_copy_type: Optional[DataCopyType] = None
@@ -56,6 +61,9 @@ class DataCopySpec:
     untilize_ct_dim: Optional[int] = None
     transpose: Transpose = Transpose.No
     transpose_dest_faces: Optional[Transpose] = None
+    unpack_to_dest: Optional[bool] = None
+    broadcast: BroadcastType = BroadcastType.None_
+    acc_to_dest: Optional[bool] = None
     OP: ClassVar[Op] = Op.DataCopy
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
@@ -66,19 +74,26 @@ class DataCopySpec:
             untilize_ct_dim=self.untilize_ct_dim,
             transpose=self.transpose,
             transpose_dest_faces=self.transpose_dest_faces,
+            unpack_to_dest=self.unpack_to_dest,
+            broadcast=self.broadcast,
+            acc_to_dest=self.acc_to_dest,
         )
 
 
 @dataclass(frozen=True)
 class EltwiseBinarySpec:
-    """``Op.EltwiseBinary``."""
+    """``Op.EltwiseBinary``. `broadcast` is the kernel's ``BROADCAST_TYPE``,
+    which the FPU applies to SrcB."""
 
     operation: MathOperation
     math_fidelity: MathFidelity
+    broadcast: BroadcastType = BroadcastType.None_
     OP: ClassVar[Op] = Op.EltwiseBinary
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
-        return pipeline(self.operation, self.math_fidelity, arch=arch)
+        return pipeline(
+            self.operation, self.math_fidelity, arch=arch, broadcast=self.broadcast
+        )
 
 
 @dataclass(frozen=True)

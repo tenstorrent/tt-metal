@@ -12,9 +12,10 @@ from typing import FrozenSet, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import MathFidelity, MathOperation
+from helpers.llk_params import BroadcastType, MathFidelity, MathOperation
+from helpers.tile_constants import FACE_C_DIM
 
-from ..l1_support import L1Support
+from ..l1_support import Geometry, L1Support
 from ..storage import (
     DEST_MANTISSA_BITS,
     dest_to_src_storage,
@@ -284,6 +285,29 @@ class Fpu:
             else torch.int64
         )
         return current.to(wide) + values.to(wide)
+
+    @staticmethod
+    def broadcast(
+        values: torch.Tensor, broadcast_type: BroadcastType, geometry: Geometry
+    ) -> torch.Tensor:
+        """Each tile of `values` as the FPU reads it broadcast.
+
+        A scalar broadcast repeats the tile's first datum. A column broadcast
+        repeats column 0 of the left face in each row of faces, and a row
+        broadcast repeats row 0 of the top face in each column of faces. It
+        moves values and never rounds.
+        """
+        if broadcast_type == BroadcastType.None_:
+            return values
+        rows, columns = geometry.face_grid
+        tiles = values.reshape(-1, rows, columns, geometry.face_r_dim, FACE_C_DIM)
+        if broadcast_type == BroadcastType.Scalar:
+            source = tiles[:, :1, :1, :1, :1]
+        elif broadcast_type == BroadcastType.Column:
+            source = tiles[:, :, :1, :, :1]
+        else:
+            source = tiles[:, :1, :, :1, :]
+        return source.expand_as(tiles).reshape(values.shape)
 
     def dest_to_src(
         self,

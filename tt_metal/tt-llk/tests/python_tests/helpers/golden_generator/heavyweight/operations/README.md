@@ -284,7 +284,7 @@ Dest slot.
 
 ### Running
 
-#### `run(stimuli, in_formats, out_format, *, dest_acc=False, dest_format=None, num_faces=4, face_r_dim=16, dense_layout=False, trace=None, dest_out=None, layout=None, pack=None)`
+#### `run(stimuli, in_formats, out_format, *, dest_acc=False, dest_format=None, num_faces=4, face_r_dim=16, num_faces_r_dim=None, dense_layout=False, trace=None, dest_out=None, layout=None, pack=None)`
 
 Takes and returns what a test has: **tensors**. The blocks only handle L1 bytes,
 so this is the adapter on either side, and nothing else. It is the same for every
@@ -304,6 +304,7 @@ The op shapes the run only through `LAYOUT`, `output_tile_count` and its chain.
 | `dest_acc` | Picks the 32- or 16-bit member of the Dest family. |
 | `dest_format` | Explicit override; otherwise derived via `dest_format_for`. |
 | `num_faces`, `face_r_dim` | Tile geometry. |
+| `num_faces_r_dim` | Rows of faces in a tile, the kernel's `NUM_FACES_R_DIM`. Only a broadcast reads it. |
 | `dense_layout` | Say `True` if tensor stimuli came from `use_dense_tile_dimensions=True`. An L1 image states its own layout. |
 | `trace` | List to collect `StageRecord`s. |
 | `dest_out` | List to collect each output tile's Dest before the pack, to show beside a packed-output mismatch. |
@@ -406,6 +407,21 @@ SrcB and back with a MOV (`dest_to_srcB(dest)` then `transpose_dest(dest)`). A 3
 Dest is a single step, because the kernel moves each datum as its high and
 low halves and it comes back whole, which no single Dest to src conversion
 models.
+
+**Broadcast.** `DataCopySpec(..., broadcast=B)` and `EltwiseBinarySpec(...,
+broadcast=B)` are the kernel's `BROADCAST_TYPE`. A `bcast_row(srcB)`-style step
+replicates the register in place before the math reads it, standing for
+MOVB2D or an ELW* with its SrcB broadcast on. A copy that unpacks straight to
+Dest broadcasts there instead, as the kernel's MOVD2B and MOVB2D pair does
+(`bcast_row(dest)`). Every one of these moves values and never rounds. A row
+broadcast depends on how the faces stack, so pass the kernel's
+`NUM_FACES_R_DIM` as `run(..., num_faces_r_dim=R)`.
+
+`DataCopySpec(..., unpack_to_dest=U)` takes the harness's flag when the test
+sets it itself, as the unary broadcast test does for Float16_b.
+`DataCopySpec(..., acc_to_dest=A)` takes two operands: the first is copied into
+Dest, then the second overwrites it (`False`) or adds onto it (`True`), as the
+kernel's `ACC_TO_DEST` pass does with an ELWADD that accumulates.
 
 ## `MatmulGolden` — `pipelines/matmul.py`
 

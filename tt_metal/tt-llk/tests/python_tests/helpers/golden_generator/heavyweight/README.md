@@ -131,8 +131,8 @@ argument fails where it is written:
 
 | Spec | Fields |
 |---|---|
-| `DataCopySpec` | `data_copy_type`, `tilize_ct_dim`, `untilize_ct_dim`, `transpose` and `transpose_dest_faces`, all optional |
-| `EltwiseBinarySpec` | `operation`, `math_fidelity` |
+| `DataCopySpec` | `data_copy_type`, `tilize_ct_dim`, `untilize_ct_dim`, `transpose`, `transpose_dest_faces`, `unpack_to_dest`, `broadcast` and `acc_to_dest`, all optional |
+| `EltwiseBinarySpec` | `operation`, `math_fidelity`, and `broadcast` (defaults to `BroadcastType.None_`) |
 | `MatmulSpec` | `math_fidelity` |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 
