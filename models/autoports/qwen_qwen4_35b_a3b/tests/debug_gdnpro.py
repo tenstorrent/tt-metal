@@ -53,12 +53,12 @@ def main():
             out[mode] = {k: host(P.dbg[k]) for k in ("gdn_g", "gdn_beta", "gdn_o")}
             out[mode]["attn_out"] = host(dbg["attn_out"])
             if mode == "ttnn":
-                y = host(P.dbg["gdn_y"])[0, 0]
+                yh = host(P.dbg["gdn_y"])[0, 0]
                 at = W.layers[li].attn
                 dtb = host(at["dt_bias"])[0, :16].double()
                 nega = host(at["neg_A"])[0, :16].double()
                 ba = (2 * nq + 2 * nv) * 32
-                aa = y[:, ba + 16 : ba + 32].double()
+                aa = yh[:, ba + 16 : ba + 32].double()
                 g_host = (torch.nn.functional.softplus(aa + dtb, beta=1.0, threshold=20.0) * nega).float()
             out[mode]["layer_out"] = host(y)
             P.dbg = None
