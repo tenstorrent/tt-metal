@@ -121,3 +121,10 @@ def _cache_hit(path):
     import glob
 
     return bool(glob.glob(path + "*.tensorbin"))
+
+
+def dram_free_bytes(mesh):
+    """Free DRAM per chip (bytes): min(free, largest contiguous) per bank x banks."""
+    view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+    banks = mesh.dram_grid_size().x
+    return min(view.total_bytes_free_per_bank, view.largest_contiguous_bytes_free_per_bank) * banks

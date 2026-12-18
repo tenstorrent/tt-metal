@@ -1,0 +1,306 @@
+"""NemoChonk generator: prefill rows at absolute positions, traced decode (fused block programs), device sampling.
+
+Device-resident decode state (persistent, trace inputs):
+  tokens      [1,1,1,32] uint32   current input token per slot (the sampler writes the next one here)
+  positions   [B]        int32    absolute position of the input token; -1 = inactive slot (touches no state)
+  page_table  [B, W]     int32    KV block ids per slot (MQA blocks)
+  logits      [1,1,32,V/4] bf16   per chip vocab slice, row = slot (sampler input)
+Request state owned by the model (slot-indexed): GDP conv + recurrent state, sampler seeds/params.
+
+Two traces: the model step (DecodeStep + position advance) and the sampler step (sample + seed advance).
+"""
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import torch
+
+import ttnn
+from models.common.sampling.tt_sampling import TTSampling
+from models.common.tt_ccl import TT_CCL
+
+from . import ckpt
+from .model import NemoChonk
+
+VOCAB = ckpt.VOCAB
+SAMPLE_ROWS = 32
+
+
+class QB2Sampling(TTSampling):
+    """Common top-k/top-p sampler over the four-chip ring (as models/demos/llama31_8b_qb2)."""
+
+    def _perform_all_gather(self, tensor, dim, cluster_axis, memory_config, num_links, buffer_key=None):
+        return ttnn.experimental.all_gather_async(
+            tensor,
+            dim=dim,
+            multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(),
+            barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(),
+            num_links=2 if tuple(self.mesh_device.shape) == (1, 4) else 1,
+            topology=ttnn.Topology.Ring if tuple(self.mesh_device.shape) == (1, 4) else ttnn.Topology.Linear,
+            memory_config=memory_config,
+            chunks_per_sync=1,
+            num_workers_per_link=1,
+            num_buffers_per_channel=2,
+        )
+
+    def _get_force_argmax_all_gather_config(self, cluster_axis):
+        ring = tuple(self.mesh_device.shape) == (1, 4)
+        return (2, ttnn.Topology.Ring) if ring else (1, ttnn.Topology.Linear)
+
+
+class NemoGenerator:
+    def __init__(self, mesh, *, max_batch: int, max_seq_len: int, block_size: int = 64, layers=None):
+        if max_batch > SAMPLE_ROWS:
+            raise ValueError("at most 32 decode rows (one sampler tile)")
+        self.mesh = mesh
+        self.B = max_batch
+        self.max_seq_len = max_seq_len
+        self.block_size = block_size
+        self.W = math.ceil(max_seq_len / block_size)
+        self.tp = mesh.get_num_devices()
+        self.vshard = VOCAB // self.tp
+        self.model = NemoChonk(mesh, max_slots=max_batch, layers=layers)
+        self.stats = Counter()
+        self.tokens = self._dev(torch.zeros(1, 1, 1, SAMPLE_ROWS, dtype=torch.int32), ttnn.uint32)
+        self.prefill_tokens = self._dev(torch.zeros(1, 1, 1, SAMPLE_ROWS, dtype=torch.int32), ttnn.uint32)
+        self.positions = self._dev(torch.full((max_batch,), -1, dtype=torch.int32), ttnn.int32)
+        self.page_table_host = torch.zeros(max_batch, self.W, dtype=torch.int32)
+        self.page_table = self._dev(self.page_table_host, ttnn.int32)
+        self.logits = ttnn.empty((1, 1, SAMPLE_ROWS, self.vshard), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                 device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.token_read_view = ttnn.get_device_tensors(self.tokens)[0]
+        self.token_read_range = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(0, 0))
+        self.ccl = TT_CCL(mesh)
+        args = SimpleNamespace(
+            vocab_size=VOCAB, padded_vocab_size=VOCAB, max_batch_size=SAMPLE_ROWS, max_top_k=32,
+            cluster_shape=tuple(mesh.shape), pad_logits_to_power_of_2=True,
+            model_config={"SAMPLING_AG_CONFIG": {"allow_force_argmax": False, "num_links": 2,
+                                                 "topology": ttnn.Topology.Ring}},
+        )
+        self.sampler = QB2Sampling(mesh, self.ccl, args)
+        self.step = None  # DecodeStep, built in allocate_caches
+        self.model_trace = None
+        self.sample_trace = None
+        self._caches_sig = None
+
+    # ------------------------------------------------------------------ helpers
+    def _dev(self, value, dtype):
+        return ttnn.from_torch(value.contiguous(), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+
+    def _copy(self, value, target, counter):
+        host = ttnn.from_torch(value.contiguous(), dtype=target.dtype, layout=target.layout,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+        ttnn.copy_host_to_device_tensor(host, target)
+        self.stats[counter] += 1
+
+    def _read0(self, t):
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+
+    @contextmanager
+    def _no_cache_misses(self):
+        self.mesh.set_program_cache_misses_allowed(False)
+        try:
+            yield
+        finally:
+            self.mesh.set_program_cache_misses_allowed(True)
+
+    # ------------------------------------------------------------------ caches
+    def allocate_caches(self, num_kv_blocks: int):
+        self.release_traces()
+        caches = self.model.allocate_caches(num_kv_blocks, self.block_size)
+        from .decode import DecodeStep  # fused block programs (tt/fused + stage roles)
+
+        self.step = DecodeStep(self.mesh, self.model, caches, self.B, page_table_width=self.W)
+        return caches
+
+    # ------------------------------------------------------------------ inputs
+    def refresh_page_table(self, table):
+        table = torch.as_tensor(table, dtype=torch.int32)
+        padded = torch.zeros(self.B, self.W, dtype=torch.int32)
+        padded[: table.shape[0], : table.shape[1]] = table[:, : self.W]
+        if not torch.equal(padded, self.page_table_host):
+            self._copy(padded, self.page_table, "page_table_refreshes")
+            self.page_table_host = padded
+
+    def refresh_inputs(self, tokens, positions, page_table=None):
+        ids = torch.as_tensor(tokens, dtype=torch.int32).reshape(-1)
+        pos = torch.as_tensor(positions, dtype=torch.int32).reshape(-1)
+        v = torch.zeros(1, 1, 1, SAMPLE_ROWS, dtype=torch.int32)
+        v.flatten()[: len(ids)] = ids
+        p = torch.full((self.B,), -1, dtype=torch.int32)
+        p[: len(pos)] = pos
+        if ((p < -1) | (p >= self.max_seq_len)).any():
+            raise ValueError("decode position outside the supported context")
+        self._copy(v, self.tokens, "token_refreshes")
+        self._copy(p, self.positions, "position_refreshes")
+        if page_table is not None:
+            self.refresh_page_table(page_table)
+
+    def set_sampling(self, *, top_k, top_p, temperature, seed=None, seed_positions=0):
+        def rows(value, dtype, fill):
+            t = torch.as_tensor(value if value is not None else fill, dtype=dtype).flatten()
+            if t.numel() == 1:
+                return t.repeat(SAMPLE_ROWS)
+            return torch.nn.functional.pad(t, (0, SAMPLE_ROWS - t.numel()), value=t[0].item())
+
+        k = rows(top_k, torch.int64, 1)
+        p = rows(top_p, torch.float32, 1.0)
+        temp = rows(temperature, torch.float32, 1.0)
+        k = torch.where(temp == 0, 1, k).clamp(1, 32)
+        p = torch.where(temp == 0, 0.0, p)
+        temp = torch.where(temp == 0, 1.0, temp)
+        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal())
+        if seed is not None:
+            modulus = (1 << 31) - self.max_seq_len - 1
+            seeds = rows(seed, torch.int64, 0).remainder(modulus)
+            seeds += rows(seed_positions, torch.int64, 0).clamp_min(0)
+            self._copy(seeds.to(torch.int32), self.sampler.seeds_tt_tensor, "seed_refreshes")
+
+    # ------------------------------------------------------------------ prefill
+    def prefill(self, tokens, starts, ends, slots, page_table, want_logits):
+        """Rows at absolute positions; writes last-position logits of rows with want_logits into self.logits
+        (row = slot). Returns the list of slots that produced logits."""
+        self.release_traces_if_needed()
+        rows = {}
+        for i, slot in enumerate(slots):
+            ids = torch.as_tensor(tokens[i, : ends[i]])
+            h = self.model.prefill_row(ids, int(starts[i]), int(slot), torch.as_tensor(page_table[i]),
+                                       want_hidden=bool(want_logits[i]))
+            if want_logits[i]:
+                rows[int(slot)] = h
+        if rows:
+            self.model.logits_rows(rows, SAMPLE_ROWS, out=self.logits)
+        self.stats["prefill_calls"] += 1
+        return sorted(rows)
+
+    def sample_prefill(self, slots):
+        """Device sampling of self.logits (rows = slots) into a separate token buffer (decode tokens untouched)."""
+        self.sampler(self.logits, tt_out_tok=self.prefill_tokens)
+        ids = self._read0(self.prefill_tokens).flatten().to(torch.int64)
+        return ids[list(slots)]
+
+    def read_logits_rows(self, rows):
+        full = torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(self.logits)], dim=-1)
+        self.stats["full_logits_readbacks"] += 1
+        return full.reshape(SAMPLE_ROWS, VOCAB)[list(rows)]
+
+    # ------------------------------------------------------------------ decode
+    def _model_step(self):
+        self.step(self.tokens, self.positions, self.page_table, self.logits)
+        ttnn.plus_one(self.positions, skip_negative_entries=True)
+
+    def _sample_step(self):
+        self.sampler(self.logits, tt_out_tok=self.tokens)
+        ttnn.plus_one(self.sampler.seeds_tt_tensor)
+
+    def _capture(self, fn):
+        with self._no_cache_misses():
+            tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+            try:
+                fn()
+            finally:
+                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+        return tid
+
+    def prepare_traces(self):
+        if self.model_trace is not None:
+            return
+        if self.step is None:
+            raise RuntimeError("allocate_caches first")
+        # compile with every slot inactive (no state touched), then restore the small state and capture
+        saved = [self._read0(t).clone() for t in (self.tokens, self.positions, self.sampler.seeds_tt_tensor)]
+        self._copy(torch.full((self.B,), -1, dtype=torch.int32), self.positions, "warmup")
+        saved_logits = ttnn.clone(self.logits)
+        self._model_step()
+        self._sample_step()
+        ttnn.synchronize_device(self.mesh)
+        for host, t in zip(saved, (self.tokens, self.positions, self.sampler.seeds_tt_tensor)):
+            self._copy(host, t, "warmup_restore")
+        self.model_trace = self._capture(self._model_step)
+        self.sample_trace = self._capture(self._sample_step)
+        ttnn.copy(saved_logits, self.logits)
+        ttnn.deallocate(saved_logits)
+        self.stats["trace_captures"] += 1
+
+    def release_traces_if_needed(self):
+        """Prefill runs eager ttnn ops that may allocate: traces stay valid only if nothing they own moves.
+        Traces own no allocations here (all persistent), so they are kept."""
+
+    def release_traces(self):
+        for name in ("model_trace", "sample_trace"):
+            tid = getattr(self, name)
+            if tid is not None:
+                ttnn.release_trace(self.mesh, tid)
+                setattr(self, name, None)
+
+    def decode(self, *, sample: bool):
+        self.prepare_traces()
+        ttnn.execute_trace(self.mesh, self.model_trace, cq_id=0, blocking=False)
+        self.stats["decode_steps"] += 1
+        if sample:
+            ttnn.execute_trace(self.mesh, self.sample_trace, cq_id=0, blocking=False)
+            self.stats["device_sampled_steps"] += 1
+            return self.tokens
+        self.stats["host_sampled_steps"] += 1
+        return self.logits
+
+    def read_output(self, output, async_read=False):
+        src = self.token_read_view if output is self.tokens else output
+        host = ttnn.from_device(src, blocking=not async_read)
+        if async_read:
+            rng = self.token_read_range if output is self.tokens else None
+            return host, [ttnn.record_event(self.mesh, 0, device_range=rng)]
+        return host
+
+    def output_to_host(self, output, is_tokens=True):
+        if is_tokens:
+            t = output if isinstance(output, torch.Tensor) else ttnn.to_torch(
+                output if output.storage_type() != ttnn.StorageType.DEVICE else ttnn.get_device_tensors(output)[0])
+            return t.flatten()[: self.B].to(torch.int64)
+        if not isinstance(output, torch.Tensor) and output.storage_type() == ttnn.StorageType.DEVICE:
+            return self.read_logits_rows(range(self.B))
+        parts = ttnn.get_device_tensors(output) if not isinstance(output, torch.Tensor) else [output]
+        full = torch.cat([ttnn.to_torch(t).float() for t in parts], dim=-1)
+        return full.reshape(SAMPLE_ROWS, VOCAB)[: self.B]
+
+    # ------------------------------------------------------------------ slot-owned state
+    def remap_slots(self, remap):
+        """vLLM slot_remap: new slot i takes old slot remap[i]'s state (GDP state; sampler seeds/params are reloaded
+        by the plugin on layout changes)."""
+        self.model.remap_slots([int(x) for x in remap])
+        self.stats["slot_remaps"] += 1
+
+    def move_slots(self, moves):
+        self.model.move_slots({int(k): int(v) for k, v in moves.items()})
+
+    # ------------------------------------------------------------------ standalone use (tests, demo)
+    def generate(self, prompt, max_new, *, page_table_row, slot=0, greedy=True):
+        """Single-sequence generation for tests: prefill, then traced decode with device sampling (greedy)."""
+        n = len(prompt)
+        self.set_sampling(top_k=1, top_p=0.0, temperature=0.0, seed=0)
+        t0 = time.perf_counter()
+        tok = torch.tensor([prompt])
+        pt = torch.as_tensor(page_table_row).reshape(1, -1)
+        self.prefill(tok, [0], [n], [slot], pt, [True])
+        first = int(self.sample_prefill([slot])[0])
+        ttft = time.perf_counter() - t0
+        out = [first]
+        ids = torch.zeros(self.B, dtype=torch.int32)
+        ids[slot] = first
+        pos = torch.full((self.B,), -1, dtype=torch.int32)
+        pos[slot] = n
+        table = torch.zeros(self.B, pt.shape[1], dtype=torch.int32)
+        table[slot] = pt[0]
+        self.refresh_inputs(ids, pos, table)
+        t1 = time.perf_counter()
+        for _ in range(max_new - 1):
+            self.decode(sample=True)
+            out.append(int(self._read0(self.tokens).flatten()[slot]))
+        dt = time.perf_counter() - t1
+        return out, {"ttft_s": ttft, "decode_ms_per_step": 1000 * dt / max(1, max_new - 1)}

@@ -82,9 +82,9 @@ class NemoChonk:
         return self.caches
 
     # ---------------------------------------------------------------- prefill (one row)
-    def prefill_row(self, ids: torch.Tensor, start: int, slot: int, page_table_row: torch.Tensor, want_logits=True):
-        """Compute ids[start:] (absolute positions start..len-1) for one sequence; returns fp32 logits of the last
-        position [V] (host) if want_logits."""
+    def prefill_row(self, ids: torch.Tensor, start: int, slot: int, page_table_row: torch.Tensor, want_hidden=True):
+        """Compute ids[start:] at absolute positions start..len-1 for one sequence (state in `slot`, KV through
+        page_table_row). Returns the last position's normed final hidden [1,1,1,D] bf16 (replicated) if want_hidden."""
         T = ids.shape[-1] - start
         Tp = max(32, math.ceil(T / 32) * 32)
         chunk = torch.zeros(1, Tp, dtype=torch.int32)
@@ -92,6 +92,7 @@ class NemoChonk:
         idt = ttnn.from_torch(chunk, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
                               mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
         X = Streams.from_embedding(self.embed(idt))
+        ttnn.deallocate(idt)
         gstate, mcache = self.caches["gdp"], self.caches["mqa"]
         for b, gl, mw, fw in zip(self.blocks, self.glue, self.mixer_w, self.ffn_w):
             h = X.read(gl.mix_read, gl.mix_norm)
@@ -113,8 +114,51 @@ class NemoChonk:
                 ttnn.deallocate(g)
                 if u is not None:
                     ttnn.deallocate(u)
-        if not want_logits:
+        if not want_hidden:
+            for x in X.xs:
+                ttnn.deallocate(x)
             return None
         last = Streams([ttnn.slice(x, (0, 0, T - 1, 0), (1, 1, T, ckpt.D)) for x in X.xs])
-        lg = self.head(last)  # [1,1,1,V/4] per chip, fp32
+        for x in X.xs:
+            ttnn.deallocate(x)
+        h = last.read(self.head.f, self.head.norm, out_dtype=ttnn.bfloat16)  # [1,1,1,D]
+        for x in last.xs:
+            ttnn.deallocate(x)
+        return h
+
+    def logits_rows(self, rows: dict, nrows: int, out=None):
+        """rows: {row: normed hidden [1,1,1,D] bf16}. LM head over an [nrows, D] block (absent rows zero) ->
+        per-chip vocab slice [1,1,nrows,V/tp] bf16 (written into `out` if given)."""
+        zero = None
+        parts = []
+        for r in range(nrows):
+            if r in rows:
+                parts.append(ttnn.to_layout(rows[r], ttnn.ROW_MAJOR_LAYOUT))
+            else:
+                if zero is None:
+                    zero = ttnn.from_torch(torch.zeros(1, 1, 1, ckpt.D), dtype=ttnn.bfloat16,
+                                           layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                                           mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+                parts.append(zero)
+        hb = ttnn.to_layout(ttnn.concat(parts, dim=2), ttnn.TILE_LAYOUT)
+        lg = ttnn.linear(hb, self.head.w, compute_kernel_config=self.head.cc, dtype=ttnn.bfloat16)
+        ttnn.deallocate(hb)
+        if out is not None:
+            ttnn.copy(lg, out)
+            ttnn.deallocate(lg)
+            return out
+        return lg
+
+    def logits_host(self, h):
+        """Normed hidden [1,1,1,D] -> fp32 logits [V] on the host (tests)."""
+        lg = ttnn.linear(h, self.head.w, compute_kernel_config=self.head.cc, dtype=ttnn.float32)
         return torch.cat([ttnn.to_torch(t).float().reshape(-1) for t in ttnn.get_device_tensors(lg)])
+
+    # ---------------------------------------------------------------- slot-owned state
+    def remap_slots(self, perm):
+        for st in self.caches["gdp"].values():
+            st.remap(perm)
+
+    def move_slots(self, moves):
+        for st in self.caches["gdp"].values():
+            st.move(moves)
