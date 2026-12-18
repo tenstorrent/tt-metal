@@ -5,7 +5,7 @@
 // Reads are never gated on activations: the ring fills ahead while compute waits for its input.
 //
 // Compile-time args: cb_w, block_tiles, tile_bytes, page_bytes, pages_per_block, num_bufs
-// Runtime args: bank_id, w_addr (byte address inside the bank), num_blocks, vc
+// Runtime args: bank_id, w_addr (byte address inside the bank), num_blocks, vc, block_stride
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 
@@ -25,6 +25,7 @@ void kernel_main() {
     const uint32_t w_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t num_blocks = get_arg_val<uint32_t>(arg++);
     const uint32_t vc = get_arg_val<uint32_t>(arg++);
+    const uint32_t block_stride = get_arg_val<uint32_t>(arg++);  // bytes between own consecutive blocks
     if (num_blocks == 0) {
         return;
     }
@@ -54,6 +55,7 @@ void kernel_main() {
                 src_off += page_bytes;
                 wr += page_bytes;
             }
+            src_off += block_stride - block_bytes;
             if (wr >= cb_end) {
                 wr = cb_base;
             }

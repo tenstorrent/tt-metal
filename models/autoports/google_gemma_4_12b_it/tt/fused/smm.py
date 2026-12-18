@@ -47,9 +47,10 @@ class SmmLayout:
     ncols: list
     tile_off: list  # tile offset of the worker's slice inside its bank shard
     tiles_per_bank: int
+    interleave: int = 0  # >0: block size (tiles) at which a bank's workers interleave their slices
 
 
-def make_layout(Kt, Nt, per_bank):
+def make_layout(Kt, Nt, per_bank, interleave=0):
     bw = bank_workers(per_bank)
     workers, banks = [], []
     for b in range(8):
@@ -62,7 +63,11 @@ def make_layout(Kt, Nt, per_bank):
     for i, b in enumerate(banks):
         tile_off.append(per_bank_used[b])
         per_bank_used[b] += nc[i] * Kt
-    return SmmLayout(workers, banks, col0, nc, tile_off, max(per_bank_used))
+    if interleave:
+        assert len(set(nc)) == 1, "interleaved layout needs equal columns per worker"
+        rank = [banks[:i].count(banks[i]) for i in range(len(banks))]
+        tile_off = [r * interleave for r in rank]
+    return SmmLayout(workers, banks, col0, nc, tile_off, max(per_bank_used), interleave)
 
 
 def shuffle_weight(w, lay, Kt):
@@ -71,12 +76,17 @@ def shuffle_weight(w, lay, Kt):
     K, N = w.shape
     out = torch.zeros(lay.tiles_per_bank * 32, 8 * 32, dtype=w.dtype)
     wt = w.reshape(Kt, 32, N // 32, 32)  # [kt, r, nt, c]
+    P = {b: lay.banks.count(b) for b in set(lay.banks)}
     for i, b in enumerate(lay.banks):
-        t = lay.tile_off[i]
-        for n in range(lay.col0[i], lay.col0[i] + lay.ncols[i]):
-            blk = wt[:, :, n, :].reshape(Kt * 32, 32)  # tiles k=0..Kt-1 stacked
-            out[t * 32 : (t + Kt) * 32, b * 32 : (b + 1) * 32] = blk
-            t += Kt
+        seq = torch.cat([wt[:, :, n, :].reshape(Kt * 32, 32) for n in range(lay.col0[i], lay.col0[i] + lay.ncols[i])])
+        if not lay.interleave:
+            t = lay.tile_off[i]
+            out[t * 32 : t * 32 + seq.shape[0], b * 32 : (b + 1) * 32] = seq
+        else:
+            B = lay.interleave
+            for j in range(seq.shape[0] // (32 * B)):
+                t = lay.tile_off[i] + j * P[b] * B
+                out[t * 32 : (t + B) * 32, b * 32 : (b + 1) * 32] = seq[j * 32 * B : (j + 1) * 32 * B]
     return out
 
 
@@ -121,6 +131,7 @@ def build_smm_program(
     reader_noc=0,
     fidelity=ttnn.MathFidelity.HiFi2,
     fp32_acc=True,
+    skip_math=False,
 ):
     tb = TILE_BYTES[wdtype]
     block_bytes = block_tiles * tb
@@ -168,7 +179,10 @@ def build_smm_program(
     for i, c in enumerate(lay.workers):
         nblocks = lay.ncols[i] * Kt // block_tiles
         vc = (lay.banks[i] + i) & 0x3
-        rd_rt[c[0]][c[1]] = [lay.banks[i], w_addr + lay.tile_off[i] * tb, nblocks, vc]
+        stride = block_tiles * tb * (lay.banks.count(lay.banks[i]) if lay.interleave else 1)
+        if lay.interleave:
+            assert lay.interleave == block_tiles
+        rd_rt[c[0]][c[1]] = [lay.banks[i], w_addr + lay.tile_off[i] * tb, nblocks, vc, stride]
         wr_rt[c[0]][c[1]] = [lay.ncols[i], hv.x, hv.y, out_addr, lay.col0[i]]
         cp_rt[c[0]][c[1]] = [lay.ncols[i]]
     hub_rt = ttnn.RuntimeArgs()
