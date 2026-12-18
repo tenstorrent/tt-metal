@@ -132,27 +132,18 @@ ALWI void dense_stage() {
         add_binary_tile(0, 2, 0);
         silu_tile_init();
         silu_tile(0);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 0, 1);  // c^2 (the v rows are squared too; Gm ignores them)
         to_pack();
         cb_reserve_back(cb_c, 1);
         pack_to(0, cb_c);
         cb_push_back(cb_c, 1);
+        cb_reserve_back(cb_c2, 1);
+        pack_to(1, cb_c2);
+        cb_push_back(cb_c2, 1);
         end();
         cb_pop_front(cb_h, 3);
         cb_pop_front(cb_x, 1);
-    }
-    {
-        DeviceZoneScopedN("d-sq");
-        // c^2 on rows 0..15 (q, k; the v rows 16..21 are not normalized), SFPU fp32
-        cb_wait_front(cb_c, 1);
-        begin();
-        cp(cb_c, 0, 0);
-        mul_binary_tile_init();
-        mul_b<VectorMode::R>(0, 0, 0);
-        to_pack();
-        cb_reserve_back(cb_c2, 1);
-        pack_to(0, cb_c2);
-        cb_push_back(cb_c2, 1);
-        end();
     }
     {
         DeviceZoneScopedN("d-gm");
@@ -194,22 +185,26 @@ ALWI void dense_stage() {
         cb_pop_front(cb_c, 1);
     }
     {
-        DeviceZoneScopedN("d-tr");
-        // n^T
+        DeviceZoneScopedN("d-sel");
+        // n^T (dst 0) and Vr_vt = Fsel_vt @ n (dst 1, 2) in one pass; then K4_kt = Esel_kt @ n
         cb_wait_front(cb_n, 1);
         begin();
         reconfig_data_format_srca(cb_n);
         transpose_init(cb_n);
         transpose_tile(cb_n, 0, 0);
+        mm_init(cb_cb, cb_n);
+        matmul_tiles(cb_cb, cb_n, c_FSEL + 0, 0, 1);
+        matmul_tiles(cb_cb, cb_n, c_FSEL + 1, 0, 2);
         to_pack();
         cb_reserve_back(cb_nt, 1);
         pack_to(0, cb_nt);
         cb_push_back(cb_nt, 1);
+        cb_reserve_back(cb_v, 2);
+        pack_reconfig_data_format(cb_v);
+        pack_tile(1, cb_v);
+        pack_tile(2, cb_v);
+        cb_push_back(cb_v, 2);
         end();
-    }
-    {
-        DeviceZoneScopedN("d-sel");
-        // K4_kt = Esel_kt @ n ; Vr_vt = Fsel_vt @ n
         begin();
         mm_init(cb_cb, cb_n);
         for (uint32_t kt = 0; kt < 4; ++kt) {
@@ -222,16 +217,6 @@ ALWI void dense_stage() {
             pack_tile(kt, cb_k4);
         }
         cb_push_back(cb_k4, 4);
-        end();
-        begin();
-        matmul_tiles(cb_cb, cb_n, c_FSEL + 0, 0, 0);
-        matmul_tiles(cb_cb, cb_n, c_FSEL + 1, 0, 1);
-        to_pack();
-        cb_reserve_back(cb_v, 2);
-        pack_reconfig_data_format(cb_v);
-        pack_tile(0, cb_v);
-        pack_tile(1, cb_v);
-        cb_push_back(cb_v, 2);
         end();
         cb_pop_front(cb_n, 1);
     }
@@ -301,6 +286,8 @@ ALWI void recurrence_read() {
     cb_wait_front(cb_k4, 4);
     cb_wait_front(cb_k3, 4);
     cb_wait_front(cb_s, state_tiles);
+    cb_wait_front(cb_gb, 4);
+    // R = K4 S^T (dst 0, 1); G = K4 K3 (dst 2) -> NA = (G * Lneg) * Br
     begin();
     mm_init(cb_k4, cb_s);
     for (uint32_t vt = 0; vt < 2; ++vt) {
@@ -312,63 +299,48 @@ ALWI void recurrence_read() {
     for (uint32_t kt = 0; kt < 4; ++kt) {
         matmul_tiles(cb_k4, cb_k3, kt, kt, 2);
     }
+    cp(cb_cb, c_LNEG, 3);
+    mul_binary_tile_init();
+    mul_binary_tile(2, 3, 2);
+    cp(cb_gb, 3, 3);
+    mul_binary_tile_init();
+    mul_binary_tile(2, 3, 2);
     to_pack();
     cb_reserve_back(cb_r, 2);
     pack_reconfig_data_format(cb_r);
     pack_tile(0, cb_r);
     pack_tile(1, cb_r);
     cb_push_back(cb_r, 2);
-    cb_reserve_back(cb_g, 1);
-    pack_tile(2, cb_g);
-    cb_push_back(cb_g, 1);
+    cb_reserve_back(cb_na, 1);
+    pack_tile(2, cb_na);
+    cb_push_back(cb_na, 1);
     end();
     cb_pop_front(cb_k4, 4);
 
-    // NA = (G * Lneg) * Br
-    cb_wait_front(cb_g, 1);
-    cb_wait_front(cb_gb, 4);
-    begin();
-    cp(cb_g, 0, 0);
-    cp(cb_cb, c_LNEG, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    cp(cb_gb, 3, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-    to_pack();
-    cb_reserve_back(cb_na, 1);
-    pack_to(0, cb_na);
-    cb_push_back(cb_na, 1);
-    end();
-    cb_pop_front(cb_g, 1);
-
-    // Horner: X1 = I + NA @ I; X2 = I + NA @ X1; Winv = I + NA @ X2
+    // Winv = I + NA + NA^2 + NA^3 = X + X @ Y with X = I + NA, Y = NA^2 (NA nilpotent)
     cb_wait_front(cb_na, 1);
     begin();
     cp(cb_cb, c_I4, 0);
     mm_init(cb_na, cb_cb);
     matmul_tiles(cb_na, cb_cb, 0, c_I4, 0);
+    mm_init(cb_na, cb_na);
+    matmul_tiles(cb_na, cb_na, 0, 0, 1);
     to_pack();
     cb_reserve_back(cb_x1, 1);
     pack_to(0, cb_x1);
     cb_push_back(cb_x1, 1);
-    end();
-    cb_wait_front(cb_x1, 1);
-    begin();
-    cp(cb_cb, c_I4, 0);
-    mm_init(cb_na, cb_x1);
-    matmul_tiles(cb_na, cb_x1, 0, 0, 0);
-    to_pack();
     cb_reserve_back(cb_x2, 1);
-    pack_to(0, cb_x2);
+    pack_to(1, cb_x2);
     cb_push_back(cb_x2, 1);
     end();
-    cb_pop_front(cb_x1, 1);
+    cb_wait_front(cb_x1, 1);
     cb_wait_front(cb_x2, 1);
     begin();
     cp(cb_cb, c_I4, 0);
-    mm_init(cb_na, cb_x2);
-    matmul_tiles(cb_na, cb_x2, 0, 0, 0);
+    mm_init(cb_na, cb_cb);
+    matmul_tiles(cb_na, cb_cb, 0, c_I4, 0);
+    mm_init(cb_x1, cb_x2);
+    matmul_tiles(cb_x1, cb_x2, 0, 0, 0);
     // M1 = Winv * Bc ; M2 = Winv * (-Bc g)
     cp(cb_gb, 1, 1);
     cp(cb_gb, 2, 2);
@@ -382,6 +354,7 @@ ALWI void recurrence_read() {
     pack_tile(2, cb_m);
     cb_push_back(cb_m, 2);
     end();
+    cb_pop_front(cb_x1, 1);
     cb_pop_front(cb_x2, 1);
     cb_pop_front(cb_na, 1);
 

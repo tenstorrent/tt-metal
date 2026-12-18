@@ -5,7 +5,8 @@ caches with the history 0..t-1 (golden projections), run one decode step at posi
   - appends: cache row t (K|V) and indexer key t (gathered across the chips),
   - selection (union of the chips' sets): a valid top-2048 of the device's 16-bit order keys (no unselected key
     above the threshold, exactly 2048), and a top-2048 of the fp32 scores up to rounding (margin <= 1e-3),
-  - attention output vs fp32 attention over the device's set (stage arithmetic) and over the fp32 set (end-to-end).
+  - attention output vs attention over the device's set with the device's bf16 K/V (stage arithmetic, PCC >= 0.999)
+    and with fp32 Q/K/V (end-to-end, PCC >= 0.99; the set itself is checked against the fp32 scores above).
 Mode "time": per-step time over context and batch (traced replay), random cache contents.
 Run: python tests/test_mqa_decode.py [correct|time]  (through tools/devjob.sh)
 """
@@ -147,12 +148,19 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
         o_dev = out[u].reshape(nh, 256)
         o_set = (attend_set(Qb, Kq, Vq, sel_dev.long()) if n_dev else torch.zeros(16, 256))[:nh]
         o_ref = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel_ref)[:nh]
-        p1, r1, p2, r2 = pcc(o_dev, o_set), rel(o_dev, o_set), pcc(o_dev, o_ref), rel(o_dev, o_ref)
+        # end-to-end reference: fp32 attention over the device's set, which the selection checks above accept only
+        # if it is a top-2048 of the fp32 scores up to rounding. (The plain fp32 top-k is not unique when the
+        # threshold falls inside a run of tied scores, e.g. exact zeros: then any choice among them is a valid
+        # top-2048 and the outputs differ by the choice; o_ref is printed for information.)
+        o_e2e = (attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel_dev.long()) if n_dev
+                 else torch.zeros(16, 256))[:nh]
+        p1, r1, p2, r2 = pcc(o_dev, o_set), rel(o_dev, o_set), pcc(o_dev, o_e2e), rel(o_dev, o_e2e)
+        p3, r3 = pcc(o_dev, o_ref), rel(o_dev, o_ref)
         if t + 1 <= D.TOPK:
             valid = torch.equal(sel_dev, sel_ref)
         print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} {n_chip} "
-              f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 pcc={p2:.5f} "
-              f"rel={r2:.4f}", flush=True)
+              f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 (dev set) "
+              f"pcc={p2:.5f} rel={r2:.4f} | vs fp32 top-k pcc={p3:.5f} rel={r3:.4f}", flush=True)
         if t + 1 > D.TOPK:
             print(f"    info(core0)={info[0]}{kinfo}", flush=True)
         if app_kv > 0 or app_ki > 0.02:

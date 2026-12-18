@@ -122,8 +122,8 @@ def main():
                 s2b = ttnn.from_torch(G.s2.T.contiguous().reshape(1, 1, -1, ckpt.D), dtype=ttnn.bfloat16,
                                       layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2))
             sh_ref = G.shared(g)
-            for name, kw in [("bfp8/hifi2", {}), ("bfp8/hifi4", {"fidelity": "hifi4"}),
-                             ("bf16/hifi2", {"s1": s1b, "s2": s2b}), ("bf16/hifi4", {"fidelity": "hifi4", "s1": s1b, "s2": s2b})]:
+            for name, kw in [("bfp8/hifi4 (default)", {}), ("bfp8/hifi2", {"fidelity": "hifi2"}),
+                             ("bf16/hifi4", {"s1": s1b, "s2": s2b})]:
                 sh = P.shared_expert(w, g_t, **kw)
                 shs = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(sh))
                 ttnn.deallocate(sh)

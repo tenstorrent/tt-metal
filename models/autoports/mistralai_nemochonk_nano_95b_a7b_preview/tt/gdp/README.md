@@ -18,6 +18,18 @@ the `[3072, 4640]` weight; the same weight serves decode and prefill):
 Columns 0..4223 are the 4224 conv channels in this order (`decode.conv_taps` gives the taps in it). 8 zero weight
 columns in all (the gate tile's padding).
 
+**Package API** (`tt/gdp/__init__.py`): `allocate_gdp_state(mesh, gdp_blocks, max_slots) -> {block_idx: GdpState}`,
+`prepare_gdp_weights(mesh, block) -> GdpPrefillWeights`, `gdp_prefill(w, h, state, slot, start_pos, n_valid)`;
+the decode stage is `GdpDecode(mesh, GdpWeights(block), state=...)` (standalone program; its kernels are the
+stage headers for the fused block program).
+
+**Slot management** (`GdpState`, eager ttnn ops outside the trace, all in place so a captured decode trace stays
+valid): `snapshot(slot) -> handle` (device copy), `restore(handle, slot)`, `reset(slot)` (zeros),
+`move({dst: src})` (all sources read before any write), `remap(perm)` (new slot i takes old slot perm[i]; one
+`move`). A slot is one contiguous region in each tensor, so a slot copy is one DRAM copy per tensor.
+`gdp_prefill(..., start_pos=0)` ignores the slot's old contents (no reset needed before a fresh request);
+`start_pos > 0` continues from the slot.
+
 **State** (`decode.GdpState`, one per layer, both stages update it in place; slot = vLLM state slot):
 - `rec` `[slots, 6, 128, 64]` fp32 TILE: per (slot, local head) S^T (k rows, v columns) = ARCH's `S[h]` transposed =
   `chunk_gated_delta_rule`'s `[B, HV, K, V]` state. 32 KB per head; tile (kt, vt) is page
@@ -72,9 +84,10 @@ the decay multiply of S is SFPU fp32 (S itself never passes through tf32).
 
 `gdp_prefill(w, h, state, slot, start_pos, n_valid=None) -> [1, 1, T, 3072]` per-chip partial (before the
 all-reduce); `prepare_gdp_weights(mesh, block)`.
-- `h` `[1,1,T,3072]` bf16 replicated, T % 32 == 0. **`n_valid`** (extra to the lead's API, default T): the number of
-  real rows; padded rows get g = 0 and beta = 0 so they leave the state unchanged, and the conv history is taken
-  from the last 3 valid rows. The caller must pass it when it pads.
+- `h` `[1,1,T,3072]` bf16 replicated, T % 32 == 0. **`n_valid`** (1 <= n_valid <= T, default T): the number of
+  real rows; padded rows get log-decay 0 and beta 0 so they leave the state unchanged, and the conv history is the
+  last 3 rows of [old history; the n_valid new rows] (chunks of 1 or 2 tokens work at any start_pos). Outputs of
+  rows >= n_valid are garbage. Tested: chunks [0,37) [37,38) [38,40) [40,200) == one prefill [0,200).
 - start_pos == 0 starts from zero state (the slot's old contents are ignored); > 0 continues from the slot
   (chunked prefill, prefix reuse).
 - Ops: `linear` (proj) -> `qkv_causal_conv1d_silu` (history from the slot) -> `chunk_gated_delta_rule` on 3T expanded
@@ -88,3 +101,11 @@ DRAM. Per decode step the stage reads and writes 6 x 32 KB fp32 per user per chi
 program start) and the writes come after p, so neither is on the critical path; they cost DRAM bandwidth only. A
 persistent-L1 variant would need 1 MB of L1 per (user, head) core for 32 layers and a copy in/out on every slot
 change (prefix caching keeps states in DRAM anyway); not built.
+
+## DRAM per chip
+- Prefill weights (`GdpPrefillWeights`, per GDP block, head-split TP shard, not replicated): projection `wp`
+  [3072, 4640] bf16 = 28.5 MB, `wo` [384, 3072] bf16 = 2.4 MB, taps / o_norm / gate constants / group-sum matrix
+  ~0.4 MB: **31.2 MB per block, 1.0 GB for the 32 GDP blocks**. The decode projection streamers can read the same
+  `wp` (j-major columns, K-major rows, interleaved tiles) and `wo` tensors: then there is no second copy.
+- Decode constants (`GdpDecode`): 156 KB per block.
+- State: 217 KB per slot per block (rec 192 KB + conv 25 KB) = 6.9 MB per slot for 32 blocks.

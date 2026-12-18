@@ -120,12 +120,21 @@ FORCE_INLINE void build_item_from_projection(uint32_t prj, uint32_t u, uint32_t 
         bf16_at(gtile, u, 20 + h));
 }
 
-// Zeroes cb_x, cb_z, cb_h and cb_gt (constant addresses: one item per CB cycle): call once before the first item.
+// Zero-fills [addr, addr + bytes) from the core's hardware zero region (NOC reads; caller barriers).
+FORCE_INLINE void zero_fill(uint32_t addr, uint32_t bytes) {
+    const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
+    for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
+        noc_async_read(z, addr + off, MEM_ZEROS_SIZE);
+    }
+}
+
+// Zeroes cb_x, cb_z, cb_h and cb_gt (constant addresses: one item per CB cycle) before the first item; the caller
+// issues noc_async_read_barrier().
 FORCE_INLINE void zero_item_buffers() {
-    fill_words(get_write_ptr(cb_gt), 3 * BF16_TILE / 4, 0);
-    fill_words(get_write_ptr(cb_x), BF16_TILE / 4, 0);
-    fill_words(get_write_ptr(cb_z), 2 * BF16_TILE / 4, 0);
-    fill_words(get_write_ptr(cb_h), 3 * BF16_TILE / 4, 0);
+    zero_fill(get_write_ptr(cb_gt), 3 * BF16_TILE);
+    zero_fill(get_write_ptr(cb_x), BF16_TILE);
+    zero_fill(get_write_ptr(cb_z), 2 * BF16_TILE);
+    zero_fill(get_write_ptr(cb_h), 3 * BF16_TILE);
 }
 
 // ---- conv state: ROW_MAJOR [slots, 3, 4224] bf16 (page = one 8448 B row, page id slot*3 + i), the projection's
