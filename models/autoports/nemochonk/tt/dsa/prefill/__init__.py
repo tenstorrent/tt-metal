@@ -52,7 +52,7 @@ def bind(
 
         exchange = Exchange(mesh, ttnn.CoreCoord(n % grid.x, n // grid.x), peers)
         shared = cores.merge(exchange.cores)
-    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0) for i in range(4 if fabric else 2)]
+    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0) for i in range(5 if fabric else 2)]
 
     def cb(index, tiles, fp=False):
         page = 4096 if fp else 2048

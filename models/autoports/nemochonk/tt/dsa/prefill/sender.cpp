@@ -50,6 +50,8 @@ void kernel_main() {
         noc_async_writes_flushed();
     };
 
+    const auto progress = get_semaphore(4);
+    uint32_t seen = 0;
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(READY));
         noc_semaphore_wait(ready, WORKERS);
@@ -68,6 +70,13 @@ void kernel_main() {
             for (uint32_t off = 0; off < block; off += chunk) {
                 const auto n = off + chunk <= block ? chunk : block - off;
                 broadcast(xy, off, n, off + n == block ? get_semaphore(DELIVERED) : 0);
+            }
+            // Bound a sender to 128KiB of skew. Keep this counter monotone
+            // so a fast next window can never have its signal reset.
+            if ((i + 1) % 4 == 0 && i + 1 < WORKERS) {
+                broadcast(sender, 0, 0, progress);
+                seen += 3;
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(progress), seen);
             }
         }
         noc_async_atomic_barrier();

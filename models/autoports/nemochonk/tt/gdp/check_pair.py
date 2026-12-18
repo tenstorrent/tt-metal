@@ -10,11 +10,11 @@ import torch
 import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
-from ..attention import upload
 from ..mixer import Mixer
 from ..probe import traced_us
 from .cases import fixtures, state_tiles
 from .check import verify
+from .check_connection import upload
 from .connection import Exchange
 from .mixer import ProjectionPair, allocate
 
@@ -48,8 +48,12 @@ def check(layer, gold, w, start, rows, timing, exchange, lane):
         assert start + rows <= len(gold["input"])
         res = upload(mesh, gold["input"][sl].reshape(-1, 3072))
         out = allocate(mesh, 3 * rows, 3072)
+        print("uploaded", flush=True)
         op, x, update = pair.bind_wide(exchange, res, out, rows, start=start, lane=lane)
+        print("launch", flush=True)
         op()
+        ttnn.synchronize_device(mesh)
+        print("synchronized", flush=True)
         good = verify("normalized", x, [inputs[sl]] * 4, 0.01)
         good &= verify("update", update, [gold["attention_output"][sl]] * 4, 0.04)
         good &= verify("out", out, [gold["post_attention"][sl]] * 4, 0.02)
@@ -74,6 +78,7 @@ def main():
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--lane", type=int, default=0)
+    parser.add_argument("--links", type=int, default=1)
     args = parser.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
@@ -81,7 +86,7 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        exchange = Exchange(mesh) if args.wide else None
+        exchange = Exchange(mesh, links=args.links) if args.wide else None
         for i in args.layers:
             print("GDP mixer", i, flush=True)
             gold = torch.load(goldens / f"layer_{i:02d}.pt", weights_only=True, mmap=True)

@@ -11,6 +11,13 @@ void kernel_main() {
     const auto update = TensorAccessor(a, get_arg_val<uint32_t>(3), 6144);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
     const uint32_t first = get_arg_val<uint32_t>(5), rows = get_arg_val<uint32_t>(6);
+    const uint32_t links = get_arg_val<uint32_t>(7);
+    // Register only after local semaphores and CBs have been installed.
+    for (uint32_t j = 0; j < links; ++j) {
+        uint32_t xy = get_arg_val<uint32_t>(8 + j);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(5)), 1);
+    }
+    noc_async_atomic_barrier();
     auto read_res = [&](uint32_t i) {
         cb_reserve_back(3, 9);
         for (uint32_t j = 0; j < 3; ++j) {
@@ -37,7 +44,7 @@ void kernel_main() {
             noc_async_write_barrier();
             cb_pop_front(10, 3);
         }
-        signal_next(7);
+        signal_next(8 + links);
     }
     if constexpr (exit) {
         uint32_t count = (rows + workers - first - 1) / workers;

@@ -50,6 +50,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", type=int, nargs="+", default=[128])
     parser.add_argument("--timing", action="store_true")
+    parser.add_argument("--links", type=int, default=1)
     args = parser.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
@@ -58,7 +59,7 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        b = Exchange(mesh)
+        b = Exchange(mesh, links=args.links)
         w = Wide(mesh, lambda key: ckpt("layers.0." + key), "attention")
         for rows in args.rows:
             print("TP4 boundary", rows, flush=True)

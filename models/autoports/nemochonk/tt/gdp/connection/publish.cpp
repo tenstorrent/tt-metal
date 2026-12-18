@@ -19,23 +19,32 @@ void kernel_main() {
     auto& fwd = fabric.get_forward_connection();
     auto& bwd = fabric.get_backward_connection();
     fabric.open_finish();
-    // The next set of static CBs may overlap the preceding layer's scratch.
-    // Require every rank to have entered this program before writing to it.
-    for (uint32_t j = 0; j < 2; ++j) {
-        hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
-        hdr[j]->to_noc_unicast_atomic_inc(
-            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(sx, sy, sync, 0), 1, true});
-    }
-    fwd.wait_for_empty_write_slot();
-    fwd.send_payload_flush_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
-    bwd.wait_for_empty_write_slot();
-    bwd.send_payload_flush_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
+    auto registered = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
+    noc_semaphore_wait(registered, workers);
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync);
-    noc_semaphore_wait(ready, 3);
-    noc_semaphore_set(ready, 0);
-
+    constexpr uint32_t link = get_compile_time_arg_val(2), links = get_compile_time_arg_val(3);
     const uint32_t base = get_write_ptr(4) + rank * 6144;
-    for (uint32_t i = 0; i < rows; ++i) {
+    for (uint32_t i = link; i < rows; i += links) {
+        // Reusing peer static CBs requires every rank to have entered
+        // this operation. Further heartbeats bound continuous multicast
+        // bursts to 32 local rows. Reset only after all epochs arrived.
+        constexpr uint32_t burst = 32;
+        if ((i / links) % burst == 0) {
+            for (uint32_t j = 0; j < 2; ++j) {
+                hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
+                hdr[j]->to_noc_unicast_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(sx, sy, sync, 0), 1, true});
+            }
+            fwd.wait_for_empty_write_slot();
+            fwd.send_payload_flush_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
+            bwd.wait_for_empty_write_slot();
+            bwd.send_payload_flush_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
+            uint32_t epoch = (i / links) / burst + 1;
+            noc_semaphore_wait_min(ready, 3 * epoch);
+            if (epoch * burst * links + link >= rows) {
+                noc_semaphore_set(ready, 0);
+            }
+        }
         uint32_t xy = get_arg_val<uint32_t>(5 + i % workers), x = xy >> 16, y = xy & 65535;
         uint32_t slot = base + (i / workers) * 4 * 6144;
         cb_wait_front(15, 3);
@@ -47,7 +56,7 @@ void kernel_main() {
             const uint64_t sem = safe_get_noc_addr(x, y, get_semaphore(5), 0);
             noc_async_writes_flushed();
             for (uint32_t j = 0; j < 2; ++j) {
-                bool long_route = (i & 1) == j;
+                bool long_route = ((i / links) & 1) == j;
                 hdr[j]->to_chip_multicast(
                     tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(1 + long_route)});
                 hdr[j]->to_noc_fused_unicast_write_atomic_inc(

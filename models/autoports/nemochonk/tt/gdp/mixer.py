@@ -72,7 +72,7 @@ class ProjectionPair:
         self.pages = 1 if self.dsa else 6
         self.mask = None if self.dsa else prefill_op.constants(self.mesh)
         avoid = getattr(self.stage, "norm_cores", ())
-        self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1)))
+        self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1), (0, 2)))
         self.workers = [a[0] for a in self.layout.assignments]
 
     def fragment(self, x, projected, mixed, partial, rows, first, stop, sync):

@@ -10,9 +10,7 @@ from .op import FP32, HERE
 from .prefill_op import cb, core_set
 
 
-class Exchange:
-    """One instance per mesh. Reuse on sequential launches and within traces."""
-
+class Port:
     cluster_axis = 1
     ring = 4
     fwd_hops = 2
@@ -20,10 +18,20 @@ class Exchange:
     _neighbor = fabric.DecodeBoundary._neighbor
     _add_sender = fabric.DecodeBoundary._add_sender
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, core):
         self.mesh_device = mesh
-        self.core = ttnn.CoreCoord(0, 1)
-        self.cores = core_set([self.core])
+        self.core = core
+
+
+class Exchange:
+    """One instance per mesh. Reuse on sequential launches and within traces."""
+
+    def __init__(self, mesh, links=1):
+        assert links in (1, 2)
+        self.mesh_device = mesh
+        self.senders = [ttnn.CoreCoord(0, i + 1) for i in range(links)]
+        self.core = self.senders[0]
+        self.cores = core_set(self.senders)
         self.barrier = ttnn.create_global_semaphore(mesh, self.cores, 0)
         self.chunk = min(6144, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 2048 * 2048)
         assert self.chunk > 0
@@ -33,8 +41,8 @@ class Exchange:
 
         first=(tag,cores) receives normalized X from wide. last=(tag,cores)
         publishes locally projected partials to the sender. Cores are lists
-        of logical CoreCoord, excluded a CoreRangeSet. Reserve core (0,1)
-        for the sender if partial is present. Use sync(core,tag) runtime
+        of logical CoreCoord, excluded a CoreRangeSet. Reserve (0,1) and,
+        for two links, (0,2) if partial is present. Use sync(core,tag) runtime
         arguments with projection/sync.hpp on the producer and consumer.
         """
         return Boundary(self, wide, res, x, partial, update, out, rows, excluded, sync, first, last, workers)
@@ -59,25 +67,27 @@ class Boundary:
         self.partial = partial
         assert self.entry or self.exit
         assert 0 < rows <= 1024
+        self.senders = b.senders[:rows]
+        self.sender_grid = core_set(self.senders)
         if excluded is not None and self.exit:
-            assert not excluded.contains(b.core)
+            assert not any(excluded.contains(c) for c in self.senders)
         grid = self.mesh.compute_with_storage_grid_size()
         free = [ttnn.CoreCoord(i, j) for j in range(grid.y) for i in range(grid.x)]
         free = [
             c
             for c in free
-            if (not self.exit or (c.x, c.y) != (0, 1)) and (excluded is None or not excluded.contains(c))
+            if (not self.exit or not self.sender_grid.contains(c)) and (excluded is None or not excluded.contains(c))
         ]
         self.helpers = free[: min(n, rows)]
         assert self.helpers
         self.depth = (rows + len(self.helpers) - 1) // len(self.helpers)
         assert not self.exit or self.depth <= 40, "Reserve more workers for receiving TP partials"
         self.grid = core_set(self.helpers)
-        self.reserved = self.grid.merge(b.cores) if self.exit else self.grid
+        self.reserved = self.grid.merge(self.sender_grid) if self.exit else self.grid
         if first is not None:
             sync.link("entry", self.helpers, first[0], first[1], 0)
         if last is not None:
-            sync.link(last[0], last[1], "publish", [b.core], 2)
+            sync.link(last[0], last[1], "publish", self.senders, 2)
 
     def parts(self):
         b = self.exchange
@@ -91,6 +101,8 @@ class Boundary:
                 *(t.buffer_address() if t is not None else 0 for t in self.io),
                 i,
                 rows,
+                len(self.senders) if self.exit else 0,
+                *(coords(self.mesh, self.senders) if self.exit else []),
                 *self.sync(c, "entry"),
             ]
             wts[c.x][c.y] = [*self.wide.scalars, (rows + n - 1 - i) // n]
@@ -122,17 +134,24 @@ class Boundary:
         tensors = [t for t in self.io if t is not None]
         if self.exit:
             ts = ttnn.RuntimeArgs()
-            ts[b.core.x][b.core.y] = [self.partial.buffer_address(), rows, *self.sync(b.core, "publish")]
+            for link, core in enumerate(self.senders):
+                ts[core.x][core.y] = [
+                    self.partial.buffer_address(),
+                    rows,
+                    link,
+                    len(self.senders),
+                    *self.sync(core, "publish"),
+                ]
             kernels.append(
                 ttnn.KernelDescriptor(
                     kernel_source=str(HERE / "connection" / "pull.cpp"),
-                    core_ranges=b.cores,
+                    core_ranges=self.sender_grid,
                     compile_time_args=ttnn.TensorAccessorArgs(self.partial).get_compile_time_args(),
                     runtime_args=ts,
                     config=ttnn.ReaderConfigDescriptor(),
                 )
             )
-            cbs.append(cb(b.cores, [15], 12, BF16))
+            cbs.append(cb(self.sender_grid, [15], 12, BF16))
             sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
             tensors.insert(0, self.partial)
         return kernels, cbs, sems, tensors
@@ -155,28 +174,29 @@ class Boundary:
 
         if self.exit:
             program = ttnn.MeshProgramDescriptor()
-            sx = self.mesh.worker_core_from_logical_core(b.core)
             destinations = coords(self.mesh, self.helpers)
             for rank in range(4):
                 pos = ttnn.MeshCoordinate(0, rank)
-                args = ttnn.RuntimeArgs()
-                args[b.core.x][b.core.y] = [
-                    rank,
-                    self.rows,
-                    ttnn.get_global_semaphore_address(b.barrier),
-                    sx.x,
-                    sx.y,
-                    *destinations,
-                ]
-                kernel = ttnn.KernelDescriptor(
-                    kernel_source=str(HERE / "connection" / "publish.cpp"),
-                    core_ranges=b.cores,
-                    compile_time_args=[len(destinations), b.chunk],
-                    runtime_args=args,
-                    config=ttnn.WriterConfigDescriptor(),
-                )
                 descriptor = build()
-                b._add_sender(pos, descriptor, kernel)
+                for link, core in enumerate(self.senders):
+                    sx = self.mesh.worker_core_from_logical_core(core)
+                    args = ttnn.RuntimeArgs()
+                    args[core.x][core.y] = [
+                        rank,
+                        self.rows,
+                        ttnn.get_global_semaphore_address(b.barrier),
+                        sx.x,
+                        sx.y,
+                        *destinations,
+                    ]
+                    kernel = ttnn.KernelDescriptor(
+                        kernel_source=str(HERE / "connection" / "publish.cpp"),
+                        core_ranges=core_set([core]),
+                        compile_time_args=[len(destinations), b.chunk, link, len(self.senders)],
+                        runtime_args=args,
+                        config=ttnn.WriterConfigDescriptor(),
+                    )
+                    Port(self.mesh, core)._add_sender(pos, descriptor, kernel, link)
                 program[ttnn.MeshCoordinateRange(pos, pos)] = descriptor
         else:
             program = build()
