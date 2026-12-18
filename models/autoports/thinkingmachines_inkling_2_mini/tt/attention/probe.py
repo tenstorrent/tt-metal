@@ -48,6 +48,7 @@ def build(
     low_rel=False,
     paired=False,
     precise_history=False,
+    float_ring=False,
     extra=(),
     clocks=False,
 ):
@@ -87,6 +88,7 @@ def build(
             + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INK_PRECISE_HISTORY", "1")] if precise_history else [])
+            + ([("INK_FLOAT_RING", "1")] if float_ring else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
             + [(key, "1") for key in extra]
             + ([("INK_ATTN_CLOCKS", "1")] if clocks else []),
@@ -101,7 +103,7 @@ def build(
         cbs=[
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 3, ttnn.bfloat16, 24),
-            *attention_buffers(cores, fixed=fixed, low_gate=low_gate, paired=paired),
+            *attention_buffers(cores, fixed=fixed, low_gate=low_gate, paired=paired, float_ring=float_ring),
             *([buffer(cores, 29, ttnn.uint32, 1)] if clocks else []),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)],
@@ -150,6 +152,7 @@ def check(
     low_rel=False,
     paired=False,
     precise_history=False,
+    float_ring=False,
     extra=(),
     clocks=False,
     last_position=False,
@@ -208,11 +211,12 @@ def check(
             return tile
         return injected_projections(g, w, rank, projection_rows)
 
-    x = upload([projection(r) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
+    projections = [projection(r) for r in range(4)]
+    x = upload(projections, ttnn.float32, ttnn.TILE_LAYOUT)
     coeff = upload([coefficients(w, r, fold=not precise_history) for r in range(4)])
     prefix = tokens[:1] if contiguous else padded
-    rings = [history(g, r, prefix, pages, n_pages, precise_history) for r in range(4)]
-    raw = upload(rings)
+    rings = [history(g, r, prefix, pages, n_pages, precise_history, float_ring) for r in range(4)]
+    raw = upload(rings, ttnn.float32 if float_ring else ttnn.bfloat16)
     pos = upload(positions, ttnn.int32)
     table = upload(edge.page_table(pages) if last_position else pages, ttnn.int32)
     kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT)
@@ -240,6 +244,7 @@ def check(
         low_rel=low_rel,
         paired=paired,
         precise_history=precise_history,
+        float_ring=float_ring,
         extra=extra,
     )
     ttnn.generic_op(tensors, desc)
@@ -298,7 +303,11 @@ def check(
             continue
         for start, kind in [(0, "k"), (2, "v")]:
             actual = updated[:, physical, start : start + 2, (p % 128) % 3].reshape(-1)
-            if precise_history:
+            if float_ring:
+                column = 52 if kind == "k" else 61
+                source = torch.cat([r[column : column + 8, u].flatten() for r in projections])
+                torch.testing.assert_close(actual, source, atol=0, rtol=0)
+            elif precise_history:
                 actual = decode_history(actual)
             expected = g[kind + "_raw"][p].flatten()
             assert (actual - expected).norm() / expected.norm() < 0.005
@@ -346,6 +355,7 @@ def check(
             low_rel=low_rel,
             paired=paired,
             precise_history=precise_history,
+            float_ring=float_ring,
         )
         timed = build(mesh, batch, full, *tensors, sdpa, **timed_options)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
@@ -459,6 +469,7 @@ def deterministic(
     low_rel,
     paired,
     precise_history,
+    float_ring,
 ):
     differences = 0
     for visit in (0, 5):
@@ -487,6 +498,7 @@ def deterministic(
                     low_rel=low_rel,
                     paired=paired,
                     precise_history=precise_history,
+                    float_ring=float_ring,
                 )
 
             base, solo = test(1, False)
@@ -522,6 +534,7 @@ def main():
     p.add_argument("--low-rel", action="store_true")
     p.add_argument("--paired", action="store_true")
     p.add_argument("--precise-history", action="store_true")
+    p.add_argument("--float-ring", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -556,6 +569,7 @@ def main():
                 args.low_rel,
                 args.paired,
                 args.precise_history,
+                args.float_ring,
             )
             return
         if args.coverage:
@@ -582,6 +596,7 @@ def main():
                         low_rel=args.low_rel,
                         paired=args.paired,
                         precise_history=args.precise_history,
+                        float_ring=args.float_ring,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -605,6 +620,7 @@ def main():
                         low_rel=args.low_rel,
                         paired=args.paired,
                         precise_history=args.precise_history,
+                        float_ring=args.float_ring,
                     )
             return
         if args.chunk:
@@ -631,6 +647,7 @@ def main():
                         low_rel=args.low_rel,
                         paired=args.paired,
                         precise_history=args.precise_history,
+                        float_ring=args.float_ring,
                     )
             return
         if args.timing:
@@ -657,6 +674,7 @@ def main():
                         low_rel=args.low_rel,
                         paired=args.paired,
                         precise_history=args.precise_history,
+                        float_ring=args.float_ring,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -680,6 +698,7 @@ def main():
                 low_rel=args.low_rel,
                 paired=args.paired,
                 precise_history=args.precise_history,
+                float_ring=args.float_ring,
             )
             check(
                 mesh,
@@ -701,6 +720,7 @@ def main():
                 low_rel=args.low_rel,
                 paired=args.paired,
                 precise_history=args.precise_history,
+                float_ring=args.float_ring,
             )
     finally:
         ttnn.close_mesh_device(mesh)

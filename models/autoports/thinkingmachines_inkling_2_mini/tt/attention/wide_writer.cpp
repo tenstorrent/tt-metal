@@ -17,13 +17,13 @@ void kernel_main() {
 #endif
     auto p = params();
     DataflowBuffer meta(metadata);
-    meta.wait_front(9);
+    meta.wait_front(metadata_pages);
     auto state = reinterpret_cast<volatile tt_l1_ptr State*>(meta.get_read_ptr());
 #ifdef INKLING_DYNAMIC
     p.start = state->start;
     p.length = state->length;
     if (!p.length) {
-        meta.pop_front(9);
+        meta.pop_front(metadata_pages);
         return;
     }
 #endif
@@ -39,7 +39,9 @@ void kernel_main() {
             unsigned page = state->pages[pos / 128];
             if (t.row(i) + 3 >= p.length || pos % 128 >= 125) {
                 noc_async_write(
-                    reinterpret_cast<uint32_t>(&y->raw[i][0]), raw.get_noc_addr(state_row(page, t.head, pos)), 256);
+                    reinterpret_cast<uint32_t>(&y->raw[i][0]),
+                    raw.get_noc_addr(state_row(page, t.head, pos)),
+                    history_bytes);
             }
             for (unsigned j = 0; j < 8; ++j) {
                 unsigned tile = kv_tile(page, t.head, pos) + j / 2;
@@ -91,5 +93,5 @@ void kernel_main() {
         measured.pop_front(1);
 #endif
     }
-    meta.pop_front(9);
+    meta.pop_front(metadata_pages);
 }

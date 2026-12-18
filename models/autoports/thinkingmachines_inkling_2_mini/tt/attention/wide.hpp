@@ -78,10 +78,11 @@ struct alignas(64) QueryData {
 static_assert(sizeof(QueryData) <= 11 * 4096);
 struct alignas(64) State {
     uint32_t pages[8192];
-    uint16_t previous[4][3][128];
+    HistoryElement previous[4][3][128];
 #ifdef INKLING_DYNAMIC
     uint32_t start, length;
 #endif
 };
-static_assert(sizeof(State) <= 9 * 4096);
+constexpr unsigned metadata_pages = (sizeof(State) + 4095) / 4096;
+static_assert(metadata_pages == (history_bytes == 256 ? 9 : 10));
 }  // namespace ink::attn::wide

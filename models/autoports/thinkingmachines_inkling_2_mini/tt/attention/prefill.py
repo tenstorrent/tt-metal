@@ -59,7 +59,12 @@ def run(
     With paired=True, pass a KV tensor with eight [128,128] BF16 matrices
     per physical page (four high and four low). Each user of this cache
     must agree on the paired mode. The raw ring and page table are unchanged.
+    Supplying a float32 raw ring selects lossless convolution history. Keep
+    the same [12 * physical_pages, 128] row-major shape.
     """
+    float_ring = raw.dtype == ttnn.float32
+    if float_ring and (raw.layout != ttnn.ROW_MAJOR_LAYOUT or raw.shape[-1] != 128):
+        raise ValueError("Expected a row-major FP32 ring with 128 channels")
     rows = ((valid_rows + 31) // 32) * 32
     if start < 0 or valid_rows <= 0 or start + valid_rows > 1048576:
         raise ValueError((start, valid_rows))
@@ -163,7 +168,8 @@ def run(
             + ([("INK_LOW_REL", "1")] if low_rel else [])
             + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
-            + ([("INK_PRECISE_HISTORY", "1")] if precise_history else []),
+            + ([("INK_PRECISE_HISTORY", "1")] if precise_history else [])
+            + ([("INK_FLOAT_RING", "1")] if float_ring else []),
         )
 
     desc = ttnn.ProgramDescriptor(
@@ -172,7 +178,10 @@ def run(
             stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, *output_tensors]),
             stage("compute", cfg, []),
         ],
-        cbs=[buffer(cores, 16, ttnn.float32, 1), *attention_buffers(cores, fixed=fixed, paired=paired)],
+        cbs=[
+            buffer(cores, 16, ttnn.float32, 1),
+            *attention_buffers(cores, fixed=fixed, paired=paired, float_ring=float_ring),
+        ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors], desc)

@@ -20,7 +20,7 @@ void kernel_main() {
     const Noc noc;
     auto p = params();
     DataflowBuffer meta(metadata);
-    meta.reserve_back(9);
+    meta.reserve_back(metadata_pages);
     auto state = reinterpret_cast<volatile tt_l1_ptr State*>(meta.get_write_ptr());
 #ifdef INKLING_DYNAMIC
     // Last eight words of the control row. Match source and destination mod 64 for DRAM.
@@ -46,7 +46,7 @@ void kernel_main() {
     words[1] = p.length;
     control.push_back(1);
     if (!p.length) {
-        meta.push_back(9);
+        meta.push_back(metadata_pages);
         return;
     }
 #endif
@@ -60,18 +60,18 @@ void kernel_main() {
             if (p.start >= lag) {
                 unsigned pos = p.start - lag;
                 auto page = state->pages[pos / 128];
-                noc_async_read(raw.get_noc_addr(state_row(page, p.worker, pos)), dst, 256);
+                noc_async_read(raw.get_noc_addr(state_row(page, p.worker, pos)), dst, history_bytes);
             } else {
-                noc.async_write_zeros(CoreLocalMem<uint32_t>(dst), 256);
+                noc.async_write_zeros(CoreLocalMem<uint32_t>(dst), history_bytes);
             }
         }
         noc_async_read_barrier();
     }
-    meta.push_back(9);
+    meta.push_back(metadata_pages);
     for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
         CacheTask t(p, task);
         DataflowBuffer cb(kv_input);
-        cb.reserve_back(6);
+        cb.reserve_back(input_tiles);
         auto src = reinterpret_cast<volatile tt_l1_ptr Inputs*>(cb.get_write_ptr());
         for (unsigned j = 0; j < 4; ++j) {
             noc_async_read(
@@ -96,11 +96,12 @@ void kernel_main() {
             }
             for (unsigned lag = row + 1; lag <= 3; ++lag) {
                 auto addr = reinterpret_cast<uint32_t>(&state->previous[t.head][lag - row - 1][0]);
-                noc_async_read(get_noc_addr(addr), reinterpret_cast<uint32_t>(&src->history[i][lag - 1][0]), 256);
+                noc_async_read(
+                    get_noc_addr(addr), reinterpret_cast<uint32_t>(&src->history[i][lag - 1][0]), history_bytes);
             }
         }
         noc_async_read_barrier();
-        cb.push_back(6);
+        cb.push_back(input_tiles);
     }
     DataflowBuffer unit(ones);
     unit.reserve_back(1);

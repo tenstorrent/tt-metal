@@ -74,7 +74,7 @@ def decode_history(storage):
     return (value | ((word & 0x8000) << 16)).view(torch.float32)
 
 
-def history(golden, rank, positions, pages, n_pages, precise=False):
+def history(golden, rank, positions, pages, n_pages, precise=False, float_ring=False):
     """Populate raw history as if previous tokens had updated the page-local 3-entry ring."""
     raw = torch.zeros(n_pages, 4, 3, 128)
     for user, pos in enumerate(positions):
@@ -83,6 +83,8 @@ def history(golden, rank, positions, pages, n_pages, precise=False):
             for pair, kind in ((0, "k"), (2, "v")):
                 raw[p, pair : pair + 2, (j % 128) % 3] = golden[kind + "_raw"][j].chunk(4)[rank].reshape(2, 128)
     raw = raw.view(-1, 128)
+    if float_ring:
+        return raw
     if not precise:
         return raw.bfloat16()
     bits = raw.view(torch.int32)

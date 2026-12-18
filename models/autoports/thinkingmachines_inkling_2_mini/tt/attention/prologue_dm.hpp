@@ -104,10 +104,10 @@ inline void prologue_read(
     ProloguePlan plan(grid.worker, batch, contiguous);
     unsigned worker = plan.role;
     DataflowBuffer src(input_cb);
-    src.reserve_back(6);
+    src.reserve_back(input_tiles);
 #ifdef INKLING_PROLOGUE_GROUPS
     if (plan.first >= plan.last) {
-        src.push_back(6);
+        src.push_back(input_tiles);
         return;
     }
 #endif
@@ -151,12 +151,12 @@ inline void prologue_read(
             for (unsigned lag = contiguous ? i + 1 : 1; lag <= 3; ++lag) {
                 unsigned dst = reinterpret_cast<uint32_t>(&a->history[i][lag - 1][0]);
                 if (pos < lag || pos == UINT32_MAX) {
-                    for (unsigned j = 0; j < 64; ++j) {
+                    for (unsigned j = 0; j < history_bytes / sizeof(uint32_t); ++j) {
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst)[j] = 0;
                     }
                 } else {
                     unsigned page = a->pages[i][((pos - lag) / 128) % 16];
-                    noc_async_read(raw.get_noc_addr(state_row(page, role, pos - lag)), dst, 256);
+                    noc_async_read(raw.get_noc_addr(state_row(page, role, pos - lag)), dst, history_bytes);
                 }
             }
         }
@@ -180,7 +180,7 @@ inline void prologue_read(
         }
     }
     noc_async_read_barrier();
-    src.push_back(6);
+    src.push_back(input_tiles);
 }
 
 template <typename Stick, typename Cache>
@@ -209,7 +209,9 @@ inline void prologue_write(
                 // Within a chunk only the last write to each ring slot survives. Eliminate WAW races.
                 if (!contiguous || i + 3 >= batch || y->positions[i + 3] / 128 != pos / 128) {
                     noc_async_write(
-                        reinterpret_cast<uint32_t>(&y->raw[i][0]), raw.get_noc_addr(state_row(page, head, pos)), 256);
+                        reinterpret_cast<uint32_t>(&y->raw[i][0]),
+                        raw.get_noc_addr(state_row(page, head, pos)),
+                        history_bytes);
                 }
                 for (unsigned j = 0; j < 8; ++j) {
                     auto dest = kv.get_noc_addr(tile + j / 2, tile_offset(pos, j % 2) * 2);

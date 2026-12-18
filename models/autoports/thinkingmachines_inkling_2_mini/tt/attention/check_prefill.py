@@ -55,6 +55,7 @@ def check(
     low_rel=False,
     paired=False,
     precise_history=False,
+    float_ring=False,
     dense=False,
     sfpu_exp=False,
     sfpu_cast=False,
@@ -87,9 +88,14 @@ def check(
     rows = ((valid + 31) // 32) * 32
     n_pages = (length + 1023) // 1024 * 8
     page_ids = torch.arange(n_pages, dtype=torch.int32).flip(0)[None]
-    x = upload(mesh, [columns(r) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
+    projections = [columns(r) for r in range(4)]
+    x = upload(mesh, projections, ttnn.float32, ttnn.TILE_LAYOUT)
     coeff = upload(mesh, [coefficients(w, r, fold=not precise_history) for r in range(4)])
-    raw = upload(mesh, [history(g, r, [start], page_ids, n_pages, precise_history) for r in range(4)])
+    raw = upload(
+        mesh,
+        [history(g, r, [start], page_ids, n_pages, precise_history, float_ring) for r in range(4)],
+        ttnn.float32 if float_ring else ttnn.bfloat16,
+    )
     controls = page_ids
     if dynamic:
         logical = edge.page_table(page_ids) if last_position else page_ids
@@ -227,7 +233,11 @@ def check(
             assert (v - ideal).norm() / ideal.norm() < 0.015
             if pos + 3 >= length or pos // 128 != (pos + 3) // 128:
                 v = ring[:, physical, first : first + 2, (pos % 128) % 3].reshape(-1)
-                if precise_history:
+                if float_ring:
+                    column = 32 * (52 if key == "k" else 61)
+                    source = torch.cat([r[pos - start, column : column + 256] for r in projections])
+                    torch.testing.assert_close(v, source, atol=0, rtol=0)
+                elif precise_history:
                     v = decode_history(v)
                 ideal = g[key + "_raw"][pos].flatten()
                 assert (v - ideal).norm() / ideal.norm() < 0.005
@@ -280,6 +290,7 @@ def main():
     parser.add_argument("--low-rel", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--precise-history", action="store_true")
+    parser.add_argument("--float-ring", action="store_true")
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--sfpu-exp", action="store_true")
     parser.add_argument("--sfpu-cast", action="store_true")
@@ -329,6 +340,7 @@ def main():
                     low_rel=args.low_rel,
                     paired=args.paired,
                     precise_history=args.precise_history,
+                    float_ring=args.float_ring,
                 )
                 result = check(
                     mesh,
@@ -371,6 +383,7 @@ def main():
                             low_rel=args.low_rel,
                             paired=args.paired,
                             precise_history=args.precise_history,
+                            float_ring=args.float_ring,
                             last_position=True,
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
@@ -394,6 +407,7 @@ def main():
                         low_rel=args.low_rel,
                         paired=args.paired,
                         precise_history=args.precise_history,
+                        float_ring=args.float_ring,
                     )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(

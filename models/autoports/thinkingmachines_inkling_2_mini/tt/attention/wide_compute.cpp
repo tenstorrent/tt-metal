@@ -33,7 +33,7 @@ inline void finish_vectors() {
 inline void cache(const Parameters& p) {
     DataflowBuffer in(kv_input), out(kv_output);
     for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
-        in.wait_front(6);
+        in.wait_front(input_tiles);
         out.reserve_back(result_tiles);
         auto addr = in.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
@@ -45,7 +45,7 @@ inline void cache(const Parameters& p) {
 #endif
         out.push_back(result_tiles);
         finish_vectors();
-        in.pop_front(6);
+        in.pop_front(input_tiles);
     }
 }
 // Keep query computation out of the outer loop to avoid GCC vector stack spills.

@@ -204,3 +204,15 @@ On fixed, unpaired, half-precision wide visits, add `INK_WIDE_SFCAST` and `INK_W
 At 10fe7a902e7, 2048 global rows after 4096 and 32768 preceding tokens took 9.267 ms and 30.824 ms respectively. The original fixed implementation took 16.596 ms and 87.138 ms in the same run. Both compared bitwise equal, including the WO residual. The 32K softmax stage fell from 99.76M to 24.29M pack clock ticks. Estimate 0.15 h, actual 0.13 h and 0.013 device h.
 
 Additional diagnostics are `INK_WIDE_SFACCUM` (`--sfpu-accum`, requires SFPU score shifting) and `INK_WIDE_SFMASK` (`--sfpu-masked`, requires SFPU exponentiation). The former updates four tiled PV accumulators at a time. The latter applies the SFPU exponential to causal, relative and boundary pages too. Paired visits deliberately retain the original RVV probability conversion and score scaling.
+
+### Raw history comparison
+
+The three-entry history contains the four projected K/V heads. With `INK_FLOAT_RING`, use a row-major FP32 tensor of shape `[12 * num_pages, 128]`. Narrow programs should pass `float_ring=True` to `attention_buffers`. Both prefill schedules infer the mode from the raw tensor's dtype. The separate `INK_PRECISE_HISTORY` option retains its unfolded first tap. The gate remainder stays BF16 even when history is FP32.
+
+Use `--precise-history` on both standalone probes for the unfolded tap with E6M9 history. Add `--float-ring` to keep those raw projections exactly. In addition to the existing reference error check, each surviving FP32 history row must equal the original projection read by its publishing kernel. The FP32 option adds 3072 bytes per physical page on each chip. Narrow scratch grows by 16 KiB per worker and wide scratch by 36 KiB.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Paired decode coverage at 711fbfcd81b | 0.02 | 0.008 device | Passed 40 cases including inactive slots. Mean relative context error .000565 and max .000635 over the 38 active cases with folded taps. |
+| Paired prefill comparison at 711fbfcd81b | 0.02 | 0.003 device | Host trace assertion indexed a reused temporary. 701bd7cad49 gives the KV remainder its own variable, preserving the WO comparison. |
+| FP32 history implementation | 0.30 | 0.05 | Offline DMA and compute checks passed, including paired and unpaired variants. |

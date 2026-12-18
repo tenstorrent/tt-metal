@@ -17,7 +17,14 @@ constexpr unsigned kv_terms = 1;
 #endif
 constexpr unsigned vector_tiles = 4 * kv_terms;
 constexpr unsigned query_tiles = vector_tiles + 1;
-constexpr unsigned result_tiles = 3 + 2 * kv_terms;
+#ifdef INK_FLOAT_RING
+using HistoryElement = float;
+#else
+using HistoryElement = uint16_t;
+#endif
+constexpr unsigned history_bytes = hidden * sizeof(HistoryElement);
+constexpr unsigned input_tiles = 3 + 3 * (history_bytes / 256);
+constexpr unsigned result_tiles = 1 + 2 * kv_terms + 2 * (history_bytes / 256);
 
 // Q and relative heads retain a single owner. In decode only, groups of
 // four users can share the K/V and gate work across four owner sets.
@@ -59,18 +66,23 @@ struct ProloguePlan {
 
 struct alignas(32) Inputs {
     float x[max_users][hidden];
-    uint16_t history[max_users][3][hidden];
+    HistoryElement history[max_users][3][hidden];
     uint16_t scale[4][hidden];
     float dynamic[max_users][16];
     uint32_t positions[max_users];
     uint32_t pages[max_users][16];  // aligned group of eight page IDs plus previous group
     uint32_t tau[max_users];
 };
-static_assert(sizeof(Inputs) <= 6 * 4096);
+static_assert(sizeof(Inputs) <= input_tiles * 4096);
 
 struct alignas(32) Output {
     uint16_t y[max_users][hidden];
-    uint16_t raw[max_users][hidden];
+    // The BF16 gate remainder always has its original 256-byte stride.
+    // K/V owners use the same bytes for projected convolution history.
+    union {
+        HistoryElement raw[max_users][hidden];
+        uint16_t gate_low[max_users][hidden];
+    };
     uint32_t positions[max_users];
     uint32_t pages[max_users];
 #ifdef INK_PAIRED_ATTN

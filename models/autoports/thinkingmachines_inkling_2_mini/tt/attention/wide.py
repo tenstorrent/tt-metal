@@ -61,6 +61,7 @@ def launch(
     if (audit or profile) and out.shape[-2] < 2 * ((valid + 31) // 32) * 32:
         raise ValueError("Audit requires double the output rows")
 
+    float_ring = raw.dtype == ttnn.float32
     output_tensors = [out] if low_wo is None else [out, low_wo]
 
     def stage(name, config, tensors):
@@ -101,6 +102,8 @@ def launch(
             flags.append(("INKLING_FP16_KV", "1"))
         if precise_history:
             flags.append(("INK_PRECISE_HISTORY", "1"))
+        if float_ring:
+            flags.append(("INK_FLOAT_RING", "1"))
         if low_gate:
             flags.append(("INKLING_LOW_GATE", "1"))
         if poly_exp:
@@ -123,9 +126,9 @@ def launch(
     f32 = ttnn.float32
     b16 = ttnn.bfloat16
     buffers = [
-        (ttnn.uint32, 9),
-        (f32, 12),
-        (b16, 10),
+        (ttnn.uint32, 10 if float_ring else 9),
+        (f32, 18 if float_ring else 12),
+        (b16, 10 + 4 * paired + 4 * float_ring),
         (f32, 11),
         (b16, 4),
         (b16, 1),
@@ -151,7 +154,6 @@ def launch(
             raise ValueError("Row diagnostics use running softmax statistics from the streaming path")
         buffers[8] = (b16, 4)
         if paired:
-            buffers[2] = (b16, 14)
             buffers[4] = (b16, 8)
             buffers[8] = (b16, 8)
         if sfpu_cast:

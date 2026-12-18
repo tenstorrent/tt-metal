@@ -16,8 +16,10 @@ constexpr float qk_scale = 0.08838834764831845f;
 // The ring carries only three raw projected rows. It never enters
 // matmul directly. An E6M9 normal spans [2^-30, 2^33) before clipping.
 // Ties round to even, tiny values become signed zero.
-inline void store_history(uint16_t* dst, Vec x) {
-#ifdef INK_PRECISE_HISTORY
+inline void store_history(HistoryElement* dst, Vec x) {
+#ifdef INK_FLOAT_RING
+    save(dst, x);
+#elif defined(INK_PRECISE_HISTORY)
     constexpr unsigned bias = 96u << 23;
     auto bits = __riscv_vreinterpret_v_f32m4_u32m4(x);
     auto mag = __riscv_vand_vx_u32m4(bits, 0x7fffffff, lanes);
@@ -32,8 +34,10 @@ inline void store_history(uint16_t* dst, Vec x) {
     bf16_store(dst, x);
 #endif
 }
-inline Vec load_history(const uint16_t* src) {
-#ifdef INK_PRECISE_HISTORY
+inline Vec load_history(const HistoryElement* src) {
+#ifdef INK_FLOAT_RING
+    return read(src);
+#elif defined(INK_PRECISE_HISTORY)
     auto x = __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(src, lanes), lanes);
     auto sign = __riscv_vsll_vx_u32m4(__riscv_vand_vx_u32m4(x, 0x8000, lanes), 16, lanes);
     auto mag = __riscv_vand_vx_u32m4(x, 0x7fff, lanes);
@@ -135,7 +139,7 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
             bf16_store(result.y[i] + j, g);
 #ifdef INKLING_LOW_GATE
             // Gate owners have no convolution history. Reuse that row for the low term.
-            bf16_store(result.raw[i] + j, sub(g, bf16_load(result.y[i] + j)));
+            bf16_store(result.gate_low[i] + j, sub(g, bf16_load(result.y[i] + j)));
 #endif
         }
         return;
@@ -215,7 +219,7 @@ inline void prologue_compute(unsigned worker, unsigned batch, bool full, bool co
         return;
     }
     DataflowBuffer src(input_cb), dst(result_cb);
-    src.wait_front(6);
+    src.wait_front(input_tiles);
     dst.reserve_back(result_tiles);
     uint32_t addr = src.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
@@ -235,6 +239,6 @@ inline void prologue_compute(unsigned worker, unsigned batch, bool full, bool co
 #endif
 #endif
     dst.push_back(result_tiles);
-    src.pop_front(6);
+    src.pop_front(input_tiles);
 }
 }  // namespace ink::attn

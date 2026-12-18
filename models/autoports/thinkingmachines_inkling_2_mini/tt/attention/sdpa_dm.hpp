@@ -74,7 +74,7 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contig
             256);
 #ifdef INKLING_LOW_GATE
         noc_async_read(
-            grid.remote(ProloguePlan::gate(h, u, contiguous), gate + __builtin_offsetof(Output, raw) + u * 256),
+            grid.remote(ProloguePlan::gate(h, u, contiguous), gate + __builtin_offsetof(Output, gate_low) + u * 256),
             reinterpret_cast<uint32_t>(&a->low_gate[0][0]),
             256);
 #endif
@@ -111,7 +111,7 @@ inline void read_combination(const Grid& grid, unsigned batch) {
         noc_async_read(grid.remote(16 + h, gate + u * 256), reinterpret_cast<uint32_t>(&a->gates[u][0]), 256);
 #if defined(INKLING_LOW_GATE) && !defined(INKLING_FIXED_SPLITS)
         noc_async_read(
-            grid.remote(16 + h, gate + __builtin_offsetof(Output, raw) + u * 256),
+            grid.remote(16 + h, gate + __builtin_offsetof(Output, gate_low) + u * 256),
             reinterpret_cast<uint32_t>(&a->low_gate[u][0]),
             256);
 #endif
