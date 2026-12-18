@@ -4,6 +4,31 @@ Status: current item: accuracy (bf16 KV cache, batch invariance in attention) + 
 
 Work in progress. Sections below are filled as items finish.
 
+## Outcomes (working numbers; final tables at the end of the run)
+
+### 1. Decode (traced, ms per step; DRAM util = (weights + KV bytes per step / 512 GB/s) / step)
+Commit 3d77baf8885 (cross-layer carry on, attention at 9987ad2a8b4's predecessor split, KV bfp8):
+
+| batch \ context | 4096 | 32768 | 262144 |
+|---|---|---|---|
+| 1 | 27.93 (0.899) | 31.35 (0.817) | not run yet |
+| 16 | 41.36 (0.759) | 51.68 (0.758) | does not fit (KV) |
+
+Part by part, b1 4K (scripts/roofline.py on the chain stamps): sliding layers 20.10 ms vs floor 18.95 (stream at
+~490 GB/s incl. KV, tail 16 µs/layer after the stream), full layers 4.71 vs 4.08 (attention wait not hidden by the
+ring), program gaps 0.90 ms (sliding↔full binary changes 43–64 µs, same kind 1.1 µs), LM head 2.12 vs 2.09.
+
+### 4. Accuracy against fp32 (device decode, teacher-forced; scoreable positions only)
+| test | KL mean | KL p95 | top-1 | bound (mean / p95 / top-1) |
+|---|---|---|---|---|
+| long32k, positions 32768–33279 (prefill 32768, KV bfp8), 180c6944584 | 0.0124 | 0.029 | 97.5% | ok |
+| short reasoning (300 decode positions, KV bfp8) | 0.059 | 0.069 | 96.7% | out (0.03 / 0.05 / 97%) |
+| short code | 0.0067 | 0.021 | 97.7% | ok |
+| short agentic (all positions; scoreable-only rerun pending) | 0.054 | 0.24 | 93.4% | out |
+
+The short-text failures are a few fragile positions (KL 5–15) that a 0.2% perturbation flips; the CPU bit-exact
+simulation puts the largest share on the bfp8 KV cache. Fix in progress: bf16 KV cache by default.
+
 ## Attempts log (estimated vs actual agent-hours)
 
 | # | Item | Expected gain / goal | Est h | Actual h | Result |
