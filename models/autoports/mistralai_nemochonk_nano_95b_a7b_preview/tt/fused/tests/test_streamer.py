@@ -57,7 +57,7 @@ def l1_tensor(mesh, core, nbytes_rows, dtype, torch_data=None):
                            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
 
-def build(mesh, B, per_bank, w1, w2, x, trace=True):
+def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
     R, RT = rows_for(B)
     prog = FusedProgram(mesh, "streamer_test")
     placement = dram_bank_cores(mesh, per_bank)
@@ -101,7 +101,20 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True):
         return [Dest(0, sx, sy, sx, sy, sink_t.buffer_address() + ci * nt2 * tb_out, s_sink, 1, 0, 0, nt2,
                      96 * tb_out)]
 
-    st.add_job(Job("w1", w1, act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU, True, ct, dests1))
+    if experts is None:
+        st.add_job(Job("w1", w1, act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU, True, ct, dests1))
+    else:
+        # routed-expert path: the reader takes the expert number from an L1 word on each streamer core
+        idx = torch.full((S, 8), e_sel, dtype=torch.int32)
+        shard = ttnn.ShardSpec(crs(scores), [1, 8], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+        idx_t = ttnn.from_torch(idx, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=mc,
+                                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        prog.io_tensors.append(idx_t)
+        s_idx = prog.sem("idx", scores, initial=1)
+        st.add_job(Job("w1", experts[0], act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU, True, ct, dests1,
+                       experts=len(experts), expert_weight=lambda chip, e: experts[e], index_sem=s_idx,
+                       index_addr=idx_t.buffer_address()))
     st.add_job(Job("w2", w2, act2, s_act2, S, out2, EPI_NONE, True, ct, dests2))
     st.build_weights()
     st.role()
@@ -184,9 +197,17 @@ def main():
     w1 = torch.randn(N1, K1) * K1 ** -0.5 * 4
     w2 = torch.randn(3072, N1) * N1 ** -0.5 * 0.05
     x = torch.randn(B, K1)
+    E = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    experts, e_sel = None, 0
+    if E:
+        experts = [torch.randn(N1, K1) * K1 ** -0.5 * 4 for _ in range(E)]
+        e_sel = E - 2 if E > 1 else 0
+        w1 = experts[e_sel]
     mesh = fmesh.open_mesh()
     try:
-        prog, st, sink_t, R, RT = build(mesh, B, per_bank, w1, w2, x, trace=True)
+        prog, st, sink_t, R, RT = build(mesh, B, per_bank, w1, w2, x, trace=True, experts=experts, e_sel=e_sel)
+        if E:
+            print(f"RES experts {E} selected {e_sel}", flush=True)
         print("RES placement", [(b, c.x, c.y) for b, c in st.placement], flush=True)
         wb = st.weight_bytes_per_chip()
         print("RES weight MB/chip", wb / 1e6, "floor us @512", wb / 512e3, flush=True)
@@ -207,6 +228,11 @@ def main():
         summarize_trace(prog, st)
         us = time_program(mesh, prog)
         print(f"RES time us/program={us:.2f} GB/s={wb/us/1e3:.1f} floor_ratio={us/(wb/512e3):.3f}", flush=True)
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        print("RES ERROR", flush=True)
     finally:
         fmesh.close_mesh(mesh)
 
