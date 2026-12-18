@@ -742,7 +742,7 @@ void device_module(nb::module_& m_device) {
            uint8_t l2cpu,
            uint32_t region_bytes,
            uint32_t packet_bytes) {
-            namespace noc_test = tt::tt_metal::experimental::noc_test;
+            namespace noc_test = tt::tt_metal::internal::noc_test;
             constexpr std::array<const char*, 4> kinds = {"dram", "pcie", "arc", "l2cpu"};
             std::vector<nb::dict> endpoints;
             for (const auto& e : noc_test::get_endpoints(
