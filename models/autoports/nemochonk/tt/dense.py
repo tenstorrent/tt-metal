@@ -133,7 +133,7 @@ class Dense(stream._BankStreamOp):
 
     def bind(self, b, site, res, out):
         assert b.links == 1
-        x, update, partial = (flat(self.mesh_device, 3) for _ in range(3))
+        x, update, partial = b.scratch(3, 3, 3)
         cols = 12 // self.readers
         rt = ttnn.RuntimeArgs()
         wt = ttnn.RuntimeArgs()
@@ -198,7 +198,18 @@ class Exchange:
     mc = False
     payload = 6144
 
+    def scratch(self, *pages):
+        """Reuse temporaries on the same queue. Negative sizes require initial zero padding."""
+        result = []
+        for slot, size in enumerate(pages):
+            key = (slot, size)
+            if key not in self._buffers:
+                self._buffers[key] = flat(self.mesh_device, abs(size), torch.zeros(-size * 1024) if size < 0 else None)
+            result.append(self._buffers[key])
+        return result
+
     def __init__(self, mesh):
+        self._buffers = {}
         self.mesh_device = mesh
         self.core = ttnn.CoreCoord(0, 1)
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(self.core, self.core)])

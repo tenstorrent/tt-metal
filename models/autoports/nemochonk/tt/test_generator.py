@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU orchestration tests. No TT import or board access."""
+
+import unittest
+from types import SimpleNamespace
+
+import torch
+
+from ..serving.adapter import NemoChonkForCausalLM
+from ..serving.sampler.reference import VOCAB
+from ..serving.test_adapter import decode, prefill
+from .generator import Generator
+
+
+class _Runtime:
+    def __init__(self):
+        self.writes = []
+        self.traces = set()
+
+    def zeros(self, rows, width, *, unsigned=False):
+        return torch.zeros(rows, width, dtype=torch.int32)
+
+    def put(self, dst, data):
+        self.writes.append(dst)
+        dst.copy_(data)
+
+    def set_policy(self, packed):
+        self.policy = packed.copy()
+        self.writes.append(self.policy)
+
+    def token_view(self, tokens):
+        return tokens
+
+    def bind_sample(self, logits, tokens, positions, batch):
+        def sample():
+            active = positions[0, :batch] >= 0
+            tokens[0, :batch][active] = logits[active, 0, :32].argmax(-1).int()
+            positions[0, :batch][active] += 1
+
+        return sample
+
+    def capture(self, op):
+        self.traces.add(op)
+        return op
+
+    def replay(self, trace):
+        assert trace in self.traces
+        trace()
+
+    def release(self, trace):
+        self.traces.remove(trace)
+
+    def sync(self):
+        pass
+
+    def read(self, data, *, tokens, asynchronous):
+        return data.clone(), [object()] if asynchronous else []
+
+    def to_host(self, data, *, tokens, count):
+        return data[0, :count].long().view(count, 1) if tokens else data[:count]
+
+
+class _Model:
+    def __init__(self, capacity):
+        self.state = [0] * capacity
+        self.prefills = []
+        self.calls = 0
+
+    def allocate_kv_cache(self, pages, block_size):
+        return torch.full((pages, block_size), -1)
+
+    def warmup_prefill(self, cache):
+        self.state[0] = -1
+
+    def reset(self, cache):
+        self.state[:] = [0] * len(self.state)
+        cache.fill_(-1)
+
+    def _consume(self, slot, tokens, position, table, cache):
+        for p, token in enumerate(tokens, position):
+            page, offset = int(table[p // 32]), p % 32
+            assert 0 < page < len(cache)
+            cache[page, offset] = int(token)
+            self.state[slot] = (self.state[slot] + int(token) + p) % 32
+        return self.state[slot]
+
+    def prefill(self, cache, chunks, starts, page_table, slots, final):
+        self.prefills.append((slots, starts, list(map(len, chunks))))
+        assert page_table.shape == (len(slots), 32)
+        logits = torch.zeros(len(slots), 1, VOCAB)
+        for i, (slot, chunk, start) in enumerate(zip(slots, chunks, starts)):
+            if start == 0:
+                self.state[slot] = 0
+            logits[i, 0, self._consume(slot, chunk, start, page_table[i], cache)] = 1
+        return logits if any(final) else None
+
+    def bind_decode(self, cache, tokens, positions, table, state_ids, batch):
+        logits = torch.zeros(batch, 1, VOCAB)
+
+        def run():
+            self.calls += 1
+            logits.zero_()
+            for i in range(batch):
+                p = int(positions[0, i])
+                if p >= 0:
+                    lane = int(state_ids[0, i])
+                    j = self._consume(lane, tokens[0, i : i + 1], p, table[i], cache)
+                    logits[i, 0, j] = 1
+
+        return run, logits
+
+
+def engine(n):
+    runtime = _Runtime()
+    backend = _Model(n)
+    gen = Generator(mesh_device=None, model_path=None, max_batch_size=n, max_seq_len=96, model=backend, runtime=runtime)
+    model = NemoChonkForCausalLM(gen, n, VOCAB)
+    cache = model.allocate_kv_cache((3 * n + 1, 1, 32, 256), torch.bfloat16, 72)
+    model.warmup_model_prefill(cache, False, False)
+    for capture in (False, True):
+        model.warmup_model_decode(cache, n, 3, True, capture)
+    runtime.writes.clear()
+    assert not any(backend.state) and (cache == -1).all()
+    return model, gen, runtime, backend
+
+
+class GeneratorTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+
+    @classmethod
+    def tearDownClass(cls):
+        torch.set_num_threads(cls.threads)
+
+    def test_trace_ownership_and_page_only(self):
+        model, gen, runtime, backend = engine(4)
+        table = torch.tensor([[3, 0, 0]])
+        prompt = torch.arange(31).reshape(1, -1)
+        first = prefill(model, prompt, table, slots=[3]).argmax(-1)
+        out = decode(model, first, [31], table, remap=[3, 1, 2, 0], seed=2**60 + 17)
+        self.assertEqual(runtime.policy[0, :2].tolist(), [17, 2**28])
+        pending, events = model.read_decode_output(out, True)
+        self.assertEqual(len(events), 1)
+        runtime.writes.clear()
+        table[0, 1] = 6
+        second = decode(model, first * 0 - 1, [-1], table, reload=False, page=True, blocking=True)
+        self.assertEqual(len(runtime.writes), 1)
+        self.assertIs(runtime.writes[0], gen.bindings[1].table)
+        previous = model.process_decode_output_host(pending, is_tokens=True)
+        self.assertEqual(previous.item(), model.cache[6, 0])
+        runtime.writes.clear()
+        decode(model, first, [-1], None, reload=False, blocking=True)
+        self.assertFalse(runtime.writes)
+        self.assertEqual(second.item(), model.cache[6, 1])
+        self.assertEqual(gen.ends[3], 34)
+        self.assertEqual(gen.positions[0, 0], 34)
+        self.assertEqual(backend.calls, 5)
+        self.assertEqual(len(runtime.traces), 4)
+        model.release_persistent_capture()
+        model.release_persistent_capture()
+        self.assertFalse(runtime.traces)
+
+    def test_partial_capacity_and_lanes(self):
+        model, gen, runtime, backend = engine(3)
+        table = torch.tensor([[2, 6, 3], [5, 4, 7], [1, 8, 9]])
+        seq = torch.arange(3 * 70).reshape(3, 70)
+        slots = [2, 0, 1]
+        prefill(model, seq, table, slots=slots, ends=[31, 34, 15], final=[False] * 3)
+        out = prefill(model, seq, table, starts=[31, 34, 15], ends=[33, 67, 19], slots=slots, final=[True, True, False])
+        self.assertFalse(out[2].any())
+        self.assertEqual(backend.prefills[-1], (slots, [31, 34, 15], [2, 33, 4]))
+        history = backend.state[1]
+        logits = decode(model, out.argmax(-1), [33, 67, -1], table, remap=slots, host=True, blocking=True)
+        self.assertEqual(logits.shape, (3, 1, VOCAB))
+        self.assertEqual(gen.bindings[4].batch, 4)
+        self.assertEqual(backend.state[1], history)
+        self.assertEqual(gen.lanes, slots)
+        self.assertEqual(gen.ends, [68, 19, 34])
+        prefill(model, seq[2:], table[2:], starts=[19], ends=[27], slots=[2])
+        self.assertEqual(backend.prefills[-1], ([1], [19], [8]))
+        model.release_request(2)
+        with self.assertRaisesRegex(ValueError, "Missing recurrent"):
+            prefill(model, seq[2:], table[2:], starts=[27], ends=[29], slots=[2])
+        prefill(model, seq[2:], table[2:], starts=[0], ends=[1], slots=[2])
+        self.assertEqual(backend.state[1], int(seq[2, 0]) % 32)
+
+    def test_host_remap_and_dormant_sampler(self):
+        model, gen, runtime, backend = engine(4)
+        table = torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]])
+        seq = torch.arange(8).reshape(4, 2)
+        tokens = prefill(model, seq, table).argmax(-1)
+        params = SimpleNamespace(
+            temperature=[1.0] * 4, top_k=[VOCAB] * 4, top_p=[1.0] * 4, min_p=[0.005] * 4, seed=[5, 6, 7, 8]
+        )
+        output = gen.decode(
+            tokens,
+            [2] * 4,
+            table,
+            model.cache,
+            params,
+            enable_trace=False,
+            slot_remap=None,
+            reload_inputs=True,
+            reload_page_table=False,
+            reload_sampling_params=True,
+            reset_sampling_state=True,
+        )
+        next_ids = gen.process_decode_output_host(gen.read_decode_output(output, False)[0], True)
+        decode(model, next_ids.flip(0), [3] * 4, table.flip(0), host=True, remap=[3, 2, 1, 0], blocking=True)
+        gen.decode(
+            next_ids.flip(0),
+            [4] * 4,
+            table.flip(0),
+            model.cache,
+            params,
+            enable_trace=True,
+            slot_remap=None,
+            reload_inputs=True,
+            reload_page_table=False,
+            reload_sampling_params=True,
+            reset_sampling_state=False,
+        )
+        self.assertEqual(runtime.policy[:4, 0].tolist(), [8, 7, 6, 5])
+        self.assertEqual(gen.ends, [5] * 4)
+        with self.assertRaisesRegex(ValueError, "permutation"):
+            decode(model, next_ids, [5] * 4, table, remap=[0] * 4)
+        self.assertEqual(gen.lanes, [3, 2, 1, 0])

@@ -8,7 +8,7 @@ import torch
 import ttnn
 
 from .attention import Attention
-from .dense import BF16, Wide, coords, flat, ring, stream
+from .dense import BF16, Wide, coords, ring, stream
 from .gdp import op as gdp
 from .gdp.cases import parameters, state_tiles
 from .probe import KERNELS
@@ -34,6 +34,8 @@ class GDP:
     def __init__(self, mesh, w):
         self.mesh = mesh
         self.packed = gdp.dram(mesh, parameters(w).chunk(4), BF16)
+        self.routing = ()
+        self.compact = False
         self.ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.WORKERS])
         self.reset()
 
@@ -41,8 +43,8 @@ class GDP:
         if history is None:
             history = torch.zeros(24, 3, 704)
             state = torch.zeros(24, 128, 64)
-        self.history = gdp.dram(self.mesh, [a.reshape(6, 2112) for a in history.chunk(4)], BF16)
-        self.state = gdp.dram(self.mesh, [state_tiles(a) for a in state.chunk(4)], ttnn.float32)
+        self.history = gdp.dram(self.mesh, [a.reshape(-1, 2112) for a in history.chunk(4, dim=-3)], BF16)
+        self.state = gdp.dram(self.mesh, [state_tiles(a) for a in state.chunk(4, dim=-3)], ttnn.float32)
 
     def weights(self, w):
         names = ("wq", "wk", "wv", "w_beta", "w_decay", "wo_gate")
@@ -53,7 +55,10 @@ class GDP:
 
     def fragment(self, excluded, projected, mixed):
         tensors = [self.packed, self.history, self.state]
-        return (*gdp.stage(self.mesh, *tensors, projected, mixed), tensors)
+        return (
+            *gdp.stage(self.mesh, *tensors, projected, mixed, compact=self.compact, routing=self.routing),
+            [*tensors, *self.routing],
+        )
 
 
 class Mixer(stream._BankStreamOp):
@@ -73,9 +78,9 @@ class Mixer(stream._BankStreamOp):
         self.peers = coords(mesh, [a[0] for a in self.assignments])
 
     def bind(self, b, site, res, out):
-        x, update, partial = (flat(self.mesh_device, 3) for _ in range(3))
-        projected = flat(self.mesh_device, math.ceil(self.padded / 1024))
-        mixed = flat(self.mesh_device, math.ceil(self.stage.out_k / 32))
+        x, update, partial, projected, mixed = b.scratch(
+            3, 3, 3, math.ceil(self.padded / 1024), math.ceil(self.stage.out_k / 32)
+        )
         down_cols = 12 // self.readers
         down_k = self.stage.out_k
         chunk = math.gcd(96, down_k)

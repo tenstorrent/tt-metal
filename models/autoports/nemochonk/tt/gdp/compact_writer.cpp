@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "lanes.hpp"
 
 void kernel_main() {
     const uint32_t rows = get_arg_val<uint32_t>(6);
@@ -8,11 +9,15 @@ void kernel_main() {
     uint32_t head = get_arg_val<uint32_t>(0);
     uint32_t x = get_arg_val<uint32_t>(3), y = get_arg_val<uint32_t>(4);
     auto result = get_noc_addr(x, y, get_arg_val<uint32_t>(2));
+    load_lanes<41, 7>();
     for (uint32_t u = 0; u < rows; ++u) {
         uint32_t item = 6 * (u + get_arg_val<uint32_t>(5)) + head;
+        const auto lane = lane_for<41>(item / 6, head);
         cb_wait_front(30, 16);
         for (uint32_t i = 0; i < 8; ++i) {
-            noc_async_write(get_read_ptr(30) + (i + 8) * 4096, states.get_noc_addr(item * 8 + i), 4096);
+            if (lane.position >= 0) {
+                noc_async_write(get_read_ptr(30) + (i + 8) * 4096, states.get_noc_addr(lane.id * 8 + i), 4096);
+            }
         }
         noc_async_write_barrier();
         cb_pop_front(30, 16);

@@ -3,7 +3,6 @@
 
 from pathlib import Path
 
-import torch
 import torch.nn.functional as F
 
 import ttnn
@@ -206,10 +205,9 @@ class MoE:
     def bind(self, b, site, old, res, out):
         assert b.payload == 8192
         shared, gate, latent, expert = self.workers
-        x, shortcut, routed, update = [flat(self.mesh, 3) for _ in range(4)]
-        scores, selected, projected, normed = [flat(self.mesh, 1) for _ in range(4)]
-        acts = flat(self.mesh, 10)
-        partial = flat(self.mesh, 4, torch.zeros(4096))
+        x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
+            3, 3, 3, 3, 1, 1, 1, 1, 10, -4
+        )
         producers = shared.cores.merge(latent.cores)
         all_cores = producers.merge(gate.cores).merge(expert.cores).merge(self.router.cores).merge(b.cores)
 

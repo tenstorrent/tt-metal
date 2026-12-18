@@ -42,7 +42,20 @@ def worker_coords(mesh, rows, excluded=None):
     return tuple(free[: groups * 6])
 
 
-def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0, 1), *, compact=False, excluded=None):
+def stage(
+    mesh,
+    packed,
+    history,
+    state,
+    projected,
+    result,
+    rows=1,
+    source_xy=(0, 1),
+    *,
+    compact=False,
+    excluded=None,
+    routing=(),
+):
     """Return (kernels, cbs, semaphores) for merging with a projection program."""
     assert 1 <= rows <= 16
     workers = [ttnn.CoreCoord(*xy) for xy in worker_coords(mesh, rows, excluded if compact else None)]
@@ -87,6 +100,10 @@ def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0,
         cb([38], 2, BF16),
     ]
 
+    if routing:
+        assert len(routing) == 2 and all(tuple(t.shape) == (1, 32) for t in routing)
+        cbs.extend([cb([40], 1, BF16), cb([41], 1, BF16)])
+
     def kernel(name, config, tensors, extras=()):
         cta = [rows]
         for tensor in tensors:
@@ -97,7 +114,7 @@ def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0,
             first = rows * group // groups
             count = rows * (group + 1) // groups - first
             values = [head, *[address(t) for t in tensors], *extras]
-            rt[c.x][c.y] = values + ([first, count] if compact else [])
+            rt[c.x][c.y] = values + ([first, count] if compact else []) + [address(t) for t in routing]
         if compact:
             name = "compact_" + name
         return ttnn.KernelDescriptor(
@@ -106,6 +123,7 @@ def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0,
             compile_time_args=cta,
             runtime_args=rt,
             config=config,
+            defines=[("DYNAMIC_STATE", "1")] if routing else [],
         )
 
     compute = ttnn.ComputeConfigDescriptor(

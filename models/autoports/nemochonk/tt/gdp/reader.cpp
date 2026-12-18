@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "lanes.hpp"
 
 namespace {
 void clear_tiles(uint32_t base, uint32_t size) {
@@ -48,8 +49,10 @@ void kernel_main() {
     cb_push_back(21, 4);
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
     auto w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
+    load_lanes<40, 7>();
     for (uint32_t u = 0; u < rows; ++u) {
         uint32_t item = 6 * u + head;
+        const auto lane = lane_for<40>(item / 6, head);
         cb_reserve_back(22, 4);
         cb_reserve_back(24, 26);
         cb_reserve_back(39, 26);
@@ -64,11 +67,16 @@ void kernel_main() {
             clear_tiles(vec, 26 * 4096);
             noc_async_read_barrier();
         }
-        for (uint32_t i = 0; i < 8; ++i) {
-            noc_async_read(states.get_noc_addr(item * 8 + i), get_write_ptr(27) + i * 4096, 4096);
-        }
-        for (uint32_t t = 0; t < 3; ++t) {
-            noc_async_read(hist.get_noc_addr(item) + 1408 * t, src + 2048 * t, 1408);
+        if (lane.position <= 0) {
+            clear_tiles(get_write_ptr(27), 8 * 4096);
+            clear_tiles(src, 6144);
+        } else {
+            for (uint32_t i = 0; i < 8; ++i) {
+                noc_async_read(states.get_noc_addr(lane.id * 8 + i), get_write_ptr(27) + i * 4096, 4096);
+            }
+            for (uint32_t t = 0; t < 3; ++t) {
+                noc_async_read(hist.get_noc_addr(lane.id) + 1408 * t, src + 2048 * t, 1408);
+            }
         }
         noc_async_read_barrier();
         cb_push_back(27, 8);
@@ -85,7 +93,9 @@ void kernel_main() {
         }
         cb_push_back(25, 6);
         for (uint32_t t = 0; t < 3; ++t) {
-            noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(item) + 1408 * t, 1408);
+            if (lane.position >= 0) {
+                noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(lane.id) + 1408 * t, 1408);
+            }
         }
         // Gamma and each activated vector occupy just the first row per tile.
         for (uint32_t i = 0; i < 64; ++i) {
