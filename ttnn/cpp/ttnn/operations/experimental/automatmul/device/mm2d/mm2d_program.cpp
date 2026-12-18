@@ -16,6 +16,7 @@
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
+#include "../model/cost_bands.hpp"
 
 namespace ttnn::experimental::prim::automatmul::mm2d {
 
@@ -848,6 +849,37 @@ Mm2dProgram build_mm2d_program(
     if (!il) {
         in1_s_def.emplace_back("IN1_MAXSEG", std::to_string(maxseg));
         in1_s_def.emplace_back("IN1_NSLOT", std::to_string(nslot1));
+    }
+    // R2D6 (DESIGN.md 2.67): the strip readers' requests on per-door static VCs (AMM_IN1_VCMAP, the kernel's existing
+    // 1D path) from cost::door_vcs over this program's (in1 sender, bank) request routes on the sender's NoC, so no
+    // bank's requests queue behind another door's unaccepted requests on a shared VC (request head-of-line, §2.18 N9 /
+    // N10). On the default read VC the transposed readers' requests to an east door (EP_NOC1 (9, y)) wait at the same
+    // row's west door router (0, y) (dt_dn R block 0: the slow rows y 6-10). Debug hook 2D_I1VC: "1" transposed
+    // programs, "2" every strip program; default off until its device A / B. Not for the collectives' programs
+    // (extra.posted false: their other streams' VCs are unchecked against the map, §2.18 L1), nor with a segment over
+    // one NoC packet (the VC path issues one_packet reads: K17)
+    if (!il && extra.posted) {
+        const std::string vk = debug::get_or("2D_I1VC", "");
+        if (vk == "2" || (vk == "1" && tr)) {
+            std::vector<std::pair<Core, uint32_t>> vc_readers;
+            bool fits = true;
+            for (uint32_t x = 0; x < nbx; ++x) {
+                for (const auto& sg : segs[x]) {
+                    for (uint32_t i = 0; i < sg[0]; ++i) {
+                        vc_readers.emplace_back(P(x, 0), sg[1 + 4 * i]);
+                        fits = fits && sg[4 + 4 * i] * in1_tb <= 16384;
+                    }
+                }
+            }
+            if (fits && !vc_readers.empty()) {
+                const auto vcs = cost::door_vcs(w, vc_readers, tr ? 1 : 0);
+                uint32_t vcmap = 0;
+                for (const auto& [b, v] : vcs) {
+                    vcmap |= (v & 3) << (2 * b);
+                }
+                in1_s_def.emplace_back("AMM_IN1_VCMAP", std::to_string(vcmap));
+            }
+        }
     }
     hw::Defines perm_def;
     if (w.out_perm && !natw) {
