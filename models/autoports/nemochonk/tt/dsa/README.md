@@ -374,3 +374,13 @@ The maxima prototype took 0.03 h. Host C++ models ran 12,879,120 comparisons for
 Host ring checks used the dequantization and tilization loops on every count 1 through 2048, including odd wrap points. The same 1,122,304 tile indices emerged in order. Copy and tilize setup counts each fell from 140,288 to 71,680. Prototype time was 0.025 h.
 
 At b0e1f845ce the 8-user compressed tiled-index check with positions 0/17/−1/511/2048/2049/2078/4096 passed all cache checks and matched all 2048 reference winners per sparse row.
+
+530e649f85. Full compressed B1 decode with and without tiled indexing returned identical updates and residuals at all three positions. At 32768/131072/1048575, the original rank partition took 161.34/207.50/489.90 µs per layer, tiled took 160.64/210.81/491.24. The speed difference does not justify changing decode by itself.
+
+ae031e6c5b. `--kv-pairs` with four-query ownership and compressed split gathering matched every attention head and selected index against the unpruned four-head kernel at prefixes 0/512/1536/2027/2048/3584/30720. Median per-worker attention plus return cost 639/665/824 µs per query at the last three prefixes.
+
+b86eeaae82. The `--max-scores` raw probe verified all 5152 maxima for a complete active query at both 32768 and 131072. The stable top-2048 sort of the original raw scores matched the selected set for both probes. The Blackhole cross-compiler emits a 22-instruction loop for each pair of rows, four repetitions per eight-query tile.
+
+eb1be73f6c. Tiled T2048 vs natural T128 controls matched every active update, residual and logical cache byte on shuffled pages in a 1M table. At prefixes 2027/30720/31744/262144 with 0/1/513/2041/2048 active rows, full-window time was 5.135/8.600/8.731/20.627 µs per token.
+
+eb1be73f6c. All twelve packed groups of three and four requests matched cold controls with the tiled index cache, including uneven lengths and idle entries. The standalone Q8/S6 check with paired K/V conversion required a 72,720-byte program, 2032 bytes beyond the default 69 KiB kernel configuration ring. Use the production reservation for the standalone check as well as integrated checks.

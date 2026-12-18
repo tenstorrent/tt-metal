@@ -11,6 +11,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ....reference.fp32 import Checkpoint, snapshot_path
+from ...dispatch import DEFAULT_RING_KIB, worker_l1_size
 from .. import cache as kv_format
 from ..check import compare, extend, pack_cache, projections
 from . import bind
@@ -372,7 +373,12 @@ def main():
 
     tensors = projections(gold["attention_input"], w)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=64000000,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
+    )
     try:
         for p in a.prefix:
             run(

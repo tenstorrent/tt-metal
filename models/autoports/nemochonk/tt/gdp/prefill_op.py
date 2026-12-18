@@ -140,12 +140,18 @@ def stage(
     ]
 
     if cache_weights:
-        assert sync is not None and local_gate is not None and len(workers) == 32 and len(preparers) >= len(workers)
+        assert sync is not None and local_gate is not None and len(workers) in (32, 38, 40)
+        assert len(preparers) >= (32 if len(workers) == 32 else 24)
         # CB56 is first on this grid, at the same address as the W1
         # workers' CB52. Only the matching W1 reader accesses its range.
         cbs.insert(0, cb(pg, [56], 144, BF16))
         available = preparers.copy()
-        for worker in workers:
+        for i, worker in enumerate(workers):
+            # When five workers read a bank, only its last three readers
+            # use remote storage. Earlier readers stream directly.
+            if len(workers) > 32 and i % 5 < 2:
+                sync.weight_cache.append(worker)
+                continue
             pick = min(
                 range(len(available)), key=lambda i: abs(available[i].x - worker.x) + abs(available[i].y - worker.y)
             )

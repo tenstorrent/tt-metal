@@ -203,7 +203,8 @@ class ProjectionPair:
             peer_xy = coords(self.mesh, [peers[i] for i in range(len(peers))])
         cache_xy = coords(self.mesh, sync.weight_cache) if cached and sync.weight_cache else []
         if cache_xy:
-            assert paired and up_layout is None and not pair.head_waves and len(cache_xy) == 32
+            assert paired and not pair.head_waves and len(cache_xy) in (32, 38, 40)
+            assert layout.readers == (4 if len(cache_xy) == 32 else 5)
         block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
@@ -278,6 +279,8 @@ class ProjectionPair:
                     src = self.stage.normalized_x
             base, slot, high = pair.up_weight(b, r)
             if blocked:
+                # An offset past the final slice selects direct DRAM only.
+                cache_start = 9 * r if up_cols == 5 else 40 if r < 2 else 9 * (r - 2)
                 up = slot * (96 * pair.cols * (2048 if high else 1088) if pair.bfp8 else tiles * 2048)
                 output = r * down * k * 2048 if pair.bfp8 else up + 96 * pair.cols * 2048
                 rt[c.x][c.y] = [
@@ -289,7 +292,7 @@ class ProjectionPair:
                     pair.projection_weights[int(pair.bfp8)].buffer_address(),
                     output,
                     high,
-                    *([cache_xy[index], r * 9] if cache_xy else []),
+                    *([cache_xy[index], cache_start] if cache_xy else []),
                 ]
             else:
                 rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]

@@ -29,23 +29,32 @@ void stream() {
     const uint32_t offset = get_arg_val<uint32_t>(2);
     const uint32_t base = get_write_ptr(cb);
 #ifdef NEMO_W1_REMOTE
-    static_assert(up == 5 && chunk == 12 && depth == 4 && tile == 2048);
+    static_assert((up == 4 || up == 5) && chunk == 12 && depth == 4 && tile == 2048);
     constexpr uint32_t retained = 12, bytes = chunk * tile;
     const auto peer = get_arg_val<uint32_t>(8), begin = get_arg_val<uint32_t>(9);
     const uint64_t cache = get_noc_addr(peer >> 16, peer & 65535, get_write_ptr(52));
     // Fill the peer's scratch before publishing any weights to the
     // unpacker. Reuse the whole four-slice CB as one staging buffer.
-    cb_reserve_back(cb, depth * chunk);
-    for (uint32_t part = 0; part < retained; part += depth) {
-        for (uint32_t j = 0; j < depth; ++j) {
-            const uint32_t pos = begin + part + j;
-            const uint32_t col = pos < 32 ? 2 * (pos / 16) + pos % 2 : 4;
-            const uint32_t group = pos < 32 ? pos / 2 % 8 : pos - 32;
-            noc_async_read(src + offset + (96 * col + group * chunk) * tile, base + j * bytes, bytes);
+    if (begin < up * (96 / chunk)) {
+        cb_reserve_back(cb, depth * chunk);
+        for (uint32_t part = 0; part < retained; part += depth) {
+            for (uint32_t j = 0; j < depth; ++j) {
+                const uint32_t pos = begin + part + j;
+                const uint32_t col = pos < 32 ? 2 * (pos / 16) + pos % 2 : 4;
+                const uint32_t group = pos < 32 ? pos / 2 % 8 : pos - 32;
+                uint32_t at;
+                if constexpr (up == 4) {
+                    const uint32_t physical = offset + col;
+                    at = (physical * 96 + (physical / 5) * 36 + group * chunk) * tile;
+                } else {
+                    at = offset + (96 * col + group * chunk) * tile;
+                }
+                noc_async_read(src + at, base + j * bytes, bytes);
+            }
+            noc_async_read_barrier();
+            noc_async_write(base, cache + part * bytes, depth * bytes);
+            noc_async_write_barrier();
         }
-        noc_async_read_barrier();
-        noc_async_write(base, cache + part * bytes, depth * bytes);
-        noc_async_write_barrier();
     }
 #endif
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
