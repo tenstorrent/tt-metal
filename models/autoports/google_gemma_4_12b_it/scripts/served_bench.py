@@ -29,7 +29,6 @@ def one(url, model, prompt, max_tokens, out):
             "model": model,
             "prompt": prompt,
             "max_tokens": max_tokens,
-            "min_tokens": max_tokens,
             "ignore_eos": True,
             "temperature": 0.0,
             "stream": True,
