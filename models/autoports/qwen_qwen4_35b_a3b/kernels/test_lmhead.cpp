@@ -45,7 +45,7 @@ constexpr uint32_t cb_w = NCT("cb_w"), cb_lg = NCT("cb_lg"), cb_cand = NCT("cb_c
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_HS = NCT("sem_hs"), SEM_HS2 = NCT("sem_hs2"), SEM_MRG = NCT("sem_mrg"), SEM_XG = NCT("sem_xg"),
                    SEM_XR = NCT("sem_xr"), SEM_TOK = NCT("sem_tok"), SEM_LD = NCT("sem_ld"), SEM_GO = NCT("sem_go"),
-                   SEM_BDN = NCT("sem_bdn");
+                   SEM_BDN = NCT("sem_bdn"), SEM_BDC = NCT("sem_bdc");
 
 constexpr uint32_t KT = 64;               // K tiles (2048 / 32)
 constexpr uint32_t W = NCT("wblk");       // columns per weight block
@@ -55,6 +55,7 @@ constexpr uint32_t CPB = NCT("cpb");      // column tiles per bank (3880 / 8)
 constexpr uint32_t RNOC = NCT("rnoc");    // NOC for weight reads
 constexpr uint32_t DBG_LOGITS = NCT("dbg_logits");
 constexpr uint32_t GATE = NCT("gate");
+constexpr uint32_t RM_B = 8;  // B > RM_B: TRISC row maxima filter the BRISC scan (small B scans cheaply without)
 constexpr uint32_t SORT_B =
     8;  // B <= SORT_B: cores send sorted lists  // LM stream waits until every mixer core has its inputs
 constexpr uint32_t WT_BYTES = 1088;   // bfp8 tile
@@ -118,6 +119,44 @@ FORCE_INLINE void mcast_all(uint32_t a, uint32_t n, uint32_t sem) {
         noc_semaphore_inc_multicast(mc_addr(ca(o), ca(o + 1), ca(o + 2), ca(o + 3), sem), 1, ca(o + 4));
     }
     noc_async_atomic_barrier();
+}
+
+// bound board rows [r0, r1): 32nd largest posted key per row -> cb_bnd, multicast to the LM rows when it grows
+FORCE_INLINE void board_loop(uint32_t r0, uint32_t r1) {
+    const uint32_t L = ca(A_L);
+    volatile tt_l1_ptr int32_t* board = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bd));
+    volatile tt_l1_ptr int32_t* out = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bnd));
+    volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BDN));
+    const uint32_t src = get_write_ptr(cb_bnd) + r0 * 4;
+    const uint64_t dst = mc_addr(ca(A_BRC), ca(A_BRC + 1), ca(A_BRC + 2), ca(A_BRC + 3), src);
+    uint32_t nref = 0;
+    int32_t a[64];
+    while (r0 < r1 && *done < L) {
+        invalidate_l1_cache();
+        bool ch = false;
+        for (uint32_t r = r0; r < r1; r++) {
+            for (uint32_t c = 0; c < L; c++) {
+                a[c] = board[c * 32 + r];
+            }
+            const int32_t b = lm::kth_largest(a, L, lm::K - 1);
+            if (b > out[r]) {
+                out[r] = b;
+                ch = true;
+            }
+        }
+        if (ch) {
+            noc_async_write_multicast(src, dst, (r1 - r0) * 4, ca(A_BRC + 4));
+            noc_async_write_barrier();
+            nref++;
+        }
+    }
+    stamp<cb_ts>(21);
+#if defined(COMPILE_FOR_NCRISC)
+    constexpr uint32_t half = 0;
+#else
+    constexpr uint32_t half = 2048;
+#endif
+    reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_write_ptr(cb_ts) + half)[22] = nref;
 }
 
 FORCE_INLINE void send_raw(uint32_t src, uint32_t n, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem) {
@@ -261,9 +300,9 @@ void kernel_main() {
     // are 32 distinct vocab entries, so the 32nd largest posted key of row r is a lower bound on row r's final
     // 32nd-best key: multicast to all LM cores (cb_bnd), which then skip values below it. Stale or lost posts only
     // weaken the bound; the board is cleared here before use and the LM cores clear their cb_bnd before scanning.
+    // NCRISC clears the board and serves rows 0..15; BRISC (after its mixer work) serves rows 16..31.
     if constexpr (Role::bd) {
         if (ca(A_BON)) {
-            const uint32_t B = ca(A_B), L = ca(A_L);
             volatile tt_l1_ptr int32_t* board = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bd));
             volatile tt_l1_ptr int32_t* out = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bnd));
             for (uint32_t i = 0; i < 64 * 32; i++) {
@@ -272,32 +311,11 @@ void kernel_main() {
             for (uint32_t r = 0; r < 32; r++) {
                 out[r] = lm::KEY_MIN;
             }
+            noc_semaphore_inc(get_noc_addr(get_semaphore(SEM_BDC)), 1);  // BRISC may start
+            noc_async_atomic_barrier();
             stamp<cb_ts>(20);
-            volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BDN));
-            const uint64_t dst = mc_addr(ca(A_BRC), ca(A_BRC + 1), ca(A_BRC + 2), ca(A_BRC + 3), get_write_ptr(cb_bnd));
-            uint32_t nref = 0;
-            int32_t a[64];
-            while (*done < L) {
-                invalidate_l1_cache();
-                bool ch = false;
-                for (uint32_t r = 0; r < B; r++) {
-                    for (uint32_t c = 0; c < L; c++) {
-                        a[c] = board[c * 32 + r];
-                    }
-                    const int32_t b = lm::kth_largest(a, L, lm::K - 1);
-                    if (b > out[r]) {
-                        out[r] = b;
-                        ch = true;
-                    }
-                }
-                if (ch) {
-                    noc_async_write_multicast(get_write_ptr(cb_bnd), dst, B * 4, ca(A_BRC + 4));
-                    noc_async_write_barrier();
-                    nref++;
-                }
-            }
-            stamp<cb_ts>(21);
-            reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_write_ptr(cb_ts))[22] = nref;
+            const uint32_t B = ca(A_B);
+            board_loop(0, B < 16 ? B : 16);
         }
     }
     ts_flush<cb_ts>(ca(A_TS), cidx);
@@ -398,6 +416,7 @@ void kernel_main() {
             .bank_base_address = ca(A_LG), .page_size = 4096, .data_format = DataFormat::Float32};
         // bound board: own bests (posted) and the board's bounds (multicast into cb_bnd)
         const bool bon = ca(A_BON) != 0;
+        const bool use_rm = B > RM_B;
         const uint32_t mxa = get_write_ptr(cb_mx);
         int32_t* mx = reinterpret_cast<int32_t*>(mxa);
         volatile tt_l1_ptr int32_t* bnd = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bnd));
@@ -408,12 +427,14 @@ void kernel_main() {
         const uint64_t post = get_noc_addr(ca(A_BDX), ca(A_BDY), get_write_ptr(cb_bd) + pa(P_LI) * 128);
         for (uint32_t t = 0; t < ncol; t++) {
             cb_wait_front(cb_lg, 1);
-            cb_wait_front(cb_rm, 1);
+            if (use_rm) {
+                cb_wait_front(cb_rm, 1);
+            }
             invalidate_l1_cache();
             const uint32_t n = (c0 + t) * NBANK + bank;  // local column tile
             const uint32_t tile = get_read_ptr(cb_lg);
             noc_async_writes_flushed();  // the previous post has left mx
-            const bool grew = lm::scan_tile(tile, get_read_ptr(cb_rm), cand, B, voff + n * 32, bnd, mx);
+            const bool grew = lm::scan_tile(tile, use_rm ? get_read_ptr(cb_rm) : 0, cand, B, voff + n * 32, bnd, mx);
             if (bon && grew) {
                 noc_async_write(mxa, post, B * 4);
             }
@@ -422,7 +443,9 @@ void kernel_main() {
                 noc_async_writes_flushed();
             }
             cb_pop_front(cb_lg, 1);
-            cb_pop_front(cb_rm, 1);
+            if (use_rm) {
+                cb_pop_front(cb_rm, 1);
+            }
         }
         if (bon) {
             noc_async_write_barrier();
@@ -494,6 +517,12 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
     }
+    if constexpr (Role::bd) {
+        if (ca(A_BON) && B > 16) {
+            wait_sem(get_semaphore(SEM_BDC), 1);  // board cleared by the NCRISC
+            board_loop(16, B);
+        }
+    }
     // ------------------------------------------------------------------ exchange core: tokens -> DRAM
     if constexpr (Role::xc) {
         wait_sem(get_semaphore(SEM_TOK), B);
@@ -543,6 +572,7 @@ void kernel_main() {
     }
     if constexpr (Role::lm) {
         const uint32_t ncol = get_arg_val<uint32_t>(0);
+        const bool use_rm = get_arg_val<uint32_t>(1) > RM_B;
         cb_wait_front(cb_hs, KT);
         cfg_mm(cb_hs, cb_w, cb_lg);
         matmul_init(cb_hs, cb_w);
@@ -561,14 +591,21 @@ void kernel_main() {
             }
             tile_regs_commit();
             cb_reserve_back(cb_lg, w);
-            cb_reserve_back(cb_l2, w);
+            if (use_rm) {
+                cb_reserve_back(cb_l2, w);
+            }
             tile_regs_wait();
             for (uint32_t q = 0; q < w; q++) {
                 pack_tile<true>(q, cb_lg, q);
-                pack_tile<true>(q, cb_l2, q);
+                if (use_rm) {
+                    pack_tile<true>(q, cb_l2, q);
+                }
             }
             tile_regs_release();
             cb_push_back(cb_lg, w);
+            if (!use_rm) {
+                continue;
+            }
             cb_push_back(cb_l2, w);
             // exact fp32 row maxima of each logits tile (column 0 of cb_rm) for the BRISC scan's row filter:
             // the copy is unpacked straight to DEST (UnpackToDestFp32) and reduced on the SFPU

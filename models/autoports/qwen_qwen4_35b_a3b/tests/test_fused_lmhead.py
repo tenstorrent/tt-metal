@@ -408,7 +408,7 @@ def report_ts(st, plan, B):
         if getattr(plan, "bound", 0):
             bd = ci[plan.bd]
             print(
-                f"  bound board {plan.bd}: cleared {rel(nc[bd,20]):.1f}, last scan in {rel(nc[bd,21]):.1f}, bound multicasts {int(nc[bd,22])}"
+                f"  bound board {plan.bd}: cleared {rel(nc[bd,20]):.1f}, last scan in {rel(nc[bd,21]):.1f}, bound multicasts {int(nc[bd,22])}+{int(br[bd,22])}"
             )
         print(
             f"  merger: lists in {rel(br[mg,10].max()):.1f}, merged {rel(br[mg,11].max()):.1f}, sorted {rel(br[mg,7].max()):.1f}"

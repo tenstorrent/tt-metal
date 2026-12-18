@@ -330,6 +330,7 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
         "sem_ld",
         "sem_go",
         "sem_bdn",
+        "sem_bdc",
     ]
     named = (
         cb.named_args()
@@ -376,7 +377,7 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
     for li, (x, y, bank, c0, ncol) in enumerate(plan.lm):
         rnb = dict(tuple(int(v) for v in kv.split(":")) for kv in filter(None, os.environ.get("RNB", "0:1").split(",")))
         pc[(x, y)][4:10] = [bank, c0, ncol, li, 0xFFFFFFFF, rnb.get(bank, plan.rnoc)]
-        tr[(x, y)] = [ncol]
+        tr[(x, y)] = [ncol, B]
     for r, c in enumerate(plan.mergers):
         pc[c][8] = r
     roles = [

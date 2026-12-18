@@ -245,7 +245,7 @@ FORCE_INLINE bool scan_tile(
         const int32_t bd = bnd[r];
         const int32_t bm1 = bd == KEY_MIN ? KEY_MIN : bd - 1;  // enter iff key > max(root, bnd - 1)
         int32_t thr = k[0] > bm1 ? k[0] : bm1;
-        if (thr >= 0 && reinterpret_cast<const int32_t*>(rm)[(r >> 4) * 512 + (r & 15) * 16] <= thr) {
+        if (rm && thr >= 0 && reinterpret_cast<const int32_t*>(rm)[(r >> 4) * 512 + (r & 15) * 16] <= thr) {
             continue;
         }
         int32_t best = mx[r];
