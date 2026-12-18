@@ -55,6 +55,7 @@ def main():
         g_rm = ttnn.from_torch(
             g.reshape(1, 1, -1, 32), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, mesh_mapper=rep
         )
+        fails = []
         for S in sizes:
             a = (torch.randn(1, 1, S, H) * 3.0).bfloat16()
             a[..., :5, :] *= 40.0  # a few large rows (attention sinks)
@@ -101,13 +102,16 @@ def main():
                     r = r[0].float()
                     ef, es = (f0 - r).abs().max().item(), (s0 - r).abs().max().item()
                     mf, ms = (f0 - r).abs().mean().item(), (s0 - r).abs().mean().item()
+                    bias = lambda t: ((t - r) * r.sign()).mean().item()  # < 0: magnitudes rounded down
                     print(
                         f"S={S} {mode} {name}: fused pcc {pcc(f0, r):.7f} max {ef:.4f} mean {mf:.5f} | "
-                        f"stock pcc {pcc(s0, r):.7f} max {es:.4f} mean {ms:.5f} | chips equal {torch.equal(f0, f1)}",
+                        f"stock pcc {pcc(s0, r):.7f} max {es:.4f} mean {ms:.5f} | bias fused {bias(f0):+.5f} stock {bias(s0):+.5f} | "
+                        f"chips equal {torch.equal(f0, f1)}",
                         flush=True,
                     )
-                    assert torch.equal(f0, f1)
-                    assert pcc(f0, r) >= pcc(s0, r) - 1e-6 and mf <= ms * 1.05 + 1e-6, (name, mf, ms)
+                    fails.append(None if torch.equal(f0, f1) else (S, mode, name, "chips differ"))
+                    if not (pcc(f0, r) >= pcc(s0, r) - 1e-6 and mf <= ms * 1.05 + 1e-6):
+                        fails.append((S, mode, name, mf, ms))
                 if iters:
 
                     def stock_free():
@@ -122,6 +126,9 @@ def main():
                     ttnn.deallocate(o2)
             ttnn.deallocate(a_d)
             ttnn.deallocate(x_d)
+        fails = [f for f in fails if f]
+        print("FAILS" if fails else "PASS", fails, flush=True)
+        assert not fails, "fused less accurate than stock (or chips differ)"
     finally:
         ttnn.close_mesh_device(mesh)
 
