@@ -28,11 +28,14 @@ def main():
         with heartbeat("prefill_lengths"):
             g = NemoGenerator(mesh, max_batch=1, max_seq_len=65536)
             g.allocate_caches(320)
-            g.prepare_traces()
+            # the server's order (vLLM: warmup_model_prefill, then warmup_model_decode -> prepare_traces): a prefill
+            # warm-up that leaves a live L1 buffer in the decode reservation fails the decode build here, as it did
+            # in the served job compile_all2 (static CB clash in the fused MQA decode at the first decode warm-up)
             if os.environ.get("NEMOCHONK_WARM_PREFILL", "1") != "0":
                 t = time.perf_counter()
                 done = g.warm_prefill(8192, 320)
                 print(f"RES warm_prefill {time.perf_counter() - t:.1f} s {done}", flush=True)
+            g.prepare_traces()
         pt = torch.arange(0, 320, dtype=torch.int32).reshape(1, -1)
         gen = torch.Generator().manual_seed(0)
         g.set_sampling(top_k=1, top_p=0.0, temperature=0.0, seed=0)
