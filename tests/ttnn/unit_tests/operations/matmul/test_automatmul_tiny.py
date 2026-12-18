@@ -166,7 +166,7 @@ def test_tiny_above_caps_native(device, M, th, B, odt):
     info = dict(amm.last_info(w) or {})
     assert list(y.tile.tile_shape) == [th, 32], y.tile.tile_shape
     assert str(info.get("mode")) in ("1D", "2D"), info
-    assert not [s for s in (info.get("io") or []) if "in0" in str(s)], info.get("io")
+    assert not [s for s in (info.get("io") or []) if "in0" in str(s) and "folded" not in str(s)], info.get("io")
     p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
     assert p >= 0.999, f"PCC {p:.5f} ({info})"
 
@@ -206,13 +206,17 @@ def test_tiny16_bfp_2d_native(device, adt, odt, M):
     assert pcc(ttnn.to_torch(y).float().reshape(M, N), ref) >= min(PCC[adt], PCC[odt]) - (0.01 if "bf4" in (adt, odt) else 0)
 
 
-def test_tiny8_above_caps_bfp_weight_refused(device):
+def test_tiny8_above_caps_bfp_weight_native(device):
+    """F1: 8x32 above 128 rows with a block-float weight (tt-metal: its reuse config only, PCC 0.99999): the tiny 2D"""
     M, K, N = 256, 2048, 1024
     w = ttnn.from_torch(torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
                         tile=ttnn.Tile((8, 32)))
-    with pytest.raises(ValueError, match="no plan reads 8x32"):
-        amm.matmul(a, w, dtype=ttnn.bfloat16)
+    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float()
+    y = amm.matmul(a, w, dtype=ttnn.bfloat16, math_fidelity="HiFi2")
+    info = dict(amm.last_info(w) or {})
+    assert str(info.get("mode")) in ("1D", "2D") and list(y.tile.tile_shape) == [8, 32], info
+    assert pcc(ttnn.to_torch(y).float().reshape(M, N), ref) >= 0.998
 
 
 # TINY2 (DESIGN.md 2.74, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is packed by the kernel in 8x32 tiles

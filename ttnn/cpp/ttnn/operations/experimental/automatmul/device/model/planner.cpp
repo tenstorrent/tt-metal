@@ -139,10 +139,11 @@ bool Planner::tiny2d_ok(uint32_t th) const {
     // bf8 / bf4 output at 8 / 16 rows
     const auto any = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32 || d == Dt::BF8 || d == Dt::BF4; };
     const bool fdt = (epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32 || (th == 16 && any(epi_.idt))) && any(epi_.odt);
-    // (8-row tiles with a block-float weight: tt-metal's 1D / 2D refuse them (its reuse config takes them); TINY2 debug
-    // hook TINY8_BFPW=1 offers them here for the device check of this program on them, F1)
+    // (8-row tiles with a block-float weight: tt-metal's 1D / 2D refuse them, its reuse config takes them, PCC 0.99999
+    // (F1, QB2 292973); the tiny 2D runs them right (QB2 292973 t2_sweep bfpw arm), so they are offered (TINY2, DESIGN.md
+    // 2.74; debug hook TINY8_BFPW=0: not, A / B)
     const bool wok = th == 16 || (th == 8 && (w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32 ||
-                                              debug::get_or("TINY8_BFPW", "") == "1"));
+                                              debug::get_or("TINY8_BFPW", "") != "0"));
     // TINY2 (NAT7-3): a bias fused in th x 32 tiles (bf16 / fp32: whole 64 B pages; mm2d_compute's bias pass); before,
     // none (a bias added after the call cannot run on th x 32 output tiles: binary_ng takes 32x32 tiles only)
     const bool bok = !epi_.bias || epi_.bdt == Dt::BF16 || epi_.bdt == Dt::FP32;

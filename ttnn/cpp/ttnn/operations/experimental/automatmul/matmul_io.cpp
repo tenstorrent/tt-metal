@@ -590,7 +590,7 @@ Tensor io_impl(
             refuse("no plan reads " + std::to_string(th) + "x32-tile " + dt_name(a.dtype()) + " inputs at M = " +
                    std::to_string(M) + " for this weight and output (no BANDS shape fits its L1 room; above 128 rows "
                    "(8-row) / 256 rows (16-row) only the 1D / 2D tiny-tile programs read them: no SwiGLU, a bf16 / "
-                   "fp32 bias in the input's tiles, 8-row tiles with a bf16 / fp32 weight), "
+                   "fp32 bias in the input's tiles), "
                    "and ttnn cannot retile them on device correctly: pass 32x32 tiles");
         }
         // 16-row tiles the planner has no plan for at this M and weight (no BANDS shape fits the L1 room): nothing ran

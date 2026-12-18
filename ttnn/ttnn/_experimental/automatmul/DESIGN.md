@@ -13931,13 +13931,17 @@ hotfixes; device results: DEVICE_TINY2 below).
   and the tiny 2D; no ttnn::typecast (it writes 32x32 pages past a th x 32 buffer: NAT11 diag10, defect T-1; NAT11's
   guard stays as the backstop). tt-metal on BH (QB2 292943, tt_unknown.py): an 8x32 input with a bf8 / bf4 output
   (dtype= or a preallocated output_tensor) is accepted by its default / 1D / 2D configs with a bf16 weight and returns
-  PCC 0.00 +- 0.01; with a bf8 weight it is refused. 16x32 / 32x32 block-float outputs are right (PCC 1.0 / 0.985).
+  PCC 0.00 +- 0.01 (its reuse config too, QB2 292973), with a bf8 weight it is refused; not the readback: a bf8 / bf4
+  8x32 tensor round-trips at PCC 0.99997 / 0.993 (292973). 16x32 / 32x32 block-float outputs are right (PCC 1.0 /
+  0.985). So R10 / R12d are beyond tt-metal (it returns them wrong); automatmul packs them natively (native_matmul's
+  refusal of 8x32 block-float outputs removed; device check: the next round's r10 arm with NAT11's hole + sentinel).
 - **F4: 8x32 with transpose_a is beyond tt-metal.** Refused by every config (tile.cpp:41: a transposed 8 x 32 tile,
   32 x 8, is not a tile shape), 16x32 too (the in0 tile width check); 32x32 transpose_a runs (PCC 1.0). automatmul
   refuses it as before.
-- **F1 above 128 rows with a block-float weight:** tt-metal's default / 1D / 2D refuse 8x32 with a bf8 / bf4 weight
-  (QB2 292943); its reuse config: DEVICE_TINY2. The tiny 2D with a block-float weight at 8 rows (debug hook
-  TINY8_BFPW=1) is validated on device before it is offered.
+- **F1 above 128 rows with a block-float weight: native.** tt-metal's default / 1D / 2D refuse 8x32 with a bf8 / bf4
+  weight (QB2 292943), its reuse config (per_core_N = N) takes it at PCC 0.99999 (QB2 292973 tu2.py, M 256 / 1024). The
+  tiny 2D runs it right (QB2 292973 t2_sweep bfpw arm: 20 / 20 cells, M 32-512, bf8 / bf4 weights, forced and unforced),
+  so Planner::tiny2d_ok offers 8-row tiles with a block-float weight (debug hook TINY8_BFPW=0: not, A / B).
 - **The tiny-tile pair (hw::mm_pair_cycles, th < 32), probe QB2 292943.** One core, the BANDS spill loop's matmul_block
   calls on resident operands (scratchpad/tiny2/probe tp_mm.cpp / tp_lab.py), the per-call slope from 4 and 16 K tiles
   per Dst acquire: per pair HiFi2 22.1-22.5 (8 rows) / 24.1-24.5 (16) / 34.1-34.5 (32, the existing form), HiFi4
