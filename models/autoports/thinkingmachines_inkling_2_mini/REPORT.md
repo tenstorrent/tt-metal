@@ -1,4 +1,4 @@
-Current item: residual attention and controller primitive | started 2026-12-18 15:35:00 UTC | next: integrate residual path with projections | latest B1 32768 DRAM utilization: unmeasured
+Current item: integrate residual path with projections | started 2026-12-18 15:45:20 UTC | next: low rank message controllers | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -8,7 +8,7 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 - Host qb2-120-p02t05, four p300c chips with firmware 19.15.0.0 on two cards. Slurm reports this exact node allocated in job 294137 (vk-release) since 14:43:17 UTC, before checkout preparation at 15:05. The run service uses the local ttuser account, distinct from the allocation owner. Treat the supplied whole-node target as scoped to that active allocation. Verify it remains active and check the four nodes for other holders before every device job. No scheduler or other session changes.
 - At entry, 224 GiB available RAM and 1.2 TiB local free disk. All four device nodes idle. Idle AICLK 800 MHz.
-- Codex gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty, installed version file has no commit. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
+- Codex 0.179.0 gpt-6.3-astra, bringup plugin 0.2.0. See the spec for stack sources and bases. Checkout after preparation 2973d14fe89e41806072a554b0c42d2a721720f7 and vLLM TT plugin 0.1.0 at 4349966094f9327d60762a6810b9216bb406ef3d. vLLM 0.32.0+empty, installed version file has no commit. TTNN 0.75.0rc10.dev4821+g047ade5eb65, torch 2.11.0+cpu, Transformers 5.16.1.
 - No changes outside this model directory.
 
 ## Work log
@@ -67,3 +67,9 @@ At fa0fd6f4dc9 the projection stage on injected 32-token inputs took 50.48, 50.5
 ### Residual path
 
 Estimate 0.15 h to test TRISC2 vector math. Each 32-channel worker can reduce the first row of 5 block states and query products locally in one pass, avoiding SFPU launches and reformatting for each tiny reduction. Test vector FP32 sum of squares with a DRAM loopback before depending on it.
+
+Vector probe 8842326375f returned wrong data. The TRISC cursor uses 16-byte units. The corrected test (0c249a7a218) squared 1,024 FP32 elements per core, reduced the first 16, and verified exact results on all 72 workers and four chips. Median 5.48 µs including input, output and launch. The first block mix build 5de658b006f lacked a runtime argument include. The repaired build in 811fdd4ab71 hung with TRISC2 PC 0xb0e8 on every chip, inside inverse square root. Triage and reset completed. Tried integer estimates plus Newton refinement (5b227c112ce), then eliminated all observed vector spills (70d136f6de0, checked in pack object disassembly). Residual work to here used 0.16 h including the hang.
+
+### Fused residual to projection
+
+Estimate 0.20 h. Saved activation traffic has a 20.16 µs ceiling in the diagnostic. Each token owner mixes its residual sources, applies learned RMS weights and multicasts one row to each consuming worker group. Projection weights start reading on the other NoC before the input arrives. The compiler hit an internal error combining the tilize routine with vector code during offline compilation. Use explicit RVV loads and stores for the row-to-face transformation.

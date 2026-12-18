@@ -69,3 +69,53 @@ def projection_probe(inputs, weight, out):
         ],
         semaphores=[],
     )
+
+
+def front_probe(states, queries, weight, out, *, rows, blocks, groups):
+    """Residual attention, RMS, distribution and projection in the same program."""
+    if rows not in range(1, 33) or blocks not in range(1, 6) or groups not in (1, 3):
+        raise ValueError((rows, blocks, groups))
+    coords, cores = workers(72)
+    compute = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    compute.enable_trisc2_rvv = True
+    flags = [("INK_FRONT", "1")]
+    shared = [rows, blocks, groups]
+    desc = [
+        kernel(
+            "reader.cpp",
+            cores,
+            [weight],
+            ttnn.ReaderConfigDescriptor(),
+            [(c, [weight.buffer_address(), i]) for i, c in enumerate(coords)],
+        ),
+        kernel(
+            "writer.cpp",
+            cores,
+            [states, out, queries],
+            ttnn.WriterConfigDescriptor(),
+            [
+                (c, [states.buffer_address(), out.buffer_address(), i, queries.buffer_address(), *shared])
+                for i, c in enumerate(coords)
+            ],
+            flags,
+        ),
+        kernel("compute.cpp", cores, [], compute, [(c, [i, *shared]) for i, c in enumerate(coords)], flags),
+    ]
+    cbs = [
+        buffer(cores, 0, ttnn.bfloat16, 72),
+        buffer(cores, 1, ttnn.bfloat16, 16),
+        buffer(cores, 2, ttnn.bfloat16, 72),
+        buffer(cores, 16, ttnn.float32, 1),
+    ]
+    for i, count in ((6, 11), (7, 3)):
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=9216 * count,
+                core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=9216)],
+            )
+        )
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)]
+    return ttnn.ProgramDescriptor(kernels=desc, cbs=cbs, semaphores=sems)
