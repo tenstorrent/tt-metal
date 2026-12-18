@@ -1,4 +1,4 @@
-Current item: measure full-depth high precision projections and FP32 perturbation sensitivity | started 2026-12-18 22:22:04 UTC | next: compare matched prompt routes and isolate attention history | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: integrate two-network gather, fused output, row exchange and local TP partial | started 2026-12-18 22:31:06 UTC | next: verify bitwise logits and real 32K timings | latest B1 32768 DRAM utilization: 50.56% repeated pages at caad3ffe173, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 263 completed jobs through 2026-12-18 21:51:33 UTC. Total 5.7736 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 282 completed jobs through 2026-12-18 22:30:48 UTC. Total 6.3678 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 21:53:42 UTC
+## Run cost at 2026-12-18 22:26:33 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$572.2499 API-equivalent · 1,066,715,004 tokens
+$619.6325 API-equivalent · 1,153,473,517 tokens
 
-6.5198 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.0673 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1058329034 | 1049773239 | 0 | 2065797 | 1060394831 | 570.9875 | 31.1580 |
+| gpt-6.3-astra | 1144894142 | 1135677765 | 0 | 2259202 | 1147153344 | 618.3702 | 33.9044 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1064612900 | 1055914532 | 0 | 2102104 | 1066715004 | 572.2499 | 6.5198 |
+| Total (elapsed) | 1151178008 | 1141819058 | 0 | 2295509 | 1153473517 | 619.6325 | 7.0673 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 437326031 | 433688664 | 0 | 785826 | 438111857 | 234.0074 | 6.5198 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 246455226 | 244462677 | 0 | 490139 | 246945365 | 133.3310 | 6.5107 |
+| main | 473068619 | 469160542 | 0 | 851917 | 473920536 | 253.0055 | 7.0673 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 254788920 | 252728750 | 0 | 511873 | 255300793 | 138.0478 | 7.0592 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 203051178 | 201559022 | 0 | 442900 | 203494078 | 110.2769 | 6.3241 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 225733904 | 224041920 | 0 | 501144 | 226235048 | 123.1984 | 6.8711 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 57652734 | 57065667 | 0 | 155476 | 57808210 | 33.7418 | 2.3512 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.4835 |
-| Total (elapsed) | 1064612900 | 1055914532 | 0 | 2102104 | 1066715004 | 572.2499 | 6.5198 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 77458834 | 76749344 | 0 | 202812 | 77661646 | 44.4881 | 2.8962 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.0417 |
+| Total (elapsed) | 1151178008 | 1141819058 | 0 | 2295509 | 1153473517 | 619.6325 | 7.0673 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -224,8 +224,23 @@ $572.2499 API-equivalent · 1,066,715,004 tokens
 | close the prefill gap measured in activation gathering | 7618997 | 7463541 | 0 | 29571 | 7648568 | 5.4119 | 0.0652 |
 | split projection activation pulls over both on-chip networks | 271501 | 267252 | 0 | 1530 | 273031 | 0.2021 | 0.0038 |
 | group cold prompt rows using the existing trace widths | 1937946 | 1905878 | 0 | 8876 | 1946822 | 1.3739 | 0.0130 |
-| analyze TP stage handoffs and long-context precision interventions | 3569692 | 3535995 | 0 | 13751 | 3583443 | 2.2340 | 0.0263 |
-| Total (elapsed) | 1064612900 | 1055914532 | 0 | 2102104 | 1066715004 | 572.2499 | 6.5198 |
+| analyze TP stage handoffs and long-context precision interventions | 13061299 | 12946396 | 0 | 38943 | 13100242 | 7.6555 | 0.0755 |
+| move MLP controller and router reads ahead of the row release | 364702 | 362536 | 0 | 541 | 365243 | 0.1840 | 0.0026 |
+| repair the dynamic stage clock tensor registration | 1509621 | 1468930 | 0 | 5000 | 1514621 | 1.1131 | 0.0109 |
+| overlap MLP controller and router reads with the preceding stage | 8782034 | 8704673 | 0 | 24055 | 8806089 | 5.0630 | 0.0529 |
+| forward the diagonal TP payload as soon as its half arrives | 922118 | 916907 | 0 | 1265 | 923383 | 0.4591 | 0.0049 |
+| check long-context adapter agreement and eval readiness | 15549128 | 15455353 | 0 | 30033 | 15579161 | 8.1337 | 0.1092 |
+| compare fp32 margins and agentic replay at 32K and 131K | 711989 | 706825 | 0 | 1660 | 713649 | 0.3904 | 0.0026 |
+| bound denser prompt trace widths on the SWE smoke requests | 2996815 | 2979326 | 0 | 8245 | 3005060 | 1.6614 | 0.0297 |
+| isolate large fp32 discrepancies inside the first SWE system and user prompt | 2162766 | 2152831 | 0 | 3846 | 2166612 | 1.0945 | 0.0133 |
+| pipeline the prompt controller into independent QKV projection workers | 6749287 | 6723206 | 0 | 16561 | 6765848 | 3.5604 | 0.0577 |
+| measure sensitivity to history depth and the first SWE prompt | 7920212 | 7897933 | 0 | 7920 | 7928132 | 3.6542 | 0.0438 |
+| validate cold-prompt packs against independent requests | 682442 | 680283 | 0 | 635 | 683077 | 0.3148 | 0.0026 |
+| reserve packed logits before trace capture | 7659053 | 7592480 | 0 | 11979 | 7671032 | 4.0487 | 0.0541 |
+| verify two-stage expert exchange through full decoder | 1540992 | 1520703 | 0 | 5866 | 1546858 | 1.0052 | 0.0144 |
+| align staged transport signals and isolate first route divergence | 3838902 | 3792491 | 0 | 10821 | 3849723 | 2.3211 | 0.0250 |
+| measure full-depth high precision projections and FP32 perturbation sensitivity | 15683440 | 15539648 | 0 | 39786 | 15723226 | 8.9576 | 0.0746 |
+| Total (elapsed) | 1151178008 | 1141819058 | 0 | 2295509 | 1153473517 | 619.6325 | 7.0673 |
 
 <!-- /measured-costs -->
 
@@ -2038,3 +2053,107 @@ CPU-only, 0.058 h to the last visit. Round only visit zero's output to FP16 and 
 Full-depth diagnostic estimate 0.10 h initial integration, 0.08 device h. Stream disjoint K classes of 70 columns of 72 tiles through all visits, retaining independent controller banks on physical layers 6–17. The seven extra reads of 10.32 MB per rank at each of 48 visits cost at least 6.77 ms per decode step, before any additional arithmetic or skipped overlap. For prefill the nonstationary schedule repeats this per 32-token tile. The diagnostic tests the potential accuracy benefit before attempting faster ways of producing the same sparse operands. Use it together with eight-class router weights, paired KV and FP32 history. Reserve CB60 as a CB3 alias only for the separate expert precision probe. The row exchange is mutually exclusive. All diagnostics remain outside serving.
 
 At a693c35a228 (0.0051 h device) WO plus TP reduction and FIR fused on 36 producers and 72 consumers passed 32/32 full comparisons with fresh, resumed and partial inputs. At 128/512/1024/2048, separate to fused µs for visit 0 were 158.77→155.15, 457.93→343.15, 856.68→578.12, 1642.96→1049.02. For visit 5 they were 161.63→158.35, 481.77→355.96, 897.97→610.32 and 1727.70→1100.61. At 2048 this implies about 28.8 ms per chunk saved. Probe extra K grouping and input sharing before integration.
+
+### Combined prompt measurements and CPU stability sweep
+
+At f5c32f61989, 0.0286 h on device. With shared real input at B1/B16, the decode at position 127 took 9.9658/41.959 ms, and position 4095 took 10.487/43.5444 ms. Shared and terminal logits were both exact at both lengths. The following is the sum of the actual stage intervals, after charging each clock pair the measured overhead and checking every variant against the ordinary replay.
+
+### Tokens 0 + 128
+
+Uninstrumented 0.122401 s, 1.607% useful FPU utilization. The second replay took 0.116838 s, with 0.116162 s between stage clocks. Maximum marker 1.455 µs. Maximum rank spread 0.0763 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 54.2422 | 1.3107 | 34.3416 | 19.9006 |
+| front_qkv | 22.9906 | 0.4723 | 1.5787 | 21.4120 |
+| attention | 16.0591 | 0.0159 | 0.1111 | 15.9480 |
+| mlp_mix | 9.2750 | 0.0238 | 0.5551 | 8.7198 |
+| mlp_tp_conv | 4.4476 | 0.0000 | 0.2246 | 4.2229 |
+| attn_tp_conv | 4.4118 | 0.0000 | 0.2062 | 4.2056 |
+| project | 4.0485 | 0.1430 | 0.3686 | 3.6798 |
+| other | 0.6872 | 0.0015 | 0.4513 | 0.2359 |
+
+### Tokens 0 + 4,096
+
+Uninstrumented 1.675521 s, 3.997% useful FPU utilization. The second replay took 1.671657 s, with 1.657753 s between stage clocks. Maximum marker 1.448 µs. Maximum rank spread 0.5627 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| front_qkv | 463.3652 | 15.1130 | 17.5343 | 445.8310 |
+| experts | 462.4819 | 41.9430 | 83.3383 | 379.1436 |
+| attention | 368.2759 | 4.5763 | 3.5628 | 363.6995 |
+| mlp_mix | 105.8286 | 0.7626 | 16.0402 | 89.7885 |
+| project | 93.1024 | 4.5756 | 1.8432 | 88.5268 |
+| mlp_tp_conv | 82.2451 | 0.0000 | 7.0874 | 75.1577 |
+| attn_tp_conv | 80.2180 | 0.0000 | 6.4976 | 73.7205 |
+| other | 2.2363 | 0.0015 | 0.9372 | 1.2991 |
+
+### Tokens 4,096 + 2,048
+
+Uninstrumented 0.854322 s, 4.063% useful FPU utilization. The second replay took 0.853759 s, with 0.846789 s between stage clocks. Maximum marker 1.436 µs. Maximum rank spread 0.4157 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| front_qkv | 231.7026 | 7.5565 | 8.7671 | 222.9354 |
+| experts | 231.2194 | 20.9715 | 38.4576 | 192.7618 |
+| attention | 200.6249 | 3.5166 | 1.8716 | 197.1083 |
+| mlp_mix | 52.9269 | 0.3813 | 8.0201 | 44.9069 |
+| project | 46.6323 | 2.2878 | 0.9216 | 44.3445 |
+| mlp_tp_conv | 42.0770 | 0.0000 | 3.5450 | 38.5320 |
+| attn_tp_conv | 40.4877 | 0.0000 | 3.2501 | 37.2376 |
+| other | 1.1182 | 0.0015 | 0.4686 | 0.6496 |
+
+At 7c272f2dfbd all 24 full-tensor cases passed, 0.0129 h on device. The two-network gather with paired row math and final acknowledgements reduced visits 18/23 front time to 3886/4014 µs at 2048 tokens, from 6730/6864. At 5/47 it took 2097/2612 µs. MLP times for 18/23/5/47 were 1204/1195/496/714 µs. At visit 18 the first half spent 1293 µs in the controller, 37 µs exchanging activations, 350 µs gathering and 237 µs projecting. The change saves more than the original 1.7 ms ceiling for a single network split. The two implementations differ in how they distribute the remote reads, so the original ceiling was too narrow. Project about 68 ms per 2048 tokens across 24 controlled visits, plus the 29 ms WO fusion. Check these together on the real-text timing trace.
+
+Added tests.sensitivity to reproduce the FP16 first-visit perturbation and sweep all-visit significant bits with otherwise FP32 calculations. Estimate 0.04 h integration, 0.30 h CPU. This is a measure of how precision affects routing, independent of the decision whether TT accuracy is within bounds.
+
+### FP32 sensitivity and combined transfer schedule
+
+Rounding to 17 significant bits after each visit, with the rest of the CPU math in FP32, preserved every one of 51,168 route sets and all 1,066 top choices. Mean KL 5.57e-9, p95 4.39e-9, 0.068 h to the last visit. Final median and peak relative hidden error were 6.88e-6 and .000489. This is a useful engineering target. Rounding only the visit outputs is distinct from rounding each internal product.
+
+At caad3ffe173 (0.0233 h device) reading controller and router weights earlier gave bitwise equality at B1/16. B1 32K 11.1465→11.0798 ms, 50.56% DRAM on repeated pages. B1 128 9.9988→9.9437 ms. B16 32K 54.4251→54.3933, 128 40.5876→40.5653. The latter changes approach the noise level.
+
+At 48988a146d1 (0.0137 h device), all 588 comparisons at 1, 2, 4, 8, 16 and 32 rows were exact across both phases and all four chips. B1 transport µs with phase banks 19.614, forwarded priority half 17.994, grouped acknowledgements and fanout 18.781, plus forwarding 18.224, retaining a local copy instead 17.177, with both 17.388. B16 in the same order 46.500, 45.863, 35.202, 33.561, 32.865 and 30.660. Variable small-shape outliers include 40.49 and 46.76 µs. Use grouped acknowledgements, fanout and local retention first, leaving the priority change out until measured in the full decoder. At 48 visits project a reduction up to 0.117 ms B1 and 0.654 ms B16 at constant workload.
+
+Combined graph estimate 0.06 h integration and 0.06 device h for real 32768. Compare to f5c32f61989 at 128 and 4096, and retain both exact last-row and shared-prefix checks. Select the shorter vector convolution only at 512 rows and up. No serving defaults changed.
+
+#### Recorded HTTP accuracy by absolute prediction position
+
+8a98e57bd17, model-written targets only. Keep the all-position evaluation separately.
+
+| Sample | Positions | Count | KL mean | KL p95 | Top-1 % |
+|---|---|---:|---:|---:|---:|
+| agent_first | 896-1023 | 25 | 0.0005212 | 0.0007149 | 100.00 |
+| agent_first | 1024-1151 | 42 | 0.0000344 | 0.0001153 | 100.00 |
+| agent10k | 10368-10495 | 126 | 0.0027715 | 0.0115913 | 98.41 |
+| agent10k | 10496-10623 | 128 | 0.0009646 | 0.0053937 | 99.22 |
+| agent10k | 10624-10751 | 128 | 0.0006453 | 0.0017099 | 100.00 |
+| agent10k | 10752-10879 | 128 | 0.0001290 | 0.0005561 | 100.00 |
+| agent10k | 10880-11007 | 2 | 0.0001318 | 0.0002043 | 100.00 |
+| agent32k | 33536-33663 | 54 | 0.0039187 | 0.0168587 | 96.30 |
+| agent32k | 33664-33791 | 128 | 0.0009858 | 0.0048897 | 99.22 |
+| agent32k | 33792-33919 | 128 | 0.0008830 | 0.0051830 | 97.66 |
+| agent32k | 33920-34047 | 128 | 0.0014226 | 0.0078654 | 96.88 |
+| agent32k | 34048-34175 | 74 | 0.0034272 | 0.0171033 | 98.65 |
+
+### Route propagation on the first recorded SWE request
+
+At ff35663b585 (0.0620 device h), one 1088-padded wide chunk reproduced every one of the adapter's 1066 × 200064 next-token logits with no tolerance. The following diagnostic overwrites each visit output up to the indicated boundary with its FP32 state. Restoring the baseline reproduced all logits and routes exactly.
+
+| FP32 through first N visits | Changed sets after N | Mean KL | KL p95 | Top-1 % | Prompt top-1 % | Generated top-1 % |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 14544 | 0.3776687 | 1.9921505 | 85.65 | 84.68 | 100.00 |
+| 1 | 14471 | 0.3517582 | 2.0460740 | 84.24 | 83.18 | 100.00 |
+| 3 | 11991 | 0.3326632 | 1.6330440 | 86.12 | 85.19 | 100.00 |
+| 6 | 10415 | 0.2548754 | 1.3049016 | 87.43 | 86.59 | 100.00 |
+| 12 | 6680 | 0.1364029 | 0.4940117 | 91.65 | 91.09 | 100.00 |
+| 18 | 3983 | 0.0748606 | 0.1969308 | 93.15 | 92.69 | 100.00 |
+| 24 | 1384 | 0.0372601 | 0.0505895 | 97.19 | 97.00 | 100.00 |
+| 30 | 435 | 0.0053233 | 0.0111695 | 98.69 | 98.60 | 100.00 |
+| 36 | 105 | 0.0048462 | 0.0006161 | 99.44 | 99.40 | 100.00 |
+| 42 | 51 | 0.0032409 | 0.0000947 | 99.53 | 99.50 | 100.00 |
+| 48 | 0 | 0.0000049 | 0.0000174 | 100.00 | 100.00 | 100.00 |
+
+The raw number of differing expert sets before substitution is 14,544 of 51,168. With every visit starting from the FP32 state only 118 sets change before the result of each layer is overwritten. At visit 0 median residual and output relative errors are .000567/.000680 with four changes, the first at position 182. By visit 47 those errors grow to .0856/.0893 with 527 changes, compared with .000340/.000461 and three changes when earlier inputs are exact. The separately measured final projection has mean KL .00000485 and top-1 100%. Treat propagation as the main source. Neither reference activations nor reference routes are available during ordinary inference.
+
+Rounding CPU outputs to 15 significant bits after every visit first changed one expert set at visit 9 position 300. It reached 283 changed sets at visit 47, mean KL .099349, p95 .368301, 92.40% top-1 after 0.078 CPU h to the last visit. The 17-bit control avoided every change. The updated probe computes all three mask summaries from the same finite-checked double-precision per-position KL, with a regression test against three independent calculations including invalid masks and nonfinite rejection. Expected saving up to 110 s per sensitivity run from removing two redundant reductions on 213 million logits for 12 diagnostic inputs. Implementation and tests 0.04 h.

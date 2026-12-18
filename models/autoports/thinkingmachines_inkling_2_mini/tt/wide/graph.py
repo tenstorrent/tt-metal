@@ -47,6 +47,9 @@ class Workspace:
             mesh,
             group=groups[0] if groups else 0,
             coalesce="INK_SUM_ACK" in variant,
+            vector=rows >= 512 and "INK_SUM_VECTOR" in variant,
+            block="INK_WO_BLOCK" in variant,
+            share="INK_WO_SHARE" in variant,
             packed="INK_PACK_PROMPTS" in variant,
         )
         self.exchange = (
@@ -173,7 +176,7 @@ class Workspace:
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
             **({"paired": True} if paired else {}),
-            **({"float_attn": True} if "INK_FLOAT_ATTN" in self.variant else {}),
+            **({"float_attn": True} if paired and "INK_FLOAT_ATTN" in self.variant else {}),
         )
         projection = None
         if "INK_WO_SUM" in self.variant and self.rows % 128 == 0 and "wo_planes" not in w:

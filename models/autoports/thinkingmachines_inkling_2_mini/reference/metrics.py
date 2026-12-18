@@ -11,7 +11,7 @@ import torch
 
 
 @torch.no_grad()
-def compare(reference, candidate, positions, mask, bucket_size=128):
+def compare(reference, candidate, positions, mask, bucket_size=128, *, subsets=None):
     if candidate.shape != reference.shape or reference.ndim != 2:
         raise ValueError(f"Expected logits {reference.shape}, got {candidate.shape}")
     if mask.shape != positions.shape or mask.shape != (len(reference),) or mask.dtype != torch.bool:
@@ -40,7 +40,16 @@ def compare(reference, candidate, positions, mask, bucket_size=128):
     for start in torch.unique(positions[mask] // bucket_size * bucket_size).tolist():
         keep = (positions >= start) & (positions < start + bucket_size) & mask
         buckets[f"{start}-{start + bucket_size - 1}"] = summarize(keep)
-    return dict(overall=summarize(mask), buckets=buckets)
+    result = dict(overall=summarize(mask), buckets=buckets)
+    # Every statistic uses the same checked double-precision per-position KL.
+    # Additional breakdowns must be nonempty subsets of the scored population.
+    for name, chosen in (subsets or {}).items():
+        if name in result or chosen.shape != mask.shape or chosen.dtype != torch.bool:
+            raise ValueError("Invalid subset or reserved statistic name")
+        if not chosen.any() or (chosen & ~mask).any():
+            raise ValueError("Each subset must select scored positions")
+        result[name] = summarize(chosen)
+    return result
 
 
 def main():
