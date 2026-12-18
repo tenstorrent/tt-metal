@@ -17,9 +17,9 @@ inline void tilize_rows() {
     x.reserve_back(72);
     reconfig_data_format_srca(Input);
     pack_reconfig_data_format(0);
-    tilize_init(Input, 72, 0);
-    tilize_block(Input, 72, 0);
-    tilize_uninit(Input, 0);
+    fast_tilize_init(Input, 72, 0);
+    fast_tilize_block(Input, 72, 0);
+    fast_tilize_uninit(Input, 0, 72);
     x.push_back(72);
     raw.pop_front(72);
     x.wait_front(72);

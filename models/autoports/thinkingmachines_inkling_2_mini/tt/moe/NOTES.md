@@ -11,7 +11,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 15:34 | Design, packing and first fused stage | 0.5 | 0.11 | CPU simulation on 32 positions at visits 0, 5, 18, 23, 47 agreed on all top-eight sets. TP sums vs FP32 had 0.00201–0.00320 relative error and 0.99984–1.00046 gain. Across all 48 visits BF16 input rounding alone changed the selected set in 10 of 1536 rows. |
 | 15:41 | Device diagnostic | 0.4 | 0.17 | 6e45bf1792 and e30da49c7d detected the coordinate gap between columns 7 and 10. All ranks report identical NoC0 and NoC1 maps. Split at the gap in a2761c89d43. B1 took 194.30 µs traced including I/O, 134.19 µs within the median worker and 39.15 µs gathering 32 rows. First row changed by up to 0.00807 at B16. |
 | 15:51 | FP32 copy and partial gather | 0.15 | 0.04 | 8f3296e606b removed rounding through SrcA on each group boundary. Reading the two first face rows at B1 reduced activation gathering from 39.15 µs to 4.19 µs. On visit 0 the median B1 worker took 97.66 µs including routing. |
-| 15:53 | Larger prefill | 0.7 | active | Group tokens by expert to read each set of weights once for as many as 32 assigned tokens. |
+| 15:53 | Larger prefill | 0.7 | 0.13 | Grouped up to 32 tokens per assignment block. e5bea54a3d failed in SFPI 7.95.0 (rvtt_synth_split compiler error for the tilize call on TRISC2). |
+| 16:01 | Blackhole fast tilize | 0.2 | active | Reproduced compiler error offline with the failed probe’s compiler command and confirmed fast_tilize compiles. |
 
 ### Device results on 8f3296e606b
 
