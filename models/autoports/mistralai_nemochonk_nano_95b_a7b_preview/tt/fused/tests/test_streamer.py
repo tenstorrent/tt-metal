@@ -62,7 +62,14 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
     prog = FusedProgram(mesh, "streamer_test")
     placement = dram_bank_cores(mesh, per_bank)
     S = len(placement)
-    st = Streamers(prog, "ffn", placement, rows=R, row_tiles=RT)
+    import os
+
+    tune = {}
+    for env, key in (("NCF_BLOCK", "block_tiles"), ("NCF_RING", "ring_blocks"), ("NCF_INFLIGHT", "max_inflight")):
+        if env in os.environ:
+            tune[key] = int(os.environ[env])
+    print("RES tuning", tune, flush=True)
+    st = Streamers(prog, "ffn", placement, rows=R, row_tiles=RT, **tune)
     scores = st.cores
     grid = mesh.compute_with_storage_grid_size()
     used = {(c.x, c.y) for c in scores}
