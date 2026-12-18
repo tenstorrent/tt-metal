@@ -280,3 +280,18 @@ Redesign bounds:
 - The chain after GO did not move up by the 10 us GO gained. The hub's r computation is done at 10.0 us, but its 4-tile r multicast to the 66 HC-rect cores now takes 1.6-5.3 us instead of 1.6 us, because it overlaps the bulk expert-weight stream that GO started.
 - The later legs, dp -> reducers -> h -> bin -> xm, are unchanged at ~23 us.
 - In GDN, xf is still bound by the projection weight stream: 17.9 MB from GO to ~62 us is ~320 GB/s, not the 500 GB/s floor.
+
+**Whole model** (tests/run_res.py around time_decoder, CTX 4096, N=30 then HOST=300, seeded, QSA_LDMSEL=0; logs/res_td3.log).
+- Links: trace A 1, trace B 77. QSA adopted the protocol in 48619d0c380. PLE and LM head cut the chain.
+
+| | RES=0 | RES=1 |
+|---|---|---|
+| B=1 traced step | 11.934 ms | 11.643 ms (-0.29 ms, -2.4%) |
+| B=1 served loop, HOST=300 | 12.313 ms | 12.065 ms |
+| B=32 traced step | 41.258 ms | 41.146 ms (-0.11 ms) |
+| B=32 served loop, HOST=300 | 37.554 ms | 37.443 ms |
+
+- Final hyper state and tokens are bit-identical to RES=0:
+  - B=32: all rows.
+  - B=1: row 0. The rows above B are not computed at B=1 and hold junk.
+- Both served loops ran 300 steps OK, so there is no ordering hazard across the trace A -> B boundary with host work in between.

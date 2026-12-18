@@ -237,8 +237,8 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0))
             ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
             ("gu_chain", int(os.environ.get("MOE_GU_CHAIN", "0"))),
             ("tk_split", int(os.environ.get("MOE_TK_SPLIT", "1"))),
-            # rt_static: expert e on expert core e % R, in id order (batch-invariant rows; not with forced routes)
-            ("rt_static", int(os.environ.get("MOE_RT_STATIC", "0") == "1" and not forced)),
+            # rt_static: expert e on expert core e % R, in id order (batch-invariant rows)
+            ("rt_static", int(os.environ.get("MOE_RT_STATIC", "0") == "1")),
             ("x_first", int(os.environ.get("MOE_X_FIRST", "0"))),
             ("res", int(RES)),
             # resident blob refill point: 0 after this program's HC mix, 1 after the expert partials are in

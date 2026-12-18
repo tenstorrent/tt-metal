@@ -314,11 +314,8 @@ FORCE_INLINE void union_list(
     rt[0] = U;
 }
 
-FORCE_INLINE void union_list_static(
-    const volatile tt_l1_ptr uint32_t* bm0,
-    const volatile tt_l1_ptr uint32_t* bm1,
-    volatile tt_l1_ptr uint32_t* rt,
-    uint32_t R) {
+template <typename P>
+FORCE_INLINE void union_list_static(P bm0, P bm1, volatile tt_l1_ptr uint32_t* rt, uint32_t R) {
     uint32_t U = 0;
     for (uint32_t r = 0; r < R; r++) {
         uint32_t t = r == 0 ? 1 : 0;  // item 0 of core 0: the shared expert

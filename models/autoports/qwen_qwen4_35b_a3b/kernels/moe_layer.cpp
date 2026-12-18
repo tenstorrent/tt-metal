@@ -849,6 +849,16 @@ void kernel_main() {
                 get_read_ptr(C::cb_fid),
                 a_ido,
                 get_read_ptr(C::cb_rt));
+            if constexpr (C::rt_static) {  // re-lay the forced list out per expert core
+                volatile tt_l1_ptr uint32_t* rt =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt));
+                uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                const uint32_t U = rt[0];
+                for (uint32_t i = 1; i <= U; i++) {
+                    bm[rt[i] >> 5] |= 1u << (rt[i] & 31);
+                }
+                moe::union_list_static(bm, bm, rt, R);
+            }
         }
         cb_reserve_back(C::cb_tok, 1);
         cb_push_back(C::cb_tok, 1);
