@@ -27,9 +27,26 @@ void kernel_main() {
     auto result = get_noc_addr(x, y, get_arg_val<uint32_t>(2));
 #endif
     load_lanes<41, 7>();
+    auto write_state = [&](uint32_t u) {
+        const uint32_t item = head_item(get_arg_val<uint32_t>(5), head, u);
+        const auto lane = lane_for<41>(item / 6, item % 6);
+#ifdef NEMO_BOTH_GATES
+        const uint32_t final = u ? 60 : 30;
+#else
+        constexpr uint32_t final = 30;
+#endif
+        cb_wait_front(final, 16);
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (lane.position >= 0) {
+                noc_async_write(get_read_ptr(final) + (i + 8) * 4096, states.get_noc_addr(lane.id * 8 + i), 4096);
+            }
+        }
+        noc_async_write_barrier();
+        cb_pop_front(final, 16);
+        stamps.mark(2 + u * 2);
+    };
     for (uint32_t u = 0; u < rows; ++u) {
         uint32_t item = head_item(get_arg_val<uint32_t>(5), head, u);
-        const auto lane = lane_for<41>(item / 6, item % 6);
         cb_wait_front(38, 2);
         stamps.mark(1 + u * 2);
         for (uint32_t i = 0; i < 4; ++i) {
@@ -65,20 +82,14 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(4)), 1);
             noc_async_atomic_barrier();
         }
-#ifdef NEMO_BOTH_GATES
-        const uint32_t final = u ? 60 : 30;
-#else
-        constexpr uint32_t final = 30;
+#ifndef NEMO_PAIRED_CONV
+        write_state(u);
 #endif
-        cb_wait_front(final, 16);
-        for (uint32_t i = 0; i < 8; ++i) {
-            if (lane.position >= 0) {
-                noc_async_write(get_read_ptr(final) + (i + 8) * 4096, states.get_noc_addr(lane.id * 8 + i), 4096);
-            }
-        }
-        noc_async_write_barrier();
-        cb_pop_front(final, 16);
-        stamps.mark(2 + u * 2);
     }
+#ifdef NEMO_PAIRED_CONV
+    // Both users' states arrive after both readouts are delivered.
+    write_state(0);
+    write_state(1);
+#endif
     stamps.write(args, 80 + get_arg_val<uint32_t>(5) * 3 + head);
 }

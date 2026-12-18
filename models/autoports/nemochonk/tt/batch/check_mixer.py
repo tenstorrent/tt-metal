@@ -40,6 +40,8 @@ def run(
     readout_mode=0,
     both_gates=False,
     scatter_readout=False,
+    paired_conv=False,
+    inactive=False,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
@@ -57,6 +59,9 @@ def run(
     out = b.residuals[1]
     positions = torch.full((1, 32), -1, dtype=torch.int32)
     positions[0, :16] = pos
+    if inactive:
+        assert control and not sparse and batches == [16]
+        positions[0, [1, 2, 6, 7, 11, 12, 15]] = -1
     places = torch.arange(15, -1, -1, dtype=torch.int32)
     lanes = torch.zeros((1, 32), dtype=torch.int32)
     lanes[0, :16] = places
@@ -106,6 +111,7 @@ def run(
                 layer.stage.batch_readout_mode = 0
                 layer.stage.both_gates = False
                 layer.stage.scatter_readout = False
+                layer.stage.paired_conv = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -127,12 +133,16 @@ def run(
             layer.stage.batch_readout_mode = readout_mode
             layer.stage.both_gates = both_gates
             layer.stage.scatter_readout = scatter_readout
+            layer.stage.paired_conv = paired_conv
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
+        if inactive:
+            before = readback(x, update, batch)[12:]
         op()
         if expected is not None:
             mismatches = {}
-            for i, (a, actual) in enumerate(zip(expected, readback(x, update, batch))):
+            outputs = readback(x, update, batch)
+            for i, (a, actual) in enumerate(zip(expected, outputs)):
                 if not torch.equal(a, actual):
                     name = ("normalized", "update", "residual", "history", "state")[i // 4]
                     diff = a != actual
@@ -143,6 +153,13 @@ def run(
                     mismatches[name, i % 4] = per_user.reshape(len(per_user), -1).sum(1).tolist()
             assert not mismatches, (batch, mismatches)
             print("identical", batch, flush=True)
+            if inactive:
+                # The test reverses the mapping between user and lane.
+                idle = places[positions[0, :16] < 0].long()
+                for old, new in zip(before, outputs[12:]):
+                    assert torch.equal(old.reshape(16, -1)[idle], new.reshape(16, -1)[idle])
+                print("inactive lanes unchanged", idle.tolist(), flush=True)
+                continue
         subset = pos[:batch]
         good = bool(check("normalized", x, gold["attention_input"][subset]))
         good &= bool(check("update", update, gold["attention_output"][subset]))
@@ -186,9 +203,13 @@ def main():
     p.add_argument("--gdp-readout", type=int, choices=range(4), nargs="+", default=[0])
     p.add_argument("--both-gates", action="store_true")
     p.add_argument("--scatter-readout", action="store_true")
+    p.add_argument("--paired-conv", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
+    if a.paired_conv:
+        assert a.batches == [16] and a.control and not a.local_input
+        a.both_gates = True
     if a.rebalance or any(a.gdp_readout) or a.both_gates:
         assert not a.head_waves
         a.overlap = True
@@ -211,7 +232,8 @@ def main():
     try:
         b = Boundary(mesh)
         for i in a.layers:
-            for depth, gather, mode in itertools.product(a.depth, a.gather, a.gdp_readout):
+            guard = (False, True) if a.paired_conv and ckpt.config["hybrid_layer_pattern"][i] == "M" else (False,)
+            for depth, gather, mode, inactive in itertools.product(a.depth, a.gather, a.gdp_readout, guard):
                 if any(a.gdp_readout):
                     print("batch readout", mode, flush=True)
                 print("depth", depth, "striped", a.striped, flush=True)
@@ -237,6 +259,8 @@ def main():
                     mode,
                     a.both_gates,
                     a.scatter_readout,
+                    a.paired_conv,
+                    inactive,
                 )
     finally:
         ttnn.close_mesh_device(mesh)

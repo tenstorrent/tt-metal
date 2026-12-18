@@ -72,7 +72,13 @@ void kernel_main() {
             cb_push_back(21, 4);
         }
 #endif
+#ifdef NEMO_PAIRED_CONV
+        if (!u) {
+            cb_reserve_back(22, 8);
+        }
+#else
         cb_reserve_back(22, 4);
+#endif
 #ifdef NEMO_PIPELINED
         // A second user can reuse the history and state slots as soon as
         // convolution finishes. The vectors are still in use by the solve.
@@ -93,11 +99,19 @@ void kernel_main() {
         cb_reserve_back(27, 8);
 #endif
         uint32_t src = get_write_ptr(22);
+#ifdef NEMO_PAIRED_CONV
+        // Both four-tile windows wrap CB22 in the first iteration.
+        src += u * 8192;
+#endif
         uint32_t vec = get_write_ptr(24);
         uint32_t scalar = get_write_ptr(25);
         auto sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scalar);
         if (!u) {
+#ifdef NEMO_PAIRED_CONV
+            clear_tiles(src, 16384);
+#else
             clear_tiles(src, 8192);
+#endif
             clear_tiles(scalar, 6 * 2048);
             clear_tiles(vec, 10 * 4096);
             noc_async_read_barrier();
@@ -136,15 +150,25 @@ void kernel_main() {
             load_state(lane_for<40>(item / 6 + 1, head), get_write_ptr(27) + 8 * 4096);
         }
 #else
-            load_state(lane, get_write_ptr(27));
+        load_state(lane, get_write_ptr(27));
 #endif
-        if (lane.position <= 0) {
-            clear_tiles(src, 6144);
-        } else {
-            for (uint32_t t = 0; t < 3; ++t) {
-                noc_async_read(hist.get_noc_addr(lane.id) + 1408 * t, src + 2048 * t, 1408);
+        auto load_history = [&](Lane owner, uint32_t dest) {
+            if (owner.position <= 0) {
+                clear_tiles(dest, 6144);
+            } else {
+                for (uint32_t t = 0; t < 3; ++t) {
+                    noc_async_read(hist.get_noc_addr(owner.id) + 1408 * t, dest + 2048 * t, 1408);
+                }
             }
+        };
+#ifdef NEMO_PAIRED_CONV
+        if (!u) {
+            load_history(lane, src);
+            load_history(lane_for<40>(item / 6 + 1, head), src + 8192);
         }
+#else
+        load_history(lane, src);
+#endif
         noc_async_read_barrier();
 #ifdef NEMO_BOTH_GATES
         if (!u) {
@@ -233,6 +257,17 @@ void kernel_main() {
             noc_semaphore_set(ready, 0);
         }
         stamps.mark(2 + u * 3);
+#ifdef NEMO_PAIRED_CONV
+        if (!u) {
+            noc_async_read(input, src + 3 * 2048, 1568);
+            noc_async_read(input + 6 * 1568, src + 7 * 2048, 1568);
+            noc_async_read_barrier();
+            stamps.mark(7);
+            stamps.mark(10);
+            // The first three taps were already released with the gates.
+            cb_push_back(22, 5);
+        }
+#else
         noc_async_read(input, src + 3 * 2048, 1568);
         noc_async_read_barrier();
         stamps.mark(7 + u * 3);
@@ -241,20 +276,21 @@ void kernel_main() {
 #else
         cb_push_back(22, 4);
 #endif
+#endif
 #ifndef NEMO_BOTH_GATES
         if (!early) {
             publish_gates(src + 3 * 2048 + 1408, scalar);
         }
 #endif
-        auto write_history = [&](uint32_t from, uint32_t id) {
+        auto write_history = [&](uint32_t from, Lane owner) {
             for (uint32_t t = 0; t < 3; ++t) {
-                if (lane.position >= 0) {
-                    noc_async_write(from + (t + 1) * 2048, hist.get_noc_addr(id) + 1408 * t, 1408);
+                if (owner.position >= 0) {
+                    noc_async_write(from + (t + 1) * 2048, hist.get_noc_addr(owner.id) + 1408 * t, 1408);
                 }
             }
         };
-#ifndef NEMO_HEAD_WAVES
-        write_history(src, lane.id);
+#if !defined(NEMO_HEAD_WAVES) && !defined(NEMO_PAIRED_CONV)
+        write_history(src, lane);
         noc_async_write_barrier();
         stamps.mark(8 + u * 3);
 #endif
@@ -289,12 +325,22 @@ void kernel_main() {
         cb_push_back(24, 10);
         cb_push_back(39, 10);
         stamps.mark(3 + u * 3);
-#ifdef NEMO_HEAD_WAVES
+#ifdef NEMO_PAIRED_CONV
+        if (u) {
+            // Each user may be inactive independently. Use its own lane
+            // and position for history writeback, even for a mixed pair.
+            write_history(src - 8192, lane_for<40>(item / 6 - 1, head));
+            stamps.mark(8);
+            write_history(src, lane);
+            noc_async_write_barrier();
+            stamps.mark(11);
+        }
+#elif defined(NEMO_HEAD_WAVES)
         // Each wave owns four CB22 tiles. Both heads have the same lane
         // and position. Defer all writes until W1 has completed.
         if (u) {
-            write_history(src - 4 * 2048, lane.id - 3);
-            write_history(src, lane.id);
+            write_history(src - 4 * 2048, Lane{lane.id - 3, lane.position});
+            write_history(src, lane);
         }
 #endif
     }

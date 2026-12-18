@@ -55,6 +55,7 @@ def stage(
     compact=False,
     head_waves=False,
     both_gates=False,
+    paired_conv=False,
     round_sources=False,
     short_rows=False,
     excluded=None,
@@ -90,15 +91,15 @@ def stage(
     cbs = [
         cb([20], 3, BF16),
         cb([21], 4, BF16),
-        cb([22], 8 if head_waves else 4, BF16),
-        cb([23], 1),
+        cb([22], 8 if head_waves or paired_conv else 4, BF16),
+        cb([23], 2 if paired_conv else 1),
         cb([24, 39], 10 if compact else 26),
         cb([25], 12 if both_gates else 6, BF16),
         cb([26], 2 if compact and not both_gates else 4),
         cb([27], 16 if both_gates else 8),
         cb([28, 29, 30], 16),
         cb([31], 4),
-        cb([32], 4),
+        cb([32], 8 if paired_conv else 4),
         cb([33], 2),
         cb([34], 1),
         cb([35], 1),
@@ -110,6 +111,9 @@ def stage(
     if both_gates:
         assert compact and rows == 16 and groups == 8 and not head_waves
         cbs.append(cb([58, 59, 60], 16))
+    if paired_conv:
+        assert both_gates
+        cbs.append(cb([61], 4))
     if routing:
         assert len(routing) == 2 and all(tuple(t.shape) == (1, 32) for t in routing)
         cbs.extend([cb([40], 1, BF16), cb([41], 1, BF16)])
@@ -140,7 +144,8 @@ def stage(
             defines=([("DYNAMIC_STATE", "1")] if routing else [])
             + ([("NEMO_ROUND_SOURCES", "1")] if round_sources and name == "compact_compute" else [])
             + ([("NEMO_SHORT_ROWS", "1")] if short_rows and name == "compact_compute" else [])
-            + ([("NEMO_BOTH_GATES", "1")] if both_gates else []),
+            + ([("NEMO_BOTH_GATES", "1")] if both_gates else [])
+            + ([("NEMO_PAIRED_CONV", "1")] if paired_conv else []),
         )
 
     compute = ttnn.ComputeConfigDescriptor(

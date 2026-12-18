@@ -1,4 +1,4 @@
-Current item: Verify explicit ID scores on opted-in host path and SWE score audit | Started 2026-12-18T11:45:59Z | Next: Check new physical 4096 and staged DSA windows | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Measure paired GDP convolutions and bound padded expert traffic | Started 2026-12-18T11:48:16Z | Next: Reduce active-row latency and validate contiguous prompts | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -580,3 +580,9 @@ Bound the final residual gap. L27 1797593973 expansion ~65 µs, combine ~51 per 
 11:46 UTC. 1797594189 wide forced resume passed versus cold. Two greedy and two seeded runs at 16 users, five preemptions each, 390/390/392/395 generated tokens replayed. 1797594162 GDP scatter 142.26/143.64 vs 143.32/143.49 µs on two layers. Keep collectors.
 
 Explicit token ID diagnosis. Completion protocol clears the ordinary logprob count when IDs are set. Old input_batch consumed only that count, lost the list, and vLLM indexed the empty scores. 6b5d58c passes 63 focused tests including mixed rows and slot reuse, 377 broader tests pass, six sample_time_grammar fixture failures reproduced unchanged at 9042cc6. Original 1797593854 HTTP experiment scheduled again. See [SWE audit](eval/SWE100.md) for frozen image hashes and separate strict accounting.
+
+11:47 UTC. Additional fp32 contiguous 4096-row trace, 3 CPU workers at reduced priority, estimated 0.10 h CPU wall and 0.04 active. Use the first 4096 IDs of gold_32768, every layer saved, score the last 512 positions for cross-checks. Prior isolated T2048 trials repeated the short 512 rows. As an example 1797594145 on L5 at T2048 recorded only 464 distinct expert IDs. Real routing skew affects traffic and progress as measured across long prompt sublayers.
+
+11:48 UTC. 1797594392 diagonal transfers exact at T128, 513 and 2048. At T2048 baseline, staggered latent only, gate only and both gave L5 6274.6/6241.6/6303.4/6253.144 and L27 6024.2/5989.1/6060.4/5999.1 µs. The ~34 µs isolated benefit on 2048 is worth checking on contiguous prompts before choosing this mode. 1797594342 threshold 3456 bypassed enough multicast stalls to bring synthetic index and attention to 32.29/45.39 µs at 524288/1048064 with exact outputs. Request real replay and alternative threshold.
+
+GDP paired convolution, projected 4–6 µs per B16 layer from overlap within 83–104 µs critical region. Compare with prior order and check inactive states. See tt/gdp/notes.md.

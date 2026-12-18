@@ -36,6 +36,12 @@ constexpr VectorMode active_mode = VectorMode::RC;
 
 constexpr uint32_t taps = 21, data = 22, activated = 23, vector_exact = 24, logits = 25, factors = 26;
 constexpr uint32_t initial = 27, unit = 31, column = 32, delta = 33;
+#ifdef NEMO_PAIRED_CONV
+// Preserve the masked innovations while the next user reuses delta.
+constexpr uint32_t innovations = 61;
+#else
+constexpr uint32_t innovations = delta;
+#endif
 constexpr uint32_t squares = 34, statistic = 35, scaler = 36, gated = 37, output = 38, vectors = 39;
 
 ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
@@ -324,15 +330,15 @@ ALWI void system_matrices(uint32_t state) {
 }
 
 ALWI void mask_innovations() {
-    cb_reserve_back(delta, 2);
+    cb_reserve_back(innovations, 2);
     tile_regs_acquire();
     reconfig_data_format(gated, logits);
     mul_init(gated, logits);
     for (uint32_t j = 0; j < 2; ++j) {
         mul_tiles(gated, logits, j, 5, j);
     }
-    emit(delta, 2);
-    cb_push_back(delta, 2);
+    emit(innovations, 2);
+    cb_push_back(innovations, 2);
 }
 
 // U = R + C(R + C(R + C R)). Rows 0..2 are the three ordered innovations.
@@ -392,7 +398,7 @@ ALWI void solve() {
 ALWI void update(uint32_t state) {
     const uint32_t exact = state + 1, final_state = state + 2;
     cb_wait_front(exact, 8);
-    cb_wait_front(delta, 2);
+    cb_wait_front(innovations, 2);
     cb_reserve_back(state, 8);
     cb_reserve_back(exact, 8);
     for (uint32_t start = 0; start < 8; start += 4) {
@@ -402,10 +408,10 @@ ALWI void update(uint32_t state) {
         for (uint32_t i = 0; i < 4; ++i) {
             copy_tile(exact, start + i, i);
         }
-        reconfig_data_format<SrcOrder::Reverse>(column, delta);
-        matmul_init(column, delta);
+        reconfig_data_format<SrcOrder::Reverse>(column, innovations);
+        matmul_init(column, innovations);
         for (uint32_t i = 0; i < 4; ++i) {
-            matmul_tiles(column, delta, (start + i) / 2, i % 2, i);
+            matmul_tiles(column, innovations, (start + i) / 2, i % 2, i);
         }
         emit(state, 4);
     }
@@ -413,7 +419,7 @@ ALWI void update(uint32_t state) {
     cb_push_back(state, 8);
     cb_push_back(exact, 8);
     cb_pop_front(column, 4);
-    cb_pop_front(delta, 2);
+    cb_pop_front(innovations, 2);
     cb_wait_front(state, 8);
     cb_wait_front(exact, 8);
     cb_pop_front(state, 8);
@@ -467,11 +473,17 @@ void kernel_main() {
     gates(6);
     cb_wait_front(factors, 4);
     decay_state(58, 2);
+#ifdef NEMO_PAIRED_CONV
+    conv();
+    conv();
+#endif
 #endif
     for (uint32_t u = 0; u < get_arg_val<uint32_t>(2); ++u) {
 #ifdef NEMO_BOTH_GATES
         const uint32_t state = u ? 58 : 28;
+#ifndef NEMO_PAIRED_CONV
         conv();
+#endif
 #else
         constexpr uint32_t state = 28;
 #ifdef NEMO_EARLY_GATE
@@ -501,18 +513,30 @@ void kernel_main() {
         system_matrices(state);
         solve();
         finish();
+#ifdef NEMO_PAIRED_CONV
+        // Free the shared scatter target before transposing this key.
+        cb_pop_front(vector_exact, 10);
+        cb_pop_front(vectors, 10);
+#endif
 #ifdef NEMO_PIPELINED
         // The readout is now available to the output projection. Prepare
         // the explicit transpose for the K^T delta state update only now.
         transpose_unit();
         cb_pop_front(unit, 4);
 #endif
+#ifndef NEMO_PAIRED_CONV
         update(state);
         cb_pop_front(vector_exact, 10);
         cb_pop_front(vectors, 10);
+#endif
         cb_pop_front(factors, 2);
         cb_pop_front(logits, 6);
     }
+#ifdef NEMO_PAIRED_CONV
+    cb_wait_front(column, 8);
+    update(28);
+    update(58);
+#endif
 #ifndef NEMO_HEAD_WAVES
     cb_pop_front(taps, 4);
 #endif

@@ -80,6 +80,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             compact=True,
             head_waves=waves,
             both_gates=both_gates,
+            paired_conv=both_gates and getattr(stage, "paired_conv", False),
             round_sources=stage.round_compact,
             short_rows=stage.short_compact and overlap,
             excluded=involved,
