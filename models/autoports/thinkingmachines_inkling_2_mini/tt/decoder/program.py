@@ -1,0 +1,129 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""One program per visit. No host round trips between block attention and the MoE residual."""
+
+import ttnn
+
+from ..attention.buffers import attention_buffers
+from ..controller.program import buffers as controller_buffers
+from ..fabric import fp32_compute_config
+from ..layer import buffer, kernel, workers
+from ..moe.program import FP32_COPIES
+from ..moe.program import buffers as moe_buffers
+from ..moe.program import semaphores
+from ..rectangles import front_routes
+from ..roofline import VISITS
+
+
+def buffers(cores):
+    # CB2 receives normalized activations. CB47 is used only after every worker has consumed CB2.
+    shared = ttnn.CBDescriptor(
+        total_size=72 * 2048,
+        core_ranges=cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (2, 47)
+        ],
+    )
+    experts = moe_buffers(cores)
+    return [
+        buffer(cores, 0, ttnn.bfloat16, 72),
+        buffer(cores, 1, ttnn.bfloat16, 16),
+        shared,
+        buffer(cores, 3, ttnn.bfloat16, 24),
+        *controller_buffers(cores),
+        buffer(cores, 16, ttnn.float32, 1),
+        buffer(cores, 17, ttnn.float32, 1),
+        *attention_buffers(cores),
+        *[buffer(cores, i, ttnn.float32, n) for i, n in ((32, 3), (33, 1), (34, 1), (35, 1))],
+        *experts[:5],
+        *experts[6:],
+    ]
+
+
+def descriptor(fabric, visit, weights, states, prior, positions, pages, cache, residual, output, *, chunk):
+    index = VISITS[visit]
+    ctrl = 18 <= visit < 42
+    save = index % 6 == 0
+    full = index % 6 == 5
+    batch = fabric.valid_rows
+    assert batch in (1, 16) and (not chunk or batch == 16)
+    assert len(prior) == (2 if ctrl else 0) and len(states) == 1 + (index + 5) // 6
+    assert 1 <= len(states) + int(save) <= 5
+    raw, kv, attn_history, mlp_history = cache
+    coords, cores = workers(72)
+    xy = [p.x | p.y << 8 for p in fabric.workers]
+    routes = front_routes([(p.x, p.y) for p in fabric.workers])
+    compute = fp32_compute_config(
+        math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
+    )
+    compute.enable_trisc2_rvv = True
+    w = weights
+    r = [
+        w["controllers"],
+        w["qkv"],
+        w["coeff"],
+        raw,
+        positions,
+        pages,
+        kv,
+        w["profiles"],
+        w["o"],
+        w["router"],
+        w["bias"],
+        w["w13"],
+        w["w2"],
+    ]
+    read_tensors = [w["qkv"], w["coeff"], raw, positions, pages, kv, w["bias"]]
+    write_tensors = [states[-1], raw, kv, positions, pages, w["attn_taps"]]
+
+    def pad(xs):
+        return [*xs, *prior, *([states[-1]] * (7 - len(xs) - len(prior)))]
+
+    reads = pad(states)
+    mlp = pad([*(states if save else states[:-1]), residual])
+    params = [w["message"]] * 2 if ctrl else [w["front"], w["post"]]
+    wr = [
+        *reads,
+        *mlp,
+        states[-1],
+        residual,
+        output,
+        *params,
+        raw,
+        kv,
+        positions,
+        pages,
+        attn_history,
+        mlp_history,
+        w["attn_taps"],
+        w["mlp_taps"],
+    ]
+    assert len(wr) == 27
+    read_args = [t.buffer_address() for t in r]
+    write_args = [t.buffer_address() for t in wr] + routes
+    static = [batch, len(states), int(full), int(ctrl), int(save), int(chunk)]
+    cargs = [(c, [i, *static]) for i, c in enumerate(coords)]
+
+    def kernels(rank):
+        common = [(c, [*args, *fabric.worker_args(rank, i), *xy]) for i, (c, args) in enumerate(cargs)]
+        return [
+            kernel(
+                "../decoder/reader.cpp",
+                cores,
+                read_tensors,
+                ttnn.ReaderConfigDescriptor(),
+                [(c, [*a, *read_args]) for c, a in common],
+            ),
+            kernel(
+                "../decoder/writer.cpp",
+                cores,
+                write_tensors,
+                ttnn.WriterConfigDescriptor(),
+                [(c, [*a, *write_args]) for c, a in common],
+            ),
+            kernel("../decoder/compute.cpp", cores, [], compute, cargs),
+        ]
+
+    sem = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
+    program = fabric.program(kernels, buffers(cores), sem, extra_semaphores=semaphores(cores))
+    return [*r, *wr, output], program

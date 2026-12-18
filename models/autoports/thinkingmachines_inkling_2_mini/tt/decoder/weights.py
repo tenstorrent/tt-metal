@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Pack checkpoint matrices once per physical layer. Loop visits share these tensors."""
+
+import torch
+
+import ttnn
+
+from .. import conv, packing
+from ..attention.packing import coefficients, relative_bank
+from ..controller.packing import controller_weights, residual_params
+from ..moe.program import pack
+
+
+def put(mesh, data, *, tile=False):
+    if isinstance(data, list):
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
+        data = torch.cat(data)
+    else:
+        mapper = ttnn.ReplicateTensorToMesh(mesh)
+    dtype = {torch.float32: ttnn.float32, torch.bfloat16: ttnn.bfloat16, torch.int32: ttnn.int32}[data.dtype]
+    host = ttnn.from_torch(
+        data.contiguous(), layout=ttnn.TILE_LAYOUT if tile else ttnn.ROW_MAJOR_LAYOUT, dtype=dtype, mesh_mapper=mapper
+    )
+    return ttnn.to_device(host, mesh)
+
+
+def load(mesh, ckpt, index):
+    w = ckpt.layer(index, experts=None)
+
+    def tile(x):
+        return put(mesh, x, tile=True)
+
+    params = {}
+    params["qkv"] = tile([packing.projection(w, r).bfloat16() for r in range(4)])
+    params["o"] = tile([packing.output(w, r).bfloat16() for r in range(4)])
+    params["coeff"] = put(mesh, [coefficients(w, r) for r in range(4)])
+    params["profiles"] = tile(relative_bank(w["attn.rel_logits_proj.proj"]))
+    for k in ("attn", "mlp"):
+        params[k + "_taps"] = put(mesh, conv.pack(w[k + "_sconv.weight"]))
+    queries = ckpt.tensor(f"attn_res.attn_queries.{index-1}").reshape(-1, 2304) if index else torch.zeros(1, 2304)
+    gammas = [w[f"{s}_input_norm.weight"] for s in "qkv"] if len(queries) == 3 else [w["attn_norm.weight"]]
+    params["front"] = put(mesh, torch.stack([v for pair in zip(queries, gammas) for v in pair]))
+    params["post"] = put(
+        mesh, torch.stack((ckpt.tensor(f"attn_res.mlp_queries.{index}").view(2304), w["mlp_norm.weight"]))
+    )
+    if 6 <= index < 18:
+        params["message"] = put(mesh, residual_params(ckpt, index, w))
+        params["controllers"] = tile(controller_weights(w))
+    else:
+        params["controllers"] = params["qkv"]
+    for name in ("mlp.experts.w13_weight", "mlp.experts.w2_weight"):
+        w[name] = ckpt.tensor(f"layers.{index}.{name}", dtype=torch.bfloat16)
+    parts = [pack(w, r) for r in range(4)]
+    params["router"] = tile(parts[0][0])
+    params["bias"] = tile(parts[0][1])
+    params["w13"] = tile([p[2] for p in parts])
+    params["w2"] = tile([p[3] for p in parts])
+    return params

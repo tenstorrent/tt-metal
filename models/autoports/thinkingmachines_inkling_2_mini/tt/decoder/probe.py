@@ -1,0 +1,120 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Feed independent fp32 visit inputs to the complete fused decoder on TP4."""
+
+import argparse
+import os
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.weights import Checkpoint
+from ..fabric import Fabric
+from ..platform_probe import traced_us
+from ..roofline import VISITS
+from .program import descriptor
+from .weights import load, put
+
+
+def allocate(mesh, shape, dtype=ttnn.float32, tile=False):
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT if tile else ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+
+
+def check(fabric, weights, golden, visit):
+    mesh = fabric.mesh
+    batch = fabric.valid_rows
+    chunk = batch > 1
+
+    def oracle(v):
+        return torch.load(golden / f"layer_{v:02d}.pt", weights_only=True, map_location="cpu")
+
+    d = oracle(visit)
+    states = [put(mesh, t[:batch]) for t in (*d["blocks"].unbind(1), d["input"])]
+    prior = []
+    if 18 <= visit < 42:
+        prev = oracle(17 if visit < 30 else 29)
+        prior = [put(mesh, t[:batch]) for t in (prev["blocks"][:, -1], prev["output"])]
+    pos = torch.full((1, 16), -1, dtype=torch.int32)
+    pos[0, :batch] = torch.arange(batch)
+    positions = put(mesh, pos)
+    pages = put(mesh, torch.zeros(1, 16, dtype=torch.int32))
+    cache = [
+        allocate(mesh, [12, 128], ttnn.bfloat16),
+        allocate(mesh, [4, 128, 128], ttnn.bfloat16, True),
+        allocate(mesh, [3, 2304]),
+        allocate(mesh, [3, 2304]),
+    ]
+    residual = allocate(mesh, [batch, 2304])
+    output = allocate(mesh, [batch, 2304])
+    tensors, program = descriptor(
+        fabric, visit, weights, states, prior, positions, pages, cache, residual, output, chunk=chunk
+    )
+    print("launch", visit, batch)
+
+    def run():
+        return ttnn.generic_op(tensors, program)
+
+    run()
+    ttnn.synchronize_device(mesh)
+    print("finished", visit, batch)
+    samples = []
+    for name, dev in (("residual", residual), ("output", output)):
+        expect = d[name][:batch]
+        actual = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(dev)])
+        samples.append(actual[0])
+        err = (actual - expect).norm(dim=(1, 2)) / expect.norm()
+        gain = (actual * expect).sum(dim=(1, 2)) / expect.square().sum()
+        print(
+            name,
+            "relative",
+            err.tolist(),
+            "gain",
+            gain.tolist(),
+            "first",
+            actual[0, 0, :4].tolist(),
+            expect[0, :4].tolist(),
+        )
+        assert torch.equal(actual, actual[:1].expand_as(actual))
+        assert err.max() < (0.02 if name == "residual" else 0.1)
+    us = traced_us(mesh, run, repeats=16)
+    print("timing", visit, batch, us)
+    for name, dev, first in zip(("residual", "output"), (residual, output), samples):
+        for t in ttnn.get_device_tensors(dev):
+            torch.testing.assert_close(ttnn.to_torch(t), first, atol=0, rtol=0)
+    return samples
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
+    ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
+    args = ap.parse_args()
+    torch.set_num_threads(8)
+    ckpt = Checkpoint(
+        next(
+            (Path(os.environ["TT_METAL_HOME"]).parent / "hf/hub").glob(
+                "models--thinkingmachines--Inkling-2-Mini/snapshots/*"
+            )
+        )
+    )
+    golden = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro_fp32"
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
+    try:
+        fabrics = [Fabric(mesh, rows) for rows in args.batches]
+        for visit in args.visits:
+            print("loading", visit)
+            weights = load(mesh, ckpt, VISITS[visit])
+            ttnn.synchronize_device(mesh)
+            print("loaded", visit)
+            samples = [check(fabric, weights, golden, visit) for fabric in fabrics]
+            for a, b in zip(samples[0], samples[-1]):
+                torch.testing.assert_close(a[0], b[0], atol=0, rtol=0)
+            del weights
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
