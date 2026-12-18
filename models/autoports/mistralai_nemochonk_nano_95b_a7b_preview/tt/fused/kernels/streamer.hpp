@@ -47,6 +47,7 @@ constexpr uint32_t EPI_CLAMPED_SQ_RELU = 1;  // bit 0
 constexpr uint32_t EPI_ROUND = 2;            // bit 1: round to the 1+6 mantissa bits LoFi multiplies (sfpu_round.h)
 constexpr uint32_t FLAG_POP_ACT = 1;
 constexpr uint32_t FLAG_HIFI2 = 2;  // two fidelity phases (custom_mm_hifi2.h): weights with more than 1+4 mantissa bits
+constexpr uint32_t FLAG_HIFI2_PAIR = 4;  // experiment: the phase-pair variant instead of the phase-major one
 
 struct Job {
     uint32_t kt, nt, ct, kb, act_cb, act_sem, act_count, out_cb, epi, flags;
@@ -222,17 +223,22 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
             pack_reconfig_data_format(job.out_cb);
             custom_mm_block_init_short<transpose_w, MM_LAYOUT>(job.act_cb, w_cb, job.out_cb, job.ct);
         }
-        const bool hifi = job.flags & FLAG_HIFI2;
-        if (hifi) {
+        const bool hifi = job.flags & (FLAG_HIFI2 | FLAG_HIFI2_PAIR);
+        const bool pair = job.flags & FLAG_HIFI2_PAIR;
+        if (pair) {
             MATH((ncf_mm::hifi2_init<transpose_w>(job.act_cb, job.ct)));
+        } else if (hifi) {
+            MATH((ncf_mm::pm_init<transpose_w>(job.ct)));
         }
         if (job.epi & EPI_CLAMPED_SQ_RELU) {
             MATH((ncf_sfpu::clamped_sq_relu_init()));
         } else if (job.epi & EPI_ROUND) {
             MATH((ncf_sfpu::round_srcb_init()));
         }
-        if (hifi && job.epi != EPI_NONE) {
+        if (pair && job.epi != EPI_NONE) {
             MATH((ncf_mm::hifi2_reinit<transpose_w>()));  // the SFPU init reset ADDR_MOD_7
+        } else if (hifi && job.epi != EPI_NONE) {
+            MATH((ncf_mm::pm_reinit<transpose_w>()));
         }
         pack_block_contiguous_init(job.out_cb);
         if (job.act_sem != 0xFFFFFFFF) {
@@ -253,7 +259,9 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
                 const bool last = kb + 1 == kblocks;
                 for (uint32_t rt = 0; rt < RT; ++rt) {
                     UNPACK((llk_unpack_AB_custom_mm<false>(job.act_cb, w_cb, rt * job.kt + k0, 0, job.kb, job.ct)));
-                    if (hifi) {
+                    if (hifi && !pair) {
+                        MATH((ncf_mm::pm_block(rt * job.ct, job.kb)));
+                    } else if (pair) {
                         if (last) {
                             MATH((ncf_mm::hifi2_block<true>(job.act_cb, rt * job.ct, job.kb, job.ct)));
                         } else {

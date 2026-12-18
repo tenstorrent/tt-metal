@@ -86,7 +86,58 @@ def run(mesh, W, x, wdtype, hifi):
     return flat.reshape(N // 32, 2, 16).reshape(N)
 
 
+def variant_inputs(xmode):
+    """8 row tiles of 32 rows, each a different random-weight pattern (see VARIANTS)."""
+    torch.manual_seed(5)
+    W = torch.zeros(N, K)
+    r = lambda n=32, k=K: torch.randn(n, k).bfloat16().float()  # noqa: E731
+    W[0:32] = r()
+    W[32:64, 0:32] = r(32, 32)
+    W[64:96, 0:256] = r(32, 256)
+    W[96:128] = r().abs()
+    t = r()
+    W[128:160] = (t.view(torch.int32) & ~((1 << 19) - 1)).view(torch.float32)  # 1+4 mantissa bits (LoFi-exact)
+    W[160:192] = r()
+    W[192:224] = r() * (torch.arange(K) % 32 < 16).float()
+    W[224:256] = r() * ((torch.arange(K) // 32) % 2 == 0).float()
+    if xmode == "pm1":
+        x = torch.sign(torch.randn(1, K))
+    else:
+        x = round_srcb(torch.randn(1, K))
+    return W, x
+
+
+VARIANTS = ["all K", "k-tile 0", "first k-block", "W>0", "W 1+4 bits", "all K (2)", "k-face 0 only", "even k-tiles"]
+
+
+def main_variants(mesh):
+    for xmode in ("rand", "pm1"):
+        W, x = variant_inputs(xmode)
+        for wdtype, mode in [(ttnn.bfloat16, "0"), (ttnn.bfloat16, "1"), (ttnn.bfloat16, "2"), (ttnn.bfloat8_b, "1")]:
+            tag = f"{'bf16' if wdtype == ttnn.bfloat16 else 'bfp8'} {['LoFi', 'HiFi2', 'HiFi2pair'][int(mode)]} x={xmode}"
+            os.environ["NCF_HIFI"] = mode
+            try:
+                y = run(mesh, W, x, wdtype, False).double()
+            except Exception as e:  # noqa: BLE001
+                print(f"RES V {tag} ERROR {e}", flush=True)
+                continue
+            finally:
+                del os.environ["NCF_HIFI"]
+            ref = W.double() @ x[0].double()
+            for i, name in enumerate(VARIANTS):
+                a, b = y[32 * i:32 * (i + 1)], ref[32 * i:32 * (i + 1)]
+                print(f"RES V {tag:22s} {name:14s} gain {gain(a, b):.5f} rel {float((a - b).norm() / b.norm()):.3e}",
+                      flush=True)
+
+
 def main():
+    if os.environ.get("PROBE_VARIANTS"):
+        mesh = fmesh.open_mesh()
+        try:
+            main_variants(mesh)
+        finally:
+            fmesh.close_mesh(mesh)
+        return
     W, x = probe_inputs()
     mesh = fmesh.open_mesh()
     try:

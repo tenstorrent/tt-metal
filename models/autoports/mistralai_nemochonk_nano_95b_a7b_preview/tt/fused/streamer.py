@@ -38,6 +38,7 @@ def gain(dev, ref):
     return float((dev * ref).sum() / (ref * ref).sum())
 FLAG_POP_ACT = 1
 FLAG_HIFI2 = 2  # kernels/streamer.hpp: two fidelity phases (weights with more than 1+4 mantissa bits)
+FLAG_HIFI2_PAIR = 4  # experiment: phase-pair variant
 
 
 @dataclass
@@ -302,7 +303,7 @@ class Streamers:
         for j in self.jobs:
             kt, nt, ct, kb = self._job_shape(j, ci)
             words += [kt, nt, ct, kb, j.act_cb, j.act_sem, j.act_count, j.out_cb, j.epi,
-                      (FLAG_POP_ACT if j.pop_act else 0) | (FLAG_HIFI2 if self._hifi(j) else 0)]
+                      (FLAG_POP_ACT if j.pop_act else 0) | self._hifi(j)]
         assert len(words) == 1 + JOB_WORDS * len(self.jobs)
         return words
 
@@ -345,8 +346,10 @@ class Streamers:
     def _hifi(j):
         import os
 
-        v = os.environ.get("NCF_HIFI")  # experiment override: 0 = all LoFi, 1 = all HiFi2
-        return bool(int(v)) if v is not None else j.hifi
+        v = os.environ.get("NCF_HIFI")  # experiment override: 0 = all LoFi, 1 = all HiFi2, 2 = all HiFi2 (pair variant)
+        if v is not None:
+            return {0: 0, 1: FLAG_HIFI2, 2: FLAG_HIFI2_PAIR}[int(v)]
+        return FLAG_HIFI2 if j.hifi else 0
 
     def role(self) -> Role:
         if self.weight_tensor is None:

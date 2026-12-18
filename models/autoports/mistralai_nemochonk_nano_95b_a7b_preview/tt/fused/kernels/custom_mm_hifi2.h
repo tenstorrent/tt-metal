@@ -160,5 +160,90 @@ inline void hifi2_block(const std::uint32_t in0_cb, const std::uint32_t dst_inde
     }
 }
 
+
+// ---------------------------------------------------------------- phase-major variant (Default layout math)
+// The pair variant above issues the two phases of one face product back to back on the same DEST rows. This one
+// runs a tile's 4 face MVMULs in phase 0, returns SrcA/SrcB to the tile start and DEST to the tile base (ADDR_MOD_4,
+// fidelity + 1), then the same 4 in phase 1, like the stock HiFi matmul. It uses the non-split Default layout
+// (face products of the second k-face accumulate on the rows of the first, no finalization), which packs exactly as
+// DefaultSplitAcc: the pack init of the job's custom_mm_block_init stays valid.
+template <bool transpose>
+inline void pm_addrmod() {
+    constexpr std::uint8_t A0_SRCA = transpose ? 32 : 16;
+    constexpr std::uint8_t A1_SRCA = transpose ? (64 - 16) : 16;
+    addr_mod_t{
+        .srca = {.incr = A0_SRCA, .clr = 0, .cr = 0},
+        .srcb = {.incr = 0, .clr = 0, .cr = 0},
+        .dest = {.incr = 16, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_0);
+    addr_mod_t{
+        .srca = {.incr = A1_SRCA, .clr = 0, .cr = 0},
+        .srcb = {.incr = 16, .clr = 0, .cr = 0},
+        .dest = {.incr = 1024 - 16, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_1);
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb = {.incr = 0, .clr = 1, .cr = 0},
+        .dest = {.incr = 64, .clr = 0, .cr = 1},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_2);
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb = {.incr = 0, .clr = 1, .cr = 0},
+        .dest = {.incr = 0, .clr = 1, .cr = 0},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_3);
+    addr_mod_t{
+        .srca = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb = {.incr = 0, .clr = 1, .cr = 0},
+        .dest = {.incr = 0, .clr = 0, .cr = 1},
+        .fidelity = {.incr = 1, .clr = 0},
+    }
+        .set(ADDR_MOD_4);
+}
+
+inline void pm_mop(const std::uint32_t ct_dim) {
+    load_replay_buf(ckernel::math::replay_buf_offset, 7, [] {
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);  // phase 0: F0 @ F0 => 0
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);  //          F0 @ F1 => 16
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);  //          F1 @ F2 => 0
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);  //          F1 @ F3 => 16, back to the tile start, phase 1
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);  // phase 1
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+        TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+    });
+    const std::uint32_t base = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, 7);
+    const std::uint32_t end_tile = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+    const std::uint32_t end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+    ckernel_template tmp = ckernel_template(1, ct_dim, base, end_tile);
+    tmp.set_last_inner_loop_instr(end_block);
+    tmp.set_last_outer_loop_instr(end_block);
+    tmp.program();
+}
+
+template <bool transpose>
+inline void pm_init(const std::uint32_t ct_dim) {
+    pm_addrmod<transpose>();
+    pm_mop(ct_dim);
+    math::reset_counters(p_setrwc::SET_ABD_F);
+}
+
+template <bool transpose>
+inline void pm_reinit() {
+    pm_addrmod<transpose>();
+    reset_fidelity();
+}
+
+inline void pm_block(const std::uint32_t dst_index, const std::uint32_t kt_dim) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+    for (std::uint32_t i = 0; i < kt_dim; i++) {
+        TTI_MOP(1, 0, 0);
+    }
+}
+
 }  // namespace ncf_mm
 #endif
