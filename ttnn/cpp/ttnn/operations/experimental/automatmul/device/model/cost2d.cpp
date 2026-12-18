@@ -6710,13 +6710,16 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                 break;
             }
         }
-        if (b && b->dram_bound && b->tpb > 0.0) {
+        // (scoped to the resident activation, where the evidence is: every sweep row behind the rule is res 1; a res 0
+        // move, g4q_idx_dn 2:2:2 -> 4:5:1, measured +0.9 % Galaxy 292386 / +2.3 % QB2 292387)
+        if (b && b->dram_bound && b->tpb > 0.0 && b->ch.cfg.sp_res) {
             const Cand* w = b;
             for (const auto& c : cands) {
                 // (the same tiles per K block as the pick: the reader's priced loop per block is then the same, so the
                 // candidates differ in how that block spreads over the banks and in the readers, not in loop work the
                 // price may misjudge)
-                if (!c.dram_bound || c.tpb <= 0.0 || c.ch.cfg.pcn * c.ch.cfg.ibw != b->ch.cfg.pcn * b->ch.cfg.ibw) {
+                if (!c.dram_bound || c.tpb <= 0.0 || !c.ch.cfg.sp_res ||
+                    c.ch.cfg.pcn * c.ch.cfg.ibw != b->ch.cfg.pcn * b->ch.cfg.ibw) {
                     continue;
                 }
                 bool tie = true;

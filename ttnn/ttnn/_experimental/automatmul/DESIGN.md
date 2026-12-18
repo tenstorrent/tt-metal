@@ -8184,7 +8184,14 @@ ibw x mc, vc 0 / 1 on four cells; 750 configs a platform):
   0.824 (0.872), kol_idx_gu 0.854 (0.921), q36_dn_b1 0.664 (0.773), glm_gu 522.6 us = 0.723 (564.5 = 0.780; the
   coordinator-accepted regression is gone), glm_dn 0.669 (0.694), g4q_idx_dn 0.838 (0.831: +0.9 %, the one move that did
   not gain); the other 11 cells unchanged (0.999-1.001). Every cell <= tt (0.355-0.913). SP_FASTRD: no gain (within
-  +-1 % on decode, +3 % on the prefill chunks): it stays a hook.
+  +-1 % on decode, +3 % on the prefill chunks; -11 % on q36 b8's one-column 1:3:4 only): it stays a hook.
+  QB2 exabox 292387 (qb2-120-p03t06, same tree, same arms): g4q_idx_gu 91.59 us = 0.903 of tt (spm3's pick 97.27 =
+  0.959), g4_gu_dec 0.807 (0.830), kol_idx_gu 0.885 (0.926), glm_gu 0.722 (0.779), q36_dn_b1 0.629 (0.731), glm_dn
+  0.674 (0.698), g4q_idx_dn 0.868 (0.849: +2.3 %); every cell <= tt. **The rule is scoped to a resident activation**
+  (pick and candidates res 1), where every sweep row behind it is: the one res 0 move that lost (g4q_idx_dn, +0.9 % /
+  +2.3 %) and the two that gained (q36_dn_b1, glm_dn) go back to their earlier picks. Final moves, each measured on both
+  platforms in 292386 / 292387: g4q_idx_gu 1:1:4 -> 2:5:2, g4_gu_dec 1:1:4 -> 1:2:4, kol_idx_gu 1:2:5 -> 1:3:5 (the tie
+  rule), glm_gu 2:3:16 mc 1 -> 2:7:8 res 0 mc 1 (the multicast rule); every other cell's pick is spm3's.
 - SP_DOOR (GDDR's hol_waits composition, hook): g4q 0.951 of tt on Galaxy, kol 0.784, but g4_gu_dec 1.032, g4_dn_dec 1.037,
   gpt_down 1.011 (it moves them to ibw 11): over-favours deep ibw; not shippable; planning 0.07-0.66 s.
 - Gates: QB2 sparse tests 85 / 87 (the 2 failures: the F19 test built ttnn.Tile([th, 64]), which ttnn refuses; fixed),
