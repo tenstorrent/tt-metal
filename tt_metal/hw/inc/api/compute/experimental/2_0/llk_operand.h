@@ -46,7 +46,8 @@ namespace experimental {
 #if defined(ENABLE_LLK_ASSERT)
 namespace detail {
 
-// An operand whose source does not say which of its pages hold data: every tile passes the page check.
+// An operand that is not checked: every tile passes. Its source has no bound to give (for example, the operand was
+// made from a raw L1 address), or its source was made with BoundsCheck::Off.
 struct UncheckedPages {};
 
 // An operand that starts `base_offset_bytes` bytes into the L1 region of a LocalTensorAccessor, whose pages are laid
@@ -62,13 +63,15 @@ struct RegionBytes {
     std::uint32_t size_bytes;
 };
 
-// What an operand knows about which of its pages hold data. Plain data, copied with the operand.
+// The bounds check an operand carries: which of the bytes from its base it may touch. Plain data, copied with the
+// operand.
 using PageCheck = std::variant<UncheckedPages, LtaPages, RegionBytes>;
 
-// Returns whether the `num_bytes` bytes at `byte_offset` from the operand's base hold data, or no value when the
-// operand does not say which of its pages hold data. On a LocalTensorAccessor region, the range holds data when its
-// first byte is in a page that holds data.
-inline std::optional<bool> holds_data_at(const PageCheck& check, std::uint32_t byte_offset, std::uint32_t num_bytes) {
+// Returns whether the `num_bytes` bytes at `byte_offset` from the operand's base pass the bounds check `check`, or no
+// value when the check is UncheckedPages. With LtaPages, the range passes when its first byte is in a page that holds
+// data.
+inline std::optional<bool> passes_bounds_check(
+    const PageCheck& check, std::uint32_t byte_offset, std::uint32_t num_bytes) {
     if (const LtaPages* lta = std::get_if<LtaPages>(&check)) {
         return tensor_accessor::is_local_page_valid(
             lta->layout, (lta->base_offset_bytes + byte_offset) / lta->page_size_bytes);
@@ -101,7 +104,7 @@ struct LLKOperand {
     constexpr explicit LLKOperand(std::uint32_t addr) : l1_address(addr) {}
 
 #if defined(ENABLE_LLK_ASSERT)
-    // In LLK debug mode: which of the operand's pages hold data, checked for each tile an op touches.
+    // In LLK debug mode: the operand's bounds check, checked for each tile an op touches.
     detail::PageCheck page_check{};
 
     // The check types, named through the operand type so that the operand's sources can build them.
@@ -117,12 +120,14 @@ struct LLKOperand {
     // The descriptor the LLK APIs accept (buffer L1 format + geometry).
     static constexpr LLKMemDescriptor descriptor = LLKMemDescriptor{Format, Shape};
 
-    /** @brief Whether tile `tile_index` of `op` is in a page that holds data, as LLK ops check in LLK debug mode.
+    /** @brief Whether tile `tile_index` of `op` passes the operand's bounds check, as LLK ops check in LLK debug mode.
      *
      * Found by argument-dependent lookup: call it unqualified, as is_access_valid(op, tile_index).
-     * For an operand that a Scratchpad makes, it returns whether the whole tile is inside the scratchpad.
-     * Returns no value outside LLK debug mode, and for an operand that does not say which of its pages hold data
-     * (an operand made from a raw L1 address). Unlike an LLK op, it does not assert.
+     * The bounds check comes from the operand's source (see api/bounds_check.h). For a LocalTensorAccessor, the tile
+     * must be in a page that holds tensor data. For a Scratchpad, the whole tile must be inside the scratchpad.
+     * Returns no value outside LLK debug mode, for an operand whose source was made with BoundsCheck::Off, for an
+     * operand on a LocalTensorAccessor that does not know which of its pages hold tensor data, and for an operand made
+     * from a raw L1 address. Unlike an LLK op, it does not assert.
      *
      * @param op         The operand.
      * @param tile_index Index of the tile from the operand's base.
@@ -130,7 +135,7 @@ struct LLKOperand {
     [[nodiscard]] friend std::optional<bool> is_access_valid(const LLKOperand& op, std::uint32_t tile_index) {
 #if defined(ENABLE_LLK_ASSERT)
         constexpr std::uint32_t stride_bytes = tile_stride_words(Format, Shape) * 16;
-        return detail::holds_data_at(op.page_check, tile_index * stride_bytes, stride_bytes);
+        return detail::passes_bounds_check(op.page_check, tile_index * stride_bytes, stride_bytes);
 #else
         (void)op;
         (void)tile_index;
@@ -142,11 +147,11 @@ struct LLKOperand {
 namespace detail {
 // Absolute per-tile L1 base for operand `op` at `tile_index` (16B words). Stride folds to a compile-time
 // constant via tile_stride_words (one tile's L1 size). Shared by every block/absolute-addressing op.
-// In LLK debug mode, LLK_ASSERT checks that the tile is in a page of the operand that holds data.
+// In LLK debug mode, LLK_ASSERT checks that the tile passes the operand's bounds check.
 template <DataFormat Format, TensorShape Shape>
 ALWI std::uint32_t tile_address(const LLKOperand<Format, Shape>& op, std::uint32_t tile_index) {
     constexpr std::uint32_t stride = tile_stride_words(Format, Shape);
-    LLK_ASSERT(is_access_valid(op, tile_index).value_or(true), "LLK operand tile is in a page with no data");
+    LLK_ASSERT(is_access_valid(op, tile_index).value_or(true), "LLK operand tile fails the operand's bounds check");
     return op.l1_address + tile_index * stride;
 }
 }  // namespace detail

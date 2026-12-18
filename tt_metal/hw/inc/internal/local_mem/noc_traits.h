@@ -70,7 +70,8 @@ struct noc_traits_t<CoreLocalMem<T, AddressType>> {
     }
 };
 
-// Scratchpad: `offset_bytes` is bounds-checked with an assertion.
+// Scratchpad: `offset_bytes` is bounds-checked with an assertion, unless the scratchpad was made with
+// BoundsCheck::Off.
 template <typename T>
 struct noc_traits_t<Scratchpad<T>> {
     struct src_args_type {
@@ -83,13 +84,13 @@ struct noc_traits_t<Scratchpad<T>> {
 
     template <Noc::AddressType address_type>
     static auto src_addr(const Scratchpad<T>& src, const Noc& noc, const src_args_type& args) {
-        ASSERT(args.offset_bytes < src.size_in_bytes());
+        ASSERT(src.holds_byte(args.offset_bytes));
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(src.local_mem()) + args.offset_bytes);
     }
     template <Noc::AddressType address_type>
     static auto dst_addr(const Scratchpad<T>& dst, const Noc& noc, const dst_args_type& args) {
-        ASSERT(args.offset_bytes < dst.size_in_bytes());
+        ASSERT(dst.holds_byte(args.offset_bytes));
         return local_mem::detail::endpoint_addr<address_type>(
             noc, local_mem::detail::AddressAccess::address(dst.local_mem()) + args.offset_bytes);
     }
@@ -99,10 +100,16 @@ struct noc_traits_t<Scratchpad<T>> {
         // writing into other kernels' private memory. Revisit only if a real use case appears.
         static_assert(false, "Scratchpad cannot be used as a NoC multicast destination");
     }
+
+    // Whether the `num_bytes` bytes at `offset_bytes` lie inside the scratchpad, or the scratchpad was made with
+    // BoundsCheck::Off.
+    static bool holds_bytes(const Scratchpad<T>& scratchpad, uint32_t offset_bytes, uint32_t num_bytes) {
+        return scratchpad.holds_bytes(offset_bytes, num_bytes);
+    }
 };
 
 // LocalTensorAccessor: in LLK debug mode, a transfer asserts that the bytes it moves at the accessor are in pages that
-// hold tensor data (see noc_checks_transfer_bytes_v).
+// hold tensor data, unless the accessor was made with BoundsCheck::Off (see noc_checks_transfer_bytes_v).
 template <typename T>
 struct noc_traits_t<LocalTensorAccessor<T>> {
     struct src_args_type {

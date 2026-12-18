@@ -12,6 +12,7 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/buf_rw_note.h"
 #include "api/debug/assert.h"
+#include "api/bounds_check.h"
 #include "api/llk_operand_offset.h"
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
@@ -40,9 +41,10 @@ struct noc_traits_t;
  *  - Legacy: construct from a raw L1 base address
  * @code
  *   // T is the element type of the local region, chosen by the kernel author.
- *   LocalTensorAccessor<T> a(tensor::my_host_declared_accessor_name); // Metal 2.0
- *   LocalTensorAccessor<T> b(l1_base_address);                        // legacy
- *   auto& elem = a[0];                                                // read or write
+ *   LocalTensorAccessor<T> a(tensor::my_host_declared_accessor_name);                   // Metal 2.0
+ *   LocalTensorAccessor<T> c(tensor::my_host_declared_accessor_name, BoundsCheck::Off); // no bounds check
+ *   LocalTensorAccessor<T> b(l1_base_address);                                          // legacy
+ *   auto& elem = a[0];                                                                  // read or write
  * @endcode
  *
  * Notes:
@@ -52,6 +54,8 @@ struct noc_traits_t;
  *    tensor data (not padding, not unused bank space). operator[], scoped_lock() and NoC transfers then check with
  *    ASSERT (see api/debug/assert.h for when it's activated) that they touch only those pages, and LLK ops check the
  *    same for each tile of an operand that operand() makes. local_mem() is never checked.
+ *  - Construct with BoundsCheck::Off (see api/bounds_check.h) to turn off every check of the accessor and of the LLK
+ *    operands it makes.
  *
  * Template parameters:
  * @tparam T  Element type stored in the local region.
@@ -59,14 +63,16 @@ struct noc_traits_t;
 template <typename T>
 class LocalTensorAccessor {
 public:
-    // Construct from a Metal 2.0 binding token, from the host-declared accessor name.
+    // Construct from a Metal 2.0 binding token, from the host-declared accessor name, with the bounds check
+    // `bounds_check` (see api/bounds_check.h).
     // (tensor::<accessor_name> constant is in the generated, auto-included kernel_bindings_generated.h.)
     // e.g.
     // LocalTensorAccessor<T> my_local_accessor(tensor::my_host_declared_accessor_name);
     //
     template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
     [[nodiscard]] explicit LocalTensorAccessor(
-        tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET> token) noexcept :
+        tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET> token,
+        BoundsCheck bounds_check = BoundsCheck::Default) noexcept :
         // The region's L1 base address is stored in the CRTA at the token-supplied offset.
         // Delegates to the legacy constructor, which takes a raw L1 base address.
         LocalTensorAccessor(get_common_arg_val<uint32_t>(ADDR_CRTA_OFFSET / sizeof(uint32_t))) {
@@ -86,16 +92,18 @@ public:
 #if defined(ENABLE_LLK_ASSERT)
         // Any runtime accessor fields follow the base-address word, as for a TensorAccessor built from the token.
         init_page_check<TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>>(
-            token.page_check_rta_offset_, tensor_accessor::detail::read_page_check_word(token));
+            bounds_check, token.page_check_rta_offset_, tensor_accessor::detail::read_page_check_word(token));
 #else
         (void)token;
+        (void)bounds_check;
 #endif
     }
 
-    // Construct from a Metal 2.0 per-node binding token.
+    // Construct from a Metal 2.0 per-node binding token, with the bounds check `bounds_check`.
     template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
     [[nodiscard]] explicit LocalTensorAccessor(
-        tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET> token) noexcept :
+        tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET> token,
+        BoundsCheck bounds_check = BoundsCheck::Default) noexcept :
         LocalTensorAccessor(get_arg_val<uint32_t>(ADDR_RTA_OFFSET / sizeof(uint32_t))) {
         static_assert(
             !tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>::args_t::is_dram,
@@ -109,16 +117,18 @@ public:
         tt_buf_rw::note_opaque();
 #if defined(ENABLE_LLK_ASSERT)
         init_page_check<typename tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>::args_t>(
-            token.page_check_rta_offset_, tensor_accessor::detail::read_page_check_word(token));
+            bounds_check, token.page_check_rta_offset_, tensor_accessor::detail::read_page_check_word(token));
 #else
         (void)token;
+        (void)bounds_check;
 #endif
     }
 
     // Construct from the "binding not present" token.
     // Meant to be used with `get_token_if_present` to make the token-not-exist branch compile.
     // This will never be run in runtime & NullTensorBindingToken is not constructible.
-    [[nodiscard]] explicit LocalTensorAccessor(const tensor_accessor::NullTensorBindingToken&) noexcept :
+    [[nodiscard]] explicit LocalTensorAccessor(
+        const tensor_accessor::NullTensorBindingToken&, BoundsCheck /*bounds_check*/ = BoundsCheck::Default) noexcept :
         LocalTensorAccessor(uint32_t{0}) {}
 
     // Legacy constructor: from a raw node-local L1 base address (a byte address).
@@ -132,7 +142,8 @@ public:
     /** @brief Access the element at the given index (read or write).
      *
      * Watcher validates the addresses in debug builds.
-     * In LLK debug mode, the element is checked with ASSERT to be in a page that holds tensor data.
+     * In LLK debug mode, the element is checked with ASSERT to be in a page that holds tensor data, unless the
+     * accessor was made with BoundsCheck::Off.
      *
      * @param index Element index into the local region.
      * @return Reference to the element at the given index.
@@ -147,8 +158,9 @@ public:
      * debug mode.
      *
      * Found by argument-dependent lookup: call it unqualified, as is_access_valid(accessor, index).
-     * Returns no value when the page check is off: outside LLK debug mode, or when the accessor does not know which
-     * of its pages hold tensor data. Unlike operator[], it does not assert.
+     * Returns no value when the page check is off: outside LLK debug mode, when the accessor was made with
+     * BoundsCheck::Off, or when the accessor does not know which of its pages hold tensor data. Unlike operator[], it
+     * does not assert.
      *
      * @param accessor The accessor.
      * @param index    Element index into the local region.
@@ -166,7 +178,8 @@ public:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<tensor::token>)
     // - offset: Where the operand starts in the region; LLK ops index tiles from there. (default: the region's base)
     //
-    // In LLK debug mode, the operand carries the region's page layout, so that LLK ops check each tile they touch.
+    // In LLK debug mode, LLK ops check that each tile they touch is in a page that holds tensor data, unless the
+    // accessor was made with BoundsCheck::Off.
     template <typename Operand>
     [[nodiscard]] Operand operand(TileOffset offset = TileOffset{0}) const noexcept {
         // tile_stride_words is in 16-byte L1 words.
@@ -177,7 +190,8 @@ public:
 
     /** @brief Lock num_elements elements starting at element `offset`.
      *
-     * In LLK debug mode, the locked elements are checked with ASSERT to be in pages that hold tensor data.
+     * In LLK debug mode, the locked elements are checked with ASSERT to be in pages that hold tensor data, unless
+     * the accessor was made with BoundsCheck::Off.
      *
      * @param offset       Index of the first element to lock.
      * @param num_elements Number of T elements to lock.
@@ -201,7 +215,8 @@ private:
     friend struct ::noc_traits_t<LocalTensorAccessor>;
 
 #if defined(COMPILE_FOR_TRISC)
-    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base.
+    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base. In LLK debug
+    // mode, it carries the accessor's page check.
     // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
     template <typename Operand>
     [[nodiscard]] Operand operand_at(uint32_t offset_bytes) const noexcept {
@@ -234,11 +249,13 @@ private:
 #if defined(ENABLE_LLK_ASSERT)
     // Turns on the page check of the tensor described by `Args`, given the binding token's page check word offset and
     // this node's page check word: its bank index for a sharded tensor, and the number of its local pages that hold
-    // data for an interleaved tensor. Leaves it off when the token has no page check word, or the page size is not
-    // known.
+    // data for an interleaved tensor. Leaves it off when `bounds_check` is BoundsCheck::Off, the token has no page
+    // check word, or the page size is not known.
     template <typename Args>
-    void init_page_check(uint32_t page_check_rta_offset, uint32_t page_check_word) noexcept {
-        if (page_check_rta_offset == tensor_accessor::kNoPageCheckRtaOffset || Args::AlignedPageSize == 0) {
+    void init_page_check(BoundsCheck bounds_check, uint32_t page_check_rta_offset, uint32_t page_check_word) noexcept {
+        // A value outside BoundsCheck is BoundsCheck::Default.
+        if (bounds_check == BoundsCheck::Off || page_check_rta_offset == tensor_accessor::kNoPageCheckRtaOffset ||
+            Args::AlignedPageSize == 0) {
             return;
         }
         if constexpr (Args::is_sharded) {
@@ -250,7 +267,6 @@ private:
         aligned_page_size_ = Args::AlignedPageSize;
         checks_pages_ = true;
     }
-
 #endif
 
     // Returns whether every element of [offset, offset + num_elements) is in a page that holds tensor data, or no
@@ -305,19 +321,22 @@ private:
  *
  * Usage:
  *   auto local_accessors = make_local_tensor_accessors<uint32_t>(tensor::inputs);
+ *   auto unchecked_accessors = make_local_tensor_accessors<uint32_t>(tensor::inputs, BoundsCheck::Off);
  *   auto& acc = local_accessors[i];  // i-th LocalTensorAccessor in the sequence
  *   auto& elem = acc[0];            // element in that accessor's local L1 region
  *
  * @tparam T Element type stored in each local region.
  * @param tokens constexpr tuple of TensorBindingTokens from a TensorBindingSequence
  *               (tensor::<sequence_name>).
+ * @param bounds_check The bounds check of every accessor (see api/bounds_check.h).
  * @return std::array<LocalTensorAccessor<T>, N>, one per token, in sequence order.
  */
 template <typename T, typename... Tokens>
-std::array<LocalTensorAccessor<T>, sizeof...(Tokens)> make_local_tensor_accessors(const std::tuple<Tokens...>& tokens) {
+std::array<LocalTensorAccessor<T>, sizeof...(Tokens)> make_local_tensor_accessors(
+    const std::tuple<Tokens...>& tokens, BoundsCheck bounds_check = BoundsCheck::Default) {
     return std::apply(
-        [](const auto&... toks) {
-            return std::array<LocalTensorAccessor<T>, sizeof...(Tokens)>{LocalTensorAccessor<T>(toks)...};
+        [bounds_check](const auto&... toks) {
+            return std::array<LocalTensorAccessor<T>, sizeof...(Tokens)>{LocalTensorAccessor<T>(toks, bounds_check)...};
         },
         tokens);
 }

@@ -35,6 +35,7 @@ set(HW_JIT_API_HEADERS
     inc/api/numeric/int32.h
     inc/api/kernel_thread_globals.h
     inc/api/llk_operand_from_tokens.h
+    inc/api/bounds_check.h
     inc/api/llk_operand_offset.h
     inc/api/tensor/tensor_accessor.h
     inc/api/tensor/tensor_accessor_args.h
