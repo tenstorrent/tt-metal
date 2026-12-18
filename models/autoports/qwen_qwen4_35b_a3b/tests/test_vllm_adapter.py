@@ -144,11 +144,22 @@ def main():
         o = ad.prefill_forward(toks_tensor([A2], 306), np.array([256]), np.array([306]), pt, None, empty_slots=[8])
         check("prefix hit, chunked run's blocks (its snapshot) vs one-shot", o[0, 0], ref2, kl_max=0.1)
         ok &= ad.stats["restores"] == 2
-        # 3c: blocks no snapshot was computed against (not a real vLLM hit; exercises the fallback): recompute from 0
+        # 3c: blocks no snapshot was computed against (not a real vLLM hit; exercises the fallback), strict block
+        # pairing (QWEN4_SNAP_XBLOCK=0): recompute from 0
+        ad.snap_xblock = False
         pt = pt_rows(1900)
         o = ad.prefill_forward(toks_tensor([A2], 306), np.array([256]), np.array([306]), pt, None, empty_slots=[6])
         check("prefix hit, unknown blocks (recompute) == one-shot", o[0, 0], ref2)
         ok &= ad.stats["block_mismatch"] == 1 and ad.stats["recompute"] == 1
+        ad.snap_xblock = True
+        # 3d: a mixed page table, as vLLM builds after two runs cached the same prefix (blocks 0-1 from refA's run at
+        # 1.., blocks 2-3 from the chunked run at 260..): no exact match; the newest snapshot of the tokens is restored
+        pt = pt_rows(1)
+        pt[0, 2:4] = torch.tensor([262, 263])
+        pt[0, 4:] = torch.arange(1200, 1200 + W - 4)
+        o = ad.prefill_forward(toks_tensor([A2], 306), np.array([256]), np.array([306]), pt, None, empty_slots=[4])
+        check("prefix hit, mixed blocks (restore_xblock) vs one-shot", o[0, 0], ref2, kl_max=0.1)
+        ok &= ad.stats["restores_xblock"] == 1 and ad.stats["recompute"] == 1
         # 4: scaffold decode, greedy, on slot 5 (B: 77 tokens, blocks from 390) vs teacher-forced one-shot
         seq = list(Bp)
         nxt = int(refB.argmax())

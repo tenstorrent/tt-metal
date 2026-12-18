@@ -133,6 +133,15 @@ class SnapshotStore:
                 self.entries.move_to_end(k)
             return bool(hit)
 
+    def get_prefix(self, tokkey):
+        """Most recently used snapshot of this token prefix, whatever its K/V blocks (None if none)."""
+        with self.lock:
+            hit = [k for k, e in self.entries.items() if e[1] == tokkey]
+            if not hit:
+                return None
+            self.entries.move_to_end(hit[-1])
+            return self.entries[hit[-1]]
+
     def get(self, skey):
         with self.lock:
             e = self.entries.get(skey)
@@ -733,6 +742,9 @@ class Qwen4ForCausalLM:
         # no snapshot (and no row split for one) below this many tokens: a snapshot costs a host copy of the slot's
         # whole GDN/PLE state on the TTFT path, worth it only when recomputing the prefix costs more
         self.snapshot_min = int(os.environ.get("QWEN4_SNAPSHOT_MIN", "1024"))
+        # QWEN4_SNAP_XBLOCK=1 (default): a row whose page table matches no snapshot's K/V blocks restores the newest
+        # snapshot of the same token prefix instead of recomputing from 0; 0 = strict block pairing (old behaviour)
+        self.snap_xblock = os.environ.get("QWEN4_SNAP_XBLOCK", "1") == "1"
         self.tt = dict(n=0, prefill=0.0, snapshot=0.0, after=0.0, other=0.0)  # prefill_forward host time split (s)
         self.stats = dict(
             prefill_rows=0,
@@ -742,6 +754,7 @@ class Qwen4ForCausalLM:
             restores=0,
             recompute=0,
             block_mismatch=0,
+            restores_xblock=0,
             deferred_tail_tokens=0,
         )
         self.host_decode_steps = 0
@@ -923,6 +936,16 @@ class Qwen4ForCausalLM:
                             [(o[:6], o[-3:]) for o in old],
                             diff,
                         )
+                if snap is None and self.snap_xblock:
+                    # same tokens, other K/V blocks: vLLM hands a row the blocks of whichever run cached each block
+                    # hash first, so after two runs computed a prefix concurrently (or a recompute rewrote it) a row's
+                    # page table mixes blocks of several runs of the same tokens and no snapshot matches it exactly.
+                    # Their K/V differ from this state's own only at bf16 rounding of other padded shapes (SERVING_NOTES
+                    # 7, failure 1: numerics, not a defect), and the row reads those mixed blocks whatever state it
+                    # restores; recomputing from 0 instead cost 94% of deepswe-short's prefill (SERVING_NOTES 7.9).
+                    snap = _STORE.get_prefix(tokkey)
+                    if snap is not None:
+                        self.stats["restores_xblock"] += 1
                 if snap is not None:
                     self.slots.restore(slot, snap[2])
                     self.hist[slot] = toks[:s]
