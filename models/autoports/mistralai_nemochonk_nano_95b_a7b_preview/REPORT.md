@@ -136,6 +136,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 12:50Z: accuracy defect fixed — prefill shared expert gain 1.0017 vs fp32 (bound 1e-3). Cause: ttnn.tanh on bf16
+  uses a 6-term polynomial (rel err up to 1e-3, sign-varying), squared by the activation. Fix: fp32 h and one SFPU
+  op with the accurate tanh (898d9aa0d05): gain 1.0001, shared stage 1.71 -> 1.43 ms at 8192. Decode already used
+  the accurate tanh (z gain 1.00003). Routed experts keep the polynomial tanh: its effect after the routed norm is
+  rel 5.7e-4, gain 1.0000 (host emulation).
+- 12:15Z: first served run with fused traced decode died at the first replay: 122 buffers allocated by prefill after
+  the decode trace capture were still alive (trace allocation tracker). Investigating (tests/test_generator_trace.py).
 - 07:45Z: a sed edit of model.py left a syntax error at HEAD for ~30 min (commit 1a24ccdf199, fixed in the next
   lead commit); the MoE agent caught it. Since then every lead edit is parsed before commit.
 - 07:05Z Ring all-reduce hung on a fresh mesh (jobs model_prefill2/3, dbg_allreduce) and worked again after a
