@@ -1429,3 +1429,8 @@ def test_placeholder_ids_cover_video_blocks():
     blocks = vision_block_ids(ids, vision_placeholder_ids(IMG_mm_attention_mask, VID_mm_attention_mask))
     assert blocks.tolist() == [-1, -1, -1, 0, 0, 0, 0, 0, -1, -1]
     assert build_mm_prefill_masks(blocks, 16, sliding_window=4) is not None
+
+
+def test_unified_vision_embedder_rejects_invalid_checkpoint(expect_error):
+    with expect_error(KeyError, "not a unified Gemma-4 checkpoint"):
+        Gemma4UnifiedVisionEmbedder(mesh_device=None, state_dict={}, text_hidden_size=1)
