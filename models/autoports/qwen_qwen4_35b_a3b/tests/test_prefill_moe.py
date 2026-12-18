@@ -65,7 +65,22 @@ def main():
         p = pcc(out[valid], ref[valid])
         rel = float((out[valid] - ref[valid]).norm() / ref[valid].norm())
         print(f"items {len(items)} R {R}: pcc {p:.6f} rel {rel:.4f}", flush=True)
-        print("PASS" if p > 0.999 else "FAIL", flush=True)
+        # in-place row gather (x_rm + gidx) must give the same rows bit for bit
+        Tp = -(-T // 32) * 32
+        xr = torch.zeros(Tp, c.hidden).bfloat16()
+        xr[:T] = x
+        xr_d = ttnn.from_torch(xr, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=md, mesh_mapper=rep)
+        gi_d = ttnn.from_torch(
+            torch.as_tensor(gidx, dtype=torch.int32).reshape(R // 32, 32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            mesh_mapper=rep,
+        )
+        out_g = host(P.run(xr_d, m["Wegu"], m["Wed"], items, R, gidx=gi_d))[0, 0]
+        same = bool(torch.equal(out_g[valid], out[valid]))
+        print(f"gather path identical: {same}", flush=True)
+        print("PASS" if p > 0.999 and same else "FAIL", flush=True)
         # timing: T=4096 uniform routing
         T = 4096
         ids = np.stack([rng.choice(c.n_experts, K, replace=False) for _ in range(T)])
@@ -77,13 +92,31 @@ def main():
             device=md,
             mesh_mapper=rep,
         )
-        for it in range(3):
-            ttnn.synchronize_device(md)
-            t0 = time.perf_counter()
-            dn = P.run(xs_d, m["Wegu"], m["Wed"], items, R)
-            ttnn.synchronize_device(md)
-            print(f"[time T=4096] items {len(items)} R {R}: {(time.perf_counter() - t0) * 1e3:.3f} ms", flush=True)
-            ttnn.deallocate(dn)
+        xr_d = ttnn.from_torch(
+            torch.randn(T, c.hidden).bfloat16(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            mesh_mapper=rep,
+        )
+        gi_d = ttnn.from_torch(
+            torch.as_tensor(gidx, dtype=torch.int32).reshape(R // 32, 32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            mesh_mapper=rep,
+        )
+        for tag, args in (("xs", (xs_d,)), ("gather", (xr_d,))):
+            for it in range(3):
+                ttnn.synchronize_device(md)
+                t0 = time.perf_counter()
+                dn = P.run(args[0], m["Wegu"], m["Wed"], items, R, gidx=gi_d if tag == "gather" else None)
+                ttnn.synchronize_device(md)
+                print(
+                    f"[time T=4096 {tag}] items {len(items)} R {R}: {(time.perf_counter() - t0) * 1e3:.3f} ms",
+                    flush=True,
+                )
+                ttnn.deallocate(dn)
     finally:
         ttnn.close_mesh_device(md)
 

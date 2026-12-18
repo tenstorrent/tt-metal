@@ -804,10 +804,16 @@ class Qwen4Prefill:
         gidx, pos_of, items, R = route_layout(ids, c.n_experts)
         self.T("moe_experts")
         x_rm = ttnn.reshape(ttnn.to_layout(xm, RM), [Tp, c.hidden])
-        gi = self.up(torch.as_tensor(gidx, dtype=torch.int32).reshape(1, R), ttnn.uint32, RM)
-        xs = ttnn.reshape(ttnn.embedding(gi, x_rm, layout=TILE, dtype=BF16), [1, 1, R, c.hidden])
-        self.T("moe_e_kernel")
-        dn = self.moek.run(xs, m["Wegu"], m["Wed"], items, R)
+        if os.environ.get("QWEN4_PF_MOE_GATHER", "1") == "1":
+            # the kernel reads each token row in place (gidx) and tilizes it: no gathered copy in DRAM
+            gi = self.up(torch.as_tensor(gidx, dtype=torch.int32).reshape(R // 32, 32), ttnn.uint32, RM)
+            self.T("moe_e_kernel")
+            dn = self.moek.run(x_rm, m["Wegu"], m["Wed"], items, R, gidx=gi)
+        else:
+            gi = self.up(torch.as_tensor(gidx, dtype=torch.int32).reshape(1, R), ttnn.uint32, RM)
+            xs = ttnn.reshape(ttnn.embedding(gi, x_rm, layout=TILE, dtype=BF16), [1, 1, R, c.hidden])
+            self.T("moe_e_kernel")
+            dn = self.moek.run(xs, m["Wegu"], m["Wed"], items, R)
         self.T("moe_e_weight_gather")
         if os.environ.get("QWEN4_PF_PCR", "0") != "1":
             return self._combine(dn, pos_of, wts, T, Tp, R, sh)

@@ -84,6 +84,8 @@ class PrefillMoE:
             ("act", ttnn.bfloat16, 2048, 4 * 8),
             ("wd", ttnn.bfloat8_b, 1088, 2 * 2 * 8),
             ("out", ttnn.bfloat16, 2048, 2 * 8),
+            ("xrm", ttnn.bfloat16, 2048, 2 * 64),
+            ("gi", ttnn.float32, 4096, 1),
         ]
         cbs, ids = [], {}
         for i, (n, dt, page, nt) in enumerate(spec):
@@ -92,8 +94,9 @@ class PrefillMoE:
             cbs.append(ttnn.CBDescriptor(total_size=page * nt, core_ranges=crs, format_descriptors=[f]))
         return cbs, ids
 
-    def run(self, xs, wegu, wed, items, R):
-        """xs [1, 1, R, 2048] bf16 TILE -> dn [1, 1, R, 2048] bf16 TILE."""
+    def run(self, xs, wegu, wed, items, R, gidx=None):
+        """xs [1, 1, R, 2048] bf16 TILE -> dn [1, 1, R, 2048] bf16 TILE; or (gidx given: [R/32, 32] uint32 RM)
+        xs = x_rm [Tp, 2048] bf16 ROW_MAJOR, row r of the expert-grouped layout = x_rm[gidx[r]]."""
         per = assign(items)
         assert max(len(p) for p in per) <= MAXI, "too many items per core"
         cores = [_core(i) for i in range(NCORES)]
@@ -113,7 +116,7 @@ class PrefillMoE:
             device=self.mesh,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        named = [(f"cb_{n}", i) for n, i in ids.items()] + [("ablate", self.ablate)]
+        named = [(f"cb_{n}", i) for n, i in ids.items()] + [("ablate", self.ablate), ("gather", int(gidx is not None))]
         ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=self.fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
         ccfg.dst_full_sync_en = True
         ukd = UnifiedKernelDescriptor(
@@ -122,7 +125,12 @@ class PrefillMoE:
             ncrisc_named_compile_time_args=named,
             brisc_named_compile_time_args=named,
             trisc_named_compile_time_args=named,
-            ncrisc_common_runtime_args=[xs.buffer_address(), wegu.buffer_address(), wed.buffer_address()],
+            ncrisc_common_runtime_args=[
+                xs.buffer_address(),
+                wegu.buffer_address(),
+                wed.buffer_address(),
+                gidx.buffer_address() if gidx is not None else 0,
+            ],
             brisc_common_runtime_args=[dn.buffer_address()],
             trisc_common_runtime_args=[],
             trisc_compute_config=ccfg,
@@ -131,5 +139,5 @@ class PrefillMoE:
             ),
         )
         prog = ttnn.ProgramDescriptor(kernels=ukd.get_kernel_descriptors().kernels, cbs=cbs, semaphores=[])
-        ttnn.generic_op([xs, wegu, wed, dn], prog)
+        ttnn.generic_op([xs, wegu, wed] + ([gidx] if gidx is not None else []) + [dn], prog)
         return dn
