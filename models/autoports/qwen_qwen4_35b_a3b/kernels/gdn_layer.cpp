@@ -1023,6 +1023,7 @@ void kernel_main() {
         Q4_TS(3);
         cb_wait_front(cb_qk, 8);
         cb_wait_front(cb_gb, 2);
+        gdn::dec_tile<cb_gb, cb_t1>();
         for (uint32_t b = 0; b < B; b++) {
             gdn::user_step2<
                 cb_qk,
@@ -1041,6 +1042,7 @@ void kernel_main() {
                 cb_sn,
                 cb_O>(b, b == 0);
         }
+        cb_pop_front(cb_t1, 1);
         Q4_TS(4);
         gdn::out_norm<cb_O, cb_gx, cb_cst, cb_gsq, cb_rn, cb_gnw, cb_gtmp, cb_out>(eps_bits);
         Q4_TS(5);

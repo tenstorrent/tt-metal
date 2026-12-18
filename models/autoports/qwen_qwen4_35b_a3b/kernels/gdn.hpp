@@ -516,6 +516,25 @@ ALWI void out_norm(uint32_t eps_bits) {
 // S' = dec*S + kc.U (= dec S + k u^T), O += P32_b.M + (P32_b.Gram).U (row b = dec q.S + (q.k) u = q.S').
 // CBs: qkv0 8 (A 4, V 4), t1 2, sc 2, S 16 (exact, UnpackToDestFp32), sv 16 (same data, matmul view; NCRISC
 // copies it in L1), vr 4 (M), u 4, kc 4, gr 2 (Gram, Gb), sn 16 (written back by BRISC), O FIFO 8.
+// cb_t1 slot 0 = exp(gb tile 0): column 0 holds exp(g_b) for every user row b (user_step2 reads its scalar).
+// The caller pops cb_t1 after the user loop.
+template <uint32_t cb_gb, uint32_t cb_t1>
+ALWI void dec_tile() {
+    cb_reserve_back(cb_t1, 1);
+    cfg_un(cb_gb, cb_t1);
+    copy_init(cb_gb);
+    tile_regs_acquire();
+    copy_tile(cb_gb, 0, 0);
+    exp_tile_init();
+    exp_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_t1, 0);
+    tile_regs_release();
+    cb_push_back(cb_t1, 1);
+    cb_wait_front(cb_t1, 1);
+}
+
 template <
     uint32_t cb_qk,
     uint32_t cb_y,
@@ -554,34 +573,13 @@ ALWI void user_step2(uint32_t b, bool first) {
     if (b == 0) {
         Q4_TS(22);
     }
-    // 2. t1[0] = Q32_b.gb0 (g at [0,0]); t1[1] = R32_b.gb1 (beta at [1,0]); dec = exp(E0.t1[0]) all rows
-    cb_reserve_back(cb_t1, 2);
-    mm_row(cb_cst, C_Q32 + b, cb_gb, 0, 1, cb_t1, 0);
-    mm_row(cb_cst, C_R32 + b, cb_gb, 1, 1, cb_t1, 1);
-    cb_push_back(cb_t1, 2);
-    cb_wait_front(cb_t1, 2);
+    // 2. dec = exp(g_b): one scalar per user, read from the exp(gb0) tile that dec_tile() computed once per layer
+    // into cb_t1 (element [b, 0], fp32 face layout) and applied as an SFPU immediate; sc tile 1 = R32_b.gb1 (beta at
+    // [1, 0], the column broadcast of step 5); sc tile 0 unused. Was 2 selection matmuls + E0 matmul + exp + copy.
+    const uint32_t dec_bits = read_tile_value(cb_t1, 0, b < 16 ? b * 16 : 512 + (b - 16) * 16);
     cb_reserve_back(cb_sc, 2);
-    cfg_mm(cb_cst, cb_t1, cb_sc);
-    matmul_init(cb_cst, cb_t1);
-    tile_regs_acquire();
-    matmul_tiles(cb_cst, cb_t1, C_E0, 0, 0);
-    exp_tile_init();
-    exp_tile(0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_to(0, cb_sc, 0);
-    tile_regs_release();
-    cb_push_back(cb_sc, 1);
-    cfg_un(cb_t1, cb_sc);
-    copy_init(cb_t1);
-    tile_regs_acquire();
-    copy_tile(cb_t1, 1, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile(0, cb_sc);
-    tile_regs_release();
-    cb_push_back(cb_sc, 1);
-    cb_pop_front(cb_t1, 2);
+    mm_row(cb_cst, C_R32 + b, cb_gb, 1, 1, cb_sc, 1);
+    cb_push_back(cb_sc, 2);
     cb_wait_front(cb_sc, 2);
     cb_wait_front(cb_qkv0, 8);
     if (b == 0) {
@@ -630,7 +628,6 @@ ALWI void user_step2(uint32_t b, bool first) {
     // 4. M_n = dec * sum_k A_k . S[k,n]
     // dec is one scalar per user (exp(g) in column 0 of every row of sc tile 0): the unpack thread reads it and hands
     // it to math/pack through the mailbox; scaling by an SFPU immediate replaces a tile copy + broadcast per batch
-    const uint32_t dec_bits = read_tile_value(cb_sc, 0, 0);
     cb_wait_front(cb_sv, 16);
     cb_reserve_back(cb_vr, 4);
     for (uint32_t n = 0; n < 4; n++) {
