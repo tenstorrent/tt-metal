@@ -1,4 +1,4 @@
-Current item: Check the inactive route shortcut at 5, 8, 9, 12 and 16 served users | Started 2026-12-18T12:12:20Z | Next: Validate fused T4096 and delayed expert stores | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Validate a larger expert cache against all B16 routes | Started 2026-12-18T12:13:39Z | Next: Inspect prompt occupancy and collision tests | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -648,3 +648,7 @@ Revisit GDP BFP8_B with one protected V stripe on layers 1+, previously tested o
 Host startup 1797595610/5381/5097/4850/0650 reached layer 71 after 46/69/95/37/31 s. At 12:11 a CPU mincore sample found 95.832 of 95.833 GB v1 expert cache resident, 36.056 GB v2. Read-ahead on the standard release layout would miss at most 1.53 MB of cold pages here. Skip. Estimated screening effort 0.02 h.
 
 1797595805 concurrent loader detached slow consumers at 3456. Layer 48 regional 524288/1048064 costs 32.76/44.49 µs, vs 32.29/45.39 with detach alone. Candidate ingestion still peaks at 22.37 µs, compaction at 8.08. Probe adaptive compaction with screening bands together, estimate 0.035 h.
+
+12:13 UTC. 1797595875 plugin 6b5d58c companion policy, 96 sampled IDs. Zero differences vs solo on scored, joined, staggered (89,89,75 without), exact companion and logprobs. Host sampler steps solo 0/95, scored 95/95, companion 31/31, joined 97/97, staggered 31/95. Activate for compatible device-prefill and automatic seeds. Estimate 0.04 h to wire defaults.
+
+1797595960 B16 alias cache levels 2/3/4 L5 599/591/584, L27 557/550/547, L61 574/569/559 µs. Audited high water declined 730368→721152. At 13 µs × 28 layers expect ~0.37 ms saved. Check every recorded selection against 1797590741 in forward and sampled decode, estimate 0.06 h.
