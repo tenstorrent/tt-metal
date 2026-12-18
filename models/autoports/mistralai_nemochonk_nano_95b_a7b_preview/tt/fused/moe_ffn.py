@@ -18,6 +18,8 @@ rows; they keep K2 a multiple of the streamer's K block) and the chip's rn slice
 """
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -44,12 +46,38 @@ def rect_of(free, n, grid, prefer_w=None):
     return None
 
 
-def moe_layout(mesh, B, hub_cores, per_bank=3, nc=24):
-    """Cores of the MoE FFN program around fixed hub cores: experts (2 per bank, next to the banks), streamers (the
-    next per_bank per bank), router rectangle (B cores), red, CCL, relay, combine (nc, fewer if the grid is short)."""
+EXPERTS_PER_BANK = int(os.environ.get("NEMO_MOE_EPB", "2"))
+
+
+def moe_bank_cores(mesh, per_bank=3, epb=None):
+    """(experts, streamers) of the MoE FFN program, both [(bank, core)], banks interleaved: `epb` expert workers per
+    DRAM bank (2 or 4) on the bank's first cores, then `per_bank` streamers per bank on the next cores of its row, or
+    (rows holding two banks) on the free cores nearest the bank's optimal core."""
+    epb = EXPERTS_PER_BANK if epb is None else epb
+    experts = dram_bank_cores(mesh, epb)
+    try:
+        return experts, dram_bank_cores(mesh, per_bank, skip=epb)
+    except RuntimeError:
+        pass
     grid = mesh.compute_with_storage_grid_size()
-    experts = dram_bank_cores(mesh, 2)
-    streamers = dram_bank_cores(mesh, per_bank, skip=2)
+    opt = mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    taken = {(c.x, c.y) for _, c in experts}
+    per = [[] for _ in opt]
+    for i in range(per_bank):  # round-robin over banks so no bank's row is emptied by another bank first
+        for b, o in enumerate(opt):
+            cand = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
+            x, y = min(cand, key=lambda p: (abs(p[1] - o.y) * 2 + abs(p[0] - o.x), p[1], p[0]))
+            taken.add((x, y))
+            per[b].append(ttnn.CoreCoord(x, y))
+    return experts, [(b, per[b][i]) for i in range(per_bank) for b in range(len(opt))]
+
+
+def moe_layout(mesh, B, hub_cores, per_bank=3, nc=24, epb=None):
+    """Cores of the MoE FFN program around fixed hub cores: experts (epb per bank, default NEMO_MOE_EPB = 2, next to
+    the banks), streamers (per_bank per bank, moe_bank_cores), router rectangle (B cores), red, CCL, relay, combine
+    (nc, fewer if the grid is short)."""
+    grid = mesh.compute_with_storage_grid_size()
+    experts, streamers = moe_bank_cores(mesh, per_bank, epb)
     taken = {(c.x, c.y) for _, c in experts + streamers} | {(c.x, c.y) for c in hub_cores}
     free = {(x, y) for y in range(grid.y) for x in range(grid.x)} - taken
     run = rect_of(free, B, grid)

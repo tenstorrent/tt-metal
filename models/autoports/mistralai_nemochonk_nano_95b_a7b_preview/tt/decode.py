@@ -22,7 +22,7 @@ from .fused.embed import Embed, SlotTable
 from .fused.gdp_block import GdpMixer, gdp_placement
 from .fused.hub import HubPlan, ResidualState, rows_for
 from .fused.lm_head import LMHead
-from .fused.moe_ffn import MoEFFN, MoEWeights, moe_layout
+from .fused.moe_ffn import MoEFFN, MoEWeights, moe_bank_cores, moe_layout
 from .fused.mqa_block import MQA_ROWS, MqaMixer, MqaMixerFused, mqa_const
 from .fused.program import FusedProgram
 from .fused.resident import Landings
@@ -48,7 +48,7 @@ def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None, mqa_ro
     H = hubs or (3 if B <= 8 else 12)
     stream = dram_bank_cores(mesh, per_bank)
     st_taken = {(c.x, c.y) for _, c in stream} | {(x, y) for y in mqa_rows for x in range(grid.x)}
-    moe_taken = {(c.x, c.y) for _, c in dram_bank_cores(mesh, 2 + moe_per_bank)}
+    moe_taken = {(c.x, c.y) for _, c in sum(moe_bank_cores(mesh, moe_per_bank), [])}
     cc = lambda p: ttnn.CoreCoord(*p)  # noqa: E731
     for run in _rects(grid, H):
         if any(p in st_taken or p in moe_taken for p in run):
