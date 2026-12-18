@@ -198,7 +198,12 @@ class LocalTopK:
         stage = -(-ROWS * n * 2 // TILE)
         land = -(-G * n * 2 // TILE)
         cbs = [cb(0, 16), cb(1, 1), cb(2, n), cb(3, stage), cb(4, land), cb(5, 3)]
-        sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=rs, initial_value=0)]
+        # merge version: 1 topk_writer.cpp, 2 topk_writer2.cpp (default since job topk2), 3 topk_writer3.cpp +
+        # topk_reader3.cpp (both merge scans split between BRISC and NCRISC; opt-in until its device check passes)
+        self.version = int(os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "2"))
+        assert self.version in (1, 2, 3), self.version
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rs, initial_value=0)
+                for i in range(3 if self.version == 3 else 1)]
         merge = []
         for v in noc:
             merge += [v.x, v.y]
@@ -210,11 +215,13 @@ class LocalTopK:
                 core_ranges=rs, compile_time_args=[], named_compile_time_args=[], defines=[], runtime_args=rt,
                 common_runtime_args=[0] * ncommon, config=config)
 
-        rd = kd("topk_reader.cpp", [(c, [i * n]) for i, c in enumerate(cores)], 2,
+        rd = kd("topk_reader3.cpp", [(c, [i * n, i]) for i, c in enumerate(cores)], 3,
+                dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)) if self.version == 3 else kd(
+                "topk_reader.cpp", [(c, [i * n]) for i, c in enumerate(cores)], 2,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0))
         # the faster merge (topk_writer2.cpp) by default since job topk2 (a00619cfb0b: exact vs torch.topk, test_sampler_card
         # and test_draw PASS, LocalTopK 143 -> 76.8 us); NEMOCHONK_SAMPLER_TOPK_WRITER=1 keeps topk_writer.cpp
-        writer = "topk_writer2.cpp" if os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "2") == "2" else "topk_writer.cpp"
+        writer = {1: "topk_writer.cpp", 2: "topk_writer2.cpp", 3: "topk_writer3.cpp"}[self.version]
         wr = kd(writer, [(c, [i] + merge) for i, c in enumerate(cores)], 5,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1))
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
@@ -236,7 +243,7 @@ class LocalTopK:
         shape = ttnn.Shape([1, 1, ROWS, 32])
         out_v = ttnn.allocate_tensor_on_device(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         out_i = ttnn.allocate_tensor_on_device(shape, ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-        rd.common_runtime_args = [x.buffer_address(), n]
+        rd.common_runtime_args = [x.buffer_address(), n] + ([self.G] if self.version == 3 else [])
         wr.common_runtime_args = [n, self.G, x.buffer_address(), out_v.buffer_address(), out_i.buffer_address()]
         cp.common_runtime_args = [n]
         ttnn.generic_op([x, out_v, out_i], ttnn.ProgramDescriptor(kernels=[rd, wr, cp], semaphores=sems, cbs=cbs))
