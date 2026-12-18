@@ -39,23 +39,25 @@ inline Vec sum(Vec v, unsigned n = lanes) {
     auto r = __riscv_vfredusum_vs_f32m4_f32m1(v, zero, n);
     return lane(__riscv_vlmul_ext_v_f32m1_f32m4(r), 0);
 }
-inline Vec rinv(Vec v) {
-    Vec r = __riscv_vfrsqrt7_v_f32m4(v, lanes);
-    // Two Newton steps starting with seven significant bits.
-    for (unsigned i = 0; i < 2; ++i) {
+static __attribute__((noinline, unused)) Vec rinv(Vec v) {
+    const auto half = __riscv_vsrl_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(v), 1, lanes);
+    Vec r = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vrsub_vx_u32m4(half, 0x5f375a86, lanes));
+    // Positive normal inputs only. Refine a bit-level inverse square root estimate.
+    for (unsigned i = 0; i < 3; ++i) {
         r = mul(r, sub(splat(1.5f), mul(mul(splat(0.5f), v), mul(r, r))));
     }
     return r;
 }
-inline Vec reciprocal(Vec v) {
-    Vec r = __riscv_vfrec7_v_f32m4(v, lanes);
-    for (unsigned i = 0; i < 2; ++i) {
+static __attribute__((noinline, unused)) Vec reciprocal(Vec v) {
+    auto bits = __riscv_vreinterpret_v_f32m4_u32m4(v);
+    Vec r = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vrsub_vx_u32m4(bits, 0x7ef311c3, lanes));
+    for (unsigned i = 0; i < 3; ++i) {
         r = mul(r, sub(splat(2.0f), mul(r, v)));
     }
     return r;
 }
 inline Vec rms_inv(Vec sums) { return rinv(madd(sums, splat(1.f / hidden), splat(1.e-6f))); }
-inline Vec exp_negative(Vec x) {
+static __attribute__((noinline, unused)) Vec exp_negative(Vec x) {
     // Truncate the log2 argument, then approximate exp on [-ln 2,0].
     Vec x2 = mul(__riscv_vfmax_vv_f32m4(x, splat(-80.f), lanes), splat(1.44269504089f));
     auto k = __riscv_vfcvt_rtz_x_f_v_i32m4(x2, lanes);
@@ -73,7 +75,7 @@ inline Vec exp_negative(Vec x) {
     return mul(madd(p, z, splat(1.f)), scale);
 }
 
-inline Vec coefficients(Vec squares, Vec dots, unsigned blocks) {
+static __attribute__((noinline, unused)) Vec coefficients(Vec squares, Vec dots, unsigned blocks) {
     const auto inv = rms_inv(squares);
     auto scores = mul(mul(dots, inv), splat(1.f / 48));
     auto init = __riscv_vlmul_trunc_v_f32m4_f32m1(scores);
