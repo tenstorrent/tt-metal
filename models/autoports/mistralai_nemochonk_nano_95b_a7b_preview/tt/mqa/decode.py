@@ -329,6 +329,10 @@ class MQADecode:
         self.lands = None
         lw = dict(A_LACT=0, A_LIDX=0, A_LQKV=0, A_LOUT=0, out_core=cc)
         lsem = dict(s_lact=0, c_lact=0, s_lidx=0, c_lidx=0, s_lqkv=0, c_lqkv=0, s_out=0)
+        if isinstance(land, dict) and "mcomb" in exp and land.get("out_incs", 1) != min(G, 8):
+            # the relay counts the output increments: mcomb sends min(G, 8) per user (one per combiner)
+            raise ValueError(f"NEMO_MQA_EXP=mcomb: the output landing gets {min(G, 8)} increments per user; pass "
+                             f"land['out_incs'] = {min(G, 8)} and count B x that on the relay")
         if land == "self":
             from ..fused.resident import Landings
 
@@ -349,8 +353,10 @@ class MQADecode:
             lw["A_LOUT"], lsem["s_out"] = a_, s_
             lw["out_core"] = ttnn.CoreCoord(*xy)
         vout = virt(lw["out_core"].x, lw["out_core"].y)
+        # landing mode: increments on the output semaphore per user (mcomb: every combiner writes its own d tiles)
+        self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 

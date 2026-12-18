@@ -157,6 +157,11 @@ constexpr bool EXP_OUTW = NAMED("EXP_OUTW") != 0;
 // pass 1 (keys + histogram) with 4 independent score loads in flight (L1 loads ~12-20 ticks each; the histogram's
 // local stores in between kept the compiler from hoisting them: ~27 ticks a key)
 constexpr bool EXP_FASTH = NAMED("EXP_FASTH") != 0;
+// mesh combine distributed over the combiners: once the leader's landing is complete (every chip's rows of this chip's
+// heads) it signals the combiners (s_comb + 1); each copies the landing (one NoC read), combines and writes its own d
+// tiles (k % G == g). The leader no longer combines all 8 tiles and writes all 32 output rows alone. Landing mode: the
+// relay gets one increment per combiner (min(G, 8) per user) instead of one per user.
+constexpr bool EXP_MCOMB = NAMED("EXP_MCOMB") != 0;
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
@@ -1361,6 +1366,22 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), base_in + 8);
         tr.mark(9);
+        if constexpr (EXP_MCOMB) {  // landing complete: the other combiners copy it and combine their d tiles
+            for (uint32_t c = 1; c < (G < 8 ? G : 8); ++c) {
+                noc_semaphore_inc(peer_addr(c, get_semaphore(s_comb)), 1);
+            }
+            noc_async_atomic_barrier();
+        }
+    }
+    if (EXP_MCOMB && g != 0 && my_ndt) {  // combiner: the leader's landing (rows 4c + h, M | l at 512) -> my cb_land
+        noc_semaphore_wait_min(L1W(get_semaphore(s_comb)), G * my_ndt + 1);
+        cb_reserve_back(cb_land, LPAGES);
+        land = get_write_ptr(cb_land);
+        noc_async_read(peer_addr(0, base_of(cb_land)), land, 32 * LROW);
+        noc_async_read_barrier();
+        tr.mark(0x46);
+    }
+    if (g == 0 || (EXP_MCOMB && my_ndt)) {
         // fm tiles (fp32, row 0, column r = 4c + h): M_c[h], M[h] = max_c M_c[h], l_c[h]; columns >= 4 ND zero
         // (row form: the mesh weights come out as the row the U broadcast reads, no transpose)
         cb_reserve_back(cb_M, 3);
@@ -1405,8 +1426,9 @@ void kernel_main() {
         }
         cb_push_back(cb_M, 3);
         cb_push_back(cb_land, LPAGES);
-        // final rows of this chip's 4 heads -> out[u][h*256 + 32k ..]
-        cb_wait_front(cb_cout, 8);
+        // final rows of this chip's 4 heads -> out[u][h*256 + 32k ..] (MCOMB: my d tiles k = g + j G, page j)
+        const uint32_t nout = EXP_MCOMB ? my_ndt : 8;
+        cb_wait_front(cb_cout, nout);
         cbarrier();
         const uint32_t cb0 = get_read_ptr(cb_cout);
         if constexpr (IN_LAND) {  // face rows straight into the relay's landing: head h, d tile k -> tile 8h + k, row u % RR
@@ -1414,19 +1436,21 @@ void kernel_main() {
             const uint32_t lo = carg(A_LOUT) + (u / RR) * LOUT_RT + (u % RR) * 32;
             if constexpr (EXP_OUTW) {
                 noc_async_write_one_packet_set_state(get_noc_addr(oxy & 0xFFFF, oxy >> 16, lo), 32);
-                for (uint32_t k = 0; k < 8; ++k) {
+                for (uint32_t j = 0; j < nout; ++j) {
+                    const uint32_t k = EXP_MCOMB ? g + j * G : j;
                     for (uint32_t h = 0; h < 4; ++h) {
                         const uint32_t d = lo + (8 * h + k) * RR * 64;
-                        noc_async_write_one_packet_with_state(cb0 + k * 2048 + tofs(h, 0, 2), d);
-                        noc_async_write_one_packet_with_state(cb0 + k * 2048 + tofs(h, 16, 2), d + RR * 32);
+                        noc_async_write_one_packet_with_state(cb0 + j * 2048 + tofs(h, 0, 2), d);
+                        noc_async_write_one_packet_with_state(cb0 + j * 2048 + tofs(h, 16, 2), d + RR * 32);
                     }
                 }
             } else
-            for (uint32_t k = 0; k < 8; ++k) {
+            for (uint32_t j = 0; j < nout; ++j) {
+                const uint32_t k = EXP_MCOMB ? g + j * G : j;
                 for (uint32_t h = 0; h < 4; ++h) {
                     const uint32_t d = lo + (8 * h + k) * RR * 64;
-                    noc_async_write(cb0 + k * 2048 + tofs(h, 0, 2), get_noc_addr(oxy & 0xFFFF, oxy >> 16, d), 32);
-                    noc_async_write(cb0 + k * 2048 + tofs(h, 16, 2), get_noc_addr(oxy & 0xFFFF, oxy >> 16, d + RR * 32),
+                    noc_async_write(cb0 + j * 2048 + tofs(h, 0, 2), get_noc_addr(oxy & 0xFFFF, oxy >> 16, d), 32);
+                    noc_async_write(cb0 + j * 2048 + tofs(h, 16, 2), get_noc_addr(oxy & 0xFFFF, oxy >> 16, d + RR * 32),
                                     32);
                 }
             }
@@ -1435,12 +1459,13 @@ void kernel_main() {
             noc_async_atomic_barrier();
         } else {
             const InterleavedAddrGen<true> og{.bank_base_address = carg(A_OUT), .page_size = 2048};
-            for (uint32_t k = 0; k < 8; ++k) {
+            for (uint32_t j = 0; j < nout; ++j) {
+                const uint32_t k = EXP_MCOMB ? g + j * G : j;
                 for (uint32_t h = 0; h < 4; ++h) {
                     const uint32_t st = xb + 4 * (X_SEND + k * 512) + h * 64;
                     uint32_t* sw = reinterpret_cast<uint32_t*>(st);
-                    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 0, 2));
-                    const uint32_t* s1 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 16, 2));
+                    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(cb0 + j * 2048 + tofs(h, 0, 2));
+                    const uint32_t* s1 = reinterpret_cast<const uint32_t*>(cb0 + j * 2048 + tofs(h, 16, 2));
                     for (uint32_t i = 0; i < 8; ++i) {
                         sw[i] = s0[i];
                         sw[8 + i] = s1[i];
@@ -1451,7 +1476,7 @@ void kernel_main() {
             }
             noc_async_write_barrier();
         }
-        cb_pop_front(cb_cout, 8);
+        cb_pop_front(cb_cout, nout);
     }
     tr.mark(10);
 
@@ -2275,7 +2300,8 @@ void kernel_main() {
 
     // ---- leader: mesh combine of this chip's 4 heads over the chips' partials (rows r = 4c + h)
     //      w_r = l_c exp(M_c - M); out_k = (U x o_k) / (U x ONES) with U[h, r] = w_r (r % 4 == h)
-    if (g == 0) {
+    //      (MCOMB: every combiner, for its d tiles k = g + j G)
+    if (EXP_MCOMB ? (my_ndt != 0) : (g == 0)) {
         NL_cb_wait_front(cb_M, 3);
         // wT (row 0) = exp(M_c - M) l_c: the subtract on the FPU (tf32-exact operands: FPU max-reduce outputs), exp
         // and the product with l in fp32 on the SFPU
@@ -2344,15 +2370,16 @@ void kernel_main() {
         NL_tile_regs_release();
         NL_cb_push_back(cb_cm, 1);
         NL_cb_wait_front(cb_cm, 1);
-        NL_cb_reserve_back(cb_cout, 8);
+        const uint32_t nout = EXP_MCOMB ? my_ndt : 8;
+        NL_cb_reserve_back(cb_cout, nout);
         NL_pack_reconfig_data_format(cb_cout);
-        for (uint32_t k0 = 0; k0 < 8; k0 += 3) {  // 3 d tiles per DST round (+ the 1 / (U x ONES) tile)
-            const uint32_t n = (8 - k0 < 3) ? 8 - k0 : 3;
+        for (uint32_t k0 = 0; k0 < nout; k0 += 3) {  // 3 d tiles per DST round (+ the 1 / (U x ONES) tile)
+            const uint32_t n = (nout - k0 < 3) ? nout - k0 : 3;
             NL_tile_regs_acquire();
             NL_reconfig_data_format(cb_stack, cb_m);
             NL_matmul_init(cb_m, cb_stack, 0);
             for (uint32_t j = 0; j < n; ++j) {
-                NL_matmul_tiles(cb_m, cb_stack, 0, k0 + j, j);
+                NL_matmul_tiles(cb_m, cb_stack, 0, EXP_MCOMB ? g + (k0 + j) * G : k0 + j, j);
             }
             NL_reconfig_data_format_srca(cb_cm);
             NL_copy_init(cb_cm);
@@ -2372,7 +2399,7 @@ void kernel_main() {
             }
             NL_tile_regs_release();
         }
-        NL_cb_push_back(cb_cout, 8);
+        NL_cb_push_back(cb_cout, nout);
         NL_cb_pop_front(cb_cm, 1);
         NL_cb_pop_front(cb_stack, LPAGES);
         NL_cb_pop_front(cb_m, 1);
