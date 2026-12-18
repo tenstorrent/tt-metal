@@ -268,6 +268,35 @@ def test_reference(c):
     return True, res
 
 
+def test_serving_flow(c):
+    """The served order: device-sampled prefill of new rows between decode replays, async reads (run with
+    TT_METAL_TRACE_ALLOC_TRACKING=1 to check that nothing allocated behind the traces survives to a replay)."""
+    g = c.gen
+    text = c.text
+    reqs = [c.req() for _ in range(3)]
+    outs = []
+    for i, q in enumerate(reqs):
+        c.pager.ensure(q, 300 + i)
+        tok = text[i * 5 : i * 5 + 300 + i].reshape(1, -1)
+        ids = g.prefill(
+            tok,
+            [0],
+            [300 + i],
+            c.pager.tables([q]),
+            sampling=dict(temperature=[1.0], top_k=[64], top_p=[0.95], seed_bases=[g.seed_base(i)]),
+        )
+        outs.append(int(ids[0, 0]))
+        toks, _ = greedy_steps(
+            c,
+            reqs[: i + 1],
+            [int(text[j * 5 + 300 + j]) for j in range(i + 1)],
+            [300 + j for j in range(i + 1)],
+            4,
+            async_read=True,
+        )
+    return True, dict(prefill_tokens=outs, decode_tokens=toks.tolist())
+
+
 def test_batched(c):
     text = c.text
     reqs = [c.req() for _ in range(5)]
@@ -493,6 +522,7 @@ TESTS = dict(
     async_=test_async,
     sampler=test_sampler,
     seeds=test_seeds,
+    serving_flow=test_serving_flow,
 )
 
 
