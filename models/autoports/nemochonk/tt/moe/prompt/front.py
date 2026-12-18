@@ -29,7 +29,7 @@ class Prompt:
     side_shortcut = False
     projection_ahead = 4
     stage_mix = 4  # overlap expanded and residual transfers at readout
-    pipeline_input = False
+    pipeline_input = None
     profile_stalls = False
     pair_tail = False
     expand_rows = None
@@ -39,7 +39,7 @@ class Prompt:
     feed = 0
     packed_shared = False
     split_shared = False
-    stage_shared = False
+    stage_shared = None
     gate_readers = None
     routing = 0
     diagonals = 0
@@ -118,6 +118,27 @@ class Prompt:
                 self.spares = self.shared[1::2]
                 assert len(self.spares) == self.h
             self.shared = self.shared[::2]
+        # Odd-numbered shared workers can tile W1 while their partners
+        # consume the previous panel. CB3 already holds two full rows
+        # for the residual combine, so overlap reads during normalization too.
+        overlap = (
+            rows in (512, 2048, 4096)
+            and self.paired_shared == 2
+            and self.stage_mix == 4
+            and self.l1
+            and not (
+                self.feed
+                or self.split_shared
+                or self.side
+                or self.share_tiles
+                or self.packed_shared
+                or Pipeline.shared_network
+            )
+        )
+        if self.stage_shared is None:
+            self.stage_shared = overlap
+        if self.pipeline_input is None:
+            self.pipeline_input = overlap
         if self.packed_shared:
             assert self.l1 and self.paired_shared and not self.share_tiles and not Pipeline.shared_network
         if self.split_shared:

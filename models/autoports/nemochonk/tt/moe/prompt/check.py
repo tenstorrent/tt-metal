@@ -273,8 +273,8 @@ def main():
     p.add_argument("--sum-ahead", type=int, nargs="+", choices=range(4), default=[Prompt.sum_ahead])
     p.add_argument("--packed-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.packed_shared)])
     p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.split_shared)])
-    p.add_argument("--pipeline-input", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.pipeline_input)])
-    p.add_argument("--stage-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.stage_shared)])
+    p.add_argument("--pipeline-input", type=int, nargs="+", choices=(0, 1), default=[Prompt.pipeline_input])
+    p.add_argument("--stage-shared", type=int, nargs="+", choices=(0, 1), default=[Prompt.stage_shared])
     p.add_argument("--feed", type=int, nargs="+", choices=(0, 2, 3, 4), default=[Prompt.feed])
     p.add_argument("--routing", type=int, nargs="+", choices=range(16), default=[Prompt.routing])
     p.add_argument("--diagonals", type=int, nargs="+", choices=range(4), default=[Prompt.diagonals])
@@ -434,9 +434,9 @@ def main():
                     print("packed shared", packed_shared, flush=True)
                     Prompt.split_shared = bool(split_shared)
                     print("split shared", split_shared, flush=True)
-                    Prompt.pipeline_input = bool(pipeline_input)
+                    Prompt.pipeline_input = pipeline_input
                     print("pipeline input", pipeline_input, flush=True)
-                    Prompt.stage_shared = bool(stage_shared)
+                    Prompt.stage_shared = stage_shared
                     print("stage shared", stage_shared, flush=True)
                     Prompt.feed = feed
                     print("feed", feed, flush=True)

@@ -65,7 +65,8 @@ def update():
         number = offset // chunk + 1
         name = "device_jobs.csv" if number == 1 else f"device_jobs_{number:02}.csv"
         part = rows[offset : offset + chunk]
-        parts.append(f"[{offset+1}–{offset+len(part)}]({name})")
+        span = f"{offset+1}–{offset+len(part)}"
+        parts.append(f"[{span}]({name})" if number == 1 else f"{span} in `{name}` (local)")
         with (HERE / name).open("w", newline="") as f:
             out = csv.writer(f, lineterminator="\n")
             out.writerow(["start_utc", "job", "commit", "plugin_commit", "module", "arguments", "exit", "device_hours"])
