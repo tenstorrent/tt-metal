@@ -491,7 +491,7 @@ def test_sparse_nd_sharded_experts(device, shard):
 
 
 # ------------------------------------------------------------------------------------------- SPM7-T16: 32x16 experts
-# DESIGN.md §2.75: sparse_matmul with the experts in 32x16 tiles (ttnn.Tile([32, 16]), as ttnn.sparse_matmul takes
+# DESIGN.md §2.79: sparse_matmul with the experts in 32x16 tiles (ttnn.Tile([32, 16]), as ttnn.sparse_matmul takes
 # them): read in place tile by tile (Nt in 32x16 pages, bf8 / bf4 pages 544 / 288 B in 576 / 320 B slots), matmul_block
 # on the LLK's in1 32x16 MOP, the output in [32, 16] tiles. Against torch (fp32 on the quantized operands) and
 # ttnn.sparse_matmul on the same tensors.

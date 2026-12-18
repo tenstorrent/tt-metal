@@ -162,7 +162,7 @@ ones this package applies (the ops' arguments):
   SP_DOOR=1           C++: plan_sparse adds the per-(source, door) read term (SPM4; A / B until validated)
   SP_FASTRD=1         C++: sparse_matmul's weight reads grouped by bank, stateful (amm_sp_in1rw AMM_SP_FASTRD; A / B)
   SP_T16_BFPO=1       C++ (SPM7-T16): sparse_matmul serves bf8 / bf4 outputs with experts in 32x16 tiles (refused
-                      otherwise, DESIGN.md 2.75; the device probe of that refusal)
+                      otherwise, DESIGN.md 2.79; the device probe of that refusal)
   GCB_SWAP=1          C++ (GCB, DESIGN.md 2.64): the global_cb program's RISCs swapped (activation gather on NoC0, the
                       global CB consumer on NoC1): the race test's second arm
   GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read

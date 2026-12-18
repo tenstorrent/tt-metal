@@ -193,7 +193,7 @@ Tensor sparse_matmul(
         sp_refuse("b must be a [1, E, K, N] TILE weight in 32x32 tiles (natural or transposed) or 32x16 tiles, in DRAM "
                "(interleaved or height-sharded by expert) or L1");
     }
-    // SPM7-T16 (DESIGN.md §2.75): experts in 32x16 tiles (ttnn.Tile((32, 16)), as ttnn.sparse_matmul takes them): Nt
+    // SPM7-T16 (DESIGN.md §2.79): experts in 32x16 tiles (ttnn.Tile((32, 16)), as ttnn.sparse_matmul takes them): Nt
     // counts 32x16 pages, the output is in [32, 16] tiles (tt-metal's {in0 tile height, in1 tile width}). With them the
     // activation must be in 32x32 tiles: an output tile [th, 16] below 32 rows is not taken (NAT8's 1D / 2D refuse it
     // too; no retile of tiny tiles: tt-metal defects T-2 / T-3)

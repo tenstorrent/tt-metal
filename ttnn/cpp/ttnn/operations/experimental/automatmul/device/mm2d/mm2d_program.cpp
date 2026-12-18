@@ -352,7 +352,7 @@ static Mm2dProgram build_sparse_program(
     // the readers / writer then move whole aligned pages (AMM_IN0_TB / AMM_OUT_TB)
     const uint32_t th = io.in_tile_h;
     TT_FATAL(th == 1 || th == 2 || th == 4 || th == 8 || th == 16 || th == 32, "automatmul sparse: tile height {}", th);
-    // SPM7-T16 (DESIGN §2.75): experts in 32x16 tiles (w.tw 16), as NAT8's 2D program (§2.73): the in1 CB's pages are
+    // SPM7-T16 (DESIGN §2.79): experts in 32x16 tiles (w.tw 16), as NAT8's 2D program (§2.73): the in1 CB's pages are
     // 32x16 tiles at their DRAM-aligned size (w.tb; the reader steps by it, AMM_IN1_PS), the output / partials / zero /
     // bias CBs [32, 16] tiles (tt-metal's output tile {in0 h, in1 w}), matmul_block (no mm_fast.h row loop)
     const uint32_t tw = w.tw;

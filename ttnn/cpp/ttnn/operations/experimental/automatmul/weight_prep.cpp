@@ -372,7 +372,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
     for (size_t i = 0; i + 2 < ls.rank(); ++i) {
         batch *= ls[i];
     }
-    // SPM7-T16 (DESIGN §2.75): sparse_matmul's experts [..., E, K, N] in 32x16 tiles take the batched path below (read
+    // SPM7-T16 (DESIGN §2.79): sparse_matmul's experts [..., E, K, N] in 32x16 tiles take the batched path below (read
     // tile by tile through their TensorAccessor by the sparse program, as the 32x32 experts), with tw 16
     const bool t16_experts = t16 && sparse && batch > 1;
     if (t16 && !t16_experts) {
