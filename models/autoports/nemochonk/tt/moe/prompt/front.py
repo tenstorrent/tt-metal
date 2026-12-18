@@ -565,6 +565,7 @@ class Prompt:
                 if role(k) in {"shared_io.cpp", "wide_io.cpp", "wide.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PAIR_TAIL", "1")]
         if timeline is not None:
+            assert timeline.shape[-1] >= 64 * 64
             # A union across different CB layouts can allocate inside the
             # shared workers' last output CB. Match each producer's range.
             for cores in (self.up, self.down, self.helpers, [self.plan]):
@@ -639,6 +640,7 @@ class Prompt:
         ]
 
         if timeline is not None:
+            assert timeline.shape[-1] >= 64 * 64
             tensors.append(timeline)
 
         def run():

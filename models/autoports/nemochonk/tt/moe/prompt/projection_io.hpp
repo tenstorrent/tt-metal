@@ -413,8 +413,9 @@ void run() {
             if (pass == 2 && ((start + blocks * 32) % release == 0 || start + blocks * 32 >= batch)) {
 #ifndef NEMO_GUARD_PROJECTION
                 if constexpr (role == 0) {
-                    if (start < 16 * NEMO_MOE_WINDOW) {
-                        events::stamp(8 + start / NEMO_MOE_WINDOW);
+                    constexpr uint32_t stride = batch > 2048 ? 256 : NEMO_MOE_WINDOW;
+                    if (start < 16 * stride) {
+                        events::stamp(8 + start / stride);
                     }
                 }
 #endif
@@ -459,7 +460,9 @@ void run() {
     }
     if constexpr (role == 0) {
         if (index == 0) {
-#if NEMO_SPLIT_SHARED != 2
+#if NEMO_SPLIT_SHARED == 2
+            events::flush(57);
+#else
             events::flush(4);
 #endif
         }

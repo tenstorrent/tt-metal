@@ -47,6 +47,12 @@ static void shortcut() {
 void kernel_main() {
 #ifdef NEMO_SIDE_SHORTCUT
     shortcut();
+#ifdef NEMO_PROMPT_EVENTS
+    if (!get_arg_val<uint32_t>(0)) {
+        events::stamp(1);
+        events::flush(56);
+    }
+#endif
 #endif
     projection::run();
 }

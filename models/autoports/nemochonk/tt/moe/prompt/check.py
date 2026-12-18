@@ -17,7 +17,7 @@ from ...gdp.mixer import allocate
 from ...probe import traced_us
 from ...runtime import Runtime
 from .. import MoE
-from .front import Prompt, bind_prompt
+from .front import Prompt
 from .grouped import Pipeline, placement
 
 
@@ -42,9 +42,11 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     old = upload(mesh, gold["input"][:n].reshape(-1, 3072))
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
-    lines = 64 if Prompt.profile_stalls else 32
+    # Lines 56 and 57 are reserved for shortcut and separate W2.
+    lines = 64
     timeline = allocate(mesh, 8, lines * 64) if profile else None
-    op, view = bind_prompt(layer, b, old, res, out, n, timeline)
+    prompt = Prompt(layer, b, old, res, out, n)
+    op, view = prompt.bind(timeline)
     # Seed inactive rows on every rank and check that the program leaves them alone.
     rt = Runtime(mesh, sampler=False)
     for t in view.values():
@@ -157,6 +159,10 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             assert (ticks[:, 4, 11] >= ticks[:, 4, 10] + 8192).all(), "shared output overlaps timestamp buffer"
             assert (ticks[:, 4, 15:24:4] == 0).all(), "shared timestamp guard modified"
         times = ((ticks - ticks[:, 0, 0][:, None, None]) / 1350).median(0).values
+        if prompt.side or prompt.paired_shared == 2:
+            times[0, 1] = times[56, 1]
+        if prompt.split_shared:
+            times[4, 3:5] = times[57, 3:5]
         if Prompt.profile_stalls:
             times_us = ticks[:, 1, 24:30].float().median(0).values / 1350
             print(

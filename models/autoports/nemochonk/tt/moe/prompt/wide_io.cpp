@@ -133,6 +133,11 @@ void kernel_main() {
         }
     }
 #if defined(NEMO_SHORTCUT_ONLY) || defined(NEMO_TWIN_SPARE)
+#ifdef NEMO_PROMPT_EVENTS
+    if (!first) {
+        events::flush(56);
+    }
+#endif
 #ifdef NEMO_FEED
     feed_latents(first);
 #elif defined(NEMO_STAGE_SHARED)

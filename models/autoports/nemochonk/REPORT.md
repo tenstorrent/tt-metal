@@ -1,4 +1,4 @@
-Current item: Promote per-bank expert selection broadcast and check packed shared outputs | Started 2026-12-18T12:23:34Z | Next: Compare lossless weight timing and teacher metrics | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Record the shortcut and parallel W2 timestamps on the workers that execute them | Started 2026-12-18T12:24:59Z | Next: Profile the combined sum and packed projection schedule | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -689,3 +689,7 @@ On all 3556 layer-steps of HTTP 1797594523, level 4 W2 (19) cache at horizons 80
 Estimate 0.16 h for packing triples on shared W2 and expansion. L5 T4096 shared W2 1.84 ms, expansion 4.29 ms including waits. Six columns × 4096 writes × 16 workers × 2 projections = 786432 64-byte packets per chip. Packing in 96-channel groups cuts 524288 packets and 1024 write barriers per worker. At the exposed ~12–18 µs per group of 32 rows in these projections, math floors are 9.10/6.83 µs. Estimate 0.25–0.60 ms per layer before competing routed work.
 
 12:23 UTC. 1797596548 03f0c61f7a B1 schedule 129040391 passes 44800/44800 route comparisons. Forward/feedback 7.7165/7.7391 at C4096 (68.73/68.53%), 7.9678/7.9859 at C32768 (68.00/67.85%). Sampled gains 53.5/62.3 µs vs estimated 17. Adopt per-bank W1 selection relay. The speed sweep will check HTTP impact.
+
+12:25 UTC. 1797596599 split-shared exact. T2048 L5 6218→6188 µs, L27 5975→5949. Faster at 512/513 by 25–41 µs. At L27 exchange readiness advances 3618→2922 µs but scatter and sum are now exposed. Less than expected. 1797596626 T4096 balance 0 vs 5 L5 11587 vs 11615 µs, L27 11580 vs 11624. Retain 0 at 4096. 1797596461 L48 direct compressed index selection at P1048064 exact and 45.74 vs 44.49 µs with detached multicast.
+
+Profiling correction estimate 0.07 h. An unexecuted pass had no valid timestamp on a worker after the shortcut or W2 moved. In 1797596599 ignore wide slot 1 and, for split only, shared slots 3/4. At 4096 older expanded timestamps tracked the first 2048 rows every 128 rows. Report every 256 rows like the scatter and receive. Reserve dedicated lines 56 and 57 in the optional timeline for the moved operations. Program duration is unaffected in uninstrumented runs.
