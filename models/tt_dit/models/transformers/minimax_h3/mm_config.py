@@ -24,8 +24,13 @@ from ....utils.device_constants import BLACKHOLE_P150_COMPUTE_GRID, compute_grid
 
 UNFUSED_MM_PINS: dict[tuple[int, int], dict[tuple[int, int], tuple[int, int, int, int, int]]] = {
     # QuietBox 2 (P150, 11x10), TP=2. Swept with minimal_matmul on one chip at 18880 rows per device (5 s @
-    # 768P), HiFi2 / fp32 accumulation; per-core work is 54 M tiles x (N tiles / 10).
-    BLACKHOLE_P150_COMPUTE_GRID: {},
+    # 768P), HiFi2 / fp32 accumulation; per-core work is 54 M tiles x (N tiles / 10). Single-chip wall per call
+    # at 125 W, mean of 3 interleaved rounds, against the generic 8x8x8 / 2x2.
+    BLACKHOLE_P150_COMPUTE_GRID: {
+        (5376, 10752): (14, 6, 6, 2, 2),  # to_qkv: 13.66 vs 14.68 ms
+        (5376, 14336): (8, 14, 6, 2, 2),  # ff1 (fused SwiGLU, packed gate|up): 19.62 vs 19.80 ms
+        (7168, 5376): (9, 8, 10, 3, 1),  # ff2: 9.03 vs 9.51 ms
+    },
 }
 
 
