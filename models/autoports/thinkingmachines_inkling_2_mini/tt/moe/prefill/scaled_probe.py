@@ -21,7 +21,7 @@ from ..scaled import factor_tile
 from .program import launch, program
 
 
-def decode(mesh, weights, hi, lo, mode, precise_situ=False):
+def decode(mesh, weights, hi, lo, mode, precise_situ=False, precise_norm=False):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
@@ -35,6 +35,8 @@ def decode(mesh, weights, hi, lo, mode, precise_situ=False):
             packed[16 : 16 + n] = lo[i : i + n]
         tensors = [upload(mesh, packed), *weights, out]
         flags = ("SITU",) if precise_situ else ()
+        if precise_norm:
+            flags = (*flags, "NORM")
         ttnn.generic_op(tensors, decoder_program(tensors, n, 3, precision=mode.replace("S", ""), diagnostic=flags))
         data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         all_partials.append(data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :n])
@@ -120,6 +122,7 @@ def check(
     parallel,
     fast,
     precise_situ=False,
+    precise_norm=False,
     resident=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
@@ -139,7 +142,7 @@ def check(
     configured = (dual, reuse, share, spread)
     for mode in modes:
         print("visit", visit, "mode", mode, flush=True)
-        expected, reference = decode(mesh, weights, hi, lo, mode, precise_situ)
+        expected, reference = decode(mesh, weights, hi, lo, mode, precise_situ, precise_norm)
         assert torch.equal(reference, reference[0].expand_as(reference))
         variants = [configured]
         if sweep and mode == "S":
@@ -196,6 +199,7 @@ def check(
                             low_a="A" in mode,
                             fast=fast,
                             precise_situ=precise_situ,
+                            precise_norm=precise_norm,
                         )
 
                     us = traced_us(mesh, run, repeats=8)
@@ -219,6 +223,7 @@ def check(
                     exchange=exchange,
                     parallel=parallel,
                     precise_situ=precise_situ,
+                    precise_norm=precise_norm,
                     resident=resident,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
@@ -269,6 +274,7 @@ def main():
     ap.add_argument("--fast2", action="store_true")
     ap.add_argument("--fast3", action="store_true")
     ap.add_argument("--precise-situ", action="store_true")
+    ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
@@ -298,6 +304,7 @@ def main():
                 args.parallel,
                 3 if args.fast3 else 2 if args.fast2 else args.fast,
                 args.precise_situ,
+                args.precise_norm,
                 args.resident,
             )
     finally:

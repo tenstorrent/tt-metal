@@ -66,6 +66,28 @@ inline void route(Words scores, Words record) {
         const uint32_t mant = (v & 0x7fffff) | 0x800000;
         sum += shift >= 28 ? 0 : (mant << 4) >> shift;
     }
+#ifdef INK_MOE_NORM
+    // S is the positive sum in units of 2^(exponent-127-27).
+    // Normalize d into [2^31,2^32), then approximate 2^62/d from
+    // a 16-bit integer divide and one Newton correction. This lets all
+    // eight selected experts use the full denominator and a shared reciprocal.
+    auto high = [](uint32_t a, uint32_t b) { return uint32_t((uint64_t(a) * b) >> 32); };
+    const uint32_t left = __builtin_clz(sum);
+    const uint32_t d = sum << left;
+    const uint32_t seed = (0xffffffffu / (d >> 16)) << 14;
+    const uint32_t factor = (1u << 31) - high(d, seed);
+    const uint32_t inv = high(seed << 1, factor << 1);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t shift = exponent - (keys[i] >> 23);
+        const uint32_t mant = (keys[i] & 0x7fffff) | 0x800000;
+        // Weight = 128*mant/sum * 2^-shift = q * 2^(left-31-shift).
+        const uint32_t q = high(mant << 8, inv);
+        const uint32_t log = 31 - __builtin_clz(q);
+        const uint32_t rounded = (q + (1u << (log - 24))) >> (log - 23);
+        const uint32_t e = 96 + left + log;
+        record[8 + i] = shift >= e || !keys[i] ? 0 : ((e - 1 - shift) << 23) + rounded;
+    }
+#else
     // Form the quotient with 19 fractional bits before applying the
     // exponent difference. The route scale of 8 changes -19 to -16.
     const uint32_t denominator = (sum + 16384) >> 15;
@@ -76,6 +98,7 @@ inline void route(Words scores, Words record) {
         const uint32_t log = 31 - __builtin_clz(q);
         record[8 + i] = shift >= 111 + log || !keys[i] ? 0 : ((110 + log - shift) << 23) + (q << (23 - log));
     }
+#endif
 }
 
 template <bool Profile = false, typename Pair = uint32_t>
