@@ -81,7 +81,7 @@ ttnn:
   sanity:
     wh_n300_civ2: 290
     bh_p100: 545
-    bh_p150b_civ2: 570
+    bh_p150b_civ2: 594
     bh_quietbox_2: 65
     bh_p300: 15
     wh_llmbox_civ2: 40
@@ -194,7 +194,7 @@ shield:
     bh_p150: 100
     bh_p150b_civ2: 90
   unit_tier3:
-    bh_p150b_civ2: 70
+    bh_p150b_civ2: 72
     bh_p150: 2
   device_perf:
     wh_n150: 180
@@ -320,12 +320,12 @@ triage:
 llk:
   pr_gate:
     wh_n150_civ2: 45  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml)
-    bh_p150b_civ2_viommu: 60  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml)
+    bh_p150b_civ2_viommu: 90  # +15: the SFPU ULP PR check (llk_pr_gate_tests.yaml); +30: BH smoke split into 5 groups (HAL compile time)
     sim_quasar_xl: 30
     cpu_medium: 10
   sanity:
     wh_n150_civ2: 40
-    bh_p150b_civ2_viommu: 45
+    bh_p150b_civ2_viommu: 75  # +30: BH smoke split into 5 groups (HAL compile time)
     sim_quasar_xl: 30
   unit:
     wh_n150_civ2: 40
