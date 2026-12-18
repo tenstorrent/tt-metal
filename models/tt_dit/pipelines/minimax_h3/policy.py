@@ -651,9 +651,8 @@ CHROMA_PICTURE_MATCH_GAINS = (0.990, 1.010)
 
 #: `MINIMAX_H3_ANCHOR_FADE=1` evens out the step that still pixels take at each 17-frame mark of a decoded yuv420
 #: clip (`anchor_fade.AnchorFade`); unset leaves every frame as decoded. Every 5th latent frame is a one-frame anchor,
-#: and what stands still (lines, lettering) changes texture twice in two frames there: on kept clips of HyperFlow-Flash,
-#: HyperFlow 8 and LightX2V 4 its 2nd difference at the marks is 1.7 to 2.4 times that of the other frames, and 0.4 to
-#: 0.8 times with the key. Blocks that move, and the frames away from the marks, stay as decoded.
+#: and what stands still (lines, lettering) changes texture twice in two frames there. Blocks that move, and the
+#: frames away from the marks, stay as decoded.
 ANCHOR_FADE_ENV = "MINIMAX_H3_ANCHOR_FADE"
 
 

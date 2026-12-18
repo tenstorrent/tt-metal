@@ -873,30 +873,20 @@ class MiniMaxH3Attention(Module):
             and not self._sol["dense_step"]
         )
         exp_program_config = None if use_sol else self._exp_sdpa_program_config(q_BHNE.shape[2])
-        if dispatch_record is not None:
-            dispatch_record.append(
-                "vsa sparse"
-                if self.vsa_prepass is not None
-                else "local sparse"
-                if self.local_routing is not None
-                else "sol"
-                if use_sol
-                else "dense exp ring"
-                if exp_program_config is not None
-                else "dense ring"
-                if self.use_ring
-                else "dense joint"
-            )
         if self.vsa_prepass is not None:
+            op = "vsa sparse"
             routing = self.vsa_prepass(q_BHNE, k_BHNE, v_BHNE)
             spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing)
             coarse_1BND = routing["coarse_out"]
             ttnn.deallocate(routing["block_mask"])
         elif self.local_routing is not None:
+            op = "local sparse"
             spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, self.local_routing)
         elif use_sol:
+            op = "sol"
             spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE, sol_prepass, logical_n)
         elif exp_program_config is not None:
+            op = "dense exp ring"
             spatial_BHNE, _prompt, _lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
                 q_BHNE,
                 k_BHNE,
@@ -925,6 +915,7 @@ class MiniMaxH3Attention(Module):
                 num_buffers_per_channel=32,
             )
         elif self.use_ring:
+            op = "dense ring"
             spatial_BHNE, _prompt, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
                 input_tensor_q=q_BHNE,
                 input_tensor_k=k_BHNE,
@@ -954,6 +945,7 @@ class MiniMaxH3Attention(Module):
                 dynamic_local_n=self.dynamic_length,
             )
         else:
+            op = "dense joint"
             spatial_BHNE = ttnn.transformer.scaled_dot_product_attention(
                 q_BHNE,
                 k_BHNE,
@@ -965,6 +957,8 @@ class MiniMaxH3Attention(Module):
                 ),
                 compute_kernel_config=self.sdpa_compute_kernel_config,
             )
+        if dispatch_record is not None:
+            dispatch_record.append(op)
         spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE, runtime_rows=self.dynamic_length)
         spatial_1BND = ttnn.unsqueeze(spatial_1BND, 0)
         if coarse_1BND is not None:

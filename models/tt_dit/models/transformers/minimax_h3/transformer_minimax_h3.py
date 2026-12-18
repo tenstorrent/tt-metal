@@ -737,10 +737,14 @@ class MiniMaxH3Transformer3DModel(Module):
         """`prologue`'s inputs to `(video_velocity, audio_velocity)` as [1, 1, V_cap, .] / [1, 1, A_cap, .], target
         rows only. With `traced` the block stack runs as one trace."""
         hidden, carry = self.prologue(traced=traced, **inputs)
+        record = attention_minimax_h3.dispatch_record
+        if record is not None:
+            # The token refiner runs outside the trace and its calls would pass for the blocks' on a replay.
+            record.clear()
         hidden = self.block_stack(
             hidden, *carry.stack_args, **carry.stack_kwargs, traced=traced, tracer_trace_key=carry.trace_key
         )
-        if attention_minimax_h3.dispatch_record is not None:
+        if record is not None:
             self._report_dispatch(carry.trace_key, traced)
         return self.epilogue(hidden, carry)
 

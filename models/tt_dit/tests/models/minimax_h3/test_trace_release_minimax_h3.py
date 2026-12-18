@@ -234,13 +234,11 @@ def test_the_first_local_stage_of_c2s_full_on_a_warm_rung_runs_untraced_once(mon
     monkeypatch.setattr(pm, "ttnn", MagicMock())
     monkeypatch.setattr(pf, "StateTensor", MagicMock)
     monkeypatch.setattr(pf, "from_torch", lambda host, **kwargs: host)
-    stub, traced, bound = MagicMock(), [], []
+    stub, traced = MagicMock(), []
 
     def log(message):
         if message.startswith("denoise breakdown"):  # the line `_denoise` logs once its steps have run
             raise LookupError("steps ran")
-        if message.startswith("C2S full-grid stage"):
-            bound.append(message.rsplit("(", 1)[1])
 
     class Geometry:  # a real tile geometry; the stubbed slot routing has no rows to permute
         def __init__(self, real):
@@ -289,7 +287,6 @@ def test_the_first_local_stage_of_c2s_full_on_a_warm_rung_runs_untraced_once(mon
         fake._c2s_late = late
         _denoise_until_metadata(fake, monkeypatch, expect_error, **request)
     assert traced == [False, True, True]
-    assert bound == ["untraced)", "traced)"]
     assert transformer.release_traces.call_count == 1
     assert transformer.set_local_routing.call_args_list[-1].args == (None,)
     assert fake._c2s_warm == {padded}

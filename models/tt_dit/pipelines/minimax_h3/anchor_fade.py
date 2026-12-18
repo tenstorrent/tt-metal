@@ -15,8 +15,8 @@ from .chroma_ramp import _chroma
 from .packing import MINIMAX_H3_FRAMES_PER_CHUNK
 
 _BLOCK = 16  # luma px along a block's edge; stillness is judged a block at a time, with the blocks around it
-# A block is still when its luma changes by at most this a frame (mean abs, grey levels) on both sides of the mark.
-# Still lines and lettering sit at 0.03 to 1.05; blocks above it step by 5 to 30 across the mark: that is motion.
+# A block moves when its luma change a frame (mean abs, grey levels), summed over the two sides of the mark, is over
+# twice this. A pixel is still when neither its block nor one of the 8 around it moves.
 _STILL = 1.0
 _STEP = 16  # a pixel that steps by more across the mark, or whose mark frame is further off, stays as decoded
 
@@ -26,7 +26,7 @@ def _fade(frames: Sequence[np.ndarray], height: int) -> None:
     the two after it (planar yuv420, `height` luma rows, writable). The mark's frame becomes the mean of its
     neighbours and each neighbour moves a quarter of the way to the other, so the texture changes over four frame
     changes, as it does inside a group, and no longer twice at the mark."""
-    luma = [frame[:height].astype(np.int16) for frame in frames]
+    luma = {i: frames[i][:height].astype(np.int16) for i in (0, 1, 3, 4)}
     rows, cols = height // _BLOCK, luma[0].shape[1] // _BLOCK
     change = np.abs(luma[1] - luma[0]) + np.abs(luma[4] - luma[3])
     moving = np.pad(change.reshape(rows, _BLOCK, cols, _BLOCK).mean(axis=(1, 3)) > 2 * _STILL, 1)

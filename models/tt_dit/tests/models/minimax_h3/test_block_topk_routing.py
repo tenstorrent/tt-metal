@@ -26,9 +26,9 @@ from loguru import logger
 import ttnn
 
 from ....layers.block_topk_routing import BlockTopKRouting, RoutingRequest, torch_reference
-from ....models.transformers.minimax_h3.vsa_prepass import _round_up, compute_topk, vsa_routing_request
+from ....models.transformers.minimax_h3.vsa_prepass import compute_topk, vsa_routing_request
 from ....parallel.manager import CCLManager
-from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry
+from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry, padded_blocks_per_shard
 from ....utils.tensor import from_torch
 from .common import _BH_ONLY, GALAXY_RING, _ring_8k, _ring_8k_trace
 from .test_vsa_attention_minimax_h3 import REF2VA_H_15S_SEGMENTS, REF2VA_M_10S_SEGMENTS
@@ -97,7 +97,7 @@ class _Case:
         self.geometry = geometry
         sp = geometry.sp_factor
         self.rows = geometry.rows_per_shard
-        self.nb_pad = _round_up(geometry.blocks_per_shard, 32)
+        self.nb_pad = padded_blocks_per_shard(geometry.blocks_per_shard)
         self.k = compute_topk(SPARSITY, int(geometry.is_candidate.sum()))
         self.k_max = compute_topk(SPARSITY, geometry.n_blocks)
         self.request = vsa_routing_request(geometry, self.nb_pad, self.k)

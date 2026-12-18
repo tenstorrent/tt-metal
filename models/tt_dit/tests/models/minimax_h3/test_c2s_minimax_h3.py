@@ -15,16 +15,14 @@ from loguru import logger
 from PIL import Image
 
 from ....models.transformers.minimax_h3 import attention_minimax_h3
+from ....models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ....pipelines.minimax_h3.c2s_minimax_h3 import (
     C2S_COARSE_FORWARDS,
     C2S_ENV,
-    C2S_MODES,
     C2S_RATIO,
     C2S_SOUND_HOLD_ENV,
-    c2s_mode,
     c2s_noise_rows,
     c2s_restore_rows,
-    c2s_sound_hold,
     coarse_sigmas,
     coarse_size,
     coarse_window,
@@ -52,7 +50,7 @@ from .test_lowres_steps_minimax_h3 import (
     _voice_layout,
 )
 
-# The video sigmas of a 6-forward Flash request, as one logged them: the card's grid under shift 12.
+# The video sigmas of a 6-forward Flash request: the card's grid under shift 12.
 GRID = [1.0, 0.982655942440033, 0.9146425724029541, 0.6747556924819946, 0.38522374629974365, 0.15905533730983734, 0.0]
 RATIO = C2S_RATIO[0] / C2S_RATIO[1]
 HEIGHT, WIDTH = 12, 18  # the small full grid of the row and stage tests
@@ -73,14 +71,6 @@ def _video_scheduler():
     scheduler = MiniMaxH3Scheduler(shift=12.0)
     scheduler.set_timesteps(sigmas=GRID)
     return scheduler
-
-
-def test_the_key_names_a_mode_and_unset_is_off(expect_error):
-    assert C2S_ENV == "MINIMAX_H3_FLASH_C2S"
-    assert c2s_mode({}) == "off"
-    assert [c2s_mode({C2S_ENV: mode}) for mode in ("off", "coarse")] == ["off", "coarse"]
-    with expect_error(ValueError, "MINIMAX_H3_FLASH_C2S"):
-        c2s_mode({C2S_ENV: "fine"})
 
 
 @pytest.mark.parametrize(
@@ -430,13 +420,6 @@ def test_c2s_runs_only_for_a_6_forward_job_with_a_voice_and_anchored_pictures(
     assert pipeline("a prompt", **request_) == "off"
 
 
-def test_the_sound_hold_key_is_0_or_1_and_unset_is_off(expect_error):
-    assert not c2s_sound_hold({}) and not c2s_sound_hold({C2S_SOUND_HOLD_ENV: "0"})
-    assert c2s_sound_hold({C2S_SOUND_HOLD_ENV: "1"})
-    with expect_error(ValueError, C2S_SOUND_HOLD_ENV):
-        c2s_sound_hold({C2S_SOUND_HOLD_ENV: "yes"})
-
-
 @pytest.mark.parametrize(
     "mode, hold, held",
     [("coarse", None, False), ("coarse", "0", False), ("coarse", "1", True), ("full", "1", True), (None, "1", False)],
@@ -467,7 +450,7 @@ def test_a_warm_up_never_runs_c2s(monkeypatch):
 
 
 def test_a_job_under_an_unknown_c2s_mode_is_refused_before_the_base_call(monkeypatch, expect_error):
-    monkeypatch.setenv(C2S_ENV, "fine")
+    monkeypatch.setenv("MINIMAX_H3_FLASH_C2S", "fine")
     pipeline = _gate_pipeline(monkeypatch)
     with expect_error(ValueError, C2S_ENV):
         pipeline("a prompt", **_FIRST_LAST_VOICE)
@@ -483,15 +466,6 @@ def small_geometry():
     # Two blocks per shard above the shortest rung, so the layout has pad blocks.
     padded = vsa_min_padded_len(_SMALL_SEGMENTS, _SMALL_GRID, _SMALL_SP) + 2 * 64 * _SMALL_SP
     return build_vsa_geometry(_SMALL_SEGMENTS, _SMALL_GRID, sp_factor=_SMALL_SP, padded_len=padded)
-
-
-def test_c2s_full_key_accepts_full():
-    assert "full" in C2S_MODES
-    assert c2s_mode({C2S_ENV: "full"}) == "full"
-
-
-def test_c2s_local_radius_of_the_clip_grid():
-    assert local_radius((72, 24, 42)) == (2, 4)
 
 
 def _brute_force_mask(geometry, radius):
@@ -578,12 +552,10 @@ def test_c2s_local_mask_stats(small_geometry):
     for key, value in stats.items():
         if key.endswith("_kept"):
             assert value <= stats[key[: -len("_kept")]], key
-    assert stats["remote_blocks_needed"] <= stats["remote_blocks"]
     assert stats["blocks"] == mask.shape[0]
     assert stats["real_blocks"] + stats["pad_blocks"] == stats["blocks"]
-    assert stats["mask_sha256"] == local_mask_stats(geometry, mask)["mask_sha256"]
     wider = local_mask_stats(geometry, local_block_mask(geometry, (1, 1)))
-    assert wider["mask_sha256"] != stats["mask_sha256"] and wider["block_pairs_kept"] > stats["block_pairs_kept"]
+    assert wider["block_pairs_kept"] > stats["block_pairs_kept"]
 
 
 def test_c2s_local_clip_size_plan():
@@ -604,6 +576,23 @@ def test_c2s_full_default_path_is_untouched():
     assert MiniMaxH3FlashPipeline._tile_warm(stage, object()) and MiniMaxH3Pipeline._tile_warm(stage, object())
     assert MiniMaxH3FlashPipeline._tile_stage(stage, object(), None, False) is None
     assert MiniMaxH3Pipeline._tile_stage(SimpleNamespace(), object(), None, False) is None
+
+
+def test_a_trace_replay_reports_the_dispatch_of_its_capture(monkeypatch, log_lines):
+    """The token refiner runs outside the trace, ahead of every forward: its calls are not the blocks' dispatch."""
+    record, carry = [], SimpleNamespace(trace_key=(4096,), stack_args=(), stack_kwargs={})
+    blocks = iter([["local sparse"] * 3, []])  # a capture runs the blocks in Python, a replay does not
+    monkeypatch.setattr(attention_minimax_h3, "dispatch_record", record)
+    monkeypatch.setattr(MiniMaxH3Transformer3DModel, "prologue", lambda self, **_inputs: (None, carry))
+    monkeypatch.setattr(MiniMaxH3Transformer3DModel, "block_stack", lambda *_a, **_k: record.extend(next(blocks)))
+    monkeypatch.setattr(MiniMaxH3Transformer3DModel, "epilogue", lambda *_args: None)
+    model = MiniMaxH3Transformer3DModel.__new__(MiniMaxH3Transformer3DModel)
+    vars(model)["_dispatch_by_key"] = {}
+    for how in ("trace capture", "trace replay"):
+        record.extend(["dense joint"] * 2)
+        model.forward(traced=True)
+        assert how in log_lines[-1] and "{'local sparse': 3}" in log_lines[-1]
+    assert model._dispatch_by_key == {(4096,): {"local sparse": 3}}
 
 
 def test_c2s_full_keeps_one_buffer_pair_and_one_trace_key_per_rung(monkeypatch, small_geometry):

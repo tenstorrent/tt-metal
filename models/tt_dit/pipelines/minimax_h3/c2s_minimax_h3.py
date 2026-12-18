@@ -14,14 +14,13 @@ and the return to the full grid undoes the gain.
 
 from __future__ import annotations
 
-import hashlib
 import math
 from typing import TYPE_CHECKING
 
 import torch
 
 from .packing import patchify_video_latents, unpatchify_video_tokens
-from .vsa_geometry import VSA_TILE_SHAPE
+from .vsa_geometry import VSA_TILE_SHAPE, padded_blocks_per_shard, per_shard_padded
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -193,14 +192,13 @@ def local_device_tensors(
     """`local_block_mask` and the blocks' valid row counts in `sparse_ring_sdpa`'s layout.
 
     The mask is `[S, heads, nb_pad, S * nb_pad]` (dim 0 is the Q block's shard, one copy per head) and the counts are
-    `[1, 1, 1, S * nb_pad]`, each shard's blocks padded to a multiple of 32 with blocks that keep nothing.
+    `[1, 1, 1, S * nb_pad]`, each shard's blocks padded with blocks that keep nothing.
     """
     bps = mask.shape[0] // sp_factor
-    nb_pad = -(-bps // 32) * 32
+    nb_pad = padded_blocks_per_shard(bps)
     out = torch.zeros(sp_factor, nb_pad, sp_factor, nb_pad, dtype=torch.int32)
     out[:, :bps, :, :bps] = mask.reshape(sp_factor, bps, sp_factor, bps)
-    counts = torch.zeros(sp_factor, nb_pad, dtype=torch.int32)
-    counts[:, :bps] = valid_counts.reshape(sp_factor, bps)
+    counts = per_shard_padded(valid_counts.int(), sp_factor, nb_pad)
     return (
         out.reshape(sp_factor, 1, nb_pad, sp_factor * nb_pad).expand(-1, num_heads, -1, -1).contiguous(),
         counts.reshape(1, 1, 1, sp_factor * nb_pad),
@@ -208,13 +206,10 @@ def local_device_tensors(
 
 
 def local_mask_stats(geometry, mask: torch.Tensor) -> dict:
-    """What `local_block_mask` keeps, for the log: blocks, video tile pairs, exact row pairs and the mask's hash."""
+    """What `local_block_mask` keeps, for the log: blocks, video tile pairs and exact row pairs."""
     counts = geometry.valid_counts.double()
     real = counts > 0
     video = geometry.is_candidate & real
-    shard = torch.arange(mask.shape[0]) // (mask.shape[0] // geometry.sp_factor)
-    # K blocks a shard computes with that live on another shard (the op's own transfer count is not read back).
-    remote = sum(int(mask[shard == s].any(0)[shard != s].sum()) for s in range(geometry.sp_factor))
     return {
         "blocks": int(mask.shape[0]),
         "real_blocks": int(real.sum()),
@@ -227,7 +222,4 @@ def local_mask_stats(geometry, mask: torch.Tensor) -> dict:
         "block_pairs": int(real.sum()) ** 2,
         "row_pairs_kept": int(counts @ mask.double() @ counts),
         "row_pairs": int(counts.sum()) ** 2,
-        "remote_blocks_needed": remote,
-        "remote_blocks": int(real.sum()) * (geometry.sp_factor - 1),
-        "mask_sha256": hashlib.sha256(mask.to(torch.uint8).numpy().tobytes()).hexdigest(),
     }

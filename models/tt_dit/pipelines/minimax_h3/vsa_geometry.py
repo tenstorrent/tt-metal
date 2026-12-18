@@ -52,6 +52,19 @@ VSA_TILE_SHAPE = (4, 4, 4)
 VSA_TILE_TOKENS = 64
 
 
+def padded_blocks_per_shard(blocks_per_shard: int) -> int:
+    """`sparse_ring_sdpa` takes each shard's blocks padded to a multiple of 32."""
+    return -(-blocks_per_shard // 32) * 32
+
+
+def per_shard_padded(per_block: torch.Tensor, sp_factor: int, nb_pad: int) -> torch.Tensor:
+    """`[blocks]` values as `[sp_factor, nb_pad]`, the op's padded per-shard numbering: zero on the pad blocks."""
+    blocks = per_block.shape[0] // sp_factor
+    out = torch.zeros(sp_factor, nb_pad, dtype=per_block.dtype)
+    out[:, :blocks] = per_block.reshape(sp_factor, blocks)
+    return out
+
+
 def chop_prefix_segments(prefix_segments: tuple[int, ...]) -> list[int]:
     """Chunk sizes for the 1D prefix, segment-pure (a chunk never crosses a boundary).
 

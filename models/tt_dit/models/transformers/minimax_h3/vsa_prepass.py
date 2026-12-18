@@ -32,10 +32,13 @@ import torch
 import ttnn
 
 from ....layers.block_topk_routing import BlockTopKRouting, RoutingRequest
-from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, MiniMaxH3VSAGeometry
+from ....pipelines.minimax_h3.vsa_geometry import (
+    VSA_TILE_TOKENS,
+    MiniMaxH3VSAGeometry,
+    padded_blocks_per_shard,
+    per_shard_padded,
+)
 from ....utils.torch_threads import cap_torch_threads_to_half_the_cpus
-
-TILE = 32
 
 
 @dataclass(frozen=True)
@@ -48,20 +51,13 @@ def compute_topk(sparsity: float, num_candidates: int) -> int:
     return max(1, min(math.ceil((1 - sparsity) * num_candidates), num_candidates))
 
 
-def _round_up(value: int, multiple: int) -> int:
-    return -(-value // multiple) * multiple
-
-
 def vsa_routing_request(geometry: MiniMaxH3VSAGeometry, nb_pad: int, k: int) -> RoutingRequest:
     """The geometry's routing rules in the padded per-shard numbering: prefix tiles are exempt, video tiles are
     candidates, and only the video query tiles are scored. ``scored = False`` on a prefix query tile makes it a dense
     row of the fine op (every key block kept); pad query blocks keep nothing and are dropped at unpacking."""
-    sp, tiles = geometry.sp_factor, geometry.blocks_per_shard
 
     def per_shard(per_block: torch.Tensor) -> torch.Tensor:
-        out = torch.zeros(sp, nb_pad, dtype=per_block.dtype)
-        out[:, :tiles] = per_block.reshape(sp, tiles)
-        return out
+        return per_shard_padded(per_block, geometry.sp_factor, nb_pad)
 
     counts = per_shard(geometry.valid_counts)
     exempt = per_shard(geometry.is_exempt)
@@ -100,7 +96,7 @@ class VSAPrepass:
 
         self.rows = rung // sp_factor
         self.blocks_per_shard = -(-self.rows // VSA_TILE_TOKENS)
-        self.nb_pad = _round_up(self.blocks_per_shard, TILE)
+        self.nb_pad = padded_blocks_per_shard(self.blocks_per_shard)
         self.n_blocks_pad = sp_factor * self.nb_pad
         # The widest top-k any geometry in the rung can need: every block a candidate.
         self.k_max = compute_topk(sparsity, sp_factor * self.blocks_per_shard)
