@@ -136,6 +136,9 @@ void kernel_main() {
 #endif
     }
     if constexpr (role == shared) {
+#ifdef NEMO_SHARED_W1_BFP
+        reconfig_data_format<SrcOrder::Reverse>(2, 3);
+#endif
         cb_wait_front(2, batch * 32);
         for (uint32_t c = 0; c < 3; ++c) {
             reused<2, 3, 32, 17, true>();

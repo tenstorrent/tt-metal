@@ -78,8 +78,12 @@ def run(mesh, args):
         for kind, layer in zip(model.pattern, model.layers)
         if kind == "M" and layer.bfp8
     )
-    native_w1 = sum(layer.short_w1 is not None for kind, layer in zip(model.pattern, model.layers) if kind == "E")
-    print("native B1 W1 layers", native_w1, flush=True)
+    native_w1 = sum(
+        layer.short_w1 is not None and (batch == 1 or getattr(layer, "batch_native_w1", False))
+        for kind, layer in zip(model.pattern, model.layers)
+        if kind == "E"
+    )
+    print("native W1 layers for this batch", native_w1, flush=True)
     expert_bytes = expert_tile_size(model)
     print("expert tile bytes", expert_bytes, flush=True)
     bfp8_vocab = 8 * 32 * sum(s.columns for s in model.head.stripes if s.bfp8)
@@ -237,7 +241,7 @@ def run(mesh, args):
                     kv_shards=4 if heads else 1,
                     bfp8_gdp_columns=bfp8_gdp_columns,
                     bfp8_vocab=bfp8_vocab,
-                    bfp8_shared_layers=native_w1 if batch == 1 else 0,
+                    bfp8_shared_layers=native_w1,
                 )
                 floor = sum(parts.values()) * 1000 / BANDWIDTH
                 print(

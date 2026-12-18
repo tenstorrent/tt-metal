@@ -77,7 +77,11 @@ class Group:
         else:
             config, scalars, ct, route_args = compute(), [], [], []
         peers = self.peers if role == SHARED else routers
+        native = role == SHARED and getattr(layer, "batch_native_w1", False)
         extra = layer.up if up else layer.down if role == LATENT else []
+        if native:
+            assert layer.bfp8_w1 and layer.short_w1 is not None
+            extra = [layer.short_w1]
         history = getattr(layer, "route_observer", ()) if role == EXPERT else ()
         if history:
             assert len(extra) == 8
@@ -165,6 +169,7 @@ class Group:
                 )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_STEADY_UP", str(layer.steady_up))] if up and layer.steady_up and name == "compute" else [])
+                + ([("NEMO_SHARED_W1_BFP", "1")] if native else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
                 + (
                     [("NEMO_EXPERT_PHASES", str(layer.dual_phases))]
@@ -222,7 +227,7 @@ class Group:
         if role == SHARED:
             cbs.extend(
                 [
-                    cb(1, BF16, 2048, 96),
+                    cb(1, layout.BFP, 1088, 96) if native else cb(1, BF16, 2048, 96),
                     vec(2, rows * 32),
                     cb(3, BF16, 2048, 32),
                     cb(4, BF16, 512, rows // 8 * 24, tiny=True, rows=8) if tile_out else vec(4, rows * 24),
@@ -462,6 +467,7 @@ def bind_moe(
         layer.router.bias,
         layer.gamma,
         *layer.dense,
+        *([layer.short_w1] if getattr(layer, "batch_native_w1", False) else []),
         *layer.up,
         *layer.down,
         *storage,

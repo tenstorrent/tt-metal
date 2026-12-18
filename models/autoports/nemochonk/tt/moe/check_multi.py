@@ -116,6 +116,7 @@ def main():
     p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
+    p.add_argument("--compare-native-w1", action="store_true")
     p.add_argument("--steady-up", nargs="+", type=int, choices=(0, 1, 2), default=[MoE.steady_up])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
@@ -124,6 +125,8 @@ def main():
         p.error("Reducing phases requires split expert operands")
     if any(a.fast_dual) and not MoE.dual:
         p.error("Source-only changes require split expert operands")
+    if a.compare_native_w1:
+        MoE.bfp8_w1 = True
     MoE.skip_inactive = a.skip_inactive
     MoE.precise, MoE.correction = a.precise, a.correction
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
@@ -169,6 +172,7 @@ def main():
                         fast_dual,
                         phases,
                         steady_up,
+                        native_w1,
                     ) in product(
                         a.pipeline,
                         a.reuse,
@@ -187,7 +191,10 @@ def main():
                         a.fast_dual,
                         a.dual_phases,
                         a.steady_up,
+                        (False, True) if a.compare_native_w1 else (False,),
                     ):
+                        model.batch_native_w1 = native_w1
+                        print("native W1", native_w1, flush=True)
                         model.steady_up = steady_up
                         print("steady up", steady_up, flush=True)
                         model.dual_phases = phases

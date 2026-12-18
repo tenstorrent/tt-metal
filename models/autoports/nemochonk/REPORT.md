@@ -1,4 +1,4 @@
-Current item: Check paired attention transfer and depth at short and million-token positions | Started 2026-12-18T16:04:38Z | Next: Read paired GDP and MoE interference results | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Transfer shared W1 natively on batched decode | Started 2026-12-18T16:05:07Z | Next: Diagnose identical-program expert replays after two GDP schedules | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1395,3 +1395,5 @@ B16 expert scheduling bound, estimate 0.08 h. In 1797608019 120.84 unique expert
 Server shared W1 precision experiment estimate 0.13 h. 28×3072×1024×15/16 bytes saved for B1 only (0.16128 ms ideal), predicts 130→134 t/s at C4096 based on the sampled replay. No read reduction in prompt or B>1. Charge the BF16 prompt shadow explicitly in TTFT.
 
 16:04 UTC. Shared W1 HTTP readiness 32a5f8dd1bc, 0.02 h through 16 CPU tests and job submission. 1797609752 protected GDP L70 batch 16 schedule 32/33/96/97 129.285/128.672/123.319/120.156 µs. 1797609772 shared-ahead variants all exact but 4096 improvement ≤19.2 µs on L27 vs <2 µs L5, some 2048 regressions, keep original. Combine 6-deep weight buffers with four credits (−2 µs standalone) with probability 3 (−3 µs standalone). Expect up to 40 µs B1, check both compact and standard tables with poisoned KV and exact comparison, estimate 0.05 h.
+
+16:05 UTC. Extend native W1 to B2–16 to save 5.76 µs/layer at peak vs the BF16 shadow used in 1797609455. Shared workers are off the critical path except for DRAM contention. Estimated 2 µs/layer net and 0.10 h to implement and validate. Test both layouts in one process with identical matrices rounded once before staging.

@@ -26,7 +26,13 @@ void kernel_main() {
         uint32_t offset = get_arg_val<uint32_t>(2);
         uint32_t base = get_arg_val<uint32_t>(3);
         auto addr = get_noc_addr_from_bank_id<true>(bank, base) + offset * 2048;
+#ifdef NEMO_SHARED_W1_BFP
+        static_assert(role == shared);
+        const auto w1 = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch));
+        pull<1, 96, 1088>(w1 + r * 96 * 1088);
+#else
         pull<1, 96, 2048>(addr);
+#endif
         tape.mark(1);
         if constexpr (role == shared) {
             for (uint32_t c = 0; c < 3; ++c) {
