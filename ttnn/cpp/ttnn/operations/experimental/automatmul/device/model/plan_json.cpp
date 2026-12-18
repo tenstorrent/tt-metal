@@ -58,7 +58,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, mmb, bl1, sp_res, sp_s1, sp_mc, natw, bq, bg] = c;
+           tra, mmb, bl1, sp_res, sp_s1, sp_mc, natw, bq, bg, tw] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -102,6 +102,7 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("natw", natw);
     fn("bq", bq);
     fn("bg", bg);
+    fn("tw", tw);  // NAT8: the weight's tile width
 }
 
 template <class F>
@@ -336,6 +337,9 @@ void dec(const json& j, T& v, const std::string& at) {
         fields(v, [&j, &at](const char* n, auto& x) {
             const auto it = j.find(n);
             if (it == j.end()) {
+                if (std::string(n) == "tw") {  // NAT8: plan files written before the field: 32x32 tiles (the default)
+                    return;
+                }
                 bad(at + "." + n);
             }
             dec(*it, x, at + "." + n);

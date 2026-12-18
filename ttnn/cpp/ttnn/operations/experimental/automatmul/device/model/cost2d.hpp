@@ -73,6 +73,9 @@ struct Cfg {
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
+    // NAT8 (DESIGN §2.65): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: the in1 32x16 MOP's
+    // 8 MVMULs and half the SrcA datums per pair, [32, 16] output and partials tiles)
+    uint32_t tw = 32;
 };
 
 // The price's reported terms (us unless noted): f the solved AICLK (GHz); rho the in0 rows' read duty (IN0_CONC);
@@ -142,6 +145,7 @@ struct CandKw {
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;
+    uint32_t tw = 32;  // NAT8: WeightLayout::tw (Cfg::tw)
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(

@@ -96,6 +96,9 @@ uint64_t WeightLayout::content_hash() const {
                        uint64_t(subdev), uint64_t(ttr), uint64_t(l1_bps), uint64_t(dsh)}) {
         combine(h, v);
     }
+    if (tw != 32) {  // NAT8: a 32x16-tile weight (32: the hash as before)
+        combine(h, 0x7716000000000000ULL | tw);
+    }
     for (const auto& [x, y] : l1_shard_cores) {  // NWT-3: the in-place batched program runs on the shard cores
         combine(h, (uint64_t(x) << 32) | y);
     }

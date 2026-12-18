@@ -264,6 +264,30 @@ Tensor io_impl(
     if (!is_float(out_dt)) {
         refuse(std::string("output dtype must be bfloat16, float32, bfloat8_b or bfloat4_b, got ") + dt_name(out_dt));
     }
+    // NAT8 (DESIGN §2.65): a weight in 32x16 tiles is served natively (the 2D program; output in [32, 16] tiles, as
+    // tt-metal) on an interleaved 32x32-tile input and an interleaved output written as it is; no conversion route
+    // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
+    if (layout->tw != 32) {
+        const auto t = a_in.tensor_spec().tile();
+        const MemoryConfig wmc =
+            output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+        if (bias.has_value()) {
+            refuse("a bias with a weight in 32x16 tiles is not supported (DESIGN 2.65)");
+        }
+        if (a_in.layout() != Layout::TILE || t.get_height() != 32 || t.get_width() != 32 ||
+            sharded(a_in.memory_config()) || sharded(wmc)) {
+            refuse("a weight in 32x16 tiles takes an interleaved TILE input in 32x32 tiles and an interleaved output "
+                   "(DESIGN 2.65)");
+        }
+        if (output.has_value()) {
+            const auto ot = output->tensor_spec().tile();
+            if (output->layout() != Layout::TILE || ot.get_height() != 32 || ot.get_width() != layout->tw ||
+                output->dtype() != out_dt) {
+                refuse("output_tensor with a weight in 32x16 tiles must be in TILE layout with [32, 16] tiles, in the "
+                       "output dtype (written in place, as tt-metal)");
+            }
+        }
+    }
 
     // ---- input: layout, tile, dtype, transpose, placement, leading dims
     Tensor a = a_in;
@@ -525,7 +549,7 @@ Tensor io_impl(
         // NAT6 (R12a): with a bias the kernels fuse (bias_try: every plan family fuses a row bias) the call writes in
         // place too; a bias added after (not fusable) is added into output_tensor in place (below)
         out_inplace = (!bias.has_value() || bias_try) && output->layout() == Layout::TILE && output->dtype() == core_dt &&
-                      ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
+                      ot.get_height() == th && ot.get_width() == layout->tw && mc_native && out_dt == output->dtype();
     }
     const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
     // matmul()'s own output: the requested placement where it writes that natively, else interleaved in the requested

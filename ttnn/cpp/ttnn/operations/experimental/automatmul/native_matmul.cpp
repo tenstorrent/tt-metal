@@ -459,7 +459,7 @@ Tensor launch(
                     tt::tt_metal::TensorSpec(shape, tt::tt_metal::TensorLayout(data_type_of(odt),
                                                                                tt::tt_metal::PageConfig(
                                                                                    tt::tt_metal::Layout::TILE,
-                                                                                   tt::tt_metal::Tile({th_, 32})),
+                                                                                   tt::tt_metal::Tile({th_, layout->tw})),
                                                                                mc)),
                     a.device());
             }
@@ -656,6 +656,12 @@ Tensor matmul(
         refuse("sharded outputs must be in L1; for a DRAM-sharded result use an interleaved or L1-sharded output and "
                "ttnn.to_memory_config");
     }
+    // NAT8 (DESIGN §2.65): a weight in 32x16 tiles runs the 2D program on interleaved 32x32-tile inputs and outputs
+    // (the L1S / GATHER programs and the tiny-tile plans are 32-wide; a bias's CBs and pass are 32x32 tiles)
+    if (layout->tw != 32 && (th != 32 || in_sh || out_sh || bias.has_value())) {
+        refuse("a weight in 32x16 tiles takes an interleaved input in 32x32 tiles and an interleaved output, without a "
+               "fused bias (DESIGN 2.65)");
+    }
     std::string out_sig;
     if (output.has_value()) {  // FIX-5: a preallocated output must be the default output's spec
         const uint32_t out_N = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)) ? layout->n_half
@@ -668,9 +674,10 @@ Tensor matmul(
         const auto ot = output->tensor_spec().tile();
         const auto want_dt = data_type_of(odt);
         if (!ok || output->dtype() != want_dt || output->layout() != tt::tt_metal::Layout::TILE ||
-            ot.get_height() != th || ot.get_width() != 32) {
+            ot.get_height() != th || ot.get_width() != layout->tw) {  // (NAT8: [th, 16] with a 32x16-tile weight)
             refuse("output_tensor must be [..., " + std::to_string(M) + ", " + std::to_string(out_N) + "] " +
-                   prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", 32] tiles");
+                   prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", " +
+                   std::to_string(layout->tw) + "] tiles");
         }
         for (size_t i = 0; i < os.rank(); ++i) {
             out_sig += std::to_string(os[i]) + ",";

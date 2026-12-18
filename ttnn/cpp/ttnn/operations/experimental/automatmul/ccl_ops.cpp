@@ -917,6 +917,9 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
         }
     }
     auto base = wrap_weight(t, fid, false);
+    if (base->tw != 32) {  // NAT8 (DESIGN §2.65): the fused collectives' programs take 32x32 weight tiles
+        throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.65)");
+    }
     if (base->batch > 1 || base->l1_banks || base->trb) {
         throw std::invalid_argument("automatmul: an all-gather weight is a DRAM [K, N'] matrix per die");
     }
@@ -953,6 +956,9 @@ CollectiveWeightPtr wrap_rs_weight(const Tensor& t, prim::Fidelity fid, std::opt
     }
     auto& ring = mesh_check(mesh, axis);
     auto lay = wrap_weight(t, fid, false);
+    if (lay->tw != 32) {  // NAT8 (DESIGN §2.65)
+        throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.65)");
+    }
     if (lay->batch > 1 || lay->l1_banks || lay->trb) {
         throw std::invalid_argument("automatmul: a reduce-scatter weight is a DRAM [K_r, N] matrix per die");
     }
