@@ -1131,5 +1131,26 @@ TEST(ToChunkMap, CPU_AShardDimCountedFromTheBackIsTheSameAxis) {
     EXPECT_EQ(first_table_difference(to_chunk_map(model), to_chunk_map(from_the_back)), std::nullopt);
 }
 
+TEST(ToChunkMap, CPU_AHeadAxisNeedsASchemeThatAddressesHeads) {
+    CacheLayoutModel model = gemma_sliding_model();
+    for (CacheConfig& cache : model.caches) {
+        cache.policy.bank_order = BankOrder::Optimal;  // the Natural scheme's Optimal indexer places no head
+    }
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+TEST(ToChunkMap, CPU_AnMlaShardIsWholeBlocksWithinADevicesSequence) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    for (CacheConfig& cache : model.caches) {
+        cache.policy.bank_scheme = BankScheme::MlaShard;
+        cache.policy.k_chunk_size = KChunkSize{2 * kPrefillSeqLen};  // more than a device holds: slots would share
+    }
+    EXPECT_ANY_THROW(to_chunk_map(model));
+    for (CacheConfig& cache : model.caches) {
+        cache.policy.k_chunk_size = KChunkSize{kTileLocal + 16};  // not whole 32-token blocks
+    }
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::internal::disaggregation

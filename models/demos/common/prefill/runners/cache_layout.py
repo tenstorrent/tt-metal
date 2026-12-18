@@ -103,9 +103,13 @@ def publish_kv_chunk_table(*, path, walk, layout_model, hosts, enable_env, model
             f"[migration] {model_name} cache layout model not derived ({not_derivable}); the walked table stands alone"
         )
     else:
-        difference = disaggregation.first_table_difference(
-            walked, _derived_table(model, hosts), only_actual_configs=not declares_every_config
-        )
+        # A model to_chunk_map rejects must not stop the walked table from being published.
+        try:
+            difference = disaggregation.first_table_difference(
+                walked, _derived_table(model, hosts), only_actual_configs=not declares_every_config
+            )
+        except Exception as error:
+            difference = f"the derivation itself, which failed: {error}"
         if difference is None:
             _export(disaggregation.export_cache_layout_model_to_protobuf_file, model, model_path)
             logger.info(
