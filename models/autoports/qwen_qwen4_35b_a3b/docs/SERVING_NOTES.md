@@ -373,6 +373,12 @@ Fixes against the proposed launch in section 1:
 | sampled request (card recipe from generation_config: T 1.0, top_p 0.95, top_k 20; seed) | coherent ("..., in a faraway land called the Digital Kingdom, there lived a young adventurer named Lily.") |
 | preemptions | 0 |
 
+Run 2 (`logs/serve_qwen4_scaffold2.log`, 12:20Z, final adapter: `QWEN4_SNAPSHOT_SPLIT=0`, same launch): all checks
+above repeat with identical greedy texts; stream TTFT 0.44 s / 0.45 s, 214 / 209 ms/token; 4 concurrent staggered users
+(16 tokens each): every text equals its solo greedy text, wall 12.4 s; the 890-token prompt now gets no prefix hit
+(no snapshot inside the prompt without the split: cached 0 twice, same text), first request 17.0 s (compile), second
+2.0 s. Adapter: 337 decode steps, all host-sampled (scaffold), 195 ms per row-step.
+
 Scaffold speed (NOT Qwen4 decode speed): 277-288 ms per row-step inside the adapter (prefill at T=1, untraced, one
 weight pass per user), ~410-475 ms/token served (plus the [B, 1, 248320] fp32 logits readback and host sampling).
 Offline: 200-214 ms/step for 1 user once programs are compiled (`tests/test_vllm_adapter.py`).
@@ -436,7 +442,7 @@ Host-sampled decode steps are counted in the adapter (`stats` log line: `host-sa
 3. **Batched prefill is a per-row loop (model).** `Qwen4Prefill` prefills one user per call; the adapter loops rows
    (each row a full weight pass). Needs a multi-row prefill in the model.
 4. **Scaffold decode speed** (by design, temporary): one untraced prefill pass per active user per step.
-5. **Not checked yet:** concurrency (>1 user), plugin `tests/tt` suite, preemption/resume, long prompts (> 2K) served,
+5. **Not checked yet:** concurrency beyond 4 users, plugin `tests/tt` suite, preemption/resume, long prompts (> 2K) served,
    structured output (known plugin defect 6.2 with the reasoning parser).
 6. **Process slip:** one interactive `python -c` that imported vLLM (and through the TT platform plugin ttnn) ran
    outside devjob (12:48Z, a few seconds, no device open logged). Recorded; not repeated.
