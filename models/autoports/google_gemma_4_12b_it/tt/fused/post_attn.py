@@ -12,7 +12,8 @@ Cores (logical, p300c 11x10 grid):
   R (10, 5): sums the workers' sum-of-squares partials and multicasts 1/rms (three rounds).
 Exchanges: partial rows -> F staging -> fabric -> peer F -> peer workers read their columns; x1 all-gather and
 h all-to-all are worker multicasts into every worker's CB plus one semaphore increment per worker.
-Only rows < B of each tile travel in the all-reduce (B <= 16).
+Only rows < B of each tile travel in the all-reduces (B <= 16): the workers stage and read them compactly (ARR rows
+per face), so a B=1 all-reduce moves 7.7 KB instead of 123 KB (~4.5 us of link time at th=16).
 
 Ordering facts the kernels rely on (all CB/semaphore state is program-local and re-initialised per launch):
 - workers write into other workers' cb_x (x1) only after all-reduce 1, i.e. after every worker has finished O and
@@ -225,7 +226,9 @@ def build_program(
     ws, banks = workers()
     kto = W.kto
     t16, t32 = th * 64, th * 128
-    ar_bytes = KTX * t16
+    # the all-reduces carry rows < batch only (AR_ROWS=0: all th rows, the layout before)
+    arr = th if os.environ.get("GEMMA4_P4_AR_ROWS", "1") == "0" else batch
+    ar_bytes = KTX * arr * 64
     gam = W.gam(th)
     max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 16 * 16
     npk = (ar_bytes + max_payload - 1) // max_payload
@@ -365,6 +368,7 @@ def build_program(
         SEM_SF,
         NC,
         NP,
+        arr,
     ]
     wr_ct += ta(xres) + ta(gam) + ta(xo) + ta(xob) + (ta(prof) if prof is not None else [])
     pdef = [("P4_PROF", "1")] if prof is not None else []

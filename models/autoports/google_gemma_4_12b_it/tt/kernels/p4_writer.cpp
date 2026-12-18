@@ -46,7 +46,8 @@ constexpr uint32_t sem_hg_id = get_compile_time_arg_val(27);
 constexpr uint32_t sem_sf_id = get_compile_time_arg_val(28);
 constexpr uint32_t NC = get_compile_time_arg_val(29);  // output columns per worker (O and down)
 constexpr uint32_t NP = get_compile_time_arg_val(30);  // gate/up pairs per worker
-constexpr uint32_t TA0 = 31;
+constexpr uint32_t ARR = get_compile_time_arg_val(31);  // rows per tile face the all-reduces carry (batch, <= TH)
+constexpr uint32_t TA0 = 32;
 
 #ifdef P4_PROF
 static volatile tt_l1_ptr uint32_t* prof;
@@ -57,7 +58,10 @@ static volatile tt_l1_ptr uint32_t* prof;
 
 constexpr uint32_t KTX = 120, KTH = 240;
 constexpr uint32_t T16 = TH * 64, T32 = TH * 128, ONES_BYTES = 2048;
-constexpr uint32_t AR_BYTES = KTX * T16;  // one all-reduce payload (120 bf16 tiles)
+// all-reduce staging / landing layout: per tile, face 0 rows 0..ARR-1 then face 1 rows 0..ARR-1 (ARR * 64 bytes); with
+// ARR == TH that is the [TH, 32] tile itself. Rows >= batch are padding: they need not travel.
+constexpr uint32_t TC = ARR * 64;
+constexpr uint32_t AR_BYTES = KTX * TC;  // one all-reduce payload
 
 FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr) {
     if (noc_index == 0) {
@@ -70,7 +74,16 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 FORCE_INLINE void send_partials(uint32_t fx, uint32_t fy, uint32_t stg, uint32_t col0) {
     cb_wait_front(cb_out, NC);
     const uint32_t src0 = get_read_ptr(cb_out);
-    noc_async_write(src0, get_noc_addr(fx, fy, stg + col0 * T16), NC * T16);
+    if constexpr (ARR == TH) {
+        noc_async_write(src0, get_noc_addr(fx, fy, stg + col0 * T16), NC * T16);
+    } else {
+        for (uint32_t t = 0; t < NC; ++t) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                noc_async_write(
+                    src0 + t * T16 + f * TH * 32, get_noc_addr(fx, fy, stg + (col0 + t) * TC + f * ARR * 32), ARR * 32);
+            }
+        }
+    }
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(fx, fy, get_semaphore(sem_fg_id)), 1);
 }
@@ -80,7 +93,17 @@ FORCE_INLINE void recv_partials(uint32_t fx, uint32_t fy, uint32_t rstg, uint32_
     noc_semaphore_wait_min(sem, round);
     cb_reserve_back(cb_rem, NC);
     const uint32_t d0 = get_write_ptr(cb_rem);
-    noc_async_read(get_noc_addr(fx, fy, rstg + col0 * T16), d0, NC * T16);
+    if constexpr (ARR == TH) {
+        noc_async_read(get_noc_addr(fx, fy, rstg + col0 * T16), d0, NC * T16);
+    } else {
+        // rows >= ARR of cb_rem stay as zeroed at kernel start (cb_rem holds exactly NC tiles: same pages each round)
+        for (uint32_t t = 0; t < NC; ++t) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                noc_async_read(
+                    get_noc_addr(fx, fy, rstg + (col0 + t) * TC + f * ARR * 32), d0 + t * T16 + f * TH * 32, ARR * 32);
+            }
+        }
+    }
     noc_async_read_barrier();
     cb_push_back(cb_rem, NC);
 }
@@ -132,6 +155,12 @@ void kernel_main() {
 
     const uint32_t a_base = get_write_ptr(cb_a);
     const uint32_t x_base = get_write_ptr(cb_x);
+    if constexpr (ARR < TH) {
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_rem));
+        for (uint32_t i = 0; i < NC * T16 / 4; ++i) {
+            z[i] = 0;
+        }
+    }
 #ifdef P4_PROF
     constexpr auto prof_args = TensorAccessorArgs<xob_args.next_compile_time_args_offset()>();
     const uint32_t prof_addr = get_arg_val<uint32_t>(wc0 + 2 * NW);
