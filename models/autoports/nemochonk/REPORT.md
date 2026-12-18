@@ -1,4 +1,4 @@
-Current item: Check exact HTTP IDs under skip-inactive routing | Started 2026-12-18T14:02:17Z | Next: Finish 56-worker lossless encoding probe | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Measure BFP4 plus BFP2 on 56 workers | Started 2026-12-18T14:02:51Z | Next: Compare exact sequences and profile prefill schedules | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1076,3 +1076,5 @@ Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free
 13:55 UTC. 1797601578 f97598354c unmodified parameter suite 13/22 after 412.18 s. Recomputed all classes, IDs and visible lengths. Server exited 0, suite status 1. 8320/14191 decode steps sampled on host. 1797602098 compares padded route plus skip-inactive vs padded route alone at B5/8/9/12/16 with T4096 capacity. CPU dual_format on expert 0 in W1 and W2 across all 28 routed layers, 176160768/176160768 checkpoint elements exact. Removing the low term incurs relative L2 0.1502 and changes 55.49M elements. Reject a plain integer-only representation. The two-component cost warrants an isolated test.
 
 14:02 UTC. 1797602098 at 0c2d317653, two HTTP sweeps of 128 in and 128 out, 2 repeats, B5/8/9/12/16. ms/step 15.133/16.556/21.095/21.907/22.861 → 14.283/16.525/19.202/20.839/22.973. 0/1270 host in each, zero preemptions. Uninstrumented HTTP logs contain usage deltas only. Budget 0.04 h for separate paired ID check. 1797602440 rejected by argument validation, explicitly set --piece 128 for stage comparison.
+
+14:03 UTC. 1797602444 0c2d317653 dedicated CB24 now passes T512/2048/4096 L5/27. At T4096 split-shared mode 2 saved 24.8 µs L5, cost 17.6 µs L27. Leave off. 1797602501 0c2d317653 distributed embedding readers, all five sizes exact, T4096 3724.96 → 1927.49 µs. Use two links for eligible sizes (~14 ms per 32K). At B16 test the same vocabulary stripe with a 16-row tile to halve unpack calls. Bound 60 µs vs measured 575.8 µs at B16, expectation 10–30 µs, estimate 0.06 h. Dual-format probe CPU buffers match fp32.unpack for all 10 selected experts, both matrices, 15,728,640 weights. 0.10 h development through first submission.

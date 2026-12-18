@@ -120,7 +120,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("goldens", type=Path)
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 7, 31, 32, 33, 127, 128])
-    parser.add_argument("--links", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--links", type=int, choices=[1, 2], default=2)
     parser.add_argument("--positions", type=int, nargs="+", default=[0, 17, 127, 511])
     parser.add_argument("--part", choices=["embedding", "head", "both"], default="both")
     args = parser.parse_args()

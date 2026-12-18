@@ -223,3 +223,31 @@ FP32 logits and pass roughly 40 KiB per chip of IDs, scores and bounds
 into the sampler. Estimated net gain after draining the last region,
 transferring the bounds and conditional penalty handling is 30–50 µs,
 or 0.13–0.22% of B16 decode.
+
+### Native 16-row readout
+
+Estimate 0.06 agent h. Compare one 16×32 activation tile with two
+8×32 tiles for the sharded B16 head. Both layouts use 96 KiB input,
+136 KiB streamed BFP8 weights and 8 KiB output staging. The existing
+16 readout helpers still divide the normalized vector into 16 equal
+stripes. The 32 projection workers now unpack 6144 BFP8 weight tiles
+apiece, down from 12288 unpack calls. K order and HiFi4 arithmetic
+stay unchanged. At 32 cycles per 16-row product the FPU floor is
+145.64 µs per worker. BFP8 weight traffic is 213909504 bytes per
+chip, a 417.792 µs floor. The 575.792 µs B16 measurement is 32.513 µs
+above B8 with the same weights. Expect a 10–30 µs saving if duplicate
+unpack is a bottleneck. The savings may vanish under DRAM reads.
+
+CPU preparation took 0.04 agent h. All 40 batch and layout
+combinations selected the expected grouping. A C++ mock of
+`prepare_parallel.cpp` and `scatter.cpp` checked the normalized
+scratch, every byte reaching 32 readers and all 65536 FP32 output
+addresses per row for both layouts. The host comparison transforms
+only the normalized diagnostic, mapping all 49152 elements between
+face layouts. Logit checks still compare the original FP32 bits.
+
+Run `tt.audit tt.terminal.check_sharded --parallel-readout
+--native-16 --head-precision bfp8 --goldens "$short" --batches 16`.
+The check measures both sharded variants against the serial reference
+and keeps the contiguous embedding control. The native path remains
+disabled in the serving model until device comparison.

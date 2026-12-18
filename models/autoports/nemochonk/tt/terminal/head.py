@@ -107,6 +107,7 @@ class _Readout:
 
 class Head(stream._BankStreamOp):
     parallel_readout = True
+    native_16 = False
 
     def _helpers(self, batch):
         # Keep the scratch owner first and the projection reader placement
@@ -186,7 +187,10 @@ class Head(stream._BankStreamOp):
             or res.dtype != BF16
         ):
             raise ValueError("Use a contiguous flat residual with 9 pages per row and a power-of-two batch <= 16")
-        rows = min(batch, 8)
+        # A 16-row native tile and two 8-row tiles need identical CB
+        # bytes. Keep the alternate layout local to sharded readout.
+        native = batch == 16 and self.native_16 and self.parallel_readout and boundary is not None
+        rows = 16 if native else min(batch, 8)
         groups = batch // rows
         # Alternate buckets never run concurrently on CQ0. They may share a
         # single upper-capacity flat buffer for the normalized activations.

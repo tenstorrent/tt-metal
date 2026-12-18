@@ -12,7 +12,7 @@ from ..gdp.prefill_op import cb, core_set
 HERE = Path(__file__).resolve().parent
 
 
-def bind_embedding(embedding, tokens, res, rows, *, links=1):
+def bind_embedding(embedding, tokens, res, rows, *, links=2):
     """Bind [pages,32] UINT32 token pages and [3*T,3072] BF16 residuals."""
     if (
         links not in (1, 2)

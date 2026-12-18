@@ -199,3 +199,22 @@ at all 32 worker indices, both projections, every physical panel
 through 4096 rows, all four M/K settings and both stream counts.
 The device check compares normalized inputs, updates and residuals
 on all ranks against the ordered control before timing replay.
+
+## Prompt embedding default at 14:03 UTC
+
+1797602501 passed the layout, padding and replay checks at every size.
+Use two links by default for physical rows divisible by 64 at T512
+and above, both in the model and standalone comparison. Supply
+`--links 1` for the one-link control. At T128 both runs use a single
+link. The difference there is repeat noise. At T4096, 569344 bytes
+was the largest static CB high-water mark in the two-link program.
+The T4096 difference projects to 14.38 ms saved across eight launches
+at 32K. No additional persistent or DRAM storage is needed.
+
+| Rows | One link µs | Default µs |
+|---:|---:|---:|
+| 128 | 110.512 | 113.209 |
+| 512 | 441.383 | 240.996 |
+| 1024 | 908.905 | 481.284 |
+| 2048 | 1844.949 | 953.851 |
+| 4096 | 3724.963 | 1927.492 |
