@@ -35,4 +35,5 @@ constexpr uint32_t cb_ain = 1;    // fp32 16: A
 constexpr uint32_t cb_bin = 2;    // fp32 4 UnpackToDestFp32: B column vt
 constexpr uint32_t cb_hi = 3, cb_lo = 4;  // fp32 4
 constexpr uint32_t cb_so = 5;     // fp32 4: S^T at each chunk start, then the final state (out)
+constexpr uint32_t cb_s0 = 6;     // fp32 4 UnpackToDestFp32: the initial state (reader; a CB has one producer)
 }  // namespace gcb

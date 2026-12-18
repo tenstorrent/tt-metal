@@ -8,6 +8,17 @@ using namespace gcb;
 void kernel_main() {
     const uint32_t nch = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_ain, cb_hi, cb_so);
+    // the initial state into cb_s (the CB the loop packs back into: one producer per CB)
+    cb_wait_front(cb_s0, 4);
+    acq();
+    cp_init(cb_s0);
+    for (uint32_t m = 0; m < 4; ++m) {
+        copy_tile(cb_s0, m, m);
+    }
+    commit();
+    packn(cb_s, 0, 4);
+    rel();
+    cb_pop_front(cb_s0, 4);
     for (uint32_t c = 0; c < nch; ++c) {
         cb_wait_front(cb_s, 4);
         split_hi_lo(cb_s, 4, cb_hi, cb_lo, cb_so);

@@ -151,6 +151,34 @@ FPU floor (proj + wo at HiFi4, 152 TFLOP/s at 1.35 GHz; recurrence negligible): 
 The recurrence (in-tree op, 3T serial expanded steps = 96 serial chunks per 1024 tokens) and the TILE re-layouts
 of the 3x expansion are most of the gap.
 
+## Measured, round 2 (card lane; commits 3bca30f..89b393c)
+**Decode, SFPU on the used rows only** (attempt 9: rows 0..3 for the gate / WY / output-row passes, 4-row gate
+expansion, NoC item copies). Expected 15 -> ~11 us on the item's critical path; measured (profiler zones, standalone):
+gates 1.0-2.1 -> 1.2-1.5 us, recurrence 4.9 -> 3.5-3.6 us, output 4.3 -> 2.5-2.7 us; dense (conv, norms,
+selections) unchanged ~5 us. Standalone device span 37.2 -> 30.8 us (batch 1), 74 -> 69 us (batch 16). Accuracy
+unchanged: 300 steps S 2.35e-3 max / 1.63e-3 median at steps 100/200/300.
+The lead's ~8 us target is not reached: what is left is the dense stage (conv over the 22 used rows of a full tile +
+two l2 norms through matmul/rsqrt ~5 us) and the fp32 HiFi4 matmul passes of the WY solve (~3.5 us).
+
+**Decode as a FusedProgram role** (`role.py`, `kernels/gdp_role.cpp`, `tests/test_gdp_role.py`: feeder multicasts the
+landing images of real projections, a sink stands in for the wo streamers):
+
+| | B=1 | B=8 (upc 1) | B=16 (upc 2) |
+|---|---|---|---|
+| p relerr median / max (incl. the 1+6-bit LoFi rounding) | 3.4e-3 / 9.0e-3 | 3.4e-3 / 1.5e-2 | 3.4e-3 / 1.5e-2 |
+| p mean gain vs fp64 (bias) | 0.9995 | 0.9993 | 0.9993 |
+| S relerr median after 20-30 steps; conv history | 1.6e-3; exact | 1.7e-3; exact | 1.6e-3; exact |
+| landing complete -> p sent (trace, us) | 13.7 | | 14.9 (first item), +15 (second) |
+
+Program-start prefetch (state, conv history) finishes before the landing when the projection streaming takes longer
+than it (5 us at B=1; 13-30 us at B=16 with 48 cores sharing DRAM). Since then the layer-independent constants
+(cb_cb, cb_cf: 36 KB per core) are resident L1 tensors (`GdpResident`), not read per program: -1.7 MB of DRAM reads
+per GDP layer at B=16 (-0.34 MB at B=1).
+
+**Prefill expansion rework** (attempt 11, `tests/bench_gdp_expand.py`): q expansion by `repeat_interleave` (only rows
+3t+2 matter) and k through ROW_MAJOR from T = 4096. Layer time 3.07 -> 2.97 ms at 2048, 12.45 -> 11.28 ms at 8192
+(kv-expand 1.12 -> 0.68, q-expand 1.47 -> 0.44 ms). Accuracy unchanged (y 6.0e-3, chunks vs one-shot 2.9e-3).
+
 ## Chunked recurrence kernel (prefill): floor and design (planned; probe in `tests/probe_gdp_chunk_mm.py`)
 Today prefill runs the delta product as 3T expanded delta-rule steps through `chunk_gated_delta_rule`, with TILE
 re-layouts around it: at T=8192 k/v expand 1.12 + q expand 1.47 + recurrence 5.36 + o select 0.52 = **8.5 ms of the

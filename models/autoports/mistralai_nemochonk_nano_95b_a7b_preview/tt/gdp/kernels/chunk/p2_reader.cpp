@@ -8,8 +8,8 @@ void kernel_main() {
     const InterleavedAddrGen<true> rec{get_arg_val<uint32_t>(1), FP};
     const uint32_t h = get_arg_val<uint32_t>(2), vt = get_arg_val<uint32_t>(3), nch = get_arg_val<uint32_t>(4);
     const uint32_t s0 = get_arg_val<uint32_t>(5);
-    cb_reserve_back(cb_s, 4);
-    const uint32_t l1 = get_write_ptr(cb_s);
+    cb_reserve_back(cb_s0, 4);
+    const uint32_t l1 = get_write_ptr(cb_s0);
     if (s0 == 0xFFFFFFFF) {
         const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
         for (uint32_t off = 0; off < 4 * FP; off += MEM_ZEROS_SIZE) {
@@ -21,7 +21,7 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier();
-    cb_push_back(cb_s, 4);
+    cb_push_back(cb_s0, 4);
     for (uint32_t c = 0; c < nch; ++c) {
         const uint32_t base = (h * nch + c) * WY_TILES;
         read_tiles(wy, cb_ain, base + WY_A, 16, FP);

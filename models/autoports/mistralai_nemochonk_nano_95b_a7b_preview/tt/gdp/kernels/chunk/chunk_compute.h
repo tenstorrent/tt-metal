@@ -80,17 +80,17 @@ ALWI void esub_init(uint32_t a, uint32_t b) {
 }
 // DST[d] <- cb[i] * DST[d]  /  cb[i] - DST[d]  /  cb[i] + DST[d]
 ALWI void rmul(uint32_t cb, uint32_t i, uint32_t d) {
-    reconfig_data_format_srca(cb);
+    reconfig_data_format(cb, cb);  // srcB carries the fp32 DST tile
     mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
     mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
 }
 ALWI void rsub(uint32_t cb, uint32_t i, uint32_t d) {
-    reconfig_data_format_srca(cb);
+    reconfig_data_format(cb, cb);
     sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
     sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
 }
 ALWI void radd(uint32_t cb, uint32_t i, uint32_t d) {
-    reconfig_data_format_srca(cb);
+    reconfig_data_format(cb, cb);
     add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
     add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
 }
