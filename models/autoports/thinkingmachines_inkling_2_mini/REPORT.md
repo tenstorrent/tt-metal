@@ -1,4 +1,4 @@
-Current item: parallelize the sixteen independent router sums | started 2026-12-18 23:44:31 UTC | next: measure local projections with paired attention on real histories | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
+Current item: profile the local masked decoder with 786432-token capacity | started 2026-12-18 23:47:05 UTC | next: reduce the largest remaining numerical error | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 312 completed jobs through 2026-12-18 23:14:17 UTC. Total 7.0315 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 330 completed jobs through 2026-12-18 23:45:32 UTC. Total 7.5214 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 23:14:35 UTC
+## Run cost at 2026-12-18 23:47:05 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$690.5418 API-equivalent · 1,288,049,533 tokens
+$748.9327 API-equivalent · 1,399,960,214 tokens
 
-7.8679 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+8.4096 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1279213588 | 1269086864 | 0 | 2515772 | 1281729360 | 689.2794 | 37.8182 |
+| gpt-6.3-astra | 1390937799 | 1379989703 | 0 | 2702242 | 1393640041 | 747.6703 | 40.6099 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1285497454 | 1275228157 | 0 | 2552079 | 1288049533 | 690.5418 | 7.8679 |
+| Total (elapsed) | 1397221665 | 1386130996 | 0 | 2738549 | 1399960214 | 748.9327 | 8.4096 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 522839710 | 518587681 | 0 | 943657 | 523783367 | 279.1976 | 7.8679 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 280856217 | 278603702 | 0 | 565448 | 281421665 | 152.0795 | 7.8530 |
+| main | 562418607 | 557881164 | 0 | 1010661 | 563429268 | 299.8784 | 8.4096 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 311707921 | 309306725 | 0 | 609794 | 312317715 | 167.3240 | 8.4004 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 262287895 | 260368517 | 0 | 569206 | 262857101 | 142.2707 | 7.6448 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 283147302 | 280961741 | 0 | 604007 | 283751309 | 154.0295 | 8.2150 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 99385901 | 98529755 | 0 | 246005 | 99631906 | 56.1013 | 3.6654 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.8182 |
-| Total (elapsed) | 1285497454 | 1275228157 | 0 | 2552079 | 1288049533 | 690.5418 | 7.8679 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 119820104 | 118842864 | 0 | 286324 | 120106428 | 66.8080 | 4.2370 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 8.3791 |
+| Total (elapsed) | 1397221665 | 1386130996 | 0 | 2738549 | 1399960214 | 748.9327 | 8.4096 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -261,7 +261,20 @@ $690.5418 API-equivalent · 1,288,049,533 tokens
 | test short FP32 expert sums and corrected activation tails | 819961 | 808674 | 0 | 1577 | 821538 | 0.4768 | 0.0080 |
 | cut repeated instruction work in local mask products | 6441718 | 6387317 | 0 | 14038 | 6455756 | 3.5517 | 0.0640 |
 | separate history error from corrected decode at 32K | 3581647 | 3560834 | 0 | 5306 | 3586953 | 1.8031 | 0.0312 |
-| Total (elapsed) | 1285497454 | 1275228157 | 0 | 2552079 | 1288049533 | 690.5418 | 7.8679 |
+| profile 512K allocation and stages of corrected arithmetic through 32K | 2739543 | 2730037 | 0 | 4349 | 2743892 | 1.3420 | 0.0086 |
+| isolate activation tail precision after the expert sum failure | 11083224 | 11013172 | 0 | 19461 | 11102685 | 5.7441 | 0.0452 |
+| trace the score margin through each earlier projection on CPU | 6580914 | 6537162 | 0 | 15100 | 6596014 | 3.5689 | 0.0347 |
+| measure signed device contributions to the first flipped route | 8599289 | 8540871 | 0 | 19320 | 8618609 | 4.6565 | 0.0629 |
+| capture full-prefix FP32 selection margins and layer states | 4987420 | 4969873 | 0 | 5317 | 4992737 | 2.3410 | 0.0156 |
+| capture every routed expert set over 32K with corrected position scaling | 11915635 | 11804297 | 0 | 22836 | 11938471 | 6.5259 | 0.0827 |
+| bound projection error using separate scales for the two activation terms | 5067394 | 5042414 | 0 | 7116 | 5074510 | 2.5014 | 0.0425 |
+| test scaled QKV projections on short and SWE histories | 6483561 | 6450063 | 0 | 8665 | 6492226 | 3.1946 | 0.0423 |
+| compare attention schedules at both ends of a 32K trace | 2541292 | 2521395 | 0 | 4967 | 2546259 | 1.3664 | 0.0222 |
+| isolate activation rounding at the first expert disagreement | 2141897 | 2125963 | 0 | 5875 | 2147772 | 1.2129 | 0.0173 |
+| attribute the gap to projections, attention, TP and convolutions | 20019896 | 19728935 | 0 | 30132 | 20050028 | 11.4245 | 0.0818 |
+| probe projection accuracy and cost against partial sum and operand width | 17913994 | 17830637 | 0 | 28470 | 17942464 | 8.9379 | 0.0567 |
+| parallelize the sixteen independent router sums | 11650152 | 11608020 | 0 | 14862 | 11665014 | 5.5747 | 0.0290 |
+| Total (elapsed) | 1397221665 | 1386130996 | 0 | 2738549 | 1399960214 | 748.9327 | 8.4096 |
 
 <!-- /measured-costs -->
 
@@ -2682,3 +2695,9 @@ Next test uses 4 or 8 independent partials with 6 through 10 leading fraction bi
 At 0abc7809b6e (.0449 h) both paths and all independent trials agreed on every route and logit. The 579-token prefill took .93173 s and B1/B16 at 512 took 23.90/135.47 ms. The first SWE request took 1.5610 s prompt and 23.99/144.10 ms decode at 1024. KL short .00000409/.00000821, 100% top-1, one changed set. Agent request .121749/.355792, 92.87%, 4332 changed sets starting at (9,300). Keep the scaled version diagnostic only. At d37fc57c935 (.0156 h) local WO and controllers passed narrow vs wide outputs on visits 18, 23, 0 and 47 with 1328 KiB of worker L1.
 
 For B1 at 32K, expert work including routing at 546afce8913 costs 6679 µs against 3041 µs floor. Four workers each consume 576 BF16 tiles, 1.18 MB per visit after expansion. The useful router bandwidth floor is only 1.15 µs for four ordinary stripes, while even the expanded DRAM floor is 9.22 µs and the existing four-worker FPU floor is 27.31 µs. Split among sixteen workers to cut the compute floor to 6.83 µs. Target .87 ms/step from the gap between matrix and expanded DRAM floors before extra synchronization, with room for a further gain from lower per-worker NoC load. Transmit each worker's one 4096-byte partial to its stripe owner. Reuse the empty schedule area, retain the exact high and low lane sums, add in the same order and use the same sigmoid. Check against the identical single-worker sums and FP32 across the five visits and both batch sizes. Estimate .10 h implementation and .02 h device.
+
+### Capacity with local weight masks
+
+Use the first 32768 real tokens, earlier intermediate lengths and private branches with an allocation for 786432 tokens. Each rank adds 2048 physical pages × 8 banks × (6144 raw bytes + 262144 KV + 55296 residual convolution bytes) = 5,301,600,256 bytes. With 5,395,621,888 free previously and 990,904,320 bytes recovered by dropping the redundant zeros from WO and controllers, projected headroom is 1,084,925,952 bytes before allocator effects. This capacity check precedes any run that actually fills the full allocation. Keep four-way partial sums and the Q28 length factor. Use the local WO and control schedule from d37fc57c935, faster validated stripe phases and the separate grouped TP reductions. Expected savings at B1 of order 2 ms WO and .5 ms controller, up to 27% of the 12.29 s front/mix prefill time at 32K. Estimate .05 h setup, .09 h device.
+
+At ecf3a420b14 (.0484 h) the 12-option attention combination passed 32768 + 512 at 13.77 ms global, 1.082 ms local. It failed one-row checks at pages 64/65/128/256/8192 and the 32765 + 2039 resumed case for both global and local attention. Leave off. At ef449ab7507 the expert partial-sum experiment with a new accumulator per W2 expert had gain 59.95 at visit zero. Keep that off too. The new 16-worker router uses a different buffer and keeps the expert math unchanged.
