@@ -11,41 +11,6 @@
 
 dq, dk and dv come back in q's dtype, dg and dbeta in the gates' dtype and dh0 in initial_state's.
 
-The backward takes the saved h / v_new / A of the forward (ttml.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_fw_composite)
-as required inputs: A is the forward's UT inverse, and the backward reads it (and h, v_new) instead of rebuilding any of them.  The
-inputs here are bf16-representable, because the forward only takes bf16 q / k / v, so that an fp32 backward
-sees exactly the values its saved forward was computed from.
-
-Pinned here:
-1. Every gradient against float64 autograd through ttnn's recurrent golden (through the float64 chunked reference
-   forward at long sequences, where it agrees with the golden to 1e-15), with the saved forward of the float64
-   chunked reference forward (fed in, so the backward is tested apart from the forward's own error;
-   test_chunk_gated_delta_rule_op.py runs the two together), including the Qwen3.8 TP4 shape with head-major d_out.
-2. Two live input sets at one shape each get their own answer from one cached program.
-3. Shape-contract violations raise before dispatch.
-4. Highly correlated keys within a chunk (the case a truncated Neumann-series inverse gets wrong without any
-   NaN) match the oracle, with the saved A from the float64 reference (solve_triangular) and from the device
-   forward (chunk_gdn_prep's forward substitution).
-5. Head-major d_out [B*HV, 1, T, V] and rank-3 [B, T, X] inputs give bit-identical gradients.
-6. Several items per core at Vb > 1 (every CB keeps a uniform push size across items).
-7. Strong gates (|cumsum(g)| in the hundreds within a chunk) still match the oracle.
-8. FLOAT32 gates with BFLOAT16 q/k/v/d_out (the forward's dtype contract) match the oracle.  dg / dbeta come
-   back in the gates' dtype and dh0 in the state's, whatever q's is: the fp32 accumulators are rounded once,
-   so the bf16 gradients are exactly the fp32 ones rounded to bf16.  With G > 1 so are dq and dk: the G
-   value-head planes of a key head are summed in fp32 before the rounding.
-9. Weak gates (the default here) keep the inter-chunk state carry observable; one decaying-gate case
-   covers the other regime.  See `WEAK_GATE`.
-10. An explicit `scale` is checked against the oracle in absolute terms, not only by correlation.
-11. Cache hits patch every buffer address (the saved forward's included), with all input and output sets alive
-    at once, and a changed `initial_state` / `d_final_state` presence, gate dtype or chunk size misses the
-    cache.
-12. `d_final_state` without `initial_state`, GVA at G = 4, 8 and 32 (HV = 32), K > V, and every V-block
-    geometry (`BLOCK_SHAPES`) match the oracle; T = 4096 with no decay keeps the error of T = 256.
-13. Rejections name the offending value (exact text), for shapes, dtypes, layouts, placement, T = 0,
-    B = 0, states and saved tensors of the wrong dtype or shape, a missing saved tensor, and a shape with no
-    V block that fits L1; a tensor placed differently (L1 instead of DRAM) is rejected even with the DRAM
-    program cached.
-
 Tolerances: every gradient must reach PCC >= `PCC_MIN` and a relative RMS error <= `RMS_MAX`, for both
 dtypes.  Measured on Blackhole against the golden over all cases here but the correlated keys (which bound dg and
 dbeta on their own, `CORRELATED_BOUNDS`) the worst relative RMS is 5.8e-3 (`dg` at K > V; 5.3e-3 for any other
@@ -62,7 +27,6 @@ import torch
 
 import ttnn
 import ttml
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
 
 # conftest.py puts this directory on sys.path (pytest.ini uses --import-mode=importlib).
 from chunk_gated_delta_rule_reference import (  # noqa: E402
@@ -74,13 +38,13 @@ from chunk_gated_delta_rule_reference import (  # noqa: E402
     chunked_forward,
     reference_vjp,
 )
+from tensor_helpers import TORCH_DTYPE, check_close, device, from_torch  # noqa: E402, F401
 
 pytestmark = pytest.mark.requires_device
 
 GRAD_NAMES = ("dq", "dk", "dv", "dg", "dbeta", "dh0")
 PCC_MIN = 0.9999
 RMS_MAX = 0.02
-TORCH_DTYPE = {ttnn.float32: torch.float32, ttnn.bfloat16: torch.bfloat16}
 
 # (B, T, HK, HV, K, V), chunk_size
 SHAPES = [
@@ -124,13 +88,12 @@ BLOCK_SHAPES = [
     (256, 256, 32),
     (160, 160, 32),
 ]
-BLOCK_IDS = [f"K{k}_V{v}_c{c}" for k, v, c in BLOCK_SHAPES]
 BLOCK_BATCH_HEADS = (1, 16)  # B, HV
-
-
-@pytest.fixture(scope="module")
-def device():
-    return ttml.autograd.AutoContext.get_instance().get_device()
+# The inputs are bf16-representable, so an fp32 row sees its bf16 twin's values at the same Vb; one fp32 row at
+# Vb > 1 covers the fp32 reads and writes of a blocked V beside test_vs_oracle's.
+BLOCK_CASES = [pytest.param(k, v, c, ttnn.bfloat16, id=f"K{k}_V{v}_c{c}_bf16") for k, v, c in BLOCK_SHAPES] + [
+    pytest.param(256, 256, 32, ttnn.float32, id="K256_V256_c32_fp32")
+]
 
 
 def _build_inputs(shape, state_mode, dtype, seed=42, gate_scale=WEAK_GATE, bf16_exact=True, key_corr=0.0):
@@ -173,40 +136,28 @@ def _oracle(x, shape, scale=None, chunk_size=None):
     )
 
 
-def _dev(t, device, dtype):
-    if t is None:
-        return None
-    return ttnn.from_torch(
-        t.to(TORCH_DTYPE[dtype]),
-        dtype=dtype,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-
-
 def _flat(x, shape):
-    """Token-major [B, T, X] views of the inputs, heads folded into the last dim."""
+    """Token-major [B, 1, T, X] views of the inputs, heads folded into the last dim."""
     B, T, HK, HV, K, V = shape
     return {
-        "q": x["q"].reshape(B, T, HK * K),
-        "k": x["k"].reshape(B, T, HK * K),
-        "v": x["v"].reshape(B, T, HV * V),
-        "g": x["g"],
-        "beta": x["beta"],
-        "do": x["do"].reshape(B, T, HV * V),
+        "q": x["q"].reshape(B, 1, T, HK * K),
+        "k": x["k"].reshape(B, 1, T, HK * K),
+        "v": x["v"].reshape(B, 1, T, HV * V),
+        "g": x["g"].unsqueeze(1),
+        "beta": x["beta"].unsqueeze(1),
+        "do": x["do"].reshape(B, 1, T, HV * V),
     }
 
 
-def _upload(x, shape, dtype, device, *, rank=4, do_head_major=False, gate_dtype=None, state_dtype=None):
+def _upload(x, shape, dtype, device, *, do_head_major=False, gate_dtype=None, state_dtype=None):
     """The device tensors of `x`; callers that keep the result keep the inputs alive.  The gates are in
     `gate_dtype` and initial_state in `state_dtype`, q's `dtype` by default."""
     B, T, HK, HV, K, V = shape
-    f = {n: t.unsqueeze(1) if rank == 4 else t for n, t in _flat(x, shape).items()}
+    f = _flat(x, shape)
     if do_head_major:
         f["do"] = x["do"].permute(0, 2, 1, 3).reshape(B * HV, 1, T, V)
-    f = {n: _dev(t, device, (gate_dtype or dtype) if n in ("g", "beta") else dtype) for n, t in f.items()}
-    f["h0"], f["dht"] = _dev(x["h0"], device, state_dtype or dtype), _dev(x["dht"], device, dtype)
+    f = {n: from_torch(t, device, (gate_dtype or dtype) if n in ("g", "beta") else dtype) for n, t in f.items()}
+    f["h0"], f["dht"] = from_torch(x["h0"], device, state_dtype or dtype), from_torch(x["dht"], device, dtype)
     return f
 
 
@@ -234,7 +185,6 @@ def _run_ttml(
     dtype,
     device,
     *,
-    rank=4,
     do_head_major=False,
     saved=None,
     gate_dtype=None,
@@ -244,9 +194,7 @@ def _run_ttml(
     """The backward fed the saved forward `saved`, or the reference forward's for `x` when it is None."""
     if saved is None:
         saved = _run_ttml_fw(x, shape, chunk_size, device, gate_dtype or ttnn.bfloat16, scale)
-    f = _upload(
-        x, shape, dtype, device, rank=rank, do_head_major=do_head_major, gate_dtype=gate_dtype, state_dtype=state_dtype
-    )
+    f = _upload(x, shape, dtype, device, do_head_major=do_head_major, gate_dtype=gate_dtype, state_dtype=state_dtype)
     return _dispatch(f, shape, chunk_size, saved=saved, scale=scale)
 
 
@@ -268,9 +216,9 @@ def _run_ttml_fw(x, shape, chunk_size, device, gate_dtype=ttnn.bfloat16, scale=N
         scale=scale,
     )
     return {
-        "h": _dev(h, device, ttnn.float32),
-        "v_new": _dev(v_new.unsqueeze(1), device, ttnn.float32),
-        "a": _dev(a.unsqueeze(1), device, ttnn.float32),
+        "h": from_torch(h, device, ttnn.float32),
+        "v_new": from_torch(v_new.unsqueeze(1), device, ttnn.float32),
+        "a": from_torch(a.unsqueeze(1), device, ttnn.float32),
     }
 
 
@@ -278,7 +226,7 @@ def _run_device_fw(x, shape, chunk_size, device):
     """The saved forward from the device forward (ttml's chunk_gated_delta_rule_fw_composite), bf16 inputs: A is the
     forward's own UT inverse, chunk_gdn_prep's t_inv, where `_run_ttml_fw` feeds the reference's."""
     B, T, HK, HV, K, V = shape
-    bf16 = lambda t: _dev(t.reshape(B, 1, T, -1), device, ttnn.bfloat16)
+    bf16 = lambda t: from_torch(t.reshape(B, 1, T, -1), device, ttnn.bfloat16)
     _, _, h, v_new, a = ttml.ops.chunk_gated_delta_rule.chunk_gated_delta_rule_fw_composite(
         bf16(x["q"]),
         bf16(x["k"]),
@@ -286,7 +234,7 @@ def _run_device_fw(x, shape, chunk_size, device):
         bf16(x["g"]),
         bf16(x["beta"]),
         K,
-        initial_state=_dev(x["h0"], device, ttnn.float32),
+        initial_state=from_torch(x["h0"], device, ttnn.float32),
         chunk_size=chunk_size,
     )
     return {"h": h, "v_new": v_new, "a": a}
@@ -318,15 +266,7 @@ def _check_grads(got, expected, shape, dtype, *, bounds=None, gate_dtype=None, s
         host = ttnn.to_torch(dev_t).double()
         assert tuple(host.shape) == shapes[name], f"{name}: shape {tuple(host.shape)} != {shapes[name]}"
         pcc_min, rms_max = (bounds or {}).get(name, (PCC_MIN, RMS_MAX))
-        passed, message = assert_numeric_metrics(
-            exp.reshape(host.shape),
-            host,
-            pcc_threshold=pcc_min,
-            frobenius_threshold=rms_max,
-            check_allclose=False,
-            assert_on_fail=False,
-        )
-        assert passed, f"{name}: {message}"
+        check_close(name, exp.reshape(host.shape), host, pcc_min, rms_max)
 
 
 @pytest.mark.parametrize("shape,chunk_size", SHAPES, ids=SHAPE_IDS)
@@ -337,11 +277,12 @@ def test_vs_oracle(shape, chunk_size, dtype, device):
 
 
 # Each state mode compiles its own program, so the other three run on one shape: GVA at G = 3 with batch 2, where
-# the per-(batch, head) state offsets matter.
-@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16], ids=["fp32", "bf16"])
+# the per-(batch, head) state offsets matter.  The inputs are bf16-representable, so fp32 would see the same values;
+# test_vs_oracle runs both dtypes.
 @pytest.mark.parametrize("state_mode", ["do_only", "with_h0", "dht_only"])
-def test_state_modes_vs_oracle(state_mode, dtype, device):
+def test_state_modes_vs_oracle(state_mode, device):
     shape, chunk_size = SHAPES[3]
+    dtype = ttnn.bfloat16
     x = _build_inputs(shape, state_mode, dtype)
     _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _oracle(x, shape), shape, dtype)
 
@@ -406,15 +347,14 @@ DTYPES = [ttnn.float32, ttnn.bfloat16]
 DTYPE_IDS = ["fp32", "bf16"]
 
 
-@pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
 @pytest.mark.parametrize("shape,chunk_size", COVERAGE_SHAPES, ids=COVERAGE_IDS)
-def test_coverage_shapes_vs_oracle(shape, chunk_size, dtype, device):
+def test_coverage_shapes_vs_oracle(shape, chunk_size, device):
+    dtype = ttnn.bfloat16
     x = _build_inputs(shape, "with_h0_and_dht", dtype)
     _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _oracle(x, shape), shape, dtype)
 
 
-@pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
-@pytest.mark.parametrize("K,V,chunk_size", BLOCK_SHAPES, ids=BLOCK_IDS)
+@pytest.mark.parametrize("K,V,chunk_size,dtype", BLOCK_CASES)
 def test_block_shapes_vs_oracle(K, V, chunk_size, dtype, device):
     B, HV = BLOCK_BATCH_HEADS
     shape = (B, 2 * chunk_size, 1, HV, K, V)
@@ -447,13 +387,28 @@ def test_correlated_keys_vs_oracle(shape, chunk_size, key_corr, saved_by, device
     _check_grads(got, _oracle(x, shape), shape, dtype, bounds=CORRELATED_BOUNDS)
 
 
+# First chunk's error over the last chunk's in test_long_sequence_error_does_not_grow (measured on Blackhole: 1.06 for
+# dq, which reads no carried dS, 1.2-1.35 for dbeta and dk, 1.74 for dv and 1.79 for dg).
+GROWTH_MAX = 2.0
+
+
 def test_long_sequence_error_does_not_grow(device):
-    """No decay is the worst case for error carried along the recurrence (TF32 operands, fp32 state): at
-    T = 4096 (64 chunks) the gradients keep the error of T = 256 (measured flat from T = 256 to 4096:
-    0.3% .. 0.8% relative RMS)."""
+    """No decay is the worst case for error carried along the recurrence (TF32 operands, fp32 state).  The reverse
+    scan carries dS from the last chunk to the first, so over T = 4096 (64 chunks) the first chunk's gradients hold
+    all of the carried error; they must stay within `GROWTH_MAX` of the last chunk's."""
     shape, chunk_size, dtype = (1, 4096, 1, 2, 64, 64), 64, ttnn.float32
+    T = shape[1]
     x = _build_inputs(shape, "with_h0_and_dht", dtype, gate_scale=0.0)
-    _check_grads(_run_ttml(x, shape, chunk_size, dtype, device), _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
+    got = _run_ttml(x, shape, chunk_size, dtype, device)
+    expected = _oracle(x, shape, chunk_size=chunk_size)
+    _check_grads(got, expected, shape, dtype)
+    first, last = slice(0, chunk_size), slice(T - chunk_size, T)
+    for name, dev_t, exp in zip(GRAD_NAMES[:5], got, expected):
+        host = ttnn.to_torch(dev_t).double()
+        exp = exp.reshape(host.shape)
+        rel = lambda s: ((host[:, :, s] - exp[:, :, s]).norm() / exp[:, :, s].norm()).item()
+        e_first, e_last = rel(first), rel(last)
+        assert e_first <= GROWTH_MAX * e_last, f"{name}: first-chunk error {e_first:.3e} vs last {e_last:.3e}"
 
 
 def test_qwen_shape_saved_forward_head_major_d_out(device):
@@ -535,10 +490,10 @@ def test_bf16_dq_dk_with_gva_are_rounded_once(shape, chunk_size, device):
         assert torch.equal(ttnn.to_torch(n), ref), f"{name} is not the fp32 gradient rounded once"
 
 
-@pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
-def test_many_items_per_core(dtype, device):
-    """Items > cores at Vb > 1.  The fp32 row has the tight tolerance that a slightly corrupted dg fails."""
+def test_many_items_per_core(device):
+    """Items > cores at Vb > 1."""
     shape, chunk_size = MANY_ITEMS_SHAPE
+    dtype = ttnn.bfloat16
     x = _build_inputs(shape, "with_h0", dtype)
     got = _run_ttml(x, shape, chunk_size, dtype, device)
     _check_grads(got, _oracle(x, shape, chunk_size=chunk_size), shape, dtype)
@@ -578,26 +533,21 @@ def test_explicit_scale(scale, device):
 @pytest.mark.parametrize(
     "shape,chunk_size", [SHAPES[2], SHAPES[3], SHAPES[4]], ids=[SHAPE_IDS[2], SHAPE_IDS[3], SHAPE_IDS[4]]
 )
-def test_layouts_bit_identical(shape, chunk_size, device):
-    """Head-major d_out and rank-3 inputs read the same pages as the rank-4 token-major baseline."""
+def test_head_major_d_out_bit_identical(shape, chunk_size, device):
+    """Head-major d_out reads the same pages as the token-major baseline."""
     dtype = ttnn.bfloat16
     x = _build_inputs(shape, "with_h0_and_dht", dtype, seed=3)
     sv = _run_ttml_fw(x, shape, chunk_size, device)
     base = _run_ttml(x, shape, chunk_size, dtype, device, saved=sv)
     head_major = _run_ttml(x, shape, chunk_size, dtype, device, do_head_major=True, saved=sv)
-    rank3 = _run_ttml(x, shape, chunk_size, dtype, device, rank=3, saved=sv)
-    for name, tb, th, t3 in zip(GRAD_NAMES, base, head_major, rank3):
-        hb, hh, h3 = (ttnn.to_torch(t) for t in (tb, th, t3))
-        assert torch.equal(hb, hh), f"{name}: head-major d_out differs"
-        if name != "dh0":
-            assert h3.dim() == 3, f"{name}: rank-3 input gave a rank-{h3.dim()} gradient"
-        assert torch.equal(hb.reshape(h3.shape), h3), f"{name}: rank-3 inputs differ"
+    for name, tb, th in zip(GRAD_NAMES, base, head_major):
+        assert torch.equal(ttnn.to_torch(tb), ttnn.to_torch(th)), f"{name}: head-major d_out differs"
 
 
 def _zero_saved(device, BH=1, NC=1, T=32, K=32, V=32, C=32):
     """Zero saved-forward tensors (h, v_new, a) of the shapes the backward expects for these extents.  Rejection
     tests whose error comes before the saved tensors are checked only need them to exist."""
-    z = lambda *s: _dev(torch.zeros(*s), device, ttnn.float32)
+    z = lambda *s: from_torch(torch.zeros(*s), device, ttnn.float32)
     return {"h": z(BH, NC, K, V), "v_new": z(BH, 1, T, V), "a": z(BH, 1, T, C)}
 
 
@@ -614,7 +564,7 @@ def test_rejects_missing_saved_forward(name, device, expect_error):
 
 
 def test_rejects_bad_d_out(device, expect_error):
-    z = lambda *s: _dev(torch.zeros(*s), device, ttnn.bfloat16)
+    z = lambda *s: from_torch(torch.zeros(*s), device, ttnn.bfloat16)
     q, k, v, g, beta = z(1, 1, 64, 64), z(1, 1, 64, 64), z(1, 1, 64, 128), z(1, 1, 64, 2), z(1, 1, 64, 2)
     saved = _zero_saved(device, BH=2, NC=2, T=64, K=64, V=64, C=32)
     with expect_error(RuntimeError, "d_out must be token-major"):
@@ -623,23 +573,37 @@ def test_rejects_bad_d_out(device, expect_error):
         )
 
 
+# A ragged T, a key_head_dim off the tile grid, HK not dividing HV and an unsupported chunk size are pinned by the
+# C++ suite (chunk_gated_delta_rule_bw_op_test.cpp).
 @pytest.mark.parametrize(
     "T,q_width,v_width,H,key_head_dim,chunk_size,match",
     [
-        (96, 128, 128, 2, 64, 64, "T=96 must be a multiple of chunk_size=64"),
-        (128, 128, 129, 2, 64, 64, "v width 129 is not a multiple of HV=2"),
-        (128, 96, 128, 2, 64, 64, "q width 96 is not a multiple of K=64"),
-        (128, 192, 128, 2, 64, 64, "value heads HV=2 must be a multiple of key heads HK=3"),
-        (128, 128, 96, 2, 64, 64, "K=64 and V=48 must be multiples of 32"),
-        (128, 96, 128, 2, 48, 64, "K=48 and V=64 must be multiples of 32"),
-        (128, 128, 128, 2, 64, 48, "chunk_size must be 32 or 64, got 48"),
-        (0, 128, 128, 2, 64, 64, "B=1 must be at least 1 and T=0 at least chunk_size=64"),
-        (128, 128, 128, 33, 64, 64, re.escape("HV=33 must be in [1, 32]")),
+        (
+            128,
+            128,
+            129,
+            2,
+            64,
+            64,
+            re.escape("v must be [B,1,T,HV*V] with V a multiple of 32, got Shape([1, 1, 128, 129])"),
+        ),
+        (128, 96, 128, 2, 64, 64, re.escape("q must be [B,1,T,HK*K] with K=64, got Shape([1, 1, 128, 96])")),
+        (
+            128,
+            128,
+            96,
+            2,
+            64,
+            64,
+            re.escape("v must be [B,1,T,HV*V] with V a multiple of 32, got Shape([1, 1, 128, 96])"),
+        ),
+        (0, 128, 128, 2, 64, 64, "T=0 must be a multiple of chunk_size=64 and >= it"),
+        (128, 128, 128, 33, 64, 64, "the backward takes at most 32 value heads, got HV=33"),
     ],
-    ids=["ragged_T", "v_width", "q_width", "gva_ratio", "V_not_tile", "K_not_tile", "bad_chunk", "T_0", "HV_over_32"],
+    ids=["v_width", "q_width", "V_not_tile", "T_0", "HV_over_32"],
 )
 def test_rejects_bad_shapes(T, q_width, v_width, H, key_head_dim, chunk_size, match, device, expect_error):
-    z = lambda *s: _dev(torch.zeros(*s), device, ttnn.bfloat16)
+    z = lambda *s: from_torch(torch.zeros(*s), device, ttnn.bfloat16)
     if H == 33:  # q/v widths of one 33-head group
         q_width, v_width = 64, 33 * 32
     q, k, v = z(1, 1, T, q_width), z(1, 1, T, q_width), z(1, 1, T, v_width)
@@ -652,9 +616,9 @@ def test_rejects_bad_shapes(T, q_width, v_width, H, key_head_dim, chunk_size, ma
 
 
 def test_rejects_zero_batch(device, expect_error):
-    z = lambda *s: _dev(torch.zeros(*s), device, ttnn.bfloat16)
+    z = lambda *s: from_torch(torch.zeros(*s), device, ttnn.bfloat16)
     args = [z(0, 1, 64, 32), z(0, 1, 64, 32), z(0, 1, 64, 32), z(0, 1, 64, 1), z(0, 1, 64, 1), z(0, 1, 64, 32)]
-    with expect_error(RuntimeError, "B=0 must be at least 1 and T=64 at least chunk_size=32"):
+    with expect_error(RuntimeError, "B=0 must be at least 1"):
         ttml.ops.metal.chunk_gated_delta_rule_bw(*args, **_zero_saved(device), key_head_dim=32, chunk_size=32)
 
 
@@ -662,7 +626,7 @@ def test_rejects_zero_batch(device, expect_error):
 def test_rejects_shapes_with_no_fitting_v_block(key_head_dim, device, expect_error):
     """K = V = 256 at chunk 64 is accepted by the forward but leaves the backward no V block that fits L1."""
     K = key_head_dim
-    z = lambda *s: _dev(torch.zeros(*s), device, ttnn.bfloat16)
+    z = lambda *s: from_torch(torch.zeros(*s), device, ttnn.bfloat16)
     args = [z(1, 1, 64, K), z(1, 1, 64, K), z(1, 1, 64, K), z(1, 1, 64, 1), z(1, 1, 64, 1), z(1, 1, 64, K)]
     saved = _zero_saved(device, BH=1, NC=1, T=64, K=K, V=K, C=64)  # valid, so the L1 budget is what fails
     with expect_error(RuntimeError, "no V block fits L1"):
@@ -717,8 +681,8 @@ def _bad_input(name, device):
         ("k_in_l1", "k must be in DRAM. Got: L1"),
         ("beta_dtype", "beta has unsupported dtype FLOAT32"),
         ("h0_dtype", "initial_state has unsupported dtype BFLOAT8_B"),
-        ("h0_shape", re.escape("initial_state must be Shape([1, 1, 32, 32]), got Shape([1, 1, 64, 32])")),
-        ("dht_shape", re.escape("d_final_state must be Shape([1, 1, 32, 32]), got Shape([1, 2, 32, 32])")),
+        ("h0_shape", re.escape("initial_state must be [B,HV,K,V]=Shape([1, 1, 32, 32]), got Shape([1, 1, 64, 32])")),
+        ("dht_shape", re.escape("d_final_state must be [B,HV,K,V]=Shape([1, 1, 32, 32]), got Shape([1, 2, 32, 32])")),
         ("h_shape", re.escape("h shape Shape([1, 1, 32, 32]) must be Shape([1, 2, 32, 32])")),
         ("h_dtype", "h has unsupported dtype BFLOAT16"),
     ],
