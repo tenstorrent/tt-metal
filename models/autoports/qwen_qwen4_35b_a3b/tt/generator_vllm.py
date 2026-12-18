@@ -496,6 +496,7 @@ class FusedDecodeBackend(DecodeBackend):
         self.active = np.zeros(SLOTS, dtype=bool)
         self.counts = dict(device=0, host=0, reload=0, pt_only=0, steady=0)
         self.last_bucket, self.bucket_steps = None, {}
+        self.by_ctx = {}  # (bucket, "dev"|"host", context bin in K) -> [steps, call seconds]
         # host time per step (s): inputs upload, token wait/read after exec_a, PLE ids+gather, PLE upload, whole call;
         # gap = wall time between the end of one decode_forward and the start of the next (outside the adapter)
         self.t = dict(inputs=0.0, read=0.0, ple=0.0, emb_up=0.0, call=0.0, gap=0.0)
@@ -667,6 +668,16 @@ class FusedDecodeBackend(DecodeBackend):
             ("call", t_end - tc0),
         ):
             self.t[k] += v
+        # per-step call time by (bucket, sampling path, context bin of the longest row, 16K bins): the served decode
+        # cost at long contexts (host-sampled steps read full logits and sample on the host: not overlapped)
+        try:
+            cmax = int(np.max(np.asarray(start_pos)[:B])) if B else 0
+        except (TypeError, ValueError):
+            cmax = 0
+        hk = (Bk, "host" if host_sampled else "dev", cmax // 16384 * 16)
+        h = self.by_ctx.setdefault(hk, [0, 0.0])
+        h[0] += 1
+        h[1] += t_end - tc0
         self._t_end = t_end
         return out
 
@@ -674,7 +685,11 @@ class FusedDecodeBackend(DecodeBackend):
         n = max(self.step_id, 1)
         ms = {k: round(1e3 * v / (self.n_gap if k == "gap" else n), 3) for k, v in self.t.items() if k != "gap"}
         ms["gap"] = round(1e3 * self.t["gap"] / max(self.n_gap, 1), 3)
-        return f"fused: steps {self.step_id} {self.counts} buckets {dict(sorted(self.bucket_steps.items()))} host ms/step {ms}"
+        ctx = {f"B{b}/{p}/{c}K": f"{n}x{1e3 * t / n:.1f}ms" for (b, p, c), (n, t) in sorted(self.by_ctx.items())}
+        return (
+            f"fused: steps {self.step_id} {self.counts} buckets {dict(sorted(self.bucket_steps.items()))} "
+            f"host ms/step {ms} by ctx {ctx}"
+        )
 
     def _resolve_pending(self):
         if self.pending is not None:

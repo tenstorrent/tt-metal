@@ -58,18 +58,21 @@ def doc_of(url, text, n):
     return text[:c]
 
 
-def chat(url, content, max_tokens, min_tokens=0, tag=""):
+LOGPROBS = True
+
+
+def chat(url, content, max_tokens, min_tokens=0, tag="", logprobs=True):
     body = dict(
         model=MODEL,
         messages=[{"role": "user", "content": content}],
         max_tokens=max_tokens,
         temperature=0,
         stream=True,
-        logprobs=True,
-        top_logprobs=1,
         min_tokens=min_tokens,
         stream_options={"include_usage": True},
     )
+    if logprobs:
+        body.update(logprobs=True, top_logprobs=1)
     t0 = time.time()
     t1 = None
     toks, lps, text, reas, usage, fin = 0, [], [], [], None, None
@@ -84,7 +87,7 @@ def chat(url, content, max_tokens, min_tokens=0, tag=""):
             for ch in ev.get("choices", []):
                 d = ch.get("delta", {})
                 lp = (ch.get("logprobs") or {}).get("content") or []
-                if lp and t1 is None:
+                if t1 is None and (lp or d.get("content") or d.get("reasoning") or d.get("reasoning_content")):
                     t1 = time.time()
                 toks += len(lp)
                 lps += [x["logprob"] for x in lp]
@@ -94,6 +97,8 @@ def chat(url, content, max_tokens, min_tokens=0, tag=""):
     t2 = time.time()
     pt = usage["prompt_tokens"] if usage else None
     cached = ((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+    if not logprobs and usage:
+        toks = usage.get("completion_tokens", 0)
     rate = (toks - 1) / (t2 - t1) if t1 and toks > 1 else float("nan")
     finite = all(math.isfinite(x) for x in lps)
     out = "".join(reas) + "\n--- content ---\n" + "".join(text)
@@ -122,12 +127,16 @@ def main():
     ap.add_argument("--docs", required=True)
     ap.add_argument("--n1", type=int, default=100000)
     ap.add_argument("--n2", type=int, default=0)
+    ap.add_argument("--decode-variants", action="store_true", help="also time decode without logprobs / min_tokens")
     a = ap.parse_args()
     text = corpus(a.docs)
     res = []
     d1 = doc_of(a.url, text, a.n1)
     res.append(chat(a.url, d1 + QA, 64, tag="fresh"))
     res.append(chat(a.url, d1 + QB, 200, min_tokens=200, tag="resume"))
+    if a.decode_variants:  # same cached prefix: device-sampled decode (no logprobs), with and without min_tokens
+        res.append(chat(a.url, d1 + QB + " ", 200, min_tokens=200, tag="resume_nolp_min", logprobs=False))
+        res.append(chat(a.url, d1 + QB + "  ", 200, tag="resume_nolp", logprobs=False))
     if a.n2:
         d2 = doc_of(a.url, text, a.n2)
         res.append(chat(a.url, d2 + QA, 64, tag="fresh2"))
