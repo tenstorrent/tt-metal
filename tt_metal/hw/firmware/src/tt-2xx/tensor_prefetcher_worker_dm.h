@@ -187,35 +187,39 @@ inline void prefetch(uint32_t slot) {
         batch.trid = kReadTrids[newest];
         batch.units = 0;
         set_read_trid(batch.trid);
-        // Blocks that follow each other both in the bank and in the ring go out as one read; the ring's end, and a
-        // command whose blocks are not adjacent in the bank, start another.
-        uint32_t run_offset = bank_offset;
-        uint32_t run_dst = pipe.fifo_start + read_cursor;
-        uint32_t run_bytes = 0;
-        for (uint32_t batch_bytes = 0; block < num_blocks && batch_bytes < kMaxBatchBytes; batch_bytes += entry_bytes) {
-            const uint32_t units = entry_units + (read_cursor + entry_bytes >= usable ? gap_units : 0);
-            if (units > room) {
+        // The batch is read a segment at a time: the blocks that fit before the ring's end, the room and the batch
+        // cap, taken in one step. A segment is one read when its blocks follow each other in the bank too.
+        for (uint32_t batch_bytes = 0; block < num_blocks && batch_bytes < kMaxBatchBytes;) {
+            const uint32_t to_end = (usable - read_cursor) / entry_bytes;
+            uint32_t n = num_blocks - block;
+            n = n < to_end ? n : to_end;
+            const uint32_t cap = (kMaxBatchBytes - batch_bytes + entry_bytes - 1) / entry_bytes;
+            n = n < cap ? n : cap;
+            const uint32_t fit = room / entry_units;
+            n = n < fit ? n : fit;
+            // The block that reaches the last whole entry also takes the trailing gap.
+            if (n == to_end && n * entry_units + gap_units > room) {
+                --n;
+            }
+            if (n == 0) {
                 break;
             }
+            const uint32_t units = n * entry_units + (n == to_end ? gap_units : 0);
+            const uint32_t bytes = n * entry_bytes;
             const uint32_t dst = pipe.fifo_start + read_cursor;
-            if (dst != run_dst + run_bytes || bank_offset != run_offset + run_bytes) {
-                issue_read(bank_id, run_offset, run_dst, run_bytes);
-                run_offset = bank_offset;
-                run_dst = dst;
-                run_bytes = 0;
+            if (block_stride == entry_bytes) {
+                issue_read(bank_id, bank_offset, dst, bytes);
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    issue_read(bank_id, bank_offset + i * block_stride, dst + i * entry_bytes, entry_bytes);
+                }
             }
-            run_bytes += entry_bytes;
-            read_cursor += units * L1_ALIGNMENT;
-            if (read_cursor >= pipe.ring_bytes) {
-                read_cursor -= pipe.ring_bytes;
-            }
+            read_cursor = n == to_end ? 0 : read_cursor + bytes;
+            bank_offset += n * block_stride;
+            block += n;
+            batch_bytes += bytes;
             room -= units;
             batch.units += units;
-            bank_offset += block_stride;
-            ++block;
-        }
-        if (run_bytes != 0) {
-            issue_read(bank_id, run_offset, run_dst, run_bytes);
         }
         if (batch.units != 0) {
             batch.next_cursor = read_cursor;
