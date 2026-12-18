@@ -163,7 +163,7 @@ class GdpMixer:
         import inspect
         import os
 
-        two = (os.environ.get("NEMO_GDP_WAVES", "2") != "1"
+        two = (os.environ.get("NEMO_GDP_WAVES", "1") == "2"  # default 1 until gdp_waves passes on device
                and "land_count2" in inspect.signature(gr.GdpRole.__init__).parameters)
         land_counts = [{}, {}]
         kw = dict(land_count2=lambda chip, core: land_counts[1].get((core.x, core.y), 0)) if two else {}

@@ -367,6 +367,8 @@ class NemoChonkForCausalLM:
         rec.update(minp_unbounded_draws=self._bound[0], minp_bound_may_bite=self._bound[1])
         rec.update(trace_captures=self.gen.stats["trace_captures"], trace_recaptures=self.gen.stats["trace_recaptures"],
                    trace_recapture_ms=self.gen.stats["trace_recapture_ms"])
+        step = getattr(self.gen, "step", None)
+        rec.update(decode_mqa=getattr(step, "mqa_choice", None) if step is not None else "interim decode path")
         if self.prefix is not None:
             rec.update(prefix=dict(self.prefix.stats), snapshots=dict(self.prefix.snaps.stats))
         if not quiet:

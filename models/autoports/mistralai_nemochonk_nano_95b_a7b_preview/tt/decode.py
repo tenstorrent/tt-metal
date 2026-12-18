@@ -89,7 +89,19 @@ class DecodeStep:
         import os
 
         # defaults (env overrides for experiments: NEMO_DECODE_MQA=fused|interim, NEMO_DECODE_PREFETCH=blocks)
-        self.mqa = mqa or os.environ.get("NEMO_DECODE_MQA", "interim")
+        # MQA mixer: fused (one program, MQA role) wherever decode_layout places its rows, else interim (3 programs);
+        # NEMO_DECODE_MQA=fused|interim forces either
+        forced = mqa or os.environ.get("NEMO_DECODE_MQA")
+        if forced:
+            self.mqa, why = forced, "forced"
+        else:
+            try:
+                decode_layout(mesh, batch, upc=upc or (1 if batch <= 8 else 2), mqa_rows=MQA_ROWS)
+                self.mqa, why = "fused", f"places at B={batch}"
+            except RuntimeError:
+                self.mqa, why = "interim", f"fused MQA rows {MQA_ROWS} do not place at B={batch}"
+        self.mqa_choice = f"{self.mqa} ({why})"
+        print(f"[decode] decode MQA: {self.mqa_choice}", flush=True)
         self.prefetch = int(os.environ.get("NEMO_DECODE_PREFETCH", "0")) if prefetch is None else prefetch
         self.record_routes = bool(os.environ.get("NEMO_ROUTES_DUMP"))
         self.routes = []  # per recorded call: int array [MoE layers, B, 10] of expert ids
