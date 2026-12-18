@@ -168,3 +168,42 @@ Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 
 | A12 | Full layers up to 90 pieces per user, min piece 4 chunks (sweep 64/90/128 × 1/2/4) (est 0.5 h, act 0.5 h) | b1 32K full 176 → 152 µs (bf16; floor 131); min 2 chunks: b1 4K −19 µs but staggered b16 4K +70 µs, kept 4 |
 | A13 | Users with ≤ 16 pieces in 16-row half blocks (same sums at rows 0/16) (est 1 h, act 1 h) | exp: no ring credit waits for sliding b16; meas bf16 b16 4K sliding 343 → 316 µs, full 343 → 315 µs (floor 278) |
 | A14 | Sliding/full binary identity (runtime geometry) — deferred | worth ~0.86 ms/step at b1; blocked: 69 KB kernel config per core rules out H+R or both geometries in one binary, role split H 0..23 / R 24..87 needs sliding K+V on one core, and max-size static CBs need +48 KB on H cores (no L1 left) |
+
+## Changes outside the model folder (commits after bringup-base 59554af9)
+| repo | commit | files | why |
+|---|---|---|---|
+| tt-metal | d2b6df4abc0, 118332bab6d, 05eef536398, c315dff9472, f319e2b53c7 | ttnn SDPA op: sdpa_program_factory.cpp, reader_interleaved.cpp | chunked prefill K/V chain forwarding (SDPA agent), opt-in `TTNN_SDPA_CHUNKED_KV_CHAINS=1`, default off until validated |
+| vllm-tt-plugin | 284d5dc | src/vllm_tt_plugin/model_runner.py | sliding-window block tables were clamped to the pool size: with the bf16 cache the pool (7339 blocks) is smaller than one 262144-token sliding table (8192), which cut positions past 234848 out of the table |
+| tt-metal | 94114536981 (01:31Z, before this run started) | removes same-family in-tree ports | part of the run's setup, not this run's work |
+
+## Versions
+Claude Code 2.1.352, model claude-opus-5-5 (subagents: opus; one sonnet helper). tt-metal bringup-base 59554af9 +
+the commits above on branch `bringup`; vllm-tt-plugin 9af1a57 (stack base) + 284d5dc; vLLM 0.32.0. Host: Linux
+7.0.0-44-generic, 16 cores, 249 GB RAM, shared with another run on chips 0–1. Board firmware bundle 19.8.1.0 (all 4
+chips). Target: p150 = chip 2 of a p300c card (TT_VISIBLE_DEVICES=2; card 2,3 reset together). run_spec.json copied
+next to this file.
+
+## Choices and why (running list)
+- Decode: one fused program per layer (M engine on 16 cores in two columns streaming weights at the DRAM rate +
+  an attention stage on the other ~90 cores), batch buckets TH 2/4/8/16 rows. One step = 48 layer programs + LM head.
+- KV cache bf16 by default (GEMMA4_KV_DTYPE=bfp8 for the compressed cache): bfp8 K/V was the largest single source of
+  KL spikes (CPU bit-exact simulation); costs ~2× KV bytes (b16 32K floor 39.2 -> 52.0 ms).
+- Weights bfp8 (all matrices and LM head): bf16 weights would double the decode step (24.7 -> 46.5 ms floor).
+  bf16 for selected layers measured in simulation (layers 12–23 attention: reasoning p95 0.031 -> 0.019; +0.56 GB);
+  needs a dual-format weight ring in the M engine; decision pending the device-side attention precision fixes.
+- Math fidelity HiFi3 in decode matmuls (HiFi2 biased q/k/v gains to 0.992; HiFi4 +80 µs/layer); norms and residual
+  in fp32 on the SFPU.
+- Batch-invariant attention (a user's partial-softmax pieces depend only on its position): required for
+  deterministic served output with staggered requests; costs ~1 ms at b1.
+- Cross-layer carry: each layer's reader prefetches the next layer's first weights during its tail (bit-exact,
+  b1 4K −0.9 ms).
+- Batch 16 is the largest bucket (owner note: upper bound); at 32K the bf16 KV of 16 users (14 GB) fits the pool;
+  262144 fits one user only.
+- Prefill: ttnn ops in a per-layer pipeline (chunk 4096, fp32 residual, HiFi2 matmuls); traced prefill kept off
+  (no TTFT gain: device-bound), custom small-M matmul kept off (slower than ttnn overall).
+
+## Known limits (running list)
+- 262144-token context: one user (KV pool 7339 blocks with the bf16 cache); prefill of 262144 tokens takes ~200+ s.
+- Requests that use min_tokens, penalties or logprobs are sampled on the host (vLLM logits processors).
+- Short-text accuracy on window1536 (text beyond the sliding window) stays above the short bound in every affordable
+  precision configuration simulated (p95 0.06–0.11).
