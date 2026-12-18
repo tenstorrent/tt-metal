@@ -10,7 +10,8 @@
 // NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave), KSPLIT (PlanKind::Ksplit: its K groups, the K slice's
 // geometry and the call's own) and LANES (PlanKind::Lanes: the weights as two lanes the engines follow). Each design's
 // program is built by its factory (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp,
-// conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp, conv2d_codegen_lanes.cpp).
+// conv2d_codegen_planes.cpp, conv2d_codegen_neo_channels.cpp, conv2d_codegen_ksplit.cpp, conv2d_codegen_lanes.cpp and
+// at stride 2 conv2d_codegen_lanes_s2.cpp).
 //
 // Every quantity is a function of the call's static parameters (shapes, dtypes, layouts, placements, the device's
 // grid and its static L1 sizes). The arithmetic is in double precision, term by term in a fixed order, each operation
@@ -152,6 +153,9 @@ const char* lanes_mode_name(LanesMode mode);
 constexpr std::array<std::pair<i64, i64>, 2> lanes_one_sender_seats(i64 grid_x, i64 grid_y) {
     return {{{grid_x / 2, grid_y - 1}, {grid_x / 2 - 1, grid_y - 1}}};
 }
+// The channel tiles of a unit of the holders' pass of every plan at stride 2, the LanesPlan's too (half of DEST:
+// device/kernels_codegen/conv2d_s2_pass.hpp).
+inline constexpr i64 kColumnsPassUnitTiles = 8;
 
 enum class Source { Shard, L1, Dram };
 // Where the op puts an input that comes from the host: None for an input on the device.
@@ -237,7 +241,9 @@ struct Geometry {
 // tiles over up to four tile-rows, each one sweep along K; the weights reach it as two lanes (the DRAM's two banks,
 // each read by one injector core) or as one stream of both banks, multicast part by part in the order the engines'
 // passes take them (conv2d_codegen_lanes.hpp). With the spread a holder's last tile-row is computed by another cluster,
-// or half of it, and written to its place (LanesWork), for the first groups of a lane's channel tiles.
+// or half of it, and written to its place (LanesWork), for the first groups of a lane's channel tiles. At stride 2
+// (lanes_strided: a 1x1 window on a tiled input) the engines of the input's cores copy the kept sticks into planes and
+// the cores of the output's shards gather their rows of them and compute (conv2d_codegen_lanes_s2.cpp).
 enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad, Lanes };
 
 const char* plan_kind_name(PlanKind kind);
@@ -308,6 +314,11 @@ struct Plan {
     // lanes_bias_rows: only a lane's first group has a bias slot; a later group's bias rows ride in the slot before
     // its first K tile (with two lanes that every core gets by multicast).
     bool lanes_bias_rows = false;
+    // LANES at stride 2 (conv2d_codegen_lanes_s2.cpp): a 1x1 window at stride 2 on a tiled input.
+    // The cores that compute are the OUTPUT's (lanes_out_cores, the native op's shards of lanes_out_rows tile-rows):
+    // the engines of every core that holds input first copy the even sticks of its shard into rows of the store,
+    // each computing core gathers the sticks of its positions from those, and the lanes' loop runs on what it
+    // gathered.
     bool lanes_strided = false;
     i64 lanes_out_rows = 0;
     std::vector<std::pair<i64, i64>> lanes_out_cores;
@@ -584,9 +595,16 @@ struct Plan {
     }
     i64 lanes_foreign_rows() const { return lanes_spread ? kLanesForeignRows : 0; }
     i64 lanes_store_tiles() const;
+    // The tile-rows of a shard of the cores that compute: the output's (at stride 1 the input's shards are the
+    // output's). At stride 2: the store's tiles of the lanes' own part (the streams' slots: what the lanes' kernels
+    // know of it), the rows of an export (the sticks of one parity of a shard of the input), the rows of the band
+    // (the positions of a computing core's tile-rows), and the kept positions [first, end) of the input's shard
+    // `shard`.
+    i64 lanes_holder_rows() const { return lanes_strided ? lanes_out_rows : lanes_rows(); }
     i64 lanes_stream_store_tiles() const;
     i64 lanes_export_rows() const;
     i64 lanes_band_rows() const;
+    std::pair<i64, i64> lanes_kept(i64 shard) const;
     std::vector<LanesWork> lanes_work() const;
     // The head-first wave: its shares in K tile-rows (PLANES: its own cut of the slice), their count, its DRAM readers
     // a group, and whether the plan's wave is the head-first one for N groups of `rects` rectangles each
@@ -630,6 +648,11 @@ struct PlanInputs {
     i64 l1_alignment = 16;
     // The call gives up its input (conv_config.deallocate_activation on an input in L1): a plan may overwrite it.
     bool input_freed = false;
+    // The LanesPlan at stride 2: the cores (x, y), in shard order, of the shards in which the native op returns the
+    // call's output and their tile-rows (empty / 0 where the native op's output is not height-sharded in L1, 0
+    // tile-rows where its shards are not whole tile-rows): the plan packs the output into exactly those.
+    std::vector<std::pair<i64, i64>> native_out_cores;
+    i64 native_out_rows = 0;
 };
 
 // The design and plan the rule gives a call, or the reason no plan fits.

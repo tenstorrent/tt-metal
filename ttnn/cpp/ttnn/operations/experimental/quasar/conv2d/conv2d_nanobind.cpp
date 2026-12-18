@@ -235,6 +235,11 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["cores"] = cores;
                     }
                     if (plan.kind == cg::PlanKind::Lanes) {
+                        result["rows"] = plan.lanes_holder_rows();
+                        result["strided"] = plan.lanes_strided;
+                        if (plan.lanes_strided) {
+                            result["export_rows"] = plan.lanes_export_rows();
+                        }
                         result["mode"] = cg::lanes_mode_name(plan.lanes_mode);
                         result["groups"] = plan.lanes_groups();
                         result["part_tiles"] = plan.lanes_part_tiles();

@@ -88,8 +88,15 @@ std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
         static_cast<std::int64_t>(plan.lanes_mode),
         plan.lanes_read_window,
         plan.lanes_send_window,
+        plan.lanes_strided,
+        plan.lanes_out_rows,
         plan.lanes_spread,
-        plan.lanes_spread_groups};
+        plan.lanes_spread_groups,
+        static_cast<std::int64_t>(plan.lanes_out_cores.size())};
+    for (const auto& [x, y] : plan.lanes_out_cores) {
+        key.push_back(x);
+        key.push_back(y);
+    }
     append_geometry(key, plan.geo);
     if (plan.full) {
         append_geometry(key, *plan.full);
@@ -115,6 +122,9 @@ Conv2dCodegenDeviceOperation::program_factory_t Conv2dCodegenDeviceOperation::se
     }
     if (params.plan.kind == cg::PlanKind::Ksplit) {
         return Conv2dCodegenKsplitProgramFactory{};
+    }
+    if (params.plan.kind == cg::PlanKind::Lanes && params.plan.lanes_strided) {
+        return Conv2dCodegenLanesS2ProgramFactory{};
     }
     if (params.plan.kind == cg::PlanKind::Lanes) {
         return Conv2dCodegenLanesProgramFactory{};

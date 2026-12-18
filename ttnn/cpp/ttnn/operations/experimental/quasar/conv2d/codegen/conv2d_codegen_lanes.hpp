@@ -47,7 +47,7 @@ tt::tt_metal::MemoryConfig lanes_output_memory_config(const Plan& plan);
 // every core of the grid, which the route allocates for the call.
 tt::tt_metal::TensorSpec lanes_store_spec(const Plan& plan, const CoreCoord& grid, tt::tt_metal::DataType dtype);
 
-// What every program built on the lanes' kernels shares (a LanesPlan's):
+// What every program built on the lanes' kernels shares (a LanesPlan's, at stride 1 and at stride 2):
 // - a launch's nonce, which the marks and counts its kernels write into the stores carry, so that what an earlier
 //   launch left there is not taken for this one's. One count for all such programs: a store may lie where another
 //   plan's store lay;

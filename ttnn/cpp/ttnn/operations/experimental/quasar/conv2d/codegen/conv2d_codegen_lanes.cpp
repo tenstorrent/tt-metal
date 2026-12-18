@@ -29,6 +29,18 @@ namespace {
 // stride 2 the cores that compute: the output's shards' cores that hold tile-rows.
 std::vector<CoreCoord> lanes_holders(const Plan& plan) {
     std::vector<CoreCoord> cores;
+    if (plan.lanes_strided) {
+        TT_FATAL(
+            plan.g_m >= 1 && plan.g_m <= static_cast<i64>(plan.lanes_out_cores.size()),
+            "LANES: {} holders of {} cores of the output's shards",
+            plan.g_m,
+            plan.lanes_out_cores.size());
+        for (i64 m = 0; m < plan.g_m; ++m) {
+            const auto& [x, y] = plan.lanes_out_cores[static_cast<std::size_t>(m)];
+            cores.emplace_back(static_cast<std::size_t>(x), static_cast<std::size_t>(y));
+        }
+        return cores;
+    }
     TT_FATAL(
         plan.g_m >= 1 && plan.g_m <= static_cast<i64>(plan.geo.in_shard_cores.size()),
         "LANES: {} holders of {} shard cores",
