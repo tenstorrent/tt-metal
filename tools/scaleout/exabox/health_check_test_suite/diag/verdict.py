@@ -420,7 +420,10 @@ NOT_DETECTED = {
 # A check no row names: what to do by its IP block.
 DO_BY_IP = {
     "pcie": _PCIE,
-    "eth": "reseat or replace the cable on those ports; a trace port that stays down points at the tray board",
+    "eth": (
+        "a QSFP port: reseat or replace its cable; a trace or linking-board port still down after a reset: the tray "
+        "board or the linking board; the same ports on every tray: a setup, firmware or layout cause, not a cable"
+    ),
     "gddr": _BOARD,
     "fw": "flash the same firmware bundle to every chip",
     "thermal": "check that tray's fans and airflow",

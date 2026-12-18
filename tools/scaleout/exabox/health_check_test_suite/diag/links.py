@@ -73,7 +73,9 @@ def load_cabling(path: Path | None, hostname: str | None = None) -> tuple[frozen
         return None, NO_DESCRIPTOR
     name = (hostname or socket.gethostname()).split(".")[0]
     try:
-        spec = importlib.util.spec_from_file_location("_hc_ring_order", Path(__file__).resolve().parents[2] / "resolve_host_ring_order.py")
+        spec = importlib.util.spec_from_file_location(
+            "_hc_ring_order", Path(__file__).resolve().parents[2] / "resolve_host_ring_order.py"
+        )
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         fsd = mod.parse_textproto(Path(path).read_text())
@@ -83,7 +85,12 @@ def load_cabling(path: Path | None, hostname: str | None = None) -> tuple[frozen
         for c in as_list(fsd.get("eth_connections", {}).get("connection")):
             ends = [c.get("endpoint_a", {}), c.get("endpoint_b", {})]
             if all(int(e.get("host_id", 0)) in mine for e in ends):
-                cabled.add(frozenset((int(e.get("tray_id", 0)), int(e.get("asic_location", 0)), int(e.get("chan_id", 0))) for e in ends))
+                cabled.add(
+                    frozenset(
+                        (int(e.get("tray_id", 0)), int(e.get("asic_location", 0)), int(e.get("chan_id", 0)))
+                        for e in ends
+                    )
+                )
     except Exception as e:  # a descriptor that cannot be read is as good as none: the stage must not die on it
         return None, f"cabling descriptor {Path(path).name} unreadable ({type(e).__name__}): treated as none given"
     if not mine:
@@ -133,7 +140,9 @@ def layout(disc: dict) -> dict:
 def layout_line(lay: dict) -> str:
     qs = ", ".join(map(str, lay["qsfp"])) or "none"
     line = f"layout: trays {','.join(map(str, lay['trays'])) or 'none'}, {lay['builtin']} built-in links, QSFP-DD ports with a lane up: {qs}"
-    return line + (f"; not cabled in this layout (no partner on any tray): {', '.join(lay['unused'])}" if lay["unused"] else "")
+    return line + (
+        f"; not cabled in this layout (no partner on any tray): {', '.join(lay['unused'])}" if lay["unused"] else ""
+    )
 
 
 class SweepSkipped(Exception):
@@ -515,6 +524,15 @@ def run_links(
     disc = _discover(phase, LINKS_SWEEP, tt_metal, dry_run, find)  # the reset may bring back what the first read lacked
     if disc is not None:
         pair_test(
-            phase, out, LINKS_SWEEP, pair_s, disc, tt_metal, dry_run, sys_root, cap_s=sweep_s, max_rounds=max_rounds,
+            phase,
+            out,
+            LINKS_SWEEP,
+            pair_s,
+            disc,
+            tt_metal,
+            dry_run,
+            sys_root,
+            cap_s=sweep_s,
+            max_rounds=max_rounds,
             cabling=cabling,
         )

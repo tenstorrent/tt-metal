@@ -674,9 +674,13 @@ chip was reset between the reads, and its link is not rated.
 The topology checks use `UBB_ETH_PORTS` in `diag/galaxy.py`, the UBB_BLACKHOLE
 port map from tt-metal's `tools/scaleout/board/board.cpp`. Its **built-in**
 links (20 board traces and 6 linking-board ports per UBB, 208 eth cores on a
-Galaxy) exist whatever the cabling, so one that is not linked is a FAIL. A QSFP
-port carries one cable, so a port with only one of its two lanes linked is a
-FAIL too.
+Galaxy) exist whatever the cabling, so one that is not linked, or down, is a
+FAIL. A QSFP port carries one cable, so a port with only one of its two lanes
+linked points at a dead cable. QSFP-DD links (and channels with no port name,
+which go off the host) are judged against the cabling descriptor when
+`--qsfp-descriptor` gives one (an FSD): down, or linked in part, on a lane it
+cables is a FAIL; with no descriptor, or a lane it does not cable, it is a WARN,
+as there is no one set of valid cablings to hold a host to.
 
 **The cabling itself is described, never judged.** It differs from host to host
 and over time, and a QSFP port linked on no UBB has no cable, a cable to another

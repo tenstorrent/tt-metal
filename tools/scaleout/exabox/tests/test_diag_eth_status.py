@@ -124,9 +124,11 @@ def by_name(checks) -> dict:
     return {c.name: c for c in checks}
 
 
-def judge(first_rows, second_rows=None, interval=30.0, chips_on_pcie=32) -> dict:
+def judge(first_rows, second_rows=None, interval=30.0, chips_on_pcie=32, cabled=None) -> dict:
     second = links(second_rows) if second_rows is not None else None
-    return by_name(judge_eth_status(links(first_rows), second, interval if second else None, CHIP_BDFS, chips_on_pcie))
+    return by_name(
+        judge_eth_status(links(first_rows), second, interval if second else None, CHIP_BDFS, chips_on_pcie, cabled)
+    )
 
 
 class TestParsing(unittest.TestCase):
@@ -195,6 +197,18 @@ class TestLinkFaults(unittest.TestCase):
         self.assertEqual(c.status, FAIL)
         self.assertIn("0000:05:00.0 (UBB1/U5) ch0, TRACE port 1: link down", c.details)
         self.assertEqual(c.parts, ["0000:05:00.0 (UBB1/U5)"])
+
+    def test_qsfp_link_down_warns_unless_the_descriptor_cables_it(self):
+        rows = galaxy_rows(overrides={(1, 5, 2): {"Link": "Down"}})
+        c = judge(rows, rows)["eth_status_links_down"]
+        self.assertEqual(c.status, WARN)
+        self.assertIn("QSFP-DD port 1: link down", c.details)
+        self.assertIn("no cabling descriptor names: WARN", c.details)
+        self.assertEqual(c.data["findings"][0]["status"], WARN)
+        other_lane = frozenset({(1, 6, 2), (1, 7, 2)})
+        self.assertEqual(judge(rows, rows, cabled=frozenset({other_lane}))["eth_status_links_down"].status, WARN)
+        cabled = frozenset({frozenset({(1, 5, 2), (2, 5, 2)})})
+        self.assertEqual(judge(rows, rows, cabled=cabled)["eth_status_links_down"].status, FAIL)
 
     def test_link_gone_between_the_reads(self):
         c = judge(galaxy_rows(), galaxy_rows(drop={(4, 8, 2)}))["eth_status_links_down"]
@@ -281,10 +295,12 @@ class TestTopology(unittest.TestCase):
         rows = galaxy_rows(drop={(4, 8, 4)})
         self.assertIn("(linking board)", judge(rows, rows)["eth_status_builtin_links"].details)
 
-    def test_cable_linked_in_part_fails(self):
+    def test_cable_linked_in_part_warns_unless_the_descriptor_cables_it(self):
         rows = galaxy_rows(drop={(3, 2, 1)})
+        cabled = frozenset({frozenset({(3, 2, 1), (4, 2, 1)})})
+        self.assertEqual(judge(rows, rows, cabled=cabled)["eth_status_cable_lanes"].status, FAIL)
         checks = judge(rows, rows)
-        self.assertEqual(checks["eth_status_cable_lanes"].status, FAIL)
+        self.assertEqual(checks["eth_status_cable_lanes"].status, WARN)
         self.assertIn("UBB3 QSFP-DD port 4: 1 of 2 lanes", checks["eth_status_cable_lanes"].details)
         self.assertEqual(checks["eth_status_cable_trays_alike"].status, PASS)
         self.assertIn("not linked alike on every UBB", checks["eth_status_cabling"].details)
@@ -548,9 +564,9 @@ class TestSummary(unittest.TestCase):
     def test_long_lists_are_cut_and_counted(self):
         rows = galaxy_rows(overrides={(1, 5, ch): {"Link": "Down"} for ch in range(10)})
         text = judged_report(rows)
-        self.assertIn("(8 found)", text)
+        self.assertIn("(6 found)", text)  # ch2,3 are QSFP-DD port 1: worth a look, not broken
         rows = galaxy_rows(overrides={(t, 5, ch): {"Link": "Down"} for t in (1, 2) for ch in range(10)})
-        self.assertIn("... and 8 more", judged_report(rows))
+        self.assertIn("... and 4 more", judged_report(rows))
 
     def test_partial_cable_in_the_cabling_lines(self):
         text = judged_report(galaxy_rows(drop={(3, 2, 1)}))

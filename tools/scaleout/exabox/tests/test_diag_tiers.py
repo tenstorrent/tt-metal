@@ -31,7 +31,6 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import resets  # noqa: E402
 from fixtures import run_weekly  # noqa: E402
 from tiers import DEPRECATED_TIER_ALIASES, TIERS, select_stages  # noqa: E402
 

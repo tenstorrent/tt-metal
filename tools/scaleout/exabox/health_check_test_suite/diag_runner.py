@@ -161,7 +161,8 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         help=(
             "factory_system_descriptor.textproto, which gives the cage-attached links an expected "
             "partner. Without one only the soldered internal links are checked against a topology, "
-            "and the cabling checks say so rather than reporting coverage they don't have."
+            "and the cabling checks say so rather than reporting coverage they don't have. The links and ETH "
+            "stages FAIL a QSFP-DD link down only when this file cables it; without it such a link is a WARN."
         ),
     )
     ap.add_argument(
@@ -542,7 +543,9 @@ def run_diag(
             p,
             "eth_status_read",
             WARN,
-            lambda: run_eth_status(tt_metal_path, p, dry_run, logs_dir / p.name, interval_s=5),
+            lambda: run_eth_status(
+                tt_metal_path, p, dry_run, logs_dir / p.name, interval_s=5, descriptor=qsfp_descriptor
+            ),
         )
         p.duration_s = time.time() - t
         p.rollup()
@@ -876,7 +879,7 @@ def run_diag(
             eth_phase,
             "eth_status_read",
             WARN,
-            lambda: run_eth_status(tt_metal_path, eth_phase, dry_run, logs_dir),
+            lambda: run_eth_status(tt_metal_path, eth_phase, dry_run, logs_dir, descriptor=qsfp_descriptor),
         )
     _finish(report, eth_phase, t0, summary=True)
     _end("eth", eth_phase)
