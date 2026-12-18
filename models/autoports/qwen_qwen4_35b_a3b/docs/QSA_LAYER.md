@@ -288,6 +288,27 @@ removes it, but costs 8.4 MB more weight reads per chip per QSA layer: about +17
 over the 47.6 us B=1 floor. I would keep bfp8 unless the logits-level check says otherwise (attn-out PCC 0.99993 vs
 0.99998). The device's own q error vs the GQ golden (about 0.7%) matched the mixed-x difference out of the HC mix.
 
+## Defect: stale q rows in the running max (fixed f98b12d158a)
+
+Found by the decode accuracy harness: B=32 users {2,4,7,8,11,12,16,20,22,24} wrong at layer 3 from the first step
+(rel. 5e-2, same inputs in every slot), and B=1 decode wrong after any prefill in the same process.
+
+Cause: the ATT core pulls one row per head (rows 0..7) into the q / k / gate gather tiles; rows 8..31 kept whatever
+was in L1. The flash-decode running max reduces the whole row of the m tile (`reduce_tile(cb_m)`), and the m tile's
+columns 8..31 hold the (transposed) score rows 8..31 left in DEST by the row reduce. So scores of the stale q rows
+leaked into the stabilizer m of the real heads. With a benign leftover m only moves a little (rounding); with a large
+one, exp(S - m) underflows and l, O are wrong. The leftover depends on what the previous programs left on each core,
+hence the fixed core set at B=32 and the dependence on prefill at B=1. The L1 layout shift of 274f1750bda / 7974cb27f1a
+moved these tiles onto other leftovers, which is likely why it showed up in that window; the read itself is older.
+
+Why the poison test missed it: NaN, 0, -6e18, +inf and denormal poison all leave m unchanged (max ignores NaN; the
+others never win or round away); 1.0 / 2.0 / -1.0 change it. DETREP reruns now re-poison with a different pattern each
+(NaN, 0, 1.0, 0xDEADBEEF, inf, denormal; POISON_PATS); with QSA_GQZERO=0 (pre-fix) the 1.0 rerun differs at B=1 and
+B=32 (r42), with the fix all 6 patterns give bit-identical outputs at B=1 4K / 32K, B=4 32K, B=32 4K / 32K (r42).
+
+Fix: zero the q, iq, k (tail owner) and gate (leader) gather tiles before the row pulls (before the projection-ready
+wait, off the critical path).
+
 ## Limits and next steps
 
 - **Time is far above the floor.** The program is latency-bound, not DRAM-bound. B=1 4K: the HC mix chain (copied

@@ -668,7 +668,9 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     // q / k / gate tiles get one row per head (rows 0..7) pulled; rows 8..31 must be zero, not stale L1: the
     // running max reduces the whole m tile row, whose columns 8..31 carry the (transposed) score rows 8..31, so stale
     // q rows leaked into m of the real heads (a large stale value -> exp underflow -> wrong output; core-dependent)
-#if QSA_GQZERO
+#if QSA_GQZERO == 1  // q tiles (rows 8..31 feed the running max); iq is zeroed below; k / gate rows >= 8 stay local
+    qsa::zero_l1(gq, 8 * 4096);
+#elif QSA_GQZERO == 2  // all gather segments
     qsa::zero_l1(gq, (c.tail ? 20 : 12) * 4096 + (c.leader ? 8 * 4096 : 0));
 #endif
     qsa::zero_l1(get_write_ptr(cb_raw4), 4 * 2048);
