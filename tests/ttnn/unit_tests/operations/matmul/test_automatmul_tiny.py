@@ -67,10 +67,14 @@ def test_tiny_forced_plans(device, M, th, K, plan):
                                      (8, 8192, 11008)])
 @pytest.mark.parametrize("wdt, fid", [("bf8", "HiFi2"), ("bf4", "LoFi"), ("bf16", "HiFi4")])
 def test_tiny8_wide_native(device, M, K, N, wdt, fid):
-    info = run(device, M, K, N, 8, wdt=wdt, fid=fid)
-    # (TINY3: since NAT7 / TINY2 the tiny 1D is priced beside BANDS and wins some bf16 HiFi4 cells, e.g. M 32 4096 x
-    # 8192 and M 16 2048 x 16384 on Galaxy 293248; both are native on 8-row tiles, no io)
-    assert info.get("mode") in ("BANDS", "1D") and not info.get("io"), info
+    info = run(device, M, K, N, 8, wdt=wdt, fid=fid)  # (correct: PCC and the 8-row output tiles, in run())
+    # TINY3 (coordinator, 2026-12-18): the check is correctness, no io, and the pick's price, not its family: since NAT7 /
+    # TINY2 the tiny 1D / 2D are priced beside BANDS and win some cells (Galaxy 293248: bf16 HiFi4 M 32 4096 x 8192 and
+    # M 16 2048 x 16384 pick the 8-row 1D). The pick is priced at or below the BANDS plan the planner would force here.
+    assert not info.get("io"), info
+    bands = run(device, M, K, N, 8, plan="BANDS", wdt=wdt, fid=fid)
+    assert bands.get("mode") == "BANDS" and not bands.get("io"), bands
+    assert float(info["t_us"]) <= float(bands["t_us"]) * (1 + 1e-9), (info, bands)
 
 
 @pytest.mark.parametrize("odt", ["fp32", "bf16"])
