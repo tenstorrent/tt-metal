@@ -197,7 +197,7 @@ def test_vision_blocks(mesh_device, ref):
     tt_feats = tower.image_embeddings(inputs, merged)
     ps = {n: pcc(a, b) for n, a, b in zip(IMAGE_NAMES, tt_feats, ref["features"])}
     logger.info(f"merge tail (post_layernorm + downsample + merger) on the HF block-23 output: PCC {ps}")
-    assert min(ps.values()) >= PCC_BAR
+    assert all(p >= PCC_BAR for p in ps.values()), ps
 
 
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 64 << 20}], indirect=True)
@@ -312,4 +312,4 @@ def test_vision_tower_6144_synthetic(mesh_device, ref_6144, tower_kw):
     assert [tuple(f.shape) for f in got] == [(n, cfg.out_hidden_size) for n in r["split"]]
     ps = [pcc(a, b) for a, b in zip(got, r["features"])]
     logger.info(f"6144 tower on synthetic weights, PCC vs HF fp32 per image: {ps}")
-    assert min(ps) >= PCC_BAR, ps
+    assert all(p >= PCC_BAR for p in ps), ps
