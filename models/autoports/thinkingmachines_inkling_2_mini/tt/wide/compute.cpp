@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "../stripe/compute.hpp"
-#include "api/compute/tilize.h"
 #include "shape.hpp"
 void kernel_main() {
     const ink::wide::Job p;
@@ -9,26 +8,17 @@ void kernel_main() {
         return;
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 17);
-    DataflowBuffer x(0), w(1), raw(2), out(17);
+    DataflowBuffer x(0), w(1), out(17);
     if (!p.mlp) {
         w.wait_front(216);
     }
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         for (unsigned half = 0; half < 2; ++half) {
-            ink::stripe::compute(p.local, p.blocks, p.controlled, 16);
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp);
         }
         if (p.mlp) {
             continue;
         }
-        raw.wait_front(72);
-        x.reserve_back(72);
-        reconfig_data_format_srca(2);
-        pack_reconfig_data_format(0);
-        fast_tilize_init(2, 72, 0);
-        fast_tilize_block(2, 72, 0);
-        fast_tilize_uninit(2, 0, 72);
-        x.push_back(72);
-        raw.pop_front(72);
         x.wait_front(72);
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
         pack_reconfig_data_format(17);

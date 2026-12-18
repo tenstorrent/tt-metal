@@ -1,4 +1,4 @@
-Current item: direct distribution of normalized activations | started 2026-12-18 16:45:51 UTC | next: verify fixed-order attention | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
+Current item: direct transfers in wide prompt projections | started 2026-12-18 16:47:20 UTC | next: trace first divergence and check fixed-order decoder | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
 
 # Inkling 2 Mini on QB2
 
@@ -205,3 +205,7 @@ Standalone B1 (790c6958674) and B1/B16 (bf42b9d305d) align all 18 branch cases a
 The 8b8e978196a probe passed visits 0, 5, 18, 23 and 47 and first-row batch equality. At B1 32K, 20.4734 ms or 27.34%, a 3.78 ms gain vs an expected 6–8 ms. B16 regressed to 113.039 ms (22.45%). Front + MLP fell to 8.25 ms on B1 but rose to 53.99 ms for B16. The isolated stripe probes account for about 2 ms of the B1 total, leaving roughly 6 ms for distribution and synchronization. The 24 concurrent multicasts contend on overlapping routes. Test staggered unicast and direct 16-row half-tile placement. Target 4–6 ms more reduction at B1 and >25 ms at B16. Estimate 0.12 h. Fit the fixed-order attention experiment by reclaiming 33 KiB of unused space in the striped input.
 
 Output projection (f11be068b10) passed repeated rows and TP4 checks. Visit 5 took 146 µs at 128 and 1682 µs at 2048, above even the 486 µs private-copy bandwidth bound. Wide front (e403f518757) passed all 20 cases. At 128 rows QKV/MLP times were 899/171 µs on visit 0, 2640/167 on visit 5 and 3505/506 on visit 18. Apply the same direct transfers if the improvement is confirmed. First wide output implementation took 0.044 h.
+
+The attention-only probe at 359f3d108b7 found no B1 vs B16 mismatch through 255, then 16 differences at 256 with the same projected input. Storing a fixed split index per page avoids changing the BF16 probability scale when the scheduler changes the number of active rows. Check all layers.
+
+Wide projection direct delivery estimate 0.08 h. Each 24-worker group can move a 32×2304 BF16 activation in 24×3×2 unicast transfers per sender at 1 KiB each, around 3.4 µs at 32 B/cycle injection per sender, excluding overhead. Target <500 µs per 128 QKV visit without controllers. The same distribution of 8-tile contiguous reads bounds output projection local injection at 73 µs for 2048 rows. Target <300 µs vs 1682 µs.

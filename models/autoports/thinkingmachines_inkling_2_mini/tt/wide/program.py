@@ -5,7 +5,6 @@
 import ttnn
 
 from ..layer import buffer, kernel
-from ..rectangles import cover
 from ..roofline import VISITS
 from ..stripe.program import buffers
 
@@ -36,7 +35,6 @@ def front(mesh, visit, w, states, prior, out, *, mlp):
     for i, c in enumerate(coords):
         group = i // 24
         members = xy[group * 24 : (group + 1) * 24]
-        rects = cover(members)
         args = [i % 24, group, rows // 32, len(states), int(controlled), int(mlp), groups, participants]
         a.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address()]))
         b.append(
@@ -46,8 +44,6 @@ def front(mesh, visit, w, states, prior, out, *, mlp):
                     *args,
                     *[t.buffer_address() for t in inputs],
                     *[x | (y << 8) for x, y in members],
-                    len(rects),
-                    *[int.from_bytes(bytes(r), "little") for r in rects],
                 ],
             )
         )
@@ -61,7 +57,6 @@ def front(mesh, visit, w, states, prior, out, *, mlp):
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, 216),
-            buffer(cores, 2, ttnn.bfloat16, 72),
             *buffers(cores),
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 17, ttnn.float32, 3),

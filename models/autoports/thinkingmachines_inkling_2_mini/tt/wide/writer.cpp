@@ -19,29 +19,6 @@ inline void barrier(control::Group group, unsigned local) {
     }
     group.await(4, 1);
 }
-inline void distribute(unsigned start, unsigned target) {
-    auto count = get_arg_val<uint32_t>(41);
-    for (unsigned i = 0; i < count; ++i) {
-        auto rect = get_arg_val<uint32_t>(42 + i);
-        unsigned l = rect & 255, t = (rect >> 8) & 255, r = (rect >> 16) & 255, b = rect >> 24;
-        unsigned total = (r - l + 1) * (b - t + 1);
-        bool here = my_x[0] >= l && my_x[0] <= r && my_y[0] >= t && my_y[0] <= b;
-        constexpr bool rev = noc_index != 0;
-        for (unsigned j = 0; j < 16; ++j) {
-            unsigned src = start + j * 192, dst = target + j * 4608;
-            if (total == 1) {
-                noc_async_write(src, get_noc_addr(l, t, dst), 192);
-            } else {
-                auto remote = get_noc_multicast_addr(rev ? r : l, rev ? b : t, rev ? l : r, rev ? t : b, dst);
-                if (here) {
-                    noc_async_write_multicast_loopback_src(src, remote, 192, total);
-                } else {
-                    noc_async_write_multicast(src, remote, 192, total);
-                }
-            }
-        }
-    }
-}
 }  // namespace ink::wide
 void kernel_main() {
     using namespace ink;
@@ -51,7 +28,7 @@ void kernel_main() {
     auto params = TensorAccessor(a, get_arg_val<uint32_t>(15));
     auto dst = TensorAccessor(b, get_arg_val<uint32_t>(16));
     const control::Group group{17};
-    DataflowBuffer raw(2), result(7), out(17);
+    DataflowBuffer raw(0), result(7), out(17);
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         if (!p.mlp) {
             raw.reserve_back(72);
@@ -66,7 +43,21 @@ void kernel_main() {
                     noc_async_write(result.get_read_ptr() + j * 192, dst.get_noc_addr(row + j, p.local * 192), 192);
                 }
             } else {
-                wide::distribute(result.get_read_ptr(), raw.get_write_ptr() + half * 16 * 4608 + p.local * 192);
+                // Each sender supplies three half-tiles. Rotate peers to avoid synchronized incast.
+                for (unsigned peer = 0; peer < 24; ++peer) {
+                    auto owner = (peer + p.local) % 24;
+                    if (!(p.owns(task, owner) || p.owns(task, owner + 24) || p.owns(task, owner + 48))) {
+                        continue;
+                    }
+                    for (unsigned j = 0; j < 3; ++j) {
+                        group.send(
+                            result,
+                            j * 2048,
+                            owner,
+                            raw.get_write_ptr() + (p.local * 3 + j) * 2048 + half * 1024,
+                            1024);
+                    }
+                }
             }
             noc_async_write_barrier();
             result.pop_front(3);

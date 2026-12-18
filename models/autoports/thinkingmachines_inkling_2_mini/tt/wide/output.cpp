@@ -19,30 +19,6 @@ inline void wait(control::Group group, unsigned local) {
     }
     group.await(1, 1);
 }
-inline void multicast(unsigned src, unsigned dst, unsigned count) {
-    unsigned rects = get_arg_val<uint32_t>(28);
-    for (unsigned i = 0; i < rects; ++i) {
-        auto rect = get_arg_val<uint32_t>(29 + i);
-        unsigned l = rect & 255, t = (rect >> 8) & 255, r = (rect >> 16) & 255, b = rect >> 24;
-        unsigned total = (r - l + 1) * (b - t + 1);
-        bool here = my_x[0] >= l && my_x[0] <= r && my_y[0] >= t && my_y[0] <= b;
-        constexpr bool rev = noc_index != 0;
-        for (unsigned j = 0; j < count; ++j) {
-            unsigned start = src + j * 2048, end = dst + j * 24 * 2048;
-            if (total == 1) {
-                noc_async_write(start, get_noc_addr(l, t, end), 2048);
-            } else {
-                auto remote = get_noc_multicast_addr(rev ? r : l, rev ? b : t, rev ? l : r, rev ? t : b, end);
-                if (here) {
-                    noc_async_write_multicast_loopback_src(start, remote, 2048, total);
-                } else {
-                    noc_async_write_multicast(start, remote, 2048, total);
-                }
-            }
-        }
-    }
-    noc_async_write_barrier();
-}
 }  // namespace ink::wide
 #endif
 
@@ -62,7 +38,7 @@ void kernel_main() {
             tile_regs_acquire();
             for (unsigned k = 0; k < 24; ++k) {
                 for (unsigned j = 0; j < n; ++j) {
-                    matmul_block(0, 1, (base + j) * 24 + k, k, j, 0, 1, 1, 1);
+                    matmul_block(0, 1, k * wave + base + j, k, j, 0, 1, 1, 1);
                 }
             }
             tile_regs_commit();
@@ -94,7 +70,12 @@ void kernel_main() {
         x.reserve_back(wave * 24);
         noc_async_read_barrier();
         ink::wide::wait(group, local);
-        ink::wide::multicast(temp.get_write_ptr(), x.get_write_ptr() + local * 2048, n);
+        for (unsigned peer = 0; peer < 24; ++peer) {
+            auto xy = group.coord((local + peer) % 24);
+            auto target = x.get_write_ptr() + local * wave * 2048;
+            noc_async_write(temp.get_write_ptr(), get_noc_addr(xy & 255, xy >> 8, target), n * 2048);
+        }
+        noc_async_write_barrier();
         ink::wide::wait(group, local);
         x.push_back(wave * 24);
     }

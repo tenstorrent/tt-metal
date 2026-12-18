@@ -1,11 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""TP4 attention output projection with 24-way context sharing."""
+"""TP4 attention output projection with staggered 24-way context sharing."""
 
 import ttnn
 
 from ..layer import buffer, kernel, workers
-from ..rectangles import cover
 
 
 def project(mesh, x, w, out):
@@ -18,7 +17,6 @@ def project(mesh, x, w, out):
     read = []
     for i, c in enumerate(coords):
         group = xy[i // 24 * 24 : i // 24 * 24 + 24]
-        rects = cover(group)
         read.append(
             (
                 c,
@@ -28,8 +26,6 @@ def project(mesh, x, w, out):
                     x.buffer_address(),
                     w.buffer_address(),
                     *[u | (v << 8) for u, v in group],
-                    len(rects),
-                    *[int.from_bytes(bytes(r), "little") for r in rects],
                 ],
             )
         )
