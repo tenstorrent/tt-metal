@@ -71,8 +71,10 @@ inline void sum_face() {
 FORCE_INLINE sfpi::vFloat ror(sfpi::vFloat v) { return sfpi::subvec_shflror1(v); }
 template <uint32_t F0>  // sfpi index of the group's even-column load in the left face (face pair: +8 right face)
 FORCE_INLINE void row_group() {
-    sfpi::vFloat v = sfpi::dst_reg[F0] + sfpi::dst_reg[F0 + 1];
-    sfpi::vFloat w = sfpi::dst_reg[F0 + 8] + sfpi::dst_reg[F0 + 9];
+    sfpi::vFloat v = sfpi::dst_reg[F0];
+    v = v + sfpi::dst_reg[F0 + 1];
+    sfpi::vFloat w = sfpi::dst_reg[F0 + 8];
+    w = w + sfpi::dst_reg[F0 + 9];
     v = v + w;
     v = v + ror(ror(ror(ror(v))));
     v = v + ror(ror(v));
