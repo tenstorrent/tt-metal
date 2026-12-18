@@ -113,3 +113,25 @@ Next steps:
   flash-swap, ROWS note, receipt of milestone voice-factor-rows, remove the yyz2-c31u02 folder
   (ledger 11636), result.json.
 - Jobs used: 485 (failed in 0.5 s, no device use), 489. Left: the Flash job and one spare.
+
+## State at 17:22 PST (8th compaction: finish the ROWS note, then hand off)
+
+- Job 489 (blx04, HyperFlow 8, 16 clips) read in full: `/home/smarton/fasth3/data/t2080/sound/t2082/s2/ROWS.txt`
+  (16 clips; `ROWS-b.txt` is the earlier 9-clip table of seed 42). FIRST note posted about 17:14 PST.
+- Likeness to job 432's voice.wav, seed 42: K 0.76 (frames byte-equal to task 1785's clip), P 0.75, Kl 0.75,
+  Ke 0.78 | J 0.04, L 0.05, E 0.08, V 0.06, Kp 0.07, N (no voice) 0.05.
+  Seeds 43 / 44: P 0.73 / 0.70, L 0.04 / 0.07, E 0.03 / 0.04.
+  So the prompt is the input that loses the voice (two-speaker prompt 0.03-0.08, one-speaker 0.70-0.78);
+  pictures, voice level and voice file change nothing.
+- 17-frame rows: the step is in every arm (rail on17 13-14/14, lag17 0.91-0.96), and in arm N without the
+  voice (rail 13/14, 0.942). P-s44's reel region reads 4/14, 0.030 while its rail reads 14/14, 0.914: one
+  region on one seed, the rabbit moves over the reel with the one-speaker prompt; not a fall of the step.
+- Job 491 (blx04, Flash ref2va_bf16 dense, 6 forwards): J:42 (control, frames sha 3531904d5342147f = job 432),
+  P:42, P:43, P:44, K:42 rendered; out `/home/smarton/fasth3/data/t2082/out/f1/`. Read started 17:20 PST as
+  detach `sound2082-f` -> `/home/smarton/fasth3/data/t2080/sound/t2082/f1/ROWS.txt`.
+- Spare job (the 4th of 4) NOT sent: prompt split Q1-Q5 is ready in the repo (driveS2082.py, driveF2082.py,
+  jobF2082.sh, prompts in `/home/smarton/fasth3/data/t2082/in/prompt-432-*.txt`, `prompt-1785-*.txt`) but the
+  kit copies under `/home/smarton/fasth3/data/t2082/kit/` are not updated and no spec is written.
+- Next: read f1/ROWS.txt, contact sheet of the Flash frames, ROWS note, obligation receipt
+  (`--milestone voice-factor-rows`), remove `/mnt/raid/smarton/fasth3-t1735/t2082` on yyz2-c31u02 by the
+  message-5106 rule, `ttp machines change close 11636`, result.json.
