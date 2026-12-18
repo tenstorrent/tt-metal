@@ -15,6 +15,14 @@ void kernel_main() {
     DataflowBuffer meta(metadata);
     meta.wait_front(9);
     auto state = reinterpret_cast<volatile tt_l1_ptr State*>(meta.get_read_ptr());
+#ifdef INKLING_DYNAMIC
+    p.start = state->start;
+    p.length = state->length;
+    if (!p.length) {
+        meta.pop_front(9);
+        return;
+    }
+#endif
     // Every reader has copied the prefix ring before the first worker may overwrite it.
     rendezvous(p.worker, 1);
     for (unsigned task = p.worker; task < p.kv_count(); task += cores) {

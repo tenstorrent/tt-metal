@@ -46,6 +46,7 @@ def check(
     profile=False,
     repeats=8,
     fixed=False,
+    dynamic=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -71,7 +72,11 @@ def check(
     x = upload(mesh, [columns(r) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
     coeff = upload(mesh, [coefficients(w, r) for r in range(4)])
     raw = upload(mesh, [history(g, r, [start], page_ids, n_pages) for r in range(4)])
-    table = upload(mesh, page_ids, ttnn.int32)
+    controls = page_ids
+    if dynamic:
+        controls = torch.nn.functional.pad(page_ids, (0, 16))
+        controls[0, -2:] = torch.tensor([start, valid])
+    table = upload(mesh, controls, ttnn.int32)
     kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
     out = upload(
@@ -88,8 +93,9 @@ def check(
             kv,
             profiles,
             out,
-            start=start,
-            valid_rows=valid,
+            start=0 if dynamic else start,
+            valid_rows=rows if dynamic else valid,
+            dynamic=dynamic,
             full=full,
             wide=wide,
             audit=audit,
@@ -175,6 +181,26 @@ def check(
         if wide:
             print("wide costs", costs(start, valid, full, grouped), flush=True)
         print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=repeats), "us", flush=True)
+    if dynamic and start == 0 and valid == 128:
+        # Change the live tail after capture and require exact zeros on newly padded rows.
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            launch()
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        try:
+            controls[0, -1] = 113
+            data = ttnn.from_torch(
+                controls, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+            )
+            ttnn.copy_host_to_device_tensor(data, table)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            updated = host(out)
+            torch.testing.assert_close(updated[:, :113], output[:, :113], atol=0, rtol=0)
+            assert torch.count_nonzero(updated[:, 113:128]) == 0
+            print("replayed valid rows 128 -> 113", flush=True)
+        finally:
+            ttnn.release_trace(mesh, trace)
     return result
 
 
@@ -187,11 +213,14 @@ def main():
     parser.add_argument("--compare", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--fixed", action="store_true")
+    parser.add_argument("--dynamic", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
     args = parser.parse_args()
     if (args.compare or args.audit or args.grouped or args.profile or args.orders) and not args.wide:
         parser.error("These options require --wide")
+    if args.dynamic and (not args.fixed or not args.wide or args.compare or args.grouped):
+        parser.error("--dynamic requires --fixed --wide without grouping")
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -209,7 +238,12 @@ def main():
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
             for start, valid in cases:
                 opts = dict(
-                    wide=args.wide, audit=args.audit, profile=args.profile, repeats=args.repeats, fixed=args.fixed
+                    wide=args.wide,
+                    audit=args.audit,
+                    profile=args.profile,
+                    repeats=args.repeats,
+                    fixed=args.fixed,
+                    dynamic=args.dynamic,
                 )
                 result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
                 if args.compare:

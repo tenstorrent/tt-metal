@@ -222,6 +222,16 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(query, keys, scores);
     Parameters p{
         get_arg_val<uint32_t>(0), get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), bool(get_arg_val<uint32_t>(3))};
+#ifdef INKLING_DYNAMIC
+    DataflowBuffer control(25);
+    control.wait_front(1);
+    p.start = read_tile_value(25, 0, 0);
+    p.length = read_tile_value(25, 0, 1);
+    control.pop_front(1);
+    if (!p.length) {
+        return;
+    }
+#endif
     Meter meter;
     cache(p);
     meter.lap(0);

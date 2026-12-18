@@ -24,6 +24,7 @@ def launch(
     grouped=False,
     profile=False,
     fixed=False,
+    dynamic=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -47,6 +48,8 @@ def launch(
 
     def stage(name, config, tensors):
         args = [t.buffer_address() for t in tensors]
+        if dynamic and name == "reader":
+            args.append(pages.shape[-1])
         if name == "writer":
             args.extend(multicast)
         runtime = []
@@ -59,6 +62,8 @@ def launch(
         flags = [("INKLING_ROW_STATS", "1")] if audit else []
         if fixed:
             flags.append(("INKLING_FIXED_SPLITS", "1"))
+        if dynamic:
+            flags.append(("INKLING_DYNAMIC", "1"))
         if profile:
             flags.append(("INKLING_PROFILE", "1"))
         if grouped and name == "reader":
@@ -113,6 +118,8 @@ def launch(
     ]
     if fixed:
         cbs.append(buffer(cores, 24, f32, 131))
+    if dynamic:
+        cbs.append(buffer(cores, 25, ttnn.uint32, 1))
     desc = ttnn.ProgramDescriptor(
         kernels=[
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),

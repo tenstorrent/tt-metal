@@ -22,6 +22,34 @@ void kernel_main() {
     DataflowBuffer meta(metadata);
     meta.reserve_back(9);
     auto state = reinterpret_cast<volatile tt_l1_ptr State*>(meta.get_write_ptr());
+#ifdef INKLING_DYNAMIC
+    // Last eight words of the control row. Match source and destination mod 64 for DRAM.
+    DataflowBuffer control(25);
+    control.reserve_back(1);
+    unsigned width = get_arg_val<uint32_t>(10);
+    unsigned offset = width - 8;
+    unsigned lane = offset % 16;
+    unsigned dst = control.get_write_ptr();
+    noc_async_read(pages.get_noc_addr(0, offset * 4), dst + lane * 4, 32);
+    noc_async_read_barrier();
+    auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+    unsigned capacity = p.length;
+    p.start = words[lane + 6];
+    p.length = words[lane + 7];
+    if (p.length <= capacity - 32 || p.length > capacity || p.start > 1048576 - p.length ||
+        p.start + p.length > (width - 16) * 128) {
+        p.length = 0;
+    }
+    state->start = p.start;
+    state->length = p.length;
+    words[0] = p.start;
+    words[1] = p.length;
+    control.push_back(1);
+    if (!p.length) {
+        meta.push_back(9);
+        return;
+    }
+#endif
     unsigned end = p.start + p.length;
     unsigned count = (end + 1023) / 1024 * 8;
     noc_async_read(pages.get_noc_addr(0), meta.get_write_ptr(), count * 4);

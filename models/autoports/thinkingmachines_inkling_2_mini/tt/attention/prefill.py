@@ -27,6 +27,7 @@ def run(
     grouped=False,
     profile=False,
     fixed=False,
+    dynamic=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -34,6 +35,11 @@ def run(
     out is tiled BF16 [padded_rows, 768] per rank. Supply a one-row page table.
     start is the absolute position of the first input. The program consumes valid_rows
     contiguous tokens and zeros any padding through the end of the last 32-row tile.
+
+    With dynamic=True, use wide=True, fixed=True and grouped=False. Supply start=0
+    and valid_rows=padded_rows for capture. Reserve 16 extra entries after the
+    aligned page table. Before replay set pages[0,-2:] to [start, valid_rows],
+    where padded_rows-32 < valid_rows <= padded_rows.
     """
     rows = ((valid_rows + 31) // 32) * 32
     if start < 0 or valid_rows <= 0 or start + valid_rows > 1048576:
@@ -42,11 +48,32 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if dynamic:
+        if not wide or not fixed or grouped or pages.shape[-2] != 1 or pages.dtype != ttnn.int32:
+            raise ValueError("Dynamic attention requires ungrouped fixed wide mode and one int32 control row")
+        if (pages.shape[-1] - 16) * 128 < start + valid_rows:
+            raise ValueError(pages.shape)
+        start, valid_rows = 0, rows
     if wide:
         from .wide import launch
 
         return launch(
-            mesh, x, coeff, raw, pages, kv, profiles, out, start, valid_rows, full, audit, grouped, profile, fixed
+            mesh,
+            x,
+            coeff,
+            raw,
+            pages,
+            kv,
+            profiles,
+            out,
+            start,
+            valid_rows,
+            full,
+            audit,
+            grouped,
+            profile,
+            fixed,
+            dynamic,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

@@ -74,6 +74,9 @@ static_assert(sizeof(QueryData) <= 11 * 4096);
 struct alignas(64) State {
     uint32_t pages[8192];
     uint16_t previous[4][3][128];
+#ifdef INKLING_DYNAMIC
+    uint32_t start, length;
+#endif
 };
 static_assert(sizeof(State) <= 9 * 4096);
 }  // namespace ink::attn::wide
