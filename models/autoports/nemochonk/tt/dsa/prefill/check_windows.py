@@ -90,6 +90,7 @@ def check(mesh, ckpt, args):
             pair.stage.fast_cutoff = False
             pair.stage.sample_threshold = 0
             pair.stage.pilot_carry = False
+            pair.stage.pilot_tail = 0
             pair.stage.paired_counts = 0
             pair.stage.screen_octets = False
             pair.stage.fast_tail = False
@@ -120,6 +121,8 @@ def check(mesh, ckpt, args):
             pair.stage.kv_pairs = False
             pair.stage.split_direct = False
             pair.stage.split_suffix = False
+            pair.stage.split_pair_suffix = False
+            pair.stage.split_small_suffix = False
             pair.stage.short_direct = False
             pair.stage.windows384 = False
             pair.stage.long_shards = None

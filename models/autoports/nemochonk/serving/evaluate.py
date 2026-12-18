@@ -258,6 +258,8 @@ def main():
     # Pin physical traces and launch geometry in server.json. Replaying
     # its flags should keep the same prefill policy across default changes.
     resolved = launch_options(options)
+    if args.coalesce_ms is None:
+        options.extend(["--coalesce-ms", str(resolved.coalesce_ms)])
     if args.prefill_4096 is None:
         options.append("--prefill-4096" if resolved.prefill_4096 else "--no-prefill-4096")
     if args.pack_prefill is None:

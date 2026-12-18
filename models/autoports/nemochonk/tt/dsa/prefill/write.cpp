@@ -283,7 +283,11 @@ inline void index(
     if constexpr (QUERIES == 8) {
         positions = hist + 8192;
     }
+#ifdef SPLIT_SUFFIX
+    const auto scratch = hist + suffix::lower;
+#else
     const auto scratch = hist + (SPLIT_INDEX_ROWS ? 5 : QUERIES + (QUERIES == 8)) * 8192;
+#endif
     uint32_t sizes[QUERIES] = {};
 #ifdef PRUNE_INDEX
     if (!direct) {
@@ -298,9 +302,9 @@ inline void index(
         const auto begin = stamp();
         const auto previous = perf.selection;
 #ifdef SPLIT_SUFFIX
-        // NCRISC owns rows 2 and 3 for each complete compact scan.
-        const auto split = nr == 4;
-        const auto local_rows = split ? 2u : nr;
+        // NCRISC owns the upper half of each complete compact scan.
+        const auto split = nr == QUERIES;
+        const auto local_rows = split ? suffix::half : nr;
 #else
         constexpr bool split = SPLIT_INDEX_ROWS;
         const auto local_rows = split && nr > 4 ? 4u : nr;

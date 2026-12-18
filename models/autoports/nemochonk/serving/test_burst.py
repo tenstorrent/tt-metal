@@ -3,11 +3,12 @@
 
 import asyncio
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from enum import Enum, auto
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -129,6 +130,42 @@ class BurstTests(unittest.TestCase):
                 scheduler.schedule()
             self.assertEqual(scheduler._forced_mode, Mode.DEFAULT)
 
+    def test_defaults(self):
+        for flags, ms in (
+            ([], 8),
+            (["--chunk", "2048"], 8),
+            (["--chunk", "1792", "--pack-prefill", "16"], 0),
+            (["--chunk", "4096", "--pack-prefill", "8"], 0),
+            (["--users", "8"], 0),
+            (["--users", "1"], 0),
+            (["--standin"], 0),
+            (["--device-penalties", "--pack-prefill", "16"], 0),
+            (["--prefix-slots", "8"], 0),
+            (["--coalesce-ms", "0"], 0),
+            (["--coalesce-ms", "5"], 5),
+        ):
+            self.assertEqual(launch.options(flags).coalesce_ms, ms, flags)
+
+    def test_spec_sweep(self):
+        from . import spec_sweep
+
+        for flags, ms in (
+            ([], 8),
+            (["--coalesce-ms", "0"], 0),
+            (["--pack-prefill", "4"], 0),
+            (["--profile", "million"], 0),
+        ):
+            with (
+                patch.object(sys, "argv", ["spec_sweep", str(self.root), "--dry-run", *flags]),
+                redirect_stdout(io.StringIO()) as handle,
+            ):
+                spec_sweep.main()
+            result = json.loads(handle.getvalue())
+            self.assertEqual(result["coalesce_ms"], ms)
+            effective = result["flags"]
+            self.assertEqual(effective.count("--coalesce-ms"), 1)
+            self.assertEqual(launch.options(effective).coalesce_ms, ms)
+
     def test_launch(self):
         for name in ("params.json", "tekken.json"):
             (self.root / name).touch()
@@ -136,7 +173,7 @@ class BurstTests(unittest.TestCase):
         for ms in (0, 8):
             directory = self.root / str(ms)
             directory.mkdir()
-            extra = ["--coalesce-ms", str(ms)] if ms else []
+            extra = [] if ms else ["--coalesce-ms", "0"]
             env, argv = launch.command(launch.options(base + extra), directory)
             self.assertEqual("--scheduler-cls" in argv, bool(ms))
             self.assertEqual(argv.count("--middleware"), 1 + bool(ms))

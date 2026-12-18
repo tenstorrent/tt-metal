@@ -368,18 +368,17 @@ void kernel_main() {
 #endif
 #ifdef SPLIT_DIRECT
 #ifdef SPLIT_SUFFIX
-            static_assert(QUERIES == 4 && SHARDS == 4 && ID_SLOTS == 4 && TOKENS == EPOCH && CHUNK == 14336);
-            const bool suffix = end > 32768;
+            const bool compact_suffix = end > 32768;
             const bool both = split_scores(end, nr);
             uint32_t threshold[2] = {};
             Counters counters;
 #else
-            constexpr bool suffix = false;
+            constexpr bool compact_suffix = false;
             const bool both = SPLIT_INDEX_ROWS ? s.early : split_direct(end, nr);
 #endif
             const auto hist = get_read_ptr(CUTOFF);
             uint32_t odd_sizes[2] = {};
-            if (both && !suffix) {
+            if (both && !compact_suffix) {
                 clear(hist + 8192);
                 clear(hist + 24576);
             }
@@ -397,24 +396,18 @@ void kernel_main() {
 #endif
                 invalidate_l1_cache();
 #ifdef SPLIT_SUFFIX
-                if (suffix) {
-                    // The first mover uses at most 32+8+32 KiB of
-                    // CUTOFF. Give this selector its own histogram
-                    // and 40 KiB of scratch just before score row 2.
-                    constexpr uint32_t base = 80 * 1024;
-                    static_assert(4 * 8192 + TOP * 4 + 8192 * 4 <= base);
-                    static_assert(base + 8192 + TOP * 4 + 8192 * 4 <= 131072);
-                    for (uint32_t j = 0; j < 2; ++j) {
-                        const auto r = j + 2;
+                if (QUERIES == 2 || compact_suffix) {
+                    for (uint32_t j = 0; j < suffix::half; ++j) {
+                        const auto r = j + suffix::half;
                         consume(
                             r,
                             k - lo,
                             start + i - lo,
                             hi - lo,
-                            hist + 131072 + j * 65536,
+                            hist + suffix::first + j * suffix::bytes,
                             get_read_ptr(IDS) + r * TOP * 4,
-                            hist + base,
-                            hist + base + 8192,
+                            hist + suffix::histogram,
+                            hist + suffix::histogram + 8192,
                             get_read_ptr(SECOND_LOGITS),
                             odd_sizes[j],
                             threshold[j],
@@ -430,7 +423,12 @@ void kernel_main() {
                 const auto scores = words(get_read_ptr(SECOND_LOGITS));
                 const auto odd_row = [&](uint32_t j) {
 #ifdef SHORT_DIRECT
+#ifdef SPLIT_SUFFIX
+                    // Q2 never reaches this direct helper.
+                    static_assert(QUERIES == 2 || (QUERIES == 4 && SHARDS == 4));
+#else
                     static_assert(QUERIES == 4 && SHARDS == 4);
+#endif
                     return get_read_ptr(SORT) + (1 + 2 * j) * 32768;
 #else
                     return hist + 131072 + j * direct_mid(end) * 4;
@@ -735,14 +733,18 @@ void kernel_main() {
                 const auto gate = words(get_semaphore(4));
                 noc_semaphore_set(gate, 1);
 #ifdef PARALLEL_SELECT
-                if (!suffix && start + i + id % SHARDS >= TOP) {
+                if (!compact_suffix && start + i + id % SHARDS >= TOP) {
                     parallel_select<false>(id, start + i, get_read_ptr(IDS));
                 }
 #elif !defined(SHORT_DIRECT)
-                noc_semaphore_wait(gate, 2);
-                invalidate_l1_cache();
-                select_direct<1>(id, start + i, nr, get_read_ptr(IDS), hist, get_read_ptr(SORT));
-                noc_semaphore_set(gate, 3);
+                // Only the direct merge needs the peer's complete row.
+                // The compact path has already delivered its own lists.
+                if (!compact_suffix) {
+                    noc_semaphore_wait(gate, 2);
+                    invalidate_l1_cache();
+                    select_direct<1>(id, start + i, nr, get_read_ptr(IDS), hist, get_read_ptr(SORT));
+                    noc_semaphore_set(gate, 3);
+                }
 #endif
             }
 #endif

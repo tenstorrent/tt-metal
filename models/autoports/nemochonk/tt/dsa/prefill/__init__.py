@@ -112,6 +112,7 @@ def bind(
     sample_threshold=False,
     pilot_histogram=0,
     pilot_carry=False,
+    pilot_tail=0,
     fast_cutoff=False,
     fifth_cutoff=False,
     spaced_cutoff=False,
@@ -308,7 +309,11 @@ def bind(
     if split_merge:
         assert trim_merge and split_index
         aliases[0] = [37, 38]
-    if split_direct:
+    small_suffix = split_suffix and short_direct and (tokens, n, queries, shards) in ((128, 64, 2, 4), (256, 64, 2, 2))
+    if small_suffix:
+        assert not split_direct
+        split_direct = True
+    elif split_direct:
         assert (direct or (short_direct and queries == shards == 4)) and not split_index
     if split_index or split_direct:
         aliases.setdefault(7, []).append(34)
@@ -504,6 +509,10 @@ def bind(
         assert sample_threshold and fast_cutoff and queries == 8 and shards == 6
         assert tokens == 512 and n == 96 and own_queries
         cache_options.append(("PILOT_CARRY", "1"))
+    if pilot_tail:
+        assert pilot_carry and not (fifth_cutoff or spaced_cutoff)
+        assert pilot_tail in (65536, 81920, 90112, 94208, 98304, 114688)
+        cache_options.append(("PILOT_TAIL", str(pilot_tail)))
     if fast_cutoff:
         assert global_cutoff and fine_cutoff
         cache_options.append(("FAST_CUTOFF", "1"))
@@ -570,8 +579,14 @@ def bind(
         assert 0 <= row < tokens and trace.shape[-1] == 128
         cache_options.append(("PROBE_INDEX", str(row)))
     if split_suffix:
-        assert short_direct and split_direct and parallel_select and compact and own_queries
-        assert tokens == 384 and n == 96 and queries == shards == 4
+        assert split_direct and compact and own_queries
+        if small_suffix:
+            assert queries == 2 and not direct
+        elif short_direct:
+            assert queries == 4
+            assert parallel_select and tokens == 384 and n == 96 and shards == 4
+        else:
+            assert direct and tokens == 512 and n == 64 and queries == 4 and shards == 2
         assert not (multicast_index or paired or peer_index or burst or tagged_index or split_index)
         cache_options.append(("SPLIT_SUFFIX", "1"))
     if short_direct:

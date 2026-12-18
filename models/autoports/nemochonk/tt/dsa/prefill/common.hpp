@@ -20,7 +20,7 @@ constexpr bool split_scores([[maybe_unused]] uint32_t count, uint32_t rows) {
 #ifdef SPLIT_SUFFIX
     // Short requests use the existing even/odd direct selector.
     // On longer requests both consumers compact independent rows.
-    return rows == 4;
+    return rows == QUERIES && (QUERIES == 4 || count > 32768);
 #else
     return SPLIT_INDEX_ROWS || split_direct(count, rows);
 #endif
@@ -63,6 +63,21 @@ static_assert(SHARDS == 1 || RANKS == 4);
 static_assert(SHARDS != 6 || (QUERIES == 8 && ALL_HEADS));
 constexpr uint32_t EPOCH = WORKERS / SHARDS * QUERIES * RANKS;
 constexpr uint32_t CHUNK = get_compile_time_arg_val(2), TOP = 2048;
+#ifdef SPLIT_SUFFIX
+// The first half of the compact score rows lives in SORT. Place all
+// workspace for two independent compact selectors before the remaining
+// half at the high end of CUTOFF. Q2 has exactly 144 KiB free here.
+namespace suffix {
+constexpr uint32_t half = QUERIES / 2, bytes = (CHUNK + TOP) * 4;
+constexpr uint32_t first = 262144 - half * bytes;
+constexpr uint32_t scratch = TOP * 4 + bytes / 2;
+constexpr uint32_t histogram = first - scratch - 8192;
+constexpr uint32_t lower = QUERIES == 2 ? 8192 : 32768;
+static_assert((QUERIES == 4 && CHUNK == 14336) || (QUERIES == 2 && CHUNK == 26624));
+static_assert((SHARDS == 4 || SHARDS == 2) && ID_SLOTS == QUERIES && TOKENS == EPOCH);
+static_assert(half * bytes <= 131072 && lower + scratch <= histogram && histogram < first);
+}  // namespace suffix
+#endif
 #ifdef SAMPLE_THRESHOLD
 constexpr uint32_t sample_keys(uint32_t total, uint32_t nr) {
     static_assert(QUERIES == 8 && SHARDS == 6 && TOP == 2048 && SPLIT_INDEX_ROWS);
@@ -264,6 +279,11 @@ constexpr Scan scan(uint32_t id, uint32_t first, uint32_t start, uint32_t live) 
 // With five checkpoints both 65536 and 131072 can be multicast.
 #ifdef SPACED_CUTOFF
 constexpr uint32_t SECOND_CUTOFF = 6144, THIRD_CUTOFF = 18432, FINAL_CUTOFF = 61440;
+#elif defined(PILOT_TAIL)
+// A fourth checkpoint before the five recent-sample ranges can
+// include those disjoint counts while screening the remaining suffix.
+constexpr uint32_t SECOND_CUTOFF = 8192, THIRD_CUTOFF = 32768, FINAL_CUTOFF = PILOT_TAIL;
+static_assert(FINAL_CUTOFF > THIRD_CUTOFF && FINAL_CUTOFF <= 131072 && FINAL_CUTOFF % 2048 == 0);
 #else
 constexpr uint32_t SECOND_CUTOFF = 8192, THIRD_CUTOFF = 32768, FINAL_CUTOFF = 131072;
 #endif

@@ -26,8 +26,8 @@ def interleave_options(parser):
     parser.add_argument(
         "--coalesce-ms",
         type=int,
-        default=0,
-        help="At idle, allow up to this many ms to fill a short packed batch when concurrent arrivals are visible.",
+        help="At idle, allow this many ms for concurrent short arrivals. Defaults to 8 for width 16 with "
+        "room for a complete batch, otherwise 0. Set 0 to disable.",
     )
 
     def steps(raw):
@@ -112,6 +112,11 @@ def options(argv=None):
         parser.error(
             f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
         )
+    if args.coalesce_ms is None:
+        eligible = (
+            args.pack_prefill == 16 and args.chunk >= 2048 and not (args.device_penalties or args.audit_prefix_pages)
+        )
+        args.coalesce_ms = 8 if eligible else 0
     if not 0 <= args.coalesce_ms <= 20:
         parser.error("--coalesce-ms must be in [0,20]")
     if args.coalesce_ms and (not args.pack_prefill or args.chunk < args.pack_prefill * 128):

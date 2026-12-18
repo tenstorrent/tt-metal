@@ -2015,3 +2015,67 @@ per-shard rows, including partial and full groups, lengths from
 All selected sets matched a stable CPU sort. The hash over both
 scores and ordered IDs was identical for one processor, two
 processors and two with interleaved direct rows enabled.
+
+### Extend compact suffix scans to the other window sizes
+
+Estimate 0.10 h for 512 and 0.12 h for 128/256, plus 0.03 h for
+cross-window order checks. Implementation took 0.03 h and 0.07 h,
+respectively. CPU order checks and descriptor audits took 0.03 h.
+At 32768 keys, T128 and T256 have 16 and 32 local query groups
+per rank. At 256 bytes/key that is 134.2 and 268.4 MB of index
+traffic, or at least 262 and 524 µs at 512 GB/s. T512 has 32 such
+groups. Scoring 256 or 512 pages per worker takes at least 49 or
+97 µs. T512 covers a quarter of a T2048 prompt and T256 covers
+one sixteenth of T4096. These options leave T384 unchanged.
+
+Use `--split-pair-suffix` for T512 Q4/S2 and
+`--split-small-suffix` for T128 Q2/S4 or T256 Q2/S2 in
+`prefill.trial`. The low-level check uses `--split-suffix` for
+all supported layouts. T512 uses the same two-row assignment as
+T384. The direct exchange still has three handoff steps, while the
+compact exchange stops after its first notification. At Q2 only
+the second row of a complete group beyond 32768 moves to NCRISC.
+Each 112 KiB score row has 28672 slots, including 2048 carried
+winners. One row occupies SORT and one the top 112 KiB of CUTOFF.
+Each mover gets 8 KiB of histogram, 8 KiB of selected IDs and
+56 KiB of temporary indices, exactly filling the remaining 144 KiB.
+All sizes keep existing data buffers and semaphore counts. Q2 adds
+a second consumer descriptor for the same logit tile storage.
+
+Across the four layouts, 2736 per-shard rows with 71162792 scores
+produced identical winner hashes with and without a split, and all
+sets matched stable sort. A second test of the full ordered merge
+used 96 shared query cases at the first and last row of each group.
+Across the four layouts all ordered ID hashes matched, including
+partial pages, ties and signed zeros up to length 262143.
+With 4224 table entries the mocked T128/256/384/512 descriptors
+used 602112/602112/757760/626688 bytes before and after the change.
+
+### Place the last threshold before the recent samples
+
+Estimate 0.08 h, implementation and host checks 0.05 h. In 1797608900,
+`--pilot-carry` brought the P811008 replay mean from 35.32 to
+29.34 µs/token across eight actual layers. The longest scan dropped
+from 28.05 to 22.36 µs/token on average. Every selected ID and
+attention output matched the full selection control. The HiFi4 score
+floor at this prefix is 1.56 µs/token for 384 workers doing 256
+cycles per 8-query, 32-key page. More sample blocks alone did not
+help in 1797609020, where 12 blocks took 37.07 µs/token.
+
+The opt-in `--pilot-tail 81920` moves checkpoint four from 131072
+keys per shard to 81920. This keeps the sampled ranges disjoint from
+the running histogram for more of the middle of a long prompt.
+The number of checkpoint slots and the amount of storage stay fixed.
+The fourth exchange is now reached at shorter contexts. Across 256
+FP32 replay queries at P811008, simulated peak candidates fell from
+17757 to 13770, screened bands from 6254 to 5275, and compactions
+from 2.4 to 0.2 per slowest shard. That suggests a potential 1–3
+µs/token gain. Near 1M, the old checkpoint can already retain all
+samples, so the earlier timing merits a separate measurement.
+
+A CPU test checked 13644709 disjointness masks, 24000 quantile
+reductions, and 590064 rank schedules with and without earlier
+multicast, across all six candidate timings. Page alignment and
+eligibility were checked for every full-window start through
+1048064. Mocked descriptors had identical storage and semaphore
+counts for all timings and the original schedule.

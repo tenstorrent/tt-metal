@@ -136,12 +136,12 @@ def main():
     args.kv_tokens = profile["kv_tokens"]
     args.generate = OUTPUTS
     resolved = options(flags(args))
-    for key in ("chunk", "prefill_4096", "trace_bytes", "pack_prefill"):
+    for key in ("chunk", "prefill_4096", "trace_bytes", "pack_prefill", "coalesce_ms"):
         setattr(args, key, getattr(resolved, key))
     if args.chunk < args.users or args.chunk % BLOCK or min(args.timeout, args.ready_timeout) <= 0:
         p.error("Use a whole-page chunk covering all slots and positive timeouts")
     launch = flags(args)
-    profile.update(flags=launch, timeout=args.timeout)
+    profile.update(flags=launch, timeout=args.timeout, coalesce_ms=args.coalesce_ms)
     print(json.dumps(profile), flush=True)
     if args.dry_run:
         return

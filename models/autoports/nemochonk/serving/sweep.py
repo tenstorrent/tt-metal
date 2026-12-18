@@ -46,7 +46,7 @@ def flags(args):
         result.append("--prefill-1024")
     if getattr(args, "prefill_4096", None) is not None:
         result.append("--prefill-4096" if args.prefill_4096 else "--no-prefill-4096")
-    if getattr(args, "coalesce_ms", 0):
+    if getattr(args, "coalesce_ms", None) is not None:
         result.extend(["--coalesce-ms", str(args.coalesce_ms)])
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
@@ -263,7 +263,7 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
-            if getattr(args, "coalesce_ms", 0):
+            if getattr(args, "coalesce_ms", None) is not None:
                 info["coalesce_ms"] = args.coalesce_ms
             if getattr(args, "prefill_1024", False):
                 info["prefill_1024"] = True
@@ -320,6 +320,7 @@ def main():
     enable_routing(args)
     resolved = options(flags(args))
     args.prefill_4096 = resolved.prefill_4096
+    args.coalesce_ms = resolved.coalesce_ms
     with server(flags(args), ready_timeout=args.ready_timeout, stats=stats) as base:
         run(base, args, stats, ids)
         finish_routing(base, args, ids)

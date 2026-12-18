@@ -24,6 +24,7 @@ def main():
     p.add_argument("--multicast-after", type=int, default=DSA.multicast_after)
     p.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=DSA.local_index)
     p.add_argument("--detach-at", type=int, default=DSA.detach_at)
+    p.add_argument("--pilot-tail", type=int, default=DSA.pilot_tail)
     p.add_argument("--sample-blocks", type=int, choices=range(5), default=DSA.sample_threshold)
     p.add_argument("--paired-counts", type=int, choices=range(3), default=DSA.paired_counts)
     p.add_argument("--kv-ties-even", action=argparse.BooleanOptionalAction, default=cache.TIES_EVEN)
@@ -93,6 +94,8 @@ def main():
         "kv_pairs",
         "split_direct",
         "split_suffix",
+        "split_pair_suffix",
+        "split_small_suffix",
         "short_direct",
         "windows384",
         "split_merge",
@@ -131,6 +134,7 @@ def main():
     DSA.multicast_after = a.multicast_after
     DSA.detach_at = a.detach_at
     DSA.sample_threshold = a.sample_blocks
+    DSA.pilot_tail = a.pilot_tail
     DSA.paired_counts = a.paired_counts
     DSA.pull_rows = a.dsa_pull_rows
     DSA.publish_rows = a.dsa_publish_rows

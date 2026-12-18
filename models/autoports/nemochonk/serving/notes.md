@@ -1153,7 +1153,7 @@ The first user trades its ~60 ms prefill for the full group duration.
 
 Use `serving.check_packed --pack-prefill 16 --chunk 4096 --prefill-4096
 --coalesce-ms 8` to compare greedy and seeded IDs with cold serial requests
-and time B1/B16. Default zero retains the plugin's scheduler. With packing
+and time B1/B16. Zero retains the plugin's scheduler. With packing
 and sufficient token budget a model-local scheduler can defer a fresh
 short wave until width or a single deadline, polled by the engine loop.
 A byte in the private launcher directory counts concurrent completion POSTs
@@ -1162,4 +1162,19 @@ next POST arrives too late to be visible there is no gain. Active work,
 cleanup, forced modes, preempted and partial requests bypass the window.
 The hint never controls queue ordering, token counts or KV ownership.
 CPU tests cover prompt boundaries, cancellation, deadline, forced mode
-restoration and CLI gating. Device replay and timing are still required.
+restoration and CLI gating.
+
+1797609147 used an eight-millisecond window and completed all five B16
+waves in full 16-row groups. Both seeded and greedy comparisons were
+identical to serial cold requests, 4096 generated IDs across both checks.
+Three timing repetitions measured 67.73 ms mean TTFT at B1 and 460.12 ms
+at B16. B16 aggregate wall throughput was 618.71 tokens/s. The earlier
+1797600512 run measured 69.82 / 509.85 ms and 599.26 tokens/s. These
+observations include changes in model kernels between revisions.
+
+The default is now 8 ms for 16 packed lanes, a chunk of at least 2048
+tokens, host penalties and no prefix audit. Packing already requires the
+full model and no APC. Smaller or disabled packing retains the original
+scheduler. Explicit zero survives launch, evaluation and sweep wrappers.
+The resolved option is recorded even when zero. Estimated 0.04 agent h,
+actual 0.04 for the default and replay checks.

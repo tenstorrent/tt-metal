@@ -131,6 +131,7 @@ only when the server can reuse a prefix with the matching recurrent state.
 | `--prefill-4096` | automatic | Force the 4,096-row trace, or disable with `--no-prefill-4096` |
 | `--trace-bytes` | automatic | Per-chip trace reserve, 64–192 MB |
 | `--pack-prefill` | automatic | Select 4, 8 (experimental) or 16 lanes, or 0 for serial prefill |
+| `--coalesce-ms` | automatic | Allow up to 8 ms for concurrent short requests at idle with 16 packed lanes and a chunk of at least 2,048 tokens. Set 0 to disable. |
 | `--ring-kib` | 149 | Kernel configuration ring size |
 | `--prefix-slots` | 0 | Optional recurrent-state snapshots, up to 32 |
 

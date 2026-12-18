@@ -116,8 +116,10 @@ def main():
     args.lengths = [128]
     resolved = options(flags(args))
     args.prefill_4096 = resolved.prefill_4096
+    args.coalesce_ms = resolved.coalesce_ms
     args.trace_bytes = resolved.trace_bytes
     profile["flags"] = flags(args)
+    profile["coalesce_ms"] = args.coalesce_ms
     print(json.dumps(profile), flush=True)
     if args.dry_run:
         return

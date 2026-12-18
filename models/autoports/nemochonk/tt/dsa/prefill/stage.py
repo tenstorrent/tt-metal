@@ -80,6 +80,7 @@ class DSA:
     fast_cutoff = False
     sample_threshold = 0
     pilot_carry = False
+    pilot_tail = 0
     paired_counts = 0
     screen_octets = False
     fast_tail = False
@@ -105,6 +106,8 @@ class DSA:
     kv_pairs = False
     split_direct = True
     split_suffix = False
+    split_pair_suffix = False
+    split_small_suffix = False
     short_direct = True
     windows384 = True
     long_shards = None
@@ -227,6 +230,7 @@ class DSA:
                     fast_cutoff=self.fast_cutoff,
                     sample_threshold=self.sample_threshold,
                     pilot_carry=self.pilot_carry,
+                    pilot_tail=self.pilot_tail,
                     paired_counts=self.paired_counts,
                     screen_octets=self.screen_octets,
                     fast_tail=self.fast_tail,
@@ -258,7 +262,12 @@ class DSA:
                 split_kv=self.split_kv and owned,
                 kv_pairs=self.kv_pairs and owned and self.cache[2].shape[-1] == 272,
                 split_direct=self.split_direct and (direct or parallel),
-                split_suffix=self.split_suffix and parallel and compact,
+                split_suffix=compact
+                and (
+                    (self.split_suffix and parallel)
+                    or (self.split_pair_suffix and direct and rows == 512)
+                    or (self.split_small_suffix and rows in (128, 256) and owned and queries == 2)
+                ),
                 parallel_select=self.parallel_select and parallel,
                 dual_sender=self.dual_sender and (parallel or (owned and (queries, shards) == (8, 6))),
                 fast_scatter=self.fast_scatter and parallel,
