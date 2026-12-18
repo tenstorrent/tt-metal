@@ -207,6 +207,14 @@ PipePlan plan_pipe(const PipeShape& s) {
     p.win = per1 < per2 ? 1u : 2u;
     p.turn_cyc = turn;
     p.period_cyc = p.win == 1 ? per1 : per2;
+    if (p.in0_direct) {
+        // GCB5 (DESIGN.md 2.74 "Activation direct", QB2 294530): DIRECT's reads in flight cover the loaded DRAM page
+        // latency at the stream's pace and no more: every worker's extra blocks in flight only queue at the banks
+        // (R x n blocks; block 0 waits behind them and the prefetcher's reads share the banks). wk_mcast_r2: 8 in
+        // flight 1.004 of tt-metal, 2 in flight 0.9995.
+        const double lat = cost::C::L_PAGE_DRAM_US * f * 1e3;
+        p.in0_win = uint32_t(std::clamp(std::ceil(lat / std::max(1.0, p.period_cyc)), 2.0, 8.0));
+    }
     // the last block lands (NB - 1) periods after the first, which lands one turn after the layer starts (the
     // sender's ring is empty at a layer's start: tt-metal's sender drains it with a barrier at every layer's end);
     // then the last block's compute and the pack
