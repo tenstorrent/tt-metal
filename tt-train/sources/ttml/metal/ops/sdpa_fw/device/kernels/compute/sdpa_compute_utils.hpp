@@ -179,9 +179,9 @@ void apply_exp_inplace_and_find_exp_sum(uint32_t cb_attention_weights, uint32_t 
 // Sk_chunk_t x Wt tiles (row-major, as read from DRAM). P @ V goes first, one block_h x block_w rectangle of
 // output tiles per DST pass (the whole DST), packed to cb_cur_mm_out. With `rescale`, O_prev * alpha is then
 // added onto it by the packer with L1-accumulate, as on main: rescale_block tiles of one row per DST pass,
-// the previous accumulator and its row's alpha (broadcast into the spare slot rescale_block) both loaded at full
-// fp32 (UnpackToDestFp32), and the product formed on the SFPU. The packs of the two loops go through the same
-// packer in order, so the accumulate always finds the matmul result in L1.
+// the previous accumulator loaded at full fp32 (UnpackToDestFp32), its row's alpha broadcast through SrcB into
+// the spare slot rescale_block, and the product formed on the SFPU. The packs of the two loops go through the
+// same packer in order, so the accumulate always finds the matmul result in L1.
 template <uint32_t Sk_chunk_t, uint32_t rows>
 void matmul_qk_by_v(
     uint32_t Wt,
@@ -238,7 +238,8 @@ void matmul_qk_by_v(
     if (rescale) {
         cb_wait_front(cb_prev_mm_out, rows * Wt);
         cb_wait_front(cb_exp_max_diff, rows);
-        reconfig_data_format(cb_prev_mm_out, cb_prev_mm_out);
+        // SrcA: the accumulator; SrcB: alpha.
+        reconfig_data_format(cb_prev_mm_out, cb_exp_max_diff);
         pack_reconfig_l1_acc(1);
         for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t col0 = 0; col0 < Wt; col0 += rescale_block) {
@@ -295,12 +296,12 @@ void update_exp_max_diffs(
 
 // cur_sum[row] += prev_sum[row] * exp_max_diff[row] for rows [row0, row0 + n), in FP32: the product is formed on the
 // SFPU and added onto cur_sum in L1 by the packer (L1-accumulate), as matmul_qk_by_v adds O_prev * alpha onto O. The
-// sum CBs and cb_exp_max_diff are UnpackToDestFp32, so every operand reaches DST exactly, and the factor is
-// column-broadcast as in matmul_qk_by_v. Two DST slots per row (sum, factor), so n <= 2.
+// sum CBs are UnpackToDestFp32, so the sums reach DST exactly, and the factor is column-broadcast through SrcB as in
+// matmul_qk_by_v. Two DST slots per row (sum, factor), so n <= 2.
 void update_cur_exp_sums_inplace(
     uint32_t cb_prev_sum_exp, uint32_t cb_cur_sum_exp, uint32_t cb_exp_max_diff, uint32_t row0, uint32_t n) {
     tile_regs_acquire();
-    reconfig_data_format(cb_prev_sum_exp, cb_prev_sum_exp);
+    reconfig_data_format(cb_prev_sum_exp, cb_exp_max_diff);
     copy_init(cb_prev_sum_exp);
     for (uint32_t i = 0; i < n; ++i) {
         copy_tile(cb_prev_sum_exp, /* tile_idx */ row0 + i, /* register idx */ i);
