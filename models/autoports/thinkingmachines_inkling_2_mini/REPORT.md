@@ -1,4 +1,4 @@
-Current item: verify isolated Harbor and Docker prerequisites for short evals | started 2026-12-18 17:38:25 UTC | next: trace longer causal chunks and hybrid cache | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
+Current item: combine high and low attention output projections | started 2026-12-18 17:40:38 UTC | next: trace longer causal chunks and hybrid cache | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
 
 # Inkling 2 Mini on QB2
 
@@ -490,3 +490,11 @@ Estimate 0.08 h. Docker daemon 26.1.1, data root /var/lib/docker. Use isolated H
 At b248ff36a1a the sampler-only trial stopped in the two-row filtered path. Watchdog collected triage, exited −9 at 17:37:07 UTC after 0.018 h and triggered a board reset and cooldown. The 2/4/8 serving buckets remain disabled pending investigation.
 
 Isolated launcher returned Harbor 0.29.0. The default Docker bridge gateway is 172.17.0.1. Docker storage has 1,021 GiB available. The two-row sampler problem was a missing shape define on PACK, causing a mismatch between participants expected and present in the vote. A corrected standalone run is pending.
+
+### Two-term attention output
+
+Estimate 0.055 h. In the CPU perturbation at visit 6, BF16 rounding before the attention output projection contributed 0.00362 hidden error at early positions. Use the same second-row technique as the QKV trial. No increase in weight or cache bytes. The second activation term uses the bottom two faces already broadcast for the six heads. Allow 1–2 μs extra per visit for the pack-side FP32 sum. Measure short teacher-forced KL and the full step before enabling this.
+
+The isolated 43ae5d6b067 direct upload ran ordinary and scaled weights for visits 0,18,47. On the first five pairs the 1.69–2.20 s load fell to 0.68–0.73 s. Use this as an opt-in experiment on complete 24-layer uploads and compare the cache results.
+
+Last pair at visit 47 unscaled 2.05 → 1.22 s. All six layer outputs matched exactly. Upload probe took 0.008 h device.

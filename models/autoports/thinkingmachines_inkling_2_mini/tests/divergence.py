@@ -25,7 +25,7 @@ def run(mesh, opts):
         return torch.load(root / (name + ".pt"), map_location="cpu", weights_only=True)
 
     ids = load("ids")
-    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in opts.variant)
+    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in opts.variant, direct=opts.direct_load)
     n = (len(ids) + 127) // 128
     cache = [cache_pages(mesh, max(17, 2 * n)) for _ in VISITS]
     one = Plan(net, cache, 1, 65536, variant=opts.variant)
@@ -95,6 +95,7 @@ def run(mesh, opts):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--variant", nargs="+", default=())
+    parser.add_argument("--direct-load", action="store_true")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--contexts", nargs="+", type=int, default=[32768, 4096, 128, 1048448])
     opts = parser.parse_args()

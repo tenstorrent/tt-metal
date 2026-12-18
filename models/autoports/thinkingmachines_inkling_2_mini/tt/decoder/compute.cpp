@@ -37,8 +37,8 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     channel_input(p.worker, p.rows, n, p.control ? 0 : mlp ? 1 : p.groups());
 #endif
 }
-#ifdef INK_LOW_QKV
-inline void combine_qkv(unsigned rows) {
+#if defined(INK_LOW_QKV) || defined(INKLING_LOW_WO)
+inline void combine_faces(unsigned rows) {
     DataflowBuffer x(17), y(16);
     x.wait_front(1);
     y.reserve_back(1);
@@ -75,7 +75,7 @@ void kernel_main() {
 #ifdef INK_LOW_QKV
         pack_reconfig_data_format(17);
         project<0, 48, 17, 72, 24>();
-        decoder::combine_qkv(p.rows);
+        decoder::combine_faces(p.rows);
 #else
         pack_reconfig_data_format(16);
         project<0, 48, 16, 72, 24>();
@@ -93,8 +93,14 @@ void kernel_main() {
     attn::prologue_compute(p.worker, p.rows, p.full, p.chunk);
     attn::sdpa_compute(p.worker, p.rows, p.full);
     reconfig_data_format<SrcOrder::Reverse>(3, 1);
+#ifdef INKLING_LOW_WO
+    pack_reconfig_data_format(17);
+    project<3, 1, 17, 24, 8>();
+    decoder::combine_faces(p.rows);
+#else
     pack_reconfig_data_format(16);
     project<3, 1, 16, 24, 8>();
+#endif
     decoder::finish(p, false);
     decoder::prepare(p, true);
     DataflowBuffer signal(34);

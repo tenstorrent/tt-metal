@@ -20,14 +20,14 @@ log = logging.getLogger(__name__)
 
 
 class Backbone:
-    def __init__(self, mesh, checkpoint, *, scaled=False):
+    def __init__(self, mesh, checkpoint, *, scaled=False, direct=False):
         self.mesh = mesh
         self.scaled = scaled
         self.tail = Tail(mesh, checkpoint)
         self.weights = []
         for index in range(24):
             start = perf_counter()
-            self.weights.append(load(mesh, checkpoint, index, scaled=scaled))
+            self.weights.append(load(mesh, checkpoint, index, scaled=scaled, direct=direct))
             ttnn.synchronize_device(mesh)
             log.info("Physical layer %d loaded in %.2f s", index, perf_counter() - start)
 
