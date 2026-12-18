@@ -122,7 +122,8 @@ def build(md, L, li, t, B, p0, par=0):
         ("h", "bf16", 8, HCR + [HUB]),
         ("inj", "bf16", 4, HCR + [HUB]),
         ("hcst", "bf16", 12, hcp),
-        ("x", "bf16", 4, HC),
+        ("x", "fp32", 4, HC),
+        ("xe", "fp32", 4, HC),
         ("nw", "bf16", 4, HC),
         ("wd", "bfp8", 36, HC),
         ("wu", "bfp8", 32, HC),
@@ -137,8 +138,7 @@ def build(md, L, li, t, B, p0, par=0):
         ("yp", "bf16", 1, HC),
         ("rr", "bf16", 1, HC),
         ("ys", "fp32", 1, HC),
-        ("yi", "fp32", 4, HC),
-        ("hn", "bf16", 4, HC),
+        ("hn", "fp32", 4, HC),
         ("ssr", "fp32", 8, LEAD + [HUB]),
         ("dpr", "fp32", 72, LEAD + [HUB]),
         ("ssl", "fp32", 1, LEAD),
@@ -178,6 +178,7 @@ def build(md, L, li, t, B, p0, par=0):
     ]:
         la.add(name, fmt, n, cores)
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB")
+    la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "gdn_layer")
     sems = dict(
         sem_ss=0,
         sem_dp=1,
@@ -262,6 +263,7 @@ def build(md, L, li, t, B, p0, par=0):
     modes = [ttnn.UnpackToDestMode.Default] * 64
     modes[la.ids["S"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     modes[la.ids["sc"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    modes[la.ids["xe"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     roles = [
         UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
@@ -393,7 +395,7 @@ class GdnShared:
 
 class GdnAttnLayer:
     """Attention half of GDN layer li. S: [2*32*16*128, 128] fp32 sharded; cs: [2*96, 4096] bf16 sharded;
-    hin/hout: [32, 8192] bf16 per chip (sharded [64, 8192])."""
+    hin/hout: [32, 8192] fp32 per chip (sharded [64, 8192])."""
 
     def __init__(self, shared, L, li, B, S, cs, hin, hout, tokens=None, emb_table=None):
         """tokens/emb_table (layer 0): build the hyper state from token ids in L1 instead of reading hin."""

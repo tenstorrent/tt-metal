@@ -30,8 +30,8 @@ def main():
     try:
         L = WeightLoader(md)
         sh = GdnShared(md)
-        ha = dev(torch.cat([h, h]), md, shard=True)
-        hb = dev(torch.zeros(64, 8192), md, shard=True)
+        ha = dev(torch.cat([h, h]), md, ttnn.float32, shard=True)
+        hb = dev(torch.zeros(64, 8192), md, ttnn.float32, shard=True)
         S = dev(torch.randn(2 * 32 * 16 * 128, 128) * 0.02, md, ttnn.float32, shard=True)
         cs = dev(torch.randn(2 * 96, 4096) * 0.5, md, shard=True)
         # ping-pong: even programs a->b, odd b->a (same weights, distinct programs)

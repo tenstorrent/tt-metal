@@ -36,6 +36,7 @@ struct Role {
 // shared
 constexpr uint32_t cb_ts = NCT("cb_ts"), cb_xf = NCT("cb_xf"), cb_of = NCT("cb_of");
 // HC mix
+constexpr uint32_t cb_xe = NCT("cb_xe");  // exact copy of x (UnpackToDestFp32) for the combine
 constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
                    cb_wu = NCT("cb_wu"), cb_sq = NCT("cb_sq"), cb_ss = NCT("cb_ss"), cb_ssr = NCT("cb_ssr"),
                    cb_ssl = NCT("cb_ssl"), cb_r = NCT("cb_r"), cb_xn = NCT("cb_xn"), cb_dp = NCT("cb_dp"),
@@ -43,7 +44,7 @@ constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb
                    cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
 // out-proj, all-reduce, combine
 constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"),
-                   cb_yi = NCT("cb_yi"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
+                   cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
 // projection
 constexpr uint32_t cb_wp = NCT("cb_wp"), cb_po = NCT("cb_po"), cb_pcs = NCT("cb_pcs"), cb_pcw = NCT("cb_pcw"),
                    cb_py = NCT("cb_py"), cb_gy = NCT("cb_gy"), cb_pf = NCT("cb_pf"), cb_wba = NCT("cb_wba");
@@ -144,8 +145,9 @@ FORCE_INLINE uint32_t read_conv_inputs(uint32_t idx, uint32_t nt) {
 // EMB: column tile j of the hyper state for all 4 streams: row b = embed(tok_b)[32j : 32j + 32] (bf16).
 // Staging: tokens (128 B) then 32 x 64 B row segments, in tile slot 1 of cb_x (rewritten as stream copy 1 below).
 FORCE_INLINE void embed_tiles(uint32_t j) {
+    // fp32 tiles: face f (16x16) at f*1024 B, element (r, c) at (r*16 + c)*4 B; bf16 -> fp32 is a 16-bit shift
     const uint32_t x0 = get_write_ptr(cb_x);
-    const uint32_t stg = x0 + 2048;
+    const uint32_t stg = x0 + 4096;
     noc_async_read(
         get_noc_addr(0, InterleavedAddrGen<true>{.bank_base_address = CA(A_TOK), .page_size = 128}), stg, 128);
     noc_async_read_barrier();
@@ -160,19 +162,19 @@ FORCE_INLINE void embed_tiles(uint32_t j) {
         noc_async_read(get_noc_addr(ids[b], g, j * 64), stg + 128 + b * 64, 64);
     }
     noc_async_read_barrier();
-    volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg + 128);
+    volatile tt_l1_ptr uint16_t* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stg + 128);
     volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x0);
     for (uint32_t b = 0; b < 32; b++) {
         const uint32_t f = b < 16 ? 0 : 2;
-        const uint32_t o0 = (f * 512 + (b % 16) * 32) / 4, o1 = o0 + 512 / 4;
-        for (uint32_t w = 0; w < 8; w++) {
-            dst[o0 + w] = src[b * 16 + w];
-            dst[o1 + w] = src[b * 16 + 8 + w];
+        const uint32_t o0 = f * 256 + (b % 16) * 16, o1 = o0 + 256;
+        for (uint32_t c = 0; c < 16; c++) {
+            dst[o0 + c] = static_cast<uint32_t>(src[b * 32 + c]) << 16;
+            dst[o1 + c] = static_cast<uint32_t>(src[b * 32 + 16 + c]) << 16;
         }
     }
     for (uint32_t s = 1; s < 4; s++) {
-        volatile tt_l1_ptr uint32_t* d = dst + s * 512;
-        for (uint32_t w = 0; w < 512; w++) {
+        volatile tt_l1_ptr uint32_t* d = dst + s * 1024;
+        for (uint32_t w = 0; w < 1024; w++) {
             d[w] = dst[w];
         }
     }
@@ -371,6 +373,8 @@ ALWI void proj(uint32_t idx, uint32_t nt, uint32_t nconv) {
 
 // ys = yp + rr; yi_s = ys * inj_s[col 0]; hn_s = x_s + yi_s
 ALWI void combine() {
+    // ys = yp + rr (bf16 partials -> fp32); hn_s = x_s + ys * inj_s[col 0], with x exact (unpacked to DEST as fp32)
+    // and the add on the SFPU: the hyper state stays fp32 end to end.
     cb_wait_front(cb_yp, 1);
     cb_wait_front(cb_rr, 1);
     cb_reserve_back(cb_ys, 1);
@@ -386,26 +390,18 @@ ALWI void combine() {
 
     cb_wait_front(cb_ys, 1);
     cb_wait_front(cb_inj, 4);
-    cb_reserve_back(cb_yi, 4);
-    cfg_bin(cb_ys, cb_inj, cb_yi);
-    mul_bcast_cols_init(cb_ys, cb_inj);
-    for (uint32_t s = 0; s < 4; s++) {
-        tile_regs_acquire();
-        mul_tiles_bcast_cols(cb_ys, cb_inj, 0, s, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, cb_yi, s);
-        tile_regs_release();
-    }
-    cb_push_back(cb_yi, 4);
-
-    cb_wait_front(cb_yi, 4);
+    cb_wait_front(cb_xe, 4);
     cb_reserve_back(cb_hn, 4);
-    cfg_bin(cb_x, cb_yi, cb_hn);
-    add_init(cb_x, cb_yi);
     for (uint32_t s = 0; s < 4; s++) {
         tile_regs_acquire();
-        add_tiles(cb_x, cb_yi, s, s, 0);
+        cfg_un(cb_xe, cb_hn);
+        copy_init(cb_xe);
+        copy_tile(cb_xe, s, 0);
+        cfg_bin(cb_ys, cb_inj, cb_hn);
+        mul_bcast_cols_init(cb_ys, cb_inj);
+        mul_tiles_bcast_cols(cb_ys, cb_inj, 0, s, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_hn, s);
@@ -446,6 +442,10 @@ void kernel_main() {
         cb_push_back(cb_hcst, 12);
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
+        cb_reserve_back(cb_xe, 4);
+        noc_async_read(get_noc_addr(my_x[0], my_y[0], get_read_ptr(cb_x)), get_write_ptr(cb_xe), 4 * 4096);
+        noc_async_read_barrier();
+        cb_push_back(cb_xe, 4);
         // packed blob per HC core: wd (36 tiles) then wu (32 tiles)
         cb_reserve_back(cb_wd, 36);
         read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(5), 36);

@@ -31,7 +31,7 @@ class Qwen4Decoder:
         self.n_layers = n_layers
         sh = GdnShared(md)
         self.sh = sh
-        self.hx = [dev(torch.zeros(64, 8192), md, shard=True) for _ in range(2)]
+        self.hx = [dev(torch.zeros(64, 8192), md, ttnn.float32, shard=True) for _ in range(2)]  # fp32 hyper state
         self.tokens = tokens_tensor(md)
         self.params = params_tensor(md)
         self.emb_table = load_embed(L)
