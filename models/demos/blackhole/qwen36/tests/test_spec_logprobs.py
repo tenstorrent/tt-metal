@@ -6,8 +6,8 @@ The trace runs as the model runs it: a trace of its own over a persistent buffer
 [1, 1, rows, V / TP] bfloat16 (V = 248320), warmed eagerly, captured with program cache misses disallowed and replayed,
 at the full verify width (B = 8 users x T = 4 = 32 rows) and at the row counts of the verify row buckets (4, 8, 16
 rows). For each logits kind, the payload of the argmax and of tokens deeper in each row's top-32 (the tokens a device
-draw can take) is compared with vLLM's raw logprobs of the same bfloat16 logits (Sampler.compute_logprobs in float32
-and log_softmax in float64): the logprob within LOGPROB_TOL, the rank equal, the top-20 ids those of a stable sort of
+draw can take) is compared with vLLM's raw logprobs of the same bfloat16 logits (sampling_reference.vllm_logprobs in
+float32 and log_softmax in float64): the logprob within LOGPROB_TOL, the rank equal, the top-20 ids those of a stable sort of
 the row and their logprobs within LOGPROB_TOL. The largest difference seen is logged.
 
     pytest models/demos/blackhole/qwen36/tests/test_spec_logprobs.py    (Blackhole, up to 2 chips; MESH_DEVICE=P150x8)
@@ -20,6 +20,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.blackhole.qwen36.tests.sampling_reference import vllm_logprobs
 from models.demos.blackhole.qwen36.tests.test_factory import _resolve_mesh_shape
 from models.demos.blackhole.qwen36.tt.spec_logprobs import TOP_LOGPROBS, VerifyLogprobs, payload_from_reads
 from models.demos.blackhole.qwen36.tt.spec_sample import SAMPLER_TOP_K
@@ -104,8 +105,6 @@ def test_the_payload_equals_vllms_logprobs_of_the_same_logits(mesh_device, B, T,
         lp.body(buf)
     ttnn.synchronize_device(mesh_device)
     traces = {rows: _capture(mesh_device, lambda b=buf: lp.body(b)) for rows, buf in bufs.items()}
-    from vllm.v1.sample.sampler import Sampler
-
     worst = worst_top = 0.0
     try:
         for i, kind in enumerate(KINDS):
@@ -129,7 +128,7 @@ def test_the_payload_equals_vllms_logprobs_of_the_same_logits(mesh_device, B, T,
                 out = payload_from_reads(_reads(lp), chosen.reshape(B, T), live, B, T)
                 got_lp, rank, top_lp, top_ids = (t.reshape(R, *t.shape[2:])[:rows] for t in out)
                 want = torch.log_softmax(x.double(), dim=-1)
-                ref = Sampler.gather_logprobs(Sampler.compute_logprobs(x), TOP_LOGPROBS, chosen[:rows])
+                ref = vllm_logprobs(x, TOP_LOGPROBS, chosen[:rows])
                 err = (got_lp.double() - want.gather(1, chosen[:rows, None]).reshape(-1)).abs().max()
                 err_ref = (got_lp - ref.logprobs[:, 0]).abs().max()
                 top_err = (top_lp.double() - want.gather(1, order[:, :TOP_LOGPROBS])).abs().max()

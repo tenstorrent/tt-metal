@@ -6,8 +6,8 @@ vllm-tt-plugin supports_spec_device_logprobs).
 * The candidates (each vocabulary shard's stable top-32, gathered in shard order) hold the global top-32 of every row
   under (value descending, id ascending), ties included, so the payload's top-20 is the vocabulary's.
 * The log-sum-exp from per-shard float32 sums relative to the global maximum, as the device adds them.
-* The payload of a column (logprob, rank and top-N of the token the verify answers there) equals what vLLM's Sampler
-  computes from the full logits, for the argmax and for any token of the top-32 (a device draw), the rank included
+* The payload of a column (logprob, rank and top-N of the token the verify answers there) equals what vLLM's sampler
+  computes from the full logits (sampling_reference.vllm_logprobs), for the argmax and for any token of the top-32 (a device draw), the rank included
   when more tokens tie the token's value than one shard's candidates hold.
 * PendingVerify reads the logprobs trace's outputs after the ids and draws and before the one-enqueue outputs.
 """
@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.blackhole.qwen36.tests.sampling_reference import vllm_logprobs
 from models.demos.blackhole.qwen36.tt.spec_engine import PendingVerify
 from models.demos.blackhole.qwen36.tt.spec_logprobs import (
     TOP_LOGPROBS,
@@ -101,9 +102,6 @@ def test_the_payload_equals_vllms_logprobs_of_the_same_logits(top):
     """For the argmax and for tokens deeper in the top-32 (device draws), the payload's logprob is vLLM's raw logprob
     to 2e-5, its rank vLLM's rank, and its top-N ids and logprobs vLLM's, the lowest id first among equal values.
     ``coarse`` grids give many exact ties, and the one-shard tie puts 40 equal maxima in one shard of 32 candidates."""
-    pytest.importorskip("vllm")
-    from vllm.v1.sample.sampler import Sampler
-
     g = torch.Generator().manual_seed(300 + top)
     R, shards = 24, 4
     for coarse in (0.0, 0.5, 2.0, "one-shard tie"):
@@ -117,7 +115,7 @@ def test_the_payload_equals_vllms_logprobs_of_the_same_logits(top):
         depth[: R // 3] = 0  # argmax rows
         chosen = order.gather(1, depth).reshape(-1)
         lp, rank, top_lp, top_ids = spec_logprobs_payload(vals, ids, sums, counts, chosen, top=top)
-        ref = Sampler.gather_logprobs(Sampler.compute_logprobs(x), top, chosen)
+        ref = vllm_logprobs(x, top, chosen)
         assert torch.allclose(lp, ref.logprobs[:, 0], atol=2e-5, rtol=0), float((lp - ref.logprobs[:, 0]).abs().max())
         assert torch.equal(rank, ref.selected_token_ranks.to(torch.int32)), coarse
         if top:
