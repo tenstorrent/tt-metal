@@ -85,9 +85,26 @@ FORCE_INLINE void expand_gates(uint32_t gt, uint16_t dlog, uint16_t b0, uint16_t
     }
 }
 
-// Builds cb_x / cb_z / cb_gt for user row `u`, local head `h` from the head's 24 projection tiles and the gate tile,
-// all bf16 tiles in L1 at `prj` (tile i of the head at prj + i*2048, the gate tile at prj + 24*2048).
-// The caller has reserved cb_x (1), cb_z (2), cb_gt (3); rows of cb_x / cb_z outside the copied ones must be zero.
+// Projection tile of item-tile row r (0..21) of local head h in the chip's projection (j-major layout, 145 tiles):
+//   q: tiles 4h+kt | k_j: 24 + (6j+h)*4 + kt | v_j: 96 + (6j+h)*2 + vt | z: 132 + 2h + t | gates: tile 144
+//   (gate tile: col h = decay logit, col 8 + 6j + h = beta logit j).
+FORCE_INLINE uint32_t proj_tile_of_row(uint32_t h, uint32_t r) {
+    if (r < 4) {
+        return 4 * h + r;
+    }
+    if (r < 16) {
+        const uint32_t j = (r - 4) >> 2, kt = (r - 4) & 3;
+        return 24 + (6 * j + h) * 4 + kt;
+    }
+    const uint32_t j = (r - 16) >> 1, vt = (r - 16) & 1;
+    return 96 + (6 * j + h) * 2 + vt;
+}
+constexpr uint32_t Z_TILE0 = 132;
+
+// Builds cb_x / cb_z / cb_gt for user row `u`, local head `h` from the head's 24 projection tiles (in item-tile
+// row order: rows 0..21, then z tiles 22, 23) and the gate tile (24), bf16 tiles in L1 at `prj` (tile i at
+// prj + i*2048). The caller has reserved cb_x (1), cb_z (2), cb_gt (3); rows of cb_x / cb_z outside the copied ones
+// must be zero.
 FORCE_INLINE void build_item_from_projection(uint32_t prj, uint32_t u, uint32_t h) {
     const uint32_t x = get_write_ptr(cb_x);
     for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
@@ -100,9 +117,9 @@ FORCE_INLINE void build_item_from_projection(uint32_t prj, uint32_t u, uint32_t 
     expand_gates(
         get_write_ptr(cb_gt),
         bf16_at(gtile, u, h),
-        bf16_at(gtile, u, 8 + 3 * h),
-        bf16_at(gtile, u, 9 + 3 * h),
-        bf16_at(gtile, u, 10 + 3 * h));
+        bf16_at(gtile, u, 8 + h),
+        bf16_at(gtile, u, 14 + h),
+        bf16_at(gtile, u, 20 + h));
 }
 
 // Zeroes cb_x and cb_z (one page each, constant address): call once before the first item.

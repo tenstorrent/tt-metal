@@ -73,9 +73,11 @@ void kernel_main() {
             noc_async_read_page(h * 2 + t, hcf, get_write_ptr(cb_hf) + t * FP32_TILE);
         }
         // the projection tiles of this head (stand-in for the streamers' writes)
-        for (uint32_t t = 0; t < HEAD_PROJ_TILES; ++t) {
-            noc_async_read_page(h * HEAD_PROJ_TILES + t, proj, prj + t * BF16_TILE);
+        for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
+            noc_async_read_page(proj_tile_of_row(h, r), proj, prj + r * BF16_TILE);
         }
+        noc_async_read_page(Z_TILE0 + 2 * h, proj, prj + 22 * BF16_TILE);
+        noc_async_read_page(Z_TILE0 + 2 * h + 1, proj, prj + 23 * BF16_TILE);
         noc_async_read_page(GATE_TILE, proj, prj + HEAD_PROJ_TILES * BF16_TILE);
         noc_async_read_barrier();
         cb_push_back(cb_h, 3);

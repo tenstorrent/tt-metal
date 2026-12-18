@@ -1,9 +1,9 @@
 """GDP mixer decode stage (per chip, TP=4 -> 6 local heads): one core per (user, head) item, one program.
 
 Layouts (README.md has the full interface):
-  proj   [1, 1, 32, 4640] bf16 TILE per chip, row = user. Head h (local 0..5) owns tiles 24h..24h+23:
-         q (4) | k0 k1 k2 (4 each) | v0 v1 v2 (2 each) | z (2); tile 144 = gates: col h = decay logit,
-         col 8 + 3h + j = beta logit j. (`decode_projection_weight` builds the [3072, 4640] weight in this order.)
+  proj   [1, 1, 32, 4640] bf16 TILE per chip, row = user, "j-major" columns (same layout as prefill):
+         q (h, d) 768 | k (j, h, d) 2304 | v (j, h, d) 1152 | z (h, d) 384 | gates 32: col h = decay logit,
+         col 8 + 6j + h = beta logit (h, j). (`projection_weight` builds the [3072, 4640] weight.)
   conv   [slots * 6 * 3 * 32, 32] bf16 TILE: per (slot, head) 3 item tiles x_{t-3}, x_{t-2}, x_{t-1}.
   state  [slots * 6 * 128, 64] fp32 TILE: per (slot, head) S^T [128 k, 64 v] (= ARCH's S[h] transposed).
   slots  [1, 32] uint32 ROW_MAJOR: state slot of each batch row.
@@ -25,9 +25,9 @@ from .. import ckpt
 H_LOCAL, TP, H_ALL = 6, 4, 24
 K, V, U = 128, 64, 3
 CH = K + U * K + U * V  # 704 conv channels per head
-HEAD_TILES = 24
-PROJ_W = (H_LOCAL * HEAD_TILES + 1) * 32  # 4640
-GATE_COL0 = H_LOCAL * HEAD_TILES * 32  # 4608
+PROJ_W = 4640
+QKV_W = H_LOCAL * CH  # 4224 conv channels per chip
+Z_COL0, GATE_COL0 = 4224, 4608
 STATE_TILES = 8
 
 KDIR = Path(__file__).resolve().parent / "kernels"
@@ -81,6 +81,14 @@ def const_tiles_fp32() -> torch.Tensor:
     return t.reshape(64, 32)
 
 
+def proj_cols_of_head(h: int) -> torch.Tensor:
+    """Projection columns (j-major layout) of local head h's 704 conv channels, in item-tile order."""
+    q = 128 * h + torch.arange(K)
+    k = torch.cat([768 + (6 * j + h) * K + torch.arange(K) for j in range(U)])
+    v = torch.cat([3072 + (6 * j + h) * V + torch.arange(V) for j in range(U)])
+    return torch.cat([q, k, v])
+
+
 def local_channels(H: int) -> torch.Tensor:
     """Global qkv conv-channel index (in the [q 3072 | k 9216 | v 4608] concatenation) of head H's 704 local channels."""
     q = H * K + torch.arange(K)
@@ -106,18 +114,25 @@ class GdpWeights:
         self.wo = ckpt.linear(A + "wo")
 
 
-def decode_projection_weight(w: GdpWeights, chip: int) -> torch.Tensor:
-    """[3072, 4640] fp32: the chip's fused decode projection in the stage's column order (proj = h @ W)."""
+def projection_weight(w: GdpWeights, chip: int) -> torch.Tensor:
+    """[3072, 4640] fp32: the chip's fused GDP input projection (proj = h @ W), j-major columns (module doc)."""
     W = torch.zeros(PROJ_W, 3072)
     for h in range(H_LOCAL):
         H = chip * H_LOCAL + h
-        c0 = h * HEAD_TILES * 32
-        W[c0 : c0 + CH] = w.wqkv[local_channels(H)]
-        W[c0 + CH : c0 + CH + V] = w.wgate[H * V : (H + 1) * V]
+        W[proj_cols_of_head(h)] = w.wqkv[local_channels(H)]
+        W[Z_COL0 + V * h : Z_COL0 + V * (h + 1)] = w.wgate[H * V : (H + 1) * V]
         W[GATE_COL0 + h] = w.wdecay[H]
         for j in range(U):
-            W[GATE_COL0 + 8 + 3 * h + j] = w.wbeta[H * U + j]
+            W[GATE_COL0 + 8 + 6 * j + h] = w.wbeta[H * U + j]
     return W.T.contiguous()
+
+
+def conv_taps(w: GdpWeights, chip: int) -> torch.Tensor:
+    """[4, 4224]: conv taps of the chip's 4224 conv channels in projection column order."""
+    t = torch.zeros(QKV_W, 4)
+    for h in range(H_LOCAL):
+        t[proj_cols_of_head(h)] = w.conv[local_channels(chip * H_LOCAL + h)]
+    return t.T.contiguous()
 
 
 def head_consts(w: GdpWeights, chip: int):
@@ -144,11 +159,10 @@ def reference_step(proj_row, conv_hist, S, w: GdpWeights, chip: int, h: int, dty
     S [64, 128] (ARCH layout). Returns p [64], new conv_hist, new S, o [64]."""
     H = chip * H_LOCAL + h
     d = dtype
-    c0 = h * HEAD_TILES * 32
-    x = proj_row[c0 : c0 + CH].to(d)
-    z = proj_row[c0 + CH : c0 + CH + V].to(d)
+    x = proj_row[proj_cols_of_head(h)].to(d)
+    z = proj_row[Z_COL0 + V * h : Z_COL0 + V * (h + 1)].to(d)
     dlog = proj_row[GATE_COL0 + h].to(d)
-    blog = proj_row[GATE_COL0 + 8 + 3 * h : GATE_COL0 + 11 + 3 * h].to(d)
+    blog = proj_row[[GATE_COL0 + 8 + 6 * j + h for j in range(U)]].to(d)
     taps = w.conv[local_channels(H)].to(d)
     hist = torch.cat([conv_hist.to(d), x[None]])
     c = F.silu(sum(hist[i] * taps[:, i] for i in range(4)))

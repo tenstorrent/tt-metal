@@ -56,7 +56,7 @@ def main():
     assert block.mixer == "gdp"
     t0 = time.time()
     w = gd.GdpWeights(block)
-    Wd = [gd.decode_projection_weight(w, c).bfloat16().double() for c in range(gd.TP)]  # [3072, 4640]
+    Wd = [gd.projection_weight(w, c).bfloat16().double() for c in range(gd.TP)]  # [3072, 4640]
     if a.hfile:
         hs = torch.load(a.hfile).float().bfloat16().float()
         H_in = [hs[(u * 37) % max(1, hs.shape[0] - T) :][:T] for u in range(B)]
