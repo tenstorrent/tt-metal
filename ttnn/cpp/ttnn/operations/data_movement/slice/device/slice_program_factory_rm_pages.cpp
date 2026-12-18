@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_flat.hpp"
+#include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_pages.hpp"
+
+#include <array>
 
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -20,30 +22,28 @@ namespace {
 using tt::tt_metal::CoreCoord;
 using tt::tt_metal::CoreRangeSet;
 
-// The dim the slice cuts: the first whose bounds are not the whole input dim, or the last but one
-// when there is none.
-uint32_t slice_rm_flat_dim(const SliceParams& args, const ttnn::Shape& input_shape) {
-    const uint32_t rank = input_shape.rank();
-    for (uint32_t i = 0; i + 1 < rank; ++i) {
-        if (args.slice_start[i] != 0 || args.slice_end[i] != input_shape[i]) {
-            return i;
-        }
+// Output page p of the slice, indexed by the output's dims but the last as [d0, d1, d2, d3] (with
+// leading 1s), is input page in_start + i0 * step[0] + ... + i3 * step[3].
+struct SliceRmPageMap {
+    std::array<uint32_t, 4> dims{1, 1, 1, 1};
+    std::array<uint32_t, 4> steps{0, 0, 0, 0};
+    uint32_t in_start = 0;
+};
+
+SliceRmPageMap slice_rm_page_map(const SliceParams& args, const ttnn::Shape& input_shape) {
+    const int rank = static_cast<int>(input_shape.rank());
+    SliceRmPageMap map;
+    uint32_t stride = 1;  // input pages per index of dim i
+    for (int i = rank - 2, k = 3; i >= 0; --i, --k) {
+        map.dims[k] = tt::div_up(args.slice_end[i] - args.slice_start[i], args.step[i]);
+        map.steps[k] = args.step[i] * stride;
+        map.in_start += args.slice_start[i] * stride;
+        stride *= input_shape[i];
     }
-    return rank - 2;
+    return map;
 }
 
-// The input's first page of the slice and the pages per index of the sliced dim.
-std::pair<uint32_t, uint32_t> slice_rm_flat_page_range(const SliceParams& args, const ttnn::Shape& input_shape) {
-    const uint32_t rank = input_shape.rank();
-    const uint32_t dim = slice_rm_flat_dim(args, input_shape);
-    uint32_t inner = 1;
-    for (uint32_t i = dim + 1; i + 1 < rank; ++i) {
-        inner *= input_shape[i];
-    }
-    return {args.slice_start[dim] * inner, inner};
-}
-
-tt::tt_metal::ProgramRunArgs slice_rm_flat_run_args(
+tt::tt_metal::ProgramRunArgs slice_rm_pages_run_args(
     const SliceParams& args, const SliceInputs& tensor_args, const Tensor& output) {
     using namespace tt::tt_metal;
     const KernelSpecName READER{"reader"};
@@ -51,8 +51,7 @@ tt::tt_metal::ProgramRunArgs slice_rm_flat_run_args(
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
 
-    const uint32_t first_page = slice_rm_flat_page_range(args, tensor_args.input.logical_shape()).first;
-    const uint32_t offset_bytes = args.slice_start[-1] * tensor_args.input.element_size();
+    const SliceRmPageMap map = slice_rm_page_map(args, tensor_args.input.logical_shape());
     const uint32_t num_output_pages = output.physical_volume() / output.padded_shape()[-1];
 
     // Splits the output pages evenly over the grid: each core gets `base` pages, and the first
@@ -65,12 +64,22 @@ tt::tt_metal::ProgramRunArgs slice_rm_flat_run_args(
     const uint32_t extra = num_output_pages % cores.size();
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
+    // The page map is the same on every core, so it goes out once.
+    reader_run_args.common_runtime_arg_values = {
+        {"d1", map.dims[1]},
+        {"d2", map.dims[2]},
+        {"d3", map.dims[3]},
+        {"in_start", map.in_start},
+        {"step0", map.steps[0]},
+        {"step1", map.steps[1]},
+        {"step2", map.steps[2]},
+        {"step3", map.steps[3]},
+        {"offset_bytes", static_cast<uint32_t>(args.slice_start[-1] * tensor_args.input.element_size())},
+    };
     for (uint32_t i = 0, start = 0; i < cores.size(); ++i) {
         const uint32_t count = base + (i < extra ? 1 : 0);
         AddRuntimeArgsForNode(
-            reader_run_args.runtime_arg_values,
-            cores[i],
-            {{"num_pages", count}, {"start_id", first_page + start}, {"offset_bytes", offset_bytes}});
+            reader_run_args.runtime_arg_values, cores[i], {{"num_pages", count}, {"start_id", start}});
         AddRuntimeArgsForNode(
             writer_run_args.runtime_arg_values, cores[i], {{"num_pages", count}, {"start_id", start}});
         start += count;
@@ -87,34 +96,20 @@ tt::tt_metal::ProgramRunArgs slice_rm_flat_run_args(
 
 }  // namespace
 
-bool slice_rm_is_flat(const SliceParams& args, const SliceInputs& tensor_args) {
+bool slice_rm_by_pages(const SliceParams& args, const SliceInputs& tensor_args) {
     const auto& input = tensor_args.input;
     const auto& shape = input.logical_shape();
     const uint32_t rank = shape.rank();
-    if (!args.runtime_rows || input.layout() != Layout::ROW_MAJOR || input.is_sharded() || rank < 2 ||
+    if (!args.runtime_rows || input.layout() != Layout::ROW_MAJOR || input.is_sharded() || rank < 2 || rank > 5 ||
         args.output_mem_config.is_sharded() ||
         args.output_mem_config.buffer_type() != input.memory_config().buffer_type() ||
         args.sub_core_grids.has_value() || args.use_tensor_args || tensor_args.start_tensor.has_value() ||
         tensor_args.end_tensor.has_value() || tensor_args.preallocated_output.has_value() ||
-        input.padded_shape() != shape) {
+        input.padded_shape() != shape || args.step[-1] != 1) {
         return false;
     }
     for (uint32_t i = 0; i < rank; ++i) {
-        if (args.step[i] != 1) {
-            return false;
-        }
-    }
-    // With every dim before the cut one 1, its range is one range of pages. A slice of the last dim
-    // only keeps every page, whatever the dims before it.
-    const uint32_t dim = slice_rm_flat_dim(args, shape);
-    const bool rows_cut = args.slice_start[dim] != 0 || args.slice_end[dim] != shape[dim];
-    for (uint32_t i = 0; rows_cut && i < dim; ++i) {
-        if (shape[i] != 1) {
-            return false;
-        }
-    }
-    for (uint32_t i = dim + 1; i + 1 < rank; ++i) {
-        if (args.slice_start[i] != 0 || args.slice_end[i] != shape[i]) {
+        if (args.step[i] == 0 || args.slice_end[i] <= args.slice_start[i]) {
             return false;
         }
     }
@@ -133,7 +128,7 @@ bool slice_rm_is_flat(const SliceParams& args, const SliceInputs& tensor_args) {
     return 2 * page_bytes <= ttnn::operations::data_movement::get_max_l1_space(input);
 }
 
-ttnn::device_operation::ProgramArtifacts SliceRmFlatProgramFactory::create_program_artifacts(
+ttnn::device_operation::ProgramArtifacts SliceRmPagesProgramFactory::create_program_artifacts(
     const SliceParams& args, const SliceInputs& tensor_args, Tensor& output) {
     using namespace tt::tt_metal;
     const auto& input = tensor_args.input;
@@ -157,7 +152,7 @@ ttnn::device_operation::ProgramArtifacts SliceRmFlatProgramFactory::create_progr
 
     KernelSpec reader{
         .unique_id = READER,
-        .source = "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/reader_slice_rm_flat.cpp",
+        .source = "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/reader_slice_rm_pages.cpp",
         .dfb_bindings =
             {
                 DFBBinding{
@@ -172,7 +167,9 @@ ttnn::device_operation::ProgramArtifacts SliceRmFlatProgramFactory::create_progr
             },
         .runtime_arg_schema =
             {
-                .runtime_arg_names = {"num_pages", "start_id", "offset_bytes"},
+                .runtime_arg_names = {"num_pages", "start_id"},
+                .common_runtime_arg_names =
+                    {"d1", "d2", "d3", "in_start", "step0", "step1", "step2", "step3", "offset_bytes"},
             },
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -207,7 +204,7 @@ ttnn::device_operation::ProgramArtifacts SliceRmFlatProgramFactory::create_progr
 
     const CoreCoord grid = input.device()->compute_with_storage_grid_size();
     ProgramSpec spec{
-        .name = "slice_rm_flat",
+        .name = "slice_rm_pages",
         .kernels = {std::move(reader), std::move(writer)},
         .dataflow_buffers = {std::move(pages_dfb)},
         .tensor_parameters =
@@ -227,16 +224,16 @@ ttnn::device_operation::ProgramArtifacts SliceRmFlatProgramFactory::create_progr
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
-        .run_params = slice_rm_flat_run_args(args, tensor_args, output),
+        .run_params = slice_rm_pages_run_args(args, tensor_args, output),
     };
 }
 
-tt::tt_metal::ProgramRunArgs SliceRmFlatProgramFactory::override_runtime_arguments(
+tt::tt_metal::ProgramRunArgs SliceRmPagesProgramFactory::override_runtime_arguments(
     const SliceParams& args,
     const SliceInputs& tensor_args,
     Tensor& output,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    return slice_rm_flat_run_args(args, tensor_args, output);
+    return slice_rm_pages_run_args(args, tensor_args, output);
 }
 
 }  // namespace ttnn::prim
