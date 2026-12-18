@@ -48,6 +48,16 @@ def links(payload: torch.Tensor) -> dict:
     )
 
 
+def pipeline(x: torch.Tensor) -> dict:
+    """Fixed lists, two completion packets and unchanged row payload per source."""
+    count = x.sum(2)
+    return {
+        "requests": links(torch.full_like(count, 4 * 704)),
+        "responses": links((320 * count + 128).T),
+        "control": links((320 * count + 64).T),
+    }
+
+
 def replay(x: torch.Tensor, rpp: int = 13) -> dict:
     counts = x.sum(2)
 

@@ -1,0 +1,20 @@
+{
+  "requests": {
+    "mean_remote_B_per_chip": 87296.0,
+    "peak_inject_B": 22528,
+    "mean_hop_B_per_chip": 270336.0,
+    "peak_directed_link_B": 56320
+  },
+  "responses": {
+    "mean_remote_B_per_chip": 2384338.0,
+    "peak_inject_B": 644544,
+    "mean_hop_B_per_chip": 7384568.0,
+    "peak_directed_link_B": 1574720
+  },
+  "control": {
+    "mean_remote_B_per_chip": 2382354.0,
+    "peak_inject_B": 644032,
+    "mean_hop_B_per_chip": 7378424.0,
+    "peak_directed_link_B": 1573440
+  }
+}

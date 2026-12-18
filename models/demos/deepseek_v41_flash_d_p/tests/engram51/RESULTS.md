@@ -1,5 +1,7 @@
 See [trace replay and prioritized speedup experiments](TRACE.md) for the follow-up.
 
+[Latest pipeline measurements and reproduction instructions](PIPELINE.md)
+
 # Flash 1017 Engram prefill results
 
 One Blackhole Galaxy, 32 chips, 5,120 tokens, SP32 × TP1, 18 December 2026. One lookup prepares layers 1 and 14. Combined adds both 6,144 × 25,600 projections to that lookup with one synchronization. The full prefill step also executes the rest of the model. Its historical 77.7–78.3 ms at 142K prior tokens includes different work.

@@ -48,18 +48,14 @@ def summarize(path: Path) -> dict:
                         intervals.mean(axis=0).round(3).tolist()
                     )
                 summary["mean_critical_stages_us"] = stages.mean(axis=0).round(3).tolist()
-                summary["link_pct"] = round(
-                    100
-                    * model["direct48" if method.startswith("direct") else method]["return_link_floor_us"]
-                    / np.median(times),
-                    3,
-                )
-                summary["link_exchange_pct"] = round(
-                    100
-                    * model["direct48" if method.startswith("direct") else method]["return_link_floor_us"]
-                    / np.median(stages[:, 2]),
-                    3,
-                )
+                # The second wave adds a 64-byte completion for every peer.
+                if method in ("direct64", "direct96", "direct_dual", "direct_pipeline"):
+                    traffic = json.loads((Path(__file__).parent / "results/pipeline_traffic.json").read_text())
+                    floor_us = traffic["responses"]["peak_directed_link_B"] / 25000
+                else:
+                    floor_us = model["direct48" if method.startswith("direct") else method]["return_link_floor_us"]
+                summary["link_pct"] = round(100 * floor_us / np.median(times), 3)
+                summary["link_exchange_pct"] = round(100 * floor_us / np.median(stages[:, 2]), 3)
             else:
                 assert a.shape == (30,) and x["unit"] == "us"
                 times = a
