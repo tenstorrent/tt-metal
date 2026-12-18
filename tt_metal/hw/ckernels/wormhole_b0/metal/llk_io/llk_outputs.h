@@ -45,13 +45,13 @@ inline const uint32_t get_output_tile_c_dim(const std::uint32_t output_id) {
 
 // The pack face geometry tables side by side, so one base address reaches all three fields of a shape.
 inline constexpr auto pack_tensor_shape_table = [] {
-    constexpr std::uint32_t num_outputs = sizeof(pack_tile_face_r_dim) / sizeof(pack_tile_face_r_dim[0]);
+    constexpr std::uint32_t num_cbs = sizeof(pack_tile_face_r_dim) / sizeof(pack_tile_face_r_dim[0]);
     struct Table {
-        std::uint8_t face_r_dim[num_outputs];
-        std::uint8_t num_faces_r_dim[num_outputs];
-        std::uint8_t num_faces_c_dim[num_outputs];
+        std::uint8_t face_r_dim[num_cbs];
+        std::uint8_t num_faces_r_dim[num_cbs];
+        std::uint8_t num_faces_c_dim[num_cbs];
     } table{};
-    for (std::uint32_t i = 0; i < num_outputs; i++) {
+    for (std::uint32_t i = 0; i < num_cbs; i++) {
         table.face_r_dim[i] = pack_tile_face_r_dim[i];
         table.num_faces_r_dim[i] = pack_num_faces_r_dim[i];
         table.num_faces_c_dim[i] = pack_num_faces_c_dim[i];
@@ -59,10 +59,10 @@ inline constexpr auto pack_tensor_shape_table = [] {
     return table;
 }();
 
-// True when every output has the same shape (the common case: all CBs hold 32x32 tiles).
+// True when every CB slot has the same shape (the common case: every slot, used or not, holds 32x32 tiles).
 inline constexpr bool pack_tensor_shape_uniform = [] {
-    constexpr std::uint32_t num_outputs = sizeof(pack_tensor_shape_table.face_r_dim);
-    for (std::uint32_t i = 1; i < num_outputs; i++) {
+    constexpr std::uint32_t num_cbs = sizeof(pack_tensor_shape_table.face_r_dim);
+    for (std::uint32_t i = 1; i < num_cbs; i++) {
         if (pack_tensor_shape_table.face_r_dim[i] != pack_tensor_shape_table.face_r_dim[0] ||
             pack_tensor_shape_table.num_faces_r_dim[i] != pack_tensor_shape_table.num_faces_r_dim[0] ||
             pack_tensor_shape_table.num_faces_c_dim[i] != pack_tensor_shape_table.num_faces_c_dim[0]) {
