@@ -71,8 +71,12 @@ GcbPlan plan_gcb(const GcbShape& s) {
                 p.sbh = std::max(p.sbh, d);
             }
         }
-        // two blocks per partials pass halve the accumulating packs; they need two blocks staged (AHEAD >= KCB - 1)
-        p.kcb = (s.R % 2 == 0 && s.gcb_pages >= 2) ? 2u : 1u;
+        // one block per partials pass (GCBFIX, DESIGN.md 2.64 "KCB"): compute.cpp reads a KCB-block pass as one span
+        // from the in1 read pointer, with no wrap, and the GCB ring's read pointer is the prefetcher's (it persists
+        // across programs): a pair starting on the ring's last page would read its second page past the ring (wrong
+        // data) whenever the GCB holds an odd number of pages, or an earlier call / tensor left the pointer on an odd
+        // page. Hook GCB_KCB2=1 restores the old pair pick (the A/B that shows the straddle; never for use).
+        p.kcb = (debug::get("GCB_KCB2") == std::optional<std::string>("1") && s.R % 2 == 0 && s.gcb_pages >= 2) ? 2u : 1u;
     } else {
         p.sbh = s.MR;
         p.sbw = s.W;

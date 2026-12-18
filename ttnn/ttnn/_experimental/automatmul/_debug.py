@@ -69,6 +69,8 @@ ones this package applies (the ops' arguments):
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
                       x power_ratio (PR_LOFI_1x1) instead of clk::duty_k for every plan (DESIGN.md 2.48 FIT2 piece 10; A / B only)
+  1D_SDOY=0           C++: a sub-device view's 1D response routes and near hops on die row y + 2 instead of
+                      y + 2 + oy (the view's origin row; DESIGN.md 2.68 HANG1-1; A / B only)
   2D_CBLK=1|old       C++: FASTBLK's per-block cost and the remainder switch: 1 = FIT2c's stamped 95 / 97 / 79 / 80 and 0;
                       old = MEAS_cp s10's 60 / 130 / 75 and the [NM] 60; default = the stamped 95 at 1 tile, the rest old
                       (DESIGN.md 2.48 FIT2 pieces 7 / 11 / 13; A / B only)
@@ -144,6 +146,8 @@ ones this package applies (the ops' arguments):
                       since INT4; DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
+  BIAS_NOFUSE=1       C++: every plan runs without its bias and activation and matmul_io adds both after (one ttnn.add,
+                      into an output_tensor in place): exercises the unfused-bias paths on plans that fuse (NAT6, tests)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
   TOUT=raw|reconf     C++: BANDS output slots unaligned / the packer reconfigured before the final pack (the
                       block-float tiny-output probe)
@@ -151,6 +155,8 @@ ones this package applies (the ops' arguments):
                       global CB consumer on NoC1): the race test's second arm
   GCB_PLANT=1         C++ (GCB): the planted race: every global CB page acked to the prefetcher before compute has read
                       it (the race test must fail with it; never for use)
+  GCB_KCB2=1          C++ (GCBFIX, DESIGN.md 2.64 "KCB"): the old spill pair pick (two GCB pages per partials pass),
+                      which reads past the ring when a pair starts on its last page (the A/B test; never for use)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -169,10 +175,10 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "A
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "TINY2D", "TINY12D"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY2D", "TINY12D"})
 
 
 def _check(names, where):

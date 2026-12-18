@@ -245,6 +245,28 @@ def test_gcb_stream(device, kind, rpb, shapes, wdts, layers, gcb_tensors, who):
 
 
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("who", ["amm", "mix"])
+@pytest.mark.parametrize(
+    "shapes, gcb_tensors",
+    [
+        ([(1024, 4096)], 9 / 8),  # one tensor, 9 pages of 8 per call: the pointer starts odd on call 2, a page pair would wrap
+        # mixed pages: tensor 1 (8 pages of 16) then tensor 2 (8 pages of a quarter size) leaves tensor 1's pointer on
+        # page 9 of 16 (the GCB stays under tt-metal's 1 MiB remote-CB limit: 65535 16-byte units)
+        ([(512, 4096), (256, 1024)], 2.0),
+    ],
+    ids=["odd_pages", "mixed_pages"],
+)
+def test_gcb_wrap_spill(device, shapes, gcb_tensors, who):
+    """GCBFIX (DESIGN.md 2.64 "KCB"): a spilling output block (M 32, W 16 tiles per core) on a GCB whose read pointer
+    reaches the ring's last page at the start of a K-block pair: an odd page count (9 per 8-page call), and a stream
+    that mixes page sizes. compute.cpp reads a pass of KCB blocks as one span without a wrap, so the plan must take one
+    block per partials pass (kcb 1); every call matches torch."""
+    res, infos = run_stream(device, "qb", 1, shapes, ["bf8"] * len(shapes), 4, who, gcb_tensors=gcb_tensors)
+    spill = [i for i in infos if i and i.get("spill")]
+    assert spill and all(i["kcb"] == 1 for i in spill), infos
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("perf_mode", [False, True])
 @pytest.mark.parametrize("gcb_tensors", [1.0, 1.5, 2.5])
 def test_gcb_window(device, gcb_tensors, perf_mode):

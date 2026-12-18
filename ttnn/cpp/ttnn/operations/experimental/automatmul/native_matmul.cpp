@@ -416,15 +416,23 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 }
 
 // NAT: the plans that add a bias in their kernels: BANDS, GATHER, 2D, 1D and ROWS (NAT5) (an in-place interleaved
-// weight's permuted columns read their bias tiles through the same permutation); not with SwiGLU. The L1S conversion
-// route adds it after
+// weight's permuted columns read their bias tiles through the same permutation); not with SwiGLU. NAT6 (R9e): the L1S
+// conversion route passes the bias (and the activation after it) to its interleaved call, whose plan fuses it (every
+// interleaved family does); that call records whether it did (l1s_route below)
 bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) {
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
         return false;  // SwiGLU: no fused bias (matmul_io adds it after)
     }
-    if (e.l1s) {  // (NAT7: the tiny-tile 2D takes no fused bias)
-        return e.l1s_choice.gather ||
-               (e.l1s_choice.native2d && e.l1s_choice.interleaved && e.l1s_choice.interleaved->tile_h == 32);
+    // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
+    // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse
+    if (prim::debug::get_or("BIAS_NOFUSE", "") == "1") {
+        return false;
+    }
+    if (e.l1s) {  // GATHER / native 2D / 1D fuse it (NAT7: not on tiny tiles); the conversion route's interleaved call does (NAT6)
+        if (!e.l1s_choice.gather && e.l1s_choice.native2d && e.l1s_choice.interleaved) {
+            return e.l1s_choice.interleaved->tile_h == 32;
+        }
+        return true;
     }
     if (e.call.plan.tile_h != 32 && e.call.plan.mode != "BANDS") {
         return false;  // NAT7: tiny-tile 2D / 1D
@@ -519,7 +527,7 @@ Tensor launch(
                                  out, arg_tables, bias, tra);
         }
         // NAT7 (R8, coordinator 2026-12-18: no new refusals): the conversion route, the last resort only where no native
-        // plan fits yet (DESIGN.md NAT7 lists those cases as open) and for plan="1D" / "ROWS": the input converted to
+        // plan fits yet (DESIGN.md 2.69 / section 4 NAT7-1 lists those cases as open) and for plan="1D" / "ROWS": the input converted to
         // interleaved, the interleaved plan, the output converted back. Priced (l1s_choice: + conversion_us), in io
         Tensor ai = a;
         if (sharded(a.memory_config())) {
@@ -529,10 +537,11 @@ Tensor launch(
                 ai = ttnn::to_memory_config(a, ttnn::DRAM_MEMORY_CONFIG);
             }
         }
+        // NAT6 (R9e): the bias goes with the interleaved call (fused there, before the activation), not added after
         Tensor yi = matmul(ai, w, layout, activation, odt,
                            sharded(omc) ? std::optional(ttnn::L1_MEMORY_CONFIG) : std::optional(omc), std::nullopt,
                            force && (*force == "2D" || *force == "1D" || *force == "ROWS") ? force : std::nullopt,
-                           kernel_dir, arg_tables, std::nullopt, tra);
+                           kernel_dir, arg_tables, bias, tra);
         const bool ai_l1 = ai.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
         if (sharded(a.memory_config())) {
             ai.deallocate(true);
@@ -552,7 +561,7 @@ Tensor launch(
             }
         }
         if (sharded(omc)) {
-            const uint32_t Mt = (a.logical_shape()[-2] + th - 1) / th;
+            const uint32_t Mt = ((tra ? a.logical_shape()[-1] : a.logical_shape()[-2]) + th - 1) / th;  // (NAT7: [K, M])
             const uint32_t out_Nt = prim::hw::is_pair(prim::hw::act_key(activation)) ? layout->Nt / 2 : layout->Nt;
             const auto mc = prim::l1s::default_out_mc(a_mc_for_out(a, tra), omc, layout->Kt, out_Nt, Mt, th, layout->gx,
                                                       layout->gy);
@@ -809,7 +818,9 @@ Tensor matmul(
     auto launch_rec = [&](const Entry& en) {
         Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
                           koff, ktf);
-        if (bias.has_value()) {
+        // (NAT6: the L1S conversion route's interleaved call recorded its own fusion as the last call: kept)
+        const bool l1s_route = en.l1s && !en.l1s_choice.gather && !en.l1s_choice.native2d;
+        if (bias.has_value() && !l1s_route) {
             std::lock_guard<std::mutex> lock(cache.mu);
             if (cache.last) {
                 cache.last->bias_fused = bias_fusable(en, activation);
