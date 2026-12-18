@@ -13,6 +13,8 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/gelu.h"
 #include "api/compute/eltwise_unary/softcap.h"
 #include "m_common.hpp"
@@ -177,6 +179,8 @@ static void partial_sumsq(uint32_t cb, uint32_t n) {
 }
 
 // CB_S <- rsqrt(sum_i parts[i] / 3840 + eps)
+constexpr uint32_t RS_MODE = get_named_compile_time_arg_val("rs_mode");
+
 static void row_scale(uint32_t parts) {
     cb_wait_front(parts, N_OWNERS);
     reconfig_full_operand(parts, parts);
@@ -191,8 +195,15 @@ static void row_scale(uint32_t parts) {
     binop_with_scalar_tile_init();
     mul_unary_tile(0, 0x39888889u);  // 1/3840
     add_unary_tile(0, 0x358637BDu);  // 1e-6
-    rsqrt_tile_init();
-    rsqrt_tile(0);
+    if constexpr (RS_MODE == 1) {
+        sqrt_tile_init();
+        sqrt_tile(0);
+        recip_tile_init();
+        recip_tile(0);
+    } else {
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+    }
     tile_regs_commit();
     cb_reserve_back(CB_S, 1);
     tile_regs_wait();

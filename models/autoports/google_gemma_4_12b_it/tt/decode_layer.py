@@ -229,6 +229,7 @@ class DecodeLayerM:
             ("x_dbg", int(x_dbg)),
             ("log_page", 2048),
             ("ts", int(ts is not None)),
+            ("rs_mode", int(os.environ.get("GEMMA4_RS_MODE", "0"))),
         ]
         rd, wr, cp = _RA(), _RA(), _RA()
         scalar = f32_bits(L["scalar"])
@@ -291,6 +292,7 @@ class DecodeLayerM:
             ("x_dbg", 0),
             ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else self.atb),
             ("ts", 0),
+            ("rs_mode", 0),
         ]
         rd, wr, cp = _RA(), _RA(), _RA()
         nt = lm_head.shape[-1] // 32
