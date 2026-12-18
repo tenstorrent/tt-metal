@@ -150,7 +150,7 @@ def test_tiny_sparse_long_k(device, th):
              check_tt="if_accepted")
 
 
-# TINY2 (DESIGN.md 2.74, R2 / F1): bf16 tiny tiles above the BANDS caps (8-row: 128 rows, 16-row: 256 rows, batches
+# TINY2 (DESIGN.md 2.77, R2 / F1): bf16 tiny tiles above the BANDS caps (8-row: 128 rows, 16-row: 256 rows, batches
 # folded) run natively on the 1D / 2D tiny-tile programs (NAT7), output in the input's tiles, nothing converted
 @pytest.mark.parametrize("M, th, B", [(512, 16, 1), (1024, 16, 1), (136, 8, 1), (256, 8, 1), (512, 8, 1), (96, 8, 2),
                                       (160, 16, 2)])
@@ -219,7 +219,7 @@ def test_tiny8_above_caps_bfp_weight_native(device):
     assert pcc(ttnn.to_torch(y).float().reshape(M, N), ref) >= 0.998
 
 
-# TINY2 (DESIGN.md 2.74, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is packed by the kernel in 8x32 tiles
+# TINY2 (DESIGN.md 2.77, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is packed by the kernel in 8x32 tiles
 # (64 B-aligned CB slots, page by page), no typecast (ttnn's typecast of th x 32 tiles writes 32x32 pages: NAT11 diag10)
 @pytest.mark.parametrize("odt", ["bf8", "bf4"])
 @pytest.mark.parametrize("M, plan", [(8, None), (32, None), (64, None), (128, None), (32, "P1c1k2"), (32, "P1c2k1")])

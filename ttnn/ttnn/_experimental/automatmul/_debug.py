@@ -125,10 +125,10 @@ ones this package applies (the ops' arguments):
                       2026-12-18 (default: priced beside them; A / B)
   TINY12D=1           C++ (NAT7): fp32 16x32 inputs at any row count passed to the planner as they are (no
                       retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs (bf16: by
-                      default since TINY2, DESIGN.md 2.74)
-  TINY_P=1            C++ (TINY2, DESIGN.md 2.74): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
+                      default since TINY2, DESIGN.md 2.77)
+  TINY_P=1            C++ (TINY2, DESIGN.md 2.77): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
                       device check of those programs
-  TINY8_BFPW=0        C++ (TINY2, DESIGN.md 2.74): the 1D / 2D tiny-tile programs not offered on 8-row tiles with a
+  TINY8_BFPW=0        C++ (TINY2, DESIGN.md 2.77): the 1D / 2D tiny-tile programs not offered on 8-row tiles with a
                       block-float weight (default: offered; tt-metal takes those only in its reuse config) (A / B)
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output

@@ -325,6 +325,14 @@ def _pair_columns(g, u):
 def _wrap_checks(t, transposed=False, sparse=False):
     mc = t.memory_config()
     batched = any(d != 1 for d in list(t.shape)[:-2])  # NAT round 3: [..., B, K, N] (per head / per expert)
+    if t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 16]:
+        # NAT8 (DESIGN.md §2.73): a weight in 32x16 tiles (tt-metal's matmul takes it): read in place tile by tile by
+        # the 1D / 2D programs, the output in [32, 16] tiles (the C++ wrap checks the layout: no transpose, one matrix)
+        if t.dtype not in _DTYPES and t.dtype != ttnn.float32:
+            raise ValueError(f"a weight in 32x16 tiles must be bfloat16 / bfloat8_b / bfloat4_b / float32, got {t.dtype}")
+        if mc.buffer_type == ttnn.BufferType.L1:
+            return "l1_tiles"
+        return "interleaved_tiles" if mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED else "dram_tiles"
     if (sparse and batched and mc.buffer_type == ttnn.BufferType.L1 and t.layout == ttnn.TILE_LAYOUT and
             list(t.tile.tile_shape) == [32, 32]):
         # SPM2: sparse_matmul's experts in L1, interleaved or sharded in any layout (the C++ wrap checks the rest)
@@ -750,7 +758,8 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        compute_with_storage_grid_size is smaller than the device's worker grid is refused (ValueError; the cores it
        leaves free would be used) unless a sub_device_id is passed. core_grid (USE): refused (ValueError): automatmul
        plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
-       output_tile: must be the output's tile (the input's tile height x 32) or None.
+       output_tile: must be the output's tile (the input's tile height x the weight's tile width: 32, or 16 for a weight in
+       32x16 tiles) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
     global_cb (GCB, DESIGN.md 2.64): tt-metal's DRAM-prefetcher call, served natively: w is the prefetcher's DRAM
        weight (shape and dtype; its data arrives through global_cb from ttnn.dram_prefetcher), a is L1 width-sharded on
@@ -884,9 +893,10 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                              "which takes no SwiGLU pair")
         if output_tile is not None:
             th = a.tile.tile_shape[0] if a.layout == ttnn.TILE_LAYOUT else 32
-            if list(output_tile.tile_shape) != [th, 32]:
+            tw = int(getattr(w.layout, "tw", 32))  # NAT8: [th, 16] with a weight in 32x16 tiles (tt-metal's output tile)
+            if list(output_tile.tile_shape) != [th, tw]:
                 raise ValueError(f"output_tile {list(output_tile.tile_shape)} unsupported: the output takes the "
-                                 f"input's tile height ([{th}, 32])")
+                                 f"input's tile height and the weight's tile width ([{th}, {tw}])")
         coff = None
         if in0_column_offset is not None:  # NAT5: ttnn.linear's wider-input read, read in place by 1D / 2D
             coff = int(in0_column_offset)
@@ -900,6 +910,9 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         if trail is not None:
             py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
         untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
+        if untilize and int(getattr(w.layout, "tw", 32)) != 32:  # NAT8: no untilize of [32, 16] tiles (wrong on BH)
+            raise ValueError("program_config.untilize_out with a weight in 32x16 tiles is not supported (ttnn's untilize "
+                             "of 32x16 tiles is wrong on Blackhole; DESIGN.md 2.73)")
         if untilize:  # NAT6 (P3): recorded and logged as every other route
             py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout (tt-metal's 1D untilize_out "
                          "is wrong on BH, PCC 0.07)")

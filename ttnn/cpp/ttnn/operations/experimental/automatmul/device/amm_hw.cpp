@@ -41,6 +41,8 @@ uint32_t tile_bytes(WeightDtype d) {
     return 0;
 }
 
+uint32_t tile_bytes(WeightDtype d, uint32_t tw) { return (tile_bytes(d) * tw / 32 + 63) / 64 * 64; }
+
 std::vector<uint32_t> divisors(uint32_t x) {
     std::vector<uint32_t> d;
     for (uint32_t i = 1; i <= x; ++i) {
@@ -367,7 +369,7 @@ double mm_pair_cycles(
     // MEAS_cp s7. DESIGN §1.6 "Unpack".
     const double ua = w_tile_bytes >= 2048 ? 17.0 : 16.0;
     const bool f = fast.has_value() ? *fast : (th == 32 && sw >= sh);
-    // 8 / 16-row activation tiles (TINY2, DESIGN.md 2.74; was FIT2c's max(ua, th / 8 x 4 x phases), which priced an
+    // 8 / 16-row activation tiles (TINY2, DESIGN.md 2.77; was FIT2c's max(ua, th / 8 x 4 x phases), which priced an
     // 8-row HiFi2 pair at 17 cycles and an 8-row HiFi4 one at 17 against 22 / 46 measured). matmul_block on a th-row
     // in0 tile (th <= 16: the "16x32" in0 class of llk_math_matmul.h) runs 8 MVMULs per fidelity phase, not th / 8 x 4,
     // plus the partial-face MOP's per-phase turnaround: hw::C_TINY_PH[th] cycles per pair per phase (K, stamped). The
