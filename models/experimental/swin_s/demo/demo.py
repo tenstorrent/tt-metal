@@ -12,8 +12,6 @@ from models.experimental.swin_s.runner.performant_runner import SwinSPerformantR
 from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE
 from loguru import logger
 
-NUM_VALIDATION_IMAGES_IMAGENET = 49920
-
 
 def run_swin_s_demo(
     device,
@@ -22,7 +20,6 @@ def run_swin_s_demo(
     weight_dtype,
     model_location_generator,
     resolution,
-    imagenet_label_dict,
     iterations=100,
 ):
     batch_size = device_batch_size * device.get_num_devices()
@@ -36,7 +33,9 @@ def run_swin_s_demo(
             resolution=resolution,
             model_location_generator=model_location_generator,
         )
-        logger.info("ImageNet-1k validation Dataset")
+        # The classifier's label of each of its outputs, from the Hugging Face model's config.
+        class_labels = swin_s_trace_2cq.runner_infra.torch_model.config.id2label
+        logger.info("Loading the validation images")
         input_loc = load_imagenet_dataset(model_location_generator)
         data_loader = get_data_loader(input_loc, batch_size, iterations)
 
@@ -46,24 +45,23 @@ def run_swin_s_demo(
             inputs, labels = get_batch(data_loader, resolution[0])
             input_tensors_all.append(inputs)
             input_labels_all.append(labels)
-        logger.info("Processed ImageNet-1k validation Dataset")
+        logger.info("Loaded the validation images")
 
         logger.info("Starting inference")
         correct = 0
         total_inference_time = 0
         for iter in range(iterations):
-            predictions = []
             torch_input_tensor = input_tensors_all[iter]
             labels = input_labels_all[iter]
             output = swin_s_trace_2cq.run(torch_input_tensor)
             output = ttnn.to_torch(output, mesh_composer=swin_s_trace_2cq.runner_infra.mesh_composer).to(torch.float)
             prediction = output.argmax(dim=-1)
             for i in range(batch_size):
-                predictions.append(imagenet_label_dict[prediction[i].item()])
+                predicted = prediction[i].item()
                 logger.info(
-                    f"Iter: {iter}  - Expected Label: {imagenet_label_dict[labels[i]]} -- Predicted Label: {predictions[-1]}"
+                    f"Iter: {iter}  - Expected Label: {class_labels[labels[i]]} -- Predicted Label: {class_labels[predicted]}"
                 )
-                if imagenet_label_dict[labels[i]] == predictions[-1]:
+                if predicted == labels[i]:
                     correct += 1
         swin_s_trace_2cq.release()
         accuracy = correct / (batch_size * iterations)
@@ -93,7 +91,6 @@ def test_swin_s_demo(
     weight_dtype,
     model_location_generator,
     resolution,
-    imagenet_label_dict,
     iterations=100,
 ):
     return run_swin_s_demo(
@@ -103,7 +100,6 @@ def test_swin_s_demo(
         weight_dtype,
         model_location_generator,
         resolution,
-        imagenet_label_dict,
     )
 
 
@@ -129,7 +125,6 @@ def test_swin_s_demo_dp(
     weight_dtype,
     model_location_generator,
     resolution,
-    imagenet_label_dict,
 ):
     return run_swin_s_demo(
         mesh_device,
@@ -138,5 +133,4 @@ def test_swin_s_demo_dp(
         weight_dtype,
         model_location_generator,
         resolution,
-        imagenet_label_dict,
     )

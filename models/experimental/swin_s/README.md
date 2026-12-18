@@ -4,7 +4,7 @@
     Wormhole (N150, N300), Blackhole (P100)
 
 ## Introduction
-This directory runs Swin-S, the small Swin Transformer, as an ImageNet-1k classifier on device,
+This directory runs Swin-S, the small Swin Transformer, as an image classifier on device,
 at batch size 1 and a 512x512 input: the patch embedding, four stages of 2, 2, 18 and 2 Swin
 blocks with patch merging between them, the final LayerNorm and the classification head.
 
@@ -22,35 +22,25 @@ The tests take the reference model and its pretrained weights from Hugging Face,
 [`microsoft/swin-small-patch4-window7-224`](https://huggingface.co/microsoft/swin-small-patch4-window7-224),
 and download them on first use.
 
-The demo and the evaluation stream the ImageNet-1k validation set from Hugging Face
-([`ILSVRC/imagenet-1k`](https://huggingface.co/datasets/ILSVRC/imagenet-1k)), which is gated: accept its
-terms on Hugging Face, then log in with a read token (`hf auth login`) or set `HF_TOKEN=<token>`. If
-`HF_HOME` is set when you log in, set it to the same folder when you run the demo.
+The demo and the evaluation download their images from Hugging Face: log in with a read token
+(`hf auth login`) or set `HF_TOKEN=<token>`. If `HF_HOME` is set when you log in, set it to the same
+folder when you run the demo.
 
 ## Demo
 
-From the repository root, classify 100 ImageNet-1k validation images with trace and two command
-queues:
+From the repository root, classify 100 validation images with trace and two command queues:
 
 ```sh
 pytest models/experimental/swin_s/demo/demo.py::test_swin_s_demo
 ```
 
-The demo logs the expected and the predicted label of every image, then the top-1 accuracy over
-the 100 images: 0.81 on Blackhole P100, against 0.80 for the PyTorch reference on the same images.
+For each image, the demo logs the expected and the predicted label. It then logs the top-1
+accuracy over the 100 images: 0.81 on Blackhole P100, against 0.80 for the PyTorch reference on the
+same images.
 
-With fewer blocks (see [Reduced layer count](#reduced-layer-count)); the labels are then not
-predictions, since the reduced model is not the trained one:
-
-```sh
-SWIN_NUM_LAYERS=1 pytest models/experimental/swin_s/demo/demo.py::test_swin_s_demo
-```
-
-On every device of a mesh, one image per device:
-
-```sh
-pytest models/experimental/swin_s/demo/demo.py::test_swin_s_demo_dp
-```
+`test_swin_s_demo_dp` runs the same demo on every device of a mesh, one image per device. With
+`SWIN_NUM_LAYERS` (see [Reduced layer count](#reduced-layer-count)) the labels are not predictions,
+since the reduced model is not the trained one.
 
 ## Performance
 
@@ -66,7 +56,7 @@ pytest models/experimental/swin_s/tests/perf/test_e2e_performant.py::test_e2e_pe
 ```sh
 pytest models/experimental/swin_s/tests/perf/test_perf.py::test_perf_device_bare_metal_swin_s
 ```
-- Top-1 accuracy over 512 ImageNet-1k validation images, for the TT model and the PyTorch reference
+- Top-1 accuracy over 512 validation images, for the TT model and the PyTorch reference
   (81.64% and 81.84% on Blackhole P100):
 
 ```sh
@@ -128,7 +118,7 @@ SWIN_NUM_LAYERS=1 pytest models/experimental/swin_s/tests/pcc/test_ttnn_swin_tra
 ```
 models/experimental/swin_s/
 ├── common.py              # Reference model from Hugging Face, SWIN_NUM_LAYERS
-├── demo/demo.py           # ImageNet-1k demo, trace + 2CQ
+├── demo/demo.py           # Image classification demo, trace + 2CQ
 ├── runner/
 │   ├── performant_runner.py        # Trace + 2CQ capture and execution
 │   └── performant_runner_infra.py  # Model setup, input placement, PCC check
@@ -232,7 +222,7 @@ tt/common.py
   `tests/pcc/test_ttnn_swin_transformer.py` prepare its parameters from the Hugging Face model and
   its shifted-window attention masks.
 - Batch size: 1 per device
-- Input: 3x512x512, bfloat16; output: 1000 ImageNet-1k logits.
+- Input: 3x512x512, bfloat16; output: 1000 class logits.
 - Parameters: 49.6M; weights: 99 MB in bfloat16. The patch embedding's LayerNorm and the
   classifier are bfloat8_b.
 

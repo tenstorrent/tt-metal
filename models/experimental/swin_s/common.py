@@ -43,7 +43,7 @@ def swin_s_depths():
 def load_torch_model(model_location_generator=None, use_pretrained_weight=True, depths=None):
     """The Hugging Face Swin-S classifier, the reference for the TT model, with ``depths`` blocks per stage.
 
-    With ``use_pretrained_weight`` it carries the ImageNet-1k weights of SWIN_S_HF_MODEL; otherwise the same
+    With ``use_pretrained_weight`` it carries the pretrained weights of SWIN_S_HF_MODEL; otherwise the same
     architecture with Hugging Face's random initialization. ``depths`` defaults to swin_s_depths(); a model with
     fewer blocks per stage takes the weights of the blocks it has.
     """
