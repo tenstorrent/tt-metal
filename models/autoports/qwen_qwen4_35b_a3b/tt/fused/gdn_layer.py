@@ -266,7 +266,8 @@ def build(md, L, li, t, B, p0, par=0):
     modes = [ttnn.UnpackToDestMode.Default] * 64
     modes[la.ids["S"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     modes[la.ids["sc"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    modes[la.ids["xe"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if os.environ.get("QWEN4_XE_U2D", "1") == "1":  # bisect switch
+        modes[la.ids["xe"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     roles = [
         UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
