@@ -19,7 +19,8 @@ TAG = os.environ.get("TAG", "ref")
 REF = os.environ.get("REF", "")
 REPS = int(os.environ.get("REPS", "5"))
 FLEX = os.environ.get("FLEX", "0") == "1"  # chunk start as a [1] device tensor
-NQ, NKV, HD, BS, KC, QMAX = 16, 1, 512, 128, 128, 128
+NQ, NKV, HD, BS, KC, QMAX = int(os.environ.get("NQ", "16")), 1, 512, 128, 128, 128
+QC = int(os.environ.get("QC", "0"))  # fixed q chunk (0: prefill's rule)
 D = ttnn.DRAM_MEMORY_CONFIG
 os.makedirs(OUT, exist_ok=True)
 
@@ -56,7 +57,7 @@ ref = torch.load(f"{OUT}/{REF}.pt") if REF and os.path.exists(f"{OUT}/{REF}.pt")
 res = {}
 print(f"tag={TAG} chains_env={os.environ.get('TTNN_SDPA_CHUNKED_KV_CHAINS', '')} ref={REF or '-'}", flush=True)
 for rows, c0 in cases:
-    qc = qchunk(rows)
+    qc = QC or qchunk(rows)
     need = -(-(c0 + rows) // BS)
     width = 1 << (need - 1).bit_length()
     ids = perm[torch.arange(width).clamp(max=need - 1)]
