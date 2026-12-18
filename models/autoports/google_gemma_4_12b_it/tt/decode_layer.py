@@ -145,11 +145,18 @@ class _RA(dict):
         self[x] = {}
         return self[x]
 
-    def to_ttnn(self, cores):
+    def to_ttnn(self, cores, pad_to=0):
+        """pad_to: zero-pad every core's args to this length, so sliding and full layers (different segment counts
+        and QKV tables) are one cached program with one CB layout: a program change costs ~20 us between programs."""
         r = ttnn.RuntimeArgs()
         for c in cores:
-            r[c.x][c.y] = self[c.x][c.y]
+            v = list(self[c.x][c.y])
+            assert len(v) <= max(pad_to, len(v))
+            r[c.x][c.y] = v + [0] * max(0, pad_to - len(v))
         return r
+
+
+RD_ARGS, CP_ARGS, WR_ARGS = 9 + 8 * 6, 4 + 8 * 6, 34 + 2 * 17 + 4  # max over layer kinds (6 segments, 17 QKV tiles)
 
 
 def seg(kind, a, b, nt, kt, j0, ncols, ct):
@@ -395,7 +402,7 @@ class DecodeLayerM:
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=hcrs,
                     named_compile_time_args=named,
-                    runtime_args=rd.to_ttnn(cores),
+                    runtime_args=rd.to_ttnn(cores, RD_ARGS),
                     config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=rnoc),
                 ),
                 ttnn.KernelDescriptor(
@@ -403,7 +410,7 @@ class DecodeLayerM:
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=hcrs,
                     named_compile_time_args=named,
-                    runtime_args=wr.to_ttnn(cores),
+                    runtime_args=wr.to_ttnn(cores, WR_ARGS),
                     config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=wnoc),
                 ),
             ]
@@ -417,7 +424,7 @@ class DecodeLayerM:
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=crs,
                 named_compile_time_args=named,
-                runtime_args=cp.to_ttnn(self.cores),
+                runtime_args=cp.to_ttnn(self.cores, CP_ARGS),
                 config=ccfg,
             )
         )
