@@ -1,12 +1,12 @@
 #!/bin/bash
-# Run a device job from a snapshot of HEAD (a detached worktree under $SNAP_ROOT), so the working tree can be
+# Run a device job from a snapshot of HEAD (or of $SNAP_REV) (a detached worktree under $SNAP_ROOT), so the working tree can be
 # edited while the job waits for the device. Usage: snapjob.sh NAME TIMEOUT_S STALL_S -- cmd...  (env LANE as devjob)
 # Inside cmd, $SNAP is the snapshot root; PYTHONPATH points at it, TT_METAL_HOME at the main checkout (builds).
 set -e
 MAIN=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 SNAP_ROOT=${SNAP_ROOT:-/tmp/claude-1000/s/694443556565/scratchpad/snaps}
 mkdir -p "$SNAP_ROOT"
-REV=$(git -C "$MAIN" rev-parse --short HEAD)
+REV=$(git -C "$MAIN" rev-parse --short "${SNAP_REV:-HEAD}")  # SNAP_REV: run a verified commit instead of HEAD
 SNAP="$SNAP_ROOT/$REV"
 # one worktree add at a time (two jobs queued at once for the same commit raced: git index.lock / half trees)
 exec 9>"$SNAP_ROOT/.add.lock"
