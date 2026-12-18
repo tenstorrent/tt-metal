@@ -331,7 +331,11 @@ class Prompt:
                     k.defines = [*k.defines, ("NEMO_GATE_PANELS", "1")]
         tail = self.stream_tail and self.panels
         if tail:
-            assert window == 128 and panels and self.parallel
+            if window == 64:
+                assert self.half_sum and self.overlap_sum and self.partitioned and not self.pair_tail
+            else:
+                assert window == 128
+            assert panels and self.parallel
             for k in ks:
                 if role(k) in {"exchange.cpp", "plan.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_TAIL", "1")]

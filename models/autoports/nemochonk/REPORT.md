@@ -1,4 +1,4 @@
-Current item: Publish only prompt KV pages and repeat the generation control on one revision | Started 2026-12-18T09:02:39Z | Next: Benchmark reader placements and the shorter prefill tail | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Align normalization and expansion to 64-row fabric deliveries | Started 2026-12-18T09:03:40Z | Next: Test full B16 sample trajectory, then check branch defaults against FP32 | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1032,3 +1032,7 @@ Estimate 0.16 h. The base Blackhole LLK supports setting a strided in1 column st
 09:02 UTC. 1797584368 2bdaa9aaf2 published and reused zero generated pages. All five warm requests agreed with cold on 262144-logit hashes and every one of their 256 generated tokens. Enable only prefill page publication with prefix snapshots. Guard the negative control with development and audit flags. Retest using one frozen build (0.08 h estimate). No change to stateless serving.
 
 B16 filter vs bins DSA 1797584476, 329.50→312.65 µs at 32768, 224.81→213.56 at 4096, 197.47→192.12 at 2048. Estimated C32768 whole step gain 135 µs. 1797584484 B8 dual schedule 0→2 713→512 µs at C32768. 1797584498 B4 dual vs filter 296→170. 1797584510 B16 tiled readout + rotated gather L0/L70 156.06/155.90. 1797584525 batched expert reads at B16 L27/5/61, baseline 608.22/634.20/591.12 vs 595.21/620.73/581.81 µs with 8-tile reads. Static VC 3 588.47/626.34/590.17. Prefer larger requests with dynamic VC if the improvement repeats on real trajectories (~0.33 ms/step).
+
+09:03 UTC. 1797584552 correctly stopped at multicast target geometry before dispatch, since harvested physical rows do not fill a single rectangle. Preserve the assertion for each resulting subrectangle and split at gaps. B16 1797584561 east-biased alternating order 5 best on L27/5/61 with identical outputs, 608.36/655.04/604.40→576.79/618.63/576.57 µs. Expect ~0.90 ms at B16 and test together with the 8-tile read, direct index bins and batched rebalance. 1797584541 prospective faster card sampler passed all policies, card B1/2/4/8/16 27.40/44.21/85.94/156.16/283.54 µs, saved 289 µs at B16 vs expected 100–220.
+
+For the 64-row trial, 1797578363 expansion+combine end ~437 µs after the last sum. Current mesh receive windows of 128 rows delay normalization until both 64-row halves arrive. Halve these windows with the same number of fabric heartbeats and 16 receiver slots per helper, separate ready counters on four semaphores instead of two. At T128 expect up to 90–150 µs overlap against the second half of the sum, potentially none at T2048 if twice as many fanouts expose expansion. Estimate 0.08 h.
