@@ -62,7 +62,8 @@ HOST_IP = os.environ.get("STACK_HOST_IP", "10.82.97.43")
 AGENT = os.environ.get("STACK_AGENT", "draft2")
 ROUTES = os.environ.get("MB_ROUTES", "")
 VARIANT_KEY = "MZ_FLAGS"  # a set holding it runs moe_compute under the variant program-cache key
-HOST_ONLY = {"DSV41_SPLIT_LATE_PARAMS"}  # read per call by SpecRunner._round (not captured): set in the "on" arms only
+# read per call by SpecRunner._round (not captured): set in the "on" arms only
+HOST_ONLY = {"DSV41_SPLIT_LATE_PARAMS", "DSV41_ENGRAM_NATIVE"}
 H_REPS = int(os.environ.get("D2_H_REPS", "5"))
 
 

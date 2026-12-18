@@ -25,9 +25,10 @@ import time
 import torch
 from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 
+import models.demos.blackhole.deepseek_v41_flash.tt.hostloop_tl as HTL
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
-from models.demos.blackhole.deepseek_v41_flash.tt import host1, hostopt
+from models.demos.blackhole.deepseek_v41_flash.tt import engram_native, host1, hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import spec2_stageb as S2
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, PAD_HEADS
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import pos_buckets  # noqa: F401 (re-exported)
@@ -405,9 +406,11 @@ class SpecRunner:
 
     def _fast_rows_l(self, lid):
         fr = self.__dict__.setdefault("_frl", {})
-        if lid not in fr:
-            fr[lid] = hostopt.FastRows(self.m.host_rows, [lid])
-        return fr[lid]
+        # (DSV41_ENGRAM_NATIVE is read per call: the round A/B harness switches it per arm)
+        key = (lid, engram_native.on())
+        if key not in fr:
+            fr[key] = engram_native.rows(self.m.host_rows, [lid])
+        return fr[key]
 
     def _feed_layer(self, lid):
         """Engram rows of layer ``lid`` for the block of the last ``_feed_ctrl`` -> its buffer. The first call of a round runs the n-gram hash (with its
@@ -450,21 +453,30 @@ class SpecRunner:
         (CQ 0 is in order: an upload enqueued after part i runs after it on the device, while the host already computes the next layer's rows).
         """
         t0 = time.perf_counter()
+        if HTL.ON:
+            HTL.mark("p0")
         ttnn.execute_trace(self.md, tids[0], cq_id=0, blocking=False)
+        if HTL.ON:
+            HTL.mark("p0x")
         t1 = time.perf_counter()
+        t2 = None
         for lid, tid in zip(self.cut_ids, tids[1:]):
             self._feed_layer(lid)
             ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
+            t2 = time.perf_counter() if t2 is None else t2
         st = self.parts_st
         st["n"] += 1
         st["ctrl"] += t1 - t0
         st["rows"] += time.perf_counter() - t1
+        st["cut1"] = st.get("cut1", 0.0) + ((t2 or t1) - t1)
         if st["n"] % 1024 == 0:
+            # cut 1 = part 0 enqueued -> part 1 enqueued (hash + the first Engram layer's rows + upload): on the device's path where it
+            # outlasts part 0 (embedding + layer 0)
             self.log(
                 f"HOST1 split A (k={self.k}, {len(tids)} parts): host under the device per round {1e3 * st['rows'] / st['n']:.2f} ms (hash + rows + uploads), "
-                f"first enqueue {1e3 * st['ctrl'] / st['n']:.3f} ms, over {st['n']} rounds"
+                f"first enqueue {1e3 * st['ctrl'] / st['n']:.3f} ms, first cut {1e3 * st['cut1'] / st['n']:.3f} ms, over {st['n']} rounds"
             )
-            st.update(n=0, ctrl=0.0, rows=0.0)
+            st.update(n=0, ctrl=0.0, rows=0.0, cut1=0.0)
 
     def _capture_parts(self, staged):
         """Captures the generator ``staged`` as consecutive traces, cut at each of its yields -> the list of trace ids."""
@@ -524,14 +536,18 @@ class SpecRunner:
         self._dev_prev = (np.array(ids_h).copy(), cat_h, base.clone(), X.clone())
 
     def _fast_hash(self):
-        if getattr(self, "_fh", None) is None:
-            self._fh = hostopt.FastNgramHash(self.m.host_rows.engram.hash)
-        return self._fh
+        fh = self.__dict__.setdefault("_fhs", {})
+        on = engram_native.on()
+        if on not in fh:
+            fh[on] = engram_native.ngram_hash(self.m.host_rows.engram.hash)
+        return fh[on]
 
     def _fast_rows(self):
-        if getattr(self, "_fr", None) is None:
-            self._fr = hostopt.FastRows(self.m.host_rows, self.m.engram_ids)
-        return self._fr
+        fr = self.__dict__.setdefault("_frs", {})
+        on = engram_native.on()
+        if on not in fr:
+            fr[on] = engram_native.rows(self.m.host_rows, self.m.engram_ids)
+        return fr[on]
 
     def _readback(self, pack=None):
         U, n, rows, cols = self.U, self.n, self.rows, self.cols
@@ -599,7 +615,11 @@ class SpecRunner:
         """Collect the drafts of the split tail (trace B2) of the last lazy round: -> drafts [B, BLOCK] (and sets ``self.conf``). Waits only for B2's read-backs."""
         hs2, ev2 = self._tail
         self._tail = None
+        if HTL.ON:
+            HTL.mark("tw")
         ttnn.event_synchronize(ev2)
+        if HTL.ON:
+            HTL.mark("ev")
         U, rows = self.U, self.rows
         v = torch.cat([h.to_torch().reshape(1, -1) for h in hs2]).long()
         d = v[:, : BLOCK * U].reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK)
@@ -672,6 +692,8 @@ class SpecRunner:
     def _round(self, X, base, force=None, lazy_tail=False):
         if self._tail is not None:  # (a lazy round whose drafts nobody collected: drop them, the queue is in order)
             self.finish_tail()
+        if HTL.ON:
+            HTL.mark("r0")
         if host1.GC.active:
             host1.GC.round_begin()
         hostopt.round_hook(self)
@@ -679,6 +701,8 @@ class SpecRunner:
             hostopt.warm_start()  # (first call: pins the calling thread, starts the idle-priority spinner; the server's round thread gets it too)
         self._ensure(base)
         self._use(base)
+        if HTL.ON:
+            HTL.mark("eu")
         # DSV41_SPLIT_LATE_PARAMS=1 (default off, same bits): a split sampled round sets the inputs that only trace S (sampler params, grammar
         # mask) and trace B1 (force, cap) read AFTER enqueuing trace A, so their host work runs under A instead of with the device idle; the
         # uploads queue on CQ 0 behind A and ahead of S / B1.
@@ -721,7 +745,11 @@ class SpecRunner:
             if self._parts:
                 self._replay_parts(self.tid_a)
             else:
+                if HTL.ON:
+                    HTL.mark("p0")
                 ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
+                if HTL.ON:
+                    HTL.mark("p0x")
             if late:
                 if not s2v:
                     self._set_sample_params()
@@ -784,7 +812,11 @@ class SpecRunner:
         if self._parts:
             self._replay_parts(self.tid)
         else:
+            if HTL.ON:
+                HTL.mark("p0")
             ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
+            if HTL.ON:
+                HTL.mark("p0x")
         if self.s2 is not None:  # (argmax drafts for every user of this runner: no drafter law in the store)
             self.s2.qok[self._s2_users()] = False
         if hostopt.on("READBACK"):

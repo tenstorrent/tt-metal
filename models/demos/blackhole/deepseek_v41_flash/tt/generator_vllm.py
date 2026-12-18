@@ -52,6 +52,8 @@ import time
 import torch
 from loguru import logger
 
+import models.demos.blackhole.deepseek_v41_flash.tt.hostloop as HLP
+import models.demos.blackhole.deepseek_v41_flash.tt.hostloop_tl as HTL
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 from models.demos.blackhole.deepseek_v41_flash.tt import host1, hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
@@ -533,6 +535,11 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             _pw.inner_of(self.pp.backend).capture_traces(
                 int(os.environ.get("PONE_WIRE_WARM_USER", str(int(self.m.B) - 1)))
             )
+        # instrumentation only: the served host gap between verify rounds (tt/hostloop_tl.py)
+        if os.environ.get("DSV41_HOSTLOOP_TL", "0") == "1":
+            from models.demos.blackhole.deepseek_v41_flash.tt import hostloop_tl
+
+            hostloop_tl.install(self, log=logger.info)
         return self
 
     def warm_serving(self):
@@ -1962,6 +1969,16 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             fl(why=why)
 
     def decode_forward(self, tokens, start_pos, *args, **kwargs):
+        if (
+            getattr(self, "_tail_pending", None) is not None
+            and not args
+            and kwargs.get("num_valid_drafts") is not None
+            and kwargs.get("slot_remap") is None
+            and self.spec is not None
+            and HLP.on("PREWAIT")
+        ):
+            # (B2 still runs: the verify's page growth goes here instead of after the wait below)
+            HLP.prewait_ensure(self, tokens, start_pos)
         self._resolve_tail()
         self._flush_keys(
             "decode"
@@ -2429,6 +2446,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
 
         self._resolve_tail()  # (DSV41_SPLIT_TAIL: drafts of the previous lazy round, normally collected by propose_draft_tokens already)
         t_enter = time.perf_counter()
+        if HTL.ON:
+            HTL.mark("sv")
         if spec_mode != "argmax_ids":
             raise ValueError(f"DSV4.1 verifies in argmax_ids mode only, got {spec_mode!r}")
         if slot_remap is not None:
@@ -2527,7 +2546,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         elif _idle_park_on() and getattr(self, "inprog", None) is not None:
             park_idle_rows(base, [x[3] for x in rows], self.inprog.parked(), row_of)
         if lazy_kk is not None:
-            LZ.fill_block(X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n)
+            (HLP.fill_block if HLP.on("FILL") else LZ.fill_block)(
+                X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n
+            )
         trimmed = [
             (x[1], x[4]) for x in rows if 0 < x[4] < kv
         ]  # (user, valid drafts): a row whose offer the scheduler cut (context room): natural accept, X beyond nv is the plugin's filler
@@ -2768,6 +2789,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         self.spec_stats["tail_resolved"] = self.spec_stats.get("tail_resolved", 0) + 1
         if waited:
             self.spec_stats["tail_waited_ms"] = self.spec_stats.get("tail_waited_ms", 0.0) + 1e3 * (tr1 - tr0)
+        if HTL.ON:
+            HTL.mark("rt")
 
     def _spec_addrs(self, r):
         """DEBUG: {name: (device-0 buffer address, shape)} of every device tensor the verify views / decoder of runner ``r`` and the model's own attention objects / pool / indexers hold."""
