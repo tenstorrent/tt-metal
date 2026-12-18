@@ -1,4 +1,4 @@
-Current item: Correct the three-tile experiment at the W1 to W2 transition | Started 2026-12-18T12:39:13Z | Next: Validate packed prefill and grouped attention | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Measure served sixteen-way prefill and audit SWE short | Started 2026-12-18T12:40:56Z | Next: Balance NoC traffic for 4096 routed prompts | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -741,3 +741,7 @@ B1 projection reader trials. Check original vs two reader schedules with identic
 12:39 UTC. 1797597390 exact MXFP4 grouping versus 1797596548 at B1 4K/32K feedback 7.7485/7.9906 vs 7.7391/7.9859 ms. Routes change (45.34% exact ordered entries over 11200 at 32K with feedback), 32K descriptive accuracy on BF16 also worse. Do not enable.
 
 1797597484 and 1797597496, nonfinite shared and routed outputs at 513 with opt-in triple pack. W1 produces 34 tiles, leaving CB28 at page 4 of 6. Reserving three crosses the end of the ring. Dedicate a separate six-page CB30 for triplets. Estimate 0.06 h to fix and recheck. Grouped Q and IQ trial in parallel, 0.12 h. Eight groups of eight reduce source reads by 7/8 at 198 KiB, up to 2–4 µs and fewer atomic operations.
+
+12:40 UTC. 1797597506 b0c4755119 16,15,14 full-size short requests then 14 varied 5–127. Pure serial, groups of four, groups of sixteen in ms each 987.6/575.0/461.8, 925.5/572.5/459.9, 867.2/555.4/459.1 and 735.9/525.8/460.6. 36 packed trace replays across widths, all logits and caches agree. Trace allocation 138518528 bytes. Estimate 0.06 h to check HTTP with 16-way admission and compare bursts.
+
+SWE replay estimate 0.17 h. CPU measurements from two tasks repeated with independently jittered tool delays predict at B8 × 524288 BF16 token slots the 16/24/32 recurrent snapshot limits restore 75.13/87.21/90.69% of total text, 466/125/28 misses over 2000 calls. Another 108.4 MiB per chip buys roughly 1985 s of avoided prompt work if these tasks were representative. Check restores under 8 concurrent sessions with feedback before using 32.
