@@ -42,6 +42,7 @@ void kernel_main() {
         KB,
         SLIDING,
         get_compile_time_arg_val(CT_NPU),
+        get_compile_time_arg_val(CT_PSMIN),
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
     const uint32_t np = core_pieces(P, C, pcs, MAXP);
 
@@ -50,8 +51,7 @@ void kernel_main() {
     volatile uint32_t* pl = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_PLAN));
     pl[PL_NPIECES] = np;
     if (red != NONE) {
-        const uint32_t pt = P.total_pieces(red / RPH / NQ);
-        pl[PL_NBLK] = pt ? (pt + 31) / 32 : 1;
+        pl[PL_NBLK] = P.nblk ? P.nblk : 1;
     } else {
         pl[PL_NBLK] = 0;
     }

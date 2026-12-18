@@ -62,13 +62,13 @@ CB_E = 35
 CB_ET = 36
 CB_W = 37
 CB_LINV = 38
-CB_W2 = 39
+CB_ACC = 39
 CB_ROUT = 40
 CB_WSCR = 41
 CB_RSCR = 42
 CB_OSTG = 43
 CB_NEG = 44
-RA_COUNT = 53
+RA_COUNT = 54
 N_XY = 90  # common runtime args: xy of the chunk cores, then the plan weights
 # per-core K/V read weights (rows y = 0..9, columns x = 1..6, 8..10): calibrated on full-layer B=16 32K with the
 # NOC1 reader on rows 0-2 (tests/test_attn_stage.py ATTN_GRID=1 + rate = chunks / reader time, 3 undamped passes)
@@ -87,33 +87,47 @@ _RW = [
 READ_WEIGHTS = {f"{x},{y}": _RW[y][i] for y in range(10) for i, x in enumerate((1, 2, 3, 4, 5, 6, 8, 9, 10))}
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
-SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT = 8, 9, 10, 11, 12
+SEM_QKV, SEM_H, SEM_HUB, SEM_FREE, SEM_OUT = 8, 9, 10, 11, 12
 SEM_ATTN = 0
 KV_TILE = 1088
 VOFF = 16 * KV_TILE
-PMAX = 128  # reducer stack rows (arena space: PMAX x RB_MAX bytes)
 BMAXU = 16  # users per batch (plan tables)
 # most pieces (partial softmaxes) per user and kv group: the split of a user's keys into pieces depends only on its
-# position (batch invariance), and a reducer stacks the pieces of all users, so BMAXU * NPU rows must fit
-NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ.get("ATTN_NPU_FULL", "8"))}
-# persistent L1 arena of the chunk cores (byte offsets; the arena is bufs.big's range on the non-column cores)
-OFF_HIN = 0  # 16 x 2 KB slots: raw [TH,32] head tiles from the M cores
-OFF_QROWS = OFF_HIN + 32768  # q rows [32 users, hd] bf16
-OFF_KVP = OFF_QROWS + 32768  # K (16 bfp8 tiles) then V (16)
-OFF_OSTK = OFF_KVP + 36864  # reducer stack: PMAX rows x (hd + 64) bf16
-RB_MAX = 640  # reducer stack row bytes ((HD / RPH + 64) * 2): RPH >= 2 on full layers
-OFF_DBG = OFF_OSTK + PMAX * RB_MAX  # DBG_WORDS uint32
-DBG_SLOTS = 48  # stamps per layer in the chain (ATTN_CHAIN_DBG=1): slot = layer, DBG_WORDS words each
-OFF_QALL = OFF_DBG + DBG_SLOTS * 128  # q rows [B][16][hd] bf16 for B <= QALL_B (hub gather + multicast)
+# position (batch invariance); a reducer combines a user's pieces in the user's own 32-slot stack blocks
+NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ.get("ATTN_NPU_FULL", "64"))}
+PSMIN = {False: 1, True: int(os.environ.get("ATTN_PSMIN_FULL", "2"))}  # fewest chunks per piece
+# persistent L1 arena of the chunk cores (byte offsets; the arena is bufs.big's range on the non-column cores).
+# Common to all roles: stamps, the q rows multicast by the hub. Then per role: H cores their head buffers, reducers
+# their partial stack; the rest of each core's arena holds its K/V chunk buffers (as deep as fits, up to KVD).
+OFF_DBG = 0  # DBG_SLOTS x DBG_WORDS uint32
+OFF_CNT = 7168  # reducers: per-user piece arrival counters (16 uint32)
+DBG_SLOTS = 48  # stamps per layer in the chain (ATTN_CHAIN_DBG=1): slot = layer
+OFF_QALL = 8192  # q rows [B][16][hd] bf16 for B <= QALL_B (hub gather + multicast)
 QALL_B = 2
-OFF_KV = OFF_QALL + QALL_B * 16 * 512 * 2  # K then V chunk buffers (KVD chunks of 32 bfp8 tiles each)
+OFF_COMMON_END = OFF_QALL + QALL_B * 16 * 512 * 2
+OFF_HIN = OFF_COMMON_END  # H: 16 x 2 KB slots, raw [TH,32] head tiles from the M cores
+OFF_QROWS = OFF_HIN + 32768  # H: q rows [32 users, hd] bf16
+OFF_KVP = OFF_QROWS + 32768  # H: K (16 tiles) then V (16), in the cache dtype
+OFF_H_END = OFF_KVP + 32 * 2048
+RING = int(os.environ.get("ATTN_RING", "8"))  # reducer stack: ring of RING 32-slot blocks (users' blocks in order)
+PMAX = RING * 32  # reducer stack rows
+RB_MAX = 384  # reducer stack row bytes ((HD / RPH + 64) * 2)
+OFF_OSTK = OFF_COMMON_END  # R: reducer stack, PMAX rows
+OFF_R_END = OFF_OSTK + PMAX * RB_MAX
 KV_CHUNK = 32 * 1088
 KVD_MAX = 3
-ARENA_NEED = OFF_KV + 2 * KVD_MAX * KV_CHUNK
+ARENA_BYTES = 491520
+ARENA_NEED = OFF_R_END + 2 * KV_CHUNK  # >= 1 chunk (K + V) on every role
 ARENA_SHAPE = (16, 15360)  # bf16, 491520 B per core (MBuffers.ARENA_BYTES)
-MAXP = 20
+MAXP_K = 48  # kernels/attn_common.hpp MAXP
+_CW_CHECKED = set()
 N_QH = 16
 DBG_WORDS = 32
+assert (
+    DBG_SLOTS * DBG_WORDS * 4 <= OFF_CNT
+    and OFF_CNT + 64 <= OFF_QALL
+    and ARENA_SHAPE[0] * ARENA_SHAPE[1] * 2 == ARENA_BYTES >= ARENA_NEED
+)
 
 
 def _xy(dev, c):
@@ -250,7 +264,7 @@ class AttnStage:
         if bufs is not None:
             from .decode_layer import MBuffers
 
-            assert MBuffers.ARENA_BYTES >= ARENA_NEED, (MBuffers.ARENA_BYTES, ARENA_NEED)
+            assert MBuffers.ARENA_BYTES >= ARENA_BYTES, (MBuffers.ARENA_BYTES, ARENA_BYTES)
             self.arena = bufs.big
             self.own_arena = False
         else:
@@ -397,6 +411,13 @@ class AttnStage:
             acc += v
             cw.append(int(round(acc / tot * 65536)))
         cw[-1] = 65536
+        # pieces per core (kernels/attn_plan.hpp core_pieces) must stay <= MAXP_K for any piece count
+        n_max = BMAXU * max(8 * 9, NPU[True])
+        for ntot in [] if tuple(cw) in _CW_CHECKED else range(5 * nplan, n_max + 1):
+            M = min(128, ntot)
+            per = [(M * cw[c + 1] >> 16) - (M * cw[c] >> 16) for c in range(nplan)]
+            assert max(per) * -(-ntot // M) <= MAXP_K, (ntot, max(per))
+        _CW_CHECKED.add(tuple(cw))
         return cw
 
     def build_stage(
@@ -426,9 +447,9 @@ class AttnStage:
         HDTR = HDT // RPH
         assert th in (2, 4, 8, 16) and 1 <= B <= th
         assert (HDT // RPH + 2) * 64 <= RB_MAX
-        npu = NPU[full]
-        pmax = -(-BMAXU * npu // 32) * 32  # stack rows: every user at its most pieces
-        assert pmax * (HDT // RPH + 2) * 64 <= PMAX * RB_MAX, (npu, pmax)
+        npu, psmin = NPU[full], PSMIN[full]
+        assert 1 <= npu <= RING * 32
+        pmax = PMAX
         qmax = int(os.environ.get("ATTN_QALL_B", str(QALL_B)))
         # measured: full b1 4K 42 -> 38 us; sliding (2 q heads per core) 22.7 -> 23.5 us, so full layers only
         qall = self.arena.buffer_address() + OFF_QALL if (not full_q_only_skip(full)) and B <= min(qmax, QALL_B) else 0
@@ -500,10 +521,10 @@ class AttnStage:
             a += rect_words
             a += [(len(self.mcols) << 8) | self.out_per_col] + out_words
             a += [q[0], k[0], v[0], red[0]]
-            a += [self.xy[hub], 1 if i == hub else 0, qall]
+            a += [self.xy[hub], 1 if i == hub else 0, qall, self.arena.buffer_address() + OFF_CNT]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
-        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, nplan, pmax, NKVH, RPH, th, npu]
+        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, nplan, pmax, NKVH, RPH, th, npu, psmin, RING]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
         role = ["R" if rid[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
@@ -604,19 +625,29 @@ class AttnStage:
             )
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         KVD = int(os.environ.get("ATTN_KVDEPTH", "3"))
-        assert KVD <= KVD_MAX and KB * HDT * KV_TILE <= KV_CHUNK
         # CBs used only by one role sit on that role's cores (cores of different roles reuse the same L1)
         hcrs = rect_crs([self.cores[i] for i in range(self.N) if role[i] == "H"])
         rcrs = rect_crs([self.cores[i] for i in range(self.N) if role[i] == "R"])
         CT = KB * HDT
+        ccrs = rect_crs([self.cores[i] for i in range(self.N) if role[i] == "C"])
+        # K/V chunk buffers: in each role's free arena range, as many chunks as fit (<= KVD, >= 1)
+        kvcbs = []
+        self.kvd = {}
+        for rr, rc, start in (("H", hcrs, OFF_H_END), ("R", rcrs, OFF_R_END), ("C", ccrs, OFF_COMMON_END)):
+            if not any(role[i] == rr for i in range(self.N)):
+                continue
+            d = min(KVD, (ARENA_BYTES - start) // (2 * CT * KV_TILE))
+            assert d >= 1, (rr, start, CT, KV_TILE)
+            self.kvd[rr] = d
+            kvcbs += [
+                _cb(CB_K, rc, d * CT, b8, tensor=self.arena, offset=start),
+                _cb(CB_V, rc, d * CT, b8, tensor=self.arena, offset=start + d * CT * KV_TILE),
+            ]
         W = HDTR + 2  # reducer stack tiles per 32-slot block
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
         nblk = pmax // 32
         cbs = [
             _cb(CB_PLAN, crs, 1),
-            # K/V chunk buffers live in the arena (not in the static CB region)
-            _cb(CB_K, crs, KVD * CT, b8, tensor=self.arena, offset=OFF_KV),  # KVD chunks: 1 in compute, 2 read
-            _cb(CB_V, crs, KVD * CT, b8, tensor=self.arena, offset=OFF_KV + KVD * CT * KV_TILE),
             _cb(CB_MASK, crs, KB),
             _cb(CB_SCAL, crs, 1),
             _cb(CB_ZERO, crs, 1),
@@ -633,7 +664,7 @@ class AttnStage:
             _cb(CB_OB, crs, HDT),
             _cb(CB_FIN, crs, WF),
             _cb(CB_ORM, crs, WF),
-            _cb(CB_HX, crs, HDT, tensor=self.arena, offset=OFF_HIN),
+            _cb(CB_HX, hcrs, HDT, tensor=self.arena, offset=OFF_HIN),
             _cb(CB_COS, hcrs, 2 * NRT, f32),
             _cb(CB_RSTG, hcrs, 2 * NRT, f32),
             _cb(CB_NW, hcrs, HDT),
@@ -642,27 +673,28 @@ class AttnStage:
             _cb(CB_RS, hcrs, 1, f32),
             _cb(CB_XN, hcrs, HDT),
             _cb(CB_QT, hcrs, HDT),
-            _cb(CB_QROWS, crs, HDT, tensor=self.arena, offset=OFF_QROWS),
-            _cb(CB_KOUT, crs, HDT, b8, tensor=self.arena, offset=OFF_KVP),
-            _cb(CB_VOUT, crs, HDT, b8, tensor=self.arena, offset=OFF_KVP + VOFF),
-            _cb(CB_OSTK, crs, nblk * W, tensor=self.arena, offset=OFF_OSTK),
-            _cb(CB_STK, rcrs, nblk * W),
-            _cb(CB_MREF, rcrs, nblk),
-            _cb(CB_SEL, rcrs, nblk),
+            _cb(CB_QROWS, hcrs, HDT, tensor=self.arena, offset=OFF_QROWS),
+            _cb(CB_KOUT, hcrs, HDT, b8, tensor=self.arena, offset=OFF_KVP),
+            _cb(CB_VOUT, hcrs, HDT, b8, tensor=self.arena, offset=OFF_KVP + VOFF),
+            _cb(CB_OSTK, rcrs, RING * W, tensor=self.arena, offset=OFF_OSTK),
+            # the reducer streams the stack one 32-slot block at a time
+            _cb(CB_STK, rcrs, 2 * W),
+            _cb(CB_MREF, rcrs, 2),
+            _cb(CB_SEL, rcrs, 2),
             _cb(CB_E, rcrs, 1, f32),
             _cb(CB_ET, rcrs, 1, f32),
-            _cb(CB_W, rcrs, nblk),
+            _cb(CB_W, rcrs, 1),
             _cb(CB_LINV, rcrs, 1, f32),
-            _cb(CB_W2, rcrs, nblk),
+            _cb(CB_ACC, rcrs, HDTR + 1, f32),
             _cb(CB_ROUT, rcrs, HDTR),
             _cb(CB_WSCR, crs, 1),
             _cb(CB_RSCR, crs, 2),
             _cb(CB_OSTG, rcrs, HDTR, page=1024),
             _cb(CB_NEG, crs, 1),
-        ]
+        ] + kvcbs
         sems = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)
-            for i in (SEM_QKV, SEM_H, SEM_HUB, SEM_PART)
+            for i in (SEM_QKV, SEM_H, SEM_HUB, SEM_FREE)
         ]
         sems.append(ttnn.SemaphoreDescriptor(id=SEM_OUT, core_ranges=self.out_crs, initial_value=0))
         return kernels, cbs, sems, N_QH

@@ -31,6 +31,8 @@ constexpr uint32_t CT_PMAX = 8;     // reducer stack rows
 constexpr uint32_t CT_NKVH = 9;     // kv H cores (k and v H cores signalling the hub)
 constexpr uint32_t CT_RPH = 10;     // reducers per q head (each owns HDT / RPH output tiles)
 constexpr uint32_t CT_TH = 11;      // M activation tile height (2/4/8/16): q/k/v in and attn out are [TH, 32] tiles
+constexpr uint32_t CT_PSMIN = 13;   // fewest chunks per piece
+constexpr uint32_t CT_RB = 14;      // reducer stack ring blocks (32 slots each)
 constexpr uint32_t CT_NPU =
     12;  // most pieces (partial softmaxes) per user and kv group: fixes the batch-invariant split
 
@@ -67,7 +69,8 @@ constexpr uint32_t RA_HUB = 50;   // hub core (x<<16|y): gathers the "H done" si
 constexpr uint32_t RA_ISHUB = 51;
 // q rows of all users [B][16 heads][hd] gathered on the hub and multicast to every chunk core (small B), 0 = off
 constexpr uint32_t RA_QALL = 52;
-constexpr uint32_t RA_COUNT = 53;
+constexpr uint32_t RA_CNT = 53;  // reducers: per-user piece arrival counters (16 words, L1)
+constexpr uint32_t RA_COUNT = 54;
 // common runtime args: [0, N_XY) xy of the chunk cores, then N + 1 cumulative plan-core weights (sum 65536)
 constexpr uint32_t N_XY = 90;
 
@@ -78,7 +81,7 @@ constexpr uint32_t HK_NONE = 0, HK_Q = 1, HK_K = 2, HK_V = 3, HK_KV = 4;
 constexpr uint32_t SEM_QKV = 8;
 constexpr uint32_t SEM_H = 9;     // chunk cores: all H outputs ready (one multicast increment from the hub)
 constexpr uint32_t SEM_HUB = 10;  // hub: H cores done (unicast increments)
-constexpr uint32_t SEM_PART = 11;
+constexpr uint32_t SEM_FREE = 11;  // chunk cores: reducer stack blocks freed (every reducer increments per block)
 constexpr uint32_t SEM_OUT = 12;  // hub: reducers' output tiles landed on the M cores
 constexpr uint32_t SEM_ATTN = 0;
 
@@ -128,7 +131,7 @@ constexpr uint32_t CB_E = 35;
 constexpr uint32_t CB_ET = 36;
 constexpr uint32_t CB_W = 37;
 constexpr uint32_t CB_LINV = 38;
-constexpr uint32_t CB_W2 = 39;
+constexpr uint32_t CB_ACC = 39;  // reducer accumulators (fp32): W @ O parts, W @ l
 constexpr uint32_t CB_ROUT = 40;
 constexpr uint32_t CB_WSCR = 41;
 constexpr uint32_t CB_RSCR = 42;

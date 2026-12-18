@@ -457,15 +457,21 @@ void chunk_phase(uint32_t np) {
 }
 
 // ---------------- reducer ----------------
+// Streams the stack one 32-slot block at a time (the writer pushes each block's rows, Mref and Sel):
+//   e = exp(m - Mref[user of slot]), W = Sel * e^T, ACC += [W @ O_part | W @ l] (fp32, packer L1 accumulation),
+// then out = ACC_O / ACC_l. The sums run over slots in a fixed order; a user's slots depend only on its position.
 void red_phase(uint32_t nblk) {
     constexpr uint32_t W = HDTR + 2;
-    compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(nblk);
-    cb_wait_front(CB_STK, nblk * W);
-    cstamp(23);
-    cb_wait_front(CB_MREF, nblk);
-    cb_wait_front(CB_SEL, nblk);
-    cb_reserve_back(CB_W, nblk);
+    constexpr uint32_t NA = HDTR + 1;  // accumulators: O part tiles, then l
+    cb_reserve_back(CB_ACC, NA);
     for (uint32_t k = 0; k < nblk; ++k) {
+        compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(1);
+        cb_wait_front(CB_STK, W);
+        if (k == 0) {
+            cstamp(23);
+        }
+        cb_wait_front(CB_MREF, 1);
+        cb_wait_front(CB_SEL, 1);
         // e = exp(m - Mref) (column 0)
         cb_reserve_back(CB_E, 1);
         reconfig_data_format(CB_STK, CB_MREF);
@@ -473,7 +479,7 @@ void red_phase(uint32_t nblk) {
         sub_init(CB_STK, CB_MREF);
         exp_tile_init();
         acq();
-        sub_tiles(CB_STK, CB_MREF, k * W + HDTR + 1, k, 0);
+        sub_tiles(CB_STK, CB_MREF, HDTR + 1, 0, 0);
         exp_tile(0);  // rows are slots: all 32
         rel_pack(1, CB_E);
         cb_push_back(CB_E, 1);
@@ -490,62 +496,67 @@ void red_phase(uint32_t nblk) {
         cb_pop_front(CB_E, 1);
         // W = Sel * bcast_row(eT)
         cb_wait_front(CB_ET, 1);
+        cb_reserve_back(CB_W, 1);
         reconfig_data_format(CB_SEL, CB_ET);
         pack_reconfig_data_format(CB_W);
         mul_bcast_rows_init(CB_SEL, CB_ET);
         acq();
-        mul_tiles_bcast_rows(CB_SEL, CB_ET, k, 0, 0);
+        mul_tiles_bcast_rows(CB_SEL, CB_ET, 0, 0, 0);
         rel_pack(1, CB_W);
+        cb_push_back(CB_W, 1);
         cb_pop_front(CB_ET, 1);
+        cb_pop_front(CB_MREF, 1);
+        cb_pop_front(CB_SEL, 1);
+        // ACC += W @ [O part | l]
+        cb_wait_front(CB_W, 1);
+        reconfig_data_format(CB_STK, CB_W);
+        pack_reconfig_data_format(CB_ACC);
+        matmul_init(CB_W, CB_STK, 0);
+        if (k > 0) {
+            pack_reconfig_l1_acc(1);
+        }
+        for (uint32_t a0 = 0; a0 < NA; a0 += DG) {
+            const uint32_t n = NA - a0 < DG ? NA - a0 : DG;
+            acq();
+            for (uint32_t d = 0; d < n; ++d) {
+                matmul_tiles(CB_W, CB_STK, 0, a0 + d, d);
+            }
+            rel_pack(n, CB_ACC, a0, true);
+        }
+        if (k > 0) {
+            pack_reconfig_l1_acc(0);
+        }
+        cb_pop_front(CB_W, 1);
+        cb_pop_front(CB_STK, W);
     }
-    cb_push_back(CB_W, nblk);
-    cb_wait_front(CB_W, nblk);
-    // Linv = 1 / (W @ l)
+    cb_push_back(CB_ACC, NA);
+    cb_wait_front(CB_ACC, NA);
+    // Linv = 1 / l
     cb_reserve_back(CB_LINV, 1);
-    reconfig_data_format(CB_STK, CB_W);
+    reconfig_data_format_srca(CB_ACC);
     pack_reconfig_data_format(CB_LINV);
-    matmul_init(CB_W, CB_STK, 0);
+    copy_init(CB_ACC);
     acq();
-    for (uint32_t k = 0; k < nblk; ++k) {
-        matmul_tiles(CB_W, CB_STK, k, k * W + HDTR, 0);
-    }
+    copy_tile(CB_ACC, HDTR, 0);
     binop_with_scalar_tile_init();
-    add_unary_tile(0, 0x0DA24260u);  // + 1e-30: rows without partials have L = 0 (and W = 0, so out = 0)
+    add_unary_tile(0, 0x0DA24260u);  // + 1e-30: rows without partials have l = 0 (and O = 0, so out = 0)
     recip_tile_init();
     recip_tile(0);
     rel_pack(1, CB_LINV);
     cb_push_back(CB_LINV, 1);
     cb_wait_front(CB_LINV, 1);
-    // W2 = W * bcast_col(Linv)
-    cb_reserve_back(CB_W2, nblk);
-    reconfig_data_format(CB_W, CB_LINV);
-    pack_reconfig_data_format(CB_W2);
-    mul_bcast_cols_init(CB_W, CB_LINV);
-    for (uint32_t k = 0; k < nblk; ++k) {
-        acq();
-        mul_tiles_bcast_cols(CB_W, CB_LINV, k, 0, 0);
-        rel_pack(1, CB_W2);
-    }
-    cb_push_back(CB_W2, nblk);
-    cb_wait_front(CB_W2, nblk);
-    // out[dt] = W2 @ O_stack[dt]
-    reconfig_data_format(CB_STK, CB_W2);
+    // out[dt] = ACC_O[dt] * bcast_col(Linv)
+    reconfig_data_format(CB_ACC, CB_LINV);
     pack_reconfig_data_format(CB_ROUT);
-    matmul_init(CB_W2, CB_STK, 0);
+    mul_bcast_cols_init(CB_ACC, CB_LINV);
     for (uint32_t dt = 0; dt < HDTR; ++dt) {
         cb_reserve_back(CB_ROUT, 1);
         acq();
-        for (uint32_t k = 0; k < nblk; ++k) {
-            matmul_tiles(CB_W2, CB_STK, k, k * W + dt, 0);
-        }
+        mul_tiles_bcast_cols(CB_ACC, CB_LINV, dt, 0, 0);
         rel_pack(1, CB_ROUT);
         cb_push_back(CB_ROUT, 1);
     }
-    cb_pop_front(CB_STK, nblk * W);
-    cb_pop_front(CB_MREF, nblk);
-    cb_pop_front(CB_SEL, nblk);
-    cb_pop_front(CB_W, nblk);
-    cb_pop_front(CB_W2, nblk);
+    cb_pop_front(CB_ACC, NA);
     cb_pop_front(CB_LINV, 1);
     cstamp(24);
 }
