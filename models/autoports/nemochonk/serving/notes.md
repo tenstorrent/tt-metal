@@ -894,3 +894,24 @@ decode and 3472 new prompt t/s during prefill. At those rates, 94%,
 using each difficulty's p90 for every task gives 4.87 h at 90% reuse.
 These are sensitivity checks. Tool delays and cache evictions may
 change those rates. Startup and verification are separate.
+
+## Intermediate prompt trace
+
+Estimate 0.08 agent h. In the B8/32 replay at 1797597639, 482 of
+5312 physical prefill operations have 513–1024 valid rows. A new
+T1024 trace would eliminate approximately 494K padded rows across
+that 100-task projection. Interpolating suffix times from T512
+and T2048 projects ~55–98 s saved on ~1.92 h. The difference depends
+on decode ordering, snapshot eviction and how quickly performance
+reaches the streaming rate. Keep the trace off by default until
+validating every stage on hardware.
+
+Implementation 0.08 agent h. Use `--prefill-1024` with the same
+scheduler chunk setting to add the physical T1024 graph. The
+automatic budget grows by 16 MB per chip. No longer-lived activation
+storage is added. CPU validation passed 66 tests, including both
+projection schedules and trace sizing. A mock of `Prefill.run`
+verified the selected last trace for every length 1–4096 after
+65,536 tokens with both T2048 and T4096 physical maxima, with and
+without the intermediate trace. This checks dispatch only. Validate
+served cold vs repeated SWE turns and physical timing separately.

@@ -98,6 +98,27 @@ class TestReplay(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid suffix"):
                 profile(root, 4096)
 
+    def test_intermediate_rows_and_64k_suffix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [
+                "suffix " + json.dumps(dict(prefix=p, rows=n, seconds=n * p / 65536))
+                for p in (4096, 32768, 65536)
+                for n in (128, 512, 1024, 2048, 4096)
+            ]
+            (root / "output.log").write_text("\n".join(rows))
+            regular = profile(root, 2048)
+            extra = profile(root, 2048, include_1024=True)
+            self.assertNotIn(1024, regular)
+            self.assertNotIn(4096, extra)
+            self.assertEqual(prefill(513, 65536, regular), 2048)
+            self.assertEqual(prefill(512, 65536, extra), 512)
+            for n in range(513, 1025):
+                self.assertEqual(prefill(n, 65536, extra), 1024)
+            self.assertEqual(prefill(1024, 49152, extra), 768)
+            self.assertEqual(prefill(1025, 65536, extra), 2048)
+            self.assertEqual(prefill(1025, 131072, extra), 2048)
+
     def test_continuous_admission(self):
         result = gpqa([(128, 11), (128, 6), (128, 6)], 2)
         self.assertEqual(result["underfilled_tail_s"], 0)

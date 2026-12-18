@@ -480,6 +480,8 @@ def run(
         )
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
         control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
+        if paired and screen_rows:
+            options["paired"] = False
         reference = bind(
             mesh,
             inputs,
@@ -579,7 +581,7 @@ def check_case(mesh, args, ckpt, path):
         variants = [(False, False, False), (True, a.spaced_cutoff, a.adaptive_compact)]
     else:
         variants = [(a.global_cutoff, a.spaced_cutoff, a.adaptive_compact)]
-    if a.fast_compact:
+    if a.fast_compact or (a.paired and a.screen_rows):
         a.check_transport = True
     if a.compare_fast_tiles:
         assert a.short_direct and a.queries == a.shards == 4

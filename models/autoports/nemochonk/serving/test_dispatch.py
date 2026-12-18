@@ -158,6 +158,42 @@ class TestDispatch(unittest.TestCase):
                 for key, value in (("--chunk", chunk), ("--pack-prefill", width), ("--trace-bytes", mb * 1000000)):
                     self.assertEqual(argv[argv.index(key) + 1], str(value))
 
+    def test_1024_opt_in(self):
+        base = [
+            "--users",
+            "8",
+            "--context",
+            "131072",
+            "--chunk",
+            "2048",
+            "--kv-tokens",
+            "524288",
+            "--prefix-slots",
+            "32",
+        ]
+        for extra, width, mb in (
+            (base, 0, 80),
+            ([*base, "--prefill-4096", "--chunk", "4096"], 0, 112),
+            (["--users", "16"], 16, 208),
+            (["--users", "16", "--chunk", "2048"], 16, 176),
+            (["--users", "16", "--trace-bytes", "144000000"], 4, 144),
+            (["--users", "16", "--pack-prefill", "8"], 8, 176),
+        ):
+            with self.subTest(extra=extra), TemporaryDirectory() as temp:
+                low = options([*extra, "--prefill-1024"])
+                self.assertEqual((low.pack_prefill, low.trace_bytes, low.ring_kib), (width, mb * 1000000, 149))
+                env, cmd = command(low, temp)
+                self.assertEqual(env["NEMO_PREFILL_1024"], "1")
+                self.assertEqual(
+                    json.loads(cmd[cmd.index("--additional-config") + 1])["tt"]["trace_region_size"], mb * 1000000
+                )
+                with TemporaryDirectory() as baseline:
+                    control, _ = command(options(extra), baseline)
+                self.assertEqual(control["NEMO_PREFILL_1024"], "0")
+        for extra in ([*base, "--trace-bytes", "79999999"], ["--standin"]):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                options([*extra, "--prefill-1024"])
+
     def test_million_physical_override(self):
         from . import spec_sweep
 
@@ -346,6 +382,7 @@ class TestDispatch(unittest.TestCase):
             (gpqa, 4096, 16, True, 192),
             ([*gpqa, "--pack-prefill", "4", "--no-prefill-4096", "--trace-bytes", "96000000"], 2048, 4, False, 96),
             (swe, 2048, 0, False, 64),
+            ([*swe, "--prefill-1024"], 2048, 0, False, 80),
             (swe, 4096, 0, False, 64),
             ([*swe, "--prefill-4096"], 4096, 0, True, 96),
         ):
@@ -363,6 +400,7 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(argv.count("--prefill-4096"), int(physical))
             self.assertEqual(argv.count("--no-prefill-4096"), int(not physical))
             cfg = options(argv)
+            self.assertEqual(cfg.prefill_1024, "--prefill-1024" in args)
             self.assertTrue(cfg.device_prefill)
             self.assertEqual(cfg.prefix_prompt_only, args[0] == "swe100")
             self.assertTrue(cfg.device_seeded_companions)

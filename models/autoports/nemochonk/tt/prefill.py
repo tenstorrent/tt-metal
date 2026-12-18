@@ -35,6 +35,8 @@ class LongExchange(Exchange):
 
 class Prefill:
     buckets = (128, 512, 2048)
+    if os.environ.get("NEMO_PREFILL_1024") == "1":
+        buckets = (128, 512, 1024, 2048)
     if os.environ.get("NEMO_PREFILL_CHUNK") == "4096":
         buckets += (4096,)
     # Ordered K accumulation with 128-row projection reuse. Keep the

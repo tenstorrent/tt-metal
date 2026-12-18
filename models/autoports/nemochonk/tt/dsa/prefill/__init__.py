@@ -172,7 +172,12 @@ def bind(
         if not share_short:
             assert tokens == 512 and queries == 8 and shards == 6 and split_index and prefetch_index and trim_merge
         assert n == 96 and own_queries and lookahead and block_size % 32 == 0
-        assert not (cache.TILED_INDEX or paired or burst or peer_index or tagged_index or probe)
+        assert not (cache.TILED_INDEX or burst or peer_index or tagged_index or probe)
+        if paired:
+            # Paired scoring needs a three-page lookahead for the NCRISC
+            # consumer. Only the aligned, raw-page long stream uses it.
+            assert queries == 8 and shards == 6 and screen_rows and align_cutoff
+            assert multicast_after == 32768 and not (multicast_tiles or fifth_cutoff or spaced_cutoff)
         assert grid.x >= 11 and grid.y >= 10
         # Each group shares a single loader and an acknowledgement
         # counter per slot. Minimize sends across physical NoC gaps.
@@ -291,13 +296,14 @@ def bind(
     # With one epoch, all index tiles have drained before IDS lets
     # NCRISC write the first Q or KV row. Preserve IQ_RM and WEIGHTS
     # in place for near-cutoff rescoring. Keep a separate K_T when
-    # paired scoring uses it before SORT is released.
+    # paired scoring uses it before SORT is released. With paired
+    # multicast, IK (reusing DATA) has room for both pages instead.
     reuse = {}
     if n // shards * cluster >= tokens:
         reuse = {3: 20, 5: 10, 6: 12, 7: 21, 11: 20}
         if burst or tagged_index or peer_index:
             reuse.update({5: 12, 6: 10})
-        if not paired:
+        if not paired or multicast_index:
             reuse[23] = 18
     for earlier, later in reuse.items():
         aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
@@ -556,7 +562,7 @@ def bind(
         max_scores = True
         cache_options.append(("SCREEN_ROWS", "1"))
     if max_scores:
-        assert compact and not paired
+        assert compact and (not paired or multicast_index)
         cache_options.append(("MAX_SCORES", "1"))
     if preload_scores:
         assert compact

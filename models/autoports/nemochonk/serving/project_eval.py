@@ -35,7 +35,7 @@ def step(count, context):
     return STEP_MS[bucket] * 0.001 * (1 + 0.065 * min(1.6, max(0, (context - 128) / (32768 - 128))))
 
 
-def profile(root, chunk):
+def profile(root, chunk, *, include_1024=False):
     """Load the suffix trials for each physical bucket from tt.bench_prompt."""
     costs = {}
     with (root / "output.log").open() as stream:
@@ -46,14 +46,19 @@ def profile(root, chunk):
                 if key in costs or not 0 < item["seconds"] < math.inf:
                     raise ValueError(f"Invalid suffix profile at {key}")
                 costs[key] = item["seconds"] * 1000
+    sizes = (128, 512, 1024, 2048, 4096) if include_1024 else (128, 512, 2048, 4096)
+    prefixes = (4096, 32768, 65536) if (128, 65536) in costs else (4096, 32768)
     try:
-        return {rows: (costs[rows, 4096], costs[rows, 32768]) for rows in (128, 512, 2048, 4096) if rows <= chunk}
+        return {n: tuple(costs[n, prefix] for prefix in prefixes) for n in sizes if n <= chunk}
     except KeyError as exc:
         raise ValueError(f"Missing suffix profile for rows, prefix {exc}") from exc
 
 
 def prefill(size, position=0, costs=SUFFIX_MS):
-    small, large = costs[next(k for k in costs if k >= size)]
+    values = costs[next(k for k in costs if k >= size)]
+    small, large = values[:2]
+    if len(values) == 3 and position > 32768:
+        return 0.001 * (large + (values[2] - large) * min(1, (position - 32768) / 32768))
     return 0.001 * (small + (large - small) * min(1, max(0, (position - 4096) / (32768 - 4096))))
 
 
@@ -353,20 +358,21 @@ def main():
     p.add_argument("--swe", type=Path, nargs="+", help="Serial SWE jobs or a simultaneous swe-short job")
     p.add_argument("--users", type=int, nargs="+", choices=range(1, 17))
     p.add_argument("--slots", type=int, nargs="+", default=[16, 24, 32], choices=range(1, 33))
+    p.add_argument("--swe-1024", action="store_true", help="Use the measured 1024-row physical trace")
     p.add_argument("--swe-chunk", type=int, choices=(2048, 4096), default=2048)
     p.add_argument("--swe-profile", type=Path, help="tt.bench_prompt job directory with 4K and 32K suffix trials")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--samples", type=int, default=120)
     args = p.parse_args()
-    if args.swe_chunk == 4096 and not args.swe_profile:
-        p.error("Select --swe-profile with 4096-row suffix trials")
+    if (args.swe_chunk == 4096 or args.swe_1024) and not args.swe_profile:
+        p.error("Select --swe-profile with the requested suffix trials")
     if args.samples < 1 or not (args.gpqa or args.swe):
         p.error("Supply job directories and a positive sample count")
     for root in args.gpqa or []:
         for users in args.users or [8, 16]:
             print(json.dumps(sample_gpqa(root, users, args.seed, args.samples)))
     if args.swe:
-        costs = profile(args.swe_profile, args.swe_chunk) if args.swe_profile else SUFFIX_MS
+        costs = profile(args.swe_profile, args.swe_chunk, include_1024=args.swe_1024) if args.swe_profile else SUFFIX_MS
         tasks = []
         for root in args.swe:
             tasks.extend(recorded_tasks(root))

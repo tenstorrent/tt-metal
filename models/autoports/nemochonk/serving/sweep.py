@@ -41,6 +41,8 @@ def flags(args):
     result = []
     if getattr(args, "no_parser_cache", False):
         result.append("--no-parser-cache")
+    if getattr(args, "prefill_1024", False):
+        result.append("--prefill-1024")
     if getattr(args, "prefill_4096", None) is not None:
         result.append("--prefill-4096" if args.prefill_4096 else "--no-prefill-4096")
     if getattr(args, "interleave", None) is not None:
@@ -242,6 +244,8 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
+            if getattr(args, "prefill_1024", False):
+                info["prefill_1024"] = True
             if getattr(args, "prefill_4096", False):
                 info["prefill_4096"] = True
             if getattr(args, "interleave", None) is not None:

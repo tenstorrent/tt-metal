@@ -1586,3 +1586,27 @@ ran four consecutive rounds on 28282168 keys. Every one of the 8192
 quantiles matched a stable host sort after clipping each input shard
 at 2048 keys, with ordered candidate lists. Use --compare-fast-cutoff
 with --global-cutoff for device comparisons to the full selection.
+
+### Pair score tiles in the long multicast scan
+
+Estimate 0.12 h. At prefix 1048064 with 5459 key pages per shard,
+job 1797596872 took 29.37 µs/token for index scoring, of which 11.92
+was spent in cutoffs and 3.54 consuming scores. At 1024 HiFi4
+cycles per 32 keys per worker, compute alone takes at least
+8.09 µs/token. Paired FPU dispatch cuts 2730 tilize/reconfigure
+sequences per worker without changing the number of tile products.
+At 500 cycles of overhead per sequence this is 1.97 µs/token at 1M.
+Use the 16 BF16 tiles aliased to DATA for two eight-tile buffers.
+Preserve the four FP32 score slots and allow three pages of lookahead
+before either input stream blocks. Run SFPU screening independently
+on both products, with the final singleton retaining its old path.
+
+Implementation and host tests took 0.032 h. The two consumers,
+one key source and one compute processor advanced to completion
+across 626962 reachable queue states through 5462 pages. At 4, 8
+and 16 multicast readers, 122352 rank/start schedules passed the
+conservative three-page lookahead check including every cutoff
+boundary. There is no new CB or semaphore. Reuse the existing score
+pair helper with two additional SFPU reductions. The device A/B
+uses --paired --screen-rows --multicast-after 32768 --align-cutoff,
+comparing every output and rank-local ID against singleton scores.

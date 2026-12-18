@@ -99,8 +99,8 @@ def options(argv=None):
         resolve_service(args)
     except ValueError as exc:
         parser.error(str(exc))
-    if args.prefill_4096 and args.standin:
-        parser.error("The 4096-row trace needs the real model")
+    if (args.prefill_4096 or args.prefill_1024) and args.standin:
+        parser.error("Extra prompt traces require the real model")
     if args.pack_prefill and (args.users < args.pack_prefill or args.standin or args.prefix_slots):
         parser.error(
             f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
@@ -179,6 +179,7 @@ def command(args, directory):
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
+        "NEMO_PREFILL_1024": str(int(args.prefill_1024)),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
         "NEMO_DEVICE_SEEDED_COMPANIONS": str(int(args.device_seeded_companions)),
         "NEMO_DEVICE_PREFILL": str(int(args.device_prefill)),

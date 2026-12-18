@@ -214,21 +214,26 @@ ALWI void rank_scores(
     cb_wait_front(WEIGHTS, 1);
     uint32_t k = 0;
 #ifdef PAIRED_SCORES
-    // K_T holds two consecutive rows of index keys. This variant
-    // keeps K_T separate from the selector's scratch allocation.
+#ifdef MULTICAST_INDEX
+    // The 16-tile IK ring is idle until the score scan. Its two
+    // eight-tile halves can be reused without a separate K_T buffer.
+    constexpr uint32_t pair_source = IK;
+#else
+    constexpr uint32_t pair_source = K_T;
+#endif
     static_assert(EPOCH >= TOKENS);
     for (; k + 32 < count; k += 64) {
-        tilize_rows<IK_RM, K_T, 4, 2>();
-        configure(K_T, IQ, LOGITS);
+        tilize_rows<IK_RM, pair_source, 4, 2>();
+        configure(pair_source, IQ, LOGITS);
         cb_reserve_back(LOGITS, 2);
         if (both) {
             cb_reserve_back(SECOND_LOGITS, 2);
         }
         tile_regs_acquire();
-        matmul_init(IQ, K_T, 1);
+        matmul_init(IQ, pair_source, 1);
         for (uint32_t n = 0; n < 2; ++n) {
             for (uint32_t d = 0; d < 4; ++d) {
-                matmul_tiles(IQ, K_T, d, 4 * n + d, n);
+                matmul_tiles(IQ, pair_source, d, 4 * n + d, n);
             }
         }
         copy_init(WEIGHTS);
@@ -236,12 +241,16 @@ ALWI void rank_scores(
         binop_with_scalar_tile_init();
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<64>, 0, VectorMode::R)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 1, VectorMode::R)));
+#ifdef MAX_SCORES
+        MATH((_llk_math_eltwise_unary_sfpu_params_(score_maxima, 0, VectorMode::RC_custom)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(score_maxima, 1, VectorMode::RC_custom)));
+#endif
         pack_result<LOGITS, 2>();
         cb_push_back(LOGITS, 2);
         if (both) {
             cb_push_back(SECOND_LOGITS, 2);
         }
-        cb_pop_front(K_T, 8);
+        cb_pop_front(pair_source, 8);
     }
 #endif
     for (; k < count; k += 32) {

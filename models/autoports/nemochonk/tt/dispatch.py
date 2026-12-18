@@ -18,6 +18,11 @@ TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 8: 160_000_000, 16: 192_000_0
 
 def service_options(parser):
     parser.add_argument(
+        "--prefill-1024",
+        action="store_true",
+        help="Add an experimental intermediate trace for 513–1024 prompt rows and 16 MB of trace space.",
+    )
+    parser.add_argument(
         "--prefill-4096",
         action=argparse.BooleanOptionalAction,
         help="Force or disable the 4096-row prefill trace. Set --chunk separately for admission.",
@@ -37,8 +42,10 @@ def resolve_service(args):
     normal = not (args.standin or args.prefix_slots or args.device_penalties)
     bf16 = not CacheSize(args.kv_tokens, args.users).compact
 
+    extra = 16_000_000 if args.prefill_1024 else 0
+
     def fits(size):
-        return args.trace_bytes is None or args.trace_bytes >= size
+        return args.trace_bytes is None or args.trace_bytes >= size + extra
 
     # Keep the existing four-lane fallback within explicit small budgets.
     # Smaller scheduler slices do not need the larger physical trace.
@@ -61,11 +68,12 @@ def resolve_service(args):
             args.pack_prefill = 16
         else:
             args.pack_prefill = 4 if eligible and fits(reserves[4]) else 0
-    reserve = reserves[args.pack_prefill]
+    reserve = reserves[args.pack_prefill] + extra
     if args.trace_bytes is None:
         args.trace_bytes = reserve
-    elif args.prefill_4096 and args.trace_bytes < reserve:
-        raise ValueError(f"--prefill-4096 with --pack-prefill {args.pack_prefill} needs --trace-bytes >= {reserve}")
+    elif (args.prefill_4096 or args.prefill_1024) and args.trace_bytes < reserve:
+        profile = " ".join(f"--prefill-{n}" for n in (1024, 4096) if getattr(args, f"prefill_{n}"))
+        raise ValueError(f"{profile} with --pack-prefill {args.pack_prefill} needs --trace-bytes >= {reserve}")
 
 
 def ring_option(parser):

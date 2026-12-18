@@ -1,4 +1,4 @@
-Current item: Check server parameter suite and reconcile long-prompt bottlenecks | Started 2026-12-18T13:46:56Z | Next: Compare served active-row policy and diagnose index selection skew | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Stage T1024 prefix replay and paired index matmul | Started 2026-12-18T13:48:14Z | Next: Review API diagnostic evidence and bound score repair costs | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1060,3 +1060,5 @@ Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free
 13:45 UTC. The Q8/S6 --fast-compact variant uses Blackhole fast tilization only on converted BF16 data. The BFP8_B producer pair is retired during conversion. The extra full-selection comparison is automatic. Measured attention phase before return ~467 µs per query per owner at L64, with 128 tilizations of 8 tiles per query. At 0.25 µs per setup saved, the opportunity is 32 µs per owner per query, ~1.05 s at 1M if all exposed. Try with and without --kv-pairs.
 
 13:46 UTC. 1797600720 clean exit, elapsed board 0.238 h including initialization, cold and separate profile. Recomputed all stage sums, route counts and suffix floors. At cached 1046528, 128/512/2048 rows 207.02/292.02/978.76 ms. 125 CPU checks and 7 SWE checks passed. At L39 in the CPU 1M reference, through token 606208 with 145 GiB available on host. 1797601578 repeats the upstream API suite with 4096 enabled.
+
+13:48 UTC. T1024 is opt-in, 16 MB additional trace space. In 1797597639 SWE replay, generated-page reuse could avoid at most 38144 recomputed rows but fails cold alignment. Keep that off. T1024 projected benefit ~55–98 s at 100 tasks, see serving/notes.md. Require all 40 cold controls to match and all requested 32 snapshots to turn over at B8. 127 CPU tests plus 7 SWE image checks passed. T512 Q8/S6 paired score experiment estimates and host simulations in tt/dsa/README.md. Check both histogram methods on high-skew regional inputs.
