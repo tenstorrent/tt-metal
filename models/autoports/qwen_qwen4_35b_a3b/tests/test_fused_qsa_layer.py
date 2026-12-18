@@ -298,6 +298,7 @@ def golden(L, li, W, h, B, pos, ctx):
             gate = qg[:, 256:]
             k = apply_rope(rmsnorm_1p((x @ W.wk[256 * c : 256 * c + 256].T)[:, None], W.kn, EPS), cos, sin)[0]
             v = x @ W.wv[256 * c : 256 * c + 256].T
+            k, v = bf(k), bf(v)  # the new token attends to its own K / V as stored in the bf16 cache
             if c == 0:
                 kn_new[u] = [None, None]
                 inter[u] = dict(iq_raw=iqk[0, :512].view(4, 128), iqn=iq / math.sqrt(128), q_raw=[], qn=[], gate=[])
@@ -333,7 +334,7 @@ def main():
     Lc = int(pos[:B].max())  # shared context tokens
 
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20)
     try:
         L = WeightLoader(md)
         assert L.cfg.layer_types[li] == "qsa", L.cfg.layer_types[li]
@@ -378,7 +379,7 @@ def main():
         rope[:, :32], rope[:, 32:] = cs[:, :32], sn[:, :32]
         pa = f"layers.{li}.self_attn."
         nwv = torch.zeros(32, 768)
-        nwv[0] = torch.cat([1 + W.qn, 1 + W.kn, 1 + W.iqn, 1 + W.ikn])
+        nwv[:] = torch.cat([1 + W.qn, 1 + W.kn, 1 + W.iqn, 1 + W.ikn])  # full tiles (weights in every row)
         max_own = (MB + G - 1) // G
         keys_tiles = max(1, (max_own * 64 + 4095) // 4096)
         nbmax = MB * 16
@@ -519,6 +520,18 @@ def main():
                 ttnn.generic_op(io, mpd1 if i % 2 == 0 else mpd)
             ttnn.synchronize_device(md)
             print(f"avg wall {(time.time()-t0)/nrep*1e6:.1f} us (untraced, incl. dispatch; caches re-written)")
+            NL = 8
+            tid = ttnn.begin_trace_capture(md, cq_id=0)
+            for i in range(NL):
+                ttnn.generic_op(io, mpd1 if i % 2 == 0 else mpd)
+            ttnn.end_trace_capture(md, tid, cq_id=0)
+            ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
+            t1 = time.time()
+            for _ in range(nrep):
+                ttnn.execute_trace(md, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(md)
+            print(f"traced: {(time.time()-t1)/nrep/NL*1e6:.1f} us per program (trace of {NL})")
+            ttnn.release_trace(md, tid)
             ts = ts_read(t["ts"], md)
             for c in range(2):
                 st = ts[c]

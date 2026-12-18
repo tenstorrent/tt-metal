@@ -420,23 +420,25 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     read_pages(CA(A_QC), cb_qc, 0, 0, NQC, 1);
     cb_reserve_back(cb_anw, 24);
     read_pages(CA(A_NW), cb_anw, 0, 0, 24, 1);
-    cb_reserve_back(cb_cs, 8);
+    cb_reserve_back(cb_cs, 4);
     {  // rope rows (cos 32 | sin 32 fp32) for pos and the compressed-key position
         const InterleavedAddrGen<true> gr{.bank_base_address = CA(A_ROPE), .page_size = 256};
         noc_async_read(gr.get_noc_addr(c.pos), DMA("rope"), 256);
         noc_async_read(gr.get_noc_addr(c.comp ? 4 * (c.nb - 1) : c.pos), DMA("rope") + 256, 256);
-        qsa::zero_l1(get_write_ptr(cb_cs), 8 * 4096);
         noc_async_read_barrier();
+        invalidate_l1_cache();
+        // full tiles (value of column e in all 32 rows): cs[2i] = cos, cs[2i + 1] = sin (i = 0: pos, 1: comp key)
         const uint32_t cs = get_write_ptr(cb_cs);
         for (uint32_t i = 0; i < 2; i++) {
             const uint32_t rr = DMA("rope") + i * 256;
-            for (uint32_t e = 0; e < 32; e++) {
-                const uint32_t off = ((e >= 16) ? 3 * 1024 : 0) + ((e & 15) * 16 + (e & 15)) * 4;  // diagonal (e, e)
-                const uint32_t cv = p32(rr + e * 4)[0], sv = p32(rr + 128 + e * 4)[0];
-                p32(cs + (4 * i + 0) * 4096 + off)[0] = cv;
-                p32(cs + (4 * i + 1) * 4096 + off)[0] = sv;
-                p32(cs + (4 * i + 2) * 4096 + off)[0] = sv ^ 0x80000000u;
-                p32(cs + (4 * i + 3) * 4096 + off)[0] = cv;
+            for (uint32_t h = 0; h < 2; h++) {
+                const uint32_t t0 = cs + (2 * i + h) * 4096;
+                for (uint32_t r = 0; r < 32; r++) {
+                    const uint32_t ro = qsa::row_off32(r);
+                    for (uint32_t e = 0; e < 32; e++) {
+                        p32(t0 + ro + (e < 16 ? e * 4 : 1024 + (e - 16) * 4))[0] = p32(rr + h * 128 + e * 4)[0];
+                    }
+                }
             }
         }
     }
@@ -467,7 +469,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     noc_async_read_barrier();
     cb_push_back(cb_qc, NQC);
     cb_push_back(cb_anw, 24);
-    cb_push_back(cb_cs, 8);
+    cb_push_back(cb_cs, 4);
     flag_set(SEM_FPT);
     const uint32_t pt = DMA("pt");
 
@@ -1011,7 +1013,7 @@ ALWI void att_trisc(uint32_t eps_bits) {
                    leader = read_tile_value(cb_ctl, 0, C_LEADER), nt = read_tile_value(cb_ctl, 0, C_NT);
     cb_wait_front(cb_qc, NQC);
     cb_wait_front(cb_anw, 24);
-    cb_wait_front(cb_cs, 8);
+    cb_wait_front(cb_cs, 4);
     constexpr uint32_t M256 = 0x3b800000u, M128 = 0x3c000000u, P16 = 0x3d800000u, PI = 0x3db504f3u;
     norm_rope(cb_gq, 8, cb_anw, 0, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_q, M256, eps_bits, P16);
     norm_rope(cb_gq, 4, cb_anw, 16, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_iq, M128, eps_bits, PI);
@@ -1019,7 +1021,7 @@ ALWI void att_trisc(uint32_t eps_bits) {
         norm_rope(cb_gq, 8, cb_anw, 8, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_kn, M256, eps_bits, 0);
         if (comp) {
             comp_mean(cb_raw4, cb_qc, cb_ct);
-            norm_rope(cb_ct, 4, cb_anw, 20, cb_cs, 4, cb_qc, cb_asq, cb_w2, cb_atmp, cb_cn, M128, eps_bits, 0);
+            norm_rope(cb_ct, 4, cb_anw, 20, cb_cs, 2, cb_qc, cb_asq, cb_w2, cb_atmp, cb_cn, M128, eps_bits, 0);
         }
     }
     if (sparse) {
