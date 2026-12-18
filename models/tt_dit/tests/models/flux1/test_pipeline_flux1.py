@@ -100,8 +100,7 @@ def test_flux1_pipeline(
         pytest.skip("Skipping traced test in CI environment. Use Performance test for detailed timing analysis.")
 
     config = Flux1PipelineConfig.default(
-        mesh_shape=mesh_device.shape,
-        pipeline_config=pipeline_config,
+        **pipeline_config,
         enable_t5_text_encoder=enable_t5_text_encoder,
         use_torch_t5_text_encoder=use_torch_t5_text_encoder,
         use_torch_clip_text_encoder=use_torch_clip_text_encoder,

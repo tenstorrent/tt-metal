@@ -15,7 +15,6 @@ from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import is_blackhole
 from models.tt_dit.models.transformers.transformer_flux1 import Flux1Checkpoint
 from models.tt_dit.models.vae.vae_sd35 import VAEDecoderAdapter
 from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
@@ -27,7 +26,7 @@ from models.tt_dit.pipelines.pipeline_api import (
     PipelineAPIMixin,
     base_device_params,
     finish_device_params,
-    lookup_preset,
+    lookup_pipeline_config,
 )
 from models.tt_dit.solvers import EulerSolver, calculate_shift
 from models.tt_dit.utils.tensor import from_torch_to_devices
@@ -40,22 +39,20 @@ if TYPE_CHECKING:
 
 _VAE_SCALE_FACTOR = 16
 
+# Differences from BASE_PIPELINE_CONFIG_WH / _BH.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (1, 4): {"sp": (1, 0), "tp": (4, 1), "encoder_tp": (4, 1), "vae_tp": (4, 1), "num_links": 1},
-    (2, 4): {"sp": (2, 0), "tp": (4, 1), "encoder_tp": (4, 1), "vae_tp": (4, 1), "num_links": 1},
-    (4, 4): {"sp": (4, 0), "tp": (4, 1), "encoder_tp": (4, 1), "vae_tp": (4, 1), "num_links": 1},
-    (4, 8): {"sp": (4, 0), "tp": (8, 1), "encoder_tp": (4, 0), "vae_tp": (4, 0), "num_links": 4},
+    (1, 4): {"encoder_tp": (4, 1), "vae_tp": (4, 1)},
+    (2, 4): {"encoder_tp": (4, 1), "vae_tp": (4, 1)},
+    (4, 4): {"encoder_tp": (4, 1), "vae_tp": (4, 1)},
+    (4, 8): {"sp": (4, 0), "tp": (8, 1), "encoder_tp": (4, 0), "vae_tp": (4, 0)},
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    (1, 2): {"sp": (1, 0), "tp": (2, 1), "encoder_tp": (2, 1), "vae_tp": (2, 1), "num_links": 2},
-    (2, 2): {"sp": (2, 0), "tp": (2, 1), "encoder_tp": (2, 1), "vae_tp": (2, 1), "num_links": 2},
-    (2, 4): {"sp": (2, 0), "tp": (4, 1), "encoder_tp": (4, 1), "vae_tp": (4, 1), "num_links": 2},
-    (4, 8): {"sp": (4, 0), "tp": (8, 1), "encoder_tp": (4, 0), "vae_tp": (4, 0), "num_links": 2},
+    (1, 2): {"encoder_tp": (2, 1), "vae_tp": (2, 1)},
+    (2, 2): {"encoder_tp": (2, 1), "vae_tp": (2, 1)},
+    (2, 4): {"encoder_tp": (4, 1), "vae_tp": (4, 1)},
+    (4, 8): {"sp": (4, 0), "tp": (8, 1), "encoder_tp": (4, 0), "vae_tp": (4, 0)},
 }
-
-# The pipeline settings a preset sets, which `Flux1Pipeline.get_pipeline_config` accepts as overrides.
-_PRESET_KEYS = frozenset(key for preset in (*_PRESETS_WH.values(), *_PRESETS_BH.values()) for key in preset)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,13 +78,12 @@ class Flux1PipelineConfig:
     def default(
         cls,
         *,
-        mesh_shape: ttnn.MeshShape,
-        pipeline_config: dict | None = None,
-        topology: ttnn.Topology = ttnn.Topology.Linear,
-        num_links: int | None = None,
-        dit_parallel_config: DiTParallelConfig | None = None,
-        encoder_parallel_config: EncoderParallelConfig | None = None,
-        vae_parallel_config: VAEParallelConfig | None = None,
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        encoder_tp: tuple[int, int],
+        vae_tp: tuple[int, int],
+        num_links: int,
+        topology: ttnn.Topology,
         enable_t5_text_encoder: bool = True,
         use_torch_t5_text_encoder: bool = False,
         use_torch_clip_text_encoder: bool = False,
@@ -96,26 +92,12 @@ class Flux1PipelineConfig:
         cfg_enabled: bool = False,
         checkpoint_name: str,
     ) -> Flux1PipelineConfig:
-        if pipeline_config is not None:
-            preset = pipeline_config
-        else:
-            preset = (_PRESETS_BH if is_blackhole() else _PRESETS_WH).get(tuple(mesh_shape), {})
-
-        if dit_parallel_config is None:
-            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=preset["sp"], tp=preset["tp"])
-
-        if encoder_parallel_config is None:
-            encoder_parallel_config = EncoderParallelConfig.from_tuple(preset["encoder_tp"])
-
-        if vae_parallel_config is None:
-            vae_parallel_config = VAEParallelConfig.from_tuple(preset["vae_tp"])
-
         return cls(
             topology=topology,
-            num_links=num_links if num_links is not None else preset["num_links"],
-            dit_parallel_config=dit_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            vae_parallel_config=vae_parallel_config,
+            num_links=num_links,
+            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
+            encoder_parallel_config=EncoderParallelConfig.from_tuple(encoder_tp),
+            vae_parallel_config=VAEParallelConfig.from_tuple(vae_tp),
             enable_t5_text_encoder=enable_t5_text_encoder,
             use_torch_t5_text_encoder=use_torch_t5_text_encoder,
             use_torch_clip_text_encoder=use_torch_clip_text_encoder,
@@ -135,11 +117,15 @@ class Flux1Pipeline(PipelineAPIMixin):
 
     @classmethod
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        """The shape's preset settings for `Flux1PipelineConfig.default`, with `overrides` (preset keys) on top."""
-        unknown = overrides.keys() - _PRESET_KEYS
-        if unknown:
-            raise TypeError(f"unknown Flux1 preset keys: {', '.join(sorted(unknown))}")
-        return {**lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Flux1"), **overrides}
+        """The shape's settings for `Flux1PipelineConfig.default`, with `overrides` on top."""
+        return lookup_pipeline_config(
+            mesh_shape,
+            overrides,
+            wh=_PRESETS_WH,
+            bh=_PRESETS_BH,
+            pipeline="Flux1",
+            consumer=Flux1PipelineConfig.default,
+        )
 
     @classmethod
     def create_pipeline(
@@ -153,10 +139,7 @@ class Flux1Pipeline(PipelineAPIMixin):
         pipeline_config: dict | None = None,
     ) -> Flux1Pipeline:
         config = Flux1PipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            pipeline_config=pipeline_config
-            if pipeline_config is not None
-            else cls.get_pipeline_config(mesh_device.shape),
+            **(pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_device.shape)),
             width=width,
             height=height,
             cfg_enabled=cfg_enabled,
