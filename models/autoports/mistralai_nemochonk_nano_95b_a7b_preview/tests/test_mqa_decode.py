@@ -183,11 +183,15 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
                  else torch.zeros(16, 256))[:nh]
         p1, r1, p2, r2 = pcc(o_dev, o_set), rel(o_dev, o_set), pcc(o_dev, o_e2e), rel(o_dev, o_e2e)
         p3, r3 = pcc(o_dev, o_ref), rel(o_dev, o_ref)
+        # scale bias (a gain off 1 goes straight into the residual): least-squares gain vs the bf16-K/V device-set
+        # attention, bound 1e-3 as for every stage
+        o64, s64 = o_dev.double(), o_set.double()
+        gain = float((o64 * s64).sum() / (s64 * s64).sum()) if n_dev else 1.0
         if t + 1 <= D.TOPK:
             valid = torch.equal(sel_dev, sel_ref)
         print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} {n_chip} "
               f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 (dev set) "
-              f"pcc={p2:.5f} rel={r2:.4f} | vs fp32 top-k pcc={p3:.5f} rel={r3:.4f}", flush=True)
+              f"pcc={p2:.5f} rel={r2:.4f} | vs fp32 top-k pcc={p3:.5f} rel={r3:.4f} | gain {gain:.5f}", flush=True)
         if t + 1 > D.TOPK:
             print(f"    info(core0)={info[0]}{kinfo}", flush=True)
         if app_kv > 0 or app_ki > 0.02:
@@ -196,6 +200,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
             fails.append((batch, u, t, "select"))
         if p1 < 0.999 or p2 < 0.99:
             fails.append((batch, u, t, "out"))
+        if abs(gain - 1) > 1e-3:
+            fails.append((batch, u, t, f"gain {gain:.5f}"))
     ttnn.deallocate(cache.kv)
     ttnn.deallocate(cache.idx)
     return fails

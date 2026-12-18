@@ -78,11 +78,18 @@ Per step: the leader sends its 4 q heads to the other chips (fabric); every core
 owns (j % G == g; 1024 fp32 scores per matmul tile); 16-bit radix select of the mesh top-2048 in two 8-bit
 histogram rounds: slices merged over the NoC inside the chip, merged slices to the leader, chip histograms
 all-gathered over the fabric, the leader multicasts the threshold; tie quotas by chip then core order (the owner of
-the threshold bin's slice has every core's count). Each core gathers its selected K|V rows (1 KB reads) and runs
-flash attention for all 16 heads; the leader collects row maxima and multicasts the chip max; combiners (one per
-d tile) sum the cores' rescaled partials with a selection matmul and normalize; rows of chip d's heads go to chip
-d's leader (one fabric packet per user and chip), which combines the chips flash-decoding style
-(w_c = l_c exp(M_c - M), out = sum_c w_c o_c / sum_c w_c) and writes [B, 4 heads x 256].
+the threshold bin's slice has every core's count; the leader finds the threshold from per-slice totals first,
+then the bins of one slice). Each core gathers its selected K|V rows (1 KB reads) and runs flash attention for all
+16 heads in passes of up to 2 chunks (64 keys); it sends its row maxima m (fp32) into each combiner's A tile and its
+unscaled partials (O_k, l) as bf16 tile faces straight into the combiners' stack tiles (no untilize / tilize).
+Combiners (one per d tile) need no max exchange: on TRISC, R_h = column max-reduce of the A tiles (row r of A holds
+m of cores r and r+1, so each column half covers every core), W = exp(A - R), and the weighted selection tile
+rt = Sel16 (x) row 2rt of W (row-indexed broadcast); one matmul pass then gives sum_g w_g O_g and sum_g w_g l_g.
+All maxima are tf32-exact (outputs of the FPU max-reduce), so the FPU sees them without rounding and R is consistent
+between the combiner and the mesh combine. Rows of chip d's heads go to chip d's leader as 32 B face rows straight
+from the result tiles (one fabric packet per user and chip); the leader combines the chips flash-decoding style
+with one normalized weight tile (WS[h, r] = w_r / sum_c w_{4c+h}, w_r = l_c exp(M_c - M)) and one matmul per d tile,
+and writes [B, 4 heads x 256]. Inactive rows (pos < 0): no append, no page-table use, output row 0.
 Appends (K|V row, patched indexer-key tile) happen on the chip and core that own position t.
 
 Interface: decode.py docstring. Inputs per user: q [4 heads x 256] of this chip (unscaled), qi [4 x 128] after

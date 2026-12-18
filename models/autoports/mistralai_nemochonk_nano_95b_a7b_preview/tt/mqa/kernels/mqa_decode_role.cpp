@@ -41,6 +41,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "../../fused/kernels/sfpu_round.h"
+#include "mqa_sfpu.h"
 #include "api/compute/reconfig_data_format.h"
 #endif
 
@@ -715,22 +716,22 @@ void kernel_main() {
     tr.mark(6);
 
     // ---- send partials as tile faces: per d tile k, faces 0-1 of O_k (rows = heads, relative to my row max) and
-    //      face 0 of l (col 0) into combiner k % G's stack tile pair kk RT + g / 2 (kk = k / G): my 16 rows are
-    //      faces 0-1 (g even) or 2-3 (g odd). A core without keys sends zeros and l = 1e-30
+    //      of l (replicated over the columns) into combiner k % G's stack tile pair kk RT + g / 2 (kk = k / G): my
+    //      16 rows are faces 0-1 (g even) or 2-3 (g odd). A core without keys sends zeros and l = 1e-30
     const uint32_t sbase = base_of(cb_stackrm) + (g & 1) * 1024;
     uint32_t o0 = xb + 4 * X_SEND;
     if (nchunk) {
         cb_wait_front(cb_ofin, 9);
         o0 = get_read_ptr(cb_ofin);
     } else {
-        l1copy(o0, zero_tile, 1536);
+        l1copy(o0, zero_tile, 1024);
         noc_async_read_barrier();
-        for (uint32_t h = 0; h < NH; ++h) L1W(o0 + 1024)[h * 8] = L_EMPTY;
+        for (uint32_t i = 0; i < 256; ++i) L1W(o0 + 1024)[i] = L_EMPTY | (L_EMPTY << 16);
     }
     for (uint32_t k = 0; k < 8; ++k) {
         const uint32_t dst = sbase + (((k / G) * RT + (g >> 1)) * 2) * 2048;
         noc_async_write(nchunk ? o0 + k * 2048 : o0, peer_addr(k % G, dst), 1024);
-        noc_async_write(nchunk ? o0 + 8 * 2048 : o0 + 1024, peer_addr(k % G, dst + 2048), 512);
+        noc_async_write(nchunk ? o0 + 8 * 2048 : o0 + 1024, peer_addr(k % G, dst + 2048), 1024);
     }
     noc_async_write_barrier();
     for (uint32_t k = 0; k < 8; ++k) {
@@ -851,18 +852,20 @@ void kernel_main() {
         cb_push_back(cb_land, LPAGES);
         // final rows of this chip's 4 heads -> out[u][h*256 + 32k ..]
         cb_wait_front(cb_cout, 8);
+        cbarrier();
         const uint32_t cb0 = get_read_ptr(cb_cout);
         const InterleavedAddrGen<true> og{.bank_base_address = carg(A_OUT), .page_size = 2048};
         for (uint32_t k = 0; k < 8; ++k) {
             for (uint32_t h = 0; h < 4; ++h) {
                 const uint32_t st = xb + 4 * (X_SEND + k * 512) + h * 64;
-                volatile tt_l1_ptr uint32_t* sw = L1W(st);
-                volatile tt_l1_ptr uint32_t* s0 = L1W(cb0 + k * 2048 + tofs(h, 0, 2));
-                volatile tt_l1_ptr uint32_t* s1 = L1W(cb0 + k * 2048 + tofs(h, 16, 2));
+                uint32_t* sw = reinterpret_cast<uint32_t*>(st);
+                const uint32_t* s0 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 0, 2));
+                const uint32_t* s1 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 16, 2));
                 for (uint32_t i = 0; i < 8; ++i) {
                     sw[i] = s0[i];
                     sw[8 + i] = s1[i];
                 }
+                cbarrier();
                 noc_async_write(st, og.get_noc_addr(u, (h * 256 + 32 * k) * 2), 64);
             }
         }
@@ -1139,39 +1142,21 @@ void kernel_main() {
         cb_push_back(cb_p, n);
         cb_pop_front(cb_s, n);
         cb_wait_front(cb_p, n);
-        // rs = rowsum(P)
+        // l = l * corr + P x ONES: the same P operand (srcB) as in P V, so numerator and denominator see identical
+        // probabilities; l comes out replicated over the 32 columns
         reconfig_data_format(cb_const, cb_p);
-        pack_reconfig_data_format(cb_rs);
-        reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_p, cb_const, cb_rs);
-        cb_reserve_back(cb_rs, 1);
+        pack_reconfig_data_format(cb_l);
+        cb_reserve_back(cb_l, 1);
+        matmul_init(cb_p, cb_const, 0);
         tile_regs_acquire();
         for (uint32_t i = 0; i < n; ++i) {
-            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_p, cb_const, i, K_ONES, 0);
+            matmul_tiles(cb_p, cb_const, i, K_ONES, 0);
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_rs, 0);
-        tile_regs_release();
-        reduce_uninit();
-        cb_push_back(cb_rs, 1);
-        cb_wait_front(cb_rs, 1);
-        // l = l * corr + rs
-        cb_reserve_back(cb_l, 1);
-        if (first) {
-            reconfig_data_format_srca(cb_rs);
-            pack_reconfig_data_format(cb_l);
-            copy_init(cb_rs);
-            tile_regs_acquire();
-            copy_tile(cb_rs, 0, 0);
-        } else {
+        if (!first) {
             cb_wait_front(cb_corr, 1);
             reconfig_data_format(cb_l, cb_corr);
-            pack_reconfig_data_format(cb_l);
-            mul_init(cb_l, cb_corr);
-            tile_regs_acquire();
-            mul_tiles(cb_l, cb_corr, 0, 0, 0);
-            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rs);
-            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rs, 0, 0);
+            mul_bcast_cols_init(cb_l, cb_corr, true);
+            mul_tiles_bcast_cols(cb_l, cb_corr, 0, 0, 0);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -1181,7 +1166,6 @@ void kernel_main() {
         if (!first) {
             cb_pop_front(cb_l, 1);
         }
-        cb_pop_front(cb_rs, 1);
         // O = O * corr + P V
         reconfig_data_format(cb_kv, cb_p);
         pack_reconfig_data_format(cb_o);
@@ -1240,6 +1224,8 @@ void kernel_main() {
             } else {
                 copy_tile(cb_l, 0, 0);
             }
+            MATH((mqa_sfpu::round_bf16_init()));
+            MATH((mqa_sfpu::round_bf16_rows16(0)));
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_ofin, d);
@@ -1319,50 +1305,37 @@ void kernel_main() {
         tr.mark(0x42);
         cb_reserve_back(cb_cout, my_ndt);
         for (uint32_t kk = 0; kk < my_ndt; ++kk) {
-            // dst0 = sum_rt Sel x O_rt ; dst1 = sum_rt Sel x l_rt
+            // dst0 = sum_rt W x O_rt ; dst1 = sum_rt W x l_rt (l replicated over the columns; the leader's d tile 0
+            // also keeps it in dst2: the chip l for the mesh combine). o = dst0 / dst1 in fp32 on the SFPU, rounded to
+            // bf16 before the pack (the packer truncates; truncated, o was 2^-9 low on average)
+            const bool give_l = (g == 0 && kk == 0);
             reconfig_data_format(cb_stackrm, cb_wsc);
             matmul_init(cb_wsc, cb_stackrm, 0);
             tile_regs_acquire();
             for (uint32_t rt = 0; rt < RT; ++rt) {
                 matmul_tiles(cb_wsc, cb_stackrm, rt, (kk * RT + rt) * 2, 0);
                 matmul_tiles(cb_wsc, cb_stackrm, rt, (kk * RT + rt) * 2 + 1, 1);
+                if (give_l) {
+                    matmul_tiles(cb_wsc, cb_stackrm, rt, (kk * RT + rt) * 2 + 1, 2);
+                }
             }
             recip_tile_init();
             recip_tile(1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
+            MATH((mqa_sfpu::round_bf16_init()));
+            MATH((mqa_sfpu::round_bf16_rows16(0)));
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(cb_tmp);
-            cb_reserve_back(cb_tmp, 2);
-            pack_tile(0, cb_tmp, 0);
-            pack_tile(1, cb_tmp, 1);
-            tile_regs_release();
-            cb_push_back(cb_tmp, 2);
-            cb_wait_front(cb_tmp, 2);
-            reconfig_data_format(cb_tmp, cb_tmp);
             pack_reconfig_data_format(cb_cout);
-            mul_bcast_cols_init(cb_tmp, cb_tmp);
-            tile_regs_acquire();
-            mul_tiles_bcast_cols(cb_tmp, cb_tmp, 0, 1, 0);
-            tile_regs_commit();
-            tile_regs_wait();
             pack_tile(0, cb_cout, kk);
-            tile_regs_release();
-            if (g == 0 && kk == 0) {  // chip l = 1 / (1/l) for the mesh combine
+            if (give_l) {
                 cb_reserve_back(cb_mx, 1);
-                reconfig_data_format_srca(cb_tmp);
                 pack_reconfig_data_format(cb_mx);
-                copy_init(cb_tmp);
-                tile_regs_acquire();
-                copy_tile(cb_tmp, 1, 0);
-                recip_tile_init();
-                recip_tile(0);
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_tile(0, cb_mx, 0);
-                tile_regs_release();
+                pack_tile(2, cb_mx, 0);
                 cb_push_back(cb_mx, 1);
             }
-            cb_pop_front(cb_tmp, 2);
+            tile_regs_release();
         }
         cb_push_back(cb_cout, my_ndt);
         cb_pop_front(cb_stackrm, my_ndt * RT * 2);
@@ -1371,7 +1344,7 @@ void kernel_main() {
     tr.mark(6);
 
     // ---- leader: mesh combine of this chip's 4 heads over the chips' partials (rows r = 4c + h)
-    //      w_r = l_c exp(M_c - M); out_k = (Sel4 x (o_k * w)) / (Sel4 x w)
+    //      w_r = l_c exp(M_c - M); out_k = (U x o_k) / (U x ONES) with U[h, r] = w_r (r % 4 == h)
     if (g == 0) {
         cb_wait_front(cb_M, 3);
         // w -> cb_corr
@@ -1403,6 +1376,37 @@ void kernel_main() {
         cb_pop_front(cb_rs, 1);
         cb_pop_front(cb_M, 3);
         cb_wait_front(cb_corr, 1);
+        // wT: row 0 = w_r (P0 x w^T, P0[0, 0] = 1)
+        reconfig_data_format(cb_corr, cb_const);
+        pack_reconfig_data_format(cb_rs);
+        matmul_init(cb_const, cb_corr, 1);
+        cb_reserve_back(cb_rs, 1);
+        tile_regs_acquire();
+        matmul_tiles(cb_const, cb_corr, K_P0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_rs, 0);
+        tile_regs_release();
+        cb_push_back(cb_rs, 1);
+        cb_pop_front(cb_corr, 1);
+        cb_wait_front(cb_rs, 1);
+        // U = Sel4 (x) bcast_rows(wT): U[h, r] = w_r if r % 4 == h, rounded to bf16 (the FPU multiplies it exactly;
+        // numerator U x o_k and denominator U x ONES use the same rounded weights, so the normalization is exact)
+        reconfig_data_format(cb_const, cb_rs);
+        pack_reconfig_data_format(cb_m);
+        mul_bcast_rows_init(cb_const, cb_rs);
+        cb_reserve_back(cb_m, 1);
+        tile_regs_acquire();
+        mul_tiles_bcast_rows(cb_const, cb_rs, K_SEL4, 0, 0);
+        MATH((mqa_sfpu::round_bf16_init()));
+        MATH((mqa_sfpu::round_bf16_rows16(0)));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_m, 0);
+        tile_regs_release();
+        cb_push_back(cb_m, 1);
+        cb_pop_front(cb_rs, 1);
+        cb_wait_front(cb_m, 1);
         // tilize the landing rows (9 tiles wide; tile 8 holds M, l: unused)
         cb_wait_front(cb_land, LPAGES);
         reconfig_data_format_srca(cb_land);
@@ -1414,57 +1418,30 @@ void kernel_main() {
         tilize_uninit(cb_land, cb_stack);
         cb_pop_front(cb_land, LPAGES);
         cb_wait_front(cb_stack, LPAGES);
-        // scaled_k = o_k * w (rows) -> cb_o (fp32)
-        reconfig_data_format(cb_stack, cb_corr);
-        pack_reconfig_data_format(cb_o);
-        mul_bcast_cols_init(cb_stack, cb_corr);
-        cb_reserve_back(cb_o, 8);
-        for (uint32_t k = 0; k < 8; ++k) {
-            tile_regs_acquire();
-            mul_tiles_bcast_cols(cb_stack, cb_corr, k, 0, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, cb_o, k);
-            tile_regs_release();
-        }
-        cb_push_back(cb_o, 8);
-        cb_pop_front(cb_stack, LPAGES);
-        cb_wait_front(cb_o, 8);
+        // out_k = (U x o_k) / (U x ONES) in fp32 on the SFPU, rounded to the 1+6 mantissa bits the wo matvec
+        // multiplies (LoFi srcB)
         cb_reserve_back(cb_cout, 8);
         for (uint32_t k = 0; k < 8; ++k) {
-            reconfig_data_format(cb_o, cb_const);
-            pack_reconfig_data_format(cb_tmp);
-            matmul_init(cb_const, cb_o, 0);
+            reconfig_data_format(cb_stack, cb_m);
+            pack_reconfig_data_format(cb_cout);
+            matmul_init(cb_m, cb_stack, 0);
             tile_regs_acquire();
-            matmul_tiles(cb_const, cb_o, K_SEL4, k, 0);
-            matmul_tiles(cb_const, cb_corr, K_SEL4, 0, 1);
+            matmul_tiles(cb_m, cb_stack, 0, k, 0);
+            matmul_tiles(cb_m, cb_const, 0, K_ONES, 1);
             recip_tile_init();
             recip_tile(1);
-            tile_regs_commit();
-            tile_regs_wait();
-            cb_reserve_back(cb_tmp, 2);
-            pack_tile(0, cb_tmp, 0);
-            pack_tile(1, cb_tmp, 1);
-            tile_regs_release();
-            cb_push_back(cb_tmp, 2);
-            cb_wait_front(cb_tmp, 2);
-            reconfig_data_format(cb_tmp, cb_tmp);
-            pack_reconfig_data_format(cb_cout);
-            mul_bcast_cols_init(cb_tmp, cb_tmp);
-            tile_regs_acquire();
-            mul_tiles_bcast_cols(cb_tmp, cb_tmp, 0, 1, 0);
-            // the stage output feeds the wo matvec at LoFi: round to the 1+6 mantissa bits it multiplies
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
             MATH((ncf_sfpu::round_srcb_init()));
             MATH((ncf_sfpu::round_srcb_tile(0)));
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_cout, k);
             tile_regs_release();
-            cb_pop_front(cb_tmp, 2);
         }
         cb_push_back(cb_cout, 8);
-        cb_pop_front(cb_o, 8);
-        cb_pop_front(cb_corr, 1);
+        cb_pop_front(cb_stack, LPAGES);
+        cb_pop_front(cb_m, 1);
     }
     cb_pop_front(cb_in, N_IN);
     cb_pop_front(cb_const, N_CONST);
