@@ -34,6 +34,7 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/relu.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_binary_sfpu.h"
@@ -56,6 +57,26 @@ constexpr uint32_t NB = NAMED("NB");       // batch (users)
 constexpr uint32_t SELCAP = NAMED("SELCAP");
 constexpr uint32_t SROWS = NAMED("SROWS");  // stack rows per combiner d tile: max(32, 16 G)
 constexpr uint32_t KEYCAP = NAMED("KEYCAP");
+// landing mode (the stage as a role of the fused mixer program): inputs from [RR,32]-tile landings, output face rows
+// into the relay's landing. IN_LAND = 0: inputs / output as DRAM rows (standalone interim form)
+constexpr uint32_t IN_LAND = NAMED("IN_LAND");
+constexpr uint32_t RR = NAMED("RR");            // rows per landing tile (rows_for(B)); user u: row tile u / RR, row u % RR
+constexpr uint32_t NW = NAMED("NW");            // cores per group with h-statistics tiles: min(G, 3 RR)
+constexpr uint32_t T3 = 3 * RR;                 // act row tile (96 [RR,32] bf16 tiles) as 32x32 bf16 tiles
+constexpr uint32_t COUT_PAGES = NAMED("COUT_PAGES");
+constexpr uint32_t s_lact = NAMED("s_lact");    // act landed (count c_lact)
+constexpr uint32_t c_lact = NAMED("c_lact");
+constexpr uint32_t s_lidx = NAMED("s_lidx");    // mqa_idx landed: qi_raw 16 | ki_raw 4 | wi 1, fp32
+constexpr uint32_t c_lidx = NAMED("c_lidx");
+constexpr uint32_t s_lqkv = NAMED("s_lqkv");    // mqa_qkv landed: q 32 | kv 16, bf16
+constexpr uint32_t c_lqkv = NAMED("c_lqkv");
+constexpr uint32_t s_out = NAMED("s_out");      // relay core: output rows landed (one per user)
+constexpr uint32_t LIDX_RT = 21 * RR * 128;     // bytes per row tile of the landings
+constexpr uint32_t LQKV_RT = 48 * RR * 64;
+constexpr uint32_t LOUT_RT = 32 * RR * 64;
+constexpr uint32_t F32_INV_D = 0x39AAAAABu;     // 1 / 3072
+constexpr uint32_t F32_INV_128 = 0x3C000000u;   // 1 / 128
+constexpr uint32_t F32_EPS = 0x358637BDu;       // 1e-6 (indexer LayerNorms)
 constexpr uint32_t cb_const = NAMED("cb_const");
 constexpr uint32_t cb_in = NAMED("cb_in");
 constexpr uint32_t cb_meta = NAMED("cb_meta");
@@ -78,7 +99,7 @@ constexpr uint32_t cb_m = NAMED("cb_m");
 constexpr uint32_t cb_l = NAMED("cb_l");
 constexpr uint32_t cb_cm = NAMED("cb_cm");
 constexpr uint32_t cb_corr = NAMED("cb_corr");
-constexpr uint32_t cb_rs = NAMED("cb_rs");
+constexpr uint32_t cb_x = NAMED("cb_x");  // landing mode, leader: NCRISC -> TRISC fp32: qi_raw (4 tiles, rows h), ki_raw
 constexpr uint32_t cb_o = NAMED("cb_o");
 constexpr uint32_t cb_mx = NAMED("cb_mx");  // TRISC -> BRISC fp32: row maxima; combiner: W; leader: chip l (col 0)
 constexpr uint32_t cb_M = NAMED("cb_M");    // BRISC -> TRISC fp32: combiner: m, M (flat); leader: M_c, M, l_c rows
@@ -110,6 +131,8 @@ constexpr uint32_t s_comb = NAMED("s_comb");      // combiner: stack rows landed
 constexpr uint32_t s_meta = NAMED("s_meta");      // NCRISC -> BRISC: meta copy written
 constexpr uint32_t s_patch = NAMED("s_patch");    // BRISC -> NCRISC: patched key tiles written back
 constexpr uint32_t s_sel = NAMED("s_sel");        // BRISC -> NCRISC: selected list ready
+constexpr uint32_t s_stat = NAMED("s_stat");      // leader: h-statistics partials landed (NW)
+constexpr uint32_t s_qln = NAMED("s_qln");        // group: normalized indexer q / key tiles landed (1)
 constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (NB)
 constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
 constexpr uint32_t s_ch1 = NAMED("s_ch1");        // CCL core: round-2 chip histograms staged (NB)
@@ -120,7 +143,9 @@ enum : uint32_t {
     A_IDX = 0, A_KV, A_PT, A_PTB, A_POS, A_Q, A_QI, A_WI, A_KVNEW, A_KINEW, A_OUT, A_CONST, A_DBG, A_DBGK,
     // rank (mesh column), CCL core (x | y << 16), CCL staging L1 addresses: q [NB][2 KB], hist [2][NB][1 KB],
     // partials [NB][ND][4 rows][LROW]; global semaphores (L1 addresses): q, hist round 1, 2, partials landed
-    A_RANK, A_CCLXY, A_CQ, A_CH, A_CP, A_GQ, A_GH0, A_GH1, A_GP, A_NCOMMON
+    A_RANK, A_CCLXY, A_CQ, A_CH, A_CP, A_GQ, A_GH0, A_GH1, A_GP,
+    // landing mode: act, mqa_idx, mqa_qkv landing addresses (same on every core), relay landing address and core
+    A_LACT, A_LIDX, A_LQKV, A_LOUT, A_OUTXY, A_NCOMMON
 };
 // per-core runtime args: u, g, number of group rectangles, the one holding this core, MAXR x (x0 y0 x1 y1 virtual NOC0
 // order, core count), then G peers (x | y << 16) in core order
@@ -279,58 +304,127 @@ void kernel_main() {
         cb_push_back(cb_meta, 1);
         *L1W(get_semaphore(s_meta)) = 1;  // BRISC may read the meta copy
     }
-    // ---- leader: this chip's 4 q heads to its landing slot and (ND > 1) to the CCL core for the other chips
-    if (g == 0) {
-        const InterleavedAddrGen<true> qg{.bank_base_address = carg(A_Q), .page_size = 2048};
-        const uint32_t mine = dm(o_lq) + rank * 2048;
-        noc_async_read(qg.get_noc_addr(u), mine, 2048);
-        noc_async_read_barrier();
-        if (ND > 1) {
-            noc_async_write(mine, ccl_addr(carg(A_CQ) + u * 2048), 2048);
-            noc_async_write_barrier();
-            noc_semaphore_inc(ccl_addr(get_semaphore(s_cq)), 1);
-            noc_async_atomic_barrier();
+    if constexpr (IN_LAND) {
+        const uint32_t rt = u / RR, r = u % RR;
+        // ---- h statistics for the q-LayerNorm: core g takes the 32x32 views g, g + G, .. of its user's act row tile
+        //      (user r owns the face rows = r mod RR of every view); TRISC sums them, BRISC sends the partials
+        const uint32_t nst = (g < T3) ? (T3 - 1 - g) / G + 1 : 0;
+        if (nst) {
+            noc_semaphore_wait_min(L1W(get_semaphore(s_lact)), c_lact);
+            cb_reserve_back(cb_kvrm, 32);  // the whole CB, so the attention's chunks start at its base again
+            const uint32_t kb = get_write_ptr(cb_kvrm);
+            const uint32_t src = carg(A_LACT) + rt * T3 * 2048;
+            for (uint32_t i = 0; i < nst; ++i) {
+                l1copy(kb + i * 2048, src + (g + i * G) * 2048, 2048);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_kvrm, 32);
         }
-    }
-    tr.mark(2);
-
-    // ---- input tiles (bf16): zero them, then place the rows
-    cb_reserve_back(cb_in, N_IN);
-    const uint32_t ib = get_write_ptr(cb_in);
-    for (uint32_t i = 0; i < N_IN; ++i) {
-        l1copy(ib + i * 2048, zero_tile, 2048);
-    }
-    {  // stage: qI [4 x 128] (1 KB) | w (64 B) | kI_t (256 B); the barrier also covers the zero copies
-        const InterleavedAddrGen<true> qig{.bank_base_address = carg(A_QI), .page_size = 1024};
-        const InterleavedAddrGen<true> wg{.bank_base_address = carg(A_WI), .page_size = 64};
-        const InterleavedAddrGen<true> kg{.bank_base_address = carg(A_KINEW), .page_size = 256};
-        noc_async_read(qig.get_noc_addr(u), stage, 1024);
-        noc_async_read(wg.get_noc_addr(u), stage + 1024, 64);
+        noc_semaphore_wait_min(L1W(get_semaphore(s_lidx)), c_lidx);
+        const uint32_t lidx = carg(A_LIDX) + rt * LIDX_RT + r * 64;  // + n RR 128: face 0 of tile n, + RR 64: face 1
+        // ---- leader: qi_raw (tiles 0..15: head h, d chunk k = tile 4h + k) as rows h of 4 fp32 tiles, ki_raw
+        //      (tiles 16..19) as rows 0..3 of a 5th; TRISC normalizes them and the leader multicasts the result
+        if (g == 0) {
+            cb_reserve_back(cb_x, 5);
+            const uint32_t xt = get_write_ptr(cb_x);
+            for (uint32_t i = 0; i < 10; ++i) {
+                l1copy(xt + i * 2048, zero_tile, 2048);
+            }
+            noc_async_read_barrier();
+            for (uint32_t n = 0; n < 20; ++n) {
+                const uint32_t dst = (n < 16) ? xt + (n & 3) * 4096 + tofs(n >> 2, 0, 4) : xt + 4 * 4096 + tofs(n - 16, 0, 4);
+                l1copy(dst, lidx + n * RR * 128, 64);
+                l1copy(dst + 1024, lidx + n * RR * 128 + RR * 64, 64);  // face 1 = face 0 + 256 fp32
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_x, 5);
+        }
+        tr.mark(2);
+        // ---- input tiles: tiles I_QT .. I_KLN come from the leader; zero the others, then place w and the new key
+        cb_reserve_back(cb_in, N_IN);
+        const uint32_t ib = get_write_ptr(cb_in);
+        for (uint32_t i = N_LN; i < N_IN; ++i) {
+            l1copy(ib + i * 2048, zero_tile, 2048);
+        }
+        noc_async_read_barrier();
+        {  // w: fp32 cols 0..3 of row r of tile 20 -> bf16 (nearest)
+            volatile tt_l1_ptr uint32_t* wsrc = L1W(lidx + 20 * RR * 128);
+            for (uint32_t h = 0; h < 4; ++h) {
+                const uint32_t v = wsrc[h];
+                L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = (uint16_t)((v + 0x7FFFu + ((v >> 16) & 1u)) >> 16);
+            }
+        }
+        noc_semaphore_wait_min(L1W(get_semaphore(s_qln)), 1);  // the leader's normalized tiles landed
+        const uint32_t r_new = t & 31;
         if (owner) {
-            noc_async_read(kg.get_noc_addr(u), stage + 1088, 256);
+            for (uint32_t k = 0; k < 4; ++k) {  // key [32k + c] = I_KLN row k -> I_KNEW tile k, row t % 32
+                l1copy(ib + (I_KNEW + k) * 2048 + tofs(r_new, 0, 2), ib + I_KLN * 2048 + tofs(k, 0, 2), 32);
+                l1copy(ib + (I_KNEW + k) * 2048 + tofs(r_new, 16, 2), ib + I_KLN * 2048 + tofs(k, 16, 2), 32);
+            }
+            noc_async_read_barrier();
+            for (uint32_t rr = 0; rr < r_new; ++rr) {
+                for (uint32_t c = 0; c < 32; c += 16) {
+                    volatile tt_l1_ptr uint32_t* d = L1W(ib + I_KEEP * 2048 + tofs(rr, c, 2));
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        d[i] = 0x3F803F80u;
+                    }
+                }
+            }
         }
-        noc_async_read_barrier();
-    }
-    for (uint32_t h = 0; h < 4; ++h) {
-        for (uint32_t k = 0; k < 4; ++k) {  // indexer q
-            const uint32_t src = stage + (h * 128 + k * 32) * 2;
-            put16(ib + (I_QT + k) * 2048 + tofs(h, 0, 2), src, 0);
-            put16(ib + (I_QT + k) * 2048 + tofs(h, 16, 2), src + 32, 0);
+    } else {
+        // ---- leader: this chip's 4 q heads to its landing slot and (ND > 1) to the CCL core for the other chips
+        if (g == 0) {
+            const InterleavedAddrGen<true> qg{.bank_base_address = carg(A_Q), .page_size = 2048};
+            const uint32_t mine = dm(o_lq) + rank * 2048;
+            noc_async_read(qg.get_noc_addr(u), mine, 2048);
+            noc_async_read_barrier();
+            if (ND > 1) {
+                noc_async_write(mine, ccl_addr(carg(A_CQ) + u * 2048), 2048);
+                noc_async_write_barrier();
+                noc_semaphore_inc(ccl_addr(get_semaphore(s_cq)), 1);
+                noc_async_atomic_barrier();
+            }
         }
-        L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = L1H(stage + 1024)[h];
-    }
-    const uint32_t r_new = t & 31;
-    if (owner) {
-        for (uint32_t k = 0; k < 4; ++k) {
-            const uint32_t src = stage + 1088 + k * 64;
-            put16(ib + (I_KNEW + k) * 2048 + tofs(r_new, 0, 2), src, 0);
-            put16(ib + (I_KNEW + k) * 2048 + tofs(r_new, 16, 2), src + 32, 0);
+        tr.mark(2);
+
+        // ---- input tiles (bf16): zero them, then place the rows
+        cb_reserve_back(cb_in, N_IN);
+        const uint32_t ib = get_write_ptr(cb_in);
+        for (uint32_t i = 0; i < N_IN; ++i) {
+            l1copy(ib + i * 2048, zero_tile, 2048);
         }
-        for (uint32_t r = 0; r < r_new; ++r) {
-            for (uint32_t c = 0; c < 32; c += 16) {
-                volatile tt_l1_ptr uint32_t* d = L1W(ib + I_KEEP * 2048 + tofs(r, c, 2));
-                for (uint32_t i = 0; i < 8; ++i) {
-                    d[i] = 0x3F803F80u;
+        {  // stage: qI [4 x 128] (1 KB) | w (64 B) | kI_t (256 B); the barrier also covers the zero copies
+            const InterleavedAddrGen<true> qig{.bank_base_address = carg(A_QI), .page_size = 1024};
+            const InterleavedAddrGen<true> wg{.bank_base_address = carg(A_WI), .page_size = 64};
+            const InterleavedAddrGen<true> kg{.bank_base_address = carg(A_KINEW), .page_size = 256};
+            noc_async_read(qig.get_noc_addr(u), stage, 1024);
+            noc_async_read(wg.get_noc_addr(u), stage + 1024, 64);
+            if (owner) {
+                noc_async_read(kg.get_noc_addr(u), stage + 1088, 256);
+            }
+            noc_async_read_barrier();
+        }
+        for (uint32_t h = 0; h < 4; ++h) {
+            for (uint32_t k = 0; k < 4; ++k) {  // indexer q
+                const uint32_t src = stage + (h * 128 + k * 32) * 2;
+                put16(ib + (I_QT + k) * 2048 + tofs(h, 0, 2), src, 0);
+                put16(ib + (I_QT + k) * 2048 + tofs(h, 16, 2), src + 32, 0);
+            }
+            L1H(ib + I_WT * 2048 + tofs(0, h, 2))[0] = L1H(stage + 1024)[h];
+        }
+        const uint32_t r_new = t & 31;
+        if (owner) {
+            for (uint32_t k = 0; k < 4; ++k) {
+                const uint32_t src = stage + 1088 + k * 64;
+                put16(ib + (I_KNEW + k) * 2048 + tofs(r_new, 0, 2), src, 0);
+                put16(ib + (I_KNEW + k) * 2048 + tofs(r_new, 16, 2), src + 32, 0);
+            }
+            for (uint32_t r = 0; r < r_new; ++r) {
+                for (uint32_t c = 0; c < 32; c += 16) {
+                    volatile tt_l1_ptr uint32_t* d = L1W(ib + I_KEEP * 2048 + tofs(r, c, 2));
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        d[i] = 0x3F803F80u;
+                    }
                 }
             }
         }
@@ -372,6 +466,23 @@ void kernel_main() {
     }
     tr.mark(4);
 
+    // ---- leader: this chip's 4 q heads (q landing tiles 0..31) to its landing slot and to the CCL core
+    if (IN_LAND && g == 0) {
+        noc_semaphore_wait_min(L1W(get_semaphore(s_lqkv)), c_lqkv);
+        const uint32_t mine = dm(o_lq) + rank * 2048;
+        const uint32_t lq = carg(A_LQKV) + (u / RR) * LQKV_RT + (u % RR) * 32;
+        for (uint32_t n = 0; n < 32; ++n) {
+            l1copy(mine + n * 64, lq + n * RR * 64, 32);
+            l1copy(mine + n * 64 + 32, lq + n * RR * 64 + RR * 32, 32);
+        }
+        noc_async_read_barrier();
+        if (ND > 1) {
+            noc_async_write(mine, ccl_addr(carg(A_CQ) + u * 2048), 2048);
+            noc_async_write_barrier();
+            noc_semaphore_inc(ccl_addr(get_semaphore(s_cq)), 1);
+            noc_async_atomic_barrier();
+        }
+    }
     // ---- q of all 16 heads: leader waits for the other chips' heads, multicasts them to its group
     if (g == 0) {
         if (ND > 1) {
@@ -443,18 +554,78 @@ void kernel_main() {
             noc_semaphore_inc(ccl_addr(get_semaphore(s_ch1)), 1);
         }
     }
+    if constexpr (IN_LAND) {
+        // ---- h statistics: the leader's tiles A (sum h) | B (sum h^2) in cb_M take row g = core g's partial (rows
+        //      < NW, written whole by the cores; the leader zeroes the rest), then go to TRISC
+        const uint32_t r = u % RR;
+        const uint32_t nst = (g < T3) ? (T3 - 1 - g) / G + 1 : 0;
+        if (g == 0) {
+            cb_reserve_back(cb_M, 2);
+            const uint32_t mb = get_write_ptr(cb_M);
+            for (uint32_t tl = 0; tl < 2; ++tl) {
+                for (uint32_t row = NW; row < 32; ++row) {
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        volatile tt_l1_ptr uint32_t* d = L1W(mb + tl * 4096 + tofs(row, 16 * f, 4));
+                        for (uint32_t i = 0; i < 16; ++i) {
+                            d[i] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if (nst) {  // my partials (row r of TRISC's tiles, replicated over the columns) -> row g of the leader's
+            cb_wait_front(cb_mx, 2);
+            const uint32_t zb = get_read_ptr(cb_mx);
+            for (uint32_t tl = 0; tl < 2; ++tl) {
+                const uint32_t src = zb + tl * 4096 + tofs(r, 0, 4);
+                const uint32_t dst = base_of(cb_M) + tl * 4096 + tofs(g, 0, 4);
+                noc_async_write(src, peer_addr(0, dst), 64);
+                noc_async_write(src, peer_addr(0, dst + 1024), 64);
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc(peer_addr(0, get_semaphore(s_stat)), 1);
+            noc_async_atomic_barrier();
+            cb_pop_front(cb_mx, 2);
+        }
+        if (g == 0) {
+            noc_semaphore_wait_min(L1W(get_semaphore(s_stat)), NW);
+            cb_push_back(cb_M, 2);
+            cb_reserve_back(cb_M, 3);  // pad to the whole CB: the combiner phases start at its base again
+            cb_push_back(cb_M, 3);
+            // normalized indexer q (4 tiles) and new key (1 tile) from TRISC -> every core's cb_in
+            cb_wait_front(cb_cout, COUT_PAGES);
+            group_put(get_read_ptr(cb_cout), base_of(cb_in), N_LN * 2048, s_qln);
+            cb_pop_front(cb_cout, COUT_PAGES);
+        }
+    }
     tr.mark(1);
 
-    // ---- owner of position t: appends (K|V row, patched indexer-key tiles)
+    // ---- owner of position t: appends (K|V row, patched indexer-key tiles). Landing mode: the K|V row lands
+    //      with q after the indexer inputs, so it is appended after the selection (before the gather reads it)
     volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
-    if (owner) {
-        const uint32_t jb = t / BLK;
+    auto append_kv = [&]() {
         const uint32_t stage = dm(o_stage) + 4096;
-        const InterleavedAddrGen<true> ng{.bank_base_address = carg(A_KVNEW), .page_size = 1024};
-        noc_async_read(ng.get_noc_addr(u), stage, 1024);
+        if constexpr (IN_LAND) {  // K | V: tiles 32..47 of the qkv landing, row u % RR
+            noc_semaphore_wait_min(L1W(get_semaphore(s_lqkv)), c_lqkv);
+            const uint32_t lkv = carg(A_LQKV) + (u / RR) * LQKV_RT + 32 * RR * 64 + (u % RR) * 32;
+            for (uint32_t n = 0; n < 16; ++n) {
+                l1copy(stage + n * 64, lkv + n * RR * 64, 32);
+                l1copy(stage + n * 64 + 32, lkv + n * RR * 64 + RR * 32, 32);
+            }
+        } else {
+            const InterleavedAddrGen<true> ng{.bank_base_address = carg(A_KVNEW), .page_size = 1024};
+            noc_async_read(ng.get_noc_addr(u), stage, 1024);
+        }
         noc_async_read_barrier();
         const InterleavedAddrGen<true> kvg{.bank_base_address = carg(A_KV), .page_size = 1024};
-        noc_async_write(stage, kvg.get_noc_addr(pt[jb] * 32 + (t & 31)), 1024);
+        noc_async_write(stage, kvg.get_noc_addr(pt[t / BLK] * 32 + (t & 31)), 1024);
+        noc_async_write_barrier();
+    };
+    if (owner) {
+        const uint32_t jb = t / BLK;
+        if constexpr (!IN_LAND) {
+            append_kv();
+        }
         cb_wait_front(cb_patched, 4);
         const InterleavedAddrGen<true> idxg{.bank_base_address = carg(A_IDX), .page_size = 1088};
         const uint32_t pb = get_read_ptr(cb_patched);
@@ -665,6 +836,11 @@ void kernel_main() {
         }
     }
     selbuf[0] = nsel;
+    if constexpr (IN_LAND) {
+        if (owner) {
+            append_kv();
+        }
+    }
     *L1W(get_semaphore(s_sel)) = 1;
     tr.mark(5);
     const uint32_t zero_tile = base_of(cb_const) + K_ZERO * 2048;  // landed before NCRISC wrote the meta
@@ -876,22 +1052,38 @@ void kernel_main() {
         cb_wait_front(cb_cout, 8);
         cbarrier();
         const uint32_t cb0 = get_read_ptr(cb_cout);
-        const InterleavedAddrGen<true> og{.bank_base_address = carg(A_OUT), .page_size = 2048};
-        for (uint32_t k = 0; k < 8; ++k) {
-            for (uint32_t h = 0; h < 4; ++h) {
-                const uint32_t st = xb + 4 * (X_SEND + k * 512) + h * 64;
-                uint32_t* sw = reinterpret_cast<uint32_t*>(st);
-                const uint32_t* s0 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 0, 2));
-                const uint32_t* s1 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 16, 2));
-                for (uint32_t i = 0; i < 8; ++i) {
-                    sw[i] = s0[i];
-                    sw[8 + i] = s1[i];
+        if constexpr (IN_LAND) {  // face rows straight into the relay's landing: head h, d tile k -> tile 8h + k, row u % RR
+            const uint32_t oxy = carg(A_OUTXY);
+            const uint32_t lo = carg(A_LOUT) + (u / RR) * LOUT_RT + (u % RR) * 32;
+            for (uint32_t k = 0; k < 8; ++k) {
+                for (uint32_t h = 0; h < 4; ++h) {
+                    const uint32_t d = lo + (8 * h + k) * RR * 64;
+                    noc_async_write(cb0 + k * 2048 + tofs(h, 0, 2), get_noc_addr(oxy & 0xFFFF, oxy >> 16, d), 32);
+                    noc_async_write(cb0 + k * 2048 + tofs(h, 16, 2), get_noc_addr(oxy & 0xFFFF, oxy >> 16, d + RR * 32),
+                                    32);
                 }
-                cbarrier();
-                noc_async_write(st, og.get_noc_addr(u, (h * 256 + 32 * k) * 2), 64);
             }
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(oxy & 0xFFFF, oxy >> 16, get_semaphore(s_out)), 1);
+            noc_async_atomic_barrier();
+        } else {
+            const InterleavedAddrGen<true> og{.bank_base_address = carg(A_OUT), .page_size = 2048};
+            for (uint32_t k = 0; k < 8; ++k) {
+                for (uint32_t h = 0; h < 4; ++h) {
+                    const uint32_t st = xb + 4 * (X_SEND + k * 512) + h * 64;
+                    uint32_t* sw = reinterpret_cast<uint32_t*>(st);
+                    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 0, 2));
+                    const uint32_t* s1 = reinterpret_cast<const uint32_t*>(cb0 + k * 2048 + tofs(h, 16, 2));
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        sw[i] = s0[i];
+                        sw[8 + i] = s1[i];
+                    }
+                    cbarrier();
+                    noc_async_write(st, og.get_noc_addr(u, (h * 256 + 32 * k) * 2), 64);
+                }
+            }
+            noc_async_write_barrier();
         }
-        noc_async_write_barrier();
         cb_pop_front(cb_cout, 8);
     }
     tr.mark(10);
@@ -901,6 +1093,204 @@ void kernel_main() {
     const uint32_t g = get_arg_val<uint32_t>(P_G);
     compute_kernel_hw_startup(cb_const, cb_in, cb_qsel);
     cb_wait_front(cb_const, N_CONST);
+    if constexpr (IN_LAND) {
+        const uint32_t nst = (g < T3) ? (T3 - 1 - g) / G + 1 : 0;
+        if (nst) {
+            // ---- h-statistics partials of my act views X_i: SelR x X_i and SelR x (X_i (.) X_i), summed over i, then
+            //      x ONES: row i = user (i mod RR)'s sum of h / h^2 over my views, in every column -> cb_mx (BRISC)
+            cb_wait_front(cb_kvrm, 32);
+            reconfig_data_format(cb_kvrm, cb_kvrm);
+            pack_reconfig_data_format(cb_kv);
+            cb_reserve_back(cb_kv, 32);  // whole CBs: the attention's chunks start at the bases again
+            mul_init(cb_kvrm, cb_kvrm);
+            for (uint32_t i = 0; i < nst; ++i) {
+                tile_regs_acquire();
+                mul_tiles(cb_kvrm, cb_kvrm, i, i, 0);
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::round_bf16_tile(0)));
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_kv, i);
+                tile_regs_release();
+            }
+            cb_push_back(cb_kv, 32);
+            cb_wait_front(cb_kv, 32);
+            pack_reconfig_data_format(cb_corr);
+            cb_reserve_back(cb_corr, 2);
+            tile_regs_acquire();
+            reconfig_data_format(cb_kvrm, cb_const);
+            matmul_init(cb_const, cb_kvrm, 0);
+            for (uint32_t i = 0; i < nst; ++i) {
+                matmul_tiles(cb_const, cb_kvrm, K_SELR, i, 0);
+            }
+            reconfig_data_format(cb_kv, cb_const);
+            matmul_init(cb_const, cb_kv, 0);
+            for (uint32_t i = 0; i < nst; ++i) {
+                matmul_tiles(cb_const, cb_kv, K_SELR, i, 1);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_corr, 0);
+            pack_tile(1, cb_corr, 1);
+            tile_regs_release();
+            cb_push_back(cb_corr, 2);
+            cb_pop_front(cb_kv, 32);
+            cb_pop_front(cb_kvrm, 32);
+            cb_wait_front(cb_corr, 2);
+            reconfig_data_format(cb_const, cb_corr);
+            pack_reconfig_data_format(cb_mx);
+            matmul_init(cb_corr, cb_const, 0);
+            cb_reserve_back(cb_mx, 2);
+            tile_regs_acquire();
+            matmul_tiles(cb_corr, cb_const, 0, K_ONES, 0);
+            matmul_tiles(cb_corr, cb_const, 1, K_ONES, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_mx, 0);
+            pack_tile(1, cb_mx, 1);
+            tile_regs_release();
+            cb_push_back(cb_mx, 2);
+            cb_pop_front(cb_corr, 2);
+        }
+        if (g == 0) {
+            // ---- leader: mu = sum h / D, rstd = (sum h^2 / D - mu^2 + eps)^-1/2 from the cores' partial rows
+            cb_wait_front(cb_M, 2);
+            reconfig_data_format(cb_M, cb_const);
+            pack_reconfig_data_format(cb_corr);
+            matmul_init(cb_const, cb_M, 0);
+            cb_reserve_back(cb_corr, 2);
+            tile_regs_acquire();
+            matmul_tiles(cb_const, cb_M, K_ONES, 0, 0);
+            matmul_tiles(cb_const, cb_M, K_ONES, 1, 1);
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, F32_INV_D);
+            mul_unary_tile(1, F32_INV_D);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 0, 2);
+            sub_binary_tile_init();
+            sub_binary_tile(1, 2, 1);
+            binop_with_scalar_tile_init();
+            add_unary_tile(1, F32_EPS);
+            rsqrt_tile_init();
+            rsqrt_tile(1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);  // mu rstd
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(1, cb_corr, 0);  // rstd
+            pack_tile(0, cb_corr, 1);  // mu rstd
+            tile_regs_release();
+            cb_push_back(cb_corr, 2);
+            cb_pop_front(cb_M, 2);
+            cb_wait_front(cb_M, 3);  // the pad pages
+            cb_pop_front(cb_M, 3);
+            cb_wait_front(cb_corr, 2);
+            cb_wait_front(cb_x, 5);
+            // ---- qI_k = qi_raw_k rstd - (mu rstd) c1_k + c2_k (rows 0..3 = heads; zero rows stay zero), bf16 nearest
+            pack_reconfig_data_format(cb_cout);
+            cb_reserve_back(cb_cout, COUT_PAGES);  // the whole CB: the combiner phases start at its base again
+            for (uint32_t k = 0; k < 4; ++k) {
+                tile_regs_acquire();
+                reconfig_data_format_srca(cb_x);
+                copy_init(cb_x);
+                copy_tile(cb_x, k, 0);
+                reconfig_data_format_srca(cb_corr);
+                copy_init(cb_corr);
+                copy_tile(cb_corr, 0, 1);
+                copy_tile(cb_corr, 1, 2);
+                reconfig_data_format_srca(cb_const);
+                copy_init(cb_const);
+                copy_tile(cb_const, K_C1 + k, 3);
+                mul_binary_tile_init();
+                mul_binary_tile(0, 1, 0);
+                mul_binary_tile(3, 2, 3);
+                sub_binary_tile_init();
+                sub_binary_tile(0, 3, 0);
+                copy_init(cb_const);
+                copy_tile(cb_const, K_C2 + k, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+                MATH((mqa_sfpu::round_bf16_init()));
+                MATH((mqa_sfpu::round_bf16_tile(0)));
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_cout, k);
+                tile_regs_release();
+            }
+            cb_pop_front(cb_corr, 2);
+            // ---- kI = LN(ki_raw) gamma + beta over the 128 values (rows 0..3 of x tile 4)
+            //      T1 = X x ONES, T2 = (X (.) X) x ONES (row sums), ONES x T -> totals in every element
+            pack_reconfig_data_format(cb_corr);
+            cb_reserve_back(cb_corr, 2);
+            reconfig_data_format(cb_x, cb_x);
+            mul_init(cb_x, cb_x);
+            tile_regs_acquire();
+            mul_tiles(cb_x, cb_x, 4, 4, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_corr, 0);
+            tile_regs_release();
+            cb_push_back(cb_corr, 2);
+            cb_wait_front(cb_corr, 2);
+            cb_reserve_back(cb_p, 2);
+            pack_reconfig_data_format(cb_p);
+            tile_regs_acquire();
+            reconfig_data_format(cb_const, cb_x);
+            matmul_init(cb_x, cb_const, 0);
+            matmul_tiles(cb_x, cb_const, 4, K_ONES, 0);
+            reconfig_data_format(cb_const, cb_corr);
+            matmul_init(cb_corr, cb_const, 0);
+            matmul_tiles(cb_corr, cb_const, 0, K_ONES, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_p, 0);
+            pack_tile(1, cb_p, 1);
+            tile_regs_release();
+            cb_push_back(cb_p, 2);
+            cb_pop_front(cb_corr, 2);
+            cb_wait_front(cb_p, 2);
+            tile_regs_acquire();
+            reconfig_data_format(cb_p, cb_const);
+            matmul_init(cb_const, cb_p, 0);
+            matmul_tiles(cb_const, cb_p, K_ONES, 0, 0);
+            matmul_tiles(cb_const, cb_p, K_ONES, 1, 1);
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, F32_INV_128);  // mu
+            mul_unary_tile(1, F32_INV_128);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 0, 2);
+            sub_binary_tile_init();
+            sub_binary_tile(1, 2, 1);
+            binop_with_scalar_tile_init();
+            add_unary_tile(1, F32_EPS);
+            rsqrt_tile_init();
+            rsqrt_tile(1);  // rstd
+            reconfig_data_format_srca(cb_x);
+            copy_init(cb_x);
+            copy_tile(cb_x, 4, 2);
+            sub_binary_tile_init();
+            sub_binary_tile(2, 0, 2);
+            mul_binary_tile_init();
+            mul_binary_tile(2, 1, 2);
+            reconfig_data_format_srca(cb_const);
+            copy_init(cb_const);
+            copy_tile(cb_const, K_KG, 3);
+            mul_binary_tile(2, 3, 2);
+            copy_init(cb_const);
+            copy_tile(cb_const, K_KB, 3);
+            add_binary_tile_init();
+            add_binary_tile(2, 3, 2);
+            MATH((mqa_sfpu::round_bf16_init()));
+            MATH((mqa_sfpu::round_bf16_tile(2)));
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(2, cb_cout, 4);
+            tile_regs_release();
+            cb_pop_front(cb_p, 2);
+            cb_pop_front(cb_x, 5);
+            cb_push_back(cb_cout, COUT_PAGES);
+        }
+    }
     cb_wait_front(cb_in, N_IN);
     cb_wait_front(cb_meta, 1);
     const uint32_t ngroups = read_tile_value(cb_meta, 0, M_NGROUPS);
@@ -1378,55 +1768,55 @@ void kernel_main() {
         cb_wait_front(cb_M, 3);
         // w -> cb_corr
         reconfig_data_format(cb_M, cb_M);
-        pack_reconfig_data_format(cb_rs);
+        pack_reconfig_data_format(cb_cm);
         sub_init(cb_M, cb_M);
-        cb_reserve_back(cb_rs, 1);
+        cb_reserve_back(cb_cm, 1);
         tile_regs_acquire();
         sub_tiles(cb_M, cb_M, 0, 1, 0);
         exp_tile_init();
         exp_tile(0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_rs, 0);
+        pack_tile(0, cb_cm, 0);
         tile_regs_release();
-        cb_push_back(cb_rs, 1);
-        cb_wait_front(cb_rs, 1);
-        reconfig_data_format(cb_rs, cb_M);
+        cb_push_back(cb_cm, 1);
+        cb_wait_front(cb_cm, 1);
+        reconfig_data_format(cb_cm, cb_M);
         pack_reconfig_data_format(cb_corr);
-        mul_init(cb_rs, cb_M);
+        mul_init(cb_cm, cb_M);
         cb_reserve_back(cb_corr, 1);
         tile_regs_acquire();
-        mul_tiles(cb_rs, cb_M, 0, 2, 0);
+        mul_tiles(cb_cm, cb_M, 0, 2, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_corr, 0);
         tile_regs_release();
         cb_push_back(cb_corr, 1);
-        cb_pop_front(cb_rs, 1);
+        cb_pop_front(cb_cm, 1);
         cb_pop_front(cb_M, 3);
         cb_wait_front(cb_corr, 1);
         // wT: row 0 = w_r (P0 x w^T, P0[0, 0] = 1)
         reconfig_data_format(cb_corr, cb_const);
-        pack_reconfig_data_format(cb_rs);
+        pack_reconfig_data_format(cb_cm);
         matmul_init(cb_const, cb_corr, 1);
-        cb_reserve_back(cb_rs, 1);
+        cb_reserve_back(cb_cm, 1);
         tile_regs_acquire();
         matmul_tiles(cb_const, cb_corr, K_P0, 0, 0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_rs, 0);
+        pack_tile(0, cb_cm, 0);
         tile_regs_release();
-        cb_push_back(cb_rs, 1);
+        cb_push_back(cb_cm, 1);
         cb_pop_front(cb_corr, 1);
-        cb_wait_front(cb_rs, 1);
+        cb_wait_front(cb_cm, 1);
         // U = Sel4 (x) bcast_rows(wT): U[h, r] = w_r if r % 4 == h, rounded to bf16 (the FPU multiplies it exactly;
         // numerator U x o_k and denominator U x ONES use the same rounded weights, so the normalization is exact)
-        reconfig_data_format(cb_const, cb_rs);
+        reconfig_data_format(cb_const, cb_cm);
         pack_reconfig_data_format(cb_m);
-        mul_bcast_rows_init(cb_const, cb_rs);
+        mul_bcast_rows_init(cb_const, cb_cm);
         cb_reserve_back(cb_m, 1);
         tile_regs_acquire();
-        mul_tiles_bcast_rows(cb_const, cb_rs, K_SEL4, 0, 0);
+        mul_tiles_bcast_rows(cb_const, cb_cm, K_SEL4, 0, 0);
         MATH((mqa_sfpu::round_bf16_init()));
         MATH((mqa_sfpu::round_bf16_rows16(0)));
         tile_regs_commit();
@@ -1434,7 +1824,7 @@ void kernel_main() {
         pack_tile(0, cb_m, 0);
         tile_regs_release();
         cb_push_back(cb_m, 1);
-        cb_pop_front(cb_rs, 1);
+        cb_pop_front(cb_cm, 1);
         cb_wait_front(cb_m, 1);
         // tilize the landing rows (9 tiles wide; tile 8 holds M, l: unused)
         cb_wait_front(cb_land, LPAGES);

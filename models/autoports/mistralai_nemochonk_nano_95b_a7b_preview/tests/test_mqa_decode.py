@@ -65,7 +65,15 @@ def placement(batch, ncores):
     return dict(ncores=ncores)
 
 
-def run_case(mesh, W, batch, ts, seed=0, ncores=64):
+def r7(x):
+    """Round to 1+6 mantissa bits, nearest (the hub's rounding of h)."""
+    m, e = torch.frexp(x)
+    return torch.ldexp(torch.round(m * 128) / 128, e)
+
+
+def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
+    """land: the role form (inputs in [R,32]-tile landings incl. h and the raw indexer projections; the stage runs
+    the LayerNorms; output into a landing)."""
     nd = int(mesh.shape[1])
     BS = C.block_size_for(nd)
     # t < 0: inactive row (no append, zero output); it gets the first active user's page table (a stray append
@@ -81,17 +89,25 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
     act0 = next(u for u, t in enumerate(ts) if t >= 0)
     pts = [p if t >= 0 else pts[act0] for p, t in zip(pts, ts)]
     max_ctx = max(ts) + 1
-    dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, **placement(batch, ncores))
-    ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[])
+    if land:
+        dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, land="self", ln=D.ln_consts(W),
+                          **placement(batch, ncores))
+    else:
+        dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True, **placement(batch, ncores))
+    wqi = W["i_wq"] * W["i_qn_w"][None, :]
+    ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[], h=[], qi_raw=[], ki_raw=[])
     hist = []
     for u, t in enumerate(ts):
         if t < 0:
             gi = torch.Generator().manual_seed(77 + u)
-            for k, n in (("q", 4096), ("qi", 512), ("wi", 4), ("kvnew", 512), ("kinew", 128)):
+            for k, n in (("q", 4096), ("qi", 512), ("wi", 4), ("kvnew", 512), ("kinew", 128), ("h", 3072),
+                         ("qi_raw", 512), ("ki_raw", 128)):
                 ins[k].append(torch.randn(n, generator=gi))
             hist.append(None)
             continue
         h = G.synthetic_h(W, t + 1, seed=seed * 100 + u)
+        if land:
+            h[t] = r7(h[t])  # the hub rounds h to 1+6 bits; every projection of position t sees that h
         P = G.projections(W, h)
         kv = torch.cat([P["K"], P["V"]], 1)  # [t+1, 512]
         if t > 0:
@@ -110,20 +126,27 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64):
         ins["wi"].append(P["wI"][t])
         ins["kvnew"].append(kv[t])
         ins["kinew"].append(P["kI"][t])
+        ins["h"].append(h[t])
+        ins["qi_raw"].append(h[t] @ wqi.T)
+        ins["ki_raw"].append(P["kI_raw"][t])
         hist.append(P)
     npt = max(len(p) for p in pts)
     ptm = torch.zeros(batch, npt, dtype=torch.int32)
     for u in range(batch):
         ptm[u, : len(pts[u])] = torch.tensor(pts[u])
-    dec.write_inputs(q=torch.stack(ins["q"]), qi=torch.stack(ins["qi"]), wi=torch.stack(ins["wi"]),
-                     kvnew=torch.stack(ins["kvnew"]), kinew=torch.stack(ins["kinew"]), pos=ts, pt=ptm)
+    if land:
+        dec.write_land(h=torch.stack(ins["h"]), qi_raw=torch.stack(ins["qi_raw"]), ki_raw=torch.stack(ins["ki_raw"]),
+                       wi=torch.stack(ins["wi"]), q=torch.stack(ins["q"]), kv=torch.stack(ins["kvnew"]), pos=ts, pt=ptm)
+    else:
+        dec.write_inputs(q=torch.stack(ins["q"]), qi=torch.stack(ins["qi"]), wi=torch.stack(ins["wi"]),
+                         kvnew=torch.stack(ins["kvnew"]), kinew=torch.stack(ins["kinew"]), pos=ts, pt=ptm)
     snap = lambda: [ttnn.to_torch(x).clone() for x in ttnn.get_device_tensors(cache.kv)]  # noqa: E731
     kv_before = snap() if min(ts) < 0 else None
     t0 = time.time()
     dec.run()
     ttnn.synchronize_device(mesh)
     print(f"  first run (incl. compile) {time.time() - t0:.1f}s", flush=True)
-    out = dec.read_out()
+    out = dec.read_land_out() if land else dec.read_out()
     dbgs = [dec.read_dbg(c) for c in range(nd)]
     keyss = [dec.read_keys(c) for c in range(nd)]
     fails = []
@@ -232,12 +255,18 @@ def main_correct():
     try:
         cases = [(2, [20, 40], 64), (4, [-1, 3000, -1, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16),
                  (1, [7000], 32), (1, [9000], "rows"), (16, [i * 411 + 7 for i in range(16)], "rows"),
+                 (1, [9000], "rows", "land"), (4, [-1, 3000, 40, 9001], "rows", "land"),
+                 (16, [i * 523 + 11 for i in range(16)], "rows", "land"),
                  (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64)]
         if len(sys.argv) > 2:  # quick: the first n cases
             cases = cases[: int(sys.argv[2])]
-        for batch, ts, nc in cases:
-            print(f"case b{batch} t={ts} ncores={nc}", flush=True)
-            fails += run_case(mesh, W, batch, ts, ncores=nc)
+        if len(sys.argv) > 1 and sys.argv[1] == "land":  # landing-mode cases only
+            cases = [c for c in cases if len(c) > 3]
+        for case in cases:
+            batch, ts, nc = case[:3]
+            land = len(case) > 3
+            print(f"case b{batch} t={ts} ncores={nc}{' land' if land else ''}", flush=True)
+            fails += run_case(mesh, W, batch, ts, ncores=nc, land=land)
     finally:
         CM.close_mesh(mesh)
     print("FAILS", fails, flush=True)

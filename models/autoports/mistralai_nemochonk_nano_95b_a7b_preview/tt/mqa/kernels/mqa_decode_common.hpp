@@ -13,14 +13,22 @@ constexpr uint32_t K_SEL4 = 13;   // Sel4[h, r'] = 1 if r' % 4 == h (h < 4): sum
 constexpr uint32_t K_ZERO = 14;   // zeros
 constexpr uint32_t K_ONES = 15;   // ones (reduce scaler)
 constexpr uint32_t K_SEL16 = 16;  // Sel16[h, r'] = 1 if r' % 16 == h (h < 16): sums the cores' rows 16g+h
-constexpr uint32_t N_CONST = 17;
+// landing mode (per layer and batch): q-LayerNorm statistics and the two LayerNorms of the indexer
+constexpr uint32_t K_SELR = 17;   // SelR[i, r'] = 1 if r' % R == i % R: sums the act face rows of user i % R
+constexpr uint32_t K_C1 = 18;     // 4 tiles, row h col c of tile k: c1[128h + 32k + c] = sum_i Wqi[., i] (deployed)
+constexpr uint32_t K_C2 = 22;     // 4 tiles, same layout: c2 = Wq_b beta_q
+constexpr uint32_t K_KG = 26;     // k-norm gamma, row h col c = gamma[32h + c] (h < 4)
+constexpr uint32_t K_KB = 27;     // k-norm beta, same layout
+constexpr uint32_t N_CONST = 28;
 
-// per-step input tiles (bf16) built by NCRISC in cb_in, in this order
-constexpr uint32_t I_QT = 0;     // 4 tiles: indexer q, rows 0..3 = heads, d chunk k
-constexpr uint32_t I_WT = 4;     // 1 tile: row 0 cols 0..3 = indexer weights (scaled)
-constexpr uint32_t I_KNEW = 5;   // 4 tiles: new indexer key at row t % 32 (owner of the last key group)
-constexpr uint32_t I_KEEP = 9;   // 1 tile: 1.0 on rows < t % 32 (owner)
-constexpr uint32_t N_IN = 10;
+// per-step input tiles (bf16) in cb_in, in this order
+constexpr uint32_t I_QT = 0;     // 4 tiles: indexer q, rows 0..3 = heads, d chunk k (landing mode: from the leader)
+constexpr uint32_t I_KLN = 4;    // landing mode: 1 tile, row h col c = new indexer key [32h + c] (from the leader)
+constexpr uint32_t I_WT = 5;     // 1 tile: row 0 cols 0..3 = indexer weights (scaled)
+constexpr uint32_t I_KNEW = 6;   // 4 tiles: new indexer key at row t % 32 (owner of the last key group)
+constexpr uint32_t I_KEEP = 10;  // 1 tile: 1.0 on rows < t % 32 (owner)
+constexpr uint32_t N_IN = 11;
+constexpr uint32_t N_LN = 5;     // landing mode: tiles the leader multicasts (I_QT .. I_KLN)
 constexpr uint32_t N_QA = 8;     // cb_qa: attention q of all 16 heads (rows 0..15), scaled by 1/16
 
 constexpr uint32_t TOPK = 2048;

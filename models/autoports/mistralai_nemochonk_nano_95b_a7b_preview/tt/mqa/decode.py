@@ -40,8 +40,8 @@ COMMON_HPP = os.path.join(os.path.dirname(__file__), "kernels", "mqa_decode_comm
 TOPK = 2048
 SELCAP = 2048
 MAXR = 3  # rectangles per user group (mqa_decode_role.cpp P_R0)
-N_CONST = 17
-N_IN = 10
+N_CONST = 28
+N_IN = 11
 N_QA = 8
 LROW = 576
 LPAGES = 9
@@ -64,9 +64,32 @@ assert HPP["N_CONST"] == N_CONST and HPP["N_IN"] == N_IN and HPP["N_QA"] == N_QA
 X_WORDS = HPP["X_WORDS"]
 
 
-def const_tiles() -> torch.Tensor:
-    """[N_CONST*32, 32] bf16 constant tiles (mqa_decode_common.hpp K_*)."""
+def ln_consts(W, wqi=None):
+    """Per-layer LayerNorm constants of the landing mode from golden.load_weights(block): c1 = row sums of the
+    streamed gamma-folded indexer wq_b (`wqi` [512, 3072], the deployed values the streamers multiply; default the
+    fp32 fold i_wq * i_qn_w), c2 = i_wq @ i_qn_b, and the k-norm gamma / beta."""
+    if wqi is None:
+        wqi = W["i_wq"] * W["i_qn_w"][None, :]
+    return dict(c1=wqi.double().sum(1).float(), c2=(W["i_wq"].double() @ W["i_qn_b"].double()).float(),
+                kg=W["i_kn_w"].float(), kb=W["i_kn_b"].float())
+
+
+def const_tiles(R: int = 1, ln=None) -> torch.Tensor:
+    """[N_CONST*32, 32] bf16 constant tiles (mqa_decode_common.hpp K_*); R = rows per landing tile (rows_for(B)),
+    ln = ln_consts(...) of the layer (landing mode; zeros otherwise)."""
     t = torch.zeros(N_CONST, 32, 32)
+    HP = HPP
+    for i in range(32):
+        for rr in range(32):
+            if rr % R == i % R:
+                t[HP["K_SELR"], i, rr] = 1
+    if ln is not None:
+        for k in range(4):
+            for h in range(4):
+                t[HP["K_C1"] + k, h] = ln["c1"][128 * h + 32 * k: 128 * h + 32 * k + 32]
+                t[HP["K_C2"] + k, h] = ln["c2"][128 * h + 32 * k: 128 * h + 32 * k + 32]
+        t[HP["K_KG"], :4] = ln["kg"].reshape(4, 32)
+        t[HP["K_KB"], :4] = ln["kb"].reshape(4, 32)
     for m in range(8):
         for h in range(4):
             t[m, 4 * m + h, h] = 1  # P_m
@@ -116,17 +139,46 @@ def line_rects(batch, cores, ncores=32):
     return out
 
 
+def to_rtiles(x, R, RT):
+    """[B, K] -> flat [RT * K/32 * R * 32]: [R,32] tiles (face 0 = cols 0..15 of the R rows, then face 1), row tile
+    rt holds users rt R .. rt R + R - 1, tiles in column order."""
+    B, K = x.shape
+    out = torch.zeros(RT, K // 32, 2, R, 16, dtype=x.dtype)
+    for b in range(B):
+        xb = x[b].reshape(K // 32, 2, 16)
+        out[b // R, :, :, b % R, :] = xb
+    return out.reshape(-1)
+
+
+def from_rtiles(flat, R, RT, K, B):
+    """Inverse of to_rtiles -> [B, K]."""
+    t = flat.reshape(RT, K // 32, 2, R, 16)
+    return torch.stack([t[b // R, :, :, b % R, :].reshape(K) for b in range(B)])
+
+
 class MQADecode:
     """Decode stage program of one MQA layer (one cache) for a fixed batch. Inputs/outputs are persistent tensors
     (attributes q, qi, wi, kvnew, kinew, pos, pt, out); write them (ttnn.copy / copy_host_to_device) and call run()."""
 
     def __init__(self, mesh, cache: C.MQACache, batch: int, max_ctx: int, *, ncores: int = 64, debug: bool = False,
-                 trace: bool = False, io=None, ccl_core=(8, 0), rects=None):
+                 trace: bool = False, io=None, ccl_core=(8, 0), rects=None, prog=None, land=None, ln=None):
         """rects: optional core map, per user one rectangle (x0, y0, x1, y1) of logical cores or a list of up to
         MAXR of them (a group spread over several rectangles, e.g. core rows the fused program leaves free); every
         user has G cores in all (G a power of two, 1..64). Core g of a user counts row-major through its rectangles
         in order; core 0 (the first rectangle's (x0, y0)) is its leader. Default: the 8x8 area at (0, 0) split by
-        group_shape(batch, ncores)."""
+        group_shape(batch, ncores).
+
+        prog: a FusedProgram to add the stage's roles to (the fused mixer program; its names get the prefix "mqa.");
+        default: an own program (run()).
+        land: None: inputs / output as DRAM rows (io). Otherwise the role form: inputs from [R,32]-tile landings
+        (R = rows_for(batch)), output face rows into the relay's landing, pos / pt still from io:
+          dict(act=(addr, sem, count), idx=(addr, sem, count), qkv=(addr, sem, count), out=(addr, sem, (x, y)))
+          act: h [B, 3072] bf16 (96 tiles); idx: fp32 qi_raw 16 | ki_raw 4 | wi 1 tiles; qkv: bf16 q 32 (this
+          chip's heads) | K|V 16 tiles; out: relay core (logical) landing of 32 bf16 tiles, one increment per user;
+          sems: program semaphore ids on the stage's worker cores (out: on the relay core).
+          "self": the standalone test form (own landings, written by write_land(); semaphores preset to their
+          counts; output landing on the CCL core, read by read_land_out()).
+        ln: ln_consts(W) of the layer (landing mode: the LayerNorms run in the stage)."""
         self.mesh, self.cache, self.batch = mesh, cache, batch
         nd = int(mesh.shape[1])
         assert cache.nd == nd and cache.block_size == 32 * nd, "caches must be sharded by sequence over the mesh line"
@@ -167,6 +219,17 @@ class MQADecode:
                                       memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)),
             )
+        from ..fused.hub import rows_for
+
+        self.R, self.RT = rows_for(batch)
+        self.land_mode = land is not None
+        if self.land_mode:
+            assert ln is not None, "landing mode needs the layer's LayerNorm constants (ln_consts)"
+            self.const_t = ttnn.from_torch(const_tiles(self.R, ln), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                           device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        else:
+            self.const_t = io["const"]
         self.io = io
         for k, v in io.items():
             setattr(self, k, v)
@@ -199,7 +262,9 @@ class MQADecode:
         vcc = virt(cc.x, cc.y)
 
         # ---- program
-        P = FusedProgram(mesh, "mqa_decode")
+        own = prog is None
+        P = FusedProgram(mesh, "mqa_decode") if own else prog
+        pfx = "" if own else "mqa."
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         SROWS = max(32, 16 * G)
         RT = SROWS // 32
@@ -221,18 +286,44 @@ class MQADecode:
             ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", b8, 64), ("kold", b8, 4), ("patched", b8, 4),
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 2), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
-            ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
+            ("x", f32, 5), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
             # stackrm: the combiners' (O | l) stack tiles, written by the cores as tile faces; stack: the leader's landing
             ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, LPAGES),
             ("cout", bf, ndt_max + 8),
         ):
-            cb["cb_" + name] = P.cb(name, cores, dt, pages)
+            cb["cb_" + name] = P.cb(pfx + name, cores, dt, pages)
         # the CCL core holds dm and land too, so it resolves their (common) addresses for its packets
-        cb["cb_dm"] = P.cb("dm", cores + [cc], ttnn.uint32, 1, page=dm_bytes)
-        cb["cb_land"] = P.cb("land", cores + [cc], bf, LPAGES)
-        sems = {f"s_{n}": P.sem(n, cores) for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel")}
-        sems.update({f"s_{n}": P.sem(n, [cc]) for n in ("cq", "ch0", "ch1", "cp")})
-        named = dict(G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
+        cb["cb_dm"] = P.cb(pfx + "dm", cores + [cc], ttnn.uint32, 1, page=dm_bytes)
+        cb["cb_land"] = P.cb(pfx + "land", cores + [cc], bf, LPAGES)
+        sems = {f"s_{n}": P.sem(pfx + n, cores)
+                for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel", "stat", "qln")}
+        sems.update({f"s_{n}": P.sem(pfx + n, [cc]) for n in ("cq", "ch0", "ch1", "cp")})
+        # ---- landing mode: landings, their semaphores, the output landing
+        self.lands = None
+        lw = dict(A_LACT=0, A_LIDX=0, A_LQKV=0, A_LOUT=0, out_core=cc)
+        lsem = dict(s_lact=0, c_lact=0, s_lidx=0, c_lidx=0, s_lqkv=0, c_lqkv=0, s_out=0)
+        if land == "self":
+            from ..fused.resident import Landings
+
+            L = Landings(mesh, batch)
+            self.lands = dict(act=L.get("act", 96), idx=L.get("mqa_idx", 21, ttnn.float32),
+                              qkv=L.get("mqa_qkv", 48), out=L.get("mqa_o", 32))
+            self.land_obj = L
+            land = dict(act=(self.lands["act"].buffer_address(), P.sem(pfx + "lact", cores, initial=1), 1),
+                        idx=(self.lands["idx"].buffer_address(), P.sem(pfx + "lidx", cores, initial=1), 1),
+                        qkv=(self.lands["qkv"].buffer_address(), P.sem(pfx + "lqkv", cores, initial=1), 1),
+                        out=(self.lands["out"].buffer_address(), P.sem(pfx + "out", [cc]), (cc.x, cc.y)))
+        if land is not None:
+            for key, nm in (("act", "lact"), ("idx", "lidx"), ("qkv", "lqkv")):
+                a_, s_, c_ = land[key]
+                lw["A_" + nm.upper()] = a_
+                lsem["s_" + nm], lsem["c_" + nm] = s_, c_
+            a_, s_, xy = land["out"]
+            lw["A_LOUT"], lsem["s_out"] = a_, s_
+            lw["out_core"] = ttnn.CoreCoord(*xy)
+        vout = virt(lw["out_core"].x, lw["out_core"].y)
+        named = dict(IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+                     G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
         # ---- cross-chip: CCL staging (L1 on the CCL core) and global semaphores on the group cores
@@ -252,9 +343,10 @@ class MQADecode:
         def common(chip):
             return [addr(cache.idx), addr(cache.kv), addr(io["pt"]), ptb, addr(io["pos"]), addr(io["q"]),
                     addr(io["qi"]), addr(io["wi"]), addr(io["kvnew"]), addr(io["kinew"]), addr(io["out"]),
-                    addr(io["const"]), addr(self.dbg) if self.dbg is not None else 0,
+                    addr(self.const_t), addr(self.dbg) if self.dbg is not None else 0,
                     addr(self.dbgk) if self.dbgk is not None else 0,
-                    chip[1], vcc.x | (vcc.y << 16), stg + q_off, stg + h_off, stg + p_off, GQ, GH0, GH1, GP]
+                    chip[1], vcc.x | (vcc.y << 16), stg + q_off, stg + h_off, stg + p_off, GQ, GH0, GH1, GP,
+                    lw["A_LACT"], lw["A_LIDX"], lw["A_LQKV"], lw["A_LOUT"], vout.x | (vout.y << 16)]
 
         def per_core(chip, c):
             u, g = where[(c.x, c.y)]
@@ -288,8 +380,11 @@ class MQADecode:
                 fwd = direction == "fwd"
                 rng = (nd - 1 - r) if fwd else r
                 ph = []
-                for sem, cnt, rnd in ((sems["s_cq"], batch, None), (sems["s_ch0"], batch, 0),
-                                      (sems["s_ch1"], batch, 1)):
+                # landing mode: q lands after the indexer inputs, so its exchange follows the histogram rounds
+                order = (((sems["s_ch0"], batch, 0), (sems["s_ch1"], batch, 1), (sems["s_cq"], batch, None))
+                         if self.land_mode else
+                         ((sems["s_cq"], batch, None), (sems["s_ch0"], batch, 0), (sems["s_ch1"], batch, 1)))
+                for sem, cnt, rnd in order:
                     pk = []
                     if rng:
                         for u in range(batch):
@@ -332,12 +427,14 @@ class MQADecode:
                           "ncrisc": lambda chip, c: ccl_args(chip, c, "bwd")},
                 fabric=fabric,
             ))
-        if trace:
+        if trace and own:
             P.enable_trace()  # after the roles (it covers their cores); the role's trace_addr is set at descriptor()
         self.prog = P
         self._desc = None
-        self.extra = ([cache.idx, cache.kv, self.stg] + list(io.values())
-                      + ([self.dbg, self.dbgk] if self.dbg is not None else []))
+        # tensors the program reads / writes (a host program passes them to its run)
+        self.extra = ([cache.idx, cache.kv, self.stg, self.const_t] + [v for v in io.values() if v is not self.const_t]
+                      + ([self.dbg, self.dbgk] if self.dbg is not None else [])
+                      + (list(self.lands.values()) if self.lands else []))
 
     def release(self):
         """Free the program's device buffers (L1 staging, trace, debug); the io tensors stay (they may be shared)."""
@@ -374,6 +471,48 @@ class MQADecode:
             host = ttnn.from_torch(val.to(dtv).contiguous(), dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT,
                                    mesh_mapper=mapper)
             ttnn.copy_host_to_device_tensor(host, self.io[name])
+
+    def _land_put(self, name, per_chip):
+        """per_chip: list (one per chip) of flat landing contents -> the landing on every grid core."""
+        t = self.lands[name]
+        ncore = len(self.land_obj.cores)
+        width = t.shape[-1]
+        tdt = torch.float32 if t.dtype == ttnn.float32 else torch.bfloat16
+        full = torch.cat([x.to(tdt).reshape(1, -1).expand(ncore, -1).reshape(-1, width) for x in per_chip])
+        host = ttnn.from_torch(full.contiguous(), dtype=t.dtype, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))
+        ttnn.copy_host_to_device_tensor(host, t)
+
+    def write_land(self, *, h, qi_raw, ki_raw, wi, q, kv, pos, pt):
+        """Landing mode ("self"): h [B, 3072], qi_raw [B, 512], ki_raw [B, 128], wi [B, 4] (fp32 as streamed),
+        q [B, 4096] (all heads; chip c lands 1024c..), kv [B, 512]; pos / pt as write_inputs."""
+        B, R, RT, nd = self.batch, self.R, self.RT, self.nd
+        wpad = torch.zeros(B, 32)
+        wpad[:, : wi.shape[1]] = wi
+        self._land_put("act", [to_rtiles(h, R, RT)] * nd)
+        self._land_put("idx", [to_rtiles(torch.cat([qi_raw, ki_raw, wpad], 1), R, RT)] * nd)
+        self._land_put("qkv", [to_rtiles(torch.cat([q[:, 1024 * c: 1024 * (c + 1)], kv], 1), R, RT)
+                               for c in range(nd)])
+        p = torch.zeros(1, 32, dtype=torch.int32)
+        p[0, :B] = torch.as_tensor(pos, dtype=torch.int32)
+        ptp = torch.zeros(B, self.npt, dtype=torch.int32)
+        ptp[:, : pt.shape[1]] = torch.as_tensor(pt, dtype=torch.int32)
+        for name, val in (("pos", p), ("pt", ptp)):
+            host = ttnn.from_torch(val.contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                   mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+            ttnn.copy_host_to_device_tensor(host, self.io[name])
+
+    def read_land_out(self):
+        """Landing mode ("self"): the output landing on the CCL core -> [B, 1024 * chips] fp32."""
+        t = self.lands["out"]
+        g = self.mesh.compute_with_storage_grid_size()
+        ci = self.ccl_core.y * g.x + self.ccl_core.x
+        outs = []
+        for d in ttnn.get_device_tensors(t):
+            x = ttnn.to_torch(d).float()
+            per = x.shape[0] // len(self.land_obj.cores)
+            outs.append(from_rtiles(x[ci * per:(ci + 1) * per].reshape(-1), self.R, self.RT, 1024, self.batch))
+        return torch.cat(outs, 1)
 
     def read_out(self):
         """[B, 1024 * chips] fp32 (chip c holds heads 4c..4c+3)."""
