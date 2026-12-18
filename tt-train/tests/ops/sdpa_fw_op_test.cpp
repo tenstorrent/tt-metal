@@ -1658,9 +1658,9 @@ INSTANTIATE_TEST_SUITE_P(
                 .mask_type = ttml::metal::AttentionMaskType::Causal,
                 .test_name = "Smoke_Causal"},
             {{256, 256, 1}, {64, 64, 2}}},
-        // Blocking: items of 5 and 6 rows, which the per-row state passes (up to four rows each) split into a full
-        // pass and a short one, with several items per core, so a pass that left a CB's pointers off its start
-        // would carry into the next item. GQA, 8 sequences x 8 heads.
+        // Items of 5 and 6 rows, which the per-row state passes (up to four rows each) split into a full pass and a
+        // short one, with several items per core, so a pass that left a CB's pointers off its start would carry into
+        // the next item. GQA, 8 sequences x 8 heads. Nightly: only pinned knobs give 5 or 6 rows.
         ChunkKnobCase{
             SDPATestConfig{
                 .batch_size = 8U,
@@ -1670,7 +1670,7 @@ INSTANTIATE_TEST_SUITE_P(
                 .num_query_heads = 8U,
                 .num_key_heads = 2U,
                 .mask_type = ttml::metal::AttentionMaskType::Causal,
-                .test_name = "RowsNotMultipleOf4"},
+                .test_name = "NIGHTLY_RowsNotMultipleOf4"},
             {{160, 160, 1}, {96, 96, 2}}},
         // Blocking: the mask tensor shared by two stacked heads, with the gate: what the default pick runs
         // for GQA with a mask tensor and a gate (the gate rows stacked like the Q rows, gate_args after the
