@@ -228,6 +228,7 @@ def main():
     ap.add_argument("--parallel", action="store_true")
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--fast2", action="store_true")
+    ap.add_argument("--fast3", action="store_true")
     ap.add_argument("--pipeline", action="store_true")
     ap.add_argument("--paired", action="store_true")
     ap.add_argument("--staged", action="store_true")
@@ -257,7 +258,7 @@ def main():
                 args.sweep,
                 args.exchanges,
                 args.parallel,
-                2 if args.fast2 else args.fast,
+                3 if args.fast3 else 2 if args.fast2 else args.fast,
                 args.pipeline,
                 args.paired,
                 args.staged,

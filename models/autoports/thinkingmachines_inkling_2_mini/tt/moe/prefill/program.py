@@ -198,15 +198,21 @@ def program(
 
 
 def launch(x, weights, out, rows, *, exact=False, low_x=None, low_a=False, fast=False):
-    """Ordered accumulation for both fast modes. fast=2 enables additional prefill optimizations."""
+    """All fast modes preserve ordered FP32 sums.
+
+    Mode 2 adds column relays and parallel assignments. Mode 3 also
+    distributes low-term routing and uses both NoCs through 1024 rows.
+    """
     options = {}
     if fast and len(weights) == 5:
         if low_x is not None:
             options = dict(share=True, reuse="both")
         elif not low_a:
             options = dict(dual=True, spread=True, reuse="both", exchange="columns")
-        if fast == 2 and options:
+        if fast in (2, 3) and options:
             options.update(exchange="columns", parallel=True, share=low_x is not None or rows >= 512)
+        if fast == 3 and low_x is not None and rows <= 1024:
+            options.update(dual=True, spread=True)
     desc = program(x, weights, out, rows, exact=exact or bool(fast), low_x=low_x, low_a=low_a, **options)
     extra = [] if low_x is None else [low_x]
     ttnn.generic_op([x, *weights, *extra, out], desc)
