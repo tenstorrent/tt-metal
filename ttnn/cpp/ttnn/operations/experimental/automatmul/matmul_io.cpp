@@ -278,7 +278,7 @@ Tensor io_impl(
     // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
     if (layout->tw != 32) {
         const auto t = a_in.tensor_spec().tile();
-        // NAT15 (DESIGN.md 2.74): transpose_a (the in0 transpose pass's packer MOP, AMM_TR_TDIM) and bfloat8_b /
+        // NAT15 (DESIGN.md 2.75): transpose_a (the in0 transpose pass's packer MOP, AMM_TR_TDIM) and bfloat8_b /
         // bfloat4_b outputs in [32, 16] tiles (the fence's 64 B-aligned reads, AMM_OW_A64) are served (refused in 2.73)
         const MemoryConfig wmc =
             output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);

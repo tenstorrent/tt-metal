@@ -46,7 +46,7 @@
 // same VC, so it has left this NIU before the read leaves, and the read's response arrives later still. The caller
 // guarantees that nothing writes those source bytes, or sends from them, until close() returns (1D: the out CB holds
 // the core's whole block and is never refilled in a run; BANDS / ROWS: the out CB is popped after close()).
-// NAT15 (DESIGN.md 2.74, §4 NAT8-2): AMM_OW_A64 (host: output pages whose bytes are not a multiple of 64, the [32, 16]
+// NAT15 (DESIGN.md 2.75, §4 NAT8-2): AMM_OW_A64 (host: output pages whose bytes are not a multiple of 64, the [32, 16]
 // bf8 / bf4 tiles of 544 / 288 B). A Blackhole NoC read from DRAM needs its L1 address equal to its DRAM address modulo
 // 64 (NOC_DRAM_READ_ALIGNMENT_BYTES 64; the watcher's DebugSanitizeNocAlignment check). The DRAM pages are 64 B-aligned
 // (576 / 320 B stride) but the out CB's slots step by 544 / 288 B from a 64 B-aligned base, so `dst + bytes - 64` is 32

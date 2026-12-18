@@ -145,7 +145,7 @@ def test_w16_io_dtypes(device, idt, odt):
     pages at the DRAM-aligned 576 / 320 B stride in the banks, amm_out_r1.h PS; exabox 292041 before: wrong)"""
     w, wq = w16(device, 1024, 1024, "bf16")
     a, aq = act_in(device, (1, 1, 96, 1024), dt=idt)
-    # NAT15 (DESIGN.md 2.74): bf8 / bf4 outputs served again (the fence's 64 B-aligned reads, AMM_OW_A64); each call
+    # NAT15 (DESIGN.md 2.75): bf8 / bf4 outputs served again (the fence's 64 B-aligned reads, AMM_OW_A64); each call
     # repeated: a landing 32 B off clobbered other tiles' exponents depending on timing (Galaxy 292436, QB2 292611)
     ys = [amm.matmul(a, w, dtype=odt) for _ in range(4)]
     assert all(y.dtype == odt for y in ys)
@@ -191,7 +191,7 @@ def test_w16_output_tensor_in_place(device):
 
 @pytest.mark.parametrize("plan", [None, "1D", "2D"])
 def test_w16_batch_fold_transpose_a_coff(device, plan):
-    """input batches folded into M; in0_column_offset; transpose_a (NAT15, DESIGN.md 2.74: the in0 transpose pass
+    """input batches folded into M; in0_column_offset; transpose_a (NAT15, DESIGN.md 2.75: the in0 transpose pass
     reprograms the pack MOP between its 4-face in0 tiles and the 2-face partials, AMM_TR_TDIM)"""
     w, wq = w16(device, 512, 768, "bf16")
     a, aq = act_in(device, (3, 64, 512))
@@ -241,7 +241,7 @@ def test_w16_forced(device, plan, M, K, N):
 def test_w16_bfp_out_forced(device, plan, odt, idt, fence, M):
     """block-float outputs in [32, 16] tiles through both programs and both 1D fences (fence-early lands its reads in the
     out CB's 544 / 288 B slots; FENCE_EARLY=0 the flush-first finish()), repeated: each call vs torch and tt-metal, all
-    calls identical (NAT15, DESIGN.md 2.74, section 4 NAT8-2)"""
+    calls identical (NAT15, DESIGN.md 2.75, section 4 NAT8-2)"""
     from ttnn._experimental.automatmul import _debug
     import contextlib
 

@@ -948,7 +948,7 @@ Mm2dProgram build_mm2d_program(
     const bool posted = !io.out_l1 && !io.out_sharded && extra.posted && out_posted();
     if (posted) {
         perm_def.emplace_back("AMM_OUT_POSTED", "1");
-        if (out_tb % 64 != 0 && debug::get_or("OW_A64", "1") != "0") {  // NAT15 (DESIGN.md 2.74): [32, 16] bf8 / bf4 pages: the fence's reads 64 B-aligned
+        if (out_tb % 64 != 0 && debug::get_or("OW_A64", "1") != "0") {  // NAT15 (DESIGN.md 2.75): [32, 16] bf8 / bf4 pages: the fence's reads 64 B-aligned
             perm_def.emplace_back("AMM_OW_A64", "1");
         }
     }
@@ -1222,7 +1222,7 @@ Mm2dProgram build_mm2d_program(
         }
         if (tra) {
             k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
-            if (tw != 32 && debug::get_or("TR_TDIM", "1") != "0") {  // NAT15 (DESIGN.md 2.74): the pass packs 4-face in0 tiles between 2-face partials packs
+            if (tw != 32 && debug::get_or("TR_TDIM", "1") != "0") {  // NAT15 (DESIGN.md 2.75): the pass packs 4-face in0 tiles between 2-face partials packs
                 k.defines.emplace_back("AMM_TR_TDIM", "1");
             }
         }

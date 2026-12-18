@@ -68,7 +68,7 @@
 #ifdef AMM_IN0_TR
 #include "api/compute/transpose.h"
 #define AMM_IN0_TR_ON 1
-// NAT15 (DESIGN.md 2.74, §4 NAT8-3): AMM_TR_TDIM (host: a weight in 32x16 tiles) switches the packer between the 4-face
+// NAT15 (DESIGN.md 2.75, §4 NAT8-3): AMM_TR_TDIM (host: a weight in 32x16 tiles) switches the packer between the 4-face
 // in0 tiles of the transpose pass and the 2-face [32, 16] partials / output tiles with its tile-dimension reconfig
 // (pack_reconfig_data_format<true>: llk_pack_init reprograms the pack MOP for the CB's face count). The plain reconfig
 // sets formats and the face-count registers but keeps the MOP that mm_block_init built for 2-face tiles, so the pass

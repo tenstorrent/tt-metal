@@ -460,7 +460,7 @@ Mode1DProgram build_1d_program(
         }
         if (out_posted()) {  // KRN (DESIGN.md 2.41): posted output pages, the writer's own fence (amm_ow_fence.h)
             ow_def.emplace_back("AMM_OUT_POSTED", "1");
-            if (otb % 64 != 0 && debug::get_or("OW_A64", "1") != "0") {  // NAT15 (DESIGN.md 2.74): [32, 16] bf8 / bf4 pages: the fence's reads 64 B-aligned
+            if (otb % 64 != 0 && debug::get_or("OW_A64", "1") != "0") {  // NAT15 (DESIGN.md 2.75): [32, 16] bf8 / bf4 pages: the fence's reads 64 B-aligned
                 ow_def.emplace_back("AMM_OW_A64", "1");
             }
             if (cfg.fence_early) {  // KRN7: the planner's per-program pick (DESIGN.md 2.41)
@@ -710,7 +710,7 @@ Mode1DProgram build_1d_program(
         }
         if (tra) {
             k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
-            if (tw != 32 && debug::get_or("TR_TDIM", "1") != "0") {  // NAT15 (DESIGN.md 2.74): the pass packs 4-face in0 tiles between 2-face partials packs
+            if (tw != 32 && debug::get_or("TR_TDIM", "1") != "0") {  // NAT15 (DESIGN.md 2.75): the pass packs 4-face in0 tiles between 2-face partials packs
                 k.defines.emplace_back("AMM_TR_TDIM", "1");
             }
         }
