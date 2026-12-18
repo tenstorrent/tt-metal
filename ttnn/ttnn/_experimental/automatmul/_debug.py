@@ -110,6 +110,10 @@ ones this package applies (the ops' arguments):
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output
                       permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
+  TINY2D=all          C++ (NAT7): the 1D / 2D programs on tiny tiles priced beside BANDS / GATHER (default: only where
+                      those have no plan)
+  TINY12D=1           C++ (NAT7): bf16 / fp32 16x32 inputs at any row count passed to the planner as they are (no
+                      retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
@@ -153,7 +157,8 @@ KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "A
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "BANDS_GSND", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
-                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP"})
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
+                   "TINY2D", "TINY12D"})
 
 
 def _check(names, where):

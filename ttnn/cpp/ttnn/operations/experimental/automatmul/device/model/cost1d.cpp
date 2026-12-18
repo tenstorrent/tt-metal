@@ -1338,6 +1338,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 if (kw.atb != 2048) {
                                     c.atb = kw.atb;
                                 }
+                                c.th = kw.th;  // NAT7
                                 c.bias = kw.bias;
                                 // FAB: the dedicated in0 sender's variant of a blind / near corner amm config (one free die
                                 // row below the box for the sender core)
@@ -2779,7 +2780,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // stream's rate, here the lower of the read rate and the compute's consumption rate) (N2, DESIGN §2.18)
     if (NOC1D && C::IN1_CH_SHARE) {
         const double tb_ =
-            (double(Mt * pcn * ibw) * c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb) +
+            (double(Mt * pcn * ibw) * c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.th) +
              blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb)) /
             fk;
         req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0, double(atb));
@@ -2810,7 +2811,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
 
     // ---- compute (CMO, DESIGN.md 2.32: per subblock the slower of math and the pack thread; per block c_blk plus the
     // partials handshake's exposed pops)
-    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);
+    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.th);
     const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb);
     // a block: Mt x pcn x ibw tile pairs at cyc each (cost2d eff_pair_cycles) + c_blk / handshake + C_NOCW (FITTED, C)
     const double t_blk = (double(Mt * pcn * ibw) * cyc + cblk + C::C_NOCW +
@@ -3808,7 +3809,7 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     const int64_t nb = Kt / ibw;
     const bool din = io.din, dout = io.dout;
     const double fk = f * 1e3;
-    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);  // CMO (DESIGN.md 2.32)
+    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.th);  // CMO (DESIGN.md 2.32)
     const double blk = (double(Mt * pcn * ibw) * cyc +
                         blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb) + C::C_NOCW +
                         (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
@@ -3867,7 +3868,7 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
     const int64_t n = cdiv(Nt, pcn), nb = Kt / ibw;
     const std::string dt = dtype.empty() ? c2::tb_name(w_tb) : dtype;
-    const double cyc = c2::eff_pair_cycles(dt, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);
+    const double cyc = c2::eff_pair_cycles(dt, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.th);
     const double cblk = blk_fixed_cycles(dt, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb);
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     // the activity exactly as simulate counts it (its il branch weights the busy cycles by the FPU duty, NTP): a larger
@@ -4089,9 +4090,11 @@ bool enabled() {
 }
 
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
-                           uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved) {
-    const int64_t Mt = cdiv(M, 32);
-    if (!(mt_min(w, epi.tra) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
+                           uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved,
+                           uint32_t th, bool in_sharded) {
+    const int64_t Mt = cdiv(M, th);
+    // (NAT7: one row tile too where no BANDS / GATHER reads the call: tiny tiles, an L1-sharded input)
+    if (!(mt_min(w, epi.tra || th != 32 || in_sharded) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
         return std::nullopt;
     }
     CandKw kw;  // dict(places=PLANNER_PLACES) + _cand_kw() + geo + w_interleaved + epi_kw
@@ -4150,6 +4153,20 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     // FAB (DESIGN.md 2.41 item 4): under the fabric bit, with a DRAM activation, the dedicated in0 sender is offered
     // (debug hook 1D_DED=0: not offered, A / B only)
     kw.ded = fabric_bit() && !in_l1 && debug::get_or("1D_DED", "1") != "0";
+    if (in_sharded) {  // NAT7: the shards read by the tt sender's TensorAccessor (one reader: priced as L1 pages)
+        kw.in0s = {false};
+        kw.ded = false;
+    }
+    if (th != 32) {  // NAT7: tt-metal's tiny tiles (Planner::tiny2d_ok decides; th-row bytes, matmul_block's tiny pair)
+        kw.th = th;
+        kw.atb = hw::dt_tile_bytes(epi.idt, th);
+        kw.ocb = hw::out_tile_bytes(th, epi.odt);
+        kw.oscale = osc * double(th) / 32.0;
+        kw.mmb = true;
+        kw.bias = false;
+        kw.in0s = {false};
+        kw.ded = false;
+    }
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
                   {w.gx, w.gy}, budget, w.tb, bound, hw::act_cycles(epi.act, 0), kw);
