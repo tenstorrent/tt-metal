@@ -756,6 +756,7 @@ const char* plan_kind_name(PlanKind kind) {
         case PlanKind::Planes: return "PlanesPlan";
         case PlanKind::Pad: return "PadPlan";
         case PlanKind::Lanes: return "LanesPlan";
+        case PlanKind::Spans: return "SpansPlan";
     }
     return "Plan";
 }
@@ -1022,6 +1023,7 @@ i64 Plan::out_entries() const {
             return std::min(kPadgridOutDepthUnits, units) * C() * out_block();
         }
         case PlanKind::Lanes: return 0;  // no ring: the output is packed into its shard
+        case PlanKind::Spans: return 0;  // no ring: the output is packed into its shard
     }
     return 0;
 }
@@ -1030,7 +1032,8 @@ bool Plan::out_in_place() const {
     switch (kind) {
         case PlanKind::Base: return !out_dram && g_n == 1 && kWriters == 1;
         case PlanKind::NeoChannels:
-        case PlanKind::Ksplit: return true;
+        case PlanKind::Ksplit:
+        case PlanKind::Spans: return true;
         default: return false;
     }
 }
@@ -1069,6 +1072,7 @@ i64 Plan::out_shard_rows() const {
             const i64 holders = out_cores() ? out_cores() : grid_cores ? grid_cores : g_m;
             return ceil_div(geo.m_t(), holders) * kTile;
         }
+        case PlanKind::Spans: return spans_rows * kTile;
         default: return (group_rows_dealt ? group_rows_dealt : rounds_per_group * C() * m_b) * kTile;
     }
 }
@@ -1233,6 +1237,7 @@ i64 Plan::ring_bytes() const {
             return band_bytes() + geo.tile_bytes * (weight_entries() + bias + out_entries() +
                                                     (geo.in_untilize ? kRowPassReadyEntries : 0));
         case PlanKind::Lanes: return lanes_store_tiles() * geo.tile_bytes;  // no ring: the store
+        case PlanKind::Spans: return spans_store_tiles() * geo.tile_bytes;  // no ring: the store
     }
     return 0;
 }
@@ -1253,6 +1258,7 @@ i64 Plan::footprint_bytes() const {
                    (out_through_writer() ? geo.native_out_rows * kTile * geo.n_t() * kTile * geo.elem_bytes : 0);
         case PlanKind::Pad:
         case PlanKind::Lanes:
+        case PlanKind::Spans:
             return ring_bytes() + geo.in_shard_bytes + out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes;
         case PlanKind::Ksplit:
             return ring_bytes() + band_entries() * geo.tile_bytes +
@@ -1263,7 +1269,7 @@ i64 Plan::footprint_bytes() const {
 }
 
 i64 Plan::static_bytes() const {
-    if (kind == PlanKind::Lanes) {
+    if (kind == PlanKind::Lanes || kind == PlanKind::Spans) {
         return 0;  // no ring and no scratchpad: the store is a tensor, which ring_bytes counts for the footprint
     }
     if (kind != PlanKind::Base) {
@@ -1279,6 +1285,81 @@ i64 Plan::static_bytes() const {
     const i64 own_shard =
         shard_ring && out_through_writer() ? out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes : 0;
     return ring_bytes() - out_ring + own_shard + band_bytes() + (geo.spans_regime ? kBandBaseBytes : 0);
+}
+
+SpansCluster Plan::spans_cluster(i64 m) const {
+    const Geometry& g = geo;
+    SpansCluster cluster;
+    cluster.first_row = m * spans_rows;
+    cluster.rows = std::max<i64>(0, std::min(spans_rows, g.m_t() - cluster.first_row));
+    if (cluster.rows == 0) {
+        return cluster;
+    }
+    // The input row that window row 0 of an output position reads (no padding above the image).
+    const i64 image = g.h_out * g.w_out;
+    const auto input_row = [&](i64 position) { return position / image * g.h + position % image / g.w_out * g.sh; };
+    cluster.in_first = input_row(cluster.first_row * kTile);
+    const i64 in_last = input_row(std::min((cluster.first_row + cluster.rows) * kTile, g.m()) - 1) + g.kh - 1;
+    cluster.in_count = in_last - cluster.in_first + 1;
+    if (spans_staged) {
+        // Every row is staged: none is the cluster's own.
+        cluster.local_first = cluster.in_first + cluster.in_count;
+        return cluster;
+    }
+    // The rows that the first half of a crossing tile-row reads: the window's rows of the output row it ends.
+    for (i64 row = cluster.first_row; row < cluster.first_row + cluster.rows; ++row) {
+        const i64 position = row * kTile;
+        if (position % image % g.w_out + kTile > g.w_out) {
+            cluster.top_last = std::max(cluster.top_last, input_row(position) + g.kh - 1);
+        }
+    }
+    // The cluster's shard holds sticks [m * in_shard_rows, ...) of the input, an input row g.w of them. A row is the
+    // cluster's own where the shard holds it whole; the last of them is not, where a crossing tile-row's first half
+    // reads it and the shard ends less than the slack behind it: what a load reads lies in the shard. (A row before
+    // the last has a whole row of the shard behind it.)
+    const i64 shard_lo = m * g.in_shard_rows;
+    const i64 shard_hi = shard_lo + g.in_shard_rows;
+    cluster.local_first = std::max(cluster.in_first, ceil_div(shard_lo, g.w));
+    i64 own_last = std::min(in_last, std::min(shard_hi, g.n * g.h * g.w) / g.w - 1);
+    if (own_last <= cluster.top_last && (own_last + 1) * g.w + kSpansSlackSticks > shard_hi) {
+        --own_last;
+    }
+    cluster.local_count = std::max<i64>(0, own_last - cluster.local_first + 1);
+    return cluster;
+}
+
+std::vector<SpansPiece> Plan::spans_pieces(i64 m) const {
+    const Geometry& g = geo;
+    const SpansCluster cluster = spans_cluster(m);
+    std::vector<SpansPiece> pieces;
+    if (cluster.rows == 0) {
+        return pieces;
+    }
+    // A run of consecutive rows, staged back to back from `to` on: one read for each shard it lies in.
+    const auto stage = [&](i64 first_row, i64 rows, i64 to) {
+        for (i64 at = first_row * g.w, end = (first_row + rows) * g.w; at < end;) {
+            const i64 stop = std::min(end, (at / g.in_shard_rows + 1) * g.in_shard_rows);
+            pieces.push_back(SpansPiece{.first = at, .sticks = stop - at, .to = to + at - first_row * g.w});
+            at = stop;
+        }
+    };
+    stage(cluster.in_first, cluster.head(), 0);
+    stage(cluster.local_first + cluster.local_count, cluster.tail(), spans_head * g.w);
+    return pieces;
+}
+
+i64 Plan::spans_neo_rows() const { return ceil_div(spans_rows, C()); }
+
+i64 Plan::spans_payload_tiles() const {
+    const i64 tiles = geo.n_t() * (geo.k_t() + (geo.has_bias ? 1 : 0));
+    return ceil_div(tiles, kSpansPacketTiles) * kSpansPacketTiles;
+}
+
+i64 Plan::spans_seam_sticks() const { return (spans_head + spans_tail) * geo.w + kSpansSlackSticks; }
+
+i64 Plan::spans_store_tiles() const {
+    // The signal page, the weights' multicast, its mark's page, the seam rows.
+    return 2 + spans_payload_tiles() + ceil_div(spans_seam_sticks() * geo.stick_bytes(), geo.tile_bytes);
 }
 
 bool Plan::rounds_rotated() const {
@@ -1407,6 +1488,11 @@ LimitTerms Plan::limit_terms() const {
             }
             terms.weight = static_cast<double>(g.k_t() * n_b()) * kWDramCluster;
             terms.part = static_cast<double>(g.k_t() * g.n_t()) * kWDramPart;
+            return terms;
+        }
+        case PlanKind::Spans: {
+            // Not ranked against the other plans (spans_choice takes its one form): its engines' term alone.
+            terms.engine = static_cast<double>(spans_neo_rows() * n_b() * g.k_t()) * kWMmSnake;
             return terms;
         }
         case PlanKind::Pad: {
@@ -3500,6 +3586,107 @@ bool pass_units_are_whole(const Geometry& geo) {
     return geo.c_in_t() <= kColumnsPassUnitTiles || geo.c_in_t() % kColumnsPassUnitTiles == 0;
 }
 
+// --- SPANS in place ---
+
+// The window's spans read where the input lies. A call whose input is row-major in L1 in sticks of 16 values (one
+// face row of a tile), back to back, under a window of even width at unit stride without padding: window row a of a
+// tile-row's 32 positions is 32 + kW - 1 consecutive sticks of one input row, and tile row q of its K tile j is the
+// 32 values from value 32 j of stick q on, so the unpacker tilizes every window tile straight from the input at the
+// stick's pitch and the K tiles are the window's dense ones (rows (a * kW + b) * C_in + c: the layout this route
+// prepares without padded taps, and the native op's). Taken where the input's shards are where the native op's
+// output shards go, shard for shard, and each holds all but a few (kSpansSeamRows ahead, as many behind) of the
+// input rows its cluster reads: the cluster computes its shard's tile-rows from its own shard, stages only those few
+// rows from its neighbours, and packs the output in place. A tile-row of 16 positions of one output row and 16 of the
+// next (an output row of a whole number of tiles and a half) takes its two halves from two input rows; any other cut
+// of a tile-row is not taken. Two output channel tiles (a pass is up to kSpansPassRows tile-rows x 2 in half of DEST)
+// and a 16-bit accumulator. The weights and the bias go to every core in one multicast of at most kSpansMaxPackets
+// packets. Not ranked against the other plans: where it is taken nothing of the input but the seam rows moves.
+std::optional<Plan> spans_choice(const Geometry& geo, const PlanInputs& inputs) {
+    if (inputs.host || inputs.out_dram || geo.source != Source::Shard || geo.tiled || geo.taps_regime) {
+        return std::nullopt;
+    }
+    if (geo.c_in != kFace || geo.elem_bytes != 2 || geo.in_pitch != geo.stick_bytes()) {
+        return std::nullopt;
+    }
+    if (geo.kw % 2 || geo.sh != 1 || geo.sw != 1 || geo.dh != 1 || geo.dw != 1 || geo.pt || geo.pb || geo.pl ||
+        geo.pr) {
+        return std::nullopt;
+    }
+    if (geo.w_out < kTile || (geo.w_out % kTile != 0 && geo.w_out % kTile != kFace) || geo.m() % kTile) {
+        return std::nullopt;
+    }
+    if (geo.n_t() != 2 || geo.fp32_dest_acc_en || !geo.has_bias) {
+        return std::nullopt;
+    }
+    // A prepared weight: its first rows are the dense K tiles (alone, or with TAPS with spans' padded taps behind).
+    if (inputs.weight_rows) {
+        const i64 own = geo.k_t() * kTile;
+        const i64 tap_rows = geo.taps() * geo.c_in_t() * kTile;
+        if (*inputs.weight_rows != own && *inputs.weight_rows != own + tap_rows) {
+            return std::nullopt;
+        }
+    }
+    // The output's shards are the native op's.
+    const i64 clusters = static_cast<i64>(inputs.native_out_cores.size());
+    if (clusters == 0 || geo.in_shard_cores.empty() || inputs.native_out_rows != ceil_div(geo.m_t(), clusters)) {
+        return std::nullopt;
+    }
+    // The input rows a pass's tile-rows read lie within so many consecutive ones: those of the output rows its
+    // positions touch and the window's reach.
+    const i64 pass_rows = ceil_div(kSpansPassRows * kTile, geo.w_out) + 1 + geo.kh;
+    const auto form = [&](bool staged) -> std::optional<Plan> {
+        Plan plan = base_plan(geo, clusters, 1, inputs.native_out_rows, 1, false, true, inputs.grid_x);
+        plan.kind = PlanKind::Spans;
+        plan.spans_rows = inputs.native_out_rows;
+        plan.spans_cores = inputs.native_out_cores;
+        plan.spans_staged = staged;
+        for (i64 m = 0; m < clusters; ++m) {
+            const SpansCluster cluster = plan.spans_cluster(m);
+            if (cluster.rows == 0) {
+                continue;
+            }
+            // In place a pass reads seam rows of one side only (the unpacker has one descriptor for them at a
+            // time): the shard holds as many of the cluster's rows as a pass spans.
+            if (!staged && cluster.local_count < pass_rows) {
+                return std::nullopt;
+            }
+            plan.spans_head = std::max(plan.spans_head, cluster.head());
+            plan.spans_tail = std::max(plan.spans_tail, cluster.tail());
+        }
+        if (!staged && (plan.spans_head > kSpansSeamRows || plan.spans_tail > kSpansSeamRows)) {
+            return std::nullopt;
+        }
+        for (i64 m = 0; m < clusters; ++m) {
+            if (static_cast<i64>(plan.spans_pieces(m).size()) > kSpansSeamPieces) {
+                return std::nullopt;
+            }
+        }
+        // The weights' multicast: its packets and the one that carries the mark.
+        if (plan.spans_payload_tiles() / kSpansPacketTiles + 1 > kSpansMaxPackets) {
+            return std::nullopt;
+        }
+        // A pass's sticks lie within the reach of the unpacker's face counter (11 bits) from the pass's first: the
+        // input rows of the output rows its tile-rows touch, the window's reach and a tile's own sticks. And a
+        // stick's position from the descriptor's base fits the kernel's 16-bit tables.
+        const i64 reach = (staged ? 0 : geo.in_shard_rows) + (plan.spans_head + plan.spans_tail + geo.kh + 1) * geo.w;
+        if (pass_rows * geo.w + kTile + geo.kw > 2047 || reach > 65535) {
+            return std::nullopt;
+        }
+        if (plan.footprint_bytes() > inputs.l1_budget) {
+            return std::nullopt;
+        }
+        return plan;
+    };
+    // In place where the output's shards are on the input's shards' cores, shard for shard, and each shard holds
+    // nearly all its cluster reads; staged otherwise.
+    if (inputs.native_out_cores == geo.in_shard_cores) {
+        if (auto plan = form(false)) {
+            return plan;
+        }
+    }
+    return form(true);
+}
+
 }  // namespace
 
 namespace {
@@ -3858,6 +4045,12 @@ PlanChoice plan_of(const PlanInputs& inputs) {
     auto budget_of = [&](const Geometry& geo) {
         return geo.host_upload == HostUpload::L1Shards ? inputs.host_l1_budget : inputs.l1_budget;
     };
+    // SPANS in place takes its calls ahead of every other design.
+    if (inputs.request != OutputRequest::Block) {
+        if (auto in_place = spans_choice(geos.front(), inputs)) {
+            return {in_place, ""};
+        }
+    }
     // A block-sharded output is KSPLIT's alone.
     if (inputs.request == OutputRequest::Block) {
         auto ksplit = ksplit_choice(geos.front(), inputs);

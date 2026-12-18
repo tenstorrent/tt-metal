@@ -199,6 +199,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     conv2d/codegen/conv2d_codegen_planes.cpp
     conv2d/codegen/conv2d_codegen_plan.cpp
     conv2d/codegen/conv2d_codegen_program_factory.cpp
+    conv2d/codegen/conv2d_codegen_spans.cpp
     conv2d/codegen/conv2d_codegen_supported.cpp
     # binary_ng (device backend; no host op / no nanobind)
     binary_ng/device/binary_ng_device_operation.cpp

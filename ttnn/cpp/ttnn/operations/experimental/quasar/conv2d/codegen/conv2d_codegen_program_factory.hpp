@@ -42,7 +42,8 @@ struct Conv2dCodegenInputs {
     Tensor weight;
     std::optional<Tensor> bias;
     Tensor output;
-    // A LanesPlan's store: room in the L1 of every core of its program, which the route allocates for the call.
+    // A LanesPlan's or a SpansPlan's store: room in the L1 of every core of its program, which the route allocates for
+    // the call.
     std::optional<Tensor> store = std::nullopt;
 };
 
@@ -140,10 +141,24 @@ struct Conv2dCodegenLanesLocalProgramFactory {
         const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
+// The Metal 2.0 program of a SpansPlan call (regime SPANS in place: the window unpacked where the input's
+// shards lie, the weights sent once to every core, no dataflow buffer): its kernels, arguments and cores
+// (conv2d_codegen_spans.cpp). The call's nonce is a runtime argument that every launch renews, on a cache hit too.
+struct Conv2dCodegenSpansProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const Conv2dCodegenParams& params,
+        const Conv2dCodegenInputs& inputs,
+        Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
+};
+
 // What the factories of the plans that keep a store share (conv2d_codegen_lanes.cpp, conv2d_codegen_lanes_s2.cpp,
-// conv2d_codegen_lanes_s2p.cpp): a value as a kernel's 32-bit argument, a kernel's named compile-time arguments, its
-// tensor bindings and the tensors of a launch. Defined here once: the files are sources of one library built in unity
-// batches, where a name that two of them defined would be defined twice in a batch that holds both.
+// conv2d_codegen_lanes_s2p.cpp, conv2d_codegen_spans.cpp): a value as a kernel's 32-bit argument, a kernel's named
+// compile-time arguments, its tensor bindings and the tensors of a launch. Defined here once: the files are sources of
+// one library built in unity batches, where a name that two of them defined would be defined twice in a batch that
+// holds both.
 namespace conv2d_codegen_kernel_args {
 
 inline std::uint32_t u32_arg(std::int64_t value) {

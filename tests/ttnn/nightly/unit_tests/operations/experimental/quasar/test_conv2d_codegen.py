@@ -386,6 +386,7 @@ _DESIGNS = {
     "PlanesPlan": "Planes",
     "PadPlan": "Pad",
     "LanesPlan": "Lanes",
+    "SpansPlan": "Spans",
     None: "Native",  # a call in the route's scope that no design has a plan for
 }
 # Why the route leaves a call to the native op whose plan would pack the output into other shards than the native op
@@ -438,6 +439,24 @@ def _model_input(shard_rows, cores=None, **fields):
 KEPT_RESIDUAL = dict(deallocate_activation=False, reallocate_halo_output=True)
 
 
+def _stem_model(**fields):
+    """ResNet-50's first convolution as the model calls it at batch 16: the fold's output, row-major in the 32
+    shards of 6,613 sticks the model asks the fold for, and the model's `Conv2dConfig` (no resharding, no block
+    height)."""
+    return _resnet(
+        115,
+        115,
+        16,
+        64,
+        (4, 4),
+        where="L1/32",
+        reshard_if_not_optimal=False,
+        reallocate_halo_output=True,
+        act_block_h_override=0,
+        **fields,
+    )
+
+
 def _native_weights(builder):
     """The call of `builder` with the weight and bias the native op prepared for it: what the model passes from its
     second forward on, having kept what its first forward's call returned (from the native op here; the route
@@ -476,7 +495,9 @@ CASES = {
         "NeoChannels",
     ),
     "resnet50_layer4_conv2_b16": (_resnet(7, 7, 512, 512, (3, 3), (1, 1), (1, 1)), "Base"),
-    "resnet50_stem_folded_b16": (_resnet(115, 115, 16, 64, (4, 4)), "Base"),
+    # The folded stem as the op tests call it: its input in 25 shards, the output in the native op's 32. SPANS with
+    # every cluster's input rows staged from the shards that hold them.
+    "resnet50_stem_folded_b16": (_resnet(115, 115, 16, 64, (4, 4)), "Spans"),
     "resnet50_layer2_downsample_b16": (_resnet(56, 56, 256, 512, (1, 1), (2, 2), activation=None), "Base"),
     "yolov8l_1x1_320_128_160": (_yolo(160, 320, 128, 1), "Planes"),
     "yolov8l_1x1_768_128_80": (_yolo(80, 768, 128, 1), "Planes"),
@@ -493,6 +514,13 @@ CASES = {
     "resnet50_layer3_conv1_b16": (_resnet(14, 14, 1024, 256, (1, 1)), "NeoChannels"),
     "resnet50_layer1_conv3_b16": (_resnet(56, 56, 64, 256, (1, 1), activation=None), "Lanes"),
     "resnet50_layer2_conv3_b16": (_resnet(28, 28, 128, 512, (1, 1), activation=None), "NeoChannels"),
+    # The calls above as the model's graph makes them, where its op tests' form is those cases: the input is the
+    # output of the convolution before it, in tile layout and in that output's shards, and the model's `Conv2dConfig`
+    # leaves the resharding alone (and the block height, but for the 3x3). A block's first convolution takes the
+    # block's residual, which the call keeps. The stem's input is the fold's output, row-major over every cluster,
+    # and its weight the one the native op prepared: its shards are where the output's go, and the window is unpacked
+    # in place (SPANS in place).
+    "resnet50_stem_folded_b16_model": (_native_weights(_stem_model()), "Spans"),
     "resnet50_layer3_conv2_b16_model": (_resnet(14, 14, 256, 256, (3, 3), (1, 1), (1, 1), **_model_input(128)), "Pad"),
     # Layers 1 and 2 with the input in the native op's shards (32 of 49 tile-rows; 31 of 13, the last of them holding
     # 2), where the model's graph has it: every convolution returns those. Layer 3's (25 of 4) are the native op's too.
@@ -775,6 +803,18 @@ GRID_CASES = {
     # TAPS with spans in runs of three units, output rows of a tile-row and a half: a NEO's run takes one unit from
     # the band between two units with a tile-row that crosses to the next output row, over an input of two shards.
     "spans_4x4_16_64_26x51": (_resnet(26, 51, 16, 64, (4, 4), n=1), "Base"),
+    # SPANS in place, a small folded stem whose input's shards are where the output's go (the model's `Conv2dConfig`
+    # keeps them): three images over the two clusters, so both read across an image's end. Output rows of a tile-row
+    # and a half (every third tile-row crosses to the next output row), fourteen tile-rows a NEO in three passes of
+    # four and one of two (twelve for the last NEO), and seam rows behind the first shard's own and ahead of the
+    # second's.
+    "spans_in_place_4x4_16_64_27x51_b3": (
+        _resnet(27, 51, 16, 64, (4, 4), n=3, where="L1/2", reshard_if_not_optimal=False, act_block_h_override=0),
+        "Spans",
+    ),
+    # SPANS staged: the same call with its input in one shard, the output in the native op's two. Both clusters
+    # stage their rows from the first cluster's shard, the first one through the NoC from its own core.
+    "spans_staged_4x4_16_64_27x51_b3": (_resnet(27, 51, 16, 64, (4, 4), n=3, where="L1/1"), "Spans"),
     # NEO_CHANNELS with a cluster's single tile-rows as one pass on a single-buffered DEST, the band in place: five
     # tile-rows in each cluster;
     "neo_channels_one_pass_5_rows": (
@@ -886,6 +926,21 @@ SHAPE_CASES = {
     # The NEOs' runs read four or five input rows: the cluster's band has a last step in which two of its gather
     # threads stage no row.
     "spans_4x4_16_64_12x115": (_resnet(12, 115, 16, 64, (4, 4), n=1), "Base"),
+    # SPANS in place on every cluster, half an image each as the model's stem: three tile-rows a NEO in one pass, a
+    # seam row or two on both sides of a shard's own.
+    "spans_in_place_4x4_16_64_19x51_b16": (
+        _resnet(19, 51, 16, 64, (4, 4), where="L1/32", reshard_if_not_optimal=False, act_block_h_override=0),
+        "Spans",
+    ),
+    # SPANS in place where some shards end with a whole row that the first half of a crossing tile-row reads: that
+    # half's load reads 16 sticks past the row, so the row is staged instead (three seam rows on a side).
+    "spans_in_place_4x4_16_64_43x51_b8": (
+        _resnet(43, 51, 16, 64, (4, 4), n=8, where="L1/32", reshard_if_not_optimal=False, act_block_h_override=0),
+        "Spans",
+    ),
+    # SPANS staged: the input in 25 shards, the output in the native op's 32: a cluster stages its eleven input rows
+    # from one shard or from two.
+    "spans_staged_4x4_16_64_19x51_b16": (_resnet(19, 51, 16, 64, (4, 4), where="L1/25"), "Spans"),
     # LANES with one stream where every core holds a shard, of one tile-row: the stream's injector is the last
     # holder, which computes as well, and a NEO has one pass of one tile-row.
     "lanes_1x1_64_256_32_tiled": (
@@ -953,7 +1008,7 @@ SHAPE_CASES = {
 ALL_CASES = {**CASES, **GRID_CASES, **SHAPE_CASES}
 
 # The designs the route takes to the codegen path; a call of any other design stays on the native op.
-ROUTED = {"Base", "Pad", "Planes", "NeoChannels", "Ksplit", "Lanes"}
+ROUTED = {"Base", "Pad", "Planes", "NeoChannels", "Ksplit", "Lanes", "Spans"}
 
 BASE_CASES = [name for name, (_, design) in CASES.items() if design == "Base"]
 # The calls the route takes, on the full device and on the merge gate's device.
@@ -1240,6 +1295,8 @@ CACHE_CASES = [
     "resnet50_layer3_conv3_full",  # NEO_CHANNELS with two N groups: the clusters of the second send their output
     "yolov8l_1x1_768_128_80_height",  # the base design with its window in place: the ring is the new input's shard
     "spans_4x4_16_64_12x115",  # the base design's TAPS with spans
+    "spans_in_place_4x4_16_64_19x51_b16",  # SPANS in place: the new tensors and a store at another place
+    "spans_staged_4x4_16_64_19x51_b16",  # SPANS staged: the rows staged from the new input's shards
     "cells_1x1_256_128_112",  # and dealing cells
     "cells_1x1s2_128_256_28_b16",  # a gathered block: the gather's ring and the output's blocks again
     "resnet50_layer2_conv2_full",
@@ -1290,6 +1347,7 @@ ROW_PASS_CASES = [
     "resnet50_layer3_conv2_b16_model",
     "resnet50_layer1_conv2_b16_model_32x49",
     "resnet50_layer2_conv2_b16_model_31x13",
+    "row_pass_3x3_64_64_56_b16_31x52",
     "row_pass_3x3_128_128_28_b16_32x13",
     "resnet50_layer2_conv2_lofi_tiled",  # (the merge gate's)
 ]
@@ -1346,6 +1404,9 @@ REPEATED_CASES = [
     # this call's do
     "resnet50_layer3_m1_downsample_b16_model",
     "resnet50_layer3_m1_conv2_b16_model",  # (a 3x3 window: the bands, the staging and the home rows too)
+    # SPANS in place: the store of the call before lies where this call's does, with its weights and its words
+    "spans_in_place_4x4_16_64_19x51_b16",
+    "spans_staged_4x4_16_64_19x51_b16",  # and with the call before's input rows
 ]
 
 
@@ -1957,9 +2018,56 @@ def test_returned_weights_and_bias_round_trip(device, name):
     assert torch.equal(ttnn.to_torch(first), ttnn.to_torch(second))
 
 
+@quasar_only
+@pytest.mark.parametrize("name", ["resnet50_stem_folded_b16_model", "resnet50_stem_folded_b16"])
+def test_the_pool_reads_the_stem_as_it_reads_the_native_ops(device, name):
+    """ResNet-50's first convolution, as the model calls it (the weight the native op prepared, the input on the
+    output's cores) and as the op tests do (host weights, the input in other shards): the routed call returns its
+    output in the native op's memory config without moving it, and max_pool2d, the model's next op, reads both
+    outputs the same way: each pooled tensor is the pool of the output it was given, read back, and the two agree as
+    the two convolutions do."""
+
+    def pooled_of(call):
+        arguments, *_ = build(name, device)
+        output = call(**arguments)[0]
+        free_input(arguments)
+        n, channels = arguments["batch_size"], arguments["out_channels"]
+        h, w = _output_dims(arguments)
+        config = output.memory_config()
+        images = ttnn.to_torch(output).double().reshape(n, h, w, channels)
+        pooled = ttnn.experimental.quasar.max_pool2d(
+            input_tensor=output,
+            batch_size=n,
+            input_h=h,
+            input_w=w,
+            channels=channels,
+            kernel_size=[3, 3],
+            stride=[2, 2],
+            padding=[1, 1],
+            dilation=[1, 1],
+        )
+        expected = torch.nn.functional.max_pool2d(images.permute(0, 3, 1, 2), 3, 2, 1).permute(0, 2, 3, 1)
+        got = ttnn.to_torch(pooled).double().reshape(expected.shape)
+        ttnn.deallocate(pooled)
+        if output.is_allocated():
+            ttnn.deallocate(output)
+        assert torch.equal(got, expected), "the pool is not the pool of the output it was given"
+        return config, got
+
+    arguments, *_ = build(name, device)
+    route = codegen_route(**query_arguments(arguments))
+    assert route["design"] == "SpansPlan", route
+    free_input(arguments)
+    routed_config, routed = pooled_of(ttnn.experimental.quasar.conv2d)
+    native_config, native = pooled_of(force_native)
+    assert routed_config == native_config, (routed_config, native_config)
+    assert pcc(routed, native) >= MIN_PCC and relative_rms(routed, native) <= MAX_RELATIVE_RMS
+
+
 # A model passes its own weight and bias on its first forward: float32 on the host, with a `Conv2dConfig` that has
 # them prepared in bfloat16. One case of each design the model's calls take, with its input as the model places it.
 FLOAT32_CASES = [
+    "resnet50_stem_folded_b16",  # SPANS
     "lanes_1x1_64_256_32_tiled",  # LANES
     "resnet50_layer2_conv2_b16_model_31x13",  # PADGRID with the row pass
     "resnet50_layer3_conv2_full",  # the base design
@@ -2074,6 +2182,46 @@ def test_route_takes_float32_host_weights_prepared_in_bfloat16(device, weight_dt
     assert route["routes"] == (refusal == ""), route
 
 
+SPANS_IN_PLACE_CASES = [name for name in ALL_CASES if name.startswith("spans_in_place_")] + [
+    "resnet50_stem_folded_b16_model"
+]
+
+
+@quasar_only
+@pytest.mark.parametrize("name", SPANS_IN_PLACE_CASES)
+def test_spans_in_place_reads_inside_its_shard(device, name):
+    """SPANS in place unpacks the first half of a tile-row that crosses to the next output row as a whole tile, which
+    reads 16 sticks past the half's input row. A row such a half reads is a cluster's own only with that many sticks
+    of its shard behind it, so no load reads past the shard; a row without them is staged, with as much room behind
+    it. In `spans_in_place_4x4_16_64_43x51_b8` some shards end with such a row, with no stick behind it. The route
+    states the fewest sticks that any cluster's own such row has behind it (`own_slack_sticks`, counted from the
+    plan's deal of the rows), and the test holds that count against the 16."""
+    skip_unless_device_of(name)
+    arguments, *_ = build(name, device)
+    route = codegen_route(**query_arguments(arguments))
+    free_input(arguments)
+    assert route["design"] == "SpansPlan" and not route["staged"], route
+    assert route["own_slack_sticks"] >= 16, route
+
+
+@quasar_only
+def test_the_native_op_takes_the_weight_the_stems_plan_takes(device):
+    """The weight of ResNet-50's first convolution as the model passes it from its second forward on is the native
+    op's own, and SPANS in place reads it as it is: the call that the route leaves to the native op (as it does where
+    no plan has room in L1) gets a weight the native op takes, and gives the convolution."""
+    name = "resnet50_stem_folded_b16_model"
+    arguments, x, weight, bias = build(name, device)
+    assert codegen_route(**query_arguments(arguments))["design"] == "SpansPlan"
+    assert arguments["weight_tensor"].storage_type() == ttnn.StorageType.DEVICE
+    output, _, (kept_weight, _) = force_native(**arguments)
+    expected = expected_of(arguments, x, weight, bias)
+    assert pcc(ttnn.to_torch(output).double().reshape(expected.shape), expected) >= RESNET_PCC
+    # The native op hands the weight back as it got it: the caller keeps passing the same tensor.
+    assert kept_weight.shape == arguments["weight_tensor"].shape
+    free_input(arguments)
+    ttnn.deallocate(output)
+
+
 @quasar_only
 @pytest.mark.parametrize(
     "c_in, c_out, kernel, padding, routes",
@@ -2170,6 +2318,11 @@ UNDER_L1_CASES = [
     ("resnet50_layer3_conv1_b16_model", False),  # LANES with two lanes
     ("lanes_1x1_256_256_14_b16_tiled", False),  # LANES with one stream
     ("resnet50_layer3_m1_downsample_b16_model", False),  # LANES at stride 2
+    # SPANS in place has no program below the tensors: it runs under a tensor at the very base of L1.
+    ("spans_in_place_4x4_16_64_19x51_b16", False),
+    ("spans_in_place_4x4_16_64_27x51_b3", False),
+    ("spans_staged_4x4_16_64_19x51_b16", False),
+    ("spans_staged_4x4_16_64_27x51_b3", False),
 ]
 
 
@@ -2437,6 +2590,14 @@ EXACT_CASES = LANES_CASES + [
     "slots_3x3_32_64_28",
     "resnet50_layer1_conv2_lofi",
     "stair_3x3_32_96_28",
+    # SPANS, in place (also where a row at a shard's end is staged) and staged; both on the merge gate's device; and
+    # in place at the size of the model's own stem.
+    "spans_in_place_4x4_16_64_19x51_b16",
+    "spans_in_place_4x4_16_64_43x51_b8",
+    "spans_staged_4x4_16_64_19x51_b16",
+    "spans_in_place_4x4_16_64_27x51_b3",
+    "spans_staged_4x4_16_64_27x51_b3",
+    "resnet50_stem_folded_b16_model",
     # The base design: a 3x3 window through the ring, in single tile-rows and in row-pairs; a 1x1 window in place, by
     # tile-rows and by cells; a strided 1x1 gathered into a block; TAPS with spans; an output to DRAM, from a 1x1 and
     # from a strided 3x3; several N groups of a matrix product.
@@ -2852,18 +3013,23 @@ EXPECTED_PLANS = {
         "plan_refusal": NO_PLAN_FITS,
     },
     "resnet50_stem_folded_b16": {
-        "design": "Plan",
+        "design": "SpansPlan",
         "g_m": 32,
         "g_n": 1,
-        "rounds_per_group": 25,
-        "m_b": 2,
+        "rounds_per_group": 196,
+        "m_b": 1,
         "out_dram": False,
-        "weight_mcast": True,
-        "taps_regime": True,
-        "spans_regime": True,
+        "taps_regime": False,
+        "spans_regime": False,
         "host_upload": "",
         "in_shard_rows": 8464,
-        "window_in_place": False,
+        "static_l1_bytes": 0,
+        "rows": 196,
+        "neo_rows": 49,
+        "seam_head_rows": 59,
+        "seam_tail_rows": 0,
+        "store_tiles": 129,
+        "staged": True,
     },
     "resnet50_layer2_downsample_b16": {
         "design": "Plan",
@@ -3228,6 +3394,26 @@ EXPECTED_PLANS = {
             (5, 3),
             (6, 3),
         ],
+    },
+    "resnet50_stem_folded_b16_model": {
+        "design": "SpansPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 196,
+        "m_b": 1,
+        "out_dram": False,
+        "taps_regime": False,
+        "spans_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 6613,
+        "static_l1_bytes": 0,
+        "rows": 196,
+        "neo_rows": 49,
+        "seam_head_rows": 2,
+        "seam_tail_rows": 2,
+        "store_tiles": 30,
+        "staged": False,
+        "own_slack_sticks": 58,
     },
     "row_pass_3x3_64_64_56_b16_31x52": {
         "design": "PadPlan",
@@ -4023,6 +4209,104 @@ EXPECTED_PLANS = {
         "host_upload": "",
         "in_shard_rows": 46,
         "window_in_place": False,
+    },
+    "spans_in_place_4x4_16_64_27x51_b3": {
+        "design": "SpansPlan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 54,
+        "m_b": 1,
+        "out_dram": False,
+        "taps_regime": False,
+        "spans_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 2066,
+        "static_l1_bytes": 0,
+        "rows": 54,
+        "neo_rows": 14,
+        "seam_head_rows": 2,
+        "seam_tail_rows": 2,
+        "store_tiles": 26,
+        "staged": False,
+        "own_slack_sticks": 26,
+    },
+    "spans_in_place_4x4_16_64_19x51_b16": {
+        "design": "SpansPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 12,
+        "m_b": 1,
+        "out_dram": False,
+        "taps_regime": False,
+        "spans_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 485,
+        "static_l1_bytes": 0,
+        "rows": 12,
+        "neo_rows": 3,
+        "seam_head_rows": 2,
+        "seam_tail_rows": 2,
+        "store_tiles": 26,
+        "staged": False,
+        "own_slack_sticks": 26,
+    },
+    "spans_in_place_4x4_16_64_43x51_b8": {
+        "design": "SpansPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 15,
+        "m_b": 1,
+        "out_dram": False,
+        "taps_regime": False,
+        "spans_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 549,
+        "static_l1_bytes": 0,
+        "rows": 15,
+        "neo_rows": 4,
+        "seam_head_rows": 3,
+        "seam_tail_rows": 3,
+        "store_tiles": 28,
+        "staged": False,
+        "own_slack_sticks": 18,
+    },
+    "spans_staged_4x4_16_64_27x51_b3": {
+        "design": "SpansPlan",
+        "g_m": 2,
+        "g_n": 1,
+        "rounds_per_group": 54,
+        "m_b": 1,
+        "out_dram": False,
+        "taps_regime": False,
+        "spans_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 4131,
+        "static_l1_bytes": 0,
+        "rows": 54,
+        "neo_rows": 14,
+        "seam_head_rows": 42,
+        "seam_tail_rows": 0,
+        "store_tiles": 56,
+        "staged": True,
+    },
+    "spans_staged_4x4_16_64_19x51_b16": {
+        "design": "SpansPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 12,
+        "m_b": 1,
+        "out_dram": False,
+        "taps_regime": False,
+        "spans_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 621,
+        "static_l1_bytes": 0,
+        "rows": 12,
+        "neo_rows": 3,
+        "seam_head_rows": 11,
+        "seam_tail_rows": 0,
+        "store_tiles": 32,
+        "staged": True,
     },
     "spans_4x4_16_64_26x51": {
         "design": "Plan",

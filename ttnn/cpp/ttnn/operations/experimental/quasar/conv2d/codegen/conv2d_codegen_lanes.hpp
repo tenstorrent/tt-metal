@@ -62,9 +62,10 @@ std::uint32_t lanes_rect(
     i64 channel);
 
 // TT_FATALs unless `tensor` (a prepared weight or bias, named `what`) lies in the DRAM as the kernels that read a
-// bank's tiles of it in runs take it (conv2d_lanes_read.cpp): in tile layout, interleaved, a page a tile of
-// `tile_bytes` (the plan's, which the kernels step by) with no padding behind it. Page b is then bank b's first, and a
-// bank's next pages of the tensor follow it a tile apart. (How many banks there are is each factory's own check.)
+// bank's tiles of it in runs take it (conv2d_lanes_read.cpp, conv2d_spans_feed.cpp): in tile layout, interleaved,
+// a page a tile of `tile_bytes` (the plan's, which the kernels step by) with no padding behind it. Page b is then
+// bank b's first, and a bank's next pages of the tensor follow it a tile apart. (How many banks there are is each
+// factory's own check.)
 void lanes_check_bank_runs(const ttnn::Tensor& tensor, const char* what, i64 tile_bytes);
 
 // The lanes' map.
