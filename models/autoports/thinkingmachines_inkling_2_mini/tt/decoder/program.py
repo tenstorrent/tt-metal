@@ -15,7 +15,7 @@ from ..rectangles import front_routes
 from ..roofline import VISITS
 
 
-def buffers(cores, stripe=False, fixed=False, dual=False):
+def buffers(cores, stripe=False, fixed=False, dual=False, resident=False):
     if stripe:
         from ..stripe.program import buffers as front_buffers
     else:
@@ -39,16 +39,35 @@ def buffers(cores, stripe=False, fixed=False, dual=False):
                 ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (1, 51)
             ],
         )
+    front = front_buffers(cores)
+    attention = attention_buffers(cores, fixed=fixed)
+    if resident:
+        if not stripe:
+            raise ValueError("Resident projections require the striped input layout")
+        # CB7 holds exactly three half tiles. The older non-striped
+        # controller needs room for whole 2304-channel rows here.
+        front[1] = buffer(cores, 7, ttnn.float32, 3)
+        # The KV publish barrier precedes all CB21 reads. CB15 is dead
+        # at QKV, then reused only after the attention TP reduction.
+        # 48 accommodates both 6-tile control and 16-tile key streams.
+        front[-1] = ttnn.CBDescriptor(
+            total_size=48 * 2048,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (15, 21)
+            ],
+        )
+        attention.pop(1)
     experts = moe_buffers(cores)
     return [
         buffer(cores, 0, ttnn.bfloat16, 72),
         weights,
         shared,
         buffer(cores, 3, ttnn.bfloat16, 24),
-        *front_buffers(cores),
+        *front,
         buffer(cores, 16, ttnn.float32, 1),
         buffer(cores, 17, ttnn.float32, 1),
-        *attention_buffers(cores, fixed=fixed),
+        *attention,
         *[buffer(cores, i, ttnn.float32, n) for i, n in ((32, 3), (33, 1), (34, 1), (35, 1))],
         *experts[:5],
         *experts[6:],
@@ -157,7 +176,13 @@ def descriptor(
     sem = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
     program = fabric.program(
         kernels,
-        buffers(cores, "INK_STRIPE" in variant, "INKLING_FIXED_SPLITS" in variant, dual=dual),
+        buffers(
+            cores,
+            "INK_STRIPE" in variant,
+            "INKLING_FIXED_SPLITS" in variant,
+            dual=dual,
+            resident="INK_RESIDENT" in variant,
+        ),
         sem,
         extra_semaphores=semaphores(cores),
     )

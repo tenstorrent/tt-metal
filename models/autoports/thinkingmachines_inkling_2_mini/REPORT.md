@@ -1,4 +1,4 @@
-Current item: handle the plugin greedy sentinel and repeat all 22 API cases | started 2026-12-18 17:05:34 UTC | next: dynamic prompt verification | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: overlap controller work and QKV weight reads | started 2026-12-18 17:08:06 UTC | next: time integrated low-latency layer | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -283,3 +283,15 @@ Estimate 0.15 h. At B16 each stripe loads 24×16×64 bytes and evaluates 16 or 3
 - The stop, verbatim echo and seed tests passed with direct text enabled. All 22 tests are required again after correcting the sentinel.
 
 Estimated 0.04 h to implement and 0.23 h to repeat. Standalone distributed filtering at 8695013240e passed reference draws, ties, signed seeds and mask checks. Filtered B1/16 4.71/5.22 ms versus serial 60.76/67.73 ms. Expect ~56 ms improvement per filtered decode, with no change to greedy or unrestricted sampling.
+
+### Wide traces and residual profile
+
+At 18770b69b54, all 48 wide isolated checks passed. Traced prefill medians in ms (vs eager, HiFi4 utilization) were 105.08 (362.69, 0.468%) for 32, 181.38 (451.56, 1.085%) for 128, 494.73 (572.57, 1.609%) for 512 and 1882.30 (1889.88, 1.750%) for 2048. The trace saved 270 ms at 128 vs the estimated 290 ms, and 8 ms at 2048. At 128, KL and top-1 exactly reproduce the narrow test's first bucket. Device time ~0.032 h. A full wide prompt is not yet used in the server.
+
+At dbc1cd8afc8, visit 18, QKV controller B1/B16 in µs. Input read 2.82/21.16, products 1.24/18.76, first exchange 1.95/2.14, mix 3.07/47.99, second exchange 1.96/4.24, normalization 1.11/16.67, input distribution 0.91/4.35, down 5.33/22.56, return 3.13/4.13, up and tanh 5.19/67.81, final exchange 1.96/4.46, last norm 0.89/13.29 and store 0.31/0.70. Use these marks to check the predicted gain. About 0.05 h development, 0.004 h device.
+
+At a3082b363e2 software cast of weights alone caused 4,495 token-visit expert set changes and short KL mean 0.01130, p95 0.03523, top-1 97.29%. Independent experiments at 2f89fc5949b showed the inner NVFP4 products are exactly representable in BF16. Folding the per-expert scale into FP32 results before rounding is viable.
+
+### QKV read overlap
+
+Estimate 0.09 h. QKV costs 1.088 ms at B1 including a useful transfer floor of 0.930 ms. The 72-tile expert down block can hold the entire QKV column. The first controller transfer currently stalls after 12 of 48 tiles until the residual paths produce the activation. Share the 48-tile control buffer with the key stream after the KV publish barrier. Expect to hide 0.4–0.6 ms of the 1.088, leaving the 72-tile FPU time and the end of the weight read on shorter visits. Also probe dual NoC experts (expected 0.46 ms at B1 based on isolated medians) and overlapping attention page lookup (~0.08 ms).

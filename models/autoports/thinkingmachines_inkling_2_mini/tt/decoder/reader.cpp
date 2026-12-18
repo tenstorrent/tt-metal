@@ -30,7 +30,12 @@ void kernel_main() {
         control::reader(p.worker % 24, p.worker / 24, ctrl);
     }
     if (p.worker < 70) {
+#ifdef INK_RESIDENT
+        // CB48 is idle until the first expert down projection.
+        stream<48, 72, 24>(qkv, p.worker * 72);
+#else
         stream<1, 72, 8>(qkv, p.worker * 72);
+#endif
         attn::Grid grid{p.worker, peers, 0, 2};
         attn::prologue_read(grid, p.rows, p.full, coeff, raw, pos, pages, p.chunk);
         attn::sdpa_read(grid, p.rows, p.full, pos, pages, kv, profiles, p.chunk);

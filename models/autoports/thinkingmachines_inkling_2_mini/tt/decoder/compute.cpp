@@ -44,9 +44,15 @@ void kernel_main() {
     const decoder::Plan p;
     decoder::prepare(p, false);
     if (p.worker < 70) {
+#ifdef INK_RESIDENT
+        reconfig_data_format<SrcOrder::Reverse>(0, 48);
+        pack_reconfig_data_format(16);
+        project<0, 48, 16, 72, 24>();
+#else
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
         pack_reconfig_data_format(16);
         project<0, 1, 16, 72, 8>();
+#endif
     } else {
         DataflowBuffer x(0);
         x.wait_front(72);

@@ -92,11 +92,13 @@ def main(mesh, ckpt, opts):
 
 
 if __name__ == "__main__":
+    from .variants import VARIANTS
+
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--variant",
         nargs="+",
-        choices=("INK_STRIPE", "INK_MULTICAST", "INK_DIRECT", "INKLING_FIXED_SPLITS"),
+        choices=VARIANTS,
         default=(),
     )
     ap.add_argument("--dataset", choices=("micro_fp32", "short"), default="micro_fp32")
