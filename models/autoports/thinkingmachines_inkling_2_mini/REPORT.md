@@ -1,4 +1,4 @@
-Current item: track error through the down and up projections of the message controllers | started 2026-12-18 18:28:14 UTC | next: compare 32K runs for both history formats and choose the hybrid server precision | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
+Current item: capture FP32 controller and attention data on the same continuation after 32K | started 2026-12-18 18:30:10 UTC | next: measure layer drift on the hybrid adapter | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -937,3 +937,16 @@ QOGXA, repeated-page measurements. Stage cells in µs give measured / DRAM floor
 | 16 | 32,768 | 14795 / 1157 / 13638 | 17726 / 10040 / 7685 | 4677 / 88 / 4590 | 23565 / 13710 / 9855 | 1132 / 450 / 682 |
 
 Estimate 0.10 h plus 0.03 device h to test controller corrections. The controller-only BF16 rounding simulation produced KL 0.00473. Use two BF16 terms in the two 16-row halves of an otherwise half-empty projection tile. Reduce both terms in FP32 before decomposing the low-rank intermediate. This adds no DRAM weight bytes, projection tiles or L1 allocation. At most eight workers send an extra 2 KiB each to 24 peers during the down reduction, 49 KiB / (32 B × 1350 MHz) = 1.14 µs per sender at 16 rows. Routers still make discrete choices after these projections. Measure on the unchanged masks.
+
+### Matching the teacher-forced continuation
+
+The two scaled FP16 32K tests ran the same 436 scored positions, 461 decode steps. The first build uses QOGXA, the second QOG. Both used the parallel expert mode. Time includes the final projection of each 2048-token chunk. Each took ~0.024 device h.
+
+| Commit | 128 s | 4096 s | 32768 s | KL mean | KL p95 | Top-1 % | Cold vs resumed |
+|---|---:|---:|---:|---:|---:|---:|---|
+| c0f0d2332cb | 0.1561 | 3.0427 | 28.8629 | 0.01443 | 0.04834 | 95.41 | exact |
+| cee66e543a7 | 0.1298 | 2.5735 | 25.119 | 0.01865 | 0.05894 | 95.18 | exact |
+
+QOG loses 3.19 points against its 553-position short result and is rejected. QOGXA loses only 0.25 points but its short-context precision is poorer than with the improved history. In addition to the complete short comparison, align the 436 scored continuation positions exactly by verifying the next-token IDs and masks. On these rows QOG scored 0.00389 / 0.01694 / 98.85% short, QOGXA 0.00500 / 0.01937 / 96.79%. Even for QOGXA the long mean KL is 2.9 times higher than on the same tail at short context.
+
+Estimate 0.06 h implementation plus 0.34 h CPU. Collect the continuation's FP32 per-visit tensors and all visible keys and values, keeping the original 8-thread reduction order and verifying exact final states and logits against the saved teacher. Compare growth in attention and router errors by visit. This preserves all short scores and held-out tool masks.
