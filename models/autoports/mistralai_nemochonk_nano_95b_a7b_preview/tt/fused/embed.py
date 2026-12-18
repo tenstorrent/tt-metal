@@ -67,17 +67,25 @@ def embed_program(mesh, state, table, tok, trace=False):
 class SlotTable:
     """Per-step GDP slot table on one core (kernels/slot_role.cpp): slot[b] = pos[b] < 0 ? dummy : b."""
 
-    def __init__(self, prog: FusedProgram, core, pos, slot_tab, B, dummy, pos32=None):
-        """pos32: optional int32 [1, 32] tensor that receives pos padded with -1 (the MQA stage's pos input)."""
+    def __init__(self, prog: FusedProgram, core, pos, slot_tab, B, dummy, pos32=None, pt=None, pt16=None):
+        """pos32: optional int32 [1, 32] tensor that receives pos padded with -1 (the MQA stage's pos input);
+        pt / pt16: optional page table [B, W] and its zero-padded copy [B, W16] (W16 a multiple of 16), refreshed."""
         self.prog, self.core, self.pos, self.tab, self.B, self.dummy = prog, core, pos, slot_tab, B, dummy
         self.pos32 = pos32
+        self.pt, self.pt16 = pt, pt16
+        if pt is not None:
+            prog.io_tensors += [pt, pt16]
         prog.io_tensors += [pos, slot_tab] + ([pos32] if pos32 is not None else [])
-        self.cb = prog.cb("slot.scr", [core], ttnn.uint32, 1, page=512)
+        self.cb = prog.cb("slot.scr", [core], ttnn.uint32, 1, page=512 + (pt16.shape[-1] * 4 if pt16 is not None else 0))
 
     def role(self):
         pos_bytes = max(32, (self.B * 4 + 31) // 32 * 32)
         args = [self.pos.buffer_address(), pos_bytes, self.tab.buffer_address(),
                 self.B, self.dummy, self.pos32.buffer_address() if self.pos32 is not None else 0]
+        if self.pt is not None:
+            args += [self.pt.buffer_address(), self.pt.shape[-1], self.pt16.buffer_address(), self.pt16.shape[-1]]
+        else:
+            args += [0, 0, 0, 0]
         return self.prog.add_role(Role(
             name="slot", source=f"{KERNEL_DIR}/slot_role.cpp", named=dict(slot_cb_scr=self.cb),
             variants=[Variant(cores=[self.core])], per_core={"ncrisc": lambda chip, core: args}))

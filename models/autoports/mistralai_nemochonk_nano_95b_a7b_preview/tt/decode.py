@@ -100,7 +100,9 @@ class DecodeStep:
         mqa_io = self._mqa_io(pos, page_table) if any(b.mixer == "mqa" for b in self.model.blocks) else None
         ep = FusedProgram(mesh, "embed")
         Embed(ep, st, self.model.embed.w, tok).role()
-        SlotTable(ep, lay["relay"], pos, slot_tab, B, dummy, pos32=mqa_io["pos"] if mqa_io else None).role()
+        pad = mqa_io is not None and mqa_io["pt"] is not page_table
+        SlotTable(ep, lay["relay"], pos, slot_tab, B, dummy, pos32=mqa_io["pos"] if mqa_io else None,
+                  pt=page_table if pad else None, pt16=mqa_io["pt"] if pad else None).role()
         ep.enable_trace()
         progs.append(ep)
         gres = None
@@ -127,7 +129,7 @@ class DecodeStep:
                 from .mqa import golden as mg
 
                 prog = MqaMixer(mesh, st, self.land, self.caches["mqa"][b.idx], mg.load_weights(b),
-                                self.model.mixer_w[i], mqa_io, max_ctx=self.W * 128,
+                                self.model.mixer_w[i], mqa_io, max_ctx=(self.W + 15) // 16 * 16 * 128,
                                 gamma=ckpt.vec(mp + "attention_norm.weight"),
                                 read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
                                 placement=lay["stream"], ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity,
@@ -179,11 +181,11 @@ class DecodeStep:
 
     def _mqa_io(self, pos, page_table):
         """The MQA stage's persistent io tensors (shared by the 8 MQA blocks): pos as [1, 32] (the slot role pads
-        it each step), the page table as given (its width must be a multiple of 16)."""
+        it each step), the page table as given when its width is a multiple of 16, else a padded copy (slot role)."""
         import torch
 
         mesh, B = self.mesh, self.B
-        assert self.W % 16 == 0, "page table width: a multiple of 16 (MQA stage)"
+        W16 = (self.W + 15) // 16 * 16  # the MQA stage reads rows of a multiple of 16 entries
 
         def rm(shape, dtype, shard=False):
             z = torch.zeros(shape, dtype=torch.int32 if dtype == ttnn.int32 else torch.bfloat16)
@@ -194,7 +196,8 @@ class DecodeStep:
         TP = self.TP
         return dict(q=rm((B, 1024 * TP), ttnn.bfloat16, True), qi=rm((B, 512), ttnn.bfloat16),
                     wi=rm((B, 32), ttnn.bfloat16), kvnew=rm((B, 512), ttnn.bfloat16),
-                    kinew=rm((B, 128), ttnn.bfloat16), pos=rm((1, 32), ttnn.int32), pt=page_table,
+                    kinew=rm((B, 128), ttnn.bfloat16), pos=rm((1, 32), ttnn.int32),
+                    pt=page_table if W16 == self.W else rm((B, W16), ttnn.int32),
                     out=rm((B, 1024 * TP), ttnn.bfloat16, True))
 
     # ------------------------------------------------------------------ run

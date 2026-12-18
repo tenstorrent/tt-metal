@@ -2,7 +2,8 @@
 // SLOT role (embed.py SlotTable): the per-step GDP slot table, slot[b] = pos[b] < 0 ? dummy : b (rows >= B: dummy),
 // so inactive rows (pos -1) update a dummy state slot instead of a sequence's. NCRISC only.
 // Per-core args: pos DRAM addr (int32 [B], one page), pos page bytes, slot table DRAM addr (uint32 [1, 32], one
-// page), B, dummy slot, padded pos copy DRAM addr (int32 [1, 32], one page; rows >= B get -1; 0 = none).
+// page), B, dummy slot, padded pos copy DRAM addr (int32 [1, 32], one page; rows >= B get -1; 0 = none),
+// page table src addr (int32 [B, W], page per row; 0 = none), W, padded copy addr (int32 [B, W16], zero padded), W16.
 #include "fused_common.hpp"
 
 namespace {
@@ -20,6 +21,10 @@ void kernel_main() {
     const uint32_t B = a.next();
     const uint32_t dummy = a.next();
     const uint32_t pos32_addr = a.next();
+    const uint32_t pt_src = a.next();
+    const uint32_t W = a.next();
+    const uint32_t pt_dst = a.next();
+    const uint32_t W16 = a.next();
     const uint32_t scr = get_write_ptr(cb_scr);
     const uint32_t out = scr + 256;
     const InterleavedAddrGen<true> pos_gen = {.bank_base_address = pos_addr, .page_size = pos_bytes};
@@ -41,6 +46,22 @@ void kernel_main() {
         noc_async_write(out + 128, get_noc_addr(0, p32_gen), 128);
     }
     noc_async_write_barrier();
+    if (pt_src != 0) {
+        // the stage reads page-table rows of W16 entries: a zero-padded copy (W16 * 4 <= the scratch page)
+        const uint32_t row = scr + 512;
+        const InterleavedAddrGen<true> src_gen = {.bank_base_address = pt_src, .page_size = W * 4};
+        const InterleavedAddrGen<true> dst_gen = {.bank_base_address = pt_dst, .page_size = W16 * 4};
+        for (uint32_t b = 0; b < B; ++b) {
+            volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row);
+            for (uint32_t i = 0; i < W16; ++i) {
+                z[i] = 0;
+            }
+            noc_async_read(get_noc_addr(b, src_gen), row, W * 4);
+            noc_async_read_barrier();
+            noc_async_write(row, get_noc_addr(b, dst_gen), W16 * 4);
+            noc_async_write_barrier();
+        }
+    }
     tr.mark(0x7F0);
 #endif
 }
