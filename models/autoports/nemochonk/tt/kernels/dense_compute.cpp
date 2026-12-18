@@ -4,20 +4,23 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/relu.h"
-#include "api/compute/experimental/custom_mm.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 
 void kernel_main() {
-    constexpr auto layout = CustomMmDestLayout::DefaultSplitAcc;
     constexpr uint32_t cols = get_compile_time_arg_val(0);
     constexpr uint32_t kt = 96;
-    custom_mm_block_init<false, layout>(0, 1, 16);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+    matmul_init(0, 1);
     for (uint32_t pass = 0; pass < 2; ++pass) {
         cb_wait_front(0, kt);
         for (uint32_t col = 0; col < cols; ++col) {
             tile_regs_acquire();
             cb_wait_front(1, kt);
-            custom_mm_block<layout>(0, 1, 0, 0, 0, kt);
+            for (uint32_t k = 0; k < kt; ++k) {
+                matmul_tiles(0, 1, k, k, 0);
+            }
             cb_pop_front(1, kt);
             if (pass == 0) {
                 binop_with_scalar_tile_init();
@@ -38,10 +41,9 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(16, 1);
             if (pass == 0) {
-                custom_mm_block_init_short<false, layout>(0, 1, 16);
+                matmul_init(0, 1);
             }
         }
         cb_pop_front(0, kt);
     }
-    custom_mm_block_uninit<layout>(16);
 }
