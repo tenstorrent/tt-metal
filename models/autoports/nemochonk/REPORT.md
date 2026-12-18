@@ -1,4 +1,4 @@
-Current item: Compare active request padding across five served batch sizes | Started 2026-12-18T12:51:52Z | Next: Review remaining sparse-attention probes and time 4096-row serving | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Relocate the high-latency expert readers on banks 1, 3 and 6 | Started 2026-12-18T12:53:09Z | Next: Review the long attention replay and large trace runs | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -261,27 +261,27 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 12:51:18 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 799 completed attempts, including 103 nonzero exits. See entries [1–799](device_jobs.csv). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 12:53:09 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 801 completed attempts, including 103 nonzero exits. See entries [1–800](device_jobs.csv), [801–801](device_jobs_02.csv). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,097.4905 API-equivalent · 2,036,366,681 tokens
+$1,100.2891 API-equivalent · 2,040,781,568 tokens
 
-11.6588 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+11.6897 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2029779590 | 2012759491 | 0 | 3890752 | 2033670342 | 1096.8947 | 58.0356 |
+| gpt-6.3-astra | 2034187754 | 2017066806 | 0 | 3897475 | 2038085229 | 1099.6933 | 58.2202 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2032457149 | 2015363223 | 0 | 3909532 | 2036366681 | 1097.4905 | 11.6588 |
+| Total (elapsed) | 2036865313 | 2019670538 | 0 | 3916255 | 2040781568 | 1100.2891 | 11.6897 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 744467528 | 738550350 | 0 | 1151393 | 745618921 | 388.8133 | 11.6588 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 367294828 | 364085510 | 0 | 793116 | 368087944 | 203.0334 | 11.6301 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 471008119 | 467057233 | 0 | 958837 | 471966956 | 256.7835 | 11.6394 |
+| main | 746477811 | 740550993 | 0 | 1154403 | 747632214 | 389.8111 | 11.6897 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 368391215 | 365094595 | 0 | 795753 | 369186968 | 204.2409 | 11.6799 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 471983140 | 468028788 | 0 | 959774 | 472942914 | 257.2373 | 11.6669 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 447009115 | 443066398 | 0 | 987406 | 447996521 | 248.2645 | 11.4837 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.6237 |
-| Total (elapsed) | 2032457149 | 2015363223 | 0 | 3909532 | 2036366681 | 1097.4905 | 11.6588 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 447335588 | 443392430 | 0 | 987545 | 448323133 | 248.4040 | 11.5184 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.6652 |
+| Total (elapsed) | 2036865313 | 2019670538 | 0 | 3916255 | 2040781568 | 1100.2891 | 11.6897 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -579,8 +579,9 @@ $1,097.4905 API-equivalent · 2,036,366,681 tokens
 | Check simultaneous short and long teacher rows across slots | 3193449 | 3170258 | 0 | 9646 | 3203095 | 1.8395 | 0.0244 |
 | Audit the two SWE short task trajectories and patches | 4235335 | 4218298 | 0 | 5489 | 4240824 | 2.0432 | 0.0187 |
 | Check the eight-prompt trace and attention on captured keys | 7273742 | 7241735 | 0 | 8793 | 7282535 | 3.5045 | 0.0409 |
-| Tie scored replies to served time, host sampling and retrieved-fix audits | 1474348 | 1468504 | 0 | 3167 | 1477515 | 0.7608 | 0.0109 |
-| Total (elapsed) | 2032457149 | 2015363223 | 0 | 3909532 | 2036366681 | 1097.4905 | 11.6588 |
+| Tie scored replies to served time, host sampling and retrieved-fix audits | 2557623 | 2516312 | 0 | 4633 | 2562256 | 1.5223 | 0.0203 |
+| Compare active request padding across five served batch sizes | 3324889 | 3259507 | 0 | 5257 | 3330146 | 2.0371 | 0.0215 |
+| Total (elapsed) | 2036865313 | 2019670538 | 0 | 3916255 | 2040781568 | 1100.2891 | 11.6897 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -780,3 +781,7 @@ Estimate 0.12 h for 8-way prompt trace. Project 235–250 ms vs 287 ms with four
 12:51 UTC. 1797597639 scored 1/2 audited. Combined agent plus verifier 533.18 s. B1/B2 28003/5583 decode steps. 23 of 67 prompt calls interrupted a continuing decode across 15 gaps totaling 8.769 s or 2.57% of agent wall. Of 37 completions, 35 had an adjacent first decode, mean gap 4.91 ms. No evidence favoring shorter chunks for this workload. The two-request result is too small to make a kernel choice.
 
 1797598201 served padding control, five through sixteen users, 128 tokens in and out. Estimate 0.08 h for active replay and comparison. Removing an inactive lane can save up to ten unnecessary expert IDs or 0.91 ms per step over 28 layers before shared routes. Verify that all response IDs and token sequences are accounted for.
+
+12:53 UTC. 1797598311 3d5343ba2e. Real T4096 split shared, balance 0/3/4/5 took 11235/11338/11096/11137 µs at L5, 11331/11465/11228/11217 at L27. 4 saved 139/103 µs of the 470 µs balancing bound. W2 final scatter with 0/3/4 at L5 10718/10861/10580 µs. Per-bank counters from de996433cb across four ranks put W1 lane 2 and W2 lane 1 on bank 3 at 15.0 and 14.9 µs waiting for responses per group vs the other bank-3 streams at 6.5–7.2 µs. Only 1.5/1.3 µs waiting for free space on those readers. Bank 1 and 6 on W2 lane 1 follow at 13.9/13.7 µs. Both bank-3 workers sit one row beyond their bank's selected row. Move to same-row helper cores, with an alternative on the preceding row. Estimate 0.14 h, bound by matching lane 0's 9594 µs finish instead of 10718 µs (1124 µs). Target 300–500 µs.
+
+12:53 UTC. The model directory's exception to the repository CSV ignore rule covered only the first 800-row log. Git skipped device_jobs_02.csv during staging. No force-add. Keep that generated file local and continue writing the log from jobs.log with ledger.py. Attempt timings remain visible in the report.

@@ -291,6 +291,7 @@ def main():
         "--prompt-activation", type=int, nargs="+", choices=(0, 1, 2), default=[int(Pipeline.prompt_activation)]
     )
     p.add_argument("--lane-pairing", nargs="+", type=int, choices=range(11), default=[Pipeline.lane_pairing])
+    p.add_argument("--move-readers", nargs="+", type=int, choices=range(64), default=[Pipeline.move_readers])
     p.add_argument("--lane-networks", nargs="+", type=int, choices=range(8), default=[Pipeline.lane_networks])
     p.add_argument("--asymmetric", nargs="+", type=int, choices=range(1024), default=[Pipeline.asymmetric])
     p.add_argument(
@@ -375,6 +376,7 @@ def main():
                     asymmetric,
                     column_reads,
                     lane_pairing,
+                    move_readers,
                 ) in product(
                     modes,
                     a.projection_ahead,
@@ -405,6 +407,7 @@ def main():
                     a.asymmetric,
                     a.column_reads,
                     a.lane_pairing,
+                    a.move_readers,
                 ):
                     Prompt.paired_shared = paired_shared
                     print("paired shared", paired_shared, flush=True)
@@ -464,7 +467,9 @@ def main():
                     Pipeline.asymmetric = asymmetric
                     Pipeline.column_reads = column_reads
                     Pipeline.lane_pairing = lane_pairing
+                    Pipeline.move_readers = move_readers
                     print("lane pairing", lane_pairing, flush=True)
+                    print("move readers", move_readers, flush=True)
                     print("lane networks", lane_networks, flush=True)
                     print("asymmetric", asymmetric, flush=True)
                     print("column reads", column_reads, flush=True)

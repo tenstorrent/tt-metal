@@ -30,6 +30,7 @@ class Pipeline:
     async_notify = 0
     latent_push = 0
     lane_pairing = 0
+    move_readers = 0
     block = 0
     stages = 0
     w1_lag = 0
@@ -103,6 +104,27 @@ def placement(mesh):
         groups.append(group)
     if Pipeline.shared_network:
         groups.append(shared)
+    if Pipeline.move_readers:
+        # The two highest-latency reads in the original three-lane map
+        # are one row beyond the bank-3 port. Borrow a tiler or a shared
+        # worker. Roles are swapped before generating any endpoint tables.
+        assert Pipeline.lanes == 3 and Pipeline.partition
+        assert not (Pipeline.latent_push or Pipeline.reader_mode or Pipeline.shared_network or Pipeline.multicast)
+        assert 1 <= Pipeline.move_readers < 64
+        up, down, shared = groups
+        mask = Pipeline.move_readers
+        if mask & 1:
+            spare = shared if mask & 16 else up
+            target = 10 if mask & 16 else 15
+            up[14], spare[target] = spare[target], up[14]
+        if mask & 2:
+            target = 11 if mask & 32 else 13
+            down[10], shared[target] = shared[target], down[10]
+        if mask & 4:
+            down[4], shared[5] = shared[5], down[4]
+        if mask & 8:
+            down[19], shared[27] = shared[27], down[19]
+        assert len({(c.x, c.y) for group in groups for c in group}) == 88
     if Pipeline.lane_pairing:
         # Exchange W2 worker ownership among the three lanes. Keep each
         # weight stripe on the same bank and leave gate placement alone.
