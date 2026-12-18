@@ -216,6 +216,24 @@ static __attribute__((noinline)) void reduce_low(uint32_t input, uint32_t output
 static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_t target) {
     auto src = reinterpret_cast<float*>(input);
     auto gates = reinterpret_cast<const float*>(up);
+#ifdef INK_CTRL_STREAM
+#ifndef INK_CTRL_SFPU
+#error "Paired controller application needs activated SFPU gates"
+#endif
+    // The up matrix contains three forget tiles followed by three
+    // gain tiles. The SFPU wrote their activated upper halves. Apply
+    // both gates to a stripe and collect its norm before going to L1.
+    auto ss = splat(0);
+#pragma GCC unroll 1
+    for (unsigned j = 0; j < 6; ++j) {
+        auto a = gates + j / 2 * 1024 + j % 2 * 256;
+        auto ptr = src + 7 * width + j * lanes;
+        auto carry = mul(sub(splat(1), read(a)), read(ptr));
+        auto y = madd(read(a + 3 * 1024), read(ptr + width), carry);
+        save(ptr, y);
+        ss = madd(y, y, ss);
+    }
+#else
     for (unsigned j = 0; j < 12; ++j) {
         unsigned pos = j % 6 * lanes;
         auto addr = gates + (j / 2) * 1024 + (j % 2) * 256;
@@ -244,6 +262,7 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
         auto y = read(src + 7 * width + j);
         ss = madd(y, y, ss);
     }
+#endif
 #ifdef INK_STRIPE_VECTOR
     __riscv_vse32_v_f32m4(reinterpret_cast<float*>(target), sum(ss), 1);
 #else

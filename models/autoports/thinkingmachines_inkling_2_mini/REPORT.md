@@ -1,4 +1,4 @@
-Current item: reuse attention reduction factors and time decode stages | started 2026-12-18 19:10:25 UTC | next: inspect the SWE run and validate the new decoder against FP32 | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: combine the two controller gates and output norm in one pass | started 2026-12-18 19:12:13 UTC | next: finish SWE review and validate fused layer timing | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1194,3 +1194,9 @@ Estimate 0.035 h. The SWE client used nonstreaming completions. A nonstreaming H
 Estimate 0.06 h plus 0.02 device h. From the 72 worker marks of 6b2e9b058a on real 32K history, median early local visit at B1 used 7.3 µs to publish KV, 34.3 µs for attention, and 4.3 µs for the output projection. At B16 these were 29.8, 121.5, 5.2 µs. Controlled visits used 46.5 / 35.2 µs on the B1 front / MLP mix vs 13.2 / 11.5 on the first 18 visits. At B16 the corresponding times were 221.8 / 201.1 and 81.4 / 76.8. At attention completion the median lag behind the last core was 0.3 µs for both batches, after the barrier. Measure reduction separately.
 
 Each head combines up to 32 stripe outputs with independent channel accumulations. The current loop reads each 64-byte stripe factor eight times. Sharing it across four contiguous 16-channel groups saves 6 × 64 × (40 × 9 + 8 × 32) = 236,544 bytes of loads per reducer across 48 visits at B1 32K. At 16 bytes per RVV cycle and 1.35 GHz the removed loads cost at least 10.95 µs in isolation, before address and loop overhead. This leaves the weighted FP32 sum order unchanged. Also test RNE narrowing on the final gated pair, which currently rereads its high term before computing the low term.
+
+d6a47dcf13f compiled offline with zero whole-vector saves in both cache configurations. The 16-byte-per-cycle vector load ceiling above is an issue-width estimate, subject to the device check. Elapsed to native compilation and commit ~0.019 h.
+
+### Paired gate application
+
+Estimate 0.035 h and 0.01 device h. On the SFPU controller schedule, both gates are ready when PACK reads their tiles. Applying the carry and incoming message together and accumulating the norm eliminates the intermediate L1 write and two reads of six 64-byte vectors per row. At 16 rows, three groups for the front and one for the MLP, with 24 participants each and 24 controlled visits this would save 42.47 MB per 16-token decode across the chip and 5.44 GB at 2048 rows. The bound per critical worker per half-chunk is 18 KiB, with the up-and-gate stage taking 57.62 µs on the older RVV gate implementation. Compare output equality and timing against SFPU alone.
