@@ -1,4 +1,4 @@
-Current item: low rank message controllers | started 2026-12-18 15:50:35 UTC | next: TP reductions and residual convolutions | latest B1 32768 DRAM utilization: unmeasured
+Current item: residual convolutions | started 2026-12-18 15:55:41 UTC | next: fused layer integration | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -88,3 +88,15 @@ Two in-program FP32 TP4 reductions on the physical square under the 1×4 logical
 ### Message controllers
 
 Estimate 0.6 h. Use a 24-core group per branch to overlap independent Q/K/V work in the second and third passes. Split each 4608×64 projection across four input stripes and two output tiles. Share eight partial tiles within a branch. A second 64×4608 product uses six output tiles per worker. The three branches together have 6.91 µs of BF16 weights, versus three serial mix and matmul launch sequences. One group handles the subsequent MLP branch. Keep query, message and residual math in FP32.
+
+bda7d6fb1c7 passed QKV and MLP controller checks against FP32 on visits 18, 23, 29, 30, 41 at B1 and B16, all ranks. Max relative L2 0.002463. B1 QKV 184–204 µs, MLP 191–201 µs, B16 QKV 222–247 µs, MLP 224–235 µs. Initial implementation took 0.075 h. The per-token serial reductions are a large target.
+
+### Concurrent stage checks
+
+- The attention stage passed injected layer checks through position 578 after aligning DRAM and L1 page-table reads. At bda7d6fb1c7 the synthetic 32K KV probe took 63.47/171.90 µs for B1 local/global (2.046/65.536 µs of useful KV) and 224.95/2022.66 µs at B16 (32.736/1048.576 µs). Relative error ≤0.00360. At bc83c84cfaa contiguous prefill passed 20 chunk checks including page boundaries and padding. Estimate 2.5 h, actual 0.36 h. Reference short and long estimate 0.55 h, actual 0.365 h.
+- Routed experts at 8f3296e606b passed 5 visits including bitwise batch invariance with explicit FP32 copies. B1 97.66 µs versus 62.21 µs routed floor. B16 683 µs and 32 rows 911 µs.
+- Wider grouped prefill estimate 2 h to first tests. At 128 tokens measured CPU routes imply 91.21 unique experts, bandwidth floor 0.71 ms per layer. Padding each expert to 32-row multiples costs 100.27 blocks at 0.78 ms. At 512 tokens and 2048 tokens the padded read floors are 1.52 and 4.43 ms. Target 2–3, 4–6 and 12 ms for initial implementation respectively.
+
+### Post-reduction causal convolutions
+
+Estimate 0.3 h. Each of 72 workers owns 32 channels of the reduced FP32 output. Read three previous raw rows per request and one residual stripe. Use a three-slot ring per page. At B1 32K the ideal memory time for reads is ≤0.144 µs per convolution. Avoid a dispatch and a separate DRAM round trip of the TP sum by using pack RISC vector math directly on the reduced CB.
