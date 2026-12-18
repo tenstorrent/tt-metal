@@ -405,18 +405,10 @@ def test_glm54_generation_after_migration(mesh_device, device_params, migration)
     The adapter currently pairs a GLM-5.3 checkpoint with synthetic loop gates. Use the matching
     tokenizer and CPU output head, leaving the traced 106-pass device path unchanged.
     """
-    from tokenizers import Tokenizer
-
-    from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import load_tensors
+    from models.demos.deepseek_v3_d_p.tests.glm54.generation import GreedyChat
 
     rt, caches, sink, outputs, copy = migration
-    checkpoint = Path(GLM54Adapter().hf_model_path)
-    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
-    weights = load_tensors(checkpoint, {"norm": "model.norm.weight", "head": "lm_head.weight"})
-    norm, head = weights["norm"].float(), weights["head"].float()
-
-    # GLM-5.3 single-turn chat format with thinking closed. The FP8 checkpoint ships
-    # tokenizer.json without a chat template. Neither prompt gives an example answer.
+    chat = GreedyChat(rt.hf_config.rms_norm_eps)
     context = (
         "The workshop opens at nine each morning. A wooden shelf by the door holds spare brushes, "
         "folded cloths, and a roll of masking tape. At the end of each session, everyone rinses the "
@@ -426,20 +418,12 @@ def test_glm54_generation_after_migration(mesh_device, device_params, migration)
         "week. The list is kept in a notebook on the small table next to the front door.\n\n"
     )
 
-    def prompt(country: str, background: str = "") -> list[int]:
-        return tokenizer.encode(
-            f"[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>{background}"
-            f"What is the capital of {country}?<|assistant|><think></think>"
-        ).ids
-
     cut = 128
     countries = {"France": "Paris", "Italy": "Rome"}
-    prompts = {country: prompt(country, context) for country in countries}
+    prompts = {country: chat.prompt(country, context) for country in countries}
     # Only the country differs. It must be in the transferred prefix, not in the replayed tail.
     assert all(len(ids) == cut + 4 for ids in prompts.values())
     assert [i for i, (a, b) in enumerate(zip(*prompts.values(), strict=True)) if a != b] == [cut - 1]
-
-    stop_ids = {tokenizer.token_to_id(t) for t in ("<|endoftext|>", "<|user|>", "<|observation|>")}
 
     def generate(ids: list[int], start: int, overwrite: list[int] | None) -> list[int]:
         generated = []
@@ -454,21 +438,15 @@ def test_glm54_generation_after_migration(mesh_device, device_params, migration)
                     _step(mesh_device, rt, caches, sink, 0, 0, overwrite[:start])
             tail = ids[start:] + generated
             _step(mesh_device, rt, caches, sink, slot, start, tail)
-            # Both the full prompt and the resumed tail fit in the first SP shard.
-            row = _token_rows(mesh_device, _raw(outputs["hidden"]))[len(tail) - 1]
-            hidden = torch.nn.functional.rms_norm(row, norm.shape, norm, rt.hf_config.rms_norm_eps)
-            logits = head @ hidden
-            assert torch.isfinite(logits).all()
-            token = int(logits.argmax())
-            generated.append(token)
-            if token in stop_ids or tokenizer.decode(generated).rstrip().endswith((".", "!", "?")):
+            generated.append(chat.next_token(mesh_device, outputs["hidden"], start, start + len(tail)))
+            if chat.complete(generated):
                 break
         return generated
 
     results = {}
     for country, other in (("France", "Italy"), ("Italy", "France")):
         # A standalone question fits below the first 32-token resume boundary.
-        short = prompt(country)
+        short = chat.prompt(country)
         assert len(short) < 32
         for case, ids, start, overwrite in (
             ("standalone", short, 0, None),
@@ -478,11 +456,13 @@ def test_glm54_generation_after_migration(mesh_device, device_params, migration)
         ):
             tokens = generate(ids, start, overwrite)
             results[country, case] = tokens
-            print(f"{country} {case} prompt={len(ids)} answer={tokenizer.decode(tokens)!r} ids={tokens}", flush=True)
+            print(
+                f"{country} {case} prompt={len(ids)} answer={chat.tokenizer.decode(tokens)!r} ids={tokens}", flush=True
+            )
 
     for country, answer in countries.items():
         # Isolate the copy: changing the prefill split alone can change greedy wording.
         assert results[country, "migrated"] == results[country, "split"], country
         for case in ("standalone", "full", "split", "migrated"):
-            text = tokenizer.decode(results[country, case])
+            text = chat.tokenizer.decode(results[country, case])
             assert [city for city in countries.values() if city in text] == [answer], (country, case, text)
