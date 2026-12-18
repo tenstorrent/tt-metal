@@ -738,6 +738,13 @@ int main() {
 
                 wait_ncrisc_trisc();
 
+                // A non-posted multicast adds one to its transaction ID's count and each destination's ack takes one
+                // off, so it leaves the count nonzero with nothing in flight. Every RISC has finished here, so clear
+                // all IDs and the next kernel starts from zero.
+                for (int noc = 0; noc < NUM_NOCS; noc++) {
+                    noc_clear_outstanding_req_cnt(noc, NOC_CLEAR_OUTSTANDING_REQ_MASK);
+                }
+
                 // BRISC stops and reads perf counters after TRISCs finish (BRISC has NOC access for DRAM push).
                 StopPerfCounters();
                 ReadPerfCounters(enables);
