@@ -970,13 +970,21 @@ void kernel_main() {
     }
     // attention mask for a partial last chunk: -inf on columns >= lastvalid
     if (nchunk && lastvalid < 32) {
+        // row 0 by 32 stores, the other rows by doubling NoC copies (1024 single L1 stores took ~14K ticks, on the
+        // critical path: the attention's last chunk waits for the mask)
         cb_reserve_back(cb_amask, 1);
         const uint32_t mb = get_write_ptr(cb_amask);
-        for (uint32_t r = 0; r < 32; ++r) {
-            for (uint32_t c = 0; c < 32; ++c) {
-                L1H(mb + tofs(r, c, 2))[0] = (c >= lastvalid) ? 0xF149 : 0;  // -1e30: finite, so lo = S - hi stays 0
-            }
+        for (uint32_t c = 0; c < 32; ++c) {
+            L1H(mb + tofs(0, c, 2))[0] = (c >= lastvalid) ? 0xF149 : 0;  // -1e30: finite, so lo = S - hi stays 0
         }
+        (void)L1H(mb + tofs(0, 31, 2))[0];  // the stores have landed before the NoC reads them
+        for (uint32_t nr = 1; nr < 16; nr *= 2) {  // face rows [0, nr) -> [nr, 2 nr) of faces 0 and 1 (32 B a row)
+            l1copy(mb + nr * 32, mb, nr * 32);
+            l1copy(mb + 512 + nr * 32, mb + 512, nr * 32);
+            noc_async_read_barrier();
+        }
+        l1copy(mb + 1024, mb, 1024);  // faces 2, 3 = faces 0, 1
+        noc_async_read_barrier();
         cb_push_back(cb_amask, 1);
     }
     if (dbg_addr) {
