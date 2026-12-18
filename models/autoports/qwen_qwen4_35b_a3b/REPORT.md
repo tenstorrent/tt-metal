@@ -368,3 +368,15 @@
   Decoder at HEAD afd80585975 validated (B=1 11.95 ms traced / 12.29 ms served loop; B=32 41.8 / 37.36 ms; no hang).
   Serving HEAD blocked: new prefill programs allocate 2 device buffers after the decode capture (tracker refuses the
   replay) → prefill agent fixing; deepswe-short waits for a root with the chip-1 prefill fix.
+- 20:20 decode speed round (MoE/GDN and QSA agents), all bit-identical:
+  - resident HC blob (each program prefetches its successor's 74 KB HC-mix weights into a fixed L1 region in its
+    DRAM-idle window; tag-checked): B=1 4K 11.934 → 11.643 ms (−0.29 ms; estimate was −1.3 ms: the mix chain behind
+    the weights, ~23 µs/program, is unchanged), B=32 41.26 → 41.15 ms. Now linked in the decoder (34ab8826a8d).
+  - x-first read: no gain (the HC weights, not x, gated the mix), left off.
+  - QSA: selection arrays in BRISC local memory, batched leader fold, tail-core reorder: B=1 4K 272 → 242 µs and
+    32K 280.5 → 268.9 µs per program; with the resident blob 235.4 / 262.4 µs. A radix select in local memory
+    (QSA_LDMSEL) overflowed the BRISC stack and hung (off by default; the hang seen at HEAD by two agents).
+  - whole-model B=1 checkpoint before linking: 11.949 ms at 4K, 12.317 ms at 32K (DRAM util 0.34 / 0.335).
+  - MoE batch invariance: cause found (union routing list → which core sums a row's expert and in what order
+    depends on the other rows). A fixed expert→core map fixes it (0/32 rows differ) but costs +2.2 % of the B=32 step
+    (load imbalance); a popularity-balanced fixed map is being built (target ≤ 1 %).
