@@ -24,6 +24,7 @@ def buffers(grid, k):
 
 class Prompt:
     stream_tail = False
+    stream_plan = False
     window = 256
     parallel = False
     fast_projection = False
@@ -213,6 +214,12 @@ class Prompt:
             for k in ks:
                 if Path(k.kernel_source).name in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PARALLEL_ROUTE", "1")]
+        early = self.stream_plan and self.rows > 256
+        if early:
+            assert self.parallel and panels
+            for k in ks:
+                if Path(k.kernel_source).name in {"weights.cpp", "plan.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_STREAM_PLAN", "1")]
         tail = self.stream_tail and self.rows > 256
         if tail:
             assert window == 128 and panels and self.parallel
@@ -232,7 +239,9 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_GUARD_PROJECTION", "1")]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         if panels:
-            participants = ranges(self.up + self.down + self.helpers + (self.senders if tail else []))
+            participants = ranges(
+                self.up + self.down + self.helpers + (self.senders if tail else []) + ([self.plan] if early else [])
+            )
             sems.extend(
                 ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0)
                 for i in range(8, 16 if self.l1 else 12)

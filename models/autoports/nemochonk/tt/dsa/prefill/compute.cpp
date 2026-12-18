@@ -115,6 +115,9 @@ ALWI void rank_scores(uint32_t count) {
         tilize_rows<IK_RM, IK, 4>();
         configure(IK, IQ, LOGITS);
         cb_reserve_back(LOGITS, 1);
+        if constexpr (SPLIT_INDEX_ROWS) {
+            cb_reserve_back(SECOND_LOGITS, 1);
+        }
         tile_regs_acquire();
         matmul_init(IQ, IK, 1);
         for (uint32_t d = 0; d < 4; ++d) {
@@ -126,6 +129,9 @@ ALWI void rank_scores(uint32_t count) {
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 0, VectorMode::R)));
         pack_result<LOGITS>();
         cb_push_back(LOGITS, 1);
+        if constexpr (SPLIT_INDEX_ROWS) {
+            cb_push_back(SECOND_LOGITS, 1);
+        }
         cb_pop_front(IK, 4);
     }
     cb_pop_front(WEIGHTS, 1);

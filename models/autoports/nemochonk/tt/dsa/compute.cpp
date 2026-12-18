@@ -87,7 +87,37 @@ ALWI void index_scores() {
     MATH(const auto hi = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     tilize_row<IQ_RM, IQ, 4>();
     cb_wait_front(IQ, 4);
-    for (uint32_t i = 0; i < tiles; ++i) {
+    uint32_t i = 0;
+#ifdef PAIR_SCORES
+    // The eight Q tiles are idle until the complete index pass finishes.
+    for (; i + 1 < tiles; i += 2) {
+        configure(IK_RM, IK_RM, Q);
+        tilize_init(IK_RM, 4, Q);
+        cb_reserve_back(Q, 8);
+        for (uint32_t j = 0; j < 2; ++j) {
+            cb_wait_front(IK_RM, 4);
+            tilize_block(IK_RM, 4, Q, 0, j * 4);
+            cb_pop_front(IK_RM, 4);
+        }
+        tilize_uninit(IK_RM, Q);
+        cb_push_back(Q, 8);
+        cb_wait_front(Q, 8);
+        configure(Q, IQ, RANK_SCORE);
+        tile_regs_acquire();
+        matmul_init(IQ, Q, 1);
+        for (uint32_t j = 0; j < 2; ++j) {
+            for (uint32_t k = 0; k < 4; ++k) {
+                matmul_tiles(IQ, Q, k, 4 * j + k, j);
+            }
+        }
+        binop_with_scalar_tile_init();
+        MATH((_llk_math_eltwise_unary_sfpu_params_(weighted_relu, 0, VectorMode::R, lo, hi)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(weighted_relu, 1, VectorMode::R, lo, hi)));
+        publish<RANK_SCORE, 2>();
+        cb_pop_front(Q, 8);
+    }
+#endif
+    for (; i < tiles; ++i) {
         tilize_row<IK_RM, IK, 4>();
         cb_wait_front(IK, 4);
         configure(IK, IQ, RANK_SCORE);

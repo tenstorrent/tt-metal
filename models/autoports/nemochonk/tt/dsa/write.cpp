@@ -10,6 +10,7 @@ void kernel_main() {
     const auto group = get_arg_val<uint32_t>(0) / N;
     const auto bx = get_arg_val<uint32_t>(1);
     const auto y = get_arg_val<uint32_t>(2);
+    [[maybe_unused]] const auto entry = index_clock();
     Epoch epoch{};
     cb_reserve_back(RADIX, 1);
 #ifdef TP_INDEX
@@ -49,18 +50,23 @@ void kernel_main() {
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, info[17]);
         }
         cb_pop_front(INFO, 1);
+        const auto start = index_clock();
+        [[maybe_unused]] auto ready = start, local = start, arrived = start;
         if (score) {
-            topk(id, span, epoch, b, origin, span != count);
+            ready = topk(id, span, epoch, b, origin, span != count);
+            arrived = local = index_clock();
 #ifdef TP_INDEX
             if (span != count) {
                 signal(sender, TP_READY);
                 noc_async_atomic_barrier();
                 wait_for(TP_ARRIVED, 1);
                 invalidate_l1_cache();
+                arrived = index_clock();
                 merge_ranks(id, epoch);
             }
 #endif
         }
+        [[maybe_unused]] const auto ranked = index_clock();
         // One dummy zero row makes the inactive case a finite softmax.
         const auto length = count ? count : 1;
         cb_wait_front(SCORES, GROUPS);
@@ -154,5 +160,20 @@ void kernel_main() {
             }
             noc_async_atomic_barrier();
         }
+#ifdef INDEX_TIMING
+        const auto stop = index_clock();
+        const auto address = get_write_ptr(RADIX);
+        auto marks = words(address);
+        marks[0] = start - entry;
+        marks[1] = ready - start;
+        marks[2] = local - ready;
+        marks[3] = arrived - local;
+        marks[4] = ranked - arrived;
+        marks[5] = stop - ranked;
+        marks[6] = stop - entry;
+        const auto timing = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(69), 64);
+        noc_async_write(address, timing.get_noc_addr(id), 64);
+        noc_async_write_barrier();
+#endif
     }
 }

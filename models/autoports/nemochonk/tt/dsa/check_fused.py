@@ -23,6 +23,11 @@ def run(mesh, args):
     i = args.layer
     ckpt = Checkpoint(snapshot_path())
     layer = Mixer(mesh, ckpt, i, Attention, readers=3)
+    if args.profile:
+        assert args.batch == 1
+        layer.stage.index_timing = ttnn.empty(
+            [64, 16], dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
     layer.stage.chronological = any(mode.startswith("tp") for mode in args.modes)
     if args.batch == 1:
         boundary = Exchange(mesh)
@@ -87,6 +92,18 @@ def run(mesh, args):
             other, _, _ = bind(1)
             us = traced_us(mesh, lambda: (op(), other()), group=2 if p > 131072 else 8) / 2
             print(f"DSA layer={i} B{args.batch} pos={p} mode={mode} compressed={args.compressed} us={us:.3f}")
+            if args.profile:
+                marks = (
+                    torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(layer.stage.index_timing)])[
+                        :, :7
+                    ]
+                    / 1350
+                )
+                assert (marks >= 0).all()
+                print(
+                    "us per core: projections + table, scores, local select, TP wait, global select, attention, total"
+                )
+                print("p50", marks.median(0).values.tolist(), "max", marks.amax(0).tolist())
             assert check("normalized", x, gold["attention_input"][row])
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row])
@@ -114,14 +131,27 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners"),
+        choices=(
+            "base",
+            "packed",
+            "window",
+            "dual",
+            "tp",
+            "shared",
+            "tp_shared",
+            "owners",
+            "tp_dual",
+            "tp_pair",
+            "tp_both",
+        ),
         default=["window", "dual"],
     )
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
+    parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
     assert "owners" not in args.modes or args.batch == 16
-    assert args.batch == 1 or not set(args.modes) & {"tp", "tp_shared", "shared"}
+    assert args.batch == 1 or not set(args.modes) & {"tp", "tp_shared", "shared", "tp_dual", "tp_pair", "tp_both"}
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)

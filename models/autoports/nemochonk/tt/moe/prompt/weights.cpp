@@ -21,14 +21,27 @@ void route_rows() {
     }
     noc_async_read_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 16);
+#ifdef NEMO_STREAM_PLAN
+    for (uint32_t base = 0; base < rows; base += 224) {
+        const uint32_t end = base + 224 < rows ? base + 224 : rows;
+        for (uint32_t row = base + first; row < end; row += 56) {
+#else
     for (uint32_t row = first; row < rows; row += 56) {
-        noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
-        noc_async_read_barrier();
-        select_experts(scratch);
-        noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
-        noc_async_write_barrier();
+#endif
+            noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
+            noc_async_read_barrier();
+            select_experts(scratch);
+            noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
+            noc_async_write_barrier();
+        }
+#ifdef NEMO_STREAM_PLAN
+        const uint32_t batch = base / 224;
+        noc_semaphore_inc(
+            get_noc_addr(planner >> 16, planner & 65535, get_semaphore(8 + batch / 4)), 1u << (8 * (3 - batch % 4)));
     }
+#else
     noc_semaphore_inc(get_noc_addr(planner >> 16, planner & 65535, get_semaphore(4)), 1);
+#endif
     noc_async_atomic_barrier();
 }
 #endif

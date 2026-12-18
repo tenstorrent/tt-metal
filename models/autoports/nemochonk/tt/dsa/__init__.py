@@ -44,6 +44,7 @@ def bind(
     index_mode=None,
     groups=1,
     chronological=False,
+    timing=None,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -94,6 +95,10 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    dual = index_mode in ("dual", "owners", "tp_dual", "tp_both")
+    paired = index_mode in ("tp_pair", "tp_both")
+    if index_mode in ("tp_dual", "tp_pair", "tp_both"):
+        index_mode = "tp_shared"
     assert index_mode in ("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners")
     cbs = [
         cb(20, 8),
@@ -124,6 +129,11 @@ def bind(
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
     exchange = None
+    if paired:
+        cache_options.append(("PAIR_SCORES", "1"))
+    if timing is not None:
+        assert batch == 1 and timing.shape[-2] == 64 and timing.shape[-1] == 16
+        cache_options.append(("INDEX_TIMING", "1"))
     if index_mode in ("shared", "tp_shared"):
         assert batch == 1 and groups == 1
         semaphores.append(ttnn.SemaphoreDescriptor(15, ttnn.CoreType.WORKER, cores, 0))
@@ -155,7 +165,7 @@ def bind(
         cache_options.append(("WINDOW_INDEX", "1"))
 
     def group(core):
-        return int(index_mode == "dual" and (core.x + core.y) % 3 != 0)
+        return int(dual and (core.x + core.y) % 3 != 0)
 
     read_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
     write_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
@@ -183,6 +193,7 @@ def bind(
             *common,
             score_trace.buffer_address() if score_trace is not None else 0,
             exchange.xy if exchange else 0,
+            *([timing.buffer_address()] if timing is not None else []),
         ]
         compute_rt[core.x][core.y] = [i]
     ct = [batch, block_size, pos_bytes, table_bytes, 2 * input_stride]
@@ -219,7 +230,7 @@ def bind(
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in subset])
         dm = ttnn.DataMovementConfigDescriptor
         nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
-        if index_mode == "dual":
+        if dual:
             reader = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=nocs[which])
             writer = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=nocs[1 - which])
         else:

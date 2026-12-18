@@ -38,6 +38,7 @@ def bind(
     direct=False,
     probe=None,
     refine=False,
+    split_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -94,6 +95,10 @@ def bind(
         for norm, base in enumerate((4, 2, 3, 5, 7, 17, 19, 20, 6), start=24):
             aliases[base] = [norm]
 
+    if split_index:
+        assert queries == 8 and compact and not paired and group_size * n >= tokens
+        aliases.setdefault(7, []).append(34)
+
     def cb(index, tiles, fp=False):
         page = 4096 if fp else 2048
         fmt = ttnn.CBFormatDescriptor(
@@ -101,7 +106,7 @@ def bind(
         )
         formats = [fmt]
         for alias in aliases.get(index, ()):
-            wide = alias in (28, 29, 30, 31, 33)
+            wide = alias in (28, 29, 30, 31, 33, 34)
             formats.append(
                 ttnn.CBFormatDescriptor(
                     buffer_index=alias,
@@ -145,6 +150,8 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if split_index:
+        cache_options.append(("SPLIT_INDEX", "1"))
     if refine:
         assert shards > 1 and probe is None
         cache_options.append(("REFINE_INDEX", "1"))

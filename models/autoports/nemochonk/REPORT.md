@@ -1,4 +1,4 @@
-Current item: Reduce decode expert idle time and verify route-weight savings | Started 2026-12-18T04:50:25Z | Next: Check accuracy on model-written SWE tokens | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Pipeline expert planning with parallel selection | Started 2026-12-18T04:53:59Z | Next: Compare full prefill speed and check against FP32 | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -426,3 +426,7 @@ At 8f320b5eb8, 1797569076, 1M sparse refinement restored all 2048 selected IDs a
 04:50 UTC. b6d47397b8 1797569256 cache window 64 B16 with route replay verification. All 4 × 80640 recorded IDs identical. At C4096 forward 34.6347, feedback 37.8957 ms. At C32768 forward 40.1811→35.8298 ms (MoE 26.21→21.59 ms), feedback 40.7248→39.1195 (MoE 26.21→23.84 ms), 41.468% with sampling. Combine with striped gate and latent checks. At B1 1797565012 schedule 7 140.989 µs, representative expert worker finished after 94 µs while last activation reached the router at 110 µs. Estimate 0.2 h to measure all reader skew and try alternative placement. 16 µs × 28 layers bounds gain at 0.45 ms/step for that tail alone. Test exact route prompts for speed floors. Candidate 64-row GDP and packed gate savings in tt/gdp/notes.md.
 
 b401c5b0d0 / 1797569439 guard passed all four ranks at T512 with CB28 767936, CB29 776128 and zero corrupted words in all three passes. Shared 453, 856, 937, 1134, 5492, 6020 µs. In decode use separate per-group timestamp CBs as well. Test per-role alternate NoC reads (schedule bits 6–9, shared/gate/latent/expert) and prefetch after selection but before latent completion (bit 5), saving at most the observed ~14 µs gap on schedule 23.
+
+b66e9e5e2f 1797569454 completed the audit of static CBs in 51 layouts / 6846 descriptor inspections through 2048-row prefill and B16 decode, without detected overlap. Assumes common CB base, no persistent kernels, identical ordering and 64-byte alignment. Warmup plus capture used 48,996,352 B of trace per chip. Set launcher reserve to 64 MB for further work.
+
+04:53 UTC. Estimate 0.12 h. Overlap first-use expert grouping with parallel selection. Profile 1797568054: 1928.5 µs through selection plus 750.68 µs to construct the group list. 56 workers each signal after four rows (~70 µs selection) so the planner can work on the ordered list with up to nine batches still to come. Expected saving at most ~600 µs on T2048 or 0.27 s on T32768.

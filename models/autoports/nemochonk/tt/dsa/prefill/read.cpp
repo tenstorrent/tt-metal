@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef SPLIT_INDEX
+#include "selection.hpp"
+#endif
 #include "../cache_io.hpp"
 #include "norm_input.hpp"
 
@@ -141,6 +144,36 @@ void kernel_main() {
             cb_push_back(WEIGHTS, 1);
             const auto lo = boundary(end, id % SHARDS);
             const auto hi = boundary(end, id % SHARDS + 1);
+#ifdef SPLIT_INDEX
+            static_assert(QUERIES == 8 && CHUNK == 6144 && TOKENS <= EPOCH);
+            uint32_t sizes[4] = {}, threshold[4] = {};
+            Counters counters;
+            // The upper four rows use the second 64 KiB of selector scratch.
+            // Dequeue one score tile behind reads to maintain forward progress.
+            const auto ingest = [&](uint32_t k) {
+                cb_wait_front(SECOND_LOGITS, 1);
+                invalidate_l1_cache();
+                const auto hist = get_read_ptr(CUTOFF) + 65536;
+                for (uint32_t j = 0; j + 4 < nr; ++j) {
+                    const auto keys = hist + 65536 + j * 32768;
+                    const auto out = hist + (j + 1) * 8192;
+                    consume(
+                        j + 4,
+                        k - lo,
+                        start + i - lo,
+                        hi - lo,
+                        keys,
+                        out,
+                        hist,
+                        hist + 40960,
+                        get_read_ptr(SECOND_LOGITS),
+                        sizes[j],
+                        threshold[j],
+                        counters);
+                }
+                cb_pop_front(SECOND_LOGITS, 1);
+            };
+#endif
             for (uint32_t k = lo; k < hi; k += 32) {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
@@ -159,7 +192,16 @@ void kernel_main() {
                 }
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
+#ifdef SPLIT_INDEX
+                if (k > lo) {
+                    ingest(k - 32);
+                }
+#endif
             }
+#ifdef SPLIT_INDEX
+            ingest(lo + 32 * (index_tiles(hi - lo) - 1));
+            noc_semaphore_set(words(get_semaphore(4)), 1);
+#endif
         }
         if (sparse) {
             cb_wait_front(IDS, ID_PAGES);

@@ -290,7 +290,15 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
     }
 }
 
-inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, uint32_t origin, bool share) {
+inline uint32_t index_clock() {
+#ifdef INDEX_TIMING
+    return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#else
+    return 0;
+#endif
+}
+
+inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, uint32_t origin, bool share) {
     const uint32_t start = stripe_start(count, id), tiles = stripe_tiles(count, id);
     const uint32_t buf = get_write_ptr(RADIX);
     auto hist = words(buf);
@@ -330,7 +338,9 @@ inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, uint3
         cb_pop_front(RANK_SCORE, 1);
     }
 
+    const auto ready = index_clock();
     refine(id, count, epoch, active, share, count >= TP_MINIMUM);
+    return ready;
 }
 
 #ifdef TP_INDEX
