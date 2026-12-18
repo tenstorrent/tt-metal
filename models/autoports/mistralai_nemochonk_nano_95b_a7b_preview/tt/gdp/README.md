@@ -179,26 +179,65 @@ per GDP layer at B=16 (-0.34 MB at B=1).
 3t+2 matter) and k through ROW_MAJOR from T = 4096. Layer time 3.07 -> 2.97 ms at 2048, 12.45 -> 11.28 ms at 8192
 (kv-expand 1.12 -> 0.68, q-expand 1.47 -> 0.44 ms). Accuracy unchanged (y 6.0e-3, chunks vs one-shot 2.9e-3).
 
-## Chunked recurrence kernel (prefill): floor and design (planned; probe in `tests/probe_gdp_chunk_mm.py`)
-Today prefill runs the delta product as 3T expanded delta-rule steps through `chunk_gated_delta_rule`, with TILE
-re-layouts around it: at T=8192 k/v expand 1.12 + q expand 1.47 + recurrence 5.36 + o select 0.52 = **8.5 ms of the
-12.45 ms layer**. A dedicated kernel works on the token layout the conv op produces (`q [T,768]`, `k [T,2304]`,
-`v [T,1152]`, j-major) and has no expansion or selection.
+## Chunked recurrence kernel (prefill): floor, design, measured
+`chunked.py` (`ChunkedGdr`), kernels in `kernels/chunk/`, CPU model `chunked_ref.py` (`chunked_t` is the device's
+order of work), tests `tests/test_gdp_chunked.py` (vs fp64 sequential, random inputs with decay spikes, one shot and
+continuation), `tests/test_gdp_chunked_diag.py` (phase-1 intermediates vs exact), `tests/test_gdp_prefill.py
+--recurrence chunked|op`. Default since commit 9002a92 (`prefill.RECURRENCE`).
 
-Math per head, chunk c of C tokens = L = 3C sub-steps (rows i = 3t+j; decay only on j = 0; Gamma_i = cumulative decay
-inside the chunk), in the decode orientation S^T [128 k, 64 v]:
-- parallel over chunks (no state): Gram K K^T (L x L), T = (I + strict_tril(diag(b) Gamma_i/Gamma_l K K^T))^-1,
-  W = T diag(b Gamma) K, U = T diag(b) V, K~ = K * Gamma_L/Gamma_i, and the chunk's transfer pair
-  **A_c = Gamma_L I - K~^T W [128 x 128], B_c = K~^T U [128 x 64]**, so that S^T_{c+1} = A_c S^T_c + B_c.
-- serial scan (the only state dependency): S^T_{c+1} = A_c S^T_c + B_c: 4 x 2 output tiles x 4 inner = 32 tile
-  matmuls per chunk **independent of the chunk length**; S kept exact in fp32 as hi + lo tf32 parts (x2); the two
-  v tiles of S^T are independent columns, so 2 cores per head (12 per chip) each run 4 x 1 x 4 x 2 = 32 tile-mm.
-- parallel again (needs S_c): Vn = U - W S^T_c, O = Gamma (Q S^T_c) + (Q K^T * Gamma_ij * causal) Vn on the C query
-  rows only (rows 3t+2 of the reference), then the gate / norm / wo as today.
+Before: prefill ran the delta product as 3T expanded delta-rule steps through `chunk_gated_delta_rule` with TILE
+re-layouts around it: at T=8192 k/v expand 0.68 + q expand 0.45 + recurrence 5.19 + o select 0.50 = 6.8 ms of the
+11.3 ms layer. The kernel works on the conv op's token layout (`q [T,768]`, `k [T,2304]`, `v [T,1152]`).
 
-FLOPs per chunk per head at C = 32 (L = 96): Gram 2.4 M, inverse 0.6 M, W 2.4 M, U 1.2 M, A_c 3.1 M, B_c 1.6 M,
-Vn 1.6 M, O 1.7 M = 14.5 MFLOP = 0.45 MFLOP per head-token. T = 8192, 6 heads per chip: 22 GFLOP = **0.15 ms at
-the HiFi4 peak (152 TFLOP/s)**, ~0.5 ms at 30% matmul-engine efficiency on these small shapes. Serial scan: 256
-chunks x 32 tile-mm per core (v-split). The probe measures the tile-mm cost of each shape on one core; the floor of
-the scan is 256 x (32 tile-mm) at that cost. Expected: recurrence + layout 8.5 -> ~1.5-2 ms at 8192 (and
-1.9 -> ~0.5 ms at 2048), i.e. the layer 12.45 -> ~6 ms and 3.07 -> ~1.7 ms.
+**Math** per (head, chunk of C = 32 tokens = L = 96 sub-steps), rows t-major (r = 3t + j, so the sub-step order is
+the row order), decode orientation S^T [128 k, 64 v]:
+- P1, parallel over (head, chunk) items on the whole grid: N = diag(b) ((Kn Kn^T) * D * strict_lower),
+  D[r, r'] = exp(G_r - G_r'); T = (I + N)^-1 is block lower triangular in 32-row tiles: diagonal tiles by recursive
+  halving Inv_2k = Inv_k - Inv_k (N * M_k) Inv_k (k = 1 .. 16), the others by block forward substitution;
+  W = T diag(b Gamma) Kn, U0 = T diag(b) V, A = Gamma_L I - K~^T W, B = K~^T U0 (K~ = exp(G_L - G) Kn).
+- P2, the serial scan on 12 cores (head, v tile): S^T_{c+1} = A_c S^T_c + B_c, S kept exact in fp32 as hi + lo tf32
+  parts; emits S^T_c per chunk and the final state into `state.rec[slot]`.
+- P3, parallel again: U = U0 - W S^T_c, o_t = Gamma_t (Qn S^T_c) + sum_{r' <= 3t+2} exp(G_t - G_r') (Qn Kn^T) U.
+
+**Floor** (FLOPs per (head, chunk), C = 32): Gram (6 lower tiles) 0.8 M, inverse 1.0 M, W 1.6 M, U 0.8 M, A 3.1 M,
+B 1.6 M, P3 3.3 M = 12 MFLOP; T = 8192, 6 heads per chip: 18.5 GFLOP = 0.12 ms at the HiFi4 peak. Measured tile-mm
+cost on one core (`tests/probe_gdp_chunk_mm.py`, fp32 HiFi4): 60-82 ns per 32x32x32 tile matmul (81-111 cycles),
+so P1's ~170 tile-mm per item are ~12 us of matrix engine time; the scan is 32 tile-mm per chunk per core (2.2 us).
+
+**What the device taught (each a measured failure, fixed):**
+- *Unpacker truncation.* fp32 -> tf32 into srcA/srcB truncates (shrinks every value by 2^-11 on average); chained
+  passes gave o a -0.4 % gain (relerr 4.5e-3, CPU model with rounding 1e-3). Every fp32 intermediate that is read
+  through srcA/srcB again is rounded to the nearest tf32 on the SFPU before the pack (`gc_round_tf32`, `commit(n)`);
+  relerr 4.5e-3 -> 2.1e-3.
+- *Decay spikes.* Real layers have log decays down to -4e4 per token (the state is wiped). G = cumsum through the
+  matrix engine (tf32) then lost G_t - G_t' entirely (exp(+-50) errors on real data). The gate tiles are now built
+  on the writer RISC-V in double (`chunk_dm.h gate_tiles_p1/_p3`), the log decay clamped at -60 (exp(-60) = 9e-27),
+  and every difference and exp runs on the SFPU in fp32.
+- *Doubling is unstable.* The first build inverted I + N by the doubling product prod (I + P^(2^k)) (j-major rows,
+  324 tile-mm). With real keys (aligned, b near 1) the powers grow like binomial coefficients: even fp64 lost 5 digits
+  and tf32 gave relerr 1e6 on 3 of 6 heads. t-major rows make T block triangular; recursive halving uses true
+  inverses of sub-blocks only (CPU model: 3.8e-4 on the same data) and costs 31 tile-mm instead of 324.
+- *Reader cost.* t-major rows are a row permutation of the conv output tiles (32 B face rows). 32 B DRAM reads
+  straight into place are not 64 B aligned (wrong data); RISC-V copies through volatile pointers took ~70 us per item;
+  staged tiles + plain pipelined copies ~15 us, hidden. Per-element divisions in the gate-tile fills cost ~40 us per
+  tile; row/column patterns fixed that, and the gate tiles moved to the writer, one item ahead.
+- *Host time.* Building the three program descriptors took 0.47 ms per call; they are cached per T with the
+  tensor addresses as common runtime args (0.04 ms).
+
+**Measured** (card lane, one chip of the pair; `test_gdp_chunked.py --time`, `test_gdp_prefill.py --time`):
+
+| | T=2048 | T=8192 |
+|---|---|---|
+| op path: expand + recurrence + select (ms) | 1.96 | 6.82 |
+| chunked P1 + P2 + P3 (ms) | 0.68 + 0.37 + 0.43 = 1.48 | 1.74 + 1.34 + 1.07 = 4.15 |
+| GDP prefill layer, op -> chunked (ms) | 2.97 -> 2.45 | 11.31 -> 8.29 |
+| layer y relerr vs fp64 host (128 tokens), op -> chunked | 6.0e-3 -> 5.5e-3 | |
+| o relerr vs fp64 sequential (random, decay spikes, T=512 / 2048) | 2.0e-3 / 2.0e-3 | |
+| final state relerr | 1.6e-3 | |
+
+P1 profile per item (T=2048): gates 20 us, l2 norm + transpose 16, Gram 6, inverse 26, W/U0 15, A/B 15 = ~100 us
+against ~12 us of matrix-engine time: the rest is SFPU passes (exp, rounding), packs and the 4-tile fp32 DST.
+Expected at design time: recurrence + layout 6.8 -> ~1.5-2 ms at 8192; reached 4.15 ms.
+What is left, by measured cost at 8192: P1 1.74 ms (per-item overheads above), the scan 1.34 ms (each of the 12
+cores reads its 64 KB A per chunk: per-core NoC inbound bound; splitting A's rows over 4 cores per head would cut
+it ~2x), P3 1.07 ms; and the gate / RMSNorm (0.95 ms, ttnn ops) can be fused into P3's output stage.
