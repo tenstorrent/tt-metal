@@ -477,7 +477,9 @@ Tensor io_impl(
             refuse(std::string("output_tensor dtype must be a float type, got ") + dt_name(output->dtype()));
         }
         const auto ot = output->tensor_spec().tile();
-        out_inplace = !bias.has_value() && output->layout() == Layout::TILE && output->dtype() == core_dt &&
+        // GCL4: with a bias the kernels may fuse (bias_try) the output is written in place too; if the plan then does not
+        // fuse it, the bias (and the activation) are added after and the sum copied in (below)
+        out_inplace = (!bias.has_value() || bias_try) && output->layout() == Layout::TILE && output->dtype() == core_dt &&
                       ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
     }
     const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
@@ -533,7 +535,7 @@ Tensor io_impl(
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
     const bool post = post0 || bias_after;
-    if (out_inplace) {
+    if (out_inplace && !bias_after) {
         for (auto& t : temps) {
             t.deallocate(true);
         }
@@ -568,7 +570,9 @@ Tensor io_impl(
             yi.deallocate(true);
             yb = ys;
         }
-        y.deallocate(true);
+        if (!out_inplace) {  // (GCL4: in place, y is the caller's output: the sum is copied into it below)
+            y.deallocate(true);
+        }
         y = yb;
         io.push_back(std::string("bias: added after the matmul (add") + (acts.empty() ? ")" : " with the activation)"));
     }

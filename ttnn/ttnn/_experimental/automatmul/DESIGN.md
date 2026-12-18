@@ -12214,8 +12214,14 @@ fix therefore applies to them too: a bias the plan cannot fuse is added after wi
 `amm.matmul`; recorded in the weight's `last_info()["io"]`), and NAT5's ROWS bias fusion / NAT6's L1S bias fusion make
 it fused there as well when they land, with no change here. Side effects: the AG split path's DRAM-sharded
 memory_config, refused by `matmul()` before, is converted by matmul_io's R11a route (tt-metal refuses a DRAM-sharded
-matmul output: beyond tt); a persistent output with a bias is filled by matmul_io's copy (R12a, NAT6's item) where the
-fused bias wrote it in place before.
+matmul output: beyond tt; recorded in the collective weight's `last_info()["io"]`, the split matmul's io).
+
+**A persistent output with a bias stays in place.** Before GCL4 the split path wrote the caller's output in place when
+the plan fused the bias (and dropped the bias when it did not). matmul_io wrote an output_tensor in place only without
+a bias (R12a). It now writes it in place also with a bias it may fuse (`bias_try`); when the plan then fuses it, nothing
+else runs (no copy in io: the call is the one it was before); when it does not, the bias and the activation are added
+after (one ttnn.add into a temporary) and the sum copied in. The same holds for `amm.matmul` / `linear` with an
+output_tensor and a fusable bias (R12a's fused half; the unfused half stays a copy until NAT6).
 
 **The guard.** `matmul()` takes a bias its plan cannot fuse only inside a `BiasAfterScope`, which `matmul_io` opens
 around its call (it adds the bias after). Any other caller gets a TT_FATAL before anything runs, so a bias and its

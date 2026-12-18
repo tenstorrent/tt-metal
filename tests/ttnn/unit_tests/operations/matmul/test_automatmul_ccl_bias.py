@@ -123,3 +123,36 @@ def test_all_gather_matmul_async_bias_act(mesh_device, device_params, axis, plan
     with forced(CCL_MM_PLAN=plan):
         ag, y = amm().all_gather_matmul_async(x, wt, bias=b, activation="relu")
     check(y, lambda d: torch.relu(ag_ref(axis, xs, Wr, d, bias=bias_r)), 0.997, f"agmm_async {plan}")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("act", [None, "relu"], ids=["noact", "relu"])
+@pytest.mark.parametrize("plan", [None, "ROWS"], ids=["priced", "rows"])
+@pytest.mark.parametrize("S, K, Nn", [(512, 5120, 512), (4096, 2048, 256)], ids=["s512_n512", "s4096_n256"])
+def test_ag_split_bias_persistent_output(mesh_device, device_params, axis, act, plan, S, K, Nn):
+    """a persistent output with a bias: written in place when the split matmul's plan fuses the bias (no copy in io, as
+    before GCL4); a plan that does not fuse it adds the bias after and copies the sum in (matmul_io's R12a)"""
+    n = ngroups(axis)[1]
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    b, bias_r = _bias(mesh_device, axis, n, Nn)
+    out = ttnn.from_torch(torch.zeros(1, 1, S, Nn), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+    with forced(AG_PATH="split", CCL_MM_PLAN=plan):
+        y = amm().all_gather_matmul(x, wt, cluster_axis=axis, activation=act, bias=b, output_tensor=out)
+    mode, io = _split_mode(wt, "ag", axis)
+    io = io or []
+    print(f"GCL4 ag out S={S} N={Nn} plan={plan} act={act}: mode {mode} io {io}")
+    assert y.buffer_address() == out.buffer_address()
+    fused = not any("bias: added after" in e for e in io)
+    if mode in ("2D", "BANDS", "1D"):  # plans that fuse a row bias: in place, nothing converted
+        assert fused and not any("copy" in e for e in io), f"{mode}: the fused bias must write in place: {io}"
+    if not fused:
+        assert any("copy" in e for e in io), io
+    check(out, lambda d: ACTS[act](ag_ref(axis, xs, Wr, d, bias=bias_r)), 0.997, f"ag out {plan}/{act} ({mode})")
