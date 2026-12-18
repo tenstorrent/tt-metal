@@ -76,6 +76,9 @@ HostRdmaDriver::HostRdmaDriver() = default;
 HostRdmaDriver::~HostRdmaDriver() = default;
 
 void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_device) {
+    if (flows_.empty()) {
+        return;
+    }
     if (services_.empty()) {
         for (auto& [chip, service] : host_rdma::HostRdmaService::create(mesh_device.shared_from_this())) {
             log_info(tt::LogTest, "host_rdma: started {}", service->describe());
