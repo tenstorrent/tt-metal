@@ -87,6 +87,16 @@ def main():
         util = f", DRAM util {fl / ms:.3f} (floor {fl:.3f} ms)" if fl else ""
         print(f"RESULT B={B} CTX={CTX}: traced decode step {ms:.3f} ms{util}; tokens {dec.read_tokens()[:4].tolist()}")
         dec.release()
+        h = dec.hyper()
+        nan = bool(torch.isnan(h[:B]).any() or torch.isinf(h[:B]).any())
+        uni = []
+        for li in sorted(dec.moe):
+            ids = ttnn.to_torch(ttnn.get_device_tensors(dec.moe[li].t["ids"])[0]).reshape(-1)[: B * 8].long()
+            uni.append(len(set(ids.tolist())))
+        print(
+            f"CHECK final hyper NaN/Inf {nan}, |h| {h[:B].abs().max():.3g}; distinct experts per MoE layer "
+            f"min {min(uni)} mean {sum(uni)/len(uni):.1f} max {max(uni)} (B*8={B*8})"
+        )
         if os.environ.get("PROG", "0") == "1":
             for name, f in dec.prog_a + dec.prog_b:
                 tr = ttnn.begin_trace_capture(md, cq_id=0)
