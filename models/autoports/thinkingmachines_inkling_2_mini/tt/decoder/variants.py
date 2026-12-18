@@ -123,6 +123,7 @@ VARIANTS = (
     "INK_MOE_ROUTE",
     "INK_MOE_BLOCK",
     "INK_MOE_SINGLE",
+    "INK_MOE_ROWSEND",
     "INK_MOE_PUSH",
     "INK_MOE_SIX",
     "INK_MOE_SPLIT",
@@ -148,7 +149,9 @@ VARIANTS = (
 def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
     skip = set()
-    if rows != 1:
+    if rows == 1:
+        skip.add("INK_MOE_ROWSEND")
+    else:
         skip.add("INK_PREFETCH_LOCAL")
         skip.update(
             (

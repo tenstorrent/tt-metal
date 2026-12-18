@@ -1,4 +1,4 @@
-Current item: reserve packed logits before trace capture | started 2026-12-18 22:16:27 UTC | next: verify agentic fp32 sensitivity and four-rank packed cache equality | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: verify two-stage expert exchange through full decoder | started 2026-12-18 22:19:42 UTC | next: locate first request divergence and TP transport stall | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -2018,3 +2018,9 @@ The TT projection pipeline is queued at 5c0e6236d8c. Retired my stale queue entr
 ### Protect all output buffers across trace replays
 
 The first packed-prompt probe at 601ca0035c2 (0.0207 h device) failed before the first comparison. TT_METAL_TRACE_ALLOC_TRACKING correctly rejected both logits buffers created after capture, IDs 3809 and 3811. Allocate the exact per-batch result shapes for rows 1–16 in Sequence when the packed option is active, before any capture. Cost 136 × 50016 × 4 B = 25.95 MiB/chip. Retired the still-queued 52b308ed35a test with the same lifetime error. Retain the allocation guard, poisoned padding check, all-rank comparisons, feedback and mixed resume checks. Estimate .02 h to fix, .04 h device.
+
+### Integrate the two-stage expert exchange
+
+Estimate 0.04 h integration and 0.04 h device. At 21783316837 (0.0152 h device) all 50 expert comparisons were exact. Spreading the activation to nine local workers first cut B16 median gather from 34.02 to 10.05 µs and expert time from 587.85 to 444.18 µs. Saving 23.97 µs across 199 full waves predicts 4.77 ms per B16 step, plus a smaller saving on short waves. Measure all logits at B2/4/8/16, reserving the existing sparse single-row path for B1. CB3 is free after attention and has 24 BF16 tiles for two alternating nine-tile rows. No serving change.
+
+Parallel controls. The exact duplicate and reverse FP32 expert sum on the real 1066-position SWE request took 0.161 h plus output projection. Reversing those additions changed no routes or top choices, mean KL 1.85e-10. Next round just the first FP32 visit output to IEEE FP16 (estimate 0.09 h CPU) to isolate amplification. At cf0381d4da4 the WO conversion test passed all 73,728 values per rank, including even ties on both parts. At 817b92a24a4 the stripe product change alone matched on visit 18 B16 (1060.39 to 1053.87 µs) but the fetch change corrupted 4,608 values. It shared a live release semaphore. Exclude it. At d79d0c75031 the K-block decode probe failed the original residual check at visit 18 B16, relative 0.0870 against 0.000275 control. Reject this path.
