@@ -2085,8 +2085,8 @@
   budget_type: demo
   sp_config: sc4
 
-# Two slots share a forward across a request boundary. Check both draft windows, including a short final forward.
-- name: "(Kimi-K3.1) packed DFlash2 prefill 93L [RING,RING] KV accuracy + perf 1M@2x2.5k, SC4"
+# Four slots share a forward across request boundaries. Check all four draft windows and a short final forward.
+- name: "(Kimi-K3.1) packed DFlash2 prefill 93L [RING,RING] KV accuracy + perf 1M@4x2.5k, SC4"
   cmd: |
     set -euo pipefail
     export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
@@ -2097,7 +2097,7 @@
     export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))
     # Collect throughput for calibration. KV accuracy and layer completions are required on the first run.
-    PREFILL_REQUIRE_BASELINE=0 bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant dflash_packed
+    PREFILL_REQUIRE_BASELINE=0 bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant dflash_packed4
   test_type: k31_dflash_packed
   test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed, dflash]
   test_group: disagg_prefill

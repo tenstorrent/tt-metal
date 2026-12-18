@@ -306,31 +306,35 @@ def test_dflash_snapshot_scores_only_resident_suffix(tmp_path, monkeypatch, expe
         score(end + 64)
 
 
-def test_packed_snapshot_checks_both_slots_and_an_empty_tail(monkeypatch, tmp_path, expect_error):
+@pytest.mark.parametrize("lengths", [(5632, 8192), (5632, 1024, 1536, 8192)])
+def test_packed_snapshot_checks_each_slot_and_an_empty_tail(monkeypatch, tmp_path, expect_error, lengths):
     from models.demos.deepseek_v3_d_p.tt.dflash_prefill import dflash_kv_validation
 
-    cfg = SimpleNamespace(num_slots=3, tensor_type=ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot)
+    n = len(lengths)
+    cfg = SimpleNamespace(num_slots=n + 1, tensor_type=ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot)
     table = SimpleNamespace(config_id_of=lambda name: 0, config=lambda idx: cfg)
-    monkeypatch.setenv("PREFILL_DFLASH_PCC_TOKENS", "5632,8192")
+    monkeypatch.setenv("PREFILL_DFLASH_PCC_TOKENS", ",".join(map(str, lengths)))
     monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "10")
     monkeypatch.setattr(prefill_producer, "MAX_SEQ_LEN", 1064960, raising=False)
     monkeypatch.setattr(prefill_producer, "CHUNK_SIZE", 2560, raising=False)
-    monkeypatch.setattr(prefill_producer, "FORWARD_CHUNKS", 2, raising=False)
+    monkeypatch.setattr(prefill_producer, "FORWARD_CHUNKS", n, raising=False)
     traces = {0: tmp_path}
     pools = {tmp_path: range(8192)}
     pushes = prefill_producer._warmup_pushes(SimpleNamespace(num_users=1), table, traces, pools)
-    assert traces == {0: tmp_path, 1: tmp_path, 2: tmp_path}
-    pairs = [prefill_producer._partial_runs_last(pushes[i : i + 2]) for i in range(10, len(pushes), 2)]
-    assert [[(p.slot_id, p.actual_start, p.actual_end) for p in pair] for pair in pairs] == [
-        [(1, 0, 2560), (1, 2560, 5120)],
-        [(2, 0, 2560), (1, 5120, 5632)],
-        [(2, 2560, 5120), (2, 5120, 7680)],
-        [(2, 7680, 8192)],
-    ]
+    assert traces == dict.fromkeys(range(n + 1), tmp_path)
+    forwards = [prefill_producer._partial_runs_last(pushes[i : i + n]) for i in range(0, len(pushes), n)]
+    slots = set(range(1, n + 1))
+    assert any({p.slot_id for p in forward} == slots for forward in forwards)
+    assert len(forwards[-1]) == n - 1
+    assert forwards[-1][-1].actual_end == 8192
+    for slot, length in enumerate(lengths, start=1):
+        assert [(p.actual_start, p.actual_end) for p in pushes if p.slot_id == slot] == [
+            (start, min(start + 2560, length)) for start in range(0, length, 2560)
+        ]
     with expect_error(ValueError, "spare slot"):
         prefill_producer._warmup_pushes(SimpleNamespace(num_users=2), table, traces, pools)
 
-    scores = {1: 1.0, 2: 1.0}
+    scores = dict.fromkeys(slots, 1.0)
     checked = []
 
     def check(table, slot, length, **kwargs):
@@ -346,7 +350,7 @@ def test_packed_snapshot_checks_both_slots_and_an_empty_tail(monkeypatch, tmp_pa
     monkeypatch.setenv("PREFILL_PCC_SUMMARY_DIR", str(tmp_path))
     stats = SimpleNamespace(resident={0: SimpleNamespace(real_len=1064960)})
     assert prefill_producer._verify_resident_slots(table, stats, 0.99, traces)
-    assert checked == [(1, 5632), (2, 8192)]
+    assert checked == list(enumerate(lengths, start=1))
     for bad_slot in scores:
         scores[bad_slot] = 0.0
         assert not prefill_producer._verify_resident_slots(table, stats, 0.99, traces)
