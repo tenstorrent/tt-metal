@@ -411,6 +411,7 @@ def _planes(h, w, c_in, c_out, **fields):
 # comparison.
 N_GROUPS_WEIGHT_SCALE = 1.0 / 16.0
 
+
 # The models' calls: (builder, the design the route's planner gives them).
 CASES = {
     "resnet50_layer2_conv2_full": (
@@ -1005,6 +1006,121 @@ def test_returned_weights_and_bias_round_trip(device, name):
     assert torch.equal(ttnn.to_torch(first), ttnn.to_torch(second))
 
 
+# A model passes its own weight and bias on its first forward: float32 on the host, with a `Conv2dConfig` that has
+# them prepared in bfloat16. One case of each design the model's calls take, with its input as the model places it.
+FLOAT32_CASES = [
+    "resnet50_layer3_conv2_full",  # the base design
+]
+
+
+def float32_weights(arguments, weight, bias, converted=False):
+    """Puts the weight and bias into `arguments` as float32 host tensors whose values are not bfloat16 ones: about
+    half of them lie nearer the bfloat16 value above than the one below, so that rounding to the nearest and
+    truncating give different tensors. `converted`: the same tensors converted to bfloat16 on the host first, by the
+    call the native op's preparation makes (`to_dtype`)."""
+    w = ttnn.from_torch(weight.float() * 1.37, dtype=ttnn.float32)
+    b = ttnn.from_torch(bias.float() * 1.37, dtype=ttnn.float32)
+    if converted:
+        w, b = ttnn.to_dtype(w, ttnn.bfloat16), ttnn.to_dtype(b, ttnn.bfloat16)
+    arguments["weight_tensor"], arguments["bias_tensor"] = w, b
+
+
+@quasar_only
+@pytest.mark.parametrize("name", FLOAT32_CASES)
+def test_float32_host_weights_are_prepared_as_the_native_op_prepares_them(device, name):
+    """The route takes a float32 host weight and bias and converts them while it prepares them, as the native op
+    does. The weight and bias it returns equal, bit for bit, the ones it returns for the same tensors converted on
+    the host first, and the native op's own prepared ones; the output equals the converted tensors' bit for bit.
+    What the call returns goes back in: the route takes it with the same plan and program, and the native op reads
+    it, so a later call that has to run on the native op can."""
+    skip_unless_device_of(name)
+
+    def run(call, converted=False, weights=None):
+        arguments, _, weight, bias = build(name, device)
+        float32_weights(arguments, weight, bias, converted)
+        if weights is not None:
+            arguments["weight_tensor"], arguments["bias_tensor"] = weights
+        route = dict(codegen_route(**query_arguments(arguments)))
+        output, _, prepared = call(**arguments)
+        got = ttnn.to_torch(output)
+        free_input(arguments)
+        ttnn.deallocate(output)
+        return route, got, prepared
+
+    def values(prepared):
+        return tuple(ttnn.to_torch(t) for t in prepared)
+
+    route, out, kept = run(ttnn.experimental.quasar.conv2d)
+    assert route["routes"] and _DESIGNS[route["design"]] == ALL_CASES[name][1], route
+    converted_route, converted_out, converted_kept = run(ttnn.experimental.quasar.conv2d, converted=True)
+    assert converted_route["design"] == route["design"], (converted_route, route)
+    weight, bias = values(kept)
+    converted_weight, converted_bias = values(converted_kept)
+    assert torch.equal(weight, converted_weight), "the weight is not the converted tensor's"
+    assert torch.equal(bias, converted_bias), "the bias is not the converted tensor's"
+    assert torch.equal(out, converted_out), "the output is not the converted tensors'"
+
+    # The call's own weight and bias again: the same plan, no new program, the same output.
+    entries = device.num_program_cache_entries()
+    again_route, again_out, _ = run(ttnn.experimental.quasar.conv2d, weights=kept)
+    assert again_route["routes"] and again_route["design"] == route["design"], again_route
+    assert device.num_program_cache_entries() == entries, "the returned weight ran another program"
+    assert torch.equal(again_out, out)
+
+    # The native op: its prepared weight and bias are the route's, and it reads the route's.
+    _, native_out, native_kept = run(force_native)
+    native_weight, native_bias = values(native_kept)
+    assert tuple(kept[0].shape) == tuple(native_kept[0].shape), (kept[0].shape, native_kept[0].shape)
+    assert torch.equal(weight, native_weight), "the prepared weight is not the native op's"
+    channels = native_bias.numel()
+    assert torch.equal(bias.flatten()[:channels], native_bias.flatten()), "the prepared bias is not the native op's"
+    _, read_out, _ = run(force_native, weights=kept)
+    assert torch.equal(read_out, native_out), "the native op does not read the route's weight as its own"
+    for t in (*kept, *converted_kept, *native_kept):
+        if t.is_allocated():
+            ttnn.deallocate(t)
+
+
+@quasar_only
+@pytest.mark.parametrize(
+    "weight_dtype, config_dtype, c_out, refusal",
+    [
+        (ttnn.float32, ttnn.bfloat16, 32, ""),  # a model's own weights
+        (ttnn.float32, ttnn.bfloat16, 40, "weight_form: converted"),  # the prepared weight is not the native op's
+        (ttnn.float32, None, 32, "weight_dtype: not bfloat16"),  # prepared in its own dtype
+        (ttnn.float32, ttnn.float32, 32, "weight_dtype: not bfloat16"),
+        (ttnn.float32, ttnn.bfloat8_b, 32, "weight_dtype: not bfloat16"),
+        (ttnn.bfloat16, ttnn.bfloat8_b, 32, "weight_dtype: not bfloat16"),
+        (ttnn.int32, ttnn.bfloat16, 32, "weight_form: converted"),
+    ],
+)
+def test_route_takes_float32_host_weights_prepared_in_bfloat16(device, weight_dtype, config_dtype, c_out, refusal):
+    """Of the host weights that are not bfloat16 the route takes a float32 one that the config has prepared in
+    bfloat16, where the prepared weight is the native op's own (whole tiles); every other combination stays with the
+    native op, for the reason the route gives."""
+    x, weight, bias = random_values(1, 16, 16, 32, c_out, (3, 3), nhwc=True)
+    arguments = call_arguments(
+        device,
+        put(x, "host", device),
+        weight,
+        bias,
+        1,
+        16,
+        16,
+        (1, 1),
+        (1, 1),
+        compute_config=device_config(device, compute_config(False)),
+    )
+    if weight_dtype != ttnn.bfloat16:
+        source = weight.int() if weight_dtype == ttnn.int32 else weight.float()
+        arguments["weight_tensor"] = ttnn.from_torch(source, dtype=weight_dtype)
+    if config_dtype is not None:
+        arguments["conv_config"] = ttnn.Conv2dConfig(weights_dtype=config_dtype)
+    route = codegen_route(**query_arguments(arguments))
+    assert route["scope_refusal"] == refusal, route
+    assert route["routes"] == (refusal == ""), route
+
+
 @quasar_only
 @pytest.mark.parametrize(
     "c_in, c_out, kernel, padding, routes",
@@ -1044,6 +1160,31 @@ def test_native_prepared_weights(device, c_in, c_out, kernel, padding, routes):
     out = ttnn.experimental.quasar.conv2d(**a)[0]
     expected = expected_of(a, x, weight, bias)
     assert pcc(ttnn.to_torch(out).double().reshape(expected.shape), expected) >= 0.999
+
+
+# ---------------------------------------------------------------------------
+# A call under what L1 holds
+# ---------------------------------------------------------------------------
+
+# tt-metal lays a program's rings from the L1 allocator's base up, deals tensors from the top of L1 down, and refuses a
+# program whose rings reach a tensor. The route's plan fits an L1 that holds the call's own tensors: where L1 holds a
+# tensor lower down, the call takes another plan or the native op.
+
+
+# ---------------------------------------------------------------------------
+# Exact values
+# ---------------------------------------------------------------------------
+
+# The comparison with torch has a tolerance, and one channel tile with another tile's bias row, one weight tile read
+# from another place or one tile-row taken from a neighbour stays within it. The two tests below give a call values
+# that its sums keep, and compare its output value for value.
+#
+# What a sum keeps, at the cases' fidelity (LoFi) and with either accumulator: a product is exact where it is a
+# bfloat16 value, and so is a sum where it and all it adds up are (8 significant bits; LoFi does not cut a bfloat16
+# operand short). So a product with a weight of 0 is 0, a product with a weight of 1 is the input's value, and an
+# accumulator to which only zeros are added keeps what it holds. With a zero weight a call's output is its bias,
+# whatever bfloat16 values that has; with a weight of ones and zeros and a zero bias it is the sum of the inputs under
+# a channel's ones, exactly where the inputs are whole numbers above zero and the sum is 255 at most.
 
 
 # --- The plan the codegen route decides for each case (the models' calls, the merge gate's and SHAPE_CASES): its

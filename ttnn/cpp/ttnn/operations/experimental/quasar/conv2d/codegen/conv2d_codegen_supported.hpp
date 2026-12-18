@@ -71,11 +71,13 @@ tt::tt_metal::distributed::MeshDevice* call_device(const Conv2dCall& call);
 bool supported_execution_controls(const Conv2dCall& call);
 
 // Why the codegen conv2d does not take the call (empty: it does): a property outside its scope or a malformed call,
-// and three restrictions of this route: a bfloat16 bias, an input not sharded in
-// DRAM, and a weight and bias on the device only in the layout this route prepares them in (a [1, 1, K, W] tensor of
-// 32x32 tiles in DRAM whose rows are the call's window in one of its two forms, and a [1, 1, 1, W] bias of 32x32
-// tiles). The planner and the kernels read 32x32 tiles only, and the program runs on the input's device, so a tiled
-// input of other tiles, or a weight or bias on another device, also stays native.
+// and four restrictions of this route: a host weight in bfloat16, or in float32 where the config has it prepared in
+// bfloat16 and the prepared weight is the native op's own (dense rows and channels in whole tiles; the route converts
+// it as the native op does); a host bias in bfloat16 or float32; an input not sharded in DRAM; and a weight and bias
+// on the device only in the layout this route prepares them in (a [1, 1, K, W] tensor of 32x32 tiles in DRAM whose
+// rows are the call's window in one of its two forms, and a [1, 1, 1, W] bias of 32x32 tiles). The planner and the
+// kernels read 32x32 tiles only, and the program runs on the input's device, so a tiled input of other tiles, or a
+// weight or bias on another device, also stays native.
 std::string scope_refusal(const Conv2dCall& call);
 
 // The plan plan_of gives the call (or its refusal). The L1 budget of an input the op uploads into L1 is the bank's

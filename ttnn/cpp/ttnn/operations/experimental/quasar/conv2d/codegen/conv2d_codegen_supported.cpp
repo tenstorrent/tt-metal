@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
+#include "ttnn/operations/core/to_dtype/to_dtype_op.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_ksplit.hpp"
@@ -202,13 +203,20 @@ std::pair<i64, i64> l1_budgets(tt::tt_metal::distributed::MeshDevice* device) {
     return {budget, std::min(budget, bank - kL1ReserveBytes)};
 }
 
+// A host weight's or bias's values in bfloat16: its own, or a float32 tensor's converted as the native op converts
+// what it prepares (ttnn::to_dtype).
+std::vector<bfloat16> host_bfloat16(const Tensor& tensor) {
+    return (tensor.dtype() == DataType::BFLOAT16 ? tensor : ttnn::to_dtype(tensor, DataType::BFLOAT16))
+        .to_vector<bfloat16>();
+}
+
 // The weight prepared: [C_out, C_in, kH, kW] on the host -> [1, 1, K_pad, C_out_pad] in tile layout, interleaved
 // in DRAM, row (a * kW + b) * C_in + c holding weight[:, c, a, b] (with every tap padded to ceil32(C_in) rows for
 // TAPS), zeros in the padding. TAPS with spans (`span_rows`, the plan's dense K tiles' rows): those rows unpadded
 // first, then the padded taps.
 Tensor prepare_weight(
     const Conv2dCall& c, bool padded_taps, i64 span_rows, tt::tt_metal::distributed::MeshDevice* device) {
-    const std::vector<bfloat16> w = c.weight.to_vector<bfloat16>();
+    const std::vector<bfloat16> w = host_bfloat16(c.weight);
     const i64 c_out = c.out_channels, c_in = c.in_channels, kh = c.kernel[0], kw = c.kernel[1];
     const i64 tap_rows = padded_taps ? route_ceil32(c_in) : c_in;
     TT_FATAL(
@@ -243,7 +251,7 @@ Tensor prepare_weight(
 
 // The bias prepared: [1, 1, 1, C_out] on the host -> [1, 1, 1, C_out_pad] in tile layout, interleaved in DRAM.
 Tensor prepare_bias(const Tensor& bias, i64 c_out, tt::tt_metal::distributed::MeshDevice* device) {
-    std::vector<bfloat16> values = bias.to_vector<bfloat16>();
+    std::vector<bfloat16> values = host_bfloat16(bias);
     values.resize(static_cast<std::size_t>(route_ceil32(c_out)), bfloat16(0.0f));
     const tt::tt_metal::TensorSpec spec(
         ttnn::Shape({1, 1, 1, static_cast<std::uint32_t>(route_ceil32(c_out))}),
@@ -427,8 +435,12 @@ std::string scope_refusal(const Conv2dCall& c) {
     if (c.slice_config.has_value()) {
         return "slice_config: a slice configuration";
     }
-    // The weight: a host tensor in row-major layout, [C_out, C_in, kH, kW] in bfloat16, prepared in its own dtype; or
-    // one this route prepared.
+    // The weight: a host tensor in row-major layout, [C_out, C_in, kH, kW], prepared in bfloat16; or one this route
+    // prepared. A host weight is bfloat16 or float32: the route converts a float32 one as the native op does while it
+    // prepares it, and takes it only where what it then returns is the native op's prepared weight itself (the window's
+    // dense rows and the output's channels in whole tiles). The caller keeps what the call returns, and a later call
+    // that has to run on the native op must find a weight it reads. Any other dtype of a host weight would be converted
+    // by the native op in a way this route does not repeat.
     if (weight_dtype_of(c) != DataType::BFLOAT16) {
         return "weight_dtype: not bfloat16";
     }
@@ -437,7 +449,9 @@ std::string scope_refusal(const Conv2dCall& c) {
         if (c.weight.layout() != Layout::ROW_MAJOR) {
             return "weight_form: a host weight in tile layout";
         }
-        if (c.weight.dtype() != DataType::BFLOAT16) {
+        const bool whole_tiles = (static_cast<i64>(c.in_channels) * c.kernel[0] * c.kernel[1]) % kTile == 0 &&
+                                 static_cast<i64>(c.out_channels) % kTile == 0;
+        if (c.weight.dtype() != DataType::BFLOAT16 && !(c.weight.dtype() == DataType::FLOAT32 && whole_tiles)) {
             return "weight_form: converted";
         }
         if (w_shape.rank() != 4 || w_shape[0] != c.out_channels || w_shape[1] != c.in_channels ||
@@ -460,7 +474,8 @@ std::string scope_refusal(const Conv2dCall& c) {
             return "weight_form: a device weight not prepared by this route";
         }
     }
-    // The bias: required; a host [1, 1, 1, C_out] row-major bfloat16 tensor, or one this route prepared.
+    // The bias: required; a host [1, 1, 1, C_out] row-major tensor in bfloat16 or float32 (prepared in bfloat16 as
+    // the weight is), or one this route prepared.
     if (!c.bias.has_value()) {
         return "bias: none";
     }
@@ -470,8 +485,8 @@ std::string scope_refusal(const Conv2dCall& c) {
             b_shape[3] != c.out_channels || c.bias->layout() != Layout::ROW_MAJOR) {
             return "bias: not a [1, 1, 1, C_out] row-major tensor";
         }
-        if (c.bias->dtype() != DataType::BFLOAT16) {
-            return "bias: not bfloat16";
+        if (c.bias->dtype() != DataType::BFLOAT16 && c.bias->dtype() != DataType::FLOAT32) {
+            return "bias: not bfloat16 or float32";
         }
     } else if (
         c.bias->layout() != Layout::TILE || !tiles_32x32(*c.bias) || c.bias->dtype() != DataType::BFLOAT16 ||
@@ -502,6 +517,10 @@ PlanChoice plan_of_call(const Conv2dCall& c) {
     }
     if (!on_host(c.weight)) {
         inputs.weight_rows = static_cast<i64>(c.weight.logical_shape()[2]);
+    } else if (c.weight.dtype() == DataType::FLOAT32) {
+        // A float32 host weight is prepared in the native op's layout, the window's dense rows (scope_refusal): the
+        // plan is chosen as for that prepared weight.
+        inputs.weight_rows = static_cast<i64>(c.in_channels) * c.kernel[0] * c.kernel[1];
     }
     inputs.is_matmul = call_is_matmul(c);
     if (c.conv_config && c.conv_config->shard_layout.has_value()) {
