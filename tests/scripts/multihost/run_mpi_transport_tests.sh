@@ -149,7 +149,7 @@ run_case() {
 # The bridge test uses the real tt-run launch and validates the BTL used for sends between ranks.
 tt_metal_tcp() {
   run_case tt_metal_tcp --require "$OB1" --require 'Using tcp btl for send' --require '\[  PASSED  \]' --reject "$UCX" \
-    "${TTRUN[@]}" --transport tcp --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS --mca btl_base_verbose 30" \
+    "${TTRUN[@]}" --transport tcp --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" \
     "$TESTS/mpi_transport_distributed_context_tests"
 }
 
