@@ -51,8 +51,28 @@ static __attribute__((noinline)) void owner(uint32_t partial, uint32_t dst, unsi
     }
 }
 
+#ifdef INK_PAIR_SFPU
+// The bottom two faces of each third tile hold one inverse RMS per row.
+// DST can read it in place before replacing it with the third correction.
+static __attribute__((noinline)) void write_scales(uint32_t rows, uint32_t stage) {
+    for (unsigned z = 0; z < 2; ++z) {
+        auto inv = rms_inv(combine(rows + 64 * z, 2));
+        auto ptr = reinterpret_cast<float*>(stage) + z * 3072 + 2 * 1024 + 512;
+#pragma GCC unroll 1
+        for (unsigned r = 0; r < 16; ++r) {
+            auto v = lane(inv, r);
+            save(ptr + 16 * r, v);
+            save(ptr + 16 * r + 256, v);
+        }
+    }
+}
+#endif
+
 static __attribute__((noinline)) void weighted(
     uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
+#ifdef INK_PAIR_SFPU
+    const auto stage = controlled && count == 16 ? DataflowBuffer(11).get_write_ptr() << 4 : 0;
+#endif
     auto dst = reinterpret_cast<float*>(temp);
     for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
         auto n = z ? 2 : blocks;
@@ -76,6 +96,15 @@ static __attribute__((noinline)) void weighted(
                 save(out, a);
                 save(out + lanes, b);
                 save(out + 2 * lanes, c);
+#ifdef INK_PAIR_SFPU
+                if (stage) {
+                    // The six idle up-projection pages form two 16x96 tilesets.
+                    auto tile = reinterpret_cast<float*>(stage) + z * 3072 + r * 16;
+                    save(tile + (j ? 1280 : 0), a);
+                    save(tile + (j ? 2048 : 256), b);
+                    save(tile + (j ? 2304 : 1024), c);
+                }
+#endif
                 sq = madd(a, a, sq);
                 sq = madd(b, b, sq);
                 sq = madd(c, c, sq);
@@ -144,11 +173,9 @@ static __attribute__((noinline)) void finish_rows(
                 auto bits = __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(one));
 #pragma GCC unroll 1
                 for (unsigned j = 0; j < width; j += 32) {
-                    // With the extra normalization weight, keeping the scale
-                    // across tiles spills an LMUL8 vector to the stack.
-                    if (!controlled) {
-                        asm volatile("" : "+r"(bits));
-                    }
+                    // Rebuild the scalar scale for every tile. Keeping the
+                    // expanded scale live can spill an LMUL8 register.
+                    asm volatile("" : "+r"(bits));
                     auto scale32 = __riscv_vreinterpret_v_u32m8_f32m8(__riscv_vmv_v_x_u32m8(bits, 32));
                     auto x = __riscv_vle32_v_f32m8(src + (first ? 0 : 7 + z) * width + j, 32);
                     auto y = __riscv_vfmul_vv_f32m8(x, scale32, 32);

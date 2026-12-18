@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/compute.hpp"
+#if defined(INK_CTRL_NORM) && defined(INK_CORRECT_CTRL) && defined(INK_STRIPE_VECTOR) && defined(INK_STRIPE_REUSE) && \
+    !defined(INK_TINY_DOWN)
+#define INK_PAIR_SFPU
+#include "normalize_sfpu.hpp"
+#endif
 #ifdef INK_CTRL_SFPU
 #include "gate_sfpu.hpp"
 #endif
@@ -459,6 +464,9 @@ inline void compute(
     gather.wait_front(8);
     auto rows = gather.get_tile_address(0);
     pack_mark(2);
+#ifdef INK_PAIR_SFPU
+    const bool staged = controlled && count == 16 && blocks > 1;
+#endif
     if (blocks > 1) {
 #ifdef INK_STRIPE_VECTOR
         if (count > 1) {
@@ -476,6 +484,11 @@ inline void compute(
 #endif
         pack_mark(3);
         scratch.reserve_back(1);
+#ifdef INK_PAIR_SFPU
+        if (staged) {
+            up.reserve_back(6);
+        }
+#endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_VECTOR
         if (count > 1) {
@@ -508,28 +521,41 @@ inline void compute(
 #endif
         pack_mark(5);
         pair.reserve_back(pages);
+#ifdef INK_PAIR_SFPU
+        if (staged) {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-#ifdef INK_TILED_PAIR
-        constexpr bool pair_tile = true;
-#else
-        constexpr bool pair_tile = false;
+            write_scales(rows, up.get_write_ptr() << 4);
 #endif
-#ifdef INK_STRIPE_VECTOR
-        if (count > 1) {
-            finish_rows(input, rows, pair.get_write_ptr() << 4, true, count, pair_tile);
+            up.push_back(6);
+            up.wait_front(6);
+            normalize_tiled();
+            up.pop_front(6);
         } else
 #endif
-            for (unsigned r = 0; r < count; ++r) {
-                normalize(
-                    input + r * 3840,
-                    rows + r * 64,
-                    (pair.get_write_ptr() << 4) + r * (pair_tile ? 32 : 384),
-                    true,
-                    false,
-                    count,
-                    pair_tile);
-            }
+        {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+#ifdef INK_TILED_PAIR
+            constexpr bool pair_tile = true;
+#else
+            constexpr bool pair_tile = false;
 #endif
+#ifdef INK_STRIPE_VECTOR
+            if (count > 1) {
+                finish_rows(input, rows, pair.get_write_ptr() << 4, true, count, pair_tile);
+            } else
+#endif
+                for (unsigned r = 0; r < count; ++r) {
+                    normalize(
+                        input + r * 3840,
+                        rows + r * 64,
+                        (pair.get_write_ptr() << 4) + r * (pair_tile ? 32 : 384),
+                        true,
+                        false,
+                        count,
+                        pair_tile);
+                }
+#endif
+        }
         pack_mark(6);
         pair.push_back(pages);
         norms.pop_front(6);

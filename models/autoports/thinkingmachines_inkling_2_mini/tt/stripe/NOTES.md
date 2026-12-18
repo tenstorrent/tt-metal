@@ -400,3 +400,34 @@ unsplit reductions with all 24 destinations and exactly one write per lane.
 The narrow, wide QKV, wide MLP and distributed variants passed all five
 offline RISC builds with no whole-vector PACK spills. About 0.09 agent h
 through these checks. Device measurements pending.
+
+## Corrected normalization on the SFPU
+
+Start 21:45 UTC. Estimate 0.12 agent h, 0.014 device h. On e384a88e3e5
+the controller spent 16.82 µs normalizing two 16×96 inputs, each carrying
+a high BF16 term and a BF16 residual. On 32a3c87bc3 the wide MLP took
+16.78 µs there. For INK_CTRL_NORM retain the existing RMS reductions and
+weighted FP32 mixtures. While storing those mixtures also write the six
+upper FP32 half-tiles to the idle up-projection buffer, CB11. Put the two
+RMS factors, replicated across columns, in the unused bottom faces of
+the third and sixth tiles. An explicit FP32 operand loads three tiles
+at a time. The SFPU scales and splits each of their upper halves before
+the packer emits the full BF16 tiles to CB13. Lower faces become residuals,
+including the two faces used for the scales. All CBs retain the same size.
+
+Staging adds 16 KiB of vector stores or 0.76 µs at 16 bytes per clock.
+Six tile loads and packs move 36 KiB. Their combined floor at 32 bytes
+per clock is 0.85 µs before overlap. There are 96 SFPU groups of 32 values,
+about 1.7 µs for 24 instructions each at 1350 MHz. Allowing for reduction,
+unpack and synchronization, target 6–9 µs saved per full controller.
+This would save 4.6–6.9 ms over 24 controlled visits of 2048 distributed
+prompt rows or 0.14–0.22 ms per B16 decode step with a split MLP.
+
+Blackhole RoundMode::Nearest aliases NearestAway in sfpi_lib.h. Use an
+integer bias of 32767 plus the retained low bit on both high and residual
+terms. CPU bit checks passed both terms and the physical layout for 6144
+destinations including ties. Rebuilding the scale per tile in the wide RVV
+path also avoided an LMUL8 spill when both options were compiled together.
+The narrow, wide QKV, wide MLP and distributed builds passed all five
+offline RISC builds with no whole-vector PACK spills. About 0.06 agent h
+through the CPU checks. Strict device comparison remains pending.
