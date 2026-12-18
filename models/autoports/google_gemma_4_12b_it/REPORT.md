@@ -81,15 +81,39 @@ positions past pool×32 at max_model_len 262144 with the bf16 cache (vllm-tt-plu
 min_tokens forces host sampling (vLLM logits processor): 44 ms/token instead of 30 — harness setting, not used by the evals.
 
 ### 4. Accuracy against fp32 (device decode, teacher-forced; scoreable positions only)
-| test | KL mean | KL p95 | top-1 | bound (mean / p95 / top-1) |
-|---|---|---|---|---|
-| long32k, positions 32768–33279 (prefill 32768, KV bfp8), 180c6944584 | 0.0124 | 0.029 | 97.5% | ok |
-| short reasoning (300 decode positions, KV bfp8) | 0.059 | 0.069 | 96.7% | out (0.03 / 0.05 / 97%) |
-| short code | 0.0067 | 0.021 | 97.7% | ok |
-| short agentic (all positions; scoreable-only rerun pending) | 0.054 | 0.24 | 93.4% | out |
+Bounds (test_decode_accuracy, test_long_accuracy): KL mean ≤ 0.03, p95 ≤ 0.05, top-1 ≥ 97%.
 
-The short-text failures are a few fragile positions (KL 5–15) that a 0.2% perturbation flips; the CPU bit-exact
-simulation puts the largest share on the bfp8 KV cache. Fix in progress: bf16 KV cache by default.
+Short texts at 16e3c7af8af / 46b3a96db42 (bf16 KV, ATTN_M_EXACT on; 4 texts decoded as 4 rows, bitwise equal to solo):
+
+| config | agentic (n 362) | code (563) | reasoning (601) | window1536 (1532) | decode b1 floor |
+|---|---|---|---|---|---|
+| **default: bfp8 weights** | 0.0191 / 0.085 / 96.4% (out: p95, top-1) | 0.0081 / 0.0095 / 98.6% ok | 0.0464 / 0.035 / 97.0% (out: mean) | 0.0628 / 0.150 / 93.6% (out) | 24.7 ms |
+| all-bf16 weights (GEMMA4_BF16_LAYERS=0-47): the most precise config that fits | 0.0267 / 0.032 / 97.2% (mean ok? no: one spike) | 0.0064 / 0.0032 / 98.9% ok | 0.0075 / 0.012 / 98.3% ok | 0.0240 / 0.054 / 96.2% (out: p95, top-1) | 46.5 ms |
+| CPU bit-exact sim, bfp8 weights, bf16 KV/act/residual | 0.0155 / 0.067 / 95.4% | 0.0069 / 0.0081 / 98.4% | 0.0254 / 0.042 / 97.5% | 0.0515 / 0.127 / 94.0% | |
+| CPU sim, bf16 weights, bf16 KV/act/residual | 0.0044 / 0.018 / 98.3% | 0.0008 / 0.0014 / 99.7% | 0.0018 / 0.0066 / 98.4% | 0.0181 / 0.027 / 96.6% | |
+
+Long: long32k, positions 32768–33279 after a 32768-token prefill (bfp8 KV, 180c6944584): 0.0124 / 0.029 / 97.5% ok
+(rerun on the final setup pending).
+
+What the numbers say (agent-hours ~6 across lead, sim and debugging subagents):
+- **Every short-text failure is a handful of fragile positions** (KL 2–17) where the fp32 reference is confident and
+  one attention head flips under a few-percent input error. The device's layers recompute to rounding level from
+  their own inputs (0.06–0.7%) and its K/V rows match to 0.4%. HiFi4 math, round-to-nearest mode or fp32 O/down
+  outputs each remove some spikes and create others at other positions (code 142: 17.5 with HiFi4). A CPU sim with
+  stochastic rounding spikes at the same positions as the device (window 414/1001/961/925, reasoning 44/190, agentic
+  99/167/285). The mean bound is dominated by these single positions.
+- **Two real defects were found and fixed on the way:** bfp8 KV cache (largest systematic share; bf16 KV now default)
+  and the running max m rounded to bf16 in the attention partial rows while O/l used the exact m (ATTN_M_EXACT, now
+  default): it caused the KL 16.7 spike at code 142 in the all-bf16 run.
+- **bfp8 weights are an accuracy-for-speed choice**: they halve the weight bytes (decode floor 24.7 vs 46.5 ms per
+  step, served 33.5 vs ~19 tok/s per user) at the cost shown in the first two rows. Selective bf16 (layers 12–23
+  attention, +0.56 GB, +1.1 ms) removes the reasoning pos-44 spike in simulation but does not move agentic or
+  window1536, and the engine needs a dual-format weight ring for it; not done (see "not done").
+- Window1536 (text past the sliding window) is out of bounds in every configuration, including all-bf16 weights on the
+  device (p95 0.054) and the bf16 CPU sim with a bf16 residual (mean 0.018): the bound is not reachable at bf16
+  activations for this text.
+- GPQA-10 on the default setup: 9/10 (checkpoint 2); GPQA-198 and tau2 measure whether the bfp8 trade costs task
+  accuracy (section 5).
 
 ### Served check and API parameter tests (per commit)
 | commit | served probes (determinism 10 staggered users to 4000 tokens, batched=solo, session reuse, seeds, device sampling) | API parameter suite (tt-inference-server, 22 tests) | failures: class and evidence |
