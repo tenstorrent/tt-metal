@@ -63,6 +63,10 @@ def main():
     p.add_argument("--prompt-activation", action=argparse.BooleanOptionalAction, default=Pipeline.prompt_activation)
     p.add_argument("--assemble-up", action=argparse.BooleanOptionalAction, default=Pipeline.assemble_up)
     p.add_argument("--networks", type=int, choices=range(4), default=Pipeline.networks)
+    p.add_argument("--decode-phases", type=int, choices=(2, 3, 4), default=MoE.dual_phases)
+    p.add_argument(
+        "--source-only", action="store_true", help="Reconfigure only the weight source on split operand changes"
+    )
     p.add_argument("--phases", type=int, choices=(2, 3, 4), default=Pipeline.phases)
     p.add_argument("--block", type=int, choices=range(16), default=Pipeline.block)
     p.add_argument("--long-layout", action=argparse.BooleanOptionalAction, default=Prefill.long_layout)
@@ -138,6 +142,8 @@ def main():
             p.error("Weight emulation is reserved for accuracy runs")
         MoE.emulate_shared = a.emulate_shared
         print("BFP8_B shared-weight emulation in BF16 buffers", a.emulate_shared, flush=True)
+    if not a.dual and (a.decode_phases != 4 or a.source_only):
+        p.error("Decode phase and format trials require split expert operands")
     if a.dual:
         if a.check not in ("tt.moe.check", "tt.moe.check_multi", "tt.bench", "tt.bench_prompt", "serving.accuracy"):
             p.error("Split expert operands need matching kernels throughout the pipeline")
@@ -146,10 +152,11 @@ def main():
         if a.check in ("tt.bench_prompt", "serving.accuracy") and not (
             a.partition
             and a.small_groups == a.group_rows == 32
-            and a.phases == a.projection_ahead == 4
+            and a.phases in (2, 3, 4)
+            and a.projection_ahead == 4
             and not (a.pairs or a.block)
         ):
-            p.error("Split expert prefill needs 32-row partition groups, four phases and four projection panels")
+            p.error("Split expert prefill needs 32-row partition groups, 2–4 phases and four projection panels")
     if a.test_w1 and a.check != "tt.moe.check":
         p.error("Shadow W1 weights are only available for the single-token layer test")
     if a.bfp8_w1:
@@ -157,6 +164,8 @@ def main():
             p.error("Native W1 study requires direct benchmark, layer check or accuracy run without other W1 options")
     MoE.bfp8_w1 = a.bfp8_w1
     MoE.test_w1 = a.test_w1
+    MoE.dual_phases = a.decode_phases
+    MoE.fast_dual = Pipeline.fast_dual = a.source_only
     MoE.dual = a.dual
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline
