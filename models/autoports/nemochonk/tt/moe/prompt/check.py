@@ -347,6 +347,7 @@ def main():
     p.add_argument("--feed", type=int, nargs="+", choices=(0, 2, 3, 4), default=[Prompt.feed])
     p.add_argument("--routing", type=int, nargs="+", choices=range(16), default=[Prompt.routing])
     p.add_argument("--diagonals", type=int, nargs="+", choices=range(4), default=[Prompt.diagonals])
+    p.add_argument("--steady-projection", type=int, nargs="+", choices=range(4), default=[Prompt.steady_projection])
     p.add_argument("--projection-lead", type=int, nargs="+", choices=range(4), default=[Prompt.projection_lead])
     p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
     p.add_argument("--lane-plan", type=int, nargs="+", choices=range(4), default=[Prompt.lane_plan])
@@ -516,6 +517,7 @@ def main():
                     row_gather,
                     subpanels,
                     fused_mix,
+                    steady_projection,
                 ) in product(
                     modes,
                     a.projection_ahead,
@@ -566,6 +568,7 @@ def main():
                     a.row_gather,
                     a.subpanels,
                     a.fused_mix,
+                    a.steady_projection,
                 ):
                     Prompt.reader_store = reader_store
                     print("reader store", reader_store, flush=True)
@@ -575,6 +578,9 @@ def main():
                     print("slot reuse", slot_reuse, flush=True)
                     Prompt.subpanels = subpanels
                     print("subpanels", subpanels, flush=True)
+                    Prompt.steady_projection = steady_projection
+                    if any(a.steady_projection):
+                        print("steady projection", steady_projection, flush=True)
                     Prompt.fused_mix = fused_mix
                     print("fused mix", fused_mix, flush=True)
                     if a.dual or a.input_groups:

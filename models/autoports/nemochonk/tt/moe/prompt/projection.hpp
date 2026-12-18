@@ -45,6 +45,14 @@ void run() {
 #else
         cb_wait_front(weights, 96 * shared_pairs);
 #endif
+        // Only the two L1 projection paths keep the same tiling,
+        // matmul and output width for the whole first projection.
+#ifdef NEMO_STEADY_PROJECTION
+        static_assert(blocks == 1);
+        const bool steady = pass == 0;
+#else
+        [[maybe_unused]] constexpr bool steady = false;
+#endif
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
 #ifdef NEMO_W1_PIECES
             // The two W1 columns share the same K stripe. Consume it on
@@ -53,10 +61,12 @@ void run() {
                 static_assert(kind == 0 && blocks == 1 && shared_pairs == 2);
                 constexpr uint32_t piece = 96 / NEMO_W1_PIECES;
                 static_assert(piece % 8 == 0);
-                matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
+                if (!steady || row == 0) {
+                    matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
 #ifndef NEMO_TILED_HIDDEN
-                pack_untilize_dest_init<2>(result);
+                    pack_untilize_dest_init<2>(result);
 #endif
+                }
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < 96; k += piece) {
                     cb_wait_front(tilized, piece);
@@ -82,7 +92,9 @@ void run() {
                 tile_regs_release();
                 cb_push_back(result, 2);
 #ifndef NEMO_TILED_HIDDEN
-                pack_untilize_uninit(result);
+                if (!steady || row + 32 >= batch) {
+                    pack_untilize_uninit(result);
+                }
 #endif
                 continue;
             }
@@ -106,8 +118,10 @@ void run() {
 #ifndef NEMO_PROJECTION_PIECES
             cb_wait_front(tilized, 96);
 #endif
-            matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
-            pack_untilize_dest_init<1>(result);
+            if (!steady || row == 0) {
+                matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
+                pack_untilize_dest_init<1>(result);
+            }
 #else
 #ifdef NEMO_STAGE_SHARED
 #ifdef NEMO_TILED_HIDDEN
@@ -257,7 +271,9 @@ void run() {
                 cb_push_back(result, blocks);
             }
 #ifdef NEMO_FAST_PROMPT_PROJECTION
-            pack_untilize_uninit(result);
+            if (!steady || row + 32 >= batch) {
+                pack_untilize_uninit(result);
+            }
 #endif
 #ifndef NEMO_PROJECTION_PIECES
             cb_pop_front(tilized, 32 * stripes * blocks);

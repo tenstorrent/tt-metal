@@ -51,6 +51,7 @@ class Prompt:
     stage_shared = None
     gate_readers = None
     projection_lead = 0
+    steady_projection = 0
     routing = 0
     diagonals = 0
     route_rows = None
@@ -628,6 +629,18 @@ class Prompt:
             for k in ks:
                 if role(k) == "exchange.cpp" or (self.gate_readers and role(k) == "weights.cpp"):
                     k.defines = [*k.defines, ("NEMO_DIAGONALS", str(self.diagonals))]
+        if self.steady_projection:
+            assert self.partitioned and self.l1 and self.projection_ahead == 4
+            assert self.steady_projection in (1, 2, 3)
+            targets = []
+            if self.steady_projection & 1:
+                targets.append("experts.cpp")
+            if self.steady_projection & 2:
+                assert self.w1_pieces and not self.tiled_hidden
+                targets.append("shared_compute.cpp")
+            for k in ks:
+                if role(k) in targets:
+                    k.defines = [*k.defines, ("NEMO_STEADY_PROJECTION", "1")]
         if self.projection_ahead in (2, 4, 6, 8):
             assert self.l1 and self.partitioned
             for k in ks:
