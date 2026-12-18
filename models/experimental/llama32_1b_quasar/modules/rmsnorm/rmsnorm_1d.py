@@ -542,7 +542,7 @@ def _resolve_1d_config(config: RMSNorm1DConfig) -> RMSNorm1DConfig:
     # Create a new LazyWeight with the transformed source
     transformed_weight = replace(config.weight, source=transformed_source)
 
-    # On Quasar the local norms take a TILE [1, 1, 1, dim] weight: a ROW_MAJOR one costs a DRAM round trip per stick.
+    # Quasar, interleaved decode: TILE [1, 1, 1, dim] weight; a ROW_MAJOR one costs a DRAM round trip per stick.
     local_weight = transformed_weight
     if is_quasar() and not config.decode_in_sharded:
         local_weight = replace(
