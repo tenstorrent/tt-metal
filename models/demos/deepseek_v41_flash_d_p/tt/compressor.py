@@ -189,12 +189,13 @@ FP8_VALUES, FP8_ROW_BYTES = 128, 192  # INDEX_K_SERVED=fp8_row192 (P.39): Blaze 
 
 
 def compress_kv_served_bfp4() -> bool:
-    """COMPRESS_KV_SERVED=bfp4_rows: the served compressed-KV caches hold the 320 B bfloat4_b row records (what the
-    attention reads under HISTORY_FORMAT=bfp4 / CKV_FORMAT=bfp4_rows), not a bf16 copy of their values."""
-    served = settings.get("COMPRESS_KV_SERVED") == "bfp4_rows"
-    if served and not (ckv_bfp4() or settings.get("HISTORY_FORMAT") == "bfp4"):
+    """COMPRESS_KV_SERVED=bfp4_rows (its only value): the served compressed-KV caches hold the 320 B bfloat4_b row
+    records (what the attention reads under HISTORY_FORMAT=bfp4 / CKV_FORMAT=bfp4_rows). No bf16 copy of their values
+    exists, so a setting that would read bf16 rows is refused."""
+    assert settings.get("COMPRESS_KV_SERVED") == "bfp4_rows"
+    if not (ckv_bfp4() or settings.get("HISTORY_FORMAT") == "bfp4"):
         raise ValueError("COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4 or CKV_FORMAT=bfp4_rows")
-    return served
+    return True
 
 
 def ckv_records(mesh, rows_rm: ttnn.Tensor) -> ttnn.Tensor:
@@ -533,11 +534,11 @@ class TtServedRows:
     chunk's bf16 keys into the served rows (and the mirrors) only; the indexer decodes the served rows into the
     shared bfloat8_b buffer of (crows, ``layer``) (tt/index_keys.py) and scores that.
 
-    ``bfp4_served`` (COMPRESS_KV_SERVED=bfp4_rows, compressed KV only): ``self.slab`` is the served cache of 320-byte
-    bfloat4_b row records, uint8 [.., rows / r, 320] (the engine's slab, or an own tensor), the bytes the history
-    gather and the attention table hold for the same rows. A write encodes the chunk's server-order bf16 rows once
-    (``ckv_records``) and stores the records; the history gather (HISTORY_FORMAT=bfp4) moves them as they are; a host
-    read decodes them (``bfp4_rows_decode``). No bf16 copy of the compressed rows exists."""
+    ``bfp4_served`` (every compressed-KV cache, COMPRESS_KV_SERVED=bfp4_rows): ``self.slab`` is the served cache of
+    320-byte bfloat4_b row records, uint8 [.., rows / r, 320] (the engine's slab, or an own tensor), the bytes the
+    history gather and the attention table hold for the same rows. A write encodes the chunk's server-order bf16 rows
+    once (``ckv_records``) and stores the records; the history gather (HISTORY_FORMAT=bfp4) moves them as they are; a
+    host read decodes them (``bfp4_rows_decode``). No bf16 copy of the compressed rows exists."""
 
     def __init__(
         self,

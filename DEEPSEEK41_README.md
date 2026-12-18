@@ -67,8 +67,8 @@ behind the device; the 8x4 matmul configs (`tt/mm_configs.py`: `GALAXY160` / `GM
 | `DENSE_WEIGHTS`, `GEMM_INPUTS` | `bfp8` | `bf16` | Dense fp8 checkpoint weights and their GEMM inputs as bfp8 |
 | `FP32_ACC` | `needed` | `all` | fp32 DEST only at the sites that need it (today every long reduction) |
 | `EXPERTS_IMPL` | `bfp4_mse` | `bfp4`, `bfp8` | Routed experts bfp4 with an MSE-chosen exponent |
-| `HISTORY_FORMAT` | `bfp4` | `bf16` | Prefill's own attention history: served bf16 rows packed to 4-bit records every chunk before the gather |
-| `CKV_FORMAT` / `COMPRESS_KV_SERVED` | `bf16` / `bf16` | `bfp4_rows` | The SERVED compressed KV stays bf16 (decode reads it) |
+| `HISTORY_FORMAT` | `bfp4` | `bf16` | Prefill's own attention history: the served 4-bit records gathered as they are |
+| `CKV_FORMAT` / `COMPRESS_KV_SERVED` | `bf16` / `bfp4_rows` | `bfp4_rows` / none | The SERVED compressed KV is 320-byte bfloat4_b row records (decode reads them); no bf16 copy |
 | `WINDOW_KV_FORMAT` | `bf16_tiles` | `bfp8_tiles`, `bfp8_blocks`, `bf16` | Window KV computed and read in bf16 |
 | `INDEX_K_FORMAT` / `INDEX_K_COPY` / `INDEX_K_SERVED` | `bfp8` / `bfp8` / `fp8_row192` | | Indexer scores bfp8 keys; served index keys as Blaze's 192-byte fp8 rows |
 | `INDEXER_BLOCK_SELECT` | `on` | `off` | Exact block-max pre-selection before the indexer top-k |
@@ -277,7 +277,8 @@ decode machine (tt-blaze). Both sides publish a KV address table; tt-d-gen moves
 
 What is served (config names as tt-d-gen uses them): `0_window_kv` (layers 0-39, a 128-row snapshot at cap),
 `1_compress_kv_r2` / `2_index_k_r2` (layers 2, 8, 14), `3_compress_kv_r1` / `4_index_k_r1` (layer 20; layers 24, 28, 32,
-36 as aliases of 20's index rows). Compressed KV is served bf16; index keys as fp8 192-byte rows.
+36 as aliases of 20's index rows). Compressed KV is served as 320-byte bfloat4_b row records; index keys as fp8
+192-byte rows.
 
 - `DECODER_SKIP=decode`: prefill stops at P = (N - 128) // 64 x 64 and never runs layers 21-39; decode runs [P, N)
   itself. The chunk header carries `global_write_start` (encoder replay below it). Under it layers 20-39's snapshot

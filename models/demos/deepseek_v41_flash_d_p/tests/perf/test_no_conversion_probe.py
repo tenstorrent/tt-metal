@@ -344,6 +344,7 @@ def _rec(name: str, value) -> None:
 def test_no_conversion_probe(mesh_device, monkeypatch):
     if mesh_device is None:
         pytest.skip("device test")
+    pytest.skip("obsolete: the served compressed KV holds the records (COMPRESS_KV_SERVED=bfp4_rows), no pack a chunk")
     assert int(S.data["target"]["chunk"]) == CHUNK, "run with BRINGUP_CHUNK=8192"
     assert settings.get("DECODER_SKIP") == "decode", "run with DS41_DECODER_SKIP=decode"
     assert _hg().bfp4_on(), "PB.NC measures the 4-bit history path (HISTORY_FORMAT=bfp4)"

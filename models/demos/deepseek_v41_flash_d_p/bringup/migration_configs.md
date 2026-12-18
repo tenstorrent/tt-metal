@@ -31,9 +31,9 @@ the re-index aliases and the 128-row window snapshot real (both were "to do" in 
 | # | Config | Layers (alias entries) | Rows / record | Row format, bytes | Record bytes | Records per (slot, layer) | `max_sequence_length` declared | Tensor type | Served range | Device group |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 | `0_window_kv` | 0-39 | 32 | bf16 x 512, row-major, 1024 B | 32,768 | 4 (positions 0, 32, 64, 96) | 128 (P.43) | Snapshot | 128 rows: position p at row p % 128 for p in [cap - 128, cap); rows with no such p are zero | whole mesh (32 chips) |
-| 1 | `1_compress_kv_r2` | 2, 8, 14 | 16 | bf16 x 512, row-major, 1024 B | 16,384 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
+| 1 | `1_compress_kv_r2` | 2, 8, 14 | 16 | bfloat4_b row record of 512 values, 320 B | 5,120 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
 | 2 | `2_index_k_r2` | 2, 8, 14 | 16 | Blaze fp8 row, 192 B | 3,072 | max_seq / 32 | max_seq | History | [0, cap) | mesh row (TP-replicated) |
-| 3 | `3_compress_kv_r1` | 20 | 32 | bf16 x 512, row-major, 1024 B | 32,768 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
+| 3 | `3_compress_kv_r1` | 20 | 32 | bfloat4_b row record of 512 values, 320 B | 10,240 | max_seq / 32 | max_seq | History | [0, cap) | one chip (TP-dedup) |
 | 4 | `4_index_k_r1` | 20 (+ 24, 28, 32, 36 as aliases of 20) | 32 | Blaze fp8 row, 192 B | 6,144 | max_seq / 32 | max_seq | History | [0, cap) | mesh row (TP-replicated) |
 
 - Config names sort in table order: `KvChunkAddressTable` numbers configs in sorted name order (DS41-6).
@@ -90,7 +90,7 @@ All in `tt/settings.py` (environment variable `DS41_<NAME>`). Verified by callin
 | `WINDOW_KV_KEEP` | `snapshot128` | `full`: `0_window_kv` becomes a History config of every position, TP-dedup, max_seq / 32 records per layer (1.25 GiB a chip a slot at 1M). `ring` / `none`: no `0_window_kv` at all (the serving runtime refuses both) |
 | `REINDEX_SERVE` | `alias` | `copy`: layers 24-36 in `4_index_k_r1` get slabs of their own, written with layer 20's rows (same entry counts, ~96 MiB more a chip a slot at 1M) |
 | `INDEX_K_SERVED` | `fp8_row192` | `bf16`: index rows are bf16 x 128 (256 B), records 4,096 / 8,192 B, and `4_index_k_r1` covers layer 20 only (no re-index entries) |
-| `CKV_FORMAT` | `bf16` | `bfp4_rows`: changes what attention reads and the values' precision, **not the table**. The served records stay bf16 rows (holding 4-bit-rounded values). Checked: `served_configs` gives the same table |
+| `CKV_FORMAT` | `bf16` | `bfp4_rows`: changes what attention reads (the attention table's records), **not the table**. The served records are the 320 B bfloat4_b row records either way (`COMPRESS_KV_SERVED=bfp4_rows`, its only value). Checked: `served_configs` gives the same table |
 | `PREFILL_END` | `cap` | `end`: prefill computes and writes every position up to the engine's actual_end (P.42's path); the served bytes below cap are the same (P.49 test), the table is the same |
 | `DECODER_SKIP` | `off` | `decode` (P.51): the table is the same; prefill serves history [0, P) and the snapshot of layers 0-19 at P (P = (N - 128) // KV_BLOCK_SIZE x KV_BLOCK_SIZE, tt-d-gen's stop); layers 20-39's snapshot records are not written (decode rebuilds those windows). A chunk's global_write_start keeps every history record below it unwritten |
 | `KV_BLOCK_SIZE` | 64 | Changes only cap (and so which window rows the snapshot holds and how many history records decode reads). Set it to the deployed worker's value |

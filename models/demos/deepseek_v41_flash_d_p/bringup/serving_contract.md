@@ -447,14 +447,15 @@ Tests:
 ## Questions for the owner
 
 1. **Decode-side cache format.** (Stale since P.39 / P.42: Blaze decode exists, tt-blaze's DeepSeek-V4.1 ring.) Served
-   today: the five config names and order above, bf16 rows for the compressed KV, Blaze's 192-byte fp8 index rows,
+   today: the five config names and order above, 320-byte bfloat4_b row records for the compressed KV, Blaze's
+   192-byte fp8 index rows,
    the 128-row window snapshot. **dsv4-disag** declares its own test table with other names and sizes
    (engine/tests/integration/dsv4_tables.py:26-31: global_m2 [2, 8, 14] 1024 B, global [20] 2048 B, swa snapshot
    0-39 128 rows 2048 B): an integration-test layout, not a contract with this model; names, ids and record sizes
-   must still match decode's real table (kv_chunk_table_loader.cpp). DG.1 ported, OFF by default: the compressed KV
-   as 320-byte bfloat4_b row records (`COMPRESS_KV_SERVED=bfp4_rows`, the record decode's split BFP4 cache stores:
-   records 16 x 320 / 32 x 320 B) and the compressed-KV reuse layers as aliases of their source
-   (`COMPRESS_KV_SERVE=alias`, migration_configs open point 8). Decode's choice decides which to switch on.
+   must still match decode's real table (kv_chunk_table_loader.cpp). DG.1 ported: the compressed KV is served as
+   320-byte bfloat4_b row records (`COMPRESS_KV_SERVED=bfp4_rows`, its only value: the record decode's split BFP4
+   cache stores, records 16 x 320 / 32 x 320 B; no bf16 copy). OFF by default: the compressed-KV reuse layers as
+   aliases of their source (`COMPRESS_KV_SERVE=alias`, migration_configs open point 8); decode's choice decides.
 2. **Window KV memory at 1M.** 10 GiB per chip per slot on galaxy_4x4 when replicated over TP. Default: TP-dedup
    (2.5 GiB). The alternative, fp8 rows, is lossless for this fp8 data but not yet in the server's tools.
 3. **Slots.** Default max_slots 1 at 1M on galaxy_4x4 (the window KV above per slot, on top of the weights);

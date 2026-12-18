@@ -1,17 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""COMPRESS_KV_SERVED=bfp4_rows: the served compressed-KV cache holds the 320 B bfloat4_b row records attention reads,
-not a bf16 copy of their values (device; run_safe_pytest.sh, the spec's mesh).
+"""COMPRESS_KV_SERVED=bfp4_rows (its only value): the served compressed-KV cache holds the 320 B bfloat4_b row records
+attention reads, not a bf16 copy of their values (device; run_safe_pytest.sh, the spec's mesh).
 
-For ratio 2 and ratio 1, a served cache S (COMPRESS_KV_SERVED=bfp4_rows) and a bf16 one U get the same chunk writes
-through the device write path (aligned starts, a follow-up at 32 mod 64, a 64-aligned follow-up, the last W block).
-After every write, on every chip, S's served records equal the host packer's records of U's served bf16 rows byte for
-byte (ttnn.bringup.ds41.bfp_pack.tests.reference.encode_rows: tt-metal's bfloat4_b rule, round to nearest even; the
-records a decoder's split BFP4 cache stores, tt-blaze blaze/kv_bfp4_rows.py), ``to_host`` decodes them exactly, and
-the history gather (HISTORY_FORMAT=bfp4) of S moves those records into the same buffer bytes U's per-chunk pack
-produces. A host load (``load_host``, a migrated prefix) stores the same records. A reused slot: a fresh cache on S's
-engine slab reads S's records.
+For ratio 2 and ratio 1, a served cache S gets chunk writes through the device write path (aligned starts, a
+follow-up at 32 mod 64, a 64-aligned follow-up, the last W block). After every write, on every chip, S's served
+records equal the host packer's records of the rows written (ttnn.bringup.ds41.bfp_pack.tests.reference.encode_rows:
+tt-metal's bfloat4_b rule, round to nearest even; the records a decoder's split BFP4 cache stores, tt-blaze
+blaze/kv_bfp4_rows.py), ``to_host`` decodes them exactly, and the history gather (HISTORY_FORMAT=bfp4) moves the
+served records as they are: owner q's slot of the buffer holds owner q's records byte for byte. A host load
+(``load_host``, a migrated prefix) stores the same records. A reused slot: a fresh cache on S's engine slab reads S's
+records.
 """
 
 import pytest
@@ -36,15 +36,16 @@ def _set(monkeypatch, **kw):
 
 
 def test_served_rule(monkeypatch, expect_error):
-    _set(monkeypatch, COMPRESS_KV_SERVED="bf16", HISTORY_FORMAT="bfp4", CKV_FORMAT="bf16")
-    assert not C.compress_kv_served_bfp4()
-    _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
+    _set(monkeypatch, HISTORY_FORMAT="bfp4", CKV_FORMAT="bf16")
     assert C.compress_kv_served_bfp4()
     _set(monkeypatch, HISTORY_FORMAT="bf16")
     with expect_error(ValueError, "COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4 or CKV_FORMAT=bfp4_rows"):
         C.compress_kv_served_bfp4()
     _set(monkeypatch, CKV_FORMAT="bfp4_rows")
     assert C.compress_kv_served_bfp4()
+    with expect_error(ValueError, "COMPRESS_KV_SERVED"):  # (bf16 served rows: no longer a value)
+        _set(monkeypatch, COMPRESS_KV_SERVED="bf16")
+        settings.get("COMPRESS_KV_SERVED")
 
 
 def test_decode_matches_the_reference_packer():
@@ -70,15 +71,30 @@ def _chips(t: ttnn.Tensor, width: int) -> list[torch.Tensor]:
     return [ttnn.to_torch(d).reshape(-1, width) for d in ttnn.get_device_tensors(t)]
 
 
-def _check_served(what, s, u):
-    """S's served records == the host packer's records of U's served bf16 rows, on every chip."""
-    for chip, (rec, rows) in enumerate(zip(s.slab.host_rows(), u.slab.host_rows())):
-        want = encode_rows(rows.float()).to(torch.uint8)
-        got = rec.to(torch.uint8)
+def _check_host(what, s, nat: torch.Tensor, length: int) -> None:
+    """``to_host`` of S == the rows written, in natural order, once both are rounded by the host packer."""
+    n = -(-length // 32) * 32 // s.ratio
+    got = encode_rows(s.to_host(length)).to(torch.uint8)
+    want = encode_rows(nat[:n]).to(torch.uint8)
+    assert got.shape == want.shape, (what, got.shape, want.shape)
+    bad = (got != want).any(dim=-1).nonzero().flatten()
+    assert not bad.numel(), f"{what}: {bad.numel()} of {n} natural rows differ, first {bad[:4].tolist()}"
+
+
+def _check_gather(what, s, local: int, start: int) -> None:
+    """The history gather of S: owner q's slot of the buffer holds owner q's served records [0, local), byte for byte,
+    on every chip."""
+    history_gather.new_chunk()
+    buf, stride = history_gather.gather(s, local, start)
+    served = [r[:local].to(torch.uint8) for r in s.slab.host_rows()]
+    if s.tp_axis is None:  # (a TP-replicated cache: mesh column 0's copy of every SP row)
+        served = served[:: s.geo.tp]
+    assert len(served) == s.owners, (len(served), s.owners)
+    want = torch.cat(served)
+    for chip, got in enumerate(_chips(buf, history_gather.REC)):
+        got = torch.cat([got[q * stride : q * stride + local] for q in range(s.owners)]).to(torch.uint8)
         bad = (got != want).any(dim=-1).nonzero().flatten()
-        assert (
-            not bad.numel()
-        ), f"{what}: chip {chip}: {bad.numel()} of {want.shape[0]} records differ, first {bad[:4].tolist()}"
+        assert not bad.numel(), f"{what}: chip {chip}: {bad.numel()} gathered records differ, first {bad[:4].tolist()}"
 
 
 @mesh_parametrize
@@ -104,14 +120,10 @@ def test_compress_kv_served(mesh_device, monkeypatch):
     gen = torch.Generator().manual_seed(77)
     for ratio in (2, 1):
         max_seq = 6 * chunk  # the last write reaches 3 chunks + 2944 rows (a 2048-token chunk: 9088 of 12288)
-        _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
         s = C.TtServedRows(mesh, tables, max_seq, WIDTH, ratio, dedup=True, attn_table=True, bfp4_served=True)
         assert s.bfp4_served and s.slab.width == C.BFP4_ROW_BYTES and s.slab.tensor.dtype == ttnn.uint8
-        _set(monkeypatch, COMPRESS_KV_SERVED="bf16")
-        u = C.TtServedRows(mesh, tables, max_seq, WIDTH, ratio, dedup=True, attn_table=True)
-        assert not u.bfp4_served and u.slab.width == WIDTH
+        nat = torch.zeros(max_seq // ratio, WIDTH)  # the rows written, natural order (what the cache holds)
         s.hold_history(True)
-        u.hold_history(True)
         try:
             for start, end in writes:
                 n = chunk // ratio
@@ -119,34 +131,20 @@ def test_compress_kv_served(mesh_device, monkeypatch):
                 rows[end // ratio - start // ratio :] = 0
                 t = _rows(mesh, rows)
                 s.write(t, start, end)
-                u.write(t, start, end)
                 ttnn.deallocate(t)
+                end32 = -(-end // 32) * 32  # (the last record whole: its rows past ``end`` are zero)
+                nat[start // ratio : end32 // ratio] = rows[: (end32 - start) // ratio]
                 what = f"ratio {ratio}, write [{start}, {end})"
-                _check_served(what, s, u)
-                # The host read: the records decoded are the rounded rows, exactly.
-                length = -(-end // 32) * 32
-                hs, hu = s.to_host(length), u.to_host(length).float()
-                assert torch.equal(encode_rows(hs).to(torch.uint8), encode_rows(hu).to(torch.uint8)), what
-                # The history gather: the served records as they are vs U's per-chunk pack, byte for byte.
-                local = -(-(end) // chunk) * (s.stripe // ratio)
-                history_gather.new_chunk()
-                bs, _ = history_gather.gather(s, local, start)
-                got = [x.clone() for x in _chips(bs, history_gather.REC)]
-                history_gather.new_chunk()
-                bu, _ = history_gather.gather(u, local, start)
-                want = _chips(bu, history_gather.REC)
-                for chip, (a, b) in enumerate(zip(got, want)):
-                    assert torch.equal(
-                        a, b
-                    ), f"{what}: chip {chip}: the gathered history differs between served formats"
-                print(f"[compress_kv_served] {what}: records exact on {len(got)} chips, history gather byte-equal")
+                _check_host(what, s, nat, end)
+                local = -(-end // chunk) * (s.stripe // ratio)
+                _check_gather(what, s, local, start)
+                print(f"[compress_kv_served] {what}: host read exact, history gather byte-equal to the served records")
             # A host load (a migrated prefix) stores the records of the rows.
             prefix = (torch.randn(chunk // ratio, WIDTH, generator=gen) * 2.0).to(torch.bfloat16).float()
             s.load_host(prefix, 0)
-            u.load_host(prefix, 0)
-            _check_served(f"ratio {ratio}, load_host", s, u)
+            nat[: chunk // ratio] = prefix
+            _check_host(f"ratio {ratio}, load_host", s, nat, chunk)
             # A reused slot: a fresh cache on S's engine slab, never written by this process, reads S's records.
-            _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
             t = C.TtServedRows(
                 mesh, tables, max_seq, WIDTH, ratio, dedup=True, slab=CacheSlab(s.slab.tensor), bfp4_served=True
             )
@@ -154,4 +152,3 @@ def test_compress_kv_served(mesh_device, monkeypatch):
             t.free()
         finally:
             s.free()
-            u.free()

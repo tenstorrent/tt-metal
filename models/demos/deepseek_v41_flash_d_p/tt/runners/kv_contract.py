@@ -96,7 +96,7 @@ def served_configs(cfg, layer_ids: list[int], keep: str | None = None) -> list[d
             )
         )
     fp8 = index_k_fp8()
-    bfp4 = compress_kv_served_bfp4()  # COMPRESS_KV_SERVED=bfp4_rows: 320-byte records, the decoder's split cache
+    bfp4 = compress_kv_served_bfp4()  # (always: 320-byte records, the decoder's split cache; refuses a bf16 history)
     for r, (cn, ik) in ((2, CONFIG_ORDER[1:3]), (1, CONFIG_ORDER[3:5])):
         src = [i for i in layer_ids if cfg.is_kv_source(i) and cfg.ratio(i) == r]
         if src:

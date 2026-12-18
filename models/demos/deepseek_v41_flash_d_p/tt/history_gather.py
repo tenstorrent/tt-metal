@@ -46,13 +46,14 @@ every chunk start clears the markers (``new_chunk``, FIX.39: an outside write ne
 
 HISTORY_FORMAT=bfp4 (P.77, OWNER DECISION 2026-11-18: the 4-bit compressed-KV path, as the reference's fp4 history):
 the buffers hold 320 B bfloat4_b row records ([1, 1, owners R, 320] uint8, the layout of tt/compressor.AttnTable's
-bfp4_rows table) instead of bf16 rows, read by the sdpa fork's ROW_BFP4 + kv_window. Every gather first packs the
-chip's OWN served bf16 rows (``_pack``: slice of the slab -> tilize -> ttnn.bringup.ds41.ckv_bfp4, round to nearest even,
-prepared) into a local record buffer [1, 1, R, 320] (one per slab size, shared by every source: the sources' gathers
-run in order on one queue), and the gather moves the records (P.11's pack-before-gather: 320 instead of 1024 B a row
-over the fabric). The records are a function of each served row alone (a row's 32 shared exponents are its own), so a
-prefetch + tail gives the bytes of a full gather, and an outside-written slot gives the bytes of a self-written one
-(derived from the served rows every chunk; no private copy). The served cache stays bf16 (decode reads it).
+bfp4_rows table) instead of bf16 rows, read by the sdpa fork's ROW_BFP4 + kv_window. The served compressed-KV cache
+holds the same records (COMPRESS_KV_SERVED=bfp4_rows, tt/compressor.TtServedRows: the compressor's write encodes
+them once; no bf16 copy exists), and the gather moves each chip's OWN served records as they are (320 instead of
+1024 B a row over the fabric; no conversion a chunk). The owned send and the gather engines read a local record
+buffer [1, 1, R, 320] (one per slab size, shared by every source: the sources' gathers run in order on one queue), so
+``_pack`` first copies the chip's records into it (a page copy, the same bytes). The records are a function of each
+served row alone (a row's 32 shared exponents are its own), so a prefetch + tail gives the bytes of a full gather,
+and an outside-written slot gives the bytes of a self-written one (the served records themselves; no private copy).
 """
 
 from __future__ import annotations
@@ -62,12 +63,11 @@ import ttnn
 from . import ccl
 from .ccl import dealloc
 from .common import DRAM, SP_AXIS, TP_AXIS
-from .cores import dm_grid, slice_write, sub_cores, to_tile
+from .cores import slice_write, sub_cores
 from .settings import settings
 
 WIDTH = 512  # a compressed row (bf16)
 REC = 320  # P.77: a bfloat4_b row record (ttnn.bringup.ds41.ckv_bfp4; tt/compressor.BFP4_ROW_BYTES)
-PACK_BUCKET = 2048  # P.77: a whole-history pack covers [0, L) rounded up to this (few prepared programs, ~R / 2048)
 # PF.2 (SDPA_HIST_READ=history): owner q's slot starts at q (R + OWNER_SKEW) instead of q R. At R = 16384 (a 1M slot on
 # the 8x4, 32 owners) the 32 owner bands of a short history sit a power-of-two stride apart and alias onto the same
 # DRAM banks: sparse_sdpa's 320 B row reads queue there (layer 2 at 51,200: 0.70 ms a call vs 0.57 with the rows
@@ -267,12 +267,6 @@ class _Traced:
         return False
 
 
-def _served_records(ckv_cache) -> bool:
-    """COMPRESS_KV_SERVED=bfp4_rows (jazpur 15d373cd515): the served slab already holds the 320 B bfloat4_b records
-    the history buffer gathers, so they move as they are (no pack); off (default): the slab is bf16 rows."""
-    return bool(getattr(ckv_cache, "bfp4_served", False))
-
-
 def _topology(ckv_cache) -> ttnn.TensorTopology:
     """The served slab's shard topology built from the mesh (tt/served.served_topology, cached), never read off the
     slab: a page copy whose source is the slab (ttnn.chunk_program) leaves the slab's topology with one axis
@@ -291,10 +285,8 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
     owners, axis = owners_and_axis(mesh, ckv_cache.tp_axis is not None)
     assert owners == ckv_cache.owners, (owners, ckv_cache.owners)
     R = slab.rows
-    if _served_records(ckv_cache):  # COMPRESS_KV_SERVED=bfp4_rows: the slab is records, the buffer bfp4
-        assert slab.width == REC and slab.tensor.dtype == ttnn.uint8, (slab.width, slab.tensor.dtype)
-    else:
-        assert slab.width == WIDTH and slab.tensor.dtype == ttnn.bfloat16, (slab.width, slab.tensor.dtype)
+    # (COMPRESS_KV_SERVED=bfp4_rows: the slab is records, the buffer bfp4)
+    assert slab.width == REC and slab.tensor.dtype == ttnn.uint8, (slab.width, slab.tensor.dtype)
     assert R % 32 == 0, ("the slab's rows pack in whole tiles (P.77) and gather as before", R)
     assert 0 < local_rows <= R, (local_rows, R)
     buf = _buffer(mesh, _key(ckv_cache))
@@ -331,18 +323,13 @@ def gather(ckv_cache, local_rows: int, start: int) -> tuple[ttnn.Tensor, int]:
 
 
 def _full(ckv_cache, buf: HistoryBuffer, local_rows: int, owners: int, axis) -> None:
-    """Every owner's first ``local_rows`` local slab rows -> its fixed slot of ``buf`` (bfp4, P.77: packed into the
-    chip's local record buffer first, the records gathered)."""
-    src = None
-    assert buf.bfp4 or not _served_records(ckv_cache), "COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4"
-    if buf.bfp4 and not _served_records(ckv_cache):
-        with _Traced("pack", ckv_cache):
-            src = _pack(ckv_cache, 0, local_rows)
-    _gather_full(ckv_cache, buf, src, local_rows, owners, axis)
+    """Every owner's first ``local_rows`` local slab rows (its served records) -> its fixed slot of ``buf``."""
+    assert buf.bfp4, "COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4"
+    _gather_full(ckv_cache, buf, None, local_rows, owners, axis)
 
 
 def _gather_full(ckv_cache, buf: HistoryBuffer, src, local_rows: int, owners: int, axis, sub: dict | None = None):
-    """The gather of ``_full``: ``src`` the packed records (bfp4) or None (the slab's bf16 rows). ``sub`` (PB.3H):
+    """The gather of ``_full``: ``src`` a record tensor of the slab's rows, or None (the slab's records). ``sub`` (PB.3H):
     high_bw_all_gather's subdevice_id / sub_core_grids (the gather sub-device of tt/gather_hide.Split)."""
     slab = ckv_cache.slab
     s0, s1 = ccl._sems(buf.mesh, axis)
@@ -363,7 +350,7 @@ def _gather_full(ckv_cache, buf: HistoryBuffer, src, local_rows: int, owners: in
                 **kw,
             )
             return
-        # the slab's own rows (bf16, or COMPRESS_KV_SERVED=bfp4_rows: its records): re-apply the slab's shard topology
+        # the slab's own rows (its records): re-apply the slab's shard topology
         # first (host metadata; a page copy whose source was the slab may have left one axis replicated, jazpur
         # 269a4a258a7, DS41-291)
         slab.tensor.update_tensor_topology(_topology(ckv_cache))
@@ -381,89 +368,51 @@ def _gather_full(ckv_cache, buf: HistoryBuffer, src, local_rows: int, owners: in
         )
 
 
-def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn.Tensor:
-    """P.77 (HISTORY_FORMAT=bfp4): the chip's own served bf16 rows [lo, hi) of ``ckv_cache``'s slab -> 320 B
-    bfloat4_b records at the same rows of the local record buffer (returned; persistent, never freed by the caller).
-    Packs whole tiles: [lo // 32 x 32, ...) up to hi rounded to 32 rows, or, for a whole history (lo 0), to
-    PACK_BUCKET rows (the prepared program is one per row count: a growing history would build one a chunk). The
-    extra rows past hi are later slab rows (no index reads their records; a later pack overwrites them)."""
+def _pack_rows(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None) -> tuple:
+    """``_pack``'s copy: (the record buffer, the slab's source page, the buffer's first row, the row count) of the
+    chip's own served records [lo // 32 x 32, hi rounded to 32 rows) (whole tiles, as the writes)."""
     slab = ckv_cache.slab
     R = slab.rows
     if loc is None:  # (PB.3H: a caller's own record buffer of the slab's rows, else the shared one)
         loc = _buffer(ckv_cache.mesh, ("loc", R))
     assert loc is not None and loc.bfp4 and loc.rows == R, ("P.77: no local record buffer", R)
     a = lo // 32 * 32
-    b = min(-(-hi // (PACK_BUCKET if a == 0 else 32)) * (PACK_BUCKET if a == 0 else 32), R)
-    assert 0 <= a < b <= R and (b - a) % 32 == 0, (lo, hi, a, b, R)
-    from .page_copy import dyn
+    b = min(-(-hi // 32) * 32, R)
+    assert 0 <= a < b <= R, (lo, hi, a, b, R)
+    return loc, slab.batch * R + a, a, b - a
 
-    if dyn("hist"):  # MB.4: one call, the rows runtime values (no program a history length): see _pack_rows
-        return _pack_rows(ckv_cache, loc, a, -(-hi // 32) * 32)
-    rows = slab.slice_rows(a, b)  # [1, 1, b - a, 512] bf16 ROW_MAJOR DRAM
-    tl = to_tile(rows, memory_config=DRAM)
-    if tl is not rows:
-        dealloc(rows)
-    # compact (no per-core args, row0 frozen) where row0 is always 0; the tail's row0 moves: a value slot (prepared)
-    ttnn.bringup.ds41.ckv_bfp4(tl, loc.tensor, a, compact=a == 0, max_grid=dm_grid())
-    dealloc(tl)
+
+def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn.Tensor:
+    """The chip's own served records [lo, hi) of ``ckv_cache``'s slab -> the same rows of the local record buffer
+    (returned; persistent, never freed by the caller): a page copy of the 320 B records (the served cache holds them,
+    COMPRESS_KV_SERVED=bfp4_rows; no conversion). For the owned send and the gather engines, which read the record
+    buffer; the full and tail gathers read the slab itself. Whole tiles: [lo // 32 x 32, hi rounded to 32 rows); the
+    extra rows past hi are later slab rows (no index reads their records; a later copy overwrites them)."""
+    from .page_copy import page_copy
+
+    loc, s0, a, n = _pack_rows(ckv_cache, lo, hi, loc)
+    page_copy(ckv_cache.slab.tensor, loc.tensor, s0, a, n)
     # (host metadata only: the full-mesh gather checks its input's dim-2 sharding topology, DS41-291)
     loc.tensor.update_tensor_topology(_topology(ckv_cache))
     return loc.tensor
 
 
-def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
-    """POS_DYNAMIC=on / PACKED_GLUED_DYNAMIC=on (MB.4; dyn("hist"): every single-request and every packed segment's
-    pack, prefetch and tail): ``_pack``'s rows [a, b) in ONE fork call, ttnn.bringup.ds41.ckv_bfp4_rows: each core reads its
-    bands' slab rows straight from the served slab (page slab.batch R + row), tilizes them on the core and packs their
-    records at rows [a, b) of the local record buffer; the source row, the record row and the band count are per-run
-    values, so one program serves every history length, slot and layer (rule 20), with no slice, no tilize op and no
-    per-piece dispatches (MB.2's PACK_BUCKET pieces: a page copy on 4 cores + tilize + ckv_bfp4 a 2048 rows, which grew
-    with the history: +2 ms device, +5.5 ms host a chunk at 1M, MB.4). The records are a function of each row alone:
-    the same bytes as the off path's slice + tilize + ckv_bfp4."""
-    slab = ckv_cache.slab
-    ttnn.bringup.ds41.ckv_bfp4_rows(slab.tensor, loc.tensor, slab.batch * slab.rows + a, b - a, a, max_grid=dm_grid())
-    loc.tensor.update_tensor_topology(_topology(ckv_cache))
-    return loc.tensor
-
-
 def _pack_targets(entries: list) -> None:
-    """PF.4 (PACKED_SEG_WRITES=multi): ``_pack(ckv, lo, hi, loc)`` for every entry [(ckv, lo, hi, loc)] of an owned
-    group (one per segment) in ONE fork call where every pack takes ``_pack_rows`` (dyn("hist"), each loc its own
-    record buffer): ttnn.bringup.ds41.ckv_bfp4_rows_targets, each entry's source row, row count and record row as
-    runtime values (rule 20). The same records (a record is a function of its row alone); otherwise one ``_pack`` an
-    entry, as before."""
-    from .page_copy import dyn
+    """``_pack(ckv, lo, hi, loc)`` for every entry [(ckv, lo, hi, loc)] of an owned group (one per segment) in ONE
+    program (page_copy_many: every entry's rows as runtime values, rule 20); the same bytes as one ``_pack`` an
+    entry."""
+    from .page_copy import page_copy_many
 
-    multi = settings.get("PACKED_SEG_WRITES") == "multi" and dyn("hist") and len(entries) > 1
-    multi = multi and all(e[3] is not None for e in entries)
-    if multi:  # (one accessor each: every slab of one spec, every record buffer of one spec)
-
-        def _geo(t):
-            return (tuple(t.shape), t.dtype, t.layout, t.memory_config())
-
-        s0, l0 = _geo(entries[0][0].slab.tensor), _geo(entries[0][3].tensor)
-        multi = all(_geo(c.slab.tensor) == s0 and _geo(loc.tensor) == l0 for c, _, _, loc in entries[1:])
-    if not multi:
-        for ckv, lo, hi, loc in entries:
-            with _Traced("pack", ckv, -1):
-                _pack(ckv, lo, hi, loc)
+    if not entries:
         return
-    srcs, rows, src_row0s, ns, row0s = [], [], [], [], []
+    segs = []
     for ckv, lo, hi, loc in entries:
-        slab = ckv.slab
-        assert loc is not None and loc.bfp4 and loc.rows == slab.rows, ("P.77: no local record buffer", slab.rows)
-        a = lo // 32 * 32
-        b = -(-hi // 32) * 32  # (``_pack``'s dyn("hist") rows)
-        assert 0 <= a < b <= slab.rows, (lo, hi, a, b, slab.rows)
-        srcs.append(slab.tensor)
-        rows.append(loc.tensor)
-        src_row0s.append(slab.batch * slab.rows + a)
-        ns.append(b - a)
-        row0s.append(a)
+        loc, s0, a, n = _pack_rows(ckv, lo, hi, loc)
+        segs.append((ckv.slab.tensor, loc.tensor, s0, a, n))
     with _Traced("pack", entries[0][0], -1):
-        ttnn.bringup.ds41.ckv_bfp4_rows_targets(srcs, rows, src_row0s, ns, row0s, max_grid=dm_grid())
-    for ckv, lo, hi, loc in entries:
-        loc.tensor.update_tensor_topology(_topology(ckv))
+        page_copy_many(segs)
+    for (ckv, _, _, _), seg in zip(entries, segs):
+        seg[1].update_tensor_topology(_topology(ckv))
 
 
 def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, axis) -> None:
@@ -487,23 +436,16 @@ def _tail(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, owners: int, a
 
 
 def _tail_part(ckv_cache, buf: HistoryBuffer, h: int, local_rows: int, loc: HistoryBuffer | None = None):
-    """The tail's input: the chip's own rows [h, local_rows) (bfp4: packed into ``loc`` / the shared record buffer
-    first, then sliced; COMPRESS_KV_SERVED=bfp4_rows: the slab's records as they are) as a full-mesh gather input."""
+    """The tail's input: the chip's own served records [h, local_rows), as they are (``loc`` unused: no record buffer
+    takes part), as a full-mesh gather input."""
     from .page_copy import dyn, pages_of
 
-    if buf.bfp4 and not _served_records(ckv_cache):  # P.77: the chunk's own rows packed on their chip first
-        rec = _pack(ckv_cache, h, local_rows, loc)
-        if dyn("hist"):  # PB.7C / MB.2: a page copy (the slice is keyed on h)
-            part = pages_of(rec, h, local_rows - h, [1, 1, local_rows - h, REC])
-        else:
-            part = ttnn.slice(
-                rec, [0, 0, h, 0], [1, 1, local_rows, REC], memory_config=DRAM, sub_core_grids=sub_cores(rec)
-            )
-    elif dyn("hist"):  # bf16 rows, or COMPRESS_KV_SERVED=bfp4_rows: the served records themselves
+    assert buf.bfp4, "COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4"
+    if dyn("hist"):  # PB.7C / MB.2: a page copy (the slice is keyed on h)
         slab = ckv_cache.slab
         part = pages_of(slab.tensor, slab.batch * slab.rows + h, local_rows - h, [1, 1, local_rows - h, slab.width])
     else:
-        part = ckv_cache.slab.slice_rows(h, local_rows)  # [1, 1, m, 512 | 320] ROW_MAJOR DRAM interleaved
+        part = ckv_cache.slab.slice_rows(h, local_rows)  # [1, 1, m, 320] ROW_MAJOR DRAM interleaved
     # (host metadata only: the copy's own topology is not the slab's dim-2 sharding the full-mesh gather checks; built
     # fresh, not read off the slab: a page copy of the slab degrades the slab's, jazpur 88104fa288f)
     part.update_tensor_topology(_topology(ckv_cache))
@@ -565,9 +507,9 @@ def prefetch(ckv_cache, start: int, chunk: int) -> bool:
 
 # ---------------------------------------------------------------------------------------------- PB.3H split steps
 def prefetch_prepare(ckv_cache, start: int, chunk: int, loc: HistoryBuffer | None = None):
-    """PACKED_GATHER_HIDE=on (PB.3H, tt/gather_hide.py): ``prefetch`` up to its gather (the bfp4 pack into ``loc``, a
-    record buffer of the caller's, so several prefetches can be packed before their gathers run). Returns the plan
-    ``prefetch_gather`` takes, or None (nothing to prefetch: c = 0, a cache not hidden)."""
+    """PACKED_GATHER_HIDE=on (PB.3H, tt/gather_hide.py): ``prefetch`` up to its gather (the gather reads the served
+    records themselves; ``loc`` unused). Returns the plan ``prefetch_gather`` takes, or None (nothing to prefetch:
+    c = 0, a cache not hidden)."""
     if getattr(ckv_cache, "history_key", None) is None or not isinstance(ckv_cache.history_key, tuple):
         return None
     owners, axis = owners_and_axis(ckv_cache.mesh, ckv_cache.tp_axis is not None)
@@ -578,11 +520,8 @@ def prefetch_prepare(ckv_cache, start: int, chunk: int, loc: HistoryBuffer | Non
     if h == 0:
         return None
     assert h <= ckv_cache.slab.rows, (h, ckv_cache.slab.rows)
-    src = None
-    if buf.bfp4 and not _served_records(ckv_cache):  # (bfp4_rows served: the slab's records gather as they are)
-        with _Traced("pack", ckv_cache):
-            src = _pack(ckv_cache, 0, h, loc)
-    return (ckv_cache, buf, src, h, owners, axis, int(start))
+    assert buf.bfp4, "COMPRESS_KV_SERVED=bfp4_rows needs HISTORY_FORMAT=bfp4"
+    return (ckv_cache, buf, None, h, owners, axis, int(start))
 
 
 def prefetch_gather(plan, sub: dict | None = None) -> None:
@@ -596,7 +535,7 @@ def prefetch_gather(plan, sub: dict | None = None) -> None:
 
 
 def tail_prepare(ckv_cache, start: int, local_rows: int, loc: HistoryBuffer | None = None):
-    """PB.3H: the tail of ``gather(ckv_cache, local_rows, start)`` ahead of its call, up to its gather (pack + slice).
+    """PB.3H: the tail of ``gather(ckv_cache, local_rows, start)`` ahead of its call, up to its gather (the slice).
     None when ``gather`` would not take the tail path (no matching prefetch: it then gathers in full itself)."""
     buf = _buffer(ckv_cache.mesh, _key(ckv_cache))
     if buf is None or buf.view is None:
@@ -867,7 +806,7 @@ def _owned_send(buf: HistoryBuffer, R: int, ckv0, entries: list, dest: list, sub
 
 
 class OwnedPlan:
-    """A group's prefetch: every entry's records [0, h) packed into its own record buffer."""
+    """A group's prefetch: every entry's records [0, h) copied into its own record buffer."""
 
     def __init__(self, group, buf, entries, owners):
         self.group, self.buf, self.entries, self.owners = group, buf, entries, owners  # entries [(ckv, loc, h, start)]
@@ -875,7 +814,7 @@ class OwnedPlan:
 
 
 def owned_prepare(group: OwnedGroup, chunk: int, locs: list) -> "OwnedPlan | None":
-    """``prefetch_prepare`` of a group: every entry's history [0, c hs) packed into ``locs[e]``; None when no entry has
+    """``prefetch_prepare`` of a group: every entry's history [0, c hs) copied into ``locs[e]``; None when no entry has
     a history (every segment's first chunk)."""
     buf = _buffer(group.mesh, group.history_key)
     assert buf is not None and buf.bfp4, ("PB.HG: the source's record buffer", group.history_key)
@@ -923,7 +862,7 @@ def owned_prefetch(group: OwnedGroup, chunk: int, locs: list) -> bool:
 
 def owned_tails_prepare(group: OwnedGroup, chunk: int, locs: list):
     """At the source layer, after its compressor's writes: every entry's rows past its prefetch [h, local rows) (all
-    of [0, local rows) when nothing was prefetched) packed into ``locs[e]``; returns the plan ``owned_tails_send``
+    of [0, local rows) when nothing was prefetched) copied into ``locs[e]``; returns the plan ``owned_tails_send``
     takes (None: nothing to move)."""
     buf = _buffer(group.mesh, group.history_key)
     assert buf is not None and buf.bfp4, ("PB.HG: the source's record buffer", group.history_key)
@@ -956,7 +895,7 @@ def owned_tails_send(plan, sub: dict | None = None) -> None:
 
 
 def _owned_one(ckv, buf: HistoryBuffer, lo: int, hi: int) -> None:
-    """Rows [lo, hi) of one owned cache (packed into the shared local record buffer) to its own chips."""
+    """Rows [lo, hi) of one owned cache (copied into the shared local record buffer) to its own chips."""
     s, _ = _OWN["ids"][id(ckv)]
     group = owned_group(s)
     e = next(i for i, c in enumerate(group.ckvs) if c is ckv)
