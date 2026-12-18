@@ -43,3 +43,21 @@
    the unset arm starts 3531904d5342147f; sound byte-equal; set arm rows as item 1).
 3. slop, ponytail lane, `ttp checks`, land branch off origin/ltx-rt with a7dc0e917d14 only, `ttp push --detach`,
    landed note, result.json.
+
+## State 16:56 PST (5th compaction)
+- FIRST note posted 16:52 PST; `ttp obligation progress o1133` and the receipt for milestone anchor-step-rows recorded.
+- Test proof: detached `proof2083` rc 0, "base fail, head pass" (run 8495 compare/tmpl63xf8qd/checks-compare.json).
+- Land branch `ttp/t2083-off-by-default-key-that-evens-out-the-17-land` = origin/ltx-rt 5a288021fcf4 + one commit
+  L = af5c0ae0ab62079bbbcfb46cfb02e239dcf5a1d7 (cherry-pick of a7dc0e917d14; 143 added lines, models/ only).
+- Build for L: /home/smarton/fasth3/data/builds/91b739f8f40b (key of 5a288021fcf4, the same build as job 432).
+
+## Next (exact)
+1. Tree: `git archive af5c0ae0ab62 | tar -x -C /home/smarton/fasth3/data/t2083/tree-af5c0ae0ab62`, TREE_COMMIT file.
+2. Kit in tt-project/t2083/ (copies of tt-project/t2080/: drive2083.py with arms off,on, key set only around arm on,
+   `out.audio` kept as sound/<arm>-s42.npy, no seconds in the rows; job2083.sh phase k; env2083.yaml; job-k-N.spec;
+   blx04-submit.sh; chain2083.sh), copied to /home/smarton/fasth3/data/t2083/kit/, `ttp killscan`, then
+   `ttp detach chain2083 --idle-ok "waits on the blx04 broker" --results '<out>/k/*-s42.json' -- bash <kit>/chain2083.sh k k k`.
+3. After the job: off arm frames sha starts 3531904d5342147f; on arm = item 1's rows, other frames byte-equal to off;
+   sound npy byte-equal; `ttp note "ROWS ..."`.
+4. `ttp slop`, ponytail lane, `ttp checks` on the land head, `ttp push --detach` from the land branch, landed note,
+   result.json (name the skipped pre-commit hook and its pre-existing cause).
