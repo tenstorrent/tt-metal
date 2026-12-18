@@ -5,6 +5,7 @@ import argparse
 import glob
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -83,6 +84,7 @@ def run(
     ordered_bits,
     early_direct,
     third_direct,
+    tiled_scan,
     interleave_rows,
     fast_refine,
     four_head_refine,
@@ -296,6 +298,7 @@ def run(
         align_cutoff=align_cutoff,
         global_cutoff=global_cutoff,
         third_direct=third_direct,
+        tiled_scan=tiled_scan,
         interleave_rows=interleave_rows,
         sample_threshold=sample_threshold,
         fast_cutoff=fast_cutoff,
@@ -513,6 +516,7 @@ def run(
         assert (
             local_refine
             or four_head_refine
+            or tiled_scan
             or parallel_select
             or dual_sender
             or fast_scatter
@@ -536,15 +540,19 @@ def run(
         control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
         if paired and screen_rows:
             options["paired"] = False
-        reference = bind(
-            mesh,
-            inputs,
-            control,
-            *state,
-            block,
-            selected=control_ids,
-            **{**options, "max_scores": False, "probe": None, "four_head_refine": False},
-        )
+        # Check a tiled stream against the original chronological keys
+        # in row-major storage, including the scalar refinement pass.
+        baseline = [*state[:-1], upload(keys)] if tiled_scan else state
+        with patch.object(kv_format, "TILED_INDEX", kv_format.TILED_INDEX and not tiled_scan):
+            reference = bind(
+                mesh,
+                inputs,
+                control,
+                *baseline,
+                block,
+                selected=control_ids,
+                **{**options, "max_scores": False, "probe": None, "four_head_refine": False},
+            )
         reference()
         assert torch.equal(read(control).view(torch.int32), got.view(torch.int32))
         for expected, actual in zip(
@@ -694,6 +702,7 @@ def check_case(mesh, args, ckpt, path):
                 a.ordered_bits,
                 a.early_direct,
                 a.third_direct,
+                a.tiled_scan,
                 a.interleave_rows,
                 a.fast_refine,
                 a.four_head_refine,
@@ -775,7 +784,9 @@ def main():
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--global-cutoff", action="store_true")
-    parser.add_argument("--sample-threshold", action="store_true")
+    samples = parser.add_mutually_exclusive_group()
+    samples.add_argument("--sample-threshold", action="store_const", const=1, default=0)
+    samples.add_argument("--sample-blocks", dest="sample_threshold", choices=(1, 2, 3, 4), type=int)
     parser.add_argument("--fast-cutoff", action="store_true")
     parser.add_argument("--fifth-cutoff", action="store_true")
     parser.add_argument("--spaced-cutoff", action="store_true")
@@ -856,6 +867,7 @@ def main():
     parser.add_argument("--canonical", action="store_true")
     parser.add_argument("--ordered-bits", action="store_true")
     parser.add_argument("--third-direct", action="store_true")
+    parser.add_argument("--tiled-scan", action="store_true")
     parser.add_argument("--interleave-rows", action="store_true")
     parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--fast-refine", action="store_true")
@@ -873,6 +885,9 @@ def main():
     torch.set_num_threads(4)
     torch.manual_seed(30)
     ckpt = Checkpoint(snapshot_path())
+    if a.tiled_scan:
+        kv_format.TILED_INDEX = True
+        a.check_transport = True
     captures = replay_paths(a.replay)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(

@@ -1041,8 +1041,8 @@ Estimate 0.18 h. On 1797588081, remapping and gathering 2048 BF16
 K/V rows took 456.5 and 491.3 µs on the median worker at prefixes
 16384 and 32384. The DRAM floor for 96 × 2048 × 1024 B is 393.2
 µs (1.024 µs/token). A single worker's QK and PV schedule uses
-1024 full tile products at HiFi4, at least 194.2 µs at 256 cycles
-per product, or 0.506 µs/token. Tilization, exponentiation, softmax,
+1024 full tile products at HiFi4, at least 48.55 µs at 64 cycles
+per product, or 0.126 µs/token. Tilization, exponentiation, softmax,
 extra precision and overlap determine the real execution floor.
 Use the cache-population barrier to stage 128 BF16 K/V rows on each
 of 96 workers at an additional DRAM cost up to 24.6 µs per window.
@@ -1073,12 +1073,12 @@ of the original 11,573,886 direct reads.
 
 Estimate 0.14 h for opt-in --half-index and --half-attention. The
 384-row Q4/S4 short path uses sixteen of 32 rows in every IQ tile
-and in sparse Q and probability tiles. With 256 cycles per full
+and in sparse Q and probability tiles. With 64 cycles per full
 HiFi4 tile product, a 32K scan of four 128-channel Q rows costs
-at least 1024 × 256 / 1350 = 194.2 µs per worker. QK and PV together
+at least 1024 × 64 / 1350 = 48.55 µs per worker. QK and PV together
 need another 1024 products. The Blackhole 16×32 input kernel runs
 eight recorded matrix instructions per fidelity instead of sixteen.
-Time saved is bounded by 97.1 µs per phase, or 0.253 µs/token for
+Time saved is bounded by 24.27 µs per phase, or 0.063 µs/token for
 a 384-row window, less any savings hidden behind DRAM, tilization
 or selection. Try this together with local KV. Fully packed dense
 groups still need 32 rows. Preserve the same K traversal, full
@@ -1507,7 +1507,7 @@ residuals and cache data for T4096 but gave no measurable speedup.
 The latest P32384 profile in 1797594172 took 619.46 µs per worker
 for the 256 score pages and 324.23 µs for K/V gathering and attention.
 The index DRAM floor is 393.2 µs, and 256 pages of 4 HiFi4 tile products
-at 256 cycles/product take 194.2 µs. Saving 350 cycles/page of BF16
+at 64 cycles/product take 48.55 µs. Saving 350 cycles/page of BF16
 data packing would take 66 µs off a 384-row window at this length, or
 about 23 ms across all eight layers of a 32768-token prompt assuming
 linear cost and no other bottleneck. Estimate 0.08 h to instrument
@@ -1591,9 +1591,9 @@ with --global-cutoff for device comparisons to the full selection.
 
 Estimate 0.12 h. At prefix 1048064 with 5459 key pages per shard,
 job 1797596872 took 29.37 µs/token for index scoring, of which 11.92
-was spent in cutoffs and 3.54 consuming scores. At 1024 HiFi4
+was spent in cutoffs and 3.54 consuming scores. At 4 × 64 = 256 HiFi4
 cycles per 32 keys per worker, compute alone takes at least
-8.09 µs/token. Paired FPU dispatch cuts 2730 tilize/reconfigure
+2.02 µs/token. Paired FPU dispatch cuts 2730 tilize/reconfigure
 sequences per worker without changing the number of tile products.
 At 500 cycles of overhead per sequence this is 1.97 µs/token at 1M.
 Use the 16 BF16 tiles aliased to DATA for two eight-tile buffers.
@@ -1656,8 +1656,8 @@ three disjoint partitions under one 512-token trace. Keeping QK,
 PV and output ownership intact preserves their numerical order.
 
 At 32768 the BF16 key traffic floor remains 1.024 µs per input token,
-and the key dot-product time on a worker drops from 512 × 1024 cycles
-to 342 × 1024 cycles at HiFi4, 0.252 µs/token saved at 1.35 GHz.
+and the key dot-product time on a worker drops from 512 × 256 cycles
+to 342 × 256 cycles at HiFi4, 0.063 µs/token saved at 1.35 GHz.
 Saving one third of the 4.13 µs/token growing term would save up to
 1.38 µs/token near the end or about 0.16 s for a cold 32K prompt.
 Two remote histograms rather than one add one 16 KiB NoC packet per
@@ -1703,8 +1703,8 @@ Estimate 0.10 h. The tp_digits job 1797603113 spent 190.26 µs on
 the 1M scan and 27.02 µs at 32768. BRISC waited for scores for
 82.24 µs and 13.48 µs respectively. At 512 GB/s the 64 MiB TP shard
 and 8 MiB local stream each need at least 131.07 and 16.38 µs.
-The 128 blocks at 1M each cost 1024 cycles for four HiFi4 matrix
-products or 97.09 µs of compute per worker at 1.35 GHz. Target
+The 128 blocks at 1M each cost 256 cycles for four HiFi4 matrix
+products or 24.27 µs of compute per worker at 1.35 GHz. Target
 15–30 µs at 1M and 2–5 µs at 32K. Keep two 8192-byte key requests
 outstanding on each score worker with a separate transaction ID
 for each slot. Use the same four-slot 32 KiB key queue as heads_tag.
@@ -1787,7 +1787,7 @@ Estimate 0.13 h. Job 1797604326 with 32384 history tokens and a
 At one scalar memory instruction per cycle, reading a score and
 counter then storing both has a 48.5 µs floor. Index-key DRAM traffic
 at 512 GB/s takes at least 393.2 µs on this layout and the FPU
-products alone take 194.2 µs per worker. Saving ten issue cycles per
+products alone take 48.55 µs per worker. Saving ten issue cycles per
 key could remove up to 121 µs per window and about 40 ms over eight
 layers through a cold 32K prompt. At the last compact window the
 three-shard layout reads roughly 21845 keys per processor. Interleave
@@ -1801,3 +1801,25 @@ partial score pages. Clang RV32IM+Zba+Zbb generated a branch-free
 paired inner loop, issuing both independent counter loads before
 either increment. Use --interleave-rows on a paired direct scan.
 The long sparse selection path keeps its original histogram logic.
+
+### Chronological tiled scan
+
+Estimate 0.24 h, implementation and host checks 0.12 h. Correct the
+nominal HiFi4 bound above to 64 cycles per 32×32×32 tile product.
+Four products per 32 index keys cost at least 256 cycles. With 96
+workers arranged as 16 groups of six stripes over eight queries,
+1M takes 5462 pages × 256 / (1350 × 512) ≈ 2.02 µs/token.
+The score microprobe in 1797605006 measured 1199 cycles/page for raw
+keys and 637 for pre-tiled keys. At 811008 the difference corresponds
+to 3.43 µs/token vs 8.85 µs/token waiting on scores in the critical
+worker of 1797605044. Saving all 562 cycles at every page would remove
+4.44 µs/token at 1M, about 18.6 s across eight layers of cold prefill.
+
+The experimental --tiled-scan reuses the existing tiled BF16 index
+cache and preserves the DRAM shape, physical page mappings and multicast
+packet sizes. Even and odd score columns now represent even and odd
+positions. The four-head refinement reads eight keys per 4 KiB, using
+aligned reads and a 32-byte skip for odd positions. Host tests passed
+4096 shuffled refinement batches and 100000 band-screened pages,
+including tails, signed zero and negative scores. The device probe
+checks all selected positions and outputs against row-major keys.

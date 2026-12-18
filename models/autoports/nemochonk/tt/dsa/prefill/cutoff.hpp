@@ -57,7 +57,7 @@ inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
     }
     for (uint32_t group = 0; group < 32; ++group) {
         uint32_t a = 0, b = 0;
-        // Neither halfword can overflow with at most 4096 keys in
+        // Neither halfword can overflow with at most 8192 keys in
         // the entire source list. Fold adjacent columns in pairs.
 #pragma GCC unroll 16
         for (uint32_t i = 0; i < 32; i += 2) {

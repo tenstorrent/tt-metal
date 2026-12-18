@@ -41,6 +41,7 @@ class DSA:
     ordered_bits = False
     early_direct = False
     third_direct = False
+    tiled_scan = False
     resident_compact = False
     expand_compact = False
     interleave_rows = False
@@ -187,6 +188,7 @@ class DSA:
                 options.update(
                     split_index=True,
                     third_direct=self.third_direct,
+                    tiled_scan=self.tiled_scan,
                     resident_compact=self.resident_compact,
                     expand_compact=self.expand_compact,
                     share_cutoff=True,

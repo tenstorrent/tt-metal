@@ -662,6 +662,17 @@ inline void consume(
     };
     if (PACKED_KEYS && n == 32) {
         auto scan = [&](bool positive) {
+#if defined(TILED_SCAN) && defined(SCREEN_BANDS)
+            // Tiled columns follow token order. The two maxima therefore
+            // cover even and odd tokens, not alternate groups of eight.
+            if (bands == 1 || bands == 16) {
+#pragma GCC unroll 4
+                for (uint32_t j = bands >> 4; j < 32; j += 2) {
+                    append(j, scores[score_offset(r, j)], positive);
+                }
+                return;
+            }
+#endif
             for (uint32_t row = 0; row < 4; ++row) {
 #ifdef SCREEN_OCTETS
                 if (!(bands & (1u << row))) {

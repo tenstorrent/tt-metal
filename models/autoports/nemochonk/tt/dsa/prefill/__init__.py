@@ -73,6 +73,7 @@ def bind(
     ordered_bits=False,
     early_direct=False,
     third_direct=False,
+    tiled_scan=False,
     resident_compact=False,
     expand_compact=False,
     interleave_rows=False,
@@ -179,7 +180,8 @@ def bind(
         if not share_short:
             assert tokens == 512 and queries == 8 and shards == 6 and split_index and prefetch_index and trim_merge
         assert n == 96 and own_queries and lookahead and block_size % 32 == 0
-        assert not (cache.TILED_INDEX or burst or peer_index or tagged_index or probe)
+        assert not (burst or peer_index or tagged_index or probe)
+        assert not cache.TILED_INDEX or tiled_scan
         if paired:
             # Paired scoring needs a three-page lookahead for the NCRISC
             # consumer. Only the aligned, raw-page long stream uses it.
@@ -383,6 +385,11 @@ def bind(
     if cache.TILED_INDEX:
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
+    if tiled_scan:
+        assert cache.TILED_INDEX and block_size % 32 == 0 and queries == 8 and shards == 6
+        assert split_index and own_queries and n == 96 and tokens == 512
+        assert not (multicast_tiles or paired or burst or tagged_index or peer_index or local_index or interleave_rows)
+        cache_options.append(("TILED_SCAN", "1"))
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
@@ -449,7 +456,8 @@ def bind(
         assert screen_rows and not (screen_bands or row_max or cache.TILED_INDEX) and block_size % 32 == 0
         cache_options.append(("SCREEN_OCTETS", "1"))
     if screen_bands:
-        assert screen_rows and not row_max and not cache.TILED_INDEX and block_size % 32 == 0
+        assert screen_rows and not row_max and block_size % 32 == 0
+        assert not cache.TILED_INDEX or tiled_scan
         cache_options.append(("SCREEN_BANDS", "1"))
     if row_max:
         assert screen_rows
@@ -474,8 +482,9 @@ def bind(
     if sample_threshold:
         assert global_cutoff and align_cutoff and split_index and adaptive_compact
         assert not (multicast_tiles or fifth_cutoff or peer_index or burst or tagged_index)
-        assert queries == 8 and shards == 6 and not cache.TILED_INDEX
-        cache_options.append(("SAMPLE_THRESHOLD", "1"))
+        assert queries == 8 and shards == 6 and (not cache.TILED_INDEX or tiled_scan)
+        assert sample_threshold in (1, 2, 3, 4)
+        cache_options.append(("SAMPLE_THRESHOLD", str(int(sample_threshold))))
     if fast_cutoff:
         assert global_cutoff and fine_cutoff
         cache_options.append(("FAST_CUTOFF", "1"))
@@ -533,7 +542,7 @@ def bind(
         assert shards > 1 and probe is None
         cache_options.append(("REFINE_INDEX", "1"))
         if four_head_refine:
-            assert split_merge and not cache.TILED_INDEX
+            assert split_merge and (not cache.TILED_INDEX or tiled_scan)
             cache_options.append(("FOUR_HEAD_REFINE", "1"))
         if fast_refine:
             cache_options.append(("FAST_REFINE", "1"))

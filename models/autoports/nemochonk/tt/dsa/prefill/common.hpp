@@ -57,7 +57,13 @@ constexpr uint32_t CHUNK = get_compile_time_arg_val(2), TOP = 2048;
 #ifdef SAMPLE_THRESHOLD
 constexpr uint32_t sample_keys(uint32_t total, uint32_t nr) {
     static_assert(QUERIES == 8 && SHARDS == 6 && TOP == 2048 && SPLIT_INDEX_ROWS);
-    return nr == QUERIES && total >= 196608 ? TOP : 0;
+    static_assert(SAMPLE_THRESHOLD >= 1 && SAMPLE_THRESHOLD <= 4);
+    // Five samples reside in the final shard. At 192K it has
+    // room for at most three 2048-key blocks per sample.
+    if (nr != QUERIES || total < 196608) {
+        return 0;
+    }
+    return TOP * ((SAMPLE_THRESHOLD == 4 && total < 262144) ? 3 : SAMPLE_THRESHOLD);
 }
 #endif
 #ifdef EXPAND_COMPACT

@@ -32,6 +32,7 @@ def main():
         "ordered_bits",
         "early_direct",
         "third_direct",
+        "tiled_scan",
         "resident_compact",
         "expand_compact",
         "interleave_rows",
@@ -114,7 +115,7 @@ def main():
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
     cache.TIES_EVEN = a.kv_ties_even
-    cache.TILED_INDEX = a.tiled_index_cache
+    cache.TILED_INDEX = a.tiled_index_cache or a.tiled_scan
     if a.qnorm_workers:
         DSA.norm_cores = norm_strip(a.qnorm_workers)
     DSA.multicast_after = a.multicast_after

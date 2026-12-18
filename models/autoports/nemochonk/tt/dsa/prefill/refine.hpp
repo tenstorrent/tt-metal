@@ -145,7 +145,7 @@ inline uint32_t four_scores(uint32_t q, uint32_t k, uint32_t w, uint32_t backup,
     uint32_t n = 0;
     int64_t sums[4] = {};
     for (uint32_t j = 0; j < 128; ++j) {
-        const uint32_t bits = key[j];
+        const uint32_t bits = key[channel<16>(j)];
         const auto shift = ((bits >> 7) & 255) - 121;
         const auto p = prepared + j * 5;
         if (__builtin_expect(shift >= p[4], 0)) {
@@ -167,7 +167,7 @@ inline uint32_t four_scores(uint32_t q, uint32_t k, uint32_t w, uint32_t backup,
         const auto query = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(q + 256 * PITCH * h);
         for (uint32_t i = 0; i < n; ++i) {
             const auto j = exceptions[i];
-            const uint32_t x = query[j], y = key[j];
+            const uint32_t x = query[j], y = key[channel<16>(j)];
             const auto shift = int((x >> 7) & 255) + int((y >> 7) & 255) - 242;
             if (shift > 24) {
                 return backup;
@@ -302,7 +302,7 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
     const auto w = get_read_ptr(WEIGHTS) + 32 * row;
     // The reader cannot start assembling Q until IDS is published.
 #ifdef FOUR_HEAD_REFINE
-    // One private 8 KiB half per mover, including a 16-key batch.
+    // One private 8 KiB half per mover, including a 4 KiB batch.
     const auto scratch = get_read_ptr(Q_RM) + (row % 2) * 8192;
     prepare(q, scratch);
 #ifndef LOCAL_REFINE
@@ -314,19 +314,35 @@ inline bool cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
         }
     }
 #endif
-    for (uint32_t base = 0; base < close_count; base += 16) {
-        const auto size = close_count - base < 16 ? close_count - base : 16;
+#ifdef TILED_SCAN
+    constexpr uint32_t packet = 8;
+#else
+    constexpr uint32_t packet = 16;
+#endif
+    for (uint32_t base = 0; base < close_count; base += packet) {
+        const auto size = close_count - base < packet ? close_count - base : packet;
         const auto batch = scratch + 4096;
         for (uint32_t j = 0; j < size; ++j) {
             const auto token = words(ids)[near[base + j]];
             const auto slot = pt[token / block] * block + token % block;
+#ifdef TILED_SCAN
+            index_cache::read_key(ik, slot, batch + j * 512);
+#else
             noc_async_read(ik.get_noc_addr(slot), batch + j * 256, 256);
+#endif
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
         for (uint32_t j = 0; j < size; ++j) {
             const auto i = near[base + j];
-            keys[i] = four_scores(q, batch + j * 256, w, keys[i], scratch);
+#ifdef TILED_SCAN
+            // A whole number of 32-token pages preserves the parity of
+            // each token after translation to a physical slot.
+            const auto key = batch + j * 512 + (words(ids)[i] & 1u) * 32;
+#else
+            const auto key = batch + j * 256;
+#endif
+            keys[i] = four_scores(q, key, w, keys[i], scratch);
         }
     }
 #else

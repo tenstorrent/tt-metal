@@ -59,6 +59,7 @@ def check(mesh, ckpt, args):
             pair.stage.canonical |= pair.stage.hybrid
             pair.stage.fast_refine = False
             pair.stage.four_head_refine = False
+            pair.stage.tiled_scan = False
             pair.stage.local_refine = False
             pair.stage.multicast_index = False
             pair.stage.multicast_quarters = False

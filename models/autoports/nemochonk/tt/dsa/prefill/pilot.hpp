@@ -4,7 +4,7 @@
 
 namespace pf {
 // A temporary recent-key sample establishes the first global cutoff.
-// Each of the six shards reads a different aligned range of 2048 keys.
+// Each of the six shards reads a different aligned range of keys.
 // No ID from this stage is eligible for selection. We subsequently
 // score the original causal list, including these pages, in order.
 template <uint32_t Half, typename Fetch>
@@ -19,8 +19,8 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     // The final shard always has at least 32736 keys. Reserving
     // one block from a different true shard keeps replacements
     // available if refinement displaces any of its local winners.
-    const auto first = id % SHARDS == 0 ? boundary(total, SHARDS - 1) - TOP
-                                        : ((total - QUERIES) & ~31u) - (SHARDS - id % SHARDS) * TOP;
+    const auto first =
+        id % SHARDS == 0 ? boundary(total, SHARDS - 1) - n : ((total - QUERIES) & ~31u) - (SHARDS - id % SHARDS) * n;
     // A pair is sufficient to start either score kernel. Replenish one
     // page after consuming each result. The physical ring wraps exactly.
     auto stage = [&](uint32_t offset) {
@@ -54,7 +54,7 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
             }
         }
     }
-    uint32_t sizes[4] = {TOP, TOP, TOP, TOP};
+    uint32_t sizes[4] = {n, n, n, n};
     const auto inbox = get_read_ptr(IDS) + Half * 256;
     global_cutoff<Half, true>(id, 1, hist, base, inbox, sizes);
     for (uint32_t r = 0; r < 4; ++r) {
