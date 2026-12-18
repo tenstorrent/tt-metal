@@ -833,3 +833,29 @@ head outputs at 2027/2048/16384/32384. Selection alone dropped from
 1.08 to 0.61 µs per token at 16384 and from 1.55 to 0.88 µs at 32384.
 KV gather took about 1.20 µs, the final wait and unpack 0.03 µs
 together, and the TP return 0.38–0.48 µs.
+
+### Count the second digit during parallel selection
+
+Estimate 0.08 h. At 16K and 32K the exact parallel selector in
+1797587725 took 0.61 and 0.88 µs per token, or 0.77 and 1.11 µs for
+the slowest workers. Host layer projections on 512 queries per layer
+and extended IK reveal median first-digit ties of 161–3219 at 32K,
+up to 11515. The next digit leaves 1–15 median ties. Even one RISC
+load and store per tie costs at least 2n cycles, with a dependent
+offset, key, histogram lookup and increment costing substantially
+more in practice. Count the next byte during the scatter into two
+separate histograms in reclaimed incoming histogram slots. Preload
+keys in blocks of four to reduce load stalls, retaining chronological
+order within both halves. Target 0.1–0.25 µs per sparse token.
+
+Projection timings in 1797587931 at 16K and 32K were 1.09/1.10 µs
+for input and 0.99/1.00 µs for output per token, body 4.05/5.58 µs.
+Individual replays include 0.41/0.45 µs total excess over the combined
+trace. Integrated totals were 5.72 and 7.23 µs.
+
+Actual 0.025 h including a two-thread control test of the revised
+scatter. Ordered IDs matched the original selector on 87,647,985
+keys in 5000 distributions and the stable winner sets matched 1000
+full host sorts. The dual sender probe 1797588081 matched at prefixes
+0, 2027, 16384 and 32384. Time on the slowest worker dropped from
+1228 to 1162 µs at 16K and from 1685 to 1625 µs at 32K.

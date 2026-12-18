@@ -102,6 +102,7 @@ def bind(
     align_cutoff=False,
     parallel_select=False,
     dual_sender=False,
+    fast_scatter=False,
     share_short=False,
     row_max=False,
     multicast_halves=False,
@@ -365,6 +366,9 @@ def bind(
     if parallel_select:
         assert short_direct and split_direct and queries == shards == 4
         cache_options.append(("PARALLEL_SELECT", "1"))
+    if fast_scatter:
+        assert parallel_select
+        cache_options.append(("FAST_SCATTER", "1"))
     if align_cutoff:
         assert multicast_index and screen_rows and share_cutoff
         cache_options.append(("ALIGN_CUTOFF", "1"))

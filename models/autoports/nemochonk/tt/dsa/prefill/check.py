@@ -73,6 +73,7 @@ def run(
     align_cutoff,
     parallel_select,
     dual_sender,
+    fast_scatter,
     share_short,
     row_max,
     multicast_halves,
@@ -189,6 +190,7 @@ def run(
         align_cutoff=align_cutoff,
         parallel_select=parallel_select,
         dual_sender=dual_sender,
+        fast_scatter=fast_scatter,
         share_short=share_short,
         row_max=row_max,
         multicast_halves=multicast_halves,
@@ -340,6 +342,7 @@ def run(
             or four_head_refine
             or parallel_select
             or dual_sender
+            or fast_scatter
             or share_short
             or multicast_index
             or multicast_quarters
@@ -407,6 +410,7 @@ def main():
     parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--parallel-select", action="store_true")
     parser.add_argument("--dual-sender", action="store_true")
+    parser.add_argument("--fast-scatter", action="store_true")
     parser.add_argument("--share-short", action="store_true")
     parser.add_argument("--row-max", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
@@ -529,6 +533,7 @@ def main():
                 a.align_cutoff,
                 a.parallel_select,
                 a.dual_sender,
+                a.fast_scatter,
                 a.share_short,
                 a.row_max,
                 a.multicast_halves,

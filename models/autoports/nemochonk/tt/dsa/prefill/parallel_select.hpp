@@ -36,6 +36,37 @@ inline void scatter(uint32_t scores, uint32_t output, uint32_t scratch, uint32_t
     auto keys = words(scores), selected = words(output);
     auto ties = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
     const auto lo = p.digit << 21;
+#ifdef FAST_SCATTER
+    // Once the crossing digit is known, all four incoming histograms
+    // are free. Keep independent counts for the left and right halves.
+    const auto counts = scratch - (Right ? 2 : 3) * BINS;
+    if (!p.exact) {
+        clear(counts, 256);
+    }
+    auto hist = words(counts);
+    const auto emit = [&](uint32_t key, uint32_t index) {
+        if (key >= lo) {
+            if (!p.exact && coarse(key) == p.digit) {
+                const auto d = (key >> 13) & 255;
+                ties[tie++] = index;
+                hist[d] = hist[d] + 1;
+            } else {
+                selected[winner++] = index;
+            }
+        }
+    };
+    uint32_t k = first;
+    for (; k + 4 <= last; k += 4) {
+        const auto a = keys[k], b = keys[k + 1], c = keys[k + 2], d = keys[k + 3];
+        emit(a, k);
+        emit(b, k + 1);
+        emit(c, k + 2);
+        emit(d, k + 3);
+    }
+    for (; k < last; ++k) {
+        emit(keys[k], k);
+    }
+#else
     if (p.exact) {
         for (uint32_t k = first; k < last; ++k) {
             if (keys[k] >= lo) {
@@ -54,6 +85,7 @@ inline void scatter(uint32_t scores, uint32_t output, uint32_t scratch, uint32_t
             }
         }
     }
+#endif
 }
 
 // After the four-worker barrier all score and histogram rows are
@@ -96,7 +128,16 @@ inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
         noc_semaphore_wait(gate, 4);
         invalidate_l1_cache();
         if (!p.exact) {
+#ifdef FAST_SCATTER
+            auto left = words(counts + BINS);
+            auto right = words(counts + 2 * BINS);
+            for (uint32_t d = 0; d < 256; ++d) {
+                shared[d] = left[d] + right[d];
+            }
+            select<true, false, uint16_t, true, true>(scores, local, scratch, p.ties, p.wins, counts, true);
+#else
             select<true, false, uint16_t, true>(scores, local, scratch, p.ties, p.wins, counts, true);
+#endif
         }
     } else {
         noc_semaphore_set(gate, 2);

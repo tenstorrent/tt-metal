@@ -65,6 +65,7 @@ def check(mesh, ckpt, args):
             pair.stage.align_cutoff = False
             pair.stage.parallel_select = False
             pair.stage.dual_sender = False
+            pair.stage.fast_scatter = False
             pair.stage.share_short = False
             pair.stage.row_max = False
             pair.stage.multicast_halves = False

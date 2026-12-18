@@ -48,6 +48,7 @@ class DSA:
     align_cutoff = False
     parallel_select = False
     dual_sender = False
+    fast_scatter = False
     share_short = False
     down128 = False
     prefetch_panels = False
@@ -199,6 +200,7 @@ class DSA:
                 split_direct=self.split_direct and (direct or parallel),
                 parallel_select=self.parallel_select and parallel,
                 dual_sender=self.dual_sender and parallel,
+                fast_scatter=self.fast_scatter and parallel,
                 share_short=self.share_short and parallel,
                 short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),
                 compact=compact,

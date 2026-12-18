@@ -64,6 +64,13 @@ class Prefill:
                     pair.stage.hybrid, pair.stage.hybrid_native = True, False
                     pair.stage.long_shards = 6
                     pair.stage.split_merge = True
+                    pair.stage.ordered_bits = True
+                    pair.stage.fast_refine = True
+                    pair.stage.four_head_refine = True
+                    pair.stage.local_refine = True
+                    pair.stage.screen_rows = True
+                    pair.stage.multicast_after = 32768
+                    pair.stage.align_cutoff = True
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )

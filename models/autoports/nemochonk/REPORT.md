@@ -1,4 +1,4 @@
-Current item: Qualify the BFP8 vocabulary with compressed KV, greedy HTTP and seeded sampling | Started 2026-12-18T10:02:32Z | Next: Time a full 1M prompt with the long attention schedule | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Time the first complete 1048576-token admission with compressed KV | Started 2026-12-18T10:03:51Z | Next: Tighten prompt routing and run the 128-in/out device-sampled control | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1255,3 +1255,7 @@ Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per la
 10:01 UTC. Add optional independent state and history comparisons in the teacher test. 1M CPU probe recomputes GDP alone from the layer 21 FP32 checkpoint and tokens for the first layer. Estimate 0.2 h code and ~1.3 h CPU recovery at low priority. Confirm one 32768-token checkpoint first.
 
 10:02 UTC. 1797587945 on 5651ff8f66 BFP8_B vocabulary only, B1 compact KV. Short .002872/.005422/98.55%, after 128 .000950/.004314/99.15%, 32K .002310/.006786/99.17%, agent .001952/.007579/99.22%. All pass against fp32 on this corpus. Select provisionally for HTTP validation. Preserve the whole vocabulary and record the head format in the sweep itself, with earlier records retaining their BF16 cost. First token assertions across 16 lengths, solo/batched and greedy/seeded comparisons, estimate 0.09 h. 1797588042 GDP helper 2397/2394/2475/2402 µs, all exact, no gain worth adopting.
+
+10:04 UTC. 1797588161 at bdfca05339, all 15 aligned compressed-window checks passed with exact cache contents, update and residual. Prefix 30720/917504/1047552 at 1024 rows took 8.569/31.683/34.364 µs/token. Use ordered score bits, local repair on four heads, screening and aligned cutoff on long tables. Multicast beyond 32768 pages. Measure a cold 1048576-token prefill, expected 330–380 s vs 27.7266 s FPU floor (7.4041 s for indexer scores). Estimate 0.14 h. Record progress every 16384 tokens and finite last logits, no 1M fp32 claim until the CPU reference completes. The long-run gate was met earlier at the specified batch and context.
+
+1797588100 6bfd8fb30a W1 lag 0/1/2/3 identical with CB audit. L5 T2048 6580/6565/6558/6563 µs and L27 6306/6296/6307/6291. Reject given ≤22 µs measured vs 100–300 estimated. 1797588081 exact two sender links at 2027/2048/16384/32384. Next try combining the coarse scatter and next histogram in this schedule (estimate 0.13 h). Timing bound and CPU checks in tt/dsa/README.md.

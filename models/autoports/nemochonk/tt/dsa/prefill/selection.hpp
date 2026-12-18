@@ -179,7 +179,7 @@ inline void add_scores(
 // Only previous winners have an explicit position. New keys are contiguous in
 // absolute token order. Cutoff candidates stay in input order throughout every
 // pass so ties at the final bit resolve by earliest position across stripes.
-template <bool Direct = false, bool Stream = false, class Offset = uint32_t, bool Resume = false>
+template <bool Direct = false, bool Stream = false, class Offset = uint32_t, bool Resume = false, bool Precount = false>
 inline void select(
     uint32_t buf,
     uint32_t ids,
@@ -212,10 +212,11 @@ inline void select(
     // A parallel first pass already populated the result prefix
     // and stable crossing-digit list. Base carries the winner count.
     static_assert(!Resume || Direct);
+    static_assert(!Precount || Resume);
     uint32_t wins = Resume ? base : 0;
     int shift = Resume ? 13 : 32;
     while (true) {
-        if (shift != 32) {
+        if (shift != 32 && !(Precount && shift == 13)) {
             clear(counts, 256);
             for (uint32_t j = 0; j < n; ++j) {
                 const auto d = (scores[candidates[j]] >> shift) & 255;
