@@ -246,6 +246,7 @@ class MoE:
     parallel_shortcut = True
     row_activation = True
     tagged_reads = 0
+    bank_mode = 0
     half_row = False
     tail_tiles = True
     striped = True

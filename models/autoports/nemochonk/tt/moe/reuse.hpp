@@ -8,6 +8,13 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
     constexpr uint32_t span = 10 * batch, ahead = 3;
     constexpr uint32_t slots = (routed ? 17 : 13) - ahead;
     constexpr uint32_t bytes = kt * 1088;
+    // Modes 0/1 use dynamic VCs. Higher pairs set the relative W2 VC.
+    constexpr uint32_t packet = 4352 * (1 + (NEMO_BANK_MODE & 1));
+    static_assert(bytes % packet == 0);
+#if NEMO_BANK_MODE >= 2
+    const uint32_t vc = (bank + r + (routed ? 0 : NEMO_BANK_MODE / 2 - 1)) % 4;
+    noc_async_read_one_packet_set_state<true>(get_noc_addr_from_bank_id<true>(bank, 0), packet, vc);
+#endif
     const uint32_t base = get_write_ptr(3);
     // Low 8 bits of the directory hold the current slot plus one. Use
     // high bits for the backwards scan so every slot starts empty.
@@ -91,8 +98,12 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                     transfer = 1 + (i & 1);
                     noc_async_read_set_trid(transfer);
 #endif
-                    for (uint32_t j = 0; j < bytes; j += 4352) {
-                        noc_async_read_one_packet(src + j, dst + j, 4352);
+                    for (uint32_t j = 0; j < bytes; j += packet) {
+#if NEMO_BANK_MODE >= 2
+                        noc_async_read_one_packet_with_state<true, true>(static_cast<uint32_t>(src) + j, dst + j, vc);
+#else
+                        noc_async_read_one_packet(src + j, dst + j, packet);
+#endif
                     }
 #ifndef NEMO_TAGGED_EXPERT
                     noc_async_read_barrier();

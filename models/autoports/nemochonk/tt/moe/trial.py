@@ -36,6 +36,7 @@ def main():
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
+    p.add_argument("--bank-mode", type=int, choices=range(10), default=MoE.bank_mode)
     p.add_argument("--tagged-reads", type=int, choices=range(4), default=MoE.tagged_reads)
     p.add_argument("--half-row", action=argparse.BooleanOptionalAction, default=MoE.half_row)
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
@@ -103,6 +104,7 @@ def main():
     MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
     Model.overlap_gdp = a.overlap_gdp
     MoE.tagged_reads = a.tagged_reads
+    MoE.bank_mode = a.bank_mode
     MoE.half_row = a.half_row
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline

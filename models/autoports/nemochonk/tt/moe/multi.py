@@ -108,6 +108,7 @@ class Group:
                     if name == "weight" and reuse and role != SHARED and layer.tagged_reads & (1 if up else 2)
                     else []
                 )
+                + ([("NEMO_BANK_MODE", str(layer.bank_mode))] if name == "weight" and reuse and role != SHARED else [])
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
                 + (

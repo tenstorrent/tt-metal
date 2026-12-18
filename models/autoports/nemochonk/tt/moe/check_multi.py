@@ -59,6 +59,7 @@ def main():
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
+    p.add_argument("--bank-mode", type=int, choices=range(10), nargs="+", default=[MoE.bank_mode])
     p.add_argument("--tagged-reads", nargs="+", type=int, choices=range(4), default=[MoE.tagged_reads])
     p.add_argument("--half-row", nargs="+", type=int, choices=(0, 1), default=[int(MoE.half_row)])
     p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
@@ -91,7 +92,7 @@ def main():
                 args = (old, res, b.residuals[1], batch)
                 baseline = {}
                 for depth in a.depth:
-                    for pipeline, reuse, striped, tail, activation, parallel, half, tagged in product(
+                    for pipeline, reuse, striped, tail, activation, parallel, half, tagged, mode in product(
                         a.pipeline,
                         a.reuse,
                         a.striped,
@@ -100,7 +101,10 @@ def main():
                         a.parallel_shortcut,
                         a.half_row,
                         a.tagged_reads,
+                        a.bank_mode,
                     ):
+                        MoE.bank_mode = mode
+                        print("bank mode", mode, flush=True)
                         MoE.tagged_reads = tagged
                         print("tagged_reads", tagged, flush=True)
                         MoE.half_row = bool(half)
