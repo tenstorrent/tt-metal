@@ -28,9 +28,22 @@ void kernel_main() {
         const auto src = TensorAccessor(args, get_arg_val<uint32_t>(2 + pass * 2), src_page);
         const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
         const uint32_t event = 1 + pass * 6;
-        await_input(sync);
+#ifdef NEMO_GDP_PANELS
+        static_assert(m == 2);
+        if (pass) {
+            await_panel(sync, 1);
+        } else
+#endif
+        {
+            await_input(sync);
+        }
         stamps.mark(event);
         for (uint32_t start = 0; start < rows; start += m * 32) {
+#ifdef NEMO_GDP_PANELS
+            if (pass && start) {
+                await_panel(sync, 1 + start / 64);
+            }
+#endif
 #ifdef NEMO_TILED_X
             if (pass == 0) {
                 cb_reserve_back(2, m * 96);
@@ -96,8 +109,21 @@ void kernel_main() {
             if (!start) {
                 stamps.mark(event + 3);
             }
+#ifdef NEMO_GDP_PANELS
+            if (!pass) {
+                publish_panel(sync, 1 + start / 64);
+            }
+#endif
         }
         stamps.mark(event + 4);
+#ifdef NEMO_GDP_PANELS
+        if (!pass) {
+            const uint32_t peers = peer_args(sync);
+            sync = peers + 2 + get_arg_val<uint32_t>(peers + 1);
+            stamps.mark(event + 5);
+            continue;
+        }
+#endif
         signal_next(sync);
         stamps.mark(event + 5);
         sync += 4 + get_arg_val<uint32_t>(sync + 3);

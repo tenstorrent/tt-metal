@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "prompt.hpp"
+#include "../markers.hpp"
 #include "../projection/sync.hpp"
 
 void kernel_main() {
@@ -24,8 +25,12 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(35, 7);
     }
+    Markers stamps;
     for (uint32_t start = 0; start < rows; start += 8) {
         cb_wait_front(32, 2);
+        if (start < 128) {
+            stamps.mark(start / 8);
+        }
         for (uint32_t t = 0; t < 8 && start + t < rows; ++t) {
             uint32_t row = t * 4 + 3;
             for (uint32_t j = 0; j < 4; ++j) {
@@ -35,10 +40,16 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(32, 2);
+#ifdef NEMO_GDP_PANELS
+        if ((start + 8) % 64 == 0 || start + 8 >= rows) {
+            publish_panel(9, 1 + start / 64);
+        }
+#endif
     }
-#ifdef FUSED_PROJ
+#if defined(FUSED_PROJ) && !defined(NEMO_GDP_PANELS)
     signal_next(9);
 #endif
+    stamps.write(sa, 88 + head);
     cb_wait_front(26, 8);
     if (!meta.count) {
         cb_pop_front(26, 8);

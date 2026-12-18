@@ -31,15 +31,23 @@ class Sync:
         self.needs = {}
         self.signals = {}
         self.cores = {}
+        self.peers = {}
 
-    def link(self, source, producers, target, consumers, slot):
+    def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
-        self.needs[target] = [slot, len(producers)]
+        if panels:
+            self.peers[source] = producers[0], coords(self.mesh, producers)
+            self.cores.setdefault(6, {}).update({(c.x, c.y): c for c in producers})
+        self.needs[target] = [slot, 1 if panels else len(producers)]
         self.signals[source] = [slot, len(consumers), *coords(self.mesh, consumers)]
         self.cores.setdefault(slot, {}).update({(c.x, c.y): c for c in producers + consumers})
 
     def __call__(self, core, tag):
-        return self.needs.get(tag, [0, 0]) + self.signals.get(tag, [0, 0])
+        deps = self.needs.get(tag, [0, 0]) + self.signals.get(tag, [0, 0])
+        if tag in self.peers:
+            leader, xy = self.peers[tag]
+            deps.extend([int(core.x == leader.x and core.y == leader.y), len(xy), *xy])
+        return deps
 
     def semaphores(self):
         return [
@@ -150,6 +158,7 @@ class ProjectionPair:
                     if name == "compute"
                     else []
                 )
+                + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name == "io" else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
@@ -281,6 +290,8 @@ class ProjectionPair:
                 lane=lane,
                 start=start,
                 metadata=metadata,
+                profile=self.profile,
+                panels=bool(self.mode & 32) and rows > 64 and tiled is None,
             )
             if metadata is not None:
                 state.append(metadata)

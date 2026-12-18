@@ -17,6 +17,7 @@ from .dense import BF16, Dense, Exchange, flat
 from .mixer import GDP, Mixer
 from .moe import MoE, MoeExchange
 from .moe.multi import bind_moe
+from .prefill import Prefill
 from .runtime import Runtime
 from .terminal import Embedding, Head
 
@@ -55,6 +56,7 @@ class Model:
                 layer = MoE(mesh, ckpt, i - 1, cache_dir)
             self.layers.append(layer)
         self.prefill_trace = None
+        self.prompt = None
         self.bucket = 1 << (capacity - 1).bit_length()
         self.boundary = Boundary(mesh, self.bucket) if self.bucket > 1 else None
         self.head_scratch = self.boundary.projection if self.boundary else flat(mesh, 3)
@@ -175,7 +177,9 @@ class Model:
         return step, logits
 
     def warmup_prefill(self, cache):
-        """Single-token chunks use the same fused programs as decode. Only project the final row."""
+        """All persistent allocations precede capture. One-token suffixes reuse decode programs."""
+        self.prompt = Prefill(self, cache)
+        self.prompt.warmup()
         rt = self.prefill_runtime = Runtime(self.mesh, sampler=False)
         self.prefill_tokens = rt.zeros(1, 32, unsigned=True)
         self.prefill_pos = rt.zeros(1, 32)
@@ -191,16 +195,21 @@ class Model:
 
     def capture_prefill(self):
         # All decode and sampler bindings must be allocated and warmed first.
+        self.prompt.capture()
         if self.prefill_trace is None:
             self.prefill_trace = self.prefill_runtime.capture(self.prefill_step)
 
     def release_prefill(self):
+        if self.prompt is not None:
+            self.prompt.release()
         if self.prefill_trace is not None:
             self.prefill_runtime.release(self.prefill_trace)
             self.prefill_trace = None
 
     def prefill(self, cache, chunks, starts, page_table, slots, final):
         assert len(chunks) == 1 and self.prefill_trace is not None
+        if len(chunks[0]) > 4:
+            return self.prompt.run(chunks[0], starts[0], slots[0], page_table, final[0])
         rt = self.prefill_runtime
         rt.put(self.prefill_table, page_table)
         host = torch.zeros(1, 32, dtype=torch.int32)

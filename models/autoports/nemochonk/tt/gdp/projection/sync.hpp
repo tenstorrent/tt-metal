@@ -25,3 +25,38 @@ inline void signal_next(uint32_t idx) {
     }
     noc_async_atomic_barrier();
 }
+
+#ifdef NEMO_GDP_PANELS
+// Producers coordinate through semaphore 6. Worker zero counts arrivals,
+// then signals the corresponding panel to the next stage. All other
+// producers count releases, one per panel. Consumers count monotonically
+// and may observe multiple completed panels before starting.
+inline uint32_t peer_args(uint32_t idx) { return idx + 4 + get_arg_val<uint32_t>(idx + 3); }
+
+inline void publish_panel(uint32_t idx, uint32_t panel) {
+    const uint32_t peers = peer_args(idx);
+    const bool leader = get_arg_val<uint32_t>(peers);
+    const uint32_t count = get_arg_val<uint32_t>(peers + 1);
+    const uint32_t addr = get_semaphore(6);
+    auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    if (leader) {
+        noc_semaphore_wait_min(flag, panel * (count - 1));
+        signal_next(idx);
+        for (uint32_t i = 1; i < count; ++i) {
+            uint32_t xy = get_arg_val<uint32_t>(peers + 2 + i);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        uint32_t xy = get_arg_val<uint32_t>(peers + 2);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);
+        noc_async_atomic_barrier();
+        noc_semaphore_wait_min(flag, panel);
+    }
+}
+
+inline void await_panel(uint32_t idx, uint32_t panel) {
+    uint32_t addr = get_semaphore(get_arg_val<uint32_t>(idx));
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), panel);
+}
+#endif

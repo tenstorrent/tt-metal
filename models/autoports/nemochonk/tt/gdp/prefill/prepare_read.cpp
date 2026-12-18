@@ -30,7 +30,7 @@ void kernel_main() {
     cb_reserve_back(24, 4);
     cb_reserve_back(29, 10);
     cb_reserve_back(30, 1);
-    uint32_t p = get_write_ptr(23);
+    uint32_t p = get_write_ptr(23), sentinel = get_write_ptr(29);
     uint32_t t = get_write_ptr(24);
     noc_async_read(params.get_noc_addr(head), p, 5984);
     zeros(t, 8192);
@@ -57,20 +57,33 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(24, 4);
     auto w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(p);
-#ifdef FUSED_PROJ
+    // All three CBs hold one chunk and return to the same addresses.
+    // Initialize unused rows before the upstream projection is ready.
+    zeros(get_write_ptr(25), 11 * 2048);
+    zeros(get_write_ptr(27), 8 * 4096);
+    uint32_t ctl = get_write_ptr(28);
+    zeros(ctl, 2048);
+    for (uint32_t k = 1; k <= 2; ++k) {
+        noc_async_read(get_noc_addr(sentinel), ctl + k * 2048, 2048);
+    }
+    zeros(ctl + 3 * 2048, 2 * 2048);
+    noc_async_read_barrier();
+#if defined(FUSED_PROJ) && !defined(NEMO_GDP_PANELS)
     await_input(9);
 #endif
     for (uint32_t start = first * 8; start < rows; start += groups * 8) {
+#ifdef NEMO_GDP_PANELS
+        await_panel(9, 1 + start / 64);
+#endif
         const uint32_t left = meta.count > start ? meta.count - start : 0;
         const uint32_t valid = left < 8 ? left : 8;
         cb_reserve_back(25, 11);
         cb_reserve_back(27, 8);
         cb_reserve_back(28, 5);
         uint32_t raw = get_write_ptr(25), vec = get_write_ptr(27), control = get_write_ptr(28);
-        if (start == first * 8 || valid < 8) {
+        if (start != first * 8 && valid < 8) {
             zeros(raw, 11 * 2048);
             zeros(vec, 8 * 4096);
-            zeros(control, 5 * 2048);
             noc_async_read_barrier();
         }
         for (uint32_t i = 0; i < 3; ++i) {
@@ -90,14 +103,18 @@ void kernel_main() {
         // sums the decays between any two positions without cancellation.
         auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(raw + 3 * 2048);
         auto c = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(control);
+        uint16_t rate[8];
+        for (uint32_t t = 0; t < 8; ++t) {
+            rate[t] = t < valid ? x[t * 1024 + 707] : 0xc480;
+        }
         for (uint32_t r = 0; r < 32; ++r) {
-            uint16_t b = (r % 4 == 3) ? 0x42a0 : x[(r / 4) * 1024 + 704 + r % 4];
-            for (uint32_t j = 0; j < 32; ++j) {
-                uint32_t at = ((r / 16) * 2 + j / 16) * 256 + (r % 16) * 16 + j % 16;
-                uint16_t rate = (j % 4 == 0 && j / 4 < valid) ? x[(j / 4) * 1024 + 707] : 0xc480;
-                c[at] = b;
-                c[1024 + at] = j <= r ? rate : 0xc480;
-                c[2048 + at] = rate;
+            uint32_t row = r / 16 * 512 + r % 16 * 16;
+            // Solve masks beta by the identity, so only its diagonal is used.
+            c[row + r / 16 * 256 + r % 16] = r % 4 == 3 ? 0x42a0 : x[(r / 4) * 1024 + 704 + r % 4];
+            for (uint32_t t = 0; t < 8; ++t) {
+                uint32_t at = row + t / 4 * 256 + t % 4 * 4;
+                c[1024 + at] = t <= r / 4 ? rate[t] : 0xc480;
+                c[2048 + at] = rate[t];
             }
         }
         c[3072] = w[2880];

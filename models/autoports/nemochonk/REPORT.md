@@ -1,4 +1,4 @@
-Current item: grouped prompt MoE | Started 2026-12-18T02:33:12Z | Next: full accelerated prefill and serving | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: traced prompt integration | Started 2026-12-18T02:54:00Z | Next: served short accuracy and GPQA-10 | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -106,3 +106,19 @@ Plan 3.0 h for projection pairs, dense FFNs and dynamic expert workers. Target t
 ## Grouped prompt MoE
 
 Estimate 1.5 h for expert dispatch and weighted matmuls, 1.0 h for wide, shared, and fabric integration. Target under 4 ms per MoE at 128 to leave 58 ms of 170 for the remaining layers, serving and sampler. On contiguous fp32 reference spans, 128-token chunks use 248.12 distinct experts per layer on average, 313.95 groups of at most 8 rows. One read per unique ID plus the shared, router and latent weights takes 0.859 ms at 512 GB/s. The 16/32/64/256/512 floors are 0.316/0.454/0.631/1.063/1.242 ms. Replaying B16 across 128 rows would cost 7.58 ms at the first measured layer. Route, group and pipeline 32 up and 24 down workers while 32 more workers execute shared projections. Partition contributions by token and expert to keep accumulation deterministic.
+
+### Grouped prompt results
+
+- 52448ca894 isolated M8 output wrong. 3fa0393ee2 exposed 2,560 of 5,120 mismatches in column zero. 3f10836a23 replaced misaligned DRAM half-row reads with aligned 64-byte staging and on-chip half-row distribution. Zero mismatches in the column. Later rows still corrupted. d9f11efa2e isolated down products consuming unfinished activation tiles. A count over all 32 workers allows a fast future burst to stand in for a missing column. 6250766328 independent producer counters fixed replay.
+- 0.22 h to verified grouped projections. Layer 5, 16/128/256 rows, 114/360/426 experts, 114/386/558 M8 tiles, weight floors 372/1175/1390 µs. Measured 501/1754/2616 µs, routed error 0.00238/0.00227/0.00216. 128 rows use 3.3× fewer weight reads than eight B16 launches.
+- 090cde8648 full program caught uninitialized selection padding and unused rows. 46b76b6e87 zeroed padding and added sentinel guards on all inactive buffer tails. Gate selected wrong sets on all rows despite correct shortcut. f2c516bbdd restores BF16 packing for tilization before changing to fp32 for gate output. Fused prompt MoE including both wide readers, dynamic routing and TP4, 0.13 h to first verification. 16 rows 686 µs, 128 rows 2498 µs (5.08 ms saved vs estimate from 8 × B16), residual relative L2 0.00235/0.00234, 14/16 and 124/128 matching expert sets, exact gate selection on device scores with bias. All ranks agree and trace repeats exactly.
+
+### Serving and layer checkpoints
+
+- 91b9472012 recovered 344,320 bytes per bank on the prefix test vs expected 344,064. No change in residual errors. 315204842d greedy HTTP passed but four concurrent seeded min-p requests diverged from solo at token six. cb880ed495 with shared compact GDP passed greedy, staggered and seeded for four users. 137 decode calls, 22 host, 98 resident, 5 page-only events.
+- 52448ca894 first chat returned 400. Installed mistral-common requires force_tool_names. Added model-local adaptation to pass the required flag, preserving explicit grammar controls. e0ee886e95 streamed max reasoning with full response capture. An extra probe used an invalid effort level. Only low, high and max are available. a64c5c42ad all probes passed with exact streaming log and incremental delivery. Host steps max 0/189, plain 0/23, automatic tool 0/25, explicit schema 110/110. See [server verification](serving/validation.md).
+- Batched DSA 70b9b8bb76 at 32K used 920.814 µs instead of 1391.838 µs, saving 3.77 ms over eight layers at B16. 49a1176f3e equal outputs plus B16 full prefix teacher comparison. Prompt GDP 6250766328 mode 27 measured 672/1198 µs at 128/256, 2 links. Dense FFN 315204842d 552 µs for 128. See [GDP](tt/gdp/notes.md), [DSA](tt/dsa/README.md) and [endpoints](tt/terminal/prompt_notes.md).
+
+## Traced prompt integration
+
+Estimate 0.5 h, expected 128 rows about 0.11 s. Reuse the device position and row count across all programs. GDP, dense FFN and MoE each run as one program. For DSA prompt rows the sparse search and attention use up to 110 workers with about 800 KiB of static CBs per core. Reserving projection workers through both phases takes away over a quarter of the search grid, and their buffers cannot coexist on the same workers. Use three programs for DSA prefill, fusing normalization and first projections, causal cache insertion and sparse attention, then output projection with TP reduction and residual. Revisit the split by timing. Single-token chunks reuse the decode sublayers.

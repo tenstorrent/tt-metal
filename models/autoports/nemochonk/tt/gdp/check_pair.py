@@ -42,6 +42,9 @@ def report(tape, n, rows):
             f"rank {rank} critical intervals us [input,up,GDP,down,TP,output]",
             (end.diff() * 100).round().div(100).tolist(),
         )
+        clear = us[88:94, : min(16, (rows + 7) // 8)].amax(0)
+        gaps = torch.cat([clear[:1] - p[:, 4].max(), clear.diff()])
+        print("scan completion gaps after first up panel us", gaps.mul(10).round().div(10).tolist())
         for tag, offset in (("up", 1), ("down", 7)):
             panel = p[:, offset + 1 : offset + 4] - p[:, offset : offset + 3]
             print(

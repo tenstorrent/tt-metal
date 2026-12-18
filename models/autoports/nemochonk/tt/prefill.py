@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One reusable trace for each physical prompt bucket with device-side prefix metadata."""
+
+import torch
+
+from .gdp.connection import Exchange
+from .gdp.mixer import ProjectionPair, allocate
+from .moe.prompt.front import bind_prompt
+from .runtime import Runtime
+from .terminal.prompt import bind_embedding
+from .terminal.prompt_dense import bind_dense
+
+
+class Prefill:
+    def __init__(self, model, cache, sizes=(128,)):
+        self.rt = rt = Runtime(model.mesh, sampler=False)
+        self.sizes = tuple(sorted(set(sizes)))
+        rows = self.sizes[-1]
+        self.tokens = rt.zeros((rows + 31) // 32, 32, unsigned=True)
+        self.metadata = rt.zeros(1, 32)
+        self.table = rt.zeros(1, 32 * ((model.max_seq_len + 1023) // 1024))
+        self.host_tokens = torch.zeros(tuple(self.tokens.shape), dtype=torch.int32)
+        self.host_metadata = torch.zeros(1, 32, dtype=torch.int32)
+        self.exchange = Exchange(model.mesh, links=2).reserve(rows)
+        self.residuals = [allocate(model.mesh, 3 * rows, 3072) for _ in range(3)]
+        self.bindings = {n: self.bind(model, cache, n) for n in self.sizes}
+        self.traces = {}
+        self.last = self.residuals[len(model.layers) % 3]
+        self.head, self.logits = model.head.bind(self.last, scratch=model.head_scratch, metadata=self.metadata)
+
+    def bind(self, model, cache, rows):
+        x = self.residuals
+        ops = [bind_embedding(model.embedding, self.tokens, x[0], rows)]
+        for i, (kind, layer) in enumerate(zip(model.pattern, model.layers)):
+            src, dst = x[i % 3], x[(i + 1) % 3]
+            if kind == "E":
+                op, _ = bind_prompt(layer, self.exchange, x[(i - 1) % 3], src, dst, rows)
+            elif kind == "-":
+                op, _, _ = bind_dense(layer, self.exchange, src, dst, rows)
+            else:
+                pair = ProjectionPair(layer, mode=27 if kind == "M" else 0)
+                op, _, _ = pair.bind_wide(
+                    self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
+                )
+            ops.append(op)
+
+        def run():
+            for op in ops:
+                op()
+
+        return run
+
+    def inputs(self, tokens, start, lane):
+        n = len(tokens)
+        self.host_tokens.zero_()
+        self.host_tokens.view(-1)[:n] = torch.as_tensor(tokens, dtype=torch.int32)
+        self.host_metadata[0, :3] = torch.tensor([start, lane, n], dtype=torch.int32)
+        self.rt.put(self.tokens, self.host_tokens)
+        self.rt.put(self.metadata, self.host_metadata)
+
+    def warmup(self):
+        self.rt.put(self.table, torch.ones(tuple(self.table.shape), dtype=torch.int32))
+        self.inputs([1], 0, 0)
+        for size, op in self.bindings.items():
+            print("warm prompt bucket", size, flush=True)
+            op()
+            self.rt.sync()
+        self.head()
+        self.rt.sync()
+
+    def capture(self):
+        for size, op in self.bindings.items():
+            if size not in self.traces:
+                self.traces[size] = self.rt.capture(op)
+
+    def release(self):
+        for trace in self.traces.values():
+            self.rt.release(trace)
+        self.traces.clear()
+
+    def run(self, tokens, start, lane, table, final):
+        self.rt.put(self.table, table)
+        stride = self.sizes[-1]
+        for offset in range(0, len(tokens), stride):
+            piece = tokens[offset : offset + stride]
+            self.inputs(piece, start + offset, lane)
+            size = next(n for n in self.sizes if n >= len(piece))
+            self.rt.replay(self.traces[size])
+        if final:
+            self.head()
+            return self.logits
+        return None

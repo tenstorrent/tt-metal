@@ -11,6 +11,9 @@ from .prefill_cases import masks, solve_masks
 
 def constants(mesh):
     data = torch.cat((masks(), solve_masks())).reshape(10, 2, 16, 2, 16).transpose(2, 3).reshape(10, 1024)
+    # The lower mask is already partitioned among pages 5..9. Reuse
+    # page zero to fill masked-out decay positions in one local read.
+    data[0].fill_(-1024)
     return ttnn.from_torch(
         data.contiguous(),
         device=mesh,
@@ -65,6 +68,8 @@ def stage(
     lane=0,
     start=0,
     metadata=None,
+    profile=None,
+    panels=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -84,8 +89,8 @@ def stage(
     scans = slots[:6]
     preparers = slots[6 : 6 + 6 * groups]
     if sync is not None:
-        sync.link("up", workers, "prepare", preparers, 0)
-        sync.link("scan", scans, "down", workers, 1)
+        sync.link("up", workers, "prepare", preparers, 0, panels)
+        sync.link("scan", scans, "down", workers, 1, panels)
     pg = core_set(preparers)
     sg = core_set(scans)
     combined = core_set(scans + preparers)
@@ -130,6 +135,9 @@ def stage(
         cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
         lane = metadata.buffer_address()
 
+    if profile is not None:
+        cbs.append(cb(sg, [51], 1, BF16))
+
     def kernel(name, config, tensors, extra):
         is_prep = name.startswith("prepare")
         cta = [groups]
@@ -145,6 +153,10 @@ def stage(
         flags = [("FUSED_PROJ", "1")] if sync is not None else []
         if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):
             flags.append(("DYNAMIC_PROMPT", "1"))
+        if panels and name in ("prepare_read", "scan_write"):
+            flags.append(("NEMO_GDP_PANELS", "1"))
+        if profile is not None and name == "scan_write":
+            flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / "prefill" / (name + ".cpp")),
             core_ranges=pg if is_prep else sg,
