@@ -8,7 +8,6 @@ import os
 
 import torch
 from tt.fused.common import LayoutAlloc, core, crs, f32_bits
-from tt.fused.gdn_layer import PACK_CACHE
 from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
 from ttnn._ttnn.program_spec import KernelBuildOptLevel as OptLevel
 
@@ -130,6 +129,9 @@ _PACKED_MEMO = {}
 
 def packed_weights(L, li, md):
     """Device tensors {hw, wp, wo} and first pages per core (disk cache under PACK_CACHE)."""
+    from tt.fused.pack_key import pack_dir
+
+    PACK_CACHE = pack_dir(_packed_host)  # cache dir keyed by the packing code (tt/fused/pack_key.py)
     k = (id(md), li)
     if k in _PACKED_MEMO:
         return _PACKED_MEMO[k]

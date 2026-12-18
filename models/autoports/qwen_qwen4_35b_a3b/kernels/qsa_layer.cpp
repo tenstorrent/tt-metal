@@ -118,6 +118,15 @@ FORCE_INLINE uint32_t core_y(uint32_t i) { return CA(A_CT + i) >> 16; }
 #endif
 
 #if defined(DM)
+// every NOC transaction of this RISC done (both NOCs in dynamic mode) before the program ends (moe_layer.cpp)
+FORCE_INLINE void q4_exit_barrier() {
+    if constexpr (noc_mode == DM_DYNAMIC_NOC) {
+        noc_async_full_barrier(0);
+        noc_async_full_barrier(1);
+    } else {
+        noc_async_full_barrier();
+    }
+}
 FORCE_INLINE uint32_t base() { return get_write_ptr(cb_ts); }
 FORCE_INLINE uint32_t raddr(uint32_t off) { return base() + off; }
 FORCE_INLINE volatile tt_l1_ptr uint32_t* p32(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
@@ -1452,7 +1461,9 @@ void kernel_main() {
         stamp<cb_ts>(2);
     }
     noc_async_full_barrier();
+    q4_exit_barrier();
     ts_flush<cb_ts>(CA(A_TS), idx);
+    q4_exit_barrier();  // no NOC transaction may outlive the program (a late ack hangs the next one on this core)
 #elif defined(COMPILE_FOR_BRISC)
     const uint32_t s_ss = get_semaphore(SEM_SS), s_dp = get_semaphore(SEM_DP), s_r = get_semaphore(SEM_R),
                    s_h = get_semaphore(SEM_H), s_xf = get_semaphore(SEM_XF), s_of = get_semaphore(SEM_OF),
@@ -1590,7 +1601,9 @@ void kernel_main() {
         stamp<cb_ts>(4);
     }
     noc_async_full_barrier();
+    q4_exit_barrier();
     ts_flush<cb_ts>(CA(A_TS), idx);
+    q4_exit_barrier();  // no NOC transaction may outlive the program (a late ack hangs the next one on this core)
 #elif defined(COMPILE_FOR_TRISC)
     const uint32_t eps_bits = get_common_arg_val<uint32_t>(0);
     const uint32_t B = get_common_arg_val<uint32_t>(1);
