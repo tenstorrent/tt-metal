@@ -126,7 +126,8 @@ class Shadow:
     def __init__(self, mesh, owner_cores, spans):
         self.mesh = mesh
         self.owner = {(c.x, c.y) for c in owner_cores}
-        spans = sorted(spans)
+        self.tensors = [(a, n, t) for a, n, t in spans]  # (address, bytes per core, owner tensor)
+        spans = sorted((a, n) for a, n, _ in spans)
         merged = []
         for a, n in spans:
             if merged and merged[-1][0] + merged[-1][1] == a:
@@ -155,6 +156,31 @@ class Shadow:
             self.fill[k] = off + nbytes
         self.named[name] = (self.base + off, nbytes, mine)
         return self.base + off
+
+
+    def backing(self, addr, nbytes):
+        """(owner tensor, offset) holding [addr, addr + nbytes) within one of its shards: a tensor-backed CB on other
+        cores at that range (CBDescriptor.address_offset)."""
+        for a, n, t in self.tensors:
+            if a <= addr and addr + nbytes <= a + n:
+                return t, addr - a
+        return None
+
+
+def load_l1(mesh, cores, items):
+    """Copy DRAM interleaved tensors into raw L1 addresses of `cores` (once, at build time): items =
+    [(dram tensor, page bytes, pages, L1 address)]."""
+    from .program import KERNEL_DIR, FusedProgram, Role, Variant
+
+    prog = FusedProgram(mesh, "load_l1")
+    words = [len(items)]
+    for t, page, pages, dst in items:
+        words += [t.buffer_address(), page, pages, dst]
+    prog.add_role(Role("load", f"{KERNEL_DIR}/load_role.cpp", {}, [Variant(list(cores))],
+                       per_core={"ncrisc": lambda chip, core: words}))
+    prog.io_tensors += [t for t, *_ in items]
+    prog.run()
+    ttnn.synchronize_device(mesh)
 
 
 def set_shadow(mesh, owner_cores, spans):

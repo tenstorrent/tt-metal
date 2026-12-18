@@ -140,8 +140,30 @@ class GdpResident:
                         if LANDING_MODE != "cb" else None)
         cb = gd.const_tiles_bf16()  # [14*32, 32]
         cf = gd.const_tiles_fp32()  # [2*32, 32]
-        self.ccb = sharded(torch.cat([cb] * n), [cb.shape[0], 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-        self.ccf = sharded(torch.cat([cf] * n), [cf.shape[0], 32], ttnn.float32, ttnn.TILE_LAYOUT)
+        # the constant tiles: in the hub state's shadow when the GDP cores are not hub cores (resident.Shadow: no L1
+        # of their own; loaded once from DRAM), else resident tensors on the GDP cores
+        from ..fused.resident import load_l1, shadow
+
+        sh = shadow(mesh)
+        nb, nf = cb.shape[0] * 32 * 2, cf.shape[0] * 32 * 4
+        if sh is not None and not ({(c.x, c.y) for c in self.cores} & sh.owner):
+            ab, af = sh.take("gdp.ccb", self.cores, nb), sh.take("gdp.ccf", self.cores, nf)
+        else:
+            ab = af = None
+        bb = sh.backing(ab, nb) if ab is not None else None
+        bf = sh.backing(af, nf) if af is not None else None
+        if bb is not None and bf is not None:
+            dram = [ttnn.from_torch(cb, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)),
+                    ttnn.from_torch(cf, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))]
+            load_l1(mesh, self.cores, [(dram[0], 2048, nb // 2048, ab), (dram[1], 4096, nf // 4096, af)])
+            self.ccb_at, self.ccf_at = bb, bf
+            self.ccb = self.ccf = None
+        else:
+            self.ccb = sharded(torch.cat([cb] * n), [cb.shape[0], 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+            self.ccf = sharded(torch.cat([cf] * n), [cf.shape[0], 32], ttnn.float32, ttnn.TILE_LAYOUT)
+            self.ccb_at, self.ccf_at = (self.ccb, 0), (self.ccf, 0)
 
     def matches(self, batch, users_per_core, placement_map):
         key = lambda m: {k: (c.x, c.y) for k, c in m.items()}  # noqa: E731
@@ -190,25 +212,26 @@ class GdpRole:
             self.landing = self.res.landing
             self.land_base = self.landing.buffer_address()
             prog.io_tensors.append(self.landing)
-        prog.io_tensors += [self.res.ccb, self.res.ccf, consts.st.conv, consts.st.rec, consts.hcb,
+        prog.io_tensors += [self.res.ccb_at[0], self.res.ccf_at[0], consts.st.conv, consts.st.rec, consts.hcb,
                             consts.hcf, slot_tab]
         self.land_sem = prog.sem(f"{name}.land", self.cores)
 
         # CBs (ids gdp_cbs.h + cb_base), item-scaled pages for the reader-filled inputs and the state
-        resident_cb = {8: self.res.ccb, 9: self.res.ccf}  # gdp_cbs.h cb_cb, cb_cf: at the resident tensors
+        resident_cb = {8: self.res.ccb_at, 9: self.res.ccf_at}  # gdp_cbs.h cb_cb, cb_cf: (tensor, offset)
         for ids, dt, pages in gd.CBS:
             pages = pages * (self.upc if ids[0] in self.PER_ITEM else 1)
             cname = f"{name}.cb{ids[0]}"
             if ids[0] in resident_cb:
-                prog.cbs[cname] = CB(ids[0] + cb_base, cname, self.cores, gd.TB[dt], pages, dt, (32, 32),
-                                     resident_cb[ids[0]])
+                t, off = resident_cb[ids[0]]
+                prog.cbs[cname] = CB(ids[0] + cb_base, cname, self.cores, gd.TB[dt], pages, dt, (32, 32), t,
+                                     offset=off)
                 continue
             ids = tuple(i + cb_base for i in ids)
-            prog.cbs[cname] = AliasCB(ids[0], cname, self.cores, gd.TB[dt], pages, dt, (32, 32), None, ids)
+            prog.cbs[cname] = AliasCB(ids[0], cname, self.cores, gd.TB[dt], pages, dt, (32, 32), None, ids=ids)
         scratch = 256 + self.upc * 4 * 1408
         cname = f"{name}.scratch"
         prog.cbs[cname] = AliasCB(gd.CB_PRJ + cb_base, cname, self.cores, scratch, 1, gd.BF16, (32, 32), None,
-                                  (gd.CB_PRJ + cb_base,))
+                                  ids=(gd.CB_PRJ + cb_base,))
 
         land_count = land_count or (lambda chip, core: 1)
         wo_dest = wo_dest or (lambda chip: None)

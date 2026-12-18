@@ -97,6 +97,7 @@ class CB:
     tensor: object = None  # tensor-backed CB (address = tensor's)
     landing: bool = False  # program landing: allocated first, on every kernel core of the program (FusedProgram.landing)
     pad_id: int = -1  # landing: CB id of its padding copy on the program's other kernel cores (>= MAX_CB)
+    offset: int = 0  # tensor-backed: byte offset into the tensor's shard (resident.Shadow.backing)
 
     def descriptor(self, chip_tensor=None):
         tile = ttnn.TileDescriptor(self.tile[0], self.tile[1], False)
@@ -104,6 +105,8 @@ class CB:
             d = ttnn.cb_descriptor_from_sharded_tensor(self.id, chip_tensor if chip_tensor is not None else self.tensor)
             d.core_ranges = crs(self.cores)
             d.total_size = self.page * self.pages
+            if self.offset:
+                d.address_offset = self.offset
             d.format_descriptors = [
                 ttnn.CBFormatDescriptor(buffer_index=self.id, data_format=self.dtype, page_size=self.page, tile=tile)
             ]

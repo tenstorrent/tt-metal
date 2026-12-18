@@ -114,8 +114,8 @@ class ResidualState:
         from .resident import set_shadow
 
         fb = p.RT * p.F * 4096
-        self.shadow = set_shadow(mesh, p.cores, [(self.x.buffer_address(), NSTREAM * fb)]
-                                 + [(z.buffer_address(), NCHIP * fb) for z in self.z])
+        self.shadow = set_shadow(mesh, p.cores, [(self.x.buffer_address(), NSTREAM * fb, self.x)]
+                                 + [(z.buffer_address(), NCHIP * fb, z) for z in self.z])
 
     # ------------------------------------------------------------------ host access (tests)
     def x_layout(self, X):
