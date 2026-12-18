@@ -72,7 +72,7 @@ static __attribute__((noinline)) void normalize_tiled([[maybe_unused]] unsigned 
         tile_regs_wait();
         for (unsigned t = 0; t < 3; ++t) {
             if constexpr (Final) {
-                // CB7 is a raw 3x9216-byte buffer. Use the BF16 format
+                // CB7 page sizes depend on the program. Use the BF16 format
                 // selected above at an explicit 2048-byte tile stride.
                 using Output = ckernel::experimental::LLKOperand<DataFormat::Float16_b, DEFAULT_TENSOR_SHAPE>;
                 const Output dst(get_local_cb_interface(7).fifo_wr_ptr + (offset >> 4) - 1);

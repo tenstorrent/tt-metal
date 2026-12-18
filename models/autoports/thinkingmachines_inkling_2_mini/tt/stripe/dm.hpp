@@ -176,8 +176,10 @@ inline void relay_rows(
         noc_async_write<2688>(addr, get_noc_addr(left & 255, left >> 8, addr), 2688);
         noc_async_write<2688>(addr, get_noc_addr(right & 255, right >> 8, addr), 2688);
     }
-    // Semaphores 1 and 2 retire before QKV distribution and attention.
-    const unsigned sem = first == 0 ? 1 : 2;
+    // A QKV reader can already be observing the attention epochs on
+    // semaphore 2. Use 7 for the second half. Its next release is from
+    // the coefficient owners after products from every worker arrived.
+    const unsigned sem = first == 0 ? 1 : 7;
     noc.async_write_barrier();
     Semaphore<>(sem).up(noc, left & 255, left >> 8, 1);
     Semaphore<>(sem).up(noc, right & 255, right >> 8, 1);

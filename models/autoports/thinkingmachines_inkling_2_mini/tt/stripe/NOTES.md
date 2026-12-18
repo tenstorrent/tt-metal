@@ -515,3 +515,34 @@ gaps, all three 9-column and four 11-column groups, and both mixture orders.
 Narrow single-row and multirow, wide and distributed variants passed five
 RISC builds each without PACK whole-vector spills. About 0.05 agent h
 through offline checks. Paired device comparisons pending.
+
+## B16 replay and row-sharing synchronization
+
+The 817b92a24a4 run started at 22:16 UTC after 40 minutes in the shared
+queue. Log 817b92a24a-1797632181, 0.0074 device h. At visit 18, B16
+INK_STRIPE_PRODUCT_ROWS passed the exact replay and comparison. The visit
+went from 1060.39 to 1053.87 µs. PACK product time for the second half
+of the front dropped from 8.55 to 6.47 µs. The split MLP went from 8.00
+to 6.06 µs. On the baseline, combining down partials alone took 9.75 µs
+of the front and 3.67 of the MLP. Applying the activated gates took 7.60
+and 2.95 µs. This first visit is only a sample.
+
+Adding INK_STRIPE_FETCH_ROWS failed the assertion comparing the repeated
+trace to its first output. 4608 of 36864 entries differed with maximum
+absolute error 0.07594 at row 14. The other candidates did not run.
+The second set of relay increments on semaphore 2 could release a fast
+QKV reader waiting for attention epoch one or two, before new projections
+or K and V were visible. Use semaphore 7 for the second half. Its next
+send requires products from all 24 workers of the receiving group, hence
+completion of every relay on that group. The first half retains semaphore
+1, which the front leader releases only after all 72 producers finish.
+A host dependency check verified both orderings. The updated B16 decoder
+passed three sets of five RISC builds and had no whole-vector PACK spills.
+Estimate 0.06 agent h and 0.022 device h for correction and retest. About
+0.04 agent h so far. Device retest pending.
+
+Separately, a comparison of 817b92a24a4 and 18ecf1a5448 stripe sources
+with the rest of the model fixed at 18ecf1a5448 checked builds without
+the new diagnostic flags. All 25 sets of native instruction words matched
+across B1 tiny, B16, wide QKV, wide MLP and distributed kernels. This
+check used the five offline RISC builds per configuration.
