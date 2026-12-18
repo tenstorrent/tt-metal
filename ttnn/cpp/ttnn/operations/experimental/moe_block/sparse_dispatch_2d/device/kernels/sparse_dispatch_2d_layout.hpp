@@ -74,6 +74,7 @@ constexpr uint32_t kMaxWaves = 2 * relay::kHeight;  // Two columns of wave count
 constexpr uint32_t kMaxPages = 160;                 // Bound the landing kernel's pending list to 640 bytes.
 constexpr uint32_t kCommandBytes = 16;
 constexpr uint32_t kVectorBytes = 32 * sizeof(uint16_t);
+constexpr uint32_t kMinGroups = 5;
 constexpr uint32_t kGroupBytes = 16 * kVectorBytes, kPackedVectors = 13;
 constexpr uint32_t kTileBytes = 2048, kRawTiles = 4, kIncomingTiles = 3;
 constexpr uint32_t kRawPage = kRawTiles * kTileBytes, kPage = kIncomingTiles * kTileBytes;
@@ -97,7 +98,8 @@ struct PacketPlan {
 constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
     const uint32_t pieces = row_bytes <= 7 * kGroupBytes ? 1 : 2;
     const uint32_t groups = row_bytes / (pieces * kGroupBytes);
-    if (groups < 5 || groups > 7 || groups * pieces * kGroupBytes != row_bytes || wire_bytes(groups) > payload) {
+    if (groups < kMinGroups || groups > 7 || groups * pieces * kGroupBytes != row_bytes ||
+        wire_bytes(groups) > payload) {
         return {};
     }
     return {pieces, groups, pieces * wire_bytes(groups) <= payload ? 1u : pieces};
