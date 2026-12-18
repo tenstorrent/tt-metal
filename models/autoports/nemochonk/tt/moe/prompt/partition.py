@@ -142,6 +142,17 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         header = 2 if rows == 8192 else 1
         lane_size = (((capacity + lanes - 1) // lanes + header) * 68 + 63) // 64 * 64
         assert lane_size == (69440 if rows == 8192 else 40384)
+        plan_flags = [("NEMO_LANE_PLAN", str(lane_plan))]
+        if full.lane_bias:
+            assert rows == 4096 and full.local_plans and lane_plan == 3
+            assert 7 <= full.lane_bias <= 16 and full.planner == 4
+            # The last period may be incomplete. Allocate all lanes for
+            # the longest (lane 0) so each remote read has one stride.
+            blocks, tail = divmod(capacity, 3 * full.lane_bias + 1)
+            longest = blocks * (full.lane_bias + 1) + (tail + 2) // 3
+            lane_size = ((longest + header) * 68 + 63) // 64 * 64
+            assert lane_size <= 44032
+            plan_flags.append(("NEMO_LANE_BIAS", str(full.lane_bias)))
     if large and full.slot_reuse:
         assert capacity == 1776
         size += 2 * capacity
@@ -205,7 +216,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     )
     kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", str(len(up) + len(down) + len(bonus)))]
     if lane_plan:
-        kplan.defines = [*kplan.defines, ("NEMO_LANE_PLAN", str(lane_plan))]
+        kplan.defines = [*kplan.defines, *plan_flags]
     kernels = [kplan]
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
@@ -391,7 +402,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC_LOG", str(readback.buffer_address()))]
             if lane_plan:
                 for op in kernels[-2:]:
-                    op.defines = [*op.defines, ("NEMO_LANE_PLAN", str(lane_plan))]
+                    op.defines = [*op.defines, *plan_flags]
             if configure_vc:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:

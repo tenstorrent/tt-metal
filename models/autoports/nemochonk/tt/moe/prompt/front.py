@@ -43,6 +43,7 @@ class Prompt:
     gate_panels = True
     planner = None
     local_plans = False
+    lane_bias = 0
     lane_plan = 0
     feed = 0
     packed_shared = None

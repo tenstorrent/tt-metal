@@ -18,7 +18,12 @@ constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
 constexpr uint32_t owners = 8 / banks;
 constexpr uint32_t lanes = MOE_LANES * banks;
 inline uint32_t source(uint32_t bank, uint32_t b) { return bank / banks * banks + (bank + b) % banks; }
+#ifdef NEMO_LANE_BIAS
+static_assert(MOE_BALANCE == 0 && lanes == 3 && NEMO_LANE_PLAN == 3);
+constexpr uint32_t rounds = NEMO_LANE_BIAS;
+#else
 constexpr uint32_t rounds = MOE_BALANCE;
+#endif
 constexpr uint32_t period = rounds * lanes + 1;
 static_assert(!MOE_PAIRS || !rounds);
 

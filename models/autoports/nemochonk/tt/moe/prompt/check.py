@@ -355,6 +355,7 @@ def main():
     p.add_argument("--steady-projection", type=int, nargs="+", choices=range(4), default=[Prompt.steady_projection])
     p.add_argument("--projection-lead", type=int, nargs="+", choices=range(4), default=[Prompt.projection_lead])
     p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
+    p.add_argument("--lane-bias", type=int, nargs="+", choices=(0, *range(7, 17)), default=[0])
     p.add_argument("--lane-plan", type=int, nargs="+", choices=range(4), default=[Prompt.lane_plan])
     p.add_argument("--planner", type=int, nargs="+", choices=range(5), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112, 280), default=[Prompt.route_rows])
@@ -443,11 +444,14 @@ def main():
         p.error("Use --tail-plan 0 N with --rows 4096 --dual --phases 2 --balance 0 --expert-vc one --fast-dual 1")
     if any(a.dram_reorder) and (a.tail_plan != [0] or a.dram_reorder[0]):
         p.error("Use --dram-reorder 0 N with --tail-plan 0")
+    if any(a.lane_bias) and (a.tail_plan != [0] or a.lane_bias[0] or a.compare_wide or any(a.dram_reorder)):
+        p.error("Use --lane-bias 0 N with --tail-plan 0 on local plans")
     experiments = [
-        (case, plan, dram)
+        (case, plan, dram, bias)
         for case in controls(a)
         for plan in (a.tail_plan if a.tail_plan and case[1] == 2 else [None])
         for dram in (a.dram_reorder if plan is not None else [0])
+        for bias in (a.lane_bias if plan is not None else [0])
     ]
     if a.rows is None:
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
@@ -559,7 +563,7 @@ def main():
                     lane_plan,
                     packet_tiles,
                     mode,
-                    ((expert_vc, phases, slot_reuse, reader_store), tail_plan, dram),
+                    ((expert_vc, phases, slot_reuse, reader_store), tail_plan, dram, lane_bias),
                     side,
                     network,
                     half,
@@ -759,6 +763,9 @@ def main():
                     print("pull rows", burst, flush=True)
                     Prompt.pull_rows = burst
                     Prompt.local_plans = tail_plan is not None
+                    Prompt.lane_bias = lane_bias
+                    if any(a.lane_bias):
+                        print("lane bias", lane_bias, flush=True)
                     Prompt.dram_reorder = dram
                     if any(a.dram_reorder):
                         print("DRAM reorder", dram, flush=True)

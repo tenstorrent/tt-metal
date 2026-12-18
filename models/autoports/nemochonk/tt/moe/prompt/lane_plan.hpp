@@ -10,10 +10,27 @@ constexpr uint32_t rows = 4096;
 #endif
 constexpr uint32_t capacity = (rows * 10 + 31 * 512) / 32, lanes = 3, stride = 34;
 constexpr uint32_t marks = 1 + rows / 128, header = (marks + stride - 1) / stride;
+#ifdef NEMO_LANE_BIAS
+static_assert(rows == 4096 && NEMO_LANE_BIAS >= 7 && NEMO_LANE_BIAS <= 16);
+constexpr uint32_t period = 3 * NEMO_LANE_BIAS + 1;
+constexpr uint32_t longest = capacity / period * (NEMO_LANE_BIAS + 1) + (capacity % period + 2) / 3;
+constexpr uint32_t words = ((longest + header) * stride + 31) / 32 * 32;
+static_assert(words * 2 <= 44032);
+#else
 constexpr uint32_t words = (((capacity + lanes - 1) / lanes + header) * stride + 31) / 32 * 32;
 static_assert(words * 2 == (rows == 4096 ? 40384 : 69440));
+#endif
 static_assert(lanes * words < (1u << 17));
-constexpr uint32_t offset(uint32_t group) { return group % lanes * words + (header + group / lanes) * stride; }
+constexpr uint32_t offset(uint32_t group) {
+#ifdef NEMO_LANE_BIAS
+    const auto phase = group % period;
+    const auto lane = phase % lanes;
+    const auto local = group / period * (NEMO_LANE_BIAS + (lane == 0)) + phase / lanes;
+    return lane * words + (header + local) * stride;
+#else
+    return group % lanes * words + (header + group / lanes) * stride;
+#endif
+}
 
 // Each expert receives assignments in increasing (row, route) order.
 // Above 65535 their low halfwords wrap once. Save how many are high in
@@ -24,10 +41,16 @@ struct Destinations {
     inline uint32_t get(uint32_t i, uint32_t low) const { return low + (uint32_t(i >= first_high) << 16); }
 };
 
-// Walk lanes 0,1,2 in order, advancing by one record on wrap.
+// The biased lists give lane 0 one extra group per period. The
+// planner visits groups in creation order, each consumer in local
+// order. For equal lengths, advance by one record on each wrap.
 // The final record on a lane starts strictly below the next header.
 struct Cursor {
     static_assert(lanes == 3 && capacity / lanes * stride < words);
+#ifdef NEMO_LANE_BIAS
+    uint32_t group = 0;
+    inline uint32_t take() { return offset(group++); }
+#else
     uint32_t next = header * stride;
     inline uint32_t take() {
         const uint32_t prev = next;
@@ -37,6 +60,7 @@ struct Cursor {
         }
         return prev;
     }
+#endif
 };
 
 // The same global group count and per-panel watermarks precede each
