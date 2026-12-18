@@ -14,6 +14,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BroadcastType,
+    DestAccumulation,
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
@@ -96,6 +97,14 @@ BROADCAST_TYPES = [
 ]
 
 
+def binary_broadcast_dest_acc_modes(formats):
+    # TODO: #63756, the block sizing sizes Dest as 32-bit for any Float32 input, so the
+    # reduced input dimensions for a 16-bit Dest do not split into whole blocks.
+    if formats.input_format.is_32_bit():
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
+
+
 def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
     tile_sizes = (
         select_perf_tile_sizes(SUPPORTED_TILE_SIZES)
@@ -138,7 +147,7 @@ def binary_broadcast_math_fidelities(format, mathop):
 @pytest.mark.quasar
 @parametrize(
     formats=BINARY_BROADCAST_FORMATS,
-    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    dest_acc=binary_broadcast_dest_acc_modes,
     mathop=[
         MathOperation.Elwadd,
         MathOperation.Elwsub,

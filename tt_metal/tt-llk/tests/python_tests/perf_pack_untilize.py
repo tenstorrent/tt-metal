@@ -9,7 +9,6 @@ from fast_untilize_common import (
     fast_untilize_formats,
 )
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
-from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     DestSync,
@@ -25,6 +24,7 @@ from test_pack_untilize import (
     PACK_UNTILIZE_WIDE_RT_DIMS,
     pack_untilize_block_ct_dim,
     pack_untilize_tile_dimensions,
+    pack_untilize_valid_dest_acc,
 )
 from test_pack_untilize import test_pack_untilize as run_pack_untilize
 
@@ -62,7 +62,7 @@ def pack_untilize_formats(benchmark):
 
 def pack_untilize_dest_acc_modes(benchmark, formats):
     if benchmark == PackUntilizeBenchmark.Standard:
-        return get_valid_dest_accumulation_modes(formats)
+        return pack_untilize_valid_dest_acc(formats)
     return fast_untilize_dest_acc_modes(formats)
 
 

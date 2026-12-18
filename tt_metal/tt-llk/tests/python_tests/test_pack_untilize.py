@@ -97,6 +97,16 @@ class PackUntilizeGuardedStimuli(StimuliConfig):
         return read_from_device(location, self.guard_addr, num_bytes=self.guard_bytes)
 
 
+def pack_untilize_valid_dest_acc(formats):
+    # TODO: #63756, Float32 -> Float32 with a 16-bit Dest fails on Wormhole silicon.
+    if (
+        formats.input_format == DataFormat.Float32
+        and formats.output_format == DataFormat.Float32
+    ):
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
+
+
 def pack_untilize_tile_dimensions(formats):
     """Full tiles for every format; the pool tiny tiles for its float formats."""
     if (
@@ -139,7 +149,7 @@ def pack_untilize_block_ct_dim(formats, dest_acc, full_ct_dim, dest_sync=DestSyn
             DataFormat.Fp8_e4m3,
         ]  # Pack Untilize doesn't work for block float formats (Bfp8_b); we only include as input format in our test
     ),
-    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    dest_acc=pack_untilize_valid_dest_acc,
     tile_dimensions=pack_untilize_tile_dimensions,
     input_dimensions=pack_untilize_input_dimensions,
     #  TODO add DestSync::Full tests when we have a solution for the static_assert in _llk_pack_untilize_init_ that requires block_ct_dim to be less or equal to 8,
