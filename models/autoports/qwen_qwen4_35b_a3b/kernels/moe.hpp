@@ -354,7 +354,10 @@ FORCE_INLINE void rp_issue(ReadPipe& p, uint32_t bank, uint32_t addr) {
     }
     cb_reserve_back(p.cb, (p.pending + 1) * p.bt);
     const uint32_t trid = (p.issued % p.depth) + 1;
-    const uint8_t nc = (NCT("gu_split") && (p.issued & 1)) ? uint8_t(1 - noc_index) : uint8_t(noc_index);
+    // gu_split = n > 0: every n-th block on the other NOC (2: alternate; 4: balances the NCRISC down stream, which
+    // reads 1/3 of an item's bytes on the other NOC; one NOC caps a bank at ~42-49 GB/s, both reach ~63: bench_dram)
+    constexpr uint32_t GS = NCT("gu_split");
+    const uint8_t nc = (GS && (p.issued % (GS ? GS : 1)) == GS - 1) ? uint8_t(1 - noc_index) : uint8_t(noc_index);
     p.nc[p.issued % p.depth] = nc;
     const uint64_t src = get_noc_addr_from_bank_id<true>(bank, addr, nc);
     noc_async_read_set_trid(trid, nc);
