@@ -12,14 +12,24 @@
 
 namespace pf {
 #ifdef SHORT_DIRECT
-static_assert(ALL_HEADS && (SHARDS == 2 || SHARDS == 4) && QUERIES == 2 && TOKENS == EPOCH);
-inline uint32_t row_base(uint32_t i) { return get_write_ptr(SORT) + i * 65536; }
+static_assert(ALL_HEADS && LOCAL_ROWS == 1 && TOKENS == EPOCH);
+static_assert((QUERIES == 2 || QUERIES == 4) && SHARDS <= 4);
+inline uint32_t row_base(uint32_t i) { return get_write_ptr(SORT) + i * (131072 / QUERIES); }
 
-// The two owners read their full raw rows from the same local slots
+// The owners read their full raw rows from the same local slots
 // on every shard. No shard can release these slots before the last read.
 inline void exchange_short(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
     const auto sem = get_semaphore(5);
     const auto row = id % SHARDS;
+#ifdef SPLIT_DIRECT
+    // The inter-shard barrier below separates this local handoff
+    // from reuse of semaphore 4 to release the shared score lists.
+    if (split_direct(first + nr, nr)) {
+        auto gate = words(get_semaphore(4));
+        noc_semaphore_wait(gate, 1);
+        noc_semaphore_set(gate, 0);
+    }
+#endif
     auto peer = [&](uint32_t j, uint32_t addr) {
         const auto xy = get_arg_val<uint32_t>(9 + id - row + j);
         return get_noc_addr(xy >> 16, xy & 65535, addr);
@@ -31,7 +41,8 @@ inline void exchange_short(uint32_t id, uint32_t first, uint32_t nr, uint32_t lo
     noc_semaphore_wait(words(sem), SHARDS);
     if (row < nr && first + row >= TOP) {
         const auto hist = get_write_ptr(CUTOFF);
-        const auto scores = hist + 16384;
+        static_assert((QUERIES + SHARDS) * 8192 + 131072 + 65536 <= 262144);
+        const auto scores = hist + QUERIES * 8192;
         const auto counts = scores + 131072;
         const auto scratch = counts + SHARDS * 8192;
         const auto end = first + nr;
@@ -158,7 +169,11 @@ inline void index(
     auto row_addr = [&](uint32_t r) {
 #ifdef DIRECT_MERGE
         if (direct) {
+#ifdef SHORT_DIRECT
+            return row_base(r);
+#else
             return row_base(r) + (r / 2) * boundary(origin + first + nr, 1) * 4;
+#endif
         }
 #endif
         return r < half ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes;

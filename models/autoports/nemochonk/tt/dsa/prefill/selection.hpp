@@ -227,7 +227,7 @@ inline void select(
     }
 }
 
-#ifdef SPLIT_DIRECT
+#if defined(SPLIT_DIRECT) && !defined(SHORT_DIRECT)
 // The two direct rows have at most 32768 scores apiece. Their
 // candidate positions fit in uint16_t, leaving room for both passes.
 template <uint32_t Half>

@@ -69,6 +69,7 @@ def check(mesh, ckpt, args):
             pair.stage.split_kv = False
             pair.stage.split_direct = False
             pair.stage.short_direct = False
+            pair.stage.windows384 = False
             pair.stage.long_shards = None
             pair.stage.split_merge = False
         src, dst = [allocate(mesh, 3 * n, 3072) for _ in range(2)]

@@ -47,7 +47,8 @@ class DSA:
     block_qk = False
     split_kv = True
     split_direct = True
-    short_direct = False
+    short_direct = True
+    windows384 = False
     long_shards = None
     split_merge = False
     refine = None
@@ -79,6 +80,29 @@ class DSA:
     def allocate(self, rows):
         self.normalized_x = allocate(self.mesh, rows, 3072)
 
+    def windowed(self, rows, piece):
+        # Put any irregular piece first, where shorter scans make its
+        # smaller worker count less expensive. Always reuse local row zero.
+        if rows % 128 or self.long_shards:
+            sizes = [min(512, rows - off) for off in range(0, rows, 512)]
+        else:
+            count, tail = divmod(rows, 384)
+            if tail == 128 and count:
+                tail += 384
+                count -= 1
+            sizes = ([tail] if tail else []) + [384] * count
+        offset = 0
+        ops = []
+        for size in sizes:
+            ops.append(piece(offset, size))
+            offset += size
+
+        def run():
+            for op in ops:
+                op()
+
+        return run
+
     def bind(self, projected, mixed, rows, metadata=None, row_offset=0):
         assert self.cache is not None
         hybrid = self.hybrid or self.hybrid_native
@@ -92,6 +116,8 @@ class DSA:
             if metadata is not None and context >= 32768 and rows >= 128:
                 if rows < 256:
                     sharing = (4, 8) if context <= 65536 and not hybrid else (2, 4)
+                elif self.windows384 and rows == 384:
+                    sharing = (4, 4)
                 elif rows < 512:
                     sharing = (2, 2)
                 elif rows < 1024:
@@ -113,7 +139,9 @@ class DSA:
                 )
         if sharing is not None:
             queries, shards = sharing
-            owned = (self.own_queries or hybrid) and rows in (128, 256, 512)
+            parallel = self.windows384 and rows == 384 and queries == shards == 4
+            owned = parallel or ((self.own_queries or hybrid) and rows in (128, 256, 512))
+            direct = (self.direct or hybrid) and owned and (queries, shards) == (4, 2)
             compact = self.compact or (hybrid and context > 32768)
             options.update(
                 fabric=True,
@@ -123,14 +151,14 @@ class DSA:
                 dense_groups=self.dense_groups and owned,
                 block_qk=self.block_qk and owned,
                 split_kv=self.split_kv and owned,
-                split_direct=self.split_direct and owned and (self.direct or hybrid) and (queries, shards) == (4, 2),
-                short_direct=self.short_direct and owned and queries == 2 and shards in (2, 4),
+                split_direct=self.split_direct and (direct or parallel),
+                short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),
                 compact=compact,
-                paired=self.paired and rows in (128, 256, 512),
+                paired=self.paired and rows in (128, 256, 384, 512),
                 burst=self.burst and owned,
                 preload_scores=self.preload_scores and compact,
                 full_stripe=self.full_stripe and not compact,
-                direct=(self.direct or hybrid) and owned and (queries, shards) == (4, 2),
+                direct=direct,
                 refine=self.refine if shards > 1 else False,
             )
         return bind(

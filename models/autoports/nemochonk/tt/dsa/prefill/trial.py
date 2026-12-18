@@ -33,6 +33,7 @@ def main():
         "split_kv",
         "split_direct",
         "short_direct",
+        "windows384",
         "split_merge",
         "refine",
     )

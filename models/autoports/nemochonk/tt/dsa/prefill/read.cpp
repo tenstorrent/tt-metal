@@ -200,7 +200,12 @@ void kernel_main() {
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(SECOND_LOGITS));
                 for (uint32_t j = 0; j < 2; ++j) {
+#ifdef SHORT_DIRECT
+                    static_assert(QUERIES == 4 && SHARDS == 4);
+                    const auto dst = get_read_ptr(SORT) + (1 + 2 * j) * 32768;
+#else
                     const auto dst = hist + 131072 + j * boundary(end, 1) * 4;
+#endif
                     add_scores(1 + j * 2, start + i - lo, k - lo, hi - lo, scores, dst, hist, sizes[j]);
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
@@ -281,10 +286,12 @@ void kernel_main() {
                 }
                 const auto gate = words(get_semaphore(4));
                 noc_semaphore_set(gate, 1);
+#ifndef SHORT_DIRECT
                 noc_semaphore_wait(gate, 2);
                 invalidate_l1_cache();
                 select_direct<1>(id, start + i, get_read_ptr(IDS), hist, get_read_ptr(SORT));
                 noc_semaphore_set(gate, 3);
+#endif
             }
 #endif
 #ifdef SPLIT_INDEX

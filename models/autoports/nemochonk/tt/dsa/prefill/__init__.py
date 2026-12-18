@@ -122,7 +122,7 @@ def bind(
         assert trim_merge and split_index
         aliases[0] = [37, 38]
     if split_direct:
-        assert direct and not split_index
+        assert (direct or (short_direct and queries == shards == 4)) and not split_index
     if split_index or split_direct:
         aliases.setdefault(7, []).append(34)
 
@@ -225,7 +225,7 @@ def bind(
         assert 0 <= row < tokens and trace.shape[-1] == 128
         cache_options.append(("PROBE_INDEX", str(row)))
     if short_direct:
-        assert own_queries and queries == 2 and shards in (2, 4) and not direct
+        assert own_queries and ((queries == 2 and shards in (2, 4)) or queries == shards == 4) and not direct
         cache_options.extend([("SHORT_DIRECT", "1"), ("DIRECT_MERGE", "1")])
     if direct:
         assert own_queries and queries == 4 and shards == 2

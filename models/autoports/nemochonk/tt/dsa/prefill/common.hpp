@@ -92,7 +92,7 @@ constexpr uint32_t live_rows(uint32_t first, uint32_t id, uint32_t live, uint32_
 }
 constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 #ifdef DIRECT_MERGE
-    if (QUERIES == 4 && count <= 32768 && index == 1) {
+    if (QUERIES == 4 && SHARDS == 2 && count <= 32768 && index == 1) {
         return (count + 63) / 64 * 32;
     }
 #endif
