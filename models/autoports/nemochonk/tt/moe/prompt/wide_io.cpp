@@ -173,7 +173,7 @@ void kernel_main() {
         for (uint32_t row = base + first; row < end; row += helpers) {
             sum_row(row);
         }
-        notify(senders, links, 8 + p / 4, 1u << shift);
+        notify(senders, links, p / 4, 1u << shift);
         if (!base) {
             events::stamp(last + 1);
         }

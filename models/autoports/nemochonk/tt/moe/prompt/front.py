@@ -239,9 +239,7 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_GUARD_PROJECTION", "1")]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         if panels:
-            participants = ranges(
-                self.up + self.down + self.helpers + (self.senders if tail else []) + ([self.plan] if early else [])
-            )
+            participants = ranges(self.up + self.down + self.helpers + ([self.plan] if early else []))
             sems.extend(
                 ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, participants, 0)
                 for i in range(8, 16 if self.l1 else 12)

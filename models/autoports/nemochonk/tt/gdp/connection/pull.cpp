@@ -27,7 +27,7 @@ void kernel_main() {
         if (i % 128 < links) {
             uint32_t p = i / 128;
             uint32_t shift = 8 * (3 - p % 4);
-            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
+            auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(p / 4));
             noc_semaphore_wait_min(flag, 16 * (0x01010101u & (~0u << shift)));
         }
 #endif

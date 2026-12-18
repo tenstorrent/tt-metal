@@ -1,4 +1,4 @@
-Current item: Verify combined prompt schedules against 2048 baseline | Started 2026-12-18T04:56:16Z | Next: Resolve shortcut routing at layer 27 and check session logits | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Free the fabric sender semaphore slots and verify streamed expert reduction | Started 2026-12-18T04:56:54Z | Next: Correct gate rounding and measure full prompt | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -434,3 +434,5 @@ b66e9e5e2f 1797569454 completed the audit of static CBs in 51 layouts / 6846 des
 04:56 UTC. Estimate 0.25 h. 1797569706 7a7237c3dd complete DSA program owns queries and directly reads striped key data. Update, residual and KV/index caches exact vs 512-row control. Prefix 2027 12.98→7.21 µs/row, 30720 21.53→11.69. Combined upper gain ~2.6s at 32768. Combine with GDP mode 16379 and parallel L1-panel MoE with rolling 16-row tiles, 8 bursts ahead and 128-row fabric windows. Compare last logits at every length with 1797568138.
 
 1797569694 layer 27 multirow precise BF16 still missed one route in 4, relative routed error 0.07258 and output 0.01543. 1797569741 FP32 storage on layers 27, 5, 14 matched 11/12, including layer 5 position 17. Layer 27 position 511 exact on actual BF16 shortcut, differs from teacher and misses output threshold (0.04409). 1797569521 aligned prefix snapshots hit 32736 of 32768, same greedy IDs but maximum returned log probability difference 0.04063. 115/161 host sampled (requested logprobs). Keep generated snapshots experimental pending distribution check. Release launcher selects at most 524288 BF16 pool tokens unless context requires more, guards developer endpoints behind an opt-in flag.
+
+04:56 UTC. 3e4b960f99 1797569755 failed during descriptor creation. L1-projection + tail attached all 16 semaphore IDs to the sender workers, leaving none for the bidirectional fabric link teardown and flow control. The job guard performed an unclean-exit reset. Use 0–3 on senders for routed arrivals. The same indices on separate helper cores receive fabric delivery notices. Keep helper 8–11 for W2 completion. Estimated correction 0.05 h.
