@@ -220,14 +220,14 @@ def test_build_collate_takes_the_cp_collate_under_cp():
 # ── sdpa_backward config parsing ──────────────────────────────────────────────
 
 
-def test_sdpa_backward_from_string():
+def test_sdpa_backward_from_string(expect_error):
     assert ttml.ops.attention.SDPABackward.from_string("default") == ttml.ops.attention.SDPABackward.Default
     assert ttml.ops.attention.SDPABackward.from_string("relay") == ttml.ops.attention.SDPABackward.Relay
-    with pytest.raises(ValueError, match="Unknown sdpa_backward"):
+    with expect_error(ValueError, "Unknown sdpa_backward"):
         ttml.ops.attention.SDPABackward.from_string("unknown")
 
 
-def test_parse_model_config_sdpa_backward_and_example_yaml():
+def test_parse_model_config_sdpa_backward_and_example_yaml(expect_error):
     default_cfg = parse_model_config({"transformer_config": {"model_type": "llama"}})
     assert isinstance(default_cfg.spec, LlamaSpec)
     assert default_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Default
@@ -252,11 +252,11 @@ def test_parse_model_config_sdpa_backward_and_example_yaml():
     assert isinstance(linked_model_cfg.spec, LlamaSpec)
     assert linked_model_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
 
-    with pytest.raises(ValueError, match="model_type=llama"):
+    with expect_error(ValueError, "model_type=llama"):
         parse_model_config({"transformer_config": {"model_type": "gpt2", "sdpa_backward": "relay"}})
 
 
-def test_sdpa_backward_cli_and_builder_wiring(monkeypatch):
+def test_sdpa_backward_cli_and_builder_wiring(monkeypatch, expect_error):
     parsed = _build_parser().parse_args(["--sdpa-backward", "relay"])
     assert parsed.sdpa_backward == "relay"
 
@@ -269,19 +269,19 @@ def test_sdpa_backward_cli_and_builder_wiring(monkeypatch):
     _build_llama(llama_cfg, ttml.parallel.TPStrategy.NONE)
     assert captured["cfg"].sdpa_backward == ttml.ops.attention.SDPABackward.Relay
 
-    with pytest.raises(SystemExit, match="Unknown sdpa_backward"):
+    with expect_error(SystemExit, "Unknown sdpa_backward"):
         _apply_sdpa_backward_override(llama_cfg, "bogus")
 
     gpt2_cfg = parse_model_config({"transformer_config": {"model_type": "gpt2"}})
-    with pytest.raises(SystemExit, match="model_type=llama"):
+    with expect_error(SystemExit, "model_type=llama"):
         _apply_sdpa_backward_override(gpt2_cfg, "relay")
 
 
-def test_sdpa_backward_rejects_composite_and_context_parallel(monkeypatch):
+def test_sdpa_backward_rejects_composite_and_context_parallel(monkeypatch, expect_error):
     from ttml.models.llama import LlamaConfig
     import ttml.models.llama.gqattn as gqattn
 
-    with pytest.raises(ValueError, match="use_composite_sdpa"):
+    with expect_error(ValueError, "use_composite_sdpa"):
         LlamaConfig(
             hidden_size=128,
             num_hidden_layers=1,
@@ -294,7 +294,7 @@ def test_sdpa_backward_rejects_composite_and_context_parallel(monkeypatch):
         )
 
     monkeypatch.setattr(gqattn, "context_parallel_axis", lambda: "cp")
-    with pytest.raises(ValueError, match="context parallelism"):
+    with expect_error(ValueError, "context parallelism"):
         gqattn.GroupedQueryAttention(
             embedding_size=128,
             num_heads=2,

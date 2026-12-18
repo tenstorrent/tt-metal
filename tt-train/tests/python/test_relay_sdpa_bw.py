@@ -47,7 +47,7 @@ def _backward_ran_relay(out) -> bool:
     return any("RelaySDPABackwardDeviceOperation" in name for name in ttnn.graph.extract_calltrace(captured))
 
 
-def test_sdpa_backward_relay_matches_default_and_rejects_mask():
+def test_sdpa_backward_relay_matches_default_and_rejects_mask(expect_error):
     rng = np.random.default_rng(42)
     q_np, k_np, v_np, dout_np = (rng.uniform(-1.0, 1.0, size=(1, 2, 256, 64)).astype(np.float32) for _ in range(4))
 
@@ -77,13 +77,13 @@ def test_sdpa_backward_relay_matches_default_and_rejects_mask():
     q, k, v = _to_ag(q_np), _to_ag(k_np), _to_ag(v_np)
     mask_ag = _to_ag(np.tril(np.ones((1, 1, 256, 256), dtype=np.float32)))
     for mask_arg in (mask_ag, mask_ag.get_value()):
-        with pytest.raises(RuntimeError, match="explicit attention mask"):
+        with expect_error(RuntimeError, "explicit attention mask"):
             ttml.ops.attention.scaled_dot_product_attention(
                 q, k, v, mask=mask_arg, backward=ttml.ops.attention.SDPABackward.Relay
             )
 
 
-def test_llama_config_sdpa_backward_relay_matches_default():
+def test_llama_config_sdpa_backward_relay_matches_default(expect_error):
     from ttml.models.llama import Llama, LlamaConfig
 
     base_kw = dict(
@@ -135,5 +135,5 @@ def test_llama_config_sdpa_backward_relay_matches_default():
             rel_l2 = np.linalg.norm(got - ref) / denom
             assert np.isfinite(rel_l2) and rel_l2 < 2e-2, f"{name} rel_l2={rel_l2}"
 
-    with pytest.raises(ValueError, match="use_composite_sdpa"):
+    with expect_error(ValueError, "use_composite_sdpa"):
         LlamaConfig(**base_kw, use_composite_sdpa=True, sdpa_backward=ttml.ops.attention.SDPABackward.Relay)
