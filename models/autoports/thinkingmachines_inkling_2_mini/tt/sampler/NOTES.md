@@ -1,0 +1,12 @@
+# Sampling from TP4 output logits
+
+## Design
+
+The checkpoint specifies temperature 1.0 and no truncation. The pinned card supplies no further benchmark sampling settings. The evaluation recipe requests top_k 0 (unbounded) and top_p 1. A 32-candidate sampler would change the recipe. Target all k through the active vocabulary of 200,058, including the unset convention, and all p in (0,1]. Penalties and logprobs remain on the plugin's host path. The sampler consumes the plugin's per-row values directly, before the stock common sampler's 32-candidate conversion.
+
+- Fast path for full-distribution and greedy sampling. Partition the 50,016 local logits into 72 ranges. Each pack RISC computes the maximum of score = logit + temperature × Gumbel noise over its own range. With temperature zero it directly compares logits, resolving ties by lower token ID. Exchange only the winners across TP4 with the layer's existing fabric transport. A second small program compares winners and writes the next token into the persistent input buffer. Per-chip reads are 200,064 bytes per row, at least 0.39 µs per row at 512 GB/s. At B1/16 the transport sends a padded 128/2,048 byte record per worker. The isolated two-phase transport probe takes 21/64 µs. Expect vector arithmetic and dispatch to dominate.
+- Filtered path when any row requires truncation. Gather the four shards of each row on device. Use a size threshold from an integer radix histogram for top-k and a cumulative-mass threshold for top-p on the surviving values. Apply the same Gumbel race to the retained logits. No sorting network cap. One 800 KiB L1 workspace per row fits a single worker. The larger exchange moves one FP32 tile per worker per row, with a payload floor of 4.42 µs per row and about 59 µs per row in the synthetic transport probe. Filtering work scales with active vocabulary, so keep its trace separate.
+- Both paths derive Philox draws from the full 64-bit seed, absolute prediction position and global token ID. Per-step progress comes from advancing active positions in place, preserving inactive slots. The sampler has no slot-specific counter. Unspecified seeds are freshly initialized at parameter upload.
+- Verify active vocabulary masking, exact greedy ties, reference draws from an independent CPU implementation, mixed temperatures, signed seeds above 2²⁴, fresh unseeded requests, row movement, replay invariance across batch sizes and top-k/p edge cases. Time the two modes separately.
+
+Initial estimate 0.6 agent hours from 16:09:30 UTC, including the design and first probes.

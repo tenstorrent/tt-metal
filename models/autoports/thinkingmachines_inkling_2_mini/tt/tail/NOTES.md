@@ -31,3 +31,5 @@ Logits were bitwise equal across batch sizes on the shared prefix and on eager v
 Plan one core per embedding row up to 72 cores, repeating over the input in strides of 72 for wider prefill. Each token still reads a 128-byte aligned page of 32 IDs. The DRAM bound scales linearly to 92.67 µs at 2,048 rows. The projection uses per-core runtime arguments to pick one arbitrary source row for each requested output. Estimate 0.08 h to implement and test on the same 32-token goldens repeated across input pages.
 
 578947ccdb passed through 32 rows and mismatched 37.8% of embedding elements at 131 rows. Elapsed 0.039 h. Estimate 0.05 h to gate repeated reads by the completion of each pack RISC row through a writer-to-reader credit. The unpack side can pop the input CB while pack still uses its L1 address.
+
+bd49b57c475 passed the narrow probes and the widened inputs. Time under trace was 45.704 µs for 131 rows and 474.673 µs for 2,048, with max error 7.63e-6. The arbitrary-index projection returned bitwise identical logits for selected, reordered and repeated source indices. Elapsed 0.022 h.
