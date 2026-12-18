@@ -10,7 +10,7 @@ unpacker's legality tables, and the multiplier's width per fidelity phase. They
 sit side by side in this file so two of them are easy to compare.
 """
 
-from typing import ClassVar
+from typing import ClassVar, Optional
 
 # The shared legal-pair table, read only to check this model against and to
 # word a refusal. constraints.py keeps it private and exposes no accessor.
@@ -25,7 +25,7 @@ from .storage import (
     FP32_MANTISSA_BITS,
     SRC_MANT_BITS,
 )
-from .units import Fpu, Pack, Unpack
+from .units import Fpu, Pack, Sfpu, Unpack
 
 BLOCK_FLOAT_FORMATS = frozenset(f for f in DataFormat if f.is_block_float())
 MX_FORMATS = frozenset(f for f in DataFormat if f.is_mx_format())
@@ -46,8 +46,8 @@ _QUASAR_PACK_NARROW = (
 class ArchGolden:
     """One unit per hardware stage, for one architecture.
 
-    There is no SFPU unit. Nothing here models the SFPU, so it would be an
-    empty class that every architecture has to supply.
+    The SFPU is optional, since only Quasar's is modelled. An architecture
+    without one leaves it as None, and asking for it raises.
 
     The units are annotated class attributes rather than
     ``@property @abstractmethod``. A subclass that overrides a property with a
@@ -64,6 +64,8 @@ class ArchGolden:
     fpu: ClassVar[Fpu]
     #: Dest -> L1.
     pack: ClassVar[Pack]
+    #: Dest -> LREG, the vector arithmetic there, and back to Dest.
+    sfpu: ClassVar[Optional[Sfpu]] = None
 
     def __init_subclass__(cls, **kwargs) -> None:
         super().__init_subclass__(**kwargs)
@@ -190,6 +192,8 @@ class QuasarArch(ArchGolden):
         saturates_integer_output=True,
         dest_ties_away=False,
     )
+    # Measured on the Quasar simulator only.
+    sfpu = Sfpu()
 
 
 # ----------------------------------------------------------------------
