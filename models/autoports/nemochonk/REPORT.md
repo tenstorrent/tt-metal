@@ -1,4 +1,4 @@
-Current item: Apply globally shared index cutoff and GDP projection schedule, split expert projection traffic | Started 2026-12-18T10:52:49Z | Next: Review B1 router timing and sampled route comparison | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Compare local KV staging for short-prompt attention and verify router arithmetic | Started 2026-12-18T10:54:33Z | Next: Review B16 calibration, launch short eval checkpoint | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1394,3 +1394,7 @@ Preemption probe estimate 0.12 h, duration 2–5 minutes on the board. Force two
 10:52 UTC. 1797591047 at 0bc0e55df1 on eight real 262144-key captures retained all IDs, cache and attention output, with index readback on. Global cutoff mean 43.976→19.840 µs/token. Layers 5/12/21/30/39/48/57/64 before 60.26/40.21/36.96/38.72/38.10/52.05/38.91/46.61, after 30.90/17.89/19.46/17.46/19.15/19.05/17.51/17.30. Apply to 262144+ tables, expect −193 µs/token at a 262144 prefix. 1797591029 GDP windows exact at T128/512 incl. partial and empty. Full 512 908.214→889.910 µs. Use 2899390185467 throughout. T2048 1797591097 extra upfront preparation 2324/2320/2361 vs 2316 prior, drop.
 
 Plan 0.20 h. Currently all 40 gate and latent input streams read on NoC1 from 16 tilers (503 MB, 728 µs floor at 43.2 GB/s per source, >1100 µs observed for T2048). Move 16 gate readers to NoC0 after projection weights load, using the other RISC for top-k. Keep the network used for the main expert weights and activations unchanged. Floor becomes 437 µs for the remaining 24 streams, expect 100–200 µs savings including synchronization and gate selection. Each gate slice still has all 16 output writes acknowledged before any consumer uses it.
+
+10:54 UTC. 1797591135 L48 heterogeneous synthetic keys with original screening 37.56/73.31/134.26 µs/token vs 23.35/38.93/71.81 global at prefixes 262144/524288/1048064, exact. 1797591198 schedule 7→2097159, L5 126.955→122.792 µs, L27 125.277→123.757, L61 125.001→123.197. Exact probability calculation by one reciprocal worth about 70 µs/step in this run. Combine with 1114119 (schedule 3211271).
+
+Estimate 0.16 h on staged KV. 128 KiB reserved on each of 96 workers, enough to stage 12288 keys and values per rank once in 0.064 µs/token. At 1.2 µs/token per query spent gathering 2048 keys and values with 1.024 µs/token bandwidth minimum, offloading at least half the reads to the mesh could save 0.3–0.5 µs/token in short contexts. Cross-check selected rows and head values on a range including both sides of the 2048-key boundary. No change to released table layout during the test.

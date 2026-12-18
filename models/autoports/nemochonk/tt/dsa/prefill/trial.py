@@ -41,6 +41,7 @@ def main():
         "dual_sender",
         "fast_scatter",
         "share_short",
+        "local_kv",
         "shared_strips",
         "down128",
         "prefetch_panels",

@@ -1034,3 +1034,37 @@ larger if the slowest worker changes at each synchronization point.
 At 1M, monotonically increasing synthetic scores triggered 84 exact
 fallbacks in a single row on the busiest shard across all three
 schedules. All ordered keys, positions and thresholds still matched.
+
+### Reuse K and V in the short prompt attention window
+
+Estimate 0.18 h. On 1797588081, remapping and gathering 2048 BF16
+K/V rows took 456.5 and 491.3 µs on the median worker at prefixes
+16384 and 32384. The DRAM floor for 96 × 2048 × 1024 B is 393.2
+µs (1.024 µs/token). A single worker's QK and PV schedule uses
+1024 full tile products at HiFi4, at least 194.2 µs at 256 cycles
+per product, or 0.506 µs/token. Tilization, exponentiation, softmax,
+extra precision and overlap determine the real execution floor.
+Use the cache-population barrier to stage 128 BF16 K/V rows on each
+of 96 workers at an additional DRAM cost up to 24.6 µs per window.
+Assign rows round robin. Read both 512-byte halves over NoC as needed
+in exactly the same ID order. At 32 B per cycle, the per-worker NoC
+injection floor is 48.5 µs excluding contention. Aim to reduce the
+median K/V phase by 0.3–0.5 µs/token for contexts 4K–16K, equivalent
+to 79–131 ms over all 32768 rows in eight layers if sustained. Add
+instrumentation separating math backpressure and actual transfers.
+
+Implementation and host checks took 0.06 h. Compare --local-kv
+with the direct path using --profile and --check-transport. The
+extra scratch is a 128 KiB KV array plus 8 KiB to hold the upper
+address words, for a peak allocation of 754 KiB on a worker with
+a 32768-byte table. Score projection using 64 real queries and
+the first and last 32K key slices in each of the eight 262144-row
+captures predicted a mean 68.2% hit rate for the first 4096 and
+last 8192 rows together, versus 57.3% for the latest 12288 alone.
+These estimates use truncated index histories. With shorter prompts
+up to 12288, all rows are resident. Unwritten slots in the new
+window come from projected BF16 K,V directly. A simulated page
+table and attention gather checked 1200 partial and full launches,
+9,753,253 staged rows, 9,587,582 reads of K or V from peer scratch
+and 1,986,304 direct reads. All addresses matched the logical rows
+of the original 11,573,886 direct reads.

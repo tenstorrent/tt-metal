@@ -79,6 +79,7 @@ def run(
     dual_sender,
     fast_scatter,
     share_short,
+    local_kv,
     row_max,
     multicast_halves,
     multicast_tiles,
@@ -240,6 +241,7 @@ def run(
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
         share_short=share_short,
+        local_kv=local_kv,
         row_max=row_max,
         multicast_halves=multicast_halves,
         multicast_tiles=multicast_tiles,
@@ -269,6 +271,10 @@ def run(
             detail = data[:, 7:11] / data[:, 1:2] / 1350
             print("microseconds per core per query, KV gather / wait for output / unpack / TP return")
             print("short p50", detail.median(dim=0).values.tolist(), "max", detail.amax(dim=0).tolist())
+            if split_kv and not compressed:
+                breakdown = data[:, 11:16] / data[:, 1:2] / 1350
+                print("microseconds per core per query, K credit / V credit / issue / barrier / K elapsed")
+                print("gather p50", breakdown.median(dim=0).values.tolist(), "max", breakdown.amax(dim=0).tolist())
         if scan_profile:
             detail = data[:, 7:16] / data[:, 1:2] / 1350
             print("microseconds per core per query, concurrent counters")
@@ -405,6 +411,7 @@ def run(
             or dual_sender
             or fast_scatter
             or share_short
+            or local_kv
             or multicast_index
             or multicast_quarters
             or multicast_halves
@@ -591,6 +598,7 @@ def check_case(mesh, args, ckpt, path):
                 a.dual_sender,
                 a.fast_scatter,
                 a.share_short,
+                a.local_kv,
                 a.row_max,
                 a.multicast_halves,
                 a.multicast_tiles,
@@ -641,6 +649,7 @@ def main():
     parser.add_argument("--dual-sender", action="store_true")
     parser.add_argument("--fast-scatter", action="store_true")
     parser.add_argument("--share-short", action="store_true")
+    parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--row-max", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")

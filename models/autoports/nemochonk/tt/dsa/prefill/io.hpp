@@ -2,6 +2,10 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 #include "common.hpp"
+#ifdef SHORT_TIMING
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#endif
 #ifdef SPLIT_KV
 #include "../cache_io.hpp"
 #endif
@@ -35,6 +39,27 @@ inline void zero(uint32_t p, uint32_t bytes) {
     }
 }
 #ifdef SPLIT_KV
+#ifdef LOCAL_KV
+// One stripe across the 96 workers is contiguous in logical token
+// order. Place the first 4096 and the most recent 8192 rows in L1.
+// At shorter lengths the two ranges join without overlap.
+constexpr uint32_t KV_ROWS = 52, RESIDENT_PREFIX = 4096, RESIDENT = 128 * WORKERS;
+static_assert(WORKERS == 96 && TOKENS == 384 && SHARDS == 4 && QUERIES == 4);
+constexpr uint32_t skip_rows(uint32_t end) { return end > RESIDENT ? end - RESIDENT : 0; }
+constexpr uint32_t staged_token(uint32_t flat, uint32_t skip) { return flat < RESIDENT_PREFIX ? flat : flat + skip; }
+constexpr uint32_t staged_index(uint32_t row, uint32_t skip) {
+    return row < RESIDENT_PREFIX ? row : row < RESIDENT_PREFIX + skip ? RESIDENT : row - skip;
+}
+inline uint64_t peer_kv(uint32_t flat) {
+    const auto xy = get_arg_val<uint32_t>(9 + flat % WORKERS);
+    return get_noc_addr(xy >> 16, xy & 65535, get_read_ptr(KV_ROWS) + flat / WORKERS * 1024);
+}
+#endif
+#ifdef SHORT_TIMING
+inline uint32_t gather_stamp() {
+    return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+}
+#endif
 template <uint32_t Half>
 inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     static_assert(ALL_HEADS && EPOCH == TOKENS && Half < 2);
@@ -48,12 +73,33 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     auto physical = words(tmp + Half * 4096);
     const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes);
     const auto valid = length(count);
+#ifdef LOCAL_KV
+    const auto info = get_read_ptr(INFO);
+    const auto skip = skip_rows(words(info)[0] + valid_rows(info));
+    // TEMP has 8 KiB for low address words, the page table, then
+    // 8 KiB for high words. Each data mover owns half of each array.
+    constexpr auto high_offset = 8192 + ((TABLE_BYTES + 2047) & ~2047u);
+    auto high = words(tmp + high_offset + Half * 4096);
+#endif
+#if defined(SHORT_TIMING) && !defined(BFP8_CACHE)
+    constexpr bool measure = Half == 1;
+    const auto begin = measure ? gather_stamp() : 0;
+    uint32_t credit[2] = {}, issue = 0, barrier = 0, key_end = 0;
+#endif
     for (uint32_t k = 0; k < valid; k += 32) {
         const auto first = k + Half * 16;
         const auto n = rows(first, 16, valid);
         for (uint32_t j = 0; j < n; ++j) {
             const auto row = count > TOP ? words(ids)[first + j] : first + j;
+#ifdef LOCAL_KV
+            const auto flat = staged_index(row, skip);
+            const auto src =
+                flat < RESIDENT ? peer_kv(flat) : kv.get_noc_addr(table[row / block] * block + row % block);
+            physical[k / 2 + j] = static_cast<uint32_t>(src);
+            high[k / 2 + j] = src >> 32;
+#else
             physical[k / 2 + j] = table[row / block] * block + row % block;
+#endif
         }
     }
     for (uint32_t pass = 0; pass < 2; ++pass) {
@@ -65,17 +111,53 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
 #ifdef BFP8_CACHE
             packed_kv::gather<256, 16, input>(kv, [&](uint32_t j) { return physical[k / 2 + j]; }, n, pass);
 #else
+#ifdef SHORT_TIMING
+            const auto start = measure ? gather_stamp() : 0;
+#endif
             cb_reserve_back(input, 8);
+#ifdef SHORT_TIMING
+            const auto ready = measure ? gather_stamp() : 0;
+#endif
             const auto dst = get_write_ptr(input) + Half * 8192;
             for (uint32_t j = 0; j < n; ++j) {
-                noc_async_read(kv.get_noc_addr(physical[k / 2 + j]) + pass * 512, dst + j * 512, 512);
+#ifdef LOCAL_KV
+                const uint64_t src = physical[k / 2 + j] | (uint64_t(high[k / 2 + j]) << 32);
+#else
+                const auto src = kv.get_noc_addr(physical[k / 2 + j]);
+#endif
+                noc_async_read(src + pass * 512, dst + j * 512, 512);
             }
             zero(dst + n * 512, (16 - n) * 512);
+#ifdef SHORT_TIMING
+            const auto sent = measure ? gather_stamp() : 0;
+#endif
             noc_async_read_barrier();
+#ifdef SHORT_TIMING
+            if constexpr (measure) {
+                credit[pass] += ready - start;
+                issue += sent - ready;
+                barrier += gather_stamp() - sent;
+            }
+#endif
             cb_push_back(input, 8);
 #endif
         }
+#if defined(SHORT_TIMING) && !defined(BFP8_CACHE)
+        if (measure && !pass) {
+            key_end = gather_stamp();
+        }
+#endif
     }
+#if defined(SHORT_TIMING) && !defined(BFP8_CACHE)
+    if constexpr (measure) {
+        auto record = words(get_read_ptr(INFO) + 256);
+        record[0] = credit[0];
+        record[1] = credit[1];
+        record[2] = issue;
+        record[3] = barrier;
+        record[4] = key_end - begin;
+    }
+#endif
 }
 #endif
 }  // namespace pf

@@ -107,6 +107,7 @@ def bind(
     dual_sender=False,
     fast_scatter=False,
     share_short=False,
+    local_kv=False,
     row_max=False,
     multicast_halves=False,
     multicast_tiles=False,
@@ -313,7 +314,7 @@ def bind(
         # The multicast sources and destinations use identical L1 offsets.
         *([cb(20, 16, True)] if multicast_index else []),
         cb(0, 1),
-        cb(1, 4 + (pt_bytes + 2047) // 2048),
+        cb(1, (8 if local_kv else 4) + (pt_bytes + 2047) // 2048),
         cb(2, 4),
         cb(4, 1),
         cb(10, 8),
@@ -342,6 +343,11 @@ def bind(
         cache_options.append(("SPLIT_DIRECT", "1"))
     if split_kv:
         cache_options.append(("SPLIT_KV", "1"))
+    if local_kv:
+        assert split_kv and short_direct and queries == shards == 4 and n == 96 and tokens == 384
+        assert not paired and kv.shape[-1] == 512 and pt_bytes <= 32768
+        cbs.append(cb(52, 64))
+        cache_options.append(("LOCAL_KV", "1"))
     if kv_pairs:
         cache_options.append(("KV_PAIRS", "1"))
     if block_qk:

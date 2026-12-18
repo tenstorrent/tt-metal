@@ -637,6 +637,11 @@ void kernel_main() {
             timing[8] = available - gathered;
             timing[9] = return_start - available;
             timing[10] = perf.attention - return_start;
+#if defined(SPLIT_KV) && !defined(BFP8_CACHE)
+            for (uint32_t j = 0; j < 5; ++j) {
+                timing[11 + j] = words(get_read_ptr(INFO) + 256)[j];
+            }
+#endif
 #endif
             noc_async_write(flat, debug.get_noc_addr(query_row(i, id, 0, rank)), 64);
             noc_async_write_barrier();

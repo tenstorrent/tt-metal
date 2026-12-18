@@ -125,6 +125,23 @@ void kernel_main() {
             noc_async_write_barrier();
         }
     }
+#ifdef LOCAL_KV
+    if (live) {
+        const auto end = start + live;
+        const auto skip = skip_rows(end);
+        // The current window is still in flight on other workers.
+        // Read its K,V directly from the projections. The same bytes
+        // are stored into the BF16 cache above without conversion.
+        auto target = get_write_ptr(KV_ROWS);
+        for (uint32_t flat = id; flat < end - skip; flat += WORKERS) {
+            const auto row = staged_token(flat, skip);
+            const auto src = row < start ? kv.get_noc_addr(slot(row)) : x.get_noc_addr(row - start) + 2048;
+            noc_async_read(src, target, 1024);
+            target += 1024;
+        }
+        noc_async_read_barrier();
+    }
+#endif
     cache_barrier(id);
 #ifdef SPLIT_KV
     cb_push_back(TEMP, 1);

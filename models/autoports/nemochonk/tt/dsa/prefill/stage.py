@@ -53,6 +53,7 @@ class DSA:
     dual_sender = False
     fast_scatter = False
     share_short = False
+    local_kv = False
     shared_strips = False
     down128 = False
     prefetch_panels = False
@@ -209,6 +210,7 @@ class DSA:
                 dual_sender=self.dual_sender and parallel,
                 fast_scatter=self.fast_scatter and parallel,
                 share_short=self.share_short and parallel,
+                local_kv=self.local_kv and parallel,
                 short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 384, 512),
