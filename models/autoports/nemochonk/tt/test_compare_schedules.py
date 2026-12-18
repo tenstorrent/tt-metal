@@ -22,6 +22,7 @@ class Compare(unittest.TestCase):
             ("single", 1, 4096),
             ("ahead", 1, 32768),
             ("late", 1, 32768),
+            ("mixer", 1, 32768),
         ]:
             stages = [
                 SimpleNamespace(key_network=0, pull_exchange=None, projection_vc=0, histogram=0, batch_digits=0)
@@ -31,9 +32,15 @@ class Compare(unittest.TestCase):
                 SimpleNamespace(dual=True, stripe_unpack=0, batch_unpack=None, batch_networks=0, ahead=None)
                 for _ in range(28)
             ]
+            mixers = [
+                SimpleNamespace(single_state_vc=-1, single_w1_vc=0, single_row=False, readout_mode=0) for _ in range(32)
+            ]
             model = SimpleNamespace(
-                pattern="*" * 8 + "E" * 28, layers=[SimpleNamespace(stage=x) for x in stages] + experts
+                pattern="*" * 8 + "M" * 32 + "E" * 28,
+                layers=[SimpleNamespace(stage=x) for x in stages + mixers] + experts,
             )
+            by_kind = {"*": stages, "M": mixers, "E": experts}
+            original = {id(obj): vars(obj).copy() for objects in by_kind.values() for obj in objects}
             variants = schedules.plan(mode, n, [c])
             args = SimpleNamespace(
                 folder=Path("gold"), compare_routes=Path("prior"), compare_schedules=mode, batch=n, contexts=[c]
@@ -44,7 +51,7 @@ class Compare(unittest.TestCase):
                 self.assertEqual(Path.cwd().name, variants[verify.index][0])
                 for k, value in variants[verify.index][1].items():
                     symbol, field = k.split(".")
-                    self.assertTrue(all(getattr(x, field) == value for x in (experts if symbol == "E" else stages)))
+                    self.assertTrue(all(getattr(x, field) == value for x in by_kind[symbol]))
                 verify.check("ids", [torch.arange(32)])
 
             with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), contextlib.redirect_stdout(io.StringIO()):
@@ -53,7 +60,7 @@ class Compare(unittest.TestCase):
                     self.assertIn(name, (Path(name) / "output.log").read_text())
                     for k, value in changes.items():
                         symbol, field = k.split(".")
-                        self.assertTrue(all(not getattr(x, field) for x in (experts if symbol == "E" else stages)))
+                        self.assertTrue(all(getattr(x, field) == original[id(x)][field] for x in by_kind[symbol]))
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
 

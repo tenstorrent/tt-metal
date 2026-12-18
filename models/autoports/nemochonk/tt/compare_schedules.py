@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-MODES = ("keys", "batch", "single", "ahead", "late", "networks")
+MODES = ("keys", "batch", "single", "ahead", "late", "networks", "mixer")
 
 
 def plan(mode, batch, contexts):
@@ -50,6 +50,23 @@ def plan(mode, batch, contexts):
             ("digits", {"E.batch_unpack": 3, "*.batch_digits": 1}),
             ("bins", {"E.batch_unpack": 3, "*.histogram": 1}),
             ("compact", {"E.batch_unpack": 3, "*.batch_digits": 1, "*.histogram": 1}),
+        ]
+    if mode == "mixer":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Single-row mixer trials require B1 with a standard context")
+        row = {"M.single_row": True}
+        joint = {**row, "M.single_state_vc": 5, "M.single_w1_vc": 11}
+        return [
+            ("control", {}),
+            *((f"w1_{v}", {"M.single_w1_vc": v}) for v in (10, 11)),
+            ("row", row),
+            *((f"state{v}", {"M.single_state_vc": v}) for v in (0, 1, 2, 3, 5)),
+            ("row_one", {**row, "M.single_state_vc": 1}),
+            *((f"w1_{v}_state", {"M.single_w1_vc": v, "M.single_state_vc": 5}) for v in (10, 11)),
+            ("row_state", {**row, "M.single_state_vc": 5}),
+            ("row_combined", joint),
+            ("row_readout", {**joint, "M.readout_mode": 3}),
+            ("row_register", {**joint, "M.readout_mode": 7}),
         ]
     if mode == "late":
         if batch != 1 or max(contexts) > 73728:
@@ -94,13 +111,13 @@ def apply(model, changes):
             for kind, layer in zip(model.pattern, model.layers, strict=True):
                 if kind != symbol:
                     continue
-                obj = layer.stage if kind == "*" else layer
+                obj = layer.stage if kind in ("*", "M") else layer
                 if kind == "E" and not layer.dual:
                     raise ValueError("Unpack comparisons require split expert storage")
                 old.append((obj, field, getattr(obj, field)))
                 setattr(obj, field, value)
                 matched += 1
-            if matched != {"*": 8, "E": 28}[symbol]:
+            if matched != {"*": 8, "E": 28, "M": 32}[symbol]:
                 raise ValueError(key)
         yield
     finally:

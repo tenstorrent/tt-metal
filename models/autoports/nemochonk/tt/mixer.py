@@ -47,6 +47,9 @@ class GDP:
     head_waves = False
     rebalance = False
     single_depth = 12
+    single_state_vc = -1  # Inherit the channel on each of the six recurrent readers.
+    single_w1_vc = 0  # Keep the placement's channels on the projection readers.
+    single_row = False
     defer_w2 = True
     readout_mode = 0
     batch_rebalance = True
@@ -306,6 +309,25 @@ class Mixer(stream._BankStreamOp):
             if split
             else self
         )
+        # Restrict the placement and channel experiments to single-user GDP.
+        # Use physical reader ordinals before assigning the protected columns.
+        row_layout = early is not None and self.stage.single_row
+        if row_layout or (early is not None and self.stage.single_w1_vc):
+            from .dsa.projection import channel
+
+            assert not split and layout.readers == 4
+            if row_layout:
+                exclude = (ring.BOUNDARY_CORE, *self.stage.excluded)
+                rows = stream.row_placement(self.mesh_device, self.readers, exclude=exclude)
+                placed = [(c, b, r) for b in range(8) for r, c in enumerate(rows[b])]
+                assert len(placed) == len({(c.x, c.y) for c, _, _ in placed}) == 32
+                assert all((c.x, c.y) not in exclude for c, _, _ in placed)
+                layout = stream._BankStreamOp(self.mesh_device, self.readers, placed=placed)
+            if self.stage.single_w1_vc:
+                layout = copy.copy(layout)
+                layout.assignments = [
+                    (c, b, r, channel(self.stage.single_w1_vc, b, r, vc)) for c, b, r, vc in layout.assignments
+                ]
         if self.protect_v and early is not None and self.stage.near_values:
             # Assign BF16 stripes to the first cores selected by the bank
             # placement search. Preserve each core's virtual channel.
@@ -318,7 +340,8 @@ class Mixer(stream._BankStreamOp):
                 order.extend(i for i in range(self.readers) if i != VALUE_SLOTS[bank])
                 remap.append((core, bank, order[r], vc))
             layout.assignments = remap
-        targets = coords(self.mesh_device, [a[0] for a in layout.assignments]) if split else self.peers
+        # Both releases from the wide reader must reach the actual W1/W2 cores.
+        targets = coords(self.mesh_device, [a[0] for a in layout.assignments]) if split or row_layout else self.peers
         bank_profile = early is not None and self.stage.bank_profile
         divide = ([("NEMO_SPLIT_VALUE", "1")] if split else []) + ([("NEMO_REBALANCE", "1")] if rebalance else [])
         for core, bank, r, vc in layout.assignments:
@@ -359,6 +382,9 @@ class Mixer(stream._BankStreamOp):
             if self.stage.readout_mode:
                 assert self.stage.pipelined
                 fragment[1].defines = [*fragment[1].defines, ("NEMO_READOUT_MODE", str(self.stage.readout_mode))]
+            if self.stage.single_state_vc != -1:
+                assert self.stage.single_state_vc in (0, 1, 2, 3, 5)
+                fragment[0].defines = [*fragment[0].defines, ("NEMO_STATE_VC", str(self.stage.single_state_vc))]
             begin, end = [ttnn.CoreCoord(*xy) for xy in (gdp.WORKERS[0], gdp.WORKERS[-1])]
             gate_cores = layout.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(begin, end)]))
 

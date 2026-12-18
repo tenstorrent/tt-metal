@@ -1,4 +1,4 @@
-Current item: Measure four remapped response channels with activation reordering on 28 expert layers | Started 2026-12-18T23:05:22Z | Next: Verify baseline precision and worker speed | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
+Current item: Recover single-user GDP projection time with explicit read channels | Started 2026-12-18T23:08:31Z | Next: Check million-token carry and isolate the agent divergence | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1460,3 +1460,11 @@ serving.release combines all prescribed measurements and evaluations with three 
 23:05 UTC. T128 pairing and service integration 0.017 h through 243+7 CPU tests. 1797635027 at 5d0a4efc9f (71 s). All channels and outputs exact on first and second layers tested. L5/L27 T4096 µs, VC1 control 9323/9337, late0 9196/9260, late2 9181/9244, late3 9181/9286, late02 9169/9266, late20 9187/9233, up2 9373/9327, down2 9227/9227. Uniform VC0/2/3 9342/9374, 9342/9346, 9332/9334. The targeted change to W2 alone gives most of the gain. Upper estimate 120 µs × 28 × 8 = 27 ms saved on 32768, may overlap the 30 ms attributed to activation placement. Test the two changes together, exact four-rank residuals, original control brackets. Estimated 0.05 h engineering and 0.03 h board.
 
 23:06 UTC. Response channel comparisons took 0.014 h through 244+7 CPU checks. Same whole-model warmup, 28 measured layers in alternating orders and four independent rank comparisons on every schedule.
+
+23:07 UTC. 1797635098 at 5d0a4efc9f standard, no mixed GDP, BF16 shared W1, all pass, long KL .002937/.006580, agent .002061/.007765. 1797635158 at e5b0db1fb9 million, mixed GDP and BF16 shared W1, failed agent p95 .0102109. Mean .0024941 and top1 99.02%. Against 1797631059 with the same arithmetic but shorter capacity, bit-identical 1408 rows on the short and long cases, including 512 decode steps beyond 32768. All 512 agent rows differ from the first returned logits on, four argmax differences. The 1043-row agent suffix above 32768 uses the long prefill selector, which orders winners chronologically there. First test full BF16 GDP inputs with identical long-context ordering, estimated +31 × 3840 × 3072 × 960/1024 = 342.8 MB at most before shadow savings, within the 514.8 MB free after capture. Rerun scored suffix gates. Estimate 0.12 h diagnosis, 0.02 h device.
+
+23:08 UTC. First comparison and memory analysis 0.016 h. 1797635217 at 9540e8c21d, both T128 GDP projections produce exact outputs at all 32 layers on all ranks, 28409856 identical recurrent bytes. Median trace 54.353→53.489 ms saves 0.864 vs projected 1.286. Board 46 s.
+
+At 1797634904 a B1 mixed GDP input projection completes 5.65 µs later than 1797626619. M kernels unchanged, but switched shared weights in MoE and projection channels in DSA. On Blackhole the dedicated fast reads for state can inherit channels across launches. Test all four fixed channels, head-based rotation, placement, separate W1 assignment, and a combined variant with register-based solve. Target 32 × 5 µs = 160 µs, estimate 0.09 h for implementation and 0.04 h for tests.
+
+23:09 UTC. B1 GDP analysis and implementation 0.09 h, harness 0.017 h, host simulation passed 2808 configurations. All nine control layouts equal the original. Test inherited channels first since an explicitly set channel can persist into later programs.
