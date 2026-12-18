@@ -24,7 +24,7 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 from qwen4_ref import apply_rope, rmsnorm_1p, rope_cos_sin  # noqa: E402
-from tt.fused.common import const_tiles, core, crs, ts_read, ts_tensor  # noqa: E402
+from tt.fused.common import const_tiles, core, crs, open_q4_mesh, ts_read, ts_tensor  # noqa: E402
 from tt.fused.qsa_layer import (  # noqa: E402
     ATT,
     ATT0,
@@ -89,6 +89,8 @@ DEVQ = int(
     os.environ.get("DEVQ", "1")
 )  # debug partial check: S from the device q  # golden in the device weight formats (bfp8 weights, bf16 x)
 POISON = int(os.environ.get("POISON", "1"))  # read-before-write check (default on; keep it on)
+POISONKV = int(os.environ.get("POISONKV", str(POISON)))  # NaN in cache rows / raw slots past the decoded position
+DETREP = int(os.environ.get("DETREP", "0"))  # determinism: rerun the step N times from restored inputs, compare
 TIE_REL = 5e-3  # bf16 comp keys and iq: per-score relative error ~1e-3
 # attention-core dump layout (kernel att_dump): (name, tiles, fp32?)
 DUMP = [
@@ -271,8 +273,10 @@ def hc_mix(L, li, h):
     return xa, inj
 
 
-def golden(L, li, W, h, B, pos, ctx, xa_dev=None):
-    """xa_dev: mixed x from the device (XDEV=1: checks the attention half alone, without the HC mix error)."""
+def golden(L, li, W, h, B, pos, ctx, xa_dev=None, sel_dev=None):
+    """xa_dev: mixed x from the device (XDEV=1: checks the attention half alone, without the HC mix error).
+    sel_dev: {(chip, user): set of selected blocks} from the device: attention over the device's selection (separates
+    selection differences from compute error)."""
     """fp32 reference (Qwen4Ref.qsa math, one decode token per user, cache contents as stored)."""
     K, V, R, C = ctx
     xa, inj = hc_mix(L, li, h)
@@ -308,7 +312,14 @@ def golden(L, li, W, h, B, pos, ctx, xa_dev=None):
             tm[: nb * 4] = bm.repeat_interleave(4)
             tm[nb * 4 :] = True
             allowed = tm
+        allowed_ref = allowed
         for c in range(2):
+            allowed = allowed_ref
+            if sel_dev is not None and (c, u) in sel_dev:
+                allowed = torch.zeros(p + 1, dtype=torch.bool)
+                allowed[nb * 4 :] = True
+                for b in sel_dev[(c, u)]:
+                    allowed[4 * b : 4 * b + 4] = True
             qg = (x @ W.wq[4096 * c : 4096 * c + 4096].T).view(8, 512)
             q = apply_rope(rmsnorm_1p(qg[None, :, :256], W.qn, EPS), cos, sin)[0]
             gate = qg[:, 256:]
@@ -349,8 +360,7 @@ def main():
         pos[u] = CTX - 1 - (u * 13) % 61
     Lc = int(pos[:B].max())  # shared context tokens
 
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20)
+    md = open_q4_mesh(64 << 20)  # fabric 1D, enlarged kernel-config ring (CBs start 72 KB higher)
     try:
         L = WeightLoader(md)
         assert L.cfg.layer_types[li] == "qsa", L.cfg.layer_types[li]
@@ -390,12 +400,12 @@ def main():
             Cp[(NPS + u) * 16 : (NPS + u) * 16 + 16] = Cp[tp * 16 : tp * 16 + 16]
             g0 = p // 4 * 4
             raw[u, : p - g0] = R[g0:p]
-            if POISON:  # what a reused page / slot may hold past the decoded position: garbage (NaN here)
+            if POISONKV:  # what a reused page / slot may hold past the decoded position: garbage (NaN here)
                 Kp[:, (NPS + u) * 64 + p % 64 : (NPS + u) * 64 + 64] = float("nan")
                 Vp[:, (NPS + u) * 64 + p % 64 : (NPS + u) * 64 + 64] = float("nan")
                 Cp[(NPS + u) * 16 + (p // 4) % 16 : (NPS + u) * 16 + 16] = float("nan")
                 raw[u, p - g0 :] = float("nan")
-        if POISON:
+        if POISONKV:
             raw[B:] = float("nan")
         rope = torch.zeros(CTX, 64)
         cs, sn = rope_cos_sin(torch.arange(CTX), 64, 1e7)
@@ -536,8 +546,49 @@ def main():
             same_sel = torch.equal(dbgs[0, u, :nb], dbgs[1, u, :nb]) and int(dbgt[0, u, 0]) == int(dbgt[1, u, 0])
             ok &= same_sel
         print(f"selection: {nmis} non-tie differences, {nties} near-tie differences (both chips)")
+        if dsel_all:  # attention over the device's own selection: what is left is compute error
+            gs = golden(L, li, W, h, B, pos, ctx, xa_dev=dbgx[0] if XDEV else None, sel_dev=dsel_all)
+            for c in range(2):
+                pu = sorted((pcc(dbgo[c, u], gs["o"][c][u]), u) for u in range(B))
+                pr = {u: pcc(gold["o"][c][u], gs["o"][c][u]) for _, u in pu}
+                print(
+                    f"chip{c}: attn out vs golden over the device selection: pcc {pcc(dbgo[c, :B], gs['o'][c][:B]):.6f}; "
+                    f"worst users " + ", ".join(f"u{u} {v:.5f} (ref sel vs dev sel {pr[u]:.5f})" for v, u in pu[:4])
+                )
         ok &= nmis == 0
         print("PASS" if ok and same == 0 else "FAIL")
+        if DETREP:  # same step again from restored caches (the step rewrites row pos), L1 re-poisoned each time
+
+            def hst(x, fmt=ttnn.bfloat16, shard=False, layout=ttnn.TILE_LAYOUT):
+                mp = ttnn.ShardTensorToMesh(md, dim=0) if shard else ttnn.ReplicateTensorToMesh(md)
+                return ttnn.from_torch(x, dtype=fmt, layout=layout, mesh_mapper=mp)
+
+            hosts = [
+                (hst(Kp.view(2 * nblk, 1, 64, 256), shard=True), t["kc"]),
+                (hst(Vp.view(2 * nblk, 1, 64, 256), shard=True), t["vc"]),
+                (hst(Cp.view(nblk, 1, 16, 128)), t["cc"]),
+                (hst(raw.view(32, 512), layout=RM), t["raw"]),
+                (hst(torch.full((64, 2048), float("nan")), shard=True), t["dbgo"]),
+            ]
+            nd = 0
+            for i in range(DETREP):
+                for hh, dd in hosts:
+                    ttnn.copy_host_to_device_tensor(hh, dd)
+                if POISON:
+                    run_poison(md, [t["cst"], t["ts"]], l1_lim, NAN2)
+                ttnn.generic_op(io, mpd)
+                ttnn.synchronize_device(md)
+                o = back(t["dbgo"], md).float().view(2, 32, 2048)
+                diff = [(c, u) for c in range(2) for u in range(B) if not torch.equal(o[c, u], dbgo[c, u])]
+                nd += len(diff) > 0
+                worst = min(pcc(o[c, u], gold["o"][c][u]) for c in range(2) for u in range(B))
+                print(
+                    f"rerun {i}: {len(diff)} (chip, user) outputs differ from run 0 {diff[:6]}, max abs diff "
+                    f"{(o[:, :B] - dbgo[:, :B]).abs().max().item():.3e}, finite {bool(torch.isfinite(o[:, :B]).all())}, "
+                    f"worst user pcc {worst:.5f}"
+                )
+            print(f"determinism: {nd}/{DETREP} reruns differ from run 0")
+            ok &= nd == 0
         if DBG:
             extra = dict(K={}, V={}, sel=dsel_all)
             for u in range(min(B, 2)):
@@ -581,6 +632,21 @@ def main():
                     f"hub of mcast {r(st[HUB,1,4])}, yp sent {r(st[HC,1,3].max())}, rr {r(st[HC,0,5].max())}, "
                     f"hn written {r(st[HC,1,4].max())}"
                 )
+                if B == 1:  # radix rounds (BRISC stamps 28 + 4 r: sent, leader all in, merged, result back), us
+                    ld, k0 = LDR[0], st[A, 1, 20].max()
+                    us = lambda v: round(float(v - k0) / 1350, 1)  # noqa: E731
+                    rr = []
+                    for q in range(4):
+                        if st[ld, 1, 31 + 4 * q] > k0:
+                            rr.append(
+                                (
+                                    us(st[A, 1, 28 + 4 * q].max()),
+                                    us(st[ld, 1, 29 + 4 * q]),
+                                    us(st[ld, 1, 30 + 4 * q]),
+                                    us(st[A, 1, 31 + 4 * q].max()),
+                                )
+                            )
+                    print(f"chip{c} radix rounds after keys (sent, all in, merged, back) us: {rr}")
         if int(os.environ.get("ADVCHK", "1")):
             mpa, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 0, adv=1)
             ttnn.generic_op(io, mpa)

@@ -302,6 +302,9 @@ FORCE_INLINE void gather_blk(
     uint32_t cache, uint32_t pg, uint32_t tr, uint32_t i, uint32_t slot, uint32_t dst, uint32_t nv = 4) {
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
+#if !QSA_TAILZERO
+    nv = 4;  // experiment switch (QSA_TAILZERO=0): old behaviour, the whole 4-token block is read
+#endif
     const uint32_t so = qsa::row_off16(4 * i), dofs = qsa::row_off16(4 * slot);
     const uint32_t nb = nv * 32;
     for (uint32_t d = 0; d < 8; d++) {
@@ -765,9 +768,11 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             }
             p32(msg)[0] = n;
             send_to(msg, ((n + 1) * 4 + 15) / 16 * 16, lx, ly, mb + c.j * 1088, s_ld);
+            stamp<cb_ts>(28 + 4 * r);
             if (c.leader) {
                 wait_sem(s_ld, c.G * (r + 1));
                 invalidate_l1_cache();
+                stamp<cb_ts>(29 + 4 * r);
                 for (uint32_t i = 0; i < 256; i++) {
                     p32(acc)[i] = 0;
                 }
@@ -797,6 +802,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     done = 1;
                     Tn = 0;
                 }
+                stamp<cb_ts>(30 + 4 * r);
                 volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
                 rm[0] = done;
                 rm[1] = Tn;
@@ -815,6 +821,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             }
             wait_sem(s_cr, r + 1);
             invalidate_l1_cache();
+            stamp<cb_ts>(31 + 4 * r);
             rounds = r + 1;
             const uint32_t dn = p32(res)[0];
             T = p32(res)[1];

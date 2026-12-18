@@ -382,7 +382,11 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                 core_ranges=k.core_ranges,
                 compile_time_args=k.compile_time_args,
                 named_compile_time_args=k.named_compile_time_args,
-                defines=list(k.defines) + [("QSA_OPT", "2")],  # opt_level is not in the JIT hash
+                defines=list(k.defines)
+                + [
+                    ("QSA_OPT", "2"),
+                    ("QSA_TAILZERO", os.environ.get("QSA_TAILZERO", "1")),
+                ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
                 common_runtime_args=k.common_runtime_args,
                 opt_level=OptLevel.O2 if isinstance(k.config, ttnn.ComputeConfigDescriptor) else OptLevel.Os,
