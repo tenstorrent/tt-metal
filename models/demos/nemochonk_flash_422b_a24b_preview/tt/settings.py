@@ -70,6 +70,19 @@ TABLE = {
         "query rows per gather + attention block in the DSA sparse MQA (32: [32 x 2048, 512] bf16 gathered K / V, "
         "64 MB per block; 160: one block per chip)",
     ),
+    "ROUTER_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: the MoE router's gate matmul and weight row sum (tt/router.py)",
+    ),
+    "ROUTER_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the router's logits"),
+    "ROUTER_WEIGHT_DTYPE": Setting(
+        "bfloat16",
+        ("bfloat16", "bfloat8_b"),
+        "C.dsa_moe.router 2026-12-18: the router gate [512, 5632] (5.8 MB per MoE layer in bf16). Top-10 selection is "
+        "precision-bound: a bfp8 gate gives mean selection overlap 0.9949 on the layer-3 golden in the CPU model "
+        "(fp32 gate 0.9992, gate 0.995)",
+    ),
 }
 
 MAX_PRECISION = {
@@ -84,6 +97,9 @@ MAX_PRECISION = {
     "INDEXER_WEIGHT_DTYPE": "bfloat16",
     "DSA_FIDELITY": "HiFi4",
     "DSA_FP32_ACC": True,
+    "ROUTER_FIDELITY": "HiFi4",
+    "ROUTER_FP32_ACC": True,
+    "ROUTER_WEIGHT_DTYPE": "bfloat16",
 }
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)

@@ -146,3 +146,23 @@
   (no persistent buffers). Each block gathers 64 MB of K / V per chip, so a perf follow-up is sparse_sdpa with a
   high-precision fork.
 - Re-run: `bfw job check --task C.dsa_moe.attention --gate-only`.
+
+## C.dsa_moe.router (2026-12-18)
+
+- `tt/router.py:TtRouter`: the sigmoid noaux_tc router on shortcut_norm's full row [640, 5632] (the same on the 4 TP
+  chips of an SP row). The steps are `ttnn.linear` with the replicated gate [5632, 512] (fp32 out, HiFi4, fp32 acc),
+  then `ttnn.sigmoid` (accurate) for the scores and `ttnn.add` of the fp32 router_biases [1, 512] (logit space) for
+  the keys. `ttnn.topk` k 10 runs on the fp32 keys and gives uint32 ids. Then `ttnn.gather` of the scores at the ids,
+  `ttnn.sum`, and divide by (sum / 3.16). There are 8 ttnn ops and no collective.
+- Out: (ids [1, 1, 640, 10] uint32, weights [1, 1, 640, 10] fp32), TILE, the same on every TP chip of a row. These
+  are what the dispatch should read. The plan says uint16 ids / bf16 weights for dispatch, so the experts task
+  typecasts as its ops need. `router_to_host` builds the reference's dense [T, 512] form only at the boundary
+  (`bringup/hooks.py:_RouterBoundary`).
+- Not moe_grouped_topk: it sorts TF32 keys (known issue). The layer-3 bias is already centred (mean ~0, range
+  -1.31..1.66), and the median 10th/11th key gap is 0.012.
+- `ROUTER_WEIGHT_DTYPE` = bfloat16. A CPU model on the layer-3 golden gives a mean selection overlap of 0.9949 with a
+  bfp8 gate, against the 0.995 gate (fp32 gate 0.9992, bf16 logits 0.9855). `ROUTER_FIDELITY` is HiFi4 and
+  `ROUTER_FP32_ACC` is True. All three are in MAX_PRECISION.
+- Gate: pcc 0.999792. Vs CPU: overlap 0.99981, matched rel 6.5e-5, rowsum err 3.6e-7. Vs golden: overlap 0.99906,
+  rel 0.0017. layer4 overlap 0.99961 and mixed overlap 0.99961. auto_margin_min 3.00, host FLOPs 0, deterministic.
+- Re-run: `bfw job check --task C.dsa_moe.router --gate-only`.

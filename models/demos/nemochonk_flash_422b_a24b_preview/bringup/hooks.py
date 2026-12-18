@@ -159,6 +159,25 @@ class _SparseAttnBoundary:
         return host
 
 
+class _RouterBoundary:
+    """fn(dctx, sc) for the MoE router: the reference [T, H] shortcut_norm full row -> device; the module's per-chip
+    ids / weights [blk, k] -> the reference's dense routing weights [T, E] fp32 in chunk order."""
+
+    def __init__(self, mesh, module, experts: int):
+        self.mesh, self.module, self.experts = mesh, module, experts
+
+    def __call__(self, dctx, x):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import layout, router
+
+        xd = layout.full_row_to_device(self.mesh, x, dctx.start)
+        ids, wt = self.module(xd)
+        ttnn_free(xd)
+        host = router.router_to_host(self.mesh, ids, wt, dctx.start, self.experts)
+        ttnn_free(ids)
+        ttnn_free(wt)
+        return host
+
+
 def ttnn_free(t) -> None:
     import ttnn
 
@@ -252,6 +271,23 @@ def device_component(mesh, spec, layer, step):
             int(spec.get("target.seq")),
         )
         return _SparseAttnBoundary(mesh, mod)
+    if step == "router":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.router import TtRouter
+
+        ck = _checkpoint(spec)
+        c = ck.config
+        assert c["ffn_layer_types"][layer] == "moe", f"layer {layer}: no MoE router"
+        assert c["scoring_func"] == "sigmoid" and c["norm_topk_prob"], "only NORMALIZED_SIGMOID routing"
+        p = _sublayer_prefix(c, layer, "attn")
+        mod = TtRouter(
+            mesh,
+            ck[p + "gate.weight"],
+            ck[p + "router_biases"],
+            c["num_experts_per_tok"],
+            c["routed_scaling_factor"],
+            c["router_bias_space"],
+        )
+        return _RouterBoundary(mesh, mod, c["n_routed_experts"])
     raise NotImplementedError(f"implement stage: no device module for {step} yet")
 
 
