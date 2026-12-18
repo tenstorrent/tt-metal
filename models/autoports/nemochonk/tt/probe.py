@@ -55,7 +55,7 @@ def stream(mesh, x, n, depth):
         config=ttnn.ReaderConfigDescriptor(),
     )
     program = ttnn.ProgramDescriptor(kernels=[read], semaphores=[], cbs=[cb])
-    return traced_us(mesh, lambda: ttnn.generic_op([x], program))
+    return traced_us(mesh, lambda: ttnn.generic_op([x, x], program))
 
 
 def main():
