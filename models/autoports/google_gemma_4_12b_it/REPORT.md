@@ -123,6 +123,8 @@ at contexts of ~5-20K.
 | commit | API parameter tests (tt-inference-server 560d03fc) | determinism probe | notes |
 |---|---|---|---|
 | 942454e4fe6 | 22/22 passed | default (fast SDPA split): concurrent-twice FAIL (first diff at token 26-367), batched==solo FAIL; session reuse == cold PASS, 32K continuation == cold PASS | the two failures are the SDPA decode reduction order changing with the bucket size (see choices); with GEMMA4_BATCH_INVARIANT=1 all 4 checks PASS (10 users) |
+| 881559ddbca | 22/22 passed (`serving/api_results/881559ddbca_*`) | not rerun | traced short-chunk prefill + 1D matmuls |
+| 5c11d74a3fd / f11ba819c66 | 22/22 passed (`serving/api_results/f11ba819c66_*`) | not rerun | fix of a served crash found by the tau2 pilot: "device buffer still alive before trace replay" (an eager prefill row's output slab held on device while the next row of the same batch replayed a prefill trace; traceback via TT_METAL_TRACE_ALLOC_TRACEBACKS=1 at prefill.py, eager branch). Eager rows now return host output when traces exist; `tests/test_adapter.py` section 4b (eager 1500-token row + traced 200-token row in one call == solo, KL 0.0). f11ba819c66 changes only the eval harness |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
@@ -134,6 +136,12 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   Stock ops kept (reason): paged_update_cache, paged SDPA decode, nlp_concat_heads_decode (paged KV + sliding window
   + GQA attention in a custom kernel not yet built; ~70 µs/layer of the gap), topk/sampling merge (171 µs; fusing into
   the LM writer is next on the sampler side).
+  Stock SDPA decode measured (ablation, `DM_ABLATE` in tt/decode.py): removing it saves 2.3 ms of 19.4 at b1/4K and
+  17.4 ms of 38.7 at b16/32K (global layers 71 µs/layer at b1/4K vs a ~4 µs floor, 1.54 ms at b16/32K vs 1.11;
+  sliding 46 µs/layer at b1, 124 µs at b16/32K vs 70); removing concat-heads saves ~0, KV update 0.6 ms. Its knobs
+  (cores per head 1/2/4/16, k chunk 64-512, kernel-config ring size) gave no gain anywhere (grid in
+  `logs/sdpa_grid.sh`, all within +-3%; ring32/kcg512/cg32 do not fit L1). The remaining time is the op's own fixed
+  cost per call, so only a fused attention kernel closes it: est. -1.4 ms at b1 (~7%), -3.7 ms at b16/32K (~10%), ~8-10 h.
 - Prefill: stock ttnn ops (minimal_matmul, chunked SDPA, rms_norm, all_reduce); fusing has not started.
 - Embedding scale: exact sqrt(3840) = 61.9677 in decode and prefill (the fp32 reference's value); HF's bf16 checkpoint
   rounds it to 62.0 (up to ~1e-3 KL difference).
