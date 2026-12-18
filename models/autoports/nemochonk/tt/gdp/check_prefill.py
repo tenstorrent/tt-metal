@@ -14,27 +14,62 @@ from ..probe import traced_us
 from .cases import fixtures, parameters, state_tiles
 from .check import verify
 from .op import BF16, FP32, dram
+from .prefill_cases import prepare
 from .prefill_op import constants, stage
 
 
-def check(mesh, w, gold, start, rows, groups, timing):
+def check(mesh, w, gold, start, rows, groups, timing, dump):
     print("start", start, "rows", rows, "groups", groups, flush=True)
-    p, h, s, y, nh, ns = fixtures(w, gold["attention_input"], range(start, start + rows))
+    x = gold["attention_input"]
+    if start + rows > len(x):
+        print("Microbenchmark using cycled input rows beyond the short corpus.")
+        x = x.repeat(((start + rows + len(x) - 1) // len(x), 1))
+    p, h, s, y, nh, ns = fixtures(w, x, range(start, start + rows), endpoints=True)
     packed = dram(mesh, parameters(w).chunk(4), BF16)
-    history = dram(mesh, [a.reshape(6, 2112) for a in h[0].chunk(4)], BF16)
-    state = dram(mesh, [state_tiles(a) for a in s[0].chunk(4)], FP32)
+    history = dram(mesh, [a.reshape(6, 2112) for a in h.chunk(4)], BF16)
+    state = dram(mesh, [state_tiles(a) for a in s.chunk(4)], FP32)
     projected = dram(mesh, [a.reshape(-1, 784) for a in p.chunk(4, 1)], BF16)
     output = dram(mesh, [torch.zeros(rows * 6, 64)] * 4, BF16)
     mask = constants(mesh)
-    kernels, cbs, sems = stage(mesh, packed, history, state, projected, output, mask, rows, groups)
+    debug = dram(mesh, [torch.zeros(78, 1024)] * 4, FP32) if dump else None
+    kernels, cbs, sems = stage(mesh, packed, history, state, projected, output, mask, rows, groups, diagnostic=debug)
     program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
+    tensors = [packed, history, state, projected, mask] + ([debug] if dump else []) + [output]
+
     def run():
-        ttnn.generic_op([packed, history, state, projected, mask, output], program)
+        ttnn.generic_op(tensors, program)
 
     run()
-    good = verify("history", history, nh[-1].bfloat16().float().chunk(4), 0)
-    good &= verify("state", state, [state_tiles(a) for a in ns[-1].chunk(4)], 0.03)
+    if dump:
+        captured = torch.cat(
+            [
+                ttnn.to_torch(t).float().reshape(6, 13, 2, 2, 16, 16).transpose(3, 4).reshape(6, 13, 32, 32)
+                for t in ttnn.get_device_tensors(debug)
+            ]
+        )
+        b, m, k, d = prepare(w, p[:8], h)
+        gates = torch.zeros(24, 32, 64)
+        gates[:, 3 : len(p[:8]) * 4 : 4] = torch.nn.functional.silu(p[:8, :, 708:772]).transpose(0, 1)
+        for name, dev, ref in [
+            ("W", torch.cat(captured[:, :4].unbind(1), -1), m),
+            ("K", captured[:, 4:8].reshape_as(k), k),
+            ("P", torch.cat(captured[:, 8:10].unbind(1), -1), b),
+            ("gate", torch.cat(captured[:, 10:12].unbind(1), -1), gates),
+            ("d", captured[:, 12, :1, :1], d),
+        ]:
+            print(name, "rel", float((dev - ref).norm() / ref.norm()), "max", float((dev - ref).abs().max()))
+            if name in ("P", "W"):
+                print(
+                    name,
+                    "queries rel",
+                    float((dev[:, 3::4] - ref[:, 3::4]).norm() / ref[:, 3::4].norm()),
+                    "row 3",
+                    dev[0, 3, :4],
+                    ref[0, 3, :4],
+                )
+    good = verify("history", history, nh.bfloat16().float().chunk(4), 0)
+    good &= verify("state", state, [state_tiles(a) for a in ns.chunk(4)], 0.03)
     good &= verify("gated", output, y.chunk(4, 1), 0.04)
     if not good:
         actual = torch.cat([ttnn.to_torch(t).float().view(rows, 6, 64) for t in ttnn.get_device_tensors(output)], 1)
@@ -57,6 +92,7 @@ def main():
         type=Path,
         default=Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short",
     )
+    p.add_argument("--dump", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
@@ -73,7 +109,7 @@ def main():
 
             for rows in args.rows:
                 for groups in args.groups:
-                    good &= check(mesh, w, gold, args.start, rows, groups, args.timing)
+                    good &= check(mesh, w, gold, args.start, rows, groups, args.timing, args.dump)
                     if not good:
                         break
                 if not good:

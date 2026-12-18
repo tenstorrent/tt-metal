@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise routing, rank exchange and residual updates on real fp32 trajectories."""
+
+import argparse
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.fp32 import Checkpoint, snapshot_path
+from ..check_dense import check
+from ..dense import flat, ring
+from ..probe import traced_us
+from . import MoE, MoeExchange
+
+
+def unpack(tensor):
+    return ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(tensor)[0]), 1024)
+
+
+def validate(view, gold, pos):
+    selected = unpack(view["selected"])
+    ids = selected.view(torch.int32)[:10].long()
+    weights = selected.view(torch.float32)[16:26]
+    expected = gold["expert_ids"][pos]
+    print("ids", ids.tolist(), "reference", expected.tolist())
+    print("weights", weights.tolist(), "reference", gold["expert_weights"][pos].tolist())
+    print("scores", unpack(view["scores"]).view(torch.float32)[:10].tolist())
+    print("latent", unpack(view["latent"])[:10].tolist(), "normalized", unpack(view["normalized"])[:10].tolist())
+    good = torch.equal(ids.sort().values, expected.sort().values)
+    if good:
+        good &= torch.allclose(
+            weights[ids.argsort()], gold["expert_weights"][pos][expected.argsort()], rtol=0.04, atol=0.003
+        )
+    for key in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
+        good &= bool(check(key, view[key], gold[key][pos]))
+    return good
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("goldens", type=Path)
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--layers", nargs="+", type=int, default=[5])
+    p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
+    a = p.parse_args()
+    torch.set_num_threads(8)
+    ckpt = Checkpoint(snapshot_path())
+    if a.cache:
+        a.cache.mkdir(exist_ok=True, parents=True)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    good = True
+    try:
+        b = MoeExchange(mesh)
+        for index in a.layers:
+            gold = torch.load(a.goldens / f"layer_{index:02d}.pt", weights_only=True, map_location="cpu", mmap=True)
+            print("loading", index)
+            layer = MoE(mesh, ckpt, index, a.cache)
+            for pos in a.positions:
+                old = flat(mesh, 9, gold["input"][pos])
+                res = flat(mesh, 9, gold["post_attention"][pos])
+                out = flat(mesh, 9)
+                op, view = layer.bind(b, 0, old, res, out)
+                print("layer", index, "position", pos)
+                op()
+                good &= validate(view, gold, pos)
+                if not good:
+                    break
+            if not good:
+                break
+            op2, _ = layer.bind(b, 1, old, res, out)
+            us = traced_us(mesh, lambda: (op(), op2()), group=8) / 2
+            print(f"layer {index} {us:.3f} us")
+            good &= validate(view, gold, pos)
+    finally:
+        ttnn.close_mesh_device(mesh)
+    assert good
+
+
+if __name__ == "__main__":
+    main()

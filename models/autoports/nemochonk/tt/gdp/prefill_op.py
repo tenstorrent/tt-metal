@@ -46,7 +46,7 @@ def compute_config(exact):
     return config
 
 
-def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8, excluded=None):
+def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8, excluded=None, diagnostic=None):
     """Return kernels, CBs and semaphores. Projected rows are ready at launch.
 
     Per rank the row-major BF16 projected/result tensors have shapes
@@ -133,7 +133,12 @@ def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8,
             "prepare_read", ttnn.ReaderConfigDescriptor(), [packed, history, projected, mask], lambda h, g: [h, g, rows]
         ),
         kernel("prepare", compute_config([36]), [], lambda h, g: [(blocks + groups - 1 - g) // groups]),
-        kernel("prepare_write", ttnn.WriterConfigDescriptor(), [], lambda h, g: [g, blocks, *xy(scans[h])]),
+        kernel(
+            "prepare_write",
+            ttnn.WriterConfigDescriptor(),
+            [state],
+            lambda h, g: [g, blocks, *xy(scans[h]), h, diagnostic.buffer_address() if diagnostic is not None else 0],
+        ),
         kernel("scan_read", ttnn.ReaderConfigDescriptor(), [packed, state], peers),
         kernel("scan", compute_config([21, 23, 25]), [], lambda h, g: [blocks]),
         kernel(

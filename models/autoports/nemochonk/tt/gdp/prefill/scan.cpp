@@ -84,9 +84,9 @@ ALWI void gate_output() {
         mul_tiles_bcast_cols(gated, statistic, i, 0, i);
     }
     reconfig_data_format_srca(gamma_w);
-    unary_bcast_init<BroadcastType::ROW>(gamma_w);
-    unary_bcast<BroadcastType::ROW>(gamma_w, 0, 2);
-    unary_bcast<BroadcastType::ROW>(gamma_w, 1, 3);
+    copy_init(gamma_w);
+    copy_tile(gamma_w, 0, 2);
+    copy_tile(gamma_w, 1, 3);
     mul_binary_tile_init();
     mul_binary_tile(0, 2, 0);
     mul_binary_tile(1, 3, 1);

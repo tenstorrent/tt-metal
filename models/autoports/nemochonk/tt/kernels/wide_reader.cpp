@@ -46,7 +46,24 @@ void kernel_main() {
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
     noc_semaphore_wait_min(ready, 4);
     noc_semaphore_set(ready, 0);
+#ifdef MOE
+    cb_reserve_back(4, 16);
+    cb_push_back(4, 16);
+    cb_reserve_back(16, 1);
+    cb_push_back(16, 1);
+    cb_wait_front(15, 1);
+    for (uint32_t i = 0; i < workers; ++i) {
+        auto xy = get_arg_val<uint32_t>(3 + i);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(6)), 1);
+    }
+    noc_async_atomic_barrier();
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), workers);
+    cb_pop_front(15, 1);
+    cb_reserve_back(14, 3);
+    cb_push_back(14, 3);
+#else
     cb_reserve_back(4, 12);
     cb_push_back(4, 12);
+#endif
     cb_pop_front(10, 3);
 }

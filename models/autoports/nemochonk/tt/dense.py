@@ -69,12 +69,12 @@ class Wide:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, b, site, peers, res, x, out, update, mixer=(), done=0):
+    def program(self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None):
         recv, sem = b.sites[site]
         cb = b._cb
         cbs = [
             cb(3, 9 * 2048, tensor=res),
-            cb(4, 12 * 2048, tensor=recv),
+            cb(4, 4 * b.payload, tensor=recv),
             cb(5, 3 * 2048),
             cb(6, 2048),
             cb(7, 3 * 2048),
@@ -85,6 +85,12 @@ class Wide:
             cb(12, 9 * 2048, tensor=out),
             cb(13, 3 * 2048, tensor=update),
         ]
+        variant = [("MOE", "1")] if moe else []
+        if moe:
+            routed, latent, gamma = moe
+            cbs.extend(
+                [cb(14, 6144, tensor=routed), cb(15, 2048, tensor=latent), cb(16, 2048, tensor=gamma), cb(17, 2048)]
+            )
         reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "wide_reader.cpp"),
             core_ranges=b.cores,
@@ -99,7 +105,7 @@ class Wide:
                     *mixer,
                 ],
             ),
-            defines=[("MIXER", str(len(mixer))), ("MIXER_DONE", str(done))] if mixer else [],
+            defines=[("MIXER", str(len(mixer))), ("MIXER_DONE", str(done))] if mixer else variant,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         compute = ttnn.KernelDescriptor(
@@ -107,6 +113,7 @@ class Wide:
             core_ranges=b.cores,
             compile_time_args=[],
             runtime_args=args(b.core, self.scalars),
+            defines=variant,
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
             ),
@@ -200,6 +207,8 @@ class Exchange:
         self.coords = [ttnn.MeshCoordinate(0, i) for i in range(4)]
         phys = mesh.worker_core_from_logical_core(self.core)
         self.noc_xy = (phys.x, phys.y)
-        self.sites = [(flat(mesh, 12), ttnn.create_global_semaphore(mesh, all_workers, 0)) for _ in range(2)]
+        self.sites = [
+            (flat(mesh, 4 * self.payload // 2048), ttnn.create_global_semaphore(mesh, all_workers, 0)) for _ in range(2)
+        ]
         self.chunk = min(self.payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 2048 * 2048)
         self.chunks = -(-self.payload // self.chunk)

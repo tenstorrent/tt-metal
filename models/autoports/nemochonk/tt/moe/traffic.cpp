@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+#include "ckernel.h"
+#include "ckernel_defs.h"
+
+constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
+constexpr uint32_t role = get_compile_time_arg_val(0);
+constexpr uint32_t bx_arg = 0, by_arg = 1, slot_arg = 2;
+void wait_for(uint32_t id, uint32_t n) {
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)), n);
+}
+void signal(uint32_t xy, uint32_t sem) { noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1); }
+template <uint32_t cb, uint32_t n>
+void get(uint32_t src) {
+    cb_reserve_back(cb, n);
+    noc_async_read(
+        get_noc_addr(get_arg_val<uint32_t>(bx_arg), get_arg_val<uint32_t>(by_arg), src), get_write_ptr(cb), 64 * n);
+    noc_async_read_barrier();
+    cb_push_back(cb, n);
+}
+template <uint32_t cb, uint32_t n, uint32_t tilebytes = 64>
+void put(uint32_t dst) {
+    cb_wait_front(cb, n);
+    noc_async_write(
+        get_read_ptr(cb),
+        get_noc_addr(get_arg_val<uint32_t>(bx_arg), get_arg_val<uint32_t>(by_arg), dst),
+        n * tilebytes);
+    noc_async_write_barrier();
+    cb_pop_front(cb, n);
+}
+
+void kernel_main() {
+    const auto bx = get_arg_val<uint32_t>(bx_arg);
+    const auto by = get_arg_val<uint32_t>(by_arg);
+    const uint32_t slot = get_arg_val<uint32_t>(slot_arg);
+    const uint32_t input = get_arg_val<uint32_t>(3);
+    const uint32_t partial = get_arg_val<uint32_t>(4);
+    const uint32_t shortcut = get_arg_val<uint32_t>(5);
+    const uint32_t activations = get_arg_val<uint32_t>(6);
+    if constexpr (role != expert) {
+        wait_for(1, 1);
+        get<0, 96>(input);
+    }
+    if constexpr (role == shared) {
+        // All shared workers have the same CB offsets. Each owns 32 intermediate channels.
+        cb_reserve_back(2, 32);
+        cb_wait_front(16, 1);
+        for (uint32_t i = 0; i < 32; ++i) {
+            auto xy = get_arg_val<uint32_t>(9 + i);
+            noc_async_write(get_read_ptr(16), get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(2) + slot * 64), 64);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(16, 1);
+        for (uint32_t i = 0; i < 32; ++i) {
+            signal(get_arg_val<uint32_t>(9 + i), 2);
+        }
+        noc_async_atomic_barrier();
+        wait_for(2, 32);
+        cb_push_back(2, 32);
+        put<17, 3>(partial + slot * 192);
+        signal((bx << 16) | by, 0);
+        noc_async_atomic_barrier();
+        wait_for(6, 1);
+        get<4, 24>(get_arg_val<uint32_t>(7));
+        put<18, 3>(get_arg_val<uint32_t>(8) + slot * 192);
+        signal((bx << 16) | by, 7);
+    }
+    if constexpr (role == gate) {
+        put<16, 1, 128>(get_arg_val<uint32_t>(7) + slot * 128);
+        signal(shortcut, 2);
+    }
+    if constexpr (role == latent) {
+        put<16, 1>(get_arg_val<uint32_t>(7) + slot * 64);
+        signal(shortcut, 2);
+        noc_async_atomic_barrier();
+        for (uint32_t e = 0; e < 10; ++e) {
+            if (e == 0) {
+                wait_for(5, 1);
+            }
+            get<2, 32>(activations + e * 2048);
+        }
+        put<17, 1>(partial + 6144 + slot * 64);
+        signal((bx << 16) | by, 0);
+    }
+    if constexpr (role == expert) {
+        wait_for(4, 1);
+        get<0, 24>(input);
+        cb_reserve_back(7, 1);
+        noc_async_read(get_noc_addr(bx, by, get_arg_val<uint32_t>(7) + 64), get_write_ptr(7), 64);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        auto scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(7));
+        for (uint32_t e = 0; e < 10; ++e) {
+            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, scores[e]);
+            put<16, 1>(activations + e * 2048 + slot * 64);
+            signal(shortcut, 5);
+        }
+    }
+    noc_async_atomic_barrier();
+}

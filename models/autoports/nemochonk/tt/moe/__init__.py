@@ -1,0 +1,272 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fused TP4 shortcut MoE. Shared MLP and routing have independent wide readers."""
+
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+import ttnn
+
+from ..dense import BF16, Exchange, Wide, args, coords, flat, ring, stream
+from ..terminal.head import compute
+from . import layout
+
+HERE = Path(__file__).resolve().parent
+SHARED, GATE, LATENT, EXPERT = range(4)
+READERS = (4, 2, 3, 4)
+
+
+class MoeExchange(Exchange):
+    payload = 8192
+
+
+def ranges(cores):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+
+
+def placement(mesh):
+    grid = mesh.compute_with_storage_grid_size()
+    free = {(x, y) for x in range(grid.x) for y in range(grid.y)} - {(0, 1), (1, 1)}
+    banks = stream.bank_workers(mesh)
+    groups = [[] for _ in READERS]
+    for role in (EXPERT, LATENT, SHARED, GATE):
+        for bank in banks:
+            for _ in range(READERS[role]):
+                xy = min(free, key=lambda p: (2 * abs(p[1] - bank.y) + abs(p[0] - bank.x), p))
+                free.remove(xy)
+                groups[role].append(ttnn.CoreCoord(*xy))
+    return groups
+
+
+class Workers:
+    _cb = stream._BankStreamOp._cb
+
+    def __init__(self, mesh, role, workers):
+        self.role = role
+        self.workers = workers
+        self.cores = ranges(workers)
+        self.peers = coords(mesh, workers)
+
+    def fragment(self, b, weights, expert_weights, src, partial, shortcut_xy, acts, target, expanded, selected):
+        role = self.role
+        rt = ttnn.RuntimeArgs()
+        wt = ttnn.RuntimeArgs()
+        for slot, c in enumerate(self.workers):
+            bank, r = divmod(slot, READERS[role])
+            rt[c.x][c.y] = [
+                bank,
+                r,
+                weights.buffer_address() if weights is not None else 0,
+                0,
+                *b.noc_xy,
+                selected.buffer_address(),
+                *[w.buffer_address() for w in expert_weights],
+            ]
+            wt[c.x][c.y] = [
+                *b.noc_xy,
+                slot,
+                src.buffer_address(),
+                partial.buffer_address(),
+                shortcut_xy,
+                acts.buffer_address(),
+                target.buffer_address(),
+                expanded.buffer_address(),
+                *(self.peers if role == SHARED else []),
+            ]
+
+        def kernel(name, config, values):
+            return ttnn.KernelDescriptor(
+                kernel_source=str(HERE / name),
+                core_ranges=self.cores,
+                compile_time_args=[role],
+                runtime_args=values,
+                config=config,
+            )
+
+        kernels = [
+            kernel("weights.cpp", ttnn.ReaderConfigDescriptor(), rt),
+            kernel("traffic.cpp", ttnn.WriterConfigDescriptor(), wt),
+            kernel("worker.cpp", compute(), []),
+        ]
+        cb = self._cb
+        cbs = [
+            cb(0, BF16, 64, 24 if role == EXPERT else 96, tiny=True),
+            cb(1, layout.BFP, 1088, 240) if role == EXPERT else cb(1, BF16, 2048, 96),
+            cb(16, ttnn.float32, 128, 1, tiny=True) if role == GATE else cb(16, BF16, 64, 1, tiny=True),
+        ]
+        if role == SHARED:
+            cbs.extend(
+                [
+                    cb(2, BF16, 64, 32, tiny=True),
+                    cb(3, BF16, 2048, 96),
+                    cb(17, BF16, 64, 3, tiny=True),
+                    cb(4, BF16, 64, 24, tiny=True),
+                    cb(5, BF16, 2048, 72),
+                    cb(18, BF16, 64, 3, tiny=True),
+                ]
+            )
+        if role == LATENT:
+            cbs.extend([cb(2, BF16, 64, 320, tiny=True), cb(3, layout.BFP, 1088, 320), cb(17, BF16, 64, 1, tiny=True)])
+        if role in (EXPERT, LATENT):
+            cbs.append(cb(6, BF16, 2048, 1))
+        if role == EXPERT:
+            cbs.append(cb(7, BF16, 2048, 1))
+        return cbs, kernels
+
+
+class Router:
+    _cb = ring.DecodeBoundary._cb
+
+    def __init__(self, mesh, w):
+        self.core = ttnn.CoreCoord(1, 1)
+        self.cores = ranges([self.core])
+        self.xy = coords(mesh, [self.core])[0]
+        self.scalars = [ring._f32_bits(v) for v in w("shortcut_moe_reader.read_logit").sigmoid().tolist()]
+
+        def upload(value, dtype):
+            return ttnn.from_torch(
+                value.reshape(1, -1),
+                dtype=dtype,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+
+        self.gamma = upload(w("shortcut_moe_pre_norm.weight"), BF16)
+        offsets = (w("router_biases") * (2**25)).round()
+        assert offsets.abs().max() < 2**30
+        self.bias = upload(offsets.int(), ttnn.int32)
+
+    def fragment(self, b, old, shortcut, scores, selected, peers):
+        cb = self._cb
+        cbs = [
+            cb(3, 18432),
+            cb(5, 6144),
+            cb(6, 2048),
+            cb(7, 6144),
+            cb(8, 4096, ttnn.float32),
+            cb(9, 4096, ttnn.float32),
+            cb(10, 6144),
+            cb(11, 12288, ttnn.float32),
+            cb(14, 6144),
+        ]
+        params = [
+            *b.noc_xy,
+            *[t.buffer_address() for t in [old, shortcut, scores, selected, self.gamma, self.bias]],
+            *peers,
+        ]
+        rd = ttnn.KernelDescriptor(
+            kernel_source=str(HERE / "route.cpp"),
+            core_ranges=self.cores,
+            compile_time_args=ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(self.bias).get_compile_time_args(),
+            runtime_args=args(self.core, params),
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        mix = ttnn.KernelDescriptor(
+            kernel_source=str(HERE.parent / "terminal/readout.cpp"),
+            core_ranges=self.cores,
+            compile_time_args=[1],
+            runtime_args=args(self.core, self.scalars),
+            config=compute(),
+        )
+        return cbs, [rd, mix]
+
+
+class MoE:
+    def __init__(self, mesh, ckpt, index, cache=None):
+        self.mesh = mesh
+        assert ckpt.config["hybrid_layer_pattern"][index + 1] == "E"
+        prefix = f"layers.{index}."
+
+        def w(k):
+            return ckpt(prefix + k)
+
+        def raw(k):
+            return ckpt.raw(prefix + k)
+
+        self.wide = Wide(mesh, w, "ffn")
+        self.router = Router(mesh, w)
+        self.gamma = flat(mesh, 1, F.pad(w("routed_expert_norm.weight"), (0, 256)))
+        self.workers = [Workers(mesh, i, cores) for i, cores in enumerate(placement(mesh))]
+        self.dense = [
+            layout.dense(
+                mesh,
+                4,
+                raw("shared_experts.w1.weight").chunk(4, 0),
+                raw("shared_experts.w2.weight").chunk(4, 1),
+                [raw("routed_expert_up_proj.weight")] * 4,
+            ),
+            layout.dense(mesh, 2, [raw("gate.weight")] * 4),
+            layout.dense(mesh, 3, [raw("routed_expert_down_proj.weight")] * 4),
+        ]
+        self.up, self.down = layout.experts(mesh, index, raw, cache)
+
+    def bind(self, b, site, old, res, out):
+        assert b.payload == 8192
+        shared, gate, latent, expert = self.workers
+        x, shortcut, routed, update = [flat(self.mesh, 3) for _ in range(4)]
+        scores, selected, projected, normed = [flat(self.mesh, 1) for _ in range(4)]
+        acts = flat(self.mesh, 10)
+        partial = flat(self.mesh, 4, torch.zeros(4096))
+        producers = shared.cores.merge(latent.cores)
+        all_cores = producers.merge(gate.cores).merge(expert.cores).merge(self.router.cores).merge(b.cores)
+
+        def build():
+            cbs, kernels = self.wide.program(
+                b, site, shared.peers, res, x, out, update, moe=(routed, normed, self.gamma)
+            )
+
+            def add(fragment):
+                cbs.extend(fragment[0])
+                kernels.extend(fragment[1])
+
+            add(self.router.fragment(b, old, shortcut, scores, selected, latent.peers + gate.peers + expert.peers))
+            for worker, wt, extra, src, dst in zip(
+                self.workers,
+                [*self.dense, None],
+                [[], [], self.down, self.up],
+                [x, shortcut, shortcut, projected],
+                [normed, scores, projected, selected],
+            ):
+                add(worker.fragment(b, wt, extra, src, partial, self.router.xy, acts, dst, routed, selected))
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in range(1, 8)]
+            return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+
+        program = b.sending_program(build, partial, site, producers)
+        tensors = [
+            old,
+            res,
+            self.wide.gamma,
+            self.router.gamma,
+            self.router.bias,
+            self.gamma,
+            *self.dense,
+            *self.up,
+            *self.down,
+            x,
+            shortcut,
+            routed,
+            update,
+            scores,
+            selected,
+            projected,
+            normed,
+            acts,
+            partial,
+            b.sites[site][0],
+            out,
+        ]
+        return lambda: ttnn.generic_op(tensors, program), dict(
+            shortcut=shortcut,
+            ffn_input=x,
+            ffn_output=update,
+            routed_output=routed,
+            output=out,
+            selected=selected,
+            scores=scores,
+            latent=projected,
+            normalized=normed,
+            acts=acts,
+        )

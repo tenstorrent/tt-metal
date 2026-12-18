@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+
+constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
+constexpr uint32_t role = get_compile_time_arg_val(0);
+template <uint32_t cb, uint32_t tiles, uint32_t bytes>
+void pull(uint64_t src) {
+    constexpr uint32_t packet = bytes == 2048 ? 4 * 2048 : 4 * 1088;
+    cb_reserve_back(cb, tiles);
+    const uint32_t dest = get_write_ptr(cb);
+    for (uint32_t offset = 0; offset < tiles * bytes; offset += packet) {
+        noc_async_read_one_packet(src + offset, dest + offset, packet);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb, tiles);
+}
+
+void kernel_main() {
+    const uint32_t bank = get_arg_val<uint32_t>(0);
+    const uint32_t offset = get_arg_val<uint32_t>(1);
+    const uint32_t w = get_arg_val<uint32_t>(2);
+    if constexpr (role != expert) {
+        constexpr uint32_t count = role == shared ? 264 : 96;
+        uint64_t src = get_noc_addr_from_bank_id<true>(bank, w) + offset * count * 2048;
+        pull<1, 96, 2048>(src);
+        if constexpr (role == shared) {
+            for (uint32_t i = 0; i < 3; ++i) {
+                pull<3, 32, 2048>(src + (96 + 32 * i) * 2048);
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                pull<5, 24, 2048>(src + (192 + 24 * i) * 2048);
+            }
+        }
+    }
+    if constexpr (role == expert || role == latent) {
+        constexpr uint32_t kt = role == expert ? 24 : 32;
+        constexpr uint32_t n = role == expert ? 4 : 3;
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 1);
+        cb_reserve_back(6, 1);
+        noc_async_read(
+            get_noc_addr(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6)),
+            get_write_ptr(6),
+            128);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));
+        for (uint32_t i = 0; i < 10; ++i) {
+            auto base = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(7 + ids[i] / 64));
+            uint64_t src = base + (n * (ids[i] % 64) + offset) * kt * 1088;
+            pull<role == expert ? 1 : 3, kt, 1088>(src);
+        }
+    }
+}

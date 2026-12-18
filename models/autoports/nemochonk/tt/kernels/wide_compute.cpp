@@ -130,7 +130,6 @@ void kernel_main() {
         cb_push_back(cb_rs, 1);
     }
     cb_pop_front(cb_sq, 1);
-    cb_pop_front(cb_scaler, 1);
 
     // 4. x = y * rs (FPU scalar broadcast).
     cb_wait_front(cb_rs, 1);
@@ -157,7 +156,82 @@ void kernel_main() {
     cb_pop_front(cb_rs, 1);
 
     cb_pop_front(cb_res_out, tiles);
-    cb_wait_front(cb_recv, slots * tiles);
+#ifdef MOE
+    constexpr uint32_t stride = 4;
+    cb_wait_front(cb_recv, slots * stride);
+    // Each rank contributes a zero-padded 768-vector in its final page.
+    compute_kernel_hw_startup(cb_recv, cb_recv, 17);
+    tile_regs_acquire();
+    copy_init(cb_recv);
+    for (uint32_t r = 0; r < 4; ++r) {
+        copy_tile(cb_recv, 4 * r + 3, r);
+    }
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+    add_binary_tile(0, 2, 0);
+    tile_regs_commit();
+    cb_reserve_back(17, 1);
+    tile_regs_wait();
+    pack_reconfig_data_format(17);
+    pack_tile(0, 17);
+    tile_regs_release();
+    cb_push_back(17, 1);
+    cb_wait_front(17, 1);
+    tile_regs_acquire();
+    mul_init(17, 17);
+    mul_tiles(17, 17, 0, 0, 0);
+    tile_regs_commit();
+    cb_reserve_back(8, 1);
+    tile_regs_wait();
+    pack_reconfig_data_format(8);
+    pack_tile(0, 8);
+    tile_regs_release();
+    cb_push_back(8, 1);
+    cb_wait_front(8, 1);
+    compute_kernel_hw_startup(8, 6, 9);
+    tile_regs_acquire();
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(8, 6, 9);
+    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(8, 6, 0, 0, 0);
+    reduce_uninit(8);
+    binop_with_scalar_tile_init();
+    scalar_op<MUL_UNARY>(0, 0x3aaaaaab);
+    scalar_op<ADD_UNARY>(0, eps);
+    rsqrt_tile_init();
+    rsqrt_scalar(0);
+    tile_regs_commit();
+    cb_reserve_back(9, 1);
+    tile_regs_wait();
+    pack_tile(0, 9);
+    tile_regs_release();
+    cb_push_back(9, 1);
+    cb_pop_front(8, 1);
+    cb_wait_front(9, 1);
+    cb_wait_front(16, 1);
+    compute_kernel_hw_startup(17, 9, 15);
+    tile_regs_acquire();
+    mul_bcast_scalar_init(17, 9);
+    mul_tiles_bcast_scalar(17, 9, 0, 0, 0);
+    copy_init(16);
+    copy_tile(16, 0, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    tile_regs_commit();
+    cb_reserve_back(15, 1);
+    tile_regs_wait();
+    pack_reconfig_data_format(15);
+    pack_tile(0, 15);
+    tile_regs_release();
+    cb_push_back(15, 1);
+    cb_pop_front(9, 1);
+    cb_pop_front(16, 1);
+    cb_pop_front(17, 1);
+    cb_wait_front(14, 3);
+#else
+    constexpr uint32_t stride = tiles;
+    cb_wait_front(cb_recv, slots * stride);
+#endif
+    cb_pop_front(cb_scaler, 1);
     compute_kernel_hw_startup(cb_recv, cb_res, 12);
     cb_reserve_back(12, 9);
     cb_reserve_back(13, tiles);
@@ -165,12 +239,18 @@ void kernel_main() {
         tile_regs_acquire();
         copy_init(cb_recv);
         for (uint32_t r = 0; r < slots; ++r) {
-            copy_tile(cb_recv, r * tiles + t, r);
+            copy_tile(cb_recv, r * stride + t, r);
         }
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
         add_binary_tile(2, 3, 2);
         add_binary_tile(0, 2, 0);
+#ifdef MOE
+        copy_init(14);
+        copy_tile(14, t, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, 13);
@@ -206,5 +286,8 @@ void kernel_main() {
     cb_push_back(12, 9);
     cb_pop_front(13, tiles);
     cb_pop_front(cb_res, 9);
-    cb_pop_front(cb_recv, slots * tiles);
+    cb_pop_front(cb_recv, slots * stride);
+#ifdef MOE
+    cb_pop_front(14, 3);
+#endif
 }
