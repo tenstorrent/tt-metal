@@ -20,8 +20,7 @@
  * @tparam EN_32BIT_DEST: Set to true to use 32bit destination register mode
  * @tparam math_fidelity: Only works for AVG/SUM pool types,  0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls
  * precision of multiplication
- * @tparam dense_tiles: REDUCE_COL only. Write the 1-row result in the compact Dest layout of a 1x32 (or 16x16) output
- * tile; pack with that output tile shape. Default false keeps the layout of the input tile.
+ * @tparam dense_tiles: Set to true to pack the result as a tiny output tile instead of a full tile
  * @param operandA: The input operand Data Flow Buffer identifier
  * @param operandB: The scaler input operand Data Flow Buffer identifier
  *
