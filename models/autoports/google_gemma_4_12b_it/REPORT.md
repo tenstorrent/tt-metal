@@ -1,4 +1,4 @@
-STATUS: current item: decode speed b16/b1 (LM top-64 on the pack thread, P1 after rope tiles), prefill 256-row matmul outputs in L1 | started at: 2026-12-18T18:45Z | next item: tau2 (all domains) + swe-short on the faster build after ~07:31Z | latest decode DRAM util @ b1/32K: 0.700
+STATUS: current item: decode speed b16/b1 (LM top-64 on the pack thread, P1 after rope tiles), prefill 256-row matmul outputs in L1 | started at: 2026-12-18T18:45Z | next item: tau2 (all domains) + swe-short on the faster build after ~07:31Z | latest decode DRAM util @ b1/32K: 0.707
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,19 +12,22 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit b40ef74eb4e (P1 head norms reduced by the workers themselves, no reducer core; LM top-64 split between the
-writer and the compute's pack thread; rope tiles built once per step). Earlier columns: 0c011a21318 (rope tiles, LM
-row-max filter), 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring +32 KB), P2 alone (fcb423e4a87)
-and before P2 (stock SDPA decode + reshard + concat, not batch-invariant).
+Commit 5743e9847c0 (P4's x1/h multicasts split over both NoCs; P1 head norms reduced by the workers themselves, no
+reducer core; LM top-64 split between the writer and the compute's pack thread; rope tiles built once per step).
+Earlier columns: 0c011a21318 (rope tiles, LM row-max filter), 0de775d7a00 (fused attention P2, batch-invariant;
+kernel-config ring +32 KB), P2 alone (fcb423e4a87) and before P2 (stock SDPA decode + reshard + concat, not
+batch-invariant). 262144 rows: page tables as vLLM keeps them (sliding groups hold only the window's blocks), measured
+with `DM_TEXT= DM_TIME=1:262144,4:262144` (`logs/v22_262k.log`).
 
 | batch | context | ms/step | floor ms | DRAM util | tok/s total | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | 4096 | 18.14 | 12.61 | 0.695 | 55.1 | 18.88 | 18.85 | 19.48 | 19.39 |
-| 1 | 32768 | 18.70 | 13.10 | 0.700 | 53.5 | 19.44 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | | | | |
-| 4 | 32768 | 20.92 | 15.30 | 0.731 | 191.2 | 21.55 | 22.06 | 22.69 | 23.71 |
-| 16 | 4096 | 22.65 | 16.27 | 0.718 | 706.3 | 24.28 | 26.87 | 27.63 | 28.15 |
-| 16 | 32768 | 31.07 | 24.07 | 0.775 | 515.0 | 32.74 | 35.33 | 35.95 | 38.68 |
+| 1 | 4096 | 17.97 | 12.61 | 0.702 | 55.7 | 18.88 | 18.85 | 19.48 | 19.39 |
+| 1 | 32768 | 18.52 | 13.10 | 0.707 | 54.0 | 19.44 | 19.40 | 20.04 | 20.19 |
+| 1 | 262144 | 22.88 | 17.00 | 0.743 | 43.7 | | | | |
+| 4 | 32768 | 20.73 | 15.30 | 0.738 | 193.0 | 21.55 | 22.06 | 22.69 | 23.71 |
+| 4 | 262144 (largest power-of-two batch that fits; 16 needs 38 GB KV per chip) | 37.71 | 30.89 | 0.819 | 106.1 | | | | |
+| 16 | 4096 | 22.46 | 16.27 | 0.724 | 712.5 | 24.28 | 26.87 | 27.63 | 28.15 |
+| 16 | 32768 | 30.86 | 24.07 | 0.780 | 518.4 | 32.74 | 35.33 | 35.95 | 38.68 |
 
 Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
 69 KB); when the ring is full the next program waits for the running one to finish before its setup starts. A traced
@@ -311,3 +314,6 @@ tt-inference-server test suite 560d03fc50f8.
 | traced b16 step profile at 24ff4afb80b: kernels of consecutive programs never overlap (each starts after the previous one's last core ends; the early starts seen before were firmware launch only). Sliding layer 429 µs vs 306 floor: P2 95 (K/V reads at ~446 GB/s, near practical), P4 253, P1 63 of which 21 µs waiting for R's serial 16-head reduction, KV updates 15 | 0.3 | 0.3 | next row |
 | P1 head norms without the reducer core: each worker sends its per-head partial sums to every worker sharing the head and reduces its own 1-2 heads, same addition order (expected -15 µs/layer, -0.7 ms/step) | 1.0 | 0.8 | kept: P1 64.7 -> 47.5 µs (B=16 standalone), outputs identical; step b1/4K 18.88 -> 18.14, b16/4K 23.41 -> 22.65 ms; decode KL identical |
 | prefill 1D matmuls (<= 256 rows): outputs in L1, down projection in0 block 24 (expected -3 to -3.5 ms per 256-row chunk) | 0.5 | 0.6 | kept: 256-row chunk 52.22 -> 48.86 ms; logits through 256-row chunks gpqa KL 0.0135 -> 0.0086 (top-1 0.978 -> 0.985), code 0.0031 -> 0.0037 (0.991 -> 0.988): only the down projection's K blocking changes the arithmetic, no systematic loss; adapter test PASS |
+| P4 x1 / h multicasts split over both NoCs (a second gather kernel on the hub's idle NCRISC sends half on NOC0; expected -5 to -8 µs/layer from a ~24 GB/s single-NoC multicast) | 0.5 | 0.4 | kept: P4 254.8 -> 249.8 µs (B=16 standalone), outputs identical; step -0.17 to -0.21 ms at every size (b1/4K 18.14 -> 17.97, b16/4K 22.65 -> 22.46) |
+| bound for fusing the KV cache update into P1 (DM_ABLATE=upd, timing only) | 0.2 | 0.2 | at most -0.52 ms (b1) / -0.37 ms (b16); the cache is bfp8 (shared exponent per 16-value row) so a row write needs a read-modify-write of the tile as the stock op does, and the earlier fused write in P2 was slower at b16; not built |
+| P4 stamp profile at B=16 after the NoC split (`logs/p4_prof16.log`): O 12.5 µs after 6.4 µs of attention-row input, all-reduce fabric hop ~10 µs (5.6 µs latency + send), norm round trip 3.4, x1 gather + multicast 11.6, gate/up 114 (compute-bound at ~64 cycles per bfp8 weight tile, below the DRAM floor thanks to the ring prefetch), h exchange 10.5, down 52, all-reduce 2 + norm ~15 | 0.3 | 0.3 | remaining P4 gap is ~60 µs of 3-12 µs exchange pieces; next structural lever: P1(i+1) weight streaming inside P4(i) on its 80 idle cores (est. -0.7 to -1.2 ms/step, 5+ h) |
