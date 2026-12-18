@@ -180,6 +180,9 @@ def _build_operands(spec, dtype, device):
     torch_operands, ttnn_operands = [], []
     for i in range(spec.arity):
         t = _make_torch(shape, torch_dtype, spec.operand_values(i), seed=1000 + i)
+        if i == 1 and spec.name in {"eq", "ne", "isclose"}:
+            # Alternate lanes equal the first operand, so both outcomes occur.
+            t.view(-1)[::2] = torch_operands[0].detach().view(-1)[::2]
         # The ttnn tensor is built before requires_grad is set: from_torch wants a plain leaf.
         ttnn_operands.append(
             ttnn.from_torch(
