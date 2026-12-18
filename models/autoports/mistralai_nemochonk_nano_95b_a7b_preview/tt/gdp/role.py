@@ -157,7 +157,6 @@ class GdpRole:
             assert ox + gd.H_LOCAL <= grid.x and oy + self.groups <= grid.y, "GDP grid does not fit"
             placement = globals()["placement"](batch, origin, users_per_core)
         self.core = dict(placement)
-        self.cores = list(self.res.cores)
         self.users = {(h, g): [u for u in range(g * self.upc, min(batch, (g + 1) * self.upc))]
                       for (h, g) in self.core}
         assert all(len(v) == self.upc for v in self.users.values()), "batch must be a multiple of users_per_core"
@@ -165,6 +164,7 @@ class GdpRole:
         # landing and constants: model-lifetime L1 tensors (GdpResident)
         self.res = resident or GdpResident(mesh, batch, users_per_core=users_per_core, placement_map=self.core)
         assert self.res.matches(batch, users_per_core, self.core), "GdpResident placement differs"
+        self.cores = list(self.res.cores)
         self.landing, self.land_bytes = self.res.landing, self.res.land_bytes
         prog.io_tensors += [self.landing, self.res.ccb, self.res.ccf, consts.st.conv, consts.st.rec, consts.hcb,
                             consts.hcf, slot_tab]
