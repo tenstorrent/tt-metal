@@ -53,6 +53,7 @@
 | `flush_l2_cache_full()` | Entire 128KB | L2 → TL1 (probes L1 D$ first) | Tested |
 | `invalidate_l2_cache_line(addr)` | Single 64B line | Drop line from L2 and every L1 D$ (writes it back first if dirty) | Tested |
 | `invalidate_l2_cache(hartid)` | Entire 128KB | Discard L2 (requires all DM cores?) | Not tested |
+| `invalidate_cache_all()` | Entire L2 + L1 D$ + this core's L1 I$ | `flush_l2_cache_full()` + `invalidate_l1_icache()` (writeback + invalidate) | Not tested |
 
 ---
 
@@ -231,6 +232,7 @@ L1 D$ size: 4 KB — per SiFive X280 documentation (?)
 | `flush_l2_cache_full()` | Yes | `QuasarL2CacheFlush.FlushFull` |
 | `invalidate_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.InvalidateLine`, `QuasarL2CacheOps.InvalidateDirtyLine` |
 | `invalidate_l2_cache(hartid)` | No | — (requires multi-core coordination) |
+| `invalidate_cache_all()` | No | — |
 
 ---
 
