@@ -1,4 +1,4 @@
-STATUS: current item: prefix caching (GDP snapshots) + whole-model fused decode integration | started 2026-12-18T07:49Z | next: traced fused decode served + decode speed sweep | decode DRAM util (b1, 32K): not measured yet
+STATUS: current item: fused traced decode served (B=1) + decode speed sweep | started 2026-12-18T11:49Z | next: B=16 decode, served speed 128/128, short evals | decode DRAM util (b1, 32K): not measured yet
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -101,6 +101,12 @@ separate reasoning ("I need respond to user: ... traditional RYB ... vs additive
 and blue (in the traditional RYB color model).") with reasoning_tokens counted (107 of 125). Every decode step was
 host-sampled (125/125, the parsers' grammar; work item for the serving-sampling agent). reasoning_effort "none" is
 rejected with 400 (not a valid value in mistral_common). Interim decode ~0.33 s/token: not a speed number.
+
+## Fused decode step, whole model (12:30Z, job decode_step5 at 8f827c361ab; B=1, interim MQA mixer, prefetch off)
+All 40 blocks as fused programs (embed -> GDP / dense / MoE / MQA programs -> LM head). Decode logits of a prompt's
+next position vs a 1-token prefill of the same position: same top-1, KL 6.5e-4; greedy 8/8 identical
+(' back to the earth as rain or snow'). Decode L1 residents 156 KB of the 320 KB contract; DRAM free/chip after the
+build 4.70 GiB (test caches). Timing: next run (decode_step6).
 
 ## Prefix caching, served (07:55Z, job prefix1; serving/prefix_check.py, interim decode vehicle)
 Second chat turn extending a 1178-token first turn: 1152 of 1212 prompt tokens served from the cache (GDP state
