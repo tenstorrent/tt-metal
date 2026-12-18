@@ -51,7 +51,8 @@ def main():
     for d in a.domains.split(","):
         name = f"{os.path.basename(tag)}_{d}"
         cmd = [
-            f"{VENV}/tau2",
+            f"{VENV}/python",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "tau2_judged.py"),
             "run",
             "--domain",
             d,
@@ -76,6 +77,9 @@ def main():
         if a.num_tasks:
             cmd += ["--num-tasks", str(a.num_tasks)]
         env = dict(os.environ, OPENAI_API_KEY="x", OPENAI_API_BASE=a.base_url)
+        env.update(TAU2_JUDGE_MODEL=f"openai/{a.model}", TAU2_JUDGE_BASE=a.base_url)
+        site = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tau2_site")
+        env["PYTHONPATH"] = site + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         td = time.time()
         subprocess.call(cmd, cwd=T2, env=env)
         rp = f"{T2}/data/simulations/{name}/results.json"
@@ -114,6 +118,7 @@ def main():
             ).stdout.strip(),
             split="base",
             user_simulator="same served model, thinking=" + a.user_thinking,
+            judges="NL-assertion, semantic-communication and env-interface LLMs = same served model, t=0, thinking off (tau2 defaults gpt-5.4-mini / gpt-5.5 / gpt-4.1 need an external key)",
             agent_thinking=a.agent_thinking,
             sampling=dict(temperature=1.0, top_p=0.95, top_k=64),
             max_tokens=a.max_tokens,
