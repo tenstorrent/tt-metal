@@ -86,10 +86,14 @@ def main():
     parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 8, 12, 16, 20, 28, 31])
     parser.add_argument("--dual", action="store_true")
     parser.add_argument("--fast-dual", action="store_true")
+    parser.add_argument("--passes", type=int, choices=(2, 3, 4), default=4)
     parser.add_argument("--reuse", type=int, choices=(64, 96), default=64)
     args = parser.parse_args()
     if args.fast_dual and not args.dual:
         parser.error("Source-only changes require split experts")
+    if args.passes != 4 and not args.dual:
+        parser.error("Reduced passes require split weights")
+    MoE.dual_phases = args.passes
     MoE.dual, MoE.fast_dual = args.dual, args.fast_dual
     multi.Group = ProbeGroup
     Wide.direct_unpack = Wide.precise = Wide.accum_update = True

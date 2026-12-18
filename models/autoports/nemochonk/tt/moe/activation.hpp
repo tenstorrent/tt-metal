@@ -46,6 +46,8 @@ inline void activate_expert() {
     mul_unary_tile(0, score);
 #else
     MATH(score = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+#ifndef NEMO_SKIP_SFPU_PROBE
     activate(score);
+#endif
 #endif
 }
