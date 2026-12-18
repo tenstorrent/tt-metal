@@ -106,7 +106,9 @@ rejected with 400 (not a valid value in mistral_common). Interim decode ~0.33 s/
 All 40 blocks as fused programs (embed -> GDP / dense / MoE / MQA programs -> LM head). Decode logits of a prompt's
 next position vs a 1-token prefill of the same position: same top-1, KL 6.5e-4; greedy 8/8 identical
 (' back to the earth as rain or snow'). Decode L1 residents 156 KB of the 320 KB contract; DRAM free/chip after the
-build 4.70 GiB (test caches). Timing: next run (decode_step6).
+build 4.70 GiB (test caches). Traced step (job decode_step6 at 6833127436b, B=1, context 21): 7.424 ms/step
+(134.7 tok/s/user) vs DRAM floor 3.762 ms -> utilization 0.507 (interim MQA mixer ~0.5 ms x 8 still in it).
+B=16 build: L1 OOM on one core (8 MQA blocks each allocate their own CCL staging) — being shared.
 
 ## Prefix caching, served (07:55Z, job prefix1; serving/prefix_check.py, interim decode vehicle)
 Second chat turn extending a 1178-token first turn: 1152 of 1212 prompt tokens served from the cache (GDP state
