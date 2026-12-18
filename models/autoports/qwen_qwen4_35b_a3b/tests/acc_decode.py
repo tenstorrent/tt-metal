@@ -248,7 +248,7 @@ class Harness:
         # caches after the prefills: every slot's logical pages must equal slot 0's (identical inputs)
         st = self.st
         npg = (p0 + 63) // 64
-        for name, caches in (("k", st.k), ("v", st.v), ("idx_raw", st.idx_raw), ("idx_comp", st.idx_comp)):
+        for name, caches in (("k", st.k), ("v", st.v), ("idx_raw", st.idx_raw), ("idx_comp", st.idx_comp)) * (npg > 0):
             for li in sorted(caches)[:2]:
                 c = ttnn.to_torch(caches[li], mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=1)).float()
                 pg = lambda s_: torch.stack([c[int(st.page_table[s_][j])] for j in range(npg)])  # noqa: E731
@@ -289,7 +289,7 @@ class Harness:
                     continue  # print only where the set of differing rows changes
                 last = bad
                 print(
-                    f"  step {i} {name:10s}: rows != row0: {bad if len(bad) < 32 else 'all'} max rel {rel:.2e}"
+                    f"  step {i} pos {p} {name:10s}: rows != row0: {bad if len(bad) < 32 else 'all'} max rel {rel:.2e}"
                     + (f" (nan {bool(torch.isnan(h).any())})" if torch.isnan(h).any() else ""),
                     flush=True,
                 )
