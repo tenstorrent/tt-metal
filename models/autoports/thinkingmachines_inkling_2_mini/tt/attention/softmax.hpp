@@ -101,9 +101,22 @@ inline void accumulate(PartialSet& state, const float* current, unsigned first_h
 // For decode the lower two faces are free. The wide path instead uses
 // another four output tiles because it already fills all 32 rows.
 inline void store_context(uint16_t* dst, Vec y, unsigned low_offset) {
+#ifdef INK_CONTEXT_RNE
+    auto high = __riscv_vnclipu_wx_u16m2(__riscv_vreinterpret_v_f32m4_u32m4(y), 16, __RISCV_VXRM_RNE, lanes);
+    __riscv_vse16_v_u16m2(dst, high, lanes);
+#ifdef INKLING_LOW_WO
+    auto bits = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(high, lanes), 16, lanes);
+    auto low = sub(y, __riscv_vreinterpret_v_u32m4_f32m4(bits));
+    __riscv_vse16_v_u16m2(
+        dst + low_offset,
+        __riscv_vnclipu_wx_u16m2(__riscv_vreinterpret_v_f32m4_u32m4(low), 16, __RISCV_VXRM_RNE, lanes),
+        lanes);
+#endif
+#else
     bf16_store(dst, y);
 #ifdef INKLING_LOW_WO
     bf16_store(dst + low_offset, sub(y, bf16_load(dst)));
+#endif
 #endif
 }
 inline void clear_context(uint16_t* dst) {
@@ -182,6 +195,33 @@ inline void combine(
         }
 #endif
         auto inv = context_inverse(denominator);
+#ifdef INK_COMBINE_FOUR
+        // These four independent folds see the same pages in the same order.
+        // Keep their common scale live until all four FMAs have issued.
+        for (unsigned j = 0; j < 128; j += 4 * lanes) {
+            auto a = splat(0), b = splat(0), c = splat(0), d = splat(0);
+#pragma GCC unroll 1
+            for (unsigned i = 0; i < splits; ++i) {
+                auto factor = read(rows[i].maximum);
+                auto v = rows[i].y + j;
+                a = madd(read(v), factor, a);
+                b = madd(read(v + lanes), factor, b);
+                c = madd(read(v + 2 * lanes), factor, c);
+                d = madd(read(v + 3 * lanes), factor, d);
+            }
+            auto finish = [&](Vec value, unsigned k) {
+                auto g = bf16_load(input.gates[u] + k);
+#ifdef INKLING_LOW_GATE
+                g = add(g, bf16_load(input.low_gate[u % gate_slots] + k));
+#endif
+                store_context(out + offset(u, k), mul(mul(value, inv), g), 512);
+            };
+            finish(a, j);
+            finish(b, j + lanes);
+            finish(c, j + 2 * lanes);
+            finish(d, j + 3 * lanes);
+        }
+#else
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             Vec acc = splat(0);
@@ -194,6 +234,7 @@ inline void combine(
 #endif
             store_context(out + offset(u, j), mul(mul(acc, inv), g), 512);
         }
+#endif
     }
     if (end != batch) {
         return;

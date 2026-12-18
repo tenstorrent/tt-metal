@@ -3,6 +3,8 @@
 """Explicitly selectable diagnostic builds for full and isolated decoder probes."""
 
 VARIANTS = (
+    "INK_COMBINE_FOUR",
+    "INK_CONTEXT_RNE",
     "INK_PAIR_FIRST",
     "INK_PAIR_TWO",
     "INK_LOW_REL",

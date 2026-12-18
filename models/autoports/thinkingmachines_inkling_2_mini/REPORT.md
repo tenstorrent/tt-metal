@@ -1,4 +1,4 @@
-Current item: prepare all-visit precision verification and inspect SWE telemetry | started 2026-12-18 19:08:44 UTC | next: benchmark the first controlled front and measure cache reuse | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: reuse attention reduction factors and time decode stages | started 2026-12-18 19:10:25 UTC | next: inspect the SWE run and validate the new decoder against FP32 | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1188,3 +1188,9 @@ Estimate 0.8–1.2 agent h for kernels, 0.2 h for graph integration plus tests. 
 Estimate 0.035 h. The SWE client used nonstreaming completions. A nonstreaming HTTP response lacks the first-token timestamp. Compute mean TTFT and decode tokens/s per user from the server's time_to_first_token_seconds and inter_token_latency_seconds histogram differences. Require TTFT count equal to logged replies with usage, each reply nonempty, and decode interval count equal to total generated tokens less one per reply. Withhold the derived rates on a discrepancy. This is offline accounting on the existing before and after snapshots. It does not change any requests or the live engine. The preflight baseline had 187 requests and 60,255 intervals for 60,442 generated tokens.
 
 73039915359 selects early attention precision on complete six-visit groups in the diagnostic graph. Three CPU unit tests passed for all 48 visits and the additional traffic, including the rejection of a four-plane cache for an eight-plane kernel. Estimate 0.04 h and 0.08 device h to cover the same shapes in the two isolated FP32 probes. Kernels are a separate item pending measurements. Nonstreaming timing accounting passed three unit tests including one inconsistent counter example. The SWE endpoint accepts tool calls and has reused 344,192 of 387,768 prompt tokens through the first 21 replies.
+
+### Decode attention reduction
+
+Estimate 0.06 h plus 0.02 device h. From the 72 worker marks of 6b2e9b058a on real 32K history, median early local visit at B1 used 7.3 µs to publish KV, 34.3 µs for attention, and 4.3 µs for the output projection. At B16 these were 29.8, 121.5, 5.2 µs. Controlled visits used 46.5 / 35.2 µs on the B1 front / MLP mix vs 13.2 / 11.5 on the first 18 visits. At B16 the corresponding times were 221.8 / 201.1 and 81.4 / 76.8. At attention completion the median lag behind the last core was 0.3 µs for both batches, after the barrier. Measure reduction separately.
+
+Each head combines up to 32 stripe outputs with independent channel accumulations. The current loop reads each 64-byte stripe factor eight times. Sharing it across four contiguous 16-channel groups saves 6 × 64 × (40 × 9 + 8 × 32) = 236,544 bytes of loads per reducer across 48 visits at B1 32K. At 16 bytes per RVV cycle and 1.35 GHz the removed loads cost at least 10.95 µs in isolation, before address and loop overhead. This leaves the weighted FP32 sum order unchanged. Also test RNE narrowing on the final gated pair, which currently rereads its high term before computing the low term.
