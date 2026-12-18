@@ -721,6 +721,8 @@ Results (logs/served4a.log; served3.log for the first version):
 - GPQA (single user turn, no markers): identical ids.
 - DeepSWE: every tool result that ends in a newline is tokenized differently at its end, and file contents with control-token strings become control tokens.
 
-**Fix being tested:** `--enable-prompt-embeds` makes vLLM call the template with `tokenize=True` (the reference encoder). The TT platform still rejects actual prompt_embeds inputs (platform.py:2950). Run: logs/served5.log.
+**Fix being tested:** `--enable-prompt-embeds` makes vLLM call the template with `tokenize=True` (the reference encoder). The TT platform still rejects actual prompt_embeds inputs (platform.py:2950).
+- **Verified** (logs/served5.log, 19:32–19:33Z): all four cases equal the reference on both /tokenize and the chat path (38 / 72 / 245 / 60; 0 mismatches). TTFT at 128/128 is unchanged (0.278 / 0.272 / 0.269 s); cold TTFT at 2048 is 1.42 s.
+- **Now the default in qwen4_serve.sh** (c60b2ad6a39). deepswe-short and the API tests run with it. gpqa10_fused2 ran without it; its prompts are unaffected (single user turn, no markers; prompt lengths checked equal).
 
 **Card kwargs check:** the eval requests send `chat_template_kwargs {reasoning_effort: "high", preserve_thinking: true}` (evals/common.py `CARD_CHAT_TEMPLATE_KWARGS`). The server's prompt for gpqa10 requests equals the reference's with those kwargs (291 and 194 tokens).
