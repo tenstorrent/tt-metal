@@ -81,7 +81,10 @@ OFF_QROWS = OFF_HIN + 32768  # q rows [32 users, hd] bf16
 OFF_KVP = OFF_QROWS + 32768  # K (16 bfp8 tiles) then V (16)
 OFF_OSTK = OFF_KVP + 36864  # reducer stack: PMAX rows x (hd + 64) bf16
 OFF_DBG = OFF_OSTK + PMAX * 1152  # DBG_WORDS uint32
-ARENA_NEED = OFF_DBG + 128
+OFF_KV = OFF_DBG + 1024  # K then V chunk buffers (KVD chunks of 32 bfp8 tiles each)
+KV_CHUNK = 32 * 1088
+KVD_MAX = 3
+ARENA_NEED = OFF_KV + 2 * KVD_MAX * KV_CHUNK
 ARENA_SHAPE = (16, 15360)  # bf16, 491520 B per core (MBuffers.ARENA_BYTES)
 MAXP = 20
 N_QH = 16
@@ -489,14 +492,23 @@ class AttnStage:
             )
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         KVD = int(os.environ.get("ATTN_KVDEPTH", "3"))
+        assert KVD <= KVD_MAX and CT * KV_TILE <= KV_CHUNK
+        # CBs used only by one role sit on that role's cores (cores of different roles reuse the same L1)
+        hcrs = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(self.cores[i], self.cores[i]) for i in range(self.N) if role[i] == "H"]
+        )
+        rcrs = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(self.cores[i], self.cores[i]) for i in range(self.N) if role[i] == "R"]
+        )
         CT = KB * HDT
         W = HDTR + 2  # reducer stack tiles per 32-slot block
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
         nblk = (PMAX + 31) // 32
         cbs = [
             _cb(CB_PLAN, crs, 1),
-            _cb(CB_K, crs, KVD * CT, b8),  # KVD chunks: one in compute, up to two being read
-            _cb(CB_V, crs, KVD * CT, b8),
+            # K/V chunk buffers live in the arena (not in the static CB region)
+            _cb(CB_K, crs, KVD * CT, b8, tensor=self.arena, offset=OFF_KV),  # KVD chunks: 1 in compute, 2 read
+            _cb(CB_V, crs, KVD * CT, b8, tensor=self.arena, offset=OFF_KV + KVD * CT * KV_TILE),
             _cb(CB_MASK, crs, KB),
             _cb(CB_SCAL, crs, 1),
             _cb(CB_ZERO, crs, 1),
@@ -514,30 +526,30 @@ class AttnStage:
             _cb(CB_FIN, crs, WF),
             _cb(CB_ORM, crs, WF),
             _cb(CB_HX, crs, HDT, tensor=self.arena, offset=OFF_HIN),
-            _cb(CB_COS, crs, 2 * NRT, f32),
-            _cb(CB_RSTG, crs, 2 * NRT, f32),
-            _cb(CB_NW, crs, HDT),
-            _cb(CB_SQ, crs, HDT, f32),
-            _cb(CB_HSC, crs, 1),
-            _cb(CB_RS, crs, 1, f32),
-            _cb(CB_XN, crs, HDT),
-            _cb(CB_QT, crs, HDT),
+            _cb(CB_COS, hcrs, 2 * NRT, f32),
+            _cb(CB_RSTG, hcrs, 2 * NRT, f32),
+            _cb(CB_NW, hcrs, HDT),
+            _cb(CB_SQ, hcrs, HDT, f32),
+            _cb(CB_HSC, hcrs, 1),
+            _cb(CB_RS, hcrs, 1, f32),
+            _cb(CB_XN, hcrs, HDT),
+            _cb(CB_QT, hcrs, HDT),
             _cb(CB_QROWS, crs, HDT, tensor=self.arena, offset=OFF_QROWS),
             _cb(CB_KOUT, crs, HDT, b8, tensor=self.arena, offset=OFF_KVP),
             _cb(CB_VOUT, crs, HDT, b8, tensor=self.arena, offset=OFF_KVP + VOFF),
             _cb(CB_OSTK, crs, nblk * W, tensor=self.arena, offset=OFF_OSTK),
-            _cb(CB_STK, crs, nblk * W),
-            _cb(CB_MREF, crs, nblk),
-            _cb(CB_SEL, crs, nblk),
-            _cb(CB_E, crs, 1, f32),
-            _cb(CB_ET, crs, 1, f32),
-            _cb(CB_W, crs, nblk),
-            _cb(CB_LINV, crs, 1, f32),
-            _cb(CB_W2, crs, nblk),
-            _cb(CB_ROUT, crs, HDTR),
+            _cb(CB_STK, rcrs, nblk * W),
+            _cb(CB_MREF, rcrs, nblk),
+            _cb(CB_SEL, rcrs, nblk),
+            _cb(CB_E, rcrs, 1, f32),
+            _cb(CB_ET, rcrs, 1, f32),
+            _cb(CB_W, rcrs, nblk),
+            _cb(CB_LINV, rcrs, 1, f32),
+            _cb(CB_W2, rcrs, nblk),
+            _cb(CB_ROUT, rcrs, HDTR),
             _cb(CB_WSCR, crs, 1),
             _cb(CB_RSCR, crs, 2),
-            _cb(CB_OSTG, crs, HDTR, page=1024),
+            _cb(CB_OSTG, rcrs, HDTR, page=1024),
             _cb(CB_NEG, crs, 1),
         ]
         sems = [
@@ -548,7 +560,16 @@ class AttnStage:
         return kernels, cbs, sems, N_QH
 
     def cb_bytes(self, cbs):
-        return sum(d.total_size for d in cbs)
+        """Largest static CB bytes on one core (CBs backed by the arena excluded)."""
+        per = {}
+        for d in cbs:
+            if d.has_buffer():
+                continue
+            for r in d.core_ranges.ranges():
+                for x in range(r.start.x, r.end.x + 1):
+                    for y in range(r.start.y, r.end.y + 1):
+                        per[(x, y)] = per.get((x, y), 0) + d.total_size
+        return max(per.values())
 
     def _arena_shards(self):
         """{chunk core index: raw bytes (uint8) of its arena shard}, matched by the xy stamp in dbg word 15."""

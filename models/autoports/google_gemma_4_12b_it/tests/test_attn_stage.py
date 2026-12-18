@@ -87,6 +87,15 @@ class Harness:
         self.attn = _l1_rm(dev, self.col, (16, 256 * 32))
         self.mscr = _l1_rm(dev, self.col, (17, 512))
         self.mdbg = _l1_rm(dev, self.col, (1, 32), dtype=ttnn.uint32)
+        # the fused layer's L1 buffers start at ~694016 (lead, 2026-12-18): fill L1 down to there so the static CB
+        # region of this stage is checked against the same limit
+        floor = int(os.environ.get("ATTN_L1_FLOOR", "694016"))
+        low = min(t.buffer_address() for t in (self.st.arena, self.attn, self.mscr, self.mdbg))
+        self.filler = None
+        if low > floor:
+            n = ((low - floor) // 64) * 32
+            self.filler = _l1_rm(dev, [self.m[0]], (1, n))
+            log("L1 filler", n * 2, "bytes: lowest L1 buffer at", self.filler.buffer_address())
         self.ck = Checkpoint()
 
     def attn_tiles(self, n_tiles, th, core=0):
@@ -120,6 +129,7 @@ class Harness:
         kernels, cbs, sems, units = st.build_stage(
             full, B, kc, vc, pos_dev, pt_dev, nw, self.attn.buffer_address(), th=th, dbg=True
         )
+        self.cb_peak = st.cb_bytes(cbs)
         margs = ttnn.RuntimeArgs()
         for o, c in enumerate(self.m):
             a = [
@@ -389,6 +399,7 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
         kv_mb=round(kv_bytes / 1e6, 2),
         host_ms=round(min(times) * 1e3, 2),
         phases=H.phases(cd, sent),
+        cb_kb=round(H.cb_peak / 1024, 1),
     )
     if not check:
         return res
