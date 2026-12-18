@@ -464,7 +464,7 @@ void py_module(nb::module_& mod) {
             dtype (ttnn.DataType, optional): the optional output data type.
             memory_config (ttnn.MemoryConfig, optional): the optional output memory configuration.
             sub_core_grids (ttnn.CoreRangeSet, optional): the optional sub core grids. Defaults to `None`.
-            pad_value (int or float, optional): the optional pad value. Integers are kept exact for int32 and uint32 tensors. Defaults to `0.0f`.
+            pad_value (int or float, optional): the optional pad value. Integers are kept exact for int32 and uint32 tensors, except for height-sharded device tensors and host tensors, which pad in float32. Defaults to `0.0f`.
 
         Returns:
             ttnn.Tensor: the tensor with the requested layout.

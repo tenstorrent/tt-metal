@@ -1818,6 +1818,14 @@ def test_to_layout_int_pad_value_exact(device, dtype, torch_dtype, value):
     assert torch.equal(out, expected)
 
 
+def test_to_layout_int32_pad_value_out_of_range_raises(device, expect_error):
+    tt_input = ttnn.from_torch(
+        torch.ones((1, 1, 30, 50), dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "Pad value must be in the range of INT32 type"):
+        ttnn.to_layout(tt_input, ttnn.TILE_LAYOUT, pad_value=3_000_000_000)
+
+
 def test_to_layout_bf16_float_pad_value_control(device):
     torch.manual_seed(0)
     torch_input = torch.rand((1, 1, 30, 50), dtype=torch.bfloat16)

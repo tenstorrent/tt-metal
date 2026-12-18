@@ -4,6 +4,7 @@
 
 import re
 
+import numpy as np
 import pytest
 
 import torch
@@ -2587,11 +2588,12 @@ def test_slice_int_pad_value_exact(device, dtype, torch_dtype, value):
     assert torch.equal(out, expected)
 
 
-def test_slice_bf16_float_pad_value_control(device):
+@pytest.mark.parametrize("value", [1.5, np.float32(1.5)], ids=["float", "np.float32"])
+def test_slice_bf16_float_pad_value_control(device, value):
     torch.manual_seed(0)
     torch_input = torch.rand((1, 1, 64, 64), dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    tt_out = ttnn.slice(tt_input, [0, 0, 0, 0], [1, 1, 40, 50], pad_value=1.5)
+    tt_out = ttnn.slice(tt_input, [0, 0, 0, 0], [1, 1, 40, 50], pad_value=value)
     out = tt_out.cpu().to_torch_with_padded_shape()
     expected = torch.full((1, 1, 64, 64), 1.5, dtype=torch.bfloat16)
     expected[:, :, :40, :50] = torch_input[:, :, :40, :50]
