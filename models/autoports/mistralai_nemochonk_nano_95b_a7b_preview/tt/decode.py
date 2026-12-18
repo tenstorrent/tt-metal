@@ -70,7 +70,7 @@ def _conn(prefix, which):
 
 
 class DecodeStep:
-    def __init__(self, mesh, model, caches, batch, *, page_table_width=None, upc=None, mqa="interim", prefetch=0):
+    def __init__(self, mesh, model, caches, batch, *, page_table_width=None, upc=None, mqa=None, prefetch=None):
         """model: tt/model.py NemoChonk (blocks, prefill weights: the routed experts are shared); caches: its
         allocate_caches() result (GDP states, MQA caches). Programs are built at the first call, against the
         persistent input / output tensors it receives.
@@ -81,8 +81,11 @@ class DecodeStep:
         self.TP = int(mesh.shape[1])
         R, RT = rows_for(batch)
         self.upc = upc or (1 if batch <= 8 else 2)
-        self.mqa = mqa
-        self.prefetch = prefetch
+        import os
+
+        # defaults (env overrides for experiments: NEMO_DECODE_MQA=fused|interim, NEMO_DECODE_PREFETCH=blocks)
+        self.mqa = mqa or os.environ.get("NEMO_DECODE_MQA", "interim")
+        self.prefetch = int(os.environ.get("NEMO_DECODE_PREFETCH", "0")) if prefetch is None else prefetch
         self.lay = decode_layout(mesh, batch, upc=self.upc, mqa_rows=MQA_ROWS if mqa == "fused" else ())
         self.state = ResidualState(HubPlan(mesh, batch, self.lay["hub"]))
         self.land = Landings(mesh, batch)
@@ -111,6 +114,20 @@ class DecodeStep:
         gres = None
         mres = MR.MoEResident(mesh, B, lay["moe"]["red"])
         self._keep = [slot_tab]
+        # cross-program prefetch: GDP and dense FFN programs (same streamer cores, 209 KB rings) take alternating
+        # resident rings; each loads the next one's first blocks after its own (prefetch_into below)
+        rings, nring = None, [0]
+        if self.prefetch:
+            from .fused.resident import Rings
+
+            rings = Rings(mesh, [c for _, c in lay["stream"]], 8 * 24 * 1088)
+            self._keep.append(rings)
+
+        def ring():
+            if rings is None:
+                return None
+            nring[0] += 1
+            return rings[nring[0] - 1]
         parity = 0
         head = "first"
         for i, b in enumerate(self.model.blocks):
@@ -126,7 +143,7 @@ class DecodeStep:
                                 read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
                                 write_logits=None, retention_logits=None, placement=lay["stream"],
                                 ccl_core=lay["ccl"], relay_core=lay["relay"], users_per_core=self.upc, parity=parity,
-                                head=head, cache_name=f"b{b.idx}_gdp", trace=False)
+                                head=head, cache_name=f"b{b.idx}_gdp", trace=False, ring_tensor=ring())
                 self._keep.append(consts)
             elif self.mqa == "fused":
                 from .mqa import golden as mg
@@ -160,7 +177,7 @@ class DecodeStep:
                                 read_logits=ckpt.vec(fp + "ffn_connection.reader.read_logit").tolist(),
                                 write_logits=None, retention_logits=None, placement=lay["stream"],
                                 ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity, head=head,
-                                cache_name=f"b{b.idx}_dense", trace=False)
+                                cache_name=f"b{b.idx}_dense", trace=False, ring_tensor=ring())
             elif b.ffn == "moe":
                 mw = MR.MoEDecodeWeights(mesh, b, experts=self.model.ffn_w[i].experts)
                 prog = MoEFFN(mesh, st, self.land, mres, mw, MoEWeights(b), lay["moe"], prev_write_logits=head[0],
@@ -183,6 +200,11 @@ class DecodeStep:
                     logits=logits, trace=False, head=head, parity=parity, cache_name="lm_head")
         progs.append(lm)
         self.programs = progs
+        if rings is not None:
+            for a, b in zip(progs, progs[1:]):
+                sa, sb = getattr(a, "streamers", None), getattr(b, "streamers", None)
+                if sa is not None and sb is not None and sa.ring_tensor is not None and sb.ring_tensor is not None:
+                    sa.prefetch_into(sb, self.prefetch)
         self.steps = []
         for q in progs:
             if isinstance(q, (MqaMixer, MqaMixerFused)):
