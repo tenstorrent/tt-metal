@@ -7,9 +7,34 @@ namespace ink::stripe {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 using namespace ink::rv;
 constexpr unsigned width = 96;
+#ifdef INK_STRIPE_REUSE
+inline void store_sum(float* out, Vec v) {
+    unsigned z = 0;
+    asm volatile("" : "+r"(z));
+    const auto zero = __riscv_vreinterpret_v_u32m1_f32m1(__riscv_vmv_v_x_u32m1(z, 1));
+    __riscv_vse32_v_f32m1(out, __riscv_vfredusum_vs_f32m4_f32m1(v, zero, lanes), 1);
+}
+static __attribute__((noinline)) void first_rows(uint32_t input, uint32_t dest, unsigned count) {
+    // With just the running residual there is no softmax. Each core
+    // contributes one squared norm per row in a single 64-byte line.
+    for (unsigned r = 0; r < count; ++r) {
+        auto x = reinterpret_cast<const float*>(input + 3840 * r);
+        auto ss = splat(0);
+        for (unsigned j = 0; j < width; j += lanes) {
+            auto v = read(x + j);
+            ss = madd(v, v, ss);
+        }
+        store_sum(reinterpret_cast<float*>(dest) + r, ss);
+    }
+}
+#endif
 static __attribute__((noinline)) void products(uint32_t addr, uint32_t temp, unsigned blocks, bool controlled) {
     auto src = reinterpret_cast<const float*>(addr);
+#ifdef INK_STRIPE_REUSE
+    auto row = reinterpret_cast<float*>(temp);
+#else
     Vec ss = splat(0), dots = splat(0);
+#endif
     for (unsigned j = 0; j < blocks + (controlled ? 2 : 0); ++j) {
         unsigned idx = j < blocks ? j : 5 + j - blocks;
         auto a = src + idx * width;
@@ -21,13 +46,20 @@ static __attribute__((noinline)) void products(uint32_t addr, uint32_t temp, uns
             xx = madd(v, v, xx);
             xy = madd(v, read(b + k), xy);
         }
+#ifdef INK_STRIPE_REUSE
+        store_sum(row + idx, xx);
+        store_sum(row + idx + 8, xy);
+#else
         ss = __riscv_vslideup_vx_f32m4(ss, sum(xx), idx, idx + 1);
         dots = __riscv_vslideup_vx_f32m4(dots, sum(xy), idx, idx + 1);
+#endif
     }
+#ifndef INK_STRIPE_REUSE
     // Each participant publishes a single 64-byte line with up to seven pairs.
     auto row = reinterpret_cast<float*>(temp);
     __riscv_vse32_v_f32m4(row, ss, 8);
     __riscv_vse32_v_f32m4(row + 8, dots, 8);
+#endif
 }
 static inline Vec combine(uint32_t addr, unsigned count) {
     auto src = reinterpret_cast<const float*>(addr);
@@ -152,9 +184,14 @@ inline void compute(
     auto input = in.get_tile_address(0);
     scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    for (unsigned r = 0; r < count; ++r) {
-        products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled);
-    }
+#ifdef INK_STRIPE_REUSE
+    if (blocks == 1 && !controlled) {
+        first_rows(input, scratch.get_write_ptr() << 4, count);
+    } else
+#endif
+        for (unsigned r = 0; r < count; ++r) {
+            products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled);
+        }
 #endif
     scratch.push_back(1);
     gather.wait_front(8);
@@ -293,7 +330,12 @@ inline void compute(
     result.reserve_back(3);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_VECTOR
-    if (count > 1 && blocks > 1) {
+#ifdef INK_STRIPE_REUSE
+    if (blocks == 1 && !controlled) {
+        finish_rows(input, rows, result.get_write_ptr() << 4, false, count, tile, low_x, true);
+    } else
+#endif
+        if (count > 1 && blocks > 1) {
         finish_rows(input, rows, result.get_write_ptr() << 4, false, count, tile, low_x);
     } else
 #endif

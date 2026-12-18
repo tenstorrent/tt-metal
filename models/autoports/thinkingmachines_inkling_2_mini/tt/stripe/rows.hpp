@@ -30,6 +30,28 @@ static __attribute__((noinline)) void weighted(
             auto src = reinterpret_cast<float*>(input + 3840 * r);
             auto weight = read(reinterpret_cast<const float*>(rows + 2048 + 64 * r));
             auto sq = splat(0);
+#ifdef INK_STRIPE_REUSE
+            // Keep each coefficient live for three independent FMAs.
+            // Preserve the order of the sum of squares over channels.
+            for (unsigned j = 0; j < width; j += 3 * lanes) {
+                auto a = splat(0), b = splat(0), c = splat(0);
+                for (unsigned k = 0; k < n; ++k) {
+                    auto v = src + ((z ? 5 : 0) + k) * width + j;
+                    auto f = lane(weight, (z ? 8 : 0) + k);
+                    a = madd(read(v), f, a);
+                    b = madd(read(v + lanes), f, b);
+                    c = madd(read(v + 2 * lanes), f, c);
+                }
+                auto out = src + (7 + z) * width + j;
+                save(out, a);
+                save(out + lanes, b);
+                save(out + 2 * lanes, c);
+                sq = madd(a, a, sq);
+                sq = madd(b, b, sq);
+                sq = madd(c, c, sq);
+            }
+            store_sum(dst + z * lanes + r, sq);
+#else
             for (unsigned j = 0; j < width; j += lanes) {
                 auto y = splat(0);
                 for (unsigned b = 0; b < n; ++b) {
@@ -40,12 +62,20 @@ static __attribute__((noinline)) void weighted(
                 sq = madd(y, y, sq);
             }
             __riscv_vse32_v_f32m4(dst + z * lanes + r, sum(sq), 1);
+#endif
         }
     }
 }
 
 static __attribute__((noinline)) void finish_rows(
-    uint32_t input, uint32_t rows, uint32_t result, bool controlled, unsigned count, bool tile, bool low = false) {
+    uint32_t input,
+    uint32_t rows,
+    uint32_t result,
+    bool controlled,
+    unsigned count,
+    bool tile,
+    bool low = false,
+    bool first = false) {
     auto stride = controlled ? 2u : 1u;
     for (unsigned z = 0; z < stride; ++z) {
         auto inv = rms_inv(combine(rows + 64 * z, stride));
@@ -54,7 +84,7 @@ static __attribute__((noinline)) void finish_rows(
             auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stripe_bytes(low, stride)));
             auto scale = lane(inv, r);
             for (unsigned j = 0; j < width; j += lanes) {
-                auto y = mul(read(src + (7 + z) * width + j), scale);
+                auto y = mul(read(src + (first ? 0 : 7 + z) * width + j), scale);
                 if (!controlled) {
                     y = mul(y, read(src + 9 * width + j));
                 }

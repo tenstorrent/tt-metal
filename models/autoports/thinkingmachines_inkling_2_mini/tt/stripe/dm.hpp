@@ -113,7 +113,12 @@ inline void writer(
 #endif
     stamp(1);
 #ifdef INK_STRIPE_VECTOR
-    if (blocks > 1 && count > 1) {
+#ifdef INK_STRIPE_REUSE
+    if (blocks == 1 && !controlled) {
+        exchange(group, local, 5, gather, 8, 1, 2);
+    } else
+#endif
+        if (blocks > 1 && count > 1) {
         distribute(group, local, count, gather);
         exchange(group, local, 6, norms, 6, controlled ? 2 : 1, 4);
     } else

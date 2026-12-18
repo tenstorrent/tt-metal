@@ -147,6 +147,8 @@ def descriptor(
     read_args = [t.buffer_address() for t in r]
     if "INK_LOW_QKV" in variant and not {"INK_DIRECT", "INK_RESIDENT", "INK_STRIPE"}.issubset(variant):
         raise ValueError("QKV correction requires resident direct stripes")
+    if "INK_STRIPE_REUSE" in variant and "INK_STRIPE_VECTOR" not in variant:
+        raise ValueError("Stripe reuse requires the row-vector reductions")
     dual = "INK_MOE_DUAL" in variant
     compute_flags = [(name, "1") for name in variant]
     if scaled and "INK_MOE_OUTER" not in variant:
