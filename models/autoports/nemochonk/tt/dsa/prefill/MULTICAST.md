@@ -993,3 +993,71 @@ zeroes in both reserved words. The mock used undefined behavior
 sanitization and the three block sizes above. Estimated 0.03 h,
 actual 0.015 h for investigation and testing. Repeat the same
 expanded replay before considering performance.
+
+## Resident index queries and point-to-point scores
+
+At prefix 811008, expanded replay 1797631810 averaged 16.953 µs per
+query. The index took 13.067 µs including 1.444 µs private work and
+9.532 µs on the shared stream. That stream retains 16-way key reuse
+but broadcasts 8192 bytes per page of 32 keys to each query worker.
+This standalone probe reverses ownership within each 16-worker shard.
+Each worker keeps all 16 query tilesets and scores one of 16 consecutive
+key pages against each. It sends 1536 bytes per result by unicast. The
+packet contains FP32 scores for eight queries and the production mask
+area, preserving the original face offsets. Query owners can consume
+the 16 packets in chronological order. The probe uses synthetic inputs
+and leaves the production descriptor and selection code unchanged.
+
+For a 4160-page stream, four HiFi4 products cost at least 256 cycles
+per page, or 1.54 µs per query over 512 queries at 1.35 GHz. Payload
+injection alone at 32 bytes per cycle costs 0.29 µs per query. DRAM
+reads of 96 × 4160 × 8192 bytes at 512 GB/s cost 0.78 µs per query.
+These bounds can overlap. The prior tiled Q8 score microbenchmark
+1797605006 took 637 cycles per page including the SFPU and packing.
+A CPU scheduling model used eight layers of captured mask activity
+with 55 cycles per hit, 42 per active row, 220k per compaction,
+300–430 cycles of base selection per page and 930 per publication.
+It takes the slower mover and models three slots with release by all
+16 peers. At 610–670 score cycles per page it suggests roughly
+5.4–5.9 µs of shared work plus 0.45–0.7 µs for checkpoints. Assuming
+linear savings above 262144 tokens across eight attention layers,
+this could save approximately 15–19 s during a million-token prompt.
+The estimate excludes integration effects and depends on overlapping
+packet exchange, selection, and key loads.
+
+Run under the normal four-rank job wrapper.
+
+```sh
+python -m models.autoports.nemochonk.tt.dsa.prefill.resident.run
+```
+
+Compare paired scoring, inverted scoring, inverted with packet
+exchange, and finally that exchange with raw DRAM reads and tilization.
+The 24- and 264-round difference measures 3840 score pages after
+subtracting setup and final drain. The entry barrier registers all
+receivers. Each publisher announces a round only after all payload
+writes drain. A receiver votes to release a slot only after observing
+all 16 announcements and consuming its packets. Before wrap every
+publisher requires all 16 releases for that slot. No generation can
+advance past a reader or sender still waiting for the prior count.
+The receiver checks one live score per packet per generation on the
+host, plus all words from the final generation against the paired
+control on every rank. The control must also match the CPU score
+tolerance and the all-hit and no-hit masks. Raw keys cycle over 16
+pages per shard. The test omits page-table lookup, threshold updates,
+selection, and final merge. Integration still needs exact replay of
+the real scores, IDs and cache updates. The probe uses 452608–468992
+bytes of CBs per worker. A projected integrated schedule requires
+about 712 KiB including selector and ID storage, subject to a full
+lifetime and offset audit.
+
+The eight CPU descriptor tests passed and 16 intentional corruptions
+were detected. A randomized C++ mock executed the two data movers
+against tagged score tiles and reordered completions under undefined
+behavior sanitization. All eight cases retired all CBs and matched
+every audited word across 884736 routed packets. The isolated SFPU
+function linked at 724–728 bytes with the Blackhole compiler. These
+tests do not exercise hardware. Estimated 0.25 h analysis, 0.35–0.50 h
+implementation and 0.04 h device time. Actual CPU work was about
+0.14 h analysis and 0.19 h implementation and checks. Board results
+are pending.

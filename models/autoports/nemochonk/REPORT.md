@@ -1,4 +1,4 @@
-Current item: Check the expert input reorder and work balance across all 28 layers | Started 2026-12-18T22:57:48Z | Next: Promote measured gains to the worker for matched accuracy and speed | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Measure reuse of each index key across sixteen query groups | Started 2026-12-18T23:01:19Z | Next: Check B1 lookahead and long scan progress | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
