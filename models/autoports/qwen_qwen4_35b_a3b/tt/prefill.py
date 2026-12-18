@@ -154,6 +154,7 @@ class Qwen4Prefill:
         self.rep = ttnn.ReplicateTensorToMesh(mesh)
         self._gdn_consts = self._make_gdn_consts()
         self._sm_cfg = {}
+        self._consts = {}
         self._prep_weights()
 
     # -- small helpers ---------------------------------------------------------------------------------------
@@ -268,10 +269,18 @@ class Qwen4Prefill:
         return ttnn.reshape(r, [1, 1, n, C])
 
     def write_slot_rows(self, st, rows_rm, slot):
-        """rows_rm [1, 1, n, C] RM -> state[:, 0, slot, :] in place (ttnn.update_cache: one row per 'batch' entry)."""
+        """rows_rm [1, 1, n, C] RM -> state[:, 0, slot, :] (state [n, 1, 32, C] bf16 TILE), written in place:
+        where(row == slot, rows, state) over the whole (small) state tensor, then ttnn.copy into its buffer."""
         n, C = st.shape[0], st.shape[-1]
-        r = ttnn.to_layout(ttnn.pad(rows_rm, [(0, 0), (0, 0), (0, 32 - n), (0, 0)], 0.0), TILE)
-        ttnn.update_cache(st, r, slot)
+        key = ("slotmask", n, C, slot)
+        if key not in self._consts:
+            m = torch.zeros(n, 1, 32, C)
+            m[:, :, slot, :] = 1.0
+            self._consts[key] = self.up(m, BF16)
+        r = ttnn.repeat(ttnn.reshape(rows_rm, [n, 1, 1, C]), ttnn.Shape([1, 1, 32, 1]))
+        r = ttnn.typecast(ttnn.to_layout(r, TILE), BF16)
+        new = ttnn.where(self._consts[key], r, st)
+        ttnn.copy(new, st)
 
     # -- PLE -----------------------------------------------------------------------------------------------------
     def ple(self, li, p, h, emb, T, slot, fresh):

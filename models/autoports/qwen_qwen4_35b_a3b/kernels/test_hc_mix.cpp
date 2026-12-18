@@ -121,20 +121,11 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
         write_pages(a_inj, cb_inj, 0, 0, 4, 1);
-        const uint32_t a_dbg = get_common_arg_val<uint32_t>(14);
-        write_pages(a_dbg, cb_r, 0, 0, 4, 1);
-        write_pages(a_dbg, cb_h, 0, 4, 8, 1);
         noc_async_write_barrier();
     }
     if constexpr (Role::hc) {
         cb_wait_front(cb_bin, 1);
         write_pages(a_out, cb_bin, 0, j, 1, 1);
-        if (j == 0) {
-            const uint32_t a_dbg = get_common_arg_val<uint32_t>(14);
-            cb_wait_front(cb_xn, 4);
-            write_pages(a_dbg, cb_xn, 0, 12, 4, 1);
-            write_pages(a_dbg, cb_x, 0, 16, 4, 1);
-        }
         noc_async_write_barrier();
     }
 #elif defined(COMPILE_FOR_TRISC)

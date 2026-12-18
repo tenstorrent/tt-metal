@@ -69,7 +69,6 @@ def main():
         t_wu = tile_row_tensor(wu.T.contiguous(), "bfp8", md)
         t_out = tile_row_tensor(torch.zeros(32, 2048), "bf16", md)
         t_inj = tile_row_tensor(torch.zeros(32, 128), "bf16", md)
-        t_dbg = tile_row_tensor(torch.zeros(32, 32 * 20), "bf16", md)
 
         cores_all = all_cores()
         cb = CBAlloc(cores_all)
@@ -149,7 +148,7 @@ def main():
         sem_descs = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores_all, initial_value=0) for i in sems.values()]
         prog = ttnn.ProgramDescriptor(kernels=ukd.get_kernel_descriptors().kernels, cbs=cb.descs, semaphores=sem_descs)
         print(f"L1 per core for CBs: {cb.total/1024:.1f} KB")
-        io = [t_dbg, t_x, t_cst, t_nw, t_wd, t_wu, t_inj, t_out]
+        io = [t_x, t_cst, t_nw, t_wd, t_wu, t_inj, t_out]
         ttnn.generic_op(io, prog)
         ttnn.synchronize_device(md)
         t0 = time.time()
@@ -159,28 +158,6 @@ def main():
         print(f"avg wall per program (untraced, incl. dispatch): {(time.time()-t0)/20*1e6:.1f} us")
         out = ttnn.to_torch(t_out, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))
         inj = ttnn.to_torch(t_inj, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0))
-        dbg = ttnn.to_torch(t_dbg, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).float()
-        print(
-            "dbg shape",
-            dbg.shape,
-            "abs sum per dev",
-            dbg[:32].abs().sum(),
-            dbg[32:].abs().sum(),
-            "addr",
-            t_dbg.buffer_address(),
-            t_out.buffer_address(),
-        )
-        dbg = dbg[:32]
-        T = 32
-        xs = x.view(T, 4, 2048)
-        rr = torch.rsqrt(xs.pow(2).mean(-1) + 1e-6)
-        xn = (xs * rr[..., None]).reshape(T, 8192) * (1 + nw)
-        hh = torch.nn.functional.silu(xn @ wd.T / 4)
-        print("r   pcc", pcc(dbg[:B, 0:128].view(B, 4, 32)[:, :, 0], rr[:B]), dbg[0, 0:128].view(4, 32)[:, 0], rr[0])
-        print("h   pcc", pcc(dbg[:B, 128:384], hh[:B]))
-        xnj = xn.view(T, 4, 64, 32)[:, :, 0, :].reshape(T, 128)
-        print("xn0 pcc", pcc(dbg[:B, 384:512], xnj[:B]))
-        print("x0  pcc", pcc(dbg[:B, 512:640], x.view(T, 4, 64, 32)[:, :, 0, :].reshape(T, 128)[:B]))
         for d in range(2):
             o = out[d * 32 : (d + 1) * 32].float()
             ij = inj[d * 32 : (d + 1) * 32].float().view(32, 4, 32)[:, :, 0]
