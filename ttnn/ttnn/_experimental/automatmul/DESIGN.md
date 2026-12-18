@@ -10503,6 +10503,15 @@ natural-weight AG +0.4-2.4 %); audit clean (doors, 0 lock exposures with the EDM
     multicast gather on gather-bound shapes (§2.23 GCL-1: gdn_out 4096 811 vs 925 us at bf16), or tt-metal's
     all_gather in the split where its link time binds (needs a price for tt's gather: none from first principles).
 
+**GCL4 fix (2026-12-18): the weight caches keyed on the mesh's own id.** The package's `_RAW` (matmul / linear raw
+weights) and `_CCL_RAW` (the collectives' wrapped ttnn weights) keyed on `id(t.device())`, the Python object's
+identity, which CPython reuses once the object is freed. After a mesh was closed and another opened, a same-spec weight
+hit the closed mesh's entry, and the collectives' mesh check refused the call ("this collective weight was prepared on
+mesh 6, the input is on mesh 13": REL2's test_automatmul_ccl_io runs, exabox 291754 QB2 4 failures, 291817 Galaxy 9).
+Both caches (and `_LAST_RAW`'s slot) now key on `MeshDevice::id()` (never reused), and a hit whose entry belongs to
+another mesh is wrapped again. Test: `test_automatmul_mesh_reopen.py` (three meshes in one process, the same-spec
+weights through matmul, all_gather_matmul and matmul_reduce_scatter).
+
 ### 2.54 The price in AICLK cycles non-increasing at every clock; the fused bias read priced; the tile-read trb at ibw < 8 (PLN2, 2026-12-17)
 
 Branch `tcheda/automatmul-pln2` (PLN's db3f2740460 merged with 435b97704d4, §2.50). Closes §4 PLN-2 and PLN-3;
