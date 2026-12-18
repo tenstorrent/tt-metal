@@ -23,8 +23,8 @@ def close_mesh(mesh):
 
 
 class Line:
-    """The TP line as the fabric sees it (rank r = mesh column r). Checks one hop per neighbour pair in one
-    consistent direction, and the link count every neighbour pair offers."""
+    """The TP line as the fabric sees it (rank r = mesh column r): fabric nodes, per-hop directions, and the link
+    count every neighbour pair offers."""
 
     def __init__(self, mesh):
         shape = tuple(int(v) for v in mesh.shape)
@@ -34,7 +34,9 @@ class Line:
         self.nodes = [mesh.get_fabric_node_id(c) for c in self.coords]
         fwd = [ttnn.get_eth_forwarding_direction(mesh, self.nodes[r], self.nodes[r + 1]) for r in range(TP - 1)]
         bwd = [ttnn.get_eth_forwarding_direction(mesh, self.nodes[r + 1], self.nodes[r]) for r in range(TP - 1)]
-        if None in fwd or None in bwd or len(set(fwd)) != 1 or len(set(bwd)) != 1 or fwd[0] == bwd[0]:
+        # the per-hop eth directions differ along this host's line (measured: forward [0, 3, 1], backward [1, 2, 0]);
+        # the 1D routers forward along the mesh line regardless, so only require every neighbour pair connected
+        if None in fwd or None in bwd:
             raise RuntimeError(f"mesh columns are not the fabric's line: forward {fwd} backward {bwd}")
         counts = {
             len(ttnn.get_forwarding_link_indices(mesh, self.nodes[a], self.nodes[b]))
@@ -43,7 +45,7 @@ class Line:
         if len(counts) != 1 or min(counts) < 1:
             raise RuntimeError(f"neighbour pairs offer different link counts: {counts}")
         self.links = counts.pop()
-        self.forward_direction, self.backward_direction = fwd[0], bwd[0]
+        self.forward_directions, self.backward_directions = fwd, bwd
 
 
 _LINES: dict[int, Line] = {}

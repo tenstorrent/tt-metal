@@ -15,7 +15,7 @@ try:
     print("RES phys row0", [(d.worker_core_from_logical_core(ttnn.CoreCoord(x, 0)).x) for x in range(g.x)])
     print("RES phys col0", [(d.worker_core_from_logical_core(ttnn.CoreCoord(0, y)).y) for y in range(g.y)])
     line = fmesh.line(mesh)
-    print("RES line links", line.links, "fwd", line.forward_direction, "bwd", line.backward_direction)
+    print("RES line links", line.links, "fwd", line.forward_directions, "bwd", line.backward_directions)
     print("RES fabric max payload", ttnn.get_tt_fabric_max_payload_size_bytes(), "hdr", ttnn.get_tt_fabric_packet_header_size_bytes())
     print("RES l1", [a for a in dir(mesh) if "l1" in a.lower() or "dram" in a.lower()])
   except Exception as e:

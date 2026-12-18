@@ -68,8 +68,9 @@ def noc_xy(mesh, core):
 
 
 def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0):
-    """`per_bank` worker cores per DRAM bank, starting from the optimal core of each bank and growing along its row
-    away from the DRAM column. Returns [(bank, core)], banks interleaved."""
+    """`per_bank` worker cores per DRAM bank, starting from the optimal core of each bank and growing to the right
+    along its row (QB2 Blackhole, 11x10 grid: optimal cores at logical x 0 and 6; x 7.. sit right of the second DRAM
+    column, so both groups grow right without meeting). Returns [(bank, core)], banks interleaved."""
     grid = mesh.compute_with_storage_grid_size()
     opt = mesh.get_optimal_dram_bank_to_logical_worker_assignment(noc)
     taken = set()
@@ -77,7 +78,7 @@ def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0):
     for b, c in enumerate(opt):
         cores = [c]
         taken.add((c.x, c.y))
-        step = 1 if c.x < grid.x // 2 else -1
+        step = 1
         x = c.x
         while len(cores) < per_bank:
             x += step
