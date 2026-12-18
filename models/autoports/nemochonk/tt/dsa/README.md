@@ -611,3 +611,39 @@ scans and 169.95 µs with filtered ownership. Job 1797584625 measured
 511.71 and 261.37 µs for B8. The B16 bin-range experiment in 1797584476
 reduced 329.50 to 312.65 µs per layer, an isolated saving of 134.8 µs
 across the eight attention layers.
+
+### Long prompt transfer and selection controls
+
+At 1797584988, screening alone matched every head and rank-local ID for
+both 524288 and 1048064. At the latter, median score consumption fell from
+18.39 to 6.88 µs per token but key-read waits rose from 0.36 to 10.37.
+Total time was 37.99 µs per token versus 38.70. At 1797585506 multicast
+alone matched all outputs at 32768, 131073 and 1048064, and took
+8.65/14.91/41.41 µs. At 1797585554 four-head rescoring with shortlist
+repair matched full selection with the same recalibrated keys for
+262144/524288/1048064 in 17.85/25.08/37.98 µs per token.
+
+Allow 0.15 h for integrated trace controls and delayed multicast. At
+131073, startup and lockstep across early cutoffs raised median key
+issue time from about 87 to 621 µs per worker query. At 1048064 a
+32768-token initial direct span still leaves over 80% of the scan
+eligible for multicast. Its direct DRAM floor is 3.1 µs per token, and
+the remaining shared traffic costs about 0.84 µs per token. Target an
+additional 1–2 µs per token by admitting all serialized cutoff work
+through the third barrier on individual readers before sharing.
+
+Integration and simulation took 0.04 h. The host progression model
+passed 32,780 rank/offset schedules apiece for direct spans of 0, 2048,
+8192, 32768, and 131072 tokens. It also verified aligned shared ranges
+for every prefix start through 1048064. Reserve the five extra counters
+only on the 102 local sources and consumers to leave room for both
+fabric connections on the sender. Independent packet decoding exactly
+covered each target set on 5000 random worker layouts.
+
+Decode validation at 1797585134, 1797585401 and 1797585619 covered 3/4,
+5/8 and 8/8 active lanes at positions 0/1/31/32/2047/2048/4095/32768.
+All outputs and updates matched dual indexing. Each run checked all
+touched and untouched cache and index bytes on each rank. At 1797585318
+the B16 default matched all 179,200 routing decisions in each of four
+32K and 4K trajectory and forward comparisons. The eight DSA layers
+cost 2.498 ms per feedback step at 32K.

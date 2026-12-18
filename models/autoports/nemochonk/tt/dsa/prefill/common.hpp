@@ -105,7 +105,12 @@ constexpr uint32_t READERS = WORKERS / SHARDS, PAIRS = 3, PAIR_BYTES = 16384;
 static_assert(TOKENS == EPOCH && READERS == 16 && SHARDS == 6 && QUERIES == 8);
 // All 16 query groups on a shard cover this aligned interior. Leave
 // ragged edges, current cache writes and partial windows to direct reads.
-constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) { return boundary(start + TOKENS, shard); }
+constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) {
+    // When deferring the shared stream, the reader must already have
+    // issued the two direct lookahead pages at the last local cutoff.
+    constexpr uint32_t skip = MULTICAST_AFTER ? MULTICAST_AFTER + 64 : 0;
+    return boundary(start + TOKENS, shard) + skip;
+}
 constexpr uint32_t shared_end(uint32_t start, uint32_t live, uint32_t shard) {
     const auto lo = shared_begin(start, shard);
     const auto hi = boundary(start, shard + 1);

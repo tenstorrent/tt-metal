@@ -18,6 +18,7 @@ def main():
     projections.add_argument("--l1-projections", action="store_true")
     projections.add_argument("--l1-qnorm", action="store_true")
     p.add_argument("--long-shards", type=int, choices=(4, 6))
+    p.add_argument("--multicast-after", type=int, default=DSA.multicast_after)
     p.add_argument("--kv-ties-even", action=argparse.BooleanOptionalAction, default=cache.TIES_EVEN)
     p.add_argument("--tiled-index-cache", action=argparse.BooleanOptionalAction, default=cache.TILED_INDEX)
     options = (
@@ -28,6 +29,10 @@ def main():
         "ordered_bits",
         "early_direct",
         "fast_refine",
+        "four_head_refine",
+        "local_refine",
+        "multicast_index",
+        "screen_rows",
         "paired",
         "burst",
         "lookahead",
@@ -78,6 +83,7 @@ def main():
     cache.TILED_INDEX = a.tiled_index_cache
     if a.qnorm_workers:
         DSA.norm_cores = norm_strip(a.qnorm_workers)
+    DSA.multicast_after = a.multicast_after
     if a.split_merge and not a.long_shards:
         p.error("--split-merge requires --long-shards")
     if a.long_shards:

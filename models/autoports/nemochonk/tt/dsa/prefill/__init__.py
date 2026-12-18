@@ -98,6 +98,7 @@ def bind(
     prefetch_index=False,
     scan_profile=False,
     multicast_index=False,
+    multicast_after=0,
     screen_rows=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -132,6 +133,9 @@ def bind(
     if own_queries:
         assert fabric and n // shards * cluster == tokens
         assert tokens <= 512
+    if multicast_after:
+        assert 0 < multicast_after <= 131072 and multicast_after % 64 == 0
+        multicast_index = True
     if multicast_index:
         assert tokens == 512 and n == 96 and queries == 8 and shards == 6 and own_queries
         assert split_index and prefetch_index and lookahead and trim_merge and block_size % 32 == 0
@@ -299,7 +303,7 @@ def bind(
         assert own_queries and n * 8 >= tokens
         cache_options.append(("DENSE_GROUPS", "1"))
     if multicast_index:
-        cache_options.append(("MULTICAST_INDEX", "1"))
+        cache_options.extend([("MULTICAST_INDEX", "1"), ("MULTICAST_AFTER", str(multicast_after))])
     if scan_profile:
         assert timing is not None and own_queries and queries == 8 and pos.shape[-1] <= 256
         assert split_merge and share_cutoff and prefetch_index and not (peer_index or tagged_index or split_direct)

@@ -1,4 +1,4 @@
-Current item: Run 16 shortcut workers alongside the 16 paired projection workers for prompts of 512 or more | Started 2026-12-18T09:22:15Z | Next: Cold serving sweep and B1 depth test | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Check a delayed multicast and local attention refinement at compressed long positions | Started 2026-12-18T09:23:09Z | Next: Evaluate B1 routing and weight stalls | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1098,3 +1098,5 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 09:21 UTC. Per-lane NoC sweep, estimated 0.08 h. At 852 groups the W1/W2 isolated lower bound is 2.78 ms vs 4.51 measured. Direct one or two of the three streams on each bank to the reverse network, preserving all tensor ownership and barriers. Recovering half of this excess would save ~860 µs isolated. The full program exposes only part of this cost. 1797585619, e8023f1e7d passed all live B8 cache bytes.
 
 09:22 UTC. 1797585656 e8023f1e7d all 18 configurations passed static CB checks and exact same-layer comparisons. With a separate set of 16 shortcut workers at 2048 rows, L5 6973→6779 and L27 6954→6520 µs. At 512 rows 3163→3110 and 2718→2683. At 128 rows 2003→2038 and 1396→1414. Enable for physical rows ≥512. At 32768 estimate ~140 ms saved from shortcut workers and ~240 ms from paired projections. Budget 0.10 h to measure all standard cold HTTP cases and 0.07 h for B1 GDP depth 12 and route controls (estimated 2–3 µs × 32).
+
+09:23 UTC. 1797585506 exact C32768/131073/1048064. Unscreened index multicast regressed to 41.41 µs per token even with a smaller 452 µs worker read wait. 1797585554 e8023f1e7d four-head local refinement alone exact 262144/524288/1048064, 27.29→25.08 µs per token at 524288. At 1048064, 37.98 µs. Try delaying multicast until 32768 and use row screening, potential benefit up to 2654 µs per worker query when read stalls are fully exposed. Estimate 0.12 h. Dual sampler 1797585494 B1/2/3/4/8/16 26.92/28.80/45.95/55.56/95.76/161.07 µs, B16 gain 122 µs, passed penalty test 1797585714, test narrower 128 region.

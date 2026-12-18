@@ -58,6 +58,11 @@ def check(mesh, ckpt, args):
             pair.dsa_mode = 0
             pair.stage.canonical |= pair.stage.hybrid
             pair.stage.fast_refine = False
+            pair.stage.four_head_refine = False
+            pair.stage.local_refine = False
+            pair.stage.multicast_index = False
+            pair.stage.multicast_after = 0
+            pair.stage.screen_rows = False
             pair.stage.ordered_bits = False
             pair.stage.hybrid = False
             pair.stage.hybrid_native = False

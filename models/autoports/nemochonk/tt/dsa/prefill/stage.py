@@ -41,6 +41,11 @@ class DSA:
     ordered_bits = False
     early_direct = False
     fast_refine = False
+    four_head_refine = False
+    local_refine = False
+    multicast_index = False
+    multicast_after = 0
+    screen_rows = False
     paired = False
     burst = False
     lookahead = True
@@ -149,6 +154,12 @@ class DSA:
                     trim_merge=True,
                     prefetch_index=True,
                     split_merge=self.split_merge,
+                    screen_rows=self.screen_rows,
+                    multicast_index=self.multicast_index,
+                    multicast_after=self.multicast_after,
+                    four_head_refine=self.four_head_refine,
+                    local_refine=self.local_refine,
+                    ordered_bits=self.ordered_bits or self.local_refine,
                 )
         if sharing is not None:
             queries, shards = sharing
