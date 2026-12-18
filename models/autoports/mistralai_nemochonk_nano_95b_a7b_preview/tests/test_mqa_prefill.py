@@ -45,7 +45,8 @@ def main():
         g = torch.Generator().manual_seed(1)
         perm = torch.randperm(nb, generator=g)
         cases = [("fresh256", [(0, 256)]), ("fresh2560", [(0, 2560)]), ("chunked1536+1024", [(0, 1536), (1536, 1024)]),
-                 ("padded200", [(0, 200)])]
+                 ("padded200", [(0, 200)]), ("unaligned37+1+162", [(0, 37), (37, 1), (38, 162)])]
+        dev_y, dev_cache = {}, {}
         for name, chunks in cases:
             total = sum(n for _, n in chunks)
             h_all = G.synthetic_h(W, total, seed=7).bfloat16().float()
@@ -55,6 +56,7 @@ def main():
             if total % 32:  # rows past n_valid must not reach the K/V cache
                 ptt = C.page_table_tensor(mesh, pt_row)
                 before = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, caches, ptt, 256))[0]).float()
+            ys = []
             for p0, n in chunks:
                 n32 = (n + 31) // 32 * 32
                 hp = torch.zeros(n32, 3072)
@@ -64,6 +66,7 @@ def main():
                 t0 = time.time()
                 y = P.mqa_prefill(w, hd, caches, pt_row, p0, n)
                 yt = chip_sum(y).reshape(n32, 3072)[:n]
+                ys.append(yt)
                 dt = time.time() - t0
                 yr, Pr = G.mqa_forward(W, h_all[p0:p0 + n], ref_cache, keep=True)
                 p_, r_ = pcc(yt, yr), rel(yt, yr)
@@ -75,6 +78,7 @@ def main():
             kv = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, caches, ptt, total))[0]).float()
             ntile = (total + 31) // 32 * 32
             kI = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, caches, ptt, ntile))[0]).float()[0, 0, :total]
+            dev_y[name], dev_cache[name] = torch.cat(ys), (kv, kI)
             pk, pv, pi = pcc(kv[:, :256], ref_cache.K), pcc(kv[:, 256:], ref_cache.V), pcc(kI, ref_cache.kI)
             print(f"RES {name} cache: K pcc={pk:.5f} V pcc={pv:.5f} kI pcc={pi:.5f} kI rel={rel(kI, ref_cache.kI):.4f}",
                   flush=True)
@@ -88,6 +92,14 @@ def main():
                     fails.append(f"{name} padding")
             if min(pk, pv, pi) < 0.999:
                 fails.append(f"{name} cache {pk} {pv} {pi}")
+        # chunked at unaligned positions == one prefill (outputs of matching rows, caches)
+        ya, yb = dev_y["padded200"], dev_y["unaligned37+1+162"]
+        (kva, kia), (kvb, kib) = dev_cache["padded200"], dev_cache["unaligned37+1+162"]
+        p_, r_ = pcc(yb, ya), rel(yb, ya)
+        dkv, dki = float((kva - kvb).abs().max()), float((kia - kib).abs().max())
+        print(f"RES chunked-vs-one: y pcc={p_:.5f} rel={r_:.4f}; cache max|diff| kv={dkv:.3g} kI={dki:.3g}", flush=True)
+        if p_ < 0.999 or dkv > 0 or dki > 0.02:
+            fails.append(f"chunked-vs-one {p_} {dkv} {dki}")
     finally:
         CM.close_mesh(mesh)
     print("FAILS", fails, flush=True)

@@ -130,24 +130,24 @@ def fill_idx(mesh, cache: MQACache, k_tiles, pt, start_pos: int, n_rows: int):
               logical_start=start_pos // 32 * 4, count=tile_rows * 4, direction=0)
 
 
-def gather_kv(mesh, cache: MQACache, pt, n_rows: int):
-    """Rows of positions 0..n_rows-1 as a contiguous ROW_MAJOR bf16 [n_rows, 512] tensor."""
+def gather_kv(mesh, cache: MQACache, pt, n_rows: int, start: int = 0):
+    """Rows of positions start..start+n_rows-1 as a contiguous ROW_MAJOR bf16 [n_rows, 512] tensor."""
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([n_rows, KV_ROW]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    page_copy(mesh, cache.kv, out, pt, page_bytes=KV_ROW_BYTES, ppb=cache.block_size, logical_start=0,
+    page_copy(mesh, cache.kv, out, pt, page_bytes=KV_ROW_BYTES, ppb=cache.block_size, logical_start=start,
               count=n_rows, direction=1)
     return out
 
 
-def gather_idx(mesh, cache: MQACache, pt, n_rows: int):
-    """Indexer keys of positions 0..n_rows-1 (n_rows % 32 == 0) as TILE bfp8 [1, 1, n_rows, 128]."""
-    assert n_rows % 32 == 0
+def gather_idx(mesh, cache: MQACache, pt, n_rows: int, start: int = 0):
+    """Indexer keys of positions start..start+n_rows-1 (both % 32 == 0) as TILE bfp8 [1, 1, n_rows, 128]."""
+    assert n_rows % 32 == 0 and start % 32 == 0
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, n_rows, IDX_D]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    page_copy(mesh, cache.idx, out, pt, page_bytes=IDX_TILE_BYTES, ppb=cache.block_size // 32 * 4, logical_start=0,
-              count=n_rows // 32 * 4, direction=1)
+    page_copy(mesh, cache.idx, out, pt, page_bytes=IDX_TILE_BYTES, ppb=cache.block_size // 32 * 4,
+              logical_start=start // 32 * 4, count=n_rows // 32 * 4, direction=1)
     return out
 
 

@@ -71,6 +71,21 @@ def _prepare(mesh, block, deployed):
     )
 
 
+_ROWS = {}
+
+
+def _rows(mesh, n, lo, hi, width):
+    """Replicated bool-like bf16 [1, 1, n, width]: 1 on rows lo..hi-1."""
+    key = (n, lo, hi, width)
+    if key not in _ROWS:
+        m = torch.zeros(1, 1, n, width)
+        m[:, :, lo:hi] = 1.0
+        _ROWS[key] = ttnn.from_torch(m, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                     mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    return _ROWS[key]
+
+
 _ROWMASK = {}
 
 
@@ -90,7 +105,7 @@ def _rowmask(mesh, R):
 def _sdpa_cfg(mesh, q_rows, L):
     g = mesh.compute_with_storage_grid_size()
     qc = 64 if q_rows % 64 == 0 else 32
-    kc = 512 if L % 512 == 0 else (256 if L % 256 == 0 else (128 if L % 128 == 0 else 32))
+    kc = 256 if L % 256 == 0 else (128 if L % 128 == 0 else 32)  # 512 x d=256 chunks overflow L1 with the mask
     return ttnn.SDPAProgramConfig(compute_with_storage_grid_size=g, q_chunk_size=qc, k_chunk_size=kc,
                                   exp_approx_mode=False)
 
@@ -99,45 +114,67 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
                 reduced: bool = False, max_rows_per_chip: int = 1024):
     """One prefill chunk of one sequence.
 
-    h: replicated bf16 TILE [1, 1, T, 3072] (T % 32 == 0), rows = positions start_pos .. start_pos+T-1 (rows past
-    n_valid are padding). start_pos % 32 == 0 and a multiple of the cache block size. Writes the chunk's K/V and
-    indexer keys of the n_valid real rows into `caches` (K/V rows exactly; the indexer cache is tiled by 32
-    positions, so the rows of the last partial tile past n_valid are written as zeros: positions no token holds yet,
-    which the next decode append overwrites). Returns the per-chip partial [1, 1, T, 3072] (chip c holds its
+    h: replicated bf16 TILE [1, 1, T, 3072] (T % 32 == 0), rows 0..n_valid-1 = positions start_pos ..
+    start_pos+n_valid-1 (rows past n_valid are padding); any start_pos >= 0 and n_valid >= 1. Writes the chunk's K/V
+    and indexer keys of the n_valid real rows into `caches`. An unaligned chunk (a = start_pos % 32 > 0) is run as
+    the tile-aligned chunk from p0 = start_pos - a: its first a rows take the cached K/V/indexer keys of p0..start_pos-1
+    (rewritten unchanged), their query rows are dropped. The indexer cache is tiled by 32 positions, so the rows of
+    the last partial tile past n_valid are written as zeros (positions no token holds yet). Returns the per-chip partial [1, 1, T, 3072] (chip c holds its
     own query rows, zeros elsewhere; the caller all-reduces), or with reduced=True the replicated output.
     """
     mesh = h.device()
-    T = int(h.shape[2])
-    n_valid = T if n_valid is None else n_valid
-    assert T % 32 == 0 and start_pos % 32 == 0 and start_pos % caches.block_size == 0
+    T0 = int(h.shape[2])
+    n_valid = T0 if n_valid is None else n_valid
+    assert T0 % 32 == 0 and 1 <= n_valid <= T0 and start_pos >= 0
     pt = C.page_table_tensor(mesh, page_table_row)
     ck = _hifi("hifi2")
-    # query sub-chunks of 4R rows, chip c takes rows [c*R, (c+1)*R) of each
+    a = start_pos % 32
+    p0 = start_pos - a
+    if a:  # shift the rows down by a (row-major concat), first a rows: cached positions p0..start_pos-1
+        hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
+        tail = (a + T0 + 31) // 32 * 32 - a - T0
+        parts = [ttnn.zeros([1, 1, a, 3072], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh), hr]
+        if tail:
+            parts.append(ttnn.zeros([1, 1, tail, 3072], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                    device=mesh))
+        h = ttnn.to_layout(ttnn.concat(parts, dim=2), ttnn.TILE_LAYOUT)
+    T = int(h.shape[2])
+    nv = a + n_valid  # rows written to the caches (from p0)
+    # query sub-chunks of nd*R rows, chip c takes rows [c*R, (c+1)*R) of each
     nd = mesh.shape[1]
     R = min(max_rows_per_chip, max(32, (T // nd + 31) // 32 * 32))
     S4 = nd * R
     Tp = (T + S4 - 1) // S4 * S4
     hp = h if Tp == T else ttnn.pad(h, [(0, 0), (0, 0), (0, Tp - T), (0, 0)], 0.0)
-    L = start_pos + Tp  # keys of positions 0 .. L-1 (rows past n_valid are causal-invisible padding)
+    L = p0 + Tp  # keys of positions 0 .. L-1 (rows past nv are causal-invisible padding)
 
     # ---- K, V, indexer keys of every row (all chips); fill the caches with the n_valid real rows
     kv = ttnn.linear(hp, w["wkv"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,Tp,512]
     kI = ttnn.linear(hp, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
     kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
-    if n_valid < Tp:  # zero the padding rows (the cache gets whole 32-row tiles)
-        kI = ttnn.pad(ttnn.slice(kI, [0, 0, 0, 0], [1, 1, n_valid, G.I_D]), [(0, 0), (0, 0), (0, Tp - n_valid), (0, 0)],
-                      0.0)
+    if a:  # rows < a: the cached K|V and indexer keys of p0..start_pos-1 (where, not arithmetic: the rest of the
+        # gathered tile may hold uninitialised memory)
+        tkv = ttnn.to_layout(ttnn.reshape(C.gather_kv(mesh, caches, pt, 32, start=p0), [1, 1, 32, 512]),
+                             ttnn.TILE_LAYOUT)
+        tki = ttnn.typecast(C.gather_idx(mesh, caches, pt, 32, start=p0), ttnn.bfloat16)
+        if Tp > 32:
+            tkv = ttnn.pad(tkv, [(0, 0), (0, 0), (0, Tp - 32), (0, 0)], 0.0)
+            tki = ttnn.pad(tki, [(0, 0), (0, 0), (0, Tp - 32), (0, 0)], 0.0)
+        kv = ttnn.where(_rows(mesh, Tp, 0, a, 2 * A_D), tkv, kv)
+        kI = ttnn.where(_rows(mesh, Tp, 0, a, I_D), tki, kI)
+    if nv < Tp:  # zero the padding rows (the cache gets whole 32-row tiles)
+        kI = ttnn.where(_rows(mesh, Tp, 0, nv, I_D), kI, 0.0)
     kI8 = ttnn.typecast(kI, ttnn.bfloat8_b)
     kv_rm = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
-    C.fill_kv(mesh, caches, kv_rm, pt, start_pos, n_valid)
-    C.fill_idx(mesh, caches, kI8, pt, start_pos, n_valid)
+    C.fill_kv(mesh, caches, kv_rm, pt, p0, nv)
+    C.fill_idx(mesh, caches, kI8, pt, p0, nv)
 
     # ---- keys/values over [0, L) in contiguous form
-    if start_pos > 0:
-        pre_kv = C.gather_kv(mesh, caches, pt, start_pos)  # [p0, 512] RM
-        pre_kv = ttnn.to_layout(ttnn.reshape(pre_kv, [1, 1, start_pos, 512]), ttnn.TILE_LAYOUT)
+    if p0 > 0:
+        pre_kv = C.gather_kv(mesh, caches, pt, p0)  # [p0, 512] RM
+        pre_kv = ttnn.to_layout(ttnn.reshape(pre_kv, [1, 1, p0, 512]), ttnn.TILE_LAYOUT)
         kv_all = ttnn.concat([pre_kv, kv], dim=2)
-        kI_all = ttnn.concat([C.gather_idx(mesh, caches, pt, start_pos), kI8], dim=2)
+        kI_all = ttnn.concat([C.gather_idx(mesh, caches, pt, p0), kI8], dim=2)
         ttnn.deallocate(pre_kv)
     else:
         kv_all, kI_all = kv, kI8
@@ -159,13 +196,13 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         qI = ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3])  # [1,4,R,128]
         wI = ttnn.linear(hq, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,R,32]
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
-        Lq = start_pos + s0 + S4  # keys any row of this sub-chunk can see
+        Lq = p0 + s0 + S4  # keys any row of this sub-chunk can see
         kIq = kI_all if Lq == L else ttnn.slice(kI_all, [0, 0, 0, 0], [1, 1, Lq, I_D])
         sc = ttnn.experimental.indexer_score_dsa(qI, kIq, ttnn.to_layout(wI, ttnn.TILE_LAYOUT),
-                                                  chunk_start_idx=start_pos + s0, seq_shard_axes=[1])  # [1,1,R,Lq] RM
+                                                  chunk_start_idx=p0 + s0, seq_shard_axes=[1])  # [1,1,R,Lq] RM
         sc = ttnn.to_layout(sc, ttnn.TILE_LAYOUT)
         finite = ttnn.gt(sc, -1e30)
-        if start_pos + s0 + S4 > TOPK and Lq >= TOPK:
+        if Lq > TOPK:
             idx = ttnn.experimental.topk_large_indices(ttnn.to_layout(sc, ttnn.ROW_MAJOR_LAYOUT), k=TOPK)
             last = ttnn.slice(idx, [0, 0, 0, TOPK - 1], [1, 1, R, TOPK])
             # sentinel 0xFFFFFFFF (row with < 2048 keys) -> key Lq-1, a future key of that row (score -inf)
@@ -190,6 +227,9 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
             y = ttnn.multiply(ttnn.concat([y] * nd, dim=2), _rowmask(mesh, R))
         outs.append(y)
     y = outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
-    if Tp != T:
-        y = ttnn.slice(y, [0, 0, 0, 0], [1, 1, T, 3072])
+    if a:  # rows a .. a+T0-1 are the caller's rows
+        y = ttnn.slice(ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT), [0, 0, a, 0], [1, 1, a + T0, 3072])
+        y = ttnn.to_layout(y, ttnn.TILE_LAYOUT)
+    elif Tp != T0:
+        y = ttnn.slice(y, [0, 0, 0, 0], [1, 1, T0, 3072])
     return y
