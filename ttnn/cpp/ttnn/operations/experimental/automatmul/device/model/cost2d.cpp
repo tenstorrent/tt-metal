@@ -27,8 +27,9 @@
 // latencies are in us (L_PAGE_*, L_RD_IN1: idle first-response times measured at 1.35 GHz). Per-block terms are in us
 // at f: cycles / (f 1e3). The price is in us.
 // The clock: estimate() solves f = clk::clock(dtype, fid, busy / (T(f) 1e3)) by clk::solve_clock (tol 5e-4 GHz, 10
-// iterations; DESIGN §1.8, §2.0, §2.10). busy = nob x kernel_busy (pair and block cycles x DUTY_K at the FPU duty) +
-// DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC-only bytes; busy does not depend on f, the span does.
+// iterations; DESIGN §1.8, §2.0, §2.10). busy = nob x kernel_busy (pair and block cycles x DUTY_K at the FPU duty x
+// clk::in0_k, CAL2) + clk::k_dram_b() x DRAM bytes + clk::k_noc_b() x NoC-only bytes (DESIGN §2.72); busy does not
+// depend on f, the span does.
 // Bounds: lower_bound() (per configuration, DESIGN §2.38), GridLB (per grid) and simple_lb (P8, DESIGN §2.39) are each
 // a sum / max of terms a + b / f (a, b >= 0), so the value at F_MAX bounds every clock; their clocked forms take the
 // clock at the bound's own activity (clk::fixed_clock). The block recursion (simulate) and the symbolic max-plus step
@@ -147,11 +148,9 @@ constexpr double C_POP = 20.5;  // CMO (_cost2d C_POP): one partials handshake o
 // IN0_PFCAP 32 / IN0_PFMIN 48 pages: the amm in0 sender's prefetch split (32 pages before the multicast, the rest after
 // the flag; only DRAM blocks above 48 pages). A kernel setting chosen by A/B: W5, DESIGN §2.4 (PFCAP).
 constexpr uint32_t IN0_PFCAP = 32, IN0_PFMIN = 48;
-// DRAM_CYC_PER_B 0.022 / NOC_CYC_PER_B 0.011 busy core-cycles per byte: the TDP activity of DRAM / NoC-only traffic.
-// Measured: MEAS_cp s3 (0.0214-0.0230; -1.2 % AICLK per 100 GB/s), DESIGN §1.8; a multicast counted once [A].
 // MC_COL_RX 18 cycles / 16 KB: the column multicast's extra while the in0 row multicast lands in the same receivers
 // (MC_COL_X). Measured in situ: W4d late-issue runs; register COMP; DESIGN §2.4.
-constexpr double DRAM_CYC_PER_B = 0.022, NOC_CYC_PER_B = 0.011, MC_COL_RX = 18.0;
+constexpr double MC_COL_RX = 18.0;
 // RTT_W_DRAM_CYC 389 cycles + C_WPG 48 cycles / page: the idle subblock write round trip and the write issue per 2 KB
 // page (MEAS_dm s1: 389 + 47.4 x pages); used with the routed output (ISR-7) in place of the writer table.
 // WR_DOOR_CYC 45.8 cycles / 2 KB page: a DRAM write door's ingest, in AICLK cycles. Measured: N14 (one door 45.7-45.8
@@ -286,13 +285,14 @@ double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
 // The kernel's TDP activity in busy core-cycles: per core the pair cycles, the per-block cycles (c_blk + C_NOCW) and
 // the reload, weighted by clk::duty_k at the FPU duty d = MVMUL cycles (16 x phases per pair) / those cycles: power per
 // busy cycle rises with FPU duty (DUTY_K, MEAS_cp s9 / s12; DESIGN §1.8, §2.0 Clock, §2.10). Note: c_blk is called with
-// power = false here, so FASTBLK's cycles enter at nb > 2.
+// power = false here, so FASTBLK's cycles enter at nb > 2. CAL2 (DESIGN §2.72): x clk::in0_k of the activation's format
+// (atb: its bytes per 32-row page).
 double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw, int64_t pcm, int64_t pcn,
-                   int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores) {
+                   int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores, double atb) {
     const double cyc_blk = c_blk(sh * sw, nb) + C::C_NOCW;
     const double per_core = double(pcm * pcn * Kt) * cyc + double(nb) * cyc_blk + rl_cyc;
     const double d = double(16 * phases(fid) * pcm * pcn * Kt) / per_core;
-    return double(cores) * per_core * clk::duty_k(dtype, fid, d);
+    return double(cores) * per_core * clk::duty_k(dtype, fid, d) * clk::in0_k(atb / 1024.0);
 }
 
 // Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-subblock call spread over its pairs
@@ -3150,13 +3150,13 @@ std::pair<double, Terms> simulate(
     }
     span += bk.fence;  // KRN: the posted writes' fence after the last page
     const double rho_new = std::min(1.0, rd_busy0 / std::max(1e-9, stream0v));
-    double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
+    double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores, atb);
     const double A_bytes = double(nobw * Mt * Kt) * atb, W_bytes = double(nobm * Kt * Nt * w_tb);
     const double O_bytes = double(Mt * Nt * 2048) * osc;
     const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0);
     const double noc_bytes = (nbx > 1 ? A_bytes : 0.0) + (nby > 1 ? W_bytes : 0.0) + (din ? 0.0 : A_bytes) +
                              (dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     std::vector<double> mid;
     for (int64_t j = 2; j < nb - 1; ++j) {
         mid.push_back(C_end[j] - C_end[j - 1]);
@@ -3241,13 +3241,13 @@ std::pair<double, Terms> sched(
     }
     span += b.fence;  // KRN: the posted writes' fence after the last page
     const double rho_new = std::min(1.0, s.rd_busy0 / std::max(1e-9, s.stream0));
-    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     Terms tm;
     tm.f = f;
     tm.cores = b.cores;
@@ -3658,16 +3658,16 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
         }
     }
     // The TDP activity (busy core-cycles; DESIGN §1.8, §2.0 Clock): the kernel's busy cycles x DUTY_K, plus per byte
-    // DRAM_CYC_PER_B for DRAM traffic (the weight, a DRAM activation, a DRAM output) and NOC_CYC_PER_B for NoC-only
+    // clk::k_dram_b() for DRAM traffic (the weight, a DRAM activation, a DRAM output) and k_noc_b() for NoC-only
     // traffic (the activation multicast when nbx > 1, the weight multicast when nby > 1, L1 input / output). The weight
     // is read nobm times, the activation nobw times. SUMMED: they draw on one power budget.
-    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     Terms tm;
     tm.f = f;
     tm.cores = uint32_t(b.cores);
@@ -3700,13 +3700,13 @@ double simple_lb_clocked(const BlkPre& pre, uint32_t w_tb, const std::string& dt
     if (T0 >= thr) {
         return T0;
     }
-    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
-    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
     auto h = [&](double T) {
         const double f = clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16);
         return period(simple_lb(blk_at(pre, f, 0.0), cfg, act_cyc), cores, f);
@@ -3836,8 +3836,8 @@ dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, doub
     return dispatch::terms(n_cfg, n_kg, f, calls);
 }
 
-double dram_cyc_per_b() { return C::DRAM_CYC_PER_B; }
-double noc_cyc_per_b() { return C::NOC_CYC_PER_B; }
+double dram_cyc_per_b() { return clk::k_dram_b(); }
+double noc_cyc_per_b() { return clk::k_noc_b(); }
 
 namespace {
 std::pair<double, double> lower_bound_impl(
@@ -3917,8 +3917,8 @@ struct LbGrid {
                      O_b = double(Mt * Nt * 2048) * osc;
         // the byte terms of the TDP activity (as simple_at's, except that an L1 weight counts as NoC-only bytes here
         // while simple_at counts every weight byte as DRAM: the bound's activity is at most the estimate's)
-        busy_b0 = C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
-        busy_b1 = C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
+        busy_b0 = clk::k_dram_b() * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
+        busy_b1 = clk::k_noc_b() * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
                                       (dout ? 0.0 : O_b) + (cfg.l1b ? W_b : 0.0));
     }
     // the stream terms at f, each at its fastest: in0 at rho = 0 (no sharing) capped by the link and the issue loop,
@@ -4076,7 +4076,7 @@ std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg&
     const LbIbw& q = *c.q;
     const auto span_at = [&](double f) { return lb_span(G, c, G.ft(q, f), f); };
     double busy = double(G.nob) * kernel_busy(G.dtype, *G.fid, cfg.sh, cfg.sw, G.pcm, G.pcn, G.Kt, q.nb, s.cyc, s.rl_cyc,
-                                              G.cores);
+                                              G.cores, G.atb);
     busy += G.busy_b0;
     busy += G.busy_b1;  // (NAT-4: an L1 weight's bytes cross the NoC only)
     // PSF step 4: the clock's fixed point in closed form (span_at is convex piecewise linear in 1 / f)
@@ -4553,9 +4553,10 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     const double A_b = double(nobw * Mt * Kt) * b.atb, W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
     const bool din = io.din, dout = io.dout;
-    b.busy_lo = double(nob) * double(cores) * g +
-                C::DRAM_CYC_PER_B * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
-                C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
+    const double gk = g * clk::in0_k(b.atb / 1024.0);  // CAL2 (own statement: the sum below keeps its form)
+    b.busy_lo = double(nob) * double(cores) * gk +
+                clk::k_dram_b() * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
+                clk::k_noc_b() * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
                                     (dout ? 0.0 : O_b) + (kw.l1b ? W_b : 0.0));
     b.busy_lo *= 1.0 - 1e-9;
     return b;
