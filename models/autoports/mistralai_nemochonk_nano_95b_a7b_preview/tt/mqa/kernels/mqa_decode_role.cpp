@@ -187,6 +187,10 @@ FORCE_INLINE uint32_t okey_inv(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7
 constexpr uint32_t NEG_INF = 0xFF800000u;
 #endif
 
+#if defined(COMPILE_FOR_BRISC)
+static uint32_t hist_local[NBINS];  // BRISC local data memory
+#endif
+
 void kernel_main() {
     ncf::Tracer tr;
     tr.init(NAMED("trace_addr"));
@@ -455,7 +459,8 @@ void kernel_main() {
         }
     } else {
         // ---- keys + round-1 histogram as the score tiles arrive (plain loads: data are stable after the waits)
-        uint32_t* H = reinterpret_cast<uint32_t*>(xb + 4 * X_HIST);
+        // the histogram lives in BRISC local memory (single-cycle increments); copied to L1 for the NoC exchange
+        uint32_t* H = hist_local;
         for (uint32_t b = 0; b < NBINS; ++b) {
             H[b] = 0;
         }
@@ -502,6 +507,11 @@ void kernel_main() {
         constexpr uint32_t SS = NBINS / G;
         auto xround = [&](uint32_t rnd) {
             const uint32_t inbox = xb + 4 * (X_INBOX + rnd * NBINS);
+            {
+                uint32_t* hl1 = reinterpret_cast<uint32_t*>(xb + 4 * X_HIST);
+                for (uint32_t b = 0; b < NBINS; ++b) hl1[b] = H[b];
+                cbarrier();
+            }
             for (uint32_t s = 0; s < G; ++s) {
                 noc_async_write(xb + 4 * (X_HIST + s * SS), peer_addr(s, inbox + 4 * g * SS), 4 * SS);
             }
@@ -760,22 +770,13 @@ void kernel_main() {
         const uint32_t land0 = base_of(cb_land);
         for (uint32_t kk = 0; kk < my_ndt; ++kk) {
             const uint32_t k = g + kk * G;
-            for (uint32_t h = 0; h < NH; ++h) {  // head h = 4d + hh
-                const uint32_t st = xb + 4 * (X_SEND + kk * 512) + h * 64;
-                volatile tt_l1_ptr uint32_t* sw = L1W(st);
-                volatile tt_l1_ptr uint32_t* s0 = L1W(cb0 + kk * 2048 + tofs(h, 0, 2));
-                volatile tt_l1_ptr uint32_t* s1 = L1W(cb0 + kk * 2048 + tofs(h, 16, 2));
-                for (uint32_t i = 0; i < 8; ++i) {
-                    sw[i] = s0[i];
-                    sw[8 + i] = s1[i];
-                }
+            for (uint32_t h = 0; h < 4 * ND; ++h) {  // head h = 4d + hh: its two 32 B face rows straight from the tile
+                const uint32_t s0 = cb0 + kk * 2048 + tofs(h, 0, 2);
                 const uint32_t d = h / 4, hh = h % 4;
-                if (d >= ND) continue;
-                if (d == rank) {
-                    noc_async_write(st, peer_addr(0, land0 + (4 * rank + hh) * LROW + 64 * k), 64);
-                } else {
-                    noc_async_write(st, ccl_addr(carg(A_CP) + ((u * ND + d) * 4 + hh) * LROW + 64 * k), 64);
-                }
+                const uint64_t dst = d == rank ? peer_addr(0, land0 + (4 * rank + hh) * LROW + 64 * k)
+                                               : ccl_addr(carg(A_CP) + ((u * ND + d) * 4 + hh) * LROW + 64 * k);
+                noc_async_write(s0, dst, 32);
+                noc_async_write(s0 + 512, dst + 32, 32);
             }
         }
         noc_async_write_barrier();
@@ -1017,52 +1018,60 @@ void kernel_main() {
         cb_pop_front(cb_qrm, N_QA);
         cb_wait_front(cb_qa, N_QA);
     }
-    for (uint32_t c = 0; c < nchunk; ++c) {
-        const bool first = (c == 0);
-        // tilize [32 rows x 512] -> K tiles 0..7, V tiles 8..15
-        cb_wait_front(cb_kvrm, 16);
+    // passes of up to 2 chunks (64 keys): one softmax update and one set of op inits per pass
+    for (uint32_t c0 = 0; c0 < nchunk; c0 += 2) {
+        const bool first = (c0 == 0);
+        const uint32_t n = (nchunk - c0) < 2 ? (nchunk - c0) : 2;
+        // tilize [32 rows x 512] per chunk i -> K tiles 16 i + 0..7, V tiles 16 i + 8..15
         reconfig_data_format_srca(cb_kvrm);
         pack_reconfig_data_format(cb_kv);
         tilize_init(cb_kvrm, 16, cb_kv);
-        cb_reserve_back(cb_kv, 16);
-        tilize_block(cb_kvrm, 16, cb_kv);
-        cb_push_back(cb_kv, 16);
+        for (uint32_t i = 0; i < n; ++i) {
+            cb_wait_front(cb_kvrm, 16);
+            cb_reserve_back(cb_kv, 16);
+            tilize_block(cb_kvrm, 16, cb_kv);
+            cb_push_back(cb_kv, 16);
+            cb_pop_front(cb_kvrm, 16);
+        }
         tilize_uninit(cb_kvrm, cb_kv);
-        cb_pop_front(cb_kvrm, 16);
-        cb_wait_front(cb_kv, 16);
-        // S = Qa K^T (+ mask)
+        cb_wait_front(cb_kv, 16 * n);
+        // S_i = Qa K_i^T (+ mask) x 1/16
         reconfig_data_format(cb_kv, cb_qa);
         pack_reconfig_data_format(cb_s);
-        matmul_init(cb_qa, cb_kv, 1);
-        cb_reserve_back(cb_s, 1);
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < 8; ++k) {
-            matmul_tiles(cb_qa, cb_kv, k, k, 0);
+        cb_reserve_back(cb_s, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            matmul_init(cb_qa, cb_kv, 1);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < 8; ++k) {
+                matmul_tiles(cb_qa, cb_kv, k, 16 * i + k, 0);
+            }
+            const bool masked = (c0 + i + 1 == nchunk) && lastvalid < 32;
+            if (masked) {
+                cb_wait_front(cb_amask, 1);
+                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask);
+                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask, 0, 0);
+            }
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, 0x3D800000u);  // x 1/16 = head_dim^-0.5 (exact)
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_s, i);
+            tile_regs_release();
+            if (masked) {
+                cb_pop_front(cb_amask, 1);
+            }
         }
-        const bool masked = (c + 1 == nchunk) && lastvalid < 32;
-        if (masked) {
-            cb_wait_front(cb_amask, 1);
-            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask);
-            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask, 0, 0);
-        }
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, 0x3D800000u);  // x 1/16 = head_dim^-0.5 (exact)
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_s, 0);
-        tile_regs_release();
-        cb_push_back(cb_s, 1);
-        if (masked) {
-            cb_pop_front(cb_amask, 1);
-        }
-        cb_wait_front(cb_s, 1);
+        cb_push_back(cb_s, n);
+        cb_wait_front(cb_s, n);
         // cm = rowmax(S)
         reconfig_data_format(cb_s, cb_const);
         pack_reconfig_data_format(cb_cm);
         reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_const, cb_cm);
         cb_reserve_back(cb_cm, 1);
         tile_regs_acquire();
-        reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_const, 0, K_ONES, 0);
+        for (uint32_t i = 0; i < n; ++i) {
+            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_const, i, K_ONES, 0);
+        }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_cm, 0);
@@ -1115,26 +1124,30 @@ void kernel_main() {
         // P = exp(S - m)
         reconfig_data_format(cb_s, cb_m);
         pack_reconfig_data_format(cb_p);
-        sub_bcast_cols_init(cb_s, cb_m);
-        cb_reserve_back(cb_p, 1);
-        tile_regs_acquire();
-        sub_tiles_bcast_cols(cb_s, cb_m, 0, 0, 0);
-        exp_tile_init();
-        exp_tile(0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_p, 0);
-        tile_regs_release();
-        cb_push_back(cb_p, 1);
-        cb_pop_front(cb_s, 1);
-        cb_wait_front(cb_p, 1);
+        cb_reserve_back(cb_p, n);
+        for (uint32_t i = 0; i < n; ++i) {
+            sub_bcast_cols_init(cb_s, cb_m);
+            tile_regs_acquire();
+            sub_tiles_bcast_cols(cb_s, cb_m, i, 0, 0);
+            exp_tile_init();
+            exp_tile(0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_p, i);
+            tile_regs_release();
+        }
+        cb_push_back(cb_p, n);
+        cb_pop_front(cb_s, n);
+        cb_wait_front(cb_p, n);
         // rs = rowsum(P)
         reconfig_data_format(cb_const, cb_p);
         pack_reconfig_data_format(cb_rs);
         reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_p, cb_const, cb_rs);
         cb_reserve_back(cb_rs, 1);
         tile_regs_acquire();
-        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_p, cb_const, 0, K_ONES, 0);
+        for (uint32_t i = 0; i < n; ++i) {
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_p, cb_const, i, K_ONES, 0);
+        }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_rs, 0);
@@ -1176,7 +1189,9 @@ void kernel_main() {
         for (uint32_t d = 0; d < 8; ++d) {
             matmul_init(cb_p, cb_kv, 0);
             tile_regs_acquire();
-            matmul_tiles(cb_p, cb_kv, 0, 8 + d, 0);
+            for (uint32_t i = 0; i < n; ++i) {
+                matmul_tiles(cb_p, cb_kv, i, 16 * i + 8 + d, 0);
+            }
             if (!first) {
                 reconfig_data_format(cb_o, cb_corr);
                 mul_bcast_cols_init(cb_o, cb_corr, true);
@@ -1193,8 +1208,8 @@ void kernel_main() {
             cb_pop_front(cb_o, 8);
             cb_pop_front(cb_corr, 1);
         }
-        cb_pop_front(cb_p, 1);
-        cb_pop_front(cb_kv, 16);
+        cb_pop_front(cb_p, n);
+        cb_pop_front(cb_kv, 16 * n);
         cb_wait_front(cb_o, 8);
         cb_wait_front(cb_l, 1);
     }
