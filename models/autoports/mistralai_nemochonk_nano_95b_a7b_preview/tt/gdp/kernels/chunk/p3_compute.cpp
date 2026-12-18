@@ -102,6 +102,7 @@ void kernel_main() {
         cb_pop_front(cb_d, 3);
 
         }
+        {
         GC_ZONE("c3-o");
         // O_vt = Gamma * (Qn S) + sum_j QK_j U_{j, vt}
         cb_wait_front(cb_qk, 3);
@@ -186,5 +187,6 @@ void kernel_main() {
         cb_pop_front(cb_qn, 4);
         cb_pop_front(cb_hi8, 8);
         cb_pop_front(cb_lo8, 8);
+        }
     }
 }

@@ -11,16 +11,8 @@ using namespace gcb;
 
 // dst 0..3 = S -> hi in 4..7, lo in 0..3; pack hi, lo to cb_hi, cb_lo and (writer) cb_so
 ALWI void split_pack() {
-    copy_dest_values_init();
     for (uint32_t m = 0; m < 4; ++m) {
-        copy_dest_values<DataFormat::Float32>(m, 4 + m);
-    }
-    for (uint32_t m = 0; m < 4; ++m) {
-        trunc_tf32(4 + m);
-    }
-    sub_binary_tile_init();
-    for (uint32_t m = 0; m < 4; ++m) {
-        sub_binary_tile(m, 4 + m, m);
+        GC_SFPU(ckernel::sfpu::gc_split_hi_lo<8>, m);  // one pass: hi -> 4 + m, lo -> m
     }
     tile_regs_commit();
     tile_regs_wait();

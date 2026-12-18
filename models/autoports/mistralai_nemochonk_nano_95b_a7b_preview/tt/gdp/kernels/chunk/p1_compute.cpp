@@ -211,6 +211,7 @@ void kernel_main() {
                 cb_pop_front(cb_xb, 3);
                 cb_pop_front(cb_inv, 3);
             }
+            {
             GC_ZONE("c1-inv-off");
             cb_wait_front(cb_inv, 3);
             // off-diagonal: T10 = -T11 (N10 T00), T21 = -T22 (N21 T11), T20 = -T22 (N20 T00 + N21 T10)
@@ -253,6 +254,7 @@ void kernel_main() {
             cb_pop_front(cb_ob, 1);
             cb_wait_front(cb_toff, 3);
             cb_pop_front(cb_n, 6);
+            }
         }
         {
             GC_ZONE("c1-wu");

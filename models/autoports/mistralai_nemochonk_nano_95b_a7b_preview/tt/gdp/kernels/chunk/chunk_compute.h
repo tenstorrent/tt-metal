@@ -82,6 +82,19 @@ inline void gc_gexp() {
         sfpi::dst_reg++;
     }
 }
+// exact split of the fp32 state: hi = S with the low 13 mantissa bits cleared (tf32-exact) -> tile t+4, lo = S - hi
+// (exact) -> tile t, in one pass (P2: S in DST 0..3, full sync)
+template <int ITERATIONS>
+inline void gc_split_hi_lo() {
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat x = sfpi::dst_reg[0];
+        const sfpi::vFloat hi = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(x) & sfpi::vInt(0xFFFFE000u));
+        sfpi::dst_reg[4 * 32] = hi;
+        sfpi::dst_reg[0] = x - hi;
+        sfpi::dst_reg++;
+    }
+}
 // t <- tf32(t * t+1 * t+2)
 template <int ITERATIONS>
 inline void gc_mul2_rnd() {
