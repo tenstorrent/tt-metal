@@ -62,7 +62,9 @@ FORCE_INLINE uint32_t tidx(uint32_t r, uint32_t c) { return ((r >> 4) * 2 + (c >
 
 void kernel_main() {
     const uint32_t nu = get_arg_val<uint32_t>(0);
+#if !defined(COMPILE_FOR_TRISC)
     const InterleavedAddrGen<true> cntg{.bank_base_address = carg(5), .page_size = 64};
+#endif
 
 #if defined(COMPILE_FOR_NCRISC)
     // ============================================================ NCRISC: Q, K|V rows, masks

@@ -254,6 +254,20 @@ def _shift_rows(h, a, T0):
     return ttnn.to_layout(ttnn.concat(parts, dim=2), ttnn.TILE_LAYOUT)
 
 
+def _pin(x, wt):
+    """Explicit matmul program config for [T, K] x [K, N] (auto configs slow down under the decode L1 reservation);
+    NEMOCHONK_SP_PIN=0: auto."""
+    if os.environ.get("NEMOCHONK_SP_PIN", "1") == "0":
+        return None
+    from ..moe.prefill import mm_cfg
+
+    return mm_cfg(x.device(), int(x.shape[-2]), int(x.shape[-1]), int(wt.shape[-1]))
+
+
+def _lin(x, wt, cfg, **kw):
+    return ttnn.linear(x, wt, compute_kernel_config=cfg, dtype=ttnn.bfloat16, program_config=_pin(x, wt), **kw)
+
+
 def _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid=None, *, reduced=False):
     """mqa_prefill on the sparse path (same contract). Every chip runs all rows over its own keys; returns the
     per-chip partial (the chips' partials sum to the output)."""
@@ -272,8 +286,8 @@ def _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid=None, *
     T = int(h.shape[2])
     nv = a + n_valid
     # ---- K, V, indexer keys; caches (as the dense path)
-    kv = ttnn.linear(h, w["wkv"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
-    kI = ttnn.linear(h, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
+    kv = _lin(h, w["wkv"], _hifi("hifi4"))
+    kI = _lin(h, w["i_wk"], _hifi("hifi4"))
     kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
     if a:
         tkv = ttnn.to_layout(ttnn.reshape(C.gather_kv(mesh, caches, pt, 32, start=p0), [1, 1, 32, 512]),
@@ -293,19 +307,19 @@ def _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid=None, *
     for t in (kv, kI, kI8, kv_rm):
         ttnn.deallocate(t)
     # ---- queries of every row (all chips)
-    q = ttnn.linear(h, w["wq"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,T,4096]
+    q = _lin(h, w["wq"], ck)  # [1,1,T,4096]
     mu = ttnn.mean(h, dim=-1, keepdim=True)
     hc = ttnn.subtract(h, mu)
     var = ttnn.mean(ttnn.multiply(hc, hc), dim=-1, keepdim=True)
     hn = ttnn.multiply(hc, ttnn.rsqrt(ttnn.add(var, G.I_EPS)))
-    qI = ttnn.linear(hn, w["i_wq"], bias=w["i_wq_b"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,T,512]
-    wI = ttnn.linear(h, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,T,32]
+    qI = _lin(hn, w["i_wq"], ck, bias=w["i_wq_b"])  # [1,1,T,512]
+    wI = _lin(h, w["i_ww"], _hifi("hifi4"))  # [1,1,T,32]
     for t in (hc, hn):
         ttnn.deallocate(t)
     o = SP.sparse_attention(mesh, caches, pt, q, qI, wI, p0, a, n_valid)  # per-chip partial, fp32 [1,1,T,4096]
     for t in (q, qI, wI):
         ttnn.deallocate(t)
-    y = ttnn.linear(o, w["wo"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,T,3072] per-chip partial
+    y = _lin(o, w["wo"], ck)  # [1,1,T,3072] per-chip partial
     ttnn.deallocate(o)
     if reduced:
         from ..common import all_reduce

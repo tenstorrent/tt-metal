@@ -148,7 +148,56 @@ def run_case(mesh, W, name, L, start, seed):
     return fails
 
 
+def bench(paths=("dense", "sparse")):
+    """Per-layer mqa_prefill times (synchronized, under the decode L1 reservation): fresh 8K, 32K as 4 chunks of 8K
+    (time per chunk), 32K in one call; for the dense and the sparse path."""
+    import os
+
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import prefill as PF
+
+    blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
+    W = G.load_weights(blk)
+    mesh = CM.open_mesh()
+    l1_guard = reserve_decode_l1(mesh)  # noqa: F841
+    nd = int(mesh.shape[1])
+    try:
+        w = PF.prepare_mqa_weights(mesh, blk)
+        T = 32768
+        caches = C.allocate(mesh, T // C.block_size_for(nd) + 8)
+        pt_row = torch.randperm(caches.num_blocks, generator=torch.Generator().manual_seed(3))[: T // caches.block_size]
+        pt_row = pt_row.tolist()
+        h = G.synthetic_h(W, T, seed=11)
+        hd = {}
+
+        def run(p0, n):
+            if n not in hd:
+                hd[n] = rep(mesh, h[:n].reshape(1, 1, n, 3072))
+            x = hd[n] if p0 == 0 else rep(mesh, h[p0:p0 + n].reshape(1, 1, n, 3072))
+            t0 = time.time()
+            y = PF.mqa_prefill(w, x, caches, pt_row, p0, n)
+            ttnn.synchronize_device(mesh)
+            dt = (time.time() - t0) * 1e3
+            ttnn.deallocate(y)
+            return dt
+
+        for path in paths:
+            os.environ["NEMOCHONK_SPARSE_PREFILL"] = "1" if path == "sparse" else "0"
+            run(0, 8192)  # compile / warm-up
+            ts = [run(0, 8192) for _ in range(2)]
+            print(f"TIME {path} fresh 8192: {min(ts):.2f} ms per layer", flush=True)
+            cs = [run(p0, 8192) for p0 in range(0, T, 8192)]
+            print(f"TIME {path} 32K as 4 x 8K chunks: " + " ".join(f"{c:.1f}" for c in cs) + " ms", flush=True)
+            if path == "sparse" or os.environ.get("SP_BENCH_DENSE32K"):
+                run(0, T)
+                print(f"TIME {path} 32768 in one call: {run(0, T):.1f} ms per layer", flush=True)
+    finally:
+        CM.close_mesh(mesh)
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["bench"]:
+        return bench(tuple(sys.argv[2:]) or ("dense", "sparse"))
     blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
     W = G.load_weights(blk)
     mesh = CM.open_mesh()
