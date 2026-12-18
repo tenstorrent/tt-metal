@@ -287,6 +287,14 @@ class TestPartRunner(PartCase):
         self.assertEqual(by["busbar_p1"].status, FAIL)
         self.assertIn("NUMERIC FAIL 81:00.0", by["busbar_p1"].details)
         self.assertEqual(len(by["busbar_p1"].data["fails"]), 1)
+        self.assertEqual(by["busbar_p1"].parts, [format_bdf("0000:81:00.0")])
+
+    def test_a_numeric_or_chunk_warn_line_makes_a_clean_step_a_warn(self):
+        for line in ("NUMERIC WARN tray 2 (8 chips: 81:00.0): 3 of 9 burst checked outputs not read back",
+                     "CHUNK WARN part 2 off: timeout", "NUMERIC ERROR try1: no golden"):  # fmt: skip
+            _, by = self.run_stage((self.prog("prog.py", f"print({line!r})"),))
+            self.assertEqual(by["busbar_p1"].status, WARN, line)
+            self.assertIn(line[:12], by["busbar_p1"].details)
 
     def test_a_quiet_warn_line_is_a_warn_check_and_does_not_fail_the_step(self):
         line = "QUIET WARN before chunk1m: chip(s) not at idle clock (<= 800 MHz) after 300 s: 0000:81:00.0 (tray 2) chip 3 at 1350 MHz"
@@ -846,6 +854,46 @@ class TestPoll(SensorCase):
         self.assertEqual(len(poll.gaps), 1, poll.gaps)
         self.assertIn("no other holder seen", poll.gaps[0])
         self.assertNotIn("lock held by", poll.gaps[0])
+
+
+class TestKillProcessGroup(unittest.TestCase):
+    def test_a_descendant_that_ignores_sigterm_is_killed_after_its_leader_exits(self):
+        from diag.common import kill_process_group
+
+        pid_file = Path(tempfile.mkdtemp()) / "child"
+        child = f"import signal, time, pathlib; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path({str(pid_file)!r}).write_text(str(__import__('os').getpid())); time.sleep(60)"
+        p = subprocess.Popen([sys.executable, "-c", f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"], start_new_session=True)  # fmt: skip
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text():
+                break
+            time.sleep(0.05)
+        kill_process_group(p, 0.5)
+        pid = int(pid_file.read_text())
+        for _ in range(40):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            self.fail("the descendant outlived kill_process_group")
+
+
+class TestNumericReport(unittest.TestCase):
+    def test_a_golden_that_failed_the_cpu_check_is_a_warn(self):
+        spec = importlib.util.spec_from_file_location("numeric_report", SUITE_DIR / "galaxy" / "numeric_report.py")
+        nr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nr)
+        f = Path(tempfile.mkdtemp()) / "try1.json"
+        chip = {"pci": "0000:81:00.0", "ubb": 3, "dev": 0, "checks": 4, "mismatched": 0}
+        for ok, want in ((True, 0), (False, 1)):
+            golden = {"0": {"cpu_ok": ok, "cpu_pcc": 0.99 if ok else 0.1, "cpu_max_abs_err": 9.0}}
+            f.write_text(
+                json.dumps({"numeric": {"enabled": True, "checks": 4, "chips": {"0": chip}, "golden": golden}})
+            )
+            warns = [ln for ln in nr.lines([str(f)]) if ln.startswith("NUMERIC WARN try1: act0 golden failed")]
+            self.assertEqual(len(warns), want, nr.lines([str(f)]))
 
 
 if __name__ == "__main__":

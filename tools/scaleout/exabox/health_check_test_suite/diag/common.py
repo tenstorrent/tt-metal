@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from contextlib import suppress
 from pathlib import Path
 from typing import Callable
 
@@ -34,21 +35,26 @@ def default_tt_metal_path() -> Path:
 
 
 def kill_process_group(proc: subprocess.Popen, grace_s: float) -> None:
-    """SIGTERM then SIGKILL the child's process group."""
+    """SIGTERM the child's process group, then SIGKILL what is left of the group after *grace_s*: the leader may exit
+    on SIGTERM while a descendant ignores it and keeps the device open."""
     try:
         pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         return
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    end = time.monotonic() + grace_s
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace_s)
+    while time.monotonic() < end:
         try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
+            os.killpg(pgid, 0)
+        except OSError:  # the group is gone, or only processes we may not signal are left
             return
-        try:
-            proc.wait(timeout=grace_s)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+        time.sleep(0.1)
+    with suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace_s)
 
 
 def run_group(

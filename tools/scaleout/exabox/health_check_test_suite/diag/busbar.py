@@ -33,6 +33,7 @@ from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 from .resets import recount_chips
 
 # Checks this stage emits; a step's own check is BUSBAR + its step name.
+PART_WARN_LINE = re.compile(r"\b(?:NUMERIC|CHUNK) WARN\b|\bNUMERIC ERROR\b")
 BUSBAR = "busbar_"
 BUSBAR_BRICK_VOUT = "busbar_brick_vout"
 BUSBAR_CHIP_LOST = "busbar_chip_lost"
@@ -488,12 +489,14 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
                 cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, cwd, STOP_GRACE_S, tick
             )
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
-        part_fails, tail = [], text.splitlines()[-TAIL_LINES:]
+        part_fails, part_warns, tail = [], [], text.splitlines()[-TAIL_LINES:]
         if st.argv and status not in ("hang", "stopped") and "\nHANG EXIT " in "\n" + text:
             status = "hang"  # the part stopped on a hung chip itself (chunk_load exits 3): no later step opens it
         if st.argv and status != "stopped":  # a part's own '<WORD> FAIL' lines
             part_fails = [ln.strip() for ln in text.splitlines() if FAIL_LINE.search(ln)]
             quiet_warns = [ln.strip() for ln in text.splitlines() if "QUIET WARN" in ln]
+            # checks the part could not make or left unread (NUMERIC WARN/ERROR, CHUNK WARN): a clean exit proves less
+            part_warns = [ln.strip() for ln in text.splitlines() if PART_WARN_LINE.search(ln)]
             if quiet_warns:  # the part's own quiet (chunk_load's): a WARN, like the quiet before it
                 _add(
                     phase,
@@ -545,6 +548,8 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             why = f"{st.load} {data['seconds']} s" + ("" if ok else f", failed (log {log_path})")
             if part_fails:
                 data["fails"], why = part_fails[:20], f"{st.name}: {part_fails[0]}"
+            elif ok and part_warns:
+                data["warns"], why = part_warns[:20], f"{st.name}: {part_warns[0]}"
             fault = link or (not ok and bool(st.argv) and ccl_error(tail))
             if fault:
                 _add(
@@ -556,7 +561,15 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
                     ip="eth",
                 )
             else:
-                _add(phase, BUSBAR + st.name, PASS if ok else FAIL, why, data=data, ip=IP_BY_LOAD.get(st.load, "other"))
+                _add(
+                    phase,
+                    BUSBAR + st.name,
+                    FAIL if not ok else WARN if part_warns else PASS,
+                    why,
+                    data=data,
+                    parts=name_chips(part_fails or part_warns),
+                    ip=IP_BY_LOAD.get(st.load, "other"),
+                )
         passed = status == "ok" and not bad and not part_fails
         part_verdict(st, logs_dir, data, why, link=fault, fails=part_fails, ok=passed)
         call_hook(

@@ -24,6 +24,7 @@ def expected_bdf(tray: int, asic_loc: int) -> str:
 
 # A PCIe BDF in free text, e.g. a check's findings.
 BDF_RE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]\b", re.IGNORECASE)
+SHORT_BDF = re.compile(r"(?<![0-9a-f:])([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\b", re.IGNORECASE)  # '84:00.0', no PCI domain
 
 
 def parse_bdf_physical(bdf: str) -> tuple[int, int] | None:
@@ -51,9 +52,9 @@ EXPECTED_BDFS = tuple(expected_bdf(tray, asic) for tray in range(1, 5) for asic 
 
 
 def name_chips(texts) -> list[str]:
-    """Every Galaxy chip the texts mention, once each, as format_bdf names it;
-    BDFs that are not a chip (root ports, NICs) are left out."""
-    bdfs = (b for t in texts for b in BDF_RE.findall(t))
+    """Every Galaxy chip the texts mention, once each, as format_bdf names it, also where a text writes the BDF
+    without its domain ('46:00.0'); BDFs that are not a chip (root ports, NICs) are left out."""
+    bdfs = (b for t in texts for b in BDF_RE.findall(SHORT_BDF.sub(r"0000:\1", t)))
     return list(dict.fromkeys(format_bdf(b) for b in bdfs if b.lower() in EXPECTED_BDFS))
 
 

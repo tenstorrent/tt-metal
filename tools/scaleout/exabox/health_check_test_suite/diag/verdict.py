@@ -6,7 +6,6 @@
 ROWS names each known fault's checks by the emitting modules' constants (tests/test_diag_verdict.py)."""
 from __future__ import annotations
 
-import re
 from collections import Counter
 from typing import Callable, Collection, NamedTuple
 
@@ -89,13 +88,10 @@ class Row(NamedTuple):
     why: str = ""  # one sentence of what the finding means, printed between the fault and the repair
 
 
-SHORT_BDF = re.compile(r"(?<![0-9a-f:])([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\b", re.IGNORECASE)  # '84:00.0', no PCI domain
-
-
 def _chips(check: dict) -> list[str]:
     """The chips at fault: the check's parts, else the chips its details name (a link's two ends included; the link
     stages write a BDF without its domain)."""
-    return check.get("parts") or name_chips([SHORT_BDF.sub(r"0000:\1", check.get("details") or "")])
+    return check.get("parts") or name_chips([check.get("details") or ""])
 
 
 def _chip_name(part: str) -> str:

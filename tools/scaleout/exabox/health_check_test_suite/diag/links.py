@@ -434,13 +434,27 @@ def pair_test(
         )
         for (port, asic, trays), chs in lost.items()
     ]
-    what = "; ".join([fix(f) for f in failed] + [f"FAIL built-in link {g}" for g in gone])
+    # A QSFP-DD link the descriptor cables inside this host that did not train is no pair of the test: judged here.
+    chips = {c: w for c, b in disc["bdfs"].items() if (w := chip(b))["tray"]}
+    have = {(w["tray"], w["asic"]) for w in chips.values()}
+    trained = {(w["tray"], w["asic"], ch) for c, w in chips.items() for ch in disc["links"].get(c, {})}
+    unlinked = sorted(
+        f"tray {t} U{a} ch{ch} ({port_name(*UBB_ETH_PORT_OF[a, ch])})"
+        for pair in (cabled or ()) if len(pair) == 2 and all(e[:2] in have for e in pair)
+        for t, a, ch in pair
+        if UBB_ETH_PORT_OF.get((a, ch), ("",))[0] == "QSFP_DD" and (t, a, ch) not in trained
+    )  # fmt: skip
+    what = "; ".join(
+        [fix(f) for f in failed]
+        + [f"FAIL built-in link {g}" for g in gone]
+        + [f"FAIL QSFP-DD link {u} not linked, cabled in {source}: reseat, then replace, the cable" for u in unlinked]
+    )
     if setup:
         what = "; ".join(filter(None, (what, f"setup error: {setup[0]}: the pairs could not run")))
     if missed:
         what = "; ".join(filter(None, (what, f"{len(missed)} of {n} pairs not reached in the {cap_s:g} s cap")))
     status = (
-        FAIL if any(hard(f) for f in failed) or gone
+        FAIL if any(hard(f) for f in failed) or gone or unlinked
         else WARN if failed
         else SKIP if missed or setup or not n
         else PASS
@@ -467,13 +481,14 @@ def pair_test(
                 "link_ends": [e for f in failed for e in f["ends"]],
                 "layout": lay,
                 "layout_line": layout_line(lay),
+                "cabled_unlinked": unlinked,
                 "cabling": source,
                 "dir": str(d),
             },
             parts=parts,
         )
     )
-    return bool(failed or gone)
+    return bool(failed or gone or unlinked)
 
 
 def _discover(phase: Phase, name: str, tt_metal: Path, dry_run: bool, find: Callable[[Path], dict]) -> dict | None:

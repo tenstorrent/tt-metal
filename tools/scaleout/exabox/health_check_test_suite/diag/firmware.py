@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .busbar import GALAXY_DIR
 from .common import kill_process_group
-from .galaxy import parse_bdf_physical
+from .galaxy import name_chips, parse_bdf_physical
 from .model import FAIL, PASS, SKIP, WARN, Check
 
 FW_READ_S = 20
@@ -44,4 +44,11 @@ def firmware_check(d: Path) -> Check:
     summary = next((ln.split(": ", 1)[1] for ln in judged if ln.startswith("firmware reads: ")), "not checked")
     status = FAIL if any(" FAIL " in ln for ln in found) else WARN if found else PASS if "ok" in summary else SKIP
     data = {"findings": found, "not_checked": [ln for ln in judged if " INFO " in ln], "dir": str(d)}
-    return Check(name="firmware_reads", status=status, details="; ".join([summary, *found])[:400], data=data, ip="fw")
+    return Check(
+        name="firmware_reads",
+        status=status,
+        details="; ".join([summary, *found])[:400],
+        data=data,
+        ip="fw",
+        parts=name_chips(found),
+    )

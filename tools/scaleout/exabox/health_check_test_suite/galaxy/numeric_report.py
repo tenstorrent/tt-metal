@@ -15,6 +15,7 @@ Lines (one per mismatched chip, then one per clean tray; chips summed over every
   NUMERIC WARN tray N (<BDFs>): ...         a burst's checked outputs left unread (budget spent or checks off,
                                           ub0_repro.py result['burst']['numeric_skipped'])
   NUMERIC ERROR <try>: <why>                a check that could not run (the chip is not blamed)
+  NUMERIC WARN <try>: act<k> golden ...     the golden (the chips' majority output) failed the CPU check
   NUMERIC: not checked (...)                no try wrote a numeric section (all-gather load, TRAY_NUMERIC=0, ...)
 """
 import json
@@ -52,6 +53,12 @@ def collect(paths):
         tries.append((t, n.get("checks", 0)))
         if n.get("error"):
             errors.append(f"NUMERIC ERROR {t}: {n['error']}")
+        for k, g in sorted((n.get("golden") or {}).items()):
+            if isinstance(g, dict) and g.get("cpu_ok") is False:
+                errors.append(
+                    f"NUMERIC WARN {t}: act{k} golden failed the CPU check (pcc {g.get('cpu_pcc')}, max abs err "
+                    f"{g.get('cpu_max_abs_err')}): the chips agree on an output the CPU does not, so a PASS proves nothing"
+                )
         for c in (n.get("chips") or {}).values():
             key = c.get("pci") or f"metal{c.get('metal')}"
             a = chips.setdefault(

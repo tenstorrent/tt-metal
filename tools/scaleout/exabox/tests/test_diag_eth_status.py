@@ -309,6 +309,15 @@ class TestTopology(unittest.TestCase):
         self.assertEqual([(f["status"], f["text"][:22]) for f in findings],
                          [(WARN, "UBB1 QSFP-DD port 1: o"), (FAIL, "UBB3 QSFP-DD port 4: o")])  # fmt: skip
 
+    def test_a_port_the_descriptor_cables_with_no_lane_linked_fails(self):
+        rows = galaxy_rows(drop={(3, a, ch) for a, ch in UBB_ETH_PORTS["QSFP_DD", 4]})
+        self.assertEqual(judge(rows, rows)["eth_status_cable_lanes"].status, PASS)  # not cabled: trays_alike WARNs
+        c = judge(rows, rows, cabled=frozenset({frozenset({(3, 2, 1), (4, 2, 1)})}))["eth_status_cable_lanes"]
+        self.assertEqual(c.status, FAIL)
+        self.assertIn(
+            "1 QSFP port(s) the cabling descriptor cables with no lane linked: UBB3 QSFP-DD port 4", c.details
+        )
+
     def test_port_linked_on_some_ubbs_warns(self):
         rows = galaxy_rows(only_on={7: (1, 2, 3)})
         c = judge(rows, rows)["eth_status_cable_trays_alike"]

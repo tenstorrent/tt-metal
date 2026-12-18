@@ -746,6 +746,7 @@ def _topology_checks(
     builtin_findings: list[str] = []
     half: list[str] = []
     half_findings: list[dict] = []
+    missing: list[str] = []
     qsfp_lanes: dict[int, dict[int, int]] = {}
     bi_have = bi_total = 0
     for (ptype, pid), lanes in sorted(UBB_ETH_PORTS.items()):
@@ -755,8 +756,8 @@ def _topology_checks(
             port = f"UBB{tray} {format_port(ptype, pid)}"
             if ptype == "QSFP_DD":
                 qsfp_lanes.setdefault(pid, {})[tray] = len(lanes) - len(off)
+                hard = any(_cabled(cabled, tray, asic, ch) for asic, ch in off)
                 if 0 < len(off) < len(lanes):
-                    hard = any(_cabled(cabled, tray, asic, ch) for asic, ch in off)
                     have = f"{len(lanes) - len(off)} of {len(lanes)} lanes"
                     half.append(f"{port}: {have} ({lanes_txt} not)")
                     half_findings.append(
@@ -765,6 +766,10 @@ def _topology_checks(
                             "text": f"{port}: only {have} linked ({lanes_txt} not), the cable is there and part of it "
                             "is dead",
                         }
+                    )
+                elif off and hard:  # no lane up, but the descriptor cables the port: a cable missing or dead
+                    missing.append(
+                        f"{port}: no lane linked, the cabling descriptor cables it: the cable is missing or dead"
                     )
             else:
                 bi_total += len(lanes)
@@ -802,6 +807,19 @@ def _topology_checks(
         counts += f" + {len(unnamed)} on channels with no port name ({_listing(unnamed, 4)})"
 
     half_cabled = any(f["status"] == FAIL for f in half_findings)
+    lanes_off = (
+        [
+            f"{len(half)} QSFP port(s) with only part of their lanes linked: the cable is there and part of it is dead"
+            + ("" if half_cabled else " (no cabling descriptor cables those lanes: WARN)")
+            + f": {_listing(half)}"
+        ]
+        if half
+        else []
+    )
+    if missing:
+        lanes_off.append(
+            f"{len(missing)} QSFP port(s) the cabling descriptor cables with no lane linked: {_listing(missing)}"
+        )
     return [
         Check(
             name=f"{ETH_STATUS}builtin_links",
@@ -822,17 +840,12 @@ def _topology_checks(
         ),
         Check(
             name=f"{ETH_STATUS}cable_lanes",
-            status=FAIL if half_cabled else WARN if half else PASS,
-            details=(
-                f"{len(half)} QSFP port(s) with only part of their lanes linked: the cable is there and "
-                f"part of it is dead{'' if half_cabled else ' (no cabling descriptor cables those lanes: WARN)'}: "
-                f"{_listing(half)}"
-                if half
-                else "no QSFP port linked in part"
-            ),
+            status=FAIL if half_cabled or missing else WARN if half else PASS,
+            details="; ".join(lanes_off) or "no QSFP port linked in part",
             data={
                 "partial": half,
-                "findings": half_findings,
+                "cabled_unlinked": missing,
+                "findings": half_findings + _findings(FAIL, missing),
             },
             ip="eth",
         ),

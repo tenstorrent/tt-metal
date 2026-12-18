@@ -339,6 +339,18 @@ class TestLayoutJudgement(unittest.TestCase):
             )
             self.assertEqual(c.status, FAIL if lane[0] == 3 else WARN, lane)
 
+    def test_a_qsfp_link_the_descriptor_cables_that_never_trained_is_a_fail(self):
+        a, ch = UBB_ETH_PORTS["QSFP_DD", 9][0]
+        cab = frozenset({frozenset({(1, a, ch), (3, a, ch)})})
+        c, failed, _ = self.run_pairs(galaxy(), cabling=(cab, "cabling descriptor x"))
+        self.assertEqual((c.status, failed), (FAIL, True))
+        self.assertIn(
+            f"FAIL QSFP-DD link tray 1 U{a} ch{ch} (QSFP P9) not linked, cabled in cabling descriptor x", c.details
+        )
+        self.assertEqual(len(c.data["cabled_unlinked"]), 2)
+        c, failed, _ = self.run_pairs(galaxy(cables=[(9, 1, 3)]), cabling=(cab, "cabling descriptor x"))
+        self.assertEqual((c.status, failed), (PASS, False))
+
     def test_a_qsfp_pair_the_descriptor_does_not_list_is_a_warn_naming_the_descriptor(self):
         c, _, _ = self.run_pairs(
             galaxy(cables=[(9, 1, 3)]), {"03:00.0-c3:00.0": 1}, cabling=(frozenset(), "cabling descriptor x")

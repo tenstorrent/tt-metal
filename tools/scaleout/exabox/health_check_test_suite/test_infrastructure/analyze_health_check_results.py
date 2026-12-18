@@ -62,6 +62,7 @@ CHECK_CATEGORY = {
     "end_fabric": "eth",
     "hsc_input_status": "board",
     "pcie_enum_count_after_tests": "pcie",
+    "firmware_reads": "firmware",  # read in the tests phase, but no stress test
 }
 STRESS_PHASES = {"tests", "retest"}
 # A stress test that ran no test cases tested nothing (executed=0). The galaxy
