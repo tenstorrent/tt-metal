@@ -15,3 +15,5 @@ verdict: miss on the owner's request. Man-prompt clips reach the baseline likene
 Not separated: (1) whether the authors' code would also lose the voice on the cartoon prompt (no full-model CPU render allowed); (2) the prompt's wording from the scene it draws, since the picture follows the prompt; (3) the four mixed cells have seed 42 only (two clips each across the two forms, different noise).
 A fix would be (proposal, untested): name the voice in the prompt ('says in the voice of <Audio 1>', the label both codes give the reference, and a plain 'adult man's calm low voice'), one short Flash job on the cartoon prompt, seeds 42-44; if no wording holds it, send cartoon-speaker voice requests to HyperFlow 8.
 Raw wavs: /home/smarton/fasth3/private/t2073-flash-sound/listen/flash-scene-{J,M,HM,MK,PM,PHK,PHM,PMK}-s42-raw.wav. Rows: /home/smarton/fasth3/data/t2086/sound/a1/ROWS.txt. Frames sheet: /home/smarton/fasth3/data/t2086/look/flash-scene-sheet-0.png.
+
+Correction 18:36 PST: the reader's 'words outside the lines' count includes 9 words of the spoken line itself, so the invented words after the line in HM, PHM and PM are about 20-30, not 29-40.
