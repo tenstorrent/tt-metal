@@ -438,10 +438,14 @@ def bind_moe(
         up.shortcut = old
     producers = shared.cores.merge(down.cores)
     involved = producers.merge(gate.cores).merge(up.cores).merge(router.cores).merge(b.cores)
+    # The diagnostic trace occupies 9 groups of 32 worker records
+    # after the route row. Each record is 64 bytes.
+    selection_pages = 10 if profile == "workers" else 1
     storage = [
         b.scratch(k, p)
         for k, p in zip(
-            ("shortcut", "scores", "selection", "latent", "acts"), (6 if layer.correction else 3, 1, 1, 1, 10)
+            ("shortcut", "scores", "selection", "latent", "acts"),
+            (6 if layer.correction else 3, 1, selection_pages, 1, 10),
         )
     ]
 
@@ -470,6 +474,9 @@ def bind_moe(
                 defines.append(("NEMO_FIRST_STRIPE", str(layer.first_stripe)))
             if profile:
                 defines.append(("NEMO_MOE_PROFILE", str(storage[2].buffer_address())))
+                if profile == "workers":
+                    assert selection_pages * 2048 >= 128 + 9 * 32 * 64
+                    defines.append(("NEMO_WORKER_TIMES", "1"))
                 for index in (28, 29):
                     cbs.append(
                         ttnn.CBDescriptor(

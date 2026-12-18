@@ -104,5 +104,5 @@ void kernel_main() {
     }
     tape.mark(15);
     auto target_xy = get_arg_val<uint32_t>(5);
-    tape.finish(target_xy >> 16, target_xy & 65535, bank | (role == expert ? r - 2 : r));
+    tape.finish(target_xy >> 16, target_xy & 65535, bank * (role == latent ? 3 : 4) + (role == expert ? r - 2 : r));
 }
