@@ -31,7 +31,7 @@ non-zero when a regression is found. `--dry-run` shows what it would measure (an
 already cached) without running a sweep — cheap, use it to confirm the refs first.
 
 ## Inputs to collect from the user (ask only what you cannot infer)
-- **test** (required): the perf test module, e.g. `perf_math_matmul`. One test per run.
+- **test** (required): the perf test module, e.g. `perf_matmul`. One test per run.
 - **arch** (required): `wormhole` or `blackhole`. Infer from the machine (`tt-smi`) if possible.
 - **baseline / current**: any refs. Default: baseline = `git merge-base origin/main HEAD`,
   current = `HEAD`. If the user names commits ("compare abc123 and def456"), pass both.
@@ -62,6 +62,9 @@ already cached) without running a sweep — cheap, use it to confirm the refs fi
   re-measures. Cached runs from another host are refused (cycles are not comparable).
 - **Iterations are interleaved** baseline, current, baseline, current…, so machine drift
   hits both sides equally instead of biasing one.
+- **Renamed and merged tests are covered.** At each commit the script measures every
+  name in the test's `test_name_aliases` that exists there, so a baseline from before
+  `perf_math_matmul` was merged into `perf_matmul` runs both old modules.
 
 ## Present the result
 Show the verdict, the top regressions, and the improvements if any. Point at
@@ -71,6 +74,24 @@ Show the verdict, the top regressions, and the improvements if any. Point at
 ## Interpreting results (tell the user)
 - Comparison is **per (marker, sweep-config)** on `mean(<run_type>)` cycles, median across
   iterations. A point exists on both sides or it is a "new point" (no baseline).
+- Treat match coverage as part of the verdict. A changed schema or
+  configuration column changes the point key. A rename recorded in
+  `tests/python_tests/helpers/perf/test_schemas.py` (`test_name_aliases`,
+  `aliases`) is mapped to the current name on both sides first and still
+  matches; an unrecorded one does not. A side without a column listed in the
+  entry's `column_defaults` gets that default, and a column in `derived_columns`
+  leaves the key, so a widened schema still matches its old points. When no
+  point matches, the compare exits
+  with "No points compared" before writing a report: that is a key mismatch,
+  not a crash. When only a few points match, a clean verdict covers just those
+  points. In the multi-module CI gate, one module can lose every match while
+  others still compare, so the gate passes without measuring it; check the
+  matched-point count of every module. Either outcome is inconclusive, not a
+  pass. Preserve the old key long enough to compare, run an explicit
+  like-for-like baseline, or state that the validated current report must
+  become the new pinned baseline.
+  `tests/hardware_free/perf/test_perf_regression_compare.py` (old header against
+  new header) shows how to pin a rename.
 - Cleanest when only **kernel/LLK code** differs between the commits. If the test's sweep
   changed, expect "new points" — those are reported, never counted as regressions.
 - **Noise:** 3 iterations + median reduces run-to-run noise, but deltas near the threshold
@@ -157,4 +178,5 @@ must be removed by hand.
   the default sparse checkout — re-run with `SPARSE_PATHS=` (empty) for a full checkout.
 - "no perf CSV": the test may have been deselected — check the module name and that the
   test carries the `perf` marker.
-- "does not exist at <sha>": the test was added after that commit; pick a baseline that has it.
+- "not found at <sha>": the test (under any of its names) was added after that commit;
+  pick a baseline that has it.

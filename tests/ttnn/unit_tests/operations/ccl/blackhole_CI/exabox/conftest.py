@@ -9,41 +9,16 @@ import torch
 from loguru import logger
 
 import ttnn
+from tests.ttnn.requires_device import skip_items_unless_mesh_device
 from tt_py_test_utils_common.device_params import get_updated_device_params
 
 
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers",
-        "requires_device(device_types): mark test to run only on specified device types. "
-        "device_types is a list of strings, e.g. ['DUAL_BH', 'QUAD_BH']. "
-        "Checked against the MESH_DEVICE environment variable.",
-    )
-
-
 def pytest_collection_modifyitems(config, items):
-    mesh_device_env = os.getenv("MESH_DEVICE", "").upper()
-    exabox_dir = os.path.dirname(os.path.abspath(__file__)) + os.sep
-
-    for item in items:
-        if not str(item.path).startswith(exabox_dir):
-            continue
-
-        if not mesh_device_env:
-            item.add_marker(pytest.mark.skip(reason="Exabox tests require MESH_DEVICE to be set"))
-            continue
-
-        marker = item.get_closest_marker("requires_device")
-        if marker:
-            device_types = marker.args[0] if marker.args else []
-            if isinstance(device_types, str):
-                device_types = [device_types]
-            if mesh_device_env not in device_types:
-                item.add_marker(
-                    pytest.mark.skip(
-                        reason=f"Test requires device type(s) {device_types}, but MESH_DEVICE={mesh_device_env}"
-                    )
-                )
+    skip_items_unless_mesh_device(
+        items,
+        os.path.dirname(os.path.abspath(__file__)),
+        "Exabox tests require MESH_DEVICE to be set",
+    )
 
 
 @pytest.fixture(scope="function")

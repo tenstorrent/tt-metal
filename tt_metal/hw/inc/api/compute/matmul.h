@@ -130,10 +130,15 @@ ALWI void matmul_init(
 /**
  * (Quasar) Undo the automatic MxFp4 -> MxFp4_2x_B src-format selection applied by matmul_init.
  *
- * matmul_init overrides an MxFp4 operand's unpacker OUT_DATA_FORMAT and ALU format to the 2x-packed
- * MxFp4_2x_B, diverging from the op-agnostic unpack_dst_format[] table. That override PERSISTS: the
- * non-matmul unpack inits never reprogram OUT_DATA_FORMAT, and reconfig_data_format is silently
- * skipped for a same-format operand. So a kernel that feeds the SAME MxFp4 buffer to matmul and then
+ * matmul_init overrides an MxFp4 operand's unpacker OUT_DATA_FORMAT to the 2x-packed MxFp4_2x_B,
+ * diverging from the op-agnostic unpack_dst_format[] table. That override PERSISTS: the non-matmul
+ * unpack inits do not reprogram OUT_DATA_FORMAT, and reconfig_data_format is silently skipped for a
+ * same-format operand. There is one exception, in a kernel that unpacks to a 32-bit DEST. In such a
+ * kernel, each init that unpacks an operand into SrcB sets unpacker 1 to that operand's format, and so
+ * do copy_init, pack_untilize_init and transpose_init of an operand that takes the SrcA route.
+ * Unpacker 0 still needs mm_uninit.
+ * The ALU src formats need no undo: every FPU math init programs its own.
+ * So a kernel that feeds the SAME MxFp4 buffer to matmul and then
  * to a non-matmul op (datacopy/SFPU/eltwise) MUST call mm_uninit(in0, in1) after the matmuls and
  * before the next op, or that op will keep unpacking the buffer as MxFp4_2x_B and produce garbage.
  * A no-op on non-MxFp4 operands and on non-Quasar architectures.
@@ -147,7 +152,6 @@ ALWI void matmul_init(
 ALWI void mm_uninit(std::uint32_t in0_cb_id, std::uint32_t in1_cb_id) {
 #ifdef ARCH_QUASAR
     UNPACK((llk_unpack_AB_matmul_uninit(in0_cb_id, in1_cb_id)));
-    MATH((llk_math_matmul_uninit(in0_cb_id, in1_cb_id)));
 #endif
 }
 
@@ -333,6 +337,7 @@ ALWI void matmul_block(
  * | kt_dim         | The inner dimension of block A (its row stride in tiles).               | uint32_t | Must be equal to block A column dimension      | True     |
  * | k_steps        | The number of inner-dimension steps to accumulate.                      | uint32_t | >= 1                                           | True     |
  * | in1_k_stride   | The tile stride between consecutive inner-dimension rows of block B.    | uint32_t | Any                                            | True     |
+ * | in0_k_stride   | The tile stride between consecutive inner-dimension cols of block A.    | uint32_t | Any (default 1)                                | False    |
  */
 // clang-format on
 template <bool row_mop = false>
@@ -348,6 +353,7 @@ ALWI void matmul_block_k(
     std::uint32_t kt_dim,
     std::uint32_t k_steps,
     std::uint32_t in1_k_stride,
+    std::uint32_t in0_k_stride = 1,
     std::uint32_t call_line = __builtin_LINE()) {
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
@@ -355,7 +361,13 @@ ALWI void matmul_block_k(
     UNPACK(({
         for (std::uint32_t k = 0; k < k_steps; k++) {
             llk_unpack_AB_matmul(
-                in0_cb_id, in1_cb_id, in0_tile_index + k, in1_tile_index + k * in1_k_stride, ct_dim, rt_dim, kt_dim);
+                in0_cb_id,
+                in1_cb_id,
+                in0_tile_index + k * in0_k_stride,
+                in1_tile_index + k * in1_k_stride,
+                ct_dim,
+                rt_dim,
+                kt_dim);
         }
     }));
 #ifdef ARCH_BLACKHOLE
@@ -370,7 +382,7 @@ ALWI void matmul_block_k(
         matmul_block<row_mop>(
             in0_cb_id,
             in1_cb_id,
-            in0_tile_index + k,
+            in0_tile_index + k * in0_k_stride,
             in1_tile_index + k * in1_k_stride,
             idst,
             transpose,

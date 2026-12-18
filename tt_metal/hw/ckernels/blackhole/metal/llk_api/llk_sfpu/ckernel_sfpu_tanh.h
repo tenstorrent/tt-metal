@@ -132,6 +132,7 @@ sfpi_inline void _sfpu_tanh_polynomial_x2_(
     r0 = r0 * a0 + sfpi::vConstFloatPrgm2;
     r1 = r1 * a1 + sfpi::vConstFloatPrgm2;
     // One local each, else sfpi emits the SFPLOADI pair per MAD. Both die after their second use.
+    // See tenstorrent/tt-metal#67158.
     sfpi::vFloat c3 = TANH_POLY_C3;
     r0 = r0 * a0 + c3;
     r1 = r1 * a1 + c3;
