@@ -36,9 +36,9 @@ namespace hal::scalar
 /**
  * @brief Select whether an MMIO GPR store waits for completion.
  *
- * Under default TTSync tracking (@ref hal::sync::Track::All), hardware tracks MMIO GPR accesses
- * automatically. Request @ref Wait when GPR tracking is disabled (@ref hal::sync::Track::Cfg or
- * @ref hal::sync::Track::None) and a following Tensix instruction consumes the stored GPR.
+ * Under default TTSync tracking (@ref hal::sync::ttsync::Track::All), hardware tracks MMIO GPR accesses
+ * automatically. Request @ref Wait when GPR tracking is disabled (@ref hal::sync::ttsync::Track::Cfg or
+ * @ref hal::sync::ttsync::Track::None) and a following Tensix instruction consumes the stored GPR.
  */
 enum class Completion : std::uint8_t
 {

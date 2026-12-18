@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "../index.h"
+
 // Index-as-type helpers backing the `forEach` methods of the descriptor tables.
 //
 // A table index has to survive into a template argument, because the Field it
@@ -18,13 +20,7 @@
 namespace hal::cfg::detail
 {
 
-/**
- * @brief An index carried as a type, so passing it by value keeps it a constant expression.
- */
-template <std::uint32_t Value>
-using CompileTimeIndex = std::integral_constant<std::uint32_t, Value>;
-
-/** @brief Invoke function once per index, passing each index as a @ref CompileTimeIndex object. */
+/** @brief Invoke function once per index, passing each index as a @ref hal::cfg::CompileTimeIndex object. */
 template <typename Function, std::uint32_t... Indices>
 inline constexpr void for_each_index(Function&& function, std::integer_sequence<std::uint32_t, Indices...>)
 {

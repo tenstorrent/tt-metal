@@ -214,7 +214,7 @@ class PackerTable
 public:
     /** @brief Index with a compile-time index (e.g. from forEach) to obtain the engine-specific entry. */
     template <std::uint32_t P>
-    constexpr const PackerEntry<P>& operator[](detail::CompileTimeIndex<P>) const
+    constexpr const PackerEntry<P>& operator[](CompileTimeIndex<P>) const
     {
         static_assert(P < detail::PackerCount, "Quasar Packer index must be 0 or 1");
         if constexpr (P == 0)

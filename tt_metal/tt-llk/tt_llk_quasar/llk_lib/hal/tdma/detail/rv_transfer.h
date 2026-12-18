@@ -9,28 +9,11 @@
 #include "../../utils/helpers.h"
 #include "../../utils/validate.h"
 #include "../buffer_descriptor.h"
+#include "../rv_config.h"
 #include "../types.h"
 #include "tensix_types.h"
 
-namespace hal::tdma
-{
-
-/**
- * @brief Fixed configuration of an RV_PACR or RV_UNPACR transfer. The operation selects the transform and addressing mode.
- *
- * `inc_src` and `inc_dst` independently advance the respective tile counters after the transfer;
- * neither selects counter-indexed addressing (`_inc`).
- */
-struct RvConfig
-{
-    DataFormat src_format = DataFormat::Float16_b;
-    DataFormat dst_format = DataFormat::Float16_b;
-    TileSize tile_size    = TileSize::Tile32x32;
-    bool inc_src          = false;
-    bool inc_dst          = false;
-};
-
-namespace detail
+namespace hal::tdma::detail
 {
 
 enum class RvDirection
@@ -94,5 +77,4 @@ encode_rv_words(const std::uint32_t l1_base_addr_16b, const std::uint32_t l1_add
     return {(l1_addr_or_row_offset << 11u) | (Increment ? 0u : reg_row << 1u) | DValid, (stride << 16u) | formats, (l1_base_addr_16b << 2u) | controls};
 }
 
-} // namespace detail
-} // namespace hal::tdma
+} // namespace hal::tdma::detail

@@ -36,7 +36,7 @@ template <std::uint32_t U>
 constexpr bool check_unpacker_common()
 {
     constexpr auto common = cfg::Unpacker[U];
-    constexpr auto exact  = cfg::Unpacker[cfg::detail::CompileTimeIndex<U> {}];
+    constexpr auto exact  = cfg::Unpacker[cfg::CompileTimeIndex<U> {}];
     bool ok               = same_field(common.Reg0.Raw, exact.Reg0.Raw) && same_field(common.Reg0.OutDataFormat, exact.Reg0.OutDataFormat) &&
               same_field(common.Reg0.EnableArgFifo, exact.Reg0.EnableArgFifo) && same_field(common.Reg0.ArgFifoMode, exact.Reg0.ArgFifoMode) &&
               same_field(common.Reg0.WrapTileDim, exact.Reg0.WrapTileDim) && same_field(common.Reg0.UnpackStrideColMask, exact.Reg0.UnpackStrideColMask) &&
@@ -55,7 +55,7 @@ template <std::uint32_t P>
 constexpr bool check_packer_common()
 {
     constexpr auto common = cfg::Packer[P];
-    constexpr auto exact  = cfg::Packer[cfg::detail::CompileTimeIndex<P> {}];
+    constexpr auto exact  = cfg::Packer[cfg::CompileTimeIndex<P> {}];
     bool ok =
         same_field(common.Reg0.Raw, exact.Reg0.Raw) && same_field(common.Reg0.InDataFormat, exact.Reg0.InDataFormat) &&
         same_field(common.Reg0.L1Acc, exact.Reg0.L1Acc) && same_field(common.Reg0.ZeroWrite, exact.Reg0.ZeroWrite) &&

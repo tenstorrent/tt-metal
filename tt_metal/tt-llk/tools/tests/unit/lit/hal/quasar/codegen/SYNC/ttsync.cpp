@@ -24,9 +24,9 @@ namespace hs = hal::sync;
 
 extern "C" __attribute__((noinline, used)) void set_tracking_modes()
 {
-    hs::ttsync::set_tracking<hs::Track::All>();
-    hs::ttsync::set_tracking<hs::Track::Cfg>();
-    hs::ttsync::set_tracking<hs::Track::None>();
+    hs::ttsync::set_tracking<hs::ttsync::Track::All>();
+    hs::ttsync::set_tracking<hs::ttsync::Track::Cfg>();
+    hs::ttsync::set_tracking<hs::ttsync::Track::None>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_set_tracking_modes()
@@ -42,7 +42,7 @@ extern "C" __attribute__((noinline, used)) void reference_set_tracking_modes()
 
 extern "C" __attribute__((noinline, used)) void declare_default_none()
 {
-    hs::ttsync::declare<hs::InstructionClass::Default, hs::Resource::None>();
+    hs::ttsync::declare<hs::ttsync::InstructionClass::Default, hs::ttsync::Resource::None>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_declare_default_none()
@@ -52,7 +52,7 @@ extern "C" __attribute__((noinline, used)) void reference_declare_default_none()
 
 extern "C" __attribute__((noinline, used)) void declare_mop_custom_linger()
 {
-    hs::ttsync::declare<hs::InstructionClass::Mop, hs::Resource::CfgRead | hs::Resource::GprWrite, 2u>();
+    hs::ttsync::declare<hs::ttsync::InstructionClass::Mop, hs::ttsync::Resource::CfgRead | hs::ttsync::Resource::GprWrite, 2u>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_declare_mop_custom_linger()
@@ -62,7 +62,7 @@ extern "C" __attribute__((noinline, used)) void reference_declare_mop_custom_lin
 
 extern "C" __attribute__((noinline, used)) void declare_replay_zero_linger()
 {
-    hs::ttsync::declare<hs::InstructionClass::Replay, hs::Resource::Cfg, 0u>();
+    hs::ttsync::declare<hs::ttsync::InstructionClass::Replay, hs::ttsync::Resource::Cfg, 0u>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_declare_replay_zero_linger()

@@ -42,11 +42,13 @@ enum class ConfigRegister : std::uint8_t
 };
 
 /**
- * @brief Select the value @ref Config writes (`SFPCONFIG.InstrMod[0]`).
+ * @brief Select the value @ref Config writes.
  *
- * - `LReg0`: `LREG0` of the slice's row 0, for any register.
+ * - `LReg0`: `LREG0` of the slice's row 0, for any register (`SFPCONFIG.InstrMod[0] = 0`).
  * - `Immediate`: `Config::value`, for `MacroControl` and the low 16 bits of `Control` only.
  * - `Default`: the register's reset value, for `ProgrammableConstant2..5` only.
+ *
+ * `Immediate` and `Default` encode the same `InstrMod[0] = 1`; the target selects which applies.
  */
 enum class ConfigSource : std::uint8_t
 {
