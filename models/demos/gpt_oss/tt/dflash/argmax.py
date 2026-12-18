@@ -51,15 +51,27 @@ def lev_stash(mesh_device):
 
 
 MAX_SAMPLE_TOP_K = 32  # (the candidates each device keeps: the device sampler draws from at most these)
+# the batch-1 / two-user verify merge's candidates per device and row (dflash/verify.py LM_PRESCREEN under
+# DFLASH_SAMPLE: the BF8 rescore's grid width). A row's top_k above this is exact only while no vocabulary shard holds
+# more of the row's global top_k than this; the lanes (batched.py _LaneSample) keep each device's exact top 32.
+B1_SAMPLE_PER_DEVICE = 12
 _warned_top_k = set()
 
 
-def sample_top_k(top_k):
+def sample_top_k(top_k, per_device=None):
     """A sampled request's top_k as the device sampler runs it: top_k <= 0 (unrestricted) or > 32 samples from the
     top 32 only. That is a different distribution from the one requested (tokens outside the top 32 are never drawn),
-    so it is logged once per requested value rather than applied silently."""
+    so it is logged once per requested value rather than applied silently. per_device: the merge's candidates per
+    device and row (the batch-1 / two-user verify: B1_SAMPLE_PER_DEVICE); a top_k above it is logged once too."""
     k = int(top_k or 0)
     if 0 < k <= MAX_SAMPLE_TOP_K:
+        if per_device is not None and k > per_device and ("dev", k) not in _warned_top_k:
+            _warned_top_k.add(("dev", k))
+            logger.warning(
+                f"gpt-oss DFlash sampling: top_k={k} requested; the batch-1 / two-user verify merge holds each "
+                f"device's top {per_device} candidates per row, so its draws are exact only while no vocabulary shard "
+                f"holds more than {per_device} of the row's top {k} tokens"
+            )
         return k
     if k not in _warned_top_k:
         _warned_top_k.add(k)
@@ -155,7 +167,7 @@ class ArgmaxGather:
         words = []
         for seed, temp, top_k, top_p in users:
             greedy = temp is None or float(temp) <= 0.0 or int(top_k or 0) == 1
-            k = 1 if greedy else sample_top_k(top_k)
+            k = 1 if greedy else sample_top_k(top_k, B1_SAMPLE_PER_DEVICE)
             inv = 65536 if greedy else max(1, min(0xFFFFFFFF, int(round(65536.0 / float(temp)))))
             p = 65536 if top_p is None or float(top_p) >= 1.0 else max(1, int(round(float(top_p) * 65536)))
             words += [int(seed) & 0xFFFFFFFF, inv, k, p]
