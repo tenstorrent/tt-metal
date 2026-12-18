@@ -27,10 +27,10 @@ from dcp_harness import DRIVER, HERE, TIMED_OUT, TT_RUN, output_lines, run_check
 
 # Each child is one process opening a mesh, training or loading a tiny Llama: in CI the whole module takes about
 # 3.5 minutes and its slowest case (two children) 78 s, while on a host reading its files over NFS one child has taken
-# up to 135 s. A hung child fails after 3 minutes, so one hang still leaves the 30-minute QB2 python leg the time to
+# up to 135 s. A hung child fails after 3 minutes, so one hang still leaves the QB2 python leg the time to
 # report the tests after it.
 CHILD_TIMEOUT_S = 180
-pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(2 * CHILD_TIMEOUT_S + 60)]
+pytestmark = [pytest.mark.requires_device, pytest.mark.multi_device, pytest.mark.timeout(2 * CHILD_TIMEOUT_S + 60)]
 
 # Two MPI ranks on one host, each with its own [2, 2] mesh (mesh ids 0 and 1), eight chips in all. One [1, 4] mesh
 # spanning both processes (the ttnn dual-rank descriptor) is not used here: the driver's Llama hangs on it in a

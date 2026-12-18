@@ -12,6 +12,7 @@ matmul on every reading core's TRISCs, "off") alternate per launch in one device
 CA retrains only after self-refresh with no process holding the device: sweep trainings as separate processes.
 """
 
+import importlib.util
 import json
 import os
 import time
@@ -22,6 +23,11 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.chip_identity import ident_str, log_chip_identities
+
+_spec = importlib.util.spec_from_file_location("gddr_margins", Path(__file__).with_name("gddr_margins.py"))
+gddr = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gddr)
 
 BANKS = 8
 PAGE_BYTES = 2048
@@ -314,6 +320,8 @@ def run_chips(chips, cfg):
     require_blackhole()
     devices = ttnn.CreateDevices(chips)
     try:
+        identity = log_chip_identities(chips)
+        margins = {"open": gddr.snapshot(chips, "open")}
         runs = [ChipRun(c, devices[c], cfg) for c in chips]
         if cfg["self_test"]:
             seed += 2
@@ -362,11 +370,12 @@ def run_chips(chips, cfg):
                 f"retention launch {launch} on {len(runs)} chips: idle {cfg['retention_s']}s after fill, "
                 f"check {time.perf_counter() - t0:.2f}s, bad words {sum(s[0] for s in stats)}"
             )
+        margins["end"] = gddr.snapshot(chips, "end", margins["open"])
         for r in runs:
             ttnn.deallocate(r.buf)
     finally:
         ttnn.CloseDevices(devices)
-    return [r.result() for r in runs]
+    return [r.result() for r in runs], margins, identity
 
 
 @pytest.mark.timeout(0)
@@ -395,9 +404,11 @@ def test_dram_sweep_stress():
     assert all(a in ("on", "off") for a in cfg["arms"]), cfg["arms"]
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     logger.info(f"chips {chips}, config {cfg}")
-    results = run_chips(chips, cfg)
+    results, margins, (asics, host) = run_chips(chips, cfg)
+    report = {"host": host, "asics": asics, "config": cfg, "results": results, "gddr_margins": margins}
     (OUT_DIR / f"sweep_{os.environ.get('SLURM_JOB_ID', 'local')}.json").write_text(
-        json.dumps({"config": cfg, "results": results}, indent=1, default=str)
+        json.dumps(report, indent=1, default=str)
     )
     bad = [(r["chip"], arm) for r in results for arm in r if isinstance(r[arm], dict) and r[arm]["bad_words"]]
-    assert not bad, f"miscompares on (chip, arm): {bad}"
+    where = "; ".join(f"chip {c} = {ident_str(asics.get(c))}" for c in sorted({c for c, _ in bad}))
+    assert not bad, f"miscompares on (chip, arm): {bad}; {where}"

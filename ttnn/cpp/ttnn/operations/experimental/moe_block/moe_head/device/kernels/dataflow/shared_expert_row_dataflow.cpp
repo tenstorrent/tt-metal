@@ -11,9 +11,11 @@
 //  - x steps along the row into CB 0 (kernel_lib multicasts x0 / x1), a gathered shard once XREADY (x_gather_watcher)
 //    says it landed; h along the row into every row core's h-all slot (multicast h, CB 3)
 //  - hand-offs to the port cores (+1 on their mailbox words): the latent block packed (latent_cb), each reduce-scatter
-//    sub-block done (reduce_scatter_final_counter_cb); publishes the live row chunks to its NCRISC and compute
+//    sub-block done (reduce_scatter_final_counter_cb; deferred relays' during the next h exchange); publishes
+//    the live row chunks to its NCRISC and compute
 // Note: row multicasts on NoC 0, column multicasts (shared_expert_column_dataflow) on NoC 1: same-NoC row and column
 //  multicasts stall each other
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/shared_expert.hpp"
@@ -70,8 +72,8 @@ constexpr uint32_t cb_x = 0, cb_h_local = 2, cb_h_gathered = 3;
 constexpr uint32_t family_steps = gate_up_k_steps / 2, family_0_steps_per_owner = family_steps / family_0_columns,
                    family_1_steps_per_owner = family_steps / family_1_columns;
 // x position j (the j-th K step this chip processes: its own shard's first, then each shard as it lands): family j % 2,
-// owner = the family's subset[(j / 2) % family columns] (the family's columns divide a shard's steps / 2, so the
-// rotation over (shard, pass, step) rounds keeps every position on one owner), its local index (j / 2) / family columns
+// owner = the family's subset[(j / 2) % family columns], its local index (j / 2) / family columns; a receiver names the
+// round by position (j / 2), so every position has one owner whatever the order rounds run in
 FORCE_INLINE uint32_t owner_slot(uint32_t position) {
     return (position & 1) ? (position / 2) / family_1_columns : (position / 2) / family_0_columns;
 }
@@ -110,8 +112,9 @@ struct RowDataflowArgs {
     ArgTable port_table;
     uint32_t x_loaded_semaphore_id;
     // (then the router-done word and y's address: not mine) the reduce-scatter hand-offs: count, the mailbox word,
-    // (NoC x, y) a hand-off
+    // (NoC x, y) a hand-off; the last deferred_handoffs are deferred relays'
     uint32_t handoffs;
+    uint32_t deferred_handoffs;
     uint32_t handoff_mailbox_word;
     ArgTable handoff_table;
     // then the latent's destinations (latent_enabled only): count, their word, (NoC x, y) a destination
@@ -171,7 +174,8 @@ RowDataflowArgs read_row_dataflow_args() {
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
     args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
     const uint32_t handoffs_at = ports_at + 5 + 2 * args.ports;  // (past the router-done word and y's address)
-    args.handoffs = moe_block_args::arg(handoffs_at);
+    args.handoffs = moe_head_reduce_scatter_words::kHandoffCount.get(moe_block_args::arg(handoffs_at));
+    args.deferred_handoffs = moe_head_reduce_scatter_words::kHandoffsDeferred.get(moe_block_args::arg(handoffs_at));
     args.handoff_mailbox_word = moe_block_args::arg(handoffs_at + 1);
     args.handoff_table = moe_block_args::arg_pointer(handoffs_at + 2);
     if constexpr (latent_enabled) {
@@ -184,6 +188,23 @@ RowDataflowArgs read_row_dataflow_args() {
         args.live_chunk_args = read_live_chunk_args(moe_block_args::common_pointer(skip_padding_args_offset));
     }
     return args;
+}
+
+// A chunk's hand-off pages, popped one at a time (a multi-page pop wraps only on landing on the CB's end)
+FORCE_INLINE void pop_handoffs(uint32_t handoffs) {
+    for (uint32_t handoff = 0; handoff < handoffs; ++handoff) {
+        cb_pop_front(reduce_scatter_final_counter_cb, 1);
+    }
+}
+
+// Deferred hand-offs [next, end): sent as the compute finishes them (all of them if wait)
+FORCE_INLINE void send_deferred_handoffs(const RowDataflowArgs& args, uint32_t& next, uint32_t end, bool wait) {
+    while (next < end && (wait || cb_pages_available_at_front(reduce_scatter_final_counter_cb, next + 1))) {
+        cb_wait_front(reduce_scatter_final_counter_cb, next + 1);
+        noc_semaphore_inc(
+            get_noc_addr(args.handoff_noc_x(next), args.handoff_noc_y(next), args.handoff_mailbox_word), 1);
+        ++next;
+    }
 }
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
@@ -381,6 +402,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
     auto x_family_1_receiver = x_family_1_multicast.optional_receiver(noc);
     volatile tt_l1_ptr uint32_t* x_ready =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_ready_semaphore_id));
+    uint32_t deferred_next = 0, deferred_end = 0;  // (the last chunk's deferred hand-offs still to send)
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
         {
             DeviceZoneScopedN("SE-XROUNDS");
@@ -390,9 +412,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                     for (uint32_t step = 0; step < steps_per_shard; ++step) {
                         // (position; its family position % 2 = step % 2: a block's rounds are even)
                         const uint32_t position = shard * steps_per_shard + step;
-                        const uint32_t round =
-                            ((chunk * shards + shard) * gate_up_passes + pass) * (steps_per_shard / 2) +
-                            step / 2;  // (the family's)
                         cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
                         const uint32_t x_destination = args.x_in_address + (position & 1) * row_tiles_per_core *
                                                                                k_step_tiles *
@@ -413,10 +432,13 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                                 x_family_0_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
                             }
                         } else {
+                            // (the owner to ack: its family step over the whole K. The x families use Flag
+                            // readiness, where the round only picks the sender (round % NUM_SENDERS), so a
+                            // position's round repeating across chunks is safe; Counter readiness would release early)
                             if (position & 1) {
-                                x_family_1_receiver->receive(round);
+                                x_family_1_receiver->receive(position / 2);
                             } else {
-                                x_family_0_receiver->receive(round);
+                                x_family_0_receiver->receive(position / 2);
                             }
                         }
                         cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
@@ -447,6 +469,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                                               h_gathered_tiles *
                                               moe_block_tiles::kBf16TileBytes;  // (h-all slots: shared_expert_h_slots)
             for (uint32_t column = 0; column < engine_columns; ++column) {
+                send_deferred_handoffs(args, deferred_next, deferred_end, false);
                 if (column == args.column) {
                     h_sender->send(
                         args.h_local_address,
@@ -466,16 +489,23 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
         {  // (down + reduce-scatter) each finished sub-block's hand-off: +1 on its port's mailbox word of mine (the
            // words count up over the chunks: the port's targets do)
             DeviceZoneScopedN("SE-HAND");
-            for (uint32_t handoff = 0; handoff < args.handoffs; ++handoff) {
+            if (deferred_end) {
+                send_deferred_handoffs(args, deferred_next, deferred_end, true);
+                pop_handoffs(args.handoffs);
+                deferred_next = deferred_end = 0;
+            }
+            const uint32_t deferred = chunk + 1 < live_chunks ? args.deferred_handoffs : 0;
+            for (uint32_t handoff = 0; handoff < args.handoffs - deferred; ++handoff) {
                 cb_wait_front(reduce_scatter_final_counter_cb, handoff + 1);
                 noc_semaphore_inc(
                     get_noc_addr(args.handoff_noc_x(handoff), args.handoff_noc_y(handoff), args.handoff_mailbox_word),
                     1);
             }
-            if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
-                cb_pop_front(
-                    reduce_scatter_final_counter_cb,
-                    args.handoffs);  // (the next chunk's - or block's - hand-offs from the front again)
+            if (deferred) {
+                deferred_next = args.handoffs - deferred;
+                deferred_end = args.handoffs;
+            } else if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
+                pop_handoffs(args.handoffs);
             }
         }
     }

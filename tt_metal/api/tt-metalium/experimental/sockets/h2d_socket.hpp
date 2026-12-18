@@ -21,6 +21,7 @@ struct H2DSocketDramRecvAccess;
 namespace tt::tt_metal::distributed {
 
 class H2DSocketImpl;
+class MeshBuffer;
 class MeshDevice;
 struct HDSocketDescriptor;
 
@@ -130,6 +131,49 @@ public:
         uint32_t fifo_size,
         uint32_t config_buffer_address,
         uint32_t data_fifo_address,
+        H2DMode h2d_mode = H2DMode::HOST_PUSH);
+
+    /**
+     * @brief Bytes a socket takes in a caller's L1 buffer (see the MeshBuffer constructor).
+     *
+     * The config buffer, then in HOST_PUSH one PCIe alignment of slack and the FIFO, so the FIFO fits at the next
+     * PCIe-aligned address wherever the region starts. Throws if that size does not fit in 32 bits.
+     */
+    static uint32_t required_l1_size(const MeshDevice& mesh_device, uint32_t fifo_size, H2DMode h2d_mode);
+
+    /**
+     * @brief Constructs an H2DSocket for a Tensix receiver inside an L1 buffer the caller allocated.
+     *
+     * Behaves as the standard constructor, except that the socket takes required_l1_size() bytes at `l1_offset` of
+     * `l1_buffer` on recv_core: its config buffer at the start and, in HOST_PUSH, its data FIFO at the next
+     * PCIe-aligned address. Nothing is allocated on the device, so one buffer can hold sockets on several chips of the
+     * mesh, and sockets of either direction side by side on one core at different offsets.
+     *
+     * `l1_buffer` must be a sharded L1 buffer of `mesh_device` with a shard on recv_core's core, allocated in lockstep
+     * or per core; the socket uses its address on recv_core's chip. The socket does not own the buffer: it must stay
+     * allocated while the socket or any connector attached to it lives.
+     *
+     * The metadata is written into the buffer directly, not through a command queue, so earlier writes into the
+     * buffer must complete before construction.
+     *
+     * All ranks sharing the mesh must construct the socket. Only the rank owning recv_core maps host memory and may
+     * write or export the socket; another rank cannot resolve a per-core buffer's address on that chip, so its socket
+     * reports the buffer's address on the first chip that rank drives. recv_core must be a worker core: every rank
+     * refuses a claimed service core.
+     *
+     * @param mesh_device The mesh device containing the target core; `l1_buffer`'s device.
+     * @param recv_core The Tensix core (device + logical core) that receives data.
+     * @param fifo_size Size of the circular FIFO buffer in bytes. Must be non-zero and PCIe-aligned.
+     * @param l1_buffer The caller's L1 buffer.
+     * @param l1_offset L1-aligned offset of the socket's region in `l1_buffer`'s shard on recv_core.
+     * @param h2d_mode Transfer mode: HOST_PUSH or DEVICE_PULL.
+     */
+    H2DSocket(
+        MeshDevice& mesh_device,
+        const MeshCoreCoord& recv_core,
+        uint32_t fifo_size,
+        const MeshBuffer& l1_buffer,
+        uint32_t l1_offset = 0,
         H2DMode h2d_mode = H2DMode::HOST_PUSH);
 
     /**

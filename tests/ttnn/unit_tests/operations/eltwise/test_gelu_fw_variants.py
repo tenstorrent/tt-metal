@@ -228,6 +228,61 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
             )
 
 
+def _accurate_fp32_inputs() -> torch.Tensor:
+    torch.manual_seed(1)
+    n = _GRID[0] * _GRID[1]
+    edges = torch.tensor([14.14, 14.15, 14.16, -14.14, -14.15, -14.16, 1e3, 3e38, -5.54, -5.5426], dtype=torch.float32)
+    k = (n - edges.numel()) // 4
+    parts = [
+        torch.linspace(0.0, 14.15, k),
+        torch.linspace(-3.0, 0.0, k),
+        torch.empty(k).uniform_(-5.5426, -3.0),
+        torch.empty(n - edges.numel() - 3 * k).uniform_(14.16, 30.0),
+    ]
+    return torch.cat([edges, *parts]).reshape(_GRID)
+
+
+# Blackhole's fp32 gelu differs from Wormhole's in sfpu_reciprocal and has not been run against these bounds,
+# which were measured on Quasar and Wormhole.
+_SKIP_BLACKHOLE_FP32_GELU = pytest.mark.skipif(is_blackhole(), reason="fp32 gelu bounds not measured on Blackhole")
+
+
+@_SKIP_BLACKHOLE_FP32_GELU
+def test_gelu_accurate_fp32_bounds(device):
+    """Accurate FP32 GELU vs an FP64 reference: <= 4 ULP on [0, 14.15], <= 1024 ULP on [-3, 0) (cancellation),
+    abs error <= 2e-6 on [-5.5426, -3), and exactly x above 10*sqrt(2), where only min(phi, 1) bounds
+    the CDF."""
+    x = _accurate_fp32_inputs()
+    tt_input = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    actual = ttnn.to_torch(ttnn.gelu(tt_input, variant=ttnn.GeluVariant.Accurate)).float()
+    expected = torch.nn.functional.gelu(x.double()).float()
+    ulps = ulp_distance(expected, actual)
+
+    pos = (x >= 0) & (x <= 14.15)
+    neg = (x >= -3.0) & (x < 0)
+    tail = (x >= -5.5426) & (x < -3.0)
+    big = x > 14.15
+    assert int(ulps[pos].max()) <= 4, f"max ULP {int(ulps[pos].max())} on [0, 14.15]"
+    assert int(ulps[neg].max()) <= 1024, f"max ULP {int(ulps[neg].max())} on [-3, 0)"
+    abs_err = float((actual[tail].double() - expected[tail].double()).abs().max())
+    assert abs_err <= 2e-6, f"max abs error {abs_err} on [-5.5426, -3)"
+    assert torch.equal(actual[big], x[big]), "gelu(x) != x above 10*sqrt(2)"
+    assert torch.all(actual[x < -5.5426] == 0), "gelu(x) != 0 below -5.5426"
+
+
+@_SKIP_BLACKHOLE_FP32_GELU
+def test_gelu_accurate_fp32_then_reciprocal(device):
+    """gelu then reciprocal in one kernel: a sanity check of the chain. recip's own init programs every vConstFloatPrgm
+    it reads, so this does not catch an op that reads what gelu_init left in vConstFloatPrgm1..3."""
+    x = torch.linspace(0.5, 14.0, _GRID[0] * _GRID[1]).reshape(_GRID)
+    tt_input = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    chain = [ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 0.0), ttnn.UnaryWithParam(ttnn.UnaryOpType.RECIP)]
+    actual = ttnn.to_torch(ttnn.unary_chain(tt_input, chain)).double()
+    expected = 1.0 / torch.nn.functional.gelu(x.double())
+    rel = float(((actual - expected) / expected).abs().max())
+    assert rel <= 1e-5, f"max relative error {rel}"
+
+
 def test_gelu_legacy_bool_matches_fast_lut(device):
     """fast_and_approximate_mode=True must be bitwise-identical to variant=FastLut
     across the full BF16 input space."""

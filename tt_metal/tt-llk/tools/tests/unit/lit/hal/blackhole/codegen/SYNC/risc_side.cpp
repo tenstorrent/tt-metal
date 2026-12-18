@@ -74,6 +74,6 @@ extern "C" __attribute__((noinline, used)) std::uint32_t mailbox_runtime(const s
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_mailbox_runtime(const sync::Riscv peer, const std::uint32_t value)
 {
-    ckernel::mailbox_write(static_cast<std::uint8_t>(peer), value);
-    return ckernel::mailbox_read(static_cast<std::uint8_t>(peer));
+    ckernel::mailbox_write(static_cast<ckernel::ThreadId>(peer), value);
+    return ckernel::mailbox_read(static_cast<ckernel::ThreadId>(peer));
 }
