@@ -35,14 +35,16 @@ def protected_w1(extended):
     return CONTEXT_W1 if extended else SENSITIVE_W1
 
 
-def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False):
+def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False, prefill_8192=False):
     sizes = [128, 512, 2048]
     if prefill_256:
         sizes.insert(1, 256)
     if prefill_1024:
         sizes.insert(-1, 1024)
-    if prefill_4096:
+    if prefill_4096 or prefill_8192:
         sizes.append(4096)
+    if prefill_8192:
+        sizes.append(8192)
     return tuple(sizes)
 
 
@@ -105,6 +107,11 @@ def service_options(parser):
         action=argparse.BooleanOptionalAction,
         help="Force or disable the 4096-row prefill trace. Set --chunk separately for admission.",
     )
+    parser.add_argument(
+        "--prefill-8192",
+        action="store_true",
+        help="Add a full 8192-row trace with local expert plans on the standard BF16 cache.",
+    )
     parser.add_argument("--trace-bytes", type=int, help="Per-chip trace reserve, selected automatically by default")
     parser.add_argument(
         "--pack-prefill",
@@ -128,6 +135,18 @@ def resolve_service(args):
     # Keep the existing four-lane fallback within explicit small budgets.
     # Smaller scheduler slices do not need the larger physical trace.
     standard = normal and bf16 and 4096 <= args.context <= 131072
+    if args.prefill_8192:
+        if not (standard and args.context >= 32768 and args.dual and args.local_plans):
+            raise ValueError(
+                "--prefill-8192 needs --dual --local-plans, standard BF16 cache, no snapshots and 32K to 128K context"
+            )
+        if args.prefill_4096 is False or args.chunk not in (None, 8192):
+            raise ValueError("--prefill-8192 requires the 4096 trace and --chunk 8192")
+        # Another eight DSA layers each run sixteen sets of window
+        # programs. Keep 48 MB beyond the existing four-bucket reserve.
+        extra += 48_000_000
+        args.chunk = 8192
+        args.prefill_4096 = True
     if args.prefill_4096 is None:
         width = args.pack_prefill if args.pack_prefill is not None else (4 if args.users >= 4 else 0)
         args.prefill_4096 = standard and (args.chunk is None or args.chunk >= 4096) and fits(TRACE_BYTES_4096[width])
@@ -150,7 +169,7 @@ def resolve_service(args):
     if args.trace_bytes is None:
         args.trace_bytes = reserve
     elif (args.prefill_4096 or extra) and args.trace_bytes < reserve:
-        profile = " ".join(f"--prefill-{n}" for n in (256, 1024, 4096) if getattr(args, f"prefill_{n}"))
+        profile = " ".join(f"--prefill-{n}" for n in (256, 1024, 4096, 8192) if getattr(args, f"prefill_{n}"))
         raise ValueError(f"{profile} with --pack-prefill {args.pack_prefill} needs --trace-bytes >= {reserve}")
 
 

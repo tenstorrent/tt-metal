@@ -338,7 +338,7 @@ def command(args, directory):
         "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),
     }
     if args.prefill_4096:
-        env["NEMO_PREFILL_CHUNK"] = "4096"
+        env["NEMO_PREFILL_CHUNK"] = "8192" if args.prefill_8192 else "4096"
     tt = {
         "trace_mode": "decode_only",
         "trace_region_size": args.trace_bytes,

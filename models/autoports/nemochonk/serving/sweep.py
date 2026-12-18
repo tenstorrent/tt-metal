@@ -64,7 +64,7 @@ def flags(args):
         result.extend(["--page-order", args.page_order])
     if getattr(args, "no_parser_cache", False):
         result.append("--no-parser-cache")
-    for rows in (256, 1024):
+    for rows in (256, 1024, 8192):
         if getattr(args, f"prefill_{rows}", False):
             result.append(f"--prefill-{rows}")
     if getattr(args, "prefill_4096", None) is not None:
@@ -337,7 +337,7 @@ def run(base, args, stats, ids):
                     )
             if getattr(args, "coalesce_ms", None) is not None:
                 info["coalesce_ms"] = args.coalesce_ms
-            for key in ("prefill_256", "prefill_1024", "prefill_4096"):
+            for key in ("prefill_256", "prefill_1024", "prefill_4096", "prefill_8192"):
                 if getattr(args, key, False):
                     info[key] = True
             if getattr(args, "interleave", None) is not None:

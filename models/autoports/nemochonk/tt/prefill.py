@@ -40,6 +40,7 @@ class Prefill:
         prefill_256=os.environ.get("NEMO_PREFILL_256") == "1",
         prefill_1024=os.environ.get("NEMO_PREFILL_1024") == "1",
         prefill_4096=os.environ.get("NEMO_PREFILL_CHUNK") == "4096",
+        prefill_8192=os.environ.get("NEMO_PREFILL_CHUNK") == "8192",
     )
     # Ordered K accumulation with 128-row projection reuse. Keep the
     # reduction order fixed through the dynamic 512-row subwindows.

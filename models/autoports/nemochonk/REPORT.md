@@ -1234,3 +1234,7 @@ The last row filled the context to 1048576, no prefix cache hit, no preemptions.
 This sweep only recorded usage and timings. Adding response text to all future sweeps and checking the stream with a CPU test took 0.012 h vs 0.02 estimated, 226+7 passed. This precision combination remains disqualified. Job 1797629617 dc4ecffd0a restored all eight B8 sessions exactly but missed the agent p95 gate at 0.011895 even cold. The restoration test isolates cache behavior from precision.
 
 T8192 integration estimate 0.18 h after separate binding work, opt-in for the standard arena. Budget one extra prompt trace and about 606 MiB/chip. Compare with two T4096 calls at identical length, including fp32 before adoption. Retain 4096 for the million-token arena until memory is measured.
+
+21:45 UTC. 0.034 h for --prefill-8192, standard BF16 cache, 32K–128K context, local plans, no snapshots. A separate 48 MB trace reserve over the T4096 allocation, in addition to scratch. 227+7 host checks passed. At B16 a 192 MB reserve in 1797627990 had 29.5 MB free after capture and 4.833 GB of DRAM free/chip. The synchronized breakdown also captures the 74 sublayer traces, so allow an extra 80 MB for that diagnostic job. Direct comparison deferred until the standalone launches are checked.
+
+1797630155 e522ad9fc2 delaying tail selection by 16384 keys at prefix 811008, mean index 13.238 vs 13.532 µs in 1797629310, host 20.237 vs 19.404 µs/query. Of the 0.861 µs saved in cutoff work, extra issue and consume costs 0.241 + 0.374 µs. Keep the original cutoff pending handoff trials.

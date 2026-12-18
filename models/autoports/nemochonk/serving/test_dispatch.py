@@ -292,6 +292,33 @@ class TestDispatch(unittest.TestCase):
                 self.assertEqual(env["NEMO_PACK_PREFILL"], "4")
                 self.assertEqual(argv[argv.index("--max-num-batched-tokens") + 1], str(chunk))
 
+    def test_eight_k_prompt(self):
+        from ..tt.dispatch import prompt_buckets
+
+        base = "--context 73728 --prefill-8192 --dual --local-plans".split()
+        self.assertEqual(prompt_buckets(prefill_8192=True), (128, 512, 2048, 4096, 8192))
+        for count, reserve in [(1, 144), (16, 240)]:
+            opts = options([*base, "--users", str(count), "--kv-tokens", "589312"])
+            self.assertEqual((opts.chunk, opts.trace_bytes, opts.prefill_4096), (8192, reserve * 1_000_000, True))
+            self.assertIn("--prefill-8192", flags(opts))
+            with TemporaryDirectory() as temp:
+                env, _ = command(opts, temp)
+                self.assertEqual(env["NEMO_PREFILL_CHUNK"], "8192")
+                self.assertEqual(env["NEMO_LOCAL_PLANS"], "1")
+        for override in [
+            "--context 4096",
+            "--no-prefill-4096",
+            "--kv-tokens 589824",
+            "--prefix-slots 4",
+            "--chunk 4096",
+            "--trace-bytes 143999999",
+        ]:
+            with self.subTest(override=override), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(base + override.split())
+        for flag in ["--dual", "--local-plans"]:
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([x for x in base if x != flag])
+
     def test_large_prompt_trace_sizing(self):
         extra = ["--prefill-4096", "--users", "16"]
         for width, reserve in ((0, 96000000), (4, 128000000), (8, 160000000), (16, 192000000)):
