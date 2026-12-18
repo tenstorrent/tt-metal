@@ -5,7 +5,11 @@
 #include "api/dataflow/endpoints.h"
 
 void kernel_main() {
+#ifdef INK_ROW_PRODUCER
+    constexpr uint32_t stripes = 36, burst = 8;
+#else
     constexpr uint32_t stripes = 48, burst = 8;
+#endif
     const uint32_t chunk = get_arg_val<uint32_t>(0);
     const uint32_t barrier_addr = get_arg_val<uint32_t>(1);
     const uint32_t counter_addr = get_arg_val<uint32_t>(2);
@@ -80,7 +84,10 @@ void kernel_main() {
     constexpr unsigned run = 1;
 #endif
     static_assert(3 * run <= burst);
-    auto send = [&](unsigned owner, unsigned part, unsigned begin = 0, unsigned end = 48) {
+    auto send = [&](unsigned owner, unsigned part, unsigned begin = 0, unsigned end = 0) {
+        if (!end) {
+            end = stripes;
+        }
         const auto offset = (owner * chunk + part * 3) * 4096;
         const auto addr = DataflowBuffer(20).get_read_ptr() + offset;
         auto fetch = [&](unsigned s) {
@@ -131,7 +138,11 @@ void kernel_main() {
     }
 #else
     for (unsigned n = 0; n < slots + stage; ++n) {
+#ifdef INK_ROW_PRODUCER
+        Semaphore<>(n % 8).wait_min((n / 8 + 1) * stripes);
+#else
         Semaphore<>(n).wait(stripes);
+#endif
         if (n < slots) {
             send(rank, n);
         }

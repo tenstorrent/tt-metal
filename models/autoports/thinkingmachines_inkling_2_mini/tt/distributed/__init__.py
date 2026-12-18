@@ -13,7 +13,7 @@ from ..stripe.program import buffers
 PER_LINK = 48
 
 
-def _banks(cores, participants, owner=False, prefetch=False):
+def _banks(cores, participants, owner=False, prefetch=False, *, producer=False):
     def alias(kib, a, b, dtype, size):
         return ttnn.CBDescriptor(
             total_size=kib * 1024,
@@ -27,11 +27,11 @@ def _banks(cores, participants, owner=False, prefetch=False):
     stripes = buffers(cores)
     # Keep two banks of live inputs. Give CB6 five banks so 11-page
     # advances wrap evenly within the projection weight allocation.
-    stripes[0] = alias(352 if owner else 440, 1, 6, ttnn.float32, 8192)
-    stripes[-1] = alias(576 if prefetch else 288, 0, 15, ttnn.bfloat16, 2048)
+    stripes[0] = alias(176 if producer else 352 if owner else 440, 1, 6, ttnn.float32, 8192)
+    stripes[-1] = alias(72 if producer else 576 if prefetch else 288, 0, 15, ttnn.bfloat16, 2048)
     stripes[-3] = buffer(cores, 13, ttnn.bfloat16, 6)
     return [
-        fp32_cb(20, 36 if prefetch else 72, participants),
+        fp32_cb(20, 96 if producer else 36 if prefetch else 72, participants),
         *stripes,
         fp32_cb(16, 1, cores),
         fp32_cb(17, 3, cores),
@@ -70,7 +70,8 @@ class RowExchange:
         self.addresses = [int(ttnn.get_global_semaphore_address(t)) for t in self.counters]
 
     def _transport(self, rank, step, link, slots, connection, flags):
-        coords = self.xy[link * PER_LINK : (link + 1) * PER_LINK]
+        count = 36 if ("INK_ROW_PRODUCER", "1") in flags else PER_LINK
+        coords = self.xy[link * count : (link + 1) * count]
         args = [3 * slots, self.fabric.sems[step], self.addresses[step], rank, *coords, *connection]
         core = TRANSPORT[link]
         return kernel(
@@ -79,7 +80,11 @@ class RowExchange:
             [],
             ttnn.WriterConfigDescriptor() if step == 0 else ttnn.ReaderConfigDescriptor(),
             [(core, args)],
-            [f for f in flags if f[0] in ("INK_ROW_STREAM", "INK_ROW_ACK", "INK_ROW_SQUARE", "INK_ROW_PAIRS")],
+            [
+                f
+                for f in flags
+                if f[0] in ("INK_ROW_STREAM", "INK_ROW_ACK", "INK_ROW_SQUARE", "INK_ROW_PAIRS", "INK_ROW_PRODUCER")
+            ],
         )
 
     def front(self, visit, w, states, prior, out, *, mlp, variant, low_x=None, counters=None):
@@ -120,6 +125,16 @@ class RowExchange:
         )
         compute.enable_trisc2_rvv = True
         f = self.fabric
+        if groups == 3 and rows % 128 == 0 and "INK_ROW_TEAM" in variant:
+            from .team import project
+
+            if (
+                clock
+                or self.multicast
+                or set(("INK_ROW_SQUARE", "INK_ROW_SPLIT", "INK_ROW_OWNER")).intersection(variant)
+            ):
+                raise ValueError("Separate column workers require standard streaming and uninstrumented output")
+            return project(self, flags, tensors, sources, out, qkv, ctrl, controlled, len(states), compute)
         paths = [(step, link) for step in range(2) for link in range(LINKS)]
         owner = not mlp and "INK_ROW_OWNER" in variant
         prefetch = owner and "INK_ROW_PREFETCH" in variant

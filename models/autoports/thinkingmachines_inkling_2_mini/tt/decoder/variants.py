@@ -77,6 +77,7 @@ VARIANTS = (
     "INK_ROW_PULL",
     "INK_ROW_SPLIT",
     "INK_ROW_STREAM",
+    "INK_ROW_TEAM",
     "INK_ROW_ACK",
     "INK_ROW_SQUARE",
     "INK_ROW_PAIRS",

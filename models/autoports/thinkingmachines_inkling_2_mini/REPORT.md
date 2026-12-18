@@ -1,4 +1,4 @@
-Current item: pipeline the prompt controller into independent QKV projection workers | started 2026-12-18 22:10:11 UTC | next: measure SWE fp32 visit sensitivity and check cached prefix replacements | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: measure sensitivity to history depth and the first SWE prompt | started 2026-12-18 22:13:40 UTC | next: validate independent projection consumers and packed activation histories | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1976,3 +1976,15 @@ Compare independent CPU FP32 expert sum orders, initial and corrected TT arithme
 The first SWE request has 153 top-1 disagreements over positions 0–998 and none in positions 999–1065. In the worst bucket the largest margin on a disagreement reached 9.14, with relative logit L2 .183. Unlike the short reasoning control these differences extend well beyond near ties. Run tests.agent_drift with the entire 1066-token transcript and check all 213 million logits against the independent TT adapter replay. The fp32 run saves per-visit expert sets and hidden states, reproduces logits with no tolerances and then reverses only the order of the expert sum. The corrected-visit trial restores the original TT cache and routes after the interventions.
 
 At 291e6041a6e (0.0156 board h) sharing, early loads and both together gave identical activations. Respectively 1695/1627/1646 vs 1748 µs on 2048 rows in visit 0, 5871/5948/5852 vs 5996 on visit 5, 12069/12190/12053 vs 12373 on visit 18, 12551/12529/12483 vs 12576 on 23, 7251/7091/7143 vs 7118 on 47. Hiding the load helps the replicated single-input front. Keep the distributed route for controlled visits.
+
+### Overlap QKV consumer projections with normalized input generation
+
+A 2048-row controlled visit currently costs ~6.7 ms. Four groups of 24 gate workers generate normalized rows on selected ranks, exchange them and then use the same workers for the projection. Allocate one 24-worker group to each of Q, K and V, and 26/5/5 independent consumers with two columns each. Two transport cores leave 110 workers total. Each controller group now generates 16 local rows of tiles vs 12, implying ~3.5 ms for controller work at the measured per-group rate. A consumer reads 18.87 MB of stripes for 64 row tiles. A 32-byte/cycle endpoint floor is 437 µs at 1350 MHz, and 64 × 288 matmul tiles cost 874 µs at 64 cycles/tile. The consumer only needs 5.4 GB/s per worker to finish in 3.5 ms before drain. With 0.6–1.3 ms of fill/drain the estimate is 4.1–4.8 ms per visit, saving 46–62 ms on controlled visits per chunk. Target .35 h design, implementation and dry checks and .06 h device checks.
+
+Pipeline by absolute 32-row groups. Producers publish a local slot and wait only for remote slots at least two iterations behind. Final release covers all earlier direct and forwarded packets. Each release depends on all 24 members of its source group. A consumer reads through two alternating 288 KiB input banks while projecting and writing the preceding pair. Keep all changes behind INK_ROW_TEAM until per-element and stage checks pass.
+
+Offline exercise of the producer and consumer schedules covers 1–8 slots, all ranks, each branch, a nonzero absolute row and all 32 possible consumer tile indices. The first transport compilation rejected a lambda default argument referring to a local constant. Fixed using a sentinel for the full transport span. All twelve native controller, projection and transport builds passed. Implementation to offline checks took .055 h after .05 h design.
+
+### HTTP replay of model-written SWE tokens
+
+The five-thread CPU reference at 33611 prompt tokens + 512 model tokens took 3182.89 s (0.8841 h), 14.77 GiB peak. 8a98e57bd17 HTTP on 501/512 matching top choices gave **97.85%**, KL mean .001731, p95 .009831. The two shorter replies were 67/67 and 509/512. These HTTP scores are isolated to model-written tokens. Retain the separate full request result, including the poor agreement inside the first prompt.

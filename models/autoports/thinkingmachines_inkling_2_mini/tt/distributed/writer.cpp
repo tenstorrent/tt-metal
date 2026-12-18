@@ -30,8 +30,16 @@ inline void publish(unsigned n) {
         auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45 + direct));
         noc_semaphore_wait_min(count, n * 3);
     }
-    Semaphore<>(n).up(Noc(), get_arg_val<uint32_t>(43), get_arg_val<uint32_t>(44), 1);
+    // At most eight local slots. The final arrival can advance
+    // slot zero's cumulative port counter by another full group.
+    Semaphore<>(n % 8).up(Noc(), get_arg_val<uint32_t>(43), get_arg_val<uint32_t>(44), 1);
 }
+#ifdef INK_ROW_PRODUCER
+inline void release(unsigned n) {
+    const auto leader = get_arg_val<uint32_t>(47 + n / 4);
+    Semaphore<>(n % 4).up(Noc(), leader & 255, leader >> 8, 1);
+}
+#endif
 inline void exchange(const Job& p) {
     publish(p.slots());
     auto* first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(45));
@@ -169,10 +177,25 @@ void kernel_main() {
         }
 #ifdef INK_ROW_STREAM
         distributed::publish(slot - p.first());
+#ifdef INK_ROW_PRODUCER
+        const auto n = slot - p.first();
+        // Each ordered stage-one stream sends slot k then forwards
+        // k-1. After six packets per slot plus direct k+1 the two copies of k have
+        // arrived. Stage zero is already fenced by publish(n).
+        if (n >= 2) {
+            const auto counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(46));
+            noc_semaphore_wait_min(counter, 6 * (n - 1) + 3);
+        }
+        distributed::release(n);
+#endif
 #endif
         stripe::stamp(17 + slot - p.first());
     }
     distributed::exchange(p);
+#ifdef INK_ROW_PRODUCER
+    distributed::release(p.slots());
+    Noc().async_atomic_barrier();
+#else
     stripe::stamp(23);
 #ifdef INK_ROW_OWNER
     if (!p.mlp) {
@@ -300,5 +323,6 @@ void kernel_main() {
     const auto row = p.start / 1024 * 96 + p.group * 24 + p.local;
     noc_async_write(DataflowBuffer(39).get_write_ptr(), clock.get_noc_addr(row), 512);
     noc_async_write_barrier();
+#endif
 #endif
 }

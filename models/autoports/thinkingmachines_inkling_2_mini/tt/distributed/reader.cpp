@@ -51,6 +51,7 @@ void kernel_main() {
         done.wait_front(2);
         done.pop_front(2);
     }
+#ifndef INK_ROW_PRODUCER
     if (!p.mlp) {
 #ifdef INK_ROW_OWNER
         for (unsigned i = 0; i < 2; ++i) {
@@ -96,4 +97,5 @@ void kernel_main() {
         }
 #endif
     }
+#endif
 }

@@ -12,6 +12,7 @@ void kernel_main() {
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, true);
         }
     }
+#ifndef INK_ROW_PRODUCER
     if (p.mlp) {
         return;
     }
@@ -80,4 +81,5 @@ void kernel_main() {
         x.pop_front(144);
     }
     w.pop_front(tiles);
+#endif
 }

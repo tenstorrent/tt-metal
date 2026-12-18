@@ -17,9 +17,17 @@ struct Job {
     unsigned rank = get_arg_val<uint32_t>(7);
     unsigned start = get_arg_val<uint32_t>(8);
     unsigned tasks() const { return tiles * groups; }
+#ifdef INK_ROW_PRODUCER
+    unsigned slots() const { return tiles / 4; }
+#else
     unsigned slots() const { return (tasks() + 15) / 16; }
+#endif
     unsigned first() const { return slots() * rank; }
+#ifdef INK_ROW_PRODUCER
+    unsigned task(unsigned slot) const { return slot * 3 + group; }
+#else
     unsigned task(unsigned slot) const { return slot * 4 + group; }
+#endif
     bool own(unsigned slot) const { return slot < first() + slots() && task(slot) < tasks(); }
     unsigned branch(unsigned slot) const { return mlp && controlled ? 3 : task(slot) % groups; }
     unsigned row(unsigned slot) const { return start + 32 * (task(slot) / groups); }
