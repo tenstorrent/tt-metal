@@ -349,7 +349,7 @@ def main():
     p.add_argument("--diagonals", type=int, nargs="+", choices=range(4), default=[Prompt.diagonals])
     p.add_argument("--projection-lead", type=int, nargs="+", choices=range(4), default=[Prompt.projection_lead])
     p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
-    p.add_argument("--planner", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.planner])
+    p.add_argument("--planner", type=int, nargs="+", choices=range(5), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112, 280), default=[Prompt.route_rows])
     p.add_argument("--defer-scatter", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.defer_scatter)])
     p.add_argument("--async-notify", type=int, nargs="+", choices=range(4), default=[Pipeline.async_notify])

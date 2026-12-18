@@ -1,4 +1,4 @@
-Current item: Measure admission and interleaved decode during simultaneous long prompts | Started 2026-12-18T19:35:13Z | Next: Select the largest TTFT improvement with matched accuracy | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Shorten final route group construction on full prompt panels | Started 2026-12-18T19:37:50Z | Next: Recover routed expert bandwidth in overlapped weight reads | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1918,3 +1918,13 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 19:36 UTC. Estimate 0.08 h replay model, 0.08 h device. In 1797622135 the first 32768-token prompt completed in 4.42 s and spent 67.88 s reaching 128 output tokens during continuous arrival of other prompts. The last waited 70.73 s for its first token and 2.66 s to finish. The TT scheduler plugin has a bounded policy, default two prompt steps then one decode. serving/interleave.py charges complete prompt service from solo TTFT and observed consecutive decode launch intervals by bucket. Baseline B16 predictions 4.35/37.07 s and 19.26/3.63 tokens/s at 4096/32768 vs 4.40/37.45 and 19.17/3.58. One prompt step to eight decode steps predicts 5.21/41.52 s, 20.00/14.64 tokens/s and elapsed 12.46/80.07 instead of 11.00/72.53 s. Test that compromise. A higher share serializes too much of the 4K batch. Plan to retain the throughput-oriented schedule unless measured progress during long prompts justifies the increased wait for new requests. CPU estimate took 0.015 h.
 
 1797622382 983d1b067a, B1 compact KV C1048576 XOR, key network 4, matched route control. 9.2522/9.2961 ms forward/sampled, 68.31/67.99%. Sampled gain 482 µs vs 1797618726, about 60 µs per DSA layer.
+
+### Route plan loop
+
+19:38 UTC. 1797622523 at 215b1189c7 combined binned screening by key, local pilot, aligned loaders and shared tiles at 811008. All eight sparse layers exact. Consume dropped 6.74→3.08 µs/query, issue rose 2.17→5.84 and total host 24.11→24.23. Leave combination off.
+
+1797621868 L5 T4096, first inputs at 315 µs, further waits 152 µs, issue and read 111 µs, record build 1207 µs or 39.8 cycles per route. Last projections released near 1706 µs and plans at 1790. At most 84 µs exposed, but the last 176 input rows alone require ~52 µs of build. Estimate 10–27 µs gain (0.28–0.76 ms per 4096 across layers). Preload five route IDs together, with an optional further gather of five independent expert entries before emitting their updates. Each row consists of distinct selected experts. Keep token and expert order unchanged. Estimate 0.1 h implementation and 0.04 h device validation.
+
+19:39 UTC. Plan loop changes and host validation 0.022 h. Recompiled the actual route grouping section with ASan/UBSan for all five planner modes. All 104 comparisons matched the entire record array from mode 0, covering 1–4096 rows with uneven tails, repeated groups and 10–512 active experts.
+
+1797622586 215b1189c7 short, after 128, long, agent KL mean .001800/.001027/.002792/.002420, p95 .004103/.004222/.008438/.009227 and top-1 98.13/99.44/98.96/99.22% with all W1 in BFP8_B sorted by norm, ordered GDP with V protection. Check this exact choice with full serving weight layouts. No new default from a single bucket.

@@ -75,35 +75,62 @@ void kernel_main() {
             events::stamp(2);
         }
         for (uint32_t i = base; i < end; ++i) {
+#if NEMO_PLANNER >= 3
+            // A top-10 row contains ten distinct expert IDs. Keep
+            // multiple L1 loads in flight, then commit in route order.
+            constexpr uint32_t batch = 5;
+#else
+            constexpr uint32_t batch = 1;
 #if NEMO_PLANNER
 #pragma GCC unroll 5
 #endif
-            for (uint32_t j = 0; j < 10; ++j) {
-                uint32_t e = slots[32 * i + j];
-                uint32_t item = table[e];
-#if NEMO_PLANNER == 2
-                // The low six bits hold the fill count. Preserve the
-                // halfword offset so a nonempty tile needs no multiply.
-                const uint32_t count = item & 63;
-                uint32_t offset = item >> 6;
-                if (count == 0) {
-                    offset = ++groups * stride;
-                    records[offset] = e;
-                    item = offset << 6;
-                }
-                records[offset + 1] = count + 1;
-                records[offset + 2 + count] = 10 * i + j;
-                table[e] = count + 1 == MOE_GROUP ? 0 : item + 1;
-#else
-                uint32_t g = item >> 6, count = item & 63;
-                if (count == 0) {
-                    g = ++groups;
-                    records[g * stride] = e;
-                }
-                records[g * stride + 1] = count + 1;
-                records[g * stride + 2 + count] = 10 * i + j;
-                table[e] = g * 64 + ((count + 1) & (MOE_GROUP - 1));
 #endif
+            for (uint32_t first = 0; first < 10; first += batch) {
+                uint32_t expert[batch];
+#pragma GCC unroll 5
+                for (uint32_t lane = 0; lane < batch; ++lane) {
+                    expert[lane] = slots[32 * i + first + lane];
+                }
+#if NEMO_PLANNER == 4
+                uint32_t prior[batch];
+#pragma GCC unroll 5
+                for (uint32_t lane = 0; lane < batch; ++lane) {
+                    prior[lane] = table[expert[lane]];
+                }
+#endif
+#pragma GCC unroll 5
+                for (uint32_t lane = 0; lane < batch; ++lane) {
+                    const auto j = first + lane;
+                    const auto e = expert[lane];
+#if NEMO_PLANNER == 4
+                    uint32_t item = prior[lane];
+#else
+                    uint32_t item = table[e];
+#endif
+#if NEMO_PLANNER >= 2
+                    // The low six bits hold the fill count. Preserve the
+                    // halfword offset so a nonempty tile needs no multiply.
+                    const uint32_t count = item & 63;
+                    uint32_t offset = item >> 6;
+                    if (count == 0) {
+                        offset = ++groups * stride;
+                        records[offset] = e;
+                        item = offset << 6;
+                    }
+                    records[offset + 1] = count + 1;
+                    records[offset + 2 + count] = 10 * i + j;
+                    table[e] = count + 1 == MOE_GROUP ? 0 : item + 1;
+#else
+                    uint32_t g = item >> 6, count = item & 63;
+                    if (count == 0) {
+                        g = ++groups;
+                        records[g * stride] = e;
+                    }
+                    records[g * stride + 1] = count + 1;
+                    records[g * stride + 2 + count] = 10 * i + j;
+                    table[e] = g * 64 + ((count + 1) & (MOE_GROUP - 1));
+#endif
+                }
             }
 #ifdef NEMO_STREAM_TAIL
             // Group IDs increase on first use. Each panel needs only
