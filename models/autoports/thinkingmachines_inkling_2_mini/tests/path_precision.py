@@ -1,0 +1,185 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Hold a single model in memory for prompt, consecutive and independent row precision checks."""
+
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+from statistics import median
+from time import perf_counter
+
+import torch
+
+import ttnn
+
+from ..reference.metrics import compare
+from ..reference.weights import Checkpoint
+from ..serving.launch import CHECKPOINT
+from ..tt.controller.planes import configure as dense
+from ..tt.decoder.graph import Backbone, Plan, cache_pages
+from ..tt.decoder.planes import split_qkv
+from ..tt.decoder.variants import VARIANTS, schedule
+from ..tt.hybrid_layout import BUFFER_COUNT, GROUPS
+from ..tt.moe.planes import configure as routers
+from ..tt.roofline import GBPS, VISITS, decode
+from ..tt.tail import LOCAL
+from ..tt.wide.graph import Prompt
+from ..tt.wide.routes import allocate_records, read_records
+from .agent_drift import load
+
+
+def timer(mesh, replay, reps):
+    ttnn.synchronize_device(mesh)
+    values = []
+    for _ in range(3):
+        start = perf_counter()
+        for _ in range(reps):
+            replay()
+        ttnn.synchronize_device(mesh)
+        values.append((perf_counter() - start) * 1000 / reps)
+    return round(median(values), 4)
+
+
+def route_ids(plan, n):
+    def shard(t):
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+
+    return torch.stack([shard(t)[0, 256 : 256 + 16 * n].long().view(n, 16)[:, :8] for t in plan.stats]).sort().values
+
+
+def exercise(net, cache, opts, fixture):
+    root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts" / fixture
+    ids, positions, mask, ref = (load(root / f"{s}.pt") for s in ("ids", "positions", "mask", "logits"))
+    n = len(ids)
+    assert 144 <= n <= 2048 and torch.equal(positions, torch.arange(n))
+    at = (n - 16) // 128 * 128
+    rng = torch.Generator().manual_seed(9673)
+    pages = torch.randperm(32 * GROUPS, generator=rng).int().add_(1)
+    table = pages[: 16 * GROUPS].reshape(GROUPS, 16)
+    forks = table.unsqueeze(0).repeat(16, 1, 1)
+    forks[:, :, at // 128] = pages[16 * GROUPS :].reshape(16, GROUPS)
+    rows = (n + 31) // 32 * 32
+    mesh = net.mesh
+    variant = schedule(opts.variant, 16)
+    opts16 = dict(context=2048, variant=variant, hybrid=True)
+    wide = Prompt(net, cache, rows, dynamic=True, **opts16)
+    narrow = Plan(net, cache, 16, chunk=True, profile=True, **opts16)
+    batch = Plan(net, cache, 16, **opts16)
+    solo = Plan(net, cache, 1, 2048, variant=schedule(opts.variant, 1), hybrid=True)
+    single = net.tail.allocate(1, LOCAL)
+    projection = {k: net.tail.allocate(k, LOCAL) for k in {32, n % 32} if k}
+    records = allocate_records(mesh, rows)
+
+    def project():
+        net.tail.project(wide.final, 1, out=single, last_indices=[n - 1])
+
+    def replay():
+        wide.replay()
+        project()
+
+    def host(out):
+        v = net.tail.to_host(out).clone()
+        assert torch.isfinite(v).all()
+        return v
+
+    try:
+        print("warm", fixture, flush=True)
+        wide.update(ids.int(), 0, table)
+        wide.run(exact=True, project_last=False, records=records)
+        expected = read_records(records, n).long().sort().values
+        logits = []
+        for i in range(0, n, 32):
+            k = min(32, n - i)
+            out = net.tail.project(wide.final, k, out=projection[k], last_indices=range(i, i + k))
+            logits.append(host(out))
+        logits = torch.cat(logits)
+        print("score", fixture, json.dumps(compare(ref, logits, positions, mask)), flush=True)
+        wide.run(exact=True, project_last=False)
+        project()
+        torch.testing.assert_close(host(single)[0], logits[-1], atol=0, rtol=0)
+        narrow.update(ids[:16], positions[:16], table[None])
+        batch.update(ids[at : at + 16], positions.new_full((16,), at), forks)
+        solo.update(ids[at : at + 1], positions[at : at + 1], forks[:1])
+        for plan in (narrow, batch, solo):
+            print("warm decoder", plan.rows, plan.chunk, flush=True)
+            plan.eager()
+            ttnn.synchronize_device(mesh)
+        wide.capture(exact=True, project_last=False)
+        for plan in (narrow, batch, solo):
+            plan.capture()
+        prefill = timer(mesh, replay, 1)
+        torch.testing.assert_close(host(single)[0], logits[-1], atol=0, rtol=0)
+        print("prompt", n, rows, prefill, "ms", flush=True)
+        for i in range(0, n, 16):
+            k = min(16, n - i)
+            narrow.update(ids[i : i + k], positions[i : i + k], table[None])
+            narrow.execute()
+            got = host(narrow.logits)[:k]
+            routes = route_ids(narrow, k)
+            if i == 0 or not torch.equal(got, logits[i : i + k]):
+                print(
+                    "compare",
+                    i,
+                    "changed",
+                    int((got != logits[i : i + k]).sum()),
+                    "routes",
+                    int((routes != expected[:, i : i + k]).any(-1).sum()),
+                    "peak",
+                    float((got - logits[i : i + k]).abs().max()),
+                    flush=True,
+                )
+            torch.testing.assert_close(routes, expected[:, i : i + k], atol=0, rtol=0)
+            torch.testing.assert_close(got, logits[i : i + k], atol=0, rtol=0)
+        print("all routes and logits exact", n, flush=True)
+        results = []
+        for plan in (solo, batch):
+            step = timer(mesh, plan.execute, 5)
+            actual = host(plan.logits)
+            torch.testing.assert_close(actual[0], logits[at], atol=0, rtol=0)
+            if plan.rows == 1:
+                floor = decode(1, at, scaled=True, paired_visits=plan.paired_visits, float_ring=plan.float_ring)
+                print("useful floor ms", round(sum(floor.values()) / GBPS / 1e6, 4), flush=True)
+            print("decoder", plan.rows, at, step, "ms", flush=True)
+            results.append(actual)
+        for j in range(16):
+            solo.update(ids[at + j : at + j + 1], positions[at : at + 1], forks[j : j + 1])
+            solo.execute()
+            torch.testing.assert_close(host(solo.logits)[0], results[-1][j], atol=0, rtol=0)
+        print("all independent branches exact", fixture, flush=True)
+    finally:
+        for plan in (wide, narrow, batch, solo):
+            plan.close()
+
+
+def run(mesh, args):
+    ckpt = Checkpoint(CHECKPOINT)
+    net = Backbone(mesh, ckpt, scaled=True, direct=True, paired="INK_LOW_REL" in args.variant)
+    split_qkv(net, ckpt, args.qkv_planes, full_depth=True)
+    routers(net, ckpt, args.route_planes)
+    dense(net, ckpt, args.dense_planes)
+    store = [cache_pages(mesh, 1 + 32 * GROUPS, visit=v * GROUPS, variant=args.variant) for v in range(BUFFER_COUNT)]
+    cache = [store[i // GROUPS] for i in range(len(VISITS))]
+    for fixture in args.datasets:
+        exercise(net, cache, args, fixture)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--variant", nargs="+", required=True, choices=VARIANTS)
+    for name in ("qkv", "route", "dense"):
+        p.add_argument(f"--{name}-planes", type=int, default=1, choices=(1, 2, 4, 8))
+    p.add_argument("--datasets", nargs="+", choices=("short", "agent_first"), default=["short", "agent_first"])
+    opts = p.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    torch.set_num_threads(4)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=128 << 20
+    )
+    try:
+        run(mesh, opts)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

@@ -1,4 +1,4 @@
-Current item: test local partial retention with staged peer release | started 2026-12-18 22:41:59 UTC | next: isolate QKV and expert residual accuracy | latest B1 32768 DRAM utilization: 50.56% repeated pages at caad3ffe173, 50.15% latest scheduled real text at b1cc009daea
+Current item: verify high precision on prompt and independent decode branches | started 2026-12-18 22:47:05 UTC | next: locate earliest residual drift in the full arithmetic experiment | latest B1 32768 DRAM utilization: 50.56% repeated pages at caad3ffe173, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -2208,3 +2208,29 @@ At 9232 pages per bank the ordinary hybrid pool needs 13.03 GiB per chip. Adding
 The cache feasibility sweep used 48 visits each from the first SWE request, the short fixture and the 32K continuation. A signed byte scaled by the high word's exponent gave relative errors in K/V of 1.630/1.633, 1.632/1.633, 1.632/1.631 × 10⁻⁶, worst layer 1.746 × 10⁻⁶. The uncorrected high words were about 0.000415 relative. Using both half words gives 1.56–1.57 × 10⁻⁷. Among 104,792,064 SWE words 207,605 positive endpoint corrections hit the 127 limit. These are included in both errors. This justifies considering the representation at the 1M capacity point. At 512K using the full two-word correction fits with more memory for precision diagnostics. 0.007 h CPU.
 
 At a693c35a228 the additional K grouping in the fused WO program matched all 32 replay cases (0.0067 h device). At 2048 visits 0/5 took 1049.08/1102.58 vs 1049.02/1100.61 µs previously. No benefit. CPU significant-bit control at 14 bits after each visit gave .088267/.267029/93.15% top-1. The first affected rows and visits differ with rounding level and trial. Compare staged peer releases with the updated row exchange on B1/B16 at both 128 and 32768 with exact full-logit checks. The priority half yielded 2.205 µs improvement in isolated B16 or up to 0.106 ms per step. Earlier release saved up to 0.281 ms. Estimate 0.012 h for submission and .035 device h.
+
+### Whole-path precision control
+
+6849cf90c25 isolated QKV and router products with paired KV and FP32 convolution history. First-visit median residual relative error improved from 0.000567 to 0.000305 but the error after all 48 visits remained large, 14224 changed sets and .364483 / 2.139488 / 84.33% top-1. QKV and router splitting alone fails the target. The whole-sequence CPU control with two BF16 terms on every linear input retained every route through the first 34 visits. Check all device products together. Expect the eight-way projections to increase the prompt time substantially. The purpose of this phase is to determine which precision is sufficient.
+
+For validating these controls, add a single short full-path test that covers all logits, every selected route, fused chunks of up to 16 consecutive tokens, batched and single-token decoding, and independent repeated timing. This can catch numerical and schedule defects before spending 7–10 minutes on a server startup. Runs outside the serving defaults. Estimate 0.08 h for the test and 0.07 h device. The 32-bit probe for each input uses existing per-visit goldens. Separate useful bytes from expanded sparse reads.
+
+### Cross-check precision through both schedules
+
+At 6849cf90c25 the eight-way QKV and router, paired KV and FP32 recurrence control took 0.0858 device h, with exact restoration. Isolated expert set differences fell from 118 to 71. Median relative error at visit 0 on FP32 inputs was 0.000305 for the residual, 0.000308 after experts. The remaining attention, output and expert products still matter. Scores across all 1066 rows follow.
+
+| FP32 through first N visits | Changed sets after N | Mean KL | KL p95 | Top-1 % | Prompt top-1 % | Generated top-1 % |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 14224 | 0.3644834 | 2.1394879 | 84.33 | 83.28 | 100.00 |
+| 1 | 14410 | 0.4125511 | 2.1930124 | 84.62 | 83.58 | 100.00 |
+| 3 | 10951 | 0.2664159 | 1.2982475 | 86.59 | 85.69 | 100.00 |
+| 6 | 10938 | 0.2575779 | 1.2762864 | 87.43 | 86.59 | 100.00 |
+| 12 | 5610 | 0.0965343 | 0.3030602 | 92.21 | 91.69 | 100.00 |
+| 18 | 2890 | 0.0580623 | 0.1318172 | 94.28 | 93.89 | 100.00 |
+| 24 | 1155 | 0.0296994 | 0.0491784 | 97.56 | 97.40 | 100.00 |
+| 30 | 295 | 0.0079321 | 0.0055319 | 98.97 | 98.90 | 100.00 |
+| 36 | 100 | 0.0034424 | 0.0004303 | 99.53 | 99.50 | 100.00 |
+| 42 | 20 | 0.0030500 | 0.0000327 | 100.00 | 100.00 | 100.00 |
+| 48 | 0 | 0.0000049 | 0.0000174 | 100.00 | 100.00 | 100.00 |
+
+On CPU two BF16 input terms per linear except vocabulary projection gave mean KL 1.77 × 10⁻⁹, p95 3.20 × 10⁻⁹ and 100% top-1. This supports keeping two activation terms and targeting product accumulation. For each of two fixtures check all wide scores, the exact same logits and expert IDs through consecutive 16-row visits, then exact B1 versus B16 on independent branches from one prefix with disjoint write pages. Time captured execution including vocabulary projection. Estimate 0.065 h preparation and 0.08 h device.
