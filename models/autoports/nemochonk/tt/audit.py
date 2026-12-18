@@ -7,12 +7,16 @@ L1 base on all workers (no persistent kernels). Excludes pinned tensor CBs.
 """
 
 import functools
+import json
 import runpy
 import sys
 
 
 def intersects(a, b):
     return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+
+
+EXPORT = False
 
 
 @functools.cache
@@ -34,6 +38,9 @@ def verify(layout):
                 if start < high and low < end and intersects(r, other):
                     raise ValueError(f"CB{ids} {r} [{start},{end}) overlaps CB{prior} {other} [{low},{high})")
             used.append((ids, start, end, r))
+    if EXPORT:
+        with open(f"layout_{verify.cache_info().misses}.json", "x") as f:
+            json.dump(layout, f)
     print(
         f"Verified layout {verify.cache_info().misses}, {len(layout)} CBs, high water {max(regions.values(), default=0)}",
         flush=True,
@@ -72,7 +79,11 @@ def main():
         return generic(tensors, program, *args, **kwargs)
 
     ttnn.generic_op = audited
+    global EXPORT
     sys.argv.pop(0)
+    if sys.argv[0] == "--layouts":
+        EXPORT = True
+        sys.argv.pop(0)
     try:
         runpy.run_module("models.autoports.nemochonk." + sys.argv[0], run_name="__main__")
     finally:

@@ -298,6 +298,10 @@ void kernel_main() {
         return column + 64 * row;
     };
 #endif
+#ifdef NEMO_DRAM_REORDER
+    static_assert(k == 32 && MOE_GROUP == 32 && !MOE_ASSEMBLE_UP && !MOE_PAIRS);
+    auto from_dram = [](uint32_t row) { return NEMO_DRAM_REORDER & (row < rows / 2 ? 1 : 2); };
+#endif
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
@@ -368,6 +372,17 @@ void kernel_main() {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t row = entry[2 + i] / 10;
             const uint32_t dst = x_base + (g % slots_x) * 3 * bytes + row_offset(i);
+#ifdef NEMO_DRAM_REORDER
+            if (from_dram(row)) {
+                const auto src = latent.get_noc_addr(row) + 192 * bank;
+#pragma GCC unroll 3
+                for (uint32_t j = 0; j < 3; ++j) {
+                    noc_async_read_one_packet(src + 64 * j, dst + j * bytes, 32);
+                    noc_async_read_one_packet(src + 64 * j + 32, dst + j * bytes + 512, 32);
+                }
+                continue;
+            }
+#endif
             for (uint32_t j = 0; j < 3; ++j) {
 #ifdef MOE_PAYLOAD
                 auto src = remote(get_arg_val<uint32_t>(12 + j), column_address(row));
@@ -405,6 +420,11 @@ void kernel_main() {
     if constexpr (k == producer) {
 #ifndef NEMO_EARLY_COLUMN
         for (uint32_t r = 0; r < rows; ++r) {
+#ifdef NEMO_DRAM_REORDER
+            if (from_dram(r)) {
+                continue;
+            }
+#endif
 #ifdef MOE_PAYLOAD
             noc_async_read_one_packet(latent.get_noc_addr(r) + (3 * bank + lane) * 64, column_address(r), 64);
 #else

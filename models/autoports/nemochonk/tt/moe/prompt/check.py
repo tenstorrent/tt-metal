@@ -376,6 +376,14 @@ def main():
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
     p.add_argument("--tiled-hidden", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.tiled_hidden)])
     p.add_argument(
+        "--dram-reorder",
+        nargs="+",
+        type=int,
+        choices=range(4),
+        default=[0],
+        help="Read expert inputs from DRAM. 1 first half, 2 second, 3 all",
+    )
+    p.add_argument(
         "--tail-plan",
         nargs="+",
         type=int,
@@ -414,8 +422,13 @@ def main():
         or any(a.reader_store)
     ):
         p.error("Use --tail-plan 0 N with --rows 4096 --dual --phases 2 --balance 0 --expert-vc one --fast-dual 1")
+    if any(a.dram_reorder) and (a.tail_plan != [0] or a.dram_reorder[0]):
+        p.error("Use --dram-reorder 0 N with --tail-plan 0")
     experiments = [
-        (case, plan) for case in controls(a) for plan in (a.tail_plan if a.tail_plan and case[1] == 2 else [None])
+        (case, plan, dram)
+        for case in controls(a)
+        for plan in (a.tail_plan if a.tail_plan and case[1] == 2 else [None])
+        for dram in (a.dram_reorder if plan is not None else [0])
     ]
     if a.rows is None:
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
@@ -527,7 +540,7 @@ def main():
                     lane_plan,
                     packet_tiles,
                     mode,
-                    ((expert_vc, phases, slot_reuse, reader_store), tail_plan),
+                    ((expert_vc, phases, slot_reuse, reader_store), tail_plan, dram),
                     side,
                     network,
                     half,
@@ -727,6 +740,9 @@ def main():
                     print("pull rows", burst, flush=True)
                     Prompt.pull_rows = burst
                     Prompt.local_plans = tail_plan is not None
+                    Prompt.dram_reorder = dram
+                    if any(a.dram_reorder):
+                        print("DRAM reorder", dram, flush=True)
                     if tail_plan is not None:
                         Prompt.first_norm_rows = (128, 64, 32)[tail_plan % 3]
                         Prompt.normalize_half = Prompt.first_norm_rows < 128
