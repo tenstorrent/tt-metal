@@ -1,0 +1,172 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Persistent 48-visit graph. Captures reference only live buffers, including the page tables."""
+
+import logging
+from time import perf_counter
+
+import torch
+
+import ttnn
+
+from ..fabric import Fabric
+from ..roofline import VISITS
+from ..tail import LOCAL, Tail
+from .program import descriptor
+from .weights import load
+
+log = logging.getLogger(__name__)
+
+
+class Backbone:
+    def __init__(self, mesh, checkpoint):
+        self.mesh = mesh
+        self.tail = Tail(mesh, checkpoint)
+        self.weights = []
+        for index in range(24):
+            start = perf_counter()
+            self.weights.append(load(mesh, checkpoint, index))
+            ttnn.synchronize_device(mesh)
+            log.info("Physical layer %d loaded in %.2f s", index, perf_counter() - start)
+
+
+def cache_pages(mesh, count):
+    def allocate(shape, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT):
+        return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, layout, mesh, ttnn.DRAM_MEMORY_CONFIG)
+
+    if count < 1:
+        raise ValueError(count)
+    return (
+        allocate([count * 12, 128], ttnn.bfloat16),
+        allocate([count * 4, 128, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        allocate([count * 3, 2304]),
+        allocate([count * 3, 2304]),
+    )
+
+
+class Plan:
+    def __init__(self, backbone, cache, rows, context, *, chunk=False):
+        if rows not in (1, 16) or (chunk and rows != 16) or not 0 < context <= 1048576 or len(cache) != 48:
+            raise ValueError((rows, context, chunk, len(cache)))
+        self.backbone = backbone
+        self.mesh = backbone.mesh
+        self.fabric = Fabric(self.mesh, rows)
+        self.rows = rows
+        self.chunk = chunk
+        self.context = context
+        self.trace = None
+        tail = backbone.tail
+        self.ids = tail.replicate(torch.zeros(1, 32, dtype=torch.int32), ttnn.int32)
+        self.pos = tail.replicate(torch.full((1, 16), -1, dtype=torch.int32), ttnn.int32)
+        self.table_shape = (1 if chunk else rows, 16 * ((context + 2047) // 2048))
+        self.pages = tail.replicate(torch.zeros(self.table_shape, dtype=torch.int32), ttnn.int32)
+        self.embedding = tail.allocate(rows)
+        self.logits = tail.allocate(rows, LOCAL)
+        self.visits = []
+        self.residuals = []
+        self.outputs = []
+        x = self.embedding
+        blocks = ()
+        prior = ()
+        for visit, index in enumerate(VISITS):
+            if visit == 6:
+                entry = x, blocks
+            if visit in (18, 30):
+                prior = (blocks[-1], x)
+                x, blocks = entry
+            if visit == 42:
+                prior = ()
+            residual = tail.allocate(rows)
+            out = tail.allocate(rows)
+            self.visits.append(
+                descriptor(
+                    self.fabric,
+                    visit,
+                    backbone.weights[index],
+                    (*blocks, x),
+                    prior,
+                    self.pos,
+                    self.pages,
+                    cache[visit],
+                    residual,
+                    out,
+                    chunk=chunk,
+                )
+            )
+            self.residuals.append(residual)
+            self.outputs.append(out)
+            if index % 6 == 0:
+                blocks = (*blocks, x)
+            x = out
+        self.final = (*blocks, x)
+
+    def _copy(self, data, dest):
+        host = ttnn.from_torch(
+            data.contiguous(),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.int32,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        ttnn.copy_host_to_device_tensor(host, dest)
+
+    def update(self, ids, positions, pages):
+        ids = ids.flatten()
+        positions = positions.flatten()
+        n = len(ids)
+        if (
+            not 1 <= n <= self.rows
+            or n != len(positions)
+            or pages.ndim != 2
+            or pages.shape[0] != (1 if self.chunk else n)
+        ):
+            raise ValueError((ids.shape, positions.shape, pages.shape))
+        if (
+            int(positions.min()) < -1
+            or int(positions.max()) >= self.context
+            or int(positions.max()) >= 128 * pages.shape[1]
+        ):
+            raise ValueError((positions, self.context, pages.shape))
+        if self.chunk and (positions[0] < 0 or not torch.equal(positions, positions[0] + torch.arange(n))):
+            raise ValueError(positions)
+        tokens = torch.zeros(1, 32, dtype=torch.int32)
+        tokens[0, :n] = torch.where(positions >= 0, ids, 0)
+        pos = torch.full((1, 16), -1, dtype=torch.int32)
+        pos[0, :n] = positions
+        table = torch.zeros(self.table_shape, dtype=torch.int32)
+        width = min(table.shape[1], pages.shape[1])
+        table[: len(pages), :width] = pages[:, :width]
+        self._copy(tokens, self.ids)
+        self._copy(pos, self.pos)
+        self._copy(table, self.pages)
+
+    def eager(self, *, project=True):
+        tail = self.backbone.tail
+        tail.embed(self.ids, self.rows, out=self.embedding)
+        for tensors, program in self.visits:
+            ttnn.generic_op(tensors, program)
+        if project:
+            tail.project(self.final, self.rows, out=self.logits)
+
+    def capture(self, *, project=True):
+        if self.trace is not None:
+            raise RuntimeError("Already captured")
+        self.eager(project=project)
+        ttnn.synchronize_device(self.mesh)
+        trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+        try:
+            self.eager(project=project)
+        finally:
+            ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
+        self.trace = trace
+
+    def execute(self):
+        if self.trace is None:
+            self.eager()
+        else:
+            ttnn.execute_trace(self.mesh, self.trace, cq_id=0, blocking=False)
+
+    def close(self):
+        if self.trace is not None:
+            ttnn.synchronize_device(self.mesh)
+            ttnn.release_trace(self.mesh, self.trace)
+            self.trace = None

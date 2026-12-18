@@ -1,4 +1,4 @@
-Current item: integrated 72-worker decoder | started 2026-12-18 15:58:55 UTC | next: fused layer goldens | latest B1 32768 DRAM utilization: unmeasured
+Current item: all visits and traced graph | started 2026-12-18 16:09:31 UTC | next: first accuracy and decode sweep | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -108,3 +108,7 @@ Estimate 0.8 h to first fused layer golden. On the 72 workers reuse the BF16 dis
 At 5e37418c7cf the convolution test showed a 0.000588 relative error in the batch of 16 on visit 5. Two reads could overwrite the same page-table scratch words on crossing page 16. At 150bd0480ce the fix passed all 24 cases including exact ring updates. Maximum relative FP32 error 7.37e-8. Injected B1/B16/chunk-16 mean 6.17/20.65/28.35 µs. Actual active time for the stage 0.049 h. Wider attention and experts passed first probes. At 128, 512, 2048 rows local attention took 1.076, 4.593, 22.701 ms and global took 1.222, 5.165, 26.441 ms. MoE took 2.122, 3.425, 10.336 ms on visit 0. See [fabric and tail](tt/FABRIC.md).
 
 The complete binary at 150bd0480ce was 79,904 bytes against the default kernel config ring of 70,688 bytes. A scratch compile with size optimization failed on hardware instruction immediates. O2 and specializing the two message cases reduced pack text by 2–4 KiB. The standard mesh worker_l1_size option can reserve an extra 60,416 bytes for the ring with the original binary, preserving the same instructions. Test 1368 KiB of worker memory, allowing 1315 KiB of active buffers and 24 KiB of small L1. Use the plugin's matching option when serving.
+
+### Complete graph and all-visit checks
+
+Estimate 0.45 h. Pass the FP32 visit inputs directly to each fused binary, then separately check the entire autoregressive path against the same prompt. Build persistent graph descriptors with preallocated buffers. Compare traced B1, one active slot in B16 and 16-token prefill chunk logits bit for bit. First fused visit at 578947ccdbc completed in 269 µs for one row and 1169 µs for 16 contiguous tokens including both TP sums. Estimated 25–35 ms for one short decode step before optimization. Integration through this first result took 0.16 h.
