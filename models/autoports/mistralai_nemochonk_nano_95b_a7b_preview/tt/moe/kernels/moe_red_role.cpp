@@ -22,6 +22,9 @@
 // exact in the LoFi row-sum matmul); stats[rank][rt] = sq @ J (row sums, every column) -> stats landing (sent by the
 // DMs); after cb_go (all chips' stats landed): rs = rsqrt(sum_q stats[q] / 768 + eps); rn = round(s * rs * gamma)
 // -> cb_rn bf16 (this chip's 24/TP latent tiles, the J_up input).
+// moe_AG (all-gather tail, B = 1): the acc landing holds every chip's whole 24-tile partial, read as TP x 3 [8,32]
+// tiles; s, sq for all 24 tiles in 3 passes (packed through the [8,32] views cb_s8 / cb_sq8 of cb_s / cb_sq), stats =
+// sum over the 24 [1,32] sq tiles @ J on this core (no stats exchange), rn of this chip's slice (s tiles rank*S..).
 #include "../../fused/kernels/fused_common.hpp"
 #include "../../fused/kernels/ccl.hpp"
 
@@ -49,6 +52,10 @@ constexpr uint32_t R = get_named_compile_time_arg_val("moe_R");
 constexpr uint32_t RT = get_named_compile_time_arg_val("moe_RT");
 constexpr uint32_t TP = get_named_compile_time_arg_val("moe_TP");
 constexpr uint32_t S = get_named_compile_time_arg_val("moe_S");
+constexpr bool AG = get_named_compile_time_arg_val("moe_AG") != 0;
+constexpr uint32_t cb_s8 = get_named_compile_time_arg_val("moe_cb_s8");
+constexpr uint32_t cb_sq8 = get_named_compile_time_arg_val("moe_cb_sq8");
+static_assert(!AG || (R == 1 && RT == 1), "all-gather tail: B = 1 only");
 constexpr uint32_t cb_acc = get_named_compile_time_arg_val("moe_cb_acc");
 constexpr uint32_t cb_stats = get_named_compile_time_arg_val("moe_cb_stats");
 constexpr uint32_t cb_gamma = get_named_compile_time_arg_val("moe_cb_gamma");
@@ -189,65 +196,117 @@ void kernel_main() {
     const uint32_t inv_n = get_arg_val<uint32_t>(1);
     const uint32_t eps = get_arg_val<uint32_t>(2);
     constexpr uint32_t NS = RT * S;
-    compute_kernel_hw_startup(cb_acc, cb_acc, cb_s);
-    cb_wait_front(cb_acc, TP * NS);
-    tr.mark(0x301);
-    cb_reserve_back(cb_s, NS);
-    cb_reserve_back(cb_sq, NS);
-    // full-sync DEST: tile i of the TP sources in 0..TP-1 -> s in 0, round(s^2) in 7 (one SFPU pass). s and sq are
-    // both fp32 CBs (sq has 1+6 mantissa bits: exact as the row-sum matmul's srcB), so the packer keeps one format
-    // and the unpack / SFPU inits are done once.
-    copy_init(cb_acc);
-    MATH(moe_sfpu::init());
-    pack_reconfig_data_format(cb_s);
-    for (uint32_t i = 0; i < NS; ++i) {
-        tile_regs_acquire();
-        for (uint32_t q = 0; q < TP; ++q) {
-            copy_tile(cb_acc, q * NS + i, q);
+    constexpr uint32_t NQ = AG ? 1 : TP;      // stats tiles summed per row tile (AG: this core's own total)
+    constexpr uint32_t NSA = AG ? 24 : NS;    // [R,32] tiles of s (AG: all 24 latent tiles)
+    const uint32_t s0 = AG ? rank * S : 0;    // this chip's slice in s
+    if constexpr (AG) {
+        constexpr uint32_t NG = 3;  // [8,32] views of the 24 [1,32] tiles
+        compute_kernel_hw_startup(cb_acc, cb_acc, cb_s8);
+        cb_wait_front(cb_acc, TP * NG);
+        tr.mark(0x301);
+        cb_reserve_back(cb_s8, NG);
+        cb_reserve_back(cb_sq8, NG);
+        copy_init(cb_acc);
+        MATH(moe_sfpu::init());
+        pack_reconfig_data_format(cb_s8);
+        for (uint32_t i = 0; i < NG; ++i) {
+            tile_regs_acquire();
+            for (uint32_t q = 0; q < TP; ++q) {
+                copy_tile(cb_acc, q * NG + i, q);
+            }
+            MATH(moe_sfpu::sum_sq<moe_sfpu::it_for<8>>(0, TP, 7));
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(0, cb_s8, i);
+            pack_tile<true>(7, cb_sq8, i);
+            tile_regs_release();
         }
-        MATH(moe_sfpu::sum_sq<moe_sfpu::it_for<R>>(0, TP, 7));
+        cb_push_back(cb_s8, NG);
+        cb_push_back(cb_sq8, NG);
+        // the same bytes, as 24 [1,32] tiles (alias ids of the same allocation)
+        cb_reserve_back(cb_s, NSA);
+        cb_push_back(cb_s, NSA);
+        cb_reserve_back(cb_sq, NSA);
+        cb_push_back(cb_sq, NSA);
+        cb_wait_front(cb_sq, NSA);
+        cb_wait_front(cb_j, 1);
+        cb_reserve_back(cb_stats, 1);
+        reconfig_full_operand(cb_j, cb_sq);
+        custom_mm_block_init<false, DEF>(cb_sq, cb_j, cb_stats, 1);
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < NSA; ++j) {
+            custom_mm_block<DEF>(cb_sq, cb_j, j, 0, 0, 1, 1);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile<true>(0, cb_s, i);
-        pack_tile<true>(7, cb_sq, i);
+        pack_tile<true>(0, cb_stats, 0);
         tile_regs_release();
-    }
-    cb_push_back(cb_s, NS);
-    cb_push_back(cb_sq, NS);
-    // row sums of this chip's slice: stats[rank][rt] = sum_j sq[rt][j] @ J
-    cb_wait_front(cb_sq, NS);
-    cb_wait_front(cb_j, 1);
-    cb_reserve_back(cb_stats, TP * RT);
-    reconfig_full_operand(cb_j, cb_sq);
-    custom_mm_block_init<false, DEF>(cb_sq, cb_j, cb_stats, 1);
-    for (uint32_t rt = 0; rt < RT; ++rt) {
-        tile_regs_acquire();
-        for (uint32_t j = 0; j < S; ++j) {
-            custom_mm_block<DEF>(cb_sq, cb_j, rt * S + j, 0, 0, 1, 1);
+        custom_mm_block_uninit<DEF>(cb_stats);
+        cb_push_back(cb_stats, 1);
+        tr.mark(0x302);
+        cb_wait_front(cb_stats, 1);
+        tr.mark(0x303);
+    } else {
+        compute_kernel_hw_startup(cb_acc, cb_acc, cb_s);
+        cb_wait_front(cb_acc, TP * NS);
+        tr.mark(0x301);
+        cb_reserve_back(cb_s, NS);
+        cb_reserve_back(cb_sq, NS);
+        // full-sync DEST: tile i of the TP sources in 0..TP-1 -> s in 0, round(s^2) in 7 (one SFPU pass). s and sq are
+        // both fp32 CBs (sq has 1+6 mantissa bits: exact as the row-sum matmul's srcB), so the packer keeps one format
+        // and the unpack / SFPU inits are done once.
+        copy_init(cb_acc);
+        MATH(moe_sfpu::init());
+        pack_reconfig_data_format(cb_s);
+        for (uint32_t i = 0; i < NS; ++i) {
+            tile_regs_acquire();
+            for (uint32_t q = 0; q < TP; ++q) {
+                copy_tile(cb_acc, q * NS + i, q);
+            }
+            MATH(moe_sfpu::sum_sq<moe_sfpu::it_for<R>>(0, TP, 7));
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(0, cb_s, i);
+            pack_tile<true>(7, cb_sq, i);
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile<true>(0, cb_stats, rank * RT + rt);
-        tile_regs_release();
+        cb_push_back(cb_s, NS);
+        cb_push_back(cb_sq, NS);
+        // row sums of this chip's slice: stats[rank][rt] = sum_j sq[rt][j] @ J
+        cb_wait_front(cb_sq, NS);
+        cb_wait_front(cb_j, 1);
+        cb_reserve_back(cb_stats, TP * RT);
+        reconfig_full_operand(cb_j, cb_sq);
+        custom_mm_block_init<false, DEF>(cb_sq, cb_j, cb_stats, 1);
+        for (uint32_t rt = 0; rt < RT; ++rt) {
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < S; ++j) {
+                custom_mm_block<DEF>(cb_sq, cb_j, rt * S + j, 0, 0, 1, 1);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(0, cb_stats, rank * RT + rt);
+            tile_regs_release();
+        }
+        custom_mm_block_uninit<DEF>(cb_stats);
+        cb_push_back(cb_stats, TP * RT);
+        tr.mark(0x302);
+        // all chips' stats landed
+        cb_wait_front(cb_go, 1);
+        cb_wait_front(cb_stats, TP * RT);
+        tr.mark(0x303);
     }
-    custom_mm_block_uninit<DEF>(cb_stats);
-    cb_push_back(cb_stats, TP * RT);
-    tr.mark(0x302);
-    // all chips' stats landed
-    cb_wait_front(cb_go, 1);
-    cb_wait_front(cb_stats, TP * RT);
-    tr.mark(0x303);
     reconfig_full_operand(cb_stats, cb_stats);
     cb_reserve_back(cb_rs, RT);
     pack_reconfig_data_format(cb_rs);
     for (uint32_t rt = 0; rt < RT; ++rt) {
         tile_regs_acquire();
         copy_init(cb_stats);
-        for (uint32_t q = 0; q < TP; ++q) {
+        for (uint32_t q = 0; q < NQ; ++q) {
             copy_tile(cb_stats, q * RT + rt, q);
         }
         MATH(moe_sfpu::rms_init());
-        MATH(moe_sfpu::sum_rms<moe_sfpu::it_for<R>>(0, TP, inv_n, eps));
+        MATH(moe_sfpu::sum_rms<moe_sfpu::it_for<R>>(0, NQ, inv_n, eps));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile<true>(0, cb_rs, rt);
@@ -256,7 +315,7 @@ void kernel_main() {
     cb_push_back(cb_rs, RT);
     cb_wait_front(cb_rs, RT);
     cb_wait_front(cb_gamma, S);
-    cb_wait_front(cb_s, NS);
+    cb_wait_front(cb_s, NSA);
     cb_reserve_back(cb_rn, NS);
     pack_reconfig_data_format(cb_rn);
     // 3 tiles per pass (full-sync DEST): s in 0..2, rs in 3, gamma in 4..6 -> rn in 0..2 (s, rs, gamma: fp32 CBs
@@ -267,7 +326,7 @@ void kernel_main() {
         for (uint32_t j0 = 0; j0 < S; j0 += 3) {
             tile_regs_acquire();
             for (uint32_t q = 0; q < 3; ++q) {
-                copy_tile(cb_s, rt * S + j0 + q, q);
+                copy_tile(cb_s, s0 + rt * S + j0 + q, q);
             }
             copy_tile(cb_rs, rt, 3);
             for (uint32_t q = 0; q < 3; ++q) {

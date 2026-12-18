@@ -35,7 +35,9 @@ import torch
 import ttnn
 
 from ..fused.hub import rows_for
-from ..fused.program import Role, Variant, cb_addr, crs, rects, tile_bytes
+from dataclasses import dataclass
+
+from ..fused.program import CB, MAX_CB, Role, Variant, cb_addr, crs, rects, tile_bytes
 from ..fused.streamer import Dest, noc_xy
 from . import layout as L
 
@@ -44,6 +46,58 @@ REC = 192  # candidate record bytes (router_stage.hpp CAND_WORDS * 4)
 NSUB_MAX = 4  # sub-routers per token (router K-split; moe_router_role.cpp)
 # SFPU passes only over the rows an [R,32] operand occupies (moe_sfpu.h it_for); opt-in until verified on device
 SFPU_DEFINES = [("MOE_SFPU_ROWS", "1")] if os.environ.get("NEMO_MOE_SFPU_ROWS") == "1" else []
+# Tail as ONE all-gather (B = 1 only): every chip multicasts its whole 24-tile partial; each RED core sums the TP
+# planes for all 24 tiles (3 SFPU passes over [8,32] views of the [1,32] tiles), takes the row sum of squares itself
+# and norms its slice: no reduce-scatter + stats all-gather (two fabric rounds -> one). Opt-in until verified.
+TAIL_AG = os.environ.get("NEMO_MOE_TAIL_AG") == "1"
+
+
+def tail_ag(R, RT, TP):
+    return TAIL_AG and R == 1 and RT == 1 and TP > 1
+
+
+@dataclass
+class ViewsCB(CB):
+    """One L1 allocation under several CB ids, each with its own tile shape (views: [(id, dtype, tile)]): the
+    [8,32] view packs 8 latent [1,32] tiles at once, the [1,32] view feeds the per-tile matmul / norm."""
+
+    ids: tuple = ()
+    views: tuple = ()
+
+    def descriptor(self, chip_tensor=None):
+        return ttnn.CBDescriptor(
+            total_size=self.page * self.pages,
+            core_ranges=crs(self.cores),
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=tile_bytes(dt, tl[0]),
+                                        tile=ttnn.TileDescriptor(tl[0], tl[1], False))
+                for i, dt, tl in self.views
+            ],
+        )
+
+
+def views_cb(prog, name, cores, nbytes, views):
+    """ViewsCB with the lowest free ids on `cores`; views: [(dtype, tile)] -> list of ids (same order)."""
+    if name in prog.cbs:
+        raise ValueError(f"CB {name} allocated twice")
+    mine = {(c.x, c.y) for c in cores}
+    used = set()
+    for o in prog.cbs.values():
+        if mine & {(c.x, c.y) for c in o.cores}:
+            used.update(getattr(o, "ids", ()) or (o.id,))
+            used.add(o.pad_id)
+    ids = []
+    for _ in views:
+        i = next(i for i in range(MAX_CB + 1) if i not in used and i not in ids)
+        if i >= MAX_CB:
+            raise ValueError(f"out of CB ids ({MAX_CB}) for {name}")
+        ids.append(i)
+    for dt, tl in views:
+        assert nbytes % tile_bytes(dt, tl[0]) == 0, (name, dt, tl)
+    vs = tuple((i, dt, tl) for i, (dt, tl) in zip(ids, views))
+    prog.cbs[name] = ViewsCB(ids[0], name, list(cores), nbytes, 1, views[0][0], views[0][1], None, ids=tuple(ids),
+                             views=vs)
+    return ids
 
 
 def router_split(B, TP=4):
@@ -88,8 +142,10 @@ class MoEResident:
         self.LT = self.EPC // 32
         self.tb32, self.tb16 = tile_bytes(ttnn.float32, self.R), tile_bytes(ttnn.bfloat16, self.R)
         R, RT, TP, B = self.R, self.RT, self.TP, batch
+        self.ag = tail_ag(R, RT, TP)  # acc landing: TP whole 24-tile planes (all-gather tail) instead of TP slices
         sizes = {"logits": 2 * RT * self.LT * self.tb32, "x": RT * 24 * self.tb16, "cand": TP * B * NSUB_MAX * REC,
-                 "routes": B * ROUTE, "acc": TP * RT * self.S * self.tb32, "stats": TP * RT * self.tb32}
+                 "routes": B * ROUTE, "acc": TP * RT * (24 if self.ag else self.S) * self.tb32,
+                 "stats": TP * RT * self.tb32}
         self.sizes = sizes
         self.cores = grid_cores(mesh)
         self.t, self.rows = {}, {}
@@ -279,9 +335,12 @@ class MoEDecode:
         assert GP in (1, 2, 4) and (not res.resident or GP <= 2)
         self.logits_plane = RT * LT * tb32  # bytes between partial planes: partial p of tile n, row tile rt at
         # addr("logits") + res.logits_off(n, rt) + p * logits_plane; logits_count must count every partial
+        AG = self.ag = res.ag
+        NG = 24 // 8  # all-gather tail: [8,32] views of a chip's 24 [1,32] latent tiles
         lspec = {"logits": (rt_c, f32, GP * RT * LT, T, None), "x": (ex, bf16, RT * 24, T, None),
                  "cand": ((), u32, TP * B * NSUB, (32, 32), REC), "routes": ((), u32, B, (32, 32), ROUTE),
-                 "acc": ([red], f32, TP * RT * S, T, None), "stats": ([red], f32, TP * RT, T, None)}
+                 "acc": ([red], f32, TP * NG, (8, 32), None) if AG else ([red], f32, TP * RT * S, T, None),
+                 "stats": ([red], f32, TP * RT, T, None)}
         for k, (cons, dt, pages, tl, page) in lspec.items():
             if res.resident:
                 self._addr[k] = res.addr(k)
@@ -307,8 +366,12 @@ class MoEDecode:
         cb_acc, cb_stats = land_cb["acc"], land_cb["stats"]
         cb_gamma = prog.cb(f"{n}.gamma", [red], f32, S, tile=T)
         cb_j = prog.cb(f"{n}.j", [red], bf16, 1)
-        cb_s = prog.cb(f"{n}.s", [red], f32, RT * S, tile=T)
-        cb_sq = prog.cb(f"{n}.sq", [red], f32, RT * S, tile=T)  # 1+6-bit values: exact as fp32 srcB
+        if AG:  # s and sq of all 24 tiles: packed through the [8,32] view, read per [1,32] tile
+            cb_s8, cb_s = views_cb(prog, f"{n}.s", [red], 24 * tb32, [(f32, (8, 32)), (f32, T)])
+            cb_sq8, cb_sq = views_cb(prog, f"{n}.sq", [red], 24 * tb32, [(f32, (8, 32)), (f32, T)])
+        else:
+            cb_s = cb_s8 = prog.cb(f"{n}.s", [red], f32, RT * S, tile=T)
+            cb_sq = cb_sq8 = prog.cb(f"{n}.sq", [red], f32, RT * S, tile=T)  # 1+6-bit values: exact as fp32 srcB
         cb_rs = prog.cb(f"{n}.rs", [red], f32, RT, tile=T)
         cb_rn = prog.cb(f"{n}.rn", [red], bf16, RT * S, tile=T)
         cb_go = prog.cb(f"{n}.go", [red], u32, 1, page=128)
@@ -386,7 +449,9 @@ class MoEDecode:
             k = cidx[(core.x, core.y)]
             rank = chip[1]
             owner, off = (CT * k) // S, (CT * k) % S
-            if owner == rank:
+            if AG:  # this chip's whole partial: plane [rank] of the acc landing
+                dst, sem = self.addr("acc") + (rank * 24 + CT * k) * tb32, s_acc_local
+            elif owner == rank:
                 dst, sem = self.addr("acc") + ((rank * RT) * S + off) * tb32, s_acc_local
             else:
                 dst, sem = cb_addr(cb_accout, ((owner * RT) * S + off) * tb32), s_accout
@@ -478,23 +543,33 @@ class MoEDecode:
                 ops += [OP_DEST, self.addr("x"), 1, RT * 24 * tb16, len(ds)]
                 for d in ds:
                     ops += d.words()
-            if TP > 1:
-                ops += [OP_WAIT, s_accout, NCc - local_k]
-            if accs:
-                ops += send_op(accs, g["acc"], hop, 0)
-            if not fwd:
-                ops += [OP_WAIT, s_acc_local, local_k]
-                if TP > 1:
-                    ops += [OP_GWAIT, g["acc"], (TP - 1) * n_acc]
-                ops += [OP_PUSH, cb_acc, TP * RT * S]
-            ops += [OP_WAITCB, cb_stats, TP * RT]
-            if rng:
-                ops += send_op(sts, g["stats"], mc, rng)
-            if not fwd:
-                if TP > 1:
-                    ops += [OP_GWAIT, g["stats"], (TP - 1) * n_st]
-                ops += [OP_PUSH, cb_go, 1]
+            if AG:  # this chip's whole partial plane to every peer (line multicast per direction)
+                pl = self.addr("acc") + rank * 24 * tb32
+                plane = [(s, nb, d, None) for s, nb, d in chunks(pl, pl, 24 * tb32)]
+                ops += [OP_WAIT, s_acc_local, NCc]
+                if rng:
+                    ops += send_op(plane, g["acc"], mc, rng)
+                if not fwd:
+                    ops += [OP_GWAIT, g["acc"], (TP - 1) * len(plane)]
+                    ops += [OP_PUSH, cb_acc, TP * NG]
             else:
+                if TP > 1:
+                    ops += [OP_WAIT, s_accout, NCc - local_k]
+                if accs:
+                    ops += send_op(accs, g["acc"], hop, 0)
+                if not fwd:
+                    ops += [OP_WAIT, s_acc_local, local_k]
+                    if TP > 1:
+                        ops += [OP_GWAIT, g["acc"], (TP - 1) * n_acc]
+                    ops += [OP_PUSH, cb_acc, TP * RT * S]
+                ops += [OP_WAITCB, cb_stats, TP * RT]
+                if rng:
+                    ops += send_op(sts, g["stats"], mc, rng)
+                if not fwd:
+                    if TP > 1:
+                        ops += [OP_GWAIT, g["stats"], (TP - 1) * n_st]
+                    ops += [OP_PUSH, cb_go, 1]
+            if fwd:
                 d = up_act_dest(chip)
                 ops += [OP_WAITCB, cb_rn, RT * S, OP_DEST, cb_addr(cb_rn), RT, S * tb16, 1] + d.words()
             ops += [OP_END]
@@ -522,7 +597,8 @@ class MoEDecode:
 
         prog.add_role(Role(
             f"{n}.red", f"{KDIR}/moe_red_role.cpp",
-            {"moe_R": R, "moe_RT": RT, "moe_TP": TP, "moe_S": S, "moe_cb_acc": cb_acc, "moe_cb_stats": cb_stats,
+            {"moe_R": R, "moe_RT": RT, "moe_TP": TP, "moe_S": S, "moe_AG": int(AG), "moe_cb_s8": cb_s8,
+             "moe_cb_sq8": cb_sq8, "moe_cb_acc": cb_acc, "moe_cb_stats": cb_stats,
              "moe_cb_gamma": cb_gamma, "moe_cb_j": cb_j, "moe_cb_s": cb_s, "moe_cb_sq": cb_sq, "moe_cb_rs": cb_rs,
              "moe_cb_rn": cb_rn, "moe_cb_go": cb_go, "moe_cb_scr": cb_dscr},
             [Variant([red])], unpack_fp32_cbs=(cb_acc, cb_stats, cb_s, cb_rs, cb_gamma), dst_full_sync=True,

@@ -212,6 +212,12 @@ def main():
             # pre-norm latent: the red core's acc landing (TP source partials of this chip's slice)
             accs = []
             for c, b in enumerate(res.read("acc", red)):
+                if res.ag:  # all-gather tail: TP whole 24-tile partials; this chip's slice of their sum
+                    nb = 24 * res.tb32
+                    full = sum(from_rtiles(b[q * nb:(q + 1) * nb].contiguous(), B, 24 * 32, R, RT, torch.float32)
+                               for q in range(TP))
+                    accs.append(full[:, c * S * 32:(c + 1) * S * 32])
+                    continue
                 nb = RT * S * res.tb32
                 accs.append(sum(from_rtiles(b[q * nb:(q + 1) * nb].contiguous(), B, S * 32, R, RT, torch.float32)
                                 for q in range(TP)))
