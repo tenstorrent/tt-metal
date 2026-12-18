@@ -40,8 +40,16 @@ ttnn::Tensor create_group_norm_input_mask_impl(
     int64_t tile_width,
     int64_t rows_in_last_tile) {
     TT_FATAL(num_cores_across_channel > 0, "create_group_norm_input_mask: num_cores_across_channel must be > 0.");
+    // Non-aligned C splits across cores when the padded C divides into slices of whole tiles and whole groups
+    // (C=40, 5 groups of 8: 2 slices of 32, 4 groups each; the last slice's extra groups cover only tile padding).
+    // Otherwise num_groups must be divisible by num_cores_across_channel.
+    const int64_t padded_channel = ((num_channel + tile_width - 1) / tile_width) * tile_width;
+    const bool non_aligned_split = num_channel % tile_width != 0 && num_cores_across_channel > 1 &&
+                                   padded_channel % num_cores_across_channel == 0 &&
+                                   (padded_channel / num_cores_across_channel) % tile_width == 0 &&
+                                   (padded_channel / num_cores_across_channel) % (num_channel / num_groups) == 0;
     TT_FATAL(
-        num_groups % num_cores_across_channel == 0,
+        non_aligned_split || num_groups % num_cores_across_channel == 0,
         "create_group_norm_input_mask: num_groups ({}) must be divisible by num_cores_across_channel ({}). "
         "The num_virtual_cols / num_cores_across_channel value must evenly divide both "
         "the channels into tiles and the number of groups.",
@@ -63,7 +71,9 @@ ttnn::Tensor create_group_norm_input_mask_impl(
     const int64_t out_tile_height = tile_height;
     const int64_t out_mask_width = block_wt * tile_width;
 
-    const int64_t num_groups_per_core = num_groups / num_cores_across_channel;
+    const int64_t num_groups_per_core = non_aligned_split
+                                            ? (padded_channel / num_cores_across_channel) / (num_channel / num_groups)
+                                            : num_groups / num_cores_across_channel;
     const int64_t num_cols_per_group = num_channel / num_groups;
 
     std::vector<int64_t> start_strides;
