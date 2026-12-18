@@ -24,21 +24,6 @@ def compare(mesh, checkpoint, directory, gold, pages, options):
     base = check(
         mesh, checkpoint, gold, 5, edge.ROW, 1, **CONTROL, last_position=True, edge_pages=pages, precise_tau=True
     )
-    if options:
-        test = check(
-            mesh,
-            checkpoint,
-            gold,
-            5,
-            edge.ROW,
-            1,
-            **CONTROL,
-            last_position=True,
-            edge_pages=pages,
-            precise_tau=True,
-            float_options=options,
-        )
-        torch.testing.assert_close(test, base, atol=0, rtol=0)
     common = {k: v for k, v in CONTROL.items() if k not in ("wide", "dynamic", "dense")}
     prior = None
     for batch in (1, 16):
@@ -59,6 +44,54 @@ def compare(mesh, checkpoint, directory, gold, pages, options):
             torch.testing.assert_close(data, prior.expand_as(data), atol=0, rtol=0)
         prior = data
         print("exact", pages, batch, flush=True)
+    if options:
+        test = check(
+            mesh,
+            checkpoint,
+            gold,
+            5,
+            edge.ROW,
+            1,
+            **CONTROL,
+            last_position=True,
+            edge_pages=pages,
+            precise_tau=True,
+            float_options=options,
+        )
+        torch.testing.assert_close(test, base, atol=0, rtol=0)
+        print("exact options", pages, options, flush=True)
+
+
+def isolate(mesh, checkpoint, gold, failures):
+    # Every test uses the last row of the same page, identical projections
+    # and a read-only page repeated just past the 32-stripe rollover.
+    pages = 65
+    opts = dict(**CONTROL, last_position=True, edge_pages=pages, precise_tau=True)
+    args = mesh, checkpoint, gold, 5, edge.ROW, 1
+    base = check(*args, **opts)
+    merged = ("cache", "store", "aligned")
+    cast = (*merged, "exp8", "cast")
+    nine = (*cast, "mop", "double", "rel", "ahead")
+    modes = (
+        merged,
+        ("exp8",),
+        ("exp8", "cast"),
+        cast,
+        nine,
+        (*nine, "fold"),
+        (*nine, "tile"),
+        (*nine, "tile", "bias"),
+        (*nine, "tile", "bias", "fold"),
+    )
+    for mode in modes:
+        print("isolate", pages, mode, flush=True)
+        try:
+            context = check(*args, **opts, float_options=mode)
+            torch.testing.assert_close(context, base, rtol=0, atol=0)
+            print("exact isolate", pages, mode, flush=True)
+        except AssertionError as exc:
+            failures.append(("isolate", mode, str(exc)))
+            print("failed isolate", pages, mode, str(exc), flush=True)
 
 
 def resumed(mesh, checkpoint, gold, visit, options):
@@ -77,6 +110,7 @@ def main():
     parser.add_argument("--float-options", nargs="+", default=())
     parser.add_argument("--tiles", nargs="+", choices=("cast", "double", "mop", "rel", "ahead"))
     parser.add_argument("--resumed", action="store_true")
+    parser.add_argument("--isolate", action="store_true")
     args = parser.parse_args()
     if args.resumed and not args.float_options:
         parser.error("--resumed requires --float-options")
@@ -97,6 +131,8 @@ def main():
             except AssertionError as exc:
                 print("failed", pages, str(exc), flush=True)
                 failures.append((pages, str(exc)))
+        if args.isolate:
+            isolate(mesh, checkpoint, gold, failures)
         if args.tiles or args.resumed:
             long = directory.parent / "prefill_34816"
             for visit in (5, 0):

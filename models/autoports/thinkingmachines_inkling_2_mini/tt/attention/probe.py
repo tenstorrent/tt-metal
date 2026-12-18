@@ -394,7 +394,9 @@ def check(
         )
         timed = build(mesh, batch, full, *tensors, sdpa, **timed_options)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
-        floor = batch * (measured_position if full else min(measured_position, 1023)) * 1024 / 512000
+        floor = (
+            batch * (measured_position if full else min(measured_position, 1023)) * (2048 if paired else 1024) / 512000
+        )
         print("timing", visit, batch, measured_position, us, "us", floor, "us useful KV floor", flush=True)
         if clocks:
             clocked = build(mesh, batch, full, *tensors, sdpa, clocks=True, **timed_options)

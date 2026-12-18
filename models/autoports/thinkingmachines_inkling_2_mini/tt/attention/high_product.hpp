@@ -67,6 +67,59 @@ __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ sr
     }
 #endif
 }
+#ifdef INK_HEAD_PLANES
+// Narrow QK, relative and PV each consume at most three live rows,
+// in the top pair of faces. SDPA reads only those rows downstream.
+// No output element depends on another row of a matrix product.
+__attribute__((noinline)) inline void split_heads_input(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
+#ifdef INK_HEAD_VECTOR
+    constexpr unsigned vl = 24;
+    const auto columns = __riscv_vand_vx_u32m8(__riscv_vid_v_u32m8(vl), 3, vl);
+    auto mask = [&](unsigned p) { return __riscv_vmsne_vx_u32m8_b4(columns, p, vl); };
+    const auto a = mask(0), b = mask(1), c = mask(2), d = mask(3);
+    unsigned end = 256;
+    asm volatile("" : "+r"(end));
+#pragma GCC unroll 1
+    for (unsigned i = 0; i < end; i += 128) {
+        auto x = __riscv_vle32_v_u32m8(src + i, vl);
+        auto put = [&](unsigned p, vbool4_t use) {
+            auto two = __riscv_vmerge_vxm_u32m8(x, 0, use, vl);
+            __riscv_vse32_v_u32m8(dst + i + p * 512, __riscv_vand_vx_u32m8(two, 65535, vl), vl);
+            __riscv_vse32_v_u32m8(dst + i + (p + 1) * 512, __riscv_vand_vx_u32m8(two, 0xffff0000, vl), vl);
+        };
+        put(0, a);
+        put(2, b);
+        put(4, c);
+        put(6, d);
+    }
+#else
+    constexpr unsigned vl = 8;
+    const auto columns = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(vl), 3, vl);
+    auto mask = [&](unsigned p) {
+        auto use = __riscv_vmseq_vx_u32m2_b16(columns, p / 2, vl);
+        return __riscv_vmerge_vxm_u32m2(__riscv_vmv_v_x_u32m2(0, vl), p % 2 ? 0xffff0000u : 65535u, use, vl);
+    };
+    const auto a = mask(0), b = mask(1), c = mask(2), d = mask(3);
+    const auto e = mask(4), f = mask(5), g = mask(6), h = mask(7);
+    for (unsigned t = 0; t < 6; ++t) {
+        unsigned i = t / 3 * 128 + (t % 3) * 8;
+        auto x = __riscv_vle32_v_u32m2(src + i, vl);
+        auto put = [&](unsigned p, vuint32m2_t m) {
+            __riscv_vse32_v_u32m2(dst + i + p * 512, __riscv_vand_vv_u32m2(x, m, vl), vl);
+        };
+        put(0, a);
+        put(1, b);
+        put(2, c);
+        put(3, d);
+        put(4, e);
+        put(5, f);
+        put(6, g);
+        put(7, h);
+    }
+#endif
+}
+#endif
+
 #endif
 
 #ifdef INK_CACHE_PLANES
@@ -118,7 +171,15 @@ inline void high_product(unsigned activation, unsigned weights) {
     [[maybe_unused]] auto source = DataflowBuffer(A).get_tile_address(activation);
     planes.reserve_back(8);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-    split_high(reinterpret_cast<const uint32_t*>(source), reinterpret_cast<uint32_t*>(planes.get_write_ptr() << 4));
+#ifdef INK_HEAD_PLANES
+    if constexpr (A == 18 || A == 25) {
+        split_heads_input(
+            reinterpret_cast<const uint32_t*>(source), reinterpret_cast<uint32_t*>(planes.get_write_ptr() << 4));
+    } else
+#endif
+    {
+        split_high(reinterpret_cast<const uint32_t*>(source), reinterpret_cast<uint32_t*>(planes.get_write_ptr() << 4));
+    }
 #endif
     planes.push_back(8);
     planes.wait_front(8);
