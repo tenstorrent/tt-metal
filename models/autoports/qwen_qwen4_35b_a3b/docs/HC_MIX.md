@@ -195,3 +195,36 @@ Consequence: on chip1 the right-hand banks 4..7 are nearest to logical column 5,
 differ. Every placement that uses the mesh map puts chip1's right-side readers one column off: the MoE experts
 (columns 6,7) and `near_banks`. This explains the chip0 / chip1 split in the near-bank A/B (chip1 -2.5 us, chip0 +3 us).
 Per-chip placement would need per-chip runtime args (the programs are already built per mesh coordinate).
+
+## Program overhead and HC mix critical path at B=1 (job 9, step A)
+
+**Per-program overhead** (tests/probe_launch.py, tests/probe_progspan.py):
+- Dispatch of an empty 110-core program: 6.3 us. It depends strongly on how scattered the kernel groups are:
+
+  | groups | per program |
+  |---|---|
+  | 8 row rectangles | 9 us |
+  | 8 groups of every 8th core | 34 us |
+  | 2 groups of alternate cores | 94 us |
+  | GDN role sets | 29 us (15 us without the leader group) |
+  | MoE role sets | 43 us (expert cells alone: 31 us) |
+
+- With a 100 us busy kernel, all of that dispatch overlaps the running program: 103-105 us per program whatever the roles.
+- Binaries of the size a fused GDN+MoE program would have (21 KB per RISC, 10 groups), alternating between two programs: +5 us per program.
+- Real programs, one isolated run, chips aligned by the all-reduce exchange (one-way 5.1 us). MoE: chip1 starts 8.1 us before chip0 and
+  ends 7.4 us after chip0 (it receives chip0's partial last). Traced 115.3 us vs chip0 span 94.2 us: 21 us =
+  8 (start skew) + 7.4 (remote AR tail) + ~4 (dispatch gap) + ~2. GDN: 142.2 vs 124.4 us.
+
+**HC mix critical path, MoE, B=1, chip0** (us from chip0 start): x in 12.2 (queued behind the 4.7 MB weight blob
+on NCRISC), ss sent 14.4, weights in 15.9, GO 17.2 (cross-chip ss), r in 19.2, dp sent 24.8, reducers' h sent 30.1,
+h mcast 32.2 (cross-chip h), bin sent 38.5, xm mcast 42.1. QSA (from the QSA agent): xf mcast 65.3. GDN: weights
+19.0, bin sent 47.2, xf 66.9 (= projection weights ready: 22.6 MB per chip incl. the HC blob, floor 47.6 us).
+
+Serial on the path: x behind the weights, then 2 cross-chip hops (ss -> r, dp -> h), with dp waiting for r.
+Redesign bounds:
+1. HC blob resident in L1: each program refills the next program's 74 KB/core blob in its idle DRAM window.
+   This is the wd/wu CBs backed by one persistent L1 tensor shared by all programs (net L1 change zero).
+   x then arrives at ~2 us and GO at ~6. GDN's projection stream starts at ~6 instead of 21, xf at ~44 instead of 67.
+   MoE xm at ~31 instead of 42.
+2. dp independent of r (dp = r * (x.nw).wd per row), and ss sent together with dp: one cross-chip hop instead of 2.
+   MoE xm at ~25 us.
