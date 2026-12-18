@@ -322,6 +322,7 @@ void kernel_main() {
         noc_semaphore_wait_min(L1W(get_semaphore(s_const)), 1);
     }
     cb_push_back(cb_const, N_CONST);
+    tr.mark(0x10);
     const uint32_t zero_tile = cbase + K_ZERO * 2048;
 
     // ---- position, page table, local key groups
@@ -360,6 +361,7 @@ void kernel_main() {
         cb_push_back(cb_meta, 1);
         *L1W(get_semaphore(s_meta)) = 1;  // BRISC may read the meta copy
     }
+    tr.mark(0x11);
     if constexpr (IN_LAND) {
         const uint32_t rt = u / RR, r = u % RR;
         // ---- h statistics for the q-LayerNorm: core g takes the 32x32 views g, g + G, .. of its user's act row tile
@@ -376,6 +378,7 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(cb_kvrm, 32);
         }
+        tr.mark(0x12);
         noc_semaphore_wait_min(L1W(get_semaphore(s_lidx)), c_lidx);
         const uint32_t lidx = carg(A_LIDX) + rt * LIDX_RT + r * 64;  // + n RR 128: face 0 of tile n, + RR 64: face 1
         // ---- leader: qi_raw (tiles 0..15: head h, d chunk k = tile 4h + k) as rows h of 4 fp32 tiles, ki_raw
@@ -411,6 +414,7 @@ void kernel_main() {
             }
         }
         noc_semaphore_wait_min(L1W(get_semaphore(s_qln)), 1);  // the leader's normalized tiles landed
+        tr.mark(0x13);
         const uint32_t r_new = t & 31;
         if (owner) {
             for (uint32_t k = 0; k < 4; ++k) {  // key [32k + c] = I_KLN row k -> I_KNEW tile k, row t % 32
@@ -594,6 +598,7 @@ void kernel_main() {
     const uint32_t xb = dm(o_xchg);
     volatile tt_l1_ptr uint32_t* X = L1W(xb);
     noc_semaphore_wait(L1W(get_semaphore(s_meta)), 1);
+    tr.mark(0x10);
     const uint32_t ngroups = X[X_META + M_NGROUPS], dense = X[X_META + M_DENSE], owner = X[X_META + M_OWNER];
     const uint32_t t = X[X_META + M_T], jlast = X[X_META + M_JLAST], lim_last = X[X_META + M_LIM];
     // combiner: reserve the stack (senders write into it)
@@ -642,14 +647,17 @@ void kernel_main() {
             noc_semaphore_inc(peer_addr(0, get_semaphore(s_stat)), 1);
             noc_async_atomic_barrier();
             cb_pop_front(cb_mx, 2);
+            tr.mark(0x11);
         }
         if (g == 0) {
             noc_semaphore_wait_min(L1W(get_semaphore(s_stat)), NW);
+            tr.mark(0x12);
             cb_push_back(cb_M, 2);
             cb_reserve_back(cb_M, 3);  // pad to the whole CB: the combiner phases start at its base again
             cb_push_back(cb_M, 3);
             // normalized indexer q (4 tiles) and new key (1 tile) from TRISC -> every core's cb_in
             cb_wait_front(cb_cout, COUT_PAGES);
+            tr.mark(0x13);
             group_put(get_read_ptr(cb_cout), base_of(cb_in), N_LN * 2048, s_qln);
             cb_pop_front(cb_cout, COUT_PAGES);
         }
@@ -1163,6 +1171,7 @@ void kernel_main() {
     const uint32_t g = get_arg_val<uint32_t>(P_G);
     compute_kernel_hw_startup(cb_const, cb_in, cb_qsel);
     NL_cb_wait_front(cb_const, N_CONST);
+    tr.mark(0x10);
     if constexpr (IN_LAND) {
         const uint32_t nst = (g < T3) ? (T3 - 1 - g) / G + 1 : 0;
         if (nst) {
@@ -1220,6 +1229,7 @@ void kernel_main() {
             NL_tile_regs_release();
             NL_cb_push_back(cb_mx, 2);
             NL_cb_pop_front(cb_corr, 2);
+            tr.mark(0x11);
         }
         if (g == 0) {
             // ---- leader: mu = sum h / D, rstd = (sum h^2 / D - mu^2 + eps)^-1/2 from the cores' partial rows
@@ -1255,6 +1265,7 @@ void kernel_main() {
             NL_cb_pop_front(cb_M, 3);
             NL_cb_wait_front(cb_corr, 2);
             NL_cb_wait_front(cb_x, 5);
+            tr.mark(0x12);
             // ---- qI_k = qi_raw_k rstd - (mu rstd) c1_k + c2_k (rows 0..3 = heads; zero rows stay zero), bf16 nearest
             NL_pack_reconfig_data_format(cb_cout);
             NL_cb_reserve_back(cb_cout, COUT_PAGES);  // the whole CB: the combiner phases start at its base again
@@ -1286,6 +1297,7 @@ void kernel_main() {
                 NL_tile_regs_release();
             }
             NL_cb_pop_front(cb_corr, 2);
+            tr.mark(0x13);
             // ---- kI = LN(ki_raw) gamma + beta over the 128 values (rows 0..3 of x tile 4)
             //      T1 = X x ONES, T2 = (X (.) X) x ONES (row sums), ONES x T -> totals in every element
             NL_pack_reconfig_data_format(cb_corr);
