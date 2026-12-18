@@ -5,14 +5,14 @@
 # script args, e.g. --quick), EXTRA_ARGS. Never unset TT_VISIBLE_DEVICES / TT_MESH_GRAPH_DESC_PATH.
 set -u
 PORT=${1:-8731}
-ROOT=/home/vkovacevic/bringup-qwen4-p300/tt-metal
+ROOT=${QWEN4_ROOT:-/home/vkovacevic/bringup-qwen4-p300/tt-metal}   # QWEN4_ROOT: frozen snapshot (tools/frozen_root.sh)
 M=$ROOT/models/autoports/qwen_qwen4_35b_a3b
 SNAP=/home/vkovacevic/bringup-qwen4-p300/hf/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
 CFG=$M/serve_config
 cd "$ROOT"
 source python_env/bin/activate
 : "${TT_VISIBLE_DEVICES:?}"; : "${TT_MESH_GRAPH_DESC_PATH:?}"
-export PYTHONPATH=$ROOT
+export PYTHONPATH=$ROOT TT_METAL_RUNTIME_ROOT=$ROOT
 export HF_HOME=/home/vkovacevic/bringup-qwen4-p300/hf HF_HUB_OFFLINE=1
 # allocation tracker on by default (QWEN4_TRACE_ALLOC_TRACKING=0 only for labelled diagnostic runs)
 export MESH_DEVICE=P300 TT_METAL_TRACE_ALLOC_TRACKING=${QWEN4_TRACE_ALLOC_TRACKING:-1}
