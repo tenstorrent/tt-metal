@@ -78,10 +78,18 @@ class SpecIndexer(DSV41DecodeIndexer):
         if qpost:  # otherlayers: the wq_b output stays in L1 (transient) for the RoPE program
             qkw["memory_config"] = ttnn.L1_MEMORY_CONFIG
         q = ttnn.linear(qr, self.wq_b, compute_kernel_config=self.ckc, **qkw)  # [1,1,R,4096]
+        fp4_done = False
         if qpost:
+            from models.demos.blackhole.deepseek_v41_flash.tt import kf_attn_p4 as _P4
             from models.demos.blackhole.deepseek_v41_flash.tt import ol_idx
 
-            if ol_idx.qpost_ok(q, st["C"], st["S"], R):
+            q4 = None
+            if self.fp4_q and _FP4_FUSED and _P4.enabled() and ol_idx.qpost_ok(q, st["C"], st["S"], R):
+                # DSV41_KF_ATTN_P4: qpost + fp4 in one program (None: stock programs below)
+                q4 = _P4.qpost_fp4(q, st["C"], st["S"], R, out_l1=os.environ.get("DSV41_OL_QL1", "0") == "1")
+            if q4 is not None:
+                q, fp4_done = q4, True
+            elif ol_idx.qpost_ok(q, st["C"], st["S"], R):
                 # one program: heads -> rows relayout + RoPE (x * C + (x @ P) * S), bit-identical to the reshape / multiply / matmul / addcmul chain below
                 q = ol_idx.idx_qpost(q, st["C"], st["S"], R, out_l1=True)
             else:
@@ -92,7 +100,7 @@ class SpecIndexer(DSV41DecodeIndexer):
         else:
             q = ttnn.reshape(q, (R, 1, HEADS, DIM))
             q = ttnn.addcmul(ttnn.multiply(q, st["C"]), ttnn.matmul(q, self.P, compute_kernel_config=self.ckc), st["S"])
-        if self.fp4_q:
+        if self.fp4_q and not fp4_done:
             if _FP4_FUSED and q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT:
                 q = self._fp4_fused_q(q)
             else:
@@ -301,6 +309,13 @@ class SpecIndexer(DSV41DecodeIndexer):
             from models.demos.blackhole.deepseek_v41_flash.tt import ol_idx
 
             if ol_idx.keyrows_ok(k, U, n, self._kcfg):
+                from models.demos.blackhole.deepseek_v41_flash.tt import kf_attn_p4 as _P4
+
+                if _P4.enabled():
+                    # DSV41_KF_ATTN_P4: key_rows + key_append in one program (False: stock programs below)
+                    ents, ents_head = self._cs_ent_lists(st)
+                    if _P4.keyrows_append(k, U, n, self._kcfg, self.k_cache, self.k_head, ents, ents_head):
+                        return
                 # otherlayers: fp4 + the per-block-index update tiles in ONE program (pad, fp4_fused, slice, to_layout and n x (slice, to_layout, to_memory_config) removed)
                 kjs = ol_idx.key_rows(k, U, n, self._kcfg)
                 ents, ents_head = self._cs_ent_lists(st)

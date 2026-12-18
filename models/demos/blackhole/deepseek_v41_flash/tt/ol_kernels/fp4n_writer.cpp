@@ -11,8 +11,14 @@ void kernel_main() {
     constexpr uint32_t NB = get_compile_time_arg_val(1);
     constexpr auto o_args = TensorAccessorArgs<2>();
     const uint32_t o_addr = get_common_arg_val<uint32_t>(0);
+#ifdef KFA_P4_NBLK
+    // DSV41_KF_ATTN_P4: KFA_P4_NBLK blocks per core, the core set starts at row-major core index `base` (common arg 2)
+    constexpr uint32_t nblk = KFA_P4_NBLK;
+    const uint32_t blk0 = (ol_core_idx(get_common_arg_val<uint32_t>(1)) - get_common_arg_val<uint32_t>(2)) * nblk;
+#else
     const uint32_t blk0 = ol_core_idx(get_common_arg_val<uint32_t>(1));
     const uint32_t nblk = 1;
+#endif
     Noc noc;
     const auto o_acc = TensorAccessor(o_args, o_addr, 2048);
     experimental::CB out(cb_out);

@@ -17,7 +17,16 @@ void kernel_main() {
     constexpr uint32_t cb_zero = get_compile_time_arg_val(1);
     constexpr uint32_t U = get_compile_time_arg_val(2);
     constexpr uint32_t N = get_compile_time_arg_val(3);
+#ifdef KFA_P4
+    // DSV41_KF_ATTN_P4 (tt/kf_attn_p4.py keyrows_append): this core set starts at row-major core index `base`; the
+    // key-append cores of the same program (user u at (u, 0) and (u, 1)) read the update tiles only after every
+    // key-rows core has counted itself on their semaphore KFA_P4_SEM. Common args after gx: base, then U x (noc x, noc
+    // y) of the cores (u, 1) (the cores (u, 0) are the shard cores above).
+    const uint32_t c =
+        ol_core_idx(get_common_arg_val<uint32_t>(N + 2 * U)) - get_common_arg_val<uint32_t>(N + 2 * U + 1);
+#else
     const uint32_t c = ol_core_idx(get_common_arg_val<uint32_t>(N + 2 * U));
+#endif
 
     OLZ("Z_WALL");
     // zero tile (local scratch)
@@ -46,5 +55,19 @@ void kernel_main() {
         }
     }
     noc_async_write_barrier();
+#ifdef KFA_P4
+    const uint32_t sem = get_semaphore(KFA_P4_SEM);
+    for (uint32_t u = 0; u < U; ++u) {
+        noc_semaphore_inc(
+            get_noc_addr(get_common_arg_val<uint32_t>(N + 2 * u), get_common_arg_val<uint32_t>(N + 2 * u + 1), sem), 1);
+        noc_semaphore_inc(
+            get_noc_addr(
+                get_common_arg_val<uint32_t>(N + 2 * U + 2 + 2 * u),
+                get_common_arg_val<uint32_t>(N + 2 * U + 2 + 2 * u + 1),
+                sem),
+            1);
+    }
+    noc_async_atomic_barrier();
+#endif
     cb_pop_front(cb_out, 1);
 }

@@ -27,7 +27,11 @@ void kernel_main() {
     constexpr uint32_t cb_q = get_compile_time_arg_val(5);
     constexpr uint32_t cb_out = get_compile_time_arg_val(6);
     constexpr uint32_t NB = get_compile_time_arg_val(7);
+#ifdef KFA_P4_NBLK
+    constexpr uint32_t nblk = KFA_P4_NBLK;  // DSV41_KF_ATTN_P4: independent blocks, one after the other
+#else
     const uint32_t nblk = 1;
+#endif
 
     compute_kernel_hw_startup(cb_x, cb_one, cb_out);
     CircularBuffer x(cb_x), one(cb_one), ab(cb_abs), inv(cb_inv), sc(cb_sc), q(cb_q), out(cb_out);

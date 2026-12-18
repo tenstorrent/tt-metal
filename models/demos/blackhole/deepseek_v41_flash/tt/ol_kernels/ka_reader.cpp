@@ -43,6 +43,11 @@ void kernel_main() {
     misc.reserve_back(1);
     const uint32_t mb = misc.get_write_ptr();
     volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mb);
+#ifdef KFA_P4
+    // DSV41_KF_ATTN_P4: the update tiles are written by the key-rows cores of the same program (keyrows_writer.cpp
+    // KFA_P4); each of the KFA_P4_NKR cores counts itself on this semaphore once its writes have landed.
+    bool rows_ready = false;
+#endif
     for (uint32_t j = 0; j < N; ++j) {
         const uint32_t i = s * N + j;
         if (j > 0) {
@@ -81,6 +86,13 @@ void kernel_main() {
         meta.push_back(1);
         ut.wait_front(WT);
         if (!skip) {
+#ifdef KFA_P4
+            if (!rows_ready) {
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(KFA_P4_SEM)), KFA_P4_NKR);
+                rows_ready = true;
+            }
+#endif
             volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ut.get_read_ptr() + off);
             // key row: row 0 of the 4 bf16 update tiles of (j, u), in the L1 shard of core (u, 0): 8 reads of 32 B
             const uint32_t kb = get_common_arg_val<uint32_t>(2 + j);
