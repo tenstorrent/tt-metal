@@ -1,4 +1,4 @@
-Current item: Pair prompt workers to reduce the difference between first and last expert groups | Started 2026-12-18T09:26:43Z | Next: Retest the fast sampler and the B1 reader assignment | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Validate two sampling workers per core and 128-logit regions in resident B16 decode | Started 2026-12-18T09:27:47Z | Next: Test compressed expert layouts and prefill sampling on served requests | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1106,3 +1106,5 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 09:25 UTC. 1797585727 review found three of eight GDP→attention transitions adding ~325 µs, while GDP→E improved 148.93→143.75 and GDP→dense 149.49→143.99 µs. The smaller kernel time is worth ~167 µs if the dispatch delay can be avoided. Probe a 149 KiB ring instead of 133 KiB on B16, estimate 0.05 h. 1797585819 multicast plus screening passed exact at 524288 and 1048064, 28.08/39.10 µs per token, no improvement vs four-head local refinement.
 
 09:26 UTC. 1797585869 ff23955e3c B1 4096/32768 forward 8.8812/9.2022 ms, feedback 8.9154/9.2572 ms. 1797585927 6c3ad6bf57 standalone L5 T2048 per-lane NoC masks 0/1/2/4/3/5/6/7 exact 4513/5081/4943/4906/5412/5572/5552/6001 µs. All reversals slower. Test W2 permutations and alternate-bank exchanges in the full layer, preserving ownership per bank. L5 1797585656 W2 ends 5598/6180/6274 µs. If the work balances perfectly with no increase in traffic, exposed gap 257 µs. Expect 50–150 µs. Estimate 0.08 h.
+
+09:27 UTC. 1797585951 9934742435 dual scan with 128-value regional maxima, B1/4/8/16 card policy 19.59/34.49/60.05/106.11 µs. All tokens and positions exact for greedy, min-p, mixed and unbounded. Additional 54.96 µs improvement at B16, greedy variation +4.13 µs. Run the full trajectory against 1797582989. Expected gain ≤177 µs with full logits, estimate 0.05 h.
