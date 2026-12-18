@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stream eight K classes versus locally isolating the same terms in the same order."""
 
+import argparse
 import os
 from pathlib import Path
 
@@ -18,13 +19,16 @@ from ..tt.roofline import VISITS
 from .projection import upload
 
 
-def program(x, w, out, local):
+def program(x, w, out, local, quarters):
     coords, cores = workers(70)
     compute = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
     compute.enable_trisc2_rvv = True
     file = "../../tests/local_planes.cpp"
+    flags = [("INK_LOCAL_PLANES", "1")] if local else []
+    if quarters:
+        flags.append(("INK_SUM_QUARTERS", "1"))
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -41,7 +45,7 @@ def program(x, w, out, local):
                 ttnn.WriterConfigDescriptor(),
                 [(c, [x.buffer_address(), out.buffer_address(), i]) for i, c in enumerate(coords)],
             ),
-            kernel(file, cores, [], compute, defines=[("INK_LOCAL_PLANES", "1")] if local else []),
+            kernel(file, cores, [], compute, defines=flags),
         ],
         cbs=[buffer(cores, i, ttnn.bfloat16, pages) for i, pages in ((0, 72), (1, 16), (2, 16))]
         + [buffer(cores, 16, ttnn.float32, 1)],
@@ -49,7 +53,7 @@ def program(x, w, out, local):
     )
 
 
-def measure(mesh, gold, ckpt, visit):
+def measure(mesh, gold, ckpt, visit, quarters):
     data = torch.load(gold / f"layer_{visit:02}.pt", weights_only=True, map_location="cpu", mmap=True)
     layer = ckpt.layer(VISITS[visit], experts=None)
     w = torch.cat([packing.projection(layer, r) for r in range(4)])
@@ -75,8 +79,8 @@ def measure(mesh, gold, ckpt, visit):
     ref = None
     for tag, weights, desc in (
         ("ordinary", base, projection_probe(inputs, base, out)),
-        ("expanded", expanded, program(inputs, expanded, out, False)),
-        ("local", base, program(inputs, base, out, True)),
+        ("expanded", expanded, program(inputs, expanded, out, False, quarters)),
+        ("local", base, program(inputs, base, out, True, quarters)),
     ):
 
         def launch():
@@ -88,7 +92,11 @@ def measure(mesh, gold, ckpt, visit):
         us = traced_us(mesh, launch)
         actual = read()
         torch.testing.assert_close(initial, actual, atol=0, rtol=0)
-        err = (actual.double() - gold).norm() / gold.norm()
+        diff = actual.double() - gold
+        err = diff.norm() / gold.norm()
+        gain = (diff * gold).sum() / gold.square().sum()
+        orthogonal = (diff - gain * gold).norm() / gold.norm()
+        print("bias", visit, tag, "gain", float(gain), "orthogonal", float(orthogonal), flush=True)
         print("precision", visit, tag, "us", round(us, 3), "rel", float(err), flush=True)
         assert err < (1e-3 if tag == "ordinary" else 4e-6)
         if tag == "expanded":
@@ -99,6 +107,10 @@ def measure(mesh, gold, ckpt, visit):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--single", action="store_true", help="Reproduce the original single accumulator")
+    args = parser.parse_args()
+    print("partials", 1 if args.single else 4, flush=True)
     torch.set_num_threads(4)
     ckpt = Checkpoint(CHECKPOINT)
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro_fp32"
@@ -106,7 +118,7 @@ def main():
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
         for visit in (0, 5, 18, 23, 47):
-            measure(mesh, root, ckpt, visit)
+            measure(mesh, root, ckpt, visit, not args.single)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

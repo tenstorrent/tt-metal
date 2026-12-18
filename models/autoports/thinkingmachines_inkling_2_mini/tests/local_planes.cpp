@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef COMPILE_FOR_TRISC
 #include "../tt/kernels/gemm.hpp"
+#include "api/compute/eltwise_binary_sfpu.h"
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
 
@@ -51,7 +52,12 @@ void kernel_main() {
 #endif
             split.wait_front(8);
             for (unsigned lane = 0; lane < 8; ++lane) {
-                matmul_block(0, 2, k + j, lane, 0, 0, 1, 1, 1);
+#ifdef INK_SUM_QUARTERS
+                const unsigned dest = (k + j) / 18;
+#else
+                const unsigned dest = 0;
+#endif
+                matmul_block(0, 2, k + j, lane, dest, 0, 1, 1, 1);
             }
             split.pop_front(8);
         }
@@ -59,6 +65,12 @@ void kernel_main() {
         w.pop_front(8);
 #endif
     }
+#ifdef INK_SUM_QUARTERS
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+    add_binary_tile(0, 2, 0);
+#endif
     tile_regs_commit();
     x.pop_front(72);
     y.reserve_back(1);
