@@ -312,6 +312,13 @@ ttnn::Tensor concat_native(
         return ttnn::operations::data_movement::concat_impl(
             input_tensors, dim, groups, mem_config, sub_core_grids, /*runtime_rows=*/true);
     }
+    // Likewise a row-major concat whose output pages are the inputs' pages in order uses
+    // ConcatRowMajorFlatProgramFactory.
+    if (runtime_rows && ttnn::prim::can_use_rm_flat_concat(
+                            input_tensors, static_cast<uint32_t>(dim), groups, mem_config, sub_core_grids)) {
+        return ttnn::operations::data_movement::concat_impl(
+            input_tensors, dim, groups, mem_config, sub_core_grids, /*runtime_rows=*/true);
+    }
 
     // Issue #43371: When concat is on the last dim and the last dim is not buffer-aligned,
     // the fallback path transposes dims -2/-1 so that the (small) last dim moves to dim[-2]
@@ -574,11 +581,13 @@ ttnn::Tensor concat(
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
     }
 
-    // Codegen takes row-major inputs only, so this changes nothing today, but
-    // keeps the row-shift factory if codegen gains tiled inputs.
+    // Codegen builds a program per shape, so with runtime_rows the row-shift and
+    // flat row-major factories go first.
     if (runtime_rows &&
-        ttnn::prim::can_use_tiled_row_shift_concat(
-            prepared.inputs, static_cast<uint32_t>(prepared.dim), groups, prepared.mem_config, sub_core_grids)) {
+        (ttnn::prim::can_use_tiled_row_shift_concat(
+             prepared.inputs, static_cast<uint32_t>(prepared.dim), groups, prepared.mem_config, sub_core_grids) ||
+         ttnn::prim::can_use_rm_flat_concat(
+             prepared.inputs, static_cast<uint32_t>(prepared.dim), groups, prepared.mem_config, sub_core_grids))) {
         return dm::detail::concat_native(
             prepared.inputs, prepared.dim, prepared.mem_config, groups, sub_core_grids, /*runtime_rows=*/true);
     }

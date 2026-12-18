@@ -52,6 +52,10 @@ ConcatDeviceOperation::program_factory_t ConcatDeviceOperation::select_program_f
                 input_tensors, args.dim, args.groups, args.output_mem_config, args.sub_core_grids)) {
             return ConcatTiledRowShiftProgramFactory{};
         }
+        if (args.runtime_rows && !input_is_sharded &&
+            can_use_rm_flat_concat(input_tensors, args.dim, args.groups, args.output_mem_config, args.sub_core_grids)) {
+            return ConcatRowMajorFlatProgramFactory{};
+        }
         if (!input_is_sharded &&
             can_use_tiled_unaligned_concat(
                 input_tensors, args.dim, args.groups, args.output_mem_config, /*output_already_allocated=*/true)) {
@@ -124,6 +128,17 @@ ttsl::hash::hash_t ConcatDeviceOperation::compute_program_hash(
         input_hashes.reserve(tensor_args.input_tensors.size());
         for (const auto& input : tensor_args.input_tensors) {
             input_hashes.push_back(ttnn::operations::common::hash_spec_without_rows(input));
+        }
+        return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
+            operation_attributes, input_hashes, factory.index());
+    }
+    if (std::holds_alternative<ttnn::prim::ConcatRowMajorFlatProgramFactory>(factory)) {
+        // Every count that follows the shape is a runtime argument, so of each input's shape only the
+        // row width, which sets the page size, is in the key.
+        std::vector<ttsl::hash::hash_t> input_hashes;
+        input_hashes.reserve(tensor_args.input_tensors.size());
+        for (const auto& input : tensor_args.input_tensors) {
+            input_hashes.push_back(ttnn::operations::common::hash_spec_row_width(input));
         }
         return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
             operation_attributes, input_hashes, factory.index());
