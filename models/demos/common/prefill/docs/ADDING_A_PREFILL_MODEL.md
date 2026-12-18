@@ -266,12 +266,12 @@ empty range (`actual_end <= actual_start`), fails the run.
 
 Kimi K3.1 enables `supports_packed_forward_dflash` for traced MLA DFlash2 with MTP off. The
 `kimi_k3_1_dflash_packed.json` manifest packs up to two 2,560-token chunks with one scratch slot
-in addition to 92 request slots. Each non-final rank forwards its accumulated FC projection in
+in addition to 97 request slots. Each non-final rank forwards its accumulated FC projection in
 a separate D2D segment. The final rank slices the local sequence rows by chunk before applying
 RoPE and writing the drafter's sliding window. Each chunk keeps its own slot, valid token range
 and five draft-layer completion records. A shorter trace skips the empty tail. If the trace region
 only fits the full capture, the empty position writes to the private scratch slot and its completion
-records use `INVALID_SLOT`. The migration table exposes only the 92 request slots.
+records use `INVALID_SLOT`. The migration table exposes only the 97 request slots.
 
 A pipeline split that passes indexer indices between ranks (`passes_indexer_indices`, GLM-5.3's cross-layer reuse) is
 refused at F > 1 too, unless `supports_packed_forward_indexer_indices = True`: the runtime's
