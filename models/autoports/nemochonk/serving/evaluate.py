@@ -25,7 +25,7 @@ def probe(base, directory):
     body = {
         "model": NAME,
         "messages": [{"role": "user", "content": "What is 23 times 37? Explain the arithmetic briefly."}],
-        "max_tokens": 128,
+        "max_tokens": 512,
         "stream": True,
         "stream_options": {"include_usage": True},
         **SAMPLING,
@@ -84,10 +84,10 @@ def extra_probes(base):
         body = dict(
             model=NAME,
             messages=[dict(role="user", content=content)],
-            max_tokens=128,
+            max_tokens=512,
             temperature=0,
             min_p=0,
-            reasoning_effort="none",
+            reasoning_effort="low",
             **params,
         )
         req = Request(base + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -186,6 +186,9 @@ def main():
         probe(base, Path("replies"))
         print("max effort chat", step_counts(notices), flush=True)
         if args.task == "probe":
+            response = json.loads(Path("probe.json").read_text())
+            if not response["reasoning"] or not response["body"]:
+                raise RuntimeError("Expected reasoning followed by an answer on the max effort probe")
             extra_probes(base)
             print("all probes", step_counts(notices), flush=True)
             return

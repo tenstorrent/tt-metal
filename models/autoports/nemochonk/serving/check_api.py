@@ -39,7 +39,7 @@ def suite_command(home, base, output):
         "--task-name",
         TASK,
         "--chat-template-kwargs",
-        json.dumps({"reasoning_effort": "none"}),
+        json.dumps({"reasoning_effort": "low"}),
     ]
 
 
