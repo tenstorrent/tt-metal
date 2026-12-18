@@ -14701,6 +14701,15 @@ hotfixes; device results: DEVICE_TINY2 below).
     GATHER, and any BANDS form priced through it, e.g. a row-major BANDS on that path); ROWS keeps its own fixed term
     (cost_rows ROWS_FIXED_US: no ROWS program stamped) and is unchanged; 1D / 2D already carry OVH_B. Debug hook
     BANDS_LCORE=0: without it (A / B).
+  - ABBA (Galaxy 295372, a09u14: new e9cd7692179 vs head INT d20dbd93ced vs tt, A B B A, 52 cells; data
+    scratchpad/tiny2/data/j295372/x.jsonl, t6/ana6.py, t6/prm.py). New / head 0.56-0.97 on most moved cells (c_m* 1D /
+    2D 0.71-0.97, t8 1D / 2D 0.56-0.97). HELD (coordinator 2026-12-19): slower than head: t8_m33_k256 k2 (fixed by (c)),
+    t8_m9_k512 bf16 k4 +0.9 %, t8_m32_k8192_n16384 bf8 1D +10 % (1D priced 0.90 of measured, BANDS c2k1 1.09),
+    nat7t_m32_k4096_n8192 / nat7t_m16_k2048_n16384 1D +4.7 / +2 %, c_m40_k4096_n4096 1D +6.8 % (and 1.042 of tt where
+    the head is under tt), t8_m1_k5120 bf4 swap 1 +15 % (d1), th16_bf8_m32 aside +1.7 %; above tt where the head is too:
+    c_m40_k3072 1.042, c_m56_k8192 (BANDS 116.1, our 1D 101.3, tt 111.6), c_m64_k3072 1.036, c_m56 / m64 k4096
+    1.01-1.02. Open, next round: the 8-row 1D under-price at M 40-56 (priced 0.875 of measured at c_m40 vs ~1.08 on
+    this node's other 1D cells), the bf8 BANDS c2k1 over-price, d1.
   - (d1) The m1 bf4 swaps (294411 zones): the swap 1 loss is its slowest NoC1 weight reader (W_READ max 8487 vs 7401
     cycles, median 7218 vs 6892; last weight landing 9966 vs 8792, compute end 11445 vs 10181: +1.26 k = the traced +1.2
     us); the partial exchange also runs longer (P_SEND / P_RECV median 3.5 k vs 2.8 k). The price has swap 0's read at
