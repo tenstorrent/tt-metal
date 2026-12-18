@@ -31,7 +31,11 @@ from .model_config import Gemma4Config
 
 CACHE_ROOT = "/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"
 ALIGN = 256  # chunk start alignment (global block size; multiple of SDPA q/k chunk sizes and of the sliding block)
-MM1D_MAX_M = int(os.environ.get("GEMMA4_PREFILL_MM1D_MAX_M", "256"))  # chunks up to this use _cfg_1d
+# chunks up to this many rows use _cfg_1d. Its kernel's numerics (fused GELU: ~1 bf16 ulp) differ from minimal_matmul's,
+# so a row's result would depend on the chunk it falls in, which vLLM picks from what else is scheduled: off in the
+# batch-invariant mode (GEMMA4_BATCH_INVARIANT=1, see decode.sdpa_cores_per_head).
+_INV = os.environ.get("GEMMA4_BATCH_INVARIANT", "0") == "1"
+MM1D_MAX_M = int(os.environ.get("GEMMA4_PREFILL_MM1D_MAX_M", "0" if _INV else "256"))
 BUCKETS = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
 
 

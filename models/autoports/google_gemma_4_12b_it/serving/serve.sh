@@ -42,7 +42,7 @@ case "$MODEL" in
     SERVED_NAME=${SERVED_NAME:-google/gemma-4-12B-it}
     TOPK_DEFAULT=${TOPK_DEFAULT:-64}
     export TT_MODEL_CLASS_OVERRIDES="TTGemma4UnifiedForConditionalGeneration=models.autoports.google_gemma_4_12b_it.tt.generator_vllm:Gemma4ForCausalLM"
-    TT_CFG=${TT_CFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"all","trace_region_size":268435456,"l1_small_size":24576}}'}
+    TT_CFG=${TT_CFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"all","trace_region_size":536870912,"l1_small_size":24576}}'}
     EXTRA+=(--reasoning-parser gemma4 --enable-auto-tool-choice --tool-call-parser gemma4)
     ;;
   *) echo "MODEL must be standin or gemma4" >&2; exit 2;;
