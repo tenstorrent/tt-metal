@@ -114,8 +114,12 @@ class Ideogram4SizeFreeDecodeStage:
         vae_decoder._bn_host = (torch.zeros(channels), torch.ones(channels))
 
     def decode(self, z: ttnn.Tensor, *, grid_h: int, grid_w: int) -> torch.Tensor:
+        return self.decode_host(tensor.to_torch(z, mesh_axes=[None, None, None]), grid_h=grid_h, grid_w=grid_w)
+
+    def decode_host(self, z: torch.Tensor, *, grid_h: int, grid_w: int) -> torch.Tensor:
+        """Same as `decode`, for a latent already on the host, [B, grid_h * grid_w, 128]."""
         p = self.patch
-        latent = tensor.to_torch(z, mesh_axes=[None, None, None]).float() * self.latent_scale + self.latent_shift
+        latent = z.float() * self.latent_scale + self.latent_shift
         # Reorder each token's features from Ideogram's (patch row, patch column, channel) to
         # FLUX.2's (channel, patch row, patch column).
         b, tokens = latent.shape[0], grid_h * grid_w
@@ -444,6 +448,13 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         self.sp_factor = dit_pc.sequence_parallel.factor
         # The padding rows of the constant-length sequence are masked only by ring SDPA's logical_n.
         assert self.sp_factor > 1, "Ideogram4Pipeline requires sequence parallelism (sp_factor > 1)"
+        self._max_tokens = max_tokens
+        # Maximum sequence rows per device, at max_tokens image tokens.
+        self._row_capacity = (
+            get_padded_vision_seq_len(max_tokens + MAX_TEXT_TOKENS, self.sp_factor) // self.sp_factor
+            if max_tokens is not None
+            else None
+        )
         self.topology = config.topology
         if not config.weights_dir:
             raise ValueError(
@@ -533,6 +544,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
                 ccl_manager=self.dit_ccl,
                 parallel_config=dit_pc,
                 padding_config=padding_config,
+                row_capacity=self._row_capacity,
             )
             m.load_torch_state_dict(sd)
             del sd
@@ -552,7 +564,6 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
         # --- VAE decoder (TP=4) ---
         vae_sd = _load_file(f"{weights_dir}/vae/diffusion_pytorch_model.safetensors")
-        self._max_tokens = max_tokens
         if max_tokens is not None:
             self.decode_stage = self._size_free_decode_stage(vae_sd)
         else:
@@ -790,7 +801,28 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         grid_h, grid_w = height // (self.patch * self.ae), width // (self.patch * self.ae)
         num_img = grid_h * grid_w
         L = get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, self.sp_factor)
+        cos4, sin4, is_img = self._size_tables(grid_h, grid_w, L)
+        return _SizeState(
+            grid_h=grid_h,
+            grid_w=grid_w,
+            num_img=num_img,
+            padded_len=L,
+            z=tensor.from_torch(
+                torch.zeros(1, num_img, cfg.in_channels), device=self.mesh_device, mesh_axes=[None, None, None]
+            ),
+            cos=self._seq_dev(cos4, 2),
+            sin=self._seq_dev(sin4, 2),
+            img_mask=self._seq_dev(is_img.float().unsqueeze(-1), 1),
+            idx=self._idx_dev(is_img.to(torch.int32), 1),
+            # The unconditional sequence contains only the image.
+            uncond_logical_n=self._logical_n(num_img, on_host=False),
+        )
 
+    def _size_tables(self, grid_h: int, grid_w: int, L: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Builds the host tables for a size: the interleaved RoPE cos and sin, [1, 1, L, head_dim]
+        bf16, and a [1, L] bool mask of the image rows."""
+        cfg = self.model_config
+        num_img = grid_h * grid_w
         pos = torch.zeros(1, L, 3, dtype=torch.long)
         hh = torch.arange(grid_h).repeat_interleave(grid_w)
         ww = torch.arange(grid_w).repeat(grid_h)
@@ -813,21 +845,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             cos.unsqueeze(1).to(torch.bfloat16), sin.unsqueeze(1).to(torch.bfloat16), head_dim
         )  # [1, 1, L, head_dim]
         is_img = torch.arange(L).unsqueeze(0) < num_img  # [1, L]
-        return _SizeState(
-            grid_h=grid_h,
-            grid_w=grid_w,
-            num_img=num_img,
-            padded_len=L,
-            z=tensor.from_torch(
-                torch.zeros(1, num_img, cfg.in_channels), device=self.mesh_device, mesh_axes=[None, None, None]
-            ),
-            cos=self._seq_dev(cos4, 2),
-            sin=self._seq_dev(sin4, 2),
-            img_mask=self._seq_dev(is_img.float().unsqueeze(-1), 1),
-            idx=self._idx_dev(is_img.to(torch.int32), 1),
-            # The unconditional sequence is the image alone.
-            uncond_logical_n=self._logical_n(num_img, on_host=False),
-        )
+        return cos4, sin4, is_img
 
     def _build_seq_buffers(self, L: int) -> _SeqBuffers:
         cfg = self.model_config
@@ -888,6 +906,91 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
         return step_fn
 
+    def _seq_upload(self, t: torch.Tensor, seq_dim: int) -> ttnn.Tensor:
+        """Uploads `t` sharded on the SP axis along `seq_dim`. It is converted and tilized on the host
+        (uint32 stays row major), so the upload builds no program per sequence length."""
+        mesh_axes = [self.sp_axis if d == seq_dim else None for d in range(t.ndim)]
+        if t.dtype == torch.int32:
+            host = tensor.from_torch(
+                t,
+                device=self.mesh_device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_axes=mesh_axes,
+                on_host=True,
+            )
+        else:
+            host = tensor.from_torch(t.to(torch.bfloat16), device=self.mesh_device, mesh_axes=mesh_axes, on_host=True)
+        return ttnn.to_device(host, self.mesh_device)
+
+    def _call_size_free(
+        self, *, prompt: str, width: int, height: int, sampler: Ideogram4Sampler, guidance_scale, z, on_event
+    ) -> torch.Tensor:
+        """Runs a request with max_tokens. All inputs for this size are built on the host and
+        uploaded. The latent stays sharded on the SP axis at the full sequence length; its rows after
+        the image are unused (the transformer masks them at its input). So outside the transformer,
+        which takes the row count at run time, no op depends on the size, and nothing is kept after
+        the request. Returns the latent on the host, [1, num_img, in_channels]."""
+        cfg = self.model_config
+        grid_h, grid_w = height // (self.patch * self.ae), width // (self.patch * self.ae)
+        num_img = grid_h * grid_w
+        L = get_padded_vision_seq_len(num_img + MAX_TEXT_TOKENS, self.sp_factor)
+        cos4, sin4, is_img = self._size_tables(grid_h, grid_w, L)
+
+        on_event(SectionStart("encoder"))
+        llm_real, n_text = self._encode(prompt)
+        # The conditioning norm runs on the host (Ideogram4Transformer.llm_cond_norm_host), with the
+        # conditional net's weight. The unconditional net reads the same features, but its text mask
+        # is all zeros, so its own norm weight would make no difference.
+        llm = torch.zeros(1, L, cfg.llm_features_dim, dtype=torch.bfloat16)
+        llm[:, num_img : num_img + n_text] = self.cond.llm_cond_norm_host(llm_real)
+        cond_mask = torch.zeros(1, L, 1)
+        cond_mask[:, num_img : num_img + n_text] = 1
+        inputs = {
+            "llm_features": self._seq_upload(llm, 1),
+            "cos": self._seq_upload(cos4, 2),
+            "sin": self._seq_upload(sin4, 2),
+            "image_indicator_index": self._seq_upload(is_img.to(torch.int32), 1),
+            "output_image_mask": self._seq_upload(is_img.float().unsqueeze(-1), 1),
+            "llm_features_normed": True,
+        }
+        masks = {"cond": self._seq_upload(cond_mask, 1), "uncond": self._seq_upload(torch.zeros(1, L, 1), 1)}
+        lengths = {
+            "cond": ttnn.to_device(self._logical_n(num_img + n_text, on_host=True), self.mesh_device),
+            "uncond": ttnn.to_device(self._logical_n(num_img, on_host=True), self.mesh_device),
+        }
+        z_full = torch.zeros(1, L, cfg.in_channels)
+        z_full[:, :num_img] = z
+        z_sp = self._seq_upload(z_full, 1)
+        on_event(SectionEnd("encoder"))
+
+        self.step_trace = []
+        on_event(SectionStart("denoising"))
+        for n, i in enumerate(reversed(range(sampler.num_steps))):
+            on_event(SectionStart(f"denoising_step_{n}"))
+            t_val, s_val = sampler.times_for_step(i)
+            gw = sampler.guidance_weight(i) if guidance_scale is None else guidance_scale
+            _, t_sin, gw_t, smt = (
+                a if a is None else a.to(self.mesh_device) for a in self._step_inputs(None, t_val, gw, s_val - t_val)
+            )
+            v = {
+                key: model(
+                    x=z_sp,
+                    t_sin=t_sin,
+                    llm_token_mask=masks[key],
+                    spatial_sequence_length=lengths[key],
+                    **inputs,
+                )
+                for key, model in (("cond", self.cond), ("uncond", self.uncond))
+            }
+            z_sp = z_sp + cfg_blend(v["cond"], v["uncond"], gw_t) * smt
+            self.step_trace.append((t_val, s_val, gw, 0.0, 0.0, 0.0))
+            on_event(DenoiseStep(step=n, total=sampler.num_steps, sigma=t_val))
+            on_event(SectionEnd(f"denoising_step_{n}"))
+        ttnn.synchronize_device(self.mesh_device)
+        on_event(SectionEnd("denoising"))
+        return tensor.to_torch(z_sp, mesh_axes=[None, self.sp_axis, None])[:, :num_img]
+
     def _free_size_state(self, st: _SizeState, sb: _SeqBuffers | None) -> None:
         for t in (st.z, st.cos, st.sin, st.img_mask, st.idx, st.uncond_logical_n):
             ttnn.deallocate(t)
@@ -943,6 +1046,13 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         sizes = [(int(w), int(h)) for w, h in sizes]
         for w, h in sizes:
             self._check_size(w, h)
+        if self._max_tokens is not None:
+            # With max_tokens there are no traces or per-size buffers: one untraced request builds every
+            # program and buffer that a request of any size up to max_tokens uses.
+            for w, h in sizes:
+                _dq_log.info(f"Ideogram4 warmup: untraced run at {w}x{h} with max_tokens={self._max_tokens}")
+                self(prompts=["warmup"], traced=False, width=w, height=h)
+            return
         # Every warmed size's trace is re-captured, not only the new ones.
         _check_trace_region(self.mesh_device, self.mesh_device.shape, [*self._sizes, *sizes])
 
@@ -1009,21 +1119,8 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
         cfg = self.model_config
         dev = self.mesh_device
-        st = self._sizes.get((width, height))
-        if st is None and (traced or self._sizes):
-            # After warmup, building a size's buffers or compiling its programs would allocate while
-            # the kept traces are live, which their replays may overwrite.
-            raise ValueError(
-                f"size {width}x{height} was not warmed up; warmed sizes are {list(self._sizes)}. "
-                f"Call warmup(sizes=[...]) with every size to serve before the first request."
-            )
-        temporary = st is None
-        if temporary:
-            st = self._build_size_state(width, height)
-            sb = self._build_seq_buffers(st.padded_len)
-        else:
-            sb = self._seq_buffers[st.padded_len]
-
+        grid_h, grid_w = height // (self.patch * self.ae), width // (self.patch * self.ae)
+        num_img = grid_h * grid_w
         sampler = Ideogram4Sampler.from_preset(preset, height=height, width=width)
         if num_inference_steps is not None and num_inference_steps != sampler.num_steps:
             _dq_log.warning(
@@ -1040,14 +1137,49 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         # only the prompt varies), else drawn from the per-call seed via an explicit generator so z
         # is reproducible regardless of any other RNG use between here and now.
         if latents is not None:
-            expected = (1, st.num_img, cfg.in_channels)
+            expected = (1, num_img, cfg.in_channels)
             if tuple(latents.shape) != expected:
                 raise ValueError(f"latents shape {tuple(latents.shape)} != {expected} for {height}x{width}")
             z = latents.detach().to(device="cpu", dtype=torch.float32).clone()
         else:
             z = torch.randn(
-                1, st.num_img, cfg.in_channels, dtype=torch.float32, generator=torch.Generator().manual_seed(seed)
+                1, num_img, cfg.in_channels, dtype=torch.float32, generator=torch.Generator().manual_seed(seed)
             )
+
+        if self._max_tokens is not None:
+            if traced:
+                raise ValueError("with max_tokens, requests run untraced (traced=False)")
+            on_event(SectionStart("total"))
+            z = self._call_size_free(
+                prompt=prompt,
+                width=width,
+                height=height,
+                sampler=sampler,
+                guidance_scale=guidance_scale,
+                z=z,
+                on_event=on_event,
+            )
+            on_event(SectionStart("vae"))
+            decoded = self.decode_stage.decode_host(z, grid_h=grid_h, grid_w=grid_w)
+            images = self._image_processor.postprocess(decoded.float(), output_type="pil")
+            on_event(SectionEnd("vae"))
+            on_event(SectionEnd("total"))
+            return images
+
+        st = self._sizes.get((width, height))
+        if st is None and (traced or self._sizes):
+            # After warmup, allocating a new size's buffers or compiling its programs would allocate
+            # memory while the captured traces are live, and trace replays may overwrite it.
+            raise ValueError(
+                f"size {width}x{height} was not warmed up; warmed sizes are {list(self._sizes)}. "
+                f"Call warmup(sizes=[...]) with every size to serve before the first request."
+            )
+        temporary = st is None
+        if temporary:
+            st = self._build_size_state(width, height)
+            sb = self._build_seq_buffers(st.padded_len)
+        else:
+            sb = self._seq_buffers[st.padded_len]
 
         on_event(SectionStart("total"))
         on_event(SectionStart("encoder"))
