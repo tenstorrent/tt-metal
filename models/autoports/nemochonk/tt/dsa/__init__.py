@@ -14,7 +14,7 @@ WORKERS = 64
 
 @dataclass
 class Fragment:
-    leader: int
+    leaders: list
     cbs: list
     kernels: list
     semaphores: list
@@ -41,6 +41,7 @@ def bind(
     selected=None,
     score_trace=None,
     index_mode=None,
+    groups=1,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -82,24 +83,28 @@ def bind(
 
     fp = ttnn.float32
     # Eight bytes per candidate plus histogram, output and prefix scratch.
-    stripe = -(-(table.shape[-1] * block_size) // 2048) * 32
+    assert groups in (1, 4) and batch % groups == 0
+    per_group = WORKERS // groups
+    stripe = -(-(table.shape[-1] * block_size) // (32 * per_group)) * 32
     if index_mode is None:
-        index_mode = "window" if block_size % 32 == 0 else "base"
+        index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
+        if block_size % 32:
+            index_mode = "base"
     assert index_mode in ("base", "packed", "window", "dual")
     cbs = [
         cb(20, 8),
         cb(21, 16),
         cb(22, 8),
-        cb(23, 16),
-        cb(24, 1, fp),
+        cb(23, 16 * groups),
+        cb(24, groups, fp),
         cb(25, 2, fp),
         cb(26, 1),
         cb(27, 1, fp),
         cb(28, 2, fp),
         cb(29, 1, fp),
         cb(30, 2),
-        cb(31, 1),
-        cb(32, 8),
+        cb(31, groups),
+        cb(32, 8 * groups),
         cb(33, 8),
         cb(34, 1),
         cb(35, 1),
@@ -114,6 +119,8 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if groups > 1:
+        cache_options.append(("PARALLEL_USERS", "1"))
     if index_mode != "base":
         assert block_size % 32 == 0
         cache_options.append(("PACKED_INDEX", "1"))
@@ -127,8 +134,10 @@ def bind(
     write_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
     compute_rt = ttnn.RuntimeArgs()
     tensors = (pos, table, kv, ik_cache)
-    common = [packed(boundary), y, *peers]
     for i, core in enumerate(workers):
+        # Group-local routing with fixed runtime offsets for tensor addresses.
+        start = i // per_group * per_group
+        common = [packed(boundary), y, *peers[start:], *peers[:start]]
         read_rt[group(core)][core.x][core.y] = [
             i,
             *common,
@@ -193,4 +202,4 @@ def bind(
                 kernel("write.cpp", write_ct, write_rt[which], writer, grid),
             ]
         )
-    return Fragment(peers[0], cbs, kernels, semaphores)
+    return Fragment(peers[::per_group], cbs, kernels, semaphores)

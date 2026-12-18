@@ -8,7 +8,15 @@ constexpr uint32_t LOGITS = 25, ONES = 26, MAXIMUM = 27, EXP = 28, INV_SUM = 29;
 constexpr uint32_t PROBS = 30, P = 31, PV = 32, PARTIALS = 33, COMBINE = 34, OUT = 35;
 constexpr uint32_t INFO = 36, SCRATCH = 37;
 constexpr uint32_t IQ_RM = 38, IK_RM = 39, IQ = 40, IK = 41, RANK_SCORE = 42, RADIX = 43, SELECTED = 44;
-constexpr uint32_t N = 64, TOPK = 2048;
+// A group owns one user at a time. Each physical worker executes
+// GROUPS adjacent logical stripes of the same 64-way B1 decomposition.
+#ifdef PARALLEL_USERS
+constexpr uint32_t GROUPS = 4;
+#else
+constexpr uint32_t GROUPS = 1;
+#endif
+constexpr uint32_t N = 64 / GROUPS, TOPK = 2048;
+constexpr uint32_t ROWS = 32 * GROUPS;
 
 // Split only on 32-token boundaries. Ties are ordered by worker, then by position.
 constexpr uint32_t stripe_start(uint32_t count, uint32_t id) { return ((count + 31) / 32 * id / N) * 32; }

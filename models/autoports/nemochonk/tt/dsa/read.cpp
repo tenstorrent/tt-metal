@@ -16,7 +16,8 @@ void kernel_main() {
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(74), table_bytes);
     const auto cache = TensorAccessor(ka, get_arg_val<uint32_t>(75), packed_kv::bytes);
     const auto keys = TensorAccessor(ia, get_arg_val<uint32_t>(76), 256);
-    const auto id = get_arg_val<uint32_t>(0);
+    const auto id = get_arg_val<uint32_t>(0) % N;
+    const auto group = get_arg_val<uint32_t>(0) / N;
     const auto bx = get_arg_val<uint32_t>(1);
 #ifdef BFP8_CACHE
     cb_reserve_back(48, 1);
@@ -54,7 +55,9 @@ void kernel_main() {
         cb_push_back(COMBINE, 1);
     }
 
-    for (uint32_t b = 0; b < batch; ++b) {
+    static_assert(batch % GROUPS == 0);
+    for (uint32_t t = 0; t < batch / GROUPS; ++t) {
+        const auto b = t * GROUPS + group;
         invalidate_l1_cache();
         const auto absolute = words(scratch)[b];
         const bool active = static_cast<int32_t>(absolute) >= 0;
@@ -71,7 +74,7 @@ void kernel_main() {
         invalidate_l1_cache();
         auto physical = [&](uint32_t token) { return words(pt)[token / block] * block + token % block; };
         if (id == 0) {
-            wait_for(3, 1 + 8 * b);
+            wait_for(3, 1 + 8 * t);
             if (active) {
                 const uint32_t tmp = scratch + 256;
                 noc_async_read(at(bx, get_arg_val<uint32_t>(68) + b * stride), tmp, 512);
@@ -97,7 +100,7 @@ void kernel_main() {
             }
             noc_async_atomic_barrier();
         } else {
-            wait_for(4, b + 1);
+            wait_for(4, t + 1);
         }
         if (active) {
             noc_async_read(at(bx, get_arg_val<uint32_t>(67) + b * stride), query, 2048);
@@ -151,31 +154,34 @@ void kernel_main() {
             if (const auto addr = get_arg_val<uint32_t>(77)) {
                 // Optional device-check trace. Same interleaved layout as pos.
                 const auto debug = TensorAccessor(pa, addr, 8192);
-                noc_async_write(get_read_ptr(SELECTED), debug.get_noc_addr(b) + id * 128, 128);
+                noc_async_write(get_read_ptr(SELECTED), debug.get_noc_addr(b) + id * ROWS * 4, ROWS * 4);
                 noc_async_write_barrier();
             }
         } else {
             cb_push_back(INFO, 1);
         }
-        const uint32_t start = id * 32;
-        const uint32_t valid = count <= start ? 0 : (count >= start + 32 ? 32 : count - start);
-        auto selected_slot = [&](uint32_t i) {
-            const auto token = count > TOPK ? words(get_read_ptr(SELECTED))[i] : start + i;
-            return physical(token);
-        };
-#ifdef BFP8_CACHE
-        packed_kv::gather<512>(cache, selected_slot, valid);
-#else
-        cb_reserve_back(KV_RM, 16);
-        const auto base = get_write_ptr(KV_RM);
-        for (uint32_t i = 0; i < valid; ++i) {
-            noc_async_read(cache.get_noc_addr(selected_slot(i)), base + i * 1024, 1024);
-        }
-        zero(base + valid * 1024, (32 - valid) * 1024);
         noc_async_read_barrier();
-        cb_push_back(KV_RM, 16);
-#endif
         cb_push_back(Q_RM, 8);
+        for (uint32_t lane = 0; lane < GROUPS; ++lane) {
+            const uint32_t start = id * ROWS + lane * 32;
+            const uint32_t valid = count <= start ? 0 : (count >= start + 32 ? 32 : count - start);
+            auto selected_slot = [&](uint32_t i) {
+                const auto token = count > TOPK ? words(get_read_ptr(SELECTED))[lane * 32 + i] : start + i;
+                return physical(token);
+            };
+#ifdef BFP8_CACHE
+            packed_kv::gather<512>(cache, selected_slot, valid);
+#else
+            cb_reserve_back(KV_RM, 16);
+            const auto base = get_write_ptr(KV_RM);
+            for (uint32_t i = 0; i < valid; ++i) {
+                noc_async_read(cache.get_noc_addr(selected_slot(i)), base + i * 1024, 1024);
+            }
+            zero(base + valid * 1024, (32 - valid) * 1024);
+            noc_async_read_barrier();
+            cb_push_back(KV_RM, 16);
+#endif
+        }
         if (count > TOPK) {
             cb_pop_front(SELECTED, 1);
         }

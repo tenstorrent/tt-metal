@@ -28,6 +28,7 @@ class Attention:
     in_width = 2304
     done = 8
     index_mode = None
+    index_groups = 1
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -88,9 +89,11 @@ class Attention:
             block,
             input_stride=self.in_width,
             index_mode=self.index_mode,
+            groups=self.index_groups if batch >= 4 else 1,
             batch=batch,
         )
-        self.ready = [part.leader]
+        self.ready = part.leaders
+        self.done = 8 * len(self.ready)
         xy = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 1))
         rows = rows or [(xy.x << 16) | xy.y]
         rt = ttnn.RuntimeArgs()

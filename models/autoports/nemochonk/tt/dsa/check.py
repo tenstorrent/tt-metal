@@ -70,7 +70,9 @@ def extend(source, rows):
     return x
 
 
-def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False, index_mode=None):
+def run(
+    mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False, index_mode=None, groups=1
+):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
     rows = max(positions) + 1
@@ -152,13 +154,14 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False,
         selected=selected,
         score_trace=trace[0] if dump else None,
         index_mode=index_mode,
+        groups=groups,
     )
     core = ttnn.CoreCoord(0, 1)
     send = ttnn.KernelDescriptor(
         kernel_source=str(KERNELS / "check_boundary.cpp"),
         core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
-        compile_time_args=[],
-        runtime_args=args(core, [part.leader]),
+        compile_time_args=[groups],
+        runtime_args=args(core, part.leaders),
         config=ttnn.ReaderConfigDescriptor(),
     )
     program = ttnn.ProgramDescriptor(kernels=[send, *part.kernels], cbs=part.cbs, semaphores=part.semaphores)
@@ -250,7 +253,10 @@ def main():
     parser.add_argument("--dump-scores", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     parser.add_argument("--index-mode", choices=("base", "packed", "window", "dual"))
+    parser.add_argument("--groups", type=int, choices=(1, 4), default=1)
+    parser.add_argument("--repeat", type=int, default=1)
     a = parser.parse_args()
+    a.positions *= a.repeat
     torch.set_num_threads(4)
     torch.manual_seed(27)
     ckpt = Checkpoint(snapshot_path())
@@ -266,7 +272,18 @@ def main():
         cases = [a.positions] if a.batch else [[p] for p in a.positions]
         for case in cases:
             assert run(
-                mesh, inputs, w, gold, case, a.block, a.timing, a.ties, a.dump_scores, a.compressed, a.index_mode
+                mesh,
+                inputs,
+                w,
+                gold,
+                case,
+                a.block,
+                a.timing,
+                a.ties,
+                a.dump_scores,
+                a.compressed,
+                a.index_mode,
+                a.groups,
             )
     finally:
         ttnn.close_mesh_device(mesh)

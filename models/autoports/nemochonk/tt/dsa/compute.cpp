@@ -135,14 +135,15 @@ void kernel_main() {
     using namespace dsa;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
     compute_kernel_hw_startup(Q_RM, Q);
-    const auto id = get_arg_val<uint32_t>(0);
+    const auto id = get_arg_val<uint32_t>(0) % N;
     if (id < 4) {
         cb_wait_front(ONES, 1);
     }
     if (4 <= id && id < 12) {
         cb_wait_front(COMBINE, 1);
     }
-    for (uint32_t b = 0; b < batch; ++b) {
+    static_assert(batch % GROUPS == 0);
+    for (uint32_t t = 0; t < batch / GROUPS; ++t) {
 #ifdef BFP8_CACHE
         if (id == 0) {
             packed_kv::convert<45, 46, 1>();
@@ -150,37 +151,43 @@ void kernel_main() {
 #endif
         index_scores();
         tilize_row<Q_RM, Q, 8>();
+        for (uint32_t lane = 0; lane < GROUPS; ++lane) {
 #ifdef BFP8_CACHE
-        packed_kv::convert<47, KV_RM, 16>();
+            packed_kv::convert<47, KV_RM, 16>();
 #endif
-        tilize_row<KV_RM, KV, 16>();
-        cb_wait_front(Q, 8);
-        cb_wait_front(KV, 16);
-        configure(KV, Q, SCORES);
-        tile_regs_acquire();
-        matmul_init(Q, KV, 1);
-        for (uint32_t k = 0; k < 8; ++k) {
-            matmul_tiles(Q, KV, k, k, 0);
+            tilize_row<KV_RM, KV, 16>();
         }
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, 0x3d800000);  // 1 / sqrt(256)
-        publish<SCORES>();
+        cb_wait_front(Q, 8);
+        cb_wait_front(KV, 16 * GROUPS);
+        for (uint32_t lane = 0; lane < GROUPS; ++lane) {
+            configure(KV, Q, SCORES);
+            tile_regs_acquire();
+            matmul_init(Q, KV, 1);
+            for (uint32_t k = 0; k < 8; ++k) {
+                matmul_tiles(Q, KV, k, lane * 16 + k, 0);
+            }
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, 0x3d800000);  // 1 / sqrt(256)
+            publish<SCORES>();
+        }
         cb_pop_front(Q, 8);
         if (id < 4) {
             normalize();
         }
-        cb_wait_front(P, 1);
+        cb_wait_front(P, GROUPS);
         configure(KV, P, PV);
         matmul_init(P, KV);
-        for (uint32_t col = 0; col < 8; col += 4) {
-            tile_regs_acquire();
-            for (uint32_t j = 0; j < 4; ++j) {
-                matmul_tiles(P, KV, 0, 8 + col + j, j);
+        for (uint32_t lane = 0; lane < GROUPS; ++lane) {
+            for (uint32_t col = 0; col < 8; col += 4) {
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < 4; ++j) {
+                    matmul_tiles(P, KV, lane, 16 * lane + 8 + col + j, j);
+                }
+                publish<PV, 4>();
             }
-            publish<PV, 4>();
         }
-        cb_pop_front(P, 1);
-        cb_pop_front(KV, 16);
+        cb_pop_front(P, GROUPS);
+        cb_pop_front(KV, 16 * GROUPS);
         if (4 <= id && id < 12) {
             cb_wait_front(PARTIALS, 8);
             configure(PARTIALS, COMBINE, OUT);
