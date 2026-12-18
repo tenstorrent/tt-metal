@@ -74,6 +74,7 @@ def main():
     p.add_argument("--prompt-activation", action=argparse.BooleanOptionalAction, default=Pipeline.prompt_activation)
     p.add_argument("--assemble-up", action=argparse.BooleanOptionalAction, default=Pipeline.assemble_up)
     p.add_argument("--networks", type=int, choices=range(4), default=Pipeline.networks)
+    p.add_argument("--input-passes", type=int, choices=(2, 4), default=4)
     p.add_argument("--decode-phases", type=int, choices=(2, 3, 4), default=MoE.dual_phases)
     p.add_argument(
         "--source-only", action="store_true", help="Reconfigure only the weight source on split operand changes"
@@ -204,6 +205,11 @@ def main():
     MoE.protect_shared = a.protect_shared
     MoE.bfp8_w1 = a.bfp8_w1
     MoE.test_w1 = a.test_w1
+    if a.input_passes != 4 and (
+        a.dual or not a.input_groups or a.half_row or a.check not in ("tt.bench", "serving.accuracy")
+    ):
+        p.error("Two-pass single-plane decode requires aligned expert inputs and full activation rows")
+    MoE.input_phases = a.input_passes
     MoE.dual_phases = a.decode_phases
     MoE.fast_dual = Pipeline.fast_dual = a.source_only
     MoE.dual = a.dual
