@@ -62,14 +62,16 @@ def main():
         out_t = ttnn.from_torch(torch.zeros(32, 768), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                 mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         results = {}
-        for noc in (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1):
-            cores = X.worker_cores(mesh, noc)
-            print("RES cores", noc, [[(c.x, c.y) for c in row] for row in cores], flush=True)
+        for noc, per_bank in [(ttnn.NOC.NOC_0, 4), (ttnn.NOC.NOC_1, 4), (ttnn.NOC.NOC_0, 2), (ttnn.NOC.NOC_0, 1),
+                              (ttnn.NOC.NOC_1, 2)]:
+            cores = X.worker_cores(mesh, noc, per_bank)
+            print("RES cores", noc, per_bank, [[(c.x, c.y) for c in row] for row in cores], flush=True)
             prog = X.build_program(w, route_t, x_t, out_t, cores, fmt=a.fmt, noc=noc)
+            key = f"{noc}/w{per_bank}"
             ttnn.generic_op([w, route_t, x_t, out_t], prog)
             ttnn.synchronize_device(mesh)
             outs = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out_t)]
-            results[str(noc)] = outs
+            results[key] = (outs, per_bank)
             if a.time:
                 fn = lambda: ttnn.generic_op([w, route_t, x_t, out_t], prog)
                 fn()
@@ -89,7 +91,7 @@ def main():
                 us = (time.perf_counter() - t0) / (reps * iters) * 1e6
                 ttnn.release_trace(mesh, tid)
                 nbytes = L.TOPK * L.BANKS * L.expert_stride(a.fmt)
-                print(f"RES time {a.fmt} {noc}: {us:.2f} us/op, {nbytes / 1e6:.2f} MB/chip -> {nbytes / us / 1e3:.1f} GB/s "
+                print(f"RES time {a.fmt} {key}: {us:.2f} us/op, {nbytes / 1e6:.2f} MB/chip -> {nbytes / us / 1e3:.1f} GB/s "
                       f"(floor {nbytes / 512e3:.1f} us)", flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
@@ -97,11 +99,13 @@ def main():
     w1s = [ckpt.mxfp4(f"{pre}experts.{int(e)}.w1") for e in ids]
     w2s = [ckpt.mxfp4(f"{pre}experts.{int(e)}.w2") for e in ids]
     full = 0
-    for noc, outs in results.items():
+    gold = [X.golden_core_partials(w1s, w2s, wts, x.float(), chip) for chip in range(L.TP)]
+    for noc, (outs, per_bank) in results.items():
         tot_g, tot_t = 0, 0
+        nw = L.BANKS * per_bank
         for chip in range(L.TP):
-            g = X.golden_core_partials(w1s, w2s, wts, x.float(), chip)
-            t = outs[chip]
+            g = gold[chip].reshape(nw, -1, L.LATENT).sum(1)  # hidden tiles -> workers
+            t = outs[chip][:nw]
             tot_g, tot_t = tot_g + g.sum(0), tot_t + t.sum(0)
             print(f"RES {noc} chip {chip}: per-core PCC {pcc(t, g):.6f} rel {((t - g).norm() / g.norm()).item():.4e}")
         rel = ((tot_t - tot_g).norm() / tot_g.norm()).item()

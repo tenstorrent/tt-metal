@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Test writer (BRISC): the core's fp32 partial [1, 768] -> row h of out [32, 768] (DRAM interleaved, 3072 B pages).
+// Test writer (BRISC): the core's fp32 partial [1, 768] -> row `row` of out [32, 768] (DRAM interleaved, 3072 B pages).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 

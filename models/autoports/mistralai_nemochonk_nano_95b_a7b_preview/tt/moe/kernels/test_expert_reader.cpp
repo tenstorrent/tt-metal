@@ -12,6 +12,7 @@ void kernel_main() {
     constexpr uint32_t pkt_tiles = get_compile_time_arg_val(4);
     constexpr uint32_t cb_w_tiles = get_compile_time_arg_val(5);
     constexpr uint32_t ne = get_compile_time_arg_val(6);
+    constexpr uint32_t U = get_compile_time_arg_val(7);
     const uint32_t bank_id = get_arg_val<uint32_t>(0);
     const uint32_t w_base = get_arg_val<uint32_t>(1);
     const uint32_t unit_offset = get_arg_val<uint32_t>(2);
@@ -28,6 +29,6 @@ void kernel_main() {
     cb_push_back(cb_route, 1);
     cb_push_back(cb_x, nemo_moe::K_TILES);
 
-    nemo_moe::expert_reader<cb_w, tile_bytes, pkt_tiles, cb_w_tiles>(
+    nemo_moe::expert_reader<cb_w, tile_bytes, pkt_tiles, cb_w_tiles, U>(
         bank_id, w_base, unit_offset, expert_stride, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(route_l1), ne);
 }

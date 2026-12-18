@@ -37,10 +37,12 @@ def worker_cores(mesh, noc=ttnn.NOC.NOC_0, per_bank=4):
 
 
 def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0, nbuf=3):
+    """cores[b] lists the bank's workers; with W workers per bank each owns U = 4 / W consecutive hidden tiles."""
     """w: weight tensor (uint32 rows, layout.py), route: uint32 [1, 32] DRAM, x: bf16 [1, 768] ROW_MAJOR DRAM,
     out: fp32 [32, 768] ROW_MAJOR DRAM. cores: worker_cores() output."""
     tb = L.tile_bytes(fmt)
     wdt = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
+    U = L.UNITS_PER_BANK // len(cores[0])
     flat = [(b, j, c) for b, row in enumerate(cores) for j, c in enumerate(row)]
     crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for _, _, c in flat])
     t1x32 = ttnn.TileDescriptor(ttnn.Tile([1, 32]))
@@ -53,25 +55,24 @@ def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt_dt, page_size=page, tile=tile)],
         )
 
-    cb_w_tiles = nbuf * L.UNIT_TILES
+    cb_w_tiles = max(nbuf, 2) * U * L.UNIT_TILES
     cbs = [
         cb(CB_X, ttnn.bfloat16, 64, L.K_TILES, t1x32),
         cb(CB_W, wdt, tb, cb_w_tiles, t32),
         ttnn.CBDescriptor(total_size=128, core_ranges=crs, format_descriptors=[
             ttnn.CBFormatDescriptor(buffer_index=CB_ROUTE, data_format=ttnn.uint32, page_size=128)]),
-        cb(CB_A, ttnn.bfloat16, 64, 2, t1x32),
+        cb(CB_A, ttnn.bfloat16, 64, 2 * U, t1x32),
         cb(CB_Y, ttnn.float32, 128, L.K_TILES, t1x32),
     ]
     pkt_tiles = 12 if fmt == "bfp8" else 24
-    reader_ct = [CB_X, CB_W, CB_ROUTE, tb, pkt_tiles, cb_w_tiles, ne]
+    reader_ct = [CB_X, CB_W, CB_ROUTE, tb, pkt_tiles, cb_w_tiles, ne, U]
     writer_ct = [CB_Y]
-    compute_ct = [CB_X, CB_W, CB_ROUTE, CB_A, CB_Y, ne]
+    compute_ct = [CB_X, CB_W, CB_ROUTE, CB_A, CB_Y, ne, U]
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for i, (b, j, c) in enumerate(flat):
-        h = b * L.UNITS_PER_BANK + j
-        rr[c.x][c.y] = [b, w.buffer_address(), j * L.unit_bytes(fmt), L.expert_stride(fmt),
+        rr[c.x][c.y] = [b, w.buffer_address(), j * U * L.unit_bytes(fmt), L.expert_stride(fmt),
                         route.buffer_address(), x.buffer_address()]
-        wr[c.x][c.y] = [out.buffer_address(), h]
+        wr[c.x][c.y] = [out.buffer_address(), i]  # worker i = b * W + j owns hidden tiles 4b + jU .. + U-1
         cr[c.x][c.y] = []
     reader_cfg = ttnn.ReaderConfigDescriptor() if noc == ttnn.NOC.NOC_1 else ttnn.DataMovementConfigDescriptor(
         processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
