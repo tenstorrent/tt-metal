@@ -680,6 +680,8 @@ class Qwen4Prefill:
         # host grouping: one readback of the top-8 ids and weights
         ids = self.chip0(idx).reshape(-1, K)[:T].long().numpy()
         wts = self.chip0(vals).reshape(-1, K)[:T].float().numpy()
+        if self.dbg is not None:
+            self.dbg.setdefault("moe_ids", {})[li] = ids
         if self.moek is not None:
             return self._moe_kernel(m, xm, ids, wts, T, Tp, sh)
         flat = ids.reshape(-1)

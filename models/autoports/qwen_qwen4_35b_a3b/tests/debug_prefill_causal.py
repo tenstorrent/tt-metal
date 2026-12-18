@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Causality bisect: one-shot prefills of the same prompt at lengths T1 < T2 (fresh slots); per layer, the hyper
+state, attention output, MoE output and MoE routing over the shared prefix rows [0, T1).
+Run through tools/devjob.sh:  python -u tests/debug_prefill_causal.py [--t1 200 --t2 256]"""
+import argparse
+import os
+import sys
+
+import numpy as np
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(MODEL, "tt"))
+sys.path.insert(0, os.path.join(MODEL, "reference"))
+sys.path.insert(0, MODEL)
+from prefill import Qwen4Prefill, Qwen4State  # noqa: E402
+from tt.fused.common import open_q4_mesh  # noqa: E402
+from weights import Qwen4Weights  # noqa: E402
+
+import ttnn  # noqa: E402
+
+
+def rel(a, b):
+    return float((a - b).norm() / (b.norm() + 1e-30))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--t1", type=int, default=200)
+    ap.add_argument("--t2", type=int, default=256)
+    ap.add_argument("--layers", type=int, default=40)
+    a = ap.parse_args()
+    base = torch.load("/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/long2304.pt")["tokens"].tolist()
+    toks = base[:256] + base[1000:1050]
+    mesh = open_q4_mesh(50000000)
+    host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+    try:
+        W = Qwen4Weights(mesh).load_all(verbose=False)
+        st = Qwen4State(mesh, W.cfg, num_blocks=40, max_blocks_per_user=8)
+        P = Qwen4Prefill(mesh, W, st)
+        runs = {}
+        for slot, T in ((0, a.t1), (1, a.t2)):
+            st.page_table[slot] = np.arange(8 + slot * 8, 16 + slot * 8)
+            ctx = {}
+            h = P.prepare(toks[:T], slot, 0, ctx)
+            rec = []
+            for li in range(a.layers):
+                dbg = {}
+                P.dbg = {}
+                h = P.layer(li, h, ctx, dbg)
+                ids = P.dbg.get("moe_ids", {}).get(li)
+                rec.append(
+                    dict(
+                        h=host(h)[0, 0, : a.t1].clone(),
+                        attn=host(dbg["attn_out"])[0, 0, : a.t1].clone(),
+                        attn_in=host(dbg["attn_in"])[0, 0, : a.t1].clone(),
+                        moe_in=host(dbg["moe_in"])[0, 0, : a.t1].clone(),
+                        moe=host(dbg["moe_out"])[0, 0, : a.t1].clone(),
+                        ids=None if ids is None else np.sort(ids[: a.t1], 1),
+                    )
+                )
+            P.dbg = None
+            runs[T] = rec
+        r1, r2 = runs[a.t1], runs[a.t2]
+        for li in range(a.layers):
+            x, y = r1[li], r2[li]
+            flips = int((x["ids"] != y["ids"]).any(1).sum()) if x["ids"] is not None else -1
+            blk = [round(rel(x["h"][b : b + 64], y["h"][b : b + 64]), 4) for b in range(0, a.t1 - 63, 64)]
+            print(
+                f"L{li:2d} {W.layers[li].kind}: attn_in {rel(x['attn_in'], y['attn_in']):.2e} "
+                f"attn_out {rel(x['attn'], y['attn']):.2e} moe_in {rel(x['moe_in'], y['moe_in']):.2e} "
+                f"moe_out {rel(x['moe'], y['moe']):.2e} hyper {rel(x['h'], y['h']):.2e} route-flip tokens {flips} "
+                f"hyper per 64-block {blk}",
+                flush=True,
+            )
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

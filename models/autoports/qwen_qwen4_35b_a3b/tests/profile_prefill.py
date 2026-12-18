@@ -45,8 +45,18 @@ def wrap(mod, name):
         fr = inspect.currentframe().f_back
         fn = os.path.basename(fr.f_code.co_filename)
         if not fn.startswith("prefill"):
+            fr = fr.f_back
+            fn = os.path.basename(fr.f_code.co_filename) if fr else ""
+        if not fn.startswith("prefill"):
             return f(*a, **k)
         key = f"{fn}:{fr.f_lineno} {name}"
+        if fr.f_code.co_name in ("mm", "cols", "norm", "rows_rm", "allreduce", "up", "_run") and fr.f_back:
+            key = f"{os.path.basename(fr.f_back.f_code.co_filename)}:{fr.f_back.f_lineno}>{key}"
+        if name in ("matmul", "linear", "sparse_matmul") and len(a) >= 2:
+            try:
+                key += f" {list(a[0].shape)}x{list(a[1].shape)}"
+            except Exception:
+                pass
         STATE["depth"] += 1
         try:
             ttnn.synchronize_device(STATE["mesh"])
