@@ -5776,10 +5776,10 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
             const auto& c = (*shc)[size_t(i)];
             return std::pair<int, int>{px[size_t(c.first) % px.size()], int(c.second) + 2};
         }
-        // L1SAT BL1_COLS: column-major over every other column first (mm2d_program.cpp)
+        // L1SAT BL1_COLC: column-major on centred columns (mm2d_program.cpp)
         if (cols && gy > 0) {
-            const int64_t j = i / gy, h = (gx + 1) / 2;
-            return std::pair<int, int>{px[size_t(j < h ? 2 * j : 2 * (j - h) + 1)], int(i % gy) + 2};
+            const int64_t c0 = (gx - std::min<int64_t>(gx, (s * G + gy - 1) / gy)) / 2;
+            return std::pair<int, int>{px[size_t((c0 + i / gy) % gx)], int(i % gy) + 2};
         }
         // L1SAT BL1_COL: program core i column-major (mm2d_program.cpp)
         if (diag && gy > 0) {
@@ -5918,7 +5918,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     // 291402, P V 32 heads d 64 pcn 1 ibw 4: 12.59 vs 8.16 us, d 128 pcn 2 ibw 4: 16.74 vs 11.68; NoC0 brings its
     // responses down the reader's column, which column-major fills; rank 3 there)
     auto vrank = [](uint32_t v) {
-        if (v & (BL1_COL | BL1_COLS)) {
+        if (v & (BL1_COL | BL1_COLC)) {
             return (v & BL1_SPLIT) && (v & BL1_N0) ? 3 : 1;
         }
         return (v & BL1_SPLIT) && (v & BL1_N0) ? 0 : (!(v & BL1_N0) && !(v & BL1_SPLIT)) ? 1 : 2;
@@ -6105,6 +6105,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             for (int i = 0; i < n0v; ++i) {
                                 if (!((vs[i] & BL1_SPLIT) && (vs[i] & BL1_N0))) {
                                     vs[nv++] = vs[i] | BL1_COL;
+                                    vs[nv++] = vs[i] | BL1_COLC;  // (PV-1g: the columns centred)
                                 }
                             }
                         }
@@ -6118,7 +6119,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const bool v_n0 = kw.l1b && (v & BL1_N0);
                     const bool v_dg = kw.l1b && (v & BL1_COL) && !v_in;  // L1SAT: column-major placement
                     const bool v_st = kw.l1b && (v & BL1_STRIDE) && !v_in && !v_dg;  // L1SAT: strided placement
-                    const bool v_cs = kw.l1b && (v & BL1_COLS) && !v_in;  // L1SAT: every other column first
+                    const bool v_cs = kw.l1b && (v & BL1_COLC) && !v_in;  // L1SAT: centred columns
                     // L1SAT-1 (DESIGN 2.43 L1SAT, open): a TT2 / SPLIT block's reads are issued together and the
                     // wormhole bound does not see the burst; above 16 weight tiles per block a core's read measured
                     // 1.1-2.0x slower than the same streams in smaller blocks (QB2 291402: Q K^T 32 heads S 4096 d 128
