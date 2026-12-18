@@ -873,11 +873,10 @@ void prepare(
  *
  * Validates the operation as `launch` does, builds its mesh workload with its program factory, and compiles and lays
  * it out as its launch will (tt::tt_metal::experimental::program_preparation::compile). If a live CompiledProgram was
- * compiled for the same program cache key on the same MeshDevice, its workload is shared instead of built again
- * (detail::CompiledWorkloads). In slow dispatch the
- * kernel-configuration blocks are not checked against the KERNEL_CONFIG window here: `run` checks them against the
- * window, and the kernel binaries against the kernel config buffer when it runs from one. Throws for an operation that
- * skips launch with these arguments.
+ * compiled for the same program cache key on the same MeshDevice, its workload is shared instead of built again. In
+ * slow dispatch the kernel-configuration blocks are not checked against the KERNEL_CONFIG window here: `run` checks
+ * them against the window, and the kernel binaries against the kernel config buffer when it runs from one. Throws for
+ * an operation that skips launch with these arguments.
  */
 template <DeviceOperationConcept device_operation_t>
 CompiledProgram compile(
@@ -906,11 +905,7 @@ CompiledProgram compile(
         detail::compute_program_cache_key<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
     // During a NO_DISPATCH graph capture buffer addresses are 0, so the workload is neither reused nor shared.
     const bool share = !detail::graph_capture_blocks_dispatch();
-    auto& compiled_workloads = detail::CompiledWorkloads::instance();
-    std::shared_ptr<CachedProgramFactory> workload;
-    if (share) {
-        workload = compiled_workloads.find(mesh_device->id(), key);
-    }
+    auto workload = share ? detail::find_compiled_workload(mesh_device->id(), key) : nullptr;
     if (workload != nullptr) {
         detail::validate_on_cache_hit<mesh_device_operation_t>(operation_attributes, tensor_args);
     } else {
@@ -920,7 +915,7 @@ CompiledProgram compile(
             *mesh_device, detail::get_cached_workload<mesh_device_operation_t>(*workload));
         // Recorded only once compiled, so a compile that throws records nothing.
         if (share) {
-            compiled_workloads.insert(mesh_device->id(), key, workload);
+            workload = detail::register_compiled_workload(mesh_device->id(), key, std::move(workload));
         }
     }
     return CompiledProgram(

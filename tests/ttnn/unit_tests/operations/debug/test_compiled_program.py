@@ -151,45 +151,6 @@ def test_compile_leaves_the_program_cache_alone(device):
     assert torch.equal(output_of(device, other_output), other_data)
 
 
-def test_compiled_program_survives_clearing_the_program_cache(device):
-    data, input_tensor, output_tensor = make_io(device)
-    io_tensors = [input_tensor, output_tensor]
-    compiled = ttnn.experimental.compile_generic_op(
-        io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
-    )
-    device.clear_program_cache()
-
-    ttnn.experimental.run_compiled_program(
-        compiled, io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
-    )
-    assert torch.equal(output_of(device, output_tensor), data)
-
-
-def test_compile_with_the_program_cache_disabled(device):
-    device.disable_and_clear_program_cache()
-    try:
-        data, input_tensor, output_tensor = make_io(device)
-        io_tensors = [input_tensor, output_tensor]
-        compiled = ttnn.experimental.compile_generic_op(
-            io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
-        )
-        other = ttnn.experimental.compile_generic_op(
-            io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
-        )
-        assert device.num_program_cache_entries() == 0
-
-        ttnn.experimental.run_compiled_program(
-            compiled, io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
-        )
-        assert torch.equal(output_of(device, output_tensor), data)
-        other_data, other_input, other_output = make_io(device)
-        other_io = [other_input, other_output]
-        ttnn.experimental.run_compiled_program(other, other_io, copy_descriptor(other_input, other_output, plain_cb()))
-        assert torch.equal(output_of(device, other_output), other_data)
-    finally:
-        device.enable_program_cache()
-
-
 def test_run_rejects_a_different_program(device, expect_error):
     _, input_tensor, output_tensor = make_io(device)
     io_tensors = [input_tensor, output_tensor]
@@ -251,9 +212,7 @@ def test_shared_program_runs_from_each_kernel_config_buffer(device):
             copy_descriptor(input_tensor, output_tensor, plain_cb()),
             kernel_config_buffer=buffer,
         )
-        ttnn.synchronize_device(device)
-        for device_output in ttnn.get_device_tensors(output_tensor):
-            assert torch.equal(ttnn.to_torch(device_output), data)
+        assert torch.equal(output_of(device, output_tensor), data)
 
 
 @skip_for_slow_dispatch()

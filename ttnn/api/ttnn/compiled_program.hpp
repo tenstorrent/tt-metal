@@ -6,9 +6,7 @@
 
 #include <cstddef>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <unordered_map>
 #include <utility>
 
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
@@ -28,8 +26,8 @@ namespace ttnn::device_operation {
 // optionally from a kernel config buffer (create_kernel_config_buffer).
 //
 // CompiledPrograms of the same program cache key on the same MeshDevice share one workload, which the last of them to
-// be destroyed frees (detail::CompiledWorkloads). Each run applies its own runtime arguments to that workload, so runs
-// of CompiledPrograms that share one must not overlap.
+// be destroyed frees. Each run applies its own runtime arguments to that workload, so runs of CompiledPrograms that
+// share one must not overlap.
 //
 // Tied to the MeshDevice it was compiled for, which it records by ID only. Move-only.
 class CompiledProgram {
@@ -48,7 +46,10 @@ public:
         workload_of_(workload_of),
         key_(std::move(key)),
         operation_name_(std::move(operation_name)),
-        mesh_device_id_(mesh_device_id) {}
+        mesh_device_id_(mesh_device_id) {
+        TT_FATAL(cached_program_factory_ != nullptr, "CompiledProgram requires a non-null workload");
+        TT_FATAL(workload_of_ != nullptr, "CompiledProgram requires a non-null workload accessor");
+    }
 
     CompiledProgram(CompiledProgram&&) noexcept = default;
     CompiledProgram& operator=(CompiledProgram&&) noexcept = default;
@@ -91,40 +92,21 @@ inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffe
 
 namespace detail {
 
-// Finds the workload of a live CompiledProgram by MeshDevice ID and program cache key, for device_operation::compile
-// to share instead of building it again. Owns nothing: a workload is freed with the last CompiledProgram that holds
-// it, and the next compile of its key builds it again. Separate from the program cache: launch never uses these
-// workloads, and clearing or disabling the program cache leaves them alone. MeshDevice IDs are never reused, so an
-// entry of a closed MeshDevice never matches another one. Thread-safe.
-class CompiledWorkloads {
-public:
-    static CompiledWorkloads& instance();
+// Non-owning registry of live CompiledProgram workloads, keyed by MeshDevice ID and program cache key, so
+// device_operation::compile can reuse a live workload instead of rebuilding it. Separate from the program cache:
+// launch never uses these workloads, and clearing or disabling the program cache leaves them alone. MeshDevice IDs are
+// never reused, so an entry of a closed MeshDevice never matches another one. Thread-safe.
 
-    // The live workload compiled for `key` on MeshDevice `mesh_device_id`, else nullptr.
-    std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> find(
-        int mesh_device_id, const tt::tt_metal::program_cache::detail::ProgramCacheKey& key);
+// Returns the live workload compiled for `key` on MeshDevice `mesh_device_id`, or nullptr if none is alive.
+std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> find_compiled_workload(
+    int mesh_device_id, const tt::tt_metal::program_cache::detail::ProgramCacheKey& key);
 
-    // Records `workload` for `key` on MeshDevice `mesh_device_id`, unless a live workload is recorded for them already.
-    // Drops the entries of freed workloads.
-    void insert(
-        int mesh_device_id,
-        const tt::tt_metal::program_cache::detail::ProgramCacheKey& key,
-        const std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory>& workload);
-
-private:
-    struct Key {
-        int mesh_device_id;
-        tt::tt_metal::program_cache::detail::ProgramCacheKey key;
-        bool operator==(const Key&) const = default;
-    };
-    struct KeyHasher {
-        std::size_t operator()(const Key& key) const;
-    };
-
-    std::mutex mutex_;
-    std::unordered_map<Key, std::weak_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory>, KeyHasher>
-        workloads_;
-};
+// Records `workload` for `key` on MeshDevice `mesh_device_id` and returns the shared workload to use: an existing live
+// workload if another compile recorded one first, otherwise `workload`.
+std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> register_compiled_workload(
+    int mesh_device_id,
+    const tt::tt_metal::program_cache::detail::ProgramCacheKey& key,
+    std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> workload);
 
 }  // namespace detail
 

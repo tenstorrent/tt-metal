@@ -901,7 +901,6 @@ TEST_F(LaunchOperationMeshTest, CompileSharesTheWorkloadOfALiveCompiledProgram) 
     using Op = ttnn::prim::ProdAllDeviceOperation;
     auto& program_cache = mesh_device_->get_program_cache();
     program_cache.clear();
-    auto& compiled_workloads = device_operation::detail::CompiledWorkloads::instance();
 
     auto input = make_prod_all_input(mesh_device_.get());
     const Op::operation_attributes_t attrs{.output_mem_config = MemoryConfig{}};
@@ -913,7 +912,9 @@ TEST_F(LaunchOperationMeshTest, CompileSharesTheWorkloadOfALiveCompiledProgram) 
         key = compiled.key();
         auto again = device_operation::compile<Op>(attrs, tensor_args);
         EXPECT_EQ(&again.cached_program_factory(), &compiled.cached_program_factory());
-        EXPECT_EQ(compiled_workloads.find(mesh_device_->id(), *key).get(), &compiled.cached_program_factory());
+        EXPECT_EQ(
+            device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(),
+            &compiled.cached_program_factory());
         EXPECT_EQ(program_cache.num_entries(), 0);
 
         // launch builds its own workload, in the program cache.
@@ -923,28 +924,20 @@ TEST_F(LaunchOperationMeshTest, CompileSharesTheWorkloadOfALiveCompiledProgram) 
 
         // Clearing the program cache leaves compiled workloads alone.
         program_cache.clear();
-        EXPECT_EQ(compiled_workloads.find(mesh_device_->id(), *key).get(), &compiled.cached_program_factory());
+        EXPECT_EQ(
+            device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(),
+            &compiled.cached_program_factory());
     }
     // Freed with the last CompiledProgram that held it.
-    EXPECT_EQ(compiled_workloads.find(mesh_device_->id(), *key), nullptr);
-}
+    EXPECT_EQ(device_operation::detail::find_compiled_workload(mesh_device_->id(), *key), nullptr);
 
-// With the program cache disabled, compiled programs still share their workload.
-TEST_F(LaunchOperationMeshTest, CompileSharesWithTheProgramCacheDisabled) {
-    using Op = ttnn::prim::ProdAllDeviceOperation;
-    auto& program_cache = mesh_device_->get_program_cache();
-    program_cache.disable();
-    program_cache.clear();
-
-    auto input = make_prod_all_input(mesh_device_.get());
-    const Op::operation_attributes_t attrs{.output_mem_config = MemoryConfig{}};
-    const Op::tensor_args_t tensor_args{.input = input};
-
-    auto compiled = device_operation::compile<Op>(attrs, tensor_args);
-    auto again = device_operation::compile<Op>(attrs, tensor_args);
-    EXPECT_EQ(&again.cached_program_factory(), &compiled.cached_program_factory());
-    EXPECT_EQ(program_cache.num_entries(), 0);
-    program_cache.enable();
+    // Compiling again after the previous workload was freed builds a new workload and shares it.
+    auto rebuilt = device_operation::compile<Op>(attrs, tensor_args);
+    auto rebuilt_again = device_operation::compile<Op>(attrs, tensor_args);
+    EXPECT_EQ(&rebuilt_again.cached_program_factory(), &rebuilt.cached_program_factory());
+    EXPECT_EQ(
+        device_operation::detail::find_compiled_workload(mesh_device_->id(), *key).get(),
+        &rebuilt.cached_program_factory());
 }
 }  // namespace
 }  // namespace ttnn

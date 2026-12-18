@@ -10,10 +10,10 @@ set(TTNN_CORE_SRCS
     core/async_runtime.cpp
     core/cluster.cpp
     core/command_list.cpp
+    core/compiled_program.cpp
     core/config.cpp
     core/core.cpp
     core/device.cpp
-    core/compiled_program.cpp
     core/device_operation_detail.cpp
     cpp/tools/profiler/op_profiler_json.cpp
     core/distributed/api.cpp
