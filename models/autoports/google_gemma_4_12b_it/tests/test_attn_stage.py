@@ -547,6 +547,12 @@ def main():
                     good = good and r["pcc_gold"] > 0.995
                 ok &= good
                 log(("PASS" if good else "FAIL"), r)
+        if args.cases == "b16perf":
+            for li in args.layers:
+                bl = [(16, [4095] * 16)] + ([(16, [32767] * 16)] if cfg.is_full(li) else [])
+                for B, pos in bl:
+                    r = run_case(H, li, B, pos, "random", iters=3, check=False)
+                    log(f"BENCH layer {li} B={B} pos={pos[0]}: {r}")
         if args.cases in ("bench", "all"):
             for li in args.layers:
                 bl = [(1, [4095]), (1, [32767]), (16, [4095] * 16), (16, [4096 + 37 * i for i in range(16)])]

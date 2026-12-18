@@ -415,15 +415,20 @@ class AttnStage:
         # chunk / reducer compute: ATTN_FIDELITY (HiFi4 default), ATTN_APPROX=1 for approximate exp
         fid = fidelity or getattr(ttnn.MathFidelity, os.environ.get("ATTN_FIDELITY", "HiFi4"))
         approx = os.environ.get("ATTN_APPROX") == "1"
+        # cores whose reader uses the other NOC (and writer the reader's): rows listed in ATTN_NOC1_ROWS
+        swap_rows = {int(v) for v in os.environ.get("ATTN_NOC1_ROWS", "").split(",") if v != ""}
+        swap = [self.cores[i].y in swap_rows for i in range(self.N)]
+        other = {ttnn.NOC.NOC_0: ttnn.NOC.NOC_1, ttnn.NOC.NOC_1: ttnn.NOC.NOC_0}
         kernels = []
-        for r in ("H", "R", "C"):
-            idx = [i for i in range(self.N) if role[i] == r]
+        for r, sw in [(r, sw) for r in ("H", "R", "C") for sw in (False, True)]:
+            idx = [i for i in range(self.N) if role[i] == r and swap[i] == sw]
             if not idx:
                 continue
             rcrs = ttnn.CoreRangeSet([ttnn.CoreRange(self.cores[i], self.cores[i]) for i in idx])
             args = ttnn.RuntimeArgs()
             for i in idx:
                 args[self.cores[i].x][self.cores[i].y] = per_core[i]
+            rd_noc, wr_noc = (other[self.rd_noc], other[self.wr_noc]) if sw else (self.rd_noc, self.wr_noc)
             defines = [("ATTN_ROLE_" + r, "1")] if r != "C" else []
             if approx and r != "H":
                 defines.append(("ATTN_EXP_APPROX", "1"))
@@ -440,16 +445,12 @@ class AttnStage:
             kernels += [
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_reader.cpp"),
-                    config=ttnn.DataMovementConfigDescriptor(
-                        processor=ttnn.DataMovementProcessor.RISCV_1, noc=self.rd_noc
-                    ),
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=rd_noc),
                     **common,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_writer.cpp"),
-                    config=ttnn.DataMovementConfigDescriptor(
-                        processor=ttnn.DataMovementProcessor.RISCV_0, noc=self.wr_noc
-                    ),
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=wr_noc),
                     **common,
                 ),
                 ttnn.KernelDescriptor(
@@ -457,6 +458,9 @@ class AttnStage:
                     config=ttnn.ComputeConfigDescriptor(
                         math_fidelity=(ttnn.MathFidelity.HiFi4 if r == "H" else fid),
                         fp32_dest_acc_en=True,
+                        # K/V rows: fp32 dest -> bfp8 through an fp32 pack source (round to nearest); the default
+                        # bfp8 pack source measured +0.2..0.35% magnitude bias on the written rows
+                        bfp8_pack_precise=(r == "H" and os.environ.get("ATTN_BFP8_PRECISE", "1") == "1"),
                         dst_full_sync_en=False,
                         math_approx_mode=False,
                     ),
