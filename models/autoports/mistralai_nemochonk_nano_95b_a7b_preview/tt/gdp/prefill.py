@@ -12,8 +12,9 @@ state; g only on step 3t, q only on step 3t+2) -> o * silu(z) -> grouped RMSNorm
 """
 from __future__ import annotations
 
-import torch
+import os
 
+import torch
 import ttnn
 
 from .. import ckpt
@@ -159,6 +160,9 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     gdr_kwargs = dict(gdr_kwargs or {})
     if gdr_kwargs.pop("recurrence", RECURRENCE) == "chunked":
         mark("gates")
+        if os.environ.get("GDP_CHUNK_SYNC") == "1":
+            for nm, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
+                print(f"[chunked] in {nm} {tuple(t.shape)} {t.dtype} {t.layout} {t.memory_config()}", flush=True)
         o = _chunked(mesh)(q, k, v, g, beta, state, slot, start_pos, timer=mark)
         return _finish(w, proj, o, new_hist, state, slot, T, mark)
     g = ttnn.reshape(ttnn.slice(g, (0, 0, 0, 0), (1, 1, T, 18)), (1, 3 * T, H6))

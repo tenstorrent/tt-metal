@@ -98,6 +98,17 @@ class ChunkedGdr:
         g = mesh.compute_with_storage_grid_size()
         self.grid = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
 
+    @staticmethod
+    def _dram(t, dtype):
+        if t.layout != ttnn.TILE_LAYOUT:
+            t = ttnn.to_layout(t, ttnn.TILE_LAYOUT)
+        if t.dtype != dtype:
+            t = ttnn.typecast(t, dtype)
+        mc = t.memory_config()
+        if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            t = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
+        return t
+
     def _alloc(self, shape):
         return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), FP, ttnn.TILE_LAYOUT, self.mesh,
                                               ttnn.DRAM_MEMORY_CONFIG)
@@ -141,6 +152,9 @@ class ChunkedGdr:
 
     def __call__(self, q, k, v, g, beta, state, slot, start_pos, timer=None):
         mark = timer or (lambda name: None)
+        # the kernels read DRAM-interleaved tiles: bf16 q, k, v; fp32 gates
+        want = ((q, ttnn.bfloat16), (k, ttnn.bfloat16), (v, ttnn.bfloat16), (g, FP), (beta, FP))
+        q, k, v, g, beta = (self._dram(t, dt) for t, dt in want)
         T = q.shape[-2]
         assert T % C == 0
         nch = T // C
