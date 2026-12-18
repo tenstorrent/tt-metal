@@ -1,4 +1,4 @@
-Current item: Fuse residual gains with four-way summation at B1 | Started 2026-12-18T17:52:54Z | Next: Compare native and protected mixed precision against fp32 and time routed tails | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Share tiled index keys across the six long-context prefill shards | Started 2026-12-18T17:54:51Z | Next: Coalesce 32-key pages into large decode reads | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1635,3 +1635,7 @@ Estimate 0.16 h. T384 Q4/S4 in 1797594172 median 237–324 µs per active query 
 17:52 UTC. 1797616177 balanced split two-phase 9630.78/9659.10 µs vs the previous weighted schedule 9971.64/10073.56, all exact. 1797616263 offloading W2 scatter from BRISC to weight reader cost 11530/11555/11723 µs vs 9629 on L5 and 11554/11583/11761 vs 9645 on L27. Leave off. 1797616250 egress gain fusion on B1 routed layers (mode 5 vs 3) saved 1.60/1.28/0.73 µs, 34 µs expected per step.
 
 B1 residual trial estimate 0.11 h. 1797613875 GDP 6 saved about 0.42 µs/layer over 4. Its 4.29 µs from TP receive to residual includes the pairwise sum, FP32 pack, unpack, three scalar multipliers and final add. Keep seven FP32 tiles in DST and write the diagnostic sum directly. Removes three FP32 packs, three unpacks and three SFPU loop invocations per layer. Assuming 75 cycles each setup and 32 cycles saved per tile move, bound 0.31 µs per layer before any cost of full synchronization. Aim 0.01 ms beyond mode 6, whose gain over the default should be ~0.08 ms per step.
+
+17:54 UTC. 1797616321 ec06562fe8 C1048576 B1 compact tp_ordinal. Forward and feedback matched 11200 routes each at 10.4614/10.4645 ms (60.42/60.40%). Feedback mean last-worker increments scan 290.00 and merge 16.22 µs vs 292.57/19.20 in 1797615001. 127.48 µs per worker spent waiting on scores, averaged across 16384 worker instances. This leaves scope for less fragmented key reads.
+
+At P811008, 1024-row CPU event simulation rejected pilot-only masks (2–4 µs regression). Dynamic BF16 bounds applied at checkpoints and one shared tilization per IK group could save 2.48 µs/query with ordinary multicast or 5.05 with striping. Probe tilization first. Estimate 0.2 h on the stream and 0.35 h masks. CPU covered 928 schedules with 566 empty intervals, 7404896 deliveries and 800 pairs of descriptors. See tt/dsa/prefill/MULTICAST.md.

@@ -101,6 +101,7 @@ def check(mesh, ckpt, args):
             pair.stage.consume_multicast = False
             pair.stage.overlap_loader = False
             pair.stage.striped_tail = False
+            pair.stage.shared_tiles = False
             pair.stage.pipeline_ready = False
             pair.stage.multicast_tiles = False
             pair.stage.multicast_after = 0

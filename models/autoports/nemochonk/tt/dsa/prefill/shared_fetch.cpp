@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "io.hpp"
+
+// Feed one compute kernel on the loader. Every query group on this shard
+// consumes those same tiles in the original bank order.
+void kernel_main() {
+    using namespace pf;
+    static_assert(PACKED_KEYS && SHARDS == 6 && READERS == 16);
+    constexpr uint32_t block = get_compile_time_arg_val(5);
+    const auto shard = get_arg_val<uint32_t>(0);
+    const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(3), 256);
+    const auto offset = get_arg_val<uint32_t>(4);
+    const auto meta = get_write_ptr(INFO);
+    const auto pt = get_write_ptr(TEMP) + 8192;
+    // BRISC adjusts the active row count and reads the table before
+    // publishing. Even a zero-count dispatch signals this semaphore.
+    noc_semaphore_wait(words(get_semaphore(METADATA_READY)), 1);
+    invalidate_l1_cache();
+    const auto start = words(meta)[0] + offset;
+    const auto lo = shared_begin(start, shard);
+    const auto hi = shared_end(start, valid_rows(meta), shard);
+    for (auto pair = lo; pair < hi; pair += 64) {
+        cb_reserve_back(SOURCE_RM, 8);
+        const auto dst = get_write_ptr(SOURCE_RM);
+        for (uint32_t page = 0; page < 2; ++page) {
+            const auto logical = pair + page * 32;
+            const auto index = words(pt)[logical / block] * block + logical % block;
+            for (uint32_t j = 0; j < 8; ++j) {
+                const auto bank = (j + shard) & 7;
+                noc_async_read(ik.get_noc_addr(index + bank), dst + page * 8192 + bank * 1024, 1024);
+            }
+        }
+        noc_async_read_barrier();
+        cb_push_back(SOURCE_RM, 8);
+    }
+}

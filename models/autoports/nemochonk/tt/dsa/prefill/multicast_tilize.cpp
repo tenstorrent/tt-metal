@@ -14,7 +14,7 @@ void kernel_main() {
     if (count) {
         tilize_init(SOURCE_RM, 4, SOURCE_TILES);
         for (uint32_t i = 0; i < count; ++i) {
-#ifdef STRIPED_TAIL
+#ifdef STRIPED_PAGES
             // The page count on any one port can be odd.
             cb_wait_front(SOURCE_RM, 4);
             cb_reserve_back(SOURCE_TILES, 4);

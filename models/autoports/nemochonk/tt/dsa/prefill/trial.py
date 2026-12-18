@@ -82,6 +82,7 @@ def main():
         "consume_multicast",
         "overlap_loader",
         "striped_tail",
+        "shared_tiles",
         "pipeline_ready",
         "multicast_tiles",
         "screen_rows",

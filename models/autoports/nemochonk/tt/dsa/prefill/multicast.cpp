@@ -16,7 +16,9 @@ void kernel_main() {
     const bool other = stream >= SHARDS;
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(1), POS_BYTES);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(2), TABLE_BYTES);
+#ifndef SHARED_TILES
     const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(3), 256);
+#endif
     const auto offset = get_arg_val<uint32_t>(4);
     const auto packets = get_arg_val<uint32_t>(5);
     auto send = [&](uint32_t src_addr, uint32_t dst_addr, bool signal) {
@@ -56,7 +58,7 @@ void kernel_main() {
             noc_async_read(table.get_noc_addr(0), pt, bytes < TABLE_BYTES ? bytes : TABLE_BYTES);
             noc_async_read_barrier();
         }
-#ifdef MULTICAST_QUARTERS
+#if defined(MULTICAST_QUARTERS) || defined(SHARED_TILES)
         noc_semaphore_set(words(get_semaphore(METADATA_READY)), 1);
 #endif
     } else {
@@ -93,6 +95,7 @@ void kernel_main() {
     const auto ready = get_semaphore(other ? 3 : ARRIVED);
     const auto arrived = get_semaphore(ARRIVED);
     noc_semaphore_wait(words(get_semaphore(registered(other))), READERS);
+#ifndef SHARED_TILES
     auto load = [&](uint32_t pair) {
 #ifdef MULTICAST_TILES
         cb_reserve_back(SOURCE_RM, 8);
@@ -115,6 +118,7 @@ void kernel_main() {
         cb_push_back(SOURCE_RM, 8);
 #endif
     };
+#endif
     auto publish = [&](uint32_t pair) {
         const auto slot = pair % PAIRS;
 #ifdef MULTICAST_TILES
@@ -162,7 +166,13 @@ void kernel_main() {
         noc_async_write_barrier();
 #endif
     };
-#ifdef OVERLAP_LOADER
+#ifdef SHARED_TILES
+    // The feeder and tilizer operate independently. Each staged pair
+    // remains live through the payload barrier in publish().
+    for (uint32_t pair = 0; pair < count_pairs; ++pair) {
+        publish(pair);
+    }
+#elif defined(OVERLAP_LOADER)
     // lo < hi guarantees at least one complete pair. Only one DRAM
     // read group is live, and publish drains both outgoing writes
     // before the next iteration can reuse this source slot.

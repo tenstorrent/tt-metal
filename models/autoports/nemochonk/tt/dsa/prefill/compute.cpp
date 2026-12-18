@@ -323,7 +323,7 @@ ALWI void rank_scores(
     }
 #endif
     for (; k < count; k += 32) {
-#if defined(MULTICAST_TILES) || defined(STRIPED_TAIL)
+#if defined(MULTICAST_TILES) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
         const auto source = shared_lo <= k && k < shared_hi ? IK_RM : IK;
         if (source == IK_RM) {
             cb_wait_front(IK_RM, 4);
@@ -629,13 +629,13 @@ void kernel_main() {
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count), lo - s.lo, hi - s.lo);
 #else
 #ifdef SAMPLE_THRESHOLD
-#if defined(CONSUME_MULTICAST) || defined(STRIPED_TAIL)
+#if defined(CONSUME_MULTICAST) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
             // Pilot pages come from IK_RM before the first true shard page.
             const auto pilot = sample_keys(end, s.count);
             const auto lo = shared_begin(start, id % SHARDS);
             const auto hi = shared_end(start, live, id % SHARDS);
             const auto first = lo < hi ? pilot + lo - s.lo : 0;
-#ifdef STRIPED_TAIL
+#if defined(STRIPED_TAIL) && !defined(SHARED_TILES)
             const auto span = id % SHARDS == SHARDS - 1 ? hi - lo : 0;
 #else
             const auto span = hi - lo;

@@ -92,6 +92,7 @@ class DSA:
     consume_multicast = False
     overlap_loader = False
     striped_tail = False
+    shared_tiles = False
     pipeline_ready = False
     multicast_tiles = False
     multicast_after = 0
@@ -252,6 +253,7 @@ class DSA:
                     consume_multicast=self.consume_multicast,
                     overlap_loader=self.overlap_loader,
                     striped_tail=self.striped_tail,
+                    shared_tiles=self.shared_tiles,
                     pipeline_ready=self.pipeline_ready,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,

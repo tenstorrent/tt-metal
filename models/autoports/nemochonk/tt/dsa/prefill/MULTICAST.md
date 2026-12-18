@@ -133,3 +133,37 @@ exits, overwrites before release and incomplete drains.
 For a device comparison, add `--striped-tail` to the real-input
 `prefill.check` command from 1797611834. For dynamic windows, use
 the same flag on `prefill.trial` before `tt.dsa.prefill.check_windows`.
+
+## Preparing each shared key tile once
+
+At prefix 811008 the BF16 replay in 1797616034 measured a mean
+22.06 µs/query to the final index result. Scoring 4224 pages at
+the 1199 cycles/page of the raw microbenchmark takes 7.33 µs,
+or 3.89 µs at 637 cycles/page with pre-tiled keys. The matrix
+floor at 256 cycles/page is 1.56 µs. A model based on 1024 proxy
+queries predicted less than 1 µs from changing the tilizer alone.
+The aim is to overlap this work with finer-grained score filtering.
+Engineering estimate 0.2 h plus 0.05 h for replay. Host work took
+0.05 h.
+
+`--shared-tiles` uses both data movers on each ordinary loader.
+BRISC publishes the metadata even if the shared interval is empty.
+NCRISC reads the same bank-ordered pages and publishes pairs to TRISC.
+TRISC converts those pairs to tiles in a 384 KiB buffer. BRISC waits
+for a pair, observes the existing consumer credits, broadcasts the
+tiles and releases the pair after the payload barrier. The empty case
+sends a zero count to TRISC and needs no registration. A common
+interval ends on a pair boundary and a 24-pair buffer wraps in whole
+pairs. Short, pilot and private intervals still use the original
+row-major input. The consumer and producer derive the same shared
+bounds including the pilot offset. All readers keep their assigned
+sources until the final pair, so omit `--detach-at` when testing.
+With `--striped-tail`, the seven independent sources retain their
+single-page tilizers and their own flow control.
+
+A cooperative CPU model used the actual feeder and multicast kernels
+with a mock tilizer, randomized scheduling, three-slot credits and
+16 readers. It completed 928 schedules with 566 empty intervals,
+462806 shared pairs and 7404896 deliveries. Checks on 800 paired
+descriptors verified the original packet routes, disjoint ownership
+and unchanged 745536-byte high water at 32768 pages.

@@ -145,6 +145,7 @@ def bind(
     consume_multicast=False,
     overlap_loader=False,
     striped_tail=False,
+    shared_tiles=False,
     pipeline_ready=False,
     multicast_tiles=False,
     multicast_after=0,
@@ -200,6 +201,11 @@ def bind(
         # The watermark is above the per-shard lengths in INFO. The loader
         # also reserves 416 KiB after its shared metadata and page table.
         assert pos.shape[-1] <= 128 and pt_bytes <= 196608 and table.shape[-1] * block_size <= 1049600
+    if shared_tiles:
+        assert multicast_index and queries == 8 and shards == 6 and tokens == 512
+        assert overlap_loader and align_cutoff and global_cutoff and sample_threshold
+        assert not (multicast_quarters or multicast_halves or multicast_tiles or consume_multicast)
+        assert not (cache.TILED_INDEX or paired or four_slots or split_loaders or detach_at)
     if pipeline_ready:
         assert overlap_loader and queries == 8 and shards == 6 and not multicast_quarters
     if split_loaders:
@@ -412,8 +418,10 @@ def bind(
                 )
             )
         target = shared if index == 9 else staging if index in (0, 1, 20) else cores
-        if striped_tail and index in (39, 40):
-            target = stripe_cores
+        if index in (39, 40) and (striped_tail or shared_tiles):
+            target = loader_cores if shared_tiles else stripe_cores
+            if striped_tail and shared_tiles:
+                target = target.merge(stripe_cores)
         if multicast_tiles and index in (39, 40):
             target = loader_cores
         return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=target, format_descriptors=formats)
@@ -524,6 +532,9 @@ def bind(
         cache_options.append(("OVERLAP_LOADER", "1"))
     if striped_tail:
         cache_options.append(("STRIPED_TAIL", "1"))
+    if shared_tiles:
+        cache_options.append(("SHARED_TILES", "1"))
+    if striped_tail or shared_tiles:
         cbs.extend([cb(39, 16), cb(40, 3 * 16 * 4)])
     if multicast_tiles:
         cache_options.append(("MULTICAST_TILES", "1"))
@@ -757,10 +768,16 @@ def bind(
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
 
-    def kernel(name, args, config, grid=cores):
+    def kernel(name, args, config, grid=cores, extra=()):
+        defines = cache_options + list(extra)
+        if name == "multicast.cpp":
+            if pipeline_ready:
+                defines.append(("PIPELINE_READY", "1"))
+            if shared_tiles:
+                defines.append(("MULTICAST_TILES", "1"))
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / name),
-            defines=cache_options + ([("PIPELINE_READY", "1")] if pipeline_ready and name == "multicast.cpp" else []),
+            defines=defines,
             core_ranges=grid,
             compile_time_args=ct,
             runtime_args=args,
@@ -841,7 +858,15 @@ def bind(
                         len(packets),
                         *(v for packet in packets for v in packet),
                     ]
-                if multicast_tiles:
+                if shared_tiles:
+                    # BRISC publishes on the same NoC as the reference
+                    # multicast. NCRISC feeds the tilizer independently.
+                    dm = ttnn.DataMovementConfigDescriptor
+                    feeder = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
+                    kernels.append(kernel("shared_fetch.cpp", loader_rt, feeder, loader_cores))
+                    kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, loader_cores))
+                    config = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
+                elif multicast_tiles:
                     kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, loader_cores))
                     config = ttnn.WriterConfigDescriptor()
                 kernels.append(kernel("multicast.cpp", loader_rt, config, active_loaders))
@@ -856,7 +881,8 @@ def bind(
                         row_offset,
                         *peers[5::6],
                     ]
-                kernels.append(kernel("multicast_tilize.cpp", stripe_rt, cfg, stripe_cores))
+                pages = [("STRIPED_PAGES", "1")]
+                kernels.append(kernel("multicast_tilize.cpp", stripe_rt, cfg, stripe_cores, pages))
                 kernels.append(kernel("striped_loader.cpp", stripe_rt, ttnn.WriterConfigDescriptor(), stripe_cores))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
