@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 from qwen4_ref import gdn_recurrent, l2norm  # noqa: E402
 from tt.fused.common import LayoutAlloc, const_tiles, core, crs, f32_bits, ts_read, ts_tensor  # noqa: E402
+from tt.fused.pack import balanced_banks, pack_blobs, tiles_of  # noqa: E402
 from tt.weights import WeightLoader, load_gdn, load_hc  # noqa: E402
 
 from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (  # noqa: E402
@@ -110,7 +111,58 @@ def golden(L, li, h, conv_state, rec, B):
     return dict(xa=xa, inj=inj, o=o_chips, y=y, hn=hn, S=S_chips, cs=cs_chips)
 
 
-def build(md, L, li, t, B):
+def packed_weights(L, li, md):
+    """Bank-packed blobs: HC (wd | wu per HC core, replicated), projection (per proj core, per chip),
+    out-proj (column j per HC core, per chip). Returns device tensors and first pages per core."""
+    pa = f"layers.{li}.attn_hyper_connection."
+    wdT = torch.zeros(8192, 288)
+    wdT[:, :256] = L.raw(pa + "input_mix_weight_down.weight").float().T
+    wdT[:, 256:260] = L.raw(pa + "block_inject_weight.weight").float().T
+    td = tiles_of(wdT)  # [256, 9]
+    tu = tiles_of(L.raw(pa + "input_mix_weight_up.weight").float().T.contiguous())  # [8, 256]
+    hb = []
+    for j in HC:
+        a = [td[s * 64 + j, n] for s in range(4) for n in range(9)]
+        b = [tu[k, s * 64 + j] for s in range(4) for k in range(8)]
+        hb.append(torch.stack(a + b))
+    hw, p_hw = pack_blobs(hb, balanced_banks([x.shape[0] for x in hb]))
+    pf = f"layers.{li}.linear_attn."
+    wqkv = L.raw(pf + "in_proj_qkv.weight").float()
+    wz = L.raw(pf + "in_proj_z.weight").float()
+    wb = L.raw(pf + "in_proj_b.weight").float()
+    wa = L.raw(pf + "in_proj_a.weight").float()
+    wout = L.raw(pf + "out_proj.weight").float()
+    wps, wos = [], []
+    for ch in range(2):
+        qi = torch.arange(1024 * ch, 1024 * ch + 1024)
+        idx = torch.cat([qi, 2048 + qi, 4096 + torch.arange(2048 * ch, 2048 * ch + 2048)])
+        wch = torch.cat(
+            [wqkv[idx], wz[2048 * ch : 2048 * ch + 2048], wb[16 * ch : 16 * ch + 16], wa[16 * ch : 16 * ch + 16]], 0
+        )
+        tp = tiles_of(wch.T.contiguous())  # [64, 193]
+        pb = []
+        for p in PROJ:
+            ns = [p + 93 * i for i in range(3) if p + 93 * i < 193]
+            pb.append(torch.cat([tp[:, n] for n in ns]))
+        if ch == 0:
+            bk_p = balanced_banks([x.shape[0] for x in pb])
+        wp, p_wp = pack_blobs(pb, bk_p)
+        to = tiles_of(wout[:, 2048 * ch : 2048 * ch + 2048].T.contiguous())  # [64, 64]
+        ob = [to[:, j] for j in HC]
+        if ch == 0:
+            bk_o = balanced_banks([x.shape[0] for x in ob])
+        wo, p_wo = pack_blobs(ob, bk_o)
+        wps.append(wp)
+        wos.append(wo)
+    t = dict(
+        hw=dev(hw, md, ttnn.bfloat8_b),
+        wp=dev(torch.cat(wps), md, ttnn.bfloat8_b, shard=True),
+        wo=dev(torch.cat(wos), md, ttnn.bfloat8_b, shard=True),
+    )
+    return t, dict(hw=p_hw, wp=p_wp, wo=p_wo)
+
+
+def build(md, L, li, t, B, p0):
     """Program for both chips. t: dict of device tensors."""
     la = LayoutAlloc()
     hcp = HC + [HUB]
@@ -234,7 +286,21 @@ def build(md, L, li, t, B):
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
         sib = noc(GDN[(i - 93) & ~1]) if i in GDN else noc(0)
-        rt.append((core(i), [i, lead.x, lead.y, sib.x, sib.y]))
+        rt.append(
+            (
+                core(i),
+                [
+                    i,
+                    lead.x,
+                    lead.y,
+                    sib.x,
+                    sib.y,
+                    p0["hw"][i] if i in HC else 0,
+                    p0["wp"][i] if i in PROJ else 0,
+                    p0["wo"][i] if i in HC else 0,
+                ],
+            )
+        )
     trt = [(core(i), [i]) for i in allc]
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -355,7 +421,9 @@ def main():
         )
         gsem = ttnn.create_global_semaphore(md, crs([core(j) for j in HC]), 0)
         t["gsem_addr"] = ttnn.get_global_semaphore_address(gsem)
-        mpd, la = build(md, L, li, t, B)
+        pw, p0 = packed_weights(L, li, md)
+        t.update(hwd=pw["hw"], hwu=pw["hw"], wp=pw["wp"], wo=pw["wo"])
+        mpd, la = build(md, L, li, t, B, p0)
         io = [
             t[k]
             for k in (

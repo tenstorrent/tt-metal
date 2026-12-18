@@ -94,6 +94,14 @@ FORCE_INLINE uint32_t ch_tile(uint32_t c, uint32_t h) {
     return c < 4 ? kh * 4 + c : (c < 8 ? 32 + kh * 4 + (c - 4) : 64 + h * 4 + (c - 8));
 }
 
+// Read n tiles of a bank-packed blob (pages p0, p0 + 8, ...: consecutive in one DRAM bank) in one transfer.
+FORCE_INLINE void read_blob(uint32_t base_addr, uint32_t cb, uint32_t slot0, uint32_t p0, uint32_t n) {
+    const uint32_t tsz = get_tile_size(cb);
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
+    noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb) + slot0 * tsz, n * tsz);
+}
+
 FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem) {
     noc_async_write(src, get_noc_addr(x, y, dst), nbytes);
     noc_async_write_barrier();
@@ -289,14 +297,11 @@ void kernel_main() {
         cb_push_back(cb_hcst, 12);
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
+        // packed blob per HC core: wd (36 tiles) then wu (32 tiles)
         cb_reserve_back(cb_wd, 36);
-        for (uint32_t s = 0; s < 4; s++) {
-            read_pages(CA(A_HWD), cb_wd, s * 9, (s * 64 + j) * 9, 9, 1);
-        }
+        read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(5), 36);
         cb_reserve_back(cb_wu, 32);
-        for (uint32_t s = 0; s < 4; s++) {
-            read_pages(CA(A_HWU), cb_wu, s * 8, s * 64 + j, 8, 256);
-        }
+        read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(5) + 36 * 8, 32);
         noc_async_read_barrier();
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
@@ -306,11 +311,9 @@ void kernel_main() {
         wait_sem(get_semaphore(SEM_GO), 1);
         MixPoll mp;
         cb_reserve_back(cb_wp, nt * 64);
-        for (uint32_t i = 0; i < nt; i++) {
-            read_pages_poll(CA(A_WP), cb_wp, i * 64, idx + NPROJ * i, 64, NPT, mp);
-        }
+        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), nt * 64);
         cb_reserve_back(cb_wo, 64);
-        read_pages_poll(CA(A_WO), cb_wo, 0, j, 64, 64, mp);
+        read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(7), 64);
         while (!mp.done()) {
             mp.poll();
         }
@@ -325,9 +328,7 @@ void kernel_main() {
     }
     if constexpr (Role::proj && !Role::hc) {
         cb_reserve_back(cb_wp, nt * 64);
-        for (uint32_t i = 0; i < nt; i++) {
-            read_pages(CA(A_WP), cb_wp, i * 64, idx + NPROJ * i, 64, NPT);
-        }
+        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), nt * 64);
     }
     // hub: go first (leaders wait for it before forwarding their sums of squares)
     if constexpr (Role::hub) {
@@ -381,7 +382,7 @@ void kernel_main() {
     if constexpr (Role::hub) {
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(1);
-        fabric_send_tiles(0, 32, 5);
+        fabric_send_tiles(0, 32, 8);
         stamp<cb_ts>(2);
     }
     if constexpr (Role::gdn) {
@@ -499,7 +500,7 @@ void kernel_main() {
         }
         stamp<cb_ts>(4);
         wait_sem(s_g, 64);
-        fabric_send_tiles(32, 64, 5);
+        fabric_send_tiles(32, 64, 8);
         stamp<cb_ts>(2);
     }
     if constexpr (Role::proj) {
