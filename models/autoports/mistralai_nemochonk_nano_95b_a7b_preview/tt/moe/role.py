@@ -49,7 +49,8 @@ def router_split(B, TP=4):
     top-k scan are on the MoE head's critical path); NEMO_MOE_RSPLIT overrides."""
     env = os.environ.get("NEMO_MOE_RSPLIT")
     lt = L.E // TP // 32
-    n = int(env) if env else (4 if B <= 2 else 2 if B <= 4 else 1)
+    # default verified on device only at B = 1 (moe_ab1: test_moe_ffn PASS); other B opt in via NEMO_MOE_RSPLIT
+    n = int(env) if env else (4 if B == 1 else 1)
     while lt % n:
         n -= 1
     return n
