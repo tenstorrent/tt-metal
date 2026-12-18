@@ -105,7 +105,7 @@ void unpacker_fence() {
 // Finalize dQ_i on its last active step: transpose each tile in place from dQ_i^T back to standard DRAM tile layout
 // (UNP0 face swap + 32-bit DST transpose, pack). Runs once per row block, never on intermediate relay hops or spills.
 void transpose_packet_in_place() {
-    reconfig_data_format_srca(cb_grad_scores, cb_grad_query_seed);
+    reconfig_data_format_srca(cb_grad_query_seed);
     transpose_init(cb_grad_query_seed);
     for (uint32_t p = 0; p < kRowTiles; ++p) {
         tile_regs_acquire();
@@ -144,10 +144,11 @@ void transpose_key_block() {
 // Copy a finished column accumulator (dV_j or dK_j) from cb_accum into the writer's cb_out.
 // For dV_j (scaled=true), multiplies by sqrt(d) (inv_scaler_bits) to undo the 1/sqrt(d) folded into P'^T.
 // When seeded=true (column revisit or GQA gi > 0), cb_out holds the DRAM partial and packer L1_acc adds onto it.
-void hand_over(const uint32_t cb_accum, const uint32_t cb_out, const bool scaled, const bool seeded) {
+void hand_over(
+    const uint32_t cb_accum, const uint32_t cb_out, const uint32_t cb_prev_pack, const bool scaled, const bool seeded) {
     cb_wait_front(cb_accum, kRowTiles);
     cb_reserve_back(cb_out, kRowTiles);
-    pack_reconfig_data_format(cb_accum, cb_out);
+    pack_reconfig_data_format(cb_prev_pack, cb_out);
     reconfig_data_format_srca(cb_accum);
     if (seeded) {
         pack_reconfig_l1_acc(1);
@@ -181,8 +182,8 @@ void handover_column_gradients(const bool seeded) {
         cb_wait_front(cb_grad_value_seed, kRowTiles);
         cb_wait_front(cb_grad_key_seed, kRowTiles);
     }
-    hand_over(cb_grad_value_accum, cb_grad_value_out, /*scaled=*/true, seeded);
-    hand_over(cb_grad_key_accum, cb_grad_key_out, /*scaled=*/false, seeded);
+    hand_over(cb_grad_value_accum, cb_grad_value_out, cb_grad_key_accum, /*scaled=*/true, seeded);
+    hand_over(cb_grad_key_accum, cb_grad_key_out, cb_grad_value_out, /*scaled=*/false, seeded);
     if (seeded) {
         cb_pop_front(cb_grad_value_seed, kRowTiles);
         cb_pop_front(cb_grad_key_seed, kRowTiles);
@@ -378,7 +379,9 @@ void update_grad_query(const bool row_seeded, const bool row_continues, const bo
     reconfig_data_format(cb_grad_scores, cb_key_t);
     matmul_block_init<kRowMop>(
         cb_key_t, cb_grad_scores, /*transpose=*/0, /*ct_dim=*/1U, /*rt_dim=*/block_size, /*kt_dim=*/Bt);
-    pack_reconfig_l1_acc(row_seeded ? 1 : 0);
+    if (row_seeded) {
+        pack_reconfig_l1_acc(1);
+    }
     for (uint32_t a = 0; a < Bt; ++a) {
         const uint32_t k_steps = skip_masked ? a + 1U : Bt;
         for (uint32_t k0 = 0; k0 < Wt; k0 += block_size) {
@@ -393,7 +396,9 @@ void update_grad_query(const bool row_seeded, const bool row_continues, const bo
             tile_regs_release();
         }
     }
-    pack_reconfig_l1_acc(0);
+    if (row_seeded) {
+        pack_reconfig_l1_acc(0);
+    }
     if (!row_continues) {
         unpacker_fence();
         transpose_packet_in_place();

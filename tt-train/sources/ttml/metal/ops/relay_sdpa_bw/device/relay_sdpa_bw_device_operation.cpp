@@ -131,8 +131,7 @@ void RelaySDPABackwardDeviceOperation::validate_on_program_cache_miss(
 }
 
 RelaySDPABackwardDeviceOperation::spec_return_value_t RelaySDPABackwardDeviceOperation::compute_output_specs(
-    const operation_attributes_t& args, const tensor_args_t& t) {
-    validate_relay_plan_inputs(t.query, t.key, args.block_tiles);
+    const operation_attributes_t& /*args*/, const tensor_args_t& t) {
     const auto& key_shape = t.key.logical_shape();
     return {
         gradient_spec(t.preallocated_grad_query, t.query.logical_shape()),
