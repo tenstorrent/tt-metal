@@ -1,14 +1,14 @@
-Current item: Measure half-height attention tiles and B16 expert credit depth | Started 2026-12-18T10:58:14Z | Next: Combine B1 changes and compare against saved route histories | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Profile B1 router and expert stalls with the updated head | Started 2026-12-18T10:59:57Z | Next: Compare long replay spacing, validate attention, cache credit and expert candidates | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 10:52 UTC, 18 December
+## Checkpoint at 10:59 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention uses three programs per window as detailed below. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 8.345/8.663 ms (67.97/66.80%) at 20b947917f. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.156/25.296 ms (64.06/64.23%) at 3e53171bcc. | Close residual gaps, particularly long attention. |
+| Sampled decode on seeded KV | B1 4096/32768 took 7.975/8.294 ms (66.51/65.33%) at 094299949d. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.156/25.296 ms (64.06/64.23%) at 3e53171bcc. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | 3e53171bcc T128/4096/32768 in 0.06131/0.65928/5.62928 s (3.96/11.99/11.40% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
@@ -1406,3 +1406,7 @@ Estimate 0.16 h on staged KV. 128 KiB reserved on each of 96 workers, enough to 
 10:58 UTC. 1797591330 W1/W2 notification drains, modes 0/1/2/3 at T2048 L5 6539/6552/6541/6552 L27 6278/6287/6279/6280 µs, all exact. No improvement, keep both acknowledgements synchronous. 1797591404 B1 prefix ties C32768 pass. GDP 1797591415 38-core variants 2341/2395/2365 µs vs 2316, drop. New short-attention half-height unpacker probe, estimate 0.14 h. At T384 97 µs in score and up to 97 in QK/PV could be saved by unpacking the 16 useful rows only. Keep dense path unchanged.
 
 B16 expert queues, 0.17 h estimate. In 1797588331 L61 with depth 2 configuration, first two-row W2 packet finishes at 224 µs vs 153 µs on gate W1, last 534 vs 458. Use more of the W2 L1 for lookahead, bound 76 µs if W2 met W1. At 1797590741 actual 32K feedback, W2 credits 2/3/4/5/6/8/10 in 16 slots imply 127.60/128.41/129.48/130.85/132.42/136.43/141.28 stripe loads at horizon 96 per layer. Price for six vs three is 6.55 µs at peak. Reducing W1 lookahead to two costs no bandwidth and could help W2. Test both.
+
+10:59 UTC. 1797591447 with direct short-table scatter exact in 4096-row groups. 2.995/3.773/4.552/5.721 vs 2.999/3.803/4.734/6.011 µs/token at 0/2048/12288/28672. Enable for 32768–262143 with the existing dual sender. Estimate 42 ms benefit at 32K.
+
+10:59 UTC. 1797591487 with the BFP8_B head and standard table, B1 C4096 7.9487 ms (66.720%), sampled 7.9745 ms (66.505%). C32768 8.2690 ms (65.523%), sampled 8.2940 ms (65.325%). Savings 371 and 369 µs sampled. The denominator also dropped 369 µs as the head reads fewer bytes. At 32768 measured vs floor GDP 2739 vs 1943 µs, DSA 1258 vs 472, dense 368 vs 295 and experts 3354 vs 2291. Profile B1 with and without prefetch and reciprocal, estimate 0.04 h, to determine the largest remaining serial wait.

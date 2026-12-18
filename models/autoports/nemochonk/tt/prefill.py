@@ -55,6 +55,7 @@ class Prefill:
                 if kind == "*" and 32768 <= self.table.shape[-1] * 32 < 262144:
                     pair.stage.parallel_select = True
                     pair.stage.dual_sender = True
+                    pair.stage.fast_scatter = True
                     pair.stage.prefetch_panels = True
                 if (
                     self.long_layout

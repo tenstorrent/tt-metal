@@ -277,6 +277,7 @@ class MoE:
     striped = True
     reuse = None
     cache_level = 2
+    credits = (3, 3)
 
     def reuse_window(self, batch):
         if batch < 8:

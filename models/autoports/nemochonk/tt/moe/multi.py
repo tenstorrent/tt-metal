@@ -103,7 +103,9 @@ class Group:
         correction = layer.correction and role == GATE
         columns = 192 if correction else 96
 
+        credits = layer.credits[0 if up else 1] if rows == 16 else 3
         if reuse and role != SHARED:
+            assert 2 <= credits <= 12
             depth = 17 if up else 13
             if rows == 16 and layer.cache_level:
                 # The gate also owns two 96-tile activation streams. Only
@@ -116,7 +118,9 @@ class Group:
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n] + (ct if name == "traffic" else []),
                 defines=(
-                    [("NEMO_REUSE", str(reuse)), ("NEMO_CACHE_DEPTH", str(depth))] if reuse and role != SHARED else []
+                    [("NEMO_REUSE", str(reuse)), ("NEMO_CACHE_DEPTH", str(depth)), ("NEMO_CREDITS", str(credits))]
+                    if reuse and role != SHARED
+                    else []
                 )
                 + (
                     [("NEMO_TAGGED_EXPERT", "1")]
@@ -185,7 +189,7 @@ class Group:
             )
         else:
             if reuse:
-                cbs.extend([cb(8, ttnn.uint32, 32, 3), cb(9, ttnn.uint32, 32, 84)])
+                cbs.extend([cb(8, ttnn.uint32, 32, credits), cb(9, ttnn.uint32, 32, 84)])
             columns_size = depth * (24 if up else 32)
             if reuse and role in (GATE, LATENT):
                 # Semaphore 3 from every router implies both projections have

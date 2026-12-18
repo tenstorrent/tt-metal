@@ -58,6 +58,9 @@ def main():
     p.add_argument("--correction", action="store_true", default=MoE.correction)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
+    p.add_argument(
+        "--credits", nargs="+", default=[",".join(map(str, MoE.credits))], help="W1,W2 in-flight cache entries"
+    )
     p.add_argument("--cache-level", nargs="+", type=int, choices=range(3), default=[MoE.cache_level])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[MoE.reader_mode])
@@ -106,6 +109,7 @@ def main():
                         mode,
                         readers,
                         level,
+                        credits,
                     ) in product(
                         a.pipeline,
                         a.reuse,
@@ -118,9 +122,13 @@ def main():
                         a.bank_mode,
                         a.reader_mode,
                         a.cache_level,
+                        a.credits,
                     ):
                         MoE.reader_mode = readers
                         MoE.cache_level = level
+                        c1, c2 = map(int, credits.split(","))
+                        MoE.credits = (c1, c2)
+                        print("credits", credits, flush=True)
                         print("cache level", level, flush=True)
                         print("reader mode", readers, flush=True)
                         MoE.bank_mode = mode
