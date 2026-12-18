@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -116,10 +117,30 @@ ProgramSpec MakeTileValidityReportingProgramSpec(uint32_t num_tiles, LLKDebugMod
     };
 }
 
+// Reports at `report_addr` is_access_valid of tile `tile` of the LLK operand that scratchpad "pad", made with
+// BoundsCheck::Off, makes at tile `first_tile`: 0 (outside), 1 (inside) or 2 (no value).
+constexpr const char* kReportUncheckedOperandTileValiditySource = R"(
+#include <cstdint>
+#include <optional>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad, BoundsCheck::Off);
+    using Op = LLKOperandFrom<scratch::pad>;
+    const Op op = pad.operand<Op>(TileOffset{get_arg(args::first_tile)});
+    const std::optional<bool> valid = is_access_valid(op, get_arg(args::tile));
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = valid.has_value() ? static_cast<uint32_t>(*valid) : 2u;
+}
+)";
+
 // Test helper (not a public API): a ProgramSpec with a Float16_b scratchpad "pad" of `num_tiles` tiles, and a
 // Gen1 compute kernel "compute" of source `source` in LLK debug mode on kNode, with runtime args "first_tile", "tile"
 // and "report_addr".
-ProgramSpec MakeOffsetReportingProgramSpec(const char* source, uint32_t num_tiles) {
+ProgramSpec MakeOffsetReportingProgramSpec(const std::string& source, uint32_t num_tiles) {
     KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
     kernel.source = KernelSpec::SourceCode{source};
     kernel.runtime_arg_schema = {.runtime_arg_names = {"first_tile", "tile", "report_addr"}};
@@ -243,6 +264,18 @@ TEST_F(ProgramSpecHWTest, IsAccessValidOfTheLastTileOfAScratchpadOperandAtATileO
     const ProgramSpec spec = MakeOffsetReportingProgramSpec(kReportOffsetOperandTileValiditySource, /*num_tiles=*/2);
 
     EXPECT_EQ(RunAndReadOffsetReport(*mesh_device, spec, /*first_tile=*/1, /*tile=*/0), kReportedInside);
+}
+
+TEST_F(ProgramSpecHWTest, IsAccessValidOfAScratchpadOperandWithBoundsCheckOffHasNoValue) {
+    // An operand of a scratchpad made with BoundsCheck::Off has no check, so is_access_valid of its tile has no value.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    // 2 tiles: tile 2 is past the end of the scratchpad.
+    const ProgramSpec spec = MakeOffsetReportingProgramSpec(kReportUncheckedOperandTileValiditySource, /*num_tiles=*/2);
+
+    EXPECT_EQ(RunAndReadOffsetReport(*mesh_device, spec, /*first_tile=*/0, /*tile=*/2), kReportedUnchecked);
 }
 
 }  // namespace

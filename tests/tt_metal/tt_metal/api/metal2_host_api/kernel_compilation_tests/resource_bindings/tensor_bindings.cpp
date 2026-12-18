@@ -343,5 +343,74 @@ void kernel_main() {
     }
 }
 
+TEST_F(ProgramSpecTestGen1, CPU_LocalTensorAccessorAndScratchpadBoundsCheckJITSmokeDMKernel) {
+    // A DM kernel in LLK debug mode makes LocalTensorAccessors (one by one, from a binding sequence, and from a token
+    // that is not present) and a Scratchpad with each BoundsCheck, and moves data through them on the NoC with each
+    // kind of transfer.
+    auto dm_kernel = MakeMinimalGen1DMKernel("dm_kernel");
+    dm_kernel.advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    dm_kernel.source = KernelSpec::SourceCode{R"(
+#include "api/core_local_mem.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/noc.h"
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "api/tensor/noc_traits.h"
+void kernel_main() {
+    const auto checked_inputs = make_local_tensor_accessors<uint32_t>(tensor::inputs);
+    const auto unchecked_inputs = make_local_tensor_accessors<uint32_t>(tensor::inputs, BoundsCheck::Off);
+    LocalTensorAccessor<uint32_t> out(tensor::out, BoundsCheck::Off);
+    Scratchpad<uint32_t> checked_pad(scratch::pad, BoundsCheck::Default);
+    Scratchpad<uint32_t> unchecked_pad(scratch::pad, BoundsCheck::Off);
+    if (const auto* token = tensor::get_token_if_present<"missing">()) {
+        LocalTensorAccessor<uint32_t> missing(*token, BoundsCheck::Off);
+        (void)missing;
+    }
+    Noc noc;
+    noc.async_read(checked_inputs[0], out, 16, {.offset_bytes = 0}, {.offset_bytes = 16});
+    noc.async_read(unchecked_inputs[1], checked_pad, 16, {.offset_bytes = 0}, {.offset_bytes = 0});
+    noc.async_read(unchecked_pad, out, 16, {.offset_bytes = 16}, {.offset_bytes = 0});
+    noc.set_async_read_state<NocOptions::DEFAULT, 16>(checked_inputs[1], 16, {.offset_bytes = 0});
+    noc.async_read_with_state<NocOptions::DEFAULT, 16>(
+        checked_inputs[1], out, 16, {.offset_bytes = 0}, {.offset_bytes = 32});
+    noc.async_read_barrier();
+    noc.async_write(out, checked_inputs[0], 16, {.offset_bytes = 0}, {.offset_bytes = 0});
+    noc.set_async_write_state<NocOptions::DEFAULT, 16>(checked_inputs[1], 16, {.offset_bytes = 0});
+    noc.async_write_with_state<NocOptions::DEFAULT, 16>(
+        unchecked_inputs[0], checked_inputs[1], 16, {.offset_bytes = 0}, {.offset_bytes = 0});
+    noc.async_write_barrier();
+    noc.async_write_zeros(checked_inputs[0], 16, {.offset_bytes = 0});
+    noc.async_write_zeros(unchecked_pad, 16, {.offset_bytes = 0});
+    noc.write_zeros_l1_barrier();
+    auto lock = out.scoped_lock(0, 2);
+    out[0] = unchecked_inputs[0][1] + checked_pad[0] + unchecked_pad[1];
+}
+)"};
+    dm_kernel.advanced_options.tensor_binding_sequences = {
+        KernelAdvancedOptions::TensorBindingSequence{.sequence_name = "inputs", .members = {"in0", "in1"}},
+    };
+    BindTensorParameterToKernel(dm_kernel, "t0", "in0");
+    BindTensorParameterToKernel(dm_kernel, "t1", "in1");
+    BindTensorParameterToKernel(dm_kernel, "t_out", "out");
+    dm_kernel.scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    const ProgramSpec spec{
+        .name = "lta_scratchpad_bounds_check_dm",
+        .kernels = {dm_kernel},
+        .scratchpads = {ScratchpadSpec{.unique_id = ScratchpadSpecName{"pad"}, .size_per_node = 1024}},
+        .tensor_parameters =
+            {
+                MakeMinimalTensorParameter("t0", BufferType::L1),
+                MakeMinimalTensorParameter("t1", BufferType::L1),
+                MakeMinimalTensorParameter("t_out", BufferType::L1),
+            },
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"dm_kernel"})},
+    };
+
+    Program program(*mesh_device_, spec);
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::experimental
