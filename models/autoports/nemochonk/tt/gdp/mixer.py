@@ -63,7 +63,8 @@ def assembled(parts, sync, tensors):
 class ProjectionPair:
     """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
 
-    def __init__(self, decode, stage=None, groups=8):
+    def __init__(self, decode, stage=None, groups=8, mode=0):
+        self.mode = mode
         self.mesh = decode.mesh_device
         self.stage = decode.stage if stage is None else stage
         self.decode = decode
@@ -116,6 +117,11 @@ class ProjectionPair:
                 compile_time_args=[*args, *extra],
                 runtime_args=rt,
                 config=config,
+                defines=(
+                    [(flag, "1") for bit, flag in [(1, "ROW_MOP"), (2, "FAST_TILIZE")] if self.mode & bit]
+                    if name == "compute"
+                    else []
+                ),
             )
 
         kernels = [

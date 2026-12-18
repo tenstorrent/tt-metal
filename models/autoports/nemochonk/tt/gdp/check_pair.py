@@ -19,7 +19,7 @@ from .connection import Exchange
 from .mixer import ProjectionPair, allocate
 
 
-def check(layer, gold, w, start, rows, timing, exchange, lane):
+def check(layer, gold, w, start, rows, timing, exchange, lane, mode):
     mesh = layer.mesh_device
     print("GDP prefill start", start, "rows", rows, flush=True)
     inputs = gold["attention_input"]
@@ -35,7 +35,7 @@ def check(layer, gold, w, start, rows, timing, exchange, lane):
     if start:
         history[lane], states[lane] = h, s
     layer.stage.reset(history, states)
-    pair = ProjectionPair(layer)
+    pair = ProjectionPair(layer, mode=mode)
     if exchange is None:
         x = upload(mesh, inputs[start : start + rows])
         op, projected, mixed, partial = pair.bind(x, rows, start=start, lane=lane)
@@ -79,6 +79,7 @@ def main():
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--lane", type=int, default=0)
     parser.add_argument("--links", type=int, default=1)
+    parser.add_argument("--mode", nargs="+", type=int, default=[0])
     args = parser.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
@@ -96,7 +97,9 @@ def main():
                 return ckpt(f"layers.{i}.attention." + key)
 
             for rows in args.rows:
-                assert check(layer, gold, w, args.start, rows, args.timing, exchange, args.lane)
+                for mode in args.mode:
+                    print("projection mode", mode, flush=True)
+                    assert check(layer, gold, w, args.start, rows, args.timing, exchange, args.lane, mode)
     finally:
         ttnn.close_mesh_device(mesh)
 

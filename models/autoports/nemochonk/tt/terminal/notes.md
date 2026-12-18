@@ -86,3 +86,16 @@ ranks. This covers the three endpoints, excluding transformer layers and HTTP.
 Elapsed agent time through all-bucket verification was 0.27 h including queue waits.
 The earlier serving.check_server recheck on de780ca994 also verified clean shutdown
 with the 45-second timeout.
+
+## K32 streaming recheck 02:21 UTC
+
+The 96-tile K sweep now consumes three 32-tile windows with four windows
+of storage per worker. This cuts B16 static weight buffers by 320 KiB
+and leaves 360 KiB total static CBs per projection worker. At df0304bd38
+(.work/1797560447-df0304bd38/output.log) projection times were 881.147,
+894.625, 908.485, 949.256 and 1095.240 µs at B1/2/4/8/16. Weight reads
+reached 89.25% peak at B1 and 71.80% at B16. All 34 top tokens matched
+FP32 (19 distinct positions), max KL 0.0000820. Replays and first-row
+checks were exact. Feedback with card sampling and embedding took
+931.096, 989.179, 1074.474, 1249.981 and 1667.856 µs, with position,
+token and embedding exact after 194 steps.

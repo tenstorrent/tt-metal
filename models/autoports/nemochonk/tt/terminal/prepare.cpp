@@ -5,10 +5,19 @@ void kernel_main() {
     constexpr uint32_t workers = get_compile_time_arg_val(0);
     constexpr uint32_t batch = get_compile_time_arg_val(1);
     constexpr uint32_t rows = get_compile_time_arg_val(2);
-    constexpr auto args = TensorAccessorArgs<3>();
+    constexpr uint32_t prompt = get_compile_time_arg_val(3);
+    constexpr auto args = TensorAccessorArgs<4>();
     const auto src = TensorAccessor(args, get_arg_val<uint32_t>(0), 6144);
     const auto packed = get_arg_val<uint32_t>(1);
     cb_reserve_back(3, 9 * batch);
+    if constexpr (prompt) {
+        const auto res = TensorAccessor(args, get_arg_val<uint32_t>(2 + workers), 6144);
+        const auto row = get_arg_val<uint32_t>(3 + workers);
+        for (uint32_t i = 0; i < 3; ++i) {
+            noc_async_read(res.get_noc_addr(3 * row + i), get_write_ptr(3) + 6144 * i, 6144);
+        }
+        noc_async_read_barrier();
+    }
     cb_push_back(3, 9 * batch);
     cb_reserve_back(5, 3);
     noc_async_read(src.get_noc_addr(0), get_write_ptr(5), 6144);

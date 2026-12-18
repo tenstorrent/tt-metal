@@ -41,10 +41,10 @@ class _Readout:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, res, x, peers, batch, rows):
+    def program(self, res, x, peers, batch, rows, offset):
         cb = self._cb
         cbs = [
-            cb(3, batch * 9 * 2048, tensor=res),
+            cb(3, batch * 9 * 2048, tensor=res if offset is None else None),
             cb(5, 3 * 2048),
             cb(6, 2048),
             cb(7, 3 * 2048),
@@ -56,8 +56,16 @@ class _Readout:
         prepare = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "prepare.cpp"),
             core_ranges=self.cores,
-            compile_time_args=[len(peers), batch, rows, *ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args()],
-            runtime_args=args(self.core, [self.gamma.buffer_address(), x.buffer_address(), *peers]),
+            compile_time_args=[
+                len(peers),
+                batch,
+                rows,
+                int(offset is not None),
+                *ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args(),
+            ],
+            runtime_args=args(
+                self.core, [self.gamma.buffer_address(), x.buffer_address(), *peers, res.buffer_address(), offset or 0]
+            ),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         readout = ttnn.KernelDescriptor(
@@ -90,13 +98,29 @@ class Head(stream._BankStreamOp):
             )
             self.weights.append(ttnn.to_device(host, mesh, memory_config=memory))
 
-    def bind(self, res, batch=1, *, scratch=None):
-        """Return (run, logits) with 64 pages of 1,024 FP32 values per row per rank."""
-        run, logits, _ = self.bind_with_readout(res, batch, scratch=scratch)
+    def bind(self, res, batch=1, *, scratch=None, offset=None):
+        """Return (run, logits) with 64 pages of 1,024 FP32 values per row per rank.
+
+        An offset selects one token (three residual rows) from interleaved
+        prompt DRAM. Without an offset the source is the decode L1 buffer.
+        """
+        run, logits, _ = self.bind_with_readout(res, batch, scratch=scratch, offset=offset)
         return run, logits
 
-    def bind_with_readout(self, res, batch=1, *, scratch=None):
-        if (
+    def bind_with_readout(self, res, batch=1, *, scratch=None, offset=None):
+        if offset is not None:
+            if (
+                batch != 1
+                or not isinstance(offset, int)
+                or offset < 0
+                or len(res.shape) != 2
+                or res.shape[-1] != HIDDEN
+                or res.shape[0] < 3 * (offset + 1)
+                or res.dtype != BF16
+                or res.layout != ttnn.ROW_MAJOR_LAYOUT
+            ):
+                raise ValueError("Expected a valid prompt row in a [3*T,3072] BF16 residual and batch=1")
+        elif (
             batch not in (1, 2, 4, 8, 16)
             or list(res.shape)[:3] != [1, 1, 32]
             or res.shape[-1] < 288 * batch
@@ -129,7 +153,7 @@ class Head(stream._BankStreamOp):
                 (bank * self.readers + r) * cols,
             ]
 
-        cbs, kernels = self.readout.program(res, x, self.peers, batch, rows)
+        cbs, kernels = self.readout.program(res, x, self.peers, batch, rows, offset)
         # Four 32-tile windows leave room for the persistent batched residuals.
         chunk, depth = 32, 4
         cbs += [

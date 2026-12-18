@@ -10,31 +10,51 @@ void kernel_main() {
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t first = get_compile_time_arg_val(4), stop = get_compile_time_arg_val(5);
     constexpr uint32_t chunk = get_compile_time_arg_val(6);
-    compute_kernel_hw_startup(0, 1, 2);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 2);
     for (uint32_t pass = first; pass < stop; ++pass) {
         const uint32_t kt = pass ? k_down : 96;
         const uint32_t cols = pass ? down : up;
         for (uint32_t start = 0; start < get_arg_val<uint32_t>(0); start += m * 32) {
+#ifdef FAST_TILIZE
+            fast_tilize_init<true>(0, kt, 2);
+#else
             tilize_init<true>(0, kt, 2);
+#endif
             for (uint32_t i = 0; i < m; ++i) {
                 cb_wait_front(0, kt);
                 cb_reserve_back(2, kt);
+#ifdef FAST_TILIZE
+                fast_tilize_block<true>(0, kt, 2);
+#else
                 tilize_block<true>(0, kt, 2);
+#endif
                 cb_push_back(2, kt);
                 cb_pop_front(0, kt);
             }
+#ifdef FAST_TILIZE
+            fast_tilize_uninit<true>(0, 2, kt);
+#else
             tilize_uninit(0, 2);
+#endif
             cb_wait_front(2, m * kt);
+#ifdef ROW_MOP
+            matmul_block_init<true>(2, 1, 0, 1, m, kt);
+#else
             matmul_init(2, 1);
+#endif
             for (uint32_t c = 0; c < cols; ++c) {
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < kt; k += chunk) {
                     cb_wait_front(1, chunk);
+#ifdef ROW_MOP
+                    matmul_block_k<true>(2, 1, k, 0, 0, 0, 1, m, kt, chunk, 1);
+#else
                     for (uint32_t n = 0; n < chunk; ++n) {
                         for (uint32_t i = 0; i < m; ++i) {
                             matmul_tiles(2, 1, i * kt + k + n, n, i);
                         }
                     }
+#endif
                     cb_pop_front(1, chunk);
                 }
                 tile_regs_commit();
