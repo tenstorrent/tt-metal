@@ -10,6 +10,7 @@ head) = units; units are dealt to 24 workers (3 per DRAM bank, same cores as P4)
 columns from its own bank. Per-head sums of squares go to every worker sharing the head, which reduces its own
 heads (fp32).
 """
+import os
 import struct
 
 import torch
@@ -471,6 +472,7 @@ def build_program(
             core_ranges=fcrs,
             compile_time_args=hub_ct,
             runtime_args=hub_rt,
+            defines=[("P1_XSKIP", "1")] if "xmc" in os.environ.get("DM_ABLATE", "") else [],
             config=DM(processor=P0, noc=N1),
         ),
     ]

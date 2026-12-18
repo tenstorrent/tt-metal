@@ -24,6 +24,7 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<4>();
     const auto xt = TensorAccessor(x_args, x_addr, T16);
     const uint32_t base = get_write_ptr(cb_x);
+#ifndef P1_XSKIP  // timing ablation only (DM_ABLATE=xmc): the workers compute on whatever their cb_x holds
     for (uint32_t t = 0; t < KTX; ++t) {
         noc_async_read(xt.get_noc_addr(t), base + t * T16, T16);
     }
@@ -31,6 +32,7 @@ void kernel_main() {
     const uint64_t mc = noc_index == 0 ? get_noc_multicast_addr(mx0, my0, mx1, my1, base)
                                        : get_noc_multicast_addr(mx1, my1, mx0, my0, base);
     noc_async_write_multicast(base, mc, KTX * T16, n_rect);
+#endif
     const uint32_t s = get_semaphore(sem_in_id);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s) = 1;
     const uint64_t ms =
