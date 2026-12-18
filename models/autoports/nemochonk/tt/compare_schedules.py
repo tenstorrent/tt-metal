@@ -8,6 +8,8 @@ from pathlib import Path
 
 import torch
 
+from .batch.mixed import TRIALS
+
 MODES = (
     "keys",
     "batch",
@@ -16,6 +18,7 @@ MODES = (
     "late",
     "networks",
     "mixer",
+    "mixed",
     "joint",
     "batched_ahead",
     "batch_residual",
@@ -77,6 +80,10 @@ def plan(mode, batch, contexts):
         if batch != 16:
             raise ValueError("Boundary retention requires B16")
         return [("control", {}), *((f"retain{m}", {"B.retain_decode": m}) for m in (1, 2, 3))]
+    if mode == "mixed":
+        if batch != 16:
+            raise ValueError("Mixed GDP projections require B16")
+        return [(name, {"B.mixed_w1": name}) for name in TRIALS]
     if mode == "batched_ahead":
         if batch not in (2, 4, 8, 16) or not 4096 <= max(contexts) <= 73728:
             raise ValueError("Batched leads require two or more standard users")
@@ -220,6 +227,12 @@ def run(model, args, replay):
         replay(model, args, None)
         return
     cases = plan(args.compare_schedules, args.batch, args.contexts)
+    if args.compare_schedules == "mixed":
+        mixed = [
+            layer for kind, layer in zip(model.pattern, model.layers, strict=True) if kind == "M" and layer.shadow_v
+        ]
+        if not mixed or not all(layer.stage.pair_decode and layer.stage.batch_overlap for layer in mixed):
+            raise ValueError("Mixed B16 trials require --shadow-v and --overlap-decode")
     args.folder = args.folder.resolve()
     if args.compare_routes:
         args.compare_routes = args.compare_routes.resolve()

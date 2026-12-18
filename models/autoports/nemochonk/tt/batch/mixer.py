@@ -13,6 +13,7 @@ from ..gdp import op as gdp
 from ..gdp.prefill_op import cb
 from ..mixer import SPARE_COLUMNS, input_columns
 from ..terminal.head import compute
+from .mixed import TRIALS, near_values
 
 HERE = Path(__file__).resolve().parent
 
@@ -97,8 +98,21 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
     profile = (stage.index_timing if sparse else getattr(stage, "batch_profile", None)) if batch == 16 else None
     timing = [("NEMO_PROFILE", str(profile.buffer_address()))] if profile is not None else []
     depth = 4 if sparse else getattr(stage, "batch_depth", 6 if six_deep else stage.depth)
+    trial = TRIALS[b.mixed_w1] if protected else None
+    placed = None
+    if trial:
+        assert layer.shadow_v and paired_protected and layer.readers == 4
+        assert rows == 8 and not prefix and not grouped and stage.value_depth == 10
+        depth = trial.depth
+        if trial.placement == "row":
+            layout = stream.row_placement(mesh, layer.readers, exclude=b.exclude)
+            placed = [(core, bank, r) for bank in range(8) for r, core in enumerate(layout[bank])]
+            cells = {(core.x, core.y) for core, _, _ in placed}
+            assert len(cells) == 32 and cells.isdisjoint(b.exclude)
     assert 3 <= depth <= 15
-    workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
+    workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded), placed=placed)
+    if trial and trial.placement != "default":
+        workers.assignments = near_values(workers.assignments)
     order = workers.assignments
     if layer.head_waves:
         order = sorted(order, key=lambda item: layer.logical_stripe(item[1] * layer.readers + item[2]))
@@ -317,7 +331,12 @@ def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, chunk, groups],
             runtime_args=layer.projection_args(workers, rebalance=rebalance),
-            defines=layer.projection_defines + flush + divide + grouped + prefix,
+            defines=layer.projection_defines
+            + flush
+            + divide
+            + grouped
+            + prefix
+            + ([("NEMO_STRIPE_UNPACK", "1")] if trial and trial.unpack else []),
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)

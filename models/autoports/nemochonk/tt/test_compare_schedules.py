@@ -84,6 +84,34 @@ class Compare(unittest.TestCase):
                         self.assertEqual(e.batch_ahead, changes.get("E.batch_ahead"))
                 self.assertTrue(all(e.batch_ahead is None for e in model.layers))
 
+    def test_mixed_projections(self):
+        from ..reference.value_columns import VALUE_SLOTS
+        from .batch.mixed import TRIALS, near_values
+
+        model = SimpleNamespace(boundary=SimpleNamespace(mixed_w1="control"))
+        plans = schedules.plan("mixed", 16, [32768])
+        self.assertEqual([name for name, _ in plans], list(TRIALS))
+        self.assertEqual(plans[0][0], "control")
+        self.assertIsNone(TRIALS["control"])
+        with self.assertRaises(ValueError):
+            schedules.plan("mixed", 8, [32768])
+        for name, changes in plans:
+            with schedules.apply(model, changes):
+                self.assertEqual(model.boundary.mixed_w1, name)
+            self.assertEqual(model.boundary.mixed_w1, "control")
+        original = [(i, *divmod(i, 4), (i + i // 4) % 4) for i in range(32)]
+        remapped = near_values(reversed(original))
+        self.assertEqual(sorted(c for c, *_ in remapped), list(range(32)))
+        for index, (core, bank, slot, vc) in enumerate(remapped):
+            self.assertEqual(index, bank * 4 + slot)
+            self.assertEqual((bank, vc), (original[core][1], original[core][3]))
+            self.assertEqual(core % 4 == 0, slot == VALUE_SLOTS[bank])
+            for step in (1, 2, 4, 8, 16):
+                peer = remapped[index ^ step]
+                self.assertEqual((peer[1] * 4 + peer[2]) ^ step, index)
+        with self.assertRaises(AssertionError):
+            near_values(original[1:])
+
     def test_batched_relays(self):
         import random
 

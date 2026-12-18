@@ -1,4 +1,4 @@
-Current item: Enable four-way index scatter on standard 384-row windows | Started 2026-12-18T23:48:32Z | Next: Measure candidate expert schedules and mixed GDP readers | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Rebalance the two gate operands for Blackhole product alignment | Started 2026-12-18T23:51:07Z | Next: Measure expert prefetch and mixed GDP depth | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1595,3 +1595,9 @@ Batched lead prototype 0.053 h. CPU checks on 55 simulated placements with 10–
 1797637581 f16bff50c4 (54 s) paired four-mover DSA 50 exact synthetic checks. At prefixes 0/4096/8192/12288/16384/20480/24576/28672 saves 52/179/208/285/240/277/298/364 µs per DSA vs two movers. Sum times the attention depth gives the 32K upper bound on TTFT improvement. No gain at 32768 where the native schedule switches. Qualify in the standard layout, estimate .03 h.
 
 23:48 UTC. Standard 1797637636 (58 s, 689b167f32) passed all 1920 rows. Agent p95 .008884. Enable four scatter on standard and session 384-row windows only, expected 15.2 ms saving across 8 attention layers at 32768. Configuration plus unit tests .012 h, pipeline and handoff .021 h. Independent CPU HiFi4 projection model reproduced all 8192 captured FP32 values exactly. The discrepancy vs fp32 is alignment within groups of eight products. Correction analysis estimate .14 h.
+
+23:51 UTC. 1797637694 2fb31f2174 passed 8192-row trace captures at 117 KiB configuration ring in 57 s. Median T128/4096/8192/32768 .05577/.47527/.94494/4.00258 s vs .05689/.48010/–/4.15605 s at 4096 before rolling GDP, expert and DSA changes. Test accuracy, workspace and first-token latency before changing the serving chunk. 8192 interleaves at twice the granularity and may worsen per-user time despite better bulk throughput.
+
+The ISA gate model attributes 99.98% correlation to group-of-eight product alignment. Two high passes for even and odd plus low reduce RMS from .000222 to .000145, but add a 96-tile HiFi4 product and a masked stream. Try using three explicit fractional bits in the primary operand with the rounded BF16 remainder computed from FP32. Predicted .000160 RMS and corrected L5 margin +32e−6. Preserve ordinary BF16 for latent channels. One SFPU pass of ~96 vectors on the normalization worker can emit both streams and eliminate the FP32 spill and second read. Extra row write 6144 B at 43 GB/s ~0.14 µs. No extra weight traffic. Estimate .12 h development and .06 h measurements. Keep all route and fp32 checks. Re-evaluate end-to-end accuracy before accepting a change.
+
+Mixed W1 trial design and CPU work .19 h total including retention, estimates .06 and .20 h, .05 h direct device. B16 low stream credits 6 to 12 predicted W1 64.42 to 59.88 µs, 58.15 if effective read bandwidth improves with row placement. See tt/batch/mixed.md for 19,872 pair checks and 504 descriptors.

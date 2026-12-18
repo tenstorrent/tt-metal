@@ -16,6 +16,7 @@ from ..dsa.check import projections
 from ..gdp.cases import fixtures
 from ..mixer import GDP, Mixer
 from ..probe import traced_us
+from .mixed import TRIALS
 from .mixer import bind_mixer
 from .wide import Boundary
 
@@ -219,6 +220,12 @@ def main():
     p.add_argument("--rebalance", action="store_true")
     p.add_argument("--mixed-replicas", action="store_true", help="Compare B16 mixed W1 layouts at schedule 97")
     p.add_argument(
+        "--mixed-w1",
+        nargs="+",
+        choices=tuple(TRIALS),
+        help="Compare B16 shadow V reads and unpacking with the served BF16 depth of ten",
+    )
+    p.add_argument(
         "--gather",
         type=int,
         choices=(*range(8), 13, 21, 29, 37, 45),
@@ -262,6 +269,11 @@ def main():
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
+    if a.mixed_w1:
+        assert GDP.shadow_v and a.control and a.batches == [16] and a.schedule == [97]
+        assert a.depth == [6] and a.gather == [5] and a.state_vc == [5] and a.gdp_readout == [1]
+        GDP.pair_decode = True
+        GDP.value_depth = 10
     if a.state_vc != [-1] or a.reset_vc or any(a.release):
         assert a.batches == [16] and a.control and not a.head_waves
         a.overlap = True
@@ -309,18 +321,22 @@ def main():
         for i in a.layers:
             paired = a.paired_conv or any(s & 32 for s in a.schedule)
             guard = (False, True) if paired and ckpt.config["hybrid_layer_pattern"][i] == "M" else (False,)
-            if a.mixed_replicas:
+            if a.mixed_replicas or a.mixed_w1:
                 assert GDP.bfp8_from is not None and i >= GDP.bfp8_from
-            for depth, gather, mode, schedule, state_vc, release, inactive, replicas in itertools.product(
+            for depth, gather, mode, schedule, state_vc, release, trial, inactive, replicas in itertools.product(
                 a.depth,
                 a.gather,
                 a.gdp_readout,
                 a.schedule,
                 a.state_vc,
                 a.release,
+                a.mixed_w1 or ("control",),
                 guard,
                 (False, True) if a.mixed_replicas else (False,),
             ):
+                if a.mixed_w1:
+                    b.mixed_w1 = trial
+                    print("mixed W1", trial, TRIALS[trial], flush=True)
                 if a.mixed_replicas:
                     print("mixed replicas", int(replicas), flush=True)
                 if a.state_vc != [-1] or a.reset_vc:

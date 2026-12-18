@@ -6,9 +6,12 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+#ifdef NEMO_STRIPE_UNPACK
+#include "api/compute/experimental/custom_mm.h"
+#endif
 
 void kernel_main() {
-    constexpr auto up = get_compile_time_arg_val(0);
+    [[maybe_unused]] constexpr auto up = get_compile_time_arg_val(0);
     constexpr auto down = get_compile_time_arg_val(1);
     constexpr auto dk = get_compile_time_arg_val(2);
     constexpr auto chunk = get_compile_time_arg_val(3);
@@ -37,6 +40,12 @@ void kernel_main() {
 #endif
         reconfig_data_format<SrcOrder::Reverse>(x, weight);
         matmul_init(x, weight);
+#ifdef NEMO_STRIPE_UNPACK
+        static_assert(groups == 2 && chunk == 12 && dk == 12);
+        // Only the unpacker changes. The standard math MOP still runs
+        // all HiFi4 phases for each pair of source tiles.
+        UNPACK((llk_unpack_AB_custom_mm_init<false>(x, weight)));
+#endif
 #else
         constexpr uint32_t weight = 1;
 #endif
@@ -68,6 +77,12 @@ void kernel_main() {
                 matmul_block_k(x, weight, i, 0, 0, 0, 1, groups, kt, chunk, 1);
 #else
                 for (uint32_t g = 0; g < groups; ++g) {
+#ifdef NEMO_STRIPE_UNPACK
+                    // Each group owns a contiguous K range. The weight CB
+                    // advances only after both groups consume the stripe.
+                    UNPACK((llk_unpack_AB_custom_mm(x, weight, g * kt + i, 0, chunk)));
+                    MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(g, 1, 1, chunk)));
+#else
                     for (uint32_t k = 0; k < chunk; ++k) {
 #ifdef NEMO_PREFIX_TILES
                         static_assert(chunk == 12 && dk == chunk && groups == 2);
@@ -78,6 +93,7 @@ void kernel_main() {
                         matmul_tiles(x, weight, g * kt + i + k, k, g);
 #endif
                     }
+#endif
                 }
 #endif
                 cb_pop_front(weight, chunk);
