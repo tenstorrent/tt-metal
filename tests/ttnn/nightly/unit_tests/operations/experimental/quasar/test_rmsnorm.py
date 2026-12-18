@@ -153,8 +153,19 @@ def test_quasar_rms_norm_and_layer_norm_do_not_share_a_program(device):
 
 def test_quasar_rms_norm_rejects_empty_input(device, expect_error):
     x = ttnn.from_torch(torch.zeros((1, 1, 32, 0), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
-    with expect_error(RuntimeError, "does not support empty tensors"):
+    # The validator is shared with layer_norm: the message names the op that was called.
+    with expect_error(RuntimeError, "Quasar rms_norm does not support empty tensors"):
         ttnn.experimental.quasar.rms_norm(x)
+
+
+# Wider than the fused kernel's row-sized rings allow even with one compute unit per node (672 tiles with
+# gamma and beta): rejected. The per-stage kernel that would take such a row has no rms_norm form.
+def test_quasar_rms_norm_rejects_row_too_wide(device, expect_error):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    x = torch.zeros((1, 1, 32, 21504), dtype=torch.bfloat16)
+    with expect_error(RuntimeError, "Quasar rms_norm: a row of 672 tiles is too wide"):
+        _run_rms_norm(device, x, "gamma_beta")
 
 
 def test_quasar_rms_norm_rejects_residual(device, expect_error):

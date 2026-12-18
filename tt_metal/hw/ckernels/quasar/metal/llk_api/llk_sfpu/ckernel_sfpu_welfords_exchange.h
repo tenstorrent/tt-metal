@@ -94,6 +94,30 @@ inline void welfords_exchange_combine(const std::uint32_t eps_bits) {
 }
 
 /**
+ * @brief The lanes of LREG4 to row 0 of the current Dest tile, rows 1-3 zero: the Row layout of the Welford
+ *        finalize.
+ * @tparam RELOAD_SLOT: true loads LREG4 from the tile's mean slot first, false takes LREG4 as it is.
+ * @note Clobbers LREG5-7, and its SFPTRANSP also transposes LREG0-3.
+ * @note On Quasar the scoreboard does not cover a Dest reload in the instruction right after a store to the
+ *       same slot. With RELOAD_SLOT the three immediates come before the reload, so this may directly follow
+ *       the store to the mean slot.
+ */
+template <bool RELOAD_SLOT>
+inline void _welfords_exchange_lanes_to_row0_() {
+    TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, WELFORDS_FP16B_ZERO /* imm16: 0.0f */);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, WELFORDS_FP16B_ZERO /* imm16: 0.0f */);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, WELFORDS_FP16B_ZERO /* imm16: 0.0f */);
+    if constexpr (RELOAD_SLOT) {
+        TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_EXCHANGE_MEAN_SLOT);
+    }
+    TTI_SFPTRANSP;  // lane values -> rows: LREG4-7 hold the value in row 0
+    TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_LEFT_EVEN);
+    TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_LEFT_ODD);
+    TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_RIGHT_EVEN);
+    TTI_SFPSTORE(p_sfpu::LREG7, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_RIGHT_ODD);
+}
+
+/**
  * @brief Slot layout to tile rows: rstd to row 0 of tile 0 (the Row layout of the Welford finalize), shift to
  *        every row of tile 1.
  * @note Expects what @ref welfords_exchange_combine leaves. It may follow it in the same instruction stream:
@@ -110,10 +134,8 @@ inline void welfords_exchange_slots_to_rows() {
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG1, 0 /* instr_mod1: plain copy */);
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG2, 0 /* instr_mod1: plain copy */);
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, 0 /* instr_mod1: plain copy */);
-    TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, WELFORDS_FP16B_ZERO /* imm16: 0.0f */);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, WELFORDS_FP16B_ZERO /* imm16: 0.0f */);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, WELFORDS_FP16B_ZERO /* imm16: 0.0f */);
-    TTI_SFPTRANSP;  // lane values -> rows: LREG0-3 hold shift in each of their 4 rows, LREG4-7 rstd in row 0
+    // Lane values -> rows: LREG0-3 then hold shift in each of their 4 rows, and rstd is stored as row 0 of tile 0.
+    _welfords_exchange_lanes_to_row0_<false /* RELOAD_SLOT */>();
 #pragma GCC unroll 8
     for (std::uint32_t quad = 0; quad < WELFORDS_QUADS_PER_TILE; ++quad) {
         // Rows 4 * quad .. 4 * quad + 3 of faces 0 and 1, then of faces 2 and 3.
@@ -125,10 +147,6 @@ inline void welfords_exchange_slots_to_rows() {
         TTI_SFPSTORE(p_sfpu::LREG2, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + WELFORDS_RIGHT_EVEN);
         TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, base + WELFORDS_RIGHT_ODD);
     }
-    TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_LEFT_EVEN);
-    TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_LEFT_ODD);
-    TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_RIGHT_EVEN);
-    TTI_SFPSTORE(p_sfpu::LREG7, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, WELFORDS_RIGHT_ODD);
 }
 
 /** @brief @ref welfords_exchange_combine followed by @ref welfords_exchange_slots_to_rows. */

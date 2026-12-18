@@ -293,8 +293,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // Split-row mode was only chosen when the rings of the main plan fit, and its work units all use that plan.
         TT_FATAL(
             fused,
-            "Quasar layer_norm: a row of {} tiles is too wide: with this gamma / beta its row-sized rings do not "
+            "Quasar {}: a row of {} tiles is too wide: with this gamma / beta its row-sized rings do not "
             "fit L1 even with one compute unit per node",
+            rms ? "rms_norm" : "layer_norm",
             Wt_row);
         const uint64_t fixed_bytes = fused ? fused_fixed_bytes : base_bytes + ring_bytes(stats_df, xmm_window);
 

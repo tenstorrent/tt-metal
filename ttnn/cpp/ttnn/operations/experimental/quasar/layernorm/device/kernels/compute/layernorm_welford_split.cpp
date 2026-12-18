@@ -72,55 +72,9 @@
 #endif
 
 #ifdef TRISC_MATH
-// The statistics exchange between the compute units (slot layout, combine, rows): vector-unit code in the LLK.
+// The statistics exchange between the compute units (slot layout, combine, rows): vector-unit code in the LLK
+// (rms_norm: ckernel_sfpu_sum_of_squares.h, through rmsnorm_sumsq.hpp).
 #include "ckernel_sfpu_welfords_exchange.h"
-
-#ifdef RMSNORM
-namespace qsr_layernorm_stats {
-constexpr std::uint32_t TILE = 64;  // Dest rows per 32x32 tile
-constexpr std::uint32_t EVEN = p_sfpu::col_offset::EVEN_COL;
-constexpr std::uint32_t ODD = p_sfpu::col_offset::ODD_COL;
-constexpr std::uint32_t RIGHT = FACE_R_DIM;  // face 1 of the pair
-
-// RMS norm. Dest tile t holds unit t's sum of squares in slot 0. Leaves rstd = rsqrt(sum / N + eps) as row 0
-// of tile 0 (the Row layout), N being the row's sample count: 1 / N is a compile-time constant.
-template <std::uint32_t C, std::uint32_t N, bool ACCURATE_RSQRT>
-inline void combine_rms_to_row(const std::uint32_t eps_bits) {
-    constexpr std::uint32_t T = TILE / 2;
-    // Quasar needs one instruction between a Dest store and a reload of the same slot
-    // (tenstorrent/tt-metal#51345). The mean square stays in a register through the rsqrt, so nothing is parked.
-    {
-        sfpi::vFloat ms = sfpi::dst_reg[0];
-#pragma GCC unroll 4
-        for (std::uint32_t t = 1; t < C; ++t) {
-            sfpi::vFloat sum_t = sfpi::dst_reg[t * T];
-            ms = ms + sum_t;
-        }
-        const sfpi::vFloat inv_n = 1.0f / static_cast<float>(N);
-        ms = ms * inv_n;
-        const sfpi::vFloat eps = __builtin_bit_cast(float, eps_bits);
-        ms = ms + eps;
-        sfpi::vFloat rstd;
-        if constexpr (ACCURATE_RSQRT) {
-            rstd = ckernel::sfpu::_sfpu_rsqrt_body_(ms);
-        } else {
-            rstd = sfpi::approx_recip(sfpi::approx_sqrt(ms));
-        }
-        sfpi::dst_reg[0] = rstd;
-    }
-    // The three immediates sit between the store of rstd above and its reload.
-    TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0);
-    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
-    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0);
-    TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0);
-    TTI_SFPTRANSP;  // lane values -> rows: LREG4-7 hold rstd in row 0
-    TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, EVEN);
-    TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, ODD);
-    TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, RIGHT + EVEN);
-    TTI_SFPSTORE(p_sfpu::LREG7, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, RIGHT + ODD);
-}
-}  // namespace qsr_layernorm_stats
-#endif
 #endif  // TRISC_MATH
 
 // flatten: every helper is inlined into the row loop, so no call or return sits between the instructions issued
@@ -295,7 +249,7 @@ __attribute__((flatten)) void kernel_main() {
         transpose_dest<DST_ACCUM_MODE>(stats_dst);
         rmsnorm_sumsq::init();
         rmsnorm_sumsq::update_sum(stats_dst);
-        rmsnorm_sumsq::finalize_to_slot<1>(stats_dst, 0 /*slot*/);
+        rmsnorm_sumsq::finalize_to_slot<1 /*N*/>(stats_dst, 0 /*slot*/);
         pack_target(dfb_pstat);
 #else
         // ------------------------------------------------------------------ pass 1: Welford statistics
@@ -368,7 +322,7 @@ __attribute__((flatten)) void kernel_main() {
         }
 #ifdef RMSNORM
         MATH((_llk_math_eltwise_unary_sfpu_params_(
-            qsr_layernorm_stats::combine_rms_to_row<C, W * C, accurate_rsqrt>,
+            ckernel::sfpu::sum_of_squares_exchange_combine_to_row<C, W * C /*N*/, accurate_rsqrt>,
             0 /*dst_index*/,
             VectorMode::RC_custom,
             eps_bits)));
@@ -408,6 +362,13 @@ __attribute__((flatten)) void kernel_main() {
         // x unpacks to SrcA; rstd, shift (and beta's tiles when they are added here) share one format and
         // unpack to SrcB, the dest-reuse ops moving DST to SrcA: no format change inside the pass.
         reconfig_data_format(dfb_in, dfb_ex2pe);
+#ifdef RMSNORM
+        // The multiply is the pass's only op unless the beta add alternates with it: set up once per row then.
+        constexpr bool one_op = do_gamma || !do_beta;
+        if constexpr (one_op) {
+            mul_bcast_cols_init(dfb_in, dfb_ex2pe);
+        }
+#endif
         if constexpr (do_gamma) {
             pack_target(dfb_xmm);
         } else {
@@ -417,7 +378,13 @@ __attribute__((flatten)) void kernel_main() {
             in.wait_front(static_cast<uint16_t>(tail));  // one chunk: the resident tail, then each reloaded batch
             for (uint32_t b = 0; b < tail; b += blk) {
                 tile_regs_acquire();
+#ifdef RMSNORM
+                if constexpr (!one_op) {
+                    mul_bcast_cols_init(dfb_in, dfb_ex2pe);
+                }
+#else
                 mul_bcast_cols_init(dfb_in, dfb_ex2pe);
+#endif
                 if (c == 0 && b == 0) {
                     // rstd and shift are still on their way from the packer: the pass's setup is done first.
                     ex2pe.wait_front(1);
