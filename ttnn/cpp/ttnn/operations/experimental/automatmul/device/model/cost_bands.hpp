@@ -99,6 +99,11 @@ struct CostEpi {
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
     bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
+    // GCL5 (C9, DESIGN.md 2.61): tt-metal's fused addcmul out = a + s (y + bias) b (0 none; 1 b [M, N]; 2 b one row):
+    // the 2D plan applies it in its kernels; every other plan adds it after (tern_add_us); the operands' dtypes; s = 1
+    uint32_t tern = 0;
+    Dt tadt = Dt::BF16, tbdt = Dt::BF16;
+    bool tern_s1 = true;
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
 };

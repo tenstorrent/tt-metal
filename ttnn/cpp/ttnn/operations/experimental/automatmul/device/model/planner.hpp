@@ -93,6 +93,8 @@ private:
     std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_, plans1d_;
     std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
     cost2d::CandKw cand_kw(bool tt_only) const;
+    // GCL5 (C9): the fused addcmul run after a plan that does not apply it (ttnn.addcmul; 0 without one)
+    double tern_after_us(uint32_t M) const;
     std::optional<PlanC> plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,
                                    uint32_t in_mh, uint32_t in_kw);
 };

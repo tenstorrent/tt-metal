@@ -82,6 +82,7 @@ struct Last {
     std::string mlp_mode;  // set by mlp() on the gate / up weight
     std::vector<std::string> io;  // set by matmul_io() after the call
     bool bias_fused = false;      // NAT: the call's bias was added in the kernels
+    bool tern_fused = false;      // GCL5 (C9): the call's addcmul was applied in the kernels
 };
 
 }  // namespace ttnn::experimental::automatmul::native_detail
@@ -412,12 +413,16 @@ bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) 
     return m == "BANDS" || m == "2D" || (m == "1D" && e.call.plan.cfg1d) || m == "ROWS";  // NAT5: ROWS too
 }
 
+// GCL5 (C9, DESIGN.md 2.61): the plans that apply a fused addcmul in their kernels: 2D (the planner offers only
+// automatmul's in0 sender and one output block per core with it); every other plan's caller adds it after (matmul_io)
+bool tern_fusable(const Entry& e) { return !e.l1s && e.call.plan.mode == "2D"; }
+
 Tensor launch(
     const Entry& e, const Tensor& a, const Tensor& w, const std::shared_ptr<const prim::WeightLayout>& layout,
     const std::optional<std::string>& activation_in, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
     const std::optional<std::string>& force, const std::optional<Tensor>& bias_in, bool tra = false, uint32_t koff = 0,
-    uint32_t ktf = 0) {
+    uint32_t ktf = 0, const std::optional<Tern>& tern = std::nullopt) {
     const auto bt = omc.buffer_type();
     // NAT: BANDS / GATHER / 2D / 1D fuse a bias (before the activation); any other mode runs without both
     // and the caller adds them after (matmul_io)
@@ -517,8 +522,15 @@ Tensor launch(
                                 bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf);
     }
     if (p.mode == "2D") {
+        // GCL5 (C9): the fused addcmul's operands and s (fp32 bits) to the 2D program
+        const bool tf = tern.has_value() && tern_fusable(e);
+        uint32_t sc = 0x3f800000u;
+        if (tf) {
+            std::memcpy(&sc, &tern->s, sizeof(sc));
+        }
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
-                             bias, tra, koff, ktf);
+                             bias, tra, koff, ktf, tf ? std::optional<Tensor>(tern->a) : std::nullopt,
+                             tf ? std::optional<Tensor>(tern->b) : std::nullopt, sc);
     }
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
@@ -579,7 +591,8 @@ Tensor matmul(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     bool tra,
-    std::optional<uint32_t> in0_column_offset) {
+    std::optional<uint32_t> in0_column_offset,
+    const std::optional<Tern>& tern) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     // CAL (DESIGN §2.57): every price of this call under the weight's device's clock model (its contour and pin only)
@@ -683,6 +696,14 @@ Tensor matmul(
     epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     epi.tra = tra;  // NAT-4
     epi.coff = ktf != 0;  // NAT5
+    if (tern.has_value()) {  // GCL5 (C9): priced (2D in its kernels, every other plan + ttnn.addcmul after) and keyed
+        epi.tern = tern->brow() ? 2 : 1;
+        epi.tadt = dt_of(tern->a.dtype());
+        epi.tbdt = dt_of(tern->b.dtype());
+        epi.tern_s1 = tern->s == 1.0f;
+        out_sig += "|tern" + std::to_string(epi.tern) + "." + std::to_string(int(epi.tadt)) + "." +
+                   std::to_string(int(epi.tbdt)) + "." + (epi.tern_s1 ? "1" : "s");
+    }
     // ISR-5 (_l1s.matmul w.out_geo): the planner prices an L1-sharded output's writes on their routes to its shard
     // cores, so the geometry the output will have is part of the plan and its key
     std::string og_sig;
@@ -782,11 +803,12 @@ Tensor matmul(
                  "matmul_io may pass matmul() a bias its plan cannot fuse; route the call through matmul_io)",
                  en.l1s ? std::string("L1S") : en.call.plan.mode);
         Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
-                          koff, ktf);
-        if (bias.has_value()) {
+                          koff, ktf, tern);
+        if (bias.has_value() || tern.has_value()) {
             std::lock_guard<std::mutex> lock(cache.mu);
             if (cache.last) {
-                cache.last->bias_fused = bias_fusable(en, activation);
+                cache.last->bias_fused = bias.has_value() && bias_fusable(en, activation);
+                cache.last->tern_fused = tern.has_value() && tern_fusable(en);  // GCL5 (C9)
             }
         }
         return y;
@@ -899,6 +921,14 @@ Tensor mlp(
     std::lock_guard<std::mutex> lock(cache.mu);
     cache.last = Last{nullptr, uint32_t(y.logical_shape()[-2]), y.tensor_spec().tile().get_height(), {}, "MLP_SPLIT", io};
     return y;
+}
+
+bool Tern::brow() const { return b.logical_shape().volume() == uint64_t(b.logical_shape()[-1]); }
+
+bool last_tern_fused(const prim::WeightLayout& w) {
+    auto& cache = cache_of(w);
+    std::lock_guard<std::mutex> lock(cache.mu);
+    return cache.last && cache.last->tern_fused;
 }
 
 bool last_bias_fused(const prim::WeightLayout& w) {

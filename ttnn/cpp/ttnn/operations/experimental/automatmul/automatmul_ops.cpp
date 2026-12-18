@@ -181,10 +181,13 @@ Tensor automatmul_all_gather_matmul(
     const std::optional<tt::tt_metal::DataType>& dtype,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
-    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
-    return amm::all_gather_matmul(
-        x, *w, activation, path, kernel_dir,
-        ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor));
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor,
+    const std::optional<Tensor>& addcmul_a, const std::optional<Tensor>& addcmul_b, std::optional<float> scalar) {
+    auto o = ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor);
+    o.tern_a = addcmul_a;  // GCL5 (C9)
+    o.tern_b = addcmul_b;
+    o.tern_s = scalar.value_or(1.0f);
+    return amm::all_gather_matmul(x, *w, activation, path, kernel_dir, o);
 }
 
 Tensor automatmul_matmul_reduce_scatter(

@@ -115,7 +115,10 @@ Tensor automatmul_all_gather_matmul(
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& bias = std::nullopt, const std::optional<Tensor>& output_tensor = std::nullopt,
-    const std::optional<Tensor>& gather_buffer = std::nullopt, const std::optional<Tensor>& w_tensor = std::nullopt);
+    const std::optional<Tensor>& gather_buffer = std::nullopt, const std::optional<Tensor>& w_tensor = std::nullopt,
+    // GCL5 (C9): tt-metal's fused addcmul y = a + s (x W + bias) b
+    const std::optional<Tensor>& addcmul_a = std::nullopt, const std::optional<Tensor>& addcmul_b = std::nullopt,
+    std::optional<float> scalar = std::nullopt);
 Tensor automatmul_matmul_reduce_scatter(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& path,
     const std::string& kernel_dir, const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,

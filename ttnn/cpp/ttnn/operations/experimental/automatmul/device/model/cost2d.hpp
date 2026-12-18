@@ -71,6 +71,16 @@ struct Cfg {
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
+    // GCL5 (C9, DESIGN.md 2.61): the fused addcmul (0 none; 1 b [M, N]; 2 b one row [1, N]): its operands' CBs, the in0
+    // RISCs' reads (each core's a block and b block / row, in pieces after K blocks 0 .. nb - 2) and the last block's
+    // pass; ta_tb / tbb the operands' tile bytes; tern_s1: s = 1 (no SFPU multiply)
+    uint32_t tern = 0, ta_tb = 2048, tbb = 2048;
+    bool tern_s1 = true;
+    // the operands' CB bytes (a's block, b's block or row, the scratch unless the bias pass has one)
+    double tern_cb() const {
+        return tern ? double(pcm * pcn) * ta_tb + double(tern == 2 ? pcn : pcm * pcn) * tbb + (bias ? 0.0 : double(sh * sw) * 4096)
+                    : 0.0;
+    }
 };
 
 // The price's reported terms (us unless noted): f the solved AICLK (GHz); rho the in0 rows' read duty (IN0_CONC);
@@ -140,6 +150,9 @@ struct CandKw {
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;
+    // GCL5 (C9): the fused addcmul (Cfg::tern): automatmul's in0 sender, one output block per core
+    uint32_t tern = 0, ta_tb = 2048, tbb = 2048;
+    bool tern_s1 = true;
 };
 // ISR-7 (_cost2d.out_write_pages): pages of the busiest link or DRAM door of one 2D program's DRAM output writes
 int64_t out_write_pages(
@@ -192,6 +205,8 @@ std::pair<double, double> lower_bound(
 double period(double span, uint32_t cores, double f);
 // NAT: one subblock's fused-bias pass in mm2d_compute (2D and 1D), cycles [A: BANDS copy-out constants; DESIGN §2.24]
 double bias_sub_cycles(double tiles);
+// GCL5 (C9): one subblock's fused-addcmul pass in mm2d_compute (scratch pack, x b, x s, + a), cycles
+double tern_sub_cycles(double tiles, bool scalar);
 
 struct Choice {
     double t = 0;

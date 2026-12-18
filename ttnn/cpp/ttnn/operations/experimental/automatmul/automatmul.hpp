@@ -109,7 +109,11 @@ Tensor automatmul_2d(
     const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
     bool transpose_a = false,   // NAT-4: a is [..., K, M] (the output [..., M, N])
     uint32_t koff = 0,          // NAT5: in0_column_offset in tiles, of an activation ktf tiles wide (0: none)
-    uint32_t ktf = 0);
+    uint32_t ktf = 0,
+    // GCL5 (C9): the fused addcmul's a / b (io 5 / 6) and s (fp32 bits); b one row when its rows are 1
+    const std::optional<Tensor>& tern_a = std::nullopt,
+    const std::optional<Tensor>& tern_b = std::nullopt,
+    uint32_t tern_sc = 0x3f800000u);
 
 // A ROWS call built by the C++ factory.
 Tensor automatmul_rows(

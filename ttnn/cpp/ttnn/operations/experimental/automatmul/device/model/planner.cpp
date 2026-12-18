@@ -133,6 +133,13 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
 
 // _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
 // epilogue (plan2d_kw and NWT R1's plan_sparse)
+double Planner::tern_after_us(uint32_t M) const {
+    if (!epi_.tern) {
+        return 0.0;
+    }
+    return tern_add_us(M, hw::is_pair(epi_.act) ? w_.n_half : w_.N, epi_.odt, epi_.tern, epi_.tadt, epi_.tbdt);
+}
+
 cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     cost2d::CandKw kw;  // _mm2d._cand_kw(): both orientations, up to 2 output blocks per core
     // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
@@ -170,6 +177,12 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shr = w_.l1_shr;
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+    if (epi_.tern) {       // GCL5 (C9): 2D applies the fused addcmul in its kernels (no activation with it, as tt-metal)
+        kw.tern = epi_.tern;
+        kw.ta_tb = hw::dt_tile_bytes(epi_.tadt, 32);
+        kw.tbb = hw::dt_tile_bytes(epi_.tbdt, 32);
+        kw.tern_s1 = epi_.tern_s1;
+    }
     return kw;
 }
 
@@ -365,6 +378,12 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
             }
         }
     }
+    // GCL5 (C9): only 2D applies the fused addcmul in its kernels; every other family runs ttnn.addcmul after it
+    for (auto& p : out) {
+        if (p.mode != "2D") {
+            p.t_us += tern_after_us(M);
+        }
+    }
     return out;
 }
 
@@ -514,10 +533,11 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
             }
             others = false;
         }
-        if (j.lb >= best * (1 + TIE)) {
+        if (j.lb + tern_after_us(M) >= best * (1 + TIE)) {  // (GCL5: + the addcmul after a BANDS plan)
             break;
         }
-        const auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        t += tern_after_us(M);  // GCL5 (C9): BANDS runs the fused addcmul after the call (0 without one)
         // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
         TT_ASSERT(j.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", j.lb, t);
         const auto key = std::make_tuple(j.P, j.cs, j.ks);

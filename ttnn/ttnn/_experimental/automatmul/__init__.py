@@ -1353,7 +1353,8 @@ def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swi
 
 
 def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_config=None, bias=None,
-                      output_tensor=None, gather_buffer=None, cluster_axis=None, math_fidelity=None, swiglu=False):
+                      output_tensor=None, gather_buffer=None, cluster_axis=None, math_fidelity=None, swiglu=False,
+                      addcmul_input_tensor1=None, addcmul_input_tensor2=None, scalar=None):
     """y_r = act(gather(x) @ W_r + bias_r) on every die of the weight's groups: x [..., S, K / n] per die (sharded on its
     last dim; leading dims fold into M), bf16 / bf8_b / bf4_b (gathered as they are) or float32 (gathered by
     ttnn.all_gather, the split path).
@@ -1363,12 +1364,19 @@ def all_gather_matmul(x, w, *, activation=None, path=None, dtype=None, memory_co
     dtype: output dtype (default: x's, as tt-metal). memory_config: DRAM / L1 interleaved native, sharded converted.
     bias: per die [..., 1, N'] (fused). output_tensor: written in place. gather_buffer: the gathered x [.., >= M, K] in
     x's dtype, DRAM interleaved (tt-metal's persistent_output_buffer; default: the op's own).
+    addcmul_input_tensor1 / 2, scalar (GCL5, C9): tt-metal's fused addcmul, y = a + scalar * (gather(x) @ W_r + bias_r)
+    * b per die: a [..., S, N'] (the output's shape), b that or one row [..., 1, N']; no activation with it (as
+    tt-metal). The 2D programs (the fused path, the split path's 2D plan) apply it in their kernels; another split plan
+    runs ttnn.addcmul after (recorded in last_info()["io"]).
     path: None (priced), "fused" or "split"."""
+    if (addcmul_input_tensor1 is None) != (addcmul_input_tensor2 is None):
+        raise ValueError("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together")
     cw, wt = _ccl_weight(w, "ag", math_fidelity=math_fidelity, cluster_axis=cluster_axis, swiglu=swiglu)
     return _op().automatmul_all_gather_matmul(
         x, cw, activation=_act_arg(activation), path=path if path is not None else _debug.get("AG_PATH"),
         kernel_dir=KDIR, dtype=dtype, memory_config=memory_config, bias=bias, output_tensor=output_tensor,
-        gather_buffer=gather_buffer, w_tensor=wt)
+        gather_buffer=gather_buffer, w_tensor=wt, addcmul_a=addcmul_input_tensor1, addcmul_b=addcmul_input_tensor2,
+        scalar=None if scalar is None else float(scalar))
 
 
 def matmul_reduce_scatter(x, w, *, path=None, dtype=None, memory_config=None, bias=None, output_tensor=None,
@@ -1444,17 +1452,23 @@ def all_gather_minimal_matmul_async(input_tensor, weight_tensor, *, bias_tensor=
                                     chunk_sizes=None, transpose_core_grid=None, use_mcast=False):
     """ttnn.experimental.all_gather_minimal_matmul_async's signature -> [output] (or the N chunks). Served: bias_tensor,
     fused_activation, fuse_swiglu, dtype, memory_config, compute_kernel_config (math_fidelity), persistent_output_buffer
-    (the gathered x), cluster_axis, chunks / chunk_sizes and the addcmul ternary (converted after the matmul)."""
+    (the gathered x), cluster_axis, chunks / chunk_sizes and the addcmul ternary (GCL5: fused into the 2D programs;
+    another split plan runs it after)."""
     _no_fsdp(fsdp_cluster_axis, fsdp_multi_device_global_semaphore, persistent_weight_buffer, fsdp_topology)
     if dim not in (-1, 3):
         raise ValueError(f"automatmul: dim={dim}: the gather runs on the last dim (as tt-metal's -1)")
     if fuse_swiglu and fused_activation is not None:
         raise ValueError("automatmul: fuse_swiglu and fused_activation exclude each other (as tt-metal)")
+    tern = addcmul_input_tensor1 is not None or addcmul_input_tensor2 is not None
+    if tern and (fuse_swiglu or fused_activation is not None):
+        raise ValueError("automatmul: fused_activation / fuse_swiglu and the addcmul ternary exclude each other (as "
+                         "tt-metal)")
     y = all_gather_matmul(input_tensor, weight_tensor, activation="swiglu" if fuse_swiglu else fused_activation,
                           dtype=dtype, memory_config=memory_config, bias=bias_tensor,
                           gather_buffer=persistent_output_buffer, cluster_axis=cluster_axis,
-                          math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu))
-    y = _addcmul(y, scalar, addcmul_input_tensor1, addcmul_input_tensor2)
+                          math_fidelity=_ckc_fid(compute_kernel_config), swiglu=bool(fuse_swiglu),
+                          addcmul_input_tensor1=addcmul_input_tensor1, addcmul_input_tensor2=addcmul_input_tensor2,
+                          scalar=scalar)
     return _chunked(y, chunks, chunk_sizes, memory_config)
 
 

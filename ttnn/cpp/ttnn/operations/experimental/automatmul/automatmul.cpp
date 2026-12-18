@@ -184,7 +184,10 @@ Tensor automatmul_2d(
     const std::optional<Tensor>& bias,
     bool transpose_a,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    const std::optional<Tensor>& tern_a,
+    const std::optional<Tensor>& tern_b,
+    uint32_t tern_sc) {
     namespace prim = ttnn::experimental::prim::automatmul;
     TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
     prim::NativeLaunch L;
@@ -198,6 +201,14 @@ Tensor automatmul_2d(
     L.epi.tra = transpose_a;  // NAT-4
     L.epi.koff = koff;        // NAT5: in0_column_offset
     L.epi.ktf = ktf;
+    if (tern_a.has_value()) {  // GCL5 (C9): the fused addcmul (b one row: [.., 1, N] with every leading dim 1)
+        TT_FATAL(tern_b.has_value(), "automatmul 2D: a fused addcmul needs a and b");
+        L.epi.tern = true;
+        L.epi.tern_brow = tern_b->logical_shape().volume() == uint64_t(tern_b->logical_shape()[-1]);
+        L.epi.tadt = dt_of(tern_a->dtype());
+        L.epi.tbdt = dt_of(tern_b->dtype());
+        L.epi.tern_sc = tern_sc;
+    }
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -209,7 +220,8 @@ Tensor automatmul_2d(
                                                   a.device());
     for (const auto& ch : chunks) {  // consecutive programs into one output (as the Python op runs them)
         L.config = ch;
-        ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
+        ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias, std::nullopt, tern_a,
+                                             tern_b);
     }
     return out;
 }

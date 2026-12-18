@@ -42,6 +42,11 @@ namespace {
 // [a, w, output], or the fused MLP's [a, w_gu, w_down, hidden, output]
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
+    if (t.tern_a.has_value()) {  // GCL5 (C9): a / b at io 5 / 6
+        TT_FATAL(t.tern_b.has_value() && !t.w2.has_value(), "automatmul: a fused addcmul needs a and b, no MLP");
+        return {ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
+                t.sparsity.has_value() ? ad(*t.sparsity) : 0u, ad(*t.tern_a), ad(*t.tern_b)};
+    }
     if (t.w2.has_value()) {
         TT_FATAL(t.hidden.has_value(), "automatmul: a fused MLP launch needs its hidden tensor");
         return {ad(t.a), ad(t.w), ad(*t.w2), ad(*t.hidden), ad(output)};
@@ -177,6 +182,13 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
     if (tensor_args.sparsity.has_value()) {  // NWT R1
         io.sp_addr = addr[4];
         io.sp_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.sparsity->buffer()).get_compile_time_args();
+    }
+    if (tensor_args.tern_a.has_value()) {  // GCL5 (C9)
+        io.ta_io = kIoTern;
+        io.ta_addr = addr[kIoTern];
+        io.tb_addr = addr[kIoTern + 1];
+        io.ta_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_a->buffer()).get_compile_time_args();
+        io.tb_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_b->buffer()).get_compile_time_args();
     }
     // as ttnn.TensorAccessorArgs(tensor) does (the device buffer, not the mesh buffer): the same compile-time args as
     // the Python builders'

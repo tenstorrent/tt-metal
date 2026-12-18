@@ -1023,7 +1023,8 @@ void bind_automatmul(nb::module_& mod) {
         mod, R"doc(y_r = act(gather(x) @ W_r) on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4; ring or line); x bf16 TILE [1, 1, S, K / n], S % 32 == 0; path: None (priced), "fused" or "split".)doc",
         &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
         nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("bias") = nb::none(),
-        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none());
+        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none(),
+        nb::arg("addcmul_a") = nb::none(), nb::arg("addcmul_b") = nb::none(), nb::arg("scalar") = nb::none());
     ttnn::bind_function<"automatmul_wrap_ag_weight", "ttnn.experimental.">(
         mod, R"doc(GCL2: all_gather_matmul's weight read in place: a ttnn mesh tensor [K, N'] per die (natural K order).)doc",
         &ops::automatmul_wrap_ag_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("kbw") = 0,
