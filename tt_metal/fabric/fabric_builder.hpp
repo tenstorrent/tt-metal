@@ -10,7 +10,7 @@
 #include <vector>
 #include "tt_metal/fabric/fabric_router_builder.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 
 namespace tt::tt_metal {

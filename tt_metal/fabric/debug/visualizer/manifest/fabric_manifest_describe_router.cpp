@@ -7,7 +7,7 @@
 #include <fmt/format.h>
 #include <enchantum/enchantum.hpp>
 #include <reflect>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/overloaded.hpp>

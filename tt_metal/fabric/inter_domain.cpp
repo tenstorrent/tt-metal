@@ -14,6 +14,7 @@
 
 #include "erisc_datamover_builder.hpp"
 #include "fabric_builder_context.hpp"
+#include "fabric_connection_l1.hpp"
 #include "fabric_context.hpp"
 #include "impl/context/metal_context.hpp"
 #include "distributed/mesh_device_impl.hpp"
@@ -50,16 +51,31 @@ uint64_t ctrl_addr(const InterDomainPort& port) {
     return addr;
 }
 
-// The router control block's layout, from the HAL (codegen schema: fabric_telemetry_msgs.h)
-using ControlBlock = fabric_telemetry::InterDomainRouterControl;
+// The router control block's layout, from the HAL (codegen schema: hostdev/fabric_msgs.h)
+using ControlBlock = fabric_msgs::InterDomainRouterControl;
 
-const fabric_telemetry::Factory& control_layout(const InterDomainPort& port) {
-    return fabric_context(port).get_hal().get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
+const fabric_msgs::Factory& control_layout(const InterDomainPort& port) {
+    return fabric_context(port).get_hal().get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
 }
 
 size_t control_offset(const InterDomainPort& port, ControlBlock::Field field) {
     return control_layout(port).offset_of<ControlBlock>(field);
 }
+
+using fabric_msgs::InterDomainCommand;
+
+// The API's state codes are the control block's (the HAL's InterDomainState), value for value
+template <fabric_msgs::InterDomainState HAL, InterDomainState API>
+constexpr bool same_state = static_cast<uint32_t>(HAL) == static_cast<uint32_t>(API);
+static_assert(same_state<fabric_msgs::InterDomainState::RESET, InterDomainState::RESET>);
+static_assert(same_state<fabric_msgs::InterDomainState::LOCAL_HANDSHAKE, InterDomainState::LOCAL_HANDSHAKE>);
+static_assert(same_state<fabric_msgs::InterDomainState::DRAIN, InterDomainState::DRAIN>);
+static_assert(same_state<fabric_msgs::InterDomainState::CONNECT, InterDomainState::CONNECT>);
+static_assert(same_state<fabric_msgs::InterDomainState::HANDLE_CONNECT_FAIL, InterDomainState::HANDLE_CONNECT_FAIL>);
+static_assert(same_state<fabric_msgs::InterDomainState::SERVICE_TRAFFIC, InterDomainState::SERVICE_TRAFFIC>);
+static_assert(same_state<fabric_msgs::InterDomainState::DISCONNECT, InterDomainState::DISCONNECT>);
+static_assert(same_state<fabric_msgs::InterDomainState::WAIT_PEER_MARKER, InterDomainState::WAIT_PEER_MARKER>);
+static_assert(same_state<fabric_msgs::InterDomainState::RELAY, InterDomainState::RELAY>);
 
 // What the host reads of a router's control block: its command (NONE once taken), its state and its oversized drops
 struct Control {
@@ -338,12 +354,17 @@ void append_inter_domain_connection_rt_args(
         cluster.get_virtual_coordinate_from_logical_coordinates(router.chip, worker_core, CoreType::WORKER);
     const uint64_t table = metal(port).hal().get_dev_addr(
         tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS);
+    // the worker's connection-table entry for this channel, through the HAL's layout (hostdev/fabric_msgs.h)
+    const auto& layout = metal(port).hal().get_fabric_msgs_factory(tt::tt_metal::HalProgrammableCoreType::TENSIX);
+    auto connections = layout.create<fabric_msgs::tensix_fabric_connections_l1_info_t>();
+    const auto entry = connections.view().read_only()[port.eth_chan];
+    write_connection_info(entry, info);
     write_and_flush(
         cluster,
-        &info,
-        sizeof(info),
+        entry.data(),
+        entry.size(),
         tt_cxy_pair(router.chip, worker),
-        table + offsetof(tensix_fabric_connections_l1_info_t, read_only) + port.eth_chan * sizeof(info));
+        table + (entry.data() - connections.data()));
 
     const uint32_t teardown = tt::tt_metal::CreateSemaphore(program, {worker_core}, 0);
     const uint32_t buffer_index = tt::tt_metal::CreateSemaphore(program, {worker_core}, 0);

@@ -13,7 +13,7 @@
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "routing_2d_table_builder.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 
@@ -387,7 +387,13 @@ bool embed_mcast_reverse_trees(
                failure);
 }
 
-route_table_2d_t line_route_table_2d(const MeshGraph& mesh_graph, MeshId mesh_id, int my_y, int my_x) {
+void line_route_table_2d(
+    const MeshGraph& mesh_graph,
+    MeshId mesh_id,
+    int my_y,
+    int my_x,
+    std::span<std::uint8_t> action_vectors,
+    std::span<std::uint8_t> mcast_trees) {
     const auto shape = mesh_graph.get_mesh_shape(mesh_id);
     const auto step = [&](int axis) {
         return [&, axis](std::uint32_t cur, std::uint32_t dst) {
@@ -397,9 +403,16 @@ route_table_2d_t line_route_table_2d(const MeshGraph& mesh_graph, MeshId mesh_id
             return builder::routing_direction_to_eth_direction(*direction);
         };
     };
-    route_table_2d_t table{};
     TT_FATAL(
-        pack_2d_route_vectors(table.action_vectors, sizeof(table.action_vectors), shape[0], shape[1], step(0), step(1)),
+        action_vectors.size() == Routing2DCodec::ACTION_VECTOR_CAPACITY_BYTES &&
+            mcast_trees.size() == Routing2DCodec::MCAST_TREE_CAPACITY_BYTES,
+        "2D route table: {} action-vector and {} multicast-tree bytes",
+        action_vectors.size(),
+        mcast_trees.size());
+    std::fill(action_vectors.begin(), action_vectors.end(), std::uint8_t{0});
+    std::fill(mcast_trees.begin(), mcast_trees.end(), std::uint8_t{0});
+    TT_FATAL(
+        pack_2d_route_vectors(action_vectors.data(), action_vectors.size(), shape[0], shape[1], step(0), step(1)),
         "Mesh M{} shape {}x{} cannot use the 2D route table",
         *mesh_id,
         shape[0],
@@ -413,14 +426,13 @@ route_table_2d_t line_route_table_2d(const MeshGraph& mesh_graph, MeshId mesh_id
             derive_line_axis_topology(mesh_graph, mesh_id, 1),
             my_y,
             my_x,
-            table.mcast_trees,
+            mcast_trees.data(),
             &failure),
         "Mesh M{} chip ({}, {}): {}",
         *mesh_id,
         my_y,
         my_x,
         failure);
-    return table;
 }
 
 }  // namespace tt::tt_fabric

@@ -18,7 +18,6 @@
 #include <utility>
 #include <vector>
 #include <optional>
-#include <hostdevcommon/fabric_common.h>
 
 namespace tt::tt_metal {
 class Program;

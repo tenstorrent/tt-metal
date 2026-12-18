@@ -18,7 +18,7 @@
 #endif
 
 // Include fabric_common.h for RoutingFieldsConstants and routing_encoding namespace
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 
 // These functions have different behavior on host or device.
 // This causes problems trying to detect unused parameters.

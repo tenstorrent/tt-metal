@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>

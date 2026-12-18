@@ -217,7 +217,7 @@ FORCE_INLINE void restore_worker_credit_presets(States& states) {
 // relaying router (it never connects), so unlike next_round they do not end its rounds.
 FORCE_INLINE bool next_relay_round() {
     if constexpr (is_context_switch_master) {
-        return !terminating() && !router_state()->is_non_run_command_pending();
+        return !terminating() && router_state()->command == RouterCommand::RUN;
     } else {
         return !terminating();
     }

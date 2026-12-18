@@ -12,7 +12,7 @@
 #include <vector>
 
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
-#include <hostdevcommon/fabric_common.h>                   // chan_id_t
+#include "hostdev/fabric_common.h"                   // chan_id_t
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming_types.hpp"

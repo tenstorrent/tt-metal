@@ -16,11 +16,17 @@ target_sources(
         fabric_capture_targets.cpp
         fabric_capture_utils.cpp
 )
-target_include_directories(fabric_capture_core PUBLIC ${PROJECT_SOURCE_DIR})
+target_include_directories(
+    fabric_capture_core
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/tt_metal # the HAL's generated fabric_msgs layouts the manifest's model names
+)
 target_link_libraries(
     fabric_capture_core
     PUBLIC
         tt_metal
+        Metalium::Metal::Hardware # hostdev/ headers the manifest's model includes
         nlohmann_json::nlohmann_json
         TT::STL
     PRIVATE

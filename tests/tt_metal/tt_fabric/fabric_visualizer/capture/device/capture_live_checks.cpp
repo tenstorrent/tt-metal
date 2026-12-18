@@ -32,7 +32,7 @@
 #include <utility>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 
 #include "impl/context/metal_context.hpp"
 #include "llrt/hal.hpp"

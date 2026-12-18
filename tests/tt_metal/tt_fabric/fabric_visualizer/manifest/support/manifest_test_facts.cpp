@@ -42,13 +42,18 @@ L1CreditCounters make_credit_counters(uint32_t address, bool active) {
     return counters;
 }
 
+// The L1 sizes of the HAL codegen layouts (hostdev/fabric_msgs.h), which have no host sizeof.
+constexpr uint32_t k_fabric_telemetry_size = 160;
+constexpr uint32_t k_routing_table_size = 2704;
+
 // The areas every architecture has, marked as describe marks them; the rest are null, as on Wormhole.
 ArchAreas make_arch_areas() {
     return ArchAreas{
         .heartbeat = multi_sampled_as(word_at(0x1f80), MultiSampleRole::LOOP_HEARTBEAT),
-        .fabric_telemetry =
-            multi_sampled_as(register_l1_region<FabricTelemetry>(0x3000), MultiSampleRole::FABRIC_TELEMETRY),
-        .routing_table = register_l1_region<routing_l1_info_t>(0x4000),
+        .fabric_telemetry = multi_sampled_as(
+            register_l1_region<fabric_msgs::FabricTelemetry>(0x3000, 1, k_fabric_telemetry_size),
+            MultiSampleRole::FABRIC_TELEMETRY),
+        .routing_table = register_l1_region<fabric_msgs::routing_l1_info_t>(0x4000, 1, k_routing_table_size),
     };
 }
 

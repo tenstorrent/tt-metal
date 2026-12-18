@@ -14,7 +14,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "intermesh_routing_test_utils.hpp"

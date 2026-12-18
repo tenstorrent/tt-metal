@@ -8,6 +8,33 @@
 
 namespace tt::tt_fabric {
 
+// An ethernet channel of a chip, and a routing plane (the fabric's names for both, on host and device)
+using chan_id_t = std::uint8_t;
+using routing_plane_id_t = std::uint8_t;
+
+// The space a fabric client reserves for its connection to the fabric (an op's packet-header circular buffer pages)
+static constexpr std::uint32_t CLIENT_INTERFACE_SIZE = 3280;
+
+// The fabric's routing limits: chips a mesh and meshes the routing tables address
+static constexpr std::uint32_t MAX_MESH_SIZE = 256;
+static constexpr std::uint32_t MAX_NUM_MESHES = 1024;
+
+// Magic values for ethernet channel directions
+enum eth_chan_magic_values : std::uint8_t {
+    INVALID_DIRECTION = 0xDD,
+    INVALID_ROUTING_TABLE_ENTRY = 0xFF,
+};
+
+// Ethernet channel directions
+enum eth_chan_directions : std::uint8_t {
+    EAST = 0,
+    WEST = 1,
+    NORTH = 2,
+    SOUTH = 3,
+    Z = 4,
+    COUNT = 5,
+};
+
 enum class Topology { NeighborExchange = 0, Linear = 1, Ring = 2, Mesh = 3, Torus = 4 };
 
 // Topology classification utilities

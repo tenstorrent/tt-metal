@@ -14,7 +14,7 @@
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"

@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "tt_metal/fabric/routing_2d_table_builder.hpp"
 
 namespace tt::tt_fabric::routing_2d_codec_tests {

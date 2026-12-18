@@ -19,7 +19,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_code_profiling.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_utils.h"
-#include "hostdevcommon/fabric_router_runtime_args.h"
+#include "hostdev/fabric_router_runtime_args.h"
 
 #include "router_common.hpp"
 #include "router_downstream.hpp"
@@ -273,7 +273,7 @@ using InterDomainRelayArgs = tt::tt_fabric::RouterInterDomainRelay;
 // An aux router's or its owner's receive relay (scenario 4; router_receiver.hpp).
 using InterDomainReceiveRelayArgs = tt::tt_fabric::RouterInterDomainReceiveRelay;
 
-// The router's runtime args, in the order walk_router_runtime_args (hostdevcommon/fabric_router_runtime_args.h) gives,
+// The router's runtime args, in the order walk_router_runtime_args (hostdev/fabric_router_runtime_args.h) gives,
 // each block only on an ERISC whose role reads it: for the sender role, the sender-channel connection semaphores and
 // producer-cursor blocks; for the receiver role, per VC the downstream connections (see DownstreamArgs; VC1's only on
 // VC1 routers, VC2's only where it forwards), then the downstream teardown semaphores (VC0's connections, then VC1's,

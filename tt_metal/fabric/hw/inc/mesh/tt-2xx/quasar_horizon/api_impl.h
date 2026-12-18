@@ -52,7 +52,7 @@ resolve_destination_flat_address(uint64_t att_noc_addr, uint8_t dst_dev_id, uint
     ASSERT(tile_y < tt::tt_fabric::MAX_HORIZON_NOC_Y);
     const auto* rt =
         reinterpret_cast<const tt_l1_ptr tt::tt_fabric::fabric_flat_address_routing_l1_info_t*>(ROUTING_TABLE_BASE);
-    const uint64_t base = rt->flat_addr[dst_mesh_id][dst_dev_id][tile_x][tile_y];
+    const uint64_t base = rt->flat_addr[tt::tt_fabric::fabric_flat_addr_index(dst_mesh_id, dst_dev_id, tile_x, tile_y)];
     ASSERT(base != 0);  // unfilled routing table slot
     return base + local_offset;
 }

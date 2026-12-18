@@ -20,17 +20,17 @@ add_custom_command(
         ${PROJECT_SOURCE_DIR}/tt_metal/hw/inc/hostdev/dev_msgs.h
 )
 
-# 2) fabric_telemetry
+# 2) fabric_msgs
 add_custom_command(
     OUTPUT
-        ${HAL_GENERATED_DIR}/fabric_telemetry.hpp
-        ${HAL_GENERATED_DIR}/fabric_telemetry_impl.hpp
+        ${HAL_GENERATED_DIR}/fabric_msgs.hpp
+        ${HAL_GENERATED_DIR}/fabric_msgs_impl.hpp
     COMMAND
         ${DEV_MSGS_CODEGEN_SH} ${PROJECT_SOURCE_DIR} ${HAL_GENERATED_DIR} 1
     DEPENDS
         ${DEV_MSGS_CODEGEN_PY}
         ${DEV_MSGS_CODEGEN_SH}
-        ${PROJECT_SOURCE_DIR}/tt_metal/hostdevcommon/api/hostdevcommon/fabric_telemetry_msgs.h
+        ${PROJECT_SOURCE_DIR}/tt_metal/hw/inc/hostdev/fabric_msgs.h
 )
 
 # 3) realtime_profiler_msgs
@@ -49,8 +49,8 @@ add_custom_command(
 set(HAL_GENERATED_STRUCT_HEADERS
     ${HAL_GENERATED_DIR}/dev_msgs.hpp
     ${HAL_GENERATED_DIR}/dev_msgs_impl.hpp
-    ${HAL_GENERATED_DIR}/fabric_telemetry.hpp
-    ${HAL_GENERATED_DIR}/fabric_telemetry_impl.hpp
+    ${HAL_GENERATED_DIR}/fabric_msgs.hpp
+    ${HAL_GENERATED_DIR}/fabric_msgs_impl.hpp
     ${HAL_GENERATED_DIR}/realtime_profiler_msgs.hpp
     ${HAL_GENERATED_DIR}/realtime_profiler_msgs_impl.hpp
 )

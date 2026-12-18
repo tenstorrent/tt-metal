@@ -15,7 +15,7 @@
 #include <utility>
 
 #include <fmt/format.h>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt_stl/assert.hpp>
 

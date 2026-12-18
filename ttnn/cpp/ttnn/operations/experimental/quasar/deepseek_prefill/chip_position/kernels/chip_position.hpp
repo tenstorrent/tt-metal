@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 
 namespace deepseek_prefill {
 

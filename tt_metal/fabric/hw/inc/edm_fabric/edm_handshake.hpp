@@ -7,7 +7,7 @@
 #include <cstdint>
 #include "internal/ethernet/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_context_switch.hpp"
-#include "hostdevcommon/fabric_common.h"
+#include "hostdev/fabric_common.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_handshake_types.hpp"
 
 namespace erisc {

@@ -150,7 +150,7 @@
 #define MEM_ROUTING_TABLE_SIZE 2704  // struct layout: base(516) + union(1160) + exit(1024) + coords(2) + shape(2)
 #define MEM_OFFSET_OF_ROUTING_PATHS 516
 // Tail of routing_l1_info_t after exit_node_table: my_mesh_coord_y/x (2 B) + mesh_y/x_size (2 B).
-// Must match the struct tail in hostdevcommon/fabric_common.h.
+// Must match the struct tail in hostdev/fabric_common.h.
 #define MEM_ROUTING_TABLE_PADDING 4
 
 #define ROUTING_PATH_SIZE_1D 1024  // 64 chips × 16 bytes

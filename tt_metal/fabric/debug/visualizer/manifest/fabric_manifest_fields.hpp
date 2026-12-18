@@ -22,7 +22,7 @@
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <reflect>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"

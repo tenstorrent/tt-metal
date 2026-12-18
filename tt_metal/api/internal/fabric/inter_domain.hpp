@@ -9,7 +9,7 @@
 #include <optional>
 #include <vector>
 
-#include <hostdevcommon/fabric_common.h>
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
@@ -20,6 +20,21 @@ class MeshDevice;
 }  // namespace tt::tt_metal::distributed
 
 namespace tt::tt_fabric::internal {
+
+// An inter-domain router's state, as its control block reports it (hostdev/fabric_msgs.h's InterDomainState: the same
+// values, checked in inter_domain.cpp)
+enum class InterDomainState : uint32_t {
+    RESET = 0,
+    LOCAL_HANDSHAKE = 1,
+    DRAIN = 2,
+    CONNECT = 3,
+    HANDLE_CONNECT_FAIL = 4,
+    SERVICE_TRAFFIC = 5,
+    DISCONNECT = 6,
+    WAIT_PEER_MARKER = 7,
+    // the link is down: the router relays all it sends through a same-side router on another plane, for its lifetime
+    RELAY = 8,
+};
 
 struct InterDomainPort {
     FabricNodeId node{MeshId{0}, 0};

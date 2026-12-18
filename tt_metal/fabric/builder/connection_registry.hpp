@@ -6,7 +6,7 @@
 
 #include <vector>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 
 namespace tt::tt_fabric {
 

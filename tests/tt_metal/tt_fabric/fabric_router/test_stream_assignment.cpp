@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 
 #include <map>
 #include <set>

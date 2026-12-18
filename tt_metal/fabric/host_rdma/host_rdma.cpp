@@ -16,7 +16,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <hostdevcommon/fabric_common.h>
+#include "hostdev/fabric_common.h"
 
 #include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -123,7 +123,7 @@ std::vector<tt_metal::CoreCoord> dram_cores(const tt::Cluster& cluster, ChipId c
 
 // A packet's source is a multiple of max_payload past its request's, so this keeps an aligned DRAM source aligned.
 sabi::Channel inactive_channel_entry(
-    const fabric_connection_info_t& router, uint32_t max_payload, uint32_t dram_read_alignment) {
+    const FabricConnectionInfo& router, uint32_t max_payload, uint32_t dram_read_alignment) {
     sabi::Channel entry{};
     entry.max_payload = tt::round_down(max_payload, std::max(sabi::NOC_ALIGNMENT, dram_read_alignment));
     entry.router_x = router.edm_noc_x;
@@ -227,7 +227,10 @@ HostRdmaService::HostRdmaService(
     const uint32_t l1_end = l1_base + static_cast<uint32_t>(hal.get_dev_size(hal_core, unreserved));
     layout_addr_ = tt::align(l1_base, sabi::LAYOUT_ALIGNMENT);
     const uint32_t routing_table_addr = tt::align(layout_addr_ + sizeof(sabi::Layout), sabi::LAYOUT_ALIGNMENT);
-    const uint32_t routing_table_bytes = on_dram ? static_cast<uint32_t>(sizeof(routing_l1_info_t)) : 0;
+    const uint32_t routing_table_bytes =
+        on_dram ? static_cast<uint32_t>(
+                      hal.get_fabric_msgs_factory(hal_core).size_of<fabric_msgs::routing_l1_info_t>())
+                : 0;
     const uint32_t dram_read_alignment = hal.get_read_alignment(tt::tt_metal::HalMemType::DRAM);
     const uint32_t staging_alignment = std::max(sabi::LAYOUT_ALIGNMENT, dram_read_alignment);
     const uint32_t staging_addr = tt::align(routing_table_addr + routing_table_bytes, staging_alignment);
@@ -440,7 +443,7 @@ uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
         sabi::MAX_CHANNELS);
     const auto& fabric_context = control_plane.get_fabric_context();
     const Channel ch{.entry = static_cast<uint32_t>(channels_.size()), .eth_chan = eth_chan};
-    const fabric_connection_info_t router = control_plane.get_host_rdma_connection_info(node_, eth_chan);
+    const FabricConnectionInfo router = control_plane.get_host_rdma_connection_info(node_, eth_chan);
     const size_t header_bytes = fabric_context.get_fabric_packet_header_size_bytes();
     const uint32_t dram_read_alignment = context_.hal().get_read_alignment(tt::tt_metal::HalMemType::DRAM);
     // A packet takes its header pad (under dram_read_alignment), header and payload out of the staging buffer.
