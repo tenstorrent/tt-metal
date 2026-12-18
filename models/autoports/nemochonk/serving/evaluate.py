@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ..eval.common import SAMPLING, dump
-from ..tt.cache_size import CacheSize, feature_flags, prefix_features
+from ..tt.cache_size import CacheSize, default_tokens, feature_flags, prefix_features
 from .check_server import server
 from .launch import NAME
 from .sweep import flags, settings, step_counts
@@ -186,7 +186,8 @@ def main():
         p.error("Select the dedicated SWE interpreter with --swe-python")
     if args.task.startswith("gpqa") and args.context <= 65536:
         p.error("GPQA needs input room plus the configured 65,536 output tokens")
-    args.kv_tokens = args.kv_tokens or args.users * args.context
+    if args.kv_tokens is None:
+        args.kv_tokens = default_tokens(args.users, args.context)
     notices = Path("steps.jsonl")
     if feature_flags(args) and not args.prefix_slots:
         p.error("Select --prefix-slots to enable model snapshots")

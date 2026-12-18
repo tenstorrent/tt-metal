@@ -64,6 +64,71 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual((low.pack_prefill, low.trace_bytes), (width, trace))
         self.assertEqual(options(["--standin"]).pack_prefill, 0)
 
+    def test_http_wrappers_resolve_like_launch(self):
+        from . import api_diagnostics, check_api, check_long, check_model, check_penalty_server, check_prefix, evaluate
+
+        class Captured(Exception):
+            pass
+
+        def resolve(module, *argv):
+            with (
+                patch("sys.argv", [module.__name__, *argv]),
+                patch.object(module, "server", side_effect=Captured) as call,
+                self.assertRaises(Captured),
+            ):
+                module.main()
+            return options(call.call_args.args[0])
+
+        with (
+            patch.object(check_model.torch, "set_num_threads"),
+            patch.object(check_api.subprocess, "check_output", return_value=check_api.SUITE),
+            patch.object(check_long, "load_turns", return_value=[{}, {}]),
+        ):
+            for module, argv in (
+                (evaluate, ["gpqa10"]),
+                (evaluate, ["swe100", "--swe-python", "python"]),
+                (check_model, ["goldens"]),
+                (check_api, ["home"]),
+                (api_diagnostics, []),
+                (check_penalty_server, []),
+            ):
+                with self.subTest(module=module.__name__, args=argv):
+                    args = resolve(module, *argv, "--users", "16", "--context", "73728")
+                    self.assertEqual((args.kv_tokens, args.pack_prefill, args.trace_bytes), (524288, 4, 96000000))
+                    explicit = resolve(
+                        module, *argv, "--users", "16", "--kv-tokens", "526336", "--trace-bytes", "64000000"
+                    )
+                    self.assertEqual(
+                        (explicit.kv_tokens, explicit.pack_prefill, explicit.trace_bytes), (526336, 0, 64000000)
+                    )
+            for module, argv, slots in (
+                (evaluate, ["swe10", "--swe-python", "python", "--prefix-slots", "16"], 16),
+                (check_prefix, ["goldens"], 2),
+                (check_long, ["--load-log", "replies", "--replay-only"], 16),
+            ):
+                with self.subTest(module=module.__name__):
+                    args = resolve(module, *argv, "--users", "16", "--context", "73728")
+                    self.assertEqual((args.kv_tokens, args.pack_prefill, args.trace_bytes), (524288, 0, 64000000))
+                    self.assertEqual(args.prefix_slots, slots)
+
+    def test_model_direct_budget(self):
+        from . import check_model
+
+        class Captured(Exception):
+            pass
+
+        for extra, expected in (([], "64000000"), (["--trace-bytes", "128000000"], "128000000")):
+            with (
+                patch("sys.argv", ["check_model", "goldens", "--users", "16", "--direct", *extra]),
+                patch.object(check_model.torch, "set_num_threads"),
+                patch.object(check_model.subprocess, "run", side_effect=Captured) as call,
+                self.assertRaises(Captured),
+            ):
+                check_model.main()
+            argv = call.call_args.args[0]
+            self.assertEqual(argv[argv.index("--trace-bytes") + 1], expected)
+            self.assertNotIn("--pack-prefill", argv)
+
     def test_worker_budget(self):
         benchmark = argparse.ArgumentParser()
         ring_option(benchmark)

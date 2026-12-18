@@ -128,6 +128,13 @@ Above 589,824 physical tokens the attention cache uses BFP8_B KV with a
 BF16 indexer. The configured context limit alone does not guarantee enough
 free memory for a particular launch.
 
+Evaluation, API checks and `serving.check_model` use the launcher’s
+automatic KV and trace budgets unless overridden. The direct B1
+comparison in `check_model --direct` uses its own 64 MB default.
+Throughput sweeps reserve the full requested concurrency. For example,
+the standard 16-user profile explicitly requests 526,336 KV tokens
+to fit sixteen 32,768-token prompts and 128 output tokens per user.
+
 For multi-turn sessions, `--prefix-slots 16` enables automatic prefix
 caching together with recurrent snapshots. Keep `--prefix-generated`
 and `--prefix-tail` off for exact replay. These experiments retain

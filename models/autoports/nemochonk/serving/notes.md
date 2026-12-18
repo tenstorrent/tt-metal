@@ -169,3 +169,25 @@ three-repeat HTTP control used a matching diagnostic reserve.
 At 07:38 UTC the estimated work for the tail was 0.12 agent h.
 The tail, automatic launch selection, CPU tests and HTTP comparisons
 took 0.18 active agent h through 08:06 UTC, excluding queue wait.
+
+## Release launcher review
+
+At 08:08 UTC, the estimate for the CPU review and corrections was
+0.20 agent h. The old evaluation and API wrappers unconditionally
+expanded the automatic KV pool to users times context. For example,
+16 users at a 73,728-token context requested 1,179,648 tokens, well
+above the default 524,288-token pool. This could exhaust memory or
+reject prefix snapshots. The HTTP model probe also pinned the old
+64 MB trace reserve and disabled automatic short-prompt packing.
+
+Evaluations and prefix probes now resolve the automatic KV pool before
+checking snapshot eligibility. The API wrappers and model probe defer
+to the launcher. Explicit pools, trace reserves and packing controls
+still pass through. The direct B1 comparison keeps its 64 MB default
+and no packed trace. Concurrent throughput sweeps still request their
+full pool, including the 526,336-token standard profile.
+
+At 08:10 UTC the work took 0.04 agent h. Thirty-three CPU tests
+passed with ttnn and vLLM imports blocked. Startup interception tested
+the exact options received by the launcher for evaluations, API,
+penalty, model, long and prefix checks. No device calls were made.

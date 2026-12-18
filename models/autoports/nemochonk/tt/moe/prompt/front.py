@@ -23,7 +23,8 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
-    precise_read = False
+    # Preserve the router and shared wide sums through normalization.
+    precise_read = True
     side_shortcut = False
     projection_ahead = False
     stage_mix = 4  # overlap expanded and residual transfers at readout

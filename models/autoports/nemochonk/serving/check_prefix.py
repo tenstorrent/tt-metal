@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import dump
-from ..tt.cache_size import CacheSize, feature_flags, prefix_features
+from ..tt.cache_size import CacheSize, default_tokens, feature_flags, prefix_features
 from .check_server import server
 from .launch import NAME
 from .sweep import flags, settings, step_counts
@@ -117,7 +117,8 @@ def main():
     parser.add_argument("--count", type=int, default=24)
     parser.add_argument("--length", type=int, default=399)
     args = parser.parse_args()
-    args.kv_tokens = args.kv_tokens or args.context * args.users
+    if args.kv_tokens is None:
+        args.kv_tokens = default_tokens(args.users, args.context)
     capacity = CacheSize(args.kv_tokens, args.users)
     if args.prefix_slots < 2:
         parser.error("This probe needs at least two snapshot slots")

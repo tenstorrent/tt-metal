@@ -15,9 +15,10 @@ from urllib.request import Request, urlopen
 
 import torch
 
-from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, service_options
 from .check_server import server
 from .launch import NAME
+from .sweep import flags
 
 GREEDY = dict(temperature=0.0, min_p=0.0)
 SEED = 2**60 + 17
@@ -139,7 +140,7 @@ def options(argv=None):
     p.add_argument("--kv-tokens", type=int)
     p.add_argument("--cache", type=Path)
     ring_option(p)
-    p.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
+    service_options(p)
     p.add_argument("--lengths", type=int, nargs="+", default=[31, 32, 33, 65, 129])
     p.add_argument("--generate", type=int, default=12)
     p.add_argument("--request-timeout", type=float, default=240)
@@ -162,7 +163,8 @@ def options(argv=None):
 def main():
     args = options()
     torch.set_num_threads(2)
-    cache_flags = ["--cache", str(args.cache.resolve())] if args.cache else []
+    if args.cache:
+        args.cache = args.cache.resolve()
     if args.direct:
         args.compare = Path("direct.json")
         subprocess.run(
@@ -178,12 +180,12 @@ def main():
                 "--lengths",
                 *map(str, args.lengths),
                 "--trace-bytes",
-                str(args.trace_bytes),
+                str(DEFAULT_TRACE_BYTES if args.trace_bytes is None else args.trace_bytes),
                 "--ring-kib",
                 str(args.ring_kib),
                 "--out",
                 str(args.compare),
-                *cache_flags,
+                *(["--cache", str(args.cache)] if args.cache else []),
             ],
             check=True,
         )
@@ -192,22 +194,7 @@ def main():
         probe(args.base, args, direct)
         return
     path = Path("model-stats.jsonl")
-    flags = [
-        "--context",
-        str(args.context),
-        "--users",
-        str(args.users),
-        "--chunk",
-        str(args.chunk),
-        "--kv-tokens",
-        str(args.kv_tokens or args.users * args.context),
-        "--trace-bytes",
-        str(args.trace_bytes),
-        "--ring-kib",
-        str(args.ring_kib),
-        *cache_flags,
-    ]
-    with server(flags, ready_timeout=args.ready_timeout, stats=path) as base:
+    with server(flags(args), ready_timeout=args.ready_timeout, stats=path) as base:
         result = probe(base, args, direct)
         Path("served.json").write_text(json.dumps(result))
     stats(path, expect_chunks=max(args.lengths) > args.chunk, users=args.users)

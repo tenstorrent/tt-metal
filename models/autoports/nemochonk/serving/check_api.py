@@ -58,7 +58,6 @@ def main():
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=suite, text=True).strip()
     if rev != SUITE:
         raise RuntimeError(f"Expected suite {SUITE}, found {rev}")
-    args.kv_tokens = args.kv_tokens or args.users * args.context
     options = [*flags(args), "--log-replies"]
     if args.device_penalties:
         options.append("--device-penalties")

@@ -239,7 +239,6 @@ def main():
     args = p.parse_args()
     if not 1 <= args.cap < args.context:
         p.error("Expected a positive output cap below the server context")
-    args.kv_tokens = args.kv_tokens or args.context * args.users
     with server([*flags(args), "--log-replies"], ready_timeout=args.ready_timeout, stats=Path("steps.jsonl")) as base:
         result = penalties(lambda body: send(base, "completions", body))
         dump(Path("penalties.json"), result)
