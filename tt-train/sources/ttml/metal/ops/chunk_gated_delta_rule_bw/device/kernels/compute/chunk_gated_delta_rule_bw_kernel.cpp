@@ -15,19 +15,7 @@
 //   G : the five gradients dq, dk, dv, dg, dbeta, V-accumulated inside the
 //       core (dh0 = dS_0 leaves at the end of stage S).
 //
-// Block matmul / elementwise / broadcast operations are built directly on
-// `api/compute/matmul.h`, `eltwise_binary.h` and `bcast.h`: `mmx()` walks a
-// whole [Mt,Kd] x [Kd,Nt] block in DEST-sized subblocks with ONE init per
-// block, never one tile at a time.
-//
-// Row sums are `X @ colones` (colones holds 1.0 in column 0, so the product is
-// an exact SUM) rather than the reduce helper:
-//   1. Every reduction is a contraction over an axis (K, V or C) of a block
-//      that is already resident between matmul phases, so the pipeline stays
-//      in matmul state instead of paying a reduce_init/uninit + data-format
-//      reconfig round trip at each of the seven sites, and needs no scaler CB.
-//   2. Four of the seven sites accumulate Ct-tile outputs across the V-block
-//      loop, and the helper's `Accumulate` path is single-tile only.
+// Row sums are `X @ colones` matmuls, so four of them can accumulate across the V-block loop in the packer.
 //
 // Sign conventions that remove constant-tile and masking work:
 //   * `CST_NSTRICT` holds -1 on the strictly-lower triangle, so
@@ -84,7 +72,8 @@ static __attribute__((noipa)) void pick_sub(uint32_t Mt, uint32_t Nt, uint32_t& 
     }
 }
 
-// Block matmul.  OUT[Mt,Nt] = A[Mt,Kd] @ (tb ? B[Nt,Kd]^T : B[Kd,Nt]).
+// Block matmul.  OUT[Mt,Nt] = A[Mt,Kd] @ (tb ? B[Nt,Kd]^T : B[Kd,Nt]).  cb_colones holds ONE column-of-ones tile,
+// read at a stride of 0 as every k of the [Kd,1] row-sum operand.
 static __attribute__((noipa)) void mmx(
     uint32_t cba,
     uint32_t cbb,
@@ -118,11 +107,12 @@ static __attribute__((noipa)) void mmx(
     // float32 scratch through a bfloat16 tile descriptor.
     reconfig_data_format(cbb, cba);
     matmul_block_init(cba, cbb, tb, ct, rt, Kd);
+    const uint32_t b_k_stride = cbb == cb_colones ? 0 : Nt;
     for (uint32_t c0 = 0; c0 < Nt; c0 += ct) {
         for (uint32_t r0 = 0; r0 < Mt; r0 += rt) {
             tile_regs_acquire();
             for (uint32_t k = 0; k < Kd; ++k) {
-                const uint32_t bi = tb ? (b0 + c0 * Kd + k) : (b0 + k * Nt + c0);
+                const uint32_t bi = tb ? (b0 + c0 * Kd + k) : (b0 + k * b_k_stride + c0);
                 matmul_block(cba, cbb, a0 + r0 * Kd + k, bi, 0, tb, ct, rt, Kd);
             }
             tile_regs_commit();
@@ -150,11 +140,7 @@ static __attribute__((noipa)) void inplace_end(uint32_t cb, uint32_t n) {
 }
 
 // ---- block producers ----------------------------------------------------
-// Every phase of this kernel is "reserve a block, run one op into it, finish
-// it", so that triple lives in ONE place per op kind.  `front` is the number of
-// tiles to wait for after the push; `front == 0` means an in-place replacement
-// (push, pop the stale block, wait for the new one), which is what the
-// ACCUM_DEPTH == 2 CBs are sized for.
+// Wait for `front` tiles after the push; front == 0 replaces the block in place (push, pop the stale one, wait).
 static __attribute__((noipa)) void blk_end(uint32_t cb, uint32_t n, uint32_t front) {
     cb_push_back(cb, n);
     if (front) {
@@ -252,7 +238,6 @@ static __attribute__((noipa)) void ew_blk(
 }
 #define MUL_BLK(...) ew_blk(0, __VA_ARGS__)
 #define ADD_BLK(...) ew_blk(1, __VA_ARGS__)
-#define SUB_BLK(...) ew_blk(2, __VA_ARGS__)
 
 // OUT[Mt,Nt] = A[Mt,Nt] * vec (column 0 broadcast across columns).
 // `vstride` is 1 for a per-row vector and 0 when one tile serves every row —
@@ -326,14 +311,7 @@ static __attribute__((noipa)) void copy_blk(
 // (never a CPU fill).
 #define ZERO_BLK(cbo, o0, n) copy_blk(cb_const, cbo, CST_ZERO, o0, n, 0, 0)
 
-// Transpose an [Rt, Nt] tile block into an [Nt, Rt] block.
-//
-// `transpose_block` is the uniform block entry point of the transpose op group
-// (`api/compute/transpose.h`), so the whole DEST-sized group of tiles issues
-// behind ONE init and ONE DEST handshake instead of one per tile.  The tile
-// GRID permutation is the caller's: input tile `r*Nt + c` packs to output tile
-// `c*Rt + r`, which is why the pack loop re-derives (r, c) from the linear
-// index rather than packing consecutively.
+// Transpose an [Rt, Nt] tile block into an [Nt, Rt] block: input tile r*Nt + c packs to output tile c*Rt + r.
 static __attribute__((noipa)) void tr_blk(
     uint32_t cbi, uint32_t cbo, uint32_t i0, uint32_t o0, uint32_t Rt, uint32_t Nt) {
     reconfig_data_format(cbi, cbi);
@@ -468,7 +446,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_const, cb_const, cb_egr);
 
     cb_wait_front(cb_const, NCONST);
-    cb_wait_front(cb_colones, NCOL);
+    cb_wait_front(cb_colones, 1);
 
     // =====================================================================
     // Stage P — prep.  Block = one (bh, chunk) item.
@@ -560,7 +538,7 @@ void kernel_main() {
         cb_pop_front(cb_cbL, CtCt);
         cb_pop_front(cb_cc, CtCt);
         cb_pop_front(cb_ce, CtCt);
-        cb_pop_front(cb_veca, VECA_BLOCKS * Ct);
+        cb_pop_front(cb_veca, kNumVecASlots * Ct);
     }
 
     // =====================================================================
@@ -692,7 +670,7 @@ void kernel_main() {
         }
 
         // ---- dbeta_v out of the rolling accumulator into the column list --
-        PCOPY(cb_vecc, cb_vecb, 0, Ct, Ct);  // vecb[0] = dbeta_v
+        PCOPY(cb_vecc, cb_vecb, 0, Ct, Ct);  // VB_DBETA_V
         cb_pop_front(cb_vecc, Ct);
 
         // ---- M = Mraw . L ----------------------------------------------
@@ -715,11 +693,11 @@ void kernel_main() {
 
         // ---- dgamma*gamma = rowsum(dQ . q~)*gamma - rowsum(ndU . U) -----
         PMUL(cb_ktr, cb_ka, cb_kf, 0, 0, CtKt, CtKt);
-        PMM(cb_kf, cb_colones, cb_vecb, 0, 0, Ct, Kt, 1, 2 * Ct);  // vecb[1] = s1
+        PMM(cb_kf, cb_colones, cb_vecb, 0, 0, Ct, Kt, 1, 2 * Ct);  // VB_S1 = s1
         PMUL(cb_kc, cb_ke, cb_kf, 0, 0, CtKt, 0);
         PMM(cb_kf, cb_colones, cb_vecc, 0, 0, Ct, Kt, 1, Ct);   // s2
         PMUL(cb_vecc, cb_veca, cb_vecc, 0, VA_GAMMA, Ct, 0);    // s2 * gamma
-        PSUB(cb_vecc, cb_vecb, cb_vecb, 0, VB_S1, Ct, 3 * Ct);  // vecb[2] = dgamma*gamma
+        PSUB(cb_vecc, cb_vecb, cb_vecb, 0, VB_S1, Ct, 3 * Ct);  // VB_DGG = dgamma*gamma
         cb_pop_front(cb_vecc, Ct);
         cb_pop_front(cb_ka, CtKt);
 
@@ -742,13 +720,13 @@ void kernel_main() {
         p_tr(cb_ce, cb_ca, 0, Ct, Ct, CtCt);
         PSUB(cb_ce, cb_ca, cb_ce, 0, 0, CtCt, 0);
         cb_pop_front(cb_ca, CtCt);
-        PMM(cb_ce, cb_colones, cb_vecb, 0, 0, Ct, Ct, 1, 4 * Ct);  // vecb[3] = rowsum(R - R^T)
+        PMM(cb_ce, cb_colones, cb_vecb, 0, 0, Ct, Ct, 1, 4 * Ct);  // VB_RMC = rowsum(R - R^T)
         cb_pop_front(cb_ce, CtCt);
 
         // ---- dw*w ------------------------------------------------------
         PMUL(cb_kd, cb_kb, cb_kf, 0, 0, CtKt, 0);
         PMM(cb_kf, cb_colones, cb_vecc, 0, 0, Ct, Kt, 1, Ct);
-        PMUL(cb_vecc, cb_veca, cb_vecb, 0, VA_W, Ct, 5 * Ct);  // vecb[5] = dw*w
+        PMUL(cb_vecc, cb_veca, cb_vecb, 0, VA_W, Ct, 5 * Ct);  // VB_DWW = dw*w
         cb_pop_front(cb_vecc, Ct);
 
         // ---- dq = scale * (dQ*gamma + M @ k) ---------------------------
@@ -770,7 +748,7 @@ void kernel_main() {
         // ---- dbeta = dbeta_v + rowsum_K(dk_beta * k) -------------------
         PMUL(cb_kc, cb_kb, cb_kf, 0, 0, CtKt, 0);
         PMM(cb_kf, cb_colones, cb_vecc, 0, 0, Ct, Kt, 1, Ct);
-        PADD(cb_vecb, cb_vecc, cb_vecb, VB_DBETA_V, 0, Ct, 6 * Ct);  // vecb[6] = dbeta
+        PADD(cb_vecb, cb_vecc, cb_vecb, VB_DBETA_V, 0, Ct, 6 * Ct);  // VB_DBETA = dbeta
         cb_pop_front(cb_vecc, Ct);
         egress_f32(cb_vecb, VB_DBETA, Ct);
 
@@ -796,7 +774,7 @@ void kernel_main() {
         PMMB(cb_sa, cb_colones, cb_vecc, 0, 0, 1, Kt, 1, Ct, Ct);  // dGamma (element [0,0] only)
         cb_pop_front(cb_sa, KtVb);
         cb_pop_front(cb_sb, Kt);
-        PCOPY1(cb_veca, cb_vecb, VA_DC1, 7 * Ct, Ct);  // vecb[7] = Gamma
+        PCOPY1(cb_veca, cb_vecb, VA_DC1, 7 * Ct, Ct);  // VB_GAMMA = Gamma
         cb_reserve_back(cb_vecc, Ct);
         MUL_BLK(cb_vecc, cb_vecb, cb_vecc, 0, VB_GAMMA, 0, 1);
         // Only tile 0 carries the scalar; the rest of the Ct-tile column must be
@@ -807,12 +785,12 @@ void kernel_main() {
         inplace_end(cb_vecc, Ct);  // dGamma * Gamma, in element [0,0]
         // Spread it down the column with LT_ones: only x[0] is non-zero, so
         // (LT @ x)[t] == x[0] for every t.
-        PMM(cb_const, cb_vecc, cb_vecb, CST_LT, 0, Ct, Ct, 1, 8 * Ct);  // vecb[8]
+        PMM(cb_const, cb_vecc, cb_vecb, CST_LT, 0, Ct, Ct, 1, 8 * Ct);  // VB_DGGAM
         cb_pop_front(cb_vecc, Ct);
 
         // ---- dg = UT @ (rowsum(R - R^T) + dgg) - NSTRICT @ dww + dGamma*Gamma
         PADD(cb_vecb, cb_vecb, cb_vecc, VB_RMC, VB_DGG, Ct, Ct);        // e
-        PMM(cb_const, cb_vecc, cb_vecb, CST_UT, 0, Ct, Ct, 1, 9 * Ct);  // vecb[8] = UT @ e
+        PMM(cb_const, cb_vecc, cb_vecb, CST_UT, 0, Ct, Ct, 1, 9 * Ct);  // VB_UTE = UT @ e
         cb_pop_front(cb_vecc, Ct);
         PMM(cb_const, cb_vecb, cb_vecc, CST_NSTRICT, VB_DWW, Ct, Ct, 1, Ct);
         PSUB(cb_vecb, cb_vecc, cb_vecc, VB_UTE, 0, Ct, 0);
@@ -822,7 +800,7 @@ void kernel_main() {
         cb_pop_front(cb_vecc, Ct);
 
         // ---- release the item ------------------------------------------
-        cb_pop_front(cb_vecb, VECB_BLOCKS * Ct);
+        cb_pop_front(cb_vecb, kNumVecBSlots * Ct);
         cb_pop_front(cb_ka, CtKt);
         cb_pop_front(cb_kb, CtKt);
         cb_pop_front(cb_kc, CtKt);
@@ -832,6 +810,6 @@ void kernel_main() {
         cb_pop_front(cb_cbL, CtCt);
         cb_pop_front(cb_cc, CtCt);
         cb_pop_front(cb_cd, CtCt);
-        cb_pop_front(cb_veca, VECA_BLOCKS * Ct);
+        cb_pop_front(cb_veca, kNumVecASlots * Ct);
     }
 }

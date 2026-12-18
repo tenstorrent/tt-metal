@@ -12,8 +12,6 @@
 
 namespace chunk_gated_delta_rule_common {
 
-constexpr uint32_t FP32_NEG_ONE_BITS = 0xBF800000;  // -1.0f
-
 // A square [nt*32, nt*32] fp32 constant, written as nt * nt tiles in row-major tile order into `cb_id`
 // starting at tile `tile_offset` of the reserved region.  Row r of the whole matrix is `one_bits` in
 // columns [lo, hi) of `ones(r, n, lo, hi)` (n = nt*32) and zero elsewhere.  The tiles are zero-filled

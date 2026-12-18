@@ -47,8 +47,6 @@ ttml_chunk_gated_delta_rule_bw(
     const std::optional<ttnn::Tensor>& d_final_state,
     uint32_t chunk_size,
     uint32_t key_head_dim,
-    float scale,
-    const ttnn::DeviceComputeKernelConfig& compute_kernel_config,
-    const tt::tt_metal::MemoryConfig& output_memory_config);
+    float scale);
 
 }  // namespace ttnn::prim

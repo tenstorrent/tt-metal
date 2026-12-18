@@ -21,17 +21,11 @@
 // loops are NoC-issue bound, not instruction bound.
 #pragma GCC optimize("Os")
 
-static __attribute__((noipa)) void store_f32(uint32_t addr, uint32_t elem, float value) {
-    volatile tt_l1_ptr float* p = reinterpret_cast<volatile tt_l1_ptr float*>(addr);
-    p[elem] = value;
-}
-
-// Five [C,C] mask blocks, a scale tile and a zero tile (the last tile), built once per core.  build_cc
-// zero-fills each mask block over the NoC; the scale and zero tiles get the same fill here, then only
+// Five [C,C] mask blocks, a scale tile and a zero tile (the last tile), built once per core, then the column-of-ones
+// tile.  build_cc zero-fills each mask block over the NoC; the scale and zero tiles get the same fill here, then only
 // the non-zero lanes are written.
 void build_constant_tiles(uint32_t scale_bits) {
     using chunk_gated_delta_rule_common::build_cc;
-    using chunk_gated_delta_rule_common::FP32_NEG_ONE_BITS;
     constexpr uint32_t f32_tile = 32 * 32 * 4;
     constexpr uint32_t nconst = NCONST;
     static_assert(CST_SCALE + 1 == CST_ZERO && CST_ZERO + 1 == nconst, "scale then zero are the last cb_const tiles");
@@ -63,19 +57,8 @@ void build_constant_tiles(uint32_t scale_bits) {
     }
     cb_push_back(cb_const, nconst);
 
-    // Column-of-ones tiles: the row-sum matmul operand (X @ colones == rowsum).
-    constexpr uint32_t ncol = NCOL;
-    cb_reserve_back(cb_colones, ncol);
-    const uint32_t colbase = get_write_ptr(cb_colones);
-    fill_tile_zeros(colbase, ncol * f32_tile);
-    noc_async_read_barrier();
-    for (uint32_t t = 0; t < ncol; ++t) {
-        const uint32_t base = colbase + t * f32_tile;
-        for (uint32_t r = 0; r < 32; ++r) {
-            store_f32(base, get_tilized_idx(r, 0), 1.0f);
-        }
-    }
-    cb_push_back(cb_colones, ncol);
+    // The row-sum matmul operand (X @ colones == rowsum); the compute kernel reads it for every k.
+    generate_matmul_row_reduce_tile(cb_colones);
 }
 
 // Column gather for the [B,1,T,HV] gate tensors: head h is COLUMN h of page (b, t/32).  One
@@ -123,16 +106,8 @@ static __attribute__((noipa)) void read_flat_block(
     uint32_t dn) {
     constexpr uint32_t tile_bytes = 32 * 32 * ESZ;
     cb_reserve_back(cb, block_pages);
-    const uint32_t dst = get_write_ptr(cb);
-    for (uint32_t r = 0; r < Ct; ++r) {
-        for (uint32_t j = 0; j < dn; ++j) {
-            noc_async_read(
-                acc.get_noc_addr(flat_page(b, tt0 + r, hx_dt, h, dt, d0 + j)),
-                dst + (r * dn + j) * tile_bytes,
-                tile_bytes);
-        }
-    }
-    noc_async_read_barrier();
+    read_batched_rows_with_padding(
+        acc, get_write_ptr(cb), flat_page(b, tt0, hx_dt, h, dt, d0), hx_dt, Ct, dn, Ct, dn, tile_bytes);
     cb_push_back(cb, block_pages);
 }
 
@@ -146,40 +121,13 @@ static void read_do_block(const ACC& acc, uint32_t bh, uint32_t b, uint32_t tt0,
     }
 }
 
-// Read a rows x cols sub-block out of the flat scratch tensor.
-template <typename ACC>
-static __attribute__((noipa)) void read_sub(
-    const ACC& acc,
-    uint32_t dst_addr,
-    uint32_t base_tile,
-    uint32_t rows,
-    uint32_t row_stride,
-    uint32_t col0,
-    uint32_t cols,
-    uint32_t tile_bytes) {
-    for (uint32_t r = 0; r < rows; ++r) {
-        for (uint32_t c = 0; c < cols; ++c) {
-            noc_async_read(
-                acc.get_noc_addr(base_tile + r * row_stride + col0 + c),
-                dst_addr + (r * cols + c) * tile_bytes,
-                tile_bytes);
-        }
-    }
-}
-
 // A [K, Vb] block of head (b, h) out of a [B,HV,K,V] state tensor (h0 or dht).
 template <typename ACC>
-static __attribute__((noipa)) void read_state_block(const ACC& acc, uint32_t b, uint32_t h, uint32_t vb) {
+static void read_state_block(const ACC& acc, uint32_t b, uint32_t h, uint32_t vb) {
     constexpr uint32_t in_tile = 32 * 32 * ESZ;
     cb_reserve_back(cb_vin, MAXV);
-    const uint32_t dst = get_write_ptr(cb_vin);
-    for (uint32_t kt = 0; kt < Kt; ++kt) {
-        for (uint32_t j = 0; j < Vb; ++j) {
-            noc_async_read(
-                acc.get_noc_addr(((b * gH + h) * Kt + kt) * Vt + vb * Vb + j), dst + (kt * Vb + j) * in_tile, in_tile);
-        }
-    }
-    noc_async_read_barrier();
+    read_batched_rows_with_padding(
+        acc, get_write_ptr(cb_vin), ((b * gH + h) * Kt) * Vt + vb * Vb, Vt, Kt, Vb, Kt, Vb, in_tile);
     cb_push_back(cb_vin, MAXV);
 }
 
@@ -265,16 +213,8 @@ void kernel_main() {
         }
         cb_push_back(cb_gatein, 2 * Ct);
 
-        {
-            // Tinv rides in the first CtCt pages of a stage-G-sized cb_load_item block.
-            cb_reserve_back(cb_load_item, LITEM);
-            const uint32_t dst = get_write_ptr(cb_load_item);
-            for (uint32_t i = 0; i < CtCt; ++i) {
-                noc_async_read(a_acc.get_noc_addr(wi * ST_ATTN + i), dst + i * f32_tile, f32_tile);
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_load_item, LITEM);
-        }
+        // Tinv rides in the first CtCt pages of a stage-G-sized cb_load_item block.
+        read_tiles_by_row(cb_load_item, a_acc, wi * ST_ATTN, CtCt, f32_tile, LITEM);
 
         for (uint32_t vb = 0; vb < NVB; ++vb) {
             read_do_block(do_acc, bh, b, tt0, h, vb);
@@ -286,7 +226,7 @@ void kernel_main() {
     // is what makes the rendezvous deadlock-free.
     // ------------------------------------------------------------------
     if (num_owned > 0) {
-        volatile tt_l1_ptr uint32_t* sem = get_sem_ptr(SEM_PREP);
+        volatile tt_l1_ptr uint32_t* sem = get_sem_ptr(kSemPrep);
         noc_semaphore_wait_min(sem, NC * num_owned_groups);
 
         // -------------------------------------------------------------
@@ -309,13 +249,16 @@ void kernel_main() {
                     const uint32_t wi = bh * NC + (uint32_t)i;
                     cb_reserve_back(cb_load_vb, LVB);
                     uint32_t dst = get_write_ptr(cb_load_vb);
-                    read_sub(sc_acc, dst, SC_P + wi * ST_P, Ct, Kt, 0, Kt, f32_tile);
+                    read_batched_rows_with_padding<false>(sc_acc, dst, SC_P + wi * ST_P, Kt, Ct, Kt, Ct, Kt, f32_tile);
                     dst += CtKt * f32_tile;
-                    read_sub(sc_acc, dst, SC_U + wi * ST_U, Ct, Vt, vb * Vb, Vb, f32_tile);
+                    read_batched_rows_with_padding<false>(
+                        sc_acc, dst, SC_U + wi * ST_U + vb * Vb, Vt, Ct, Vb, Ct, Vb, f32_tile);
                     dst += CtVb * f32_tile;
-                    read_sub(sc_acc, dst, SC_KCDT + wi * ST_KCDT, Kt, Ct, 0, Ct, f32_tile);
+                    read_batched_rows_with_padding<false>(
+                        sc_acc, dst, SC_KCDT + wi * ST_KCDT, Ct, Kt, Ct, Kt, Ct, f32_tile);
                     dst += CtKt * f32_tile;
-                    read_sub(sc_acc, dst, SC_C + wi * ST_C, Kt, Vt, vb * Vb, Vb, f32_tile);
+                    read_batched_rows_with_padding<false>(
+                        sc_acc, dst, SC_C + wi * ST_C + vb * Vb, Vt, Kt, Vb, Kt, Vb, f32_tile);
                     dst += KtVb * f32_tile;
                     noc_async_read(sc_acc.get_noc_addr(SC_VEC + wi * ST_VEC + 2 * Ct), dst, f32_tile);
                     noc_async_read_barrier();
@@ -329,7 +272,7 @@ void kernel_main() {
     // Barrier 2: per-group release.  Cores with no stage-G work wait for 0.
     // ------------------------------------------------------------------
     {
-        volatile tt_l1_ptr uint32_t* sem = get_sem_ptr(SEM_SCAN);
+        volatile tt_l1_ptr uint32_t* sem = get_sem_ptr(kSemScan);
         noc_semaphore_wait_min(sem, num_releases);
     }
 
@@ -346,18 +289,18 @@ void kernel_main() {
 
         read_flat_block(q_acc, cb_qin, CtKt, b, tt0, gHK * Kt, h / gG, Kt, 0, Kt);
         read_flat_block(k_acc, cb_kin, CtKt, b, tt0, gHK * Kt, h / gG, Kt, 0, Kt);
-        cb_reserve_back(cb_load_item, LITEM);
-        {
-            uint32_t dst = get_write_ptr(cb_load_item);
-            for (uint32_t i = 0; i < CtCt; ++i) {
-                noc_async_read(a_acc.get_noc_addr(wi * ST_ATTN + i), dst + i * f32_tile, f32_tile);
-            }
-            dst += CtCt * f32_tile;
-            for (uint32_t i = 0; i < 4 * Ct; ++i) {
-                noc_async_read(sc_acc.get_noc_addr(SC_VEC + wi * ST_VEC + i), dst + i * f32_tile, f32_tile);
-            }
-        }
-        noc_async_read_barrier();
+        // Tinv, then the item's g, beta, Gamma and w columns.
+        read_tiles_by_row</*UseBarrier=*/false>(cb_load_item, a_acc, wi * ST_ATTN, CtCt, f32_tile, LITEM);
+        read_batched_rows_with_padding(
+            sc_acc,
+            get_write_ptr(cb_load_item) + CtCt * f32_tile,
+            SC_VEC + wi * ST_VEC,
+            ST_VEC,
+            1,
+            ST_VEC,
+            1,
+            ST_VEC,
+            f32_tile);
         cb_push_back(cb_load_item, LITEM);
 
         for (uint32_t vb = 0; vb < NVB; ++vb) {
@@ -365,14 +308,17 @@ void kernel_main() {
             read_do_block(do_acc, bh, b, tt0, h, vb);
             cb_reserve_back(cb_load_vb, LVB);
             {
+                const uint32_t v0 = vb * Vb;
                 uint32_t dst = get_write_ptr(cb_load_vb);
-                read_sub(vn_acc, dst, wi * ST_VNEW, Ct, Vt, vb * Vb, Vb, f32_tile);
+                read_batched_rows_with_padding<false>(vn_acc, dst, wi * ST_VNEW + v0, Vt, Ct, Vb, Ct, Vb, f32_tile);
                 dst += CtVb * f32_tile;
-                read_sub(sc_acc, dst, SC_DVNEW + wi * ST_DVNEW, Ct, Vt, vb * Vb, Vb, f32_tile);
+                read_batched_rows_with_padding<false>(
+                    sc_acc, dst, SC_DVNEW + wi * ST_DVNEW + v0, Vt, Ct, Vb, Ct, Vb, f32_tile);
                 dst += CtVb * f32_tile;
-                read_sub(h_acc, dst, wi * ST_S, Kt, Vt, vb * Vb, Vb, f32_tile);
+                read_batched_rows_with_padding<false>(h_acc, dst, wi * ST_S + v0, Vt, Kt, Vb, Kt, Vb, f32_tile);
                 dst += KtVb * f32_tile;
-                read_sub(sc_acc, dst, SC_DS + wi * ST_DS, Kt, Vt, vb * Vb, Vb, f32_tile);
+                read_batched_rows_with_padding<false>(
+                    sc_acc, dst, SC_DS + wi * ST_DS + v0, Vt, Kt, Vb, Kt, Vb, f32_tile);
             }
             noc_async_read_barrier();
             cb_push_back(cb_load_vb, LVB);
