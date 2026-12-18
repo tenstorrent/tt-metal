@@ -361,11 +361,22 @@ inline uint32_t umod(uint64_t x, uint32_t p, uint64_t m) {
 
 // torch.remainder of the int64 x by p > 0
 inline uint32_t floormod(uint64_t x, uint32_t p, uint64_t m) {
+#if SPLIT
+    // For negative x, x mod p = p - 1 - (~x mod p). The reciprocal
+    // underestimates the quotient by at most one, so the residual is
+    // below 2*p and fits in one word for the validated table sizes.
+    const bool neg = (x >> 63) != 0;
+    const uint64_t y = neg ? ~x : x;
+    uint32_t r = static_cast<uint32_t>(y) - static_cast<uint32_t>(mulhi64(y, m)) * p;
+    if (r >= p) r -= p;
+    return neg ? p - 1 - r : r;
+#else
     if (static_cast<int64_t>(x) >= 0) {
         return umod(x, p, m);
     }
     const uint32_t r = umod(~x + 1, p, m);
     return r ? p - r : 0;
+#endif
 }
 
 void kernel_main() {
@@ -1619,6 +1630,8 @@ class EngramLookup:
         out = []
         for slot in range(self.slots):
             p = int(h.primes[li].reshape(-1)[slot])
+            if self.split_sender and not 1 < p <= (1 << 31):
+                raise ValueError("Split sender requires 1 < modulus <= 2**31")
             off = int(h.offsets[li][slot])
             if off < hi and off + p > lo:
                 out.append((slot, p, *_barrett(p), off))
