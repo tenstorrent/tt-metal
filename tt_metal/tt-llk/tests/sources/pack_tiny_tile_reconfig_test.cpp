@@ -268,30 +268,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
 #ifdef ARCH_BLACKHOLE
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4, FACE_R_DIM, TILE_C_DIM, 4 /* num_faces */);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, 16 * 16 * 4, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_init_with_src_wrapper_<PackMode::Default, false /* zero_output */>(
-            formats.pack_src,
-            formats.pack_dst,
-            FACE_R_DIM,
-            TILE_C_DIM,
-            4 /* num_faces */,
-            false /* partial_face */,
-            false /* narrow_tile */,
-            1 /* num_tiles */);
+            formats.pack_src, formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE, false /* partial_face */, 1 /* num_tiles */);
         _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         reconfigure_packer_l1_acc(l1_acc);
 
         // Rebuild the packer state for the tiny-tile geometry.
         _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4, face_r_dim, tile_c_dim, num_faces);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4, ckernel::tensor_shape_from_legacy_pack_geometry(face_r_dim, tile_c_dim, num_faces));
         _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, false /* skip_packer_strides */>(
             formats.pack_src, face_r_dim, tile_c_dim, num_faces, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
         _llk_pack_block_contiguous_mop_config_<false /* zero_output */, BFP_OUTPUT>(face_r_dim, num_faces);
 #else
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4, face_r_dim, TILE_C_DIM, num_faces);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, face_r_dim, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
         _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>();
 #endif
         PROFILER_SYNC();

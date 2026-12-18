@@ -324,15 +324,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_test_pack_mode_v<false /* untilize */, tilize_en>>(
-            formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * num_faces /* tile_size */, FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src,
+            formats.pack_dst,
+            FACE_R_DIM * FACE_C_DIM * num_faces /* tile_size */,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_pack_init_with_src_wrapper_<llk_test_pack_mode_v<false /* untilize */, tilize_en>, false /* zero_output */>(
             formats.pack_src,
             formats.pack_dst,
-            FACE_R_DIM,
-            TILE_C_DIM,
-            num_faces,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
             false /* partial_face */,
-            false /* narrow_tile */,
             pack_one_tile_per_call(num_faces) ? 1 : NUM_TILES_IN_BLOCK /* num_tiles */);
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_pack_reconfig_l1_acc_(L1_ACC);

@@ -289,7 +289,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, in0_face_r_dim, out_tile_c_dim, num_faces, true);
+            formats.pack_src, formats.pack_dst, TILE_SIZE_PACK, ckernel::make_tensor_shape_from_legacy(in0_face_r_dim, num_faces), true /* partial_face */);
 
         _llk_pack_init_<PackMode::Default, false /*zero_output*/, false /*skip_addrmod_config*/, true /*skip_packer_strides*/>(
             formats.pack_src, in0_face_r_dim, out_tile_c_dim, num_faces, 1 /*num_tiles*/, false /*skip_bh_tilize_workaround*/);

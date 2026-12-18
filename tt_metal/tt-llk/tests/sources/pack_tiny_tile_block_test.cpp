@@ -300,7 +300,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t face_r_dim         = params.TEST_FACE_R_DIM;
-    const std::uint32_t tile_c_dim         = params.in0_tile_c_dim;
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
@@ -310,7 +309,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res              = params.buffer_Res;
 #else
     constexpr std::uint32_t face_r_dim         = TEST_FACE_R_DIM;
-    constexpr std::uint32_t tile_c_dim         = in0_tile_c_dim;
     constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
     constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
     constexpr std::uint32_t loop_factor        = LOOP_FACTOR;
@@ -321,10 +319,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4, face_r_dim, tile_c_dim, num_faces);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
 
         _llk_pack_init_with_src_wrapper_<PackMode::Default, false /* zero_output */>(
-            formats.pack_src, formats.pack_dst, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, false /* narrow_tile */, 1 /* num_tiles */);
+            formats.pack_src, formats.pack_dst, ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces), false /* partial_face */, 1 /* num_tiles */);
 
         _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
 #ifdef ARCH_BLACKHOLE
