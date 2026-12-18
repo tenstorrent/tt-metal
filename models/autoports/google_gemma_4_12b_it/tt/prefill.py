@@ -252,6 +252,12 @@ class Gemma4Prefill:
         self.n_layers = len(self.w.layers)
         self._views = {}
         self.timer = None  # optional callable(name) for per-op timing (tests)
+        # traced one-row passes (tt/prefill_trace.py); off by default until it passes test_prefill and test_generator
+        self.tracer = None
+        if os.environ.get("GEMMA4_PREFILL_TRACE", "0") == "1" and getattr(self.w, "lm_head", None) is not None:
+            from .prefill_trace import PrefillTracer
+
+            self.tracer = PrefillTracer(self)
 
     # ------------------------------------------------------------------ helpers
     def _vec(self, t):
@@ -472,7 +478,8 @@ class Gemma4Prefill:
         }
 
     # ------------------------------------------------------------------- rope
-    def _rope(self, positions):
+    def _rope_host(self, positions):
+        """Torch cos/sin [1, 1, M, hd] per layer kind (False: sliding, True: full) at `positions`."""
         out = {}
         for full in (False, True):
             hd = self.cfg.fa_head_dim if full else self.cfg.sl_head_dim
@@ -482,11 +489,12 @@ class Gemma4Prefill:
                 pad = hd // 2 - n_rot
                 cos = torch.cat([cos, torch.ones(cos.shape[0], pad)], 1)
                 sin = torch.cat([sin, torch.zeros(sin.shape[0], pad)], 1)
-            cos = torch.cat([cos, cos], 1)[None, None]
-            sin = torch.cat([sin, sin], 1)[None, None]
-            kw = dict(dtype=self.qkv_dtype, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
-            out[full] = (ttnn.from_torch(cos, **kw), ttnn.from_torch(sin, **kw))
+            out[full] = (torch.cat([cos, cos], 1)[None, None], torch.cat([sin, sin], 1)[None, None])
         return out
+
+    def _rope(self, positions):
+        kw = dict(dtype=self.qkv_dtype, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+        return {full: tuple(ttnn.from_torch(t, **kw) for t in cs) for full, cs in self._rope_host(positions).items()}
 
     # ------------------------------------------------------------------ layer
     def layer(self, i, x, segs, kv_i, tables, rope):
@@ -557,6 +565,11 @@ class Gemma4Prefill:
         outs = []
         for seg, tb in zip(segs, tables):
             for src, cache in ((k8, fk), (v8, fv)):
+                if tb.get("dev"):  # traced pass (prefill_trace.py): whole segment, rows below start kept first
+                    assert not multi
+                    self.tracer.patch(src, cache, tb["fill"], tb["keep"], min(self.align, seg.P) // TILE)
+                    ttnn.experimental.paged_fill_cache(cache, src, tb["fill"], batch_idx=0)
+                    continue
                 if multi or tb["fill_len"] < seg.P:
                     part = ttnn.slice(
                         src, (0, 0, seg.off, 0), (1, nkv, seg.off + tb["fill_len"], hd), memory_config=DRAM
@@ -581,12 +594,14 @@ class Gemma4Prefill:
                     if whole
                     else ttnn.slice(qr, (0, 0, seg.off + q0, 0), (1, nq, seg.off + q1, hd), memory_config=DRAM)
                 )
+                dev_start = isinstance(start, ttnn.Tensor)  # traced pass: start read on device
                 a = ttnn.transformer.chunked_scaled_dot_product_attention(
                     qs,
                     kc,
                     vc,
                     table,
-                    start,
+                    None if dev_start else start,
+                    chunk_start_idx_tensor=start if dev_start else None,
                     scale=1.0,
                     sliding_window_size=None if full else cfg.window,
                     program_config=self._sdpa_prog(full, q1 - q0),
@@ -719,16 +734,22 @@ class Gemma4Prefill:
                 ttnn.deallocate(part[2])
         return x
 
-    def select_rows(self, x, picks, rows_out):
-        """Rows `picks` [(out_row, act_row)] of x [1,1,M,H] -> [1,1,rows_out,H] bf16 (exact one-hot matmul)."""
+    def select_rows(self, x, picks, rows_out, sel_tt=None):
+        """Rows `picks` [(out_row, act_row)] of x [1,1,M,H] -> [1,1,rows_out,H] (exact one-hot matmul); sel_tt: the
+        one-hot [1, 1, rows_out, M] already on device (kept)."""
         M = x.shape[2]
-        sel = torch.zeros(1, 1, rows_out, M)
-        for o, a in picks:
-            sel[0, 0, o, a] = 1.0
-        sel_tt = ttnn.from_torch(sel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM)
+        own = sel_tt is None
+        if own:
+            sel = torch.zeros(1, 1, rows_out, M)
+            for o, a in picks:
+                sel[0, 0, o, a] = 1.0
+            sel_tt = ttnn.from_torch(
+                sel, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.dev, memory_config=DRAM
+            )
         xb = ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
         h = ttnn.matmul(sel_tt, xb, memory_config=DRAM, dtype=ttnn.float32, compute_kernel_config=self.sel_cfg)
-        ttnn.deallocate(sel_tt)
+        if own:
+            ttnn.deallocate(sel_tt)
         if xb is not x:
             ttnn.deallocate(xb)
         return h
@@ -752,6 +773,10 @@ class Gemma4Prefill:
 
         page_tables: one torch int32 table per KV group ([rows, W], groups as in `layout`), or a dict
         {"full": [rows, W], "sliding": [rows, W]} when every layer of a kind shares one table (tests)."""
+        if self.tracer is not None:
+            out = self.tracer.forward(tokens, starts, ends, page_tables, kv, layout)
+            if out is not None:
+                return out
         tokens = torch.as_tensor(tokens)
         if tokens.dim() == 1:
             tokens = tokens[None]
@@ -782,6 +807,11 @@ class Gemma4Prefill:
         out = self.head(acc)
         ttnn.deallocate(acc)
         return out
+
+    def warmup(self, kv, layout):
+        """Compile and capture the traced passes (no-op unless GEMMA4_PREFILL_TRACE=1)."""
+        if self.tracer is not None:
+            self.tracer.warmup(kv, layout)
 
 
 def contiguous_page_tables(rows, max_len, layout, first_block=1):

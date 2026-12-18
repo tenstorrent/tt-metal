@@ -9,6 +9,8 @@ Modes:
   model   : whole model on the short texts: per-layer PCC/gain of the residual stream, logits KL / top-1 vs fp32
   resume  : prefill split at unaligned positions equals one prefill (logits and cache)
   perf    : seconds, tokens/s, FPU utilization per prompt length (+ per-op breakdown with --ops)
+  trace   : traced prefill (tt/prefill_trace.py) against the eager pass, bit for bit (logits and cache), per case
+            "L@start" (unaligned starts, several passes, first use = eager on device inputs + capture, then replay)
 """
 import argparse
 import json
@@ -47,7 +49,10 @@ def gain(tt, ref):
 
 
 def open_dev():
-    return ttnn.open_device(device_id=0, l1_small_size=24576)
+    # GEMMA4_TRACE_REGION: trace region bytes (0: traces allocated in DRAM on demand)
+    return ttnn.open_device(
+        device_id=0, l1_small_size=24576, trace_region_size=int(os.environ.get("GEMMA4_TRACE_REGION", "0"))
+    )
 
 
 def make_kv(dev, cfg, n_layers, max_len, rows=1, ring=0):
@@ -608,9 +613,84 @@ def run_short(args):
     ttnn.close_device(dev)
 
 
+def run_trace(args):
+    """Traced vs eager prefill, bit for bit. Both engines share the weights; each has its own KV pool with the same
+    page tables; a case's prefix is written by the eager engine into both pools first."""
+    from models.autoports.google_gemma_4_12b_it.tt.prefill_trace import PrefillTracer
+
+    dev = open_dev()
+    cfg = Gemma4Config.from_snapshot()
+    w = Gemma4Weights(dev, cfg)
+    pre_e = Gemma4Prefill(dev, w, cfg, chunk=args.chunk)
+    pre_t = Gemma4Prefill(dev, w, cfg, chunk=args.chunk)
+    if pre_t.tracer is None:
+        pre_t.tracer = PrefillTracer(pre_t)
+    tr = pre_t.tracer
+    log(f"buckets {tr.buckets} sdpa widths {tr.width}")
+    cases = [(int(a), int(b)) for a, b in (c.split("@") for c in args.cases.split(","))]
+    maxlen = max(L + s0 for L, s0 in cases) + 256
+    lay_a, tables, kv_a, bufs_a = make_kv(dev, cfg, cfg.n_layers, maxlen)
+    lay_b, tables_b, kv_b, bufs_b = make_kv(dev, cfg, cfg.n_layers, maxlen)
+    check_layers = [int(x) for x in args.layers.split(",")] if args.layers else [0, 5, 11, 29, 47]
+
+    def dram_used():
+        mv = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM)
+        return mv.total_bytes_allocated_per_bank * mv.num_banks
+
+    if args.warmup:
+        u0 = dram_used()
+        t0 = time.time()
+        pre_t.warmup(kv_b, lay_b)
+        log(
+            f"warmup (capture {len(tr.buckets)} lengths + head) {time.time() - t0:.1f}s; DRAM +{(dram_used() - u0) / 1e6:.1f} MB"
+        )
+    ok = True
+    for L, s0 in cases:
+        tokens = torch.randint(10, 200000, (1, s0 + L), dtype=torch.int32)
+        if s0:
+            for kv_, lay_ in ((kv_a, lay_a), (kv_b, lay_b)):
+                ttnn.deallocate(pre_e.forward(tokens[:, :s0], [0], [s0], tables, kv_, lay_))
+        le = ttnn.to_torch(pre_e.forward(tokens, [s0], [s0 + L], tables, kv_a, lay_a)).float()[0, 0, 0]
+        outs = []
+        for rep_ in range(2):
+            u0 = dram_used()
+            st0 = dict(tr.stats)
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            lt = pre_t.forward(tokens, [s0], [s0 + L], tables, kv_b, lay_b)
+            t1 = time.perf_counter()
+            ttnn.synchronize_device(dev)
+            t2 = time.perf_counter()
+            outs.append(ttnn.to_torch(lt).float()[0, 0, 0])
+            ttnn.deallocate(lt)
+            dst = {k: v - st0.get(k, 0) for k, v in tr.stats.items() if v != st0.get(k, 0)}
+            log(
+                f"  {L}@{s0} traced run {rep_}: wall {(t2 - t0) * 1e3:.1f} ms host {(t1 - t0) * 1e3:.1f} ms {dst} "
+                f"DRAM +{(dram_used() - u0) / 1e6:.1f} MB"
+            )
+        dl = [float((o - le).abs().max()) for o in outs]
+        n = s0 + L
+        dk = 0.0
+        for i in check_layers:
+            grp = lay_a.layer_group[i]
+            for j in (0, 1):
+                a_ = read_kv(kv_a[i][j], tables[grp][0], n, cfg.kv_heads(i), cfg.head_dim(i))
+                b_ = read_kv(kv_b[i][j], tables[grp][0], n, cfg.kv_heads(i), cfg.head_dim(i))
+                dk = max(dk, float((a_ - b_).abs().max()))
+        good = dl == [0.0, 0.0] and dk == 0.0
+        ok &= good
+        log(
+            f"{L}@{s0}: logits max|d| traced-vs-eager {dl}, cache max|d| (layers {check_layers}) {dk} -> {'OK' if good else 'FAIL'}"
+        )
+    log("TRACE", "PASS" if ok else "FAIL", tr.stats)
+    tr.release()
+    ttnn.close_device(dev)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["layers", "model", "resume", "perf", "short"])
+    ap.add_argument("mode", choices=["layers", "model", "resume", "perf", "short", "trace"])
+    ap.add_argument("--warmup", action="store_true")
     ap.add_argument("--cases", default="128@0,256@0,512@0,512@4096,2048@4096,512@32768,2048@32768")
     ap.add_argument("--n", type=int, default=0)
     ap.add_argument("--layers", default="")
@@ -628,9 +708,9 @@ def main():
     args = ap.parse_args()
     if args.mode == "layers" and not args.n and not args.layers:
         args.n = 6
-    {"layers": run_layers, "model": run_model, "resume": run_resume, "perf": run_perf, "short": run_short}[args.mode](
-        args
-    )
+    modes = {"layers": run_layers, "model": run_model, "resume": run_resume, "perf": run_perf, "short": run_short}
+    modes["trace"] = run_trace
+    modes[args.mode](args)
 
 
 if __name__ == "__main__":

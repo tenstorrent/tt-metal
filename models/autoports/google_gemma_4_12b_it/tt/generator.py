@@ -18,6 +18,9 @@ layout of its persistent decode inputs; this generator owns everything around th
   batch composition; unseeded rows draw a fresh random base on every sampling-state reset.
 * Prefill of rows at absolute positions; only last-token logits leave the core. Host sampling reads back the rows'
   logits; device sampling samples on device and reads back token ids.
+* Traced prefill (``GEMMA4_PREFILL_TRACE=1``, tt/prefill_trace.py): one-row prefill passes replay per-length traces
+  captured in ``warmup`` (before the decode traces) or at a length's first use; their inputs and outputs are
+  allocated with the core, before any capture.
 * Trace safety: every program is compiled before the first capture (``warmup``). A prefill that still needs a new
   program after capture is caught (program-cache misses are forbidden while traces live), the traces are released,
   the prefill runs again with compilation allowed, and the decode traces are captured again before the next decode.
@@ -42,6 +45,7 @@ import ttnn  # noqa: E402
 from models.common.sampling.tt_sampling import TTSampling  # noqa: E402
 
 from .kv_layout import KVLayout  # noqa: E402
+from .prefill_trace import set_misses_allowed  # noqa: E402
 
 MAX_TOP_K = 64
 VOCAB = 262144
@@ -209,7 +213,7 @@ class Gemma4Generator:
         ttnn.plus_one(self.sampler.seeds_tt_tensor)
 
     def _capture(self, fn):
-        self.mesh.set_program_cache_misses_allowed(False)
+        set_misses_allowed(self.mesh, False)
         try:
             tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
             try:
@@ -220,7 +224,7 @@ class Gemma4Generator:
                 raise
             ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
         finally:
-            self.mesh.set_program_cache_misses_allowed(True)
+            set_misses_allowed(self.mesh, True)
         return tid, out
 
     def release_traces(self):
@@ -308,14 +312,14 @@ class Gemma4Generator:
         """Run eager work after capture; a program-cache miss releases the traces and reruns with compilation."""
         if not self.traces:
             return fn()
-        self.mesh.set_program_cache_misses_allowed(False)
+        set_misses_allowed(self.mesh, False)  # through the helper: traced prefill captures restore this state
         try:
             return fn()
         except RuntimeError as e:
             if CACHE_MISS_TEXT not in str(e):
                 raise
         finally:
-            self.mesh.set_program_cache_misses_allowed(True)
+            set_misses_allowed(self.mesh, True)
         self.stats["prefill_cache_misses"] += 1
         self.release_traces()
         gc.collect()  # the failed attempt's tensors are held by the exception's frames until collected
