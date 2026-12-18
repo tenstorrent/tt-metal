@@ -1,4 +1,4 @@
-Current item: prepare one warm model for adapter accuracy and offline serving controls | started 2026-12-18 18:16:26 UTC | next: analyze per-visit route drift then deploy scaled hybrid adapter | latest B1 32768 DRAM utilization: 46.11% at 90c335cb69f O
+Current item: keep the convolution identity in FP32 and increase recent-history precision | started 2026-12-18 18:20:09 UTC | next: check full-graph scaled attention and launch hybrid validation | latest B1 32768 DRAM utilization: 46.11% at 90c335cb69f O
 
 # Inkling 2 Mini on QB2
 
@@ -840,3 +840,11 @@ At 90c335cb69f (0.022 device h), each fork starts on a new private page after a 
 | 16 | 32,768 | 11742 / 1157 / 10585 | 17360 / 10040 / 7320 | 4161 / 88 / 4074 | 16386 / 11346 / 5040 | 953 / 450 / 503 |
 
 Estimate 0.04 h to reuse the warmed adapter for greedy and seeded controls after teacher forcing. The startup at 3aa27256d62 took most of 75.85 s, and one combined job does not need a duplicate load or compilation pass. The same history allocation is reused only after the comparison against the independent cold path and the forked resume.
+
+### Route divergence and convolution precision
+
+6c2e306f67d spent 0.016 h capturing 128 consecutive tokens × 48 visits on each of S, O and QOGXA. Of 6144 sets of eight experts, 1671, 1532 and 1481 sets respectively differed from fp32. Profiles reproduced the uninstrumented score. On QOGXA the 14 first changes during visits 0–5 had median 8th–9th score gap 0.000192 vs 0.005738 for all rows. Median relative activation error rose from 0.001625 before those MLPs to 0.030707 afterward. At position 76, the first changed set on visit 2 had a 0.000335 margin. At 79 the first selection change happened at 12. By visit 11, row 78 already had 0.4173 relative output error and row 79 had 0.1027. The temporal convolution and attention propagate earlier changes, including across rows that have not yet changed their own routing.
+
+29c63647d06 (0.032 h device) QOGXA at 32K on the same 436 positions gave KL 0.01719/0.07915 and 94.50% top-1, 2.79 points below short. Reject for long-context accuracy. Prefix seconds 0.18245 / 3.40400 / 31.59916 at 128/4096/32768. The three suffix replays matched.
+
+Estimate 0.10 h + 0.03 device h. Previously the first tap and residual identity were added before BF16 storage. Preserve the learned tap exactly and add the identity in FP32. The last three raw rows are read only by RVV. Keep their two-byte size but use nine explicit fraction bits with a six-bit exponent instead of seven fraction bits. Maintain exact zero and use the same rounding for in-chunk and cached history. Correct both the previous-row and current-row inputs of dynamic wide attention. Test as an optional change.

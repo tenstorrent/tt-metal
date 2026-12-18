@@ -32,6 +32,7 @@ def run(
     low_wo=None,
     low_gate=False,
     fp16_kv=False,
+    precise_history=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -97,6 +98,7 @@ def run(
             low_wo,
             low_gate,
             fp16_kv,
+            precise_history,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -126,7 +128,8 @@ def run(
             + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
             + ([("INKLING_LOW_WO", "1")] if low_wo is not None else [])
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
-            + ([("INKLING_FP16_KV", "1")] if fp16_kv else []),
+            + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
+            + ([("INK_PRECISE_HISTORY", "1")] if precise_history else []),
         )
 
     desc = ttnn.ProgramDescriptor(

@@ -13,6 +13,38 @@ using namespace ink::rv;
 #ifndef INKLING_FP16_KV
 constexpr float qk_scale = 0.08838834764831845f;
 #endif
+// The ring carries only three raw projected rows. It never enters
+// matmul directly. An E6M9 normal spans [2^-30, 2^33) before clipping.
+// Ties round to even, tiny values become signed zero.
+inline void store_history(uint16_t* dst, Vec x) {
+#ifdef INK_PRECISE_HISTORY
+    constexpr unsigned bias = 96u << 23;
+    auto bits = __riscv_vreinterpret_v_f32m4_u32m4(x);
+    auto mag = __riscv_vand_vx_u32m4(bits, 0x7fffffff, lanes);
+    auto tiny = __riscv_vmsltu_vx_u32m4_b8(mag, bias + (1u << 23), lanes);
+    mag = __riscv_vmerge_vxm_u32m4(mag, bias, tiny, lanes);
+    auto lsb = __riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(mag, 14, lanes), 1, lanes);
+    auto r = __riscv_vadd_vv_u32m4(__riscv_vadd_vx_u32m4(mag, 8191u - bias, lanes), lsb, lanes);
+    r = __riscv_vminu_vx_u32m4(r, 0x7fffu << 14, lanes);
+    auto sign = __riscv_vand_vx_u16m2(__riscv_vnsrl_wx_u16m2(bits, 16, lanes), 0x8000, lanes);
+    __riscv_vse16_v_u16m2(dst, __riscv_vor_vv_u16m2(__riscv_vnsrl_wx_u16m2(r, 14, lanes), sign, lanes), lanes);
+#else
+    bf16_store(dst, x);
+#endif
+}
+inline Vec load_history(const uint16_t* src) {
+#ifdef INK_PRECISE_HISTORY
+    auto x = __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(src, lanes), lanes);
+    auto sign = __riscv_vsll_vx_u32m4(__riscv_vand_vx_u32m4(x, 0x8000, lanes), 16, lanes);
+    auto mag = __riscv_vand_vx_u32m4(x, 0x7fff, lanes);
+    auto y = __riscv_vadd_vx_u32m4(__riscv_vsll_vx_u32m4(mag, 14, lanes), 96u << 23, lanes);
+    auto zero = __riscv_vmseq_vx_u32m4_b8(mag, 0, lanes);
+    y = __riscv_vmerge_vxm_u32m4(y, 0, zero, lanes);
+    return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vor_vv_u32m4(y, sign, lanes));
+#else
+    return bf16_load(src);
+#endif
+}
 inline Vec context_inverse(Vec den) {
     auto inv = reciprocal(den);
 #ifdef INKLING_FP16_KV
@@ -85,8 +117,14 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
     for (unsigned j = 0; j < width; j += lanes) {
         Vec x = read(a.x[i] + j);
         if (worker >= 12) {
-            bf16_store(result.raw[i] + j, x);
+            store_history(result.raw[i] + j, x);
+#ifdef INK_PRECISE_HISTORY
+            // Keep the identity term in FP32. The supplied static taps
+            // contain only the actual learned convolution coefficients.
+            Vec conv = x;
+#else
             Vec conv = splat(0);
+#endif
             // Keep one lag live at a time. Unrolling spills the vector norm accumulator to the pack stack.
 #pragma GCC unroll 1
             for (unsigned lag = 0; lag < 4; ++lag) {
@@ -94,9 +132,10 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
                 if (full) {
                     c = add(c, lane(read(a.dynamic[i]), (worker % 2) * 4 + lag));
                 }
-                Vec h = lag == 0
-                            ? x
-                            : bf16_load(contiguous && lag <= i ? result.raw[i - lag] + j : a.history[i][lag - 1] + j);
+                Vec h =
+                    lag == 0
+                        ? x
+                        : load_history(contiguous && lag <= i ? result.raw[i - lag] + j : a.history[i][lag - 1] + j);
                 conv = madd(h, c, conv);
             }
             x = mul(conv, full ? splat(1.f / 3) : splat(0.4472135955f));

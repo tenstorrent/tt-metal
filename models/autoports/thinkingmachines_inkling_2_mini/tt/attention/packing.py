@@ -6,7 +6,7 @@ import torch
 from torch.nn.functional import pad
 
 
-def coefficients(weights, rank):
+def coefficients(weights, rank, *, fold=True):
     """Rows for 6 Q, 6 relative, K0, K1, V0, V1. Four 128-column sticks per owner."""
     c = torch.zeros((16, 4, 128))
     c[:6, 0] = weights["attn.q_l2_clip.scale"].chunk(4)[rank]
@@ -19,7 +19,8 @@ def coefficients(weights, rank):
             taps = weights[prefix + "static_w"].T
         c[start : start + 2] = taps.chunk(4)[rank].reshape(2, 128, 4).transpose(1, 2)
     # The convolution includes its input before division by sqrt(5) or 3.
-    c[12:, 0] += 1
+    if fold:
+        c[12:, 0] += 1
     return c.view(-1, 128).bfloat16()
 
 

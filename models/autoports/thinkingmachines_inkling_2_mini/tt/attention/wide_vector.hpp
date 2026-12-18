@@ -9,7 +9,7 @@ namespace ink::attn::wide {
 inline void cache_rows(Inputs& a, Output& y, const Parameters& p, const CacheTask& t) {
     for (unsigned i = 0; i < t.first; ++i) {
         for (unsigned j = 0; j < 128; j += lanes) {
-            bf16_store(y.raw[i] + j, read(a.x[i] + j));
+            store_history(y.raw[i] + j, read(a.x[i] + j));
         }
     }
     for (unsigned i = t.first; i < t.last; ++i) {

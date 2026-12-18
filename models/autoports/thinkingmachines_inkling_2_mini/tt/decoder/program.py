@@ -101,7 +101,7 @@ def descriptor(
     r = [
         w["controllers"],
         w["qkv"],
-        w["coeff"],
+        w["unfolded" if "INK_PRECISE_HISTORY" in variant else "coeff"],
         raw,
         positions,
         pages,
@@ -113,7 +113,15 @@ def descriptor(
         w["w13"],
         w["w2"],
     ]
-    read_tensors = [w["qkv"], w["coeff"], raw, positions, pages, kv, w["bias"]]
+    read_tensors = [
+        w["qkv"],
+        w["unfolded" if "INK_PRECISE_HISTORY" in variant else "coeff"],
+        raw,
+        positions,
+        pages,
+        kv,
+        w["bias"],
+    ]
     write_tensors = [states[-1], raw, kv, positions, pages, w["attn_taps"]]
 
     def pad(xs):

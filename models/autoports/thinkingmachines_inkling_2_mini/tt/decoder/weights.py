@@ -38,6 +38,7 @@ def load(mesh, ckpt, index, *, scaled=False, direct=False):
     params["qkv"] = tile([packing.projection(w, r).bfloat16() for r in range(4)])
     params["o"] = tile([packing.output(w, r).bfloat16() for r in range(4)])
     params["coeff"] = put(mesh, [coefficients(w, r) for r in range(4)])
+    params["unfolded"] = put(mesh, [coefficients(w, r, fold=False) for r in range(4)])
     params["profiles"] = tile(relative_bank(w["attn.rel_logits_proj.proj"]))
     for k in ("attn", "mlp"):
         params[k + "_taps"] = put(mesh, conv.pack(w[k + "_sconv.weight"]))

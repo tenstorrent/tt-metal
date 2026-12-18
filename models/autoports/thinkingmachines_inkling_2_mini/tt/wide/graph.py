@@ -90,7 +90,7 @@ class Workspace:
             attention,
             mesh,
             self.qkv,
-            w["coeff"],
+            w["unfolded" if "INK_PRECISE_HISTORY" in self.variant else "coeff"],
             raw,
             pages,
             kv,
@@ -106,6 +106,7 @@ class Workspace:
             low_wo=self.low_wo,
             low_gate="INKLING_LOW_GATE" in self.variant,
             fp16_kv="INKLING_FP16_KV" in self.variant,
+            precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
         )
         timed("project", project, mesh, self.gated, w["o"], self.partial, low=self.low_wo)
