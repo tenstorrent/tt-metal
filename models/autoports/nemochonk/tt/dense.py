@@ -58,6 +58,7 @@ class Wide:
     precise = True
     accum_update = True
     retain_mode = 1
+    moe_retain_mode = 0
 
     direct_unpack = True
 
@@ -127,7 +128,7 @@ class Wide:
             cb(12, 9 * (4096 if out.dtype == ttnn.float32 else 2048), out.dtype, tensor=out),
             cb(13, 3 * 2048, tensor=update),
         ]
-        retain = self.retain_mode if not moe else 0
+        retain = self.moe_retain_mode if moe else self.retain_mode
         if retain:
             assert self.direct_unpack and self.accum_update
             cbs.append(cb(18, 9 * 4096, ttnn.float32))

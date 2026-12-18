@@ -47,7 +47,18 @@ void kernel_main() {
     const uint32_t peer = get_arg_val<uint32_t>(sync++);
     const uint32_t arrival = get_semaphore(1);
     auto peer_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival);
+#ifdef NEMO_DIRECTED_X
+    const uint32_t target = get_arg_val<uint32_t>(sync++);
+    const uint64_t notify = get_noc_addr(target >> 16, target & 65535, arrival);
+    const uint64_t ack = get_noc_addr(peer >> 16, peer & 65535, arrival);
+    // An acknowledgment from the successor can arrive before the last
+    // predecessor payload. It must not count as a published slice.
+    constexpr uint32_t posted = 2;
+#else
     const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
+    [[maybe_unused]] const uint64_t ack = notify;
+    constexpr uint32_t posted = 1;
+#endif
 #ifdef NEMO_AHEAD_X
     static_assert(NEMO_NEIGHBOR_X == 2 && first == 0 && stop == 1);
 #ifndef NEMO_OVERLAP_X
@@ -56,7 +67,7 @@ void kernel_main() {
 #endif
 #endif
 #if defined(NEMO_ROTATE_W1) || defined(NEMO_AHEAD_X)
-    constexpr uint32_t notifications = 5;  // four X blocks and a final read acknowledgment
+    constexpr uint32_t notifications = 4 * posted + 1;  // four X blocks and a final read acknowledgment
 #else
     [[maybe_unused]] constexpr uint32_t notifications = 4;
 #endif
@@ -204,7 +215,7 @@ void kernel_main() {
                             prefetched = false;
                             cb_push_back(cb, 3 * slices);
                             W1_TIMER(4, {
-                                noc_semaphore_inc(notify, 1);
+                                noc_semaphore_inc(notify, posted);
                                 noc_async_atomic_barrier();
                             });
                             continue;
@@ -217,7 +228,9 @@ void kernel_main() {
                         if (cb == 2 && from_peer) {
                             if (!col) {
                                 W1_TIMER(
-                                    2, noc_semaphore_wait_min(peer_ready, start / 128 * notifications + block / 2 + 1));
+                                    2,
+                                    noc_semaphore_wait_min(
+                                        peer_ready, start / 128 * notifications + (block / 2 + 1) * posted));
                             }
                             constexpr uint32_t bytes = slices * 6144;
                             uint32_t offset = block < 2 ? cache_base : cache_tail + (block / 2 - 1) * bytes;
@@ -228,7 +241,7 @@ void kernel_main() {
                             cb_push_back(cb, 3 * slices);
 #ifdef NEMO_AHEAD_X
                             if (block < 2 && col + columns_per_slice >= up) {
-                                noc_semaphore_inc(notify, 1);
+                                noc_semaphore_inc(ack, 1);
                                 noc_async_atomic_barrier();
                             }
 #endif
@@ -265,7 +278,7 @@ void kernel_main() {
 #ifdef NEMO_NEIGHBOR_X
                         if (cb != 2 && (block >= 6 || NEMO_NEIGHBOR_X >= 2)) {
                             W1_TIMER(4, {
-                                noc_semaphore_inc(notify, 1);
+                                noc_semaphore_inc(notify, posted);
                                 noc_async_atomic_barrier();
                             });
                         }

@@ -1,4 +1,4 @@
-Current item: Measure omitted inactive expert products with matched HTTP launches | Started 2026-12-18T13:15:25Z | Next: Re-check the 4096-row teacher and first-token latency | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Overlap retained residuals with single-token expert routing | Started 2026-12-18T13:18:11Z | Next: Bound early shared exchange and check cyclic projection reads | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -315,27 +315,27 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 13:04:40 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 812 completed attempts, including 103 nonzero exits. See entries [1–800](device_jobs.csv), 801–812 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 13:16:40 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 826 completed attempts, including 103 nonzero exits. See entries [1–800](device_jobs.csv), 801–826 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,117.6288 API-equivalent · 2,073,033,489 tokens
+$1,139.1819 API-equivalent · 2,112,284,648 tokens
 
-11.8814 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+12.0816 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2066384606 | 2048966530 | 0 | 3952544 | 2070337150 | 1117.0330 | 59.1982 |
+| gpt-6.3-astra | 2105567206 | 2087736273 | 0 | 4021103 | 2109588309 | 1138.5861 | 60.1871 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2069062165 | 2051570262 | 0 | 3971324 | 2073033489 | 1117.6288 | 11.8814 |
+| Total (elapsed) | 2108244765 | 2090340005 | 0 | 4039883 | 2112284648 | 1139.1819 | 12.0816 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 761752276 | 755720400 | 0 | 1172722 | 762924998 | 397.4520 | 11.8814 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 377126340 | 373729385 | 0 | 815929 | 377942269 | 209.3046 | 11.8685 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 475072229 | 471044016 | 0 | 969700 | 476041929 | 259.4313 | 11.8702 |
+| main | 775684388 | 769514578 | 0 | 1193023 | 776877411 | 404.8852 | 12.0816 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 383364515 | 379931811 | 0 | 825638 | 384190153 | 212.4599 | 12.0632 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 484169378 | 480065610 | 0 | 988967 | 485158345 | 264.4151 | 12.0686 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 452433761 | 448472729 | 0 | 994193 | 453427954 | 250.8451 | 11.7172 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.8609 |
-| Total (elapsed) | 2069062165 | 2051570262 | 0 | 3971324 | 2073033489 | 1117.6288 | 11.8814 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 462348925 | 458224274 | 0 | 1013475 | 463362400 | 256.8259 | 11.9269 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 12.0469 |
+| Total (elapsed) | 2108244765 | 2090340005 | 0 | 4039883 | 2112284648 | 1139.1819 | 12.0816 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -641,8 +641,14 @@ $1,117.6288 API-equivalent · 2,073,033,489 tokens
 | Measure served 4096-row chunks under the BF16 cache profile | 4474734 | 4443219 | 0 | 6912 | 4481646 | 2.3059 | 0.0175 |
 | Validate expert-cache speed and re-score both KV profiles by position | 8475091 | 8403937 | 0 | 15999 | 8491090 | 4.5708 | 0.0563 |
 | Combine staged shared expert and overlapped input with reader balance at T4096 | 1809426 | 1775103 | 0 | 3743 | 1813169 | 1.1343 | 0.0208 |
-| Enable shared staging and pipelined normalization on large prompt buckets | 117236 | 116437 | 0 | 1140 | 118376 | 0.0986 | 0.0004 |
-| Total (elapsed) | 2069062165 | 2051570262 | 0 | 3971324 | 2073033489 | 1117.6288 | 11.8814 |
+| Enable shared staging and pipelined normalization on large prompt buckets | 8296196 | 8174566 | 0 | 18319 | 8314515 | 4.9756 | 0.0392 |
+| Stream shared output to fabric in four blocks while routed expansion runs | 8288876 | 8218737 | 0 | 17830 | 8306706 | 4.5618 | 0.0527 |
+| Locate the first per-layer divergence at high-KL positions on the short teacher | 2046083 | 2033834 | 0 | 2578 | 2048661 | 1.0146 | 0.0155 |
+| Verify 4096-row traces with 16 simultaneous prompts and farthest-use eviction | 6175252 | 6081467 | 0 | 12235 | 6187487 | 3.6723 | 0.0399 |
+| Enable inactive slot masking and compare relocated prompt readers | 5402734 | 5362220 | 0 | 6063 | 5408797 | 2.7115 | 0.0197 |
+| Promote validated long-context attention and batched vocabulary projection | 2964723 | 2928894 | 0 | 5358 | 2970081 | 1.6725 | 0.0128 |
+| Measure omitted inactive expert products with matched HTTP launches | 6125972 | 6086462 | 0 | 7316 | 6133288 | 3.0433 | 0.0207 |
+| Total (elapsed) | 2108244765 | 2090340005 | 0 | 4039883 | 2112284648 | 1139.1819 | 12.0816 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -878,3 +884,7 @@ Estimate 0.24 h for combined W1 staging and separate W2 release. 1797598798 L5 T
 13:14 UTC. 1797599603, mean 20.115 µs/token at 262144 including index readback vs 19.84 with global cutoff alone. All eight captured attention layers identical to unpruned transport including rank-local IDs. At 1048064, 1797596872 measured 42.07 vs 71.81 µs/token. Adopt detaching slow consumers at 3456, adaptive compaction, overlapped loading and screen bands on the six-shard path. 1797599586 batched vocabulary stripes exact, B2/4/8/16 saved 5/18/31/83 µs. Enable for sharded batched readout. Requalify server parameters (estimate 0.12 h to inspect differences) and persist resolved physical trace settings with each evaluation.
 
 13:15 UTC. 1797599653 skip-inactive products at B8/B16. All six layer and batch combinations passed live output, route, replay and L1 guards. All inactive B16 238 vs 345 µs at 1797595853, 9 active 444–466 vs 504–527 µs. The latter comparison also includes caching and eviction changes. Run paired cold HTTP controls from one frozen commit (estimate 0.14 h, up to 1.7 ms per step at 9 active). Neither server shares model or KV state with the other.
+
+13:18 UTC. 1797599699 on 0dbf16dfc8 T4096, C73728 with 589824 physical BF16 slots. All four teacher logits tensors equal to 1797596661 (1920 × 262144 values). Prefill at 128/32768/33811 in 0.06058/4.75899/5.16262 s, including about 0.166 s gained at 32768 vs 0.17 s projected. DRAM free at B16 capture 596 MB per chip. 1M fp32 at attention layer 39, forecast 00:15 UTC Dec 19 ±2h.
+
+Estimate 0.08 h on retained B1 MoE residuals. Original B1 1797593620 W2 outputs through ~95 µs, expansion through 103.3, next layer around 116. Prepare the nine independent scale products in the idle interval after initial normalization. Upper bound 12.7 µs, expected 0.5–2 µs given stores and additions still necessary. Use the existing two dense readout variants, bitwise across each row. Try GDP directed exchanges, 0.15 h for analysis and probe. Weight stall <1 µs after first panel vs 7.35 µs on partners in 1797599631. Cyclic placement could recoup 6–10 µs per panel.

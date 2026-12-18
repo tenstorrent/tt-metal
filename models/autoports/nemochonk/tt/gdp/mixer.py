@@ -111,6 +111,36 @@ def assembled(parts, sync, tensors):
     return lambda: ttnn.generic_op(tensors, program)
 
 
+def cache_routes(peers, mode):
+    """Pair even producers with odd consumers and vice versa on the QB2 torus."""
+    from scipy.optimize import linear_sum_assignment
+
+    n = len(peers)
+    assert mode in (1, 2, 3) and n % 2 == 0
+
+    def distance(i, j):
+        # A data payload goes from producer i to consumer j. The
+        # logical coordinates omit harvested and non-compute columns.
+        src, dst = peers[i], peers[j]
+        dx, dy = src.x - dst.x, src.y - dst.y
+        if mode == 3:
+            return abs(dx) + abs(dy)
+        sign = 1 if mode == 1 else -1
+        return (sign * dx) % 17 + (sign * dy) % 12
+
+    incoming = [None] * n
+    outgoing = [None] * n
+    for parity in (0, 1):
+        src = range(parity, n, 2)
+        dst = range(1 - parity, n, 2)
+        cost = [[distance(i, j) ** 2 for j in dst] for i in src]
+        r, c = linear_sum_assignment(cost)
+        for i, j in zip(r, c):
+            outgoing[src[i]] = dst[j]
+            incoming[dst[j]] = src[i]
+    return incoming, outgoing
+
+
 class ProjectionPair:
     """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
 
@@ -201,6 +231,9 @@ class ProjectionPair:
         ahead = bool(share and self.mode & (1 << 39))
         if ahead:
             assert share == 2 and not rotate and not sync.counters
+        directed = (self.mode >> 52) & 3 if share else 0
+        if directed:
+            assert share == 2 and ahead and not self.mode & (1 << 42)
         if share:
             assert self.mode & 524288 and not self.mode & 33554432
             assert not pair.head_waves
@@ -209,6 +242,8 @@ class ProjectionPair:
             assert len(peers) % 2 == 0
             sync.cores.setdefault(1, {}).update({(c.x, c.y): c for c in peers.values()})
             peer_xy = coords(self.mesh, [peers[i] for i in range(len(peers))])
+            if directed:
+                sources, targets = cache_routes(peers, directed)
         cache_xy = coords(self.mesh, sync.weight_cache) if cached and sync.weight_cache else []
         if cache_xy:
             assert paired and not pair.head_waves and len(cache_xy) in (32, 38, 40)
@@ -316,7 +351,9 @@ class ProjectionPair:
             if strips:
                 deps = strips.peers[index].copy()
             deps.extend(gate_xy)
-            if share:
+            if directed:
+                deps.extend([peer_xy[sources[index]], peer_xy[targets[index]]])
+            elif share:
                 deps.append(peer_xy[index ^ 1])
             for i in range(first, stop):
                 deps.extend(sync(c, ("up", "down")[i]))
@@ -384,6 +421,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_W1_REMOTE", "1")] if cache_xy and name == "block_read" else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
+                + ([("NEMO_DIRECTED_X", "1")] if directed and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
                 + ([("NEMO_AHEAD_X", "1")] if ahead and name in ("io", "ordered") else [])
                 + ([("NEMO_OVERLAP_X", "1")] if ahead and self.mode & (1 << 42) and name in ("io", "ordered") else [])
