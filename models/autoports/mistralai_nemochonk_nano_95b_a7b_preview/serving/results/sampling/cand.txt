@@ -1,0 +1,37 @@
+[devjob] start cand at 2026-12-18T17:14:50Z commit bc181ee898b lane all log /home/ttuser/bringup-nemochonk-claude/runs/nemochonk-claude/joblogs/cand.20261218T155930Z.log
+gathered: values DataType.BFLOAT16 [1, 1, 32, 128], indices DataType.UINT16
+ok   global indices == typecast/add/untilize path
+ok   sampling values == min_p + tie-break path (mismatches 0: [])
+ok   bound watch counters equal (steps 20.0 / 20.0, hits 12.0 / 12.0)
+ok   greedy row 0: argmax candidate is token 5 (want 5)
+ok   greedy row 1: argmax candidate is token 9 (want 9)
+ok   greedy row 8: argmax candidate is token 5 (want 5)
+ok   greedy row 9: argmax candidate is token 9 (want 9)
+ok   row 3 (10 survivors): steps 1.0, hits 0.0
+ok   row 4 (31 survivors): steps 1.0, hits 0.0
+ok   row 5 (32 survivors): steps 1.0, hits 1.0
+ok   row 6 (40 survivors): steps 1.0, hits 1.0
+ok   row 7 (100 survivors): steps 1.0, hits 1.0
+ok   row 11 (10 survivors): steps 1.0, hits 0.0
+ok   row 12 (31 survivors): steps 1.0, hits 0.0
+ok   row 13 (32 survivors): steps 1.0, hits 1.0
+ok   row 14 (40 survivors): steps 1.0, hits 1.0
+ok   row 15 (100 survivors): steps 1.0, hits 1.0
+ok   row 19 (10 survivors): steps 1.0, hits 0.0
+ok   row 20 (31 survivors): steps 1.0, hits 0.0
+ok   row 21 (32 survivors): steps 1.0, hits 1.0
+ok   row 22 (40 survivors): steps 1.0, hits 1.0
+ok   row 23 (100 survivors): steps 1.0, hits 1.0
+ok   row 27 (10 survivors): steps 1.0, hits 0.0
+ok   row 28 (31 survivors): steps 1.0, hits 0.0
+ok   row 29 (32 survivors): steps 1.0, hits 1.0
+ok   row 30 (40 survivors): steps 1.0, hits 1.0
+ok   row 31 (100 survivors): steps 1.0, hits 1.0
+TIME candidates ttnn    143.3 us  fused     23.2 us
+TIME step (grammar on, 2000 excluded tokens on 16 rows): stock   1648.5 us  fused mask    571.2 us  fused mask + candidates    432.8 us  fused candidates only   1510.8 us
+RESULT PASS (0 failures)
+[cand] test_sampler_card with NEMOCHONK_SAMPLER_CAND=fused
+RESULT PASS (0 failures)
+[cand] test_sampler_card with NEMOCHONK_SAMPLER_CAND=fused NEMOCHONK_SAMPLER_GMASK=fused
+RESULT PASS (0 failures)
+[devjob] end cand rc=0

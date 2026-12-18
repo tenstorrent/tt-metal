@@ -9,8 +9,9 @@ some row restricts. Exact: a logit becomes -inf where its bit is 0 and is untouc
 CandidateStage replaces the ~32 small programs after the all-gather (global indices, min_p + bound watch, greedy
 tie-break; about 150 us) with one program on 16 cores (sampler_kernels/cand.cpp).
 
-GrammarMask is the default since job gmask (NEMOCHONK_SAMPLER_GMASK=ttnn restores the ttnn ops). CandidateStage is opt-in
-(NEMOCHONK_SAMPLER_CAND=fused) until its device check passes.
+GrammarMask is the default since job gmask, CandidateStage since job cand (NEMOCHONK_SAMPLER_GMASK=ttnn /
+NEMOCHONK_SAMPLER_CAND=ttnn restore the ttnn ops). LocalTopK is opt-in (NEMOCHONK_SAMPLER_TOPK=fused) until its device
+check passes.
 """
 from __future__ import annotations
 
@@ -217,7 +218,9 @@ def enabled() -> bool:
 
 
 def cand_enabled() -> bool:
-    return os.environ.get("NEMOCHONK_SAMPLER_CAND", "ttnn") == "fused"
+    # default since job cand (bc181ee898b): values, indices and watch counters equal to the ttnn ops; test_sampler_card
+    # PASS with it alone and with the fused mask
+    return os.environ.get("NEMOCHONK_SAMPLER_CAND", "fused") == "fused"
 
 
 def install(mesh, sampler):

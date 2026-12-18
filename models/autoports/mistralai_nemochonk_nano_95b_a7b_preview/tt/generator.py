@@ -77,8 +77,8 @@ class QB2Sampling(TTSampling):
 
     def enable_min_p(self):
         super().enable_min_p()
-        # NEMOCHONK_SAMPLER_CAND=fused: global indices + min_p + bound watch + greedy tie-break as one program
-        # (sampler_fast.CandidateStage, through TTSampling.candidate_stage); opt-in until its device check passes
+        # global indices + min_p + bound watch + greedy tie-break as one program (sampler_fast.CandidateStage, through
+        # TTSampling.candidate_stage), default since job cand; NEMOCHONK_SAMPLER_CAND=ttnn keeps the ttnn ops
         from . import sampler_fast
 
         if sampler_fast.cand_enabled() and self.candidate_stage is None:
