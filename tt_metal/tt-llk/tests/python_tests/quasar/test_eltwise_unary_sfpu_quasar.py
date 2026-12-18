@@ -13,7 +13,7 @@ from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    DataCopySpec,
+    SfpuSpec,
     Typecast,
     get_golden,
 )
@@ -1807,10 +1807,9 @@ def typecast_golden(variant: QuasarSfpuVariant, src_A: torch.Tensor) -> torch.Te
     if dest_format == DataFormat.Float16_b and variant.dest_acc == DestAccumulation.Yes:
         dest_format = DataFormat.Float32
     golden = get_golden(
-        DataCopySpec(
-            None if variant.unpack_to_dest else DataCopyType.A2D,
+        SfpuSpec(
+            Typecast(variant.sfpu_src, variant.sfpu_dst),
             unpack_to_dest=variant.unpack_to_dest,
-            sfpu=Typecast(variant.sfpu_src, variant.sfpu_dst),
         ),
         QUASAR,
     )

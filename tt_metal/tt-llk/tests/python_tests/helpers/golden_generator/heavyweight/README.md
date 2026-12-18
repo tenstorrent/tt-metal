@@ -29,9 +29,10 @@ heavyweight/
 │   ├── golden.py               Golden · OpConfig — blocks into chainable steps
 │   ├── arch.py                 ArchProfile + the per-architecture factories
 │   ├── specs.py                Op + one typed argument spec per operation
-│   ├── sfpu.py                 SFPU ops (Typecast), each a kernel's instructions
 │   └── pipelines/              one module per operation
 │       ├── datacopy.py · eltwise.py · matmul.py · reuse_dest.py
+│       ├── reduce.py
+│       └── sfpu.py             SfpuGolden and its ops (Typecast)
 │
 ├── data_transfer_blocks/       what the hardware does to a buffer
 │   ├── data_transfer_blocks.py the façade — one delegation per boundary
@@ -124,7 +125,7 @@ expected = golden.run(
 What comes back is a tensor of **output-format values**, ready to compare
 against `res_from_L1`.
 
-### The five goldens available today
+### The six goldens available today
 
 Every call goes through `get_golden(spec, arch)`. The spec is a frozen
 dataclass naming the operation and its arguments, so a wrong or missing
@@ -137,9 +138,10 @@ argument fails where it is written:
 | `MatmulSpec` | `math_fidelity` |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 | `ReduceSpec` | `reduce_dim`, `pool_type`, `math_fidelity` (defaults to `LoFi`) and `tilize_ct_dim` (optional) |
+| `SfpuSpec` | `op`, an SFPU op such as `Typecast(src, dst)`, and `unpack_to_dest` (defaults to `True`) |
 
 `arch` is `QUASAR`, `WORMHOLE` or `BLACKHOLE`. The first three run on all
-three. `Op.EltwiseBinaryReuseDest` and `Op.Reduce` have only been checked on
+three. `Op.EltwiseBinaryReuseDest`, `Op.Reduce` and `Op.Sfpu` have only been checked on
 Quasar and refuse another architecture rather than returning numbers nobody has compared against
 a device.
 All of them come from the same place, `heavyweight.operations`.
@@ -166,12 +168,13 @@ Every parameter is named, so a misspelt one is a `TypeError`.
 | `layout` | The op's tile grid, an instance of its `LAYOUT` (below). Another op's layout class is a `TypeError`. |
 | `pack` | `PackEffects(relu_type, relu_threshold, edge_mask, stoch_rnd, l1_acc)`. |
 | `l1_acc_onto` | What the output buffer holds before the run, such as an earlier run's result. Pass it exactly when `PackEffects(l1_acc=L1Accumulation.Yes)`. |
+| `sfpu_model` | How an `Op.Sfpu` op runs on Dest: `SfpuModel.Granular` (the default) instruction by instruction, or `SfpuModel.Simplified` straight on the values with torch. See [`SfpuGolden`](operations/README.md#sfpugolden--pipelinessfpupy). |
 
 The tile grid is the op's own frozen dataclass, named by its `LAYOUT`:
 
 | op | `LAYOUT` | fields |
 |---|---|---|
-| `Op.DataCopy`, `Op.EltwiseBinary`, `Op.Reduce` | `FoldLayout` | `num_tiles_per_output`. A reduce folds the data operand only, and its one scaler tile serves every output. |
+| `Op.DataCopy`, `Op.EltwiseBinary`, `Op.Reduce`, `Op.Sfpu` | `FoldLayout` | `num_tiles_per_output`. A reduce folds the data operand only, and its one scaler tile serves every output. |
 | `Op.EltwiseBinaryReuseDest` | `ReuseDestLayout` | `inner_dim`, `output_tiles_in_block` |
 | `Op.Matmul` | `MatmulLayout` | `rt_dim`, `ct_dim`, `kt_dim`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`, both row-major over the tile grid as `tilize_block` lays them out |
 

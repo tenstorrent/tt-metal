@@ -11,6 +11,7 @@ block methods here, and :meth:`Golden.run` executes it. A test only needs:
 """
 
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -45,7 +46,6 @@ from ..data_transfer_blocks.data_transfer_blocks import (
 from ..data_transfer_blocks.l1_codec import datums_per_tile, tile_bytes_for
 from ..data_transfer_blocks.storage import flush_output_subnormals
 from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
-from .sfpu import SfpuModel, Typecast
 
 if TYPE_CHECKING:
     # arch imports this module to build its table of pipelines, so the name is
@@ -77,6 +77,15 @@ class PackEffects:
     #: Whether the packer adds onto what L1 already holds rather than
     #: overwriting it. The run then needs that L1, as `l1_acc_onto`.
     l1_acc: L1Accumulation = L1Accumulation.No
+
+
+class SfpuModel(Enum):
+    """How a golden runs an SFPU op on Dest."""
+
+    #: Instruction by instruction on the Vector Unit model.
+    Granular = auto()
+    #: The op's result computed straight on the Dest values with torch.
+    Simplified = auto()
 
 
 @dataclass
@@ -525,25 +534,6 @@ class Golden:
         elif accumulate:
             name = f"{name}+="
         return Step(name, run, reads=declared_reads, writes=(into,))
-
-    def sfpu_on_dest(self, cfg: OpConfig, op: Typecast, slot: Slot = Dest()) -> Step:
-        """Run the SFPU op `op` in place on the Dest tile `slot`.
-
-        What Dest holds afterwards is ``op.dest_format_after(cfg.dest_format)``,
-        so a later pack is built from a config carrying that format.
-        """
-
-        def run(regs: Registers) -> None:
-            regs[slot] = op.apply(
-                self.blocks,
-                regs[slot],
-                cfg.dest_format,
-                cfg.geometry,
-                cfg.sfpu_model,
-            )
-
-        name = f"{type(op).__name__.lower()}({slot})"
-        return Step(name, run, reads=(slot,), writes=(slot,))
 
     # ------------------------------------------------------------------
     # Running
