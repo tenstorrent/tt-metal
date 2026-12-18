@@ -104,12 +104,43 @@ VARIANTS = {
 }
 
 
+class PartialWeights:
+    """Device weights of selected layers only (others None), at a given precision; no embedding / LM head."""
+
+    def __init__(self, dev, cfg, layers, precision):
+        from models.autoports.google_gemma_4_12b_it.tt import weights as W
+
+        self.cfg = cfg
+        self.precision = precision
+        ck = W.Checkpoint()
+        cd = W.cache_dir()
+        self.layers = [None] * (max(layers) + 1)
+        for i in layers:
+            hw = W.layer_host_weights(ck, cfg, i)
+            L = {}
+            for k in ("wq", "wk", "wv", "wo", "wg", "wu", "wd"):
+                if k in hw:
+                    L[k] = W._to_dev(hw[k], W.DT[precision[k]], dev, os.path.join(cd, f"l{i}_{k}_{precision[k]}"))
+            for k in ("q_norm", "k_norm", "post_attn", "post_ff", "scalar"):
+                L[k] = hw[k]
+            self.layers[i] = L
+        self.embed = self.lm_head = None
+
+
 def run_layers(args):
     dev = open_dev()
     cfg = Gemma4Config.from_snapshot()
     layers = [int(x) for x in args.layers.split(",")] if args.layers else list(range(args.n))
     nl = max(layers) + 1
-    w = Gemma4Weights(dev, cfg, n_layers=nl, load_lm_head=False)
+    if args.precision:
+        from models.autoports.google_gemma_4_12b_it.tt.weights import DEFAULT_PRECISION
+
+        prec = dict(DEFAULT_PRECISION)
+        prec.update(json.loads(args.precision))
+        log(f"precision {prec}")
+        w = PartialWeights(dev, cfg, layers, prec)
+    else:
+        w = Gemma4Weights(dev, cfg, n_layers=nl, load_lm_head=False)
     text = args.text
     ids = load_gold(text, "ids.pt")
     n = ids.shape[0]
@@ -478,6 +509,7 @@ def main():
     ap.add_argument("--ops", action="store_true")
     ap.add_argument("--tag", default="")
     ap.add_argument("--variants", default="base")
+    ap.add_argument("--precision", default="", help='weights precision override, e.g. {"wg":"bf16"}')
     args = ap.parse_args()
     if args.mode == "layers" and not args.n and not args.layers:
         args.n = 6

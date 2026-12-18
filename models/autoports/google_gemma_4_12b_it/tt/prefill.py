@@ -153,7 +153,9 @@ class Gemma4Prefill:
         # Small per-layer vectors (norm weights) as ROW_MAJOR [1, 1, n/32, 32] bf16.
         self.vec = []
         for L in self.w.layers:
-            self.vec.append({k: self._vec(L[k]) for k in ("q_norm", "k_norm", "post_attn", "post_ff")})
+            self.vec.append(
+                None if L is None else {k: self._vec(L[k]) for k in ("q_norm", "k_norm", "post_attn", "post_ff")}
+            )
         self.n_layers = len(self.w.layers)
         self._views = {}
         self.timer = None  # optional callable(name) for per-op timing (tests)
