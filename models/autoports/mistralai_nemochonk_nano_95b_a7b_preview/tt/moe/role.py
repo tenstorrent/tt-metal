@@ -135,7 +135,11 @@ class MoEResident:
         from ..fused.resident import LANDING_MODE
 
         self.mesh, self.B, self.red = mesh, batch, red_core
-        self.resident = (mode or LANDING_MODE) == "resident"
+        mode = mode or LANDING_MODE
+        self.resident = mode == "resident"
+        # mode="routes": only the routes landing as a grid tensor (host-readable, e.g. the B=16 route dump), the other
+        # landings stay program landings (L1 contract); routes are written on-chip only (no handshake change)
+        self.routes_only = mode == "routes"
         self.R, self.RT = rows_for(batch)
         self.TP = int(mesh.shape[1])
         self.EPC, self.S = L.E // self.TP, 24 // self.TP
@@ -149,7 +153,7 @@ class MoEResident:
         self.sizes = sizes
         self.cores = grid_cores(mesh)
         self.t, self.rows = {}, {}
-        for n in (self.NAMES if self.resident else ()):
+        for n in (self.NAMES if self.resident else ("routes",) if self.routes_only else ()):
             rows = (sizes[n] + 127) // 128
             shard = ttnn.ShardSpec(crs(self.cores), [rows, 32], ttnn.ShardOrientation.ROW_MAJOR)
             mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
@@ -164,7 +168,7 @@ class MoEResident:
             self.entry = entry_sem(mesh, [red_core])
 
     def addr(self, name):
-        assert self.resident, "program landings: use MoEDecode.addr"
+        assert self.resident or (self.routes_only and name == "routes"), "program landings: use MoEDecode.addr"
         return self.t[name].buffer_address()
 
     # ---- producer geometry for the framework's Dests
@@ -342,7 +346,7 @@ class MoEDecode:
                  "acc": ([red], f32, TP * NG, (8, 32), None) if AG else ([red], f32, TP * RT * S, T, None),
                  "stats": ([red], f32, TP * RT, T, None)}
         for k, (cons, dt, pages, tl, page) in lspec.items():
-            if res.resident:
+            if res.resident or (res.routes_only and k == "routes"):
                 self._addr[k] = res.addr(k)
                 if cons:
                     land_cb[k] = prog.cb(f"{n}.{k}", cons, dt, pages, tile=tl, tensor=res.t[k])
