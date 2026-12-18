@@ -294,6 +294,20 @@ double c_blk(int64_t tiles_per_sub, int64_t nb, bool power = false) {
 // power = false here, so FASTBLK's cycles enter at nb > 2. CAL2 (DESIGN §2.72): x clk::in0_k of the activation's format
 // (atb: its bytes per 32-row page).
 bool blkmax_enabled();
+// TINY3 (DESIGN.md 2.77 (c2)): the 2D's power per busy cycle reads the same duty table as the 1D (clk::duty_k il:
+// DUTY_K plus ACT's measured points below its range, DESIGN 2.28 / 2.30), not DUTY_K's end segment extrapolated: below
+// DUTY_K's lowest point (bf16 HiFi4 0.894) only the 1D table has measurements, and the tiny tiles' 2D runs there (an
+// 8-row HiFi4 pair: 32 MVMUL cycles of ~45, d ~0.7; DUTY_K's extrapolation read k 0.82 there, ACT's points 0.65: the
+// clock solved 1.18 GHz against the 1D's 1.27 on the same pair). Debug hook 2D_DUTY=0: DUTY_K as before (A / B).
+bool duty2d_il() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_DUTY", "") != "0";
+        gen = g;
+    }
+    return on;
+}
 double unpack_pair_cycles(int64_t sh, int64_t sw, uint32_t w_tb, bool mmb);
 double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh, int64_t sw, int64_t pcm, int64_t pcn,
                    int64_t Kt, int64_t nb, double cyc, double rl_cyc, int64_t cores, double atb, uint32_t th, int64_t tw = 32) {
@@ -307,7 +321,7 @@ double kernel_busy(const std::string& dtype, const std::string& fid, int64_t sh,
     }
     const double per_core = double(pcm * pcn * Kt) * cyc + double(nb) * cyc_blk + rl_cyc;
     const double d = double(mv_pair_cycles(fid, th, tw) * pcm * pcn * Kt) / per_core;  // (NAT8: tw 16, 8 MVMULs)
-    return double(cores) * per_core * clk::duty_k(dtype, fid, d) * clk::in0_k(atb / 1024.0);
+    return double(cores) * per_core * clk::duty_k(dtype, fid, d, duty2d_il()) * clk::in0_k(atb / 1024.0);
 }
 
 // Cycles per tile pair of the matmul in the K loop: max(unpack, MVMUL) + the per-subblock call spread over its pairs
@@ -4586,7 +4600,7 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
     const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (cblk_fb_min() + C::C_NOCW) + rl;
     const double cc = double(mv_pair_cycles(fid, kw.th, kw.tw) * pcm * pcn * Kt);  // NAT14 / NAT8: th 8 / 16 or tw 16: 8 MVMULs
-    double g = u_lo * clk::duty_k(dt, fid, cc / u_lo);
+    double g = u_lo * clk::duty_k(dt, fid, cc / u_lo, duty2d_il());
     for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
         const double d = knots[i];
         if (d > 0 && cc / d > u_lo) {
@@ -4647,10 +4661,10 @@ struct ChunkState {
         grids = grids_of(Mt, Nt, grid, kw_);
         const uint32_t perm = kw_.out_px.empty() ? 0 : kw_.out_perm;
         dt_eff = dtype.empty() ? tb_name(w_tb) : dtype;
-        const auto knots = clk::duty_k_knots(dt_eff, fid);
+        const auto knots = clk::duty_k_knots(dt_eff, fid, duty2d_il());
         std::vector<double> knot_k;
         for (double d : knots) {
-            knot_k.push_back(d > 0 ? clk::duty_k(dt_eff, fid, d) : 0.0);
+            knot_k.push_back(d > 0 ? clk::duty_k(dt_eff, fid, d, duty2d_il()) : 0.0);
         }
         std::vector<GridLB> lbs;
         lbs.reserve(grids.size());

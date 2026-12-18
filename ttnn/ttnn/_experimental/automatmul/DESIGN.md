@@ -14046,6 +14046,23 @@ hotfixes; device results: DEVICE_TINY2 below).
   0.72-0.98 on 24 cells; one over: M 96 3072x4096 1D 95.8 vs tt 94.3 (1.016), where the 2D measured 91.2 (0.967) but is
   priced 104 (the tiny 2D over-priced 14 % there: open, TINY2-c, §4). P1c2k1 at K 8192 N 2048 is priced 20 % under
   (73-102 vs 93-123; not picked).
+- **(c2) TINY3: the tiny 2D's power per busy cycle reads the 1D's duty table.** Mechanism of most of the 2D's over-price
+  in (c): the 2D's `kernel_busy` read DUTY_K (`clk::duty_k`, il = false), whose bf16 HiFi4 points start at d 0.894; the
+  tiny 2D runs an 8-row HiFi4 pair at 32 MVMUL cycles of ~45 (d ~0.7), far below them, so the price read DUTY_K's top
+  segment extrapolated (k 0.82) while the tiny 1D on the same pair reads DUTY_K_IL, which carries ACT's measured points
+  below DUTY_K's range (0.768 / 0.79, 0.862 / 0.945; DESIGN 2.28 / 2.30): k 0.65. Same kernel pair, same FPU duty, two
+  power tables: the 2D's clock solved 1.18 GHz against the 1D's 1.27. The 2D now reads the 1D's table (kernel_busy, the
+  grid lower bound and its knots; `duty2d_il()`, debug hook 2D_DUTY=0 for A / B). The tables agree above DUTY_K's lowest
+  point (bf16 HiFi4: within 0.001 between 0.862 and 0.894), so 32-row 2D prices at d >= 0.894 are bit-identical: offline
+  0 / 332 + 0 / 498 picks move against the merge (gates_tiny4d.log), the 551 accuracy unchanged (stamped -0.009 / 0.064).
+  On QB2 292950's measured 2D config (g 11x6, pc 2,12, ibw 4, sb 1x4: AMM_2D_FORCE) M 96 3072x4096 prices 104.2 -> 97.9
+  (measured 91.2) and M 128 114.4 -> 104.7 (97.5); over the 25 (c) cells the 2D's price / measured goes 1.03-1.18 ->
+  1.00-1.08 (pm2d.py). One pick moves: M 96 8192x2048 1D -> 2D, measured 129.5 -> 118.7 us (tt 139.2: 0.930 -> 0.853).
+  M 96 3072x4096 stays the 1D (priced 95.0, the 2D 97.8): the 2D's remaining ~7 % at the TDP-bound M 96 / 128 cells is
+  open (TINY2-c, §4; device zones in the next round). The same table at BANDS' tiny busy (cost_bands_sim tiny_busy) moves
+  the big 8-row BANDS cells' measured / priced 0.73 -> 0.88 (Galaxy M 64 K 8192 N 16384 bf16), 0.84 -> 0.97 (Galaxy M 40),
+  0.74 -> 0.81 (QB2 M 128 8192x28672 bf8); bf4 LoFi unchanged (one table there): not landed here (BANDS picks would move,
+  no device round for them), recorded in TINY2-c.
 - **(a) K split at short K (open, TINY2-a).** Zones (QB2 292950, device profiler, M 9 K 512 N 256 bf8 and M 9 K 1024 /
   M 32 K 512): the kernel span is flat in ks (k1 / k2 / k4: 6116 / 6092 / 6241 cycles at M 9 K 512; the partial send /
   receive zones P_SEND / P_RECV 0.7-0.9 k cycles overlap the other bands' compute), while the traced period is 3.92 / 4.24
@@ -14210,9 +14227,13 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 
 ## 4. Open questions and known gaps
 - **TINY2-c: the tiny 2D at M 96-128 8-row and big compute-heavy 8-row BANDS cells over-priced (open, §2.77).** The tiny
-  2D 14 % over at M 96 3072x4096 (one pick at 1.016 of tt); BANDS spill plans at K 8192 N 16384-28672 priced 0.62-0.76 of
-  measured (Galaxy and QB2, the clock solve at 0.85-1.09 GHz: per-member math alone needs >= 0.97 GHz in the measured
-  time), already over before TINY2 / NAT14.
+  2D was 14 % over at M 96 3072x4096 (one pick at 1.016 of tt); TINY3 (§2.77 (c2)) found half of it, the 2D's duty
+  table (DUTY_K extrapolated below its range; now the 1D's DUTY_K_IL): 7 % left at the TDP-bound M 96 / 128 cells (the
+  in1-bound M 40-64 ones 0-5 %), so M 96 3072x4096 still picks the 1D (1.016 of tt). Next: zones of the forced 2D there
+  (fill vs block period vs clock). BANDS spill plans at K 8192 N 16384-28672 priced 0.62-0.76 of measured (Galaxy and
+  QB2, the clock solve at 0.85-1.09 GHz: per-member math alone needs >= 0.97 GHz in the measured time), already over
+  before TINY2 / NAT14: BANDS' tiny_busy reads DUTY_K below its range too; DUTY_K_IL there moves bf16 / bf8 cells to
+  0.81-0.97 (offline, not landed; bf4 LoFi has one table: its 0.62 is another mechanism).
 - **TINY2-a: K split at short K (open, §2.77).** The many-core launch (runtime-argument dispatch to 80 vs 8 cores) is
   outside BANDS' price; k4 0.3 us over k1 at M 9 K 512 N 256.
 - **TINY2-b: P1c2k1 vs P1c3k1 at M 9, K 3072, N 11008 bf4 8x32 (open, recorded; TINY ABBA 291906 / 291686).** The pick
