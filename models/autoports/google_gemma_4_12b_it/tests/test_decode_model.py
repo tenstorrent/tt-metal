@@ -1,6 +1,7 @@
 """Full decode model: teacher-forced decode over a golden text from position 0 (B=1), logits vs the fp32 golden
 logits (KL, top-1 per position bucket), then traced step timing at given contexts and batch sizes.
-env: DM_TEXT (gpqa), DM_STEPS (all), DM_TIME ("1:4096,1:32768,16:4096" batch:context pairs; empty = skip)
+env: DM_TEXT (gpqa), DM_STEPS (all), DM_TIME ("1:4096,1:32768,16:4096" batch:context pairs; empty = skip),
+DM_PROF (batch:context pairs run eagerly for the device profiler)
 """
 import json
 import os
@@ -115,6 +116,22 @@ def main():
             ttnn.release_trace(mesh, tid)
             ms = sorted(ts)[1] * 1e3
             print(f"TIME B={B} ctx={ctx}: {ms:.2f} ms/step  {B/ms*1e3:.1f} tok/s total", flush=True)
+            cache.deallocate()
+            for t in tabs.values():
+                ttnn.deallocate(t)
+        # DM_PROF="B:ctx[,B:ctx]": eager steps for the device profiler (run under `python -m tracy -r -p`); the
+        # profiler buffer is read after every step so no zones are dropped
+        for spec in [s for s in os.environ.get("DM_PROF", "").split(",") if s]:
+            B, ctx = (int(v) for v in spec.split(":"))
+            nb, tabs = tables_for(mesh, B, ctx + 256, cfg, share=True)
+            cache = kvc.allocate(mesh, nb, cfg)
+            bk = M.bucket(B)
+            for j in range(3):
+                M.set_inputs(bk, [1] * B, [ctx - 3 + j] * B)
+                M.step(bk, cache, tabs)
+                ttnn.synchronize_device(mesh)
+                ttnn.ReadDeviceProfiler(mesh)
+            print(f"PROF B={B} ctx={ctx}: 3 eager steps", flush=True)
             cache.deallocate()
             for t in tabs.values():
                 ttnn.deallocate(t)
