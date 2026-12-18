@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef COMPILE_FOR_TRISC
 #include "../tt/kernels/gemm.hpp"
+#ifdef INK_STATIONARY
+#include "../tt/decoder/stationary.hpp"
+#endif
 #include "api/compute/eltwise_binary_sfpu.h"
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
@@ -31,38 +34,53 @@ __attribute__((noinline)) void scatter(const uint32_t* __restrict__ src, uint32_
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
     DataflowBuffer x(0), w(1), y(16), split(2);
+#ifdef INK_STATIONARY
+    matmul_block_init<true>(0, 2, 0, 1, 1, 8);
+#else
     matmul_block_init(0, 2);
+#endif
+#ifdef INK_THREE_SLOTS
+    constexpr unsigned step = 24;
+    constexpr unsigned slots = 3;
+#else
+    constexpr unsigned step = 8;
+    constexpr unsigned slots = 2;
+#endif
     tile_regs_acquire();
-    for (unsigned k = 0; k < 72; k += 8) {
-        x.wait_front(k + 8);
+    for (unsigned k = 0; k < 72; k += step) {
+        x.wait_front(k + step);
 #ifdef INK_LOCAL_PLANES
-        w.wait_front(8);
+        w.wait_front(step);
         [[maybe_unused]] const auto src = w.get_tile_address(0);
 #endif
-        for (unsigned j = 0; j < 8; ++j) {
+        for (unsigned j = 0; j < step; ++j) {
 #ifdef INK_LOCAL_PLANES
             split.reserve_back(8);
 #ifdef TRISC_PACK
             scatter(
                 reinterpret_cast<const uint32_t*>(src + 2048 * j),
                 reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4),
-                k + j < 2);
+                k + j < slots);
 #endif
             split.push_back(8);
 #endif
             split.wait_front(8);
-            for (unsigned lane = 0; lane < 8; ++lane) {
 #ifdef INK_SUM_QUARTERS
-                const unsigned dest = (k + j) / 18;
+            const unsigned dest = (k + j) / 18;
 #else
-                const unsigned dest = 0;
+            const unsigned dest = 0;
 #endif
+#ifdef INK_STATIONARY
+            ckernel::stationary_product<2>(k + j, dest);
+#else
+            for (unsigned lane = 0; lane < 8; ++lane) {
                 matmul_block(0, 2, k + j, lane, dest, 0, 1, 1, 1);
             }
+#endif
             split.pop_front(8);
         }
 #ifdef INK_LOCAL_PLANES
-        w.pop_front(8);
+        w.pop_front(step);
 #endif
     }
 #ifdef INK_SUM_QUARTERS

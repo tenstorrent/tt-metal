@@ -1,4 +1,4 @@
-Current item: test short FP32 expert sums and corrected activation tails | started 2026-12-18 23:08:21 UTC | next: attribute the traced 32K gap at the best measured precision | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: cut repeated instruction work in local mask products | started 2026-12-18 23:08:52 UTC | next: profile the whole model with the fastest accurate expert schedule | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2449,3 +2449,9 @@ At b7f509c53d0 (.0363 h), both fixtures passed wide vs narrow on every logit and
 | SWE first | 1066 | .134326 | .402894 | 92.31% | 1066 / 1088 | 2460.44 | 1024 | 49.9323 / 5.1930 | 191.0545 |
 
 The projection fix helps ordinary reasoning and leaves the unstable SWE choices. Next reduce the 72 K tile expert inputs in groups of eight (W13) and nine (W2). Each merge costs a tile add and clear, up to 18 such pairs for W13 and eight for W2, vs 1728 main matrix tile products at one wave. Preserve 15 additional activation tail bits in transport. Include explicit first changed expert positions and measure per-visit errors and gain on the wide replay. Estimate .05 h implementation, .045 h device.
+
+### Grouping the eight product instructions
+
+At 62e24eef764 local QKV with one 32-row term took 83.1 µs median per projection. Each worker's 576 HiFi4 tile products cost 27.31 µs at peak plus three add instructions over FP32 tiles. The read floor for 70 ordinary matrices of 72 BF16 tiles is 20.16 µs. The approximately 56 µs of scope to reduce per visit would be 2.69 ms across the model. First test the effect of handing the entire group to the arithmetic unit at once. The in-tree matmul_block_k assumes advancing tiles of A. For this case retain its state tracking and Blackhole throttling but unpack a stationary input tile and all eight successive weight tiles. The second variation tests the existing decoder bank sizes, increasing mask slots from two to three and the block per weight address handoff from eight to 24 tiles. PACK already overlaps UNPACK between handoffs. Verify both against every result from the streamed and current local controls at each of five visits. Estimate .06 h and .006 h device.
+
+All three offline TRISC builds passed with the stationary input and three slots enabled. At d21bd758d99 the attention probe measured 1.22–1.49 ppm mean context error over the final 32 queries up through 64 pages. QK and PV each contributed about 1 ppm or less. At 256 pages both RVV products together still left 4.8 ppm. Check the length scale separately before considering another product change.

@@ -19,7 +19,7 @@ from ..tt.roofline import VISITS
 from .projection import upload
 
 
-def program(x, w, out, local, quarters):
+def program(x, w, out, local, quarters, stationary=False, triple=False):
     coords, cores = workers(70)
     compute = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -29,6 +29,10 @@ def program(x, w, out, local, quarters):
     flags = [("INK_LOCAL_PLANES", "1")] if local else []
     if quarters:
         flags.append(("INK_SUM_QUARTERS", "1"))
+    if stationary:
+        flags.append(("INK_STATIONARY", "1"))
+    if triple:
+        flags.append(("INK_THREE_SLOTS", "1"))
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -47,7 +51,10 @@ def program(x, w, out, local, quarters):
             ),
             kernel(file, cores, [], compute, defines=flags),
         ],
-        cbs=[buffer(cores, i, ttnn.bfloat16, pages) for i, pages in ((0, 72), (1, 16), (2, 16))]
+        cbs=[
+            buffer(cores, i, ttnn.bfloat16, pages)
+            for i, pages in ((0, 72), (1, 72 if triple else 16), (2, 24 if triple else 16))
+        ]
         + [buffer(cores, 16, ttnn.float32, 1)],
         semaphores=[],
     )
@@ -81,6 +88,9 @@ def measure(mesh, gold, ckpt, visit, quarters):
         ("ordinary", base, projection_probe(inputs, base, out)),
         ("expanded", expanded, program(inputs, expanded, out, False, quarters)),
         ("local", base, program(inputs, base, out, True, quarters)),
+        ("stationary", base, program(inputs, base, out, True, quarters, stationary=True)),
+        ("three", base, program(inputs, base, out, True, quarters, triple=True)),
+        ("both", base, program(inputs, base, out, True, quarters, stationary=True, triple=True)),
     ):
 
         def launch():
@@ -101,9 +111,9 @@ def measure(mesh, gold, ckpt, visit, quarters):
         assert err < (1e-3 if tag == "ordinary" else 4e-6)
         if tag == "expanded":
             ref = actual
-        elif tag == "local":
+        elif tag in ("local", "stationary", "three", "both"):
             torch.testing.assert_close(actual, ref, atol=0, rtol=0)
-            print("exact", visit, actual.numel(), flush=True)
+            print("exact", visit, actual.numel(), tag, flush=True)
 
 
 def main():
