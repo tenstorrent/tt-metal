@@ -20,7 +20,7 @@ from ....parallel.manager import CCLManager
 from ....utils.matmul import get_matmul_core_grid
 from ....utils.substate import rename_substate
 from ....utils.tensor import bf16_tensor
-from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
+from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins, use_fused_agmm
 from .attention_minimax_h3 import MiniMaxH3Attention
 from .mm_config import unfused_mm_config
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
@@ -163,7 +163,7 @@ class MiniMaxH3TransformerBlock(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
-        self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and self.tp_factor > 1
+        self.use_fused_agmm = use_fused_agmm(ccl_manager.topology, self.tp_factor)
         # ff1 packs gate and up together for the fused SwiGLU, so its per-device N is 2 * ffn_dim / tp.
         self._ff1_kn = (hidden_size, 2 * ffn_dim // self.tp_factor)
         # Dynamic-length pins (ff1 per length class), resolved once per layer: no table scan per call.
@@ -205,6 +205,7 @@ class MiniMaxH3TransformerBlock(Module):
             ff2_compute_kernel_config=self.mm_compute_kernel_config,
             ff1_output_dtype=ff1_output_dtype,
         )
+        self.ff.ff1.fused_agmm_on_linear = self.use_fused_agmm
         self.adaln_proj = ColParallelLinear(
             time_embed_dim,
             NUM_MODULATION_PARAMS * hidden_size * MODALITY_NUM,
