@@ -29,7 +29,9 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
     constexpr uint32_t limit = Half + 1;
 #else
     static_assert((3 * SHARDS + 2) * page + 8192 <= 64 * 4096);
+#ifdef REFINE_INDEX
     using Offset = uint32_t;
+#endif
     constexpr uint32_t limit = LOCAL_ROWS;
 #endif
     for (uint32_t i = Half; i < limit; ++i) {
