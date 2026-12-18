@@ -32,10 +32,10 @@ namespace sfpu {
 // the sign of a -0.0 input (SFPMUL returns +0 for it) and of a NaN product, which follows the
 // operands' signs through the chain.
 //
-// Returns p(u) = erfinv(x) / x, not erfinv(x).
 // Central/tail break in u = ln(1 - x^2).
 constexpr float ERFINV_TAIL_BREAK_U = -7.0f;
 
+// Returns p(u) = erfinv(x) / x, not erfinv(x).
 template <bool APPROXIMATION_MODE>
 sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
     sfpi::vFloat u = calculate_log_body<false, false, false>((1.0f - x) * (1.0f + x), 0);
