@@ -1,4 +1,4 @@
-Current item: combine exact single-row controller and B16 transfer schedules | started 2026-12-18 20:13:36 UTC | next: check the 50% target and real prefix dependence | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: test expert selection with eight separate K lanes | started 2026-12-18 20:15:56 UTC | next: compare prefix substitution and full decoder timing | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1449,3 +1449,17 @@ The second launch using a TTI-local output directory passed **22/22** unique par
 ### Controller integration into the diagnostic scheduler
 
 At e384a88e3e5 (0.0250 device h) all 60 exact comparisons passed. Relative to the same six shapes of controller experiments, final B1 visit savings at visits 18/23/41 were 17.39 / 25.27 / 22.89 µs. For B16, through the tree distribution, savings were 153.69 / 151.17 / 158.58 µs. Over the 24 controlled visits the means predict ~0.524 ms and 3.71 ms gains respectively. The existing B16 schedule already splits the rows, so its additional saving will be smaller. Select early controller reads, compact down tiles, contiguous remote reads and shared source reads only at B1. Keep the narrow SFPU activation disabled below four rows unless the corrected short schedule is present. This makes no change to serving defaults. Estimated 0.04 h implementation plus 0.05 device h.
+
+### Router sensitivity on identical FP32 inputs
+
+13d244f37ab (0.0236 device h) used every short and 32K continuation layer. This isolates matrix multiplication and CPU sigmoid/top-k with FP32 oracle inputs on all 49,920 token-visits. The two-term FP16-A trial made about the same errors as BF16. In the eight-way split only one high-plane term out of each eight is nonzero per call. Add one residual term and recombine in FP32.
+
+| Matrix schedule | Changed expert sets at short, /27792 | At long, /22128 |
+|---|---:|---:|
+| Two-term BF16 | 28 | 26 |
+| Two-term FP16-A | 32 | 27 |
+| 2 K classes, BF16 | 24 | 18 |
+| 4 K classes, BF16 | 11 | 7 |
+| 8 K classes, BF16 | 0 | 0 |
+
+For QKV at visits 0/5/18/47, relative L2 was 1.94/2.14/1.83/2.21 ×10⁻⁴ using BF16 and nearly unchanged under FP16-A. Splitting off the largest two of each eight activation magnitudes gave 0.96/1.03/0.94/1.06 ×10⁻⁴. Eight classes gave 1.49/1.60/1.40/1.70 ×10⁻⁶. The first six router visits alone account for four short and three long flips. A full diagnostic with exactly split weights still has the same logical read floor, but reads 4.13 MB of redundant zeros per visit. For the 48 decoder visits that adds at least 0.387 ms and the four projection cores do ~1.15 ms of extra matrix work at peak. Try the effect on accuracy before spending time hiding this cost. Estimated 0.10 h implementation plus 0.06 device h.
