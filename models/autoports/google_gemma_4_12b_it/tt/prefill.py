@@ -494,11 +494,11 @@ class PrefillModel:
 
     def warmup(self, cache: KVCache, max_chunk=None):
         """Compile every prefill program the served path can use, before decode traces are captured: one chunk per
-        length bucket (<= bucket(max_chunk + ALIGN - 1)) and per first-row offset within the aligned chunk start
+        length bucket (<= bucket(chunk)) and per first-row offset within the aligned chunk start
         (0: aligned; 1, 65, 129, 193: splices of the first sliding/global block with 0..3 sliding blocks skipped).
         Programs do not depend on positions or block ids (see _dyn_slice), so this set is closed. Writes go to KV block
         0 (vLLM's null block). Returns the number of chunks run."""
-        top = self.bucket(min(max_chunk or self.chunk, self.chunk) + ALIGN - 1)
+        top = self.bucket(min(max_chunk or self.chunk, self.chunk))  # plan_row: chunks span <= self.chunk from a
         sizes = [b for b in BUCKETS if b <= top]
         tables = {g: torch.zeros(self.max_pos // SLIDING_BLOCK, dtype=torch.int32) for g in range(6)}
         n = 0
