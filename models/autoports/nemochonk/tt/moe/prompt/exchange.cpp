@@ -166,19 +166,28 @@ void kernel_main() {
                 continue;
             }
 #endif
-            for (uint32_t j = 0; j < chunk; ++j) {
-                uint32_t dst = get_write_ptr(0) + j * k * bytes;
-                uint32_t offset = tiles + tile_offset(start + i + j);
-                uint32_t c = first;
-                for (uint32_t t = 0; t < k; ++t) {
-                    uint32_t xy = get_arg_val<uint32_t>(4 + c);
-                    noc_async_read_one_packet(remote(xy, offset), dst + c * bytes, bytes);
-                    if (++c == k) {
-                        c = 0;
+#ifdef NEMO_PROBE_GATHER
+#ifdef MOE_PAYLOAD
+#error Timing only
+#endif
+            if (start == 0) {
+#endif
+                for (uint32_t j = 0; j < chunk; ++j) {
+                    uint32_t dst = get_write_ptr(0) + j * k * bytes;
+                    uint32_t offset = tiles + tile_offset(start + i + j);
+                    uint32_t c = first;
+                    for (uint32_t t = 0; t < k; ++t) {
+                        uint32_t xy = get_arg_val<uint32_t>(4 + c);
+                        noc_async_read_one_packet(remote(xy, offset), dst + c * bytes, bytes);
+                        if (++c == k) {
+                            c = 0;
+                        }
                     }
                 }
+                noc_async_read_barrier();
+#ifdef NEMO_PROBE_GATHER
             }
-            noc_async_read_barrier();
+#endif
             cb_push_back(0, chunk * k);
         }
         if constexpr (k == 24) {

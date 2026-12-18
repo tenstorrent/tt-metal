@@ -30,9 +30,18 @@ void kernel_main() {
         cb_wait_front(0, k);
         cb_wait_front(1, k);
         tile_regs_acquire();
-        for (uint32_t i = 0; i < k; ++i) {
-            matmul_tiles(0, 1, i, i, 0);
+#ifdef NEMO_PROBE_MATH
+#ifdef MOE_PAYLOAD
+#error Timing only
+#endif
+        if (g < 4) {
+#endif
+            for (uint32_t i = 0; i < k; ++i) {
+                matmul_tiles(0, 1, i, i, 0);
+            }
+#ifdef NEMO_PROBE_MATH
         }
+#endif
         cb_pop_front(0, k);
         cb_pop_front(1, k);
         if constexpr (k == 24) {

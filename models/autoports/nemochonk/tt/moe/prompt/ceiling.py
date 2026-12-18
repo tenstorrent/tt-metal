@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Timing only. Suppress work after filling the 4-slot rings. Outputs invalid."""
+
+import argparse
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ....reference.fp32 import Checkpoint, snapshot_path
+from ...probe import traced_us
+from ...runtime import Runtime
+from .. import MoE
+from .grouped import Pipeline, expert_parts
+
+
+def run(mesh, args):
+    rt = Runtime(mesh, sampler=False)
+    n = 2048
+    layer = MoE(mesh, Checkpoint(snapshot_path()), 5, args.cache)
+    ids = torch.load(args.folder / "layer_05.pt", mmap=True, weights_only=True)["expert_ids"]
+    data = torch.zeros(n, 32, dtype=torch.int32)
+    data[:, :10] = ids[torch.arange(n) % len(ids)]
+    selected = rt.zeros(n, 32)
+    rt.put(selected, data)
+
+    def alloc(m, w):
+        return ttnn.zeros(
+            (m, w),
+            device=mesh,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    inputs = alloc(n, 768)
+    out = alloc(10 * n, 1024)
+    Pipeline.ahead = 8
+    for group in args.groups:
+        for mask in args.masks:
+            kernels, cbs, semaphores, tensors = expert_parts(layer, n, selected, inputs, out, group_rows=group)
+            for k in kernels:
+                for bit, name, kernel in [
+                    (1, "WEIGHTS", "weights.cpp"),
+                    (2, "GATHER", "exchange.cpp"),
+                    (4, "MATH", "experts.cpp"),
+                ]:
+                    if mask & bit and Path(k.kernel_source).name == kernel:
+                        k.defines = [*k.defines, ("NEMO_PROBE_" + name, "1")]
+            pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=semaphores)
+            elapsed = traced_us(mesh, lambda tensors=tensors, pd=pd: ttnn.generic_op(tensors, pd), group=2)
+            print(f"timing only group {group} suppress {mask} us {elapsed:.2f}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--groups", type=int, nargs="+", default=[16, 32])
+    parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 7])
+    args = parser.parse_args()
+    torch.set_num_threads(4)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        run(mesh, args)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

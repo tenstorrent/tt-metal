@@ -53,10 +53,19 @@ void kernel_main() {
         src += (readers * (id % 64) + r) * k * 1088;
         cb_reserve_back(1, k);
         uint32_t dst = get_write_ptr(1);
-        for (uint32_t i = 0; i < k * 1088; i += 4352) {
-            noc_async_read_one_packet(src + i, dst + i, 4352);
+#ifdef NEMO_PROBE_WEIGHTS
+#ifdef MOE_PAYLOAD
+#error Timing only
+#endif
+        if (g < 4) {
+#endif
+            for (uint32_t i = 0; i < k * 1088; i += 4352) {
+                noc_async_read_one_packet(src + i, dst + i, 4352);
+            }
+            noc_async_read_barrier();
+#ifdef NEMO_PROBE_WEIGHTS
         }
-        noc_async_read_barrier();
+#endif
         cb_push_back(1, k);
     }
 }

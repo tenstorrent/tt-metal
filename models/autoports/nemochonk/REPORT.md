@@ -1,4 +1,4 @@
-Current item: Stream completed expert rows into fabric while later groups run | Started 2026-12-18T04:44:11Z | Next: Check full fused outputs and audit SWE hard | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Bound expert weight reuse and inter-core transfer savings | Started 2026-12-18T04:46:19Z | Next: Validate streamed windows and full prompt | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -412,3 +412,7 @@ Estimate 0.15 h to verify the sparse projections and full window output when a q
 04:42 UTC. Estimated 0.2 agent-hour for correctness audit and 0.3 for hard SWE including review. The 512-row profile guard in 1797568744 found 5440 bytes of CB29 overlap with shared CB28 when allocating across merged core ranges. The profile marker is absent during inference. Split by the five exact ranges, keep the address and overwrite assertions, then check the other allocations. Hard SWE uses the same recipe as the easy case.
 
 04:44 UTC. Estimate 0.25 h. In 1797568778 T2048 wide trailing sum, fabric and expansion took 3.124 ms after W2. At 128-row windows expect to hide up to 15/16 of the tail (~1.8 ms at the shorter window). Groups are allocated on first use. Once all down workers have written the groups allocated through row r, all ten expert results for every row through r are visible. Test asynchronous 128-row release with a separate byte per window for worker arrivals, reserving 8–11 for these notices. 1797568876 W1 multicast 20.33 ms at M16 lead 2, correct but much slower than 7.83 ms M16 lead 8, leave off. Packing order and reader locality matter.
+
+At 8f320b5eb8, 1797569076, 1M sparse refinement restored all 2048 selected IDs at every sampled query (257.54 µs/token). TP4 exact verification against the unpruned equivalent passed on direct 512-row prompts through 32768 (1797569058). 1797569046 improved shortcut SFPU accumulation corrected the layer 5 position 0 set but not positions 17 or layer 27 position 511. On actual device inputs these all select the correct sets. CPU fp32 margins 0.000021 and 0.000084.
+
+04:46 UTC. Estimate 0.15 h for expert throughput probes. Actual layer 5 synthetic T2048 M16 1456 groups × 2 × 768 × 1024 × 17/16 requires 4.75 ms reads with no reuse, 1.51 ms if each of 464 experts is read once. FPU critical column is 1456 × 32 tiles × 32 HiFi4 cycles at 1.35 GHz, 1.10 ms without stalls. 2.29 GB of activations cross between columns. Isolate weight loads, L1 exchange and FPU costs in a separate timing-only experiment with the original group schedule.
