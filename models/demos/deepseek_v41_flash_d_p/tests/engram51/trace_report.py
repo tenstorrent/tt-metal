@@ -40,9 +40,17 @@ def summarize(path: Path) -> dict:
                 stages = a[np.arange(len(a)), a.sum(axis=2).argmax(axis=1)] / 1350
                 times = stages.sum(axis=1)
                 summary["mean_critical_stages_us"] = stages.mean(axis=0).round(3).tolist()
-                summary["link_pct"] = round(100 * model[method]["return_link_floor_us"] / np.median(times), 3)
+                summary["link_pct"] = round(
+                    100
+                    * model["direct48" if method == "direct_pipe" else method]["return_link_floor_us"]
+                    / np.median(times),
+                    3,
+                )
                 summary["link_exchange_pct"] = round(
-                    100 * model[method]["return_link_floor_us"] / np.median(stages[:, 2]), 3
+                    100
+                    * model["direct48" if method == "direct_pipe" else method]["return_link_floor_us"]
+                    / np.median(stages[:, 2]),
+                    3,
                 )
             else:
                 assert a.shape == (30,) and x["unit"] == "us"

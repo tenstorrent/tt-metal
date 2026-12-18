@@ -99,14 +99,20 @@ def test_galaxy(mesh_device, monkeypatch):
 
         instrument(mesh, monkeypatch)
     for method in os.environ.get("ENGRAM51_METHOD", "baseline").split(","):
-        assert method in ("baseline", "direct", "range", "direct48")
+        assert method in ("baseline", "direct", "range", "direct48", "direct_pipe")
         emit("method", name=method)
         exercise(mesh, h, tables, load, method)
 
 
 def exercise(mesh, h, tables, load, method):
     lookup = ed.EngramLookup(
-        mesh, h, tables, N, direct=method.startswith("direct"), parallel=method in ("range", "direct48")
+        mesh,
+        h,
+        tables,
+        N,
+        direct=method.startswith("direct"),
+        parallel=method in ("range", "direct48", "direct_pipe"),
+        pipeline=method == "direct_pipe",
     )
     hist = ed.new_history(mesh, 160000)
     inputs = []
@@ -151,7 +157,7 @@ def exercise(mesh, h, tables, load, method):
         return
 
     if os.environ.get("ENGRAM51_TRACE"):
-        assert method in ("direct48", "range")
+        assert method in ("direct48", "range", "direct_pipe")
         compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)
         return
 
@@ -247,7 +253,7 @@ def compare_trace(mesh, lookup, inputs, load, weights, method: str) -> None:
     tokens, history, _, _, tail = inputs[0]
     streams = {CASES[k][0]: ttnn.from_device(inputs[k][0]) for k in (0, 3)}
     golden = json.loads(Path(__file__).with_name("results").joinpath("clean1.json").read_text())
-    hashes = golden["clean1"]["methods"][method]["digests"]
+    hashes = golden["clean1"]["methods"]["direct48" if method == "direct_pipe" else method]["digests"]
     probe = bool(os.environ.get("ENGRAM51_PROBE"))
 
     def verify(ys, name):

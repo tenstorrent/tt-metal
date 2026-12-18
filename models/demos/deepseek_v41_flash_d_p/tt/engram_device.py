@@ -620,7 +620,7 @@ void kernel_main() {
     const auto T1 = TensorAccessor(t1_args, tab1, ROW_PAGE);
     cb_reserve_back(1, 1);
     const uint32_t buf = (get_write_ptr(1) + 63) & ~63u;  // B row slots of STAGE_BYTES, the item window, B headers
-    const uint32_t win = buf + 2 * B * STAGE_BYTES;  // (two halves of B windows: one read while the other is sent)
+    const uint32_t win = buf + 2 * (PIPELINE ? 160 : B) * STAGE_BYTES;  // (two halves of B windows: one read while the other is sent)
     const uint32_t hdrs = win + ITEM_WIN * 8;  // B packet headers of HDR_SLOT bytes (one flush a batch, not a row)
     for (uint32_t i = 0; i < B * HDR_SLOT / 4; ++i) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hdrs)[i] = 0;
@@ -714,18 +714,30 @@ void kernel_main() {
             const uint32_t record = desc >> (6 + 12 * l);
             const uint32_t first = (record >> 2) & 31u;
             const uint32_t which = (g ^ first) & 1u;
+#if PIPELINE
+            // One fixed-stride request per owner. Unused groups must have a zero count.
+            mv[g * 176] = 0;
+#else
             noc_async_writes_flushed();
             mv[0] = 0;
+#endif
             if (ok && which < (record & 3u)) {
                 const uint32_t slot = (record >> (2 + 5 * which)) & 31u;
                 const uint32_t xy = get_arg_val<uint32_t>(hash_xy + slot);
                 const uint32_t addr = items_base + (l * 3 + d % 3) * 704;
-                noc_async_read(get_noc_addr(xy >> 16, xy & 0xFFFF, addr), meta, 704);
-                noc_async_read_barrier();
+                noc_async_read(get_noc_addr(xy >> 16, xy & 0xFFFF, addr), meta + (PIPELINE ? g * 704 : 0), 704);
+                if constexpr (!PIPELINE) noc_async_read_barrier();
             }
+#if !PIPELINE
             const uint32_t count = mv[0] <= 160 ? mv[0] : 0;
             send(d, my_q * REGION + g, meta, ((count + 1) * 4 + 63) & ~63u, g == 3, req_noc);
+#endif
         }
+#if PIPELINE
+        noc_async_read_barrier();
+        send(d, my_q * REGION, meta, 4 * 704, true, req_noc);
+        noc_async_writes_flushed();
+#endif
     }
     noc_async_writes_flushed();
     const uint32_t ready = get_semaphore(0);
@@ -735,6 +747,33 @@ void kernel_main() {
     // follow the request order, so no return-side index parsing is needed.
     for (uint32_t m = 0; m < n_mine; ++m) {
         cur = get_arg_val<uint32_t>(mine + m) & 63u;
+#if PIPELINE
+        // Keep one group of table reads outstanding while emitting the previous group.
+        // The two buffers each hold a full 160-row group, including the all-equal prompt.
+        noc_async_read(IB.get_noc_addr(cur * REGION), meta, 4 * 704);
+        noc_async_read_barrier();
+        uint32_t previous = 0;
+        for (uint32_t g = 0; g <= 4; ++g) {
+            const uint32_t count = received && g < 4 && mv[g * 176] <= 160 ? mv[g * 176] : 0;
+            const uint32_t dst = buf + (g & 1) * 160 * STAGE_BYTES;
+            for (uint32_t j = 0; j < count; ++j) {
+                const uint32_t lr = mv[g * 176 + 1 + j];
+                const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
+                const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
+                                            : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
+                noc_async_read(src, dst + j * STAGE_BYTES, STAGE_BYTES);
+            }
+            for (uint32_t j = 0; j < previous; j += RPP) {
+                const uint32_t n = previous - j < RPP ? previous - j : RPP;
+                const uint32_t page = my_q * REGION + META_P + ((g - 1) * RESPONSE_ROWS + j) / RPP;
+                send(cur, page, buf + (((g - 1) & 1) * 160 + j) * STAGE_BYTES, n * STAGE_BYTES, false, rows_noc);
+            }
+            // Release the previous source before the next iteration reuses it.
+            noc_async_writes_flushed();
+            noc_async_read_barrier();
+            previous = count;
+        }
+#else
         for (uint32_t g = 0; g < 4 && received; ++g) {
             noc_async_read(IB.get_noc_addr(cur * REGION + g), meta, 704);
             noc_async_read_barrier();
@@ -750,6 +789,7 @@ void kernel_main() {
             }
             flush();
         }
+#endif
         send(cur, (my_q + 1) * REGION - 1, meta, 64, true, rows_noc);
         noc_async_writes_flushed();
     }
@@ -1212,6 +1252,7 @@ class EngramLookup:
         *,
         direct: bool = False,
         parallel: bool = False,
+        pipeline: bool = False,
     ):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -1252,6 +1293,9 @@ class EngramLookup:
         L = len(self.layers)
         self.rpp = max(1, min(16, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // STAGE))
         self.pkt = self.rpp * STAGE
+        if pipeline and not (direct and parallel and self.pkt >= 4 * 704):
+            raise ValueError("Pipelining requires parallel direct and a 2816-byte request packet")
+        self.pipeline = pipeline
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
@@ -1313,6 +1357,7 @@ class EngramLookup:
 
         def source(kernel):
             return (
+                f"#define PIPELINE {int(self.pipeline)}u\n"
                 f"#define PARALLEL {int(self.parallel)}u\n"
                 f"#define DIRECT {int(self.direct)}u\n#define RESPONSE_ROWS {self.rpp * -(-self.Q // self.rpp)}u\n"
                 + _defines(kernel)
@@ -1407,7 +1452,11 @@ class EngramLookup:
                         conv_cores,
                     ),
                     "send": (
-                        2 * self.rpp * STAGE + 256 * 8 + 16 * 160 + (1 + L * self.Q * self.slots) * 4 + 128,
+                        2 * (self.Q if self.pipeline else self.rpp) * STAGE
+                        + 256 * 8
+                        + 16 * 160
+                        + (1 + L * self.Q * self.slots) * 4
+                        + 128,
                         send_cores[: len(dirs)],
                     ),
                 }
