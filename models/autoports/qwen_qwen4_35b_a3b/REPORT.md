@@ -505,3 +505,10 @@
   sampling path (the check asked for logprobs: full-logits readback, no async overlap, ~33 ms/step), not long-context
   decode; evals send no logprobs (deepswe-short #1: 0 of 54,275 steps host-sampled). Per-step served time by context
   bin added to the adapter stats (f694c7b4456). deepswe-short running on this root.
+- 23:45Z prefill: fused GDN prologue program (GDNPRO) made bit-identical (fp32 softplus, RNE bf16 rounding of q/k/v
+  before packing) and default: T=128 0.175 → **0.159 s**, T=4096 1.501 → **1.269 s**, T=32768 14.55 → **12.77 s**
+  (logits unchanged). Fused HC mix fails the gating rule (op-level relative error vs fp64 2.24e-3 vs the chain's
+  1.43e-3; acc_prefill top-1 below the null spread on both texts) → off; its rounding source is being located. The
+  L1 that prefill added after the decoders were built is ttnn.all_reduce's internally created global semaphores (one
+  set per newly compiled shape); prefill now owns two semaphore sets created at construction (3223115612f, device
+  check queued) and its trace check fails on any L1 change after construction.
