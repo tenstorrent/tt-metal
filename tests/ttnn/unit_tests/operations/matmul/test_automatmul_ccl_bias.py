@@ -312,13 +312,14 @@ def test_ag_swiglu_bias(mesh_device, device_params, axis, S, h):
     b, bias_r = _bias(mesh_device, axis, n, 2 * h)
     y = amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
     assert list(y.shape) == [1, 1, S, h]
-    mode, _ = _split_mode(wt, "ag", axis)
-    assert mode == "2D", mode
+    cw, _ = amm()._ccl_weight(wt, "ag", cluster_axis=axis, swiglu=True)  # (the SwiGLU wrap's own entry)
+    mode = (amm()._op().automatmul_last_info(cw.layout) or {}).get("mode")
 
     def ref(d):
         z = ag_ref(axis, xs, Wd, d, bias=bias_r).reshape(S, h // 32, 2, 32)
         return (torch.nn.functional.silu(z[:, :, 0]) * z[:, :, 1]).reshape(S, h)
 
     check(y, ref, 0.995, f"swiglu+bias S {S} h {h}")
+    assert mode == "2D", mode
     with pytest.raises(ValueError):
         amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b, path="fused")
