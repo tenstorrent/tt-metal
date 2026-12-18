@@ -4277,7 +4277,7 @@ SubList grid_subs(int64_t pcm, int64_t pcn, int64_t Nt, const std::string& fid, 
     all.reserve(3);
     all.push_back({sh, sw0, false, 0});
     // NAT / NWT R2: matmul_block (transposed in1 tiles): no padded subblock
-    if (swp > sw0 && fid != "HiFi4" && !kw.trb && !kw.mmb) {
+    if (swp > sw0 && fid != "HiFi4" && !kw.trb && (!kw.mmb || kw.th != 32)) {
         all.push_back({sh, swp, true, 0});
     }
     // W32 (DESIGN §2.46 BLK-2): taller subblocks at pcn > 1, sh x sw <= 4 tiles (the fp32 Dst half), whole widths only.
