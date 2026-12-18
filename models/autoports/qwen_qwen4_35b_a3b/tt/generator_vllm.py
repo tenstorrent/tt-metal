@@ -205,28 +205,40 @@ class SlotState:
         return self.ttnn.slice(t, [s, 0, 0, 0], [s + 1] + sh[1:])
 
     def snapshot(self, slot):
-        P, S = self.P, self.S
+        """Host copy of the slot's state (no device buffer outlives the call: buffers allocated after the decode
+        trace capture and alive at replay can be overwritten by it; the plugin's allocation tracker refuses them)."""
+        P, S, ttnn = self.P, self.S, self.ttnn
+
+        def host(t):
+            h = ttnn.from_device(t)
+            del t
+            return h
+
         return dict(
-            # clone: never let a snapshot alias the live state buffer
-            rec={li: self.ttnn.clone(self._slice0(t, slot)) for li, t in S.gdn_rec.items()},
-            conv={li: P.read_slot_rows(t, slot, False) for li, t in S.gdn_conv.items()},
-            ple={li: P.read_slot_rows(t, slot, False) for li, t in S.ple_conv.items()},
+            rec={li: host(ttnn.clone(self._slice0(t, slot))) for li, t in S.gdn_rec.items()},
+            conv={li: host(P.read_slot_rows(t, slot, False)) for li, t in S.gdn_conv.items()},
+            ple={li: host(P.read_slot_rows(t, slot, False)) for li, t in S.ple_conv.items()},
             ctx=S.ple_ctx.get(slot).clone() if slot in S.ple_ctx else None,
         )
 
     def free(self, snap):
-        for k in ("rec", "conv", "ple"):
-            for t in snap[k].values():
-                self.ttnn.deallocate(t)
+        snap.clear()  # host tensors
 
     def restore(self, slot, snap):
         ttnn, P, S = self.ttnn, self.P, self.S
+        md = self.P.mesh
         for li, t in S.gdn_rec.items():
-            ttnn.fill_cache(t, snap["rec"][li], slot)  # the same in-place slot write prefill uses for the GDN state
+            d = ttnn.to_device(snap["rec"][li], md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.fill_cache(t, d, slot)  # the same in-place slot write prefill uses for the GDN state
+            del d
         for li, t in S.gdn_conv.items():
-            P.write_slot_rows(t, snap["conv"][li], slot)
+            d = ttnn.to_device(snap["conv"][li], md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            P.write_slot_rows(t, d, slot)
+            del d
         for li, t in S.ple_conv.items():
-            P.write_slot_rows(t, snap["ple"][li], slot)
+            d = ttnn.to_device(snap["ple"][li], md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            P.write_slot_rows(t, d, slot)
+            del d
         if snap["ctx"] is not None:
             S.ple_ctx[slot] = snap["ctx"].clone()
         else:

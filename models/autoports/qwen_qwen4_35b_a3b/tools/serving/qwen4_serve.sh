@@ -14,7 +14,8 @@ source python_env/bin/activate
 : "${TT_VISIBLE_DEVICES:?}"; : "${TT_MESH_GRAPH_DESC_PATH:?}"
 export PYTHONPATH=$ROOT
 export HF_HOME=/home/vkovacevic/bringup-qwen4-p300/hf HF_HUB_OFFLINE=1
-export MESH_DEVICE=P300 TT_METAL_TRACE_ALLOC_TRACKING=1
+# allocation tracker on by default (QWEN4_TRACE_ALLOC_TRACKING=0 only for labelled diagnostic runs)
+export MESH_DEVICE=P300 TT_METAL_TRACE_ALLOC_TRACKING=${QWEN4_TRACE_ALLOC_TRACKING:-1}
 export QWEN4_DECODE_BACKEND=${QWEN4_DECODE_BACKEND:-scaffold}
 export TT_MODEL_CLASS_OVERRIDES="Qwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}
