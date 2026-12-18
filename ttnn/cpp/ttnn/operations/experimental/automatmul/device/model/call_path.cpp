@@ -189,6 +189,10 @@ L1sChoice l1s_choice(
     }
     auto pv = pl.bands().estimate5(M, out.P, th, out.cs, out.ks, true, out_sharded);
     out.variant = pv ? pv->v : BandsVariant{false, "onerect", false, std::nullopt};
+    // R2D5 (DESIGN.md 2.64): a GATHER variant priced with its senders forced runs with them (s_force)
+    if (!out.s_force && out.variant.snd) {
+        out.s_force = out.variant.snd;
+    }
     return out;
 }
 
