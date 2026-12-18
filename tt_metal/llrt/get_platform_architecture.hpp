@@ -13,6 +13,7 @@
 #include <tt_stl/assert.hpp>
 #include "llrt/rtoptions.hpp"
 #include "tracy/Tracy.hpp"
+#include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/soc_arch_descriptor.hpp>
 #include <tt-umd/simulation/tt_sim_communicator.hpp>
