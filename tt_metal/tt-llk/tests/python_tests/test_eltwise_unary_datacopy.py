@@ -31,7 +31,7 @@ from helpers.param_config import (
     parametrize,
 )
 from helpers.perf.blaze import compile_only
-from helpers.perf.core import CODE_SHIFTS, create_test_or_perf_config
+from helpers.perf.core import CODE_SHIFTS, PerfConfig, create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import BuildMode, StimuliMode, TestConfig
@@ -439,24 +439,38 @@ def test_eltwise_unary_datacopy_after_math_isolate_mock(perf_report):
         pytest.skip("the mock must launch once")
     fp32 = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
     bf16 = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    dest_sync = DestSync.Half
+    tilize = Tilize.No
+    tile_dimensions = [32, 32]
+    input_dimensions = [32, 32]
     # Ends with an unpack to Dest
     to_dest = _unary_datacopy_config(
-        fp32, DestAccumulation.Yes, DestSync.Half, [32, 32], Tilize.No, [32, 32]
+        fp32,
+        DestAccumulation.Yes,
+        dest_sync,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
     )
     # One tile of one face: the unpack mock gives SrcA and SrcB to math once
     mock, _, _ = _unary_datacopy_config(
         bf16,
         DestAccumulation.Yes,
-        DestSync.Half,
+        dest_sync,
         [16, 16],
-        Tilize.No,
-        [32, 32],
+        tilize,
+        input_dimensions,
         is_perf=True,
         run_types=[PerfRunType.MATH_ISOLATE],
     )
     # Math must read the bank this copy unpacks
     copy = _unary_datacopy_config(
-        bf16, DestAccumulation.No, DestSync.Half, [32, 32], Tilize.No, [32, 32]
+        bf16,
+        DestAccumulation.No,
+        dest_sync,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
     )
     # Build every ELF first: under --compile-producer each run skips once it has built its own
     to_dest[0].prepare()
@@ -465,5 +479,10 @@ def test_eltwise_unary_datacopy_after_math_isolate_mock(perf_report):
         mock.run(perf_report)
 
     _check_unary_datacopy(*to_dest, fp32)
-    mock.run(perf_report)
+    # run() bumps TEST_COUNTER, which makes perf_report write perf CSVs; this functional test must not
+    counter = PerfConfig.TEST_COUNTER
+    try:
+        mock.run(perf_report)
+    finally:
+        PerfConfig.TEST_COUNTER = counter
     _check_unary_datacopy(*copy, bf16)

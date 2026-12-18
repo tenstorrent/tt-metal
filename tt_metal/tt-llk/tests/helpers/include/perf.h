@@ -394,11 +394,29 @@ inline void _perf_unpack_zero_set_valid_(const bool set_a, const bool set_b)
     using nop = ckernel::p_unpacr_nop;
     if (set_a)
     {
-        TTI_UNPACR_NOP(ckernel::p_srcs::SrcA, 0, 0, nop::SET_DVALID, 0, nop::WAIT_LIKE_UNPACR, 0, 0, nop::UNP_ZEROSRC);
+        TTI_UNPACR_NOP(
+            ckernel::p_srcs::SrcA,
+            0 /*Stream_Id*/,
+            0 /*Msg_Clr_Cnt*/,
+            nop::SET_DVALID,
+            0 /*Clr_to1_fmt_Ctrl*/,
+            nop::WAIT_LIKE_UNPACR,
+            0 /*Bank_Clr_Ctrl*/,
+            0 /*Src_ClrVal_Ctrl*/,
+            nop::UNP_ZEROSRC);
     }
     if (set_b)
     {
-        TTI_UNPACR_NOP(ckernel::p_srcs::SrcB, 0, 0, nop::SET_DVALID, 0, nop::WAIT_LIKE_UNPACR, 0, 0, nop::UNP_ZEROSRC);
+        TTI_UNPACR_NOP(
+            ckernel::p_srcs::SrcB,
+            0 /*Stream_Id*/,
+            0 /*Msg_Clr_Cnt*/,
+            nop::SET_DVALID,
+            0 /*Clr_to1_fmt_Ctrl*/,
+            nop::WAIT_LIKE_UNPACR,
+            0 /*Bank_Clr_Ctrl*/,
+            0 /*Src_ClrVal_Ctrl*/,
+            nop::UNP_ZEROSRC);
     }
 }
 #endif
