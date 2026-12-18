@@ -1,4 +1,4 @@
-Current item: reduce repeated WO activation reads and group four projected rows per FPU instruction sequence | started 2026-12-18 21:04:31 UTC | next: verify independent projection and transport gains on dynamic inputs | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: locate where controlled FP32 hidden replacements change subsequent routing and KL | started 2026-12-18 21:07:50 UTC | next: compare first-visit and prefix-history corrections | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1721,3 +1721,9 @@ The B1 32K clock at 17e95aa29d1 indicates 0.560 ms for attention reduction after
 Corrected the 58a49a49c88 projection balancing estimate from 218 to 54.6 µs per 1024 rows. The throughput denominator is 64 cycles per HiFi4 tile product. No measured time or scripted FPU floor changed. The in-layer clocks at 2c8aaec2bcf took 0.026 h including hooks. A full-model timing comparison is queued.
 
 For WO over 2048 rows in the direct-to-reducer program, each of 36 producers originally reads the same 6.29 MB from DRAM. Three groups of 12 reduce aggregate reads by 207.6 MB, corresponding to 405.5 µs at peak. Each producer shares 16 of 192 contiguous tiles in every 128-row wave with 11 peers. Transmitting the 5.77 MB on chip at 50 GB/s takes at least 115 µs. Require all peers to reserve a bank before sending into it, with a second event after all writes are visible. Independently test a 4-row matrix block with 24 K iterations and the same product order. 6144 tile products per producer now use 64 API calls instead of 6144. The floor is 291 µs on 36 cores. At 20 cycles removed per product the issue bound is 90 µs. Compare against the separate projection with the same coalescing and group size. Estimate 0.065 h implementation and 0.05 device h.
+
+### Hidden-state propagation at fixed prefix and attention history
+
+At a9cbdee90ef the three WO compute RISCs and both dataflow kernels compiled offline. Independently built the balanced and measured distribution writers. Implementation through hook ~0.035 h. No serving changes. The 8a98e57bd17 replay has covered the first 22 turns and 14,268 model tokens.
+
+For six precision variants the earliest short error in the eight-expert set occurred between visits 0 and 2. Median residual relative error at visit 5 ranged from 0.00033 to 0.00049, rising to 0.00186–0.00746 at visit 11. To distinguish propagated errors from the final projection, replace the output of each visit below a cutoff with the CPU golden state. Use the unchanged earlier device history, and measure the exact same short positions plus the same long extension. Require the complete unmodified 32K continuation to agree with single-token decode and both unmodified runs to reproduce logits and routes. Verify each injected state on all chips. Compare propagation after the first six visits individually, then at each group boundary. Do not treat injected results as model scores. Estimate 0.045 h implementation plus 0.07 device h.
