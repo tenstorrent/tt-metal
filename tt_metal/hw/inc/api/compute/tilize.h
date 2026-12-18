@@ -7,6 +7,7 @@
 #include "api/compute/common.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/sentinel/compute_kernel_sentinel.h"
+#include "api/compute/matmul_fe_mark.h"
 #ifdef TRISC_MATH
 #include "llk_math_unary_datacopy_api.h"
 #ifdef ARCH_BLACKHOLE
@@ -250,6 +251,20 @@ ALWI void tilize_uninit(uint32_t icb, uint32_t ocb) {
 #ifndef ARCH_QUASAR
 namespace fast_tilize_detail {
 
+// A call marks the kernel as naming fast tilize (matmul_fe_mark.h tag_fast_tilize) where it resolves: the default template
+// argument depends on is_fp32_dest_acc_en, so the declaration sets nothing. A call whose arguments are not type-dependent
+// resolves when the enclosing template is parsed, even in an `if constexpr` branch that is never taken, so a kernel that
+// includes a helper calling fast_tilize_init reads the mark whether or not it tilizes: it over-approximates, which only
+// keeps the polling unpack (no Auto TTSync) there.
+template <bool is_fp32_dest_acc_en>
+constexpr std::size_t mark() {
+#ifdef ARCH_BLACKHOLE
+    return sizeof(matmul_fe_mark::set<matmul_fe_mark::tag_fast_tilize + 0 * is_fp32_dest_acc_en>);
+#else
+    return 0;
+#endif
+}
+
 template <bool configure_remap, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void fast_tilize_init_impl(uint32_t icb, uint32_t full_dim, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
     PACK_MATH_CONTEXT(false /*matmul*/);
@@ -281,12 +296,14 @@ ALWI void fast_tilize_init_impl(uint32_t icb, uint32_t full_dim, uint32_t ocb, u
 
 }  // namespace fast_tilize_detail
 
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+// The second template parameter is internal (it carries the fast tilize mark); do not pass it.
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = fast_tilize_detail::mark<is_fp32_dest_acc_en>()>
 ALWI void fast_tilize_init(uint32_t icb, uint32_t full_dim, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
     fast_tilize_detail::fast_tilize_init_impl<true, is_fp32_dest_acc_en>(icb, full_dim, ocb, call_line);
 }
 
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+// The second template parameter is internal (it carries the fast tilize mark); do not pass it.
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = fast_tilize_detail::mark<is_fp32_dest_acc_en>()>
 ALWI void fast_tilize_init_skip_remap(
     uint32_t icb, uint32_t full_dim, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
     fast_tilize_detail::fast_tilize_init_impl<false, is_fp32_dest_acc_en>(icb, full_dim, ocb, call_line);
@@ -307,12 +324,14 @@ ALWI void fast_tilize_init_with_dt_impl(uint32_t icb, uint32_t full_dim, uint32_
 
 }  // namespace fast_tilize_detail
 
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+// The second template parameter is internal (it carries the fast tilize mark); do not pass it.
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = fast_tilize_detail::mark<is_fp32_dest_acc_en>()>
 ALWI void fast_tilize_init_with_dt(uint32_t icb, uint32_t full_dim, uint32_t ocb) {
     fast_tilize_detail::fast_tilize_init_with_dt_impl<true, is_fp32_dest_acc_en>(icb, full_dim, ocb);
 }
 
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+// The second template parameter is internal (it carries the fast tilize mark); do not pass it.
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = fast_tilize_detail::mark<is_fp32_dest_acc_en>()>
 ALWI void fast_tilize_init_with_dt_skip_remap(uint32_t icb, uint32_t full_dim, uint32_t ocb) {
     fast_tilize_detail::fast_tilize_init_with_dt_impl<false, is_fp32_dest_acc_en>(icb, full_dim, ocb);
 }
@@ -453,24 +472,24 @@ ALWI void fast_tilize_block(
 #else   // ARCH_QUASAR
 // Quasar has no separate fast-tilize LLK path -- its regular unpack_tilize is already fast, so these
 // wrappers just forward to the plain tilize_* implementation defined above.
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = 0>
 ALWI void fast_tilize_init(uint32_t icb, uint32_t full_dim, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
     tilize_init<is_fp32_dest_acc_en>(icb, full_dim, ocb, call_line);
 }
 
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = 0>
 ALWI void fast_tilize_init_skip_remap(
     uint32_t icb, uint32_t full_dim, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
     tilize_init<is_fp32_dest_acc_en>(icb, full_dim, ocb, call_line);
 }
 
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = 0>
 ALWI void fast_tilize_init_with_dt(uint32_t icb, uint32_t full_dim, uint32_t ocb) {
     reconfig_data_format(icb, icb);
     tilize_init<is_fp32_dest_acc_en>(icb, full_dim, ocb);
 }
 
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, std::size_t = 0>
 ALWI void fast_tilize_init_with_dt_skip_remap(uint32_t icb, uint32_t full_dim, uint32_t ocb) {
     reconfig_data_format(icb, icb);
     tilize_init<is_fp32_dest_acc_en>(icb, full_dim, ocb);
