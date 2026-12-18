@@ -27,6 +27,7 @@ class DSA:
     in_width = 2304
     out_k = 32
     sharing = "auto"
+    hybrid = False
     own_queries = False
     compact = False
     canonical = False
@@ -64,16 +65,16 @@ class DSA:
 
     def bind(self, projected, mixed, rows, metadata=None, row_offset=0):
         assert self.cache is not None
-        options = dict(canonical=self.canonical)
+        options = dict(canonical=self.canonical or self.hybrid)
+        context = self.cache[1].shape[-1] * self.cache[-1]
         sharing = self.sharing
         if sharing == "auto":
             # At 128 rows, give each TP-local query two workers. Larger
             # buckets already have enough independent queries per rank.
-            context = self.cache[1].shape[-1] * self.cache[-1]
             sharing = None
             if metadata is not None and context >= 32768 and rows >= 128:
                 if rows < 256:
-                    sharing = (4, 8) if context <= 65536 else (2, 4)
+                    sharing = (4, 8) if context <= 65536 and not self.hybrid else (2, 4)
                 elif rows < 512:
                     sharing = (2, 2)
                 elif rows < 1024:
@@ -82,17 +83,18 @@ class DSA:
                     sharing = (4, 1)
         if sharing is not None:
             queries, shards = sharing
-            owned = self.own_queries and rows in (128, 256, 512)
+            owned = (self.own_queries or self.hybrid) and rows in (128, 256, 512)
+            compact = self.compact or (self.hybrid and context > 32768)
             options.update(
                 fabric=True,
                 queries=queries,
                 shards=shards,
                 own_queries=owned,
-                compact=self.compact,
+                compact=compact,
                 paired=self.paired and rows in (128, 256, 512),
-                full_stripe=self.full_stripe and not self.compact,
-                direct=self.direct and owned and (queries, shards) == (4, 2) and not self.compact,
-                refine=self.refine and shards > 1,
+                full_stripe=self.full_stripe and not compact,
+                direct=(self.direct or self.hybrid) and owned and (queries, shards) == (4, 2),
+                refine=(self.refine or (self.hybrid and context >= 262144)) and shards > 1,
             )
         return bind(
             self.mesh,

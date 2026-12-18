@@ -45,6 +45,11 @@ def run(mesh, args):
                     (1, "WEIGHTS", "weights.cpp"),
                     (2, "GATHER", "exchange.cpp"),
                     (4, "MATH", "experts.cpp"),
+                    (8, "NODEBUG", "exchange.cpp"),
+                    (16, "REORDER", "exchange.cpp"),
+                    (32, "SCATTER", "exchange.cpp"),
+                    (64, "UP_GATHER", "exchange.cpp"),
+                    (128, "DOWN_GATHER", "exchange.cpp"),
                 ]:
                     if mask & bit and Path(k.kernel_source).name == kernel:
                         k.defines = [*k.defines, ("NEMO_PROBE_" + name, "1")]

@@ -5,6 +5,11 @@
 // n+B until all down workers publish it. Keep both rings longer than B.
 #include "api/dataflow/dataflow_api.h"
 #include "events.hpp"
+#if defined(MOE_PAYLOAD) &&                                                                       \
+    (defined(NEMO_PROBE_REORDER) || defined(NEMO_PROBE_SCATTER) || defined(NEMO_PROBE_NODEBUG) || \
+     defined(NEMO_PROBE_UP_GATHER) || defined(NEMO_PROBE_DOWN_GATHER))
+#error Timing only
+#endif
 #include "ckernel.h"
 #include "ckernel_defs.h"
 constexpr uint32_t k = get_compile_time_arg_val(0);
@@ -80,20 +85,27 @@ void kernel_main() {
     static_assert(ahead == 2 && MOE_GROUP == 16 && MOE_ISSUE == 1);
 #endif
     auto reorder = [&](uint32_t start, uint32_t count) {
-        for (uint32_t g = start; g < start + count; ++g) {
-            auto entry = records + stride * (g + 1);
-            uint32_t n = entry[1];
-            for (uint32_t i = 0; i < n; ++i) {
-                auto src = get_noc_addr(column + 64 * (entry[2 + i] / 10));
-                uint32_t dst = tiles + tile_offset(g) + row_offset(i);
-                noc_async_read_one_packet(src, dst, 32);
-                noc_async_read_one_packet(src + 32, dst + right, 32);
+#ifdef NEMO_PROBE_REORDER
+        // Prime each ring entry once and then reuse it.
+        if (start < column_tiles) {
+#endif
+            for (uint32_t g = start; g < start + count; ++g) {
+                auto entry = records + stride * (g + 1);
+                uint32_t n = entry[1];
+                for (uint32_t i = 0; i < n; ++i) {
+                    auto src = get_noc_addr(column + 64 * (entry[2 + i] / 10));
+                    uint32_t dst = tiles + tile_offset(g) + row_offset(i);
+                    noc_async_read_one_packet(src, dst, 32);
+                    noc_async_read_one_packet(src + 32, dst + right, 32);
+                }
+                if ((g & 15) == 15) {
+                    noc_async_read_barrier();
+                }
             }
-            if ((g & 15) == 15) {
-                noc_async_read_barrier();
-            }
+            noc_async_read_barrier();
+#ifdef NEMO_PROBE_REORDER
         }
-        noc_async_read_barrier();
+#endif
 #if MOE_MCAST
         // start >= 8 is issued after all 32 up workers completed
         // the W1 burst starting at start-8. All destinations are free.
@@ -166,11 +178,18 @@ void kernel_main() {
                 continue;
             }
 #endif
-#ifdef NEMO_PROBE_GATHER
+#if defined(NEMO_PROBE_GATHER) || defined(NEMO_PROBE_UP_GATHER) || defined(NEMO_PROBE_DOWN_GATHER)
 #ifdef MOE_PAYLOAD
 #error Timing only
 #endif
-            if (start == 0) {
+            if (start == 0
+#ifdef NEMO_PROBE_UP_GATHER
+                || k != 24
+#endif
+#ifdef NEMO_PROBE_DOWN_GATHER
+                || k != 32
+#endif
+            ) {
 #endif
                 for (uint32_t j = 0; j < chunk; ++j) {
                     uint32_t dst = get_write_ptr(0) + j * k * bytes;
@@ -185,14 +204,14 @@ void kernel_main() {
                     }
                 }
                 noc_async_read_barrier();
-#ifdef NEMO_PROBE_GATHER
+#if defined(NEMO_PROBE_GATHER) || defined(NEMO_PROBE_UP_GATHER) || defined(NEMO_PROBE_DOWN_GATHER)
             }
 #endif
             cb_push_back(0, chunk * k);
         }
         if constexpr (k == 24) {
             cb_wait_front(16, rolling ? count : start + count);
-#ifndef MOE_PAYLOAD
+#if !defined(MOE_PAYLOAD) && !defined(NEMO_PROBE_NODEBUG)
             if (slot == 0) {
                 for (uint32_t g = start; g < start + count; ++g) {
                     auto entry = records + stride * (g + 1);
@@ -220,11 +239,12 @@ void kernel_main() {
             }
             for (uint32_t i = 0; i < count; ++i) {
                 cb_wait_front(17, 1);
+#ifndef NEMO_PROBE_SCATTER
                 auto entry = records + stride * (1 + start + i);
                 uint32_t n = entry[1];
                 for (uint32_t r = 0; r < n; ++r) {
                     auto dst = out.get_noc_addr(entry[2 + r]) + slot * 64;
-#ifndef MOE_PAYLOAD
+#if !defined(MOE_PAYLOAD) && !defined(NEMO_PROBE_NODEBUG)
                     if (slot == 0) {
                         uint32_t x = tiles + tile_offset(start + i) + row_offset(r);
                         noc_async_write_one_packet(x, dst + 1536, 32);
@@ -236,6 +256,7 @@ void kernel_main() {
                     noc_async_write_one_packet(src + right, dst + 32, 32);
                 }
                 noc_async_write_barrier();
+#endif
                 cb_pop_front(17, 1);
             }
 #ifdef NEMO_STREAM_TAIL

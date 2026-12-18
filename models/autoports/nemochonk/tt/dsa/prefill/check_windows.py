@@ -16,7 +16,8 @@ from ...gdp.connection import Exchange
 from ...gdp.mixer import WINDOW, ProjectionPair
 from ...mixer import Mixer
 from ...runtime import Runtime
-from ..check import extend, projections
+from ..cache import allocate as compressed_cache
+from ..check import extend, pack_cache, projections
 from .stage import allocate
 
 
@@ -26,10 +27,11 @@ def check(mesh, ckpt, args):
     rt = Runtime(mesh, sampler=False)
     gold = torch.load(args.goldens / f"layer_{args.layer:02d}.pt", weights_only=True, mmap=True)
     rows = args.rows
-    assert rows >= WINDOW and rows % WINDOW == 0
+    piece = args.piece
+    assert rows >= piece and rows % piece == 0
     capacity = max(32768, max(args.prefix) + rows)
     blocks = (capacity + 31) // 32
-    table = rt.zeros(1, 32 * ((blocks + 31) // 32))
+    table = rt.zeros(1, max(args.table_width, 32 * ((blocks + 31) // 32)))
     pages = 1 + torch.randperm(blocks)
     pt = torch.zeros((1, table.shape[-1]), dtype=torch.int32)
     pt[0, :blocks] = pages
@@ -47,21 +49,27 @@ def check(mesh, ckpt, args):
     def setup(n, control):
         pair = ProjectionPair(layer)
         if control:
+            pair.stage.canonical |= pair.stage.hybrid
+            pair.stage.refine |= pair.stage.hybrid and table.shape[-1] * 32 >= 262144
+            pair.stage.hybrid = False
             pair.stage.own_queries = False
             pair.stage.paired = False
             pair.stage.full_stripe = False
             pair.stage.compact = False
             pair.stage.direct = False
         src, dst = [allocate(mesh, 3 * n, 3072) for _ in range(2)]
-        cache = allocate(mesh, arena, 512), allocate(mesh, arena, 128), 32
+        kv_buffer = compressed_cache(mesh, arena // 32, 32) if args.compressed else allocate(mesh, arena, 512)
+        cache = kv_buffer, allocate(mesh, arena, 128), 32
         rt.put(src, input_rows[: 3 * n])
         run, _, update = pair.bind_wide(exchange, src, dst, n, metadata=meta, cache=cache, table=table)
         return src, dst, cache, run, update
 
-    variants = [setup(WINDOW, True), setup(rows, False)]
+    variants = [setup(piece, True), setup(rows, False)]
     for index, x in enumerate((kv, ik)):
         data = torch.full((arena, x.shape[1]), 0.125, dtype=torch.bfloat16)
         data[slots] = extend(x, len(slots)).bfloat16()
+        if args.compressed and index == 0:
+            data = pack_cache(data)
         for _, _, cache, _, _ in variants:
             rt.put(cache[index], data)
     for _, _, _, op, _ in variants:
@@ -93,10 +101,10 @@ def check(mesh, ckpt, args):
                 rt.replay(traces[1])
                 rt.sync()
                 whole = outputs(1, valid)
-                for offset in range(0, valid, WINDOW):
-                    count = min(WINDOW, valid - offset)
+                for offset in range(0, valid, piece):
+                    count = min(piece, valid - offset)
                     set_input(prefix + offset, count)
-                    rt.put(variants[0][0], input_rows[3 * offset : 3 * (offset + WINDOW)])
+                    rt.put(variants[0][0], input_rows[3 * offset : 3 * (offset + piece)])
                     rt.replay(traces[0])
                     rt.sync()
                     for full, small, scale in zip(whole, outputs(0, count), (3, 1)):
@@ -114,7 +122,7 @@ def check(mesh, ckpt, args):
                 assert all(torch.equal(ttnn.to_torch(a), ttnn.to_torch(b)) for a, b in zip(full, control))
             print("identical caches", rows, prefix, flush=True)
 
-            for i, n in enumerate((WINDOW, rows)):
+            for i, n in enumerate((piece, rows)):
                 set_input(prefix, n)
                 rt.put(variants[i][0], input_rows[: 3 * n])
                 rt.sync()
@@ -136,6 +144,9 @@ def check(mesh, ckpt, args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("goldens", type=Path)
+    p.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
+    p.add_argument("--table-width", type=int, default=0)
+    p.add_argument("--compressed", action="store_true")
     p.add_argument("--rows", type=int, default=2048)
     p.add_argument("--layer", type=int, default=5)
     p.add_argument("--prefix", type=int, nargs="+", default=[2027, 30720])

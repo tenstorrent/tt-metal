@@ -113,115 +113,123 @@ inline void index(
     const auto scratch = hist + (SPLIT_INDEX_ROWS ? 5 : QUERIES + (QUERIES == 8)) * 8192;
     uint32_t sizes[QUERIES] = {};
 #ifdef PRUNE_INDEX
-    // Retain explicit positions for the survivors. Once a row fills and
-    // is reduced, the smallest retained key bounds all future cutoffs.
-    // Equal later keys also lose because the order is chronological.
-    uint32_t threshold[QUERIES] = {};
-    const auto begin = stamp();
-    const auto previous = perf.selection;
-    for (uint32_t k = 0; k < end; k += 32) {
-        cb_wait_front(LOGITS, 1);
-        invalidate_l1_cache();
-        for (uint32_t r = 0; r < nr && (!SPLIT_INDEX_ROWS || r < 4); ++r) {
-            consume(
-                r,
-                k,
-                first,
-                end,
-                row_addr(r),
-                positions + r * TOP * 4,
-                hist,
-                scratch,
-                get_read_ptr(LOGITS),
-                sizes[r],
-                threshold[r],
-                perf);
-        }
-#ifdef PROBE_INDEX
-        probe(origin, k, dump_row);
-#endif
-        cb_pop_front(LOGITS, 1);
-    }
-    if constexpr (SPLIT_INDEX_ROWS) {
-        auto done = words(get_semaphore(4));
-        noc_semaphore_wait(done, 1);
-        noc_semaphore_set(done, 0);
-        invalidate_l1_cache();
-    }
-    perf.gather += stamp() - begin - (perf.selection - previous);
-#else
-    for (uint32_t base = 0; base < end;) {
+    if (!direct) {
+        // Retain explicit positions for the survivors. Once a row fills and
+        // is reduced, the smallest retained key bounds all future cutoffs.
+        // Equal later keys also lose because the order is chronological.
+        uint32_t threshold[QUERIES] = {};
         const auto begin = stamp();
-        for (uint32_t r = 0; r < nr; ++r) {
-            const auto counts = hist + r * 8192;
-            clear(counts);
-            auto a = words(row_addr(r));
-            for (uint32_t j = 0; j < sizes[r]; ++j) {
-                add(counts, a[j]);
-            }
-        }
-        // Only later stripes need to reserve room for TOP carried winners.
-#ifdef FULL_STRIPE
-        const auto room = base ? CHUNK : CHUNK + TOP;
-#else
-        constexpr auto room = CHUNK;
-#endif
-        const auto high = !direct && base + room < end ? base + room : end;
-        for (uint32_t k = base; k < high; k += 32) {
+        const auto previous = perf.selection;
+        for (uint32_t k = 0; k < end; k += 32) {
             cb_wait_front(LOGITS, 1);
             invalidate_l1_cache();
-            const auto scores = words(get_read_ptr(LOGITS));
-            for (uint32_t r = 0; r < nr; ++r) {
-                const auto limit = first + r + 1;
-                const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
-                auto dest = words(row_addr(r) + sizes[r] * 4);
-                const auto counts = hist + 8192 * r;
-                if (PACKED_KEYS && n == 32) {
-                    for (uint32_t row = 0; row < 4; ++row) {
-                        // Read the four chronological groups of eight banks.
-#pragma GCC unroll 8
-                        for (uint32_t bank = 0; bank < 8; ++bank) {
-                            const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
-                            const auto key = ordered(scores[x]);
-                            add(counts, key);
-                            dest[row * 8 + bank] = key;
-                        }
-                    }
-                } else {
-                    for (uint32_t j = 0; j < n; ++j) {
-                        const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
-                        const auto key = ordered(scores[(c / 16) * 256 + r * 16 + c % 16]);
-                        add(counts, key);
-                        dest[j] = key;
-                    }
-                }
-                sizes[r] += n;
+            for (uint32_t r = 0; r < nr && (!SPLIT_INDEX_ROWS || r < 4); ++r) {
+                consume(
+                    r,
+                    k,
+                    first,
+                    end,
+                    row_addr(r),
+                    positions + r * TOP * 4,
+                    hist,
+                    scratch,
+                    get_read_ptr(LOGITS),
+                    sizes[r],
+                    threshold[r],
+                    perf);
             }
-
 #ifdef PROBE_INDEX
             probe(origin, k, dump_row);
 #endif
             cb_pop_front(LOGITS, 1);
         }
-        const auto done = stamp();
-        if (direct) {
+        if constexpr (SPLIT_INDEX_ROWS) {
+            auto done = words(get_semaphore(4));
+            noc_semaphore_wait(done, 1);
+            noc_semaphore_set(done, 0);
+            invalidate_l1_cache();
+        }
+        perf.gather += stamp() - begin - (perf.selection - previous);
+    }
+#endif
+#if !defined(PRUNE_INDEX) || defined(DIRECT_MERGE)
+#ifdef PRUNE_INDEX
+    if (direct)
+#endif
+    {
+        for (uint32_t base = 0; base < end;) {
+            const auto begin = stamp();
+            for (uint32_t r = 0; r < nr; ++r) {
+                const auto counts = hist + r * 8192;
+                clear(counts);
+                auto a = words(row_addr(r));
+                for (uint32_t j = 0; j < sizes[r]; ++j) {
+                    add(counts, a[j]);
+                }
+            }
+            // Only later stripes need to reserve room for TOP carried winners.
+#ifdef FULL_STRIPE
+            const auto room = base ? CHUNK : CHUNK + TOP;
+#else
+            constexpr auto room = CHUNK;
+#endif
+            const auto high = !direct && base + room < end ? base + room : end;
+            for (uint32_t k = base; k < high; k += 32) {
+                cb_wait_front(LOGITS, 1);
+                invalidate_l1_cache();
+                const auto scores = words(get_read_ptr(LOGITS));
+                for (uint32_t r = 0; r < nr; ++r) {
+                    const auto limit = first + r + 1;
+                    const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
+                    auto dest = words(row_addr(r) + sizes[r] * 4);
+                    const auto counts = hist + 8192 * r;
+                    if (PACKED_KEYS && n == 32) {
+                        for (uint32_t row = 0; row < 4; ++row) {
+                            // Read the four chronological groups of eight banks.
+#pragma GCC unroll 8
+                            for (uint32_t bank = 0; bank < 8; ++bank) {
+                                const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
+                                const auto key = ordered(scores[x]);
+                                add(counts, key);
+                                dest[row * 8 + bank] = key;
+                            }
+                        }
+                    } else {
+                        for (uint32_t j = 0; j < n; ++j) {
+                            const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
+                            const auto key = ordered(scores[(c / 16) * 256 + r * 16 + c % 16]);
+                            add(counts, key);
+                            dest[j] = key;
+                        }
+                    }
+                    sizes[r] += n;
+                }
+
+#ifdef PROBE_INDEX
+                probe(origin, k, dump_row);
+#endif
+                cb_pop_front(LOGITS, 1);
+            }
+            const auto done = stamp();
+            if (direct) {
+                perf.gather += done - begin;
+                return;
+            }
+            for (uint32_t r = 0; r < nr; ++r) {
+                select(
+                    row_addr(r),
+                    positions + r * TOP * 4,
+                    scratch,
+                    sizes[r],
+                    base,
+                    hist + r * 8192,
+                    SHARDS == 1 && high == end);
+                sizes[r] = TOP;
+            }
             perf.gather += done - begin;
-            return;
+            perf.selection += stamp() - done;
+            base = high;
         }
-        for (uint32_t r = 0; r < nr; ++r) {
-            select(
-                row_addr(r),
-                positions + r * TOP * 4,
-                scratch,
-                sizes[r],
-                base,
-                hist + r * 8192,
-                SHARDS == 1 && high == end);
-            sizes[r] = TOP;
-        }
-        perf.gather += done - begin;
-        perf.selection += stamp() - done;
-        base = high;
     }
 #endif
     if constexpr (SHARDS > 1) {

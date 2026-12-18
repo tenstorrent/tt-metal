@@ -10,12 +10,13 @@ from .stage import DSA
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    options = ("own_queries", "canonical", "paired", "full_stripe", "compact", "direct", "refine")
+    options = ("hybrid", "own_queries", "canonical", "paired", "full_stripe", "compact", "direct", "refine")
     for name in options:
         p.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=getattr(DSA, name))
     p.add_argument(
         "check",
         choices=(
+            "tt.audit",
             "tt.bench_prompt",
             "tt.dsa.prefill.check_windows",
             "tt.moe.trial",

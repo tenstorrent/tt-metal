@@ -1,4 +1,4 @@
-Current item: Trace 32K KL regression after larger scheduler chunks | Started 2026-12-18T05:00:29Z | Next: Verify correction with teacher-forced runs | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Isolate grouped MoE scatter and reordering costs during hard SWE | Started 2026-12-18T05:04:16Z | Next: Compare 32K layer outputs, evaluate earlier precision candidates | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -446,3 +446,5 @@ b66e9e5e2f 1797569454 completed the audit of static CBs in 51 layouts / 6846 des
 1797570009 f7decc1889 combined M16 lead 8 with parallel routing, L1 projections and 128-row overlap tested at 512, 513 and 2048. Measured 4.453, 4.506 and 13.636 ms. 2048 first plan 2.65, expert work 7.87, tail 2.94 ms. Gains over earlier 20.999 ms schedule include 7.363 ms on the 2048-row test.
 
 Outlier 32799 alone contributes (0.412091-0.172534)/482 = 0.000497 of the mean difference, higher than the entire regression. All three paths have the same top-1 there. 32769 increased 0.12280→0.20180, 32768 decreased 0.14984→0.07194. Generate 32K fp32 layer references for the 512-row suffix (estimated CPU 0.5–1 h under load). SWE hard started on f7decc1889 at 05:01:53 UTC.
+
+05:04 UTC. Estimate 0.12 h for diagnostic controls. In the 5.3 ms M16 residual when the matmul, gather and DRAM loads are suppressed, the serial planner takes ~0.75 ms and the W2 worker makes 40960 local 32-byte reads and 40960 remote 32-byte writes, with 1456 output barriers. The standalone diagnostic additionally writes activations and group metadata from slot zero. Disable that instrumentation for representative timings and bound the two 32-byte streams and their interaction.

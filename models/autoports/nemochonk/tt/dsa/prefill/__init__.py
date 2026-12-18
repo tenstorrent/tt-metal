@@ -160,7 +160,7 @@ def bind(
         assert 0 <= row < tokens and trace.shape[-1] == 128
         cache_options.append(("PROBE_INDEX", str(row)))
     if direct:
-        assert own_queries and queries == 4 and shards == 2 and not (prune or compact)
+        assert own_queries and queries == 4 and shards == 2
         cache_options.append(("DIRECT_MERGE", "1"))
     if paired:
         assert group_size * n >= tokens
