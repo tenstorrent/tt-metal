@@ -80,6 +80,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:28 | Representation floor with fixed IDs | 0.14 | 0.07 | Ten CPU cases passed across five visits with two and three BF16 terms. |
 | 22:31 | Short schedule hardware comparison | 0.07 | 0.016 | 0e9229e39b passed all 36 bitwise comparisons. |
 | 22:34 | Preserve 15 additional activation bits in W2 | 0.2 | 0.07 | Both native programs compiled. Verified 23068672 synthetic values, 3538944 weighted activation values and 4194304 lanes through the compiled host decoder. |
+| 22:39 | Reuse cleared masks between projections | 0.10 | 0.07 | Five native decoder instruction streams unchanged with the option off. Verified 5000 ring slots on the host with FINE_A. |
 
 ### Device results on 8f3296e606b
 
@@ -502,3 +503,7 @@ INK_MOE_FINE_A requires INK_MOE_PLANES=8. Use --fine-a with --planes 8 in either
 PACK reconstructs the FP32 value without bit 0, then subtracts the truncated high part. Two BF16 values exactly represent the remainder at ordinary activation magnitudes. The first two passes carry those terms in the lower faces. The eight high passes remain unchanged. The native decoder uses 29 vector operations per 16 values, without vector spills. Restoring one 16×32 tile thus costs about 928 vector operations. Even one operation per cycle would add about 50 µs per full decode wave and 2.54 ms across 410 W2 blocks at 2048 rows.
 
 Maximum relative L2 loss from dropping one bit was 7.04e-8 across the 48 saved weighted activation samples. At fixed expert IDs on visits 0, 5, 18, 23 and 47, the CPU module tt.moe.plane_floor --terms 2 --fine-a predicts total output errors of 1.60, 1.74, 2.07, 2.08 and 2.50 ×10⁻⁶. Hardware results remain pending.
+
+### Reusing the zero faces
+
+The narrow precision probe accepts CACHE under --planes 8. It clears CB60 once at the start of the projection and leaves the six or seven unused lower faces zero across all subsequent tile rotations. SINGLE also avoids copying inactive rows at batch one. The write bound drops from 3.54 MB to 1.99 MB per worker per wave without FINE_A at full batch. Batch one writes 48 KiB initially and at most 0.18 MB per wave without FINE_A. Measure separately to check that synchronization and PACK cost still allow an improvement.

@@ -9,12 +9,43 @@
 namespace ink::moe {
 static_assert(INK_MOE_PLANES == 8);
 
+#ifdef INK_MOE_CACHE
+template <uint32_t Pages>
+inline void clear_masks() {
+    static_assert(Pages % 8 == 0);
+    DataflowBuffer split(60);
+    split.reserve_back(Pages);
 #ifdef TRISC_PACK
+    auto* dst = reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4);
+    const auto zero = __riscv_vmv_v_x_u32m4(0, 16);
+    for (unsigned i = 0; i < Pages * 512; i += 16) {
+        __riscv_vse32_v_u32m4(dst + i, zero, 16);
+    }
+#endif
+    // Retire one full rotation. Unused lower faces are now zero
+    // in every slot for the lifetime of this stage.
+    split.push_back(Pages);
+    split.wait_front(Pages);
+    split.pop_front(Pages);
+}
+#endif
+#ifdef TRISC_PACK
+inline bool single_mask() {
+#if defined(INK_MOE_CACHE) && defined(INK_MOE_SINGLE)
+    // The decoder metadata occupies a one-page CB. Its producer
+    // published the row count before the compute-side count wait.
+    const auto* metadata = reinterpret_cast<const volatile uint32_t*>(DataflowBuffer(50).get_write_ptr() << 4);
+    return metadata[34] == 1;
+#else
+    return false;
+#endif
+}
 #ifdef INK_MOE_FINE_A
 // The lower activation half transports 15 lower FP32 bits. Each
 // BF16 payload has a finite, normal exponent independent of its data.
 // Decode two terms by exact subtraction near the truncated high value.
 __attribute__((noinline)) void residual_terms(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
+    const bool single = single_mask();
     constexpr unsigned vl = 8;
     auto upper = [](vuint32m2_t x) { return __riscv_vand_vx_u32m2(x, 0xffff0000u, vl); };
     auto join = [&](vuint32m2_t even, vuint32m2_t odd) {
@@ -30,7 +61,7 @@ __attribute__((noinline)) void residual_terms(const uint32_t* __restrict__ src, 
         second = __riscv_vreinterpret_v_f32m2_u32m2(
             __riscv_vfsub_vv_f32m2(residual, __riscv_vreinterpret_v_u32m2_f32m2(first), vl));
     };
-    for (unsigned i = 0; i < 256; i += vl) {
+    for (unsigned i = 0; i < 256; i += single ? 128 : vl) {
         const auto high = __riscv_vle32_v_u32m2(src + i, vl);
         const auto code = __riscv_vle32_v_u32m2(src + i + 256, vl);
         vuint32m2_t a, b, c, d;
@@ -46,6 +77,7 @@ __attribute__((noinline)) void residual_terms(const uint32_t* __restrict__ src, 
 // faces 2 and 3, so carry all of them on the first pass only.
 // Each uint32 lane holds an even and the following odd K column.
 __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
+    const bool single = single_mask();
     constexpr unsigned vl = 8;
     const auto zeros = __riscv_vmv_v_x_u32m2(0, vl);
     const auto cols = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(vl), 3, vl);
@@ -55,7 +87,7 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
     };
     const auto m0 = mask(0), m1 = mask(1), m2 = mask(2), m3 = mask(3);
     const auto m4 = mask(4), m5 = mask(5), m6 = mask(6), m7 = mask(7);
-    for (unsigned i = 0; i < 256; i += vl) {
+    for (unsigned i = 0; i < 256; i += single ? 128 : vl) {
         const auto x = __riscv_vle32_v_u32m2(src + i, vl);
         auto write = [&](unsigned p, vuint32m2_t m) {
             __riscv_vse32_v_u32m2(dst + i + p * 512, __riscv_vand_vv_u32m2(x, m, vl), vl);
@@ -70,13 +102,18 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
         write(7, m7);
     }
     constexpr unsigned wide = 16;
-    const auto clear = __riscv_vmv_v_x_u32m4(0, wide);
-    for (unsigned i = 256; i < 512; i += wide) {
+    [[maybe_unused]] const auto clear = __riscv_vmv_v_x_u32m4(0, wide);
+    for (unsigned i = 256; i < 512; i += single ? 128 : wide) {
         __riscv_vse32_v_u32m4(dst + i, __riscv_vle32_v_u32m4(src + i, wide), wide);
+#ifndef INK_MOE_CACHE
 #pragma GCC unroll 7
         for (unsigned p = 1; p < 8; ++p) {
             __riscv_vse32_v_u32m4(dst + i + p * 512, clear, wide);
         }
+#elif defined(INK_MOE_FINE_A)
+        // The second pass may still contain the previous wave's W2 tail.
+        __riscv_vse32_v_u32m4(dst + i + 512, clear, wide);
+#endif
     }
 }
 #endif

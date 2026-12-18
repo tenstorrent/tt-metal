@@ -151,6 +151,9 @@ inline void compute(uint32_t worker) {
 #ifndef INK_MOE_OUTER
     count.pop_front(1);
 #endif
+#ifdef INK_MOE_CACHE
+    clear_masks<24>();
+#endif
     for (uint32_t wave = 0; wave < waves; ++wave) {
 #ifdef INK_MOE_TRIM
         const uint32_t live = wave + 1 == waves ? tail : 8;

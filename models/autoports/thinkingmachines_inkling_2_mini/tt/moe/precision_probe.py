@@ -230,6 +230,8 @@ def main():
         if "COLUMNSEND" in flags and "FORWARD" not in flags:
             ap.error("COLUMNSEND requires FORWARD")
         exchanges.update({"FORWARD", "COLUMNSEND"})
+        if "CACHE" in flags and args.planes != 8:
+            ap.error("CACHE requires --planes 8")
         readers = {"TANDEM", "TWIN"}
         if len(flags & readers) > 1:
             ap.error("Select only one of TANDEM and TWIN")
@@ -237,7 +239,7 @@ def main():
             flags
             - exchanges
             - readers
-            - {"PUSH", "SIX", "SPLIT", "SEVEN", "PACKET", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}
+            - {"CACHE", "PUSH", "SIX", "SPLIT", "SEVEN", "PACKET", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}
         ):
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
