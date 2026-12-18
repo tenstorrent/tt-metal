@@ -57,7 +57,7 @@ All 40 blocks on the 1x4 mesh, plain-text prompt (prose + start of a Python func
 Greedy continuation by 1-token prefill steps: '        s = s + x\n    return s\n\nThis' (correct code). No fp32
 golden (denied, see log).
 
-## Prefill speed, current (10:10Z, jobs bench_prefill3/4 at fe88bc91ecd; fused residual kernels, MoE expert load balance, GDP chunked kernel)
+## Prefill speed, current (10:10Z, jobs bench_prefill3/4 at fe88bc91ecd — 4096/32768 rows may be inflated by an MoE debug-tick stray L1 write, e09e384bb96..2042b624afe; rerun queued; fused residual kernels, MoE expert load balance, GDP chunked kernel)
 | length | seconds | tokens/s | floor (s) | FPU util | baseline (07:40Z) |
 |---|---|---|---|---|---|
 | 128 | 0.094 | 1368 | 0.049 (weight read) | 0.52 of the weight-read floor | 0.100 |
