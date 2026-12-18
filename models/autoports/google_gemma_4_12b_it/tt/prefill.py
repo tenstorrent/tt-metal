@@ -31,6 +31,7 @@ import torch
 
 import ttnn
 
+from .pmm import ACT_GELU, PrefillMatmul
 from .weights import Gemma4Config, rope_cos_sin
 
 DRAM = ttnn.DRAM_MEMORY_CONFIG
@@ -196,6 +197,11 @@ class Gemma4Prefill:
         self.mm_cfg = ttnn.init_device_compute_kernel_config(
             arch, math_fidelity=mm_fidelity, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
         )
+        # off by default until it passes test_prefill and a repeat run. Weight-read-bound matmuls (M <= GEMMA4_PREFILL_PMM_MAX_M rows) on the bank-local forwarding kernels of
+        # tt/pmm.py; bit-identical to the ttnn matmul below (same K blocking and accumulation), so the switch point
+        # does not affect resume
+        self.pmm_max_m = int(os.environ.get("GEMMA4_PREFILL_PMM_MAX_M", "0"))
+        self.pmm = PrefillMatmul(dev, fidelity=self.mm_fidelity) if self.pmm_max_m > 0 else None
         self.norm_cfg = ttnn.init_device_compute_kernel_config(
             arch,
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -293,6 +299,23 @@ class Gemma4Prefill:
         return mm_program(M, K, N, self.grid.x, self.grid.y, act=act)
 
     def _mm(self, a, b, dtype=ttnn.bfloat16, act=None):
+        M, K, N = a.shape[-2], a.shape[-1], b.shape[-1]
+        if (
+            self.pmm is not None
+            and M <= self.pmm_max_m
+            and M % 32 == 0
+            and N <= 16384
+            and dtype == ttnn.bfloat16
+            and a.dtype == ttnn.bfloat16
+            and b.dtype == ttnn.bfloat8_b
+            and all(d == 1 for d in list(a.shape)[:-2])
+            and not a.is_sharded()
+            and a.memory_config().buffer_type == ttnn.BufferType.DRAM
+            and self.pmm.supports(K, N)
+            and (act is None or not self.gelu_approx)
+            and os.environ.get("GEMMA4_PREFILL_MM_AUTO") != "1"
+        ):
+            return self.pmm(a, b, act=None if act is None else ACT_GELU)
         pc = self._mm_program(a.shape[-2], a.shape[-1], b.shape[-1], act=act)
         assert act is None or pc is not None, "fused activation needs an explicit program"
         if pc is not None:
