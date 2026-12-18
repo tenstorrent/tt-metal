@@ -115,7 +115,10 @@ With the fused MQA mixer (job decode_mqaf at 455a42134af; not yet default, pendi
 (interim path 2.0e-4: being explained), greedy 4/4. Per kind at 32K (one traced step, dispatch included):
 gdp_mixer 32 x 54.0 us = 1.73 ms (floor 32.0/program, 1.69x); moe_ffn 28 x 96.1 = 2.69 ms (floor 49.7, 1.93x);
 mqa_mixer 8 x 126.9 = 1.02 ms; dense_ffn 4 x 43.2 = 0.17 ms (1.10x); lm_head ~0.46 ms (418 us floor).
-B=16 build: L1 OOM on one core (8 MQA blocks each allocate their own CCL staging) — being shared.
+B=16 (job decode_b16land3 at 03a7b349841, interim MQA, context 21): decode residents 188 KB of the 320 KB contract
+(1032 KB before: intra-program landings moved into program CBs, cross-chip landings behind an entry handshake);
+KL 6.8e-4, top-1 match; 17.448 ms/step = 57.3 tok/s/user, 917 tok/s total. DRAM floor with uniform routes
+15.89 ms (util 0.91); the real-route floor is lower (being measured from the step's routes).
 
 ## Served path with fused traced decode (13:16Z, job served_fused2 at the commit after 6833127436b; B=1, interim MQA)
 - Smoke: 17*23 -> '391' (reasoning then content); 'Red, yellow, and blue.'; prefix_check PASS (1152 cached, 64/64
