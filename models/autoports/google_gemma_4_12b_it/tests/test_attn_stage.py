@@ -522,6 +522,10 @@ def main():
     ap.add_argument("--cases", default="short", help="short | long | bench | all | smoke")
     ap.add_argument("--max-pos", type=int, default=40960)
     args = ap.parse_args()
+    if os.environ.get("ATTN_PYSTACK_S"):  # print the Python stacks of a hang before the watchdog kills the job
+        import faulthandler
+
+        faulthandler.dump_traceback_later(int(os.environ["ATTN_PYSTACK_S"]), repeat=True)
     torch.manual_seed(0)
     cfg = Gemma4Config.from_snapshot()
     dev = ttnn.open_device(device_id=0)
