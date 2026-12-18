@@ -75,6 +75,7 @@ class Gemma4Core:
         self.layout = layout
         kv, self._kv_buffers = allocate_shared_kv(self.dev, layout, ttnn.bfloat8_b)
         self.kv = kv
+        self.attn_stage = None  # rebuilt for the new layout
         self.programs.clear()
         return kv
 
@@ -162,9 +163,9 @@ class Gemma4Core:
                 )
             else:
                 if self.attn_stage is None:
-                    from .attn_stage import AttnStage  # noqa: F401  (built by the attention-stage work)
+                    from .attn_stage import AttnStage
 
-                    raise NotImplementedError("attention stage integration pending")
+                    self.attn_stage = AttnStage(self.dev, self.cfg, self.w, self.bufs, self.layout, self.max_seq_len)
                 a_kern, a_cbs, a_sems, qkv_table, units = self.attn_stage.build(i, th, self.kv, self.inputs)
                 kern, cbs, sems = eng.build(
                     L, i, self._wv(th, i), qkv_out=1, qkv_table=qkv_table, attn_units=units, **kw

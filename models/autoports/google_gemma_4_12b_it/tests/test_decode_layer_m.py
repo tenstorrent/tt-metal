@@ -126,26 +126,28 @@ def main():
             xn_next = rms(xnext, eps)
 
             d = ttnn.to_torch(dbg).float()
-            res = {}
-            res["q"] = pcc(d[:, : q.shape[1]], q)
-            res["k"] = pcc(d[:, q.shape[1] : q.shape[1] + k.shape[1]], k)
+            pairs = {}
+            pairs["q"] = (d[:, : q.shape[1]], q)
+            pairs["k"] = (d[:, q.shape[1] : q.shape[1] + k.shape[1]], k)
             if v is not None:
-                res["v"] = pcc(d[:, q.shape[1] + k.shape[1] : qkv_cols], v)
+                pairs["v"] = (d[:, q.shape[1] + k.shape[1] : qkv_cols], v)
             xd = d[:, qkv_cols : qkv_cols + 3840]
-            res["h"] = pcc(d[:, qkv_cols + 128 * 32 : qkv_cols + 128 * 32 + 3840], h)
-            res["y"] = pcc(d[:, qkv_cols + 256 * 32 : qkv_cols + 256 * 32 + 3840], y)
-            res["act"] = pcc(d[:, qkv_cols + 384 * 32 : qkv_cols + 384 * 32 + 15360], act)
-            res["x_next"] = pcc(xd, xnext)
+            pairs["h"] = (d[:, qkv_cols + 128 * 32 : qkv_cols + 128 * 32 + 3840], h)
+            pairs["y"] = (d[:, qkv_cols + 256 * 32 : qkv_cols + 256 * 32 + 3840], y)
+            pairs["act"] = (d[:, qkv_cols + 384 * 32 : qkv_cols + 384 * 32 + 15360], act)
+            pairs["x_next"] = (xd, xnext)
             xb = retile(ttnn.to_torch(bufs.xn).float()[:16], TH, 128)
             xnd = unpermute_hidden(xb)
-            res["xn_next"] = pcc(xnd, xn_next)
+            pairs["xn_next"] = (xnd, xn_next)
+            res = {k_: pcc(a_, b_) for k_, (a_, b_) in pairs.items()}
+            gains = {k_: ((a_ * b_).sum() / (b_ * b_).sum()).item() for k_, (a_, b_) in pairs.items()}
             rel = (xd - xnext).abs().max() / xnext.abs().max()
             print(
                 f"layer {li} ({'full' if full else 'sliding'}): "
                 + " ".join(f"{k}={v:.5f}" for k, v in res.items())
                 + f" x_next max-rel={rel:.4f}"
-                + f" gain xn_next={(xnd * xn_next).sum() / (xn_next * xn_next).sum():.5f}"
-                + f" y={(d[:, qkv_cols + 256 * 32 : qkv_cols + 256 * 32 + 3840] * y).sum() / (y * y).sum():.5f}",
+                + " | gain "
+                + " ".join(f"{k_}={v_:.4f}" for k_, v_ in gains.items()),
                 flush=True,
             )
             torch.save(
