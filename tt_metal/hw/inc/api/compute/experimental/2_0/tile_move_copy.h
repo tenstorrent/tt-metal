@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "api/compute/experimental/2_0/internal/no_call_site_macros.h"
+
 #include <cstdint>
 #include "api/compute/common_globals.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
@@ -49,6 +51,7 @@ constexpr void copy_check() {
 
 template <bool direct, DataFormat Format, TensorShape Shape>
 ALWI void copy_init(LLKOperand<Format, Shape> src) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     copy_check<direct, Format, Shape>();
     constexpr auto DESC = LLKOperand<Format, Shape>::descriptor;
     if constexpr (direct) {

@@ -30,6 +30,7 @@ template <
     MathFidelity math_fidelity,
     bool unpack_full_transpose = false>
 ALWI void bcast_dest_reuse_tiles_init(std::uint32_t icb0) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
         unpack_full_transpose /*transpose_of_faces*/, unpack_full_transpose /*within_face_16x16_transpose*/, icb0)));
     MATH((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, math_fidelity>(
@@ -48,6 +49,7 @@ template <
     std::uint32_t num_tiles,
     bool unpack_full_transpose = false>
 ALWI void bcast_dest_reuse_tiles_init(std::uint32_t icb0) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     UNPACK((llk_unpack_A_bcast_dest_reuse_init<num_tiles, bcast_type>(
         unpack_full_transpose /*transpose_of_faces*/, unpack_full_transpose /*within_face_16x16_transpose*/, icb0)));
     MATH((llk_math_bcast_dest_reuse_init<eltwise_binary_type, bcast_type, num_tiles, MATH_FIDELITY>(

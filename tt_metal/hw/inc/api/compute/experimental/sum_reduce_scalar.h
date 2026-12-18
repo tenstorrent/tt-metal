@@ -68,6 +68,7 @@ ALWI void sum_reduce_scalar_init(uint32_t icb) { copy_init(icb); }
  */
 // clang-format on
 ALWI void sum_reduce_scalar_tile(uint32_t icb, uint32_t ocb, uint32_t num_tiles, float scaler = 1.0f) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
 #ifdef ARCH_QUASAR
     // Quasar keeps these in ckernel::trisc, and not every TRISC build has them in scope.
     using trisc::DstTileShape;
