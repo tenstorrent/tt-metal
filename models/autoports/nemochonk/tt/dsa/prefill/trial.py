@@ -97,6 +97,8 @@ def main():
         "direct",
         "dense_groups",
         "block_qk",
+        "qk_row",
+        "pv_row",
         "split_kv",
         "kv_pairs",
         "split_direct",

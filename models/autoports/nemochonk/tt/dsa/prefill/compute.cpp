@@ -398,6 +398,15 @@ ALWI void qk(uint32_t n, bool expanded = false) {
         tilize_rows<DATA, block, 8, 4>(expanded);
         configure(block, Q, SCORES);
         tile_regs_acquire();
+#ifdef NEMO_QK_ROW
+        static_assert(!Half);
+        // Input is key-major. The 4 outputs read rows 0/8/16/24
+        // at step 0, advancing both operands by one tile per step.
+        matmul_block_init<true>(Q, block, 1, 4, 1, 8);
+        UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(block, 8)));
+        matmul_block_k<true>(Q, block, 0, 0, 0, 1, 4, 1, 8, 8, 1);
+        UNPACK((llk_unpack_AB_matmul_set_in1_column_stride(block, 1)));
+#else
         Left::init(block, 1);
         for (uint32_t j = 0; j < 4; ++j) {
             for (uint32_t k = 0; k < 8; ++k) {
@@ -405,6 +414,7 @@ ALWI void qk(uint32_t n, bool expanded = false) {
             }
         }
         Left::restore();
+#endif
         if (i + 4 == n) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK);
             add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK, 0, 3);
@@ -522,6 +532,13 @@ ALWI void pv(uint32_t n, bool expanded = false) {
                 }
             }
             configure(TILES, PROBS, SUMS);
+#ifdef NEMO_PV_ROW
+            static_assert(!Half);
+            // The score row is contiguous. V is stored as 8 columns
+            // per 32 tokens. Accumulate only the active tiles, in order.
+            matmul_block_init<true>(PROBS, TILES, 0, 4, 1, 8);
+            matmul_block_k<true>(PROBS, TILES, base, col, 0, 0, 4, 1, 8, active, 8);
+#else
             Left::init(TILES);
             for (uint32_t j = 0; j < active; ++j) {
                 for (uint32_t d = 0; d < 4; ++d) {
@@ -529,6 +546,7 @@ ALWI void pv(uint32_t n, bool expanded = false) {
                 }
             }
             Left::restore();
+#endif
             pack_result<SUMS, 4>();
         }
         if (base) {

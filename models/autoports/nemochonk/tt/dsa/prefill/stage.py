@@ -108,6 +108,8 @@ class DSA:
     direct = False
     dense_groups = True
     block_qk = False
+    qk_row = False
+    pv_row = False
     split_kv = True
     kv_pairs = False
     split_direct = True
@@ -278,6 +280,8 @@ class DSA:
                 own_queries=owned,
                 dense_groups=self.dense_groups and owned,
                 block_qk=self.block_qk and owned,
+                qk_row=self.qk_row and owned,
+                pv_row=self.pv_row and owned,
                 split_kv=self.split_kv and owned,
                 kv_pairs=self.kv_pairs and owned and self.cache[2].shape[-1] == 272,
                 split_direct=self.split_direct and (direct or parallel),

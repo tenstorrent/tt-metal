@@ -99,6 +99,8 @@ def bind(
     split_merge=False,
     dense_groups=False,
     block_qk=False,
+    qk_row=False,
+    pv_row=False,
     split_kv=False,
     kv_pairs=False,
     split_direct=False,
@@ -486,6 +488,13 @@ def bind(
         cache_options.append(("LOCAL_KV", "1"))
     if kv_pairs:
         cache_options.append(("KV_PAIRS", "1"))
+    if qk_row or pv_row:
+        assert own_queries and not half_attention
+        if qk_row:
+            assert block_qk
+            cache_options.append(("NEMO_QK_ROW", "1"))
+        if pv_row:
+            cache_options.append(("NEMO_PV_ROW", "1"))
     if block_qk:
         cache_options.append(("BLOCK_QK", "1"))
     if dense_groups:
