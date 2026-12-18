@@ -166,6 +166,8 @@ def main():
         dbgo = back(t["dbgo"], md).view(2, 32, 2048)
         S = back(t["S"], md).view(2, 32, 16, 128, 128)
         cs = back(t["cs"], md).view(2, 3, 32, 4096)
+        if os.environ.get("DUMP"):  # bit-identity checks across kernel changes
+            torch.save(dict(hout=hout, S=S, cs=cs), os.environ["DUMP"])
         ok = True
         A = [b for b in range(B) if act[b]]  # rows checked against the golden (active, < B)
         for c in range(2):

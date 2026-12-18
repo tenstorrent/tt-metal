@@ -97,6 +97,8 @@ def main():
         print("CB placement:", "OK" if not bad else f"{len(bad)} mismatches, e.g. {bad[:5]}")
 
         ho = back(t["hout"], md).view(2, 32, 8192)
+        if os.environ.get("DUMP"):  # bit-identity checks across kernel changes
+            torch.save(ho, os.environ["DUMP"])
         dx = back(t["dbgx"], md).view(2, 32, 2048)
         dy = back(t["dbgo"], md).view(2, 32, 2048)
         ids = ttnn.to_torch(t["ids"], mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).view(2, 32, 8)[:, :B].long()

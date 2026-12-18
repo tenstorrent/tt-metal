@@ -207,8 +207,9 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         sem_cnt0=10,  # 10, 11
         sem_crd0=12,  # 12, 13
         sem_chain=14,  # expert cores: gate/up read chain token (gu_chain)
+        sem_xw=15,  # HC cores: weight-read release from the mix hub (x_first; the hub counts x-ins on sem_wr)
     )
-    n_sems = 15
+    n_sems = 16
     # dp_noc (dynamic NOC mode only): NOC of the HC down-partial sends, 0 own, 1 other (default), 2 by direction.
     # B=32: the 64 x 9 dp tiles into the row-9 reducers take 23 us on NOC0, 7 us on NOC1 (docs/HC_MIX.md)
     DP_NOC = int(os.environ.get("MOE_DP_NOC", "1"))
@@ -232,6 +233,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
             ("hc_split", int(os.environ.get("MOE_HC_SPLIT", "1"))),
             ("gu_chain", int(os.environ.get("MOE_GU_CHAIN", "0"))),
             ("tk_split", int(os.environ.get("MOE_TK_SPLIT", "1"))),
+            ("x_first", int(os.environ.get("MOE_X_FIRST", "1"))),
         ]
     )
     allc = list(range(110))

@@ -289,6 +289,14 @@ void kernel_main() {
         // fp32 copy of x for the exact combine (separate CB: unpack-to-dest fp32 mode; cb_x feeds the FPU)
         cb_reserve_back(cb_xc, 4);
         noc_async_read(get_noc_addr(get_read_ptr(cb_x)), get_write_ptr(cb_xc), 4 * get_tile_size(cb_x));
+        if constexpr (NCT("x_first")) {
+            // x first on DRAM: the 64 x reads (sums of squares -> GO path) do not queue behind the 4.7 MB of mix
+            // weights; the mix hub releases the weight reads once all 64 x are in
+            // x-in count on the hub's SEM_WR (ids >= 9 do not exist on the hub): 64 x-ins, then 64 weight-ins
+            noc_semaphore_inc(get_noc_addr(mhub_x, mhub_y, get_semaphore(SEM_WR)), 1);
+            noc_async_atomic_barrier();
+            wait_sem(get_semaphore(NCT("sem_xw")), 1);
+        }
         // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank (moe_layer.hc_banks)
         const uint32_t p0 = get_arg_val<uint32_t>(3);
         const InterleavedAddrGenFast<true> g{
@@ -340,10 +348,19 @@ void kernel_main() {
             CA(A_HCR + 4),
             get_semaphore(SEM_R));
         stamp<cb_ts>(15);
+        if constexpr (NCT("x_first")) {  // all 64 x in -> release the HC weight reads
+            wait_sem(get_semaphore(SEM_WR), 64);
+            noc_semaphore_inc_multicast(
+                mc_addr(CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), get_semaphore(NCT("sem_xw"))),
+                1,
+                CA(A_HCR + 4));
+            noc_async_atomic_barrier();
+            stamp<cb_ts>(17);
+        }
         // GO (all mix weights in) and the leaders' sums of squares, whichever comes first
         bool go = false, ss = false;
         while (!go || !ss) {
-            if (!go && MixPoll::ge(SEM_WR, 64)) {
+            if (!go && MixPoll::ge(SEM_WR, NCT("x_first") ? 128 : 64)) {
                 noc_semaphore_inc_multicast(
                     mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
                     1,

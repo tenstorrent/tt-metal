@@ -227,9 +227,11 @@ def build(md, L, li, t, B, p0, par=0):
         sem_og=12,
         sem_twp=13,  # DRAM read chains (proj weights, out-proj weights)
         sem_two=14,
+        sem_xw=15,  # HC cores: weight-read release from the hub (x_first; the hub counts x-ins on sem_wr)
     )
     named = la.named_args() + list(sems.items()) + [("emb", 1 if t.get("emb_table") is not None else 0)]
     named += [("ba_core", 92 if BA_BF16 else 255)]
+    named += [("x_first", int(os.environ.get("GDN_X_FIRST", "1")))]
     # NOC of the HC dp partial sends: 1 = the other NOC (NCRISC's: DRAM weight reads run there), 0 = BRISC's own
     named += [
         ("dp_noc", int(os.environ.get("GDN_DP_NOC", "0")))
@@ -368,6 +370,7 @@ def build(md, L, li, t, B, p0, par=0):
             sem_og=[HUB],
             sem_twp=PROJ,
             sem_two=HC,
+            sem_xw=HCR,
         )
         sem_d = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)

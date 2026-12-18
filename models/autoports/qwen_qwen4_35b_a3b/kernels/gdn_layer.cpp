@@ -577,6 +577,13 @@ void kernel_main() {
             get_noc_addr(my_x[0], my_y[0], get_read_ptr(cb_x)), get_write_ptr(cb_xe), 4 * get_tile_size(cb_x));
         noc_async_read_barrier();
         cb_push_back(cb_xe, 4);
+        if constexpr (NCT("x_first")) {
+            // x first on DRAM: the 64 x reads (sums of squares -> GO path) do not queue behind the 4.7 MB of mix
+            // weights; the hub counts x-ins on SEM_WR (64 x-ins, then 64 weight-ins) and releases the weight reads
+            noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_WR)), 1);
+            noc_async_atomic_barrier();
+            wait_sem(get_semaphore(NCT("sem_xw")), 1);
+        }
         // packed blob per HC core: wd (36 tiles) then wu (32 tiles)
         cb_reserve_back(cb_wd, 36);
         read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(5), 36);
@@ -625,6 +632,15 @@ void kernel_main() {
             CA(A_HCR + 4),
             get_semaphore(SEM_R));
         stamp<cb_ts>(15);
+        if constexpr (NCT("x_first")) {  // all 64 x in -> release the HC weight reads
+            wait_sem(get_semaphore(SEM_WR), 64);
+            noc_semaphore_inc_multicast(
+                mc_addr(CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), get_semaphore(NCT("sem_xw"))),
+                1,
+                CA(A_HCR + 4));
+            noc_async_atomic_barrier();
+            stamp<cb_ts>(17);
+        }
     }
     if constexpr (Role::proj && !Role::hc) {
         wait_sem(get_semaphore(SEM_GO), 1);
@@ -648,7 +664,7 @@ void kernel_main() {
     if constexpr (Role::hub) {
         bool go = false, ss = false;
         while (!go || !ss) {
-            if (!go && MixPoll::ge(SEM_WR, 64)) {
+            if (!go && MixPoll::ge(SEM_WR, NCT("x_first") ? 128 : 64)) {
                 noc_semaphore_inc_multicast(
                     mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
                     1,
