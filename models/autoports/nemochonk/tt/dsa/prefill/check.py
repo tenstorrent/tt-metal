@@ -48,6 +48,7 @@ def run(
     trim_merge,
     dense_groups,
     block_qk,
+    split_kv,
     prefetch_index,
 ):
     q, kv, iq, ik, mix = data
@@ -130,6 +131,7 @@ def run(
         trim_merge=trim_merge,
         dense_groups=dense_groups,
         block_qk=block_qk,
+        split_kv=split_kv,
         prefetch_index=prefetch_index,
         refine=refine,
         canonical=canonical,
@@ -294,6 +296,7 @@ def main():
     parser.add_argument("--trim-merge", action="store_true")
     parser.add_argument("--dense-groups", action="store_true")
     parser.add_argument("--block-qk", action="store_true")
+    parser.add_argument("--split-kv", action="store_true")
     parser.add_argument("--prefetch-index", action="store_true")
     parser.add_argument("--split-index", action="store_true")
     parser.add_argument("--refine", action=argparse.BooleanOptionalAction)
@@ -354,6 +357,7 @@ def main():
                 a.trim_merge,
                 a.dense_groups,
                 a.block_qk,
+                a.split_kv,
                 a.prefetch_index,
             )
     finally:

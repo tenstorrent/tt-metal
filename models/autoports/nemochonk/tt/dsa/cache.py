@@ -16,7 +16,7 @@ def allocate(mesh, pages, block_size):
     )
 
 
-def configure(kv, cores, buffers, tiles):
+def configure(kv, cores, buffers, tiles, peer=None):
     if kv.shape[-1] == 512:
         assert kv.dtype == ttnn.bfloat16
         return []
@@ -27,5 +27,8 @@ def configure(kv, cores, buffers, tiles):
         fmt = ttnn.CBFormatDescriptor(
             buffer_index=index, data_format=ttnn.bfloat8_b if packed else ttnn.bfloat16, page_size=page
         )
-        buffers.append(ttnn.CBDescriptor(total_size=count * page, core_ranges=cores, format_descriptors=[fmt]))
+        formats = [fmt]
+        if index == 47 and peer is not None:
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=peer, data_format=ttnn.bfloat8_b, page_size=page))
+        buffers.append(ttnn.CBDescriptor(total_size=count * page, core_ranges=cores, format_descriptors=formats))
     return [("BFP8_CACHE", "1"), ("PRECISE_BFP8", "1")]

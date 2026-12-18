@@ -12,7 +12,9 @@ from .stage import DSA, norm_strip
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--qnorm-workers", type=int, choices=range(8, 49, 8))
-    p.add_argument("--fast-projections", action="store_true")
+    projections = p.add_mutually_exclusive_group()
+    projections.add_argument("--fast-projections", action="store_true")
+    projections.add_argument("--l1-projections", action="store_true")
     p.add_argument("--long-shards", type=int, choices=(4, 6))
     options = (
         "hybrid",
@@ -25,6 +27,7 @@ def main():
         "direct",
         "dense_groups",
         "block_qk",
+        "split_kv",
         "refine",
     )
     for name in options:
@@ -51,8 +54,12 @@ def main():
         if not a.hybrid or a.paired:
             p.error("--long-shards requires --hybrid and excludes --paired")
         DSA.long_shards = a.long_shards
+    if a.l1_projections:
+        ProjectionPair.dsa_mode = 2
     if a.fast_projections:
         ProjectionPair.dsa_mode = 1
+    if (a.hybrid or a.canonical) and "--hybrid-native" not in sys.argv[1:]:
+        a.hybrid_native = False
     if a.hybrid_native and (a.hybrid or a.canonical):
         p.error("--hybrid-native preserves radix order and excludes --hybrid and --canonical")
     for name in options:

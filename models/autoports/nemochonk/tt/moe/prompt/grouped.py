@@ -13,10 +13,10 @@ HERE = Path(__file__).resolve().parent
 
 
 class Pipeline:
-    partition = False
+    partition = True
     group_rows = 32
     multicast = False
-    ahead = 0
+    ahead = 8
     rotate = 0
     issue = 1
     burst = 4

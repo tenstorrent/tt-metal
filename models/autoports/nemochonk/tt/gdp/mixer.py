@@ -111,7 +111,7 @@ def assembled(parts, sync, tensors):
 class ProjectionPair:
     """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
 
-    dsa_mode = 0
+    dsa_mode = 1
 
     def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):
         self.profile = profile
@@ -200,7 +200,10 @@ class ProjectionPair:
                 cbs.append(cb(grid, [17], 6, BF16))
         elif fast_dsa:
             kt, cols = (k, down) if first else (96, pair.cols)
-            cbs = [cb(grid, [i], n, BF16) for i, n in [(0, kt), (1, 4 * chunk), (2, kt * m), (16, cols * m)]]
+            sizes = [(1, 4 * chunk), (2, kt * m), (16, cols * m)]
+            if not helpers:
+                sizes.insert(0, (0, kt))
+            cbs = [cb(grid, [i], n, BF16) for i, n in sizes]
         elif tiled is not None:
             assert not self.dsa and k == 12
             # Separate producer pointers for the same storage: the NoC reader
@@ -249,6 +252,9 @@ class ProjectionPair:
             else:
                 rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
             deps = [len(helper_xy), *helper_xy] if helpers else []
+            if fast_dsa and helpers:
+                # Indexer columns still read qnorm's output in DRAM.
+                deps[0] = int(src is x)
             deps.extend(gate_xy)
             for i in range(first, stop):
                 deps.extend(sync(c, ("up", "down")[i]))
@@ -417,7 +423,14 @@ class ProjectionPair:
                     sync.pipeline("qnorm", norm, "up")
                     blank.pipeline("down", self.workers, "publish")
             extra = dict(row_offset=row_offset) if row_offset else {}
-            parts = [stage.qnorm(x, rows, sync, **extra), self.fragment(*args, 0, 1, sync, **extra)]
+            helpers = None
+            if fast_dsa and self.dsa_mode >= 2:
+                helpers = entry.helpers
+                entry.local_x = grid
+                # The same CB52 address on the projection workers holds
+                # one full 32-row tilize input (32 pages of 6144 bytes).
+                entry.depth = 32
+            parts = [stage.qnorm(x, rows, sync, **extra), self.fragment(*args, 0, 1, sync, helpers=helpers, **extra)]
             up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])
             body = stage.bind(projected, mixed, rows, metadata=metadata, **extra)
             parts = [self.fragment(*args, 1, 2, blank)]

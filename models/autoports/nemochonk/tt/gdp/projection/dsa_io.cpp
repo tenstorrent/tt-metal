@@ -7,6 +7,13 @@ void kernel_main() {
     constexpr uint32_t pass = get_compile_time_arg_val(4);
     constexpr uint32_t kt = pass ? get_compile_time_arg_val(1) : 96;
     constexpr uint32_t cols = pass ? get_compile_time_arg_val(3) : get_compile_time_arg_val(2);
+#ifdef NEMO_L1_X
+    static_assert(!pass && kt == 96);
+    constexpr uint32_t activation = 52, sync = 7 + 32;
+    const bool local = get_arg_val<uint32_t>(6);
+#else
+    constexpr uint32_t activation = 0, sync = 6;
+#endif
     constexpr auto args = TensorAccessorArgs<9>();
     const auto src = TensorAccessor(args, get_arg_val<uint32_t>(2 + pass * 2), kt * 64);
     const auto dst =
@@ -14,19 +21,29 @@ void kernel_main() {
     const uint32_t worker = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
     for (uint32_t start = 0; start < rows; start += 64) {
         if constexpr (!pass) {
-            await_panel(6, 1 + start / 64);
+            await_panel(sync, 1 + start / 64);
         }
         for (uint32_t i = 0; i < 2; ++i) {
-            cb_reserve_back(0, kt);
+            cb_reserve_back(activation, kt);
             for (uint32_t j = 0; j < 32; ++j) {
                 const uint32_t t = (worker + j) % 32;
                 const uint32_t row = start + i * 32 + t;
                 if (row < rows) {
-                    noc_async_read(src.get_noc_addr(row), get_write_ptr(0) + t * kt * 64, kt * 64);
+                    uint64_t address;
+#ifdef NEMO_L1_X
+                    if (local) {
+                        const uint32_t xy = get_arg_val<uint32_t>(7 + t);
+                        address = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(activation) + (row / 32) * 6144);
+                    } else
+#endif
+                    {
+                        address = src.get_noc_addr(row);
+                    }
+                    noc_async_read(address, get_write_ptr(activation) + t * kt * 64, kt * 64);
                 }
             }
             noc_async_read_barrier();
-            cb_push_back(0, kt);
+            cb_push_back(activation, kt);
         }
         cb_wait_front(16, 2 * cols);
         for (uint32_t t = 0; t < 64 && start + t < rows; ++t) {
@@ -36,7 +53,7 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(16, 2 * cols);
         if constexpr (pass) {
-            publish_panel(6, 1 + start / 64);
+            publish_panel(sync, 1 + start / 64);
         }
     }
 }

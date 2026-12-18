@@ -231,10 +231,10 @@ class MoE:
 
     schedule = 7
     profile_workers = False
-    precise = False
-    correction = False
-    striped = False
-    reuse = 0
+    precise = True
+    correction = True
+    striped = True
+    reuse = 64
 
     def bind(self, b, site, old, res, out, profile=False):
         assert b.payload == 8192

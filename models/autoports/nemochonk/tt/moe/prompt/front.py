@@ -24,15 +24,15 @@ def buffers(grid, k, partition=False, l1=False):
 
 class Prompt:
     share_tiles = False
-    overlap_sum = False
-    stream_tail = False
-    stream_plan = False
-    window = 256
-    parallel = False
+    overlap_sum = True
+    stream_tail = True
+    stream_plan = True
+    window = 128
+    parallel = True
     fast_projection = False
     panel_projection = False
     guard_projection = False
-    l1_projection = False
+    l1_projection = True
 
     def __init__(self, layer, b, old, res, out, rows):
         assert 1 <= rows <= 2048

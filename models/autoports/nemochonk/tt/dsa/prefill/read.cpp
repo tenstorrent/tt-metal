@@ -112,6 +112,9 @@ void kernel_main() {
         }
     }
     cache_barrier(id);
+#ifdef SPLIT_KV
+    cb_push_back(TEMP, 1);
+#endif
     const auto rank = get_arg_val<uint32_t>(RANK_ARG);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto first = group_start(epoch, id);
@@ -269,6 +272,9 @@ void kernel_main() {
             }
             cb_push_back(Q_RM, 8);
             cb_push_back(MASK, 1);
+#ifdef SPLIT_KV
+            gather_half<0>(count, get_read_ptr(IDS) + r * TOP * 4, tmp);
+#else
             // Cache the physical gather indices once for both passes.
             auto physical = words(tmp);
             for (uint32_t j = 0; j < valid; ++j) {
@@ -293,6 +299,7 @@ void kernel_main() {
 #endif
                 }
             }
+#endif
         }
         if (sparse) {
             cb_pop_front(IDS, ID_PAGES);

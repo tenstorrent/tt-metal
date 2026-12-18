@@ -44,6 +44,7 @@ def bind(
     trim_merge=False,
     dense_groups=False,
     block_qk=False,
+    split_kv=False,
     prefetch_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -103,6 +104,10 @@ def bind(
         for norm, base in enumerate((4, 2, 23, 5, 7, 17, 19, 20, 6), start=24):
             aliases[base] = [norm]
 
+    if split_kv:
+        assert own_queries
+        if kv.shape[-1] == 512:
+            aliases[12] = [36]
     if block_qk:
         assert own_queries
         aliases[18].append(35)
@@ -166,10 +171,12 @@ def bind(
     for index, tiles in ((3, 4), (5, 8), (6, 4), (7, 2), (11, 8), (23, 8)):
         if index not in reuse:
             cbs.append(cb(index, tiles, index == 7))
-    cache_options = cache.configure(kv, cores, cbs, 8 if fabric else 16)
+    cache_options = cache.configure(kv, cores, cbs, 8 if fabric and not split_kv else 16, peer=36 if split_kv else None)
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if split_kv:
+        cache_options.append(("SPLIT_KV", "1"))
     if block_qk:
         cache_options.append(("BLOCK_QK", "1"))
     if dense_groups:

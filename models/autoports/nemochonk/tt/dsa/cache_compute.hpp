@@ -9,11 +9,14 @@ namespace packed_kv {
 // Unpack and pack the flat row pairs as ordinary TT tiles. With no
 // permutation between these operations each group still covers 16 adjacent
 // values from a single token and shares one exponent.
-template <uint32_t Input, uint32_t Output, uint32_t Tiles>
+template <uint32_t Input, uint32_t Output, uint32_t Tiles, uint32_t Peer = Input>
 inline void convert() {
     constexpr uint32_t width = Tiles < 4 ? Tiles : 4;
     static_assert(Tiles % width == 0);
     cb_wait_front(Input, Tiles);
+    if constexpr (Peer != Input) {
+        cb_wait_front(Peer, Tiles);
+    }
     cb_reserve_back(Output, Tiles);
     reconfig_data_format(Input, Input);
     pack_reconfig_data_format(Output);
@@ -32,6 +35,9 @@ inline void convert() {
     }
     cb_push_back(Output, Tiles);
     cb_pop_front(Input, Tiles);
+    if constexpr (Peer != Input) {
+        cb_pop_front(Peer, Tiles);
+    }
 }
 }  // namespace packed_kv
 #endif

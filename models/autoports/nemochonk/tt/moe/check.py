@@ -89,8 +89,8 @@ def main():
     p.add_argument("--profile-workers", action="store_true")
     p.add_argument("--schedules", nargs="+", type=int, default=[MoE.schedule])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
-    p.add_argument("--wide-fp32", action="store_true")
-    p.add_argument("--correction", action="store_true")
+    p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     a = p.parse_args()
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     MoE.precise = a.precise

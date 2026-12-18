@@ -55,7 +55,7 @@ def main():
     p.add_argument("--pipeline", nargs="+", type=int, choices=[0, 1], default=[0])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
     p.add_argument("--correction", action="store_true", default=MoE.correction)
-    p.add_argument("--wide-fp32", action="store_true")
+    p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
     a = p.parse_args()

@@ -12,17 +12,22 @@ void kernel_main() {
     constexpr uint32_t kt = pass ? get_compile_time_arg_val(1) : 96;
     constexpr uint32_t cols = pass ? get_compile_time_arg_val(3) : get_compile_time_arg_val(2);
     static_assert(kt % chunk == 0 && get_compile_time_arg_val(0) == 2);
-    compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 2);
+#ifdef NEMO_L1_X
+    constexpr uint32_t activation = 52;
+#else
+    constexpr uint32_t activation = 0;
+#endif
+    compute_kernel_hw_startup<SrcOrder::Reverse>(activation, 1, 2);
     for (uint32_t start = 0; start < get_arg_val<uint32_t>(0); start += 64) {
-        fast_tilize_init<true>(0, kt, 2);
+        fast_tilize_init<true>(activation, kt, 2);
         for (uint32_t i = 0; i < 2; ++i) {
-            cb_wait_front(0, kt);
+            cb_wait_front(activation, kt);
             cb_reserve_back(2, kt);
-            fast_tilize_block<true>(0, kt, 2);
+            fast_tilize_block<true>(activation, kt, 2);
             cb_push_back(2, kt);
-            cb_pop_front(0, kt);
+            cb_pop_front(activation, kt);
         }
-        fast_tilize_uninit<true>(0, 2, kt);
+        fast_tilize_uninit<true>(activation, 2, kt);
         cb_wait_front(2, 2 * kt);
         matmul_block_init<true>(2, 1, 0, 1, 2, kt);
         pack_reconfig_data_format(16);

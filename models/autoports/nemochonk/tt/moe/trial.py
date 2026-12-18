@@ -7,6 +7,7 @@ import sys
 
 from ..dense import Wide
 from ..model import Model
+from ..prefill import Prefill
 from . import MoE
 from .prompt.front import Prompt
 from .prompt.grouped import Pipeline
@@ -14,10 +15,16 @@ from .prompt.grouped import Pipeline
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--direct-unpack", action="store_true", default=Wide.direct_unpack)
-    p.add_argument("--precise-mix", action="store_true", default=Wide.precise)
-    p.add_argument("--accum-update", action="store_true", default=Wide.accum_update)
-    p.add_argument("--wide-fp32", action="store_true", default=Model.wide_fp32)
+    p.add_argument(
+        "--ordered-layers",
+        type=int,
+        choices=range(73),
+        help="Use the selected ordered GDP mode up to this layer, then split accumulation",
+    )
+    p.add_argument("--direct-unpack", action=argparse.BooleanOptionalAction, default=Wide.direct_unpack)
+    p.add_argument("--precise-mix", action=argparse.BooleanOptionalAction, default=Wide.precise)
+    p.add_argument("--accum-update", action=argparse.BooleanOptionalAction, default=Wide.accum_update)
+    p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=Model.wide_fp32)
     p.add_argument("--reuse", type=int, default=MoE.reuse)
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
@@ -58,6 +65,9 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    if a.ordered_layers is not None:
+        Prefill.later_gdp_mode = 81915
+        Prefill.ordered_layers = a.ordered_layers
     Wide.direct_unpack = a.direct_unpack
     Wide.precise, Wide.accum_update = a.precise_mix, a.accum_update
     Model.wide_fp32 = a.wide_fp32

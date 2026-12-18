@@ -12,8 +12,12 @@ from .terminal.prompt_dense import bind_dense
 
 
 class Prefill:
-    buckets = (128, 256, 512)
-    gdp_mode = 2043
+    buckets = (128, 512, 2048)
+    # Ordered K accumulation with 128-row projection reuse. Keep the
+    # reduction order fixed through the dynamic 512-row subwindows.
+    gdp_mode = 475131
+    later_gdp_mode = None
+    ordered_layers = 0
 
     def __init__(self, model, cache, sizes=None):
         self.rt = rt = Runtime(model.mesh, sampler=False)
@@ -41,7 +45,10 @@ class Prefill:
             elif kind == "-":
                 op, _, _ = bind_dense(layer, self.exchange, src, dst, rows)
             else:
-                pair = ProjectionPair(layer, mode=self.gdp_mode if kind == "M" else 0)
+                mode = self.gdp_mode
+                if self.later_gdp_mode is not None and i >= self.ordered_layers:
+                    mode = self.later_gdp_mode
+                pair = ProjectionPair(layer, mode=mode if kind == "M" else 0)
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )

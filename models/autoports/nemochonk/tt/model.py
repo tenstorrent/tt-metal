@@ -26,7 +26,7 @@ from .terminal import Embedding, Head
 
 class Model:
     head_precision = "bf16"
-    wide_fp32 = False
+    wide_fp32 = True
 
     def __init__(self, mesh, ckpt, capacity, max_seq_len, *, cache_dir=None):
         assert tuple(mesh.shape) == (1, 4) and 1 <= capacity <= 16

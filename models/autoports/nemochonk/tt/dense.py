@@ -55,10 +55,10 @@ def args(core, values):
 class Wide:
     """Mix, normalize and consume a four-way fabric reduction on the flat-buffer core."""
 
-    precise = False
-    accum_update = False
+    precise = True
+    accum_update = True
 
-    direct_unpack = False
+    direct_unpack = True
 
     @classmethod
     def compute(cls, res, *, moe=False, precise=None, correction=False):

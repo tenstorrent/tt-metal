@@ -40,18 +40,22 @@ inline void store(const Cache& cache, uint32_t slot, uint32_t input, bool active
 
 // Select both K and V on decode or a single half-vector on prefill.
 // Stage all exponents in aligned 64-byte reads then discard the unused ones.
-template <uint32_t Width, typename Cache, typename Index>
+template <uint32_t Width, uint32_t Rows = 32, uint32_t Queue = 47, typename Cache, typename Index>
 inline void gather(const Cache& cache, Index physical, uint32_t count, uint32_t pass = 0) {
     constexpr uint32_t tiles = Width / 32;
     constexpr uint32_t per_tile = 1024 / Width;
     constexpr uint32_t words = Width / 64;
     static_assert(Width == 512 || Width == 256);
-    cb_reserve_back(47, tiles);
-    const auto exps = get_write_ptr(48);
-    const auto dst = get_write_ptr(47);
-    if (count < 32) {
-        for (uint32_t z = 0; z < tiles * 1088; z += MEM_ZEROS_SIZE) {
-            const auto left = tiles * 1088 - z;
+    // A split prefill gather gives the second producer a separate
+    // credit queue over the same eight tiles and half the exponent scratch.
+    static_assert(Rows == 32 || (Width == 256 && Rows == 16));
+    constexpr auto bytes = tiles * 1088 * Rows / 32;
+    cb_reserve_back(Queue, tiles);
+    const auto exps = get_write_ptr(48) + (Queue == 47 ? 0 : Rows * 64);
+    const auto dst = get_write_ptr(Queue) + (Queue == 47 ? 0 : bytes);
+    if (count < Rows) {
+        for (uint32_t z = 0; z < bytes; z += MEM_ZEROS_SIZE) {
+            const auto left = bytes - z;
             noc_async_read(get_noc_addr(MEM_ZEROS_BASE), dst + z, left < MEM_ZEROS_SIZE ? left : MEM_ZEROS_SIZE);
         }
         noc_async_read_barrier();
@@ -75,7 +79,7 @@ inline void gather(const Cache& cache, Index physical, uint32_t count, uint32_t 
             output[d] = input[d];
         }
     }
-    cb_push_back(47, tiles);
+    cb_push_back(Queue, tiles);
 }
 #else
 constexpr uint32_t bytes = 1024;

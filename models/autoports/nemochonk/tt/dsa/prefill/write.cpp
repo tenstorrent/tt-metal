@@ -407,6 +407,10 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
     }
+#ifdef SPLIT_KV
+    cb_wait_front(TEMP, 1);
+    invalidate_l1_cache();
+#endif
     cb_reserve_back(SORT, 1);
     cb_reserve_back(CUTOFF, 1);
     cb_reserve_back(FLAT, 1);
@@ -425,6 +429,9 @@ void kernel_main() {
         const auto n = rows(first, 8, live);
         if (n) {
             const auto begin = stamp();
+#ifdef SPLIT_KV
+            gather_half<1>(start + first + n, 0, get_read_ptr(TEMP));
+#endif
             cb_wait_front(OUT, 8);
             // The selector is idle, so use its L1 allocation to assemble
             // the eight local output rows in DRAM order.
@@ -517,6 +524,9 @@ void kernel_main() {
         for (uint32_t r = 0; r < nr; ++r) {
             // Once OUT is ready, every selected ID for this query has
             // been consumed. Its slot now holds the sixteen output heads.
+#ifdef SPLIT_KV
+            gather_half<1>(start + query_row(i, id, r, rank) + 1, get_write_ptr(IDS) + r * TOP * 4, get_read_ptr(TEMP));
+#endif
             const auto result = ALL_HEADS ? heads(get_write_ptr(IDS), r, 0) : flat;
             cb_wait_front(OUT, 8);
             for (uint32_t d = 0; d < 8; ++d) {

@@ -26,7 +26,11 @@ ALWI void tilize_rows() {
     if constexpr (In == DATA) {
         cb_reserve_back(Out, Width * Height);
         for (uint32_t i = 0; i < Height; ++i) {
+#ifdef SPLIT_KV
+            packed_kv::convert<47, DATA, 8, SECOND_DATA>();
+#else
             packed_kv::convert<47, DATA, 8>();
+#endif
             configure(In, In, Out);
             tilize_init(In, Width, Out);
             cb_wait_front(In, Width);
@@ -44,8 +48,18 @@ ALWI void tilize_rows() {
     cb_reserve_back(Out, Width * Height);
     for (uint32_t i = 0; i < Height; ++i) {
         cb_wait_front(In, Width);
+#ifdef SPLIT_KV
+        if constexpr (In == DATA) {
+            cb_wait_front(SECOND_DATA, Width);
+        }
+#endif
         tilize_block(In, Width, Out, 0, i * Width);
         cb_pop_front(In, Width);
+#ifdef SPLIT_KV
+        if constexpr (In == DATA) {
+            cb_pop_front(SECOND_DATA, Width);
+        }
+#endif
     }
     tilize_uninit(In, Out);
     cb_push_back(Out, Width * Height);

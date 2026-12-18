@@ -27,21 +27,22 @@ def norm_strip(count):
 class DSA:
     weights = Attention.weights
     normalized_cols = (1536, 2112)
-    norm_cores = norm_strip(8)
+    norm_cores = norm_strip(32)
     excluded = ()
     in_width = 2304
     out_k = 32
     sharing = "auto"
     hybrid = False
-    hybrid_native = False
+    hybrid_native = True
     own_queries = False
     compact = False
     canonical = False
     paired = False
     full_stripe = False
     direct = False
-    dense_groups = False
+    dense_groups = True
     block_qk = False
+    split_kv = False
     long_shards = None
     refine = None
 
@@ -110,6 +111,7 @@ class DSA:
                 own_queries=owned,
                 dense_groups=self.dense_groups and owned,
                 block_qk=self.block_qk and owned,
+                split_kv=self.split_kv and owned,
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 512),
                 full_stripe=self.full_stripe and not compact,
