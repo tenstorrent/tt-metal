@@ -33,6 +33,35 @@ def _cfg(fid=ttnn.MathFidelity.HiFi4):
 PROJ_FIDELITY = ttnn.MathFidelity.HiFi3  # bf16 x bf16: HiFi3 is exact (= HiFi4, 2.27 vs 2.64 ms at 8192); HiFi2 4.4e-3 (bench_gdp_proj)
 
 
+# 2D-multicast program config of the input projection [T, 3072] x [3072, 4640] (bench_gdp_proj BENCH_RESERVED, with
+# the decode L1 reservation of doc/DESIGN.md): the auto config shrinks its blocks once the top 320 KB are taken
+# (2.26 -> 3.00 ms at 8192); this one: 0.615 -> 0.503 ms at 2048, 1.50 -> 0.99 at 4096, 3.00 -> 1.81 at 8192.
+PROJ_2D_MIN_T = 1024
+
+
+def proj_program_config(mesh, T: int):
+    """None (auto) below PROJ_2D_MIN_T; else M over the grid rows, N (145 tiles) over the 11 columns (14 per core,
+    the last column partial). per_core_M <= 7: one output block, N in two 7-tile blocks; larger: per_core_M rounded
+    up to even, output blocks of 2 row tiles (the CBs scale with the block, not with per_core_M)."""
+    if T < PROJ_2D_MIN_T:
+        return None
+    g = mesh.compute_with_storage_grid_size()
+    gx, gy = g.x, g.y
+    m = T // 32
+    pm = -(-m // gy)
+    pn = -(-(gd.PROJ_W // 32) // gx)
+    if pm <= 7:
+        obh, obw = pm, (pn // 2 if pn % 2 == 0 else pn)
+    else:
+        pm += pm % 2
+        obh, obw = 2, pn
+    sw = max(d for d in range(1, 5) if obw % d == 0)  # fp32 DST: out subblock h * w <= 4
+    sh = max(d for d in range(1, 5) if obh % d == 0 and d * sw <= 4)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(gx, gy), in0_block_w=8, out_subblock_h=sh, out_subblock_w=sw,
+        per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None, out_block_h=obh, out_block_w=obw)
+
+
 GdpState = gd.GdpState
 
 
@@ -131,7 +160,8 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     mark = timer or (lambda name: None)
     dram = ttnn.DRAM_MEMORY_CONFIG
 
-    proj = ttnn.linear(h, w.wp, dtype=ttnn.bfloat16, compute_kernel_config=_cfg(PROJ_FIDELITY))
+    proj = ttnn.linear(h, w.wp, dtype=ttnn.bfloat16, compute_kernel_config=_cfg(PROJ_FIDELITY),
+                       program_config=proj_program_config(mesh, T))
     mark("proj")
     proj3 = ttnn.reshape(proj, (1, T, gd.PROJ_W))
     if start_pos == 0:
