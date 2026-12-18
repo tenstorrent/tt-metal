@@ -7,7 +7,9 @@
 namespace ink::moe::prefill {
 // At most 2048*8 assignments. Rounding each of 128 expert lists to a multiple of
 // group_size adds <128 blocks. Round the final group to eight slots.
-#if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
+#if defined(INK_MOE_PAIRED)
+constexpr uint32_t group_size = 64;
+#elif defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)
 constexpr uint32_t group_size = 16;
 #else
 constexpr uint32_t group_size = 32;
@@ -28,6 +30,9 @@ struct Plan {
     uint32_t length[capacity];
     Entry items[capacity][group_size];
 };
-constexpr uint32_t plan_pages = 42;
+constexpr uint32_t plan_pages = group_size == 64 ? 49 : 42;
+constexpr uint32_t row_tiles = group_size == 64 ? 2 : 1;
+constexpr uint32_t active_rows = group_size == 16 ? 16 : 32;
+constexpr uint32_t router_input = group_size == 64 ? 54 : 0;
 static_assert(sizeof(Plan) <= plan_pages * 4096);
 }  // namespace ink::moe::prefill

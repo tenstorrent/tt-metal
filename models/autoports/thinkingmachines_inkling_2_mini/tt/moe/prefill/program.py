@@ -26,6 +26,7 @@ def program(
     exchange="full",
     parallel=False,
     pipeline=False,
+    paired=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -108,6 +109,34 @@ def program(
             gate_pages, down_pages = (144, 108) if blocks <= 16 else (96, 72)
         else:
             gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
+    if paired:
+        if split or not (
+            dual
+            and share
+            and scaled
+            and exact
+            and reuse == "both"
+            and exchange == "columns"
+            and parallel
+            and not spread
+        ):
+            raise ValueError(
+                "Paired blocks are tested on single-term scaled inputs, dual shared weights and column relays"
+            )
+        flags.append(("INK_MOE_PAIRED", "1"))
+        sem_ids.append(2)
+        gate_pages, down_pages = 48, 72
+        # These tiles have disjoint lifetimes. CB54 is the router input,
+        # CB0 the paired expert input and CB47 the paired activations.
+        inputs = ttnn.CBDescriptor(
+            total_size=144 * 2048,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (0, 47, 54)
+            ],
+        )
+    else:
+        inputs = buffer(cores, 0, ttnn.bfloat16, 72)
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -136,7 +165,7 @@ def program(
             ),
         ],
         cbs=[
-            buffer(cores, 0, ttnn.bfloat16, 72),
+            inputs,
             buffer(cores, 1, ttnn.bfloat16, gate_pages),
             *(
                 [] if split or share else [buffer(cores, 6, ttnn.bfloat16, 72)]
@@ -145,16 +174,16 @@ def program(
             buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
             buffer(cores, 42, ttnn.float32, 1),
             buffer(cores, 43, ttnn.float32, 1),
-            buffer(cores, 44, ttnn.float32, 8),
-            buffer(cores, 45, ttnn.float32, 1),
-            buffer(cores, 46, ttnn.bfloat16, 2),
-            buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
+            buffer(cores, 44, ttnn.float32, 16 if paired else 8),
+            buffer(cores, 45, ttnn.float32, 2 if paired else 1),
+            buffer(cores, 46, ttnn.bfloat16, 4 if paired else 2),
+            *([] if paired else [buffer(cores, 47, ttnn.bfloat16, 72)]),  # router records then activation tiles
             buffer(cores, 48, ttnn.bfloat16, down_pages),
             buffer(cores, 49, ttnn.float32, 1 if exact else 8),
             *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
             *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-            buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
+            buffer(cores, 50, ttnn.float32, 49 if paired else 42),  # expert assignments and valid counts
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],
     )
