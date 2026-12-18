@@ -67,7 +67,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         raw(workers, 24, (16 if Pipeline.assemble_up else 8) * 16),
     ]
     if full:
-        cbs.append(raw(workers, 22, 4224))
+        if not large:
+            cbs.append(raw(workers, 22, 4224))
         for index, other_index, fmt, tile, nbytes, width in [
             (16, 27, BF16, ttnn.TileDescriptor(ttnn.Tile([m, 32])), 393216 if full.prefetch else 196608, page),
             (1, 26, ttnn.bfloat8_b, ttnn.TileDescriptor(ttnn.Tile([32, 32])), 192 * 1088, 1088),
@@ -84,6 +85,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             )
     else:
         cbs.extend([cb(16, BF16, page, 8 * lead, tiny=True, rows=m), cb(1, ttnn.bfloat8_b, 1088, 2 * 96)])
+    if large:
+        # Preserve the same CB16 base on all up and down workers.
+        cbs.append(raw(ranges(up), 22, 4224))
     kplan = kernel(
         "plan.cpp",
         plan,
@@ -109,14 +113,33 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 # W2 drains the result before launching the next group.
                 assert not Pipeline.stages
                 slots = 1
-                cbs.append(raw(active, 23, (rows - 2048) * 64))
-            cbs.append(cb(0, BF16, page, slots * k, tiny=True, rows=m))
+                # On W2 the latent projection uses CB25 for startup only
+                # and writes CB28. After the projection and the planner
+                # barrier this becomes immutable column storage (CB23).
+                # CB22 on the other RISC is live during the projection.
+                # Its last route has been published before CB0 is used.
+                assert full.l1 and not full.share_tiles
+                for size, ids in ((131072, [23, 25, 28]), (65536, [22, 0])):
+                    cbs.append(
+                        ttnn.CBDescriptor(
+                            core_ranges=active,
+                            total_size=size,
+                            format_descriptors=[
+                                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=32)
+                                if i in (22, 23)
+                                else ttnn.CBFormatDescriptor(buffer_index=i, data_format=BF16, page_size=2048)
+                                for i in ids
+                            ],
+                        )
+                    )
+            else:
+                cbs.append(cb(0, BF16, page, slots * k, tiny=True, rows=m))
         if k == 24 and Pipeline.assemble_up:
             cbs.append(raw(active, 23, 2 * lead * 3 * page + rows * (64 if full else 192)))
         if k == 32:
             if not full and not Pipeline.assemble_up:
                 cbs.append(raw(active, 23, rows * 192))
-            cbs.append(cb(17, BF16, page, 6, tiny=True, rows=m))
+            cbs.append(cb(17, BF16, page, 3 if large else 6, tiny=True, rows=m))
         assert not (Pipeline.networks and Pipeline.lane_networks)
         assert not Pipeline.lane_networks or lanes == 3
         movers = {}

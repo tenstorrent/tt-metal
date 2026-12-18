@@ -1,4 +1,4 @@
-Current item: Reuse gate input storage for the B16 expert cache | Started 2026-12-18T11:53:05Z | Next: Measure real 4096 dispatch, live validation and DSA timing | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Fit 4096 fused prompts under the persistent L1 allocation | Started 2026-12-18T11:55:36Z | Next: Compare contiguous 4096 and masked decode replay | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -599,3 +599,7 @@ GDP paired convolution, projected 4–6 µs per B16 layer from overlap within 83
 |16|110.57|14.666|23.449|62.54%|622.81|42.65|
 
 Simulating B16 via report_reuse.reads with 3 outstanding stripes and horizon 96 gives 122.36,119.56,116.06,114.49 W2 or W1 reads with 16,18,22,28 total slots. Reuse the gate and latent input space after the last projection. Allocate one storage block with the first 96 BF16 tiles for projection weights and the rest for 8-row activation tiles. Reclaim both as BFP8_B only after all projections have reported readiness. Compare 22/18 and 24/19 vs 18/16 (dedicated W1 held at 22). Lower bound saved ~0.22 ms/step at 22/18, excluding overhead. Estimate 0.15 h. 1797594648 mixed RNG negative control reproduced 89/89/75 mismatching tokens from scored/joined/staggered compared to solo. Companion policy queued.
+
+11:55 UTC. 1797594753 disabled resume cap. Two preemptions rather than the one assumed, A at 545 and B at 641. After the 448 shared hit A deviated from cold at generated ID 180. Keep negative control, add focused single-eviction case. 1797594850 schedule 28377095 at 589b63e6aa, B1/32K 8.0254 and 8.0482 ms (67.512/67.321%), 4K 7.7839 and 7.7926 ms (68.133/68.057%). Sampled gains 27.4 and 42.3 µs, all 44800 selected IDs preserved. Enable insertion unrolling.
+
+T4096 initial L1 W2 scratch estimate 776512 bytes vs ~735104 available at 149 KiB config ring in the B16 model (based on 1797573092). Estimate 0.10 h. Alias the latent projection's input configuration and result with the upper 2048 rows of immutable latent columns, written only after the projection. Reuse the route scratch as the sole W2 operand once all routing is done. The single-stage W2 drains its last output before advancing so 3 tiles suffice. Predicted footprint 729280 bytes including the contiguous 120896 byte plan. Check numeric replay, CB overlap and real integrated trace.

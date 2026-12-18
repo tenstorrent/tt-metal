@@ -265,7 +265,7 @@ class MoE:
 
     single_readers = 31
     # W1 prefetch, 8-tile requests and one corrected reciprocal per gate.
-    schedule = 7 | (1 << 16) | (1 << 20) | (1 << 21)
+    schedule = 7 | (1 << 16) | (1 << 20) | (1 << 21) | (6 << 22)
     batch_routing = 0
     profile_workers = False
     precise = True

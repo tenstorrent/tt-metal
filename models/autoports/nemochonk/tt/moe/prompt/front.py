@@ -359,7 +359,9 @@ class Prompt:
         l = self.layer
         ks, cbs, _, _ = expert_parts(l, self.rows, v["selected"], v["latent"], v["products"], self)
         for grid, k in [(self.up, 24), (self.down, 32)]:
-            cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1))
+            # Large W2 windows reuse CB23 for both projection buffers.
+            if k != 32 or self.rows <= 2048:
+                cbs.extend(buffers(ranges(grid), k, self.partitioned, self.l1))
         for f in (self.shared_kernels, self.wide_kernels):
             extra, buf = f()
             ks.extend(extra)
