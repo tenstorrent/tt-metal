@@ -16451,6 +16451,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   whether a NoC0 crossing-free map can help untransposed readers (dt_up bf16 untransposed measured 1.009 with "3").
 - **R2D6-2 (§2.67): OWL1's in-place writes.** Price the L1-sharded output writes with l1_wormhole over writer groups
   released at their own rows' last-block start (the R2D-1 per-row lag), not from one c_last; then re-run OWL1's moves.
+  R2D6 device (OWL1 + I0RT + GPROG vs the default): QB2 292220 every move <= old (bs_cm_m1024 prep 0.963-0.969,
+  bs_rm_m1024 in place 0.962-0.966 / prep 0.992-0.996 on d0-d3, ws_p512 0.865 / 0.985); Galaxy 292363 ws_p512 in place
+  0.967, bs_cm_m256 prep ibw 8 -> 16 1.001 (a repeat decides tie vs the clock-solve move). Held: without BANDS_GPROG,
+  OWL1 moves bs_cm_m256 prep to GATHER P 2 (11 % slower), and GPROG fails (Galaxy 16, QB2 11 cells: P 2's own miss,
+  R2D5-2). OWL1 lands after P 2 is priced and GPROG passes.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
   compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
   zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
