@@ -50,8 +50,6 @@ ones this package applies (the ops' arguments):
                       (092b064748b; measured slower, exabox 287787) (DESIGN.md 2.41 "The fence's cost"; A / B only)
   OW_A64=0            C++: [32, 16] bf8 / bf4 outputs without the fence's 64 B-aligned reads (AMM_OW_A64; NAT15, DESIGN.md
                       2.75: the cause of section 4 NAT8-2; A / B only, wrong data)
-  GATHER_BFP=1        C++: GATHER again for block-float outputs in tiles below 32 rows (DESIGN.md 2.75: excluded since
-                      the l1s_astream slot bug; for the kernel fix's device check / A / B only)
   TR_TDIM=0           C++: transpose_a with 32x16 weight tiles without the packer's tile-dimension reconfig (AMM_TR_TDIM;
                       NAT15, DESIGN.md 2.75: the cause of section 4 NAT8-3; A / B only, wrong data)
   1D_ILTAIL=0         C++: the 1D il price without round 19's barrier tail (the laggards' share of each block past the
@@ -194,7 +192,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "2D_I1VC", "BANDS_GSND", "BANDS_GPROG", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_STRAD", "1D_SDDOOR", "1D_FIT3", "1D_TRAOV", "2D_TRAOV", "2D_BLKMAX", "1D_BLKMAX", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY", "1D_SDOY", "CAL2",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
-                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "OW_A64", "TR_TDIM", "GATHER_BFP"})
+                   "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "OW_A64", "TR_TDIM"})
 
 
 def _check(names, where):

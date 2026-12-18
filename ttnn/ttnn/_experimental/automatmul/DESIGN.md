@@ -13976,7 +13976,11 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (QB2 293403: PCC NaN, DRAM and L1 WIDTH_SHARDED outputs, M 16 / 48); its DRAM fence also read 32 B off. Hotfix
   (host only, tcheda/automatmul-nat15g): no GATHER for these calls (the conversion route). Kernel fix
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
-  as whole slots, as BANDS).
+  as whole slots, as BANDS). Device check (exabox 293725 QB2, 4 dies, M 16 / 48, bf8 / bf4, DRAM / L1 WIDTH_SHARDED out):
+  the old kernel PCC 0.001-0.003 / NaN, the fixed one 0.99994 / 0.984-0.985 (BANDS' values), identical over 8 repeats;
+  100k race tg_bf8 / tg_bf4 on both NoCs, 0 bad words, planted check 1. The head hotfix's conversion route failed
+  outright in ttnn's copy (16x32 sharded -> interleaved: copy_device_operation.cpp:150 tile shape check), so with the
+  fix merged the exclusion is removed: these calls run GATHER natively again.
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
 
 ## 3. Rejected or removed: do not retry
