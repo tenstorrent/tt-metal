@@ -1,4 +1,4 @@
-Current item: Check paired batch-16 triangular solves on live and inactive lanes | Started 2026-12-18T15:27:55Z | Next: Choose GDP prefill and long index defaults from replays | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Test two-pass arithmetic on exact BFP8 input groups | Started 2026-12-18T15:29:20Z | Next: Reduce B1 histogram and score synchronization | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1274,3 +1274,7 @@ Index precision screening estimate 0.08 h. At C1048576, 256→136 B per key woul
 15:27 UTC. [Batched recurrence notes](tt/gdp/notes.md). Pair solves on one worker as a block-diagonal system without combining either user's recurrent state. The sequential triangular work takes about 17 µs after W1, target 4–7 µs saving, estimate 0.13 h. 2,113,536 simulated state and output values identical. Check L0 and L70 on device. Long 1797607587 6330735a26 early stream exact 36.286 µs/token at P811008 vs 37.267 four-sample direct, 35.318 combined direct. Leave early stream off since it lost 1.32 µs at 262144.
 
 15:28 UTC. W1 queue depths 4, 5, 6 and 7 with deferred writes, 0.04 h estimate to seek 2–4 µs of 19 µs late-metadata gap. T512 GDP 1797607682 4345b21127 exact, control 894.993 µs, directed and directed plus two credits 834.336/833.303 µs. Also test the short prompt and 1024 rows.
+
+15:29 UTC. 1797607697 4345b21127 native W1 storage matched its shadow. Layer times 113.259→106.743, 112.901→106.511, 112.277→107.120 µs. 1797607639/7656/7668 DSA T384 all exact. Four-row publish 799/1206/1595/2079 µs, tagged interleaving 764/1164/1594/2023 and interleaved local index 4 764/1192/1520/1885 at P0/2048/16384/32384. Wait for T4096. GDP T128 shares no grouped input columns, so the directed bits are inactive. T1024 control vs directed estimate 0.02 h.
+
+BFP8_B exact layout two-phase arithmetic, estimate 0.07 h. CPU packed test 50,331,648 weights, analytic result and product test in [split expert report](tt/moe/prompt/dual.md). FPU floor 2.63→1.32 ms vs 5.03 ms for BFP8_B reads. Expect 0–300 µs saving per layer in T4096.

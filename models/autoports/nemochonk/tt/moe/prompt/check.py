@@ -264,6 +264,12 @@ def main():
     p.add_argument(
         "--dual", action="store_true", default=MoE.dual, help="split BFP4_B + BFP2_B routed weights on 32-row groups"
     )
+    p.add_argument(
+        "--input-groups",
+        action=argparse.BooleanOptionalAction,
+        default=MoE.input_groups,
+        help="Use the original 32-value MXFP4 input groups in BFP8_B tiles",
+    )
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(Pipeline.fast_dual)])
     p.add_argument(
         "--phases",
@@ -271,7 +277,7 @@ def main():
         type=int,
         choices=(4, 3, 2),
         default=[4],
-        help="Split expert matmul passes. Start with 4 as control. Two passes use phases 0 and 2.",
+        help="Input-group expert matmul passes. Start with 4 as control. Two passes use phases 0 and 2.",
     )
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--read-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.read_mode])
@@ -329,16 +335,18 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
-    if a.phases[0] != 4 or (min(a.phases) < 4 and not a.dual):
-        p.error("Use --dual --phases 4 3 2 for paired checks against HiFi4")
+    reduced = min(a.phases) < 4
+    if a.phases[0] != 4 or (reduced and not (a.dual or a.input_groups)):
+        p.error("Use --input-groups or --dual with --phases 4 3 2 for paired checks against HiFi4")
     if any(a.fast_dual) and not a.dual:
         p.error("--fast-dual 1 requires --dual")
     if a.rows is None:
-        a.rows = [128] if a.dual else [16, 128]
-    if a.dual:
-        if min(a.rows) < 128 or a.compare_prompt:
-            p.error("--dual requires the partitioned prompt path at 128 rows or more")
-        MoE.dual = True
+        a.rows = [128] if a.dual or reduced else [16, 128]
+    if a.dual or reduced:
+        if min(a.rows) < 128 or a.compare_prompt or (min(a.rows) <= 512 and set(a.small_groups) != {32}):
+            p.error("Split weights and reduced phases require the M32 partitioned prompt path from 128 rows")
+    MoE.dual = a.dual
+    MoE.input_groups = a.input_groups
     Prompt.profile_stalls = a.stalls
     Prompt.window = a.window
     Prompt.l1_projection = a.l1_projection
@@ -449,10 +457,10 @@ def main():
                 ):
                     Prompt.fused_mix = fused_mix
                     print("fused mix", fused_mix, flush=True)
-                    if a.dual:
+                    if a.dual or a.input_groups:
                         Pipeline.fast_dual = bool(fast_dual)
                         Pipeline.phases = phases
-                        print("fast dual", fast_dual, "phases", phases, flush=True)
+                        print("dual" if a.dual else "input groups", "fast", fast_dual, "phases", phases, flush=True)
                     Prompt.paired_shared = paired_shared
                     print("paired shared", paired_shared, flush=True)
                     Pipeline.block = block
@@ -546,8 +554,9 @@ def main():
                         assert control.keys() == output.keys()
                         for key in control:
                             assert torch.equal(control[key], output[key]), (i, n, burst, key, fast_dual, phases)
-                        if a.dual:
-                            print("dual snapshots exact", i, n, fast_dual, phases, flush=True)
+                        if a.dual or a.input_groups:
+                            mode = "dual" if a.dual else "input groups"
+                            print(mode, "snapshots exact", i, n, fast_dual, phases, flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
 

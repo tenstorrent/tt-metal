@@ -131,3 +131,44 @@ first to supply the control snapshots. Repeating this comparison with
 `--fast-dual 1` tests the same passes with source-only switching. The
 CPU mocks checked both combinations, each routed matrix and 513 groups
 per role. Estimated 0.07 agent h, actual 0.06 through CPU checks.
+
+### Phase validation on hardware
+
+Job 1797607496 passed all sixteen comparisons with the split HiFi4
+control. Timings in µs include the unchanged routing and projections.
+
+| Layer | Rows | Four passes | Three passes | Phases 0 and 2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 128 | 2633.823 | 2347.213 | 2048.622 |
+| 5 | 512 | 3743.805 | 3359.436 | 2954.456 |
+| 5 | 2048 | 7173.174 | 6442.283 | 5712.167 |
+| 5 | 4096 | 12311.429 | 11110.017 | 9972.049 |
+| 27 | 128 | 1527.329 | 1386.954 | 1245.259 |
+| 27 | 512 | 3086.872 | 2766.607 | 2433.305 |
+| 27 | 2048 | 7178.248 | 6446.670 | 5716.221 |
+| 27 | 4096 | 12466.629 | 11243.227 | 10060.523 |
+
+The 4096-row average saving of 2.373 ms projects to 0.53 s per 32768
+tokens across all 28 layers. The two-pass variant was also about
+235 µs faster than the best historical BFP8_B configuration at T4096.
+Use a matched BFP8_B control before attributing that smaller difference.
+
+### BFP8_B input group control
+
+The `--input-groups --phases 4 2` option in the full prompt check
+reuses the same two-pass schedule without splitting the weights. Each
+BFP8_B face row fits inside one 32-element MXFP4 scale group. The range
+0.5 through 6 fits exactly within four aligned magnitude bits. Even after
+normalization no weight has more than one nonzero fraction bit. A CPU
+check enumerated all code pairs sharing a face, all signed BF16
+significands and 50,331,648 actual weights in the original input layout
+of layers 5 and 27, experts 0, 63, 64, 511. All were exact.
+
+At 1542 groups the BFP8_B weight floor of 5.03 ms exceeds both the
+2.63 ms four-pass and 1.32 ms two-pass busiest-lane compute floors.
+Estimate 0–0.30 ms saving per layer depending on overlap. The default
+layout and default four passes are unchanged. Use distinct version-two
+stream caches for this control. Lower-pass partition checks on this
+layout now use the same 0,2 stride as split operands. The CPU mock
+checked ordinary contiguous projection access and 513 expert groups
+per role. Estimated 0.04 agent h, actual 0.03 through CPU checks.
