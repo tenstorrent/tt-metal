@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
+#include "api/debug/kernel_profiler.hpp"
 
 constexpr uint32_t cb_x = get_compile_time_arg_val(0);
 constexpr uint32_t cb_ones = get_compile_time_arg_val(1);
@@ -97,6 +98,7 @@ void kernel_main() {
     cb_reserve_back(cb_cos, U);
     cb_reserve_back(cb_sin, U);
     {
+        DeviceZoneScopedN("P1W-ROPE");
         const uint32_t c0 = get_write_ptr(cb_cos);
         const uint32_t s0 = get_write_ptr(cb_sin);
         for (uint32_t b = 0; b < B; ++b) {
@@ -120,7 +122,10 @@ void kernel_main() {
 
     // ---- x arrives by multicast from the hub
     cb_reserve_back(cb_x, KTX);
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in_id)), 1);
+    {
+        DeviceZoneScopedN("P1W-WX");
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in_id)), 1);
+    }
     cb_push_back(cb_x, KTX);
 
     // ---- per-head partial sums of squares -> R's slots
@@ -140,6 +145,7 @@ void kernel_main() {
     cb_push_back(cb_rinv, NH);
 
     // ---- outputs, head-transposed into the users' shards
+    DeviceZoneScopedN("P1W-OUT");
     for (uint32_t u = 0; u < U; ++u) {
         // kv units produce 4 tiles (V pair, then K pair); take them 2 at a time so reads never wrap the CB
         const uint32_t npairs = kind[u] == 3 ? 2 : 1;
