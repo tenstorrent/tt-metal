@@ -1,4 +1,4 @@
-Current item: Correct DRAM alignment in the T8192 expert gather | Started 2026-12-18T22:14:07Z | Next: Verify mixed source cases and service shutdown | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Supervise graceful server shutdown and publish profile commands | Started 2026-12-18T22:14:57Z | Next: Verify the T8192 gather and compare batch bandwidth | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -487,28 +487,28 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 21:43:30 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1211 completed attempts, including 129 nonzero exits. See entries [1–800](device_jobs.csv), 801–1211 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 22:16:11 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1227 completed attempts, including 130 nonzero exits. See entries [1–800](device_jobs.csv), 801–1227 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,843.4955 API-equivalent · 3,424,237,767 tokens
+$1,884.3993 API-equivalent · 3,494,287,980 tokens
 
-20.5287 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+21.0736 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3415253243 | 3385612320 | 0 | 6288185 | 3421541428 | 1842.8997 | 101.8640 |
+| gpt-6.3-astra | 3485170454 | 3454527321 | 0 | 6421187 | 3491591641 | 1883.8035 | 104.9042 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3417930802 | 3388216052 | 0 | 6306965 | 3424237767 | 1843.4955 | 20.5287 |
+| Total (elapsed) | 3487848013 | 3457131053 | 0 | 6439967 | 3494287980 | 1884.3993 | 21.0736 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1375897946 | 1364512236 | 0 | 2098403 | 1377996349 | 720.8267 | 20.5287 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 511355964 | 506739676 | 0 | 1028673 | 512384637 | 280.7731 | 20.1107 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 736790568 | 730496011 | 0 | 1464802 | 738255370 | 401.1469 | 20.1956 |
+| main | 1418395548 | 1406648477 | 0 | 2162109 | 1420557657 | 743.1203 | 21.0736 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 511810481 | 507193184 | 0 | 1028859 | 512839340 | 280.9700 | 20.5968 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 783347941 | 776178845 | 0 | 1682445 | 785030386 | 435.1221 | 20.3655 |
-| 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 7860824 | 7685552 | 0 | 13862 | 7874686 | 5.0309 | 0.1964 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 20.4672 |
-| Total (elapsed) | 3417930802 | 3388216052 | 0 | 6306965 | 3424237767 | 1843.4955 | 20.5287 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 798274272 | 790927110 | 0 | 1720183 | 799994455 | 443.9555 | 20.8122 |
+| 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 16258690 | 15920416 | 0 | 36123 | 16294813 | 10.5193 | 0.4827 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 20.9581 |
+| Total (elapsed) | 3487848013 | 3457131053 | 0 | 6439967 | 3494287980 | 1884.3993 | 21.0736 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1091,8 +1091,22 @@ $1,843.4955 API-equivalent · 3,424,237,767 tokens
 | Encode all 81920 routed destinations and 64 release marks in the lane plan | 4106329 | 4084046 | 0 | 7713 | 4114042 | 2.1204 | 0.0549 |
 | Fit 32 projection panels, TP signalling and local workspaces for 8192 rows | 8828635 | 8733353 | 0 | 15086 | 8843721 | 4.8590 | 0.0889 |
 | Compile and compare 8192 expert, dense, embedding and attention windows | 1076232 | 1057875 | 0 | 2419 | 1078651 | 0.6668 | 0.0159 |
-| Diagnose last partial prompt window at 1,048,448 served tokens | 1901512 | 1868650 | 0 | 2574 | 1904086 | 1.1133 | 0.0190 |
-| Total (elapsed) | 3417930802 | 3388216052 | 0 | 6306965 | 3424237767 | 1843.4955 | 20.5287 |
+| Diagnose last partial prompt window at 1,048,448 served tokens | 2065383 | 2030675 | 0 | 2802 | 2068185 | 1.2020 | 0.0250 |
+| Integrate optional 8192-row prefill with scratch and trace limits | 4711352 | 4631805 | 0 | 8038 | 4719390 | 2.8106 | 0.0532 |
+| Use the 16 idle workers in 128-row expert programs | 8942907 | 8870621 | 0 | 12710 | 8955617 | 4.6349 | 0.0513 |
+| Bind rotating GDP output work and half-panel decay for 4096-row prompts | 2134876 | 2122813 | 0 | 3420 | 2138296 | 1.0824 | 0.0170 |
+| Bound batched expert traffic and overlapping activation work | 12711770 | 12571737 | 0 | 22207 | 12733977 | 7.0372 | 0.0614 |
+| Compare warm and cold HTTP replies and model SWE replay time | 5877950 | 5796353 | 0 | 11062 | 5889012 | 3.4138 | 0.0360 |
+| Test a 983040-token BF16 pool against longer SWE conversations | 7353141 | 7268526 | 0 | 13440 | 7366581 | 4.1219 | 0.0559 |
+| Check split BF16 W1 thresholds, default candidates and the large cache | 4274786 | 4189058 | 0 | 10901 | 4285687 | 2.7975 | 0.0515 |
+| Parallelize both MoE input reads over 24 cores each | 6988550 | 6705639 | 0 | 16515 | 7005065 | 5.6061 | 0.0603 |
+| Unify launch, performance, accuracy and evaluation settings | 10335819 | 10214498 | 0 | 23587 | 10359406 | 5.9998 | 0.0741 |
+| Front-load the batched shared expert weights during routing | 1396606 | 1386995 | 0 | 2432 | 1399038 | 0.7290 | 0.0182 |
+| Validate long scan handoff with flowing keys across full chunks | 1464673 | 1456477 | 0 | 1567 | 1466240 | 0.7108 | 0.0137 |
+| Document the release profiles and ensure supervised service shutdown | 1365745 | 1355730 | 0 | 1477 | 1367222 | 0.6815 | 0.0116 |
+| Correct DRAM alignment in the T8192 expert gather | 1081967 | 1075996 | 0 | 2163 | 1084130 | 0.5647 | 0.0138 |
+| Supervise graceful server shutdown and publish profile commands | 1113198 | 1106728 | 0 | 3255 | 1116453 | 0.6247 | 0.0206 |
+| Total (elapsed) | 3487848013 | 3457131053 | 0 | 6439967 | 3494287980 | 1884.3993 | 21.0736 |
 <!-- cost-end -->
 
 ## Experiments from 20:28 UTC, 18 December
@@ -1327,3 +1341,5 @@ serving.release combines all prescribed measurements and evaluations with three 
 22:14 UTC. 1797631981 05bd36b1e0 T4096 --dram-reorder 1 failed routed output at L5 (relative .700134, PCC .749139). Gate, latent, shortcut, shared and FFN input all still correct. The address simulation counted bytes but missed a transport constraint. Like 52448ca894 earlier, 32-byte DRAM reads had inconsistent low address bits. In 32 rows and 3 columns the source face addresses are at 0 and 32 modulo 64, whereas both destination faces are at (row % 2)*32. Exactly 96 of 192 reads violate congruence. Stage 32×192=6144 B in the unoccupied column space, then issue local reads after the DRAM barrier. T8192 sacrifices another 96 column rows. Estimate 0.09 h, no extra L1. Keep the original fp32 and exact program tests.
 
 22:14 UTC. Aligned staging 0.020 h through host checks. All 192 faces target distinct aligned addresses with staging in the skipped column rows. Checked all eight banks at every row in 4096 modes 1,2,3 and 8192 modes 2,3, including that all scratch rows lie inside the DRAM-backed range. A first barrier retires local and off-chip source reads before splitting staged rows into faces. A second barrier still precedes publication.
+
+22:16 UTC. Service control, invocation examples and CPU verification took 0.044 h active, apart from fixing gather alignment. The supervisor sends SIGINT only to its own application at the first termination request. Existing watchdog and diagnostics remain in force and include a 90 s ceiling for application shutdown. A child in a separate process group exited 0 and prior handlers were restored, and a second signal could not extend the deadline. 234+7 host checks passed. The user documentation now names serving.release as the primary launcher and gives the exact acquisition and validation commands.

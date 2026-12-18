@@ -25,10 +25,12 @@ accuracy, validation and remaining limitations.
   `734979ee6f2e51b194a223139ce58b00f7a6dde2`. The local snapshot needs
   `params.json`, `tekken.json`, `consolidated.safetensors.index.json` and
   all four weight shards. The launcher uses offline mode. Set `HF_HOME`
-  to the local Hugging Face cache, or use `--path` for the snapshot directory.
+  to the local Hugging Face cache. The launcher also accepts a pinned
+  snapshot directory in `NEMO_MODEL_PATH`.
 - Allow about 90 GiB of additional local storage for packed weights, plus
   space for kernel caches and logs. Use a separate packed cache per checkpoint.
-  Without `--cache` the model writes to `$HF_HOME/tt-nemochonk/<revision>`.
+  By default `serving.release` uses `.work/cache` under this model folder.
+  Pass `--cache` to select another absolute path.
 
 Start in the tt-metal repository root with the prepared stack.
 
@@ -49,19 +51,18 @@ index, four safetensors headers and file sizes. Add `--full` to hash all
 also checks the installed plugin's capability calls and runs its seeded
 sampling decision on the CPU, including scheduled row order and min_p.
 
-The dry run checks the configuration and tokenizer paths and prints the
-generated arguments. Its temporary tokenizer directory disappears at exit.
+The dry run prints the selected module and all of its launch flags.
 Use the launcher itself for a live server. The stack check resolves the
 tokenizer, TT model registration and scheduler options. Both plugin checks
 disable automatic discovery and prevent device imports.
 
 ```bash
 python -B -m models.autoports.nemochonk.serving.preflight
-python -B -m models.autoports.nemochonk.serving.launch --dry-run --cache "$CACHE"
+python -B -m models.autoports.nemochonk.serving.release --dry-run
 python -B -m models.autoports.nemochonk.serving.check_stack
 OMP_NUM_THREADS=1 python -B -m unittest \
   models.autoports.nemochonk.tt.{test_cache_size,test_generator,prefix.test_cache,prefix.test_generated} \
-  models.autoports.nemochonk.serving.{test_dispatch,test_adapter,test_sweep,test_grading,test_review,test_spec_sweep,test_proxy,test_preflight,sampler.test_penalties}
+  models.autoports.nemochonk.serving.{test_release,test_supervisor,test_dispatch,test_adapter,test_sweep,test_grading,test_review,test_spec_sweep,test_proxy,test_preflight,sampler.test_penalties}
 ```
 
 ## Launch and send a request
@@ -77,7 +78,7 @@ job log and outputs under `.work/`.
 
 ```bash
 python "$MODEL_DIR/job.py" --timeout 2400 --stall 600 \
-  serving.evaluate probe --cache "$CACHE" --users 4 --context 4096 --chunk 2048
+  serving.release probe
 ```
 
 For interactive requests, run the launcher as a separate supervised job
@@ -86,9 +87,15 @@ Tekken vocabulary alongside a temporary view of [the text scheduler
 configuration](serving/text/config.json).
 
 ```bash
-python -m models.autoports.nemochonk.serving.launch \
-  --cache "$CACHE" --users 16 --context 32768 --port 8187
+python "$MODEL_DIR/job.py" --timeout 28800 --stall 900 \
+  serving.release serve --port 8187
 ```
+
+The supervisor prints the log path. These limits allow an eight-hour
+service window with a 15-minute log inactivity watchdog. Use Ctrl-C to
+stop the supervised server cleanly before either watchdog expires.
+The job directory records both repositories' revisions. The model loads
+from the committed source snapshot, so commit any changes before launch.
 
 Once the server is ready, use a second shell on the same host.
 
@@ -107,132 +114,94 @@ selection. Reasoning uses the native top-level `reasoning_effort` field with
 recipe. Reasoning consumes output tokens and can precede visible content.
 The default sampling values are temperature 1, top_p 1 and min_p 0.005.
 Eligible greedy and full-vocabulary requests use device sampling for
-the first token and decode. Use `--no-device-prefill` for host first-token
-sampling. The stand-in, device penalty mode and page-logit audit
-automatically use host first-token sampling. Penalties,
-logprobs and structured requests can require host sampling. The experimental
-`--device-penalties` option enables resident repetition, frequency and
-presence penalties.
-
-By default, an eligible seeded request keeps its device draw when a
-companion needs host sampling or the request asks for raw logprobs.
-This covers stochastic full-vocabulary rows with neutral penalties.
-Grammar constraints, custom logits processors, token restrictions and
-some batch policies require the host sampler for everyone. Device draws
-in mixed batches require device prefill and automatic seeding, and are
-disabled with generated-prefix snapshots. Use
-`--no-device-seeded-companions` to disable this feature, or
-`--seeded-sampling-policy host` to keep seeded requests on the CPU
-across both prefill and decode.
+the first token and decode. Structured responses, logprobs, penalties
+and other sampling constraints can send steps to the host. Model and
+scheduler flags in the lower-level launch and test tools are for
+controlled comparisons. Inspect them with `serving.release --dry-run`.
 
 ## Memory and request state
 
-The model stores the routed experts and vocabulary projection in
-BFP8_B. The output head accumulates in FP32. Paged KV and the recurrent
-state use independent storage. Request slots share physical KV pages
-only when the server can reuse a prefix with the matching recurrent state.
+`serving.release` selects one of the following [profiles](serving/profiles.py).
+For interactive chat with prompt reuse, add `--profile conversation`.
+For a single long document, use `--profile million`. Context includes
+the generated tokens. KV capacity is shared across active requests.
 
-| Option | Default | Meaning |
-| --- | ---: | --- |
-| `--users` | 16 | Concurrent slots, from 1 to 16 |
-| `--context` | 32,768 | Per-request prompt plus generation limit, up to 1,048,576 |
-| `--kv-tokens` | automatic | Shared KV pool before rounding and output guards |
-| `--chunk` | automatic | Scheduler budget per iteration, normally 4,096 or 2,048 |
-| `--prefill-4096` | automatic | Force the 4,096-row trace, or disable with `--no-prefill-4096` |
-| `--prefill-256` | off | Add a bucket for 129–256 rows and reserve an extra 16 MB |
-| `--prefill-1024` | off | Add an intermediate bucket for 513–1,024 rows and reserve an extra 16 MB |
-| `--trace-bytes` | automatic | Per-chip trace reserve, 64–192 MB before any intermediate bucket |
-| `--pack-prefill` | automatic | Select 4, 8 (experimental) or 16 lanes, or 0 for serial prefill |
-| `--coalesce-ms` | automatic | Allow up to 8 ms for concurrent short requests at idle with 16 packed lanes and a chunk of at least 2,048 tokens. Set 0 to disable. |
-| `--ring-kib` | 149 | Kernel configuration ring size |
-| `--prefix-slots` | 0 | Optional recurrent-state snapshots, up to 32 |
-
-The standard 16-user server uses a 4,096-row prompt trace and
-16-lane packing. Automatic 4,096-row traces require a BF16 KV pool,
-context of 4,096–131,072 tokens, the full model, prefix caching and
-device penalties off, and sufficient trace space. A smaller explicit
-`--chunk` selects the usual 2,048-row maximum trace instead.
-The scheduler budget defaults to the largest physical trace size.
-Set `--chunk 2048 --no-prefill-4096 --pack-prefill 4` for a controlled
-comparison with four lanes and 2,048-row prompts.
-
-The server shares feed-forward work for complete cold prompts of
-5–128 tokens each. With 16 users, BF16 KV, device penalties off and
-a scheduler budget of at least 1,792, groups of 14–16 can run together.
-Smaller groups use a four-lane trace for three or four requests when
-available. Each request has distinct state, page table and attention
-history. Long prompts, partial prompts and prefix-enabled sessions
-take the serial path. At an idle server, the scheduler can wait briefly
-when it sees more than one outstanding short request. A lone request
-starts immediately. Set `--coalesce-ms 0` to disable the wait.
-
-The optional `--pack-gdp` shares GDP projection work across the selected
-packing width while keeping recurrent histories separate. The four-lane
-fallback of a wider trace retains the serial GDP schedule. The separate
-`--pack-mixed` switch gathers eligible rows around longer inputs. Together
-with `--pack-gdp --pack-prefill 16` it lowers the occupancy threshold to
-nine short prompts. Leave these experimental switches off for the
-standard service profile.
-
-| Maximum physical rows | Serial | Four lanes | Eight lanes | Sixteen lanes |
-| --- | ---: | ---: | ---: | ---: |
-| 2,048 | 64 MB | 96 MB | 128 MB | 160 MB |
-| 4,096 | 96 MB | 128 MB | 160 MB | 192 MB |
-
-Trace sizes use decimal MB. An explicit `--trace-bytes` limits automatic
-selection. The server first reserves room for the physical traces and
-four lanes where applicable, then enables 16 lanes if space permits.
-
-Automatic KV sizing uses `max(context, min(users * context, 524288))`.
-The plugin rounds up to 32-token pages and reserves an additional page per
-user. The pool must fit at least one full request. Large contexts can
-exhaust the shared pool before all slots reach their individual limit.
-Above 589,824 physical tokens the attention cache uses BFP8_B KV with a
-BF16 indexer. The configured context limit alone does not guarantee enough
-free memory for a particular launch.
-
-Experimental `--dual` stores routed experts as paired BFP4_B and BFP2_B
-tiles. Adding `--bf16-million` keeps BF16 KV for a one-user million-token
-pool. For example, use `--users 1 --context 1048576 --kv-tokens 1048576
---dual --bf16-million`. The separate `--shadow-v` option selects mixed
-GDP projection weights with BF16 value stripes from layer 1 onward.
-See the report for the precision settings of each measured result.
-
-API checks and `serving.check_model` use automatic KV and trace budgets
-unless overridden. The direct B1
-comparison in `check_model --direct` uses its own 64 MB default.
-Throughput sweeps reserve the full requested concurrency. For example,
-the standard 16-user profile explicitly requests 526,336 KV tokens
-to fit sixteen 32,768-token prompts and 128 output tokens per user.
-
-The `serving.evaluate` wrapper supplies task defaults for its standard
-invocations. Explicit options can change these settings.
-
-| Task | Users | Context | KV tokens | Chunk | Prefix snapshots |
+| Profile | Users | Context | KV tokens | Prompt chunk | Recurrent snapshots |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| GPQA | 16 | 73,728 | 589,312 | 4,096 | 0 |
-| SWE | 8 | 131,072 | 524,288 | 2,048 | 32 |
+| standard (default) | 16 | 73,728 | 589,312 | 4,096 | 0 |
+| conversation | 16 | 131,072 | 983,040 | 4,096 | 32 |
+| million | 1 | 1,048,576 | 1,048,576 | 4,096 | 0 |
 
-SWE also enables the intermediate 1,024-row trace. For multi-turn
-sessions on the ordinary launcher, `--prefix-slots 16` enables automatic
-prefix caching with 16 recurrent snapshots. Only complete pages written during prefill
-are published for reuse. The next request computes any previous actions
-and tool observations as part of its prompt. This keeps the recurrent
-snapshot and attention cache on the same numerical path.
+The standard profile serves independent requests. It can combine up to
+16 short rows while keeping their attention state and recurrent histories
+separate. The scheduler allows 12 ms to form a batch when several short
+requests are pending at idle. A lone request starts immediately.
+Conversation uses a 1,024-row intermediate trace and automatic prefix
+caching. Only complete prompt pages with a corresponding recurrent
+snapshot are reused. The next turn processes previous actions and tool
+output as prompt text. See [snapshot ownership](tt/prefix/notes.md).
 
-With 12–16 users and prompt-only caching, `--prefix-retire` experimentally
-allows a newer prompt to replace an uncontested snapshot as soon as
-the device restore is queued. Shared snapshots stay pinned while their
-request owners live. Compare `retired_pins`, `skipped` and `reused` in
-server step logs before using this policy for long sessions.
-Keep the experimental `--prefix-generated` and `--prefix-tail` off for
-exact replay. The former allows generated pages and can change logits
-and selected tokens. The latter tries a shorter aligned prompt boundary.
-See the [memory budget and validation](tt/prefix/notes.md).
-Only the reset probes opt into `--dev-mode` for `/reset_prefix_cache`.
-Ordinary clients can use the API and metrics with development routes off.
-`--log-replies` and `--log-token-ids` store sensitive request data in the
-current working directory. Enable them only in a private job directory.
+The routed expert matrices use BFP4_B and BFP2_B planes, preserving
+the checkpoint exponent groups. Shared W1 uses BF16. Ordered GDP
+projections retain BF16 value stripes and the first GDP layer uses
+BF16. The BFP8_B output head accumulates in FP32. Each profile uses
+BF16 attention keys, values and index keys with 32-token pages and
+an additional guard page per user. The million-token profile uses
+XOR page order.
 
-See [the generator interface](tt/README.md), [CPU reference](reference/notes.md)
-and [evaluation setup](eval/notes.md) for implementation and tooling details.
+## Reproduce the measurements
+
+Use the same committed revision and the same weight cache for all
+measurements. The supervisor queues jobs behind the device lock.
+Stop an interactive service before using the mesh for validation.
+The examples use the prepared CPU references in `reference/_local` and
+evaluation dependencies in `eval/_local`. The [reference notes](reference/notes.md)
+and [evaluation notes](eval/notes.md) describe those inputs.
+
+```bash
+run_nemochonk() {
+    python "$MODEL_DIR/job.py" --timeout 3600 --stall 600 serving.release "$@"
+}
+run_nemochonk accuracy
+run_nemochonk accuracy --profile million
+run_nemochonk decode-one
+run_nemochonk decode
+run_nemochonk decode --profile million
+run_nemochonk prompt
+run_nemochonk prompt --profile million
+run_nemochonk http
+run_nemochonk http --profile million
+run_nemochonk api
+run_nemochonk gpqa10
+run_nemochonk swe-short
+```
+
+The standard HTTP sweep launches at full service capacity. The million
+HTTP prompt uses 1,048,448 tokens to leave room for 128 outputs. The
+separate cold prompt measurement includes all 1,048,576 input tokens.
+`decode-one` selects the one-row trace with the standard weights.
+Use `carry` with the saved long FP32 state for an additional final-window
+accuracy check.
+
+Each supervised job keeps its log and outputs in `.work/<epoch>-<commit>`.
+After `swe-short`, set `SWE_JOB` to the absolute path of its job directory
+to compare teacher-forced logits, staggered sessions and 16 concurrent
+five-turn trajectories with their respective cold controls.
+
+```bash
+run_nemochonk accuracy --profile conversation --load-log "$SWE_JOB"
+run_nemochonk stagger --load-log "$SWE_JOB"
+run_nemochonk turns --load-log "$SWE_JOB"
+python "$MODEL_DIR/job.py" --timeout 28800 --stall 900 serving.release gpqa198
+python "$MODEL_DIR/job.py" --timeout 43200 --stall 900 serving.release swe100
+```
+
+The API suite needs the pinned test checkout and its isolated interpreter.
+SWE uses the dedicated solver environment and the qualified
+[SWE-100 image manifest](eval/SWE100.md). GPQA uses the standard profile.
+SWE uses conversation. The evaluation tools retain requests, tool calls,
+responses and sampling counters inside the job directory. Keep these
+logs private. Development reset endpoints stay off in ordinary service.
+
+See [the generator interface](tt/README.md) for lower-level usage and
+[the report](REPORT.md) for which checks have passed on each revision.

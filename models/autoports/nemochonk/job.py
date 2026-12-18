@@ -91,20 +91,52 @@ def main():
         return execute(a, rev, name, snapshot, source)
 
 
+@contextmanager
+def stop_requests():
+    """Defer terminal signals while the supervisor owns the device session."""
+    signals = (signal.SIGINT, signal.SIGTERM)
+    requested = False
+    sent = None
+
+    def request(signum, frame):
+        nonlocal requested
+        requested = True
+
+    def expired(proc):
+        nonlocal sent
+        if requested and sent is None:
+            # Match check_server. Only the application parent initiates
+            # shutdown so its engine can finish outstanding work.
+            sent = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+        return sent is not None and time.monotonic() - sent >= 90
+
+    previous = {s: signal.signal(s, request) for s in signals}
+    try:
+        yield expired
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+
 def execute(a, rev, name, snapshot, source):
     archive = sp.check_output(["git", "archive", rev, HERE.relative_to(ROOT)])
     sp.run(["tar", "-xf", "-"], cwd=source, input=archive, check=True)
     env = dict(os.environ, TT_METAL_HOME=str(ROOT), PYTHONPATH=f"{source}:{ROOT}", PYTHONUNBUFFERED="1")
     cmd = [sys.executable, "-m", "models.autoports.nemochonk." + a.module, *a.args]
     log = snapshot / "output.log"
-    with (WORK / "jobs.log").open("a", buffering=1) as jobs, log.open("w") as out:
+    with stop_requests() as stop_expired, (WORK / "jobs.log").open("a", buffering=1) as jobs, log.open("w") as out:
         print(now(), rev, name, cmd, file=jobs)
         print(log, flush=True)
         proc = sp.Popen(cmd, cwd=snapshot, env=env, stdout=out, stderr=sp.STDOUT, start_new_session=True)
         start = time.monotonic()
         try:
             while proc.poll() is None:
-                if time.monotonic() - start > a.timeout or time.time() - log.stat().st_mtime > a.stall:
+                if (
+                    stop_expired(proc)
+                    or time.monotonic() - start > a.timeout
+                    or time.time() - log.stat().st_mtime > a.stall
+                ):
                     print(now(), "watchdog", file=jobs)
                     try:
                         diag = sp.Popen([sys.executable, "tools/tt-triage.py"], stdout=out, stderr=sp.STDOUT, env=env)
