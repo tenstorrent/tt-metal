@@ -78,7 +78,16 @@ def run(mesh):
     k = rand(128, 128)
     expected = ((q.float() @ k.float().T).relu() * w.float()).view(4, 8, 128).sum(0)
     baseline = None
-    for flags in [(), ("PAIRED_SCORES",), ("FAST_TILES",), ("FAST_TILES", "PAIRED_SCORES"), ("TILED_INDEX_CACHE",)]:
+    for flags in [
+        (),
+        ("PAIRED_SCORES",),
+        ("FAST_TILES",),
+        ("FAST_TILES", "PAIRED_SCORES"),
+        ("TILED_INDEX_CACHE",),
+        ("BLEND_AND_SCREEN",),
+        ("PAIRED_SCORES", "BLEND_AND_SCREEN"),
+        ("TILED_INDEX_CACHE", "BLEND_AND_SCREEN"),
+    ]:
         keys = tiled(k) if "TILED_INDEX_CACHE" in flags else k.flatten()
         x = upload(torch.cat([q.flatten(), tiled(w.expand(32, 32)), keys]), ttnn.bfloat16)
         y = upload(torch.zeros(4096), ttnn.float32)

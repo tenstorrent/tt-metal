@@ -75,6 +75,7 @@ def bind(
     third_direct=False,
     resident_compact=False,
     expand_compact=False,
+    interleave_rows=False,
     fast_refine=False,
     four_head_refine=False,
     local_refine=False,
@@ -569,6 +570,12 @@ def bind(
         assert queries == 8 and shards == 6 and n == 96 and tokens == 512
         assert pt_bytes >= 32768 and block_size % 32 == 0 and not (local_kv or local_index)
         cache_options.append(("RESIDENT_COMPACT", "1"))
+    if interleave_rows:
+        assert block_size % 32 == 0 and not cache.TILED_INDEX
+        assert (short_direct and split_direct and queries == shards == 4) or (
+            early_direct and split_index and queries == 8 and shards == 6
+        )
+        cache_options.append(("INTERLEAVE_ROWS", "1"))
     if third_direct:
         assert early_direct and split_index and queries == 8 and shards == 6 and n == 96 and tokens == 512
         assert not (burst or tagged_index or peer_index)

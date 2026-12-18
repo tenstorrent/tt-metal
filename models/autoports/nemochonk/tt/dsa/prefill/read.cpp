@@ -388,14 +388,25 @@ void kernel_main() {
 #endif
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(SECOND_LOGITS));
-                for (uint32_t j = 0; 1 + 2 * j < nr; ++j) {
+                const auto odd_row = [&](uint32_t j) {
 #ifdef SHORT_DIRECT
                     static_assert(QUERIES == 4 && SHARDS == 4);
-                    const auto dst = get_read_ptr(SORT) + (1 + 2 * j) * 32768;
+                    return get_read_ptr(SORT) + (1 + 2 * j) * 32768;
 #else
-                    const auto dst = hist + 131072 + j * direct_mid(end) * 4;
+                    return hist + 131072 + j * direct_mid(end) * 4;
 #endif
-                    add_scores(1 + j * 2, start + i - lo, k - lo, hi - lo, scores, dst, hist, odd_sizes[j]);
+                };
+#ifdef INTERLEAVE_ROWS
+                if (nr == 4 && k + 32 <= start + i + 2) {
+                    add_row_pair<1>(scores, odd_row(0), odd_row(1), hist, odd_sizes[0]);
+                    odd_sizes[0] += 32;
+                    odd_sizes[1] += 32;
+                } else
+#endif
+                {
+                    for (uint32_t j = 0; 1 + 2 * j < nr; ++j) {
+                        add_scores(1 + j * 2, start + i - lo, k - lo, hi - lo, scores, odd_row(j), hist, odd_sizes[j]);
+                    }
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
 #ifdef SHORT_SCAN

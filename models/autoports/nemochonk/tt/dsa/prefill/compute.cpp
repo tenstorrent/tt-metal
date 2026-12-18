@@ -162,6 +162,34 @@ inline sfpi::vFloat compare_shift(sfpi::vFloat a) {
     }
     return sfpi::max(a, b);
 }
+#ifdef BLEND_AND_SCREEN
+// One register for each face is live across the rejection reduction.
+// Every store targets either its original slot or an already read head.
+template <uint32_t W, uint32_t Face>
+inline sfpi::vFloat mixed_register() {
+    auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face]);
+    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 4]) + v;
+    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 16]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 16]) + v;
+    return sfpi::max(sfpi::vFloat(sfpi::dst_reg[Face + 20]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + Face + 20]) + v;
+}
+
+template <uint32_t W>
+inline void blend_and_screen() {
+    static_assert(QUERIES == 8);
+#pragma GCC unroll 4
+    for (uint32_t r = 0; r < 4; ++r) {
+        auto a = mixed_register<W, 0>();
+        auto b = mixed_register<W, 8>();
+        sfpi::dst_reg[0] = a;
+        sfpi::dst_reg[8] = b;
+        auto m = compare_shift<1>(sfpi::max(a, b));
+        m = compare_shift<2>(m);
+        sfpi::dst_reg[4] = compare_shift<4>(m);
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
 inline void score_maxima() {
 #ifdef ROW_MAX
     // Combine both registers of each face, then reduce all eight
@@ -248,11 +276,16 @@ ALWI void rank_scores(
         copy_init(WEIGHTS);
         copy_tile(WEIGHTS, 0, 2);
         binop_with_scalar_tile_init();
+#ifdef BLEND_AND_SCREEN
+        MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<64>, 0, VectorMode::RC_custom)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<32>, 1, VectorMode::RC_custom)));
+#else
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<64>, 0, VectorMode::R)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 1, VectorMode::R)));
 #ifdef MAX_SCORES
         MATH((_llk_math_eltwise_unary_sfpu_params_(score_maxima, 0, VectorMode::RC_custom)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(score_maxima, 1, VectorMode::RC_custom)));
+#endif
 #endif
         pack_result<LOGITS, 2>();
         cb_push_back(LOGITS, 2);
@@ -297,9 +330,13 @@ ALWI void rank_scores(
         copy_init(WEIGHTS);
         copy_tile(WEIGHTS, 0, 1);
         binop_with_scalar_tile_init();
+#ifdef BLEND_AND_SCREEN
+        MATH((_llk_math_eltwise_unary_sfpu_params_(blend_and_screen<32>, 0, VectorMode::RC_custom)));
+#else
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 0, VectorMode::R)));
 #ifdef MAX_SCORES
         MATH((_llk_math_eltwise_unary_sfpu_params_(score_maxima, 0, VectorMode::RC_custom)));
+#endif
 #endif
         pack_result<LOGITS>();
         cb_push_back(LOGITS, 1);

@@ -1,4 +1,4 @@
-Current item: Track required expert bytes from the instantiated model | Started 2026-12-18T14:39:24Z | Next: Test tighter B16 memory and projection limits | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Fuse DSA score mixing and rejection bounds on SFPU | Started 2026-12-18T14:41:01Z | Next: Compare projection precision and compact expert probes | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1166,3 +1166,5 @@ Correction to the 14:18 bound. HiFi4 has 64 peak cycles/tile, 256 for all four m
 14:38 UTC. 1797604561 46cfabe7b1 B1 C1048576 forward 10.9872, feedback 11.0247 ms with BFP8_B vocabulary and filter, DRAM shares 57.524/57.328%, down 1.16 ms sampled from 78a7ef7c41. Pinned histogram trial bound on P811008 (estimate 0.15 h). A busy worker holds up to 889 selected tokens, median busiest worker needs 1811–3862 comparisons and 716–1274 shifts depending on layer. Bitmaps could save 11–23 µs/layer of chronological ordering. 1797604413 passed full ties at 1M with 166.06 µs in distribution. Cross-check against exact ordering on saved projections.
 
 14:40 UTC. Stage and expert-union verification updated through 1797604561 and 1797604442. At 1M attention takes 4.224 ms of 11.025 ms, 2.850 ms over its 1.374 ms DRAM floor. Accounting estimate 0.05 h. The model now reports the actual expert layout from all 28 layers in offline benchmarks. Recompute each logged floor with the measured expert union and stored tile width. Historical 1088-byte checks remain in force and split runs must match their 896-byte charge. No mixed-layer format. 1797604326 BF16 direct tilizer exact, median scan 627.55→628.04 µs and attention 443.97→439.77, within noise. Hold.
+
+14:41 UTC. Estimate 0.08 h for fused index score blend and screening. Q8 loads two faces of 4 SFPU registers each, writes the mixed values, reconfigures the SFPU and reloads all eight values for maxima. Preserve products and accumulation order but consume both mixed registers directly, eliminating eight loads and a function setup, skip the four face bumps. At 5459 pages per 512-token epoch every 50 cycles/page saved is worth up to 0.395 µs/token near 1M, ~1.66 s over the whole prompt if critical. Test on resident pages first, including bitwise output.

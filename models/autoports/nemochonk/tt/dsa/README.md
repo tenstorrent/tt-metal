@@ -1777,3 +1777,27 @@ matched a separate stable CPU top-k. The tp_bitmap mode uses the
 existing synchronous reads and tp_stream_bitmap adds the two-page
 pipeline. When every replay variant uses TP, compare against
 tp_filter_dual to preserve the original chronological output order.
+
+### Interleave two direct score rows
+
+Estimate 0.13 h. Job 1797604326 with 32384 history tokens and a
+384-row BF16 window consumed 524.3 µs in the odd-row selector and
+518.1 µs in the even one, running concurrently. Each processes
+16384 scores in a full window, about 43 cycles per key at 1.35 GHz.
+At one scalar memory instruction per cycle, reading a score and
+counter then storing both has a 48.5 µs floor. Index-key DRAM traffic
+at 512 GB/s takes at least 393.2 µs on this layout and the FPU
+products alone take 194.2 µs per worker. Saving ten issue cycles per
+key could remove up to 121 µs per window and about 40 ms over eight
+layers through a cold 32K prompt. At the last compact window the
+three-shard layout reads roughly 21845 keys per processor. Interleave
+two independent row histograms and avoid sign branches, preserving
+every in-row read/modify/write order and the IEEE signed-zero rule.
+
+Implementation and host checks took 0.04 h. A mock checked 1904826
+output key words, including 7999 full tile pairs, and all histogram
+bins under repeated keys, branch-cut values, both zero signs and
+partial score pages. Clang RV32IM+Zba+Zbb generated a branch-free
+paired inner loop, issuing both independent counter loads before
+either increment. Use --interleave-rows on a paired direct scan.
+The long sparse selection path keeps its original histogram logic.

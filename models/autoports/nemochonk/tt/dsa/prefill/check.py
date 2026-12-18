@@ -83,6 +83,7 @@ def run(
     ordered_bits,
     early_direct,
     third_direct,
+    interleave_rows,
     fast_refine,
     four_head_refine,
     local_refine,
@@ -294,6 +295,7 @@ def run(
         align_cutoff=align_cutoff,
         global_cutoff=global_cutoff,
         third_direct=third_direct,
+        interleave_rows=interleave_rows,
         sample_threshold=sample_threshold,
         fast_cutoff=fast_cutoff,
         fifth_cutoff=fifth_cutoff,
@@ -690,6 +692,7 @@ def check_case(mesh, args, ckpt, path):
                 a.ordered_bits,
                 a.early_direct,
                 a.third_direct,
+                a.interleave_rows,
                 a.fast_refine,
                 a.four_head_refine,
                 a.local_refine,
@@ -849,6 +852,7 @@ def main():
     parser.add_argument("--canonical", action="store_true")
     parser.add_argument("--ordered-bits", action="store_true")
     parser.add_argument("--third-direct", action="store_true")
+    parser.add_argument("--interleave-rows", action="store_true")
     parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--fast-refine", action="store_true")
     parser.add_argument("--four-head-refine", action="store_true")

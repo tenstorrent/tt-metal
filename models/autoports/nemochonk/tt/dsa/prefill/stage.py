@@ -43,6 +43,7 @@ class DSA:
     third_direct = False
     resident_compact = False
     expand_compact = False
+    interleave_rows = False
     fast_refine = False
     four_head_refine = False
     local_refine = False
@@ -239,6 +240,7 @@ class DSA:
                 share_short=self.share_short and parallel,
                 local_kv=self.local_kv and parallel,
                 local_index=self.local_index if parallel else 0,
+                interleave_rows=self.interleave_rows and (parallel or (queries, shards) == (8, 6)),
                 fast_tiles=self.fast_tiles and parallel,
                 fast_compact=self.fast_compact and (queries, shards) == (8, 6) and self.cache[2].shape[-1] == 272,
                 half_index=self.half_index and parallel,

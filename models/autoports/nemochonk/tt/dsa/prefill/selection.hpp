@@ -141,6 +141,41 @@ constexpr uint32_t score_offset(uint32_t r, uint32_t j) {
     return (col / 16) * 256 + r * 16 + col % 16;
 }
 
+#ifdef INTERLEAVE_ROWS
+inline uint32_t direct_key(uint32_t bits) {
+    const auto key = bits ^ ((0u - (bits >> 31)) | 0x80000000u);
+    return key + (bits == 0x80000000u);
+}
+
+// The two histograms are disjoint even when both rows have the same
+// score. Issue the independent increments together, preserving bank
+// order within each row so consecutive equal digits still accumulate.
+template <uint32_t Odd>
+inline void add_row_pair(
+    volatile tt_l1_ptr uint32_t* scores, uint32_t first, uint32_t second, uint32_t histogram, uint32_t size) {
+    static_assert(PACKED_KEYS);
+    auto out0 = words(first) + size;
+    auto out1 = words(second) + size;
+    auto h0 = words(histogram + Odd * 8192);
+    auto h1 = h0 + 4096;
+    for (uint32_t row = 0; row < 4; ++row, ++scores) {
+#pragma GCC unroll 8
+        for (uint32_t bank = 0; bank < 8; ++bank) {
+            const auto j = row * 8 + bank;
+            const auto at = Odd * 16 + (bank / 4) * 256 + (bank % 4) * 4;
+            const auto a = scores[at], b = scores[at + 32];
+            const auto key0 = direct_key(a), key1 = direct_key(b);
+            auto counter0 = h0 + coarse(key0), counter1 = h1 + coarse(key1);
+            const auto x = counter0[0], y = counter1[0];
+            out0[j] = key0;
+            out1[j] = key1;
+            counter0[0] = x + 1;
+            counter1[0] = y + 1;
+        }
+    }
+}
+#endif
+
 inline void add_scores(
     uint32_t r,
     uint32_t first,

@@ -34,6 +34,7 @@ def main():
         "third_direct",
         "resident_compact",
         "expand_compact",
+        "interleave_rows",
         "fast_refine",
         "four_head_refine",
         "local_refine",

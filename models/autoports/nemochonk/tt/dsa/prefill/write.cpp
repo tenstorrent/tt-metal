@@ -391,8 +391,17 @@ inline void index(
 #endif
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(LOGITS));
-                for (uint32_t r = 0; r < nr; r += step) {
-                    add_scores(r, first, k, end, scores, row_addr(r), hist, sizes[r]);
+#ifdef INTERLEAVE_ROWS
+                if (direct && step == 2 && nr == 4 && k + 32 <= first + 1) {
+                    add_row_pair<0>(scores, row_addr(0), row_addr(2), hist, sizes[0]);
+                    sizes[0] += 32;
+                    sizes[2] += 32;
+                } else
+#endif
+                {
+                    for (uint32_t r = 0; r < nr; r += step) {
+                        add_scores(r, first, k, end, scores, row_addr(r), hist, sizes[r]);
+                    }
                 }
 
 #ifdef PROBE_INDEX
