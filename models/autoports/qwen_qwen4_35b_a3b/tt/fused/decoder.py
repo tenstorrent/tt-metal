@@ -99,7 +99,16 @@ class Qwen4Decoder:
                     )
             seq.append((f"L{li}.attn", lambda p=p: p.run(0)))
             cur ^= 1
-            p = MoeLayer(sh, L, li, B, self.hx[cur], self.hx[1 - cur], forced_ids=torch.zeros(B, 8) if forced else None)
+            p = MoeLayer(
+                sh,
+                L,
+                li,
+                B,
+                self.hx[cur],
+                self.hx[1 - cur],
+                forced_ids=torch.zeros(B, 8) if forced else None,
+                **with_active(MoeLayer, {}),
+            )
             self.moe[li] = p
             seq.append((f"L{li}.moe", lambda p=p: p.run(1)))
             cur ^= 1
