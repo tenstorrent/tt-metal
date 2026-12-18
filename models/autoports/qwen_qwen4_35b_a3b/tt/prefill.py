@@ -209,9 +209,10 @@ class Qwen4Prefill:
             if os.environ.get("QWEN4_PF_CONVK", "0") == "1"
             else None
         )
-        # GDN prologue (conv + silu + q/k/v split, beta / g gates) as one program with QWEN4_PF_GDNPRO=1
+        # GDN prologue (conv + silu + q/k/v split, beta / g gates) as one program (QWEN4_PF_GDNPRO, default on:
+        # bit-identical to the ttnn chain, pf_job78; =0 for the chain)
         self.gdnpro = None
-        if os.environ.get("QWEN4_PF_GDNPRO", "0") == "1":
+        if os.environ.get("QWEN4_PF_GDNPRO", "1") == "1":
             nq, nv = c.lk_heads // TP * c.lk_dim // 32, c.lv_heads // TP * c.lv_dim // 32
             self.gdnpro = PrefillGdnPro(mesh, nq, nv, c.lv_heads // TP, (2 * nq + 2 * nv) * 1)
             self._cx = self.convx or PrefillConvX(mesh)  # prev tiles and full taps
