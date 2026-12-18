@@ -18,6 +18,13 @@ void kernel_main() {
     constexpr uint32_t dk = get_compile_time_arg_val(2), rows = get_compile_time_arg_val(3);
     constexpr uint32_t users = get_compile_time_arg_val(4), width = get_compile_time_arg_val(5);
     constexpr uint32_t peers = 96 / down, groups = users / rows, first = 7 + users;
+#ifdef NEMO_LOCAL_INPUT
+    static_assert(users == 16 && width == 6 * 784);
+    constexpr uint32_t recipients = first + peers;
+    [[maybe_unused]] constexpr uint32_t gate_args = recipients + 48;
+#else
+    [[maybe_unused]] constexpr uint32_t gate_args = first + peers;
+#endif
     const uint32_t slot = get_arg_val<uint32_t>(0);
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t x = pass ? 2 : 0, y = pass ? 17 : 16;
@@ -69,7 +76,7 @@ void kernel_main() {
             cb_wait_front(y, (c + 1) * groups);
             stamps.mark(2 + 7 * pass + c);
 #ifdef NEMO_EARLY_GATE
-            constexpr uint32_t args = first + peers;
+            constexpr uint32_t args = gate_args;
             const uint32_t column = pass ? c : (c + get_arg_val<uint32_t>(args)) % up;
 #else
             const uint32_t column = c;
@@ -90,6 +97,23 @@ void kernel_main() {
             }
             for (uint32_t u = 0; u < users; ++u) {
                 const uint32_t tile = get_read_ptr(y) + c * users * 64 + (u / rows) * rows * 64 + (u % rows) * 32;
+#ifdef NEMO_LOCAL_INPUT
+                if (!pass) {
+                    // Each 784-wide head spans 49 half-faces. A single
+                    // output tile can supply two different recipients.
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        const uint32_t h = (2 * target + f) / 49, pos = (2 * target + f) % 49;
+#ifdef NEMO_HEAD_WAVES
+                        const uint32_t worker = 3 * u + h % 3, wave = h / 3;
+#else
+                        const uint32_t worker = 6 * (u / 2) + h, wave = u % 2;
+#endif
+                        const uint32_t p = get_write_ptr(56) + 2048 * wave + 32 * pos;
+                        noc_async_write(tile + f * 32 * rows, remote(recipients + worker, p), 32);
+                    }
+                    continue;
+                }
+#endif
                 const uint32_t off = dst + target * 64;
                 const uint64_t base = pass ? remote(7 + u, off) : remote(7, off + 2 * u * width);
                 noc_async_write(tile, base, 32);
@@ -100,8 +124,8 @@ void kernel_main() {
                 // The first three heads occupy columns 0..73 of each row.
                 // Publish these before the other half of W1 has arrived.
                 noc_async_write_barrier();
-                for (uint32_t i = 0; i < get_arg_val<uint32_t>(first + peers); ++i) {
-                    noc_semaphore_inc(remote(first + peers + 1 + i, get_semaphore(5)), 1);
+                for (uint32_t i = 0; i < get_arg_val<uint32_t>(gate_args); ++i) {
+                    noc_semaphore_inc(remote(gate_args + 1 + i, get_semaphore(5)), 1);
                 }
                 noc_async_atomic_barrier();
             }

@@ -19,7 +19,7 @@ from .mixer import bind_mixer
 from .wide import Boundary
 
 
-def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control, profile):
+def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control, profile, local_input):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
     layer = Mixer(mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4)
@@ -75,6 +75,7 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
                 layer.stage.reset(history.flip(0), state.flip(0))
                 layer.stage.batch_waves = False
                 layer.stage.batch_overlap = False
+                layer.stage.local_input = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -88,6 +89,7 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
                 )
             layer.stage.batch_waves = True
             layer.stage.batch_overlap = overlap
+            layer.stage.local_input = local_input
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
@@ -120,6 +122,7 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
                 for phase, data in [
                     ("projection", events[:32, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]]),
                     ("reader", events[32:80, 1:7]),
+                    ("read/history/conv", events[32:80, 7:13]),
                     ("writer", events[80:128, 1:5]),
                 ]:
                     print(f"rank {rank} {phase} max us", (data.amax(0) * 10).round().div(10).tolist())
@@ -136,6 +139,7 @@ def main():
     p.add_argument("--flush-cols", action="store_true")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--head-waves", action="store_true")
+    p.add_argument("--local-input", action="store_true")
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
@@ -144,7 +148,7 @@ def main():
         a.striped = a.flush_cols = True
     if a.head_waves:
         a.striped = True
-    if a.overlap:
+    if a.overlap or a.local_input:
         a.striped = a.flush_cols = True
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -155,7 +159,20 @@ def main():
         for i in a.layers:
             for depth in a.depth:
                 print("depth", depth, "striped", a.striped, flush=True)
-                run(b, ckpt, i, a.folder, a.batches, depth, a.striped, a.flush_cols, a.overlap, a.control, a.profile)
+                run(
+                    b,
+                    ckpt,
+                    i,
+                    a.folder,
+                    a.batches,
+                    depth,
+                    a.striped,
+                    a.flush_cols,
+                    a.overlap,
+                    a.control,
+                    a.profile,
+                    a.local_input,
+                )
     finally:
         ttnn.close_mesh_device(mesh)
 

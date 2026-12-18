@@ -217,7 +217,9 @@ void run() {
             if (pass == 2 && ((start + blocks * 32) % NEMO_MOE_WINDOW == 0 || start + blocks * 32 >= batch)) {
 #ifndef NEMO_GUARD_PROJECTION
                 if constexpr (role == 0) {
-                    events::stamp(8 + start / NEMO_MOE_WINDOW);
+                    if (start < 16 * NEMO_MOE_WINDOW) {
+                        events::stamp(8 + start / NEMO_MOE_WINDOW);
+                    }
                 }
 #endif
                 signal(workers, helpers, 7);

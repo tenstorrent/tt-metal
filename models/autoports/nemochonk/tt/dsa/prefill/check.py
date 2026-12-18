@@ -39,6 +39,7 @@ def run(
     canonical,
     paired,
     burst,
+    preload_scores,
     full_stripe,
     direct,
     dump_row,
@@ -127,6 +128,7 @@ def run(
         own_queries=own_queries,
         paired=paired,
         burst=burst,
+        preload_scores=preload_scores,
         full_stripe=full_stripe,
         direct=direct,
         probe=probe,
@@ -315,6 +317,7 @@ def main():
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--burst", action="store_true")
+    parser.add_argument("--preload-scores", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
     parser.add_argument("--check-baseline", action="store_true")
@@ -360,6 +363,7 @@ def main():
                 a.canonical,
                 a.paired,
                 a.burst,
+                a.preload_scores,
                 a.full_stripe,
                 a.direct,
                 a.dump_row,

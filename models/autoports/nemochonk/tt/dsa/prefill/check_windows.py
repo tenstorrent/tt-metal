@@ -60,6 +60,7 @@ def check(mesh, ckpt, args):
             pair.stage.own_queries = False
             pair.stage.paired = False
             pair.stage.burst = False
+            pair.stage.preload_scores = False
             pair.stage.full_stripe = False
             pair.stage.compact = False
             pair.stage.direct = False

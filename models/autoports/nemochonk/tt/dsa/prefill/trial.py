@@ -24,6 +24,7 @@ def main():
         "canonical",
         "paired",
         "burst",
+        "preload_scores",
         "full_stripe",
         "compact",
         "direct",

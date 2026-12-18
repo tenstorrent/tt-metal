@@ -22,7 +22,9 @@ void kernel_main() {
     const auto hist = TensorAccessor(hist_args, get_arg_val<uint32_t>(2), 4224);
     const auto states = TensorAccessor(state_args, get_arg_val<uint32_t>(3), 4096);
     uint32_t head = get_arg_val<uint32_t>(0);
+#ifndef NEMO_LOCAL_INPUT
     auto projected = get_noc_addr(get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(4));
+#endif
     cb_reserve_back(20, 3);  // Parameter staging, private to this RISC
     uint32_t base = get_write_ptr(20);
     cb_reserve_back(21, 4);
@@ -139,6 +141,11 @@ void kernel_main() {
             }
         }
         stamps.mark(1 + u * 3);
+#ifdef NEMO_LOCAL_INPUT
+        const auto input = get_noc_addr(get_write_ptr(56) + 2048 * u);
+#else
+        const auto input = projected + item * 1568;
+#endif
         auto publish_gates = [&]() {
             auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
             // beta[3] = 1 for the query. Fill two BF16 values per store.
@@ -157,7 +164,7 @@ void kernel_main() {
         const bool early = get_compile_time_arg_val(0) == 1 || u == 0;
         if (early) {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
-            noc_async_read_one_packet(projected + item * 1568 + 1408, src + 3 * 2048 + 1408, 32);
+            noc_async_read_one_packet(input + 1408, src + 3 * 2048 + 1408, 32);
             noc_async_read_barrier();
             publish_gates();
         }
@@ -183,8 +190,9 @@ void kernel_main() {
             noc_semaphore_set(ready, 0);
         }
         stamps.mark(2 + u * 3);
-        noc_async_read(projected + item * 1568, src + 3 * 2048, 1568);
+        noc_async_read(input, src + 3 * 2048, 1568);
         noc_async_read_barrier();
+        stamps.mark(7 + u * 3);
 #ifdef NEMO_PIPELINED
         cb_push_back(22, early ? 1 : 4);
 #else
@@ -199,7 +207,9 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
+        stamps.mark(8 + u * 3);
         cb_wait_front(23, 1);
+        stamps.mark(9 + u * 3);
         uint32_t act = get_read_ptr(23);
 #ifdef NEMO_PIPELINED
         noc_async_read_one_packet_set_state(get_noc_addr(act), 64);

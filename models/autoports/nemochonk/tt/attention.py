@@ -87,7 +87,7 @@ class Attention:
         groups = self.index_groups if batch >= 4 and capacity <= 262144 else 1
         if mode is None:
             if batch == 1 and long_table:
-                mode = "tp_shared"
+                mode = "tp_filter_dual"
             elif batch == 16 and groups == 4 and block % 32 == 0 and capacity >= 4096:
                 mode = "owners"
         part = dsa.bind(

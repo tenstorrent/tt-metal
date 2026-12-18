@@ -303,14 +303,21 @@ inline void consume(
     const auto floor = threshold;
     auto size = used;
 
-    auto append = [&](uint32_t j, uint32_t ix, bool positive) {
-        const auto bits = scores[ix];
+    auto append = [&](uint32_t j, uint32_t bits, bool positive) {
 #ifdef COMPACT_INDEX
         if (positive) {
             if (static_cast<int32_t>(bits) > static_cast<int32_t>(floor ^ 0x80000000u)) {
                 words(keys)[size] = bits ^ 0x80000000u;
                 words(ids)[size++] = k + j;
             }
+            return;
+        }
+#endif
+#ifdef PRELOAD_SCORES
+        // Negative scores are in reverse unsigned order. Preserve -0
+        // so the fallback also works on a positive cutoff's tail tile.
+        const uint32_t stop = ~floor < 0x80000001u ? 0x80000001u : ~floor;
+        if (bits >= stop) {
             return;
         }
 #endif
@@ -323,11 +330,27 @@ inline void consume(
     if (PACKED_KEYS && n == 32) {
         auto scan = [&](bool positive) {
             for (uint32_t row = 0; row < 4; ++row) {
+#ifdef PRELOAD_SCORES
+#pragma GCC unroll 2
+                for (uint32_t face = 0; face < 2; ++face) {
+                    const auto x = face * 256 + r * 16 + row;
+                    const auto j = row * 8 + face * 4;
+                    const auto a = scores[x];
+                    const auto b = scores[x + 4];
+                    const auto c = scores[x + 8];
+                    const auto d = scores[x + 12];
+                    append(j, a, positive);
+                    append(j + 1, b, positive);
+                    append(j + 2, c, positive);
+                    append(j + 3, d, positive);
+                }
+#else
 #pragma GCC unroll 8
                 for (uint32_t bank = 0; bank < 8; ++bank) {
                     const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
-                    append(row * 8 + bank, x, positive);
+                    append(row * 8 + bank, scores[x], positive);
                 }
+#endif
             }
         };
 #ifdef COMPACT_INDEX
@@ -341,7 +364,7 @@ inline void consume(
     } else {
         for (uint32_t j = 0; j < n; ++j) {
             const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
-            append(j, (c / 16) * 256 + r * 16 + c % 16, false);
+            append(j, scores[(c / 16) * 256 + r * 16 + c % 16], false);
         }
     }
     const bool last = k + 32 >= end;

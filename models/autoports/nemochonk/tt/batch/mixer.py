@@ -24,7 +24,13 @@ def bind_mixer(layer, b, site, res, out, batch):
     striped = not sparse and stage.striped
     waves = striped and batch == 16 and layer.head_waves and getattr(stage, "batch_waves", True)
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
-    flush = [("NEMO_FLUSH_COLS", "1")] if waves or overlap or striped and getattr(stage, "flush_cols", False) else []
+    local = striped and batch == 16 and getattr(stage, "local_input", False)
+    direct = [("NEMO_LOCAL_INPUT", "1")] if local else []
+    flush = (
+        [("NEMO_FLUSH_COLS", "1")]
+        if local or waves or overlap or striped and getattr(stage, "flush_cols", False)
+        else []
+    )
     early = None
     profile = getattr(stage, "batch_profile", None) if batch == 16 else None
     timing = [("NEMO_PROFILE", str(profile.buffer_address()))] if profile is not None else []
@@ -54,13 +60,16 @@ def bind_mixer(layer, b, site, res, out, batch):
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
-        if waves or overlap or timing:
+        if waves or overlap or timing or local:
             recurring = ttnn.CoreRangeSet(
                 [
                     ttnn.CoreRange(ttnn.CoreCoord(*xy), ttnn.CoreCoord(*xy))
                     for xy in gdp.worker_coords(mesh, batch, involved)
                 ]
             )
+            if local:
+                assert len(ready) == 48
+                fragment[0].defines = [*fragment[0].defines, *direct]
             if timing:
                 assert striped and len(ready) == 48
                 fragment[0].defines = [*fragment[0].defines, *timing, ("NEMO_TIMED_READER", "1")]
@@ -112,6 +121,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             *(stage.xy if sparse else (0, 0)),
             *b.rows[:batch],
             *(peers if striped else []),
+            *(ready if local else []),
             *gates,
         ]
 
@@ -127,6 +137,9 @@ def bind_mixer(layer, b, site, res, out, batch):
             activation(16, up),
             activation(17, down),
         ]
+        if local:
+            # The first allocation has a common address on both grids.
+            cbs.insert(0, cb(workers.cores.merge(recurring), [56], 2, BF16))
         if striped:
             cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down / 32)))
         if timing:
@@ -142,6 +155,7 @@ def bind_mixer(layer, b, site, res, out, batch):
                 if sparse
                 else flush
                 + timing
+                + direct
                 + ([("NEMO_EARLY_GATE", "1")] if overlap else [])
                 + ([("NEMO_HEAD_WAVES", "1")] if waves else [])
             ),

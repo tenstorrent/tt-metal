@@ -40,6 +40,7 @@ class DSA:
     canonical = False
     paired = False
     burst = False
+    preload_scores = False
     full_stripe = False
     direct = False
     dense_groups = True
@@ -127,6 +128,7 @@ class DSA:
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 512),
                 burst=self.burst and owned,
+                preload_scores=self.preload_scores and compact,
                 full_stripe=self.full_stripe and not compact,
                 direct=(self.direct or hybrid) and owned and (queries, shards) == (4, 2),
                 refine=self.refine if shards > 1 else False,
