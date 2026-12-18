@@ -121,3 +121,11 @@
   | B=32 | 0.9999978 | 0.99996 | 0.999895 | 976k (≈723 µs) |
   | B=32 + emb | 0.9999917 (was 0.9999898 with bfp8 W_a) | 0.99998 | 0.999837 | 1028k |
   The embedding path adds ~45k ticks at B=1 before the HC mix (row gathers); to move off the critical path later.
+- 11:50 decoder chain, layers 0–2 (embedding, GDN, PLE, MoE; fp32 hyper), B=1, 4 steps from a fresh state vs fp32:
+  step 0 PCC 0.99991; with free routing later steps drop to 0.9973 (layer 2), with forced (fp32) routing all steps
+  ≥ 0.99983. Per-layer deltas pinned it on MoE top-8 flips at near-tie router logits (8th–9th gap 0.003–0.008 on these
+  random tokens), not a kernel defect. Free-routing accuracy is judged by logits KL/top-1 (bounds above), not by
+  hyper-state PCC. Test: tests/test_decoder_partial.py (FORCED=1, SAVE, the CPU reference cached outside the lock).
+- MoE layer half dependency floor at B=1 is ~62 µs, not the 49.1 µs DRAM floor: 13.4 of the 25 MB per chip are routed
+  weights that cannot start before the routing list (docs/MOE_LAYER.md "Critical path at B=1"). Measured 105.7 µs.
+- LM head B=32: 1.70 → 0.76 ms (1.43× floor) with a global lower-bound board + SFPU row maxima; top-32 bit-identical.
