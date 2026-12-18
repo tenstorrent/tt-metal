@@ -13,7 +13,7 @@ import ttnn
 
 from .ccl import LineAllGather
 from .hub import D, Hub, HubPlan, ResidualState
-from .program import FusedProgram, NO_SEM, cb_addr, tile_bytes
+from .program import KERNEL_DIR, FusedProgram, NO_SEM, Role, Variant, cb_addr, tile_bytes
 from .streamer import EPI_CLAMPED_SQ_RELU, Dest, Job, Streamers, dram_bank_cores, noc_xy
 
 TP = 4
@@ -21,7 +21,8 @@ FF = 12288
 
 
 def default_cores(mesh, per_bank, hubs):
-    """Streamers next to the DRAM banks, hub cores and the CCL core from the remaining cores (a rectangle of hubs)."""
+    """Streamers next to the DRAM banks; from the remaining cores: hub cores (a horizontal run), then the CCL core
+    and the relay core (gathers the w1 outputs and multicasts them once)."""
     placement = dram_bank_cores(mesh, per_bank)
     taken = {(c.x, c.y) for _, c in placement}
     grid = mesh.compute_with_storage_grid_size()
@@ -32,16 +33,15 @@ def default_cores(mesh, per_bank, hubs):
             if all(p not in taken for p in run):
                 hub = [ttnn.CoreCoord(x, y) for x, y in run]
                 taken |= set(run)
-                for yy in range(grid.y):
-                    for xx in range(grid.x):
-                        if (xx, yy) not in taken:
-                            return placement, hub, ttnn.CoreCoord(xx, yy)
+                free = [ttnn.CoreCoord(xx, yy) for yy in range(grid.y) for xx in range(grid.x)
+                        if (xx, yy) not in taken]
+                return placement, hub, free[0], free[1]
     raise RuntimeError("no room for the hub")
 
 
 class DenseFFN:
     def __init__(self, mesh, state: ResidualState, w1, w2, *, gamma, read_logits, write_logits, retention_logits,
-                 placement, ccl_core, parity=0, block_tiles=8, ring_blocks=6, max_inflight=2, noc1_share=0.0,
+                 placement, ccl_core, relay_core, parity=0, block_tiles=8, ring_blocks=6, max_inflight=2, noc1_share=0.0,
                  trace=True, weight_tensor=None):
         self.mesh = mesh
         self.state = state
@@ -52,7 +52,7 @@ class DenseFFN:
         self.ccl_core = ccl
         scores = [c for _, c in placement]
         S = len(scores)
-        allc = scores + list(p.cores) + [ccl]
+        allc = scores + list(p.cores) + [ccl, relay_core]
         xs, ys = [c.x for c in allc], [c.y for c in allc]
         box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
         bx0, by0 = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
@@ -83,9 +83,13 @@ class DenseFFN:
         P = p.rtiles_per_hub  # [R,32] tiles of a row tile per hub core
         ct2 = 1
 
+        # w1 outputs gather on the relay core (unicast), which multicasts the whole act2 once: one multicast per
+        # producer serialises (measured ~1.5 us each; 64 of them ~95 us)
+        s_relay = prog.sem("relay", box)
+        rx, ry = noc_xy(mesh, relay_core)
+
         def d1(chip, ci, core):
-            return [Dest(1, bx0, by0, bx1, by1, cb_addr(act2, ci * nt1 * tb_act), s_act2, nbox, 1, 0, nt1,
-                         kt2 * tb_act)]
+            return [Dest(0, rx, ry, rx, ry, cb_addr(act2, ci * nt1 * tb_act), s_relay, 1, 0, 0, nt1, kt2 * tb_act)]
 
         hx = [noc_xy(mesh, c) for c in p.cores]
         cx = noc_xy(mesh, ccl)
@@ -116,7 +120,11 @@ class DenseFFN:
             return out
 
         st.add_job(Job("w1", w1c, act1, s_act1, p.H, out1, epi=EPI_CLAMPED_SQ_RELU, ct=ct1, dests=d1))
-        st.add_job(Job("w2", w2c, act2, s_act2, S, out2, ct=ct2, dests=d2))
+        st.add_job(Job("w2", w2c, act2, s_act2, 1, out2, ct=ct2, dests=d2))
+        relay_dest = Dest(1, bx0, by0, bx1, by1, cb_addr(act2), s_act2, nbox, 1, 0, 0, kt2 * tb_act)
+        relay_args = [1, s_relay, S, cb_addr(act2), RT, kt2 * tb_act, 1] + relay_dest.words()
+        prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
+                           per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
         hub.act_dests.append(
             lambda chip, h, core: [Dest(1, bx0, by0, bx1, by1, cb_addr(act1, h * p.F * 2048), s_act1, nbox, 1, 0, 0,
                                         96 * tb_act)])

@@ -102,13 +102,13 @@ def time_pair(mesh, progs, reps=10, iters=10):
 
 
 def run_config(mesh, B, W, Wq, X0, per_bank, H, tune, check=True, trace_summary=True):
-    placement, hub_cores, ccl = default_cores(mesh, per_bank, H)
+    placement, hub_cores, ccl, relay = default_cores(mesh, per_bank, H)
     print("RES cores streamers", [(b, c.x, c.y) for b, c in placement], "hub", [(c.x, c.y) for c in hub_cores],
-          "ccl", (ccl.x, ccl.y), flush=True)
+          "ccl", (ccl.x, ccl.y), "relay", (relay.x, relay.y), flush=True)
     plan = HubPlan(mesh, B, hub_cores)
     state = ResidualState(plan)
     kw = dict(gamma=W["gamma"], read_logits=W["read"].tolist(), write_logits=W["write"].tolist(),
-              retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl, **tune)
+              retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl, relay_core=relay, **tune)
     f0 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=0, **kw)
     f1 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=1, weight_tensor=f0.weights, **kw)
     wb = f0.floor_bytes

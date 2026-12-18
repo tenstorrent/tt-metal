@@ -92,9 +92,13 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
     nbox = len(box)
     ct = 2 if nt1 % 2 == 0 and RT == 1 else 1
 
+    # w1 outputs gather on the feeder core (unicast), which multicasts the whole act2 once (one multicast per
+    # producer serialises: measured 1.5 us each, 64 of them ~ 95 us)
+    s_relay = prog.sem("relay", box)
+    fx, fy = noc_xy(mesh, feeder)
+
     def dests1(chip, ci, core):
-        return [Dest(1, bx0, by0, bx1, by1, cb_addr(act2, ci * nt1 * tb_act), s_act2, nbox, 1, 0, nt1,
-                     kt2 * tb_act)]
+        return [Dest(0, fx, fy, fx, fy, cb_addr(act2, ci * nt1 * tb_act), s_relay, 1, 0, 0, nt1, kt2 * tb_act)]
 
     def dests2(chip, ci, core):
         sx, sy = noc_xy(mesh, sink)
@@ -115,7 +119,7 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
         st.add_job(Job("w1", experts[0], act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU, True, ct, dests1,
                        experts=len(experts), expert_weight=lambda chip, e: experts[e], index_sem=s_idx,
                        index_addr=idx_t.buffer_address()))
-    st.add_job(Job("w2", w2, act2, s_act2, S, out2, EPI_NONE, True, ct, dests2))
+    st.add_job(Job("w2", w2, act2, s_act2, 1, out2, EPI_NONE, True, ct, dests2))
     st.build_weights()
     st.role()
     # feeder: activation in an L1 tensor, multicast to the box
@@ -125,7 +129,9 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
 
     def feeder_brisc(chip, core):
         d = Dest(1, bx0, by0, bx1, by1, cb_addr(act1), s_act1, nbox, 1, 0, 0, kt1 * tb_act)
-        return [1, NO_SEM, 0, feed_t.buffer_address(), RT, kt1 * tb_act, 1] + d.words()
+        d2 = Dest(1, bx0, by0, bx1, by1, cb_addr(act2), s_act2, nbox, 1, 0, 0, kt2 * tb_act)
+        return ([2, NO_SEM, 0, feed_t.buffer_address(), RT, kt1 * tb_act, 1] + d.words()
+                + [s_relay, S, cb_addr(act2), RT, kt2 * tb_act, 1] + d2.words())
 
     prog.add_role(Role("feeder", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([feeder])],
                        per_core={"brisc": feeder_brisc, "ncrisc": lambda chip, core: [0]}))
