@@ -12360,7 +12360,7 @@ state machine, and the cold-fetch part would stay.
 job F, QB2 288489, sustained, tt = the strongest tt config of cmp4r) sit far from tt: th16_bf8 / bf4 / bf16 0.72-0.74
 (in place and prepared), l70_wo 0.75 / 0.76, l70_qkv 0.71 / 0.74, dt_up_bf16_bf4 0.75 / 0.78, wl1 / wl1ws prepared
 0.88 / 0.80, trb prepared 0.84, qsa_kv (ROWS) 0.75. The 11-27 release sweep (release_2026-11-27/data, tt main 21a3626)
-has BANDS points within +-0.5 % of tt, all at the DRAM floor (§0.1 item 7 ties, both sides streaming the weight):
+has BANDS points within +-0.5 % of tt, all at the DRAM floor (both sides streaming the weight; re-timed per §0.1 item 9):
 QB2 p01t01 ff1_70b_tp8 L1 M 1 / 8 / 32 1.0002-1.0005 (P 0.9996-0.9999), qkv4k L1 1.0044-1.0057, bf16_hifi2 L1 0.9968,
 ff2_70b_tp8 L1 0.9949-0.9951; QB2 p04t04 ff1_8b L1 1.0096-1.0101, DRAM 0.9887-0.9901; Galaxy ff1_8b DRAM 0.997-1.001,
 g_lmh 1.002-1.010, qkv4k L1 0.996-0.997, gdn_inproj L1 0.994-0.995, ff1 / ff2_70b_tp8 L1 0.994-0.997, bf16_hifi2 L1
