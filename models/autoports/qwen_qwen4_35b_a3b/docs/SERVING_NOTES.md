@@ -726,3 +726,20 @@ Results (logs/served4a.log; served3.log for the first version):
 - **Now the default in qwen4_serve.sh** (c60b2ad6a39). deepswe-short and the API tests run with it. gpqa10_fused2 ran without it; its prompts are unaffected (single user turn, no markers; prompt lengths checked equal).
 
 **Card kwargs check:** the eval requests send `chat_template_kwargs {reasoning_effort: "high", preserve_thinking: true}` (evals/common.py `CARD_CHAT_TEMPLATE_KWARGS`). The server's prompt for gpqa10 requests equals the reference's with those kwargs (291 and 194 tokens).
+
+### 7.6 API parameter tests (tt-inference-server 024254b, llm_module/test_vllm_chat_completions.py), 19:37–19:52Z
+Setup:
+- the suite's own venv, `--chat-template-kwargs '{"enable_thinking": false}'`;
+- server with `--enable-prompt-embeds`, decoder pinned at 9ed65ee9e1a with the adapter from 91ff90417ea (the "stable" frozen root);
+- logs/served6.log, per-test report in logs/api_params1/parameter_report_vllm_chat_completions.json;
+- session device time 16.3 min (19:36:06–19:52:26Z; the suite itself took 911 s).
+
+**21 of 22 pass:** n (2), max_tokens (2), stop (2), seed_reproducibility, verbatim echo, logprobs, determinism at temperature 0 / top_k 1 / top_p 0.01 (3), and the three penalties (9).
+
+**1 fail: `test_non_uniform_seeding`.** 32 concurrent requests with seeds 1,0,2,0,...: the 16 seed=0 requests (T 0.9, 50 tokens) gave 2 distinct outputs instead of 1. They diverge at the first list item's description: "a bright blue sky hue" vs "a bright blue sky color".
+- **Class: the test asks more than the API promises.** It requires same-seed requests to agree across different batch compositions.
+- The lone-request seed test (`test_seed_reproducibility`, the same seed twice) passes, and so do the three temperature-0 repeatability tests.
+- The cause is the known batch-composition dependence of the fused MoE (7.2.2): rows differ at 1e-8 after L8.moe depending on their batch neighbours, and a sampled near-tie flips.
+- The direct probe that the seed parameter works is the passing test_seed_reproducibility.
+- Not a defect of the seed handling. It would pass with a batch-invariant MoE accumulation (owner: the MoE layer).
+- To be copied to REPORT.md by its owner.
