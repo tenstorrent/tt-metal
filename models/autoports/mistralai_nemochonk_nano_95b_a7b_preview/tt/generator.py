@@ -66,6 +66,15 @@ class QB2Sampling(TTSampling):
                                                      sampler_fast.GrammarMask):
             sampler_fast.install(self.mesh_device, self)
 
+    def enable_min_p(self):
+        super().enable_min_p()
+        # NEMOCHONK_SAMPLER_CAND=fused: global indices + min_p + bound watch + greedy tie-break as one program
+        # (sampler_fast.CandidateStage, through TTSampling.candidate_stage); opt-in until its device check passes
+        from . import sampler_fast
+
+        if sampler_fast.cand_enabled() and self.candidate_stage is None:
+            self.candidate_stage = sampler_fast.CandidateStage(self.mesh_device, self)
+
     def _perform_all_gather(self, tensor, dim, cluster_axis, memory_config, num_links, buffer_key=None):
         return ttnn.experimental.all_gather_async(
             tensor,
