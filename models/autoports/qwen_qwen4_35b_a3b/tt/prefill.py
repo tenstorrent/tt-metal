@@ -183,7 +183,7 @@ class Qwen4Prefill:
         self.combk = PrefillCombine(mesh, self.cfg.topk) if os.environ.get("QWEN4_PF_COMBK", "1") == "1" else None
         self.moek = PrefillMoE(mesh) if os.environ.get("QWEN4_PF_MOEK", "1") == "1" else None
         # HC combine and stream mean as one exact program each (bit-identical to the ttnn chains)
-        self.hcx = PrefillHCX(mesh) if os.environ.get("QWEN4_PF_HCX", "0") == "1" else None
+        self.hcx = PrefillHCX(mesh) if os.environ.get("QWEN4_PF_HCX", "1") == "1" else None
         # route layout on the device (no routing readback; needs MOEK + COMBK and Tp buckets)
         self.devroute = None
         if os.environ.get("QWEN4_PF_DEVROUTE", "1") == "1" and self.moek is not None and self.combk is not None:
