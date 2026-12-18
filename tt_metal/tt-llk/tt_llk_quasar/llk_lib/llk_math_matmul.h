@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "llk_math_common.h"
+#include "llk_matmul_sweep.h"
 using namespace ckernel;
 using namespace ckernel::trisc;
 using namespace ckernel::math;
@@ -477,6 +478,9 @@ inline void _llk_math_matmul_load_replay_(const bool use_half_face_replay = fals
  * Runs one replay plus one completion MVMUL per fidelity phase, replacing the final phase completion
  * with the tile completion. Standard matmul selects a geometry-dependent window from the K-outer image.
  * MXFP4_2x replays its full image.
+ * A MOP is a RUN of tiles into consecutive Dest tiles along the stream dimension (llk_matmul_sweep.h names the stream
+ * and the resident operand). The completion of a tile releases the stream register; in a block taken as a sweep, that
+ * of the run's last tile releases the resident register instead.
  *
  * @tparam ENABLE_2X_FORMAT: When true, emits the non-DI MXFP4_2x variant.
  * The variant uses a 7-MVMUL replay for A0/A1 and B0/B1. SrcA uses MxFp4_2x_A/B for the 2x sub-element expansion.
@@ -501,10 +505,16 @@ inline void _llk_math_matmul_mop_config_(
     const std::uint32_t replay_len       = ENABLE_2X_FORMAT ? replay_buf_len : geometry.replay_len;
     LLK_ASSERT(replay_len > 0 && replay_start_idx + replay_len <= replay_buf_len, "matmul replay range exceeds the replay image");
     constexpr std::uint32_t phase_done_mvmul = TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
-    const std::uint32_t tile_done_mvmul      = reuse_a ? TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0) : TT_OP_MVMUL(p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+    // The tile completions of a run: the stream register's release. A sweep's next run is on the pair's other resident
+    // tile, so there the run's last tile releases the resident register instead.
+    const std::uint32_t stream_done_mvmul   = reuse_a ? TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0) : TT_OP_MVMUL(p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+    const std::uint32_t resident_done_mvmul = reuse_a ? TT_OP_MVMUL(p_setrwc::CLR_B, 0, ADDR_MOD_5, 0) : TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0);
+    const std::uint32_t run_done_mvmul      = matmul_block_is_sweep(ct_dim, rt_dim) ? resident_done_mvmul : stream_done_mvmul;
 
+    // The outer loop is the run: one tile as programmed, or the count a MOP is launched with (_llk_math_matmul_run_).
     ckernel_template temp(1, FIDELITY_PHASES, TT_OP_REPLAY(replay_start_idx, replay_len, 0, 0, 0, 0), phase_done_mvmul);
-    temp.set_last_outer_loop_instr(tile_done_mvmul);
+    temp.set_last_inner_loop_instr(stream_done_mvmul);
+    temp.set_last_outer_loop_instr(run_done_mvmul);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -591,12 +601,18 @@ inline void _llk_math_matmul_di_mop_config_(const MathFidelitySchedule fidelity,
     constexpr std::uint32_t FINAL_SRC_A     = ENABLE_2X_FORMAT ? 0x4 : 0xC;
     constexpr std::uint32_t FINAL_DEST      = 0xC + LAST_ROW_OFFSET;
 
-    constexpr std::uint32_t matmul_op  = TT_OP_MVMULDI(p_setrwc::CLR_NONE, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_1, FINAL_DEST);
-    const std::uint32_t matmul_op_last = reuse_a ? TT_OP_MVMULDI(p_setrwc::CLR_A, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_2, FINAL_DEST)
-                                                 : TT_OP_MVMULDI(p_setrwc::CLR_B, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_2, FINAL_DEST);
+    constexpr std::uint32_t matmul_op = TT_OP_MVMULDI(p_setrwc::CLR_NONE, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_1, FINAL_DEST);
+    // The tile completions of a run, as in _llk_math_matmul_mop_config_: the stream register's release, and in a sweep
+    // the resident one's for the run's last tile.
+    const std::uint32_t stream_done_op   = reuse_a ? TT_OP_MVMULDI(p_setrwc::CLR_A, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_2, FINAL_DEST)
+                                                   : TT_OP_MVMULDI(p_setrwc::CLR_B, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_2, FINAL_DEST);
+    const std::uint32_t resident_done_op = reuse_a ? TT_OP_MVMULDI(p_setrwc::CLR_B, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_2, FINAL_DEST)
+                                                   : TT_OP_MVMULDI(p_setrwc::CLR_A, 0, FINAL_SRC_B, FINAL_SRC_A, ADDR_MOD_2, FINAL_DEST);
+    const std::uint32_t run_done_op      = matmul_block_is_sweep(ct_dim, rt_dim) ? resident_done_op : stream_done_op;
 
     ckernel_template temp(1 /* outer loop */, FIDELITY_PHASES, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0), matmul_op);
-    temp.set_last_outer_loop_instr(matmul_op_last);
+    temp.set_last_inner_loop_instr(stream_done_op);
+    temp.set_last_outer_loop_instr(run_done_op);
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -659,19 +675,98 @@ inline void _llk_math_matmul_init_(
 }
 
 /**
+ * @brief Launches the matmul MOP for a run of tile products.
+ *
+ * The products go into consecutive Dest tiles along the stream dimension. Each one releases the stream Src register;
+ * in a block taken as a sweep the run's last one releases the resident Src register instead
+ * (@ref _llk_math_matmul_mop_config_).
+ *
+ * @param num_products: Number of tile products in the run, values = [1 - 1023]
+ */
+inline void _llk_math_matmul_run_(const std::uint32_t num_products)
+{
+    ckernel_template::run_bank0_sw_cntl(instrn_buffer, num_products);
+}
+
+/**
  * @brief Does matrix multiply operation of Input 0 * Input 1 -> SrcB * SrcA for a single tile.
  *
  * Input 0 = 1 tile -> SrcB reg, Input 1 = 1 tile -> SrcA reg, output = 1 tile -> Dst reg at specified dst_index.
  *
  * @param dst_index: Tile index in destination register. For DstSync::SyncHalf: values = [0-7] for 16-bit formats, values = [0-3] for 32-bit formats. For
  * DstSync::SyncFull: values = [0-15] for 16-bit formats, values = [0-7] for 32-bit formats
- * @note Call @ref _llk_math_matmul_init_ with matching template args before this function.
+ * @note Call @ref _llk_math_matmul_init_ with matching template args and ct_dim = rt_dim = 1 before this function.
  */
 inline void _llk_math_matmul_tile_(const std::uint32_t dst_index)
 {
     _set_dst_write_addr_by_rows_(dst_index);
     ckernel_template::run_bank0_sw_cntl(instrn_buffer);
     TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_ABD_F);
+}
+
+/**
+ * @brief Takes the tile products of one K step of a matmul sweep, in the order of llk_matmul_sweep.h.
+ *
+ * The products of a pair of resident tiles go in runs on one resident tile: the pair's first product alone, then
+ * two products a run, then its last product alone. Behind a run goes one instruction, which sets the Dest address to
+ * where the snake turns to the pair's other resident tile.
+ *
+ * @tparam RunProducts: Callable taking the number of tile products of a run and a callable that returns the
+ *         instruction to issue behind the run. It issues the products with the contract of
+ *         @ref _llk_math_matmul_run_, then that instruction.
+ * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
+ * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
+ * @param run_products: Issues the products of one run and the instruction behind it.
+ * @note Call it for a block that @ref matmul_block_is_sweep accepts. It sets the Dest address to tile 0 itself.
+ */
+template <typename RunProducts>
+inline void _llk_math_matmul_sweep_(const std::uint8_t ct_dim, const std::uint8_t rt_dim, const RunProducts& run_products)
+{
+    const bool stream_a                = matmul_block_streams_src_a(ct_dim, rt_dim);
+    const std::uint32_t resident_dim   = stream_a ? rt_dim : ct_dim;
+    const std::uint32_t stream_dim     = stream_a ? ct_dim : rt_dim;
+    const std::uint32_t release_stream = stream_a ? p_setrwc::CLR_A : p_setrwc::CLR_B;
+    // Dest is row-major. Its rows from one resident tile to the next, and from one stream tile to the next:
+    const std::uint32_t dst_rows_per_tile = 1U << ckernel::trisc::dest_tile_shape_idx;
+    const std::uint32_t resident_rows     = (stream_a ? ct_dim : 1) * dst_rows_per_tile;
+    const std::uint32_t stream_rows       = (stream_a ? 1 : ct_dim) * dst_rows_per_tile;
+
+    // The store of the Dest address waits until the thread has run every instruction issued so far, so it stands last
+    // ahead of the first run: what the RISC-V does behind it, the FPU waits for. Tile index zero has the same
+    // address for every destination shape.
+    _set_dst_write_addr_<DstTileShape::Tile32x32>(0);
+
+    for (std::uint32_t resident = 0; resident < resident_dim; resident += 2)
+    {
+        const std::uint32_t pair_row = resident * resident_rows; // the pair's first resident tile, stream tile 0
+
+        // The pair's first product, on its first resident tile. The second one takes stream tile 0 next.
+        run_products(1, [&] { return TT_OP_SETRWC(p_setrwc::CLR_NONE, 0 /*rwc_cr*/, pair_row + resident_rows, p_setrwc::SET_D); });
+
+        for (std::uint32_t stream = 1; stream < stream_dim; stream++)
+        {
+            // Stream tiles stream - 1 and stream on one resident tile: the pair's second one for an odd stream tile.
+            // The other resident tile takes this stream tile next.
+            run_products(
+                2,
+                [&]
+                {
+                    const std::uint32_t turn_row = (stream % 2 == 0) ? resident_rows : 0;
+                    return TT_OP_SETRWC(p_setrwc::CLR_NONE, 0 /*rwc_cr*/, pair_row + stream * stream_rows + turn_row, p_setrwc::SET_D);
+                });
+        }
+
+        // The pair's last product. No run follows on its stream tile, so the instruction behind it releases the
+        // stream register: on to the next pair's first Dest tile, or with the block done back to tile 0.
+        if (resident + 2 < resident_dim)
+        {
+            run_products(1, [&] { return TT_OP_SETRWC(release_stream, 0 /*rwc_cr*/, pair_row + 2 * resident_rows, p_setrwc::SET_D); });
+        }
+        else
+        {
+            run_products(1, [&] { return TT_OP_SETRWC(release_stream, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F); });
+        }
+    }
 }
 
 /**
@@ -686,51 +781,54 @@ inline void _llk_math_matmul_tile_(const std::uint32_t dst_index)
  * 2. If matrix multiplication includes kt_dim > 1 such that matrix multiplication is:
  *    Input 0 [rt_dim, kt_dim] x Input 1 [kt_dim, ct_dim] = Output [rt_dim, ct_dim],
  *    be aware that this function does not iterate over kt_dim; iterate over kt_dim externally to this function.
+ * 3. The tile products are taken in the order @ref _llk_unpack_matmul_ unpacks for: resident tile after resident
+ *    tile, or for a block that @ref matmul_block_is_sweep accepts as a sweep (llk_matmul_sweep.h). Dest is
+ *    row-major either way.
  *
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
- * @note Call @ref _llk_math_matmul_init_ with matching template args before this function.
+ * @note Call @ref _llk_math_matmul_init_ with matching template args and the same ct_dim and rt_dim before this
+ *       function: init builds the MOP for them.
  */
 inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim)
 {
-    // Tile index zero has the same address for every destination shape.
+    if (matmul_block_is_sweep(ct_dim, rt_dim))
+    {
+        // The MOP runs the products while the instruction behind them is built.
+        _llk_math_matmul_sweep_(
+            ct_dim,
+            rt_dim,
+            [](const std::uint32_t num_products, const auto& behind_op)
+            {
+                _llk_math_matmul_run_(num_products);
+                TT_INSN(behind_op());
+            });
+        return;
+    }
+
+    const bool stream_a                  = matmul_block_streams_src_a(ct_dim, rt_dim);
+    const std::uint32_t resident_dim     = stream_a ? rt_dim : ct_dim;
+    const std::uint32_t stream_dim       = stream_a ? ct_dim : rt_dim;
+    const std::uint32_t release_resident = stream_a ? p_setrwc::CLR_B : p_setrwc::CLR_A;
+    // Dest is row-major: its rows from one resident tile's first Dest tile to the next one's.
+    const std::uint32_t resident_rows = (stream_a ? ct_dim : 1) << ckernel::trisc::dest_tile_shape_idx;
+
+    // Last ahead of the first run, as in _llk_math_matmul_sweep_. Tile index zero has the same address for every
+    // destination shape.
     _set_dst_write_addr_<DstTileShape::Tile32x32>(0);
 
-    const bool reuse_a                    = ct_dim >= rt_dim;
-    const std::uint32_t t_dim             = reuse_a ? rt_dim : ct_dim;
-    const std::uint32_t rut_dim           = reuse_a ? ct_dim : rt_dim; // reuse-dim
-    const bool strided_dest               = !reuse_a && ct_dim >= 2;
-    const std::uint32_t dst_rows_per_tile = strided_dest ? 1U << ckernel::trisc::dest_tile_shape_idx : 0;
-
-    for (std::uint32_t t = 0; t < t_dim; t++)
+    for (std::uint32_t resident = 0; resident < resident_dim; resident++)
     {
-        for (std::uint32_t rut = 0; rut < rut_dim; rut++)
+        // The resident tile's products, one run. The instruction behind it releases the resident tile, on to the next
+        // one's first Dest tile, or with the block done back to tile 0.
+        _llk_math_matmul_run_(stream_dim);
+        if (resident + 1 < resident_dim)
         {
-            ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-
-            // Clear srcB or srcA at end of reuse (once per u block row)
-            if (rut == (rut_dim - 1))
-            {
-                if (reuse_a)
-                {
-                    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_AB_F);
-                }
-                else
-                {
-                    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, p_setrwc::SET_AB_F);
-                }
-            }
+            TT_SETRWC(release_resident, 0 /*rwc_cr*/, (resident + 1) * resident_rows, p_setrwc::SET_D);
         }
-
-        //  When rt_dim > ct_dim, the matmul block dest tile indices are not equal to 0,1,2,3..7
-        //  Instead they have a ct_dim stride, for instance:
-        //  If rt_dim = 4, ct_dim = 2, dest tile indices = 0,2,4,6,  1,3,5,7
-        //  If rt_dim = 4, ct_dim = 3, dest tile indices = 0,3,6,9,  1,4,7,10,  2,5,8,11
-        //  Below offsets by 1 tile * (t+1), for every subsequence above to start from the next dest_idx
-        if (strided_dest)
+        else
         {
-            TT_SETRWC(p_setrwc::CLR_NONE, 0, dst_rows_per_tile * (t + 1), p_setrwc::SET_D);
+            TT_SETRWC(release_resident, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F);
         }
     }
-    _reset_counters_<p_setrwc::SET_ABD_F>();
 }
