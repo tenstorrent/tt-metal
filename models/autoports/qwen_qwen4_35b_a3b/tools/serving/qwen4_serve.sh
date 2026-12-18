@@ -38,7 +38,7 @@ python -m vllm.entrypoints.openai.api_server --model "$SNAP" --hf-config-path "$
 SPID=$!
 
 ok=0
-for i in $(seq 1 360); do
+for i in $(seq 1 1080); do
   if ! kill -0 $SPID 2>/dev/null; then echo "[serve] server exited early"; break; fi
   if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; then ok=1; break; fi
   sleep 5
@@ -47,9 +47,14 @@ RC=1
 if [ $ok == 1 ]; then
   echo "[serve] $(date -u +%FT%TZ) server healthy"
   curl -s "http://127.0.0.1:$PORT/v1/models" | grep -q "Qwen/Qwen4-35B-A3B" || { echo "[serve] port $PORT does not serve our model"; }
-  python "$M/tools/serving/qwen4_checks.py" --url "http://127.0.0.1:$PORT" --model Qwen/Qwen4-35B-A3B ${CHECKS:-} \
+  [ "${CHECKS:-}" == "none" ] || python "$M/tools/serving/qwen4_checks.py" --url "http://127.0.0.1:$PORT" --model Qwen/Qwen4-35B-A3B ${CHECKS:-} \
     2>&1 | sed 's/^/[checks] /'
   RC=${PIPESTATUS[0]}
+  if [ -n "${PROBE:-}" ]; then  # served-check probe (PROBE = its extra args, e.g. "--n 10")
+    python "$M/tools/serving/qwen4_probe.py" --url "http://127.0.0.1:$PORT" --model Qwen/Qwen4-35B-A3B $PROBE \
+      2>&1 | sed 's/^/[probe] /'
+    [ ${PIPESTATUS[0]} == 0 ] || RC=1
+  fi
   curl -s "http://127.0.0.1:$PORT/metrics" | grep -E "^vllm:(num_preemptions_total|prompt_tokens_total|generation_tokens_total|prefix_cache_(queries|hits)_total)" | sed 's/^/[metrics] /'
 fi
 echo "[serve] $(date -u +%FT%TZ) stopping server"
