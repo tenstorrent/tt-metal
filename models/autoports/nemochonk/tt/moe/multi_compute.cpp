@@ -15,6 +15,9 @@
 #include "multi.hpp"
 
 #include "activation.hpp"
+#ifdef NEMO_PARALLEL_SHORTCUT
+#include "../terminal/readout.hpp"
+#endif
 
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
@@ -76,6 +79,12 @@ void reused() {
 }
 
 void kernel_main() {
+#ifdef NEMO_PARALLEL_SHORTCUT
+    static_assert(role == expert);
+    if (get_arg_val<uint32_t>(3) < batch) {
+        normalize_residual<1, false, 0, false, 32>();
+    }
+#endif
     if constexpr (role != expert) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
 #if NEMO_MOE_STRIPE

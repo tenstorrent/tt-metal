@@ -14,6 +14,10 @@ void kernel_main() {
     Timeline<28, 8> tape;
     tape.mark(0);
     const uint32_t first = get_arg_val<uint32_t>(0);
+#ifdef NEMO_PARALLEL_SHORTCUT
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), batch);
+    tape.mark(1);
+#else
     auto addr = [&](uint32_t i, uint32_t arg) {
         return remote(get_arg_val<uint32_t>(7 + first + i * routers), get_arg_val<uint32_t>(arg));
     };
@@ -56,6 +60,7 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(10, columns);
     }
+#endif
     // First 24 are latent workers, followed by 32 expert-up workers.
     // The first 16 expert-up workers also own the router columns.
     for (uint32_t i = 0; i < 40; ++i) {
@@ -64,6 +69,14 @@ void kernel_main() {
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 40);
     tape.mark(2);
+#ifdef NEMO_PARALLEL_SHORTCUT
+    for (uint32_t i = 0; i < batch; ++i) {
+        notify(40 + i, 2);
+    }
+    noc_async_atomic_barrier();
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), batch);
+    tape.mark(3);
+#else
     for (uint32_t u = 0; u < rows; ++u) {
         noc_async_read(addr(u, 3), buffer + 2048, 2048);
         noc_async_read_barrier();
@@ -72,6 +85,7 @@ void kernel_main() {
         noc_async_write(buffer + 4096, addr(u, 4), 128);
         noc_async_write_barrier();
     }
+#endif
     for (uint32_t i = 0; i < 56; ++i) {
         notify(i, 3);
         if (i >= 24) {

@@ -45,10 +45,11 @@ ALWI void rsqrt_scalar(uint32_t idst) {
 
 // Prompt helpers call once per row, keeping gamma and the scalar for
 // later rows. A router read can use a second set of residual scalars.
-template <uint32_t batch, bool retain, uint32_t base = 0, bool reuse = false>
+template <uint32_t batch, bool retain, uint32_t base = 0, bool reuse = false, uint32_t offset = 0>
 ALWI void normalize_residual() {
-    constexpr uint32_t cb_res = 3, cb_gamma = 5, cb_scaler = 6;
-    constexpr uint32_t cb_res_out = 7, cb_sq = 8, cb_rs = 9, cb_x = 10, cb_y = 11;
+    constexpr uint32_t cb_res = offset + 3, cb_gamma = offset + 5, cb_scaler = offset + 6;
+    constexpr uint32_t cb_res_out = offset + 7, cb_sq = offset + 8, cb_rs = offset + 9, cb_x = offset + 10,
+                       cb_y = offset + 11;
     constexpr uint32_t tiles = 3;
     constexpr uint32_t inv_n = 0x39aaaaab, eps = 0x3727c5ac;
     cb_wait_front(cb_gamma, tiles);
@@ -184,7 +185,7 @@ ALWI void normalize_residual() {
         cb_wait_front(cb_rs, 1);
         cb_wait_front(cb_y, tiles);
 #ifdef NEMO_GATE_CORRECTION
-        constexpr uint32_t high = 12, value = 13;
+        constexpr uint32_t high = offset + 12, value = offset + 13;
         cb_reserve_back(high, tiles);
         cb_reserve_back(value, tiles);
         cb_reserve_back(cb_x, 2 * tiles);

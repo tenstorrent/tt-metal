@@ -28,6 +28,7 @@ def main():
     p.add_argument("--accum-update", action=argparse.BooleanOptionalAction, default=Wide.accum_update)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=Model.wide_fp32)
     p.add_argument("--reuse", type=int, default=MoE.reuse)
+    p.add_argument("--parallel-shortcut", action=argparse.BooleanOptionalAction, default=MoE.parallel_shortcut)
     p.add_argument("--row-activation", action=argparse.BooleanOptionalAction, default=MoE.row_activation)
     p.add_argument("--tail-tiles", action=argparse.BooleanOptionalAction, default=MoE.tail_tiles)
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
@@ -78,6 +79,7 @@ def main():
     Wide.precise, Wide.accum_update = a.precise_mix, a.accum_update
     Model.wide_fp32 = a.wide_fp32
     MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
+    MoE.parallel_shortcut = a.parallel_shortcut
     MoE.row_activation = a.row_activation
     MoE.tail_tiles = a.tail_tiles
     MoE.correction = a.correction

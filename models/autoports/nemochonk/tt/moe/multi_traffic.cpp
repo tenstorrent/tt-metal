@@ -79,6 +79,55 @@ void stripe_results(uint32_t dst) {
 }
 #endif
 
+#ifdef NEMO_PARALLEL_SHORTCUT
+#include "topk.hpp"
+// The sixteen expert-only W1 stripes have no work until the gate has
+// selected columns. Each handles one shortcut and one top-10 selection.
+// The coordinator broadcasts the two completed stages separately.
+void shortcut(uint32_t u, uint32_t src, uint32_t scores, uint32_t selected) {
+    static_assert(role == expert && routers == 1);
+    if (u >= batch) {
+        return;
+    }
+    const auto coord = get_arg_val<uint32_t>(peer_arg);
+    constexpr auto g = TensorAccessorArgs<3>();
+    constexpr auto b = TensorAccessorArgs<g.next_compile_time_args_offset()>();
+    const auto gamma = TensorAccessor(g, get_arg_val<uint32_t>(peer_arg + 2), 6144);
+    const auto bias = TensorAccessor(b, get_arg_val<uint32_t>(peer_arg + 3), 2048);
+    constexpr auto res = 35u, norm = 37u, scale = 38u, x = 42u, tmp = 46u;
+    cb_reserve_back(res, 9);
+    cb_reserve_back(norm, 3);
+    cb_reserve_back(scale, 1);
+    cb_reserve_back(tmp, 3);
+    const auto buf = get_write_ptr(tmp);
+    noc_async_read(row(u, get_arg_val<uint32_t>(peer_arg + 1)), get_write_ptr(res), 36864);
+    noc_async_read(gamma.get_noc_addr(0), get_write_ptr(norm), 6144);
+    noc_async_read(bias.get_noc_addr(0), buf, 2048);
+    auto scaler = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scale));
+    for (uint32_t i = 0; i < 512; ++i) {
+        scaler[i] = i % 128 < 8 ? 0x3f803f80 : 0;
+    }
+    cb_push_back(scale, 1);
+    noc_async_read_barrier();
+    cb_push_back(res, 9);
+    cb_push_back(norm, 3);
+    cb_wait_front(x, 6);
+    noc_async_write(get_read_ptr(x), row(u, src), 12288);
+    noc_async_write_barrier();
+    cb_pop_front(x, 6);
+    signal(coord, 1);
+    noc_async_atomic_barrier();
+    wait(2, 1);
+    noc_async_read(row(u, scores), buf + 2048, 2048);
+    noc_async_read_barrier();
+    select_experts(buf);
+    noc_async_write(buf + 4096, row(u, selected), 128);
+    noc_async_write_barrier();
+    signal(coord, 7);
+    noc_async_atomic_barrier();
+}
+#endif
+
 void kernel_main() {
     Timeline<29, 4 + role> tape;
     tape.mark(0);
@@ -91,6 +140,9 @@ void kernel_main() {
     uint32_t acts = get_arg_val<uint32_t>(6);
     uint32_t target = get_arg_val<uint32_t>(7);
     uint32_t leader = get_arg_val<uint32_t>(row_arg);
+#ifdef NEMO_PARALLEL_SHORTCUT
+    shortcut(slot / 4 * 2 + slot % 4 - 2, src, scores, selected);
+#endif
     if constexpr (role != expert) {
         wait(1, role == shared ? 1 : routers);
 #if NEMO_MOE_STRIPE

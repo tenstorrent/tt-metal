@@ -59,6 +59,7 @@ def main():
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
     p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
+    p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     a = p.parse_args()
     MoE.precise, MoE.correction = a.precise, a.correction
@@ -82,9 +83,11 @@ def main():
                 args = (old, res, b.residuals[1], batch)
                 baseline = {}
                 for depth in a.depth:
-                    for pipeline, reuse, striped, tail, activation in product(
-                        a.pipeline, a.reuse, a.striped, a.tail_tiles, a.row_activation
+                    for pipeline, reuse, striped, tail, activation, parallel in product(
+                        a.pipeline, a.reuse, a.striped, a.tail_tiles, a.row_activation, a.parallel_shortcut
                     ):
+                        MoE.parallel_shortcut = bool(parallel)
+                        print("parallel_shortcut", parallel, flush=True)
                         MoE.row_activation = bool(activation)
                         print("row_activation", activation, flush=True)
                         MoE.tail_tiles = bool(tail)
