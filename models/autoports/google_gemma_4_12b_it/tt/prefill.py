@@ -257,10 +257,11 @@ class Gemma4Prefill:
         # residual add and layer scalar in one op (fp32 residual only; off until it passes test_prefill/test_generator)
         self.fuse_scale = os.environ.get("GEMMA4_PREFILL_FUSE_SCALE", "0") == "1" and self.res_dtype == ttnn.float32
         # row-local multi-core norms (tt/pf_norm.py): the hidden-width norms with their residual adds and casts as
-        # 2 ops per layer; off until it passes test_prefill and test_generator
+        # 2 ops per layer; bit-exact across M and resume splits (P19). On by default; GEMMA4_PREFILL_PF_NORM=0 restores
+        # the ttnn norm sequence
         self.pf_norm = None
         self._next_xn = None
-        if os.environ.get("GEMMA4_PREFILL_PF_NORM", "0") == "1" and self.res_dtype == ttnn.float32:
+        if os.environ.get("GEMMA4_PREFILL_PF_NORM", "1") == "1" and self.res_dtype == ttnn.float32:
             from .pf_norm import PrefillNorm
 
             self.pf_norm = PrefillNorm(dev, self.cfg.eps, self.cfg.hidden)
