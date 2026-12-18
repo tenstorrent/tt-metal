@@ -12644,7 +12644,16 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   buffer after the output (4x). Hotfix: any dtype conversion of a tiny-tile result is refused before the matmul runs
   (test_io_tiny_typecast_out_refused, with a sentinel); TINY2 (R10) packs those outputs in the kernels instead. Every
   other ttnn::typecast in the op sees 32x32 tiles (matmul_io's bias-after route runs on 32x32 tiles: tiny tiles with a
-  bias that cannot fuse are retiled or refused first; ccl_ops' reduce-scatter route takes 32x32-tile x only).
+  bias that cannot fuse are refused first; ccl_ops' reduce-scatter route takes 32x32-tile x only).
+- **No 16x32 retile either (NAT11 hotfix 2, 2026-12-18; SUPPORT_MATRIX defect T-3).** matmul_io retiled a bf16 16x32
+  input to 32x32 (to_layout ROW_MAJOR, then TILE) above 256 rows, where no tiny-tile plan fits, and to run a bias that
+  cannot be fused on 32x32 tiles. That retile returns wrong data: bf16 16x32 M 1024 K 2048, default call (io "in0: 16x32
+  tiles -> 32x32 (to_layout x2)"), PCC 0.015 with every row wrong on Galaxy 292916 and QB2 292896; the same values in
+  32x32 tiles 0.99999, and tt-metal's matmul on the 16x32 tensor 0.99997. The earlier "16x32 retile is exact" came from
+  small shapes. All three retile sites are refused before any device work (pass 32x32 tiles or fallback=True; ttnn.matmul
+  is correct there); test_io_tiles[16x32 M 512] now expects the refusal, test_nat6_tiny_input_bias32 too. The round trip
+  per M / K with a sentinel (diag11) records which shapes the retile breaks and whether it also overruns. Native serving
+  of these inputs comes back through NAT7's tiny-tile 1D / 2D (R2 / R3), never through to_layout.
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
