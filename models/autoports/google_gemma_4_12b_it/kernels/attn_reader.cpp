@@ -13,6 +13,7 @@ constexpr uint32_t BST = get_compile_time_arg_val(CT_BST);
 constexpr bool SLIDING = get_compile_time_arg_val(CT_SLIDING) == 1;
 constexpr uint32_t N = get_compile_time_arg_val(CT_N);
 constexpr uint32_t NKVH = get_compile_time_arg_val(CT_NKVH);
+constexpr uint32_t RPH = get_compile_time_arg_val(CT_RPH);
 constexpr uint32_t CT = KB * HDT;  // tiles per chunk (K or V)
 
 // scratch layout (CB_RSCR, 8 KB): [0,128) positions, [256, 256+1088) page-table window, [2048, ...) patch bytes
@@ -23,7 +24,7 @@ static Piece pcs[MAXP];
 
 void kernel_main() {
     const uint32_t C = get_arg_val<uint32_t>(RA_C);
-    const uint32_t rhead = get_arg_val<uint32_t>(RA_RHEAD);
+    const uint32_t red = get_arg_val<uint32_t>(RA_RED);
     const uint32_t B = get_arg_val<uint32_t>(RA_B);
     const uint32_t dbg = get_arg_val<uint32_t>(RA_DBG);
     stamp(dbg, DBG_R_START);
@@ -39,7 +40,7 @@ void kernel_main() {
     cb_reserve_back(CB_PLAN, 1);
     volatile uint32_t* pl = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_PLAN));
     pl[PL_NPIECES] = np;
-    pl[PL_NBLK] = rhead != NONE ? (P.total_pieces(rhead / NQ) + 1 + 31) / 32 : 0;
+    pl[PL_NBLK] = red != NONE ? (P.total_pieces(red / RPH / NQ) + 1 + 31) / 32 : 0;
     for (uint32_t i = 0; i < np; ++i) {
         const Piece& p = pcs[i];
         pl[PL_PIECES + 3 * i] = p.k1 - p.k0;
@@ -179,8 +180,8 @@ void kernel_main() {
                 // patch row pos%32 of tile row t1 with the new K/V row of user b (packed bfp8 on the H cores)
                 noc_semaphore_wait_min(sem_h, 1);
                 stamp(dbg, DBG_R_KV);
-                const uint32_t hk = get_arg_val<uint32_t>(RA_KH + (SLIDING ? g : 0));
-                const uint32_t hv = get_arg_val<uint32_t>(RA_VH + (SLIDING ? g : 0));
+                const uint32_t hk = get_common_arg_val<uint32_t>(get_arg_val<uint32_t>(RA_KB) + (SLIDING ? g : 0));
+                const uint32_t hv = get_common_arg_val<uint32_t>(get_arg_val<uint32_t>(RA_VB) + (SLIDING ? g : 0));
                 for (uint32_t kv = 0; kv < 2; ++kv) {
                     const uint32_t hc = kv ? hv : hk;
                     for (uint32_t dt = 0; dt < HDT; ++dt) {

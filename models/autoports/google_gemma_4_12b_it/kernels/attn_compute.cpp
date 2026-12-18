@@ -29,6 +29,8 @@ constexpr uint32_t HDT = get_compile_time_arg_val(CT_HDT);
 constexpr uint32_t NQ = get_compile_time_arg_val(CT_NQ);
 constexpr uint32_t KB = get_compile_time_arg_val(CT_KB);
 constexpr uint32_t NRT = get_compile_time_arg_val(CT_NRT);
+constexpr uint32_t RPH = get_compile_time_arg_val(CT_RPH);
+constexpr uint32_t HDTR = HDT / RPH;
 constexpr uint32_t CT = KB * HDT;
 constexpr uint32_t HALF = HDT / 2;
 constexpr uint32_t DG = 4;  // dest tiles per acquire (fp32 dest)
@@ -358,37 +360,40 @@ void chunk_phase(uint32_t np) {
             cb_wait_front(o_prev, HDT);
             cb_wait_front(l_prev, 1);
         }
-        // partial: [O | l | m] -> row-major
-        cb_reserve_back(CB_FIN, HDT + 2);
+        // partial -> row-major rows [O part 0 | l | m | O part 1 | l | m | ...] (one row segment per reducer)
+        cb_reserve_back(CB_FIN, HDT + 2 * RPH);
         pack_reconfig_data_format(CB_FIN);
-        reconfig_data_format_srca(o_prev);
-        copy_init(o_prev);
-        for (uint32_t d0 = 0; d0 < HDT; d0 += DG) {
-            acq();
-            for (uint32_t d = 0; d < DG; ++d) {
-                copy_tile(o_prev, d0 + d, d);
+        for (uint32_t part = 0; part < RPH; ++part) {
+            reconfig_data_format_srca(o_prev);
+            copy_init(o_prev);
+            for (uint32_t d0 = 0; d0 < HDTR; d0 += DG) {
+                const uint32_t n = HDTR - d0 < DG ? HDTR - d0 : DG;
+                acq();
+                for (uint32_t d = 0; d < n; ++d) {
+                    copy_tile(o_prev, part * HDTR + d0 + d, d);
+                }
+                rel_pack(n, CB_FIN);
             }
-            rel_pack(DG, CB_FIN);
+            reconfig_data_format_srca(l_prev);
+            copy_init(l_prev);
+            acq();
+            copy_tile(l_prev, 0, 0);
+            copy_tile(m_prev, 0, 1);
+            rel_pack(2, CB_FIN);
         }
-        reconfig_data_format_srca(l_prev);
-        copy_init(l_prev);
-        acq();
-        copy_tile(l_prev, 0, 0);
-        copy_tile(m_prev, 0, 1);
-        rel_pack(2, CB_FIN);
-        cb_push_back(CB_FIN, HDT + 2);
+        cb_push_back(CB_FIN, HDT + 2 * RPH);
         cb_pop_front(o_prev, HDT);
         cb_pop_front(l_prev, 1);
         cb_pop_front(m_prev, 1);
         cb_pop_front(CB_Q, HDT);
-        compute_kernel_lib::untilize<HDT + 2, CB_FIN, CB_ORM>(1);
+        compute_kernel_lib::untilize<HDT + 2 * RPH, CB_FIN, CB_ORM>(1);
         cstamp(22);
     }
 }
 
 // ---------------- reducer ----------------
 void red_phase(uint32_t nblk) {
-    constexpr uint32_t W = HDT + 2;
+    constexpr uint32_t W = HDTR + 2;
     compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(nblk);
     cb_wait_front(CB_STK, nblk * W);
     cstamp(23);
@@ -403,7 +408,7 @@ void red_phase(uint32_t nblk) {
         sub_init(CB_STK, CB_MREF);
         exp_tile_init();
         acq();
-        sub_tiles(CB_STK, CB_MREF, k * W + HDT + 1, k, 0);
+        sub_tiles(CB_STK, CB_MREF, k * W + HDTR + 1, k, 0);
         exp_tile(0);  // rows are slots: all 32
         rel_pack(1, CB_E);
         cb_push_back(CB_E, 1);
@@ -437,7 +442,7 @@ void red_phase(uint32_t nblk) {
     matmul_init(CB_W, CB_STK, 0);
     acq();
     for (uint32_t k = 0; k < nblk; ++k) {
-        matmul_tiles(CB_W, CB_STK, k, k * W + HDT, 0);
+        matmul_tiles(CB_W, CB_STK, k, k * W + HDTR, 0);
     }
     recip_tile_init();
     recip_tile(0);
@@ -460,7 +465,7 @@ void red_phase(uint32_t nblk) {
     reconfig_data_format(CB_STK, CB_W2);
     pack_reconfig_data_format(CB_ROUT);
     matmul_init(CB_W2, CB_STK, 0);
-    for (uint32_t dt = 0; dt < HDT; ++dt) {
+    for (uint32_t dt = 0; dt < HDTR; ++dt) {
         cb_reserve_back(CB_ROUT, 1);
         acq();
         for (uint32_t k = 0; k < nblk; ++k) {
