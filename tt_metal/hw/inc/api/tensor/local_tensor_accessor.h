@@ -132,11 +132,30 @@ public:
      * @return Reference to the element at the given index.
      */
     [[nodiscard]] T& operator[](uint32_t index) const {
-#if defined(ENABLE_LLK_ASSERT)
         // The element is in a page that holds tensor data.
-        ASSERT(holds_tensor_data_at(index * sizeof(T)).value_or(true));
-#endif
+        ASSERT(is_access_valid(*this, index).value_or(true));
         return mem_[index];
+    }
+
+    /** @brief Whether element `index` of `accessor` is in a page that holds tensor data, as operator[] checks in LLK
+     * debug mode.
+     *
+     * Found by argument-dependent lookup: call it unqualified, as is_access_valid(accessor, index).
+     * Returns no value when the page check is off: outside LLK debug mode, or when the accessor does not know which
+     * of its pages hold tensor data. Unlike operator[], it does not assert.
+     *
+     * @param accessor The accessor.
+     * @param index    Element index into the local region.
+     */
+    [[nodiscard]] friend std::optional<bool> is_access_valid(
+        const LocalTensorAccessor& accessor, uint32_t index) noexcept {
+#if defined(ENABLE_LLK_ASSERT)
+        return accessor.holds_tensor_data_at(index * sizeof(T));
+#else
+        (void)accessor;
+        (void)index;
+        return std::nullopt;
+#endif
     }
 
 #if defined(COMPILE_FOR_TRISC)

@@ -11,13 +11,13 @@
 #endif
 
 #include <cstdint>
+#include <optional>
 
 #include "api/compute/common_globals.h"                            // DataFormat enum
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"  // LLKMemDescriptor (the ::descriptor NTTP)
 #include "llk_assert.h"
 
 #if defined(ENABLE_LLK_ASSERT)
-#include <optional>
 #include <variant>
 
 #include "internal/tensor/lta_layout.h"
@@ -100,6 +100,26 @@ struct LLKOperand {
 
     // The descriptor the LLK APIs accept (buffer L1 format + geometry).
     static constexpr LLKMemDescriptor descriptor = LLKMemDescriptor{Format, Shape};
+
+    /** @brief Whether tile `tile_index` of `op` is in a page that holds data, as LLK ops check in LLK debug mode.
+     *
+     * Found by argument-dependent lookup: call it unqualified, as is_access_valid(op, tile_index).
+     * Returns no value outside LLK debug mode, and for an operand that does not say which of its pages hold data
+     * (an operand made from a raw L1 address). Unlike an LLK op, it does not assert.
+     *
+     * @param op         The operand.
+     * @param tile_index Index of the tile from the operand's base.
+     */
+    [[nodiscard]] friend std::optional<bool> is_access_valid(const LLKOperand& op, std::uint32_t tile_index) {
+#if defined(ENABLE_LLK_ASSERT)
+        constexpr std::uint32_t stride_bytes = tile_stride_words(Format, Shape) * 16;
+        return detail::holds_data_at(op.page_check, tile_index * stride_bytes);
+#else
+        (void)op;
+        (void)tile_index;
+        return std::nullopt;
+#endif
+    }
 };
 
 namespace detail {
@@ -109,12 +129,7 @@ namespace detail {
 template <DataFormat Format, TensorShape Shape>
 ALWI std::uint32_t tile_address(const LLKOperand<Format, Shape>& op, std::uint32_t tile_index) {
     constexpr std::uint32_t stride = tile_stride_words(Format, Shape);
-#if defined(ENABLE_LLK_ASSERT)
-    constexpr std::uint32_t stride_bytes = stride * 16;
-    LLK_ASSERT(
-        holds_data_at(op.page_check, tile_index * stride_bytes).value_or(true),
-        "LLK operand tile is in a page with no data");
-#endif
+    LLK_ASSERT(is_access_valid(op, tile_index).value_or(true), "LLK operand tile is in a page with no data");
     return op.l1_address + tile_index * stride;
 }
 }  // namespace detail
