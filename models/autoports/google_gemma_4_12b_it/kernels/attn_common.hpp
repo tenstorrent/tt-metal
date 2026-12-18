@@ -88,10 +88,7 @@ constexpr uint32_t SEM_OUT = 12;  // hub: reducers' output tiles landed on the M
 constexpr uint32_t SEM_ATTN = 0;
 
 constexpr uint32_t NQH = 16;                // q heads
-constexpr bool KV_BF16 = get_compile_time_arg_val(CT_KVBF) == 1;
-constexpr uint32_t KV_TILE = KV_BF16 ? 2048 : 1088;  // K/V cache tile (bf16 or bfp8_b 32x32)
-constexpr uint32_t BF_TILE = 2048;                   // bf16 32x32 tile
-constexpr uint32_t VOFF = 16 * KV_TILE;              // V tiles in the kvp buffer
+constexpr uint32_t BF_TILE = 2048;          // bf16 32x32 tile
 constexpr uint32_t EPS_BITS = 0x358637BDu;  // 1e-6f
 
 // circular buffers

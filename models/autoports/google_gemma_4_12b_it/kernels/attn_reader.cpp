@@ -15,6 +15,9 @@ constexpr uint32_t N = get_compile_time_arg_val(CT_N);
 constexpr uint32_t NKVH = get_compile_time_arg_val(CT_NKVH);
 constexpr uint32_t RPH = get_compile_time_arg_val(CT_RPH);
 constexpr uint32_t CT = KB * HDT;  // tiles per chunk (K or V)
+constexpr bool KV_BF16 = get_compile_time_arg_val(CT_KVBF) == 1;
+constexpr uint32_t KV_TILE = KV_BF16 ? 2048 : 1088;  // K/V cache tile (bf16 or bfp8_b 32x32)
+constexpr uint32_t VOFF = 16 * KV_TILE;              // V tiles in the kvp buffer
 
 // scratch layout (CB_RSCR, 8 KB): [0,128) positions, [256, 256+1088) page-table window, [2048, ...) patch bytes
 constexpr uint32_t PT_WIN = 256;  // entries
