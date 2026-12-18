@@ -12,8 +12,8 @@ from .terminal.prompt_dense import bind_dense
 
 
 class Prefill:
-    buckets = (128, 256)
-    gdp_mode = 251
+    buckets = (128, 256, 512)
+    gdp_mode = 2043
 
     def __init__(self, model, cache, sizes=None):
         self.rt = rt = Runtime(model.mesh, sampler=False)

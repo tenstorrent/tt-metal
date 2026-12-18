@@ -18,14 +18,14 @@ from ..probe import traced_us
 from .prompt_dense import bind_dense
 
 
-def check(mesh, dense, exchange, ref, rows, start):
+def check(mesh, dense, exchange, ref, rows, start, blocked):
     print("checking", rows, "prompt rows starting at", start, flush=True)
     count = len(ref["post_attention"])
     sl = torch.arange(start, start + rows)
     sl = (sl + 17 * (sl // count)) % count
     res = upload(mesh, ref["post_attention"][sl].reshape(-1, HIDDEN))
     out = allocate(mesh, 3 * rows, HIDDEN)
-    op, x, update = bind_dense(dense, exchange, res, out, rows)
+    op, x, update = bind_dense(dense, exchange, res, out, rows, blocked=blocked)
     op()
     eager = []
     for name, t, limit in [("ffn_input", x, 0.01), ("ffn_output", update, 0.04), ("output", out, 0.02)]:
@@ -48,6 +48,7 @@ def main():
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--readers", type=int, default=3)
     p.add_argument("--links", type=int, default=2)
+    p.add_argument("--blocked", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -60,7 +61,7 @@ def main():
             layer = Dense(mesh, ckpt, index, args.readers)
             ref = torch.load(args.goldens / f"layer_{index-1:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
             for n in args.rows:
-                check(mesh, layer, exchange, ref, n, args.start)
+                check(mesh, layer, exchange, ref, n, args.start, args.blocked)
     finally:
         ttnn.close_mesh_device(mesh)
 

@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 def bind_embedding(embedding, tokens, res, rows):
     """Bind [pages,32] UINT32 token pages and [3*T,3072] BF16 residuals."""
     if (
-        not 1 <= rows <= 1024
+        not 1 <= rows <= 2048
         or len(tokens.shape) != 2
         or tokens.shape[-1] != 32
         or tokens.shape[0] * 32 < rows
@@ -26,7 +26,7 @@ def bind_embedding(embedding, tokens, res, rows):
         or res.dtype != BF16
         or res.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
-        raise ValueError("Expected RM token pages and wide residuals for up to 1024 rows")
+        raise ValueError("Expected RM token pages and wide residuals for up to 2048 rows")
 
     b = embedding
     grid = b.mesh_device.compute_with_storage_grid_size()
@@ -57,9 +57,11 @@ def bind_embedding(embedding, tokens, res, rows):
         runtime_args=rt,
         config=ttnn.WriterConfigDescriptor(),
     )
+    # Lookup holds all page-rounded uint32 token IDs in CB0.
+    assert ((rows + 31) // 32) * 128 <= ((rows + 511) // 512) * 2048
     cbs = [
         cb(shared, [4], 3 * depth, BF16),
-        cb(b.cores, [0], 2, BF16),
+        cb(b.cores, [0], (rows + 511) // 512, BF16),
         cb(b.cores, [15], 16, BF16),
     ]
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0) for i in (0, 1)]
