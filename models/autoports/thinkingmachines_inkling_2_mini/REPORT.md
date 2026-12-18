@@ -1,4 +1,4 @@
-Current item: cut repeated instruction work in local mask products | started 2026-12-18 23:08:52 UTC | next: profile the whole model with the fastest accurate expert schedule | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: separate history error from corrected decode at 32K | started 2026-12-18 23:12:09 UTC | next: profile fused stages on the most precise variant | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2455,3 +2455,20 @@ The projection fix helps ordinary reasoning and leaves the unstable SWE choices.
 At 62e24eef764 local QKV with one 32-row term took 83.1 µs median per projection. Each worker's 576 HiFi4 tile products cost 27.31 µs at peak plus three add instructions over FP32 tiles. The read floor for 70 ordinary matrices of 72 BF16 tiles is 20.16 µs. The approximately 56 µs of scope to reduce per visit would be 2.69 ms across the model. First test the effect of handing the entire group to the arithmetic unit at once. The in-tree matmul_block_k assumes advancing tiles of A. For this case retain its state tracking and Blackhole throttling but unpack a stationary input tile and all eight successive weight tiles. The second variation tests the existing decoder bank sizes, increasing mask slots from two to three and the block per weight address handoff from eight to 24 tiles. PACK already overlaps UNPACK between handoffs. Verify both against every result from the streamed and current local controls at each of five visits. Estimate .06 h and .006 h device.
 
 All three offline TRISC builds passed with the stationary input and three slots enabled. At d21bd758d99 the attention probe measured 1.22–1.49 ppm mean context error over the final 32 queries up through 64 pages. QK and PV each contributed about 1 ppm or less. At 256 pages both RVV products together still left 4.8 ppm. Check the length scale separately before considering another product change.
+
+### Higher precision continuation
+
+At 250b908cb56 (.0414 device h) on the corrected local four-way schedule with expert mask reuse, 128 rows took .345122 s (0.570% useful FPU), 4096 took 5.488015 s (1.220%), 32768 took 53.140468 s (1.157%). For 128 rows this is 228.5 ms below the observed wide expert-only latency projected from the initial 11.95 ms at visit 0 across 48 visits, before including other stages. First 384 serial teacher steps after prefill took 12.017 s including host validation (~31.2 ms/step). Last logits of cold and resumed continuations matched every bit of serial replay. Agreement with FP32 still fails, in particular on the first complete position bucket.
+
+| Position | Scored | Mean KL | p95 | Top-1 % |
+|---|---:|---:|---:|---:|
+| 32767 | 1 | .064077 | .064077 | 100 |
+| 32768–32895 | 128 | .047785 | .181205 | 89.84 |
+| 32896–33023 | 128 | .001392 | .006633 | 98.44 |
+| 33024–33151 | 127 | .002985 | .010144 | 97.64 |
+| 33152–33279 | 52 | .001745 | .007706 | 98.08 |
+| All | 436 | .015662 | .048737 | 95.64 |
+
+Extend the stored-history intervention to the corrected two-half layout, and measure per-visit error and propagated route changes. The first suffix row's logit comes from the original prefill. Retain it in all comparisons. Estimate .06 h code, .07 h device.
+
+CPU layout tests checked the signed residual, high and low order, all four shards, page boundaries, invalid configuration and exact reconstruction of 1, 127, 128, 129, 256 and 1023 rows. Each observed page is compared with its original FP32 history before replacement. Keep the cache checksum and final restoration test on the full tensor.

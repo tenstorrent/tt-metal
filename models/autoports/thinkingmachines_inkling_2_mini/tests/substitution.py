@@ -13,7 +13,7 @@ from ..tt.decoder.variants import paired_visits
 from ..tt.hybrid_layout import BLOCK, GROUPS, WINDOW
 
 
-def pack(history, paired, half):
+def pack(history, paired, half, *, float_attn=False):
     """FP32 [kind,token,head,d] to BF16 storage words [rank,page,plane,row,d]."""
     kinds, rows, heads, d = history.shape
     if (kinds, heads, d) != (2, 8, 128) or rows == 0 or not torch.isfinite(history).all():
@@ -22,10 +22,28 @@ def pack(history, paired, half):
     if skip:
         history = torch.cat((history.new_zeros(2, skip, 8, 128), history), 1)
     x = history.reshape(2, -1, BLOCK, 4, 2, 128).permute(3, 1, 0, 4, 2, 5).flatten(2, 3).contiguous()
+    if float_attn:
+        if not paired or not half:
+            raise ValueError("Paired half words require both the paired buffer and half arithmetic")
+        high = half_rhs(x)
+        low = half_rhs(x - high.float() / 512)
+        return torch.cat((high, low), 2).view(torch.bfloat16)
     if paired:
         high = x.bfloat16()
         return torch.cat((high, (x - high.float()).bfloat16()), 2)
     return half_rhs(x).view(torch.bfloat16) if half else x.bfloat16()
+
+
+def unpack_half(data, rows):
+    """Recover [K or V, position, KV head, channel] from four tensor-parallel shards."""
+    if data.dtype != torch.bfloat16 or data.shape != (4, (rows + BLOCK - 1) // BLOCK, 8, BLOCK, 128) or rows < 1:
+        raise ValueError("Invalid paired half tensor")
+    high, low = data.view(torch.float16).chunk(2, dim=2)
+    a = (high.float() + low.float()) / 512
+    x = a.reshape(4, -1, 2, 2, BLOCK, 128).permute(2, 1, 4, 0, 3, 5).reshape(2, -1, 8, 128)[:, -rows:]
+    if not torch.isfinite(x).all():
+        raise ValueError("Nonfinite history")
+    return x
 
 
 def replace(dst, indices, data, skip):
@@ -53,7 +71,19 @@ def check(plan, store, table, ids, length, logits, args, study=None):
     ref, positions, mask = [load(root / "long" / (name + ".pt")) for name in ("logits", "positions", "mask")]
     assert positions[0] == length - 1
 
+    corrected_half = "INK_FLOAT_ATTN" in args.variant
+    if corrected_half:
+        from .path_precision import route_ids
+
+        gold = torch.stack(
+            [
+                load(root / "tail32k" / f"layer_{v:02d}.pt")["router_ids"].long().sort().values
+                for v in range(len(store) * GROUPS)
+            ]
+        )
+
     def run(label):
+        actual_routes = []
         # Position length-1 precedes all new decoder inputs. Retain
         # the measured TT logit from prefill, including in diagnostic scores.
         pieces = [logits[:1]]
@@ -62,6 +92,13 @@ def check(plan, store, table, ids, length, logits, args, study=None):
             plan.update(ids[begin:end], torch.arange(begin, end), table(begin, end)[None])
             plan.execute()
             pieces.append(plan.backbone.tail.to_host(plan.logits)[: end - begin].clone())
+            if corrected_half:
+                actual_routes.append(route_ids(plan, end - begin))
+        if corrected_half:
+            changed = (torch.cat(actual_routes, 1) != gold).any(-1)
+            print(
+                "routes", label, int(changed.sum()), changed.nonzero()[:5].tolist(), changed.sum(1).tolist(), flush=True
+            )
         got = torch.cat(pieces)
         print("history", label, compare(ref, got, positions, mask), flush=True)
         return got
@@ -96,8 +133,30 @@ def check(plan, store, table, ids, length, logits, args, study=None):
             assert g["start"] == length and g["visit"] == v
             history = torch.stack((g["history_k"], g["history_v"]))
             assert history.shape[1] == length - g["history_start"]
-            words = pack(history, paired, "INKLING_FP16_KV" in args.variant)
+            words = pack(history, paired, "INKLING_FP16_KV" in args.variant, float_attn=corrected_half and paired)
             index = pages[group, -words.shape[1] :].long()
+            if corrected_half and paired:
+                n = history.shape[1]
+                observed = unpack_half(base.index_select(1, index), n)
+                relative = (observed - history).flatten(2).norm(dim=2) / history.flatten(2).norm(dim=2).clamp_min(1e-12)
+                assert torch.isfinite(relative).all()
+                delta = unpack_half(words, n) - history
+                print(
+                    "kv drift",
+                    v,
+                    g["history_start"],
+                    "codec",
+                    float(delta.norm() / history.norm()),
+                    "p50",
+                    relative.median(dim=1).values.tolist(),
+                    "max",
+                    relative.max(dim=1).values.tolist(),
+                    "over01",
+                    (relative > 0.01).sum(dim=1).tolist(),
+                    "first",
+                    (relative > 0.01).any(0).nonzero().flatten()[:4].tolist(),
+                    flush=True,
+                )
             replace(corrected, index, words, g["history_start"] % BLOCK)
         saved.append(base)
         substitute.append(corrected)

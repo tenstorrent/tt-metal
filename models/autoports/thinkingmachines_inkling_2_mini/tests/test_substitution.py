@@ -7,7 +7,7 @@ import unittest
 import torch
 
 from ..tt.attention.packing import decode_half, half_rhs
-from .substitution import pack, replace
+from .substitution import pack, replace, unpack_half
 
 
 class TestSubstitution(unittest.TestCase):
@@ -37,3 +37,18 @@ class TestSubstitution(unittest.TestCase):
                 torch.testing.assert_close(actual[:, -rows:], expected, atol=0, rtol=0)
                 with self.assertRaises(ValueError):
                     replace(dst, torch.tensor([4, 4]), y, 0)
+
+    def test_two_half_words(self):
+        generator = torch.Generator().manual_seed(541)
+        for rows in (1, 127, 128, 129, 256, 1023):
+            x = torch.randn(2, rows, 8, 128, generator=generator)
+            y = pack(x, True, True, float_attn=True)
+            high = half_rhs(x).float() / 512
+            expected = high + half_rhs(x - high).float() / 512
+            torch.testing.assert_close(unpack_half(y, rows), expected, atol=0, rtol=0)
+            self.assertLess((expected - x).norm() / x.norm(), 1e-6)
+            for paired, half in [(True, False), (False, True), (False, False)]:
+                with self.assertRaises(ValueError):
+                    pack(x, paired, half, float_attn=True)
+            with self.assertRaises(ValueError):
+                unpack_half(y[:, :, :4], rows)
