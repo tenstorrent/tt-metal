@@ -83,6 +83,23 @@ static inline Vec combine(uint32_t addr, unsigned count) {
     }
     return add(a, b);
 }
+#ifdef INK_RNE_PACK
+inline vuint16m2_t round_bf16(Vec value) {
+    // On finite FP32 inputs an unsigned, ties-to-even narrowing shift
+    // by 16 yields the BF16 encoding. The largest finite value can round
+    // to infinity, but cannot saturate this integer representation.
+    return __riscv_vnclipu_wx_u16m2(__riscv_vreinterpret_v_f32m4_u32m4(value), 16, __RISCV_VXRM_RNE, lanes);
+}
+inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
+    auto upper = round_bf16(v);
+    __riscv_vse16_v_u16m2(ptr, upper, lanes);
+    if (low) {
+        auto hi =
+            __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(upper, lanes), 16, lanes));
+        __riscv_vse16_v_u16m2(ptr + (tile ? 512 : width), round_bf16(sub(v, hi)), lanes);
+    }
+}
+#else
 inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
     bf16_store(ptr, v);
 #if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV) || defined(INK_CORRECT_CTRL)
@@ -93,6 +110,7 @@ inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
     }
 #endif
 }
+#endif
 inline unsigned stripe_bytes(bool low, unsigned stride) {
 #if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV) || defined(INK_CORRECT_CTRL)
     if (low) {

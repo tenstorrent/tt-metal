@@ -1,4 +1,4 @@
-Current item: match each 32K continuation row against instrumented narrow replay | started 2026-12-18 18:31:33 UTC | next: compare router selection and visible keys and values with FP32 | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
+Current item: test ties-to-even vector narrowing in the stripe projection inputs | started 2026-12-18 18:34:11 UTC | next: test corrected controllers with the same 32K continuation | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -952,3 +952,9 @@ QOG loses 3.19 points against its 553-position short result and is rejected. QOG
 Estimate 0.06 h implementation plus 0.34 h CPU. Collect the continuation's FP32 per-visit tensors and all visible keys and values, keeping the original 8-thread reduction order and verifying exact final states and logits against the saved teacher. Compare growth in attention and router errors by visit. This preserves all short scores and held-out tool masks.
 
 The corresponding device capture is estimated at 0.06 h plus 0.03 device h. Record visible KV in physical visit order and instrument the 16-row plan after the teacher, cold and split replays. Require bitwise equality between every live diagnostic logit and single-row decode. At 32K the first query sees about 1.16 GiB of FP16 history across TP4. Dump it separately from all timed paths.
+
+78a9c8d9c17 QOGXA plus unfolded history took 0.0295 device h. The 32K result was 0.01863 / 0.06417 / 95.87%, with 0.1570, 3.0521, 28.9404 s prefix times and exact cold vs resumed logits. On the matched 436 short positions it scored 0.00579 / 0.01682 / 97.94%. The smaller short route error did not predict the long KL regression over c0f0d2332cb. Keep testing the controller term.
+
+### BF16 vector narrowing
+
+Estimate 0.05 h and 0.015 device h. Isolated 16-row normalization and BF16 conversion took 10.33 µs for paired inputs plus 6.44 µs for a single output on visit 18. Two normalizations for the 24 controlled visits plus the remaining final normalizations amount to 1.11 ms per 16 rows, an upper bound before adding the residual-term conversions. Replace the rounding sequence of two shifts, mask and two adds with one narrowing integer shift using hardware round-to-nearest-even. Keep the high part in a vector register when computing the low part. On finite FP32 values saturation is unreachable, even when the rounded BF16 is infinite.
