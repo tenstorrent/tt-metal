@@ -53,3 +53,34 @@ First-pass line: a wording holds when likeness >= 0.45 on at least 2 of 3 seeds,
   2) if it passes: `NO17=1 tt-project/t2089/scratch/sound2089.sh w1 'flash-word-?[W123]' arms`, frames sheet with `scratch/look2089.py`, look at it;
   3) notes FIRST and ROWS, obligation progress and receipt (o1133, milestone flash-wording-rows), box hours check, result.json with `no_push`, `cells`, `message`.
 - Nobody listened to any clip.
+
+## Results so far (18:54 PST)
+- Job rows at 12 clips: J-s42 frames sha 3531904d5342147f = job 432's; K-s42 b58d33c380e7b7e6 = job 491's P seed 42; every clip's start noise equals job 491's of the same seed.
+- Look, seed 42 of each arm (sheets `/home/smarton/fasth3/data/t2089/look/flash-word-sheet-{0,1}.png`, frames 0, 17, 120, 242, made with `ONLY=s42 PER=3 TW=640 look2089.py`):
+  all six clips stay the cartoon garden centre scene (hedgehog left, hose reel, rabbit right, the Greenfield sign); frames 0 and 242 are the two pictures;
+  in K, W1, W2, W3 the rabbit stands up and speaks (mouth open at frame 120) and the hedgehog turns to it; in J and JW the hedgehog spreads its arms at frame 17 and the rabbit speaks at frame 120. No person appears in any of them.
+- Stop check sound read (`ttp detach sound2089-stop`) started 18:51 PST, running on yyz2-c31u02.
+
+## State at 19:00 PST (after the 5th compaction)
+
+- Job 502 done (14 clips, exit 0, box hours booked by the chain). No second job.
+- Stop check J: PASS (frames equal job 432's; likeness 0.02 at 281 Hz; hedgehog 9/10, rabbit 13/13).
+- Stop check K: frames equal job 491's seed 42 clip; its sound row is on yyz2-c31u02
+  (`/mnt/raid/smarton/fasth3-t1735/t2089/rows-stop.jsonl`, 2 lines) and copied to
+  `/home/smarton/fasth3/data/t2089/sound/stop/rows-stop.jsonl`. The collect call
+  (`NO17=1 tt-project/t2089/scratch/sound2089.sh w1 'flash-word-[JK]' stop`) hung after the copy once
+  (tool limit, 2 min); re-run detached as `sound2089-stop2` (run 8519).
+- The first stop read lost its ssh session (rc 255) while the reader ran on; the reader skips
+  labels it has, so the same call collects.
+- Look, seeds 43 and 44 (sheets `/home/smarton/fasth3/data/t2089/look/s43/flash-word-sheet-0.png`,
+  `.../s44/flash-word-sheet-0.png`, frames 0, 17, 120, 242): JW, W1, W2, W3 of both seeds stay the
+  cartoon garden centre scene (hedgehog left, green hose reel, grey and white rabbit right, the
+  same sign); frames 0 and 242 are the two pictures; in W1-W3 the rabbit stands with its arms spread
+  at frame 120 and the hedgehog looks at it; in JW the hedgehog spreads its arms with its mouth open
+  at frame 17 and the rabbit stands at frame 120. No person in any clip. Nobody listened.
+- Next: table for the stop folder (`python3 tt-project/t2089/scratch/table2089.py
+  /home/smarton/fasth3/data/t2089/out/w1/rows.jsonl /home/smarton/fasth3/data/t2089/sound/stop`);
+  K within 0.10 of 0.02-0.06 -> arms read detached
+  (`ttp detach sound2089-arms --step none -- env NO17=1 tt-project/t2089/scratch/sound2089.sh w1 'flash-word-?[W123]' arms`),
+  then the table with both folders, notes FIRST and ROWS, obligation receipt, result.json
+  (no_push, cells, message for chat say-8f053ed8).
