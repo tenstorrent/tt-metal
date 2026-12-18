@@ -15,7 +15,12 @@ from loguru import logger
 import ttnn
 
 from ....models.vae.minimax_h3.conv_minimax_h3 import MiniMaxH3CausalConv3d
-from ....models.vae.minimax_h3.decoder_minimax_h3 import MiniMaxH3TransformerBlock, MiniMaxH3ViTDecoder3d, unpatchify
+from ....models.vae.minimax_h3.decoder_minimax_h3 import (
+    MiniMaxH3TransformerBlock,
+    MiniMaxH3ViTDecoder3d,
+    padded_sequence_length,
+    unpatchify,
+)
 from ....models.vae.minimax_h3.encoder_minimax_h3 import MiniMaxH3ResnetBlock3d
 from ....models.vae.minimax_h3.rope_minimax_h3 import (
     head_lane_permutation,
@@ -550,14 +555,28 @@ def test_transformer_block(mesh_device):
     )
     tt_block.load_torch_state_dict(dict(reference.state_dict()))
 
-    cos, sin = _rope_tables(permuted=True)
+    # As in the decoder: the fused norm+RoPE needs tile-aligned rows, so the 1797 rows are padded to a
+    # whole tile (zero pad rows, identity RoPE) and attention runs at the logical length.
+    padded = padded_sequence_length(NUM_PATCHES, NUM_SUFFIX_TOKENS)
+    cos, sin = rope_tables(
+        LATENT_FRAMES,
+        LATENT_H,
+        LATENT_W,
+        num_suffix_tokens=padded - NUM_PATCHES,
+        attention_head_dim=HEAD_DIM,
+        rope_dim_ratio=ROPE_DIM_RATIO,
+        theta=ROPE_THETA,
+        permuted=True,
+    )
+    x_padded = torch.cat([x, x.new_zeros(1, padded - total, DIM)], dim=1)
     actual = ttnn.to_torch(
         tt_block(
-            _to_device_tiled(x, mesh_device),
-            _to_device_tiled(cos.view(1, 1, total, HEAD_DIM), mesh_device),
-            _to_device_tiled(sin.view(1, 1, total, HEAD_DIM), mesh_device),
+            _to_device_tiled(x_padded, mesh_device),
+            _to_device_tiled(cos.view(1, 1, padded, HEAD_DIM), mesh_device),
+            _to_device_tiled(sin.view(1, 1, padded, HEAD_DIM), mesh_device),
+            valid_len=total,
         )
-    ).float()
+    ).float()[:, :total]
 
     _assert_same(expected, actual, pcc=0.998)
 
