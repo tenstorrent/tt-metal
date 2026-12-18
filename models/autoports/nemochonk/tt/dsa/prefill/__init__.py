@@ -147,6 +147,7 @@ def bind(
     striped_tail=False,
     shared_tiles=False,
     pilot_bins=False,
+    handoff_tail=False,
     key_masks=False,
     pipeline_ready=False,
     multicast_tiles=False,
@@ -596,6 +597,11 @@ def bind(
         assert sample_threshold == 4 and fast_cutoff and blend_and_screen and not pilot_histogram
         assert not (paired or four_slots or cache.TILED_INDEX)
         cache_options.append(("PILOT_BINS", "1"))
+    if handoff_tail:
+        assert queries == 8 and tokens == 512 and shards == 6 and n == 96 and own_queries
+        assert trim_merge and split_merge and split_index and compact and share_cutoff
+        assert global_cutoff and align_cutoff and not (adaptive_final or split_suffix)
+        cache_options.append(("HANDOFF_TAIL", "1"))
     if pilot_histogram:
         assert sample_threshold == 4 and fast_cutoff and pilot_histogram in (4, 6, 8, 10, 12)
         cache_options.append(("PILOT_HISTOGRAM", str(pilot_histogram)))

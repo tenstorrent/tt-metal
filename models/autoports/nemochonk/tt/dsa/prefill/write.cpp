@@ -472,6 +472,13 @@ inline void index(
     }
 #endif
     if constexpr (SHARDS > 1) {
+#ifdef HANDOFF_TAIL
+        // The original eight candidate rows are already in place, and
+        // both selectors have finished setting their four lengths.
+        if (exporting_tail()) {
+            return;
+        }
+#endif
         // Compact winning keys and their absolute IDs into SORT. Row zero
         // is already in place. For eight queries, the destination of
         // row 2 overlaps the source of row 1. Finish early reads first.

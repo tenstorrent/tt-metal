@@ -258,3 +258,48 @@ checked 3440640 increments. The isolated SFPU helper compiled for
 Blackhole. The 800 descriptor comparisons preserved all packet
 routes and allocated bytes. Add `--pilot-bins` to the 1797616034
 replay for the timing and exact results check.
+
+## Moving the last shard's terminal selection to the reducers
+
+With the striped loader, 1797617615 passed all 24 real-input checks.
+The mean index time fell from 22.15 to 18.04 µs per query compared
+with 1797611834. Issuing reads and waiting for ready signals on the
+critical worker fell from 6.35 to 2.17 µs. Its two local selections
+still took 1.87 and 1.86 µs. Spreading four terminal selections per
+mover across four reducers could save up to 1.4 µs of this work
+before contention and earlier compactions. Reading all eight full
+lists from one port takes at least 262144 bytes / 43.2 GB/s / 512,
+or 0.012 µs/query. Estimate 0.23 h engineering and 0.05 h for replay.
+The host implementation and tests took 0.05 h.
+
+`--handoff-tail` activates at a window start of at least 262144.
+Only the final shard forwards the true length and the original
+candidates in their original slots. The other five shards complete
+selection as usual. They each have more than 2048 causal keys per
+row, so the sum of their padded lengths gives the last list's
+destination. The result has exactly the same key and ID order.
+
+* Each mover on shard five publishes up to four lengths after its final
+  tile. The ordinary ready barrier waits for both movers. The source
+  has no owned query rows and does no merge work. Its SORT and CUTOFF
+  storage cannot be reused by attention until all reducers pass the
+  existing release barrier.
+* Each reducer has two independent 128 KiB areas. On an overflow
+  row the last 32 KiB of one area hold up to 4096 keys and 4096
+  offsets. The first 16 KiB hold the initial histogram and stable
+  crossing list. The selector emits offsets into the ordinary ID
+  destination, then gathers winners into the normal score and ID
+  slots. Shorter lists arrive at their final addresses directly.
+* Earlier shards are read only after this pass. Their destinations
+  end at the last list's first element. The usual 96 KiB allocation
+  bounds the combined merge inputs, and the last 32 KiB are again
+  available as merge scratch.
+
+A host mock checked the real selection and merge loops over 5153
+lists, covering every length through 4096, all rows, equal keys,
+narrow bins, extreme digits, maximal preceding lists and padding.
+The gathered keys, IDs and selected order matched the original
+selector. A second run enabled the narrower merge with address
+and undefined-behavior sanitizers. All 800 descriptor comparisons
+had identical allocation and routing. Add `--handoff-tail` to the
+1797617615 command for the device check.

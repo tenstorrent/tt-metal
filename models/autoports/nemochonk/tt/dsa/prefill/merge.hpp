@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "selection.hpp"
+#ifdef HANDOFF_TAIL
+#include "handoff.hpp"
+#endif
 #ifdef REFINE_INDEX
 #include "refine.hpp"
 #endif
@@ -114,8 +117,15 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         if (r >= nr || first + r < TOP) {
             continue;
         }
+#ifdef HANDOFF_TAIL
+        const auto handoff = handoff_active();
+        const auto tail = handoff ? select_tail(peer, scores, ids, end, r) : 0;
+        const auto lists = handoff ? SHARDS - 1 : SHARDS;
+#else
+        constexpr auto lists = SHARDS;
+#endif
         uint32_t count = 0;
-        for (uint32_t j = 0; j < SHARDS; ++j) {
+        for (uint32_t j = 0; j < lists; ++j) {
             const auto lo = boundary(end, j);
             const auto hi = boundary(end, j + 1);
             auto rows = length((hi > first + r + 1 ? first + r + 1 : hi) - lo);
@@ -133,6 +143,9 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
+#ifdef HANDOFF_TAIL
+        count += tail;
+#endif
 #ifdef SPLIT_MERGE
         bool ready = false;
 #endif

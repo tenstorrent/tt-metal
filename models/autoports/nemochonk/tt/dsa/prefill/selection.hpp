@@ -573,6 +573,10 @@ inline bool compact(
 }
 #endif
 
+#ifdef HANDOFF_TAIL
+inline bool handoff_active() { return words(get_read_ptr(INFO))[0] >= 262144; }
+inline bool exporting_tail() { return get_arg_val<uint32_t>(0) % SHARDS == SHARDS - 1 && handoff_active(); }
+#endif
 #ifdef TRIM_MERGE
 // Use the private metadata page above its three consumed words, so
 // neither processor can overwrite the other's list lengths with IDs.
@@ -819,6 +823,15 @@ inline void consume(
     }
 #endif
     const bool last = k + 32 >= end;
+#ifdef HANDOFF_TAIL
+    if (last && exporting_tail()) {
+        // Publish the true length without padding or rearranging either
+        // side of this row. A reducer will perform the terminal selection.
+        words(lengths(SHARDS - 1))[r] = size;
+        used = size;
+        return;
+    }
+#endif
     if (size > capacity - 32 || last) {
         const auto selection = stamp();
 

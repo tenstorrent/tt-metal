@@ -1,4 +1,4 @@
-Current item: Qualify eight-row GDP transfers and refresh the served checkpoint | Started 2026-12-18T18:16:28Z | Next: Check the 4096 token shared and routed overlap | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Use 16 staging workers for an additional routed expert pipeline | Started 2026-12-18T18:18:25Z | Next: Prove assignment, completion and L1 bounds, then test bitwise | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1704,3 +1704,9 @@ At 32768 the single-user index scan is 27.1 µs including 13.6 µs of stalls (L5
 18:15 UTC. The adjacent stripe experiment 8a89ca79281 took 0.04 h implementation. Split expert loading estimate 0.08 h. 1797617605 every uint32 readback matched 176160768 bytes over four trials per method. Median warm packed cache loads projected 2.38 s per 448 groups vs 94.73 s staged. First fill was 259 ms, projected 116 s if uniform. Cache exactly one QB2 row-major tensor per group, TP4 mappings preserved. Import any existing independently packed file, without requiring it on fresh installations. Cold cache is expected to pay for itself by the second full validation. No benefit to steady-state generation assumed.
 
 18:16 UTC. b7dc23674ce split cache code and full readback guard 0.02 h, device verification queued. Eight-row GDP transfers using 38 workers, see tt/gdp/notes.md. Estimated 0.10 h, 0.03 h implementation and host checks. At 4.79 µs W1 write cost per 128 rows vs ≥0.76 µs via wider writes, look for 35–80 µs across T4096 after gather overhead. 1797617454 four-slot multicast consumer exact but 29.21→30.39 µs, off. 1797617615 striped-tail long attention 24 exact checks, 27.76→24.11 µs per token vs 1797611834. Check in long replay. 1797617423 rational tanh too small a gain, leave off.
+
+### Parallel expert groups after staging
+
+18:18 UTC. 1797617767 L5/27 shortcut split off and on at shared-ahead 1: W2 done 4918/4907→4634/4624 µs but routing delayed ~300 µs and last sum 9070/9021→9278/9432, total 9555/9649→9788/9909. Leave off. 1797617535 L5/27 shared-ahead 1 plus 256 reuse slots 9419.6/9480.3 vs 9617.6/9646.7 with both off. At shared-ahead 1 sustained 245 µs/256 rows, the shared floor from the last W2 write to last receive is ~3.92 ms. A fourth lane after 384 of ~1535 groups can remove ~96 × 13.4 µs from each of the three existing lanes. Estimate 300–550 µs exposed per layer after contention and shared slack limits. Use 16 workers idle after about 3.45 ms, each for a fourth W1 or W2 stripe. Preserve complete expert order within each ordered FP32 sum, await four completion watermarks, and retain the original route planner. Estimate 0.85 h kernel, 0.18 h scheduling tests, 0.20 h device integration.
+
+Long attention split tail 1797617615 exposes 1.87 µs local selection after the index scan. Prototype offload of four winner rows, expected 0.5–0.8 µs left plus transfer, 0.23 h estimate. Host tests 5153 rows and 800 paired descriptors. T256 1797617674 exact 86.84 vs 109.1 ms T512, only ~2.63 s over GPQA198 so keep it opt-in.
