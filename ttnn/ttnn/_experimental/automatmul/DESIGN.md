@@ -13140,6 +13140,21 @@ request backpressure is gone), their block 0 ends at 8.0-9.9 k instead of 10.8-1
 ibw 8 on these cells: the rest of R2D-2 is FIT4's per-block overhead (2D_BLKMAX orders them) and a ~2 k residual block-0
 lag on y 5, 8, 9 (bank-shared doors, unpriced).
 
+**Default: 2D_I1VC "4", transposed programs with an in-place weight (scoped by the mechanism, not by measured sign).**
+The measured crossing is NoC1's: the transposed readers' east-door requests pass the same row's west door, and an in-place
+weight's bank-major columns put every reader on both doors of each row pair. Untransposed readers (NoC0, row 2) cross
+other doors in other orders; prepared strips cross less. The family sample (one cell per family, largest M, the pick,
+ABBA off / on with "2"; `r2d6/vcchg.py` lists the 830 cells each value changes: "1" 352 lines, "3" 328; `r2d6/ftab.py`):
+- Galaxy (exabox 293569, a09u08 die 10, 57 cells): every transposed in-place cell gains or ties: bias_m1024 0.977,
+  bs_cm_m1024 0.977, bs_rm_m1024 0.988, dt_dn bf8 / bf16 0.986, dt_up bf8 0.983, notra_m1024 0.976, tra_m1024 0.984;
+  sub84_m1024 1.003 and sub86o_m1024 1.004 inside their own off a / b spread (133.43 / 133.91, 111.19 / 111.91 us: ties).
+  Untransposed in place is mixed: tra_m128_k4096 0.920, w32_m1024 0.980, l8_down 0.991, but dt_up bf16 x bf16 (pcm 4 pcn
+  11) 1.009 (172.75 / 172.53 vs 174.14 / 174.24 us, outside its spread): the reason "3" (every in-place weight) is
+  rejected. Prepared with "2": mostly gains, il_q27_inproj 1.001, trb_m1024 1.007; "4" leaves every prepared program
+  bit-identical to the head.
+- QB2 (exabox 292220): see §4 R2D6-1.
+
+
 **A forced gather plan that cannot be built is refused at planning.** `plan="gather:P=2"` keeps the planner's cs, so on
 2880 x 4096 M 128 bs (pick P 1 cs 2) it asked for P 2 cs 2, which has no shape: the BANDS builder's TT_FATAL
 (bands_program.cpp shp.has_value(), Galaxy 292363) at program build. call_path's l1s_choice now runs the builder's

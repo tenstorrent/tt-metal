@@ -854,13 +854,17 @@ Mm2dProgram build_mm2d_program(
     // 1D path) from cost::door_vcs over this program's (in1 sender, bank) request routes on the sender's NoC, so no
     // bank's requests queue behind another door's unaccepted requests on a shared VC (request head-of-line, §2.18 N9 /
     // N10). On the default read VC the transposed readers' requests to an east door (EP_NOC1 (9, y)) wait at the same
-    // row's west door router (0, y) (dt_dn R block 0: the slow rows y 6-10). Debug hook 2D_I1VC: "1" transposed
-    // programs, "2" every strip program; default off until its device A / B. Not for the collectives' programs
-    // (extra.posted false: their other streams' VCs are unchecked against the map, §2.18 L1), nor with a segment over
-    // one NoC packet (the VC path issues one_packet reads: K17)
+    // row's west door router (0, y) (dt_dn R block 0: the slow rows y 6-10). Default (2D_I1VC "4"): transposed programs
+    // with an in-place weight (w.out_perm: bank-major columns, so every reader's requests cross the doors of each row
+    // pair on NoC1), the measured mechanism (Galaxy 292363 / 293569, QB2 292220: none slower). Debug hook 2D_I1VC
+    // (A / B): "0" off (the default read VC), "1" every transposed program, "2" every strip program, "3" every in-place
+    // weight (untransposed in place measured up to 0.9 % slower: dt_up bf16 x bf16, NoC0's crossings differ), "4" the
+    // default. Not for the collectives' programs (extra.posted false: their other streams' VCs are unchecked against the
+    // map, §2.18 L1), nor with a segment over one NoC packet (the VC path issues one_packet reads: K17)
     if (!il && extra.posted) {
-        const std::string vk = debug::get_or("2D_I1VC", "");
-        if (vk == "2" || (vk == "1" && tr)) {
+        const std::string vk = debug::get_or("2D_I1VC", "4");
+        const bool inplace = w.out_perm != 0;
+        if (vk == "2" || (vk == "1" && tr) || (vk == "3" && inplace) || (vk == "4" && tr && inplace)) {
             std::vector<std::pair<Core, uint32_t>> vc_readers;
             bool fits = true;
             for (uint32_t x = 0; x < nbx; ++x) {

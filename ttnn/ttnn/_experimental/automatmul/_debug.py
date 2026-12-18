@@ -122,10 +122,11 @@ ones this package applies (the ops' arguments):
                       link or port of every sender's shard pages of a K block bounds the block's read; default off:
                       the shard core's port alone; its QB2 move measured slower prepared; DESIGN.md 2.56 R2D2, 2.60
                       R2D3, 2.62 R2D4; A / B only)
-  2D_I1VC=1|2         C++ program: the 2D strip readers' requests on per-door static VCs (AMM_IN1_VCMAP from
+  2D_I1VC=0|1|2|3|4   C++ program: the 2D strip readers' requests on per-door static VCs (AMM_IN1_VCMAP from
                       cost::door_vcs over the program's request routes: no request queues behind another door's
-                      unaccepted requests on a shared VC); 1 transposed programs, 2 every strip program; default off
-                      until its device A / B (DESIGN.md 2.67 R2D6)
+                      unaccepted requests on a shared VC). Default 4: transposed programs with an in-place weight;
+                      0 off, 1 every transposed program, 2 every strip program, 3 every in-place weight (A / B;
+                      DESIGN.md 2.67 R2D6)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
