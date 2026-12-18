@@ -39,7 +39,9 @@ class Workspace:
             ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def layer(self, visit, w, states, prior, cache, pages, start, valid, out, *, profile=None, grouped=False):
+    def layer(
+        self, visit, w, states, prior, cache, pages, start, valid, out, *, profile=None, grouped=False, exact=False
+    ):
         index = VISITS[visit]
         save = index % 6 == 0
         raw, kv, ah, mh = cache
@@ -72,6 +74,7 @@ class Workspace:
             full=index % 6 == 5,
             wide=True,
             grouped=grouped,
+            fixed=exact,
         )
         timed("project", project, mesh, self.gated, w["o"], self.partial)
         timed(
@@ -89,7 +92,15 @@ class Workspace:
         )
         blocks = states if save else states[:-1]
         timed("mlp_mix", front, mesh, visit, w, (*blocks, self.residual), prior, self.router, mlp=True)
-        timed("experts", experts, self.router, [w[k] for k in ("router", "bias", "w13", "w2")], self.partial, valid)
+        timed(
+            "experts",
+            experts,
+            self.router,
+            [w[k] for k in ("router", "bias", "w13", "w2")],
+            self.partial,
+            valid,
+            exact=exact,
+        )
         timed(
             "mlp_tp_conv",
             self.reduce.run,
@@ -107,6 +118,7 @@ class Workspace:
 
 class Prompt:
     def __init__(self, backbone, cache, rows, context):
+        self.trace = None
         self.net = backbone
         self.cache = cache
         self.context = context
@@ -141,7 +153,7 @@ class Prompt:
             )
             ttnn.copy_host_to_device_tensor(host, dest)
 
-    def run(self, *, project_last=True, profile=None, grouped=False):
+    def run(self, *, project_last=True, profile=None, grouped=False, exact=False):
         rows = self.workspace.rows
         x = self.states[0]
         self.net.tail.embed(self.tokens, rows, out=x)
@@ -174,6 +186,7 @@ class Prompt:
                 out,
                 profile=profile,
                 grouped=grouped,
+                exact=exact,
             )
             if index % 6 == 0:
                 blocks = (*blocks, x)
@@ -182,3 +195,26 @@ class Prompt:
         if project_last:
             self.net.tail.project(self.final, 1, out=self.logits, last_indices=[self.valid - 1])
         return self.logits if project_last else self.final
+
+    def capture(self, **kwargs):
+        if self.trace is not None:
+            raise RuntimeError("Already captured")
+        mesh = self.net.mesh
+        ttnn.synchronize_device(mesh)
+        handle = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            self.run(**kwargs)
+        finally:
+            ttnn.end_trace_capture(mesh, handle, cq_id=0)
+        self.trace = handle
+
+    def replay(self):
+        if self.trace is None:
+            raise RuntimeError("Capture before replay")
+        ttnn.execute_trace(self.net.mesh, self.trace, cq_id=0, blocking=False)
+
+    def close(self):
+        if self.trace is not None:
+            ttnn.synchronize_device(self.net.mesh)
+            ttnn.release_trace(self.net.mesh, self.trace)
+            self.trace = None

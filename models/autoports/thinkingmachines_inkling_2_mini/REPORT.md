@@ -1,4 +1,4 @@
-Current item: rerun all 22 TTI cases and three speed points on async vLLM | started 2026-12-18 16:56:40 UTC | next: trace wide prefill and check equivalence | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: trace wide prefill with ordered attention and expert accumulation | started 2026-12-18 16:58:30 UTC | next: compare wide and narrow row outputs | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -255,3 +255,11 @@ The direct transfer and partition changes together save 6.921 ms at B1 and 37.92
 Estimate 0.12 h to wire and check, then 0.25 h to run the parameter suite. At B1 the 128-position step fell by 10.87 ms. Adding 74 µs sampled on the device with resident token feedback should allow 75–80 tokens/s through vLLM vs 35.36 with host sampling. Eight 16-token chunks still require at least 0.4 s at current timings. Only explicit enable_thinking=false without tools selects the text continuation. Keep tool prompts, default thinking and model-card eval formatting unaltered.
 
 At e7f1786b048 the standalone sampler and adapter passed three delayed readbacks, page-only updates, row movement, host transitions, trace selection and reseeding. The updated adapter also passed the CPU paging and template checks. Integration to first run took 0.035 h.
+
+At d797892d76b wide prefill passed visits 0, 5, 18, 23 and 47. Grouped eager seconds / HiFi4 FPU utilization were 0.43247 / 0.114% (32), 0.44004 / 0.447% (128), 0.52010 / 1.53% (512), 1.72935 / 1.90% (2048). 128-row KL mean 0.04643, p95 0.19894 and top-1 92.97%, which misses the goal. At 512 rows, 501 scored, 0.02694, 0.05501 and 96.21%. Elapsed to combined measurements 0.20 h. At 678c4a907d8 direct QKV at visits 0, 5 and 18 took 207, 594 and 1504 µs for 128, down by 692, 2046 and 2001 µs from the original wide projection. MLP remained 170, 170 and 515 µs.
+
+CPU rounding at a3082b363e2 of linear weights and inputs alone gives 0.02374 mean, 0.04577 p95, 97.11% top-1 and 5,775 changed expert sets in 27,792 token-visits. Large early divergence also appears here with FP32 attention. For NVFP4 experts, test deferring the outer scale until after GEMM to retain the exact product of E2M1 and E4M3.
+
+### Wide prefill trace experiment
+
+Estimate 0.07 h to capture and 0.15 h to check ordered computation against narrow chunks. The difference between 32 and 128 rows was only 7.6 ms in eager mode. Summing standalone times predicts a ~0.15 s trace at 128, saving ~0.29 s. The initial trace uses fixed positions. Dynamic chunk bounds will come from the page table in a separate test.

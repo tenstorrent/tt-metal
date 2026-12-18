@@ -25,7 +25,7 @@ from .graph import Prompt
 DATA = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts"
 
 
-def isolated(plan, visits):
+def isolated(plan, visits, opts):
     def golden(v):
         return torch.load(DATA / "micro_fp32" / f"layer_{v:02d}.pt", map_location="cpu", weights_only=True)
 
@@ -40,7 +40,9 @@ def isolated(plan, visits):
             prior = [put(mesh, t) for t in (d["blocks"][:, -1], d["output"])]
         w = plan.net.weights[VISITS[v]]
         print("isolate", v)
-        plan.workspace.layer(v, w, states, prior, plan.cache[v], plan.pages, 0, 32, out)
+        plan.workspace.layer(
+            v, w, states, prior, plan.cache[v], plan.pages, 0, 32, out, exact=opts.exact, grouped=opts.grouped
+        )
         ttnn.synchronize_device(mesh)
         for name, dev in (("residual", plan.workspace.residual), ("output", out)):
             ranks = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(dev)])
@@ -62,12 +64,12 @@ def point(net, cache, rows, opts):
     table = torch.arange((rows + 127) // 128, dtype=torch.int32).flip(0)
     plan.update(ids, 0, table)
     if rows == 32 and opts.isolate:
-        isolated(plan, range(48) if opts.all_visits else (0, 5, 18, 23, 47))
+        isolated(plan, range(48) if opts.all_visits else (0, 5, 18, 23, 47), opts)
     print("warming", rows)
     mesh = net.mesh
 
     def run():
-        plan.run(grouped=opts.grouped)
+        plan.run(grouped=opts.grouped, exact=opts.exact)
         ttnn.synchronize_device(mesh)
 
     run()
@@ -84,7 +86,7 @@ def point(net, cache, rows, opts):
             "prompt scores", rows, compare(load("logits")[:rows], actual, load("positions")[:rows], load("mask")[:rows])
         )
     t = Counter()
-    plan.run(profile=t, grouped=opts.grouped)
+    plan.run(profile=t, grouped=opts.grouped, exact=opts.exact)
     ttnn.synchronize_device(mesh)
     torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
     print("synchronized_ms", rows, {k: round(v * 1000, 2) for k, v in t.items()})
@@ -96,6 +98,20 @@ def point(net, cache, rows, opts):
     torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
     floor = fpu_s(prefill_macs(rows).total(), 1350, 4)
     print("prefill", rows, "seconds", median(times), "FPU", floor / median(times), "trials", times)
+    if opts.trace:
+        try:
+            print("capturing", rows, flush=True)
+            plan.capture(grouped=opts.grouped, exact=opts.exact)
+            times = []
+            for _ in range(5):
+                t0 = perf_counter()
+                plan.replay()
+                ttnn.synchronize_device(mesh)
+                times.append(perf_counter() - t0)
+            torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
+            print("traced", rows, "seconds", median(times), "FPU", floor / median(times), "trials", times)
+        finally:
+            plan.close()
 
 
 if __name__ == "__main__":
@@ -103,13 +119,16 @@ if __name__ == "__main__":
     p.add_argument("--rows", nargs="+", type=int, default=[32, 128, 512, 2048])
     p.add_argument("--isolate", action="store_true")
     p.add_argument("--all-visits", action="store_true")
-    p.add_argument("--grouped", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--grouped", action="store_true")
+    mode.add_argument("--exact", action="store_true")
+    p.add_argument("--trace", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=128 << 20
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=384 << 20
     )
     try:
         model = Backbone(mesh, Checkpoint(CHECKPOINT))
