@@ -620,3 +620,11 @@ table-heavy text in one open user turn, where fp32 itself predicts end-of-text m
   (xblock) + suffix prefill + a few decode steps. Host fine (waiting for the sampler's tokens). Watchdog triage taken,
   card reset, harness and containers stopped; no score (infrastructure failure). Assigned to the QSA owner: offline
   repro at MB 1920 / ~43K, fix before any eval run.
+- 00:05Z served hang root-caused (QSA agent): a select-path deadlock depending only on position. Cores in one
+  attention group chose between two selection protocols (gather select / radix) from their *own* page count; at
+  B=1 between positions 44032 and 46784 (and B=2 21504–22847) the first npg mod 43 cores own one page more and
+  crossed the mailbox limit, so the group split across two protocols and each side waited for the other. Fix
+  (9c99f39b9ac, one line): decide from the group's largest page count; bit-identical outside the window, exact
+  (radix) inside. Verification queued: unit cases through the window, a 3500-step walk across it, and the old root
+  expected to hang at 44100. Not seen before because B=32 (one core per user) never takes that path and earlier
+  served runs did not sit at B=1 inside the window.
