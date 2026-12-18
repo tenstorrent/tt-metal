@@ -218,6 +218,9 @@ void move_partial(uint32_t fo, uint32_t fm, uint32_t fl, uint32_t to, uint32_t t
 
 void kernel_main() {
     const uint32_t w = get_arg_val<uint32_t>(0);
+    if (w == 0xFFFFFFFFu) {
+        return;  // not a worker (the program spans the grid so its binaries go out by multicast)
+    }
     const uint32_t j0 = (w * ipw) % S;
     const uint32_t b = j0 / ipw;
 

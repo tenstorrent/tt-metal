@@ -19,8 +19,6 @@ chunk padding: a chunk is always CK tiles; slots past the range re-read the last
 """
 import ttnn
 
-from .smm import crs
-
 KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
 TB = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}
 
@@ -29,6 +27,7 @@ CHUNK = {"sliding": 4, "global": 8}  # key tiles per flash chunk (best in the te
 NW = 64  # max worker cores
 MAXLEV = 5  # binary-counter levels (ipw <= 16)
 MAXROUNDS = 6  # cross-worker rounds (R <= 64)
+IDLE = 0xFFFFFFFF  # runtime arg w of a core in the program's range that is not a worker
 SCALE_ONE = 0x3F800000  # sdpa scale 1.0 (fp32 bits)
 
 
@@ -94,7 +93,11 @@ def build_program(
     items, ipw, W, R, rounds, nlev = plan(B, G, S, nw)
     assert rounds <= MAXROUNDS and nlev <= MAXLEV and ipw <= S, (items, ipw, S)
     workers = worker_cores(mesh, W)
-    wcrs = crs(workers)
+    # The program spans the whole grid: one rectangle lets dispatch multicast binaries and config (a range per spread
+    # worker made it unicast them to every core at each launch: +14 us per layer at B=1, measured); cores that are not
+    # workers get w = IDLE and return at once.
+    gfull = mesh.compute_with_storage_grid_size()
+    wcrs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gfull.x - 1, gfull.y - 1))})
     v = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
     kv_df = k_cache.dtype
     ktb = TB[kv_df]
@@ -183,6 +186,13 @@ def build_program(
     for n in range(NQ):
         vc = v((n % g.x, n // g.x))
         outc += [vc.x, vc.y]
+    wset = set(workers)
+    for y in range(gfull.y):
+        for x in range(gfull.x):
+            if (x, y) not in wset:
+                rd_rt[x][y] = [IDLE]
+                wr_rt[x][y] = [IDLE]
+                cp_rt[x][y] = [IDLE]
     for w, c in enumerate(workers):
         rd_rt[c[0]][c[1]] = [
             w,

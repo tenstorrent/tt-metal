@@ -37,6 +37,9 @@ constexpr uint32_t TA0 = 22;
 void kernel_main() {
     uint32_t a = 0;
     const uint32_t w = get_arg_val<uint32_t>(a++);
+    if (w == 0xFFFFFFFFu) {
+        return;  // not a worker (the program spans the grid so its binaries go out by multicast)
+    }
     const uint32_t q_addr = get_arg_val<uint32_t>(a++);
     const uint32_t k_addr = get_arg_val<uint32_t>(a++);
     const uint32_t v_addr = get_arg_val<uint32_t>(a++);
