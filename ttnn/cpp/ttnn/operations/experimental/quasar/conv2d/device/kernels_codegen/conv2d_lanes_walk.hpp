@@ -30,6 +30,7 @@
 #include "api/compute/common.h"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_sweep.hpp"
 #ifdef TRISC_MATH
+#include "experimental/llk_dest_tile_chain.h"
 #include "experimental/llk_math_matmul_reuse.h"
 #endif
 #ifdef TRISC_UNPACK
@@ -329,6 +330,80 @@ ALWI void sweep_products_of(uint32_t k_tiles, DataFormat format) {
 static_assert(
     dest_tile(0, 1, 1) == 0 && dest_tile(1, 0, 1) == 2,
     "Dest tile q holds the lead channel tile where q ^ (q >> 1) is even");
+
+// --- A sweep of a pass that keeps the Dest address itself (conv2d_lanes_compute.cpp, the seam) ---
+//
+// Such a pass's accumulators are a block of Dest tiles from Dest row dest_row on, in either half of Dest: the pass
+// points the Dest address there and issues the row broadcast's wait and end itself. What it takes from here: the
+// copies of the bias rows alone (sweep_bias_tiles), and the K tiles' products (sweep_products_at): those of
+// sweep_products_of in the same order. `closes`: the block-closing address modifier is programmed for this pass's
+// accumulators (_llk_math_matmul_reuse_block_rel_init_); where it is not, a pass of another shape than the
+// modifier's, a K tile's last product closes as any other and one instruction takes the Dest address back to the
+// block: nothing is stored between passes of different shapes.
+// Both are one loop for every shape of a pass, not a case a shape, which keeps the kernel's image small. They are a
+// second text of the order that conv2d_sweep::pass_of has: a change of that order is made in both.
+
+// The copies of the pass's `products` accumulators: the rows the tiles take, in the order of the Dest tiles, are
+// lead, other, other, lead, ..., and a pass's tiles are the first of them.
+ALWI void sweep_bias_tiles(uint32_t products) {
+    static_assert(kCols == 2 && kMostRows == 4 && kHalfRows == 3, "the tiles' rows are written out for these shapes");
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+    if (products == 1 * kCols) {
+        return;
+    }
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
+    if (products == 2 * kCols) {
+        return;
+    }
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+    if (products == kHalfRows * kCols) {
+        return;
+    }
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 1>();
+    if (products == kHalfRows * kCols + 1) {
+        return;
+    }
+    _llk_math_matmul_reuse_bcast_rows_tile_<DST_ACCUM_MODE, 0>();
+}
+
+// The products of a sweep of `rows` tile-rows (and with `one` the one accumulator of the tile-row after them): a
+// tile-row's first product releases the weight, its second the input, the K tile's last both.
+// `handed`: the accumulators, from the first, that the thread hands to the pack thread itself as their last products
+// are issued, in the sweep's last K tile (the Dest tile chain, llk_dest_tile_chain.h): a unit of ACC_DONE each, issued
+// behind the closing instruction of the NEXT product, so that the accumulator's last result is written when the pack
+// thread learns of it. Each is one instruction of the thread between two products.
+// LLK direct: the tile chain's hand-overs have no compute-API call.
+ALWI void sweep_products_at(
+    uint32_t rows, bool one, uint32_t k_tiles, DataFormat format, uint32_t dest_row, bool closes, uint32_t handed) {
+    for (uint32_t k = 0; k < k_tiles; ++k) {
+        const uint32_t hand = k + 1 == k_tiles ? handed : 0;
+        for (uint32_t i = 0; i < rows; ++i) {
+            _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(
+                format, format, ckernel::p_setrwc::CLR_A, false /*block_done*/);
+            if (kCols * i <= hand && i != 0) {
+                _llk_dest_tile_chain_post_<ckernel::dest_tile_chain::ACC_DONE>();
+            }
+            if (one || i + 1 != rows) {
+                _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(
+                    format, format, ckernel::p_setrwc::CLR_B, false /*block_done*/);
+            } else {
+                _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(format, format, ckernel::p_setrwc::CLR_AB, closes);
+            }
+            if (kCols * i < hand) {
+                _llk_dest_tile_chain_post_<ckernel::dest_tile_chain::ACC_DONE>();
+            }
+        }
+        if (one) {
+            _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(format, format, ckernel::p_setrwc::CLR_AB, closes);
+        }
+        if (!closes) {
+            _llk_math_matmul_reuse_block_at_(dest_row);
+        }
+    }
+}
 
 // The bias rows and the products of a sweep of `rows` tile-rows (and with `one` the one accumulator of the tile-row
 // after them), into the Dest section's tiles from the first on.
