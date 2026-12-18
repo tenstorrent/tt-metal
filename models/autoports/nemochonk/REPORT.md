@@ -1,4 +1,4 @@
-Current item: Overlap expert column reads with prompt matmuls | Started 2026-12-18T09:33:13Z | Next: Validate B1 placement across layers and combine with GDP | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Check full BF16 prompt layout with a larger dispatch buffer | Started 2026-12-18T09:34:08Z | Next: Measure parallel B1 gate selection and first projections | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1133,3 +1133,5 @@ New external plugin commit e57671b after the sweep. Expose min-p to models optin
 09:33 UTC. 1797586221 at cb9017e98c delayed multicast + four-head local refinement with screening. Exact comparisons to full selection, 17.36/23.41/33.93 µs per token at synthetic prefixes 262144/524288/1048064. 1797586277 B1 L5 pos 235 all 20 placements bitwise, 0/15/27/31 = 131.39/125.18/124.36/124.64 µs. W1 slowest worker 101.60→94.08 µs for layout 27. Verify L5/14/27/61 at four positions each before a trajectory comparison. 1797585963 16-user 32K 51.105 s mean TTFT included 44.991 s queue and 6.020 s engine prefill, 120 interleaved decodes followed by 127 consecutive. The release latency limit remains prompt processing.
 
 Prompt expert column streams, estimate 0.14 h. Waiting for all 96 BF8 tiles before initiating the first FPU operation adds up to 3.41 µs per group vs early publication at tile 24 in HiFi4 (72 tiles × 64 cycles at 1350 MHz), or ≤0.97 ms per 284 groups. Partial overlap already in effect with double buffering. A previous weight suppression probe indicates only ~0.5 ms fully exposed. Test publishing one column per transaction, with and without overlapping transaction IDs, aiming for 0.1–0.3 ms.
+
+09:34 UTC. 1797586289 cb9017e98c at 149 KiB kernel ring removed the GDP dispatch stalls. At 32768 sampled GDP 154.16→144.01 µs, 26.5975→26.2688 ms full sampled step (62.893%, same routes). 4096 sampled 25.3819 ms (62.524%). Net gain 143/69 µs vs 1797585318 with original gather. 716800 IDs match. Loading took 94.34 s during a CPU reference state update. Check the larger reservation with full standard prompt geometry, including static CB layout and exact final logits between prompt and synchronized substeps. Estimate 0.055 h.
