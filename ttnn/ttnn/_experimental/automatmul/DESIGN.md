@@ -12878,7 +12878,11 @@ weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts
   a batched or expert weight in 32x16 tiles); the fused collectives (refused: their programs and gathers are 32x32).
 - **Refused, with the reason.** (a) transpose_b and Tile((32, 16), transpose_tile=True): Blackhole's LLK has no
   transposed in1 32x16 MOP (llk_math_matmul.h asserts "Transpose with input 1 dimensions 32x16 not supported");
-  (b) a bias (the bias CB and pass are 32x32 tiles; an add after needs 32x32 tiles: binary_ng's check); (c) an
+  (b) a bias other than a [1, N] bf16 / fp32 row in 32x16 tiles (an add after needs 32x32 tiles: binary_ng's check;
+  a block-float 32x16 bias page, 544 / 288 B, is not DRAM-aligned in the bias CB). A [1, N] bias in the output's
+  [32, 16] tiles is fused by 1D / 2D: its pages line up with the output's 16-wide columns (the in1 sender's FUSE_BIAS
+  read, page = the bias CB's [32, 16] tile), the bias and scratch CBs carry 32x16 tiles and the bias pass
+  (add_tiles_bcast_rows) runs on 2-face tiles; bias_tb and the scratch priced at [32, 16] bytes; (c) an
   activation in 16x32 / 8x32 tiles (the 1D / 2D programs read 32-row tiles; no retile: ttnn's untilize of tiny tiles
   is wrong on BH); (d) an L1-sharded input or output (the L1S / GATHER programs are 32x32; no reshard);
   (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH). What tt-metal does on each: see the

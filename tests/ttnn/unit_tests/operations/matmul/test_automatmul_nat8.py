@@ -10,7 +10,8 @@ partials' spill in 32x16 tiles, a bf16 Dst), N (one 16-wide tile, N % 32 == 16, 
 interleaved, DRAM WIDTH_SHARDED, L1 interleaved / WIDTH_SHARDED), activation and output dtypes, fused activations
 (the packer's ReLU, the bf16-grade forms on Dst faces 0-1, tt-metal's whole-tile forms), output_tensor in place,
 output_tile, transpose_a, in0_column_offset, batch folding; the same values as a prepared (32x32 strip) weight; and
-the refusals (bias, transpose_b, batched, L1-sharded I/O, tiny-tile input, a forced BANDS / ROWS plan)."""
+a fused [1, N] bias in 32x16 tiles; the refusals (another bias, transpose_b, batched, L1-sharded I/O, tiny-tile
+input, a forced BANDS / ROWS plan)."""
 import math
 
 import pytest
@@ -230,13 +231,34 @@ def test_w16_planning(device):
     assert s["plan_max_ns"] <= 100e6, f"planning {s['plan_max_ns'] / 1e6:.1f} ms"
 
 
+@pytest.mark.parametrize("plan", [None, "1D", "2D"])
+@pytest.mark.parametrize("act", [None, "silu"])
+@pytest.mark.parametrize("bdt", [ttnn.bfloat16, ttnn.float32])
+def test_w16_bias(device, plan, act, bdt):
+    """a [1, N] row bias in the output's [32, 16] tiles, fused (its pages line up with the output columns), before the
+    activation; vs torch and vs ttnn.linear on the same tensors"""
+    w, wq = w16(device, 1024, 1040, "bf8")
+    a, aq = act_in(device, (1, 1, 128, 1024))
+    torch.manual_seed(7)
+    b = ttnn.from_torch(torch.randn(1, 1040) * 0.5, dtype=bdt, layout=ttnn.TILE_LAYOUT, device=device,
+                        tile=ttnn.Tile(T16))
+    bq = ttnn.to_torch(b).float().reshape(-1)[:1040]
+    y = amm.linear(a, w, bias=b, activation=act, plan=plan)
+    ref = ACT[act](aq @ wq + bq)
+    check16(f"bias_{plan}_{act}_{bdt}", y, ref, w, 0.999, modes=(plan,) if plan else ("1D", "2D"))
+
+
 def test_w16_refusals(device):
     """configurations not served with 32x16 weight tiles raise ValueError before any device work (DESIGN.md 2.65)"""
     w, _ = w16(device, 512, 512, "bf16")
     a, _ = act_in(device, (1, 1, 64, 512))
     b = ttnn.from_torch(torch.randn(1, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError):  # a bias in 32x32 tiles (ttnn's add after would refuse the [32, 16] output)
         amm.linear(a, w, bias=b)
+    b8 = ttnn.from_torch(torch.randn(1, 512), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device,
+                         tile=ttnn.Tile(T16))
+    with pytest.raises(ValueError):  # a block-float bias in 32x16 tiles
+        amm.linear(a, w, bias=b8)
     wt, _ = w16(device, 512, 512, "bf16")
     with pytest.raises(ValueError):
         amm.matmul(a, wt, transpose_b=True)

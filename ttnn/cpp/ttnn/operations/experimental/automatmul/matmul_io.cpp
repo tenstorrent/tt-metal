@@ -272,7 +272,23 @@ Tensor io_impl(
         const MemoryConfig wmc =
             output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
         if (bias.has_value()) {
-            refuse("a bias with a weight in 32x16 tiles is not supported (DESIGN 2.65)");
+            // a [1, N] row bias in the output's [32, 16] tiles is fused by the 1D / 2D programs (its pages line up with
+            // the output's columns, as tt-metal's FUSE_BIAS reads them); any other bias would need an add after, which
+            // ttnn's eltwise add refuses for 32x16 tiles (binary_ng's 32x32-tile check)
+            const auto bt = bias->tensor_spec().tile();
+            const auto& bs = bias->logical_shape();
+            uint64_t blead = 1;
+            for (size_t i = 0; i + 1 < bs.rank(); ++i) {
+                blead *= bs[i];
+            }
+            // (bf16 / fp32: 1024 / 2048 B pages, DRAM-aligned in the bias CB; a block-float 32x16 page is 544 / 288 B)
+            if (bias->layout() != Layout::TILE || bt.get_height() != 32 || bt.get_width() != layout->tw || blead != 1 ||
+                bs[-1] != layout->N || (bias->dtype() != DataType::BFLOAT16 && bias->dtype() != DataType::FLOAT32) ||
+                pair) {
+                refuse("with a weight in 32x16 tiles a bias is fused as a [1, N] bf16 / fp32 row in 32x16 tiles; this "
+                       "bias would be added after the call, which ttnn's eltwise add refuses for 32x16 tiles "
+                       "(DESIGN 2.65)");
+            }
         }
         if (a_in.layout() != Layout::TILE || t.get_height() != 32 || t.get_width() != 32 ||
             sharded(a_in.memory_config()) || sharded(wmc)) {
@@ -471,7 +487,7 @@ Tensor io_impl(
         // NAT6 (R9b): with th-row input tiles (th < 32) the bias in the same th x 32 tiles is fused too (the tiny-tile
         // BANDS plans' bias CB in the input's tiles), as tt-metal fuses it (get_post_process_bias: padded[-2] == th)
         bias_try = !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
-                   bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == 32 &&
+                   bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == layout->tw &&
                    // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
                    // its TensorAccessor), with any output placement
                    (bias->dtype() == DataType::BFLOAT16 || bias->dtype() == DataType::BFLOAT8_B ||

@@ -1285,7 +1285,8 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                     for (const auto& [sh, sw, pad] : subs) {
                         // NAT: a fused bias's CBs (the bias row, the bias pass's fp32 scratch subblock)
                         if (kw.bias && Mt * ibw * int64_t(sl->first) * kw.atb + pcn * ibw * int64_t(sl->second) * w_tb +
-                                               Mt * pcn * (int64_t(kw.ocb) + 4096) + pcn * int64_t(kw.bias_tb) + sh * sw * 4096 >
+                                               Mt * pcn * (int64_t(kw.ocb) + 4096 * int64_t(kw.tw) / 32) + pcn * int64_t(kw.bias_tb) +
+                                               sh * sw * 4096 * int64_t(kw.tw) / 32 >
                                            budget) {
                             continue;
                         }
@@ -4138,7 +4139,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     }
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's bytes per page (NAT)
     kw.bias = epi.bias && !hw::is_pair(epi.act);  // NAT: 1D fuses a bias (not with SwiGLU)
-    kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
+    kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32) * w.tw / 32;  // (NAT8: a bias in the output's [32, tw] tiles)
     // FAB (DESIGN.md 2.41 item 4): under the fabric bit, with a DRAM activation, the dedicated in0 sender is offered
     // (debug hook 1D_DED=0: not offered, A / B only)
     kw.ded = fabric_bit() && !in_l1 && debug::get_or("1D_DED", "1") != "0";

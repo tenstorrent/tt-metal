@@ -1676,7 +1676,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -3999,7 +3999,7 @@ LbCfg lb_cfg(LbGrid& G, const Cfg& cfg) {
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * G.w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -4313,7 +4313,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
                     // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                     const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
-                    const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0) +
+                    const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096 * kw.tw / 32) : 0.0) +
                                           (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
                     if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb, kw.tw) +
                             double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >

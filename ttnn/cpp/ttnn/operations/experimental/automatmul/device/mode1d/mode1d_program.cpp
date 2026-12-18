@@ -279,8 +279,8 @@ Mode1DProgram build_1d_program(
     // partials CBs in [32, 16] tiles; matmul_block (no mm_fast.h row loop); read tile by tile, no bias
     const uint32_t tw = w.tw;
     const std::optional<uint32_t> tile_w = tw == 32 ? std::nullopt : std::optional<uint32_t>(tw);
-    TT_FATAL(tw == 32 || (tw == 16 && w.il && cfg.w_interleaved && !epi.bias && !hw::is_pair(epi.act) && !w.tr_tiles()),
-             "automatmul 1D: a 32x16-tile weight is read tile by tile, without a fused bias / SwiGLU or transposed tiles");
+    TT_FATAL(tw == 32 || (tw == 16 && w.il && cfg.w_interleaved && !hw::is_pair(epi.act) && !w.tr_tiles()),
+             "automatmul 1D: a 32x16-tile weight is read tile by tile, without SwiGLU or transposed tiles");
     const uint32_t otb = hw::out_tile_bytes(32, epi.odt, tw);
     const bool pair = hw::is_pair(epi.act);
     const uint32_t q = pair ? 2 : 1;
@@ -730,9 +730,9 @@ Mode1DProgram build_1d_program(
         pd.cbs.push_back(cb(Mt * ibw * in0_tb, box, 10, hw::dt_format(epi.idt), in0_tb));
     }
     if (bias) {
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
-        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb));
-        pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;  // NAT: the bias's dtype (NAT8: [32, tw] tiles)
+        pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb, tile_w));
+        pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb, tile_w));
     }
     if (ded) {  // FAB: the dedicated sender's reader (RISCV_0, NoC0), kernel index 4
         KernelDescriptor k;

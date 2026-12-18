@@ -159,7 +159,7 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
     kw.tt_only = tt_only;
     kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
-    kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32);
+    kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32) * w_.tw / 32;  // (NAT8: a bias in the output's [32, tw] tiles)
     kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
     kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
     kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks

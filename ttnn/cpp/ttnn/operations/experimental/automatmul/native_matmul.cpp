@@ -657,10 +657,11 @@ Tensor matmul(
                "ttnn.to_memory_config");
     }
     // NAT8 (DESIGN §2.65): a weight in 32x16 tiles runs the 1D / 2D programs on interleaved 32x32-tile inputs and outputs
-    // (the L1S / GATHER programs and the tiny-tile plans are 32-wide; a bias's CBs and pass are 32x32 tiles)
-    if (layout->tw != 32 && (th != 32 || in_sh || out_sh || bias.has_value())) {
-        refuse("a weight in 32x16 tiles takes an interleaved input in 32x32 tiles and an interleaved output, without a "
-               "fused bias (DESIGN 2.65)");
+    // (the L1S / GATHER programs and the tiny-tile plans are 32-wide); a bias in the output's [32, 16] tiles is fused
+    if (layout->tw != 32 && (th != 32 || in_sh || out_sh ||
+                             (bias.has_value() && bias->tensor_spec().tile().get_width() != layout->tw))) {
+        refuse("a weight in 32x16 tiles takes an interleaved input in 32x32 tiles, an interleaved output and a bias in "
+               "32x16 tiles (DESIGN 2.65)");
     }
     std::string out_sig;
     if (output.has_value()) {  // FIX-5: a preallocated output must be the default output's spec

@@ -640,9 +640,9 @@ Mm2dProgram build_mm2d_program(
     // output and partials CBs [32, 16] tiles (tt-metal's output / interm0 tile [in0 h, in1 w]); the compute runs
     // matmul_block (the LLK's in1 32x16 MOP; no mm_fast.h row loop), so whole subblocks; tile-by-tile reads only
     const uint32_t tw = w.tw;
-    TT_FATAL(tw == 32 || (tw == 16 && w.il && !bias && !pair && !w.tr_tiles() && !rem && !c.natw && !c.read_ahead),
-             "automatmul 2D: a 32x16-tile weight is read tile by tile, without a fused bias / SwiGLU, transposed tiles, "
-             "a remainder subblock or the read-ahead sender");
+    TT_FATAL(tw == 32 || (tw == 16 && w.il && !pair && !w.tr_tiles() && !rem && !c.natw && !c.read_ahead),
+             "automatmul 2D: a 32x16-tile weight is read tile by tile, without SwiGLU, transposed tiles, a remainder "
+             "subblock or the read-ahead sender");
     const std::optional<uint32_t> tile_w = tw == 32 ? std::nullopt : std::optional<uint32_t>(tw);
     const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt, tw),
                    int_tb = hw::part_tile_bytes(32, d32) * tw / 32;
@@ -651,7 +651,8 @@ Mm2dProgram build_mm2d_program(
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
-    const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
+    // (NAT: the bias and the bias pass's CBs; NAT8: in [32, tw] tiles)
+    const uint32_t bias_cb_b = bias ? (pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096) * tw / 32 : 0;
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096 * tw / 32) +
                               pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC) (NAT8: cost2d out_l1's partials tile)
@@ -1139,10 +1140,11 @@ Mm2dProgram build_mm2d_program(
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
                         std::nullopt, tile_w));
     if (bias) {
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
-        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;  // NAT: the bias's dtype (NAT8: [32, tw] tiles)
+        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb, std::nullopt, tile_w));
         // INT: the scratch in the Dst's format (ISR-7's bf16 Dst packs bf16 tiles; int_tb follows d32)
-        pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+        pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
+                            std::nullopt, tile_w));
     }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;
