@@ -4,7 +4,8 @@
 Qwen4Decoder links the blob itself since 34ab8826a8d (self.res_links); for older decoders this wrapper calls
 gdn_layer.link_decoder at the end of Qwen4Decoder.__init__ (before any trace capture). Prints the links per trace. DUMP=path saves the final hyper state and the tokens, taken when
 the script calls dec.hyper(), for bit-identity checks between runs
-(torch is seeded first, SEED, default 0).
+(torch is seeded first, SEED, default 0). ACTIVE=n: after construction only the first n slots are marked active
+(dec.active; the mask-aware programs, self.mask_layers, skip the others).
 Usage: python tests/run_res.py [script.py]   (the env of the wrapped script applies)."""
 import os
 import runpy
@@ -27,6 +28,12 @@ def _init_res(self, *a, **k):
     if getattr(self, "res_links", None) is None:  # decoders before 34ab8826a8d do not link themselves
         self.res_links = link_decoder(self)
     print("resident HC blob links per trace:", self.res_links, flush=True)
+    if os.environ.get("ACTIVE"):
+        from tt.fused.common import write_active
+
+        n = int(os.environ["ACTIVE"])
+        write_active(self.active, [1] * n, self.md)
+        print(f"ACTIVE: slots 0..{n - 1} active; mask-aware programs {sorted(set(self.mask_layers))}", flush=True)
 
 
 def _hyper_dump(self):
