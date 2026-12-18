@@ -1,4 +1,4 @@
-Current item: compare shared and uniform KV pages with eviction and prefix reuse | started 2026-12-18 17:19:15 UTC | next: optimize host checkpoint staging and activation traffic | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: verify 2, 4 and 8-row fabric payloads | started 2026-12-18 17:21:40 UTC | next: measure per-user speed with tighter batches | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -390,3 +390,7 @@ Estimate 0.08 h development, 0.06 h device. In a sequence starting at zero, run 
 Hybrid plan and tests [here](tt/HYBRID.md). Estimate 0.17 h for device-side page selection and comparisons after CPU planning. The uniform pool would require 69.5 GiB per chip for 1,048,576 total tokens. Eight physical buffers and six independent page tables use 13.03 GiB for the same pool at B16, with no weight or cache compression. Each consecutive group of six visits shares a backing store, one page ID per independent group. Absolute table columns remain fixed after eviction. The experimental path activates only from the hybrid allocation interface. The server remains on the uniform interface for its current 22-case test.
 
 On CPU, rounding router inputs alone caused 4,965 changed expert sets, 0.01306 KL mean, 0.04775 p95 and 96.75% top-1. The same rows in the integrated experiment include the residual term in the router as well as the expert matmuls.
+
+### Intermediate batch sizes
+
+Estimate 0.10 h. TTI showed sustained periods with three active users at ~19 tokens/s/user in a 16-row trace. The B16 trace at short context attributes 16.59 ms to front and MLP mixing alone. Smaller buckets could remove up to 12 ms there at B4 plus a fraction of the ~5 ms TP overhead and attention time. Aim for >24 tokens/s/user at B4. Add 2, 4 and 8-row fabric transfers using two partial faces, retaining the exact ordering for activations and attention. Check all common rows after each sampled layer. These are additional diagnostic shapes. Current serving still selects between 1 and 16.

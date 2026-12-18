@@ -16,7 +16,11 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
 #ifdef INK_STRIPE
 #ifdef INK_DIRECT
+#ifdef INK_HALF_FACES
+    constexpr bool tile = true;
+#else
     const bool tile = p.rows == 16;
+#endif
 #else
     constexpr bool tile = false;
 #endif

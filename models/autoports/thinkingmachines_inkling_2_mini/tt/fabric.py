@@ -45,8 +45,8 @@ def fp32_cb(index, pages=1, cores=WORKER_SET):
 
 class Fabric:
     def __init__(self, mesh, valid_rows, phases=2):
-        if tuple(mesh.shape) != (1, 4) or valid_rows not in (1, 16, 32) or phases not in (1, 2):
-            raise ValueError("Expected TP4, 1/16/32 valid rows and one or two reductions")
+        if tuple(mesh.shape) != (1, 4) or valid_rows not in (1, 2, 4, 8, 16, 32) or phases not in (1, 2):
+            raise ValueError("Expected TP4, 1/2/4/8/16/32 valid rows and one or two reductions")
         self.mesh, self.valid_rows, self.phases = mesh, valid_rows, phases
         self.coords = [ttnn.MeshCoordinate(0, rank) for rank in range(4)]
         self.nodes = [mesh.get_fabric_node_id(c) for c in self.coords]

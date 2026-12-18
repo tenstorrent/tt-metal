@@ -124,6 +124,10 @@ if __name__ == "__main__":
             samples = [check(fabric, weights, golden, visit, args.variant) for fabric in fabrics]
             for a, b in zip(samples[0], samples[-1]):
                 torch.testing.assert_close(a[0], b[0], atol=0, rtol=0)
+            for sample in samples[:-1]:
+                for left, right in zip(sample, samples[-1]):
+                    common = min(len(left), len(right))
+                    torch.testing.assert_close(left[:common], right[:common], atol=0, rtol=0)
             del weights
     finally:
         ttnn.close_mesh_device(mesh)

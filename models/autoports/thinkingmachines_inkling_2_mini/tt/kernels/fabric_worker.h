@@ -46,7 +46,7 @@ inline void fabric_reduce() {
 }
 #else
 // The six words starting at arg are Fabric.worker_args(rank, tile_index).
-// Rows 1 and 16 leave unused output rows unspecified. Only valid rows travel.
+// Only valid tile rows travel. The sampler uses contiguous records for 2, 4 and 8.
 inline void fabric_writer(uint32_t arg) {
     const Noc noc;
     const auto x = get_arg_val<uint32_t>(arg), y = get_arg_val<uint32_t>(arg + 1);
@@ -57,6 +57,12 @@ inline void fabric_writer(uint32_t arg) {
     src.wait_front(1);
     submit.wait_min(1);
     const uint32_t addr = submit.value() + (rank * 36 + slot) * bytes;
+#ifdef INK_HALF_FACES
+    const uint32_t half = bytes / 2;
+    noc.async_write(src, UnicastEndpoint{}, half, {}, {.noc_x = x, .noc_y = y, .addr = addr});
+    noc.async_write(
+        src, UnicastEndpoint{}, half, {.offset_bytes = 1024}, {.noc_x = x, .noc_y = y, .addr = addr + half});
+#else
     if (bytes == 128) {
         // A tile's first row is split between two 16x16 faces.
         noc.async_write(src, UnicastEndpoint{}, 64, {}, {.noc_x = x, .noc_y = y, .addr = addr});
@@ -65,6 +71,7 @@ inline void fabric_writer(uint32_t arg) {
     } else {
         noc.async_write(src, UnicastEndpoint{}, bytes, {}, {.noc_x = x, .noc_y = y, .addr = addr});
     }
+#endif
     noc.async_write_barrier();
     src.pop_front(1);
     submit.up(noc, x, y, 1);
@@ -84,6 +91,16 @@ inline void fabric_reader(uint32_t arg, uint32_t phase) {
     for (uint32_t rank = 0; rank < 4; ++rank) {
         const uint32_t addr = scratch + (rank * 36 + slot) * bytes;
         const uint32_t offset = rank * 4096;
+#ifdef INK_HALF_FACES
+        const uint32_t half = bytes / 2;
+        noc.async_read(UnicastEndpoint{}, dst, half, {.noc_x = x, .noc_y = y, .addr = addr}, {.offset_bytes = offset});
+        noc.async_read(
+            UnicastEndpoint{},
+            dst,
+            half,
+            {.noc_x = x, .noc_y = y, .addr = addr + half},
+            {.offset_bytes = offset + 1024});
+#else
         if (bytes == 128) {
             noc.async_read(
                 UnicastEndpoint{}, dst, 64, {.noc_x = x, .noc_y = y, .addr = addr}, {.offset_bytes = offset});
@@ -97,6 +114,7 @@ inline void fabric_reader(uint32_t arg, uint32_t phase) {
             noc.async_read(
                 UnicastEndpoint{}, dst, bytes, {.noc_x = x, .noc_y = y, .addr = addr}, {.offset_bytes = offset});
         }
+#endif
     }
     noc.async_read_barrier();
     if (phase + 1 == get_arg_val<uint32_t>(arg + 5)) {

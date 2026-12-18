@@ -82,7 +82,11 @@ def descriptor(
     save = index % 6 == 0
     full = index % 6 == 5
     batch = fabric.valid_rows
-    assert batch in (1, 16) and (not chunk or batch == 16)
+    assert batch in (1, 2, 4, 8, 16) and (not chunk or batch > 1)
+    if batch in (2, 4, 8):
+        if not {"INK_STRIPE", "INK_DIRECT", "INKLING_FIXED_SPLITS"}.issubset(variant):
+            raise ValueError("Intermediate batches require tiled stripes and fixed attention")
+        variant = (*variant, "INK_HALF_FACES")
     assert len(prior) == (2 if ctrl else 0) and len(states) == 1 + (index + 5) // 6
     assert 1 <= len(states) + int(save) <= 5
     raw, kv, attn_history, mlp_history = cache

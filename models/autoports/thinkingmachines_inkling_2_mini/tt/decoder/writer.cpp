@@ -48,7 +48,11 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     const unsigned branch = p.worker / 24;
     Group grid(routes);
 #ifdef INK_DIRECT
+#ifdef INK_HALF_FACES
+    DataflowBuffer landing(0), result(7);
+#else
     DataflowBuffer landing(p.rows == 16 ? 0 : 2), result(7);
+#endif
 #else
     DataflowBuffer landing(2), result(7);
 #endif
@@ -169,7 +173,14 @@ void kernel_main() {
     }
     attn::prologue_write(grid, p.rows, raw, kv, p.chunk);
     mark(3);
+#ifdef INKLING_DUAL_KV
+    attn::sdpa_values(grid, p.rows, p.full, kv);
+#endif
+#ifdef INKLING_TEAM_REDUCE
+    attn::sdpa_write(grid, p.rows);
+#else
     attn::sdpa_write(grid);
+#endif
     mark(4);
     if constexpr (profile) {
         DataflowBuffer(16).wait_front(1);
