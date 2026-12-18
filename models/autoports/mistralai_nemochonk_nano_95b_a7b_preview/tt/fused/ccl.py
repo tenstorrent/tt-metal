@@ -15,6 +15,9 @@ from .kernels_layout import PACKET_WORDS
 
 
 
+_STAGING = {}
+
+
 class LineAllGather:
     """One CCL core per chip sending this chip's partial (an L1 buffer on the CCL core, laid out like the hub slots,
     [h][rt][f] flat fp32 tiles) to the hub cores of the other chips."""
@@ -30,8 +33,14 @@ class LineAllGather:
         self.slot_bytes = p.RT * p.F * 4096  # one hub core's share of the partial
         shard = ttnn.ShardSpec(crs([core]), [p.H * p.RT * p.F, 1024], ttnn.ShardOrientation.ROW_MAJOR)
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
-        self.buf = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([p.H * p.RT * p.F, 1024]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, mc)
+        # one staging buffer per (mesh, core, size), shared by every program: L1 address ranges are reserved on
+        # all cores, so a buffer per program (~0.4 MB at B=1) exhausts L1 over a 80-program decode step; the
+        # programs run one after another and a program's sends complete before it ends
+        key = (id(self.mesh), core.x, core.y, p.H * p.RT * p.F)
+        if key not in _STAGING:
+            _STAGING[key] = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([p.H * p.RT * p.F, 1024]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, mc)
+        self.buf = _STAGING[key]
         prog.io_tensors.append(self.buf)
         self.sem = prog.sem("ccl.ready", [core])
         self.ready_count = None  # set by the block builder: producer signals expected

@@ -82,7 +82,7 @@ def _rows_role(prog, core, cb_stage, R, RT, ncrisc_args, brisc_args, name):
 class MqaMixer:
     def __init__(self, mesh, state: ResidualState, landings, cache, w, pw, io, *, max_ctx, gamma, read_logits,
                  placement, ccl_core, relay_core, parity=0, head="first", block_tiles=8, ring_blocks=16,
-                 weight_tensors=None, cache_name=None):
+                 weight_tensors=None, cache_name=None, trace=True):
         """w: tt/mqa/golden.py load_weights(block) (host fp32, deployed); pw: the block's prefill weights
         (tt/mqa/prefill.py: i_wq folded, i_wq_b, i_kn_w / i_kn_b); io: the MQA stage's persistent io tensors (shared
         by the MQA blocks: q, qi, wi, kvnew, kinew, pos, pt, out); head: as in GdpMixer."""
@@ -159,10 +159,11 @@ class MqaMixer:
             st.build_weights(cache_name and cache_name + "_pre")
         st.role()
         hub.role()
-        p1.enable_trace()
+        if trace:
+            p1.enable_trace()
 
         # ---------------- P2: the MQA stage
-        self.stage = MQADecode(mesh, cache, B, max_ctx, ncores=32, io=io, trace=True)  # G=32 at B=1 (MQA agent: faster than 64)
+        self.stage = MQADecode(mesh, cache, B, max_ctx, ncores=32, io=io, trace=trace)  # G=32 at B=1 (MQA agent: faster than 64)
 
         # ---------------- P3: wo
         self.p3 = p3 = FusedProgram(mesh, f"mqa_wo.p{parity}")
@@ -224,7 +225,8 @@ class MqaMixer:
         st3.role()
         cc.ready_count = ccl_entries
         cc.role()
-        p3.enable_trace()
+        if trace:
+            p3.enable_trace()
         self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(H)]
         self.weights = ((st.weight_tensor, st.core_offset), (st3.weight_tensor, st3.core_offset))
         self.floor_bytes = st.weight_bytes_per_chip() + st3.weight_bytes_per_chip()

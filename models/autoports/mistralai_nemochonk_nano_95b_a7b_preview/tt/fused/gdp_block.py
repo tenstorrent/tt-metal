@@ -46,6 +46,9 @@ def rect_cells(free, n, area, grid):
     return out
 
 
+_GATHER = {}
+
+
 def gdp_placement(mesh, B, upc, taken):
     """{(h, g): core}: the cores of (head h, row tile rt) on one free rectangle (a line where possible): one multicast
     per (head, row tile) for every projection run."""
@@ -179,10 +182,14 @@ class GdpMixer:
 
             gb = RT * gd.H_LOCAL * HB
             shard = ttnn.ShardSpec(crs([relay_core]), [1, gb // 2], ttnn.ShardOrientation.ROW_MAJOR)
-            self.gather_buf = ttnn.from_torch(
-                torch.zeros(1, gb // 2), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
-                memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard),
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            key = (id(mesh), relay_core.x, relay_core.y, gb)  # shared by the GDP programs (see ccl._STAGING)
+            if key not in _GATHER:
+                _GATHER[key] = ttnn.from_torch(
+                    torch.zeros(1, gb // 2), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                    memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                                                    shard),
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            self.gather_buf = _GATHER[key]
             prog.io_tensors.append(self.gather_buf)
             g_addr = lambda rt, hh, slot: (self.gather_buf.buffer_address()  # noqa: E731
                                            + (rt * gd.H_LOCAL + hh) * HB + slot * tb_act)
