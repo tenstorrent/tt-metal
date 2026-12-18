@@ -729,8 +729,9 @@ class AttnStage:
             _cb(CB_OSTG, rcrs, HDTR, page=1024),
             _cb(CB_NEG, crs, 1),
             _cb(CB_RTOK, rcrs, 2, page=1024),
-            _cb(CB_PIECE, crs, 4, page=1024),
-            _cb(CB_WPC, crs, 4, page=1024),
+            # DYN claims: a few words per page (ATTN_PIECE_PAGE only to test the L1 effect of larger pages)
+            _cb(CB_PIECE, crs, 4, page=int(os.environ.get("ATTN_PIECE_PAGE", "64"))),
+            _cb(CB_WPC, crs, 4, page=int(os.environ.get("ATTN_PIECE_PAGE", "64"))),
         ] + kvcbs
         sems = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)
