@@ -45,6 +45,35 @@ The source chain in [run_spec.json](run_spec.json) starts from tt-metal 37178622
 
 At 08:38:16–20 I ran the CPU reuse calculation via a module whose package initializer imported ttnn outside the job lock. The concurrent job 1797583095 exited cleanly. I excluded it, moved the calculation to report_reuse.py and reran the checks as 1797583541. The combined model regression command now blocks device imports.
 
+## HTTP speed checkpoints
+
+Computed by report_served.py from raw client timings and counted scheduler steps. Total decode/s uses all delivered tokens after first responses, divided by elapsed time from first to last response token. Output/s incl. TTFT divides all generated tokens by the entire request interval. At B1 the TTFT floor adds one decode to the larger of prompt matmul time and one weight pass. The 128-token counts were replayed on 1797587742, and both prompt hashes and counts were checked against the two timed inputs. The earlier batched checkpoint records expert IDs in the timed trace itself. Recheck both on the release setup. All times in the table are milliseconds.
+
+### HTTP job 1797599793-508e335423
+
+| Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 128 | 2 | 68.321 | 31.033 | 45.42% | 7.6020 | 5.2563 | 69.14% | 131.544 | 131.544 | 123.807 | 0/254 | 0/2 |
+| 1 | 4096 | 128 | 2 | 555.733 | 84.325 | 15.17% | 7.8110 | 5.3034 | 67.90% | 128.024 | 128.024 | 82.697 | 0/254 | 0/2 |
+| 1 | 32768 | 128 | 2 | 4765.529 | 647.263 | 13.58% | 8.0497 | 5.4181 | 67.31% | 124.229 | 124.229 | 22.115 | 0/254 | 0/2 |
+
+T128 expert unions across layers were 6676, 6467.
+The 128/128 point meets **COMPLETE**, with 69.93% of the BF16 decode ceiling (188.095 tokens/s) and 0.804× its TTFT ceiling (84.993 ms).
+Preemptions 0, recomputed prompt tokens 0.
+
+### HTTP job 1797594523-5aba3076d0
+
+| Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 128 | 128 | 1 | 108.460 | 3.552 | 3.28% | 10.4198 | 6.1077 | 58.62% | 95.971 | 187.039 | 178.771 | 0/127 | 0/2 |
+| 4 | 128 | 128 | 1 | 185.325 | 5.991 | 3.23% | 12.9752 | 7.7015 | 59.36% | 77.070 | 288.782 | 279.251 | 0/127 | 0/4 |
+| 8 | 128 | 128 | 1 | 337.835 | 10.717 | 3.17% | 16.6361 | 10.4659 | 62.91% | 60.110 | 427.809 | 417.733 | 0/127 | 0/8 |
+| 16 | 128 | 128 | 1 | 622.807 | 17.103 | 2.75% | 23.4491 | 14.6657 | 62.54% | 42.646 | 576.532 | 567.977 | 0/127 | 0/16 |
+
+Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797594523-5aba3076d0.
+Preemptions 0, recomputed prompt tokens 0.
+
+
 ## Served evaluation checkpoints
 
 | Run | Raw | Audited | 95% Wilson | Wall (s) | Verifier (s) | Output | TTFT (s) | Tokens/s/user | Total tokens/s | Host steps |
@@ -914,3 +943,5 @@ Estimate 0.12 h for a B1 MoE tail alternative. Instead of a second fabric public
 13:26 UTC. Estimate 0.07 h for testing DSA output pulls in bursts of eight. Two links carry 192 rows apiece in a standard 384-row span. Reduce 192 read barriers to 24. At 0.15 µs exposed per barrier, potential 25.2 µs/window, 17.2 ms at 32K. Measure alongside the same paired W1 control on all four prefixes.
 
 13:27 UTC. Recovered at 13:26:02, ties passed on 1797600362. No earlier jobs resumed after the forced exit. GDP rolling T4096 queued separately following the failed shared schedule. Two-NoC dense input trial (estimate 0.14 h), currently 128.5 ms at 32K vs ~55.9 ms adjusted to 64 active workers. Target 100–112 ms by splitting 24 activation tiles across both processors once weights have loaded. Estimate 0.12 h to join measured HTTP steps, prompt hashes, recorded route unions and the tier calculation on CPU.
+
+13:28 UTC. Rejoined raw timestamps and step counts for all 7 points across the two featured HTTP jobs. All 124 CPU tests including hash and wrong-usage checks passed plus 7 SWE tests. 1797600373 width 8 exact incl ragged, 286.33→255.85 ms at B8 vs width 4. Keep as an option pending direct serving evidence. Neither B16 nor the B8 agent setup with prompt snapshots draws from the B8-only configuration.

@@ -10,7 +10,11 @@ import torch
 
 from .. import floors
 from ..report_http import contribution, summarize
+from ..report_served import prompt_counts, verify
 from ..tt.route_observer import ARTIFACT, LAYERS, PAGES, WIDTH, parse
+from .sweep import make_prompt
+from .sweep import summarize as timing
+from .trajectory import digest
 
 
 class TestServedRoutes(unittest.TestCase):
@@ -73,3 +77,51 @@ class TestServedRoutes(unittest.TestCase):
             torch.save(dict(rows=torch.tensor([4]), ids=ids), job / ARTIFACT)
             with self.assertRaisesRegex(ValueError, "duplicated"):
                 list(summarize(job))
+
+    def test_derived_report_verifies_input_unions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            ids = list(range(512))
+            prompt = make_prompt(ids, 128, 1)
+            routes = torch.arange(10).expand(1, 128, 28, 10).clone()
+            torch.save(routes, job / "routes_128.pt")
+            manifest = dict(
+                length=128, repeat=1, expert_union=280, prompt_sha256=digest(prompt), exact_trace_logits=True
+            )
+            path = job / "routes.jsonl"
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(prompt_counts(job, ids), {128: [280]})
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                prompt_counts(job, ids[::-1])
+            path.write_text(json.dumps(dict(manifest, expert_union=281)))
+            with self.assertRaisesRegex(ValueError, "expert counts"):
+                prompt_counts(job, ids)
+
+    def test_derived_report_recomputes_latency_and_samples(self):
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            request = dict(
+                start_s=1.0,
+                first_s=1.0625,
+                last_s=1.125,
+                end_s=1.126,
+                usage=dict(prompt_tokens=128, completion_tokens=2),
+            )
+            (job / "b1-p128-o2-r0.json").write_text(json.dumps([request]))
+            (job / "steps.jsonl").write_text(json.dumps(dict(step="decode", active=1, host=True)))
+            row = dict(
+                users=1,
+                length=128,
+                outputs=2,
+                repeats=1,
+                stats_offset=0,
+                decode_steps=1,
+                host_steps=1,
+                host_fraction=1,
+                **timing([request]),
+            )
+            self.assertEqual(verify(job, row), 0.0)
+            with self.assertRaisesRegex(ValueError, "accounting"):
+                verify(job, dict(row, host_steps=0))
+            with self.assertRaisesRegex(ValueError, "mean_ttft_s"):
+                verify(job, dict(row, mean_ttft_s=0.125))
