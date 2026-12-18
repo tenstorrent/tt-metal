@@ -75,17 +75,28 @@ void check_given_output(
         spec.memory_config());
 }
 
+// An alias_view has its own buffer at the owner's address. Compare the address ranges on each bank.
+bool shares_memory(const Tensor& a, const Tensor& b) {
+    const auto& x = a.mesh_buffer();
+    const auto& y = b.mesh_buffer();
+    return x.device_local_config().buffer_type == y.device_local_config().buffer_type &&
+           x.address() < y.address() + y.aligned_size_per_bank() &&
+           y.address() < x.address() + x.aligned_size_per_bank();
+}
+
 // In place is refused: the A cells read the cache/positions and the Q cores read qr / wq_b while other cores
 // already write q and weights, so an output sharing an input's buffer would be overwritten before it is read.
 void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& given, std::string_view name) {
     if (!given.has_value()) {
         return;
     }
-    const Buffer* out = given->buffer();
     const std::array<const Tensor*, 8> inputs{
         &t.hidden_states, &t.qr, &t.wk, &t.k_norm_weight, &t.k_norm_bias, &t.wq_b, &t.weights_proj, &t.index_kv_cache};
     for (const Tensor* in : inputs) {
-        require(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
+        require(
+            !shares_memory(*in, *given),
+            "indexer_fused: output_tensor ({}) must not share a buffer with an input",
+            name);
     }
     for (const auto* opt :
          {&t.slot_idx,
@@ -94,9 +105,10 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
           &t.cos_matrix,
           &t.sin_matrix,
           &t.trans_matrix,
-          &t.rotation}) {
+          &t.rotation,
+          &t.projected_q}) {
         require(
-            !opt->has_value() || (*opt)->buffer() != out,
+            !opt->has_value() || !shares_memory(**opt, *given),
             "indexer_fused: output_tensor ({}) must not share a buffer with an input",
             name);
     }
@@ -134,6 +146,7 @@ void check_on_full_mesh(const IndexerFusedInputs& t) {
              {"sin_matrix", &t.sin_matrix},
              {"trans_matrix", &t.trans_matrix},
              {"rotation", &t.rotation},
+             {"projected_q", &t.projected_q},
              {"output_tensor (q)", &t.q_output},
              {"output_tensor (weights)", &t.weights_output}}) {
         if (opt->has_value()) {
@@ -147,7 +160,7 @@ void validate_outputs(const IndexerFusedParams& attrs, const IndexerFusedInputs&
     refuse_in_place(t, t.q_output, "q");
     refuse_in_place(t, t.weights_output, "weights");
     require(
-        !t.q_output.has_value() || !t.weights_output.has_value() || t.q_output->buffer() != t.weights_output->buffer(),
+        !t.q_output.has_value() || !t.weights_output.has_value() || !shares_memory(*t.q_output, *t.weights_output),
         "indexer_fused: output_tensor q and weights must not share a buffer");
     const auto specs = IndexerFusedDeviceOperation::compute_output_specs(attrs, t);
     check_given_output(t.q_output, specs[0], t.hidden_states, "q");
@@ -179,7 +192,7 @@ planner::PlanInputs plan_inputs_of(
         .dram_banks = static_cast<uint32_t>(mesh->allocator()->get_num_banks(BufferType::DRAM)),
         .S = hs[2],
         .Hs = hs[3],
-        .Q = wqb[-2],
+        .Q = attrs.ssmax ? tt::constants::TILE_WIDTH : wqb[-2],
         .H = wqb[-1] / planner::kHeadDim,
         .sp_axis = attrs.sp_axis,
         .ring = attrs.ring,
@@ -193,6 +206,7 @@ planner::PlanInputs plan_inputs_of(
                 .affine = k_norm_weight.dtype(),
                 .cache = index_kv_cache.dtype()},
         .rope = attrs.rope,
+        .ssmax = attrs.ssmax,
     };
 }
 
@@ -269,7 +283,8 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
           &t.cos_matrix,
           &t.sin_matrix,
           &t.trans_matrix,
-          &t.rotation}) {
+          &t.rotation,
+          &t.projected_q}) {
         hash = ttsl::hash::hash_objects(hash, opt->has_value());
         if (opt->has_value()) {
             hash = ttsl::hash::hash_objects(hash, (*opt)->tensor_spec());
@@ -297,8 +312,10 @@ std::vector<TensorTopology> IndexerFusedDeviceOperation::compute_output_topologi
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     namespace common = ttnn::operations::ccl::common;
     const TensorTopology& qr_topology = t.qr.tensor_topology();
-    TensorTopology q_topology = common::union_topology(
-        {std::cref(qr_topology), std::cref(t.wq_b.tensor_topology())}, qr_topology.mesh_coords());
+    TensorTopology q_topology =
+        t.projected_q ? t.projected_q->tensor_topology()
+                      : common::union_topology(
+                            {std::cref(qr_topology), std::cref(t.wq_b.tensor_topology())}, qr_topology.mesh_coords());
     const TensorTopology& hidden_topology = t.hidden_states.tensor_topology();
     TensorTopology partial = common::union_topology(
         {std::cref(hidden_topology), std::cref(t.weights_proj.tensor_topology())}, hidden_topology.mesh_coords());
