@@ -101,6 +101,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:46 | HiFi2 with left inner weights on isolated dots | 0.09 | 0.04 | Native orientation build and 24×2 checkpoint samples passed. |
 | 23:50 | 14684e690e, W13 quarters with ordinary and FINE_A tails | 0.04 | 0.031 | 40 exact B1/B16 schedule comparisons passed, W2 grouped accumulation remains unverified. |
 | 23:54 | Batch eight RHS masks, subtract signed W13 quarters | 0.11 | 0.044 | Five-controller native builds passed narrow and wide. FP64 signed controls at 1/8/72 tiles recovered the original outputs exactly. |
+| 23:58 | Isolate left-oriented sparse products and strided activation transpose | 0.10 | 0.041 | 100 host tile permutations and native builds passed. |
 
 ### Device results on 8f3296e606b
 
@@ -635,3 +636,7 @@ Check the identical grouped contractions with transposed inner weights on the le
 INK_MOE_MASK_BATCH issues one MATH group for eight consecutive masked RHS products while keeping the activation fixed. Each projection keeps the same matrix order. The number of product dispatches per decoder wave drops from 1728 to 216 on MATH, with the same 81.92 µs matrix floor. Request with MASK_BATCH and WEIGHT_MASK in the narrow comparison or --weight-mask --mask-batch with TMXACDO89 in prefill.
 
 Test a sign correction for additive accumulation bias with --expert-sum 3 --signed-w13. The host negates the second and fourth 576-channel slices within every W13 matrix. Both schedules then subtract the adjacent partials and add those two differences. This preserves the number of SFPU operations and the original unscaled matmul in exact arithmetic. The mean error divided by reference RMS is reported separately from multiplicative gain.
+
+### Sparse left-oriented controls
+
+Run --sparse in the dot comparison to replace full tile masks with nonzero-row updates on each RHS. In the left-oriented case the two added variants consume an already transposed activation, or fuse the transpose into masking via a strided load. Compare each variant against the full mask of the same orientation, including padded zero rows. The 72-tile inner loop has a 27.31 µs HiFi4 floor and 13.65 µs HiFi2 floor. An additional 10.6 MB of unmasked weight reads costs at least 20.7 µs per launch and is not amortized across repeated rows in this diagnostic.

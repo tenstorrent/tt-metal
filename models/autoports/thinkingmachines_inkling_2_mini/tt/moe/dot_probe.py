@@ -37,7 +37,7 @@ def matrices(ckpt, root, visit):
     yield "W2", y, w2
 
 
-def projection(tensors, groups, mask_low, left):
+def projection(tensors, groups, mask_low, left, sparse):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -68,7 +68,9 @@ def projection(tensors, groups, mask_low, left):
                 [(c, [groups]) for c in coords],
                 [("INK_MOE_PLANES", "8")]
                 + ([("INK_MOE_MASK_LOW", "1")] if mask_low else [])
-                + ([("INK_DOT_LEFT", "1")] if left else []),
+                + ([("INK_DOT_LEFT", "1")] if left else [])
+                + ([("INK_MOE_" + s, "1") for s in ("WEIGHT_MASK", "CACHE", "AHEAD", "MASK_BATCH")] if sparse else [])
+                + ([("INK_DOT_STRIDED", "1")] if sparse == "strided" else []),
             ),
         ],
         cbs=[
@@ -95,7 +97,7 @@ def describe(y, ref):
     return "/".join(f"{v:.5g}" for v in errors(y, ref))
 
 
-def check(mesh, x, w, groups, mask_low, left):
+def check(mesh, x, w, groups, mask_low, left, sparse, baseline):
     import ttnn
 
     from ..platform_probe import traced_us
@@ -119,11 +121,12 @@ def check(mesh, x, w, groups, mask_low, left):
     tiles = torch.cat([column_tiles(rank) for rank in w])
     if left:
         assert mask_low and not torch.count_nonzero(w.view(torch.int16) & 1)
-        packed = packed.view(4, 32, 72, 32).permute(0, 2, 3, 1).reshape(4, 2304, 32).contiguous()
+        if sparse != "strided":
+            packed = packed.view(4, 32, 72, 32).permute(0, 2, 3, 1).reshape(4, 2304, 32).contiguous()
         tiles = tiles.view(-1, 32, 32).transpose(1, 2).contiguous().view_as(tiles)
     tensors = [upload(mesh, packed, shard=True), upload(mesh, tiles, shard=True), out]
     for count in groups:
-        desc = projection(tensors, count, mask_low, left)
+        desc = projection(tensors, count, mask_low, left, sparse)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
         values = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         if left:
@@ -148,6 +151,11 @@ def check(mesh, x, w, groups, mask_low, left):
             describe(total[:, 0], ref[:, 0]),
             flush=True,
         )
+        print("mean/RMS ppm", float((total.double() - ref).mean() / ref.square().mean().sqrt() * 1e6), flush=True)
+        if sparse:
+            assert torch.equal(result.view(torch.int32), baseline[count].view(torch.int32))
+        else:
+            baseline[count] = result
         assert torch.isfinite(result).all() and errors(total, ref)[0] < 100
         assert not torch.count_nonzero(result[:, n:16]) and not torch.count_nonzero(result[:, 16 + n :])
 
@@ -170,7 +178,10 @@ def main():
         action="store_true",
         help="Compare each fully masked HiFi4 product with HiFi2 on W-transpose times X-transpose",
     )
+    ap.add_argument("--sparse", action="store_true", help="Compare sparse RHS masks and a fused tile transpose")
     args = ap.parse_args()
+    if args.sparse and not args.mask_low:
+        ap.error("--sparse requires --mask-low")
     if args.left and not args.mask_low:
         ap.error("--left requires --mask-low")
     torch.set_num_threads(2)
@@ -187,8 +198,16 @@ def main():
             for name, x, w in matrices(ckpt, golden, visit):
                 print("visit", visit, "matrix", name, flush=True)
                 for left in (False, True) if args.left else (False,):
-                    print("orientation", "left" if left else "right", flush=True)
-                    check(mesh, x, w, args.groups, args.mask_low, left)
+                    baseline = {}
+                    mode = "left" if left else "right"
+                    options = [""]
+                    if args.sparse:
+                        options.append("sparse")
+                        if left:
+                            options.append("strided")
+                    for sparse in options:
+                        print("orientation", mode + sparse, flush=True)
+                        check(mesh, x, w, args.groups, args.mask_low, left, sparse, baseline)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
