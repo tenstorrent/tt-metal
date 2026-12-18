@@ -314,6 +314,13 @@ inline void invalidate_l2_cache(uint32_t hartid) {
 // invalidation for Quasar or should invalidate the l2 cache instead.
 inline __attribute__((always_inline)) void invalidate_l1_cache() {}
 
+// Write back every dirty line, then leave L2, every DM core's L1 D$ and this core's L1 I$ cold.
+// Callable from one core; loses no data.
+inline void invalidate_cache_all() {
+    flush_l2_cache_full();
+    invalidate_l1_icache();
+}
+
 #endif  // ARCH_QUASAR && COMPILE_FOR_DM
 
 // A fence request invalidates a TRISC's read cache of L1. Call this before reading an L1 word that another core
