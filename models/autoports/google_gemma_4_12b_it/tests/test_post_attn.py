@@ -1,0 +1,96 @@
+"""Fused post-attention program: correctness vs fp32 torch on real layer weights, and timing (traced loop).
+usage: python test_post_attn.py [layer ...]   (env P4_FULL=0 tests only O + all-reduce + norm)"""
+import os
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.google_gemma_4_12b_it.tt import weights
+from models.autoports.google_gemma_4_12b_it.tt.fused import post_attn as pa
+from models.autoports.google_gemma_4_12b_it.tt.fused.smm import crs
+from models.autoports.google_gemma_4_12b_it.tt.model_config import Gemma4Config
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
+def dev_tensor(mesh, t, dtype, per_chip=False):
+    mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if per_chip else ttnn.ReplicateTensorToMesh(mesh)
+    return ttnn.from_torch(
+        t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mapper
+    )
+
+
+def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
+    t0 = time.time()
+    lw = [weights.layer_weights(layer, cfg, c) for c in range(2)]
+    W = pa.PostAttnWeights(mesh, lw, cfg, layer)
+    print(f"layer {layer}: weights ready in {time.time()-t0:.0f}s (KTO={W.kto}, s={W.layer_scalar:.4f})", flush=True)
+    for B in batches:
+        torch.manual_seed(B)
+        K = W.kto * 32
+        attn = [torch.randn(B, K) * 0.3 for _ in range(2)]
+        x = torch.randn(B, 3840) * 2.0
+        pad = lambda t: torch.cat([t, torch.zeros(32 - t.shape[0], t.shape[1])])
+        attn_d = dev_tensor(mesh, torch.stack([pad(a.bfloat16().float()) for a in attn])[:, None], ttnn.bfloat16, True)
+        xres_d = dev_tensor(mesh, pad(x), ttnn.float32)
+        xo_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.float32)
+        xob_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.bfloat16)
+        prog = pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full)
+        io = [attn_d, xres_d, xo_d, xob_d, W.w["o"], W.w["gu"], W.w["d"], W.gam]
+        ttnn.generic_op(io, prog)
+        ttnn.synchronize_device(mesh)
+        outs = [ttnn.to_torch(t).float().reshape(32, 3840)[:B] for t in ttnn.get_device_tensors(xo_d)]
+        ref = pa.reference([a.bfloat16().float() for a in attn], x, lw, cfg, full=full)
+        same = (outs[0] - outs[1]).abs().max().item()
+        rel = ((outs[0] - ref).norm() / ref.norm()).item()
+        print(
+            f"  B={B} full={full}: pcc={pcc(outs[0], ref):.6f} rel_err={rel:.4e} chip0-chip1 max|d|={same:.3e}",
+            flush=True,
+        )
+        # timing
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        for _ in range(iters):
+            ttnn.generic_op(io, prog)
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        t1 = time.perf_counter()
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        dt = (time.perf_counter() - t1) / iters
+        ttnn.release_trace(mesh, tid)
+        tiles = pa.NC * W.kto + (2 * pa.NP * pa.KTX + pa.NC * pa.KTH if full else 0)
+        nbytes = tiles * pa.NW * pa.TILE_BYTES[W.wdtype]
+        print(
+            f"  B={B} full={full}: {dt*1e6:.1f} us/iter, {nbytes/1e6:.1f} MB/chip -> {nbytes/dt/1e9:.1f} GB/s "
+            f"(floor@512: {nbytes/512e9*1e6:.1f} us)",
+            flush=True,
+        )
+        for t in (attn_d, xres_d, xo_d, xob_d):
+            ttnn.deallocate(t)
+    for t in W.w.values():
+        ttnn.deallocate(t)
+    ttnn.deallocate(W.gam)
+
+
+def main():
+    layers = [int(a) for a in sys.argv[1:]] or [0]
+    full = os.environ.get("P4_FULL", "1") == "1"
+    batches = [int(b) for b in os.environ.get("P4_B", "1,16").split(",")]
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20)
+    try:
+        cfg = Gemma4Config()
+        ready = ttnn.create_global_semaphore(mesh, crs([pa.F_CORE]), 0)
+        for layer in layers:
+            run_layer(mesh, cfg, layer, batches, full, ready)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    main()

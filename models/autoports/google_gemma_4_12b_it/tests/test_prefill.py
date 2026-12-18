@@ -194,6 +194,27 @@ def run_chain(args):
                 f"rowpcc_min {r['row_pcc_min']:.5f}",
                 flush=True,
             )
+            if args.rows:
+                ref = g[f"layer{i}.out"][:S]
+                ac, bc = h - h.mean(-1, keepdim=True), ref - ref.mean(-1, keepdim=True)
+                rp = (ac * bc).sum(-1) / (ac.norm(dim=-1) * bc.norm(dim=-1) + 1e-30)
+                worst = rp.argsort()[:6].tolist()
+                print(
+                    "    worst rows",
+                    [
+                        (
+                            j,
+                            round(rp[j].item(), 4),
+                            round(ref[j].norm().item(), 1),
+                            round(h[j].norm().item(), 1),
+                            round(ref[j].abs().max().item(), 1),
+                        )
+                        for j in worst
+                    ],
+                    "median row norm",
+                    ref.norm(dim=-1).median().item(),
+                    flush=True,
+                )
         lm = torch.cat([P.W.lm_head(CFG, 0), P.W.lm_head(CFG, 1)], 1)
         lg = torch.cat([P.host_logits(h[j : j + 256], CFG, lm) for j in range(0, S, 256)])
         rep = compare_logits(lg, g["logits"][:S], role=g.get("role"))
@@ -402,6 +423,7 @@ if __name__ == "__main__":
     ap.add_argument("--len", type=int, default=0)
     ap.add_argument("--lens", default="128,4096,32768")
     ap.add_argument("--parts", action="store_true")
+    ap.add_argument("--rows", action="store_true")
     ap.add_argument("--parts-max", type=int, default=32768)
     ap.add_argument("--step", type=int, default=8192)
     ap.add_argument("--embed", action="store_true")

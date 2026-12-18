@@ -1,0 +1,446 @@
+"""Fused decode post-attention program (one generic_op per layer, both chips of the p300 mesh).
+
+  attn[B, nh*hd/2] -> O (row-parallel) -> all-reduce -> post-attn RMSNorm -> + residual
+  -> pre-ff RMSNorm (gamma folded into Wg/Wu, 1/rms applied to the gate/up outputs) -> gate/up -> gelu_tanh(g)*u
+  -> down (row-parallel) -> all-reduce -> post-ff RMSNorm -> + residual -> * layer_scalar
+
+Cores (logical, p300c 11x10 grid):
+  24 workers: 3 per DRAM bank in the bank's row, east of its NOC0-optimal core (x 0..2 and 7..9). Worker w owns
+     hidden columns 5w..5w+4 (O and down) and intermediate column pairs 10w..10w+9 (gate/up); its weight slices
+     for the three stages are one contiguous stream from its bank.
+  F (10, 4): reads the attention rows and multicasts them; chip-to-chip half of both all-reduces (fabric).
+  R (10, 5): sums the workers' sum-of-squares partials and multicasts 1/rms (three rounds).
+Exchanges: partial rows -> F staging -> fabric -> peer F -> peer workers read their columns; x1 all-gather and
+h all-to-all are worker multicasts into every worker's CB plus one semaphore increment per worker.
+Only rows < B of each tile travel in the all-reduce (B <= 16).
+
+Ordering facts the kernels rely on (all CB/semaphore state is program-local and re-initialised per launch):
+- workers write into other workers' cb_x (x1) only after all-reduce 1, i.e. after every worker has finished O and
+  started (a worker's partials are part of the all-reduce); same for h into cb_a after all workers' gate/up input
+  was gathered, which happens after their O stage completed.
+- the peer chip writes into this chip's F cb_a only after this F incremented the peer's global ready semaphore,
+  which happens after F's multicast from cb_a completed.
+"""
+import struct
+
+import torch
+
+import ttnn
+
+from .smm import TILE_BYTES, bank_workers, crs
+
+KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
+
+NW, NC, NP, KTX, KTH = 24, 5, 10, 120, 240
+RECT = ((0, 0), (9, 9))
+F_CORE = (10, 4)
+R_CORE = (10, 5)
+
+(
+    CB_A,
+    CB_W,
+    CB_X,
+    CB_OUT,
+    CB_REM,
+    CB_XRES,
+    CB_GAM,
+    CB_O,
+    CB_SQ,
+    CB_PSUM,
+    CB_RINV,
+    CB_X1S,
+    CB_X1B,
+    CB_GU,
+    CB_H,
+    CB_XO,
+    CB_XOB,
+    CB_ONES,
+) = range(18)
+SEM_IN0, SEM_REM, SEM_RINV, SEM_X, SEM_H, SEM_FG, SEM_RD, SEM_GO, SEM_RP = range(9)
+
+
+def f32_bits(v):
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def workers():
+    bw = bank_workers(3, mode="row")
+    ws, banks = [], []
+    for b in range(8):
+        for c in bw[b]:
+            ws.append(c)
+            banks.append(b)
+    (x0, y0), (x1, y1) = RECT
+    assert all(x0 <= c[0] <= x1 and y0 <= c[1] <= y1 for c in ws)
+    return ws, banks
+
+
+def _col_tiles(w, n):
+    """column-tile n of w [K, N] as a [K, 32] stack of K/32 tiles (k order)."""
+    return w[:, n * 32 : (n + 1) * 32]
+
+
+def stage_seqs(wo, wg, wu, wd):
+    """Per worker: (O seq, GU seq, D seq), each a [tiles*32, 32] tall stack in consumption order."""
+    out = []
+    for w in range(NW):
+        o = torch.cat([_col_tiles(wo, n) for n in range(NC * w, NC * w + NC)])
+        gu = torch.cat([torch.cat([_col_tiles(wg, p), _col_tiles(wu, p)]) for p in range(NP * w, NP * w + NP)])
+        d = torch.cat([_col_tiles(wd, n) for n in range(NC * w, NC * w + NC)])
+        out.append((o, gu, d))
+    return out
+
+
+def bank_stack(seqs, banks):
+    """seqs: one tall [t*32, 32] per worker -> [tiles_per_bank*32, 256] (bank b in column block b) and per-worker
+    tile offsets inside the bank."""
+    per_bank = [0] * 8
+    offs = []
+    for s, b in zip(seqs, banks):
+        offs.append(per_bank[b])
+        per_bank[b] += s.shape[0] // 32
+    tpb = max(per_bank)
+    out = torch.zeros(tpb * 32, 8 * 32, dtype=seqs[0].dtype)
+    for s, b, t in zip(seqs, banks, offs):
+        out[t * 32 : t * 32 + s.shape[0], b * 32 : (b + 1) * 32] = s
+    return out, offs, tpb
+
+
+def upload_bank_stacked(mesh, per_chip, dtype, tpb):
+    """per_chip: list (one per mesh device) of [tpb*32, 256] host tensors -> WIDTH_SHARDED DRAM over the 8 banks."""
+    dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    mem = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(dram_grid, [tpb * 32, 32], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    host = torch.stack(per_chip)  # [n_dev, tpb*32, 256]
+    t = ttnn.from_torch(host, dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+    t = ttnn.to_device(t, mesh, memory_config=mem)
+    return t
+
+
+class PostAttnWeights:
+    """Device weights of one layer's post-attention part, both chips."""
+
+    def __init__(self, mesh, lw_per_chip, cfg, layer, wdtype=ttnn.bfloat8_b):
+        ws, banks = workers()
+        self.wdtype = wdtype
+        self.kto = lw_per_chip[0]["wo"].shape[0] // 32
+        s = lw_per_chip[0]["layer_scalar"]
+        self.layer_scalar = s
+        stacks = {"o": [], "gu": [], "d": []}
+        offs = None
+        for lw in lw_per_chip:
+            seqs = stage_seqs(lw["wo"], lw["wg"], lw["wu"], lw["wd"])
+            per = {}
+            for si, key in enumerate(("o", "gu", "d")):
+                st, of, tpb = bank_stack([q[si] for q in seqs], banks)
+                stacks[key].append(st)
+                per[key] = (of, tpb)
+            offs = per
+        self.offs = {k: v[0] for k, v in offs.items()}
+        self.tpb = {k: v[1] for k, v in offs.items()}
+        self.w = {k: upload_bank_stacked(mesh, stacks[k], wdtype, self.tpb[k]) for k in stacks}
+        # gammas: [32, 2*3840] rows replicated: post-attn gamma | post-ff gamma * layer_scalar (same on both chips)
+        g = torch.cat([lw_per_chip[0]["post_attn_norm"], lw_per_chip[0]["post_ff_norm"] * s])[None].expand(32, -1)
+        self.gam = ttnn.from_torch(
+            g.contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+
+def ring_geometry(wdtype, block_tiles=20, num_bufs=12):
+    tb = TILE_BYTES[wdtype]
+    block_bytes = block_tiles * tb
+    pages = 1
+    while block_bytes // pages > 16384 or block_bytes % pages or (block_bytes // pages) % 16:
+        pages += 1
+    return tb, block_tiles, num_bufs, block_bytes // pages, pages
+
+
+def build_program(
+    mesh,
+    W: PostAttnWeights,
+    attn,
+    xres,
+    xo,
+    xob,
+    batch,
+    ready_sem,
+    full=True,
+    block_tiles=20,
+    num_bufs=12,
+    fidelity=ttnn.MathFidelity.HiFi2,
+    layer_scalar=None,
+):
+    assert 1 <= batch <= 16
+    ws, banks = workers()
+    kto = W.kto
+    seg = batch * 32
+    ar_bytes = KTX * 2 * seg
+    max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 16 * 16
+    npk = (ar_bytes + max_payload - 1) // max_payload
+    nrounds_ar = 2 if full else 1
+    nrounds_r = 3 if full else 1
+    s = W.layer_scalar if layer_scalar is None else layer_scalar
+    s_bits = f32_bits(s if full else 1.0)
+
+    tb, bt, nbuf, page_bytes, pages = ring_geometry(W.wdtype, block_tiles, num_bufs)
+    for key in ("o", "gu", "d"):
+        pass
+    tiles_o, tiles_gu, tiles_d = NC * kto, 2 * NP * KTX, NC * KTH
+    for t in (tiles_o, tiles_gu, tiles_d):
+        assert t % bt == 0, (t, bt)
+
+    (rx0, ry0), (rx1, ry1) = RECT
+    rect = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(rx0, ry0), ttnn.CoreCoord(rx1, ry1))})
+    n_rect = (rx1 - rx0 + 1) * (ry1 - ry0 + 1)
+    wcrs = crs(ws)
+    fcrs, rcrs = crs([F_CORE]), crs([R_CORE])
+    rect_f = rect.merge(fcrs)
+    rect_fr = rect_f.merge(rcrs)
+    rect_r = rect.merge(rcrs)
+    v = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+    m0, m1 = v((rx0, ry0)), v((rx1, ry1))
+    fv, rv = v(F_CORE), v(R_CORE)
+    wv = [v(c) for c in ws]
+
+    def cbd(cb_id, dtype, page, ntiles, cores):
+        return ttnn.CBDescriptor(
+            total_size=page * ntiles,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page)],
+        )
+
+    bf, f32 = ttnn.bfloat16, ttnn.float32
+    cbs = [
+        cbd(CB_A, bf, 2048, KTH, rect_f),
+        cbd(CB_X, bf, 2048, KTX, rect_fr),
+        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs),
+        cbd(CB_OUT, bf, 2048, NC, wcrs),
+        cbd(CB_REM, bf, 2048, NC, wcrs),
+        cbd(CB_XRES, f32, 4096, NC, wcrs),
+        cbd(CB_GAM, bf, 2048, 2 * NC, wcrs),
+        cbd(CB_O, f32, 4096, NC, wcrs),
+        cbd(CB_SQ, bf, 2048, NC, wcrs),
+        cbd(CB_PSUM, bf, 2048, 1, wcrs),
+        cbd(CB_RINV, f32, 4096, 1, rect_r),
+        cbd(CB_X1S, f32, 4096, NC, wcrs),
+        cbd(CB_X1B, bf, 2048, NC, wcrs),
+        cbd(CB_GU, f32, 4096, 2, wcrs),
+        cbd(CB_H, bf, 2048, NP, wcrs),
+        cbd(CB_XO, f32, 4096, NC, wcrs),
+        cbd(CB_XOB, bf, 2048, NC, wcrs),
+        cbd(CB_ONES, bf, 2048, 1, wcrs),
+    ]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(9)]
+
+    rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    wcoords = []
+    for c in wv:
+        wcoords += [c.x, c.y]
+    for i, c in enumerate(ws):
+        segs = [
+            (W.w["o"].buffer_address() + W.offs["o"][i] * tb, tiles_o // bt),
+        ]
+        if full:
+            segs += [
+                (W.w["gu"].buffer_address() + W.offs["gu"][i] * tb, tiles_gu // bt),
+                (W.w["d"].buffer_address() + W.offs["d"][i] * tb, tiles_d // bt),
+            ]
+        rd = [banks[i], (banks[i] + i) & 3, len(segs)]
+        for addr, nb in segs:
+            rd += [addr, nb]
+        rd_rt[c[0]][c[1]] = rd
+        wr_rt[c[0]][c[1]] = [
+            i,
+            NC * i,
+            fv.x,
+            fv.y,
+            rv.x,
+            rv.y,
+            m0.x,
+            m0.y,
+            m1.x,
+            m1.y,
+            n_rect,
+            xres.buffer_address(),
+            W.gam.buffer_address(),
+            xo.buffer_address(),
+            xob.buffer_address(),
+        ] + wcoords
+        cp_rt[c[0]][c[1]] = []
+
+    ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+    wr_ct = [
+        CB_A,
+        CB_X,
+        CB_OUT,
+        CB_REM,
+        CB_XRES,
+        CB_GAM,
+        CB_PSUM,
+        CB_RINV,
+        CB_X1B,
+        CB_H,
+        CB_XO,
+        CB_XOB,
+        CB_ONES,
+        CB_X1S,
+        kto,
+        seg,
+        NW,
+        SEM_IN0,
+        SEM_REM,
+        SEM_RINV,
+        SEM_X,
+        SEM_H,
+        SEM_FG,
+        SEM_RP,
+        int(full),
+    ]
+    wr_ct += ta(xres) + ta(W.gam) + ta(xo) + ta(xob)
+    cp_ct = [
+        CB_A,
+        CB_W,
+        CB_X,
+        CB_OUT,
+        CB_REM,
+        CB_XRES,
+        CB_GAM,
+        CB_O,
+        CB_SQ,
+        CB_PSUM,
+        CB_RINV,
+        CB_X1S,
+        CB_X1B,
+        CB_GU,
+        CB_H,
+        CB_XO,
+        CB_XOB,
+        CB_ONES,
+        kto,
+        bt,
+        int(full),
+        s_bits,
+    ]
+    hub_ct = [CB_A, kto, SEM_IN0, SEM_RD, SEM_REM, SEM_GO, npk, nrounds_ar] + ta(attn)
+    hub_rt = ttnn.RuntimeArgs()
+    hub_rt[F_CORE[0]][F_CORE[1]] = [attn.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]
+    fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar]
+    red_ct = [CB_X, CB_RINV, SEM_RP, SEM_RINV, NW, nrounds_r]
+    red_rt = ttnn.RuntimeArgs()
+    red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect]
+    redc_ct = [CB_X, CB_RINV, NW, nrounds_r, f32_bits(1.0 / 3840.0), f32_bits(1e-6)]
+
+    DM = ttnn.DataMovementConfigDescriptor
+    P0, P1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
+    N0, N1 = ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default
+    FILE = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    cfg_c = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
+
+    mesh_prog = ttnn.MeshProgramDescriptor()
+    n_dev = mesh.get_num_devices()
+    shape = mesh.shape
+    for col in range(shape[1]):
+        coord = ttnn.MeshCoordinate(0, col)
+        peer = ttnn.MeshCoordinate(0, 1 - col)
+        fab_rt = ttnn.RuntimeArgs()
+        peer_id = mesh.get_fabric_node_id(peer)
+        fab_rt[F_CORE[0]][F_CORE[1]] = [
+            int(peer_id.mesh_id),
+            int(peer_id.chip_id),
+            int(ttnn.get_global_semaphore_address(ready_sem)),
+        ]
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_reader.cpp",
+                source_type=FILE,
+                core_ranges=wcrs,
+                compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf],
+                runtime_args=rd_rt,
+                config=DM(processor=P1, noc=N0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_writer.cpp",
+                source_type=FILE,
+                core_ranges=wcrs,
+                compile_time_args=wr_ct,
+                runtime_args=wr_rt,
+                config=DM(processor=P0, noc=N1),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_compute.cpp",
+                source_type=FILE,
+                core_ranges=wcrs,
+                compile_time_args=cp_ct,
+                runtime_args=cp_rt,
+                config=cfg_c,
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_hub.cpp",
+                source_type=FILE,
+                core_ranges=fcrs,
+                compile_time_args=hub_ct,
+                runtime_args=hub_rt,
+                config=DM(processor=P0, noc=N0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_fabric.cpp",
+                source_type=FILE,
+                core_ranges=fcrs,
+                compile_time_args=fab_ct,
+                runtime_args=fab_rt,
+                config=DM(processor=P1, noc=N1),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_red_dm.cpp",
+                source_type=FILE,
+                core_ranges=rcrs,
+                compile_time_args=red_ct,
+                runtime_args=red_rt,
+                config=DM(processor=P0, noc=N0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/p4_red_compute.cpp",
+                source_type=FILE,
+                core_ranges=rcrs,
+                compile_time_args=redc_ct,
+                runtime_args=ttnn.RuntimeArgs(),
+                config=cfg_c,
+            ),
+        ]
+        prog = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+        fab_args = ttnn.setup_fabric_connection(
+            mesh_device=mesh,
+            src_fabric_node_id=mesh.get_fabric_node_id(coord),
+            dst_fabric_node_id=peer_id,
+            link_idx=0,
+            program_descriptor=prog,
+            worker_core=ttnn.CoreCoord(*F_CORE),
+        )
+        prog.kernels[4].runtime_args[F_CORE[0]][F_CORE[1]].extend(fab_args)
+        mesh_prog[ttnn.MeshCoordinateRange(coord, coord)] = prog
+    return mesh_prog
+
+
+def reference(attn_per_chip, x, lw_per_chip, cfg, full=True):
+    """fp32 torch reference of the same math. attn_per_chip: [B, nh*hd/2] per chip; x: [B, 3840]."""
+    eps = cfg.eps
+
+    def rms(t):
+        return t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + eps)
+
+    o = sum(a @ lw["wo"] for a, lw in zip(attn_per_chip, lw_per_chip))
+    x1 = x + rms(o) * lw_per_chip[0]["post_attn_norm"]
+    if not full:
+        return x1
+    hin = rms(x1)
+    hs = [torch.nn.functional.gelu(hin @ lw["wg"], approximate="tanh") * (hin @ lw["wu"]) for lw in lw_per_chip]
+    d = sum(h @ lw["wd"] for h, lw in zip(hs, lw_per_chip))
+    return (x1 + rms(d) * lw_per_chip[0]["post_ff_norm"]) * lw_per_chip[0]["layer_scalar"]
