@@ -114,6 +114,15 @@ class Harness:
         )
         self.BLOCK = BLOCK
 
+    def handoff(self, pos):
+        """pos {slot: length prefilled}: the decoder's serving interface (page table, positions with -1 for slots not
+        in the step, incomplete-group raw indexer keys)."""
+        d = self.dec
+        d.write_page_table(self.st.page_table.copy())
+        d.write_positions([pos.get(s, -1) for s in range(32)])
+        for s, p in pos.items():
+            d.load_prefill_slot(s, p)
+
     # -- state -------------------------------------------------------------------------------------------------------
     def reset_slot(self, slot=0):
         """Zero slot's recurrent states (GDN rec/conv, PLE conv) and PLE context (decode from position 0)."""
@@ -153,7 +162,7 @@ class Harness:
             self.P.prefill(toks[:p0], 0, 0)
         else:
             self.reset_slot(0)
-        self.P.decode_handoff(0, p0)
+        self.handoff({0: p0})
         ttnn.synchronize_device(self.md)
         t_pf = time.time() - t0
         last = T - 1 if steps is None else min(T - 1, p0 + steps)
@@ -196,7 +205,7 @@ class Harness:
         t0 = time.time()
         for s in range(B):
             self.P.prefill(toks[: p0s[s]], s, 0)
-            self.P.decode_handoff(s, p0s[s])
+        self.handoff({s: p0s[s] for s in range(B)})
         ttnn.synchronize_device(self.md)
         t_pf = time.time() - t0
         kl = torch.full((B, T), float("nan"))
@@ -244,7 +253,7 @@ class Harness:
                 self.P.prefill(toks[:p0], s, 0)
             else:
                 self.reset_slot(s)
-            self.P.decode_handoff(s, p0)
+        self.handoff({s: p0 for s in range(B)})
         # caches after the prefills: every slot's logical pages must equal slot 0's (identical inputs)
         st = self.st
         npg = (p0 + 63) // 64
