@@ -88,9 +88,10 @@ def load_ple_decode(L, li):
         t[0] = (1 + raw("norm_key.weight")) * (1 + raw("norm_query.weight"))
         return t
 
-    def b_wc():
-        t = torch.zeros(32, C)
+    def b_wc():  # tile row 0: 1 + wc; tile row 1: (1 + wc) * conv tap 3
+        t = torch.zeros(64, C)
         t[0] = 1 + raw("norm_conv.weight")
+        t[32] = t[0] * raw("conv1d.weight")[:, 0, 3]
         return t
 
     def b_cw():  # tile row t: row 0 = conv tap t
@@ -108,7 +109,7 @@ def load_ple_decode(L, li):
             False,
         ),
         wqk=L.put(f"{key}.dec_wqk", b_wqk, ttnn.float32, False),
-        wc=L.put(f"{key}.dec_wc", b_wc, ttnn.float32, False),
+        wc=L.put(f"{key}.dec_wc2", b_wc, ttnn.float32, False),
         cw=L.put(f"{key}.dec_cw", b_cw, ttnn.bfloat16, False),
     )
 
@@ -127,6 +128,7 @@ class Plan:
         self.rn = [rnb.get(j % 8, 0) for j in range(64)]
         self.kc = int(os.environ.get("PLE_KC", "8"))
         self.dfl = int(os.environ.get("PLE_DFL", "4"))
+        self.se = int(os.environ.get("PLE_SE", "1"))
 
 
 def build(md, plan, t, ts):
@@ -136,7 +138,13 @@ def build(md, plan, t, ts):
     hub_crs = crs([cc(HUB)])
     wh_crs = crs([cc(c) for c in plan.wk] + [cc(HUB)])
     cb = CBAlloc(all_crs)
-    for name, fmt, n in [("emb", "bf16", 64), ("g", "fp32", 8), ("pr", "fp32", 64), ("ts", "bf16", 2)]:
+    for name, fmt, n in [
+        ("emb", "bf16", 64),
+        ("g", "fp32", 8),
+        ("pr", "fp32", 8),
+        ("lp", "fp32", 8),
+        ("ts", "bf16", 2),
+    ]:
         cb.add(name, fmt, n)
     cb.add("cst", "bf16", 21, wh_crs)
     for name, fmt, n in [
@@ -144,7 +152,7 @@ def build(md, plan, t, ts):
         ("h", "bf16", 4),
         ("wqk", "fp32", 4),
         ("wc", "fp32", 4),
-        ("cw", "bf16", 16),
+        ("cw", "bf16", 12),
         ("st", "bf16", 36),
         ("key", "fp32", 4),
         ("val", "fp32", 1),
@@ -153,7 +161,9 @@ def build(md, plan, t, ts):
         ("part", "fp32", 1),
         ("gv", "fp32", 4),
         ("t", "fp32", 4),
-        ("cin", "fp32", 4),
+        ("cp", "fp32", 4),
+        ("wc3", "fp32", 4),
+        ("ls", "fp32", 1),
         ("cinb", "bf16", 4),
         ("out", "bf16", 4),
     ]:
@@ -162,8 +172,10 @@ def build(md, plan, t, ts):
     cb.add("hs", "fp32", 1, hub_crs)
     cb.add("hx", "fp32", 4, hub_crs)
     cb.add("hy", "fp32", 2, hub_crs)
-    sems = ["sem_emb", "sem_pr", "sem_g"]
-    named = cb.named_args() + [(s, i) for i, s in enumerate(sems)] + [("kc", plan.kc), ("dfl", plan.dfl)]
+    sems = ["sem_emb", "sem_pr", "sem_g", "sem_lp"]
+    named = (
+        cb.named_args() + [(s, i) for i, s in enumerate(sems)] + [("kc", plan.kc), ("dfl", plan.dfl), ("se", plan.se)]
+    )
     noc = lambda c: md.worker_core_from_logical_core(cc(c))  # noqa: E731
     hub_n = noc(HUB)
     a0, a1, b0, b1 = noc((0, 0)), noc((10, 8)), noc((0, 9)), noc((9, 9))
@@ -193,13 +205,15 @@ def build(md, plan, t, ts):
         10,
     ]
     cidx = {c: i for i, c in enumerate(allc)}
-    pc = {c: [cidx[c], 0, 0] for c in allc}
+    pc = {c: [cidx[c], 0, 0, 0, 0] for c in allc}
     for j, c in enumerate(plan.wk):
-        pc[c][1:3] = [j, plan.rn[j]]
+        ln = noc(plan.wk[8 * (j // 8)])
+        pc[c][1:5] = [j, plan.rn[j], ln.x, ln.y]
     rt = [(cc(c), pc[c]) for c in allc]
     roles = [
         UnifiedCompileTimeCoreDescriptor("is_wk", wk_crs, 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_hub", hub_crs, 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_lead", crs([cc(plan.wk[8 * g]) for g in range(8)]), 1, 0),
     ]
     ukd = UnifiedKernelDescriptor(
         kernel_source=KSRC,
