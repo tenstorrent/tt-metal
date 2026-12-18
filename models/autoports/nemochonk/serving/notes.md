@@ -811,3 +811,39 @@ Add `--swe-profile .work/1797598608-* --swe-chunk 4096` for the
 `--swe-chunk 2048` on the same suffix profile. At two slices per
 decode the former has a 1.869 s pause p95 versus 1.065 s for the latter.
 No scheduler policy, profile defaults or timing point was changed.
+
+## Long evaluator configuration
+
+Estimate 0.04 agent h for a read-only image check, token-budget
+verification, launch replay through a mocked server, and explicit
+recording of resolved prompt settings. No worker, task, scoring or
+sampling changes.
+
+At 13:13 UTC the checks and update used 0.04 agent h. The pinned
+Mistral tokenizer with max reasoning gave 78–2,831 prompt IDs across
+all 198 GPQA cases (47,796 total, 21 at most 128). A 73,728 context
+fits these plus the 65,536 output allowance. At 16 users and 589,312
+requested KV tokens, the 512 guard tokens take the pool to exactly
+589,824 in BF16. The shared pool cannot fit all users at the cap.
+Use `--chunk 2048 --no-prefill-4096 --pack-prefill 4` for the previous
+configuration, or `--chunk 4096 --prefill-4096 --pack-prefill 16`
+for the large trace. The server manifest now records the resolved
+settings and exact arena size even when the options were automatic.
+
+For SWE100, `check_run` verified all 100 prepared image names, ordered
+tasks, source tags and layer digests on the local Docker host. Use the
+[qualified image manifest](../eval/SWE100.md), 8 users, 131,072 context,
+524,288 KV tokens, 32 prefix slots and 2,048-token chunks. Prefix
+caching retains prompt-only publication and serial prefill with a 64 MB
+trace arena. Passing `--chunk 4096` alone in that profile still uses
+2,048-row physical prefill. Explicit `--prefill-4096` selects the larger
+trace. Peak observed SWE decode positions in 1797567445, 1797570113
+and 1797597639 were 49,487, 60,228 and 57,289. Longer trajectories
+can exceed the remaining prompt budget of 114,688 tokens before the
+16,384 generation allowance. The official API caps, step limits and
+monitoring of failures remain in place.
+
+The B8 reuse trial 1797599075 reached eight simultaneous decodes.
+All 40 warm responses agreed with cold controls on 820 generated IDs.
+There were 82 saves into 32 slots, 144,640 rows restored, 98,844
+computed, zero skipped saves and zero host samples.

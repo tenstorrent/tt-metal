@@ -82,6 +82,10 @@ class Prefill:
                     pair.stage.multicast_after = 32768
                     pair.stage.align_cutoff = True
                     pair.stage.global_cutoff = True
+                    pair.stage.detach_at = 3456
+                    pair.stage.overlap_loader = True
+                    pair.stage.adaptive_compact = True
+                    pair.stage.screen_bands = True
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )

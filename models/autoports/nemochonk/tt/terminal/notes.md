@@ -195,3 +195,19 @@ Run `tt.terminal.check_sharded --parallel-readout --head-precision bfp8
 contiguous comparison and checks every BF16 readout value and FP32
 logit by integer bit pattern against the serial sharded program, on
 both embedded tokens and saved layer-70 residuals.
+
+The hardware check at 1797599586 passed, including normalized input
+and output comparisons on all four ranks with the BFP8 projection.
+Sharded multi-user decode now uses the parallel path. B1, prompt
+readout and contiguous diagnostics keep their original kernels.
+The probe also retains the serial sharded comparison.
+
+| Bucket | Serial µs | Parallel µs | Saved µs |
+| --- | ---: | ---: | ---: |
+| B2 | 520.468 | 515.324 | 5.144 |
+| B4 | 537.903 | 519.720 | 18.183 |
+| B8 | 574.357 | 543.279 | 31.078 |
+| B16 | 659.133 | 575.792 | 83.341 |
+
+Estimate 0.03 agent h to assess the remaining head and sampler
+overlap and its bound before any further engineering.

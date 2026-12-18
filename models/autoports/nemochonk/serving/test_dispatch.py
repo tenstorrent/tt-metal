@@ -290,6 +290,54 @@ class TestDispatch(unittest.TestCase):
                     self.assertEqual(args.prefix_slots, slots)
                     self.assertTrue(args.prefix_prompt_only)
 
+    def test_long_launch_flags(self):
+        from . import evaluate
+
+        class Captured(Exception):
+            pass
+
+        gpqa = ["gpqa198", "--users", "16", "--context", "73728", "--kv-tokens", "589312"]
+        swe = [
+            "swe100",
+            "--users",
+            "8",
+            "--context",
+            "131072",
+            "--kv-tokens",
+            "524288",
+            "--prefix-slots",
+            "32",
+            "--swe-python",
+            "python",
+            "--swe-images",
+            "images.json",
+        ]
+        for args, chunk, width, physical, mb in (
+            (gpqa, 2048, 16, False, 160),
+            (gpqa, 4096, 16, True, 192),
+            ([*gpqa, "--pack-prefill", "4", "--no-prefill-4096", "--trace-bytes", "96000000"], 2048, 4, False, 96),
+            (swe, 2048, 0, False, 64),
+            (swe, 4096, 0, False, 64),
+            ([*swe, "--prefill-4096"], 4096, 0, True, 96),
+        ):
+            with (
+                self.subTest(flags=args, chunk=chunk),
+                patch("sys.argv", ["evaluate", *args, "--chunk", str(chunk)]),
+                patch.object(evaluate, "server", side_effect=Captured) as call,
+                self.assertRaises(Captured),
+            ):
+                evaluate.main()
+            argv = call.call_args.args[0]
+            for name, value in (("--chunk", chunk), ("--trace-bytes", mb * 1000000), ("--pack-prefill", width)):
+                self.assertEqual(argv.count(name), 1)
+                self.assertEqual(argv[argv.index(name) + 1], str(value))
+            self.assertEqual(argv.count("--prefill-4096"), int(physical))
+            self.assertEqual(argv.count("--no-prefill-4096"), int(not physical))
+            cfg = options(argv)
+            self.assertTrue(cfg.device_prefill)
+            self.assertEqual(cfg.prefix_prompt_only, args[0] == "swe100")
+            self.assertTrue(cfg.device_seeded_companions)
+
     def test_middle_profile(self):
         from . import check_packed
 

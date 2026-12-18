@@ -106,7 +106,7 @@ class _Readout:
 
 
 class Head(stream._BankStreamOp):
-    parallel_readout = False
+    parallel_readout = True
 
     def _helpers(self, batch):
         # Keep the scratch owner first and the projection reader placement

@@ -15,6 +15,7 @@ from ..eval.common import SAMPLING, dump
 from ..tt.cache_size import CacheSize, default_tokens, feature_flags, prefix_features
 from .check_server import server
 from .launch import NAME
+from .launch import options as launch_options
 from .sweep import flags, settings, step_counts
 
 EVAL = Path(__file__).resolve().parents[1] / "eval"
@@ -200,6 +201,15 @@ def main():
         except ValueError as exc:
             p.error(str(exc))
         options.extend(["--prefix-slots", str(args.prefix_slots)])
+    # Pin physical traces and launch geometry in server.json. Replaying
+    # its flags should keep the same prefill policy across default changes.
+    resolved = launch_options(options)
+    if args.prefill_4096 is None:
+        options.append("--prefill-4096" if resolved.prefill_4096 else "--no-prefill-4096")
+    if args.pack_prefill is None:
+        options.extend(["--pack-prefill", str(resolved.pack_prefill)])
+    if args.trace_bytes is None:
+        options.extend(["--trace-bytes", str(resolved.trace_bytes)])
     with server(options, ready_timeout=args.ready_timeout, stats=notices) as base:
         dump(Path("server.json"), dict(model=NAME, flags=options, base=base, sampling=SAMPLING))
         probe(base, Path("replies"))
