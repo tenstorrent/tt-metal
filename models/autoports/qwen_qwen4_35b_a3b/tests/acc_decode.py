@@ -195,7 +195,11 @@ class Harness:
                 ttnn.get_allocator_base_address(self.md, ttnn.BufferType.L1) + mv.largest_contiguous_bytes_free_per_bank
             )
             lim = min([lim, sh.rb.buffer_address()] + list(sh.gsem_addr))
-            run_poison(self.md, [sh.cst, sh.ts], lim, NAN2)
+            # ACC_POISON_PAT: nan (default) | 1.0 | -2.0 | 0x<32-bit word>. bf16 pairs (fp32 reads see ~1.004 / ~-2.00005).
+            # NaN/0/inf/denormal cannot show a stale row leaking into a running max; values around +-1..2 can.
+            pat = os.environ.get("ACC_POISON_PAT", "nan")
+            pat = {"nan": NAN2, "1.0": 0x3F803F80, "-2.0": 0xC000C000}.get(pat) or int(pat, 16)
+            run_poison(self.md, [sh.cst, sh.ts], lim, pat)
         t_pf = time.time() - t0
         last = T - 1 if steps is None else min(T - 1, p0 + steps)
         out = {}
