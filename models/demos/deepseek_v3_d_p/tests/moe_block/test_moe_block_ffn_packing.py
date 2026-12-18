@@ -54,8 +54,11 @@ class _FakeOps:
     """The adapter's moe_block calls: the head's plan is the block's (resources.head_lay); each prepared part records
     the layout it was packed for."""
 
+    RouterScoreFunc = SimpleNamespace(Sigmoid="Sigmoid", Softmax="Softmax")
+
     def __init__(self):
         self.heads, self.tails, self.routed, self.plans = [], 0, [], 0
+        self.router_biases = []  # (the router bias each prepared head was given)
 
     def plan_moe_head(self, resources, dtypes, accumulators, l1_free=None):
         self.plans += 1
@@ -74,6 +77,7 @@ class _FakeOps:
             round(float(gate.sum()), 3),
         )
         self.heads.append(packed)
+        self.router_biases.append(rb)
         return packed
 
     def prepare_moe_tail_weights(self, latent_up, latent_norm, *, resources, row_blocks=1):
@@ -101,13 +105,14 @@ def ops(monkeypatch):
     return fake
 
 
-def _cfg(latent: bool):
+def _cfg(latent: bool, score: str = "Sigmoid"):
     dims = SimpleNamespace(
         num_experts=E,
         emb_dim=H,
         latent_dim=LAT if latent else None,
         routed_width=LAT if latent else H,
         routed_expert_hidden_dim=IS,
+        router=SimpleNamespace(score_func=score),
     )
     return SimpleNamespace(__name__="fake", dims=dims)  # (no adapter: its dims are the fake's, _fake_dims)
 
@@ -144,6 +149,14 @@ def _block(head_lay, flat=None, accumulators=16):
 def _ffn(latent: bool):
     mesh = SimpleNamespace(shape=(8, 4))
     return mbf.TtMoEBlockFfn(mesh, _cfg(latent), layer_idx=1, state_dict=_sd(latent))
+
+
+def _ffn_scored(score: str, bias: bool):
+    """An adapter of a model whose router scores with `score`, its state dict with or without a correction bias."""
+    sd = _sd(False)
+    if not bias:
+        del sd["gate_weights"]["e_score_correction_bias"]
+    return mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False, score), layer_idx=1, state_dict=sd), sd
 
 
 def _same(a, b):
@@ -191,3 +204,27 @@ def test_routed_layout_change(ops):
     assert w3 is w1
     assert w4.gate_up is not w1.gate_up and w4.head is w1.head, "a new down bank layout reused the old routed weights"
     assert len(ops.routed) == 3 and len(ops.heads) == 1 and ops.tails == 1
+
+
+def test_router_bias_given_is_passed_on(ops):
+    """A model with a score correction bias: the head gets it as it is."""
+    ffn, sd = _ffn_scored("Sigmoid", bias=True)
+    ffn._weights(_block(_lay()))
+    assert torch.equal(ops.router_biases[0], sd["gate_weights"]["e_score_correction_bias"])
+
+
+@pytest.mark.parametrize("score", ["Sigmoid", "Softmax"])
+def test_router_without_bias_gets_zeros(ops, score):
+    """A router without a correction bias (Mistral Large 4's softmax router): the head gets a zero bias an expert."""
+    ffn, _ = _ffn_scored(score, bias=False)
+    ffn._weights(_block(_lay()))
+    (bias,) = ops.router_biases
+    assert bias.shape == (E,) and bias.dtype == torch.float32 and not bias.any()
+
+
+def test_softmax_router_refuses_a_bias(ops, expect_error):
+    """A softmax router's scores take no bias (it would move the selection but not the weights): refused, not applied."""
+    ffn, _ = _ffn_scored("Softmax", bias=True)
+    with expect_error(AssertionError, "softmax router takes no score correction bias"):
+        ffn._weights(_block(_lay()))
+    assert not ops.heads

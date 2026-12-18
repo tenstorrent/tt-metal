@@ -51,6 +51,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistribute
 from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock
+from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
 
@@ -101,6 +102,7 @@ class TtPrefillTransformer(LightweightModule):
         model_cfg: type | None = None,
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         mtp_levels: int = 0,
+        hf_config=None,
     ) -> bool:
         """
         Top-level cache completeness check for the full transformer.
@@ -132,6 +134,8 @@ class TtPrefillTransformer(LightweightModule):
                 latent-projection cache files and reports a cache missing them as complete.
             mtp_levels: K, the MTP levels this model runs (0 = none). A last rank running MTP loads
                 the embedding table too, so pass the config value and let rank_loads_embedding() decide.
+            hf_config: the model's config, forwarded to the per-block check, which then also checks what follows
+                from the config's per-layer schedules (KV ownership, indexer ownership). The runtime passes it.
 
         Returns:
             True if all expected cache files exist, False otherwise
@@ -159,6 +163,7 @@ class TtPrefillTransformer(LightweightModule):
                 experts_per_chip,
                 model_cfg=model_cfg,
                 routed_expert_weights_dtype=routed_expert_weights_dtype,
+                hf_config=hf_config,
             ):
                 return False
 
@@ -237,6 +242,18 @@ class TtPrefillTransformer(LightweightModule):
         self.first_layer_idx = first_layer_idx
         self.indexer_types = getattr(config, "indexer_types", None)
         self.last_indexer_indices = None
+        # KV sharing (kv_sharing.py): per local layer, whether it attends to another layer's KV. The source's KV record
+        # passes from layer to layer within this stack only (no stage boundary carries it); one chunk a forward.
+        shared_source = kv_sharing.kv_shared_source(config)
+        if forward_chunks > 1 and shared_source is not None:
+            raise ValueError(
+                f"forward_chunks={forward_chunks}: a model with KV sharing (kv_source_layers) runs one chunk a forward"
+            )
+        self._kv_consumer = [not kv_sharing.owns_kv(config, first_layer_idx + i) for i in range(num_layers)]
+        if shared_source is not None and shared_source < first_layer_idx and any(self._kv_consumer):
+            raise ValueError(
+                f"KV consumers in stage starting at layer {first_layer_idx} require KV source {shared_source} on the same stage"
+            )
 
         # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP axis.
         tp_topology = topology[tp_axis] if isinstance(topology, tuple) else topology
@@ -560,12 +577,24 @@ class TtPrefillTransformer(LightweightModule):
         return ttMLA
 
     def _run_layers(
-        self, h, rope_tensors, kvpe_cache, *, seed_indexer_indices, intermediates, read_profiler, **block_kwargs
+        self,
+        h,
+        rope_tensors,
+        kvpe_cache,
+        *,
+        seed_indexer_indices,
+        intermediates,
+        read_profiler,
+        **block_kwargs,
     ):
         """Run this instance's blocks on ``h``, each once, in order. ``block_kwargs`` are the per-chunk arguments
         every block call takes (TtPrefillBlock.forward); ``intermediates`` (None: off) collects each block's output.
         Returns (h, the last full layer's top-k indices or None); h is None when a kv-only last layer ended the
-        stack. A model variant with another block order overrides this (GLM-5.4's loop)."""
+        stack. A model variant with another block order overrides this (GLM-5.4's loop).
+
+        KV sharing (kv_sharing.py): the source layer leaves its chunk's KV record, which every following consumer
+        layer writes into its own slot; the record is freed after the stack."""
+        kv_record = None  # the live source's record of this chunk
         # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
         # following "shared" layers. reuse=False (no indexer_types) leaves the call + 2-tuple return
         # exactly as before.
@@ -587,8 +616,11 @@ class TtPrefillTransformer(LightweightModule):
                 cache_layer_idx=i,
                 indexer_indices=inject,
                 return_indexer_indices=reuse,
+                kv_record=kv_record if self._kv_consumer[i] else None,
                 **block_kwargs,
             )
+            if layer.mla.is_kv_source:
+                kv_record = layer.mla.take_kv_record()
             if reuse:
                 h, _, new_idx = ret
                 if mode == "full":
@@ -601,12 +633,16 @@ class TtPrefillTransformer(LightweightModule):
                 h, _ = ret
             signpost(f"forward_layer_{i}_end")
             if self.kv_only_last_layer and i == len(self.layers) - 1:
+                if kv_record is not None:
+                    ttnn.deallocate(kv_record)
                 return None, None
             if intermediates is not None:
                 ttnn.synchronize_device(self.mesh_device)
                 intermediates[f"layer_{i}"] = self._to_host(h)
             if read_profiler:
                 ttnn.ReadDeviceProfiler(self.mesh_device)
+        if kv_record is not None:
+            ttnn.deallocate(kv_record)
         return h, indexer_indices
 
     def forward(
@@ -894,7 +930,7 @@ class TtPrefillTransformer(LightweightModule):
         "shared" layers of the same chunk. Across a pipeline boundary they travel packed
         (indexer_indices_shape(), chunk-major): ``seed_indexer_indices`` seeds a rank that starts on a
         "shared" layer, and a rank whose successor starts on one leaves its last "full" layer's indices in
-        last_indexer_indices.
+        last_indexer_indices. A model with KV sharing has no packed forward (see __init__).
 
         ``zero_pad``: zero each chunk's KV pad window after its write, acking only through ``d2h_service``.
 
