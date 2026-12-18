@@ -36,3 +36,13 @@ The text (33572 tokens) is `texts/long32k.json`.
 
 ## KL for a TT run
 `python kl.py --ref <goldens>/long32k/scores.pt --tt tt_scores.pt` where tt_scores.pt = torch.save({"positions": LongTensor[n], "logprobs" or "logits": [n,262144]}).
+
+## Timings (CPU, 10 torch threads, host shared with another run; load average 30-50 on 16 cores)
+- load + weight copy 37 s, exact verification of all 666 tensors 9 s; model RSS ~49 GB (+~2 GB KV at 33K tokens).
+- Per-layer goldens (explicit fp32 layer path + HF cross-check): ~75 s per 600-token text, 209 s for window1536.
+- Scoring: 80-140 s per 1K tokens (chunk 1024; ~22 GFLOP/token on ~160-250 GFLOP/s).  2K-token timing run: 183 s (89.6 s/1K).
+  Estimate for 33,280 tokens before the long run: 33.3 x 89.6 s = ~3.0e3 s linear + 20-60 % for attention at 33K = 1.0-1.3 h.
+  Actual: 2761 s = 46 min (83 s/1K; the other run's CPU load dropped during it).
+- Self-checks: `python kl.py --selfcheck <scores.pt>` (KL vs itself = 0 exactly); `python tiny_chunk_check.py` (chunked DynamicCache
+  scoring == one-shot past the sliding window on a tiny random model, with a window control).
+- Reference sanity (code text): top-1 == next token on 65-73 % of model-written positions, mean NLL ~2.0-2.5 nats on text written by another model.
