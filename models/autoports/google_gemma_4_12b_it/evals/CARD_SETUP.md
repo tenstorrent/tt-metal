@@ -45,14 +45,12 @@ someone else on this host; we only read and run containers from them (never remo
 
 ## What we cannot match
 
-1. **GPQA data is gated and this host has no HF token** (`HF_HOME` has no token; `hf_hub_download` of
-   `Idavidrein/gpqa` gives 401 GatedRepoError). A third-party public mirror was not used: downloading a gated
-   dataset through a mirror was blocked as circumventing the gate, so the real GPQA runs wait for the owner to either
-   put `gpqa_diamond.csv` (revision 83022cef...) at `$EVALS_WORK/data/gpqa_diamond.csv` (or pass `--csv`) or log in an
-   HF account with access. The runner verifies the 10 record ids/rows of tasks.json against the CSV and refuses a
-   mismatching file. Tooling is tested on a synthetic CSV with the same columns (`tests/fake_gpqa.py`).
-   The difficulty-level mapping for the 198 (mean of the two expert ratings, rounded half up) could not be checked
-   against the 52/62/82/1/1 counts without the file; the 10 task levels come from tasks.json.
+1. GPQA data is gated; it was fetched later with the host's HF login to `$EVALS_WORK/data/gpqa_diamond.csv`
+   (revision 83022cef, 198 rows). The 10 record ids/rows of tasks.json match it, and the levels reproduce the
+   published 52 easy / 62 hard undergraduate / 82 hard graduate / 1 post-graduate / 1 unrated, and all 10 tasks.json
+   labels, with: level = mean of the two expert ratings (labels carry a text suffix), with .5 ties going to the odd
+   level (1.5 -> easy, 2.5 and 3.5 -> hard graduate). Domains 93/86/19. Tooling is also tested on a synthetic CSV
+   (`tests/fake_gpqa.py`).
 2. GPQA prompt, samples per question and output cap are unknown (ours above); a different prompt moves the score by a
    few points. Capped answers are scanned; rerun capped ones at a larger cap only as a recorded fix.
 3. Tau2: the card's user simulator is unknown (tau2's default is gpt-4.1; no external API key exists here and nothing

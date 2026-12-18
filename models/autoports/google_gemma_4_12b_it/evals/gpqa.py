@@ -87,12 +87,25 @@ def load_rows(csv_path: Path) -> list[dict]:
             ev = []
             for k, v in r.items():
                 if k.strip().lower().replace(" ", "").startswith("questiondifficulty_ev") and v:
-                    ev.append(LEVELS.get(v.strip().lower()))
+                    ev.append(
+                        next(
+                            (n for k2, n in LEVELS.items() if v.strip().lower().startswith(k2.split(" level")[0])), None
+                        )
+                    )
             ev = [e for e in ev if e]
             lvl = None
             if ev:
                 m = sum(ev) / len(ev)
-                lvl = LEVEL_NAMES[min(4, int(m + 0.5))]
+                # mean of the two expert ratings; the .5 ties go to the odd level (1.5 -> easy, 2.5 and 3.5 -> hard
+                # graduate): the only rule that reproduces the published 52/62/82/1/1 counts and tasks.json labels.
+                lo = int(m)
+                if m == lo:
+                    n = lo
+                elif m - lo == 0.5:
+                    n = lo if lo % 2 else lo + 1
+                else:
+                    n = round(m)
+                lvl = LEVEL_NAMES[n]
             out.append(
                 {
                     "row": i,
