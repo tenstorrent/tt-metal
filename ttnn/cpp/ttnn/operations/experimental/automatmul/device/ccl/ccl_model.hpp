@@ -64,10 +64,18 @@ inline constexpr std::array<double, 5> XAG_RD_INS{0, 101, 163, 0, 235};
 inline constexpr std::array<double, 5> XAG_RD_CMD_INS{0, 77.0 / 3.0, 25, 0, 16.5};
 inline constexpr std::array<double, 5> XAG_SND_INS{0, 140, 153, 0, 204};
 inline constexpr double XAG4_INC_INS = 93, XAG_CH = 8;
+// GCL3: the 4-tile reader's row form (XAG_ROW4): 199 counted instructions with one command per tile, + 14.75 per further
+// NoC1 command per tile (258 for bf8 on NoC1)
+inline constexpr double XAG_RD_INS4R = 199, XAG_RD_CMD_INS4R = 14.75;
 // the gather's tiles per packet: 4 where 4 x-tiles fit the payload (bf8_b, bf4_b), every sub-block's tile count is a
 // multiple of 4 (each row chunk's rows x kbw) and the gather is store-and-forward (the multicast gather keeps 2: its
 // increments ride the fused 2-chunk header); else 2. Debug hook CCL_TPP=2 forces 2 (A / B).
 uint32_t gather_tpp(uint32_t tb, uint32_t Ktl, uint32_t kbw, const std::vector<uint32_t>& row_ends, bool mc);
+// GCL3: the 4-tile reader's row form (XAG_ROW4: a packet's tiles are consecutive pages, kbw % 4 == 0); debug hook
+// CCL_ROW4=0 keeps the per-tile cursor form
+bool gather_row4(uint32_t tpp, uint32_t kbw);
+// GCL3: the gather reader's per-packet time (us at F_LOOP_GHZ) at tpp tiles of tb bytes on NoC rd_noc (counted)
+double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4 = false);
 // the NoC flits of one gather packet (header + tpp tiles of tb bytes)
 int gather_pkt_flits(uint32_t tpp, uint32_t tb);
 // X9: the worker / fabric constants are cycles timed at F_LOOP_GHZ: at AICLK f each takes us x F_LOOP_GHZ / f; the call's

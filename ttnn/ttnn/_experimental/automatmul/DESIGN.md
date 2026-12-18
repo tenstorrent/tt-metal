@@ -10895,6 +10895,59 @@ gather) + t1, 963 us priced, and choose_ag picked the split (1000 us measured vs
 - 830-run pick diff against e9fe1031221 (pharn): 0 of 830 picks change, every price identical (2D 380, BANDS 315,
   native 50, 1D 85: new / old 1.0000).
 
+
+**Device results on 77026f3e72f (the landed GCL3, 2026-12-17).** QB2 290788 (qb2-120-p03t06): io 77 / 2 skip (Galaxy-only)
+/ 0 fail, fp32 x included; test_automatmul_ccl 49 / 49; 100 k consumer race on 8 new paths (bf8 / bf4 x fused, odt8,
+bf8 split, a q_gdn_out-shaped bf8 call, the one-chunk bf16 S 4096 plan, fp32 fused / split): 0 bad words on both
+NoCs; bench 50 / 50 <= tt, geomean 0.685 (tt-metal's MMRS now places on QB2 with offset (0, 8) and 2 or 4 workers
+per link, 5 pushes 2 cores off the grid, row 9 fails; it is tt's best on q4_down / q4_wo 512-4096 and automatmul's
+split RS beats it at 0.78-0.85). Galaxy 290787 (a09u08): io 133 / 3 skip / 0 fail; race 32 records (8 paths x both
+axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.763, 2 over tt: bf8 q_gdn_out 2048 /
+4096 (346 vs 308.5, 684 vs 563). 4-tile vs 2-tile (CCL_TPP=2 arm): bf8 q_gdn_out 512-4096 -10 to -22 %, gdn_in / qkv
+4096 -24 %.
+
+**The last two cells (GCL3, 2026-12-18).**
+- Probe 291815 / 292054 (a09u14; 2 rounds per arm): on device both cells ran the SPLIT (the bench's path column is
+  the Python bf16 price). Gather hooks on the split's standalone gather did nothing (CCL_DEPTH 15, CCL_SEGK 0 / 1).
+  The fused path measured 274.2 / 557.7 us at S 2048 / 4096 (tt 289.1 / 547.6; split 336.9 / 670.1); with the
+  sender on NoC1 (reader on NoC0) 263.3 / 521.9; per chunk forwarding (CCL_SEGK=1) 302.8 / 614.0.
+- **Mechanism of the wrong pick.** The fused gather's loops were scaled to the matmul plan's own contour clock (~1.0
+  GHz at 75 W) while a gather-bound call runs at ~1.32 GHz, and the 2-tile reader's price (XAG_RD_US 0.21, stamped
+  before KRN split NoC1 reads) left out the NoC1 split's commands; for bf16 the two errors cancelled. **Fix:** the
+  fused AG is priced at its own clock: the contour clock at the matmul's busy core-cycles (chunk_at at f) over the
+  whole fused span (max(t0 + stall, gather) + later chunks), a deterministic fixed point (call_clock); the chosen
+  placement's reader at its counted cost on its NoC (gather_rd_us: counted instructions x the stamped loop's cycles
+  per instruction, 283 / 163; the NoC1 split's further commands included), the placement choice unchanged. Against
+  Galaxy gdn_out bf16 fused 512-4096: priced 102.6 / 199.9 / 394.1 / 783.3 vs measured 101.8 / 197.5 / 387.6 / 749;
+  bf8 gdn_in / qkv fused 1024-4096 priced 258 / 410 / 805 vs 250-254 / 390-395 / 762-775. The split's standalone gather
+  keeps its price (T_PKT_US; with the counted NoC1 reader it priced the measured splits 8-11 % high).
+- **The 4-tile reader's row form (XAG_ROW4, default where kbw % 4 == 0; CCL_ROW4=0 off).** W % 4 == 0 makes a packet's
+  4 tiles columns c..c+3 of one K-block row: consecutive pages in X and G. The first page's bank and row offset are
+  computed once per packet (no per-tile cursor step or multiply): 301 -> 258 counted instructions on NoC1 (bf8), 235 ->
+  199 on NoC0 (XAG_RD_INS4R / XAG_RD_CMD_INS4R). Same reads (the NoC1 <= 1 KiB split unchanged). Priced: bf8 q_gdn_out
+  fused 264.7 / 524.4 at 2048 / 4096. (Moving each bf8 tile's 64 B NoC1 tail to the NoC0 sender was counted first and
+  rejected: the sender would bind at ~312 instructions against the reader's 301.)
+- Debug hooks (A / B only): CCL_DEPTH (reads in flight), CCL_SEGK (forwarding per K block / chunk), CCL_ROW4.
+- Offline (5e93171228b): audit with FABRIC_BIT=1, 134 cases / 1583 programs (24 with XAG_ROW4): doors clean, 0 lock
+  exposures with the EDM writes, fence clean; 830 diff 0 changes. QB2 292069: io 77 / 2 / 0, ccl 49 / 49, 100 k race
+  (row-form fused / split, bf8 fused, fp32 fused) clean, bench 50 / 50 <= tt (geomean 0.682).
+- **Galaxy 292068 (a09u14, tree f1bedf9d438):** 100 k consumer race on the row-form reader (bf8 K 6144 fused and split),
+  ring and line, both axes: 8 records clean; word-compare smoke clean. Bench: 65 points, geomean 0.763, both bf8
+  q_gdn_out cells under tt (2048 265.7 vs 297.8 = 0.892, 4096 543.7 vs 555.3 = 0.979), one over: bf8 q_attn_qkv S 1024
+  ran the split (293.6 vs tt 260.6). Forced arms on the cells the price moved (fused / split, us): qkv bf8 1024 250.2 /
+  288.0, gdn_in bf8 1024 250.0 / 273.3, l70_ff2 bf8 512 / 1024 / 2048 / 4096 71.0 / 121.1 / 230.7 / 407.8 vs 70.2 /
+  127.1 / 250.5 / 500.6, l70_ff2 bf16 512 / 1024 84.5 / 157.8 vs 84.0 / 154.1, gdn_out bf8 2048 / 4096 262.1 / 542.0 vs
+  334.7 / 668.2. **Fix (the split's 1- / 4-tile gather):** its packet time is the counted reader at the stamp's cycles
+  per instruction (gather_rd_us, NoC1 readers, the row form where it applies), as the fused path's; the 2-tile loop
+  keeps XAG_RD_US, which was stamped on that very standalone gather (X7). Priced split vs measured: gdn_out bf8 2048 /
+  4096 336.7 / 646.7 vs 334.7 / 668.2; qkv bf8 1024 268 vs 288 (was 243). Picks moved (all to the faster measured
+  path): qkv / gdn_in bf8 1024 -> fused (250.2 / 250.0 vs tt 260.6 / 259.8), l70_ff2 bf8 2048 -> fused (230.7 vs 256.9).
+  With them every one of the 65 Galaxy points is at or below tt on the measured programs.
+- **REL2's 291630 hang (a08u20) is the node's.** The exact sequence replayed on a09u14 (292054: amm bf16 gdn_in / qkv
+  S 128-4096 under a 15 min kill timeout) completed, and the 100 k consumer race of the call that hung (qkv bf16 S 1024
+  fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The
+  program's offline audit is clean and identical to one that ran clean in 290786 / 289179.
+
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
 Branch `tcheda/automatmul-fit`. Scope: every numeric constant the planner's price reads (`device/model/*`,
