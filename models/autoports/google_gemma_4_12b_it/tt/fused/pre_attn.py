@@ -152,14 +152,28 @@ def rope_table(mesh, cos, sin):
     )
 
 
-def user_cores(mesh, batch):
-    """Cores of the height-sharded q/k/v (one user per core, row-major prefix of the grid, as SDPA decode)."""
+def user_cores(mesh, batch, start=0):
+    """Cores of the height-sharded q/k/v: one user per core, row-major over the grid from core index `start`
+    (each decode batch bucket owns its own range so their persistent L1 buffers stay small per core)."""
     grid = mesh.compute_with_storage_grid_size()
-    return ttnn.num_cores_to_corerangeset(batch, grid, row_wise=True), [(i % grid.x, i // grid.x) for i in range(batch)]
+    cores = [((start + i) % grid.x, (start + i) // grid.x) for i in range(batch)]
+    full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    crs_ = ttnn.num_cores_to_corerangeset_in_subcoregrids(ttnn.CoreCoord(*cores[0]), batch, full, row_wise=True)
+    return crs_, cores
 
 
-def qkv_out_tensors(mesh, batch, nq, nkv, hd):
-    shard_grid, _ = user_cores(mesh, batch)
+def tensor_cores(t):
+    """Row-major list of the cores of a sharded tensor's shard grid (shard i lives on core i)."""
+    out = []
+    for r in t.memory_config().shard_spec.grid.ranges():
+        for y in range(r.start.y, r.end.y + 1):
+            for x in range(r.start.x, r.end.x + 1):
+                out.append((x, y))
+    return sorted(out, key=lambda c: (c[1], c[0]))
+
+
+def qkv_out_tensors(mesh, batch, nq, nkv, hd, start=0):
+    shard_grid, _ = user_cores(mesh, batch, start)
     mem = ttnn.create_sharded_memory_config(
         (32, hd), shard_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
     )
@@ -207,7 +221,8 @@ def build_program(
     v_ = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
     m0, m1 = v_((rx0, ry0)), v_((rx1, ry1))
     rv = v_(R_CORE)
-    _, ucores = user_cores(mesh, batch)
+    ucores = tensor_cores(q)
+    assert len(ucores) == batch
     uv = [v_(c) for c in ucores]
     tdesc = ttnn.TileDescriptor(th, 32)
 

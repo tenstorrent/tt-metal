@@ -48,16 +48,19 @@ class Bucket:
     pos: ttnn.Tensor  # int32 [B]
 
 
+BUCKET_START = {1: 0, 2: 1, 4: 3, 8: 7, 16: 15, 32: 31}  # first user core of each batch bucket
+
+
 def make_bucket(mesh, cfg: Gemma4Config, B, th):
     xf = [tiny_tensor(mesh, th, 3840, ttnn.float32, th) for _ in range(2)]
     xb = [tiny_tensor(mesh, th, 3840, ttnn.bfloat16, th) for _ in range(2)]
     qkv = {
-        "sliding": p1.qkv_out_tensors(mesh, B, 8, cfg.s_kv_heads // cfg.tp, cfg.s_head_dim),
-        "global": p1.qkv_out_tensors(mesh, B, 8, 1, cfg.g_head_dim),
+        "sliding": p1.qkv_out_tensors(mesh, B, 8, cfg.s_kv_heads // cfg.tp, cfg.s_head_dim, BUCKET_START[B]),
+        "global": p1.qkv_out_tensors(mesh, B, 8, 1, cfg.g_head_dim, BUCKET_START[B]),
     }
     attn = {}
     for kind, hd in (("sliding", cfg.s_head_dim), ("global", cfg.g_head_dim)):
-        attn[kind] = concat_out_tensor(mesh, B, 8, hd)
+        attn[kind] = concat_out_tensor(mesh, B, 8, hd, BUCKET_START[B])
     pos = ttnn.from_torch(
         torch.zeros(B, dtype=torch.int32),
         dtype=ttnn.int32,
@@ -69,10 +72,13 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
     return Bucket(B, th, xf, xb, qkv, attn, pos)
 
 
-def concat_out_tensor(mesh, B, nh, hd):
-    """Output of nlp_concat_heads_decode, as the op lays it out: [1, 1, 32, nh*hd] width-sharded, one head per
-    core on the row-major prefix of the grid. Allocated once so the P4 program can name its address."""
-    grid = ttnn.num_cores_to_corerangeset(nh, mesh.compute_with_storage_grid_size(), row_wise=True)
+def concat_out_tensor(mesh, B, nh, hd, start=0):
+    """Output of nlp_concat_heads_decode (sub-grid path), as the op lays it out: [1, 1, 32, nh*hd] width-sharded,
+    one head per core, row-major from the first user core. Allocated once so the P4 program can name its address."""
+    g = mesh.compute_with_storage_grid_size()
+    full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+    c0 = ttnn.CoreCoord(start % g.x, start // g.x)
+    grid = ttnn.num_cores_to_corerangeset_in_subcoregrids(c0, nh, full, row_wise=True)
     mem = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.WIDTH_SHARDED,
         ttnn.BufferType.L1,
