@@ -378,7 +378,7 @@ FORCE_INLINE uint32_t qsa_kth_largest(uint32_t* a, uint32_t n, uint32_t k) {
 }
 
 // k-th largest (1-based, 1 <= k <= n) of a[0..n-1] for arrays in local data memory (reorders a): MSD radix passes of
-// 256 bins over the min-normalised key range (h: 256 words), compacting the deciding bin in place, quickselect for
+// 128 bins over the min-normalised key range (h: 128 words), compacting the deciding bin in place, quickselect for
 // the last <= 64 keys. gt / eq: keys of a greater than / equal to the result.
 FORCE_INLINE uint32_t qsa_select_ldm(uint32_t* a, uint32_t n, uint32_t k, uint32_t* h, uint32_t& gt, uint32_t& eq) {
     uint32_t lo = 0xFFFFFFFFu, hi = 0;
@@ -390,16 +390,16 @@ FORCE_INLINE uint32_t qsa_select_ldm(uint32_t* a, uint32_t n, uint32_t k, uint32
     eq = 0;
     while (n > 64 && hi > lo) {
         uint32_t sh = 0;
-        while (((hi - lo) >> sh) >= 256) {
+        while (((hi - lo) >> sh) >= 128) {
             sh++;
         }
-        for (uint32_t b = 0; b < 256; b++) {
+        for (uint32_t b = 0; b < 128; b++) {
             h[b] = 0;
         }
         for (uint32_t i = 0; i < n; i++) {
             h[(a[i] - lo) >> sh]++;
         }
-        uint32_t cum = 0, b = 255;
+        uint32_t cum = 0, b = 127;
         while (cum + h[b] < k) {  // the bins sum to n >= k
             cum += h[b];
             b--;
@@ -1167,7 +1167,8 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // more than max(RS, G / RS) sparse lists per round.
         // QSA_LDM: the selection's random-access arrays (radix histograms, small candidate lists, the gather-select
         // and local-select quickselect arrays) live in BRISC local data memory (4 KB of .bss), not in L1
-        static uint32_t lbuf[QSA_LDM ? 1024 + 256 : 1];  // + 256: qsa_select_ldm bins
+        // 1024 + 128 words: the BRISC local memory left for kernel data is 0x12a0 bytes
+        static uint32_t lbuf[QSA_LDM ? 1024 + 128 : 1];  // + 128: qsa_select_ldm bins
         const uint32_t hist = DMA("hist"), msg = hist + 2048, rmsg = hist + 4096, msg2 = hist + 5120;
         uint32_t* const lb = QSA_LDM ? lbuf : reinterpret_cast<uint32_t*>(hist);  // hist area: 8 KB, same layout
         const uint32_t acc = reinterpret_cast<uint32_t>(lb + 256);
