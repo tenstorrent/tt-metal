@@ -364,7 +364,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
-def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
+def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_addr=0):
     G = len(cores)
     tb = L.tile_bytes(w.fmt)
     wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
@@ -373,13 +373,13 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
     list_cap = T
     capr = router_layout(T, G)[0] * 32
     cbs = [
-        _cbd(crs, CB_LIST, ttnn.uint32, 64 + list_cap * 8, 2),
+        _cbd(crs, CB_LIST, ttnn.uint32, 64 + MT2 * 32 * 8, 2),  # one page per chunk
         _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
         _cbd(crs, CB_XRM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32]),
         _cbd(crs, CB_WT, ttnn.float32, 4096, MT2, [32, 32]),
         _cbd(crs, CB_W1, wdt, tb, 2 * L.K_TILES, [32, 32]),
-        _cbd(crs, CB_W2, wdt, tb, 128, [32, 32]),
-        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + capr * 8, 1),
+        _cbd(crs, CB_W2, wdt, tb, 256, [32, 32]),  # 2 n-blocks: reads overlap the compute
+        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + capr * 8 + list_cap * 8, 1),  # counts, landing, full list
         _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
         _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),
@@ -388,7 +388,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
     for gi, c in enumerate(cores):
         e_lo, e_hi = gi * L.E // G, (gi + 1) * L.E // G
         rr[c.x][c.y] = [bcnt.buffer_address(), blist.buffer_address(), x_rm.buffer_address(),
-                        w.experts.buffer_address(), L.expert_stride(w.fmt), n_rc, gi, e_lo, e_hi]
+                        w.experts.buffer_address(), L.expert_stride(w.fmt), n_rc, gi, e_lo, e_hi, dbg_addr]
         cr[c.x][c.y] = []
         wr[c.x][c.y] = [ys.buffer_address(), T, e_hi - e_lo]
     fid = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2,
@@ -413,6 +413,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
 
 
 PROF = None  # set to {} to get per-stage host times (synchronizes between stages; for tests only)
+EXPERT_TICKS = None  # set to [] to collect the experts reader's per-core phase ticks ([G, 16] per call; tests only)
 
 
 def _mark(mesh, name):
@@ -447,7 +448,13 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
         debug["wts"] = rt[:, 16 : 16 + L.TOPK].contiguous().view(torch.float32)
     ttnn.deallocate(logits)
     ys = _rm(mesh, [L.TOPK * T, L.LATENT], ttnn.bfloat16)
-    ttnn.generic_op([bcnt, blist, x_rm, w.experts, ys], experts_program(w, bcnt, blist, x_rm, ys, T, n_rc, cores))
+    dbg_t = _rm(mesh, [G, 16], ttnn.uint32) if EXPERT_TICKS is not None else None
+    ttnn.generic_op([bcnt, blist, x_rm, w.experts, ys] + ([dbg_t] if dbg_t is not None else []),
+                    experts_program(w, bcnt, blist, x_rm, ys, T, n_rc, cores,
+                                    dbg_t.buffer_address() if dbg_t is not None else 0))
+    if dbg_t is not None:
+        EXPERT_TICKS.append(ttnn.to_torch(ttnn.get_device_tensors(dbg_t)[0]).reshape(G, 16).long())
+        ttnn.deallocate(dbg_t)
     _mark(mesh, "experts")
     for t in (route_t, bcnt, blist):
         ttnn.deallocate(t)

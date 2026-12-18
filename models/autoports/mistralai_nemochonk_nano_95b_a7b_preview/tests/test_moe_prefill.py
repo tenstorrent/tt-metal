@@ -144,6 +144,16 @@ def main():
                     ttnn.deallocate(fn(w, g_t, u_t))
                 prof = {k: v / n * 1e3 for k, v in P.PROF.items() if not k.startswith("_") and k != "pre"}
                 P.PROF = None
+                P.EXPERT_TICKS = []
+                ttnn.deallocate(fn(w, g_t, u_t))
+                tk = P.EXPERT_TICKS[0].double() / 1350.0  # us at AICLK 1.35 GHz
+                P.EXPERT_TICKS = None
+                names = ["counts", "list", "x+wt", "w1 wait", "w1 read", "w2 wait", "w2 read", "total"]
+                busy = tk[:, 10] > 0
+                print(f"RES T={T} experts reader ticks (us; max / median over cores with work, {int(busy.sum())} cores): "
+                      + ", ".join(f"{nm} {tk[busy, i].max():.0f}/{tk[busy, i].median():.0f}" for i, nm in enumerate(names))
+                      + f"; chunks max {int(tk[:, 8].max() * 1350)}, experts/core max {int(tk[:, 10].max() * 1350)}"
+                      f" median {float(tk[:, 10].median() * 1350):.0f}", flush=True)
                 print(f"RES T={T} stages (ms, synced): " + ", ".join(f"{k} {v:.3f}" for k, v in prof.items())
                       + f"; sum {sum(prof.values()):.3f}", flush=True)
                 touched = int(torch.unique(dbg["ids"]).numel())
