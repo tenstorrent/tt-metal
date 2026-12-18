@@ -300,3 +300,20 @@ def test_nat9_fp32_8x32(device, M, K, wdt, plan):
     if wdt == "bf16":
         yt = ttnn.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
         assert pcc(got, ttnn.to_torch(yt).float().reshape(ref.shape)) >= tol
+
+
+def test_nat14_fp32_8x32_above_128_refused(device):
+    """NAT14: float32 activations in 8x32 tiles above 128 rows (no 8-row plan; no retile of 8x32 tiles is correct, and
+    no typecast of tiny tiles ever runs, NAT11 T-1 / T-3) are refused before any device work, and fallback=True gives
+    the right result (ttnn.matmul reads them correctly)."""
+    M, K = 136, 1024
+    torch.manual_seed(1)
+    w_t = torch.randn(K, K) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, 1, M, K), dtype=ttnn.float32, tile=(8, 32))
+    with pytest.raises(ValueError, match="8-row tiles are read natively up to 128 rows"):
+        amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
+    y = amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc(), fallback=True)
+    assert amm.last_info(w)["mode"] == "ttnn.matmul"
+    ref = a_q @ ttnn.to_torch(w).float()
+    assert pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref) >= 0.998
