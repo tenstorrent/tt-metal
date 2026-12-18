@@ -198,3 +198,35 @@ exact token IDs reproduced that count. Enabling generated pages in
 the replay produced 605 generated saves and restored 759,904 tokens
 with no skipped or dropped saves. That would leave 41,325 prompt rows
 instead of 60,525, a reduction of 31.72% under the same KV availability.
+
+## Replay provenance and projected benefit
+
+Job 1797572743-7b49aa3a34 isolates the source of drift on SWE easy turn
+two. Cuts at 1024, 1152 and 1280 using pure prompt arithmetic gave
+bitwise identical GDP state at 4096 and logits at 4103. Every poisoned
+restore reproduced all 64 tensors over four TP replicas. Replacing the
+last of 16 prompt rows after 1152 by one B1 decode step changed layer
+zero immediately, including nine convolution values and 195,753 state
+values. All 262,144 logits changed, with maximum absolute difference
+0.215656. Extending this route to 1280, then finishing the turn with
+prefill, produced a terminal maximum of 0.957600. The first generated
+token was already sufficient to reproduce the state mismatch.
+
+Using the 4K extension times from 1797572579-1d2ad334ef for 128,
+512 and 2048 physical rows, serving.prefix_projection replays exact
+request IDs and the model's slot logic for each serial job at 16 slots.
+The projection assumes sufficient KV, 2048-token scheduling, pure
+prefill tails and the same physical buckets as the three measurements.
+Each launch is costed at the measured 4K prefix until additional prefix
+timings are supplied. The numbers exclude the overhead of extra saves
+and model shorter and longer prefixes only approximately.
+
+| Job | Turns | Prompt-only restored | With generated | Prompt-only projected s | With generated s | Saving / observed task wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1797567445-59d6729848 | 15 | 430,944 | 447,872 | 16.38 | 11.71 | 1.63% |
+| 1797570113-f7decc1889 | 25 | 740,704 | 759,904 | 22.55 | 17.13 | 1.52% |
+
+The restored prompt-only counts match the measured jobs. Generated
+reuse adds 541 and 605 saves and increases the hit on every subsequent
+turn. The tail flag adds no hit in either recording. Keep both off
+because the small projected wall saving comes with measured drift.

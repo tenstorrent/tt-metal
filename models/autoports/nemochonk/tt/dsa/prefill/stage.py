@@ -41,6 +41,7 @@ class DSA:
     full_stripe = False
     direct = False
     dense_groups = False
+    block_qk = False
     refine = None
 
     def __init__(self, mesh, w):
@@ -99,6 +100,7 @@ class DSA:
                 shards=shards,
                 own_queries=owned,
                 dense_groups=self.dense_groups and owned,
+                block_qk=self.block_qk and owned,
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 512),
                 full_stripe=self.full_stripe and not compact,

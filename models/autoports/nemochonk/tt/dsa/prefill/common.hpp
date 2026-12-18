@@ -9,7 +9,7 @@ constexpr bool SPLIT_INDEX_ROWS = true;
 #else
 constexpr bool SPLIT_INDEX_ROWS = false;
 #endif
-constexpr uint32_t SECOND_LOGITS = 34;
+constexpr uint32_t SECOND_LOGITS = 34, K_BLOCK = 35;
 constexpr uint32_t PITCH = QUERIES == 8 ? 8 : 4;
 constexpr uint32_t mix_offset(uint32_t row) { return (row / 16) * 256 + (row % 16) * 8; }
 constexpr bool KEY_NORM = get_compile_time_arg_val(7) != 0;

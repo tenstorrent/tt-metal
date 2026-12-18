@@ -142,7 +142,34 @@ ALWI void qk(uint32_t n) {
     tilize_rows<Q_RM, Q, 8>();
     cb_wait_front(MASK, 1);
     cb_reserve_back(SCORES, 64);
-    for (uint32_t i = 0; i < n; ++i) {
+    uint32_t i = 0;
+#ifdef BLOCK_QK
+    // SORT has no readers after the selected IDs are published and
+    // PROBS is still empty. Use its two 32-tile halves alternately.
+    constexpr auto block = K_BLOCK;
+    for (; i + 4 <= n; i += 4) {
+        tilize_rows<DATA, block, 8, 4>();
+        configure(block, Q, SCORES);
+        tile_regs_acquire();
+        matmul_init(Q, block, 1);
+        for (uint32_t j = 0; j < 4; ++j) {
+            for (uint32_t k = 0; k < 8; ++k) {
+                matmul_tiles(Q, block, k, 8 * j + k, j);
+            }
+        }
+        if (i + 4 == n) {
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK);
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK, 0, 3);
+        }
+        binop_with_scalar_tile_init();
+        for (uint32_t j = 0; j < 4; ++j) {
+            mul_unary_tile(j, 0x3d800000);
+        }
+        pack_result<SCORES, 4>();
+        cb_pop_front(block, 32);
+    }
+#endif
+    for (; i < n; ++i) {
         tilize_rows<DATA, K_T, 8>();
         configure(K_T, Q, SCORES);
         tile_regs_acquire();
@@ -183,7 +210,22 @@ ALWI void softmax(uint32_t n) {
     cb_reserve_back(PROBS, 64);
     sub_bcast_cols_init(SCORES, MAXIMUM);
     exp_tile_init();
-    for (uint32_t i = 0; i < n; ++i) {
+    uint32_t first = 0;
+#ifdef BLOCK_QK
+    for (; first + 4 <= n; first += 4) {
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < 4; ++j) {
+            sub_tiles_bcast_cols(SCORES, MAXIMUM, first + j, 0, j);
+#ifdef DENSE_GROUPS
+            exp_tile(j, VectorMode::RC);
+#else
+            exp_tile(j, VectorMode::R);
+#endif
+        }
+        pack_result<PROBS, 4>();
+    }
+#endif
+    for (uint32_t i = first; i < n; ++i) {
         tile_regs_acquire();
         sub_tiles_bcast_cols(SCORES, MAXIMUM, i, 0, 0);
 #ifdef DENSE_GROUPS

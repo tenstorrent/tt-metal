@@ -23,6 +23,7 @@ def main():
         "compact",
         "direct",
         "dense_groups",
+        "block_qk",
         "refine",
     )
     for name in options:

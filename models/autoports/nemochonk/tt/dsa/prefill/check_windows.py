@@ -62,6 +62,7 @@ def check(mesh, ckpt, args):
             pair.stage.compact = False
             pair.stage.direct = False
             pair.stage.dense_groups = False
+            pair.stage.block_qk = False
         src, dst = [allocate(mesh, 3 * n, 3072) for _ in range(2)]
         kv_buffer = compressed_cache(mesh, arena // 32, 32) if args.compressed else allocate(mesh, arena, 512)
         cache = kv_buffer, allocate(mesh, arena, 128), 32

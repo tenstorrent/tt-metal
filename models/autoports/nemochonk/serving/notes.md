@@ -96,3 +96,57 @@ matched the retained logit sets and sample_with_exponential_noise
 selected the same IDs given the identical underlying Philox draws.
 This does not guarantee bitwise equivalence for inputs lying within a
 rounding error of a threshold, or across different RNG algorithms.
+
+Job 1797572493-08695fbec4 matched all 32,505,856 device-adjusted
+FP32 logits over four generations, all returned tokens and every active
+position. Traced mixed-policy timings including the resident state
+updates were 39.93, 81.64, 143.19, 438.38 and 749.75 µs for B1/2/4/8/16.
+
+The plugin commit ed420ec separates original prompt tokens from replayed
+generated IDs for the model's host penalties and bad-word matching.
+Four new opt-in and disabled cases passed. The focused host-stub suite
+passed 105 of 108 checks. A separate unmodified plugin run reproduced
+the same three unrelated TTLaneInputBatch constructor failures described
+above. The port uses a single non-lane-DP engine.
+
+Job 1797573293-c7f1b2b81e exercised the opt-in sampler through HTTP.
+Four greedy requests on device matched all 163 IDs returned by the
+forced vLLM host sampler. The mixed schedule also matched all 163,
+using host sampling on 12 of 66 decode steps before switching back to
+resident device sampling. Repeated solo runs with seed 2^61 + 1 matched
+all 34 IDs, and adding one to the seed changed the output. Adding a
+logprobs companion forced 12 of 33 decode steps onto vLLM's CPU RNG
+and the first difference occurred on the third token. The server exited
+cleanly. This confirms the mixed-batch limitation even though the same
+seed repeats in isolation.
+
+## Release sweep
+
+The planning and CPU work took about 0.10 h. The standard profile uses
+one 16-user BF16 server with enough physical KV slots for 16 simultaneous
+32,768-token inputs and 128 generated tokens each. The million profile
+uses one user with the advertised total context and compact KV, allowing
+1,048,448 input tokens with the same 128-token output. Measure a full
+1,048,576-token prompt offline because an HTTP reply requires room in
+the model context for output tokens.
+
+Use serving.spec_sweep with the short reference directory, --cache,
+--chunk 2048 and --profile standard or million. Add --dry-run on CPU to
+show points and per-chip KV bytes. A server launch disables prefix
+caching for cold measurements. The allocator counters, per-point minima
+and full-active submission intervals appear in profile.json. Free DRAM
+after adding snapshots is only an estimate using the smaller 524,288
+token eval pool. The primary client rates in sweep.jsonl include delays
+from other requests even when fewer than the requested users are active.
+Keep both metrics when concurrent prompts take different times to admit.
+Allow at least 7,200 s of HTTP inactivity for long jobs.
+
+Measure unions separately via serving.routes with the same short
+directory, cache, chunk, --capacity 16 --context 32896 --kv-tokens
+526336 --trace-bytes 64000000 --lengths 128 2048 --repeats 3. Pass
+the resulting routes_128.pt and routes_2048.pt to serving.grading
+--routes alongside --input sweep.jsonl. The longer prompt floors are
+FPU-bound even when the union includes every expert. As an initial
+check 1797572932-eb230df82c reproduced traced logits exactly for all
+six short route captures. The three 128-token unions counted 6,683,
+6,453 and 6,478 experts across layers.

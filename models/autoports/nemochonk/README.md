@@ -13,6 +13,7 @@ accuracy, validation and remaining limitations.
   with its built tt-metal checkout, Python 3.12 environment and adjacent
   editable vllm-tt-plugin checkout. The plugin includes commits `40de5ec` and
   `d398268` for full-vocabulary sampling and asynchronous decode with min_p.
+  Plugin commit `ed420ec` preserves host penalty and bad-word history on resumed prefill.
   The stack uses vLLM 0.32.0, mistral-common 1.13.1, Transformers 5.16.1
   and CPU PyTorch 2.11.0.
 - Use the original checkpoint at revision
@@ -47,7 +48,7 @@ python -B -m models.autoports.nemochonk.serving.launch --dry-run --cache "$CACHE
 python -B -m models.autoports.nemochonk.serving.check_stack
 OMP_NUM_THREADS=1 python -B -m unittest \
   models.autoports.nemochonk.tt.{test_cache_size,test_generator,prefix.test_cache,prefix.test_generated} \
-  models.autoports.nemochonk.serving.{test_dispatch,test_adapter,test_sweep,test_grading,test_review}
+  models.autoports.nemochonk.serving.{test_dispatch,test_adapter,test_sweep,test_grading,test_review,test_spec_sweep,sampler.test_penalties}
 ```
 
 ## Launch and send a request

@@ -43,6 +43,7 @@ def bind(
     fine_cutoff=False,
     trim_merge=False,
     dense_groups=False,
+    block_qk=False,
     prefetch_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
@@ -99,12 +100,27 @@ def bind(
     # All three stages finish before BRISC consumes the last output.
     aliases = {16: [33, 13], 18: [8]}
     if params is not None:
-        for norm, base in enumerate((4, 2, 3, 5, 7, 17, 19, 20, 6), start=24):
+        for norm, base in enumerate((4, 2, 23, 5, 7, 17, 19, 20, 6), start=24):
             aliases[base] = [norm]
 
+    if block_qk:
+        assert own_queries
+        aliases[18].append(35)
     if split_index:
         assert queries == 8 and compact and not paired and n // shards * cluster >= tokens
         aliases.setdefault(7, []).append(34)
+
+    # With one epoch, all index tiles have drained before IDS lets
+    # NCRISC write the first Q or KV row. Preserve IQ_RM and WEIGHTS
+    # in place for near-cutoff rescoring. Keep a separate K_T when
+    # paired scoring uses it before SORT is released.
+    reuse = {}
+    if n // shards * cluster >= tokens:
+        reuse = {3: 20, 5: 10, 6: 12, 7: 21, 11: 20}
+        if not paired:
+            reuse[23] = 18
+    for earlier, later in reuse.items():
+        aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
 
     def cb(index, tiles, fp=False):
         page = 4096 if fp else 2048
@@ -113,7 +129,7 @@ def bind(
         )
         formats = [fmt]
         for alias in aliases.get(index, ()):
-            wide = alias in (28, 29, 30, 31, 33, 34)
+            wide = alias in (7, 28, 29, 30, 31, 33, 34)
             formats.append(
                 ttnn.CBFormatDescriptor(
                     buffer_index=alias,
@@ -134,13 +150,8 @@ def bind(
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),
-        cb(3, 4),
         cb(4, 1),
-        cb(5, 8),
-        cb(6, 4),
-        cb(7, 2, True),
         cb(10, 8),
-        cb(11, 8),
         cb(12, 16),
         cb(14, 1),
         cb(15, 1),
@@ -151,12 +162,16 @@ def bind(
         cb(20, 16, True),
         cb(21, 8),
         cb(22, 1),
-        cb(23, 8),
     ]
+    for index, tiles in ((3, 4), (5, 8), (6, 4), (7, 2), (11, 8), (23, 8)):
+        if index not in reuse:
+            cbs.append(cb(index, tiles, index == 7))
     cache_options = cache.configure(kv, cores, cbs, 8 if fabric else 16)
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if block_qk:
+        cache_options.append(("BLOCK_QK", "1"))
     if dense_groups:
         assert own_queries and n * 8 >= tokens
         cache_options.append(("DENSE_GROUPS", "1"))
