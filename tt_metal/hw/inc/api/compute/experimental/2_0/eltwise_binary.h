@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "api/compute/experimental/2_0/internal/no_call_site_macros.h"
+
 #include <cstdint>
 #include "api/compute/common_globals.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
@@ -42,6 +44,7 @@ template <
     DataFormat FB,
     TensorShape SB>
 ALWI void binary_init(LLKOperand<FA, SA> a, LLKOperand<FB, SB> b, bool acc_to_dest) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     static_assert(is_legal_tile_shape(SA), "binary init: illegal tile shape for operand A.");
     MATH((llk_math_eltwise_binary_init<
           LLKOperand<FA, SA>::descriptor,
@@ -379,6 +382,7 @@ template <
     DataFormat Format,
     TensorShape Shape>
 ALWI void binary_reuse_dest_init(LLKOperand<Format, Shape> /*in*/) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     static_assert(is_legal_tile_shape(Shape), "binary_reuse_dest_init: illegal tile shape for the L1 operand.");
     // BH: accumulate the unpacked operand into DST at the unpacker (acc_to_dest = true).
     UNPACK((llk_unpack_A_init<
