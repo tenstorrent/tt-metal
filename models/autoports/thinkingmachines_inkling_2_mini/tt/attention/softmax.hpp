@@ -73,6 +73,22 @@ inline void accumulate(PartialSet& state, const float* current) {
     }
 }
 
+// For decode the lower two faces are free. The wide path instead uses
+// another four output tiles because it already fills all 32 rows.
+inline void store_context(uint16_t* dst, Vec y, unsigned low_offset) {
+    bf16_store(dst, y);
+#ifdef INKLING_LOW_WO
+    bf16_store(dst + low_offset, sub(y, bf16_load(dst)));
+#endif
+}
+inline void clear_context(uint16_t* dst) {
+    auto zero = __riscv_vmv_v_x_u16m2(0, lanes);
+    __riscv_vse16_v_u16m2(dst, zero, lanes);
+#ifdef INKLING_LOW_WO
+    __riscv_vse16_v_u16m2(dst + 512, zero, lanes);
+#endif
+}
+
 inline void combine(
     Combination& input, uint16_t* out, unsigned head, unsigned batch, unsigned first = 0, bool full = false) {
 #ifdef INKLING_FIXED_SPLITS
@@ -83,7 +99,7 @@ inline void combine(
     for (unsigned u = first; u < end; ++u) {
         if (input.positions[u] == UINT32_MAX) {
             for (unsigned j = 0; j < 128; j += lanes) {
-                __riscv_vse16_v_u16m2(out + offset(u, j), __riscv_vmv_v_x_u16m2(0, lanes), lanes);
+                clear_context(out + offset(u, j));
             }
             continue;
         }
@@ -133,16 +149,21 @@ inline void combine(
             for (unsigned i = 0; i < splits; ++i) {
                 acc = madd(read(rows[i].y + j), read(rows[i].maximum), acc);
             }
-            bf16_store(out + offset(u, j), mul(mul(acc, inv), bf16_load(input.gates[u] + j)));
+            store_context(out + offset(u, j), mul(mul(acc, inv), bf16_load(input.gates[u] + j)), 512);
         }
     }
     if (end != batch) {
         return;
     }
     // Zero unused rows before they enter the output GEMM.
-    for (unsigned u = batch; u < 32; ++u) {
+#ifdef INKLING_LOW_WO
+    constexpr unsigned end_row = 16;
+#else
+    constexpr unsigned end_row = 32;
+#endif
+    for (unsigned u = batch; u < end_row; ++u) {
         for (unsigned j = 0; j < 128; j += lanes) {
-            __riscv_vse16_v_u16m2(out + offset(u, j), __riscv_vmv_v_x_u16m2(0, lanes), lanes);
+            clear_context(out + offset(u, j));
         }
     }
 }

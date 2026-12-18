@@ -302,6 +302,9 @@ inline void sdpa_write(const Grid& grid) {
             for (unsigned j = 0; j < 8; ++j) {
                 unsigned row = ptr + 2 * (j / 2 * 1024 + tile_offset(task.first, j % 2));
                 noc_async_write(row, grid.remote(64 + task.head, row), 64);
+#ifdef INKLING_LOW_WO
+                noc_async_write(row + 1024, grid.remote(64 + task.head, row + 1024), 64);
+#endif
             }
             noc_async_write_barrier();
             slots.pop_front(4);

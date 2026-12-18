@@ -41,6 +41,7 @@ def build(
     teams=False,
     pipeline=False,
     dual=False,
+    low_wo=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -71,7 +72,8 @@ def build(
             + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
             + ([("INKLING_TEAM_REDUCE", "1")] if teams and fixed else [])
             + ([("INKLING_PIPELINED_QK", "1")] if pipeline and fixed else [])
-            + ([("INKLING_DUAL_KV", "1")] if dual and fixed else []),
+            + ([("INKLING_DUAL_KV", "1")] if dual and fixed else [])
+            + ([("INKLING_LOW_WO", "1")] if low_wo else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -124,6 +126,7 @@ def check(
     teams=False,
     pipeline=False,
     dual=False,
+    low_wo=False,
     last_position=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
@@ -205,6 +208,7 @@ def check(
         teams=teams,
         pipeline=pipeline,
         dual=dual,
+        low_wo=low_wo,
     )
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
@@ -250,10 +254,21 @@ def check(
         outputs = host(gated).view(4, 72, 24, 32, 32)
         torch.testing.assert_close(outputs, outputs[:, :1].expand_as(outputs), rtol=0, atol=0)
         assert torch.count_nonzero(outputs[:, 0, :, inactive]) == 0
-        assert torch.count_nonzero(outputs[:, 0, :, batch:]) == 0
+        if low_wo:
+            high, low = outputs[:, 0].split(16, dim=2)
+            assert torch.count_nonzero(high[:, :, batch:]) == 0
+            assert torch.count_nonzero(low[:, :, batch:]) == 0
+            assert torch.count_nonzero(low[:, :, inactive]) == 0
+            assert (low.abs() <= high.abs() * (2.0**-8)).all()
+            if active:
+                assert torch.count_nonzero(low[:, :, rows]) > 0
+        else:
+            assert torch.count_nonzero(outputs[:, 0, :, batch:]) == 0
         if not active:
             return
         result = outputs[:, 0, :, rows].permute(2, 0, 1, 3).reshape(active, -1)
+        if low_wo:
+            result = result + low[:, :, rows].permute(2, 0, 1, 3).reshape(active, -1)
         expected = g["context"][tokens].flatten(1) * g["gate"][tokens]
         relative = ((result - expected).norm() / expected.norm()).item()
         gain = ((result * expected).sum() / expected.square().sum()).item()
@@ -275,6 +290,7 @@ def check(
             teams=teams,
             pipeline=pipeline,
             dual=dual,
+            low_wo=low_wo,
         )
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
@@ -289,7 +305,7 @@ def check(
         return vectors.clone(), result.clone()
 
 
-def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual):
+def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, dual, low_wo):
     differences = 0
     for visit in (0, 5):
         for pos in (127, 128, 255, 256, 257, 384, 578, 1024, 4096, 32768):
@@ -310,6 +326,7 @@ def deterministic(mesh, checkpoint, directory, fast, poly_exp, teams, pipeline, 
                     teams=teams,
                     pipeline=pipeline,
                     dual=dual,
+                    low_wo=low_wo,
                 )
 
             base, solo = test(1, False)
@@ -337,6 +354,7 @@ def main():
     p.add_argument("--teams", action="store_true")
     p.add_argument("--pipeline", action="store_true")
     p.add_argument("--dual", action="store_true")
+    p.add_argument("--low-wo", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -352,7 +370,9 @@ def main():
     )
     try:
         if args.determinism:
-            deterministic(mesh, checkpoint, directory, args.fast, args.poly_exp, args.teams, args.pipeline, args.dual)
+            deterministic(
+                mesh, checkpoint, directory, args.fast, args.poly_exp, args.teams, args.pipeline, args.dual, args.low_wo
+            )
             return
         if args.coverage:
             boundaries = [127, 128, 129, 255, 256, 257, 383, 384, 385, 511, 512, 513, 0, 1, 2, 578]
@@ -371,6 +391,7 @@ def main():
                         teams=args.teams,
                         pipeline=args.pipeline,
                         dual=args.dual,
+                        low_wo=args.low_wo,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -387,6 +408,7 @@ def main():
                         teams=args.teams,
                         pipeline=args.pipeline,
                         dual=args.dual,
+                        low_wo=args.low_wo,
                     )
             return
         if args.chunk:
@@ -406,6 +428,7 @@ def main():
                         teams=args.teams,
                         pipeline=args.pipeline,
                         dual=args.dual,
+                        low_wo=args.low_wo,
                     )
             return
         if args.timing:
@@ -425,6 +448,7 @@ def main():
                         teams=args.teams,
                         pipeline=args.pipeline,
                         dual=args.dual,
+                        low_wo=args.low_wo,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -441,6 +465,7 @@ def main():
                 teams=args.teams,
                 pipeline=args.pipeline,
                 dual=args.dual,
+                low_wo=args.low_wo,
             )
             check(
                 mesh,
@@ -455,6 +480,7 @@ def main():
                 teams=args.teams,
                 pipeline=args.pipeline,
                 dual=args.dual,
+                low_wo=args.low_wo,
             )
     finally:
         ttnn.close_mesh_device(mesh)
