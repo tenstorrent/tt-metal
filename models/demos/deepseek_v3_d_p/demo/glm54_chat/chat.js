@@ -50,14 +50,13 @@ statusCheck();
 setInterval(statusCheck, 12000);
 
 $("sample").textContent = [
-  "import os, ssl, httpx",
+  "import os, httpx",
   "from openai import OpenAI",
   "",
-  'tls = ssl.create_default_context(cafile="glm54.pem")',
   "client = OpenAI(",
   '    base_url="' + location.origin + '/v1",',
   '    api_key=os.environ["GLM54_KEY"],',
-  "    http_client=httpx.Client(verify=tls),",
+  "    http_client=httpx.Client(trust_env=False),",
   ")",
   "response = client.chat.completions.create(",
   '    model="' + model + '",',

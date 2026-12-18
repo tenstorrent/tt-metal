@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""HTTPS front end for a single resident GLM prefill worker. No device imports."""
+"""Serve GLM chat on an owner-only Unix socket. Forward it with SSH."""
 
 import asyncio
 import hmac
-import ipaddress
 import json
 import os
+import socket
 import time
 import uuid
 from collections.abc import AsyncGenerator
@@ -14,6 +14,8 @@ from pathlib import Path
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -33,7 +35,7 @@ CREATED = int(time.time())
 HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; connect-src 'self'",
     "Referrer-Policy": "no-referrer",
 }
 
@@ -240,6 +242,7 @@ async def completions(request: Request) -> Response:
 
 
 app = Starlette(
+    middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])],
     routes=[
         Route("/", home),
         Route("/chat.css", home),
@@ -247,36 +250,33 @@ app = Starlette(
         Route("/health", health),
         Route("/v1/models", models),
         Route("/v1/chat/completions", completions, methods=["POST"]),
-    ]
+    ],
 )
 
 
 async def main() -> None:
-    host = ipaddress.IPv4Address(os.environ.get("GLM54_BIND", "127.0.0.1"))
-    if (
-        not (
-            host.is_loopback
-            or any(host in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
-        )
-        or STATE.stat().st_mode & 0o077
-    ):
-        raise ValueError("Use a private address and a mode 0700 server directory.")
-    config = uvicorn.Config(
-        app,
-        host=str(host),
-        port=8443,
-        access_log=False,
-        proxy_headers=False,
-        ssl_keyfile=STATE / "tls.key",
-        ssl_certfile=STATE / "glm54.pem",
-        ws="none",
-    )
+    if os.environ.get("GLM54_BIND"):
+        raise ValueError("TCP binding is disabled. Use the private SSH forward.")
+    info = STATE.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("Use a private server directory owned by this account with mode 0700.")
+    if STOP.exists():
+        raise RuntimeError("The worker has stopped.")
+    path = STATE / "browser.sock"
+    config = uvicorn.Config(app, access_log=False, proxy_headers=False, ws="none")
     server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    while not task.done() and not STOP.exists():
-        await asyncio.sleep(1)
-    server.should_exit = True
-    await task
+    # Pass a pre-bound socket so the HTTP server never opens a network port.
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        try:
+            path.chmod(0o600)
+            task = asyncio.create_task(server.serve(sockets=[listener]))
+            while not task.done() and not STOP.exists():
+                await asyncio.sleep(1)
+            server.should_exit = True
+            await task
+        finally:
+            path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
