@@ -57,9 +57,39 @@ def check(mesh, ckpt, golden, visit, rows, mlp):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([rows * len(ref), 2304]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
-    desc = probe_descriptor(mesh, states, params, weight, out, groups, len(current), mlp, controlled, rows)
+    profile = os.environ.get("INK_STRIPE_COUNTERS") == "1"
+    counters = (
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([groups * 24, 16]), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        if profile
+        else None
+    )
+    desc = probe_descriptor(
+        mesh, states, params, weight, out, groups, len(current), mlp, controlled, rows, counters=counters
+    )
     print("stripe", visit, rows, mlp)
-    us = traced_us(mesh, lambda: ttnn.generic_op([states, params, weight, out], desc))
+    tensors = [states, params, weight, out]
+    if profile:
+        tensors.insert(0, counters)
+    us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc))
+    if profile:
+        data = ttnn.to_torch(ttnn.get_device_tensors(counters)[0]).long().view(groups, 24, 16)
+        # Maximal elapsed time at each dependency, omitting inactive cores.
+        indices = (
+            [0, 1, 2, 3] + ([4, 5] if len(current) > 1 else []) + (list(range(6, 12)) if controlled else []) + [12, 13]
+        )
+        peak = [
+            ((data[:, : 8 if i in (7, 8) else 24, i] - data[0, 0, 0] + 2**31) % 2**32 - 2**31).max().item()
+            for i in indices
+        ]
+        print(
+            "stripe timeline",
+            visit,
+            rows,
+            mlp,
+            dict(zip(indices[1:], (round((x - y) / 1350, 2) for x, y in zip(peak[1:], peak)))),
+        )
     first = []
     for rank, dev in enumerate(ttnn.get_device_tensors(out)):
         actual = ttnn.to_torch(dev).float().view_as(ref)

@@ -20,7 +20,7 @@ def buffers(cores):
     return cbs
 
 
-def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, controlled, rows):
+def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, controlled, rows, *, counters=None):
     assert groups in (1, 3) and 1 <= blocks <= 5
     coords, cores = workers(24 * groups)
     xy = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -47,6 +47,7 @@ def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, con
                     out.buffer_address(),
                     rows,
                     *codes[i // 24 * 24 : i // 24 * 24 + 24],
+                    *([counters.buffer_address()] if counters is not None else []),
                 ],
             )
         )
@@ -54,9 +55,20 @@ def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, con
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel("../stripe/probe_reader.cpp", cores, [weight], ttnn.ReaderConfigDescriptor(), rargs),
-            kernel("../stripe/probe_writer.cpp", cores, [states, out], ttnn.WriterConfigDescriptor(), wargs),
+            kernel(
+                "../stripe/probe_writer.cpp",
+                cores,
+                [states, out, *([] if counters is None else [counters])],
+                ttnn.WriterConfigDescriptor(),
+                wargs,
+                [] if counters is None else [("INK_STRIPE_COUNTERS", "1")],
+            ),
             kernel("../stripe/probe_compute.cpp", cores, [], cfg, cargs),
         ],
-        cbs=[*buffers(cores), buffer(cores, 16, ttnn.float32, 1)],
+        cbs=[
+            *buffers(cores),
+            buffer(cores, 16, ttnn.float32, 1),
+            *([buffer(cores, 39, ttnn.uint32, 1)] if counters is not None else []),
+        ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(8)],
     )

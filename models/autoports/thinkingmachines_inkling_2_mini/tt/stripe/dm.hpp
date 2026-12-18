@@ -4,11 +4,24 @@
 #include "../controller/dm.hpp"
 
 namespace ink::stripe {
+inline void stamp(unsigned index) {
+#ifdef INK_STRIPE_COUNTERS
+    auto ticks = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(39).get_write_ptr());
+    ticks[index] = get_timestamp_32b();
+#endif
+}
 inline void exchange(
-    control::Group group, unsigned local, unsigned sem, DataflowBuffer& dest, unsigned size, unsigned count) {
+    control::Group group,
+    unsigned local,
+    unsigned sem,
+    DataflowBuffer& dest,
+    unsigned size,
+    unsigned count,
+    unsigned phase) {
     DataflowBuffer scratch(8);
     dest.reserve_back(size);
     scratch.wait_front(1);
+    stamp(phase);
     for (unsigned p = 0; p < 24; ++p) {
         group.send(scratch, 0, p, dest.get_write_ptr() + local * 64 * count, 64 * count);
     }
@@ -16,6 +29,7 @@ inline void exchange(
     scratch.pop_front(1);
     group.await(sem, 24);
     dest.push_back(size);
+    stamp(phase + 1);
 }
 template <bool Separate = false, typename States, typename Params>
 inline void writer(
@@ -29,6 +43,7 @@ inline void writer(
     unsigned count) {
     const Noc noc;
     DataflowBuffer in(6), scratch(8), x(9), gather(10), norms(12), down(16);
+    stamp(0);
     in.reserve_back(11);
     for (unsigned r = 0; r < count; ++r) {
         for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
@@ -49,9 +64,10 @@ inline void writer(
     }
     noc.async_read_barrier();
     in.push_back(11);
-    exchange(group, local, 5, gather, 8, count);
+    stamp(1);
+    exchange(group, local, 5, gather, 8, count, 2);
     if (blocks > 1) {
-        exchange(group, local, 6, norms, 6, count);
+        exchange(group, local, 6, norms, 6, count, 4);
     }
     if (!controlled) {
         return;
@@ -60,6 +76,7 @@ inline void writer(
         x.reserve_back(36);
     }
     scratch.wait_front(1);
+    stamp(6);
     for (unsigned k = 0; k < 4; ++k) {
         auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
         for (unsigned r = 0; r < count; ++r) {
@@ -77,7 +94,9 @@ inline void writer(
     if (local < 8) {
         group.await(5, 12);
         x.push_back(36);
+        stamp(7);
         down.wait_front(1);
+        stamp(8);
         for (unsigned p = 0; p < 24; ++p) {
             for (unsigned off : {0u, 1024u}) {
                 group.send(down, off, p, gather.get_write_ptr() + local * 4096 + off, count * 64);
@@ -88,6 +107,7 @@ inline void writer(
     }
     group.await(7, 8);
     gather.push_back(8);
-    exchange(group, local, 5, norms, 6, count);
+    stamp(9);
+    exchange(group, local, 5, norms, 6, count, 10);
 }
 }  // namespace ink::stripe

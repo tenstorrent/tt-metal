@@ -1,4 +1,4 @@
-Current item: trace wide prefill with ordered attention and expert accumulation | started 2026-12-18 16:58:30 UTC | next: compare wide and narrow row outputs | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: measure residual and gate phase times | started 2026-12-18 17:00:10 UTC | next: dynamic prompt and cache checks | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -263,3 +263,7 @@ CPU rounding at a3082b363e2 of linear weights and inputs alone gives 0.02374 mea
 ### Wide prefill trace experiment
 
 Estimate 0.07 h to capture and 0.15 h to check ordered computation against narrow chunks. The difference between 32 and 128 rows was only 7.6 ms in eager mode. Summing standalone times predicts a ~0.15 s trace at 128, saving ~0.29 s. The initial trace uses fixed positions. Dynamic chunk bounds will come from the page table in a separate test.
+
+### Residual cost breakdown
+
+Estimate 0.05 h. At 32K B1, 2.579 ms in residual mixing and distribution exceeds the 0.226 ms DRAM bound by 2.353 ms. Isolate the normalization, residual exchange, controller low-rank products and final normalization with 14 timestamps on each writer. The 16-row reduction currently repeats the same 24×16 all-gather calculation on 24 workers. Splitting the 16 rows among 16 workers for the softmax could remove up to 15 of 16 serial softmax calls per group.
