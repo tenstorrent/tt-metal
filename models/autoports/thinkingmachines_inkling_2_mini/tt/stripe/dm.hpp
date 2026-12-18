@@ -23,6 +23,34 @@ inline void stamp(unsigned index) {
     ticks[ticks[671] + index] = get_timestamp_32b();
 #endif
 }
+#if defined(INK_STRIPE_TREE) && defined(INK_STRIPE_LINE_CAST)
+// Consecutive coordinates on a physical row can receive one multicast.
+// Split at every column or row gap. A one-worker run uses a unicast.
+static __attribute__((noinline)) void send_lines(
+    control::Group group, unsigned local, uint32_t src, uint32_t dst, uint32_t bytes) {
+    for (unsigned begin = 0; begin < 24;) {
+        const auto xy = group.coord(begin);
+        unsigned n = 1;
+        while (begin + n < 24 && group.coord(begin + n) == xy + n) {
+            ++n;
+        }
+        const auto x = xy & 255;
+        const auto y = xy >> 8;
+        if (n == 1) {
+            noc_async_write_one_packet(src, get_noc_addr(x, y, dst), bytes);
+        } else {
+            const auto end = x + n - 1;
+            const auto address = get_noc_multicast_addr(noc_index ? end : x, y, noc_index ? x : end, y, dst);
+            if (local >= begin && local < begin + n) {
+                noc_async_write_multicast_loopback_src(src, address, bytes, n);
+            } else {
+                noc_async_write_multicast(src, address, bytes, n);
+            }
+        }
+        begin += n;
+    }
+}
+#endif
 #ifdef INK_STRIPE_TREE
 // Four group leaders each receive one signal per producer. A leader
 // releases its five remaining participants after all writes retire.
@@ -59,6 +87,9 @@ inline void exchange(
 #ifdef INK_STRIPE_TREE
     const auto src = scratch.get_read_ptr();
     const auto dst = dest.get_write_ptr() + local * 64 * count;
+#ifdef INK_STRIPE_LINE_CAST
+    send_lines(group, local, src, dst, 64 * count);
+#else
     unsigned peer = local;
 #pragma GCC unroll 4
     for (unsigned p = 0; p < 24; ++p) {
@@ -68,6 +99,7 @@ inline void exchange(
             peer = 0;
         }
     }
+#endif
     ready(group, local, sem, 24);
     scratch.pop_front(1);
 #else
@@ -100,6 +132,16 @@ inline void distribute(control::Group group, unsigned local, unsigned count, Dat
     stamp(3);
 
     gather.reserve_back(8);
+#if defined(INK_STRIPE_TREE) && defined(INK_STRIPE_LINE_CAST)
+    if (local < count) {
+        scratch.wait_front(1);
+        send_lines(group, local, scratch.get_read_ptr(), gather.get_write_ptr() + 2048 + local * 64, 64);
+    }
+    ready(group, local, 7, count);
+    if (local < count) {
+        scratch.pop_front(1);
+    }
+#else
     if (local < count) {
         scratch.wait_front(1);
         for (unsigned p = 0; p < 24; ++p) {
@@ -109,6 +151,7 @@ inline void distribute(control::Group group, unsigned local, unsigned count, Dat
         scratch.pop_front(1);
     }
     group.await(7, count);
+#endif
     gather.push_back(8);
 }
 #endif

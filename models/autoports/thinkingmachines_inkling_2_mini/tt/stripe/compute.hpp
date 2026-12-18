@@ -38,13 +38,15 @@ constexpr unsigned width = 96;
 #if defined(INK_SHARED_COEFF) && (!defined(INK_STRIPE_VECTOR) || !defined(INK_STRIPE_REUSE))
 #error "Shared coefficients require vector normalization in the first block"
 #endif
-#ifdef INK_STRIPE_REUSE
+#if defined(INK_STRIPE_REUSE) || defined(INK_STRIPE_TRIPLE)
 inline void store_sum(float* out, Vec v) {
     unsigned z = 0;
     asm volatile("" : "+r"(z));
     const auto zero = __riscv_vreinterpret_v_u32m1_f32m1(__riscv_vmv_v_x_u32m1(z, 1));
     __riscv_vse32_v_f32m1(out, __riscv_vfredusum_vs_f32m4_f32m1(v, zero, lanes), 1);
 }
+#endif
+#ifdef INK_STRIPE_REUSE
 static __attribute__((noinline)) void first_rows(uint32_t input, uint32_t dest, unsigned count) {
     // With just the running residual there is no softmax. Each core
     // contributes one squared norm per row in a single 64-byte line.
@@ -62,7 +64,7 @@ static __attribute__((noinline)) void first_rows(uint32_t input, uint32_t dest, 
 static __attribute__((noinline)) void products(
     uint32_t addr, uint32_t temp, unsigned blocks, bool controlled, unsigned base) {
     auto src = reinterpret_cast<const float*>(addr);
-#ifdef INK_STRIPE_REUSE
+#if defined(INK_STRIPE_REUSE) || defined(INK_STRIPE_TRIPLE)
     auto row = reinterpret_cast<float*>(temp);
 #else
     Vec ss = splat(0), dots = splat(0);
@@ -83,7 +85,7 @@ static __attribute__((noinline)) void products(
             xx = madd(v, v, xx);
             xy = madd(v, read(b + k), xy);
         }
-#ifdef INK_STRIPE_REUSE
+#if defined(INK_STRIPE_REUSE) || defined(INK_STRIPE_TRIPLE)
         store_sum(row + idx, xx);
         store_sum(row + idx + 8, xy);
 #else
@@ -91,7 +93,7 @@ static __attribute__((noinline)) void products(
         dots = __riscv_vslideup_vx_f32m4(dots, sum(xy), idx, idx + 1);
 #endif
     }
-#ifndef INK_STRIPE_REUSE
+#if !defined(INK_STRIPE_REUSE) && !defined(INK_STRIPE_TRIPLE)
     // Each participant publishes a single 64-byte line with up to seven pairs.
     auto row = reinterpret_cast<float*>(temp);
     __riscv_vse32_v_f32m4(row, ss, 8);
@@ -121,10 +123,27 @@ static __attribute__((noinline)) void paired_products(
             yy = madd(w, w, yy);
             yq = madd(w, q, yq);
         }
+#ifdef INK_STRIPE_DOT4
+        // Finish all four reductions at VL=16. Perform the stores
+        // together at VL=1 to avoid six intervening length changes.
+        unsigned zero = 0;
+        asm volatile("" : "+r"(zero));
+        const auto init = __riscv_vreinterpret_v_u32m1_f32m1(__riscv_vmv_v_x_u32m1(zero, 1));
+        auto x0 = __riscv_vfredusum_vs_f32m4_f32m1(xx, init, lanes);
+        auto q0 = __riscv_vfredusum_vs_f32m4_f32m1(xy, init, lanes);
+        auto x1 = __riscv_vfredusum_vs_f32m4_f32m1(yy, init, lanes);
+        auto q1 = __riscv_vfredusum_vs_f32m4_f32m1(yq, init, lanes);
+        asm volatile("" : "+vr"(x0), "+vr"(q0), "+vr"(x1), "+vr"(q1));
+        __riscv_vse32_v_f32m1(row + idx, x0, 1);
+        __riscv_vse32_v_f32m1(row + idx + 8, q0, 1);
+        __riscv_vse32_v_f32m1(row + idx + 16, x1, 1);
+        __riscv_vse32_v_f32m1(row + idx + 24, q1, 1);
+#else
         store_sum(row + idx, xx);
         store_sum(row + idx + 8, xy);
         store_sum(row + idx + 16, yy);
         store_sum(row + idx + 24, yq);
+#endif
     }
 }
 #endif
@@ -195,6 +214,26 @@ static __attribute__((noinline)) void mix(
             unsigned base = z ? 5 : 0;
             unsigned n = z ? 2 : blocks;
             auto sq = splat(0);
+#ifdef INK_STRIPE_TRIPLE
+            for (unsigned j = 0; j < width; j += 3 * lanes) {
+                auto a = splat(0), b = splat(0), c = splat(0);
+                for (unsigned k = base; k < base + n; ++k) {
+                    auto f = lane(pair, k);
+                    auto v = src + k * width + j;
+                    a = madd(read(v), f, a);
+                    b = madd(read(v + lanes), f, b);
+                    c = madd(read(v + 2 * lanes), f, c);
+                }
+                auto out = src + (7 + z) * width + j;
+                save(out, a);
+                save(out + lanes, b);
+                save(out + 2 * lanes, c);
+                sq = madd(a, a, sq);
+                sq = madd(b, b, sq);
+                sq = madd(c, c, sq);
+            }
+            store_sum(reinterpret_cast<float*>(temp) + z, sq);
+#else
             for (unsigned j = 0; j < width; j += lanes) {
                 auto y = splat(0);
                 for (unsigned k = base; k < base + n; ++k) {
@@ -204,6 +243,7 @@ static __attribute__((noinline)) void mix(
                 sq = madd(y, y, sq);
             }
             __riscv_vse32_v_f32m4(reinterpret_cast<float*>(temp) + z, sum(sq), 1);
+#endif
         }
         return;
     }

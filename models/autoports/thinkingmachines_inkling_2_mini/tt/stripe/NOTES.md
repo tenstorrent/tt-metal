@@ -485,3 +485,33 @@ prompt rows. CPU checks passed both layouts and both source positions.
 All five RISCs built for wide, distributed and narrow kernels including
 both normalization paths. No PACK whole-vector spills. About 0.05 agent h
 through the offline checks. Strict measurements pending.
+
+## Single-row mix and the 24-worker exchanges
+
+Start 21:58 UTC. Estimate 0.09 agent h and 0.014 device h. At 17e95aa29d1
+the B1 MLP took 22.36 µs. Its three 64-byte exchanges consumed 5.20 µs,
+or 23% of the stage, and its dual softmax and weighted sums took 2.60 µs.
+INK_STRIPE_LINE_CAST with INK_STRIPE_TREE sends one multicast per contiguous
+physical row segment. Split at any row or column gap and retain single-worker
+writes. Each receiver gets 1536 bytes, 0.036 µs at 43.2 GB/s. The 9-column
+layout without holes takes 3–4 sends per worker per exchange instead of 24.
+Also use the resulting four-leader completion tree when returning multiple
+coefficient rows. Target 0.3–0.6 µs per exchange.
+
+INK_STRIPE_TRIPLE shares the scalar factors across three independent vector
+FMAs when mixing one controlled row. This changes 42 broadcasts to 14 at
+seven states and retains the six sequential norm FMAs. Store product sums
+with single-lane stores even when retained-stripe options are off. Target
+0.3–0.6 µs for products and mixing together. INK_STRIPE_DOT4 uses paired
+product rows and groups four independent horizontal reductions before the
+scalar stores. With seven states over 16 rows there are 56 groups, eliminating
+336 vector length changes and 168 redundant zero initializations. At one
+cycle each the raw issue difference is 0.37 µs. The remaining gain depends
+on overlapping the independent reductions. Target 1–2 µs per full mix.
+
+Native PACK has four consecutive reductions at VL=16, followed by a single
+switch to VL=1. CPU checks covered multicast ownership with column and row
+gaps, all three 9-column and four 11-column groups, and both mixture orders.
+Narrow single-row and multirow, wide and distributed variants passed five
+RISC builds each without PACK whole-vector spills. About 0.05 agent h
+through offline checks. Paired device comparisons pending.
