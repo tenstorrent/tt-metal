@@ -20,7 +20,7 @@ OUTPUTS = 128
 LIMIT = 1048576
 
 
-def plan(profile, *, dual=False, bf16_million=False, shadow_v=False):
+def plan(profile, *, dual=False, bf16_million=False, shadow_v=False, release_pool=False):
     if bf16_million and not dual:
         raise ValueError("--bf16-million requires split experts")
     short = [n for n in SPEC["decode_contexts"] if n < LIMIT]
@@ -37,7 +37,18 @@ def plan(profile, *, dual=False, bf16_million=False, shadow_v=False):
         points = [(1, LIMIT - OUTPUTS, 1)]
     else:
         raise ValueError(profile)
-    arena = CacheSize(users * context, users, bf16_million=bf16_million)
+    requested = users * context
+    if release_pool:
+        from .profiles import PROFILES
+
+        deployment = PROFILES[profile]
+        if not dual or not shadow_v or bf16_million != (profile == "million"):
+            raise ValueError("Release pool requires the matching weight and KV formats")
+        if users != deployment.users or context > deployment.context or requested > deployment.kv:
+            raise ValueError("Release pool too small for the requested concurrent traffic")
+        context = deployment.context
+        requested = deployment.kv
+    arena = CacheSize(requested, users, bf16_million=bf16_million)
     if arena.compact != (profile == "million" and not bf16_million):
         raise ValueError("Profile does not fit the intended KV precision")
     cases = []
@@ -136,13 +147,18 @@ def main():
     sampling_options(p)
     interleave_options(p)
     service_options(p)
+    p.add_argument("--release-pool", action="store_true", help="Use the deployment context and shared capacity")
     p.add_argument("--record-routes", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)
     args = p.parse_args()
     try:
         profile = plan(
-            args.profile, dual=bool(args.dual), bf16_million=bool(args.bf16_million), shadow_v=bool(args.shadow_v)
+            args.profile,
+            dual=bool(args.dual),
+            bf16_million=bool(args.bf16_million),
+            shadow_v=bool(args.shadow_v),
+            release_pool=args.release_pool,
         )
     except ValueError as exc:
         p.error(str(exc))

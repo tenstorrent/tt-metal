@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Serve the pinned checkpoint or run a measurement with the same settings.
+
+Start via job.py serving.release. All paths to caches, inputs and harness
+dependencies refer to local data outside the immutable source snapshot.
+"""
+
+import argparse
+import os
+import runpy
+import shlex
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from .profiles import CONVERSATION, MILLION, PROFILES, STANDARD
+
+DEFAULT_ROOT = Path(os.environ.get("TT_METAL_HOME", Path(__file__).resolve().parents[4])) / "models/autoports/nemochonk"
+GPQA = ("gpqa10", "gpqa198")
+SWE = ("swe-short", "swe100")
+ACTIONS = {
+    "serve": tuple(PROFILES),
+    "http": ("standard", "million"),
+    "decode": ("standard", "million"),
+    "decode-one": ("standard",),
+    "prompt": ("standard", "million"),
+    "accuracy": tuple(PROFILES),
+    "carry": ("million",),
+    "api": ("standard",),
+    "probe": ("standard",),
+    "stagger": ("conversation",),
+    "turns": ("conversation",),
+    **{key: ("conversation",) for key in SWE},
+    **{key: ("standard",) for key in GPQA},
+}
+
+
+def options(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=ACTIONS, nargs="?", default="serve")
+    p.add_argument("--profile", choices=PROFILES, help="Default standard, conversation for sessions, million for carry")
+    p.add_argument("--port", type=int)
+    p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="Model data directory in the checkout")
+    p.add_argument("--cache", type=Path, help="Override the packed weight cache location")
+    p.add_argument("--load-log", type=Path, help="Saved SWE job for trajectory and teacher session replay")
+    p.add_argument("--task-id", default="pydata__xarray-3993")
+    p.add_argument("--dry-run", action="store_true", help="Show resolved arguments without importing the device stack")
+    a = p.parse_args(argv)
+    allowed = ACTIONS[a.action]
+    if a.profile is None:
+        a.profile = allowed[0]
+    if a.profile not in allowed:
+        p.error(f"{a.action} requires one of {', '.join(allowed)}")
+    if a.port is not None and a.action != "serve":
+        p.error("--port applies to serve")
+    if a.action == "turns" and not a.load_log:
+        p.error("turns needs --load-log from an SWE job")
+    if a.load_log and (a.action not in ("accuracy", "turns", "stagger") or a.profile != "conversation"):
+        p.error("--load-log needs a conversation replay")
+    return a
+
+
+def command(a):
+    action, profile = a.action, PROFILES[a.profile]
+    root = a.root.resolve()
+    cache = ["--cache", str((a.cache or root / ".work/cache").resolve())]
+    gold = root / "reference/_local"
+    harness = root / "eval/_local"
+    replay = []
+    if a.load_log:
+        replay = ["--load-log", str(a.load_log.resolve()), "--task-id", a.task_id, "--turn-count", "5"]
+    if action == "serve":
+        return "launch", profile.server() + cache + (["--port", str(a.port)] if a.port is not None else [])
+    if action == "http":
+        return "spec_sweep", [
+            str(gold / "short"),
+            "--profile",
+            a.profile,
+            "--release-pool",
+            "--record-routes",
+            *profile.model(),
+            *cache,
+        ]
+    if action == "api":
+        return "check_api", [str(harness), *profile.server(), *cache, "--diagnostics"]
+    if action in ("turns", "stagger"):
+        tests = [*profile.server(), *cache, *replay]
+        if action == "turns":
+            return "check_turns", [*tests, "--generate", "48"]
+        return "check_long", [str(gold / "long_32768"), *tests]
+    if action in ("probe", *SWE, *GPQA):
+        args = [action, *profile.server(), *cache]
+        if action in SWE:
+            args += ["--swe-python", str(harness / "swe-venv/bin/python")]
+            if action == "swe100":
+                args += ["--swe-images", str(harness / "swe100-astra-r1.json")]
+        return "evaluate", args
+
+    kind = action
+    if action in ("decode", "decode-one"):
+        kind = "decode"
+        if action == "decode-one":
+            # Select the physical one-row trace, excluding prompt packing.
+            profile = replace(STANDARD, users=1, kv=STANDARD.context)
+        contexts = ["1048576"] if profile == MILLION else ["4096", "32768"]
+        measurement = [
+            str(gold / "short"),
+            "--contexts",
+            *contexts,
+            "--profile",
+            "80",
+            "--steps",
+            "16",
+            "--trials",
+            "7",
+        ]
+    elif action == "prompt":
+        if profile == MILLION:
+            measurement = [str(gold / "long_1048064"), "--lengths", "1048576", "--progress", "16384", "--trials", "1"]
+        else:
+            measurement = [str(gold / "long_32768"), "--lengths", "128", "4096", "32768", "--trials", "3"]
+        measurement += ["--parts", "--suffix", "128", "512", "2048", "4096"]
+    elif action == "carry":
+        kind = "accuracy"
+        measurement = [str(gold / "long_1048064"), "--carry-dir", str(gold / "long_carry")]
+    else:
+        assert action == "accuracy"
+        if profile == CONVERSATION:
+            kind = "session"
+        measurement = [str(gold / name) for name in ("short", "long_32768", "agent_33811")] + replay
+    return "offline", [kind, *profile.server(), *cache, "--", *measurement]
+
+
+def main():
+    a = options()
+    module, args = command(a)
+    target = f"{__package__}.{module}"
+    print(shlex.join([sys.executable, "-m", target, *args]), flush=True)
+    if not a.dry_run:
+        sys.argv = [target, *args]
+        runpy.run_module(target, run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()

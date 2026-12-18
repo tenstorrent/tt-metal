@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check every public command against the destination parser without a device."""
+
+import argparse
+import importlib
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from ..tt.cache_size import feature_flags
+from . import launch, offline, release, spec_sweep
+from .profiles import CONVERSATION, MILLION, PROFILES
+from .sweep import flags
+
+
+def parsed(module, args):
+    """Stop harnesses at argument parsing before they load external inputs."""
+    harness = importlib.import_module("." + module, __package__)
+    parse = argparse.ArgumentParser.parse_args
+
+    class Parsed(Exception):
+        pass
+
+    def capture(parser):
+        raise Parsed(parse(parser, args))
+
+    with patch.object(argparse.ArgumentParser, "parse_args", capture):
+        try:
+            harness.main()
+        except Parsed as result:
+            return result.args[0]
+    raise AssertionError("parser was never called")
+
+
+class Release(unittest.TestCase):
+    def test_default(self):
+        args = release.options([])
+        self.assertEqual((args.action, args.profile), ("serve", "standard"))
+        for action in (*release.GPQA, *release.SWE):
+            self.assertEqual(release.options([action]).profile, "conversation" if action in release.SWE else "standard")
+
+    def test_shapes(self):
+        for profile in PROFILES.values():
+            opt = launch.options(profile.server())
+            self.assertTrue(opt.dual and opt.shadow_v and opt.overlap_decode and opt.stripe_decode and opt.batch_unpack)
+            self.assertEqual(opt.shared_w1, 0)
+            self.assertEqual((opt.users, opt.context, opt.kv_tokens), (profile.users, profile.context, profile.kv))
+            self.assertEqual(opt.prefix_slots, profile.snapshots)
+            self.assertEqual(bool(opt.bf16_million), profile == MILLION)
+            self.assertEqual(bool(opt.conversation_pool), profile == CONVERSATION)
+            self.assertEqual(profile.arena.slots, profile.kv + profile.users * 32)
+            self.assertFalse(profile.arena.compact)
+
+    def test_commands(self):
+        for action, profiles in release.ACTIONS.items():
+            for name in profiles:
+                with self.subTest(action=action, profile=name):
+                    argv = [action, "--profile", name]
+                    if name == "conversation" and action in ("stagger", "turns", "accuracy"):
+                        argv.extend(["--load-log", "/example"])
+                    mod, command = release.command(release.options(argv))
+                    if mod == "launch":
+                        opt = launch.options(command)
+                    elif mod == "offline":
+                        opt, program = offline.resolve(command)
+                        self.assertTrue(program)
+                    else:
+                        obj = parsed(mod, command)
+                        if mod == "spec_sweep":
+                            plan = spec_sweep.plan(
+                                name,
+                                dual=obj.dual,
+                                shadow_v=obj.shadow_v,
+                                bf16_million=bool(obj.bf16_million),
+                                release_pool=obj.release_pool,
+                            )
+                            for attr in ("users", "context", "kv_tokens"):
+                                setattr(obj, attr, plan[attr])
+                        if mod == "evaluate":
+                            from .evaluate import task_defaults
+
+                            task_defaults(obj)
+                        launch_flags = flags(obj)
+                        if getattr(obj, "prefix_slots", 0):
+                            launch_flags.extend(["--prefix-slots", str(obj.prefix_slots)])
+                            if mod == "check_turns":
+                                self.assertTrue(obj.prefix_consumed)
+                                launch_flags.append("--prefix-consumed")
+                            else:
+                                launch_flags += feature_flags(obj)
+                        opt = launch.options(launch_flags)
+                    if action == "decode-one":
+                        self.assertEqual((opt.users, opt.pack_prefill), (1, 0))
+                        continue
+                    expected = launch.options(PROFILES[name].server())
+                    ignored = {"cache", "path"}
+
+                    def settings(args):
+                        return {k: v for k, v in vars(args).items() if k not in ignored}
+
+                    self.assertEqual(settings(opt), settings(expected))
+                    self.assertIsInstance(opt.cache, Path)

@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The same model and memory profiles for inference and validation."""
+
+from dataclasses import dataclass
+
+from ..tt.cache_size import CacheSize, conversation_pool
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    users: int
+    context: int
+    kv: int
+    snapshots: int = 0
+
+    @property
+    def arena(self):
+        if self.snapshots:
+            return conversation_pool(self.kv, self.users, self.context)
+        return CacheSize(self.kv, self.users, bf16_million=self.name == "million")
+
+    def geometry(self):
+        return ["--users", str(self.users), "--context", str(self.context), "--kv-tokens", str(self.kv)]
+
+    def scheduler(self):
+        if self.snapshots:
+            self.arena.check_prefix(self.snapshots, 4096)
+            return ["--prefix-slots", str(self.snapshots), "--prefix-consumed"]
+        return []
+
+    def model(self):
+        # Use native checkpoint exponent groups for routed experts, BF16
+        # for shared FFN, and retain the sensitive GDP value projections.
+        args = [
+            "--dual",
+            "--shadow-v",
+            "--shared-w1",
+            "0",
+            "--stripe-decode",
+            "--overlap-decode",
+            "--batch-unpack",
+            "--prefill-4096",
+            "--chunk",
+            "4096",
+            "--local-plans",
+        ]
+        if self.name == "million":
+            args += ["--bf16-million", "--page-order", "xor", "--million-scan", "ring"]
+        elif self.snapshots:
+            args += ["--conversation-pool", "--prefill-1024"]
+        elif self.users == 16:
+            args += [
+                "--pack-prefill",
+                "16",
+                "--pack-dsa",
+                "--pack-head",
+                "--pack-gdp",
+                "--pack-mixed",
+                "--interleave",
+                "2",
+                "16",
+                "--coalesce-ms",
+                "12",
+            ]
+        return args
+
+    def server(self):
+        return self.geometry() + self.scheduler() + self.model()
+
+
+STANDARD = Profile("standard", 16, 73728, 589312)
+CONVERSATION = Profile("conversation", 16, 131072, 983040, 32)
+MILLION = Profile("million", 1, 1048576, 1048576)
+PROFILES = {p.name: p for p in (STANDARD, CONVERSATION, MILLION)}

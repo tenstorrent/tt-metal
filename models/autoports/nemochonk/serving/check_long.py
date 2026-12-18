@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import dump
-from ..tt.cache_size import CacheSize, feature_flags, prefix_features
+from ..tt.cache_size import feature_flags, prefix_features, service_pool
 from .analyze import lines
 from .check_prefix import reset
 from .check_server import server
@@ -203,6 +203,7 @@ def main():
     settings(p, users=10, context=65536)
     options(p)
     prefix_features(p, served=True)
+    p.add_argument("--prefix-slots", type=int, default=16, choices=(16, 32))
     p.add_argument("goldens", type=Path, nargs="?", help="Long reference directory with tokens.pt")
     p.add_argument("--compare", type=Path, help="Accepted long.json or its job directory")
     p.add_argument("--replay-only", action="store_true")
@@ -215,7 +216,7 @@ def main():
     a = p.parse_args()
     if a.kv_tokens < a.context or a.stagger_ms < 0 or a.session_output < 1:
         p.error("Check KV, stagger and output settings")
-    CacheSize(a.kv_tokens, a.users).check_prefix(16, a.chunk)
+    service_pool(a).check_prefix(a.prefix_slots, a.chunk)
     turns = load_turns(a.load_log, a.task_id, a.turn_count) if a.load_log else []
     if a.load_log and len(turns) < 2:
         p.error("A session needs at least two turns")
@@ -232,7 +233,9 @@ def main():
         schedule(source, a.users, a.long_prompt, a.long_output)
     path = Path("steps.jsonl")
     with server(
-        [*flags(a), *feature_flags(a), "--dev-mode", "--prefix-slots", "16"], ready_timeout=a.ready_timeout, stats=path
+        [*flags(a), *feature_flags(a), "--dev-mode", "--prefix-slots", str(a.prefix_slots)],
+        ready_timeout=a.ready_timeout,
+        stats=path,
     ) as base:
         cached = probe(base, a, source, turns)
     summary = step_counts(path)
