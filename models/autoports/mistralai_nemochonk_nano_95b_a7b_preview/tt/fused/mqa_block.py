@@ -28,6 +28,15 @@ W_SCALE = I_D ** -0.5 * I_H ** -0.5
 I_EPS = 1e-6
 
 
+def qi_weight(w):
+    """The indexer-query weight the MQA role's streamers hold: Wqi = i_wq * i_qn_w (LayerNorm gain folded in; fp32
+    [512, 3072]) and its deployed values (bfp8_b, tile rows of N with 16-element exponent groups along K, exactly as
+    in the stream). The role's LayerNorm constant c1[n] = deployed[n, :].sum()."""
+    wf = (w["i_wq"].float() * w["i_qn_w"].float()[None, :]).contiguous()
+    dep = ttnn.to_torch(ttnn.from_torch(wf, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
+    return wf, dep
+
+
 def mqa_const(mesh):
     """The MQA stage's constant tiles (part of its io dict)."""
     from ..mqa.decode import const_tiles

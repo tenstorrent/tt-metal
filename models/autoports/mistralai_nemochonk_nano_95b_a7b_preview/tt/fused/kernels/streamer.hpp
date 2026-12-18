@@ -45,6 +45,7 @@ enum : uint32_t {
 constexpr uint32_t EPI_NONE = 0;
 constexpr uint32_t EPI_CLAMPED_SQ_RELU = 1;  // bit 0
 constexpr uint32_t EPI_ROUND = 2;            // bit 1: round to the 1+6 mantissa bits LoFi multiplies (sfpu_round.h)
+constexpr uint32_t EPI_RNE16 = 4;            // bit 2: round to nearest bf16 (bf16 outputs that feed no matvec)
 constexpr uint32_t FLAG_POP_ACT = 1;
 constexpr uint32_t FLAG_HIFI2 = 2;  // two fidelity phases (custom_mm_hifi2.h): weights with more than 1+4 mantissa bits
 constexpr uint32_t FLAG_HIFI2_PAIR = 4;  // experiment: the phase-pair variant instead of the phase-major one
@@ -263,7 +264,7 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
         }
         if (job.epi & EPI_CLAMPED_SQ_RELU) {
             MATH((ncf_sfpu::clamped_sq_relu_init()));
-        } else if (job.epi & EPI_ROUND) {
+        } else if (job.epi & (EPI_ROUND | EPI_RNE16)) {
             MATH((ncf_sfpu::round_srcb_init()));
         }
         if (pair && job.epi != EPI_NONE) {
@@ -317,6 +318,10 @@ FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
             } else if (job.epi == EPI_ROUND) {
                 for (uint32_t t = 0; t < group_tiles; ++t) {
                     MATH((ncf_sfpu::round_srcb_tile(t)));
+                }
+            } else if (job.epi == EPI_RNE16) {
+                for (uint32_t t = 0; t < group_tiles; ++t) {
+                    MATH((ncf_sfpu::round_bf16_tile(t)));
                 }
             }
             tile_regs_commit();

@@ -55,6 +55,29 @@ inline void calculate_round_srcb() {
     }
 }
 
+// fp32 -> nearest bf16 (1+7 mantissa bits, ties away from zero): the packer truncates fp32 to bf16 (-2^-9 relative
+// on average), so a bf16 output that is not a matvec input (e.g. the MQA stage's q / K|V) is rounded first.
+FORCE_INLINE sfpi::vFloat round_bf16(sfpi::vFloat v) {
+    sfpi::vInt u = sfpi::as<sfpi::vInt>(v);
+    u = u + 0x8000;
+    u = u & sfpi::vInt(0xFFFF0000u);
+    return sfpi::as<sfpi::vFloat>(u);
+}
+
+template <int ITERATIONS>
+inline void calculate_round_bf16() {
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = round_bf16(x);
+        sfpi::dst_reg++;
+    }
+}
+
+inline void round_bf16_tile(uint32_t dst_index) {
+    _llk_math_eltwise_unary_sfpu_params_(calculate_round_bf16<8>, dst_index, VectorMode::R);
+}
+
 inline void round_srcb_init() { ::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {}); }
 
 // custom_mm [R,32] output tile (two faces)

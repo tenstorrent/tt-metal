@@ -18,6 +18,7 @@ from .kernels_layout import DEST_WORDS, JOB_WORDS, SEG_WORDS
 from .program import NO_SEM, Role, Variant, KERNEL_DIR, tile_bytes
 
 EPI_NONE, EPI_CLAMPED_SQ_RELU, EPI_ROUND = 0, 1, 2  # bits; EPI_ROUND for every output that feeds a matvec
+EPI_RNE16 = 4  # round to nearest bf16 before a bf16 pack (outputs that feed no matvec)
 
 GAIN_TOL = 1e-3  # least-squares output scale vs the fp64 golden must be within this of 1 (no bias into the residual)
 
