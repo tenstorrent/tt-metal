@@ -183,6 +183,8 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* report = uncached(sem_addr + 128);
         *uncached(target) = 5;
         *uncached(slot) = SENTINEL;
+        // The NOC reads and writes L1 directly, so nothing else orders these stores before the CAS.
+        asm volatile("fence" ::: "memory");
         noc_fast_atomic_cas4<DM_DEDICATED_NOC>(noc_index, get_noc_addr(target), NOC_UNICAST_WRITE_VC, 5, 9, slot);
         noc_async_atomic_barrier();
         while (*uncached(slot) == SENTINEL) {
