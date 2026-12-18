@@ -843,9 +843,11 @@ def _check_prefix_reuse_bitwise(device, rows, start, dtype, exp_approx_mode, var
             hit = _prefix_reuse_sdpa(device, q, paged, start, start_tensor, q_chunk, prefix_reuse, exp_approx_mode)
             assert device.num_program_cache_entries() == entries + 1, (q_chunk, hex(prefix_reuse))
             if not (torch.equal(miss, base) and torch.equal(hit, base)):
-                max_diff = (miss.float() - base.float()).abs().max().item()
+                max_diff = max((out.float() - base.float()).abs().max().item() for out in (miss, hit))
                 mismatches.append((flexible, q_chunk, hex(prefix_reuse), max_diff))
-    assert not mismatches, f"{rows} rows after {start}: not bit-identical to prefix_reuse 0 (flexible, q, bits, diff)"
+    assert (
+        not mismatches
+    ), f"{rows} rows after {start}: not bit-identical to prefix_reuse 0 (flexible, q, bits, diff): {mismatches}"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="prefix_reuse applies on Blackhole only")
