@@ -347,6 +347,7 @@ def main():
     p.add_argument("--feed", type=int, nargs="+", choices=(0, 2, 3, 4), default=[Prompt.feed])
     p.add_argument("--routing", type=int, nargs="+", choices=range(16), default=[Prompt.routing])
     p.add_argument("--diagonals", type=int, nargs="+", choices=range(4), default=[Prompt.diagonals])
+    p.add_argument("--projection-lead", type=int, nargs="+", choices=range(4), default=[Prompt.projection_lead])
     p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
     p.add_argument("--planner", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112, 280), default=[Prompt.route_rows])
@@ -469,6 +470,7 @@ def main():
                     expand_rows,
                     normalize_half,
                     gate_readers,
+                    projection_lead,
                     planner,
                     packet_tiles,
                     mode,
@@ -512,6 +514,7 @@ def main():
                     a.expand_rows,
                     a.normalize_half,
                     a.gate_readers,
+                    a.projection_lead,
                     a.planner,
                     a.packet_tiles,
                     a.read_mode,
@@ -599,6 +602,8 @@ def main():
                     print("normalize half", normalize_half, flush=True)
                     Prompt.expand_rows = expand_rows
                     print("expand rows", expand_rows, flush=True)
+                    Prompt.projection_lead = projection_lead
+                    print("projection lead", projection_lead, flush=True)
                     Prompt.gate_readers = gate_readers
                     print("gate readers", gate_readers, flush=True)
                     Prompt.planner = planner

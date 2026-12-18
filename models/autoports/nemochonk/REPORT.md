@@ -1,4 +1,4 @@
-Current item: Check norm-sorted shared W1 with the served teacher adapter | Started 2026-12-18T18:47:57Z | Next: Identify exposed work at the start of expert prompt processing | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
+Current item: Overlap shortcut projection with its next input tile | Started 2026-12-18T18:49:33Z | Next: Time the gate and latent projections separately and together | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1807,3 +1807,13 @@ The interval for 1797597639 includes 65/67 continued prompts. A 100-task project
 Serving import audit and direct checks 0.06 h est. Upstream defaults to spawn on this host, explicit fork could inherit stale W1 flags when the CLI changed them. Refresh the launcher's CPU dispatch constants if needed. Share precision setup and checks between the direct generator comparator and HTTP. No speed claim. A real CPU fork and CLI checks across 0/1/2, including from another directory, passed. 181 host unit checks and 7 image checks passed.
 
 18:48 UTC. Direct and fork consistency c04d44ea698 implementation and tests 0.05 h. Whole-model norm sort device estimate 0.10 h, potential 31 µs per sampled step. Reorder within each TP shard before conversion to device tiles, use identical W1 values across prefill and decode, compare via serving.accuracy. CPU original-order study does not capture the change to W2 reduction order. Trial-only.
+
+18:49 UTC. ecb24fd1631 enables the norm trial, implementation 0.015 h. HTTP 1797619490 127b6b315d dual split weights + shadow GDP + mixed packing, 12 ms coalescing, BF16 shared W1. B1/B16 cold 128×128 TTFT 67.26/301.22 ms, sampled step 6.887/21.893 ms and 135.90/664.10 output tokens/s including TTFT. All seven packed and comparison pairs exact including a fragmented seeded fallback, no host draws. Retest with the selected W1.
+
+### Gate and latent input pipeline
+
+Estimate 0.13 h. In 1797619392 L5 gate routing completes by 1700 µs, last group published 1790. Each 32-row projection needs 96 tiles. At 1.35 GHz the HiFi4 matmul floor is 583 µs for the 128 outputs on each worker. Tiler reads across 16 sources to 16 gate and 24 latent readers on opposite networks need at least 583 and 874 µs respectively at 32 B/cycle. The 1.7 ms path includes waiting for the last of four 24-tile K pieces, packing, writing 32 rows and acknowledging before starting the next input. Use one full 96-tile CB27 turn for the next row while waiting to drain CB28. Test the two projections independently. Estimate hiding ~2 µs per output tile or 256 µs per MoE layer, ~57 ms over a 32K prompt if exposed. Neither panel input release nor accumulation order changes. Previously the early-pieces path was only available without split weights and dedicated gate readers.
+
+18:51 UTC. Ring proof and implementation 0.03 h. check_projection_lead.py verified 513920 ordering pairs in 28 combinations, covering 512, 513, 2047, 2048, 2049, 4095 and 4096 rows, 16 independent tilers and all 40 input streams. Delaying the reader acknowledgements by an extra wrap in the negative control failed as intended. Only the data mover running the projection requests an early read. Gating uses the weight RISC, latent uses the output RISC.
+
+1797619741 L2 GDP 4096 shadow V. Bits 58/59 together 3944.536 µs vs baseline 4015.763 and individually 3975.518/3951.654, same states for each recorded piece. Estimate 2.85 ms gain across the 40 GDP layers before interaction with other stages.

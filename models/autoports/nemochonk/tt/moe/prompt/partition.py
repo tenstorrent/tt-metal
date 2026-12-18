@@ -373,6 +373,14 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                         ("NEMO_READER_STORE", str(full.reader_store)),
                         ("NEMO_STORE_ADDRESS", str(16 + int(configure_vc))),
                     ]
+            if full and (full.projection_lead & (1 if k == 24 else 2)):
+                # On gate workers the reader projects. On latent workers the writer
+                # projects. The other RISC runs route selection independently.
+                # CB27 holds four 24-tile pieces and each is retired independently.
+                # CB28 has at least two output slots, so retaining the current
+                # output cannot keep the next K piece from retiring.
+                op = kernels[-2 if k == 24 else -1]
+                op.defines = [*op.defines, ("NEMO_EARLY_PIECES", "1")]
             if full and full.gate_readers and k == 24:
                 assert full.gate_readers in (1, 2) and full.gate_panels and full.stream_plan
                 assert full.projection_ahead == 4 and not Pipeline.assemble_up

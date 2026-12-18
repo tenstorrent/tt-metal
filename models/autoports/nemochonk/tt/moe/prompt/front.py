@@ -46,6 +46,7 @@ class Prompt:
     split_shared = False
     stage_shared = None
     gate_readers = None
+    projection_lead = 0
     routing = 0
     diagonals = 0
     route_rows = None
@@ -82,6 +83,10 @@ class Prompt:
         self.old, self.res, self.out = old, res, out
         self.up, self.down, self.shared, other = placement(self.mesh)
         self.plan = other[0]
+        if self.projection_lead:
+            assert self.projection_lead in (1, 2, 3) and self.gate_readers == 2
+            assert self.projection_ahead == 4 and self.l1_projection and Pipeline.partition
+            assert self.stream_plan and self.gate_panels and 512 <= rows <= 4096
         # 16 helpers x 16 rows x 32 KiB, with one fabric barrier per
         # window before a sender may reuse another rank's receive slots.
         self.partitioned = Pipeline.partition and (rows > 512 or (rows >= 128 and bool(Pipeline.small_groups)))
