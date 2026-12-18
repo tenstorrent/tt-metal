@@ -774,18 +774,13 @@ bool padding_tiles_precede_data(const ttnn::Tensor& tensor) {
         }
         return dim == rank - 2 ? shape[dim] / tile.get_height() : shape[dim];
     };
-    int first = 0;
-    while (tiles(padded, first) == tiles(default_padded, first)) {
-        ++first;
+    // A default page lands at the same index among the padded pages only if every dim inside one that holds more than
+    // one default tile is unpadded; dims of a single default tile can be padded, since their padding comes after it.
+    int outer = 0;
+    while (outer < rank && tiles(default_padded, outer) == 1) {
+        ++outer;
     }
-    // The default pages are a prefix of the padded ones only if every dim outside the first larger one holds a single
-    // tile and every dim inside it is unpadded.
-    for (int dim = 0; dim < first; ++dim) {
-        if (tiles(default_padded, dim) != 1) {
-            return true;
-        }
-    }
-    for (int dim = first + 1; dim < rank; ++dim) {
+    for (int dim = outer + 1; dim < rank; ++dim) {
         if (tiles(padded, dim) != tiles(default_padded, dim)) {
             return true;
         }
