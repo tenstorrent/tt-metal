@@ -235,10 +235,9 @@ class Gemma4Prefill:
         }
         self.sdpa_exp_approx = os.environ.get("GEMMA4_PREFILL_EXP_APPROX", "0") == "1"
         # full-attention SDPA: K/V read once per chain of cores instead of once per (q chunk, head) unit (ttnn SDPA's
-        # causal K/V chains for chunked calls, TTNN_SDPA_CHUNKED_KV_CHAINS; bit-identical outputs). Off by default until
-        # it passes test_prefill; ttnn reads the switch when it builds a program.
-        if "GEMMA4_PREFILL_SDPA_CHAINS" in os.environ:
-            os.environ["TTNN_SDPA_CHUNKED_KV_CHAINS"] = os.environ["GEMMA4_PREFILL_SDPA_CHAINS"]
+        # causal K/V chains for chunked calls, TTNN_SDPA_CHUNKED_KV_CHAINS; bit-identical outputs, resume and KL
+        # unchanged; 512@32K 330 -> 224 ms, 262144 tokens 251 -> 199 s). ttnn reads the switch when it builds a program.
+        os.environ["TTNN_SDPA_CHUNKED_KV_CHAINS"] = os.environ.get("GEMMA4_PREFILL_SDPA_CHAINS", "1")
         # sliding layers: SDPA page table starts one window before the segment (the fp32-accumulating kernel walks
         # every K chunk up to the diagonal; the streaming one narrows to the window itself)
         self.sliding_shift = os.environ.get("GEMMA4_PREFILL_SL_SHIFT", "1") == "1"
