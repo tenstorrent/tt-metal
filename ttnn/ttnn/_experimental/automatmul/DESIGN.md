@@ -14152,7 +14152,12 @@ cmp_sp16.py).
   100k producer calls a case, both consumer NoCs, planted check 1) 8 cases (b, grouped b, a, ab, indexed, compact,
   bf16 experts at N 1040, fp32 output) 0 mismatches of 6.0 M checked runs per NoC, plain and FAB; ABBA 331.8 / 452.5
   (0.733), 133.9 / 156.5 (0.856), 421.1 / 611.3 (0.689). Every 32x16 cell is below tt-metal's best on both platforms.
-- **Device, round 2 (tree 68675b21df1: bf8 / bf4 outputs served).** ROUND2.
+- **Device, round 2 (tree 68675b21df1: bf8 / bf4 outputs served).** Galaxy 295026 (bh-glx-110-a09u02): the 32x16
+  tests 64 / 64, plain and FABRIC_BIT=1 (incl. test_sparse_t16_bfp_out b / a x bf8 / bf4: 8 calls identical, vs torch);
+  the other 86 passed / 1 skipped under FAB; race 10 cases (round 1's 8 plus t16_bf8o, t16_bf4o: bf8 / bf4 [32, 16]
+  outputs, the consumer comparing each 576 / 320 B page's 544 / 288 data bytes) 0 mismatches of 6.0 M runs per NoC,
+  planted check counted, plain and FAB. QB2 round 2 (294999: the same tests and race on QB2) was queued behind other
+  agents' QB2 jobs when this was written; its output lands in /data/tcheda/ibwx/out_294999.
 
 ## 3. Rejected or removed: do not retry
 
