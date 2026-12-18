@@ -163,6 +163,13 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 15:10Z: device-sampling defect fixed (53733f9ce0c): with top_p = 1.0 the k-th candidate was never drawn (bf16
+  cumulative probabilities pass 1.0 early); every device row with top_p 1.0 (incl. the card recipe) was affected.
+  top_p >= 1 now means no nucleus cut, as in vLLM (rank 32 drawn 25 times / 24.7 expected; chi2 25.3 on 31 dof).
+  64-candidate min_p bound: correct but +35 us per sampler step, kept opt-in (NEMOCHONK_SAMPLER_CANDIDATES=64);
+  default 32: bound could bite in 1/2067 watched GPQA-style draws (0.05%), host probe max 39 survivors, at most
+  2.2% of the min_p mass beyond rank 32. Found: the traced sampler step takes 1.65 ms of device time (decode step
+  ~6.1 ms) — now the sampling agent's item.
 - 12:50Z: accuracy defect fixed — prefill shared expert gain 1.0017 vs fp32 (bound 1e-3). Cause: ttnn.tanh on bf16
   uses a 6-term polynomial (rel err up to 1e-3, sign-varying), squared by the activation. Fix: fp32 h and one SFPU
   op with the accurate tanh (898d9aa0d05): gain 1.0001, shared stage 1.71 -> 1.43 ms at 8192. Decode already used
