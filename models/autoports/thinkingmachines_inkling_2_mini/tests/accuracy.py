@@ -124,6 +124,20 @@ def run(mesh, args):
         warmup()
         for name in args.datasets:
             evaluate(name)
+        if args.controls:
+            from .replay import run as replay
+
+            # The generator is already warm. Recycle only our test pages
+            # after finishing all independent and forked teacher checks.
+            history = History(args.context, 2048, hybrid=args.hybrid)
+            if history.count > pages:
+                raise ValueError("Need one full prompt and five sliding groups for controls")
+            args.controls.mkdir(exist_ok=False, parents=True)
+            opts = SimpleNamespace(controls=True, chunk=2048, output=args.controls, profile=args.profile)
+            summary = replay(model, kv, history, opts, [])
+            summary.update(snapshot=Path.cwd().name, context=args.context, chunk=opts.chunk, hybrid=args.hybrid)
+            (args.controls / "summary.json").write_text(json.dumps(summary, indent=2))
+            print("generator checks", json.dumps(summary), flush=True)
     finally:
         model.release_persistent_capture()
 
@@ -133,6 +147,9 @@ if __name__ == "__main__":
     parser.add_argument("--datasets", nargs="+", choices=("short", "long", "long131k"), default=["short"])
     parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--pool", type=int, default=131072)
+    parser.add_argument("--controls", type=Path, help="Also run the offline controls for tests.served")
+    parser.add_argument("--profile", choices=("smoke", "full"), default="full")
+    parser.add_argument("--trace-bytes", type=int, default=128 << 20)
     parser.add_argument("--hybrid", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--save", action="store_true")
@@ -141,7 +158,10 @@ if __name__ == "__main__":
     torch.set_num_threads(8)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=512 << 20
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        worker_l1_size=1368 * 1024,
+        trace_region_size=args.trace_bytes,
     )
     try:
         run(mesh, args)

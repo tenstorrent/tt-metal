@@ -1,4 +1,4 @@
-Current item: measure end-to-end error with hardware-aware half-precision attention | started 2026-12-18 18:14:58 UTC | next: compare the most precise configuration at 32K and integrate hybrid vLLM | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
+Current item: prepare one warm model for adapter accuracy and offline serving controls | started 2026-12-18 18:16:26 UTC | next: analyze per-visit route drift then deploy scaled hybrid adapter | latest B1 32768 DRAM utilization: 46.11% at 90c335cb69f O
 
 # Inkling 2 Mini on QB2
 
@@ -816,3 +816,27 @@ Estimate 0.08 h. A controlled B16 stripe reads up to seven residuals and three p
 ### Scaled FP16 attention
 
 655c4939468 preserves BF16 container sizes and applies separate rounding to the two matmul operands. The rounded RHS diagnostic passes the identity-product test with normal e5m10 by e5m9. Random GEMMs still missed the 1e-4 error check (worst ~0.000345 vs BF16 ~0.00243). Preserve this failure as a limit on local matmul precision. Narrow coverage passed all 40 cases, with gated-context mean/max relative error reduced from .002113/.002904 to .000970/.001172. No memory growth. Check short logits on eight precision choices, compare expert IDs and state errors against the fp32 per-layer tensors, and time the two endpoints. Estimate 0.065 h device. Cache storage and query arithmetic must always use matching formats in narrow and wide programs.
+
+### Forked decode with real 32K history
+
+At 90c335cb69f (0.022 device h), each fork starts on a new private page after a shared, physically scattered, causal text prefix. The first user's entire vocabulary matched at B1 and B16 on every measured length. Timing and instrumented replays matched. Prompt at 4096/32768 took 2.57618/25.01009 s. This O candidate was rejected on long-context error. The B16 floor uses actual selected expert unions and is lower for this shared text than for the repeated-page control.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.1179 | 5.0086 | 45.05% |
+| 1 | 4,096 | 11.5326 | 5.1437 | 44.60% |
+| 1 | 32,768 | 12.1496 | 5.6024 | 46.11% |
+| 16 | 128 | 38.9837 | 15.3839 | 39.46% |
+| 16 | 4,096 | 43.8606 | 17.4520 | 39.79% |
+| 16 | 32,768 | 50.6024 | 23.0813 | 45.61% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3242 / 1157 / 2085 | 1835 / 354 / 1481 | 1184 / 6 / 1179 | 4226 / 3041 / 1185 | 630 / 450 / 179 |
+| 1 | 4,096 | 3235 / 1157 / 2078 | 2294 / 490 / 1805 | 1134 / 6 / 1129 | 4223 / 3041 / 1182 | 646 / 450 / 196 |
+| 1 | 32,768 | 3238 / 1157 / 2081 | 2897 / 948 / 1948 | 1150 / 6 / 1144 | 4219 / 3041 / 1178 | 645 / 450 / 195 |
+| 16 | 128 | 11738 / 1157 / 10581 | 3431 / 539 / 2892 | 4317 / 88 / 4230 | 18644 / 13150 / 5494 | 853 / 450 / 403 |
+| 16 | 4,096 | 11749 / 1157 / 10592 | 8473 / 2700 / 5773 | 4256 / 88 / 4168 | 18567 / 13057 / 5510 | 815 / 450 / 365 |
+| 16 | 32,768 | 11742 / 1157 / 10585 | 17360 / 10040 / 7320 | 4161 / 88 / 4074 | 16386 / 11346 / 5040 | 953 / 450 / 503 |
+
+Estimate 0.04 h to reuse the warmed adapter for greedy and seeded controls after teacher forcing. The startup at 3aa27256d62 took most of 75.85 s, and one combined job does not need a duplicate load or compilation pass. The same history allocation is reused only after the comparison against the independent cold path and the forked resume.
