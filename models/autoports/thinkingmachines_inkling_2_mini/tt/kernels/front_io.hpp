@@ -64,7 +64,7 @@ struct Group {
     }
 };
 
-template <typename States, typename Queries>
+template <bool Separate = false, typename States, typename Queries>
 void deliver(
     const States& states,
     const Queries& queries,
@@ -80,7 +80,7 @@ void deliver(
     if (i < rows) {
         in.reserve_back(11);
         for (uint32_t b = 0; b < blocks; ++b) {
-            if constexpr (requires { states.read(b, i, 0); }) {
+            if constexpr (Separate) {
                 states.read(b, i, in.get_write_ptr() + b * 9216);
             } else {
                 noc.async_read(states, in, 9216, {.page_id = b * rows + i}, {.offset_bytes = b * 9216});

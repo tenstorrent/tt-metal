@@ -24,7 +24,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     auto params = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(args + 17 + mlp));
     Rows states{args + (mlp ? 7u : 0u)};
     if (!p.control) {
-        deliver(states, params, p.worker, p.rows, n, mlp ? 1 : p.groups(), routes);
+        deliver<true>(states, params, p.worker, p.rows, n, mlp ? 1 : p.groups(), routes);
         return;
     }
     Group grid(routes);
@@ -34,7 +34,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     bool send = local < p.rows && (!mlp || p.worker < 24);
     if (!mlp || p.worker < 24) {
         unsigned branch = mlp ? 3 : p.worker / 24;
-        control::writer(local, p.rows, n, branch, {peers + p.worker - local}, states, params);
+        control::writer<true>(local, p.rows, n, branch, {peers + p.worker - local}, states, params);
         if (send) {
             result.wait_front(3);
             grid.send(result.get_read_ptr(), local, mlp ? 0 : branch + 1);

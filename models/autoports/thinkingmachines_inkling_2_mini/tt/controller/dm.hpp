@@ -45,7 +45,7 @@ struct Group {
     }
 };
 
-template <typename States, typename Params>
+template <bool Separate = false, typename States, typename Params>
 inline void writer(
     unsigned local,
     unsigned rows,
@@ -65,7 +65,7 @@ inline void writer(
         in.reserve_back(11);
         for (unsigned b = 0; b < blocks + 2; ++b) {
             unsigned d = b < blocks ? b : 5 + (b - blocks);
-            if constexpr (requires { states.read(b, local, 0); }) {
+            if constexpr (Separate) {
                 states.read(b, local, in.get_write_ptr() + d * 9216);
             } else {
                 noc.async_read(states, in, 9216, {.page_id = b * rows + local}, {.offset_bytes = d * 9216});
