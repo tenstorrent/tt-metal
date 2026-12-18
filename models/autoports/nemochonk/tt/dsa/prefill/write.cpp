@@ -584,9 +584,17 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, start);
     const auto live = valid_rows(get_read_ptr(INFO));
 #ifdef DYNAMIC_ROWS
-    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, live);
-    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, live);
-    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, live);
+#ifdef NEMO_COLD_SEGMENTS
+    // All 512 physical keys pass through LayerNorm. Only live queries
+    // execute QK and PV. Send the latter count in the high half.
+    const auto n = cold::queries(id, words(get_read_ptr(INFO))[3 + cold::segment(id * 8)]);
+    const auto message = live | (n << 16);
+#else
+    const auto message = live;
+#endif
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, message);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, message);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, message);
 #endif
 #ifdef DENSE_GROUPS
     const bool dense = grouped_dense(start, live);
@@ -628,11 +636,22 @@ void kernel_main() {
 #ifdef DENSE_GROUPS
     if (dense) {
         const auto first = id * 8;
+#ifdef NEMO_COLD_SEGMENTS
+        if (n < 8) {
+            zero(flat, 2048);
+            noc_async_read_barrier();
+            for (uint32_t r = n; r < 8; ++r) {
+                noc_async_write(flat, dst.get_noc_addr(first + r), 2048);
+            }
+            noc_async_write_barrier();
+        }
+#else
         const auto n = rows(first, 8, live);
+#endif
         if (n) {
             const auto begin = stamp();
 #ifdef SPLIT_KV
-            gather_half<1>(start + first + n, 0, get_read_ptr(TEMP));
+            gather_half<1>(attention_count(start + first + n), 0, get_read_ptr(TEMP));
 #endif
             cb_wait_front(OUT, 8);
             // The selector is idle, so use its L1 allocation to assemble

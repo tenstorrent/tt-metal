@@ -9,6 +9,8 @@ import torch
 class Packed:
     segment = 128
     pack_gdp = os.getenv("NEMO_PACK_GDP") == "1"
+    pack_dsa = False
+    cold = ()
     pack_mixed = os.getenv("NEMO_PACK_MIXED") == "1"
 
     def __init__(self, model, cache, width, *, fallback=False):
@@ -27,6 +29,9 @@ class Packed:
         # One (state slot, valid rows) pair per 128-token segment. The
         # four-user fallback stays on the original serial mixer schedule.
         self.gdp = rt.zeros(1, 32) if self.pack_gdp and not fallback else None
+        # The segmented attention body consumes just four page IDs per
+        # segment, irrespective of the maximum context of the server.
+        self.cold = [(rt.zeros(1, 32), rt.zeros(1, 32)) for _ in range(width // 4)] if self.pack_dsa else []
         self.metadata = [rt.zeros(1, 32) for _ in range(width)]
         self.tables = [rt.zeros(*prompt.table.shape) for _ in range(width)]
         self.final = [rt.zeros(1, 32) for _ in range(width)]
@@ -54,6 +59,22 @@ class Packed:
                 activation = exchange.scratch("mixer_input", rows, 3072)
                 update = exchange.scratch("mixer_update", rows, 3072)
                 segmented = self.gdp is not None and kind == "M"
+                if self.cold and kind == "*":
+                    for group, (meta, pages) in enumerate(self.cold):
+                        op, _, _, _ = pair.bind(
+                            activation,
+                            512,
+                            wide=(exchange, src, update, dst),
+                            metadata=meta,
+                            cache=cache[i],
+                            table=pages,
+                            row_offset=group * 512,
+                            attention_offset=0,
+                            cold_segments=True,
+                        )
+                        ops.append(op)
+                    self.boundaries.append(len(ops))
+                    continue
                 for lane in range(1 if segmented else width):
                     # Physical token rows are disjoint. Recurrent state and
                     # attention position both start from zero for this user.
@@ -76,7 +97,9 @@ class Packed:
             ops.append(head)
             self.outputs.append(logits)
         self.ops = tuple(ops)
-        self.inputs([[1]] * width, list(range(width)), torch.ones(width, prompt.table.shape[-1], dtype=torch.int32))
+        warm = torch.zeros(width, prompt.table.shape[-1], dtype=torch.int32)
+        warm[:, 0] = torch.arange(1, width + 1)
+        self.inputs([[1]] * width, list(range(width)), warm)
         self.forward()
         rt.sync()
 
@@ -127,7 +150,31 @@ class Packed:
             self.rt.put(self.final[i], page.clone())
         if self.gdp is not None:
             self.rt.put(self.gdp, self.segment_table(chunks, lanes))
+        for group, (meta, pages) in enumerate(self.cold):
+            first = group * 4
+            lengths, ids = self.attention_pages(chunks[first : first + 4], table[first : first + 4])
+            self.rt.put(meta, lengths)
+            self.rt.put(pages, ids)
         self.rt.put(self.tokens, self.host)
+
+    @staticmethod
+    def attention_pages(chunks, table):
+        assert len(chunks) <= 4 and len(table) >= len(chunks) and table.dtype == torch.int32
+        assert table.ndim == 2 and table.shape[1] >= 4
+        meta = torch.zeros(1, 32, dtype=torch.int32)
+        ids = torch.zeros_like(meta)
+        meta[0, 2] = 512
+        used = set()
+        for j, chunk in enumerate(chunks):
+            assert 0 < len(chunk) <= Packed.segment
+            meta[0, 3 + j] = len(chunk)
+            pages = (len(chunk) + 31) // 32
+            for page in table[j, :pages].tolist():
+                if page <= 0 or page in used:
+                    raise ValueError("Cold attention requires exclusive nonzero page IDs")
+                used.add(page)
+            ids[0, 4 * j : 4 * j + pages] = table[j, :pages]
+        return meta, ids
 
     @staticmethod
     def segment_table(chunks, lanes):

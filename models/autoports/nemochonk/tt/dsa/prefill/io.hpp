@@ -128,7 +128,12 @@ inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     constexpr auto input = Half ? SECOND_DATA : DATA;
 #endif
     constexpr auto block = get_compile_time_arg_val(5);
+#ifdef NEMO_COLD_SEGMENTS
+    static_assert(block == cold::block);
+    const auto table = words(tmp + 8192) + cold::pages(get_arg_val<uint32_t>(0));
+#else
     const auto table = words(tmp + 8192);
+#endif
     auto physical = words(tmp + Half * 4096);
     const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), packed_kv::bytes);
     const auto valid = length(count);

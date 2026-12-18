@@ -118,14 +118,21 @@ void kernel_main() {
     // bounded by the query's absolute position, including the indexer.
     for (uint32_t i = id; i < live; i += WORKERS) {
         const auto src = x.get_noc_addr(i);
-        const auto dst = slot(start + i);
+#ifdef NEMO_COLD_SEGMENTS
+        const bool active = cold::position(i) < meta[3 + cold::segment(i)];
+#else
+        constexpr bool active = true;
+#endif
+        const auto dst = active ? slot(start + i) : 0;
         noc_async_read(src + 2048, tmp, 1024);
         noc_async_read(src + 4224, tmp + 1024, 256);
         noc_async_read_barrier();
 #ifdef BFP8_CACHE
         packed_kv::store(kv, dst, tmp);
 #else
-        noc_async_write(tmp, kv.get_noc_addr(dst), 1024);
+        if (active) {
+            noc_async_write(tmp, kv.get_noc_addr(dst), 1024);
+        }
 #endif
         if constexpr (KEY_NORM) {
             cb_reserve_back(27, 1);
@@ -135,11 +142,15 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(27, 1);
             cb_wait_front(32, 1);
-            store_key(dst, get_read_ptr(32));
+            if (active) {
+                store_key(dst, get_read_ptr(32));
+            }
             noc_async_write_barrier();
             cb_pop_front(32, 1);
         } else {
-            store_key(dst, tmp + 1024);
+            if (active) {
+                store_key(dst, tmp + 1024);
+            }
             noc_async_write_barrier();
         }
     }
@@ -237,7 +248,11 @@ void kernel_main() {
         const auto nr = s.count;
         const auto end = start + i + nr;
         const bool dense = grouped_dense(start, live);
+#ifdef NEMO_COLD_SEGMENTS
+        const uint32_t packed = cold::queries(id, meta[3 + cold::segment(id * 8)]);
+#else
         const uint32_t packed = rows(id * 8, 8, live);
+#endif
         const bool sparse = !dense && (ALL_HEADS || exchange_needed(start, live) || (nr && end > TOP));
         if (nr && end > TOP) {
             cb_reserve_back(IQ_RM, 4);
@@ -897,7 +912,7 @@ void kernel_main() {
         const auto work = dense ? uint32_t(packed != 0) : live_rows(first, id, live, rank);
         for (uint32_t r = 0; r < work; ++r) {
             const auto row = dense ? id * 8 + packed - 1 : query_row(first, id, r, rank);
-            const uint32_t count = start + row + 1;
+            const uint32_t count = attention_count(start + row + 1);
             const auto valid = length(count);
             const auto cut = valid % 32;
             cb_reserve_back(Q_RM, 8);

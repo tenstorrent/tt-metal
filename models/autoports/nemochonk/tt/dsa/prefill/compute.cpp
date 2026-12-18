@@ -707,6 +707,10 @@ void kernel_main() {
     PACK(live = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
 #endif
     const auto id = get_arg_val<uint32_t>(0);
+#ifdef NEMO_COLD_SEGMENTS
+    const auto segment_queries = live >> 16;
+    live &= 65535;
+#endif
     cb_wait_front(ONES, 1);
     using Norm = index_norm::LayerNorm<24, 1>;
     if constexpr (KEY_NORM) {
@@ -737,7 +741,11 @@ void kernel_main() {
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = group_start(epoch, id);
         const bool dense = grouped_dense(start, live);
+#ifdef NEMO_COLD_SEGMENTS
+        const auto packed = segment_queries;
+#else
         const auto packed = rows(id * 8, 8, live);
+#endif
         const auto nr = dense ? uint32_t(packed != 0) : live_rows(i, id, live, rank);
         const auto s = scan(id, i + rank * QUERIES, start, live);
         const auto end = start + s.mine + s.count;
@@ -792,7 +800,7 @@ void kernel_main() {
         }
         for (uint32_t r = 0; r < nr; ++r) {
             const auto row = dense ? id * 8 + packed - 1 : query_row(i, id, r, rank);
-            const auto n = index_tiles(length(start + row + 1));
+            const auto n = index_tiles(length(attention_count(start + row + 1)));
 #ifdef HALF_ATTENTION
             static_assert(ALL_HEADS && HEADS == 16 && LOCAL_ROWS == 1 && TOKENS == EPOCH);
             if (dense) {

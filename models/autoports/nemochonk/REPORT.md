@@ -1,4 +1,4 @@
-Current item: Reuse each activation across three or four split expert columns | Started 2026-12-18T19:16:44Z | Next: Time dual-plane row MOP and check bit equality through full prompt layer | B1 32768 decode DRAM utilization: 71.913% forward, 71.075% sampled (1797621339, BF16 W1)
+Current item: Group four cold attention segments in a 512-row projection | Started 2026-12-18T19:20:38Z | Next: Validate ragged logical lengths and physical cache isolation against serial prompts | B1 32768 decode DRAM utilization: 72.316% forward, 72.066% sampled (1797621427, native W1 and residual retention)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1872,3 +1872,11 @@ Stage update 0.02 h estimated, 0.014 h elapsed. Reported prompt tables now inclu
 1797621272 moved the final local ranking of the busy DSA shard to the reducers and matched all eight captured 811008-prefix results. The scan took 15.30 vs 16.30 and end of index 17.40 vs 18.04 µs/query. Whole attention was 24.146 vs 24.110 (1797617615). Leave off pending a repeat with the faster scan.
 
 19:17 UTC. Dual row prototype 0.024 h through host check. All four weight traversals reproduce the 96 original addresses and per-output accumulation order. All strides fit the hardware field. Test W2, W1 and both on full real T4096 layers including the four-phase inherited-VC control. 1797621339 BF16 W1 schedule 2276528135 C4096/32768 sampled 7.3391/7.6230 ms with 22400 identical route IDs vs its control. At C32768 forward 7.5343 ms, 71.913%, sampled 71.075%.
+
+### Concurrent cold attention
+
+19:18 UTC. B1 1797621427 native W1 with wide retain 6 and MoE retain 5 at C4096/32768 measured 7.0739/7.2944 ms sampled (72.69/72.07%), 146/113 µs faster than the 1797612308 checkpoint, matching its own route control. Test with protected W1 and V. Status tracks the latest measured point including non-defaults.
+
+Bound and design 0.05 h estimated, 0.029 h elapsed. B16 HTTP 1797619490 averaged 301 ms TTFT on 128 tokens with segmented GDP. The short-prompt path still invokes 16 DSA projection pairs and 16 readouts per group. 1797617933 measured 3.18 ms DSA and 0.53 ms readout across one short prompt. Thus up to 50.9 ms and 8.5 ms per group. A T512 DSA call costing 2.23 µs/row (1797620557 T2048 over four independent 512-row windows) would put DSA at 36.5 ms. Estimate ~14 ms saved, plus trace space from 96 fewer DSA triplets. Start with attention for 0.35 h engineering and 0.1 h device validation. Preserve the BF16 KV tables, start position zero and 128-position ownership. Avoid writing padded tokens even when they share a page with live ones. The readout is next with ~7.9 ms ceiling.
+
+19:23 UTC. Prototype and CPU checks 0.042 h. Packed cold DSA reuses the full 512-row projection pair. Each eight-query worker receives an independent local valid count and loads at most four 32-token page IDs for attention. The cache population pass normalizes all physical rows and stores valid rows only. Avoid concurrent writes even at warmup by assigning distinct active pages. A C++ ASan and UBSan check exercised 33024 queries and 1543936 keys across every segment length, including grouped causal masks, shuffled physical addresses, empty segments, and the last position at 128. CPU suite 187 plus 7 image checks passed. Device check requires bit-identical snapshots against serial, including the partial and ragged groups.

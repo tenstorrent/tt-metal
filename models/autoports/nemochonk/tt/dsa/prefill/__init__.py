@@ -98,6 +98,7 @@ def bind(
     trim_merge=False,
     split_merge=False,
     dense_groups=False,
+    cold_segments=False,
     block_qk=False,
     qk_row=False,
     pv_row=False,
@@ -549,6 +550,11 @@ def bind(
             cache_options.append(("NEMO_PV_ROW", "1"))
     if block_qk:
         cache_options.append(("BLOCK_QK", "1"))
+    if cold_segments:
+        assert tokens == 512 and n == 64 and dense_groups and split_kv and block_size == 32
+        assert kv.shape[-1] == 512 and metadata is not None and not row_offset
+        assert tuple(metadata.shape) == tuple(table.shape) == (1, 32) and table.dtype == ttnn.int32
+        cache_options.append(("NEMO_COLD_SEGMENTS", "1"))
     if dense_groups:
         assert own_queries and n * 8 >= tokens
         cache_options.append(("DENSE_GROUPS", "1"))

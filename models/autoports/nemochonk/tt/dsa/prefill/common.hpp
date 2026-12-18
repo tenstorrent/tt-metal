@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstdint>
+#ifdef NEMO_COLD_SEGMENTS
+#include "cold.hpp"
+#endif
 
 namespace pf {
 constexpr uint32_t QUERIES = get_compile_time_arg_val(8);
@@ -401,6 +404,15 @@ constexpr uint32_t SENDER_ARG = 11 + WORKERS;
 constexpr uint32_t READY = 2, DELIVERED = 3;
 // Four heads of eight consecutive queries fill one 32-row tile.
 // For aligned starts all queries end in the same final key tile.
+constexpr uint32_t attention_count(uint32_t end) {
+#ifdef NEMO_COLD_SEGMENTS
+    static_assert(TOKENS == 512 && EPOCH == TOKENS && WORKERS == 64);
+    return cold::causal(end);
+#else
+    return end;
+#endif
+}
+
 constexpr bool grouped_dense(uint32_t start, uint32_t live) {
 #ifdef DENSE_GROUPS
     static_assert(ALL_HEADS && WORKERS * 8 >= TOKENS);

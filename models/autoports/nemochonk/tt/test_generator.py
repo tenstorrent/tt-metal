@@ -512,6 +512,22 @@ class GeneratorTest(unittest.TestCase):
                     self.assertEqual(state, expected)
         self.assertEqual(seen, set(range(1, 129)))
 
+    def test_cold_pages(self):
+        table = torch.arange(1, 33, dtype=torch.int32).view(4, 8).flip(0)
+        for length in range(129):
+            chunks = [range(length), range(129 - length), range(1), range(128)] if length else []
+            for count in range(len(chunks) + 1):
+                meta, ids = Packed.attention_pages(chunks[:count], table)
+                valid = list(map(len, chunks[:count])) + [0] * (4 - count)
+                self.assertEqual(meta[0, :7].tolist(), [0, 0, 512, *valid])
+                for group, n in enumerate(valid):
+                    for j in range(4):
+                        self.assertEqual(ids[0, 4 * group + j], table[group, j] if j * 32 < n else 0)
+        with self.assertRaisesRegex(ValueError, "exclusive"):
+            Packed.attention_pages([range(7), range(7)], table[:1].expand(2, -1))
+        with self.assertRaisesRegex(ValueError, "nonzero"):
+            Packed.attention_pages([range(33)], torch.zeros_like(table))
+
     def test_wide_groups_and_idle_segments(self):
         model, gen, runtime, backend = engine(16, 128)
         calls = []

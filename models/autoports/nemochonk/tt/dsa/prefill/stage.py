@@ -192,8 +192,26 @@ class DSA:
         run.overlaps = 3 * len(sizes) - len(ops) if self.overlap_projections else 0
         return run
 
-    def bind(self, projected, mixed, rows, metadata=None, row_offset=0):
+    def bind(self, projected, mixed, rows, metadata=None, row_offset=0, cold_segments=False):
         assert self.cache is not None
+        if cold_segments:
+            assert not row_offset
+            return bind(
+                self.mesh,
+                projected,
+                mixed,
+                *self.cache,
+                tokens=rows,
+                params=self.params,
+                metadata=metadata,
+                fabric=True,
+                own_queries=True,
+                queries=4,
+                shards=2,
+                dense_groups=True,
+                split_kv=True,
+                cold_segments=True,
+            )
         hybrid = self.hybrid or self.hybrid_native
         canonical = self.canonical or self.hybrid
         options = dict(

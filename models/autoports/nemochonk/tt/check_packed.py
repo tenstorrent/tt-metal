@@ -88,10 +88,11 @@ def trial(model, data, trials):
     if group.pack_gdp:
         assert tuple(group.gdp.shape) == (1, 32) and group.gdp.dtype == ttnn.int32
         # One call per GDP layer spans the complete physical bucket.
-        # Every DSA layer still owns one independent call per user.
+        # A cold DSA call owns four users when explicitly grouped.
         prev = 1
         for kind, end in zip(g.model.pattern, group.boundaries, strict=True):
-            assert end - prev == (width if kind == "*" else 1)
+            dsa_calls = width // 4 if group.pack_dsa else width
+            assert end - prev == (dsa_calls if kind == "*" else 1)
             prev = end
     random = torch.Generator().manual_seed(123)
     blocks = 8 if group.pack_mixed else 4
@@ -202,6 +203,7 @@ def main():
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
     p.add_argument("--pack-prefill", type=int, choices=(4, 8, 16), default=4)
+    p.add_argument("--pack-dsa", action="store_true", help="Use groups of four independent cold segments")
     p.add_argument("--pack-gdp", action="store_true", help="Run a segmented GDP program at the selected width")
     p.add_argument("--pack-mixed", action="store_true", help="Test padded groups and mixed long/short requests")
     p.add_argument("--mode", type=int, help="GDP mode for both serial and packed checks")
@@ -215,6 +217,7 @@ def main():
     width = args.pack_prefill
     if args.pack_mixed and (not args.pack_gdp or width != 16):
         p.error("The mixed direct probe requires --pack-gdp --pack-prefill 16")
+    Packed.pack_dsa = args.pack_dsa
     Packed.pack_gdp = args.pack_gdp
     Packed.pack_mixed = args.pack_mixed
     if args.mode is not None:

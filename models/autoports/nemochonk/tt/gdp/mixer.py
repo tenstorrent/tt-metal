@@ -606,8 +606,12 @@ class ProjectionPair:
         row_offset=0,
         attention_offset=None,
         packed_gdp=False,
+        cold_segments=False,
     ):
         stage = self.stage
+        if cold_segments:
+            assert self.dsa and rows == 512 and row_offset % rows == 0 and attention_offset == 0
+            assert not start and not lane and wide is not None and metadata is not None
         if packed_gdp:
             assert not self.dsa and rows in (512, 1024, 2048) and not (start or row_offset or lane)
             assert self.mode & 65536 and wide is not None and cache is not None and metadata is not None
@@ -724,7 +728,13 @@ class ProjectionPair:
             # Packed prompts read disjoint residual windows but each has its
             # own KV table. The normal windowed path retains its logical offset.
             offset = row_offset if attention_offset is None else attention_offset
-            body = stage.bind(projected, mixed, rows, metadata=metadata, **({"row_offset": offset} if offset else {}))
+            body = stage.bind(
+                projected,
+                mixed,
+                rows,
+                metadata=metadata,
+                **({"cold_segments": True} if cold_segments else {"row_offset": offset} if offset else {}),
+            )
             parts = [self.fragment(*args, 1, 2, blank)]
             down = exit.bind(parts, [mixed]) if wide is not None else assembled(parts, blank, [mixed, partial])
 
