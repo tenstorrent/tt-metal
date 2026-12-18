@@ -42,7 +42,15 @@ void kernel_main() {
     UNPACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
-    matmul_init(0, 1);
+    constexpr bool blocked = (MOE_BLOCK & (k == 24 ? 1 : 2)) && MOE_GROUP == 32 && !(NEMO_TIMING_MASK & 4);
+    auto init = [](uint32_t activation) {
+        if constexpr (blocked) {
+            matmul_block_init<true>(activation, 1, 0, 1, 1, k);
+        } else {
+            matmul_init(activation, 1);
+        }
+    };
+    init(0);
     constexpr bool pack_rows = MOE_PACK_ROWS && k == 32;
     if constexpr (pack_rows) {
         static_assert(!pack_rows || MOE_GROUP == 32);
@@ -61,15 +69,21 @@ void kernel_main() {
                 cb_pop_front(0, k);
                 cb_push_back(x, k);
                 reconfig_data_format<SrcOrder::Reverse>(x, 1);
-                matmul_init(x, 1);
+                init(x);
             }
         }
         cb_wait_front(x, k);
         cb_wait_front(1, 96);
         tile_regs_acquire();
         for (uint32_t j = 0; j < cols; ++j) {
-            for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {
-                matmul_tiles(x, 1, i, j * k + i, j);
+            if constexpr (blocked) {
+                for (uint32_t i = 0; i < k; i += 8) {
+                    matmul_block_k<true>(x, 1, i, j * k + i, j, 0, 1, 1, k, 8, 1);
+                }
+            } else {
+                for (uint32_t i = 0; i < ((NEMO_TIMING_MASK & 4) ? 1 : k); ++i) {
+                    matmul_tiles(x, 1, i, j * k + i, j);
+                }
             }
         }
         if (g % banks == banks - 1) {
@@ -111,7 +125,7 @@ void kernel_main() {
         tile_regs_release();
         cb_push_back(y, cols);
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
-            matmul_init(x, 1);
+            init(x);
         }
     }
     if constexpr (pack_rows) {

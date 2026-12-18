@@ -1,4 +1,4 @@
-Current item: Measure short and 32K divergence using million-token KV precision | Started 2026-12-18T07:04:04Z | Next: Retune expert kernels and B16 serving admissions | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Reduce per-tile overhead in the three-way prompt expert kernel | Started 2026-12-18T07:05:54Z | Next: Measure each projection and try pipelined pairs | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -712,3 +712,5 @@ At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94
 07:04 UTC. 1797577323 2eb7f7dc11 million-context compact KV T128 0.08744 s, T4096 0.77183 s, T32768 7.28567 s (8.81% FPU), top tokens identical across repeated and synchronized passes. Free 202401792 B per chip after trace capture. T32K synchronized M 1.55248 s vs 0.21251 floor, DSA 2.26218 vs 0.05515, dense 0.14866 vs 0.03254, E 3.61555 vs 0.34165. Budget 0.09 h for compact-KV adapter KL on the same short and 32K corpora, before CPU 1M reference completion.
 
 1797577408 weighted lane assignment K=0/6/7/8 exact, 7608/7603/7604/7598 µs L5, 7584/7598/7624/7592 L27. Latest W2 arrival improved by 110 µs but end-to-end was flat. Keep equal assignment. Effort ~0.10 h. The next attention trial uses two outstanding reads in index scoring during concurrent logits production. Expect at most 0.12 s at T32768 and ~40 s at T1048576 from halving key stalls (0.20 h).
+
+07:05 UTC. 1797577446 78a7ef7c41 original, paired SRAM copies, paired unpacker. T513 2499/3893/3698 µs, T2048 4811/7423/6969 µs. The two corrected modes are exact (0.00204528 relative to fp32 at T2048) and both slower than the three-lane schedule. Activation tilization saved 454 µs versus 494 expected. ~0.21 h elapsed including queue and correction. Test Blackhole row MOP on W1/W2. 1797577066 puts upper bound for dot overhead at ~290 µs in isolation. Expect 100–150 µs, estimate 0.07 h. Preserve K order and exact outputs.

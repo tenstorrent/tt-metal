@@ -16,6 +16,7 @@ class Pipeline:
     partition = True
     pairs = 0
     balance = 0
+    block = 0
     stages = 0
     pack_rows = None  # use packed writes on the 32-row partition only
 
@@ -79,6 +80,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_PACK_ROWS", str(int(Pipeline.packed(group_rows)))),
                 ("MOE_PAIRS", str(int(Pipeline.pairs))),
                 ("MOE_BALANCE", str(Pipeline.balance)),
+                ("MOE_BLOCK", str(Pipeline.block)),
                 ("MOE_STAGES", str(Pipeline.stages)),
                 ("MOE_MCAST", str(int(Pipeline.multicast))),
             ]
