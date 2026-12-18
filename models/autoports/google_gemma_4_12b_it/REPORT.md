@@ -153,6 +153,13 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 
 | **Tau2 (airline 50 + retail 114 + telecom 114, long)** | snapshot 3aba253de15 (config-ring fix in); agent: thinking on, card sampling (temperature 1.0 / top_p 0.95 / top_k 64), max_tokens 32768, keeps its thinking within a turn; user simulator and retail NL judge: the same served model, thinking off, temperature 0 (card: unknown; tau2 default gpt-4.1); tau2 1.0.1, 1 trial, max 200 steps; concurrency 16 (5+5+6 split until 19:53Z, then telecom alone at 16) | **48.1%** = mean of airline **60.0% [46.2, 72.4]** (30/50), retail **57.9% [48.7, 66.6]** (66/114), telecom **26.3% [19.1, 35.1]** (30/114) | 69.0 = (75.0 + 77.6 + 54.4) / 3 | 15,860 s (4.41 h, 17:33–21:57Z) | mean 151 tok/s generated in total at a mean 10.3 running requests; 48.3M prompt tokens of which 84% prefix-cache hits; 2.39M generated; 9,374 prefill calls, 2,343 of them hit a program-cache miss (each released and recaptured the decode traces: 1,025 s of capture, fixed after the run in 1085834e711) | 0% (256,000 decode steps, all device-sampled) |
 
+Card setup (Gemma 4 technical report arXiv 2607.02770v2, Table 5, read 23:50Z): "All models are in thinking mode
+unless explicitly stated" (so thinking on, as here); Tau2 airline 75.0 / retail 77.6 / telecom 54.4 and GPQA
+Diamond 78.8 for 12B; the report states no user simulator, trials, sampling, step limit, GPQA prompt, samples or
+token cap. Differences from our runs therefore: (1) user simulator (ours: the same 12B, thinking off, temperature 0;
+theirs: not stated), (2) GPQA prompt and answer extraction (ours: evals/gpqa.py, CARD_SETUP.md), (3) one sample per
+item (theirs unknown), (4) caps (ours: 65,536 GPQA, 32,768 per tau2 turn), (5) bfp8 weights (section 4 deltas).
+
 Tau2 detail: no malformed or text-only tool calls and no empty agent messages in 278 trajectories. Telecom: 13
 infrastructure errors (the user simulator returned an empty message: tau2 raises "UserMessage must have either content
 or tool_calls"; counted as failures); 287 agent calls to tools that exist only on the user's device
