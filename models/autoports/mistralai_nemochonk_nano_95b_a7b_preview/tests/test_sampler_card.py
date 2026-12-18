@@ -99,6 +99,7 @@ class Harness:
         p = torch.tensor(p, dtype=torch.float32)
         greedy = temp == 0
         k = torch.where(greedy, 1, k)
+        p = torch.where(p >= 1.0, 2.0, p)  # as tt/generator.py set_sampling: top_p >= 1 = no nucleus cut
         p = torch.where(greedy, 0.0, p)
         temp = torch.where(greedy, 1.0, temp)
         self.s.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=torch.tensor(min_p, dtype=torch.float32),

@@ -194,6 +194,9 @@ class NemoGenerator:
         bound = self.sampler.max_top_k  # unset top_k (vocab size, or < 1) -> every candidate the sampler keeps
         k = torch.where(k < 1, bound, k).clamp(max=bound)
         k = torch.where(temp == 0, 1, k)
+        # top_p >= 1 means no nucleus cut (vLLM). ttnn.sampling cuts at "cumulative bf16 probability > p", and the bf16
+        # probabilities can sum past 1.0 before the k-th candidate, which then is never drawn (diag_sampler_rng): send 2.0
+        p = torch.where(p >= 1.0, 2.0, p)
         p = torch.where(temp == 0, 0.0, p)
         temp = torch.where(temp == 0, 1.0, temp)
         mp = rows(min_p, torch.float32, 0.0)
