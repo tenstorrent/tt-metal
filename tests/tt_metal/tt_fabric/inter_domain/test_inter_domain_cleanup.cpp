@@ -40,6 +40,7 @@
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
+#include "tt_metal/fabric/inter_domain_control.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include "tests/tt_metal/tt_fabric/common/fabric_command_interface.hpp"
 
@@ -1281,58 +1282,40 @@ TEST_F(InterDomainCleanup, ReconnectWhileThePeerStillSends) {
 }
 
 TEST_F(InterDomainCleanup, DisconnectWaitsForTheNewSessionsPeer) {
-    const auto cables = d.connect();
-    const auto& first = d.ports[cables.front()];
+    const auto cables = d.connect(0, /*first_only=*/true);
+    const auto& port = d.ports[cables.front()];
+    const uint32_t old_connection_id = get_inter_domain_control(port).connection_id;
+    EXPECT_NE(old_connection_id, 0u);
+    d.disconnect_all(cables);
 
     const uint32_t connection_id = d.protocol.begin_attempt();
-    std::future<std::string> connecting;
-    if (!d.is_failed()) {
-        expect_cleaned(d, cables);
-        connecting = std::async(std::launch::async, [&, connection_id] {
-            return error_of([&] { d.connect_all(cables, connection_id, std::chrono::seconds(60)); });
-        });
-        EXPECT_TRUE(d.control_when(
-                         first, [](const InterDomainRouterControl& c) { return c.state == InterDomainState::CONNECT; })
-                        .has_value())
-            << first.node << ": the connect never started";
-    }
-    d.step("connecting");
-    if (d.is_failed()) {
-        for (size_t i : cables) {
-            EXPECT_THAT(
-                error_of([&] { disconnect_inter_domain(d.ports[i], std::chrono::seconds(3)); }),
-                AllOf(HasSubstr("no disconnect marker from the peer"), HasSubstr("NOTIFY_HOST")));
-        }
-        expect_cleaned(d, cables);
-        d.connect_all(cables, connection_id);
-    } else {
-        EXPECT_EQ(connecting.get(), "");
-    }
+    EXPECT_NE(connection_id, old_connection_id);
+    d.connect_all(cables, connection_id);
     d.step("reconnected");
 
-    std::future<std::string> disconnecting;
     if (!d.is_failed()) {
-        disconnecting = std::async(std::launch::async, [&] { return error_of([&] { d.disconnect_all(cables); }); });
-        const auto c = d.control_when(first, [](const InterDomainRouterControl& now) {
-            return now.state == InterDomainState::WAIT_PEER_MARKER || now.state == InterDomainState::DRAIN;
-        });
-        ASSERT_TRUE(c.has_value()) << first.node << ": the disconnect never started";
-        EXPECT_EQ(c->state, InterDomainState::WAIT_PEER_MARKER) << first.node << ": the disconnect took an old marker";
-        EXPECT_NE(disconnecting.wait_for(std::chrono::seconds(0)), std::future_status::ready)
-            << "the disconnect returned while the peer still serves";
-    } else {
-        for (size_t i : cables) {
-            EXPECT_EQ(get_inter_domain_control(d.ports[i]).state, InterDomainState::SERVICE_TRAFFIC) << d.ports[i].node;
-        }
+        using inter_domain_detail::control_offset;
+        using inter_domain_detail::ControlBlock;
+        using inter_domain_detail::write_word;
+        // CONNECT overwrites the marker line. The peer waits until the stale marker has been tested.
+        write_word(port, control_offset(port, ControlBlock::Field::peer_marker), old_connection_id);
+        EXPECT_EQ(get_inter_domain_control(port).peer_marker, old_connection_id);
+        EXPECT_THAT(
+            error_of([&] { disconnect_inter_domain(port, std::chrono::seconds(2)); }),
+            AllOf(HasSubstr("no disconnect marker from the peer"), HasSubstr("NOTIFY_HOST")));
+        const auto control = get_inter_domain_control(port);
+        EXPECT_EQ(control.state, InterDomainState::NOTIFY_HOST);
+        EXPECT_EQ(control.peer_marker, old_connection_id);
     }
-    d.step("disconnecting");
+    d.step("stale-marker-ignored");
+
     if (d.is_failed()) {
         d.disconnect_all(cables);
-    } else {
-        EXPECT_EQ(disconnecting.get(), "");
+        EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
     }
-    for (size_t i : cables) {
-        EXPECT_EQ(get_inter_domain_control(d.ports[i]).state, InterDomainState::DRAIN) << d.ports[i].node;
+    d.step("peer-disconnected");
+    if (!d.is_failed()) {
+        expect_cleaned(d, cables);
     }
     d.done();
 }

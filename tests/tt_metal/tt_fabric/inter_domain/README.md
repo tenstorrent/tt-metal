@@ -181,7 +181,7 @@ done
 | `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. A marker sent with a zero payload returns the count read before its increment. The healthy side needs at least two chips. |
 | `CleanupCountsPacketsFromTheFailedDomain` | Incoming traffic in `DRAIN` raises the receiver drop count and blocks reconnect. The failed side needs at least two chips. |
 | `ReconnectWhileThePeerStillSends` | The receiver counts old-session drops in `CONNECT` while it waits for the peer handshake. |
-| `DisconnectWaitsForTheNewSessionsPeer` | A stale marker cannot finish a new session's disconnect. |
+| `DisconnectWaitsForTheNewSessionsPeer` | After reconnect, the host injects the previous nonzero disconnect marker. The router times out while the peer withholds its current marker. |
 
 `BlockedWorkerKeepsItsConnection` uses one cable. The other chips in the healthy domain post their drain
 markers while the exit worker holds its connection open with all credits returned.
