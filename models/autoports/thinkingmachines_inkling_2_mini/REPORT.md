@@ -1,4 +1,4 @@
-Current item: attribute complete dynamic prefill traces to stages at every requested length | started 2026-12-18 21:10:08 UTC | next: verify clocks and exact cross-rank routes against uninstrumented prompts | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: cross-check cumulative stage bounds, suffix windows and marker costs | started 2026-12-18 21:12:47 UTC | next: test literal FP32 router activation margins and expert sensitivity | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -13,31 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 20:55:52 UTC
+## Run cost at 2026-12-18 21:12:48 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$512.9415 API-equivalent · 959,386,202 tokens
+$526.1171 API-equivalent · 985,130,362 tokens
 
-5.5561 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+5.8383 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 951239719 | 943590916 | 0 | 1826310 | 953066029 | 511.6792 | 26.1525 |
+| gpt-6.3-astra | 976935350 | 969160743 | 0 | 1874839 | 978810189 | 524.8547 | 26.7924 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 957523585 | 949732209 | 0 | 1862617 | 959386202 | 512.9415 | 5.5561 |
+| Total (elapsed) | 983219216 | 975302036 | 0 | 1911146 | 985130362 | 526.1171 | 5.8383 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 373595957 | 370440014 | 0 | 668869 | 374264826 | 200.1783 | 5.5561 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 225797733 | 223970456 | 0 | 448222 | 226245955 | 122.1353 | 5.5459 |
+| main | 393846441 | 390581563 | 0 | 707907 | 394554348 | 210.6679 | 5.8383 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 231242880 | 229398734 | 0 | 457713 | 231700593 | 124.8212 | 5.8063 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 190983007 | 189575353 | 0 | 401535 | 191384542 | 103.1528 | 5.2434 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 47019157 | 46607884 | 0 | 116228 | 47135385 | 26.5825 | 1.3143 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.5239 |
-| Total (elapsed) | 957523585 | 949732209 | 0 | 1862617 | 959386202 | 512.9415 | 5.5561 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.6213 |
+| Total (elapsed) | 983219216 | 975302036 | 0 | 1911146 | 985130362 | 526.1171 | 5.8383 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -175,8 +175,15 @@ $512.9415 API-equivalent · 959,386,202 tokens
 | pair high and low QKV rows at replicated visits | 2734536 | 2707133 | 0 | 8330 | 2742866 | 1.6353 | 0.0239 |
 | combine measured prompt schedules with dynamic stage attribution | 1427372 | 1415489 | 0 | 3995 | 1431367 | 0.8211 | 0.0125 |
 | align HTTP prompt and reply positions with real SWE FP32 references | 3705426 | 3655488 | 0 | 7110 | 3712536 | 2.1461 | 0.0284 |
-| overlap TP4 worker reads with the two-hop transfer | 1344675 | 1332914 | 0 | 5145 | 1349820 | 0.8331 | 0.0179 |
-| Total (elapsed) | 957523585 | 949732209 | 0 | 1862617 | 959386202 | 512.9415 | 5.5561 |
+| overlap TP4 worker reads with the two-hop transfer | 1344675 | 1332914 | 0 | 5145 | 1349820 | 0.8331 | 0.0180 |
+| separate sensitivity of the long FP32 reference from hardware error | 2226022 | 2213918 | 0 | 7320 | 2233342 | 1.2752 | 0.0232 |
+| rebalance projection tiles across 96 workers and prefetch full activation rows | 7172450 | 7138992 | 0 | 11976 | 7184426 | 3.6023 | 0.0543 |
+| verify TTI and HTTP trajectory capture while preparing SWE100 images | 4085849 | 4060667 | 0 | 5507 | 4091356 | 2.0460 | 0.0398 |
+| profile both reductions inside the full decoder including read, compute and store overlap | 1704932 | 1695183 | 0 | 4127 | 1709059 | 0.9211 | 0.0268 |
+| reduce repeated WO activation reads and group four projected rows per FPU instruction sequence | 4654798 | 4630567 | 0 | 7699 | 4662497 | 2.3540 | 0.0551 |
+| locate where controlled FP32 hidden replacements change subsequent routing and KL | 1832526 | 1823197 | 0 | 4728 | 1837254 | 0.9930 | 0.0412 |
+| attribute complete dynamic prefill traces to stages at every requested length | 4019054 | 4007303 | 0 | 7172 | 4026226 | 1.9838 | 0.0417 |
+| Total (elapsed) | 983219216 | 975302036 | 0 | 1911146 | 985130362 | 526.1171 | 5.8383 |
 
 <!-- /measured-costs -->
 
@@ -1733,3 +1740,5 @@ For six precision variants the earliest short error in the eight-expert set occu
 6e137bead04 passed the 48-visit and mask checks on both CPU fixtures, with 608 and 480 padded rows. Implementation including hook correction took 0.035 h. Waiting for the serialized board window.
 
 A clock on worker (0,0) of each chip can measure 336 stage boundaries in a second dynamic trace per 2048 rows. Use independent timestamps modulo 2³², requiring every individual interval to be under three seconds. A first pair of adjacent marks measures marker cost. Report raw observed stage sums with their instrumentation overhead, separate from uninstrumented elapsed time. Measure all 512 chunks rather than extrapolating the increasing global attention cost. Reuse the same physical tables and workspace, require a page-aligned prompt, identical last logits and agreement across all four copies of the expert IDs. Compare with the stage-specific FPU and useful read floors, including the unique expert union from each visit. Estimates 0.06 h implementation and 0.04 device h first check. At 1M the extra replay adds about 0.4–0.6 device h. The clock is an observation between programs, only in this diagnostic.
+
+The cumulative accounting script, tools/chunk_report.py, sums observed subintervals and compares total plain elapsed time and FPU work with the independent prompt points. It counts one logically required final head projection in the full FPU floor and every physical projection in the chunk DRAM estimate. Marker, embedding and head timing are visible separately from the plain measurement. The host checks covered four complete synthetic lengths through 1,048,576, three suffixes, 32-bit wrap, chip-local epochs, corrupt signatures and five missing-record cases. The isolated marker kernel compiled for BRISC. Initial profiling implementation took ~0.047 h through formatting and hook waits. Aggregation estimate 0.035 h, including synthetic controls.
