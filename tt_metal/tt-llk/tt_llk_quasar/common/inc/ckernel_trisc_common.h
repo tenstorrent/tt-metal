@@ -121,6 +121,16 @@ static_assert(
     DEST_REGISTER_FULL_SIZE <= std::numeric_limits<std::uint16_t>::max(),
     "every dest_register_offset value (0, DEST_REGISTER_HALF_SIZE >> 1 or DEST_REGISTER_HALF_SIZE) must fit in 16 bits");
 
+// Replay window recorded by the last no-MOP matmul init, packed as (replay_start_idx << 8) | replay_len, and read
+// by _llk_math_matmul_block_no_mop_. Deriving it from the tile shapes on every block call costs the math RISC
+// more than a block of up to four tiles spends in MVMULs. Per TRISC like dest_tile_shape_idx: the metal build
+// defines it in tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
+#ifdef ENV_LLK_INFRA
+[[maybe_unused]] static std::uint32_t matmul_no_mop_replay_window = 0;
+#else
+extern thread_local std::uint32_t matmul_no_mop_replay_window;
+#endif
+
 /**
 * @brief Check divisibility by power of 2
 * @param value: input value to check divisibility

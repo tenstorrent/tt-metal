@@ -322,7 +322,7 @@ def _minimal_moe_kwargs(num_routed_experts, emb_dim, topk_method="noaux_tc"):
     )
 
 
-# A caller with no correction bias (Mistral's gpt_softmax router) must get exactly the same gate
+# A caller with no correction bias must get exactly the same gate
 # as one that explicitly zeroes it -- a missing/None key is not allowed to silently keep DeepSeek's
 # random bias instead of zero.
 @pytest.mark.parametrize("topk_method", ["noaux_tc", "gpt_softmax"])

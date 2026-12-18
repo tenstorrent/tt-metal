@@ -64,11 +64,7 @@ def _load_config(variant, model_path: Path, isl: int):
     """The config the reference forward runs on.
 
     Prefers the variant's ``config_builder`` -- the same hook ``conftest._resolve_config_only`` uses
-    -- so a variant needing normalization gets it here too. Without this, the golden is generated
-    from a raw AutoConfig: Mistral Small 4 then has no ``rope_theta`` (AttributeError in rope setup)
-    and, worse, no ``mla_disable_yarn_mscale``, so the reference would bake DeepSeek's mscale**2 =
-    2.2058 softmax scale into the golden -- a wrong golden that every downstream comparison agrees
-    with. Variants without a builder (DeepSeek, Kimi) take the AutoConfig path exactly as before.
+    -- so the golden trace uses the same normalized config as the test.
     """
     builder = variant.config_builder
     if builder is not None:
