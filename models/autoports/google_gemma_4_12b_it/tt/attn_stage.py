@@ -692,7 +692,9 @@ class AttnStage:
             _cb(CB_OA, crs, HDT),
             _cb(CB_OB, crs, HDT),
             _cb(CB_FIN, crs, W if O_FP32 else WF, odt),
-            _cb(CB_ORM, crs, 2 * W if O_FP32 else WF, odt),
+            _cb(
+                CB_ORM, crs, WF, odt
+            ),  # all RPH parts: compute must finish a piece without waiting for the writer (ring credit)
             _cb(CB_HX, hcrs, HDT, tensor=self.arena, offset=OFF_HIN),
             _cb(CB_COS, hcrs, 2 * NRT, f32),
             _cb(CB_RSTG, hcrs, 2 * NRT, f32),
