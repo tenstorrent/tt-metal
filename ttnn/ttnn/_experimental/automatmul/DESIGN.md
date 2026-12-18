@@ -13834,9 +13834,10 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   memory_config=..., sub_device_id=..., bias=...)`); w is the weight the producer reads (its shape and dtype). The
   config's transport fields are taken (form, stream_in1, in0_block_w = the mcast entry depth, per_core_M / per_core_N,
   the grid for mcast_in0's workers); its tuning fields are ignored as everywhere. Refused as by tt-metal: no 1D config,
-  global_cb with pipes, transpose_b, a bias with gather_in0. Refused beyond tt (open): transpose_a / in0_column_offset
-  over pipes (PIPE-3), mcast_in0 with fuse_batch=False and a batched activation (PIPE-2), an in0 layout other than
-  interleaved / width-sharded (PIPE-4).
+  global_cb with pipes, transpose_b, in0_column_offset (tt-metal needs its 2D config for it), a bias or transpose_a
+  with gather_in0. transpose_a over mcast_in0 is native (GCB4, "transpose_a natively (PIPE-3)" below). Beyond tt-metal
+  (it refuses them too, QB2 292977): mcast_in0 with fuse_batch=False and a batched activation (PIPE-2), a DRAM
+  width-sharded activation (PIPE-4); height / block-sharded activations: "tt-metal's acceptance over pipes" below.
 - **The program** (device/pipe; a Metal 2.0 spec factory: the ttnn adapter rebinds the pipes on every cache hit, the
   override rebinds the output and the activation / output / bias addresses). It is written as a ProgramDescriptor (the
   DRAM audit's form: guard::dram::check_program_all_tables runs on it, fabric bit included) and lowered one to one:
