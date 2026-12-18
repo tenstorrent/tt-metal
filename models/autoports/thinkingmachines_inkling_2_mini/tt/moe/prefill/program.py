@@ -57,7 +57,7 @@ def program(x, weights, out, rows, *, records=None):
             buffer(cores, 45, ttnn.float32, 1),
             buffer(cores, 46, ttnn.bfloat16, 2),
             buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
-            buffer(cores, 48, ttnn.bfloat16, 72),  # hide down reads behind the exchange
+            buffer(cores, 48, ttnn.bfloat16, 18),
             buffer(cores, 49, ttnn.float32, 8),
             buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],

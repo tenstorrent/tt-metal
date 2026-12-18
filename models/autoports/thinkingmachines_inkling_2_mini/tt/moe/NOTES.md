@@ -13,7 +13,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 15:51 | FP32 copy and partial gather | 0.15 | 0.04 | 8f3296e606b removed rounding through SrcA on each group boundary. Reading the two first face rows at B1 reduced activation gathering from 39.15 µs to 4.19 µs. On visit 0 the median B1 worker took 97.66 µs including routing. |
 | 15:53 | Larger prefill | 0.7 | 0.13 | Grouped up to 32 tokens per assignment block. e5bea54a3d failed in SFPI 7.95.0 (rvtt_synth_split compiler error for the tilize call on TRISC2). |
 | 16:01 | Blackhole fast tilize | 0.2 | 0.07 | Compiled the failing TRISC2 kernel offline and confirmed fast_tilize works. 150bd0480c ran 32, 128, 512, 579 and 2048 rows in 1.46, 2.12, 3.42, 3.74 and 10.34 ms on visit 0. Overlap was exact. |
-| 16:05 | Activation broadcast and prefetch | 0.15 | active | Replace 5184 worker reads per group with 144 multicasts. Allocate a full group of down weights to overlap with the exchange. Target saving 25–40 µs per group. |
+| 16:05 | Activation broadcast and prefetch | 0.15 | 0.09 | Reverted the 144-multicast exchange and extra down staging. On visit 5, 2048 rows regressed from 10.38 ms at a54ef04881 to 13.23 ms at 2f6db9947b. The latter ran with 1368 KiB worker memory. Route captures showed identical expert choices on all TP ranks. |
+| 16:10 | Confirm baseline exchange at 1368 KiB | 0.05 | active | Recheck 128/512/2048 timings and classify near-tie routes using the captured IDs. |
 
 ### Device results on 8f3296e606b
 
@@ -31,3 +32,7 @@ A frozen 1×4 diagnostic ran all 72 workers and traced each of visits 0, 5, 18, 
 The first 128 positions from the 579-position short golden touch 91.21 distinct experts on average across 48 visits. Grouping assignments by expert takes 100.27 nonempty 32-row blocks, compared with 225.10 for four independent 32-row unions across the same visits. The useful weight floor is 0.71 ms per visit. Loading once per 32-row assignment block gives 0.78 ms before final-group padding. At 512 positions the same figures are 117.67 experts and 195.21 blocks or 0.92 and 1.52 ms. Repeating the 579 rows to reach 2048 gives 571.15 blocks and 4.44 ms.
 
 Plan one program with row-major X striped across workers. Route 32 tokens per worker, collect sparse records and broadcast the stable expert-major schedule. Group eight expert blocks per wave. Reuse the nine-channel-tile split for SiTU, gather all activation tiles and run eight 9-tile down projections on each output stripe. Scatter-add each projection's rows to local FP32 output in stable expert order. The caller handles TP reduction.
+
+### Near-tie diagnostic
+
+At visit 18, 579 rows, the grouped result exceeded the 0.007 rank-relative check against CPU with BF16 inputs (0.00977). Both exchange methods reproduced it. For row 528 the CPU scores for the last two candidates differ by 0.0000109. The BF16 CPU chose expert 37. The device selected expert 8 on all four chips, agreeing with FP32. The TP sum had 0.02450 relative error over all 579 rows against FP32 and 0.00297 on the subset with unchanged BF16 reference routes. The original per-rank check remains enabled.
