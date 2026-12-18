@@ -64,6 +64,9 @@ def run(mesh, args):
                 layer.stage.both_gates = False
             if args.batch_rebalance:
                 layer.stage.batch_rebalance = True
+            if args.gdp_schedule is not None:
+                assert batch == 16
+                layer.stage.batch_schedule = args.gdp_schedule
             if args.gdp_gather is not None:
                 layer.stage.batch_gather = args.gdp_gather
             if args.tiled_readout:
@@ -345,7 +348,8 @@ def main():
         "--no-both-gates", action="store_true", help="Only precompute gates for the first B16 user per worker"
     )
     p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
-    p.add_argument("--gdp-gather", type=int, choices=range(8), help="Batched GDP gather mode")
+    p.add_argument("--gdp-schedule", type=int, choices=(1, 17, 33, 49), help="B16 GDP readout and state handoff")
+    p.add_argument("--gdp-gather", type=int, choices=(*range(8), 13, 21, 29), help="Batched GDP gather mode")
     p.add_argument("--tiled-readout", action="store_true", help="Send B16 GDP readout directly to W2 workers")
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)

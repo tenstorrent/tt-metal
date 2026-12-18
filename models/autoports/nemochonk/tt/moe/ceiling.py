@@ -55,7 +55,7 @@ def run(mesh, ckpt, b, args, layer):
                     batch,
                     depth=4,
                     pipeline=True,
-                    reuse=64,
+                    reuse=args.reuse,
                     striped=True,
                     profile=True,
                 )
@@ -84,7 +84,13 @@ def main():
     parser.add_argument("--layers", type=int, nargs="+", default=[27])
     parser.add_argument("--batches", type=int, nargs="+", choices=[8, 16], default=[16])
     parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 8, 12, 16, 20, 28, 31])
+    parser.add_argument("--dual", action="store_true")
+    parser.add_argument("--fast-dual", action="store_true")
+    parser.add_argument("--reuse", type=int, choices=(64, 96), default=64)
     args = parser.parse_args()
+    if args.fast_dual and not args.dual:
+        parser.error("Source-only changes require split experts")
+    MoE.dual, MoE.fast_dual = args.dual, args.fast_dual
     multi.Group = ProbeGroup
     Wide.direct_unpack = Wide.precise = Wide.accum_update = True
     MoE.correction = MoE.precise = True
