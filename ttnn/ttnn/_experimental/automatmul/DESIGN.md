@@ -12861,6 +12861,20 @@ NAT6 row). (Section number: the next free one at merge time.)
     **Open: weight tiles 32x16** (in1 tile width 16, output tiles [th, 16]): tt-metal accepts them (PCC 0.99997);
     automatmul refuses (its programs have no 16-wide tiles, and ttnn's untilize of 32x16 tiles is wrong on BH, so no
     conversion is correct either). Counts against the bar (§4 NAT6-2).
+- **Measured (tree 499a34001ae; nat6_cmp.py, ABBA, one process per variant, traced 10-call sustained, HiFi2 fp32 Dst on
+  both sides; us per call, QB2 qb2-120-p03t06 exabox 291745 / Galaxy bh-glx-110-a09u20 291744).** R9c (batched B +
+  row bias, both sides add after): B 8 M 64 K = N = 1024: 69.7 vs tt 140.0 (0.498) / 69.3 vs 141.5 (0.490); B 32
+  M 128 K = N = 128 + silu: 26.2 vs 27.9 (0.940) / 27.1 vs 29.4 (0.923). R12a (output_tensor + row bias + silu, 2048 x
+  2048 bf8): M 32 14.28 (copy route 16.03) vs tt's best 19.91, 1D in0 ibw 8 (0.717) / 14.29 (16.05) vs 19.75 (0.724);
+  M 256 29.04 (35.89) vs 34.46, 2D ibw 8 (0.843) / 35.10 (41.23) vs 40.17 (0.874). F7 (full bias + selu, refused
+  before): M 64 18.21 vs 31.43 (0.579) / 18.34 vs 30.95 (0.593); M 512 48.12 vs 63.08 (0.763) / 63.45 vs 77.14 (0.823).
+  (The l1s_bias cells, L1 width-sharded in and out at M 512 / 1024, picked the native 2D plan, not the conversion
+  route: they do not time R9e; tt-metal refuses those calls with activation=, matmul.cpp:312.) Device-op lists (graph
+  capture): R9c tt Matmul + BinaryNg (+ Unary with gelu) vs automatmul Automatmul + BinaryNg (gelu as the add's
+  post-op); R12a automatmul now one op. Tests: test_automatmul_nat6.py 121 pass (Galaxy; also under the fabric bit on
+  a 1 x 2 submesh), io 624, nat5 106, l1s 81, use 15, epi 118 (Galaxy; QB2 the same less the two test fixes since).
+  tt-metal's linear with activation= on tiny-tile input fails in its trailing unary_chain ("Unary supports only 32x32
+  tiles"): automatmul fuses the activation there (beyond tt).
 - **Offline gates (scratchpad/nat6/gates, INT's harness, base = c05d9eb8307):** 332 + 498 picks: 0 changed, both
   runs identical (determinism), planning max 0.070 s; 551 accuracy identical (stamped -0.010 / 0.065, solved
   +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base.
