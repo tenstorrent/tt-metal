@@ -42,6 +42,7 @@ def run(
     ordered_bits,
     early_direct,
     fast_refine,
+    four_head_refine,
     paired,
     burst,
     lookahead,
@@ -139,6 +140,7 @@ def run(
         own_queries=own_queries,
         ordered_bits=ordered_bits,
         fast_refine=fast_refine,
+        four_head_refine=four_head_refine,
         early_direct=early_direct,
         paired=paired,
         burst=burst,
@@ -367,6 +369,7 @@ def main():
     parser.add_argument("--ordered-bits", action="store_true")
     parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--fast-refine", action="store_true")
+    parser.add_argument("--four-head-refine", action="store_true")
     parser.add_argument("--check-baseline", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
@@ -416,6 +419,7 @@ def main():
                 a.ordered_bits,
                 a.early_direct,
                 a.fast_refine,
+                a.four_head_refine,
                 a.paired,
                 a.burst,
                 a.lookahead,

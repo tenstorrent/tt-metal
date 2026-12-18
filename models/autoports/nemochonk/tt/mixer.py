@@ -46,6 +46,8 @@ class GDP:
     short_compact = False
     head_waves = False
     rebalance = False
+    single_depth = None
+    batch_rebalance = False
     bfp8_from = None
     protect_v = False
     early_gate = False
@@ -261,7 +263,7 @@ class Mixer(stream._BankStreamOp):
         chunk = math.gcd(96, down_k)
         wt = ttnn.RuntimeArgs()
         indexer = isinstance(self.stage, Attention)
-        depth = 4 if indexer else self.stage.depth
+        depth = 4 if indexer else (self.stage.single_depth or self.stage.depth)
         assert 3 <= depth <= 15
         if indexer:
             assert self.readers == 3

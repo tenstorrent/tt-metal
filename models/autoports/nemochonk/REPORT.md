@@ -1,17 +1,17 @@
-Current item: Move prompt expert reductions to 64-row intervals and overlap them with fabric delivery | Started 2026-12-18T08:47:58Z | Next: Validate the full set of expert layers, then measure HTTP on filtered all-head attention | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Check prefix reuse across generated pages and validate revised HTTP defaults | Started 2026-12-18T08:51:13Z | Next: Measure expert read stalls and tune prompt critical path | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 07:47 UTC, 18 December
+## Checkpoint at 08:51 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block and each prompt block is one mesh program. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 31.451/32.805 ms (51.71/50.78%) at 2e438dd497. | Close residual gaps, particularly long attention. |
-| Cold prompt through adapter | 03cc61be0b T32768 6.164 s (~10.4% FPU). Cold with 1M arena and native early ordering 6.762 s on de6f6512a8. | Close the 4K and 32K TTFT gaps and measure 1M. |
+| Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 27.576/28.638 ms (57.55/57.69%) at c254c4d8ea. | Close residual gaps, particularly long attention. |
+| Cold prompt through adapter | 372dfc4dc3 T32768 6.160 s (~10.4% FPU). With 1M arena 6.46 s on 74a7503d20. | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | 22288b161d, 128 in and 128 out at one user, 119.84 tokens/s and TTFT 92.25 ms. At 16 users 32.05 tokens/s/user and 412.56 aggregate. Zero host samples across both. 4096 and 32768 TTFT 0.754 and 6.468 s. | Complete sweep and API qualification. |
-| FP32 comparison | 3f87d27be9 short and 32K mean KL 0.00223 and 0.00183, top-1 agreement 99.17% and 98.55%. Agent after 33811 tokens KL 0.00197, top-1 99.22%. | L61 fixed and all 196 expert checks passed. Verify long-cache path. CPU 1M reference in progress. |
+| FP32 comparison | At 372dfc4dc3 short and 32K mean KL 0.00223 and 0.00178, top-1 agreement 99.17% and 98.96%. Agent after 33811 tokens KL 0.00195, top-1 98.83%. | L61 fixed and all 196 expert checks passed. Verify sessions and the 1M path. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](device_jobs.csv) links job IDs below to model commits, command lines, exit status and measured device hours. Time, cost and decisions follow in the experiment record.
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 08:38:56 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 569 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 08:51:13 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 577 completed attempts, including 87 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$717.6308 API-equivalent · 1,320,032,567 tokens
+$736.9854 API-equivalent · 1,357,217,351 tokens
 
-7.4527 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.6573 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1314704062 | 1303405811 | 0 | 2632166 | 1317336228 | 717.0350 | 37.0279 |
+| gpt-6.3-astra | 1351821368 | 1340285153 | 0 | 2699644 | 1354521012 | 736.3895 | 38.0459 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1317381621 | 1306009543 | 0 | 2650946 | 1320032567 | 717.6308 | 7.4527 |
+| Total (elapsed) | 1354498927 | 1342888885 | 0 | 2718424 | 1357217351 | 736.9854 | 7.6573 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 448242146 | 444633805 | 0 | 711826 | 448953972 | 235.1933 | 7.4527 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 282324965 | 279750776 | 0 | 652596 | 282977561 | 158.5977 | 7.4090 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 297716169 | 295057564 | 0 | 640667 | 298356836 | 164.9185 | 7.4356 |
+| main | 462187377 | 458472136 | 0 | 731525 | 462918902 | 242.3718 | 7.6573 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 288009824 | 285402560 | 0 | 663140 | 288672964 | 161.5447 | 7.6480 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 305482858 | 302797713 | 0 | 654603 | 306137461 | 168.7844 | 7.6192 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 286420782 | 283963666 | 0 | 627077 | 287047859 | 158.3255 | 7.3007 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.4299 |
-| Total (elapsed) | 1317381621 | 1306009543 | 0 | 2650946 | 1320032567 | 717.6308 | 7.4527 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 296141309 | 293612744 | 0 | 650376 | 296791685 | 163.6887 | 7.4976 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.6239 |
+| Total (elapsed) | 1354498927 | 1342888885 | 0 | 2718424 | 1357217351 | 736.9854 | 7.6573 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -506,8 +506,11 @@ $717.6308 API-equivalent · 1,320,032,567 tokens
 | Compare compressed and BF16 adapter accuracy after separating the two normalization buffers | 4148041 | 4117260 | 0 | 7444 | 4155485 | 2.1909 | 0.0347 |
 | Test three-phase expert matmuls on exact MXFP4 input groups during adapter validation | 2900453 | 2876917 | 0 | 4958 | 2905411 | 1.5374 | 0.0215 |
 | Isolate the B16 route replay failure and separate context inputs | 4828969 | 4789139 | 0 | 9076 | 4838045 | 2.5973 | 0.0281 |
-| Verify the normalization fix across all 28 expert layers and audit both adapter profiles | 25739385 | 25574395 | 0 | 47159 | 25786544 | 13.4360 | 0.1311 |
-| Total (elapsed) | 1317381621 | 1306009543 | 0 | 2650946 | 1320032567 | 717.6308 | 7.4527 |
+| Verify the normalization fix across all 28 expert layers and audit both adapter profiles | 30726130 | 30527008 | 0 | 60079 | 30786209 | 16.2069 | 0.1584 |
+| Parallelize single-user routing while validating split normalization and batched attention | 11187248 | 11124699 | 0 | 18395 | 11205643 | 5.6861 | 0.0522 |
+| Test overlapping the next expert weight request with the current read on B16 | 15501622 | 15437264 | 0 | 21501 | 15523123 | 7.5498 | 0.0709 |
+| Move prompt expert reductions to 64-row intervals and overlap them with fabric delivery | 5441691 | 5364766 | 0 | 14662 | 5456353 | 3.3478 | 0.0541 |
+| Total (elapsed) | 1354498927 | 1342888885 | 0 | 2718424 | 1357217351 | 736.9854 | 7.6573 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -985,3 +988,5 @@ Estimate 0.15 h to reduce the B16 573 µs sampler with signed-word extrema and s
 08:47 UTC. 1797583519 standalone T2048 L5 three-lane baseline 4506 µs vs 4489 without the gathering payload. Removing the waits with the data brings it up to 5685 µs. With waits and payload absent, also suppressing reads/dots/activation/scatter gives 4034/5124/5165/5119 µs, respectively. Keep the two-way pacing. Try reducing the final 128-row wait. 1797578363 sum spans 2.67 ms /16 panels, normalization+expansion+combine finish ~437 µs after the last sum. Release every 64 rows from W2, weighted sum and fabric read instead of 128. Body of the reduction, 128-row mesh receive windows, ordering and heartbeat unchanged. Ceiling ~84 µs with ~8% of an extra panel possible from earlier first arrival. Estimate 0.18 h. Compare exact output and intermediate tensors across partial and full panels.
 
 08:50 UTC. Enable direct squared statistics by default. The clean 1797583541 at ac81450abd passed 196 prompt configurations on all 28 MoEs with exact paired tensors and static CB audit. Worst rel L2 for scores, latent, shared, shortcut, FFN input, routed output, FFN output and residual was 0.000201, 0.001691, 0.004142, 0.002438, 0.002410, 0.032381, 0.022033, 0.011510. With this fix production layouts take 48.18, 87.77 and 210.47 ms summed over these layers at 128, 512 and 2048 rows. Accuracy and cost of this decision are reported above.
+
+08:51 UTC. Estimate 0.2 h to test exact reuse for three successive agent turns including generated page boundaries and verify HTTP generation after the precision and attention changes. 1M CPU layer 21 reached 802816 tokens. The next tests on GDP weight buffer depth and four-head index refinement are opt-in, see tt/gdp/notes.md and tt/dsa/README.md for budgets and expected savings.

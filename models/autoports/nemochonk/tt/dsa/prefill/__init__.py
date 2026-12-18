@@ -38,6 +38,7 @@ def bind(
     ordered_bits=False,
     early_direct=False,
     fast_refine=False,
+    four_head_refine=False,
     paired=False,
     burst=False,
     lookahead=False,
@@ -241,6 +242,9 @@ def bind(
     if refine:
         assert shards > 1 and probe is None
         cache_options.append(("REFINE_INDEX", "1"))
+        if four_head_refine:
+            assert split_merge and not cache.TILED_INDEX
+            cache_options.append(("FOUR_HEAD_REFINE", "1"))
         if fast_refine:
             cache_options.append(("FAST_REFINE", "1"))
     if probe is not None:

@@ -47,6 +47,10 @@ def run(mesh, args):
                 layer.stage.index_mode = args.index_mode
         if kind == "M":
             layer.stage.compact = args.compact
+            if args.single_depth is not None:
+                layer.stage.single_depth = args.single_depth
+            if args.batch_rebalance:
+                layer.stage.batch_rebalance = True
             if not args.compact:
                 layer.stage.early_gate = layer.stage.pipelined = False
     bfp8_gdp_columns = sum(
@@ -282,6 +286,8 @@ def main():
         choices=("dual", "owners", "owners_filter", "heads", "heads_filter"),
         help="Override DSA query ownership",
     )
+    p.add_argument("--single-depth", type=int, choices=range(3, 16), help="B1 GDP weight buffer depth")
+    p.add_argument("--batch-rebalance", action="store_true", help="Read GDP replica columns once at B2–16")
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)

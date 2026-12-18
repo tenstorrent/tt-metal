@@ -499,3 +499,16 @@ yet 1797578602 and 0adcd30ded reached 39.05 and 37.66 µs respectively.
 Measure actual stalls at the key queue, issue, barrier and score queue,
 plus ingestion, shared cutoffs, both integer refinements and TP return,
 while still checking the complete layer's attention and IDs.
+
+08:11 UTC. Estimate 0.22 h for exact four-head near-cutoff dots. At 1797578602 the median TP4 Q8/S6 score stream / local selection / exchange+refinement / attention+return at prefix 1048064 cost 25.54/0.18/6.18/5.06 µs per layer per token after multiplying each worker-query median by 2/512. A cold million-token prompt projects to about 218 s DSA, including 111 s in the index scan and 42 s in exchange plus refinement. This integrates 1797578565 short compressed windows with synthetic long profiles using the 262144 refinement discontinuity. At 131072 exchange costs 1.64 µs. Saving half of the jump above it would recover 2.27 µs per token on the final 786432 rows, about 14 s across eight layers. This is an estimate, not a measured full prompt.
+
+For each of the up to 96 near-cutoff competitors, all four query heads use the same key. Reuse each decoded key coefficient four times and precompute the query coefficients once in the free Q_RM page. For a BF16 word with biased exponent e and signed significand m in [−255,255], use m × 2^(e−121) whenever 121 ≤ e ≤ 144. The product of two such coefficients is exactly the old Q26 dot term when e_q+e_k ≤ 266. For each channel precompute the maximum exponent across heads. Keep the old backup for products exceeding the original shift range and use the original sign-magnitude truncation per lane for unrepresentable coefficients. The two processors have independent 8192 B halves of Q_RM until all selected IDs are published. Each needs 2048 B for interleaved query coefficients, 512 B of exponent metadata and 4096 B of key scratch.
+
+The implementation took 0.04 h for code and CPU verification. Each 8 KiB
+half of Q_RM holds 2560 B of query coefficients and limits, 512 B of
+exception indices, 384 B of near-cutoff positions and an aligned 4096 B
+batch of 16 key rows. No additional circular buffers. For 327,680 cases
+each, C++ host execution matched both the original and fast refinement
+routines bit for bit, including 127,920 fallback decisions. Cases include
+signed zero, many exponent pairs on each side of the 24-bit shift bound,
+and all eight row addresses.
