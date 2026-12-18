@@ -42,9 +42,10 @@ inline void combine_faces(unsigned rows) {
     DataflowBuffer x(17), y(16);
     x.wait_front(1);
     y.reserve_back(1);
+    [[maybe_unused]] const auto src_address = x.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     using namespace rv;
-    auto src = reinterpret_cast<const float*>(x.get_tile_address(0));
+    auto src = reinterpret_cast<const float*>(src_address);
     auto dst = reinterpret_cast<float*>(y.get_write_ptr() << 4);
     for (unsigned j = 0; j < 2; ++j) {
         for (unsigned i = 0; i < rows; ++i) {
