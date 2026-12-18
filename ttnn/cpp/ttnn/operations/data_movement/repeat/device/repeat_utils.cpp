@@ -185,13 +185,14 @@ std::optional<ShardSpec> generate_repeat_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     TensorMemoryLayout memory_layout,
+    BufferType buffer_type,
     std::optional<ShardOrientation> orientation_hint) {
     if (memory_layout != TensorMemoryLayout::HEIGHT_SHARDED && memory_layout != TensorMemoryLayout::WIDTH_SHARDED &&
         memory_layout != TensorMemoryLayout::BLOCK_SHARDED) {
         return std::nullopt;
     }
     auto* device = input_tensor.device();
-    auto compute_grid_size = device->compute_with_storage_grid_size();
+    auto compute_grid_size = common::shard_synthesis_grid(device, buffer_type);
     const uint32_t l1_alignment = tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment();
     if (compute_grid_size.x == 0 || compute_grid_size.y == 0) {
         return std::nullopt;

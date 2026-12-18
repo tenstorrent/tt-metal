@@ -29,6 +29,26 @@ inline bool agmm_single_m_block(uint32_t M_tiles, uint32_t M_block_tiles, uint32
 std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> default_block_sizes(
     uint32_t M, uint32_t K, uint32_t N, bool fp32_dest_acc_en);
 
+// swiglu_last_chunk's grouped N split: group A = the chunks before the last, group B = the SwiGLU (last) chunk. Each of
+// the in1_parallel_axis_cores N cores gets a_per_core tiles of A and b_per_core of B. Checks the layout the kernels
+// need; validation and the factory share it.
+struct AgmmGroupedNSplit {
+    uint32_t a_tiles = 0;
+    uint32_t a_per_core = 0;
+    uint32_t b_per_core = 0;
+};
+AgmmGroupedNSplit agmm_grouped_n_split(
+    const std::vector<uint32_t>& chunk_sizes,
+    bool transpose_core_grid,
+    bool fabric_2d,
+    bool mcast,
+    bool linear,
+    uint32_t M_tiles,
+    uint32_t M_block_tiles,
+    uint32_t N_block_tiles,
+    uint32_t in0_parallel_axis_cores,
+    uint32_t in1_parallel_axis_cores);
+
 // The mesh workload: one program per coordinate range, with per-device runtime args (a device's rank and routes), or
 // one per coordinate where the devices' programs differ in more. A cache hit computes the call's addresses, semaphores
 // and row count once and writes them into each program's common args (it owns every slot that can change between

@@ -47,6 +47,7 @@ from models.tt_transformers.tt.common import Mode, get_block_size, get_max_prefi
 from models.tt_transformers.tt.generator import (
     MAX_BATCHED_PREFILL_SEQ_LEN,
     SUPPORTED_PREFILL_BATCH_SIZES,
+    DeferredDecodeSampling,
     Generator,
     _pad_or_create_page_table,
     batched_prefill_padded_batch,
@@ -129,16 +130,22 @@ def load_vision_state_dict(model_path):
     tensorbins are complete. The vision encoders are not part of that cache, so on a
     warm run they must read their weights from the checkpoint themselves: the 31B
     SigLIP tower and the 12B unified embedder (~1.1 GB / ~80 MB) via the safetensors
-    index, selecting only the vision keys. Hub ids resolve to the local snapshot.
+    index, selecting only the vision keys. Hub ids resolve to the local snapshot, else to the served checkpoint.
     """
     import glob
     from pathlib import Path
 
     path = Path(model_path)
     if not path.is_dir():
-        from huggingface_hub import snapshot_download
+        # A hub id: the local snapshot, as load_state_dict resolves it. huggingface_hub 1.x raises
+        # (IncompleteSnapshotError) for a snapshot that holds only the config and tokenizer vLLM fetched; the served
+        # checkpoint below then serves.
+        try:
+            from huggingface_hub import snapshot_download
 
-        path = Path(snapshot_download(str(model_path), local_files_only=True))
+            path = Path(snapshot_download(str(model_path), local_files_only=True))
+        except Exception as e:
+            logger.info(f"No complete local snapshot for {model_path} ({e}); trying the served checkpoint")
     files = sorted(glob.glob(str(path / "*.safetensors")))
     if not files:
         # The served checkpoint (tt-inference-server's MODEL_WEIGHTS_DIR / HF_MODEL
@@ -3160,8 +3167,9 @@ class ChunkedPrefillPageTableGuardMixin:
 
     def _g4_capture_sampling_traces(self, prepared, recorded) -> None:
         """After a decode-trace capture outside the warmup (a guard re-capture, a bucket first used late): capture
-        the plain sampling keys this bucket replays, bound to the key's logits and token-feedback buffers, so no key
-        falls back to eager sampling for the rest of the process. Only keys whose programs ran before are captured
+        the plain greedy (force-argmax) key this bucket replays, bound to the key's logits and token-feedback
+        buffers, so it does not fall back to eager sampling for the rest of the process (a drawing key samples eagerly:
+        its seeds change every step, ``_Gemma4HostSeedManager``). Only keys whose programs ran before are captured
         (``skip_precompile``: a pre-compile pass would overwrite the feedback token of a live request)."""
         if not prepared.get("on_device_sampling") or self._g4_decode_warmup_open():
             return
@@ -3187,47 +3195,41 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling._penalties_active = False
                 sampling._log_probs_active = False
                 log_probs.set_log_probs_mode(False, num_logprobs=0)
-                for force_argmax in (True, False):
-                    if (False, False, force_argmax) not in warm:
-                        continue
-                    if force_argmax and not tt_sampling._allow_force_argmax_sampling:
-                        continue
-                    if not force_argmax and not getattr(tt_sampling, "_allow_topk_sampling", True):
-                        continue
-                    tt_sampling._force_argmax_sampling = force_argmax
-                    _, slot = sampling._trace_slot(False, False, force_argmax, False)
-                    if slot["id"] is not None:
-                        continue
-                    sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
-                    logger.info(
-                        "Gemma4 sampling trace: captured bucket {} force_argmax={} after a decode-trace capture",
-                        sampling._active_trace_bucket,
-                        force_argmax,
-                    )
+                if (False, False, True) in warm and tt_sampling._allow_force_argmax_sampling:
+                    tt_sampling._force_argmax_sampling = True
+                    _, slot = sampling._trace_slot(False, False, True, False)
+                    if slot["id"] is None:
+                        sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
+                        logger.info(
+                            "Gemma4 sampling trace: captured bucket {} (greedy) after a decode-trace capture",
+                            sampling._active_trace_bucket,
+                        )
             finally:
                 sampling._penalties_active = saved[0]
                 sampling._log_probs_active = saved[1]
                 tt_sampling._force_argmax_sampling = saved[2]
                 log_probs.set_log_probs_mode(saved[3], num_logprobs=saved[4])
 
-    def sample_decode_on_device(
+    def _sample_decode(
         self,
         tt_logits,
         sampling_params,
-        start_pos=None,
-        prompt_tokens=None,
-        output_tokens=None,
-        slot_remap=None,
-        enable_trace=False,
         *,
-        reload_sampling_params: bool,
-        reset_sampling_state: bool,
-        reload_inputs: bool | None = None,
-        skip_precompile: bool = False,
+        start_pos,
+        prompt_tokens,
+        output_tokens,
+        slot_remap,
+        enable_trace,
+        skip_precompile,
+        reload_inputs,
+        reload_sampling_params,
+        reset_sampling_state,
+        grammar_bitmask,
     ):
         """Eager ``tt_out_tok`` inject for padded decode feedback (#51186).
 
-        Shared ``Generator.sample_decode_on_device`` only passes ``tt_out_tok`` when
+        Both ``sample_decode_on_device`` and ``sample_deferred_decode`` sample here.
+        Shared ``Generator._sample_decode`` only passes ``tt_out_tok`` when
         the sampling *trace* is enabled. Gemma4 skips sampling traces
         (``_tt_disable_sampling_trace``), so inject the padded feedback buffer for
         eager sample. Sync only after a real eager writeback — unconditional
@@ -3283,7 +3285,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling_module.sample = _make_sample(orig_sample, feedback, sampling_module)
                 restores.append((sampling_module, orig_sample))
 
-            out = super().sample_decode_on_device(
+            out = super()._sample_decode(
                 tt_logits,
                 sampling_params,
                 start_pos=start_pos,
@@ -3295,6 +3297,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
             if host_commit:
                 try:
@@ -3345,11 +3348,22 @@ class ChunkedPrefillPageTableGuardMixin:
         reload_page_table: bool,
         reload_sampling_params: bool,
         reset_sampling_state: bool,
+        grammar_bitmask: torch.Tensor | None = None,
         skip_trace_precompile: bool = False,
         prepare_trace: bool = False,
         **kwargs,
     ):
         """Gemma4 decode with batch-keyed traces and explicit reload commands."""
+        if self._deferred_decode_sampling_failed:
+            raise RuntimeError(
+                "a prior deferred device-sampling step failed after decode "
+                "submission; restart the model runner before decoding again"
+            )
+        if self._pending_deferred_decode_sampling is not None:
+            raise RuntimeError(
+                "decode_forward cannot submit another decode before the "
+                "previous deferred device-sampling payload is consumed"
+            )
         if "reset_batch" in kwargs:
             raise TypeError("reset_batch is not supported by decode input update contract v1")
         # Sequential prefill narrows per-layer tables to one row; decode needs
@@ -3397,7 +3411,20 @@ class ChunkedPrefillPageTableGuardMixin:
             )
 
         if defer_device_sampling and on_device_sampling:
-            return tt_decode_output
+            deferred = DeferredDecodeSampling(
+                tt_logits=tt_decode_output,
+                start_pos=start_pos,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                slot_remap=slot_remap,
+                enable_trace=enable_trace,
+                skip_precompile=skip_trace_precompile,
+                reload_inputs=reload_inputs,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
+            self._pending_deferred_decode_sampling = deferred
+            return deferred
         if sampling_params is not None:
             tt_decode_output = self.sample_decode_on_device(
                 tt_decode_output,
@@ -3411,6 +3438,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_trace_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
         if read_from_device:
             to_host = self.read_decode_output(tt_decode_output)

@@ -9,7 +9,6 @@
 #include <enchantum/enchantum.hpp>
 #include <vector>
 
-#include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/injection_policy.hpp"
 
@@ -66,30 +65,18 @@ TEST(InjectionPoliciesTest, NonExpressNonTorusGuardsOnlyTheWorker) {
     }
 }
 
-TEST(InjectionPoliciesTest, NonExpressVc1CarriesNoGuard) {
+TEST(InjectionPoliciesTest, NonExpressVc1TurnsAreGuarded) {
+    // Landed inter-mesh traffic rides the destination mesh's torus on VC1, so its turns are guarded (#68432).
     const builder::RouterProducerSlots slots(NORTH, {4, 4, 0});
     const NonExpressInjectionPolicy policy(Topology::Torus, NORTH);
-    EXPECT_EQ(
-        compute_sender_channel_injection_flags(slots, /*vc=*/1, policy),
-        std::vector<bool>({false, false, false, false}));
-}
-
-TEST(InjectionPoliciesTest, InterDomainVc1IsGuarded) {
-    // On an inter-domain fabric VC1 rides the domain torus, so its turn channels are guarded too.
-    const builder::RouterProducerSlots slots(NORTH, {4, 4, 0});
-    const NonExpressInjectionPolicy policy(Topology::Torus, NORTH, /*inter_domain=*/true);
     EXPECT_EQ(
         compute_sender_channel_injection_flags(slots, /*vc=*/1, policy), std::vector<bool>({true, true, false, true}));
-    EXPECT_TRUE(builder_config::bubble_flow_control_enabled_on_vc(1, /*inter_domain=*/true));
-    EXPECT_FALSE(builder_config::bubble_flow_control_enabled_on_vc(1, /*inter_domain=*/false));
 }
 
-TEST(InjectionPoliciesTest, NonExpressVc2WorkerIsGuarded) {
-    // The visible VC2 difference: the non-express gate excludes VC1 but not VC2, so the single
-    // worker-type sender on VC2 is an injection channel here; the express policy excludes both.
+TEST(InjectionPoliciesTest, NonExpressVc2CarriesNoGuard) {
     const builder::RouterProducerSlots slots(NORTH, {4, 4, 1});
     const NonExpressInjectionPolicy policy(Topology::Torus, NORTH);
-    EXPECT_EQ(compute_sender_channel_injection_flags(slots, /*vc=*/2, policy), std::vector<bool>({true}));
+    EXPECT_EQ(compute_sender_channel_injection_flags(slots, /*vc=*/2, policy), std::vector<bool>({false}));
 }
 
 }  // namespace

@@ -73,15 +73,15 @@ def _host(tensor: ttnn.Tensor) -> list[torch.Tensor]:
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="sp8tp4-torus-xy",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP=4 on the axis-1 ring, TP=4 on
-        # the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP=4 on the axis-0 line, TP=4 on
+        # the axis-1 ring.
         pytest.param(
             (4, 4),
-            1,
             0,
+            1,
             kda_device_params((4, 4)),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="4x4-sp1",
+            id="4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],

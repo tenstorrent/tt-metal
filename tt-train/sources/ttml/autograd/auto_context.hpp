@@ -10,6 +10,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "core/distributed/ccl_resources.hpp"
 #include "core/distributed/cp_sharding.hpp"
@@ -17,6 +18,10 @@
 #include "core/mesh_device.hpp"
 #include "core/tt_profiler.hpp"
 #include "graph.hpp"
+
+namespace YAML {
+class Node;
+}  // namespace YAML
 
 namespace ttml::autograd {
 
@@ -29,6 +34,10 @@ struct ContextParallelConfig {
     bool reuse_forward_kv = false;
     core::distributed::CpSharding sharding = core::distributed::CpSharding::Contiguous;
 };
+
+// Reads enable_cp, cp_sharding and cp_reuse_forward_kv from a device_config node; nullopt when CP is off. The CP keys
+// without enable_cp are an error.
+[[nodiscard]] std::optional<ContextParallelConfig> read_cp_config(const YAML::Node& device_config);
 
 struct DistributedConfig {
     bool enable_ddp = false;
@@ -73,6 +82,12 @@ public:
     [[nodiscard]] const ContextParallelConfig& get_cp_config() const {
         return m_cp_config;
     }
+    // Global position of each token in device order under the CP sharding; identity without CP.
+    [[nodiscard]] std::vector<uint32_t> cp_token_order(uint32_t seq_len) const;
+
+    // Mapper for a batch tensor in cp_token_order: seq_dim sharded over the CP axis, replicated on the other axes.
+    [[nodiscard]] std::unique_ptr<ttnn::distributed::TensorToMesh> sequence_mapper(
+        ttnn::distributed::MeshDevice& mesh_device, uint32_t seq_dim) const;
 
 private:
     std::optional<uint32_t> m_ddp_axis = std::nullopt;
@@ -150,7 +165,8 @@ public:
 
     [[nodiscard]] bool is_parallelism_context_initialized() const;
 
-    // Describes the open mesh's axes; close_device drops it, so each mesh initializes its own.
+    // Describes the open mesh's axes; close_device drops it, so each mesh initializes its own. With CP it also sets up
+    // the distributed context and a FABRIC socket manager when missing, since ring attention ships K/V through sockets.
     void initialize_parallelism_context(const DistributedConfig& config);
 
     // The dtype the gradient syncs (core::distributed::synchronize_gradients, ttml.sync_gradients, and FSDP's
