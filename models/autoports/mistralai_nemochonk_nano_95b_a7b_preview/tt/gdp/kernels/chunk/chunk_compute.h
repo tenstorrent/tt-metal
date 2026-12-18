@@ -46,7 +46,64 @@ inline void gc_round_tf32() {
         sfpi::dst_reg++;
     }
 }
+// Fused gate SFPU pass on DST tile t (+ the tiles after it): t <- [-] exp(v) [* t+F1 [* t+F1+1]], rounded to tf32
+// (ROUND), with v = t (OFF = 0), t - t+OFF, or t+OFF - t (REV); CLAMP: v <- min(v, 0) (masked decay entries have
+// v >= 0 and are zeroed by the mask factor after the exp; the valid ones are <= 0: the log decay G is nonincreasing).
+// One pass replaces the sub / mask / exp / mul / round passes of separate tile ops.
+template <int OFF, bool REV, bool CLAMP, int NF, int F1, bool NEG, bool ROUND>
+inline void gc_gexp() {
+#pragma GCC unroll 0
+    for (int d = 0; d < 8; d++) {
+        sfpi::vFloat v = sfpi::dst_reg[0];
+        if constexpr (OFF != 0) {
+            const sfpi::vFloat w = sfpi::dst_reg[OFF * 32];
+            v = REV ? w - v : v - w;
+        }
+        if constexpr (CLAMP) {
+            v_if(v > 0.0f) { v = 0.0f; }
+            v_endif;
+        }
+        sfpi::vFloat e = _sfpu_exp_fp32_accurate_(v);
+        if constexpr (NF >= 1) {
+            e = e * sfpi::dst_reg[F1 * 32];
+        }
+        if constexpr (NF >= 2) {
+            e = e * sfpi::dst_reg[(F1 + 1) * 32];
+        }
+        if constexpr (NEG) {
+            e = -e;
+        }
+        if constexpr (ROUND) {
+            sfpi::vInt u = sfpi::as<sfpi::vInt>(e);
+            u = (u + sfpi::vInt(0x1000)) & sfpi::vInt(0xFFFFE000u);
+            e = sfpi::as<sfpi::vFloat>(u);
+        }
+        sfpi::dst_reg[0] = e;
+        sfpi::dst_reg++;
+    }
+}
+// t <- tf32(t * t+1 * t+2)
+template <int ITERATIONS>
+inline void gc_mul2_rnd() {
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat e = sfpi::dst_reg[0] * sfpi::dst_reg[32] * sfpi::dst_reg[64];
+        sfpi::vInt u = sfpi::as<sfpi::vInt>(e);
+        u = (u + sfpi::vInt(0x1000)) & sfpi::vInt(0xFFFFE000u);
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(u);
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace ckernel::sfpu
+#endif
+#ifdef TRISC_MATH
+#define GC_SFPU(fn, d)                                                                      \
+    do {                                                                                     \
+        ::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {});           \
+        _llk_math_eltwise_unary_sfpu_params_(fn, d, VectorMode::RC);                         \
+    } while (0)
+#else
+#define GC_SFPU(fn, d)
 #endif
 
 namespace gc {
@@ -166,6 +223,35 @@ ALWI void trunc_tf32(uint32_t d) {
 // G by row, tile gr G by column); mask (cb_c tile, 0xFF = none) applied before the exp (no overflow on the
 // unused side) and after; times cb_b tile bi (0xFF = none) and cb_col tile ci (ci 0xFF = none; with bi set only)
 // -> pushed to cb_out (tf32-rounded).
+// Fused form for P1 (b and column factors both present): F = tf32(exp(min(GC - GR, 0)) [* mask] * b * col), the
+// mask tile (cb_c) only on the diagonal tiles.
+ALWI void decay_tile_fused(uint32_t cb_gx, uint32_t gc, uint32_t gr, uint32_t cb_c, uint32_t mask, uint32_t cb_b,
+                           uint32_t bi, uint32_t cb_out, uint32_t cb_col, uint32_t ci) {
+    acq();
+    cp_init(cb_gx);
+    copy_tile(cb_gx, gc, 0);
+    copy_tile(cb_gx, gr, 1);
+    if (mask != 0xFF) {
+        cp_init(cb_c);
+        copy_tile(cb_c, mask, 2);
+        GC_SFPU((ckernel::sfpu::gc_gexp<1, false, true, 1, 2, false, false>), 0);
+        cp_init(cb_b);
+        copy_tile(cb_b, bi, 1);
+        cp_init(cb_col);
+        copy_tile(cb_col, ci, 2);
+        GC_SFPU(ckernel::sfpu::gc_mul2_rnd<8>, 0);
+    } else {
+        cp_init(cb_b);
+        copy_tile(cb_b, bi, 2);
+        cp_init(cb_col);
+        copy_tile(cb_col, ci, 3);
+        GC_SFPU((ckernel::sfpu::gc_gexp<1, false, true, 2, 2, false, true>), 0);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    packn(cb_out, 0, 1);
+    rel();
+}
 ALWI void decay_tile(uint32_t cb_gx, uint32_t gc, uint32_t gr, uint32_t cb_c, uint32_t mask, uint32_t cb_b,
                      uint32_t bi, uint32_t cb_out, uint32_t cb_col = 0, uint32_t ci = 0xFF) {
     acq();

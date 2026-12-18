@@ -97,9 +97,10 @@ void kernel_main() {
                 copy_tile(cb_gx, GX_GC + i, i);
             }
             for (uint32_t i = 0; i < 3; ++i) {
-                sexp(i);
+                GC_SFPU((ckernel::sfpu::gc_gexp<0, false, false, 0, 0, false, true>), i);  // tf32(exp(G))
             }
-            commit(3);
+            tile_regs_commit();
+            tile_regs_wait();
             packn(cb_g, 0, 3);
             rel();
             acq();
@@ -108,15 +109,12 @@ void kernel_main() {
             for (uint32_t i = 0; i < 3; ++i) {
                 copy_tile(cb_gx, GX_GC + i, i);
             }
-            sub_binary_tile_init();
-            for (uint32_t i = 0; i < 3; ++i) {
-                sub_binary_tile(3, i, i);  // G_L - G
-            }
-            for (uint32_t i = 0; i < 3; ++i) {
-                sexp(i);
-                smul(i, F_MINUS1);
-            }
-            commit(3);
+            // tf32(-exp(G_L - G)): tile i, G_L in tile 3
+            GC_SFPU((ckernel::sfpu::gc_gexp<3, true, false, 0, 0, true, true>), 0);
+            GC_SFPU((ckernel::sfpu::gc_gexp<2, true, false, 0, 0, true, true>), 1);
+            GC_SFPU((ckernel::sfpu::gc_gexp<1, true, false, 0, 0, true, true>), 2);
+            tile_regs_commit();
+            tile_regs_wait();
             packn(cb_g, 0, 3);
             rel();
             acq();
@@ -129,11 +127,11 @@ void kernel_main() {
             rel();
             // F_is = (b rk)_r rk_r' exp(G_r - G_r') * (r' < r): diagonal tiles strictly lower, the others all below
             for (uint32_t i = 0; i < 3; ++i) {
-                decay_tile(cb_gx, GX_GC + i, GX_GR + i, cb_c, C_TRIS, cb_br, i, cb_d, cb_rs, 3 + i);
+                decay_tile_fused(cb_gx, GX_GC + i, GX_GR + i, cb_c, C_TRIS, cb_br, i, cb_d, cb_rs, 3 + i);
             }
-            decay_tile(cb_gx, GX_GC + 1, GX_GR + 0, cb_c, 0xFF, cb_br, 1, cb_d, cb_rs, 3);  // (1,0)
-            decay_tile(cb_gx, GX_GC + 2, GX_GR + 0, cb_c, 0xFF, cb_br, 2, cb_d, cb_rs, 3);  // (2,0)
-            decay_tile(cb_gx, GX_GC + 2, GX_GR + 1, cb_c, 0xFF, cb_br, 2, cb_d, cb_rs, 4);  // (2,1)
+            decay_tile_fused(cb_gx, GX_GC + 1, GX_GR + 0, cb_c, 0xFF, cb_br, 1, cb_d, cb_rs, 3);  // (1,0)
+            decay_tile_fused(cb_gx, GX_GC + 2, GX_GR + 0, cb_c, 0xFF, cb_br, 2, cb_d, cb_rs, 3);  // (2,0)
+            decay_tile_fused(cb_gx, GX_GC + 2, GX_GR + 1, cb_c, 0xFF, cb_br, 2, cb_d, cb_rs, 4);  // (2,1)
             cb_pop_front(cb_gx, GX_P1);
         }
         {
