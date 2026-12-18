@@ -32,6 +32,7 @@ struct CalibrateOptions {
     // no earlier than that many cycles after the previous one (the FPU starved); "sfpu_last" / "sfpu_all": the silu
     // epilogue on the last / every K block; "in0:<fp32|bf8|bf4>": the activation CB in that format (bf16: the probe);
     // "blk:<2|4|8|16>" (CAL2): the K block that wide, nb = 64 / ibw (the same K and tile pairs per pass; the probe: 8).
+    // "wzero:<1|2|3>" (CAL2-6): that many of every 4 weight tile columns all zero (the padded columns of a subblock).
     std::string role;
 };
 // the default precision list (_clockcal.PRECISIONS)

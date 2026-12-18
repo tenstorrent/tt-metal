@@ -426,7 +426,7 @@ def test_use_calibrate_roles(device, monkeypatch, tmp_path):
     base = amm.calibrate(device, precisions=prec, cores=[32], write=False, install=False)["points"]["bf8|LoFi"][0]
     out = {}
     for role in ("dram_tile:16384", "dram_strip:16384", "noc_near:16384", "noc_far:8192", "duty:10340", "sfpu_last",
-                 "sfpu_all", "in0:fp32", "in0:bf8", "in0:bf4", "blk:4", "blk:16"):
+                 "sfpu_all", "in0:fp32", "in0:bf8", "in0:bf4", "blk:4", "blk:16", "wzero:2"):
         rec = amm.calibrate(device, precisions=prec, cores=[32], role=role)
         assert rec["role"] == role, rec
         n, f, cyc = rec["points"]["bf8|LoFi"][0]
@@ -434,7 +434,7 @@ def test_use_calibrate_roles(device, monkeypatch, tmp_path):
         assert n == 32 and 0.78 <= f <= 1.37, (role, rec["points"])
         if role.startswith("blk"):  # CAL2: the same tile pairs per pass in 16 / 4 K blocks: within the block costs
             assert base[2] * 0.85 <= cyc <= base[2] * 1.3, (role, cyc, base)
-        if role.startswith(("dram", "noc", "in0:bf")):  # the extra traffic fits in a block: the compute not stalled
+        if role.startswith(("dram", "noc", "in0:bf", "wzero")):  # the extra traffic fits in a block: not stalled
             assert cyc <= base[2] * 1.1, (role, cyc, base)
         if role.startswith("duty"):  # 2 x the block's compute: the FPU busy about half the time
             assert cyc >= base[2] * 1.5, (role, cyc, base)

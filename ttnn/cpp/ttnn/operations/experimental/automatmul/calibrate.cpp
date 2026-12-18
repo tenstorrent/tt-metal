@@ -100,6 +100,7 @@ const std::map<int, std::pair<uint32_t, uint32_t>>& grids() {
 struct Role {
     uint32_t kind = 0, xb = 0, rb = 2048, dcyc = 0;
     uint32_t ibw = 0;          // CAL2 "blk:<ibw>": the K block's width (0: IBW); the same K (KT tiles), nb = KT / ibw
+    uint32_t wzero = 0;        // CAL2-6 "wzero:<n>": n of every 4 weight tile columns all zero (a padded subblock's MACs)
     int sfpu = -1;            // 0: the last K block, 1: every K block
     std::string in0 = "bf16";  // the activation CB's format
 };
@@ -135,6 +136,11 @@ Role parse_role(const std::string& r) {
         o.dcyc = num();
     } else if (k == "sfpu_last" || k == "sfpu_all") {
         o.sfpu = k == "sfpu_all" ? 1 : 0;
+    } else if (k == "wzero") {  // CAL2-6: the zero-padded weight columns' FPU power, the same program and work
+        o.wzero = num();
+        if (o.wzero > 3) {
+            throw std::invalid_argument("automatmul.calibrate: role " + r + ": 1, 2 or 3 of every 4 columns");
+        }
     } else if (k == "blk") {  // CAL2: the contour kernel at another K block width, the same FPU work per pass
         o.ibw = num();
         if (o.ibw != 2 && o.ibw != 4 && o.ibw != 8 && o.ibw != 16) {
@@ -185,7 +191,8 @@ struct Probe {
 
     // randn operands (seeded): activation x 0.5 (bf16), weight / sqrt(K) in the precision's dtype (_Probe.operands)
     const std::pair<Tensor, Tensor>& operands(const std::string& wdt) {
-        const std::string key = (role.in0 == "bf16" ? wdt : wdt + "|" + role.in0) + "|" + std::to_string(ibw());
+        const std::string key = (role.in0 == "bf16" ? wdt : wdt + "|" + role.in0) + "|" + std::to_string(ibw()) + "|" +
+                                std::to_string(role.wzero);
         auto it = ops.find(key);
         if (it != ops.end()) {
             return it->second;
@@ -200,6 +207,17 @@ struct Probe {
         const float s = 1.0f / std::sqrt(float(KT * 32));
         for (auto& x : w) {
             x = nd(gen) * s;
+        }
+        if (role.wzero) {  // CAL2-6: tile t of a weight block (row-major ibw x PCN) is the 32 columns from 32 t of the 32-row
+            // tensor; its block column n = t % PCN, zeroed when n % 4 >= 4 - wzero (the right-hand columns of each 1x4 subblock)
+            for (uint32_t r = 0; r < 32; ++r) {
+                for (uint32_t c = 0; c < wcols; ++c) {
+                    const uint32_t t = (c / 32) % wblk(), n = t % PCN;
+                    if (n % 4 >= 4 - role.wzero) {
+                        w[size_t(r) * wcols + c] = 0.0f;
+                    }
+                }
+            }
         }
         auto ta = upload(a, acols, in0_dtype(role.in0), dev);
         auto tw = upload(w, wcols, dtype_of(wdt), dev);
