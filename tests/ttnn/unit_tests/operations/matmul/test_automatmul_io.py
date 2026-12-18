@@ -233,7 +233,7 @@ def test_io_row_major_input(device, M, mc, idt):
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
     """8-row tiles are native up to 128 rows (TINY, DESIGN 2.71), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
-    plans, one band). 16x32 tiles above run natively on the tiny-tile 2D / 1D (TINY2, DESIGN 2.73; NAT11 hotfix 2
+    plans, one band). 16x32 tiles above run natively on the tiny-tile 2D / 1D (TINY2, DESIGN 2.74; NAT11 hotfix 2
     refused their retile to 32x32, which returned wrong data, SUPPORT_MATRIX defect T-3). 8x32 above 128 rows with a
     block-float weight
     and tile widths other than 32 are refused: ttnn's device untilize
@@ -750,7 +750,7 @@ def test_io_bfp_tiny_tiles_refused(device, dt):
 def test_io_tiny_bfp_out_native_sentinel(device, odt, M):
     """NAT11 / TINY2 R10: a block-float output from 8x32-tile input. NAT11's route (bf16 + ttnn::typecast, which writes
     one 32x32 page per input tile into its ceil(M / 32)-row buffer) is gone: the kernel packs the 8x32 bf8 / bf4 tiles
-    itself (DESIGN.md 2.70). The output lands in a hole of its own spec with a sentinel right after it: the sentinel is
+    itself (DESIGN.md 2.74). The output lands in a hole of its own spec with a sentinel right after it: the sentinel is
     unchanged, the result is right, nothing converted"""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0), tile=(8, 32))

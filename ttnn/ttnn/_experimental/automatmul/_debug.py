@@ -125,8 +125,8 @@ ones this package applies (the ops' arguments):
                       2026-12-18 (default: priced beside them; A / B)
   TINY12D=1           C++ (NAT7): fp32 16x32 inputs at any row count passed to the planner as they are (no
                       retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs (bf16: by
-                      default since TINY2, DESIGN.md 2.70)
-  TINY_P=1            C++ (TINY2, DESIGN.md 2.70): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
+                      default since TINY2, DESIGN.md 2.74)
+  TINY_P=1            C++ (TINY2, DESIGN.md 2.74): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
                       device check of those programs
   TINY8_BFPW=1        C++ (TINY2): the 1D / 2D tiny-tile programs offered on 8-row tiles with a block-float weight
                       (tt-metal's 1D / 2D refuse those); the device check of those programs

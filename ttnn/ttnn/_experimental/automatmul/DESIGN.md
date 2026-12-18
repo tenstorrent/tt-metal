@@ -13878,6 +13878,56 @@ until TINY / NAT5 wire matmul_io (fp32 16x32 pages are 2048 B: taken as they are
 **UNKNOWN items on hardware** (tt-metal's own ttnn.matmul / linear, QB2, `job/scripts/nat7_probe.py`): see the
 results paragraph below and SUPPORT_MATRIX ("beyond tt" where tt refuses or is wrong).
 
+### 2.74 Tiny tiles above the BANDS caps natively (fused th-row bias, block-float th-row slots), 8x32 block-float outputs, the tiny-tile pair from a probe (TINY2, 2026-12-18)
+
+(Take the next free number at merge.) Branch `tcheda/automatmul-tiny2` (TINY 2.71's 74b14253c93 + NAT7 2.73 + NAT11's
+hotfixes; device results: DEVICE_TINY2 below).
+
+- **R2 / F1 / F2 (native-bar TINY row): tiny tiles above the BANDS caps.** matmul_io's tile check passes bf16 tiny tiles
+  (8 / 16 rows) and bf8 / bf4 16x32 tiles at any row count to the planner (before: retiled to 32x32 through row-major,
+  which NAT11 found wrong, T-3, or refused); above the caps (8-row 128, 16-row 256 rows, batches folded) the planner has
+  only NAT7's tiny-tile 1D / 2D, and a call they cannot take is refused before any device work (never retiled). The
+  planner's offline view (QB2, K = N = 2048, bf8 weight): 16x32 M 512 / 1024 / 2048 pick the tiny 2D at 41 / 78 / 140 us.
+  BANDS in P > 1 bands beyond the caps (debug hook TINY_P=1) prices 55 / 131 / 267 us with a bias there: 1.7-1.9x the 2D,
+  so it is not offered (hook only).
+- **NAT7-3 closed: a fused bias in the tiny-tile 1D / 2D.** The bias in the input's th x 32 tiles (bf16 / fp32: whole
+  64 B pages) is multicast by the in1 sender after the K loop as at 32 rows (FUSE_BIAS reads it at its CB's page size),
+  CBs 3 (bias) and 8 (the bias pass's scratch) hold th-row tiles, and mm2d_compute's bias pass (pack to the scratch,
+  add_tiles_bcast_rows of the bias row 0, pack out) runs on th-row tiles unchanged. Priced fused (cost2d / cost1d kw.bias
+  with the th-row bias tile; the after-the-call bias_add_us on tiny plans removed from planner and call_path;
+  native_matmul's bias_fusable takes them). Planner::tiny2d_ok takes a bf16 / fp32 bias.
+- **NAT7-1 closed (2D): block-float th-row tiles in 64 B-aligned CB slots.** A bf8 16 x 32 tile is 544 B, an 8 x 32
+  one 272 B; DRAM reads land on 64 B (NAT-4). In the tiny 2D the in0 CB pages are the tile rounded to 64 B (the tt in0
+  sender already reads each unpadded tile into its DRAM-aligned slot), the output CB pages too: the packer packs at the
+  slot stride (AMM_OUT_RECONF: pack_reconfig_data_format(out_cb) before the final pack), the writers read at the slot
+  stride (AMM_OUT_DSTRIDE) and write each tile's own size to its page, so no write passes a page of the output buffer in
+  DRAM or L1. tiny2d_ok: bf8 / bf4 16x32 activations, bf8 / bf4 outputs at 8 / 16 rows. The tiny 1D keeps whole 64 B
+  pages (plan1d refuses the others).
+- **R10 / R12d: bf8 / bf4 outputs of 8x32 inputs packed natively** by BANDS (NAT-4's aligned output slots, 320 / 192 B)
+  and the tiny 2D; no ttnn::typecast (it writes 32x32 pages past a th x 32 buffer: NAT11 diag10, defect T-1; NAT11's
+  guard stays as the backstop). tt-metal on BH (QB2 292943, tt_unknown.py): an 8x32 input with a bf8 / bf4 output
+  (dtype= or a preallocated output_tensor) is accepted by its default / 1D / 2D configs with a bf16 weight and returns
+  PCC 0.00 +- 0.01; with a bf8 weight it is refused. 16x32 / 32x32 block-float outputs are right (PCC 1.0 / 0.985).
+- **F4: 8x32 with transpose_a is beyond tt-metal.** Refused by every config (tile.cpp:41: a transposed 8 x 32 tile,
+  32 x 8, is not a tile shape), 16x32 too (the in0 tile width check); 32x32 transpose_a runs (PCC 1.0). automatmul
+  refuses it as before.
+- **F1 above 128 rows with a block-float weight:** tt-metal's default / 1D / 2D refuse 8x32 with a bf8 / bf4 weight
+  (QB2 292943); its reuse config: DEVICE_TINY2. The tiny 2D with a block-float weight at 8 rows (debug hook
+  TINY8_BFPW=1) is validated on device before it is offered.
+- **The tiny-tile pair (hw::mm_pair_cycles, th < 32), probe QB2 292943.** One core, the BANDS spill loop's matmul_block
+  calls on resident operands (scratchpad/tiny2/probe tp_mm.cpp / tp_lab.py), the per-call slope from 4 and 16 K tiles
+  per Dst acquire: per pair HiFi2 22.1-22.5 (8 rows) / 24.1-24.5 (16) / 34.1-34.5 (32, the existing form), HiFi4
+  46.1 / 48.1, at every subblock of >= 2 pairs; fp32 and bf16 activations alike; LoFi bf4 unpack-bound by subblock
+  shape (wide 15.1 + 8 / sw, tall 20.35 + 2.8 / sh, 1x1 27). Mechanism: an in0 tile of <= 16 rows is the "16x32" in0
+  class of llk_math_matmul.h: 8 MVMULs per fidelity phase, not th / 8 x 4, + the partial-face MOP's turnaround: 11.05 /
+  12.05 cycles per pair per phase (K, stamped: C_TINY_PH8 / PH16). The old form (max(17, th / 8 x 4 x phases)) priced
+  an 8-row HiFi4 pair at 17 against 46: TINY's 8-row bf16 spill plans ran 1.3-1.85x their price (QB2 M 56 8192 x 2048
+  P1c1k1: 75.7 -> 148.3 priced, 139.9 measured). Lands with NAT14's clock duty (the FPU activity of a tiny pair is its 8
+  MVMULs x phases, not the pair's unpack-bound cycles): alone it over-prices TDP-bound cells (Galaxy 0.63-0.76).
+- **(c) 8-row M 33-128 one-band picks over tt's 1D (TINY 2.71's open item).** Their BANDS price missed the pair above;
+  with the joint fix the planner picks among BANDS / tiny 1D / 2D at the measured costs: DEVICE_TINY2.
+- **(a) K split at short K:** DEVICE_TINY2 (zones of k1 / k2 / k4 at M 9, K 512 / 1024, N 256, QB2 292950).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -14005,12 +14055,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   DRAM-bound; c3's bank term alone is 54.9 / 58.7 us against c2's 38.0 (offline, tree 31925541d93), so the miss is the
   cs = 3 reader layout's per-bank channel rate (channel_rates over the c3 strip set), not the tiny-tile pair. The
   right plan is a tie within 2 %; the pricing fix waits for a c3 bank-rate measurement (it did not fall out of the
-  K-split work, TINY2-a, §2.70).
-- **NAT7-1: tiny-tile classes still without a native 1D / 2D plan (open; §2.73).** Block-float 16x32 activations or
+  K-split work, TINY2-a, §2.74).
+- **NAT7-1: tiny-tile classes still without a native 1D / 2D plan (2D: CLOSED by TINY2 §2.74, 64 B-aligned slots; the 1D keeps whole 64 B pages).** Block-float 16x32 activations or
   outputs whose call has no BANDS plan (a weight read tile by tile): the 1D / 2D tiny-tile programs need 64 B-aligned CB
   slots for 544 / 272 B pages (BANDS's AMM_IN_DSTRIDE / AMM_OUT_DSTRIDE pattern); 8x32 activations with a block-float
   weight (tt-metal's 2D / 1D refuse those too). Sweep (1176 sharded calls): 70 such calls, refused as by the head.
-- **NAT7-3: a fused bias in the tiny-tile 1D / 2D programs (open).** tt-metal fuses a th x 32-tile bias in its 1D / 2D
+- **NAT7-3: a fused bias in the tiny-tile 1D / 2D programs (CLOSED by TINY2 §2.74).** tt-metal fuses a th x 32-tile bias in its 1D / 2D
   (SM, NAT6 R9b); NAT7's tiny programs take no bias (Planner::tiny2d_ok), so such calls stay on BANDS / GATHER where they
   fit (TINY2's R2 wiring keeps the retile route with a bias). Needs the bias CBs (3 / 8) in th-row tiles and the
   mm2d_compute bias pass validated on partial faces.

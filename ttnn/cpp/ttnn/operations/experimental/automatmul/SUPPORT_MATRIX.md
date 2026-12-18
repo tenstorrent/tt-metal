@@ -79,7 +79,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | L1 block-sharded ROW_MAJOR / COL_MAJOR | native (2D; COL_MAJOR iff transpose_mcast) | **native** (NAT) |
 | DRAM-sharded (any) | refused (the output buffer is bound as L1 [M]) | converted (written DRAM interleaved, then to_memory_config; beyond tt) |
 | bf16 / fp32 | native | **native** |
-| bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT) and 16x32 tiles (64 B-aligned CB slots, NAT-4); 8x32 tiles: **native** (TINY2 R10, DESIGN 2.70: packed by the BANDS kernel in 8x32 tiles, 272 / 144 B in 64 B-aligned slots, no typecast; NAT11's bf16 + typecast route overran typecast's buffer, defect T-1) |
+| bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT) and 16x32 tiles (64 B-aligned CB slots, NAT-4); 8x32 tiles: **native** (TINY2 R10, DESIGN 2.74: packed by the BANDS kernel in 8x32 tiles, 272 / 144 B in 64 B-aligned slots, no typecast; NAT11's bf16 + typecast route overran typecast's buffer, defect T-1) |
 | dtype=None | the input's dtype | the input's dtype |
 | ROW_MAJOR (untilize_out) | accepted in 1D (ttnn.matmul only) but **wrong on BH** (PCC 0.07) [M round 3] | converted (to_layout after the call; the only correct path on BH); recorded in last_info()["io"] and logged (NAT6) |
 | output_tensor of the call's own spec | native (with a bias: fused, written in place) | **native**, also with a row bias (fused, written in place; NAT6: was a copy) |

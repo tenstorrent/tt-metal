@@ -689,7 +689,7 @@ Mm2dProgram build_mm2d_program(
     // NAT7: tt-metal's tiny tiles (th 8 / 16 rows): the activation, output and partials CBs hold th x 32 tiles
     // (TileDescriptor), Mt / pcm / sh count th-row tiles; the tt in0 sender's TensorAccessor addresses the th-row pages;
     // the compute runs matmul_block (no mm_fast.h row loop: 32-row tiles only) on whole subblocks; no SwiGLU /
-    // transpose_a (Planner::tiny2d_ok). TINY2 (DESIGN.md 2.70): a fused bias in th x 32 tiles (bf16 / fp32; CBs 3 / 8 in
+    // transpose_a (Planner::tiny2d_ok). TINY2 (DESIGN.md 2.74): a fused bias in th x 32 tiles (bf16 / fp32; CBs 3 / 8 in
     // th-row tiles, mm2d_compute's bias pass as at 32 rows: NAT7-3), and block-float th-row pages in 64 B-aligned CB
     // slots (NAT7-1): the tt in0 sender already reads each tile into its DRAM-aligned slot; the writers read the output
     // at the slot stride (AMM_OUT_DSTRIDE) and write each tile's own size to its page

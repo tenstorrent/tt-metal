@@ -294,7 +294,7 @@ Tensor io_impl(
         }
         // tiny tiles are read by one BANDS band, batches folded: 16-row tiles up to 256 rows (NAT-4), 8-row tiles up to
         // 128 rows (TINY, DESIGN.md 2.71); above those, tiny tiles go to the 1D / 2D programs on th-row tiles (NAT7;
-        // TINY2 R2 / F1 / F2, DESIGN.md 2.72) when the planner has one for the call; a call it has none for is refused
+        // TINY2 R2 / F1 / F2, DESIGN.md 2.74) when the planner has one for the call; a call it has none for is refused
         // (NAT11 hotfix 2: never retiled, T-3)
         uint32_t rows_t = 0;
         if (th == 16 || th == 8) {
@@ -506,7 +506,7 @@ Tensor io_impl(
         }
     }
     // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; TINY2 R10
-    // (DESIGN.md 2.70): 8-row tiles the same way (272 / 144 B tiles in 320 / 192 B slots), no typecast: ttnn::typecast
+    // (DESIGN.md 2.74): 8-row tiles the same way (272 / 144 B tiles in 320 / 192 B slots), no typecast: ttnn::typecast
     // of th x 32 tiles writes 32x32 pages past its buffer (NAT11 diag10))
     const DataType core_dt = (bfp_out && bias.has_value() && !bias_try) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;

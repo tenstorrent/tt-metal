@@ -134,7 +134,7 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
 }
 
 bool Planner::tiny2d_ok(uint32_t th) const {
-    // TINY2 (DESIGN.md 2.70, NAT7-1): block-float th-row pages sit in 64 B-aligned CB slots (the 2D; plan1d keeps whole
+    // TINY2 (DESIGN.md 2.74, NAT7-1): block-float th-row pages sit in 64 B-aligned CB slots (the 2D; plan1d keeps whole
     // 64 B pages): a bf8 / bf4 16x32 activation (8x32 block-float activations: refused by tt-metal and matmul_io) and a
     // bf8 / bf4 output at 8 / 16 rows
     const auto any = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32 || d == Dt::BF8 || d == Dt::BF4; };
