@@ -25,7 +25,15 @@ void kernel_main() {
     }
 #ifdef INK_WIDE_PIPE
     auto params = TensorAccessor(TensorAccessorArgs<a.next_compile_time_args_offset()>(), get_arg_val<uint32_t>(17));
+    // CB6 pop is issued by UNPACK. PACK can still be reading the
+    // residuals. Recycle a bank only after result publication.
+    DataflowBuffer done(19);
+    unsigned sent = 0;
     const auto fetch = [&](unsigned task, unsigned half) {
+        if (sent++ >= 2) {
+            done.wait_front(1);
+            done.pop_front(1);
+        }
         ink::stripe::fetch<true>(
             p.local, p.blocks, p.controlled, p.branch(task), ink::wide::Input{p.row(task) + 16 * half}, params, 16);
     };
@@ -47,6 +55,8 @@ void kernel_main() {
             }
         }
     }
+    done.wait_front(2);
+    done.pop_front(2);
 #else
     if (p.controlled) {
         for (unsigned task = p.first; task < p.tasks(); task += p.stride) {

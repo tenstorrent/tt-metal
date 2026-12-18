@@ -1,4 +1,4 @@
-Current item: measure long prefill and 32K fp32 accuracy with six dynamic cache groups | started 2026-12-18 17:41:50 UTC | next: combine corrected projections in wide prefill | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
+Current item: protect overlapped inputs until the pack RISC finishes | started 2026-12-18 17:42:59 UTC | next: combine corrected QKV and output projections in wide prefill | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
 
 # Inkling 2 Mini on QB2
 
@@ -502,3 +502,11 @@ Last pair at visit 47 unscaled 2.05 → 1.22 s. All six layer outputs matched ex
 ### Traced causal prefill over a sliding page pool
 
 Estimate 0.18 h engineering and 0.045 h device. Trace dynamic 128 and 2048 row shapes for hybrid cache and use real long-reference text. At 2048 the 1.681 s median predicts a lower bound of ~27 s for 32K before accounting for the increasing global attention. The previously served 16-row path took 12.81 s for 4096 and would take ~102 s for 32K at constant per-token cost. Look for >3× improvement with exact reuse at page boundaries. Compare next-token logits on the 32K suffix as well as a cold versus shared final projection. Use activation precision selected by variant and six disjoint page groups.
+
+### Corrected wide QKV and WO projections
+
+Estimate 0.16 h. 485a14c355c matched all 96 intermediates and all 579 logits of the narrow XA build. 128-row dynamic chunks took 191.81, 200.51, 198.91, 208.33, 214.89 ms. Device 0.024 h. Additional isolated measurements at 52fa920d47e matched 75/75 grouped outputs and router records, with 3 of 2,895 expert sets changed by XA on injected activations against 14 by S. Ignore that isolated job's timings because the probe used only four replays of an eight-launch trace. A validation check in the timing helper now rejects non-multiples of eight.
+
+For wide QKV and WO, the lower faces are occupied by real input rows. Use distinct BF16 planes and accumulate each product independently in FP32, then combine in the same order as narrow. Extra useful MAC floor ~0.54 ms at 128 and 8.70 ms at 2048 over 48 visits. The current WO implementation costs 2.1/24.9 ms for one plane. Doubling it and the QKV distribution time suggests an extra 5–10 ms at 128, 60–130 ms at 2048. Check exactness across the first 579 tokens.
+
+Wide overlap trial a49929ad841 failed exactness on visit 0, 2048 MLP rows (631,616 values of 4,718,592, largest delta 3.84375). QKV passed and fell from 1897 to 1589 μs. At 128 rows QKV 206 → 214 μs, MLP 129 → 122 μs. The input CB is popped on UNPACK, but its contents stay live on the vector pack RISC. Enforce lifetime by waiting for the output publication two half-groups back, allowing only one speculative fetch. Estimate 0.04 h. Keep disabled until exact.

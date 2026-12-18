@@ -38,6 +38,11 @@ void kernel_main() {
             wide::barrier(group, p.local);
             stripe::writer<true>(p.local, p.blocks, p.controlled, p.branch(task), group, wide::Rows{row}, params, 16);
             result.wait_front(3);
+#ifdef INK_WIDE_PIPE
+            DataflowBuffer done(19);
+            done.reserve_back(1);
+            done.push_back(1);
+#endif
             if (p.mlp) {
                 for (unsigned j = 0; j < 16; ++j) {
 #ifdef INK_MOE_LOW_X

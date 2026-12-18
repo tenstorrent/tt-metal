@@ -80,6 +80,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, 216),
             *strips,
+            *([buffer(cores, 19, ttnn.bfloat16, 2)] if pipe else []),
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 17, ttnn.float32, 3),
         ],
