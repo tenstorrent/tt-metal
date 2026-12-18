@@ -11,6 +11,12 @@ import pytest
 import torch
 from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    Typecast,
+    get_golden,
+)
 from helpers.golden_generators import (
     ReshuffleRowsGolden,
     TilizeGolden,
@@ -70,6 +76,10 @@ from helpers.stimuli_generator import (
     generate_stimuli,
 )
 from helpers.target_config import TestTargetConfig
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -1786,16 +1796,32 @@ _INT16_TO_UINT8_SEEDS = (-1, -2, -64, -127)
 _INT32_TO_UINT16_SEEDS = (-1, -2, -64, -32768)
 
 
-def _quasar_typecast_integer(value, dst_format: DataFormat):
-    """Clamp onto the Quasar integer destination before the torch cast."""
-    v = int(value)
-    if dst_format == DataFormat.UInt8:
-        return min(max(v, 0), 255)
-    if dst_format == DataFormat.UInt16:
-        return min(max(v, 0), 65535)
-    if dst_format == DataFormat.Int8:
-        return max(-127, min(v, 127))
-    return v
+def typecast_golden(variant: QuasarSfpuVariant, src_A: torch.Tensor) -> torch.Tensor:
+    """The heavyweight golden for one typecast variant: the copy into Dest, the
+    SFPU cast, and the pack."""
+    # The Dest format the SFPU loads. A Float16_b input copied through SrcA into
+    # a 32-bit Dest lands there as fp32. A narrow integer unpacks to Dest in its
+    # own format even when Dest is 32-bit, and every such variant casts to a
+    # 32-bit format, which a 32-bit Dest stores the same way.
+    dest_format = variant.sfpu_src
+    if dest_format == DataFormat.Float16_b and variant.dest_acc == DestAccumulation.Yes:
+        dest_format = DataFormat.Float32
+    golden = get_golden(
+        DataCopySpec(
+            None if variant.unpack_to_dest else DataCopyType.A2D,
+            unpack_to_dest=variant.unpack_to_dest,
+            sfpu=Typecast(variant.sfpu_src, variant.sfpu_dst),
+        ),
+        QUASAR,
+    )
+    formats = variant.formats
+    return golden.run(
+        src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format in (DataFormat.Float32, DataFormat.Int32),
+        dest_format=dest_format,
+    )
 
 
 def _prepare_typecast_input(
@@ -2288,6 +2314,8 @@ def run_eltwise_unary_sfpu_quasar(
     dest_acc = format_variant.dest_acc
     is_typecast = mathop == MathOperation.Typecast
     _skip_ttsim_int32_to_int8(mathop, formats)
+    if is_typecast and not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight typecast golden")
 
     cfg = OP_CONFIG_BY_MATHOP.get(mathop)
     spec = (
@@ -2341,7 +2369,13 @@ def run_eltwise_unary_sfpu_quasar(
     num_faces = MAX_NUM_FACES
 
     if not is_perf:
-        if int32_case is not None:
+        if is_typecast:
+            golden_tensor = (
+                typecast_golden(format_variant, src_A)
+                if should_compute_direct_golden()
+                else None
+            )
+        elif int32_case is not None:
             golden_tensor = torch.tensor(
                 [int32_case.reference(int(x)) for x in src_A.flatten().tolist()],
                 dtype=format_dict[formats.output_format],
@@ -2391,21 +2425,11 @@ def run_eltwise_unary_sfpu_quasar(
             # float-only pipeline (float dst, tilize, FTZ) that would mangle integer values; applying
             # the op per element keeps integers intact, and for an element-wise op row-major order
             # already matches the packed result. A non-element-wise integer op would need its own path.
-            if _is_int32_to_fp16b(formats.input_format, formats.output_format):
-                # Explicit fp32 → bf16 RNE so planted 257/259 (and negatives) check the
-                # kernel's FP32_TO_FP16B nearest-even step, not an identity bit copy.
-                golden_tensor = src_A.to(torch.float32).to(torch.bfloat16)
-            else:
-                ops = UnarySFPUGolden().ops
-                op_res = [ops[mathop](x) for x in src_A.flatten().tolist()]
-                if mathop == MathOperation.Typecast:
-                    op_res = [
-                        _quasar_typecast_integer(v, formats.output_format)
-                        for v in op_res
-                    ]
-                golden_tensor = torch.tensor(
-                    op_res, dtype=format_dict[formats.output_format]
-                )
+            ops = UnarySFPUGolden().ops
+            op_res = [ops[mathop](x) for x in src_A.flatten().tolist()]
+            golden_tensor = torch.tensor(
+                op_res, dtype=format_dict[formats.output_format]
+            )
 
     if softplus_params is not None:
         beta, threshold = softplus_params
