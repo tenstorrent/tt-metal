@@ -21,12 +21,23 @@ void kernel_main() {
             load_scalar_tile<49>(0);
             dst = 1;
         }
+#ifdef INK_DOT_LEFT
+        // The inner expert coefficient has at most six fractional
+        // bits and fits in the first HiFi2 multiplier path on the left.
+        reconfig_data_format<SrcOrder::Reverse>(60, 0);
+        matmul_block_init<true>(60, 0, 0, 1, 1, 8);
+#else
         reconfig_data_format<SrcOrder::Reverse>(60, 1);
         matmul_block_init<true>(60, 1, 0, 1, 1, 8);
+#endif
         for (; dst < 4 && start < groups; ++dst, ++start) {
             for (uint32_t j = 0; j < size; ++j) {
                 const uint32_t k = start * size + j;
+#ifdef INK_DOT_LEFT
+                precise_product<1, 0>(k, k, dst);
+#else
                 precise_product<0, 1>(k, k, dst);
+#endif
             }
         }
         if (dst > 1) {

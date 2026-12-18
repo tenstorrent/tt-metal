@@ -37,14 +37,18 @@ def matrices(ckpt, root, visit):
     yield "W2", y, w2
 
 
-def projection(tensors, groups, mask_low):
+def projection(tensors, groups, mask_low, left):
     import ttnn
 
     from ..fabric import fp32_compute_config
     from ..layer import buffer, kernel, workers
 
     coords, cores = workers(72)
-    cfg = fp32_compute_config(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, unpack_to_dest_fp32=(49,))
+    cfg = fp32_compute_config(
+        math_fidelity=ttnn.MathFidelity.HiFi2 if left else ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        unpack_to_dest_fp32=(49,),
+    )
     cfg.enable_trisc2_rvv = True
     addresses = [x.buffer_address() for x in tensors]
     return ttnn.ProgramDescriptor(
@@ -62,7 +66,9 @@ def projection(tensors, groups, mask_low):
                 [],
                 cfg,
                 [(c, [groups]) for c in coords],
-                [("INK_MOE_PLANES", "8")] + ([("INK_MOE_MASK_LOW", "1")] if mask_low else []),
+                [("INK_MOE_PLANES", "8")]
+                + ([("INK_MOE_MASK_LOW", "1")] if mask_low else [])
+                + ([("INK_DOT_LEFT", "1")] if left else []),
             ),
         ],
         cbs=[
@@ -89,7 +95,7 @@ def describe(y, ref):
     return "/".join(f"{v:.5g}" for v in errors(y, ref))
 
 
-def check(mesh, x, w, groups, mask_low):
+def check(mesh, x, w, groups, mask_low, left):
     import ttnn
 
     from ..platform_probe import traced_us
@@ -111,11 +117,17 @@ def check(mesh, x, w, groups, mask_low):
         ttnn.Shape([72, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     tiles = torch.cat([column_tiles(rank) for rank in w])
+    if left:
+        assert mask_low and not torch.count_nonzero(w.view(torch.int16) & 1)
+        packed = packed.view(4, 32, 72, 32).permute(0, 2, 3, 1).reshape(4, 2304, 32).contiguous()
+        tiles = tiles.view(-1, 32, 32).transpose(1, 2).contiguous().view_as(tiles)
     tensors = [upload(mesh, packed, shard=True), upload(mesh, tiles, shard=True), out]
     for count in groups:
-        desc = projection(tensors, count, mask_low)
+        desc = projection(tensors, count, mask_low, left)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
         values = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+        if left:
+            values = values.transpose(2, 3)
         result = values.transpose(1, 2).reshape(4, 32, 2304)
         a, b = result[:, :n], result[:, 16 : 16 + n]
         total = a + b
@@ -153,7 +165,14 @@ def main():
         default=[1, 2, 3, 4, 8, 12, 24, 72],
     )
     ap.add_argument("--mask-low", action="store_true")
+    ap.add_argument(
+        "--left",
+        action="store_true",
+        help="Compare each fully masked HiFi4 product with HiFi2 on W-transpose times X-transpose",
+    )
     args = ap.parse_args()
+    if args.left and not args.mask_low:
+        ap.error("--left requires --mask-low")
     torch.set_num_threads(2)
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"
@@ -167,7 +186,9 @@ def main():
         for visit in args.visits:
             for name, x, w in matrices(ckpt, golden, visit):
                 print("visit", visit, "matrix", name, flush=True)
-                check(mesh, x, w, args.groups, args.mask_low)
+                for left in (False, True) if args.left else (False,):
+                    print("orientation", "left" if left else "right", flush=True)
+                    check(mesh, x, w, args.groups, args.mask_low, left)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

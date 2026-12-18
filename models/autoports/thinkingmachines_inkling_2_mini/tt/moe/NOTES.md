@@ -98,6 +98,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:38 | Reworked partial sum comparison | 0.05 | 0.008 | ef449ab750 matched the full baseline and failed mode 1 at 59.95 gain. |
 | 23:39 | B1 projection snapshots | 0.12 | 0.045 | Offline build succeeded. Added diagnostics to capture post-gate state and each transition of the down sum. |
 | 23:42 | Sparse row writes on masked expert weights | 0.2 | 0.08 | Native narrow and team builds passed without vector spills. Host checked 9000 single-column and paired ring slots. |
+| 23:46 | HiFi2 with left inner weights on isolated dots | 0.09 | 0.04 | Native orientation build and 24×2 checkpoint samples passed. |
+| 23:50 | 14684e690e, W13 quarters with ordinary and FINE_A tails | 0.04 | 0.031 | 40 exact B1/B16 schedule comparisons passed, W2 grouped accumulation remains unverified. |
 
 ### Device results on 8f3296e606b
 
@@ -611,3 +613,18 @@ Use the precision probe with --mask-low and the WEIGHT_MASK diagnostic after CAC
 For each K tile, the previous fully masked schedule wrote eight BF16 tiles of input masks regardless of the sparsity pattern. The new schedule clears CB60 once and writes just the nonzero rows of each of eight weight tiles. The eight phases of the dot remain in order and each operand pair contains exactly the same product. The narrow ring has three groups of eight masks. Paired prefill uses two groups of sixteen masks in 64 KiB. Input activations stay resident.
 
 The write bound per full B16 wave drops from 3.54 to 0.44 MB per worker, or 10.24 µs before accounting for instruction issue. The matrix bound is still 81.92 µs. At 2048 tokens, paired W13 and W2 need 21492 masked weight tiles per worker. Their 44.0 MB of writes cost at least 1.02 ms alongside the existing 8.2 ms math floor and about 3 ms in routing and other scheduling. Initial targets are 40–55 ms for 48 B16 layers and 13–17 ms per 2048-row visit.
+
+### Left-oriented products
+
+Check the identical grouped contractions with transposed inner weights on the left and inputs on the right using `tt.moe.dot_probe --mask-low --left --groups 1 2 4 8`. Each inner coefficient in the sampled W13 and W2 matrices from the first 24 visits had a zero final BF16 bit. Verify this condition again in every device trial. Keeping six fractional bits on the left operand with HiFi2 should halve the matrix floor to 41 µs per fully masked B16 wave and 4.1 ms per 2048-row prefill visit. Transposition, masking and downstream activation order may limit any practical gain.
+
+### Fully masked low terms and W13 controls
+
+14684e690e compared original and cached single-row, ahead, push, blocked routing at visits 0/5/18/23/47. Eight expert and router planes, router partial sums, precise SiTU and normalization, with low-term lane masks. The route choices and output bits agreed within each schedule comparison. W13 quarters alone (SUM=3) are correct. The remaining SUM=1 failure needs W2 isolation.
+
+| Tail | W13 groups | B1/B16 median stage µs | Mean ppm vs CPU | Mean ppm using device routes | Device-route gain ppm |
+|---|---|---|---|---|---|
+| Ordinary | 1 | 139.7/4579 | 4.38/4.89 | 3.90/3.93 | 0.265/0.425 |
+| Ordinary | 4 | 141.1/4578 | 4.29/4.85 | 3.72/3.62 | −0.040/0.051 |
+| FINE_A | 1 | 151.9/5799 | 3.99/4.49 | 3.41/3.42 | 0.280/0.433 |
+| FINE_A | 4 | 153.3/5840 | 3.84/4.42 | 3.22/3.30 | 0.125/0.072 |
