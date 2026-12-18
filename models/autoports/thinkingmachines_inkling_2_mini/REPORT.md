@@ -1,4 +1,4 @@
-Current item: stage hybrid adapter and 32K replay controls | started 2026-12-18 17:56:42 UTC | next: compare correction planes and warm all serving traces | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
+Current item: reduce redundant vector work in the prompt and decode controllers | started 2026-12-18 17:59:33 UTC | next: check precision sweeps and combine the live adapter | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
 
 # Inkling 2 Mini on QB2
 
@@ -630,3 +630,11 @@ At 32K on 436 scored positions, KL mean 0.01944, p95 0.06327 and top-1 95.41%. B
 |33152–33279|52|.00986|.03890|96.15|
 
 The full suffix, resumed 17+444 and serial teacher forcing yielded bit-identical final logits. The early bucket remains a defect to investigate. This measurement used the hardware graph below the vLLM adapter.
+
+### Vector reductions for the controller
+
+75ecc9653bf passed all exact checks with the two-slot PACK completion fence (0.008 device h). At 2048, visit 0/5/18/23 front μs dropped 1908→1551, 6002→4416, 17657→15419, 18572→16155. MLP μs 1745→1151, 1753→1156, 5926→5165, 5908→5157. At 128, visit 0 front regressed 206→213 and visits 18/23 MLP rose ~2–4 μs. Retain pipelining for larger prompts. 87ec43e484f passed all 579 positions wide vs narrow with the four low terms including QKV and WO after moving the mailbox calls (0.014 h device). The adapter tests at f69d2f496df now exercise separate and forked page leases with 48 per-layer inputs. 15 CPU contract and replay tests passed.
+
+At 49f5ff27fe2 all five visits matched with multicast release (0.006 h). B1 median gain 1.81 μs, range −6.41 to 7.72, B16 0.16 μs, range −3.81 to 8.24. Too noisy to select without a full trace.
+
+Estimate 0.10 h. In a single-block stripe, every token's query score cancels. Eliminate that dot product and aggregate 16 norms together, saving 15 of 16 reduction and inverse calls per 16-row stripe. The measured first-visit pipelined MLP bound is 1.15 ms per 2048. Expect ~0.5 ms per applicable stage. For multi-block stripes at B16 the measured products take 18.76 μs, mix 25.58 μs on a controlled visit. Store reduce results directly to their final scalar positions and reuse each coefficient for three vectors, expecting ~5 μs per branch or ~20 ms per 2048 across all visits.
