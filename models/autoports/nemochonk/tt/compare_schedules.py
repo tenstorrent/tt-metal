@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-MODES = ("keys", "batch", "single", "ahead", "networks")
+MODES = ("keys", "batch", "single", "ahead", "late", "networks")
 
 
 def plan(mode, batch, contexts):
@@ -50,6 +50,17 @@ def plan(mode, batch, contexts):
             ("digits", {"E.batch_unpack": 3, "*.batch_digits": 1}),
             ("bins", {"E.batch_unpack": 3, "*.histogram": 1}),
             ("compact", {"E.batch_unpack": 3, "*.batch_digits": 1, "*.histogram": 1}),
+        ]
+    if mode == "late":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Delayed reads require B1 with a standard context")
+        return [
+            ("control", {}),
+            *(
+                (f"lead{t}_{p}", {"E.ahead": (t * 1000, p, 2)})
+                for p, delays in ((80, range(64, 77, 2)), (64, (68, 72, 76)), (48, (68, 72, 76)))
+                for t in delays
+            ),
         ]
     if mode == "ahead":
         if batch != 1 or max(contexts) > 73728:

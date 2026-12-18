@@ -90,7 +90,7 @@ def prepare_experts(p, model):
     # with the lane-local records. Compare against the active control.
     p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
     if Prompt.local_plans:
-        assert Prompt.dram_reorder == 0 and Prompt.lane_bias == 0
+        assert Prompt.dram_reorder == 0 and Prompt.lane_bias == 0 and not Prompt.local_reads
     p.inputs([1], 0, 0)
     for index, (kind, op) in enumerate(zip("I" + model.pattern, p.bindings[4096].programs, strict=True), -1):
         op()

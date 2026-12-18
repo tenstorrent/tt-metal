@@ -43,6 +43,7 @@ class Prompt:
     gate_panels = True
     planner = None
     local_plans = False
+    local_reads = None
     lane_bias = 0
     lane_plan = 0
     feed = 0
@@ -95,6 +96,9 @@ class Prompt:
             assert 1 <= rows <= 4096
         if self.local_plans and rows in (4096, 8192):
             assert layer.dual and Pipeline.balance == 0
+            if rows == 4096 and self.local_reads:
+                self.dram_reorder = self.local_reads.get("dram_reorder", 0)
+                self.lane_bias = self.local_reads.get("lane_bias", 0)
             self.lane_plan, self.planner, self.shared_ahead = 3, 4, 1
             self.w2_quarters, self.publish_rows = True, 4
         if self.gate_readers is None:

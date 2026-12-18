@@ -73,6 +73,8 @@ def flags(args):
         result.extend(["--coalesce-ms", str(args.coalesce_ms)])
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
+    if getattr(args, "expert_read", None):
+        result.extend(["--expert-read", args.expert_read])
     if getattr(args, "batch_route", None):
         result.extend(["--batch-route", args.batch_route])
     if getattr(args, "million_scan", None) is not None:
@@ -324,6 +326,7 @@ def run(base, args, stats, ids):
                 "pack_head",
                 "rolling_gdp",
                 "local_plans",
+                "expert_read",
                 "batch_unpack",
                 "short_projection",
                 "batch_route",

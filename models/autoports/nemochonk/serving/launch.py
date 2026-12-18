@@ -60,6 +60,11 @@ def interleave_options(parser):
         help="Use per-lane routing plans and delayed expert reads on split 4096-row prompts",
     )
     parser.add_argument(
+        "--expert-read",
+        choices=("first_half", "second_half", "all", "all_bias7", "all_bias12", "bias7"),
+        help="Reorder local 4096-row expert activations before DRAM reads",
+    )
+    parser.add_argument(
         "--short-projection",
         action=argparse.BooleanOptionalAction,
         help="Use 38 GDP readers and eight W1 tiles per ring on the 128-row prompt trace",
@@ -211,6 +216,8 @@ def options(argv=None):
         parser.error("--rolling-gdp needs --dual --shadow-v and the 4096-row trace")
     if args.local_plans and not (args.dual and args.prefill_4096):
         parser.error("--local-plans requires split weights and 4096-row prefill")
+    if args.expert_read and not args.local_plans:
+        parser.error("--expert-read requires --local-plans")
     if args.short_projection and not (args.dual and args.shadow_v):
         parser.error("--short-projection needs --dual --shadow-v")
     if args.batch_route and not (
@@ -311,6 +318,7 @@ def weight_environment(args):
         NEMO_SHADOW_V=str(int(bool(args.shadow_v))),
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),
+        NEMO_EXPERT_READ=getattr(args, "expert_read", None) or "",
         NEMO_LOCAL_PLANS=str(int(bool(args.local_plans))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",

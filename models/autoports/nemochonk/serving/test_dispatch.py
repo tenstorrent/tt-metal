@@ -99,6 +99,19 @@ class TestDispatch(unittest.TestCase):
         for key in extra:
             self.assertEqual(env["NEMO_" + key[2:].upper().replace("-", "_")], "1")
 
+    def test_expert_read(self):
+        from ..tt.compare_prompt import local_schedules
+
+        base = "--dual --prefill-4096 --local-plans --expert-read".split()
+        for name in local_schedules():
+            config = options([*base, name])
+            self.assertEqual(options(flags(config)).expert_read, name)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_EXPERT_READ"], name)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(["--dual", "--no-local-plans", "--expert-read", name])
+
     def test_candidate_routes(self):
         from . import shadow, sweep
 

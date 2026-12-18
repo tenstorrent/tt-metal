@@ -21,6 +21,7 @@ class Compare(unittest.TestCase):
             ("networks", 16, 32768),
             ("single", 1, 4096),
             ("ahead", 1, 32768),
+            ("late", 1, 32768),
         ]:
             stages = [
                 SimpleNamespace(key_network=0, pull_exchange=None, projection_vc=0, histogram=0, batch_digits=0)
