@@ -79,7 +79,10 @@ class QW:
 
 
 DBG = int(os.environ.get("DBG", "0"))
-GQ = int(os.environ.get("GQ", "0"))  # golden in the device weight formats (bfp8 weights, bf16 x)
+GQ = int(os.environ.get("GQ", "0"))
+DEVQ = int(
+    os.environ.get("DEVQ", "1")
+)  # debug partial check: S from the device q  # golden in the device weight formats (bfp8 weights, bf16 x)
 TIE_REL = 5e-3  # bf16 comp keys and iq: per-score relative error ~1e-3
 # attention-core dump layout (kernel att_dump): (name, tiles, fp32?)
 DUMP = [
@@ -176,7 +179,15 @@ def debug_dump(D, gold, B, G, pos, extra=None):
                 allowed[: 4 * nb] = False
                 for b in dsel:
                     allowed[4 * b : 4 * b + 4] = True
-            S = gi["qn"][c] @ Kf.T  # [8, p+1]
+            qd = rows_of(dl["q"], 8)
+            print(
+                f"  device q vs golden q: pcc {pcc(qd, gi['qn'][c]):.7f} max rel {((qd - gi['qn'][c]).abs().max() / gi['qn'][c].abs().max()).item():.2e}"
+            )
+            Sg, Sd = gi["qn"][c] @ Kf.T, qd @ Kf.T
+            print(
+                f"  S from device q vs golden q: max abs diff {(Sg - Sd)[:, allowed].abs().max().item():.4f}, max |S| {Sg[:, allowed].abs().max().item():.2f}"
+            )
+            S = Sd if DEVQ else Sg  # [8, p+1]
             Mh = Ms
             bad = []
             for j in range(G):
@@ -437,8 +448,9 @@ def main():
                 f"chip{c}: mixed x pcc {px:.6f} | attn out (gated) pcc {po:.6f} | hyper delta pcc {ph:.6f} "
                 f"maxabs {(hout[c,:B]-gold['hn'][:B]).abs().max():.4f}"
             )
-            for u in range(min(B, 4)):
-                print(f"   user {u} pos {int(pos[u])}: attn out pcc {pcc(dbgo[c, u], gold['o'][c][u]):.6f}")
+            pu = sorted((pcc(dbgo[c, u], gold["o"][c][u]), u) for u in range(B))
+            for v, u in pu[:4]:
+                print(f"   user {u} pos {int(pos[u])} (pos%4 {int(pos[u]) % 4}): attn out pcc {v:.6f}")
             ok &= px > 0.9999 and po > 0.999 and ph > 0.999
         same = (hout[0, :B] - hout[1, :B]).abs().max().item()
         print(f"chips identical hyper out: maxabs diff {same}")
