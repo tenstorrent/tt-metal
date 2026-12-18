@@ -1,4 +1,4 @@
-Current item: compare full scaled precision and overlapped attention at 32K | started 2026-12-18 17:30:09 UTC | next: cut short-step front and fabric overhead | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: direct TP sum into convolution and local stripe synchronization | started 2026-12-18 17:31:38 UTC | next: isolate QKV staging cost and precision | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
 
 # Inkling 2 Mini on QB2
 
@@ -428,3 +428,33 @@ Estimate 0.07 h. The 96-worker QKV schedule runs 96 successive 16-row groups per
 At e7910ff757e, separate expert factors plus two-term input and activation corrections (XA), vector RMS and rational gates passed the ten checks. Device 0.0056 h. Timings in μs in visit order 0,5,18,23,47 at B1 209,212,256,263,214 and B16 1087,1074,1286,1173,1001. Median single-user increment over 59f72534bd1 ~12 μs/visit, a projected 0.58 ms per step.
 
 Estimate 0.05 h device and 0.025 h setup for an alternate using separate FP32 outer factors alone (S). Same vector RMS and rational gates. Add team attention reduction, overlap QK with softmax and use polynomial exp. The isolated f0480e816eb attention probe saved ~61 μs/local and ~195 μs/global at B16 32K, projecting a ~4 ms reduction over fixed splitting. Move the expert writer's work ahead of the last expert column, a projected 0.73 ms B16 and 0.02 ms B1 from aa6341459e. Compare both against fp32 and test bitwise equality of serial and chunked results before considering either.
+
+**c3776a00ca5**, 0.026 device h. XA, resident QKV weights, dual and trimmed expert reads, fixed partition with fast output broadcast, vector RMS and rational gates. All 579 logit rows matched serial vs 16-row chunks. Short KL mean 0.01606, p95 0.04933 and 96.56% top-1 (553 scored). Versus e7c0abf8fbe mean KL improved 19.5% but 0–127 still contributes 77% of the total KL. Bucket means / p95 / top-1 for 0–127, 128–255, 256–383, 384–511, 512–578 respectively 0.05338 / 0.15986 / 92.19%, 0.00576 / 0.02003 / 97.66%, 0.00407 / 0.01320 / 98.44%, 0.00426 / 0.01935 / 99.15%, 0.00561 / 0.03202 / 94.23%.
+
+Same synthetic replay and live expert unions as before. Stage cells contain measured / floor / excess μs. Combine gates and projection because QKV fetch overlaps the gates. B1 32K improved by 0.514 ms despite the precision change. On the profiled timeline the overlap moved 0.681 ms from QKV into the preceding stage. Together the two phases improved by 0.120 ms. MoE improved 0.149 ms, attention + O 0.198 ms and TP + conv 0.161 ms. B16 32K improved by 2.900 ms. The precision work cost an additional 1.531 ms in its expert stage.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.8298 | 5.0086 | 42.34% |
+| 1 | 4,096 | 12.2638 | 5.1437 | 41.94% |
+| 1 | 32,768 | 13.0390 | 5.6024 | 42.97% |
+| 1 | 1,048,448 | 41.5104 | 21.8533 | 52.65% |
+| 16 | 128 | 52.0796 | 15.9205 | 30.57% |
+| 16 | 4,096 | 59.3602 | 18.0119 | 30.34% |
+| 16 | 32,768 | 72.2111 | 25.4374 | 35.23% |
+| 16 | 1,048,448 | 522.9015 | 285.3815 | 54.58% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3547 / 1157 / 2390 | 1893 / 354 / 1538 | 1298 / 6 / 1292 | 4381 / 3041 / 1340 | 712 / 450 / 261 |
+| 1 | 4,096 | 3549 / 1157 / 2392 | 2263 / 490 / 1774 | 1362 / 6 / 1356 | 4378 / 3041 / 1337 | 711 / 450 / 261 |
+| 1 | 32,768 | 3547 / 1157 / 2390 | 2997 / 948 / 2049 | 1369 / 6 / 1364 | 4381 / 3041 / 1340 | 745 / 450 / 295 |
+| 1 | 1,048,448 | 3685 / 1157 / 2528 | 29653 / 17199 / 12454 | 2913 / 6 / 2908 | 4380 / 3041 / 1339 | 879 / 450 / 429 |
+| 16 | 128 | 14906 / 1157 / 13749 | 7350 / 539 / 6811 | 4923 / 88 / 4836 | 24072 / 13687 / 10385 | 828 / 450 / 378 |
+| 16 | 4,096 | 14905 / 1157 / 13748 | 14597 / 2700 / 11896 | 4869 / 88 / 4782 | 23859 / 13617 / 10242 | 1130 / 450 / 680 |
+| 16 | 32,768 | 14902 / 1157 / 13745 | 26570 / 10040 / 16530 | 5714 / 88 / 5626 | 23956 / 13702 / 10254 | 1069 / 450 / 619 |
+| 16 | 1,048,448 | 14913 / 1157 / 13756 | 453510 / 270054 / 183456 | 29346 / 88 / 29258 | 23853 / 13632 / 10220 | 1280 / 450 / 829 |
+
+### Reduce live TP rows in the convolution
+
+Estimate 0.075 h. B1 has two valid 16-value vectors in each 32×32 tile. Preserve the paired FP32 reduction order on those vectors and perform the sum in the convolution pack RISC, avoiding full-tile SFPU adds and pack/unpack. At 96 reductions per token a saving of 1 μs per call is 0.096 ms. The first output needs a three-way synchronization per MLP stripe because each 96-channel reader consumes exactly three 32-channel writes, with an upper bound of 0.126 ms from removing the global barrier. Target a combined 0.16 ms B1 gain. Test exact equality over multiple row counts.

@@ -5,9 +5,14 @@
 #include "shape.hpp"
 namespace ink::conv {
 inline void compute(unsigned rows, bool chunk, bool add_base) {
-    DataflowBuffer x(17), in(32), out(33);
+#ifdef INK_TP_CONV
+    constexpr unsigned source = 4, tiles = 4;
+#else
+    constexpr unsigned source = 17, tiles = 1;
+#endif
+    DataflowBuffer x(source), in(32), out(33);
     in.wait_front(3);
-    x.wait_front(1);
+    x.wait_front(tiles);
     out.reserve_back(1);
     auto tile = x.get_tile_address(0);
     auto aux = in.get_tile_address(0);
@@ -21,7 +26,13 @@ inline void compute(unsigned rows, bool chunk, bool add_base) {
             continue;
         }
         for (unsigned j = 0; j < 32; j += 16) {
-            auto v = read(src + i * 16 + j * 16);
+            const float* row = src + i * 16 + j * 16;
+            auto v = read(row);
+#ifdef INK_TP_CONV
+            // Keep exactly the same rank tree as fabric_reduce. Only live rows
+            // participate, so no reads from unused tile faces are necessary.
+            v = add(add(v, read(row + 1024)), add(read(row + 2048), read(row + 3072)));
+#endif
             save(y->raw[i] + j, v);
             auto c = mul(v, read(a->taps[0] + j));
             for (unsigned d = 1; d <= 3 && d <= a->pos[i]; ++d) {
@@ -37,7 +48,7 @@ inline void compute(unsigned rows, bool chunk, bool add_base) {
     }
 #endif
     out.push_back(1);
-    x.pop_front(1);
+    x.pop_front(tiles);
     in.pop_front(3);
 }
 }  // namespace ink::conv

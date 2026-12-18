@@ -10,6 +10,8 @@ import ttnn
 
 
 def traced_us(mesh, launch, *, repeats=64):
+    if repeats < 8 or repeats % 8:
+        raise ValueError("Trace measurements require a positive multiple of eight replays")
     launch()
     ttnn.synchronize_device(mesh)
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)

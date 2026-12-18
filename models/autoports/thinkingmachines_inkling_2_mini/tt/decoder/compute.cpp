@@ -38,7 +38,9 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #endif
 }
 static __attribute__((noinline)) void finish(const Plan& p, bool mlp) {
+#ifndef INK_TP_CONV
     fabric_reduce();
+#endif
     conv::compute(p.rows, p.chunk, mlp || !p.save);
 }
 }  // namespace ink::decoder

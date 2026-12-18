@@ -98,6 +98,7 @@ if __name__ == "__main__":
         choices=VARIANTS,
         default=(),
     )
+    ap.add_argument("--compare", nargs="+", choices=VARIANTS, default=())
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     args = ap.parse_args()
@@ -128,6 +129,13 @@ if __name__ == "__main__":
                 for left, right in zip(sample, samples[-1]):
                     common = min(len(left), len(right))
                     torch.testing.assert_close(left[:common], right[:common], atol=0, rtol=0)
+            if args.compare:
+                for fabric, original in zip(fabrics, samples):
+                    print("comparing", args.compare)
+                    result = check(fabric, weights, golden, visit, (*args.variant, *args.compare))
+                    for a, b in zip(original, result):
+                        torch.testing.assert_close(a, b, atol=0, rtol=0)
+                    print("identical", visit, fabric.valid_rows)
             del weights
     finally:
         ttnn.close_mesh_device(mesh)

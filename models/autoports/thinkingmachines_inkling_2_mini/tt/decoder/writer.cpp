@@ -200,7 +200,22 @@ void kernel_main() {
         pos,
         pages);
     mark(7);
+#ifdef INK_LOCAL_SYNC
+#ifndef INK_STRIPE
+#error "Local synchronization requires 96-channel MLP stripes"
+#endif
+    // Each MLP reader consumes only these three 32-channel writers.
+    // Semaphore 1 was cleared before QKV. The next Group::finish
+    // cannot publish it until all 24 MLP producers have read their inputs.
+    noc_semaphore_inc(grid.remote(p.worker / 3, get_semaphore(1)), 1);
+    if (p.worker < 24) {
+        Semaphore<> arrived(1);
+        arrived.wait(3);
+        arrived.set(0);
+    }
+#else
     sync(grid);
+#endif
     mark(8);
     prepare(p, true);
     mark(9);

@@ -4,6 +4,8 @@
 
 VARIANTS = (
     "INK_STRIPE",
+    "INK_TP_CONV",
+    "INK_LOCAL_SYNC",
     "INK_MULTICAST",
     "INK_DIRECT",
     "INKLING_FIXED_SPLITS",
