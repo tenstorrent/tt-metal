@@ -223,11 +223,11 @@ def main():
         "--schedule",
         type=int,
         nargs="+",
-        choices=(*range(64), *range(96, 128)),
+        choices=[s for s in range(256) if not s & 64 or s & 32],
         default=[0],
         help="B16 BF16 GDP. Bits 0–5 defer W2, combine 8-row groups, rotate state reads, preload states, "
         "pull readout tiles and defer paired state writes until W2 finishes. Bit 6 combines "
-        "two independent triangular solves and requires bit 5.",
+        "two independent triangular solves and requires bit 5. Bit 7 swaps the recurrence NoCs.",
     )
     p.add_argument("--control", action="store_true")
     a = p.parse_args()

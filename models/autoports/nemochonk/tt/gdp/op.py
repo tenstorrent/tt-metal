@@ -61,6 +61,7 @@ def stage(
     excluded=None,
     routing=(),
     collectors=(),
+    reverse_noc=False,
 ):
     """Return (kernels, cbs, semaphores) for merging with a projection program."""
     assert 1 <= rows <= 16
@@ -158,9 +159,17 @@ def stage(
         ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
     )
     compute.unpack_to_dest_mode = vector(modes) if vector else modes
+    if reverse_noc:
+        # Only change recurrence workers. W1 and W2 stay on NoC0.
+        assert compact and rows == 16 and groups == 8 and not head_waves
+        reader = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
+        writer = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
+    else:
+        reader = ttnn.ReaderConfigDescriptor()
+        writer = ttnn.WriterConfigDescriptor()
     kernels = [
-        kernel("reader", ttnn.ReaderConfigDescriptor(), [packed, history, state], [address(projected), phys.x, phys.y]),
+        kernel("reader", reader, [packed, history, state], [address(projected), phys.x, phys.y]),
         kernel("compute", compute, []),
-        kernel("writer", ttnn.WriterConfigDescriptor(), [state], [address(result), phys.x, phys.y]),
+        kernel("writer", writer, [state], [address(result), phys.x, phys.y]),
     ]
     return kernels, cbs, sems

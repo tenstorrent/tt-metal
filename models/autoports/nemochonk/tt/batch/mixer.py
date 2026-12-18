@@ -100,6 +100,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             head_waves=waves,
             both_gates=both_gates,
             paired_conv=both_gates and paired_conv,
+            reverse_noc=bool(schedule & 128),
             round_sources=stage.round_compact,
             short_rows=stage.short_compact and overlap,
             excluded=involved,

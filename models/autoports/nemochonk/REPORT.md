@@ -1,4 +1,4 @@
-Current item: Test two-pass arithmetic on exact BFP8 input groups | Started 2026-12-18T15:29:20Z | Next: Reduce B1 histogram and score synchronization | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Separate batched GDP recurrence and W1 reads across NoCs | Started 2026-12-18T15:29:56Z | Next: Resolve T4096 latency variation and tune B1 DSA | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1278,3 +1278,5 @@ Index precision screening estimate 0.08 h. At C1048576, 256→136 B per key woul
 15:29 UTC. 1797607697 4345b21127 native W1 storage matched its shadow. Layer times 113.259→106.743, 112.901→106.511, 112.277→107.120 µs. 1797607639/7656/7668 DSA T384 all exact. Four-row publish 799/1206/1595/2079 µs, tagged interleaving 764/1164/1594/2023 and interleaved local index 4 764/1192/1520/1885 at P0/2048/16384/32384. Wait for T4096. GDP T128 shares no grouped input columns, so the directed bits are inactive. T1024 control vs directed estimate 0.02 h.
 
 BFP8_B exact layout two-phase arithmetic, estimate 0.07 h. CPU packed test 50,331,648 weights, analytic result and product test in [split expert report](tt/moe/prompt/dual.md). FPU floor 2.63→1.32 ms vs 5.03 ms for BFP8_B reads. Expect 0–300 µs saving per layer in T4096.
+
+15:30 UTC. Move GDP recurrence state reads to the opposite NoC at B16. Estimate 0.05 h. At queue depth eight the last state page was 50.3 µs later than at depth four in 1797604308. The 3 MiB recurrence state has a 6.14 µs DRAM floor. Seek up to this saving via deeper W1 queues on NoC0. 1797602518 0c2d31765e B1 DSA early release exact but 136.084→142.103 µs at C32768, 240.173→233.272 at C131071. Keep schedule 2 at C32768.
