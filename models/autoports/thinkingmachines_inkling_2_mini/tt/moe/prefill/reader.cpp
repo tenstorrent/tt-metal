@@ -23,20 +23,27 @@ inline void shared_pair(const Tensor& pair, uint32_t base, uint32_t x, uint32_t 
             noc.async_read_barrier();
             ready.wait_min(peers);
             ready.set(0);
+            // CB1 is still being produced. The source address must follow
+            // the reserved chunk, even when the consumer trails by a chunk.
+            const auto reserved = buf.get_write_ptr();
             if (peers == 1) {
                 noc.async_write(
-                    buf, UnicastEndpoint{}, chunk * 2048, {}, {.noc_x = x, .noc_y = last, .addr = buf.get_write_ptr()});
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    chunk * 2048,
+                    {.addr = reserved},
+                    {.noc_x = x, .noc_y = last, .addr = reserved});
                 noc.async_write_barrier();
                 sent.up(noc, x, last, 1);
             } else {
                 const uint32_t y_start = noc_index == 0 ? first + 1 : last;
                 const uint32_t y_end = noc_index == 0 ? last : first + 1;
                 noc.async_write_multicast(
-                    buf,
+                    UnicastEndpoint{},
                     MulticastEndpoint{},
                     chunk * 2048,
                     peers,
-                    {},
+                    {.addr = reserved},
                     {.noc_x_start = x,
                      .noc_y_start = y_start,
                      .noc_x_end = x,
