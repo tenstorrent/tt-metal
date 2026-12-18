@@ -15655,6 +15655,16 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   data on device (292611). Suspects: the in0 transpose pass's unpacker / packer reconfiguration back to 2-face tiles
   (transpose_init / pack_reconfig_data_format on the 4-face in0 CB), and the bf4 pack after a tf32 SrcB. Not probed on
   tt-metal yet.
+- **NAT8-4: 32x16 prices against the device (QB2 exabox 292611, tree 3d16f62fd0d; ABBA, forced 1D / 2D, us priced /
+  measured).** decode M 32 K = N = 4096 bf8: 1D 58.3 / 65.0, 2D 133.4 / 102.6; M 128 N 1040 bf16: 1D 20.8 / 21.7,
+  2D 27.9 / 24.5; M 512 K = N = 4096 bf8: 1D (4 x 1) 159.5 / 200.0, 2D 186.3 / 188.8; M 1024 K 8192 N 1536 bf8 LoFi:
+  2D 169.1 / 154.6; M 4096 K 4096 N 2048: 2D 454.8 / 627.5; M 256 bf4 LoFi + silu (math_approx_mode=False): 1D 54.0 /
+  54.6, 2D 57.2 / 46.6. The 2D in1 exposure (exp_in1) is over-priced where it binds (decode, M 128, bf4: the tile-by-tile
+  read of 576 / 320 B pages), the 1D compute under-priced at M 512 (matmul_block on 1-column subblocks), the 2D compute
+  at M 4096 under-priced (or its solved clock high). Two picks are over tt-metal's best on the same I/O for it: M 512
+  (1D 200.0 vs tt 2D 192.6, 1.04; our 2D 188.8 would be 0.98) and M 256 bf4 + silu (1D 54.6 vs tt 2D + fused silu
+  45.5, 1.20; our 2D 46.6, 1.025). Open: per-mechanism stamps (the il reader's small pages, matmul_block's per-call
+  cost on 1-column subblocks) before any price change.
 - **NAT8-1: the pack, reload and c_blk of [32, 16] tiles are priced at their 32x32 values (bounds, §2.69).** A
   one-core stamp of the pack section and the partials reload with 2-face tiles (act_probe / CMO's AMM_SKIP_MM probe)
   would replace them; they bind only at small K blocks (pack-bound subblocks) and in the last block's reload.

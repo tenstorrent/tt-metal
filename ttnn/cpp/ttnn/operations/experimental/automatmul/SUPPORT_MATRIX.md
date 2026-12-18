@@ -472,6 +472,34 @@ The conversion ops alone (traced, us):
 | GLX | add bias | 512 x 4096 | 29.7 |
 | GLX | transpose | 512 x 4096 | 29.7 |
 
+## Weights in 32x16 tiles: tt-metal vs automatmul, call by call (NAT8, DESIGN §2.69; exabox 292040 / 292611 QB2 probes)
+
+PCC vs torch fp32 of the operands as stored; tt = ttnn.matmul / ttnn.linear without a program config (its own path).
+
+| call with a 32x16-tile weight | tt-metal | automatmul | status |
+|---|---|---|---|
+| bf16 / bf8 / bf4 / fp32 weight, 32x32-tile bf16 / bf8 / fp32 input, DRAM or L1 interleaved output | native, 0.99997 | **native** (1D / 2D), 0.99999 | parity |
+| bf8 / bf4 output | 0.99994 / 0.98437 | **native**, 0.99997 / 0.98438 | parity |
+| fp32 input with a bf4 output | not probed | refused (wrong on device, 292611) | open (§4 NAT8-3) |
+| a [1, N] bias in 32x16 tiles (bf16 / fp32) | refused (TT_FATAL) | **native** (fused) | beyond tt |
+| a bias in 32x32 tiles, row-major, full [M, N], bf8 32x16 | refused (TT_FATAL: bias tile must be [in0 h, in1 w], or binary_ng's 32x32 check) | refused | parity |
+| linear activation= (relu, silu, gelu, selu, softplus) | refused (trailing unary_chain takes 32x32 tiles) | **native** (fused) | beyond tt |
+| program_config fused_activation (2D / 1D) | native | **native** (fused, activation=) | parity |
+| DRAM WIDTH_SHARDED weight | refused (dfb.cpp:63, not L1-resident) | **native** | beyond tt |
+| L1 interleaved / WIDTH_SHARDED weight | native | **native** | parity |
+| transpose_b; Tile((32, 16), transpose_tile=True) | refused (in1 tile height must be 32; transposed tile) | refused | parity |
+| row-major input | refused | refused | parity |
+| output_tile [32, 32] | refused | refused | parity |
+| L1 HEIGHT_SHARDED output | refused (shard grid fit) | refused | parity |
+| program_config untilize_out | wrong (PCC 0.06) | refused | beyond tt (refused, not wrong) |
+| transpose_a | not probed | refused (wrong on device, 292611) | open (§4 NAT8-3) |
+| 16x32 / 8x32-tile input (output [16, 16] / [8, 16]) | native, 0.99997 | refused | **gap** (follow-up) |
+| L1 WIDTH / HEIGHT_SHARDED input | native, 0.99996 / 0.99984 | refused | **gap** (follow-up) |
+| L1 WIDTH_SHARDED output | native, 0.99997 | refused | **gap** (follow-up) |
+| batched weight [B, K, N] | native, 0.99997 | refused | **gap** (follow-up) |
+| sparse_matmul experts in 32x16 tiles | native, 0.99989 | refused | **gap** (follow-up) |
+| fused collectives (4 tt signatures) | not established (the probe's tt calls failed for the 32x32 control too); tt's minimal_matmul / strided reduce-scatter count N / TILE_WIDTH | refused | open |
+
 ## Still refused, and why
 
 | configuration | why |
