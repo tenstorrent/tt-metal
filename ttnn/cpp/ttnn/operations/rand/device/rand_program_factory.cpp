@@ -22,11 +22,6 @@ using namespace tt::tt_metal;
 
 namespace {
 
-std::mt19937 rng(std::time(nullptr));
-std::uniform_int_distribution distribution(1, std::numeric_limits<std::int32_t>::max());
-
-auto get_random_seed() -> std::uint32_t { return distribution(rng); }
-
 constexpr const char* WRITER_KERNEL_PATH = "ttnn/cpp/ttnn/operations/uniform/device/kernels/writer_uniform.cpp";
 constexpr const char* COMPUTE_KERNEL_PATH = "ttnn/cpp/ttnn/operations/uniform/device/kernels/compute_uniform.cpp";
 
@@ -96,10 +91,8 @@ RandWorkSplit compute_rand_work_split(
 }
 
 // Seed of the stream every core draws from: each value is a function of the seed and its tile and position, so
-// the cores share it. Seed 0 asks for a fresh random seed on every dispatch.
-std::uint32_t rand_stream_seed(const RandDeviceOperation::operation_attributes_t& attrs) {
-    return attrs.seed != 0 ? attrs.seed : get_random_seed();
-}
+// the cores share it. prim::uniform has already replaced seed 0 with one fresh seed for the whole dispatch.
+std::uint32_t rand_stream_seed(const RandDeviceOperation::operation_attributes_t& attrs) { return attrs.seed; }
 
 // Per-core work assignment. Single-sourced so the cache-miss build (create_descriptor) and the
 // cache-hit patch (override_runtime_arguments) can never drift on core-group selection or tile_offset
