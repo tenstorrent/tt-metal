@@ -384,6 +384,7 @@ Expected step time after each, cumulative:
 | 2 | **Block top-k from ttnn ops.** View each row as G blocks (a free reshape: same tile order), take the top-32 per block (G tile rows in parallel), view the candidates as [32, 32G], add the block offsets, take the top-32 of those, and gather their indices. Exact: the global top-32 lies in the union of the block top-32s | top-k 279 → 60-90 us. Step → about 0.33 ms | about 0.2 ms | **rejected by measurement** (job `bench_topk`): exact, but slower: 363 / 502 / 1111 / 1857 us for G = 16 / 32 / 64 / 128 vs 334 us stock. The "free" reshape costs 104 us alone (a copy program) |
 | 3 | **Candidate stage in fewer programs.** min_p (11 ops), tie-break (17 ops), global indices and untilize become one or two generic_ops on the [32, 128] candidates; ttnn.sampling stays | 240 → 60-80 us. Step → about 0.15-0.18 ms | about 0.17 ms | **done, default** (`bb2cd8ded4f`, job `cand`): one program on 16 cores. Values, indices and counters are equal to the ttnn ops. Candidates 143 → 23 us; step 571 → 433 us |
 | 4 | Custom per-chip top-k generic_op, with the mask folded in (one pass over the 4 MB shard; floor about 8 us) | top-k + mask 20-40 us | 40-60 us over 1 + 2 | built after 2 failed (`c3c146f203f`, `LocalTopK`, opt-in `NEMOCHONK_SAMPLER_TOPK=fused`). The FPU takes per-tile row maxima as groups; a merge core per row picks the 32 best groups, then the exact top-32 of their 1024 values. Job `topk32` |
+| 6 | **The draw inside the candidate stage** (`cand.cpp` built with `CAND_DRAW`, `CandidateStage.draw`, opt-in `NEMOCHONK_SAMPLER_DRAW=fused`; `ad17c3d884f`). It replaces manual_seed (18 us), ttnn.sampling (26 us), and the 31 us dispatch gap before ttnn.sampling. Per row: top-k of the 128 candidates, fixed-point weights 2^31 exp((v_i - v_0)/T) (Q20 values, a 257-entry 2^(-j/256) table, relative error < 1e-6), vLLM top-p (keep rank i while the mass above it is < p), and a 24-bit uniform from a hash of the row seed. The hash has no row id, so a seeded request draws the same in any slot. Host emulation `tt/sampler_draw_ref.py`. Offline (`draw_host_check.py`, 9 configs vs `host_dist` in vLLM order): kept sets equal, probabilities within 4e-7 of the host at bf16(1/T), chi2 fine over 40000 consecutive seeds, uniform 256-bin chi2 257 on 255 dof | candidates + draw about 25-30 us in one program vs 23 + 83 us | about 70-80 us | job `draw2` queued (device token == emulation over 50 steps x 32 rows on all chips; TTSampling eager and traced; seed traps; test_sampler_card with the draw, and with the draw + LocalTopK) |
 | 5 | LM head emits its per-chip top-32 (framework agent's `tt/fused/lm_head.py`). This removes the logits write and read and the top-k program; the grammar mask (256 KB per chip) must then be applied inside the LM head | the top-k plus the logits round trip: 60-90 us over 1 + 2 | | a proposal for the framework agent; not built here |
 
 **Rejected:**
@@ -393,4 +394,28 @@ Expected step time after each, cumulative:
   data-dependent, so its fallback cannot live in a trace. Option 1 has the same cost and is always exact.
 * **Only the B active rows.** The 32 rows are one tile row, so tile ops cost the same for 1 or 32 rows. Option 1 already skips
   all-allowed (inactive) rows. Building ttnn.sampling for B cores instead of 32 would save a few us at most.
+
+### Penalties on the device: feasible, not built (lead question)
+Presence, frequency and repetition penalties run on vLLM's host sampler (`supports_device_penalties: False`), so any
+request that sets them makes its steps host-sampled. The evals don't set them; tt-inference-server's API tests do
+(`test_penalties`, 9 cases).
+* **Semantics** (vLLM, applied before temperature, min_p, top-k and top-p): repetition r on every token seen in the
+  prompt or the output (logit / r if > 0, else logit * r); frequency f * count and presence pr * [count > 0] on output
+  tokens only.
+* **Device state per slot:** output token counts (uint16 [32, V/4] per chip, 4 MB) and a prompt bitmask
+  ([32, V/32] packed, 256 KB per chip, the grammar mask's format). Both are uploaded when a request starts or resumes:
+  the prompt as a bitmask, the output so far as a sparse list. Each step, the draw program increments count[row, token]
+  on the chip that owns the token. That is one 2-byte read-modify-write per row, and the token is already known there.
+* **Applying them:** fold into the per-chip top-k reader (LocalTopK already reads every logits tile). The reader also
+  reads the counts and the prompt bits for each tile and adjusts the values before the FPU row maxima. The merge core
+  re-applies the adjustment to the 32 groups it reads back. Extra traffic is 4.25 MB per chip per step, about
+  10-15 us at the measured DRAM rate. This runs only in a separate "penalties" trace variant, so steps without
+  penalties pay nothing.
+* **Cost to build:** about 1-1.5 agent-days. That covers the kernels (counts in the draw, the penalty transform in the
+  top-k reader and merge), the state upload and slot remap in the generator, the plugin capability plus its routing
+  tests, and a device test vs vLLM's `apply_penalties` on the host. The sparse alternative (rewrite only the seen
+  tokens' logits) is cheaper for short contexts but scales with the distinct tokens seen. A 32K-token prompt touches
+  most tiles, so it is no cheaper than the dense pass.
+* **Recommendation:** not now. Served eval speed doesn't depend on it. The 9 API cases stay correct on the host path,
+  just slower (host share > 0 only for requests that set penalties).
 

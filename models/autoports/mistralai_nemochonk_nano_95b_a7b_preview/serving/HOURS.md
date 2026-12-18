@@ -57,3 +57,15 @@ option 2 (block top-k bench + hook) 1.5 h; option 3 (candidate stage program) 3.
 | `b74f614db21` bench_topk | tt-metal | 15:52 | 15:53 | 1.5 h (option 2) | job bench_topk queued 15:53 |
 | `2f8f85da95c` README profile + options | tt-metal | 15:53 | 15:54 | 0.5 h (records) | |
 | `61fb9a03bc9` TTSampling.candidate_stage hook; `bc181ee898b` CandidateStage + cand.cpp + test_cand (opt-in) | tt-metal | 15:54 | 15:59 | 3.0 h | job cand queued 15:59 |
+
+# Hours: after the session loss (relaunch 19:00 UTC)
+Estimates before building: LocalTopK review + job 0.5 h; fused draw (kernel, emulation, offline check, test) 2.5 h;
+penalties note 0.3 h.
+
+| commit | repo | start (UTC) | end (UTC) | estimate | note |
+|---|---|---|---|---|---|
+| `8dd8e839ff7` run_topk32.sh pipefail; LocalTopK kernel review | tt-metal | 19:00 | 19:10 | 0.5 h | job topk32 queued 19:08 (never ran before the loss) |
+| `ad17c3d884f` fused draw (cand.cpp CAND_DRAW, CandidateStage.draw, TTSampling hook, sampler_draw_ref, test_draw) | tt-metal | 19:10 | 19:45 | 2.5 h | offline emulation check (draw_host_check.py, scratchpad); job draw queued |
+| `550f873ba9f` test_draw seed traps (lead) | tt-metal | 19:45 | 19:55 | - | job draw replaced by draw2 before it started |
+| (this commit) README option 6 + penalties note, HOURS | tt-metal | 19:55 | 20:05 | 0.3 h | |
+
