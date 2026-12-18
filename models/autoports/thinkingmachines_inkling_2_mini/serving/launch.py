@@ -77,7 +77,7 @@ def main():
     os.environ.update(
         MESH_DEVICE="P300x2",
         TT_METAL_TRACE_ALLOC_TRACKING="1",
-        TT_MODEL_CLASS_OVERRIDES=f"TT{ARCH}={TARGET}",
+        TT_MODEL_CLASS_OVERRIDES=f"{ARCH}={TARGET}",
         INKLING_KV_TOKENS=str(args.pool if args.pool is not None else args.context),
         HF_HUB_OFFLINE="1",
         HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
@@ -89,7 +89,7 @@ def main():
     tt = dict(
         trace_mode="none" if args.eager or args.standin else "decode_only",
         trace_region_size=args.trace_bytes,
-        fabric_config="FABRIC_1D_RING",
+        fabric_config="FABRIC_1D",
     )
     cmd = [
         sys.executable,
