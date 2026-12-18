@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    precise_read = False
     projection_ahead = False
     stage_mix = 0
     profile_stalls = False
@@ -147,13 +148,19 @@ class Prompt:
             rd[c.x][c.y] = [i, *[t.buffer_address() for t in ios], *peers]
             cm[c.x][c.y] = [*l.wide.scalars, ceil((n - i) / self.h), *l.router.scalars]
         ct = [n, self.h, self.links, ceil(8192 / b.chunk), *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
+        # Keep the shortcut and shared input readout in destination precision
+        # independently of the rest of the model's TP update policy.
+        read_fp32 = b.precise or self.precise_read
+        exact = [7, 8, 11] if self.precise_read else [7, 11]
         ks = [
             kernel("wide_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, rd),
-            kernel("wide.cpp", grid, compute_config([7, 11]) if b.precise else compute(), ct, cm),
+            kernel("wide.cpp", grid, compute_config(exact) if read_fp32 else compute(), ct, cm),
         ]
+        if read_fp32:
+            ks[1].defines = [*ks[1].defines, ("EXACT_MIX", "1")]
         if b.precise:
-            ks[1].defines = [*ks[1].defines, ("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
-        fp32 = (7, 8, 9, 11) if b.precise else (8, 9, 11)
+            ks[1].defines = [*ks[1].defines, ("NEMO_ACCUM_UPDATE", "1")]
+        fp32 = (7, 8, 9, 11) if read_fp32 else (8, 9, 11)
         recv = cb(both, [4], min(16, ceil(n / self.h)) * 16, BF16)
         sizes = [
             (3, 18 if self.stage_mix & 6 else 9),

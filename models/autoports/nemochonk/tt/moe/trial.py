@@ -54,6 +54,7 @@ def main():
     p.add_argument("--pull-rows", type=int, choices=(1, 2, 4, 8, 16), default=Prompt.pull_rows)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     for option in (
+        "precise_read",
         "projection_ahead",
         "pair_tail",
         "gate_panels",
@@ -113,6 +114,7 @@ def main():
     Pipeline.small_groups = a.small_groups
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
     Prompt.stage_mix = a.stage_mix
+    Prompt.precise_read = a.precise_read
     Prompt.projection_ahead = a.projection_ahead
     Prompt.pair_tail = a.pair_tail
     Prompt.pull_rows = a.pull_rows
