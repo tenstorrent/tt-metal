@@ -1,4 +1,4 @@
-Current item: gather immutable QKV input stripes with contiguous NoC reads | started 2026-12-18 20:08:13 UTC | next: finish baseline API checks and profile larger prefill transfers | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: overlap TP4 prompt row communication and controller computation | started 2026-12-18 20:10:08 UTC | next: verify all API outcomes then time the streamed row kernels | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1437,3 +1437,7 @@ Harbor exported all 100 planned SWE-bench packages from its revision 2 manifest,
 ### Gather from immutable stripe storage
 
 At aa4ffc3bc4c the 2048-row controlled front was 9.20–9.28 ms, before SFPU controller updates. For the four groups of 24 workers, 64 row tiles × 70 QKV columns × 144 BF16 tiles × 64 cycles take ≥0.319 ms on the 96 workers at 1350 MHz, before load imbalance. Current distribution sends twelve 1024-byte messages from each of 24 sources per active destination, with two full barriers per slot. Assemble the high and low planes once before TP exchange, then pull each 12 KiB stripe directly into the consumer. This retains payload volume, reducing the 288 individual commands to 24 per receiver and eliminating 95 of 96 group barriers over the 48 slots. The three-tile inner grouping keeps the K order. At 30–50 cycles per command and an extra 1.5 µs per slot for synchronization, projected gain is 0.2–0.6 ms per controlled visit. Estimate 0.09 h implementation and 0.02 device h. An earlier rectangular multicast was substantially slower.
+
+### Ordered overlap for distributed prefill
+
+574048901fb built the contiguous gather in 0.017 h. The new math, pack, unpack and writer kernels compiled independently. For a controlled front over 2048 rows, the first and second exchanges transfer respectively 7.08 and 14.16 MB per link across two launches, or ≥142 and ≥283 µs at 50 GB/s. Using the 9.1 GB/s realized by the standalone FP32 reduction as a guide, sequential exchanges can take ~2.33 ms per visit. Send both directions the locally finished stripes and forward the opposite quarter one slot later. Use one semaphore per slot plus a final acknowledgement to bound scattering across the 48 workers on each link. Target 1–1.6 ms less time per controlled visit (24–38 ms per 2048 tokens), estimated 0.12 h implementation plus 0.02 device h.
