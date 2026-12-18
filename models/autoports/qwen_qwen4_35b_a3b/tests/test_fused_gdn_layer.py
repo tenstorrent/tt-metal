@@ -120,8 +120,10 @@ def main():
             e = L.raw("embed_tokens.weight")[toks.long()].float()
             h = torch.cat([e] * 4, dim=1)
             emb_kw = dict(
+                # rows >= B hold garbage on the served path (the LM head leaves them unwritten): 0xFFFFFFFF here,
+                # the kernel clamps ids >= VOCAB to 0 (the golden uses 0)
                 tokens=ttnn.from_torch(
-                    toks.reshape(1, 32),
+                    torch.where(torch.arange(32) < B, toks, torch.full_like(toks, -1)).reshape(1, 32),
                     dtype=ttnn.int32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                     device=md,

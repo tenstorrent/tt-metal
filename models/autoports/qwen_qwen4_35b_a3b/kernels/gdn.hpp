@@ -633,10 +633,10 @@ ALWI void user_step2(uint32_t b, bool first) {
     const uint32_t dec_bits = read_tile_value(cb_sc, 0, 0);
     cb_wait_front(cb_sv, 16);
     cb_reserve_back(cb_vr, 4);
-    cfg_mm(cb_qkv0, cb_sv, cb_vr);
-    matmul_init(cb_qkv0, cb_sv);
     for (uint32_t n = 0; n < 4; n++) {
         tile_regs_acquire();
+        cfg_mm(cb_qkv0, cb_sv, cb_vr);
+        matmul_init(cb_qkv0, cb_sv);  // per n: the SFPU init below changes math address modes
         for (uint32_t k = 0; k < 4; k++) {
             matmul_tiles(cb_qkv0, cb_sv, k, k * 4 + n, 0);
         }

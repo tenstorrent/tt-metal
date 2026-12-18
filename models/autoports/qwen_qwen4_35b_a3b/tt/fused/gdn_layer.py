@@ -235,7 +235,10 @@ def build(md, L, li, t, B, p0, par=0):
     named += [
         ("rd_cap", int(os.environ.get("GDN_RD_CAP", "8"))),
         # rd_on of every rd_den weight chunks over the other NOC (SPLIT=on/den; 1/2 best measured vs 1/3, 1/4, 0)
-        ("mm_hifi4", int(os.environ.get("GDN_MM_HIFI4", "0"))),  # proj / out-proj matmul fidelity (default HiFi2)
+        (
+            "mm_hifi4",
+            int(os.environ.get("GDN_MM_HIFI4", "1")),
+        ),  # proj / out-proj fidelity: HiFi2 measured no faster (unpack-bound)
         ("rd_on", int(os.environ.get("GDN_RD_SPLIT", "1/2").split("/")[0])),
         ("rd_den", int(os.environ.get("GDN_RD_SPLIT", "1/2").split("/")[1])),
     ]  # HC weight-read chunks in flight (8 best: xf 52 us vs 59-69)
