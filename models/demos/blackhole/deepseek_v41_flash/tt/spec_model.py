@@ -28,6 +28,35 @@ from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 import models.demos.blackhole.deepseek_v41_flash.tt.hostloop as HLP
 import models.demos.blackhole.deepseek_v41_flash.tt.hostloop_tl as HTL
 import ttnn
+
+# DSV41_SPECSO_RTL=1 (instrumentation only, default off): host timeline of a masked split round (A enqueued, draft-mask build, mask upload, rest of the
+# late parameters, S / B1 / B2 enqueue, the wait for B1), means logged every 1024 masked rounds
+_RTL_ON = os.environ.get("DSV41_SPECSO_RTL", "0") == "1"
+_RTL = dict(n=0, cq1=0, a=0.0, pre=0.0, build=0.0, up=0.0, rest=0.0, enq=0.0, wait=0.0, tot=0.0)
+
+
+def _rtl_add(runner, r0, r1, r2, r3, r4, r5, r6, r7, cq1):
+    R = _RTL
+    R["n"] += 1
+    R["cq1"] += int(cq1)
+    R["a"] += r1 - r0  # trace A enqueue (incl. HOST1 parts)
+    R["pre"] += r2 - r1  # sampler params before the mask
+    R["build"] += r3 - r2  # DSV41_SPECSO draft-mask build (0 for a tensor mask)
+    R["up"] += r4 - r3  # set_mask (upload)
+    R["rest"] += r5 - r4  # force / cap / CQ-1 event wait insert
+    R["enq"] += r6 - r5  # S, B1, B2 enqueue + read-back issue
+    R["wait"] += r7 - r6  # host waits for B1
+    R["tot"] += r7 - r0
+    if R["n"] % 1024 == 0:
+        n = R["n"]
+        log = getattr(runner, "log", None) or print
+        log(
+            "SPECSO_RTL masked rounds %d (cq1 %d): ms/round A-enqueue %.3f, pre %.3f, build %.3f, upload %.3f, rest %.3f, S/B1/B2 enqueue %.3f, wait B1 %.3f, total %.3f"
+            % (n, R["cq1"], *(1e3 * R[k] / n for k in ("a", "pre", "build", "up", "rest", "enq", "wait", "tot")))
+        )
+        R.update(n=0, cq1=0, a=0.0, pre=0.0, build=0.0, up=0.0, rest=0.0, enq=0.0, wait=0.0, tot=0.0)
+
+
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 from models.demos.blackhole.deepseek_v41_flash.tt import engram_native, host1, hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import spec2_stageb as S2
@@ -750,6 +779,9 @@ class SpecRunner:
                 if not s2v:
                     self._set_sample_params()
                 params()
+            rtl = _RTL_ON and gp is not None
+            if rtl:
+                r0 = time.perf_counter()
             if self._parts:
                 self._replay_parts(self.tid_a)
             else:
@@ -758,15 +790,34 @@ class SpecRunner:
                 ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
                 if HTL.ON:
                     HTL.mark("p0x")
+            if rtl:
+                r1 = time.perf_counter()
+                r2 = r3 = r1
             if late:
                 if not s2v:
                     self._set_sample_params()
                 params()
                 if gp is not None:
                     # (DSV41_SPECSO: the masks are built here, while trace A runs; set_cap below reads the caps they set)
-                    self.dec.set_mask(gp() if callable(gp) else gp)
+                    if rtl:
+                        r2 = time.perf_counter()
+                        mk = gp() if callable(gp) else gp
+                        r3 = time.perf_counter()
+                        self.dec.set_mask(mk)
+                    else:
+                        self.dec.set_mask(gp() if callable(gp) else gp)
+                if rtl:
+                    r4 = time.perf_counter()
                 self.dec.set_force(-1 if force is None else force)
                 self.dec.set_cap(self.accept_cap)
+            elif rtl:
+                r4 = time.perf_counter()
+            # DSV41_SPECSO_MASKUP=cq1: the mask was written on CQ 1; CQ 0 waits for that write right before the masked sampler (and only there)
+            mev = self.dec.take_mask_event() if gp is not None and hasattr(self.dec, "take_mask_event") else None
+            if mev is not None:
+                ttnn.wait_for_event(0, mev)
+            if rtl:
+                r5 = time.perf_counter()
             if s2v:
                 ttnn.execute_trace(self.md, self.tid_s2, cq_id=0, blocking=False)
             else:
@@ -782,7 +833,11 @@ class SpecRunner:
                 if host1.GC.active:
                     host1.GC.safe_point()
                 tok = AS.round_shadow() if AS.ON else None
+                if rtl:
+                    r6 = time.perf_counter()
                 ttnn.event_synchronize(ev1)  # (GIL-free wait for B1 and its reads only; B2 keeps running)
+                if rtl:
+                    _rtl_add(self, r0, r1, r2, r3, r4, r5, r6, time.perf_counter(), mev is not None)
                 if tok is not None:
                     AS.round_waited(tok)
                 if host1.GC.active:

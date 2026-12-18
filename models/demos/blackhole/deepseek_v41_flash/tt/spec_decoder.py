@@ -456,6 +456,40 @@ class SpecDecoder(SpecVerifier):
         w = os.environ.get("DSV41_MASK_UPLOAD", "diff")
         return w if w in ("full", "part") else "diff"
 
+    def _maskup_mode(self):
+        """DSV41_SPECSO_MASKUP (default off): ``cq1`` writes the grammar mask on command queue 1 and records an event there; the round makes CQ 0 wait
+        for it right before the masked sampler (trace S), so the write overlaps trace A instead of queuing behind it on CQ 0 (trace A never reads the
+        mask buffer; the previous round's S finished before its B1 event returned). Anything else = the stock CQ 0 write. The file named by
+        ``DSV41_SPECSO_MASKUP_SWITCH`` (one word) overrides it live (in-boot A/B, read every 0.5 s). Needs a second command queue, else off.
+        """
+        w = os.environ.get("DSV41_SPECSO_MASKUP", "0").strip().lower()
+        path = os.environ.get("DSV41_SPECSO_MASKUP_SWITCH")
+        if path:
+            now = time.monotonic()
+            c = self.__dict__.get("_maskup_cache")
+            if c is None or now - c[0] > 0.5:
+                try:
+                    with open(path) as f:
+                        v = f.read().strip().lower()
+                except OSError:
+                    v = ""
+                c = self._maskup_cache = (now, v if v in ("cq1", "0", "off") else None)
+            if c[1]:
+                w = c[1]
+        if w != "cq1":
+            return None
+        if self.__dict__.get("_maskup_cqs") is None:
+            try:
+                self._maskup_cqs = int(self.md.num_hw_cqs())
+            except Exception:  # noqa: BLE001  (no query: assume one queue, stay on CQ 0)
+                self._maskup_cqs = 1
+        return 1 if self._maskup_cqs >= 2 else None
+
+    def take_mask_event(self):
+        """The CQ 1 event of the last mask write (DSV41_SPECSO_MASKUP=cq1), once; None when the write went to CQ 0 or nothing was written."""
+        ev, self._mask_ev = self.__dict__.get("_mask_ev"), None
+        return ev
+
     def set_mask(self, packed):
         """Host: upload ``packed`` int32 [rows*T, 4040] (``tt/grammar_mask.permute_to_runner`` layout) into the persistent buffer, in place (before the round that reads it).
         ``diff`` mode (``_mask_upload_mode``): the host keeps a copy of what the device holds; an identical mask uploads nothing, otherwise only the (mesh row, mesh column) shards that changed are
@@ -474,6 +508,8 @@ class SpecDecoder(SpecVerifier):
         st["calls"] += 1
         last = self._mask_last
         mode = self._mask_upload_mode()
+        cq = self._maskup_mode()  # None = CQ 0 (stock)
+        self._mask_ev = None
         if mode != "full" and last is not None and last.shape == packed.shape:
             if torch.equal(packed, last):
                 st["skipped"] += 1
@@ -487,7 +523,13 @@ class SpecDecoder(SpecVerifier):
                 devs = self._mask_devs
                 for r, c in sel:
                     h = ttnn.from_torch(new[r, :, c, :].contiguous(), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
-                    ttnn.copy_host_to_device_tensor(h, devs[r * cols + c])
+                    if cq is None:
+                        ttnn.copy_host_to_device_tensor(h, devs[r * cols + c])
+                    else:
+                        ttnn.copy_host_to_device_tensor(h, devs[r * cols + c], cq_id=cq)
+                if cq is not None:
+                    self._mask_ev = ttnn.record_event(self.md, cq)
+                    st["cq1"] = st.get("cq1", 0) + 1
                 self._mask_last = packed.clone()
                 st["partial"] += 1
                 st["shards"] += len(sel)
@@ -499,7 +541,12 @@ class SpecDecoder(SpecVerifier):
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=self._mask_map,
         )
-        ttnn.copy_host_to_device_tensor(host, self.mask_buf)
+        if cq is None:
+            ttnn.copy_host_to_device_tensor(host, self.mask_buf)
+        else:
+            ttnn.copy_host_to_device_tensor(host, self.mask_buf, cq_id=cq)
+            self._mask_ev = ttnn.record_event(self.md, cq)
+            st["cq1"] = st.get("cq1", 0) + 1
         self._mask_last = packed.clone()
         st["full"] += 1
         st["shards"] += rows * cols
