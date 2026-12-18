@@ -45,6 +45,7 @@ from prefill_moe import MT as MOE_MT  # noqa: E402
 from prefill_moe import NCORES as MOE_NCORES  # noqa: E402
 from prefill_moe import PrefillMoE, route_layout  # noqa: E402
 from prefill_pagecopy import PrefillPageCopy  # noqa: E402
+from prefill_ropex import PrefillRopeX  # noqa: E402
 from prefill_route import PrefillRoute  # noqa: E402
 
 BF16, FP32, BFP8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
@@ -187,6 +188,7 @@ class Qwen4Prefill:
         self.hcx = PrefillHCX(mesh) if os.environ.get("QWEN4_PF_HCX", "1") == "1" else None
         # causal depthwise conv as one exact program (bit-identical to tconv's ttnn chain)
         self.convx = PrefillConvX(mesh) if os.environ.get("QWEN4_PF_CONVX", "0") == "1" else None
+        self.ropex = PrefillRopeX(mesh) if os.environ.get("QWEN4_PF_ROPEX", "0") == "1" else None
         # route layout on the device (no routing readback; needs MOEK + COMBK and Tp buckets)
         self.devroute = None
         if os.environ.get("QWEN4_PF_DEVROUTE", "1") == "1" and self.moek is not None and self.combk is not None:
@@ -521,6 +523,8 @@ class Qwen4Prefill:
     def rope(self, x, cos, sin):
         """x [..., D] TILE fp32: NeoX rotate-half on the first 64 dims. cos/sin [1,1,R,32] fp32."""
         D = x.shape[-1]
+        if self.ropex is not None and x.dtype == FP32 and x.shape[-2] % 32 == 0 and D > 64:
+            return self.ropex.run(x, cos, sin)
         x1, x2, rest = self.cols(x, 0, 32), self.cols(x, 32, 64), self.cols(x, 64, D)
         o1 = ttnn.subtract(ttnn.multiply(x1, cos), ttnn.multiply(x2, sin))
         o2 = ttnn.add(ttnn.multiply(x2, cos), ttnn.multiply(x1, sin))
