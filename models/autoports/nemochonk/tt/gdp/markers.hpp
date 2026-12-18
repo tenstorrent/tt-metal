@@ -20,8 +20,18 @@ struct Markers {
         cb_reserve_back(slot, 1);
         data = reinterpret_cast<volatile uint32_t tt_l1_ptr*>(get_write_ptr(slot));
     }
-    inline void mark(uint32_t i) {
-        data[i] = *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    inline uint32_t cycles() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+    inline void mark(uint32_t i) { data[i] = cycles(); }
+    inline void clear_totals(uint32_t first) {
+        for (uint32_t i = first; i < 16; ++i) {
+            data[i] = 0;
+        }
+    }
+    template <class Fn>
+    inline void accumulate(uint32_t slot, Fn op) {
+        const uint32_t before = cycles();
+        op();
+        data[slot] = data[slot] + (cycles() - before);
     }
     template <class Args>
     inline void write(const Args& args, uint32_t row, uint32_t offset = 0, uint32_t count = 1) {
@@ -33,6 +43,11 @@ struct Markers {
     }
 #else
     inline void mark(uint32_t) {}
+    inline void clear_totals(uint32_t) {}
+    template <class Fn>
+    inline void accumulate(uint32_t, Fn op) {
+        op();
+    }
     template <class Args>
     inline void write(const Args&, uint32_t) {}
 #endif

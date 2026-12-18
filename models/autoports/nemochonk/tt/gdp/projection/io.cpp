@@ -8,6 +8,7 @@
 void kernel_main() {
     Markers stamps;
     stamps.mark(0);
+    stamps.clear_totals(13);
     constexpr uint32_t nominal = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t first = get_compile_time_arg_val(4), stop = get_compile_time_arg_val(5);
@@ -91,7 +92,7 @@ void kernel_main() {
 #endif
             if ((pass || pipeline_both) && start) {
                 const uint32_t last = start / 64 + m / 2;
-                await_panel(sync, last * 64 <= rows ? last : (rows + 63) / 64);
+                stamps.accumulate(13, [&]() { await_panel(sync, last * 64 <= rows ? last : (rows + 63) / 64); });
             }
 #endif
 #ifdef NEMO_PANEL_DETAIL
@@ -318,7 +319,7 @@ void kernel_main() {
 #endif
             for (uint32_t i = 0; i < m; ++i) {
 #ifndef NEMO_PAIR_PUBLISH
-                cb_wait_front(stripe, cols);
+                stamps.accumulate(14, [&]() { cb_wait_front(stripe, cols); });
 #endif
 #ifdef NEMO_PANEL_DETAIL
                 if (!i) {
@@ -390,7 +391,7 @@ void kernel_main() {
             publish_panel(sync, units + start / 64, 0, units);
 #endif
 #else
-            publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
+            stamps.accumulate(15, [&]() { publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64)); });
 #ifdef NEMO_GDP_K_BLOCK
             if (!pass && m == 4 && start + 64 < rows) {
                 publish_panel(sync, 2 + start / 64);

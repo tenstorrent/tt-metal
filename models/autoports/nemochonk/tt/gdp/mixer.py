@@ -139,7 +139,7 @@ class ProjectionPair:
                 cores = stream.row_placement(self.mesh, readers, exclude=exclude)
                 placed = [(c, b, r) for b in range(8) for r, c in enumerate(cores[b])]
             self.up_layout = stream._BankStreamOp(self.mesh, readers, exclude=exclude, placed=placed)
-            if placed:
+            if placed or mode & (1 << 34):
                 # Skip only W1 padding. W2 still has all 32 helpers.
                 active = math.ceil(self.stage.in_width / (32 * (20 // readers)))
                 if mode & (3 << 27):

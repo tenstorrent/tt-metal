@@ -5,6 +5,7 @@
 void kernel_main() {
     Markers stamps;
     stamps.mark(0);
+    stamps.clear_totals(12);
     constexpr uint32_t entry = get_compile_time_arg_val(0), exit = get_compile_time_arg_val(1);
     constexpr uint32_t workers = get_compile_time_arg_val(2), packets = get_compile_time_arg_val(3);
     constexpr auto a = TensorAccessorArgs<4>();
@@ -48,7 +49,7 @@ void kernel_main() {
         const uint32_t index = i / workers, generation = 0;
 #endif
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(53) + index * 64);
-        noc_semaphore_wait(ready, (1 + generation) * (1 + 3 * packets));
+        stamps.accumulate(14, [&]() { noc_semaphore_wait(ready, (1 + generation) * (1 + 3 * packets)); });
         if (i + workers >= rows) {
             stamps.mark(2);
         }
@@ -66,7 +67,7 @@ void kernel_main() {
         load_reduction(i);
         constexpr uint32_t offset = 0;
 #endif
-        cb_wait_front(12, 9);
+        stamps.accumulate(15, [&]() { cb_wait_front(12, 9); });
         noc_async_write(get_write_ptr(13) + offset, update.get_noc_addr(i), 6144);
         for (uint32_t j = 0; j < 3; ++j) {
             noc_async_write(get_read_ptr(12) + j * 6144, out.get_noc_addr(i * 3 + j), 6144);
@@ -113,7 +114,7 @@ void kernel_main() {
 #else
             read_res(i);
 #endif
-            cb_wait_front(10, 3);
+            stamps.accumulate(12, [&]() { cb_wait_front(10, 3); });
             noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
 #ifdef NEMO_GDP_K_BLOCK
             // Consecutive groups of three K tiles live on different helpers.
@@ -160,7 +161,7 @@ void kernel_main() {
                 stamps.mark(4 + start / 512);
             }
 #endif
-            publish_panel(8 + links + workers, 1 + start / 64);
+            stamps.accumulate(13, [&]() { publish_panel(8 + links + workers, 1 + start / 64); });
 #else
             publish_panel(8 + links, 1 + start / 64);
 #endif

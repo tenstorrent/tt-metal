@@ -45,6 +45,14 @@ def report(tape, workers, detail):
                 "workers",
                 final.tolist(),
             )
+            if detail:
+                # The two helper data movement processors overlap. Counts
+                # are averages over 16 panels and 32 workers, in microseconds.
+                waits = torch.cat((raw[48:80, 12:16], raw[96:128, 13:16]), 1).double() / (16 * 1350)
+                print(
+                    f"rank {rank} mean helper waits per 128 rows entry/sync/TP/combine and scan/down/sync us",
+                    (waits.mean(0) * 100).round().div(100).tolist(),
+                )
             if detail and workers == 32:
                 prep = us[320:356].reshape(36, 2, 8)
                 durations = prep.diff(dim=2)
