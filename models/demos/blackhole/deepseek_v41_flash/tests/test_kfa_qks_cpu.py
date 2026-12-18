@@ -353,3 +353,13 @@ def test_fused_descriptor_mock(T, kind, monkeypatch):
     p_stock = m.programs[-1][1]
     assert not any("KVS_S2" in dict(k.defines or []) for k in p_stock.kernels)
     assert len(p_stock.semaphores) == 1
+
+
+@pytest.mark.parametrize("T", [4, 6, 8, 12, 16, 24])
+@pytest.mark.parametrize("owner", [False, True])
+def test_kind_gate(monkeypatch, T, owner):
+    """fused at T <= 8 on every layer, at T = 12 only without a latent write (runs/one_qks_s2 timing); 'all' lifts the gate"""
+    monkeypatch.delenv("DSV41_KF_ATTN_QKS_GATE", raising=False)
+    assert K.kind_ok(T, owner) == (T <= 8 or (T <= 12 and not owner))
+    monkeypatch.setenv("DSV41_KF_ATTN_QKS_GATE", "all")
+    assert K.kind_ok(T, owner)

@@ -256,6 +256,15 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
     return qrot, idx, b["out"]
 
 
+def kind_ok(T, owner):
+    """DSV41_KF_ATTN_QKS_GATE (default 'kind'): the fused program wins at T <= 8 on every layer and at T = 12 on layers that write no latent
+    (window / compressed readers); at T = 12 / 16 owner layers run the KV step on half the split and lose, T = 16 readers gain < 1 us
+    [M kf_attn runs/one_qks_s2]. 'all' = every T the layout fits."""
+    if os.environ.get("DSV41_KF_ATTN_QKS_GATE", "kind") == "all":
+        return True
+    return T <= 8 or (T <= 12 and not owner)
+
+
 def attend_layer(layer, d, lat, st, ids, kvs):
     """``_PagedMixin._paged_attend`` from the Deferred q on, for the sdpa2 tile-q path: the fused program, then the stock tail
     (same deallocations, same return values). None when not covered (the caller runs the stock path)."""
@@ -265,6 +274,9 @@ def attend_layer(layer, d, lat, st, ids, kvs):
     from models.demos.blackhole.deepseek_v41_flash.tt.attention import NH
 
     T = layer.T
+    if not kind_ok(T, lat is not None):
+        _log_once(f"stock programs (gate: T {T}, {'owner' if lat is not None else 'reader / window'} layer)")
+        return None
     split = int(os.environ.get("DSV41_SPARSE_SPLIT", "0"))
     if not (
         split > 1
