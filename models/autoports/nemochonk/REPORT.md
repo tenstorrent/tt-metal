@@ -1,4 +1,4 @@
-Current item: Exercise batched expert unpack and packed DSA and vocabulary on the launcher | Started 2026-12-18T19:54:55Z | Next: Check seeded routes and the cold prompt sweep | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Carry measured per-batch schedules into offline and HTTP workers | Started 2026-12-18T19:57:13Z | Next: Verify full B1 and B16 routes and classify timing changes | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1988,3 +1988,11 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 19:54 UTC. 1797623581 whole-stripe unpack L5/L27 at B16 took 553.007/550.820 µs control, 514.782/512.350 W2, 562.915/553.960 W1, 500.352/482.366 both. Exact rank outputs, IDs and weights. Removing per-tile unpack work in both projections saves 52.655/68.454 µs, more than projected for W2 alone, and the gain depends on both. The 28-layer estimate is 1.70 ms/step. Launcher integration and host tests 0.09 h estimated, device checks 0.09 h including B2/4/8. Keep B1 unchanged until measured. Also expose the independent packed DSA and output projection controls to isolate cold HTTP effects. Use conditional flags with no dtype or phase change.
 
 19:55 UTC. 0.020 h for launcher changes. The initial negative launch test inherited automatic 16-way packing. Explicitly disable packing and split mode for the rejection cases. 190 CPU checks and 7 image checks pass. 1797623598, two-phase control / tiled / shared ahead / both 9633.8 / 9533.7 / 9600.2 / 9610.5 µs L5 and 9664.8 / 9643.1 / 9681.9 / 9707.7 L27. Only tiled wins on both. Upper bound 22 ms on T32768. Combine with a faster routed path before measuring the entire prompt again.
+
+1797623687 L5/L27 T4096 shared W2 quarters and publish groups (two phases, in loop order) 9638.8/9585.0/9545.6/9551.4 and 9657.2/9622.2/9636.1/9626.2 µs. No change over 1%. Keep for the stacked test.
+
+### Decoder launch schedules
+
+19:57 UTC. Estimate 0.12 h engineering, 0.12 h device. For a direct seeded and HTTP comparison use one overlap-decode option with identical weight settings in both. B1 retain modes 6/5 (1797621427, 113–146 µs benefit) plus nearby value readers with depth 10 on protected GDP (1797619380 69.107 µs vs 76.281 µs in 1797611822, upper bound 0.222 ms over 31 layers). At B16 only, pair the two GDP solves with early W2 and state channel 5 at depth 6. The protected layers currently default to 0, vs the verified 97 in 1797609752, about 8 µs/layer vs 32. Use KV pipeline 7 and prefetch eight index pages only for heads_bins. 1797623099/1797621090 put the combined attention bound near 96 µs. Keep other decode geometries and all prompt kernels unchanged. Estimate 0.1–0.3 ms B1, 0.25–0.5 ms B16 excluding the unpacker.
+
+19:58 UTC. Implementation 0.012 h. 191 host checks and 7 image tests passed. 1797623774 whole-row MOP at two phases, L5/L27 T4096 control 9634.8/9663.6, W2 9621.3/9645.9, W1 9659.6/9668.0, both 9648.4/9655.9 µs. Only W2 consistently positive, 0.16%. 1797623833 compact KV 1M L5 ordinal, 1/2/4/8 KiB bursts 428.510/426.905/427.201/435.105 µs. Storage permutation cannot justify a 0.4% layer win at most (0.14% step). Keep the existing page order.

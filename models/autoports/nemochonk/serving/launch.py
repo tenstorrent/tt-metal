@@ -35,6 +35,11 @@ def interleave_options(parser):
         "--dual", action=argparse.BooleanOptionalAction, help="Split routed expert tiles into BFP4_B and BFP2_B"
     )
     parser.add_argument(
+        "--overlap-decode",
+        action=argparse.BooleanOptionalAction,
+        help="Retain B1 residuals, place value readers near DRAM and pipeline B16 GDP and DSA with --shadow-v",
+    )
+    parser.add_argument(
         "--batch-unpack",
         action=argparse.BooleanOptionalAction,
         help="Unpack both expert projections one full stripe at a time in batched split decode",
@@ -163,6 +168,8 @@ def options(argv=None):
         parser.error("--shadow-v requires the real model")
     if args.dual and args.standin:
         parser.error("--dual requires the real model")
+    if args.overlap_decode and not args.shadow_v:
+        parser.error("--overlap-decode requires --shadow-v")
     if args.batch_unpack and not args.dual:
         parser.error("--batch-unpack requires --dual")
     if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
@@ -238,6 +245,7 @@ def weight_environment(args):
         NEMO_SHADOW_V=str(int(bool(args.shadow_v))),
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
+        NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),
         NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
     )
 

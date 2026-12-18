@@ -39,6 +39,8 @@ def bind_mixer(layer, b, site, res, out, batch):
     protected = overlap and layer.protect_v and batch == 16
     schedule = getattr(stage, "batch_schedule", 0) if (rebalance or protected) and batch == 16 else 0
     if protected:
+        if schedule is None and stage.pair_decode:
+            schedule = 97
         schedule = schedule or 0
         assert not schedule & 2
     if schedule is None:
@@ -48,9 +50,10 @@ def bind_mixer(layer, b, site, res, out, batch):
         schedule = 97 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
     probe_vc = overlap and batch == 16
     release = getattr(stage, "direct_release", 0) if overlap and batch == 16 else 0
-    # Full BF16, B16 only. Pair the six-deep weights with state reads
+    # Full BF16 and paired protected projections, B16 only. Pair the six-deep weights with state reads
     # on independent channels. Depth six on inherited channels regresses.
-    six_deep = rebalance and schedule == 97 and batch == 16
+    paired_protected = protected and stage.pair_decode and schedule == 97
+    six_deep = (rebalance or paired_protected) and schedule == 97 and batch == 16
     state_vc = getattr(stage, "state_vc", 5 if six_deep else -1) if probe_vc else -1
     reset_vc = [("NEMO_RESET_VC", "1")] if probe_vc and getattr(stage, "reset_vc", False) else []
     defer_w2 = bool(schedule & 1 and rebalance)

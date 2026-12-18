@@ -63,6 +63,7 @@ class GDP:
     value_depth = 4
     split_values = False
     near_values = False
+    pair_decode = False
     bank_profile = False
     excluded = gdp.WORKERS
     out_k = 12

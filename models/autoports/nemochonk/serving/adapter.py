@@ -83,6 +83,11 @@ def configure_weights():
         from . import shadow
 
         shadow.configure(GDP, Prefill)
+        if os.getenv("NEMO_OVERLAP_DECODE") == "1":
+            from ..tt.attention import Attention
+            from ..tt.dense import Wide
+
+            shadow.overlap(GDP, Wide, Attention)
 
     if os.getenv("NEMO_DUAL") == "1":
         from ..tt.model import Model

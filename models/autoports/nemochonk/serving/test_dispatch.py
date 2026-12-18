@@ -66,6 +66,25 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(child["NEMO_SHADOW_V"], str(int("--shadow-v" in extra)))
             self.assertEqual(child["NEMO_DUAL"], str(int("--dual" in extra)))
 
+    def test_overlapped_launch(self):
+        from . import shadow, sweep
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options(["--no-shadow-v", "--overlap-decode"])
+        config = options(["--shadow-v", "--overlap-decode"])
+        self.assertIn("--overlap-decode", sweep.flags(config))
+        with TemporaryDirectory() as tmp:
+            env, _ = command(config, tmp)
+        self.assertEqual(env["NEMO_OVERLAP_DECODE"], "1")
+        gdp, wide, attention = SimpleNamespace(head_waves=False), SimpleNamespace(), SimpleNamespace()
+        shadow.configure(gdp, SimpleNamespace(later_gdp_mode=None))
+        shadow.overlap(gdp, wide, attention)
+        self.assertEqual((wide.retain_mode, wide.moe_retain_mode, gdp.value_depth), (6, 5, 10))
+        self.assertTrue(attention.overlap_bins and gdp.pair_decode and gdp.near_values)
+        gdp.pace_output = False
+        with self.assertRaises(ValueError):
+            shadow.overlap(gdp, wide, attention)
+
     def test_batched_launch(self):
         from . import sweep
 

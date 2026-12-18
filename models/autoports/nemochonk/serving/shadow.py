@@ -21,6 +21,17 @@ def configure(gdp, prefill):
     gdp.protect_v = gdp.shadow_v = gdp.pace_output = True
 
 
+def overlap(gdp, wide, attention):
+    if not (gdp.protect_v and gdp.pace_output and gdp.shadow_v):
+        raise ValueError("Overlapped decode requires the ordered protected projection")
+    # These residual programs only bind the one-row decoder.
+    wide.retain_mode, wide.moe_retain_mode = 6, 5
+    gdp.near_values = True
+    gdp.value_depth = 10
+    gdp.pair_decode = True
+    attention.overlap_bins = True
+
+
 def verify(model, prefill):
     if prefill.gdp_mode != MODE or prefill.later_gdp_mode not in (None, MODE):
         raise ValueError("--shadow-v requires ordered GDP mode 5658840892669947")

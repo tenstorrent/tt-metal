@@ -43,6 +43,7 @@ class Attention:
     key_wave = 1
     kv_pipeline = 0
     batch_digits = 0
+    overlap_bins = False
     log_key_vc = False
 
     def use_pull(self, mode):
@@ -146,6 +147,7 @@ class Attention:
         lanes = None
         if batch > 1 and self.batch_mode >= 2:
             lanes = self.params, rows, x.buffer_address(), normalized.buffer_address(), peers[16:22]
+        overlap = self.overlap_bins and mode == "heads_bins" and block == 32 and not dsa.cache.TILED_INDEX
         part = dsa.bind(
             self.mesh,
             excluded.merge(self.grid),
@@ -163,10 +165,10 @@ class Attention:
             timing=self.index_timing,
             key_vc=self.key_vc,
             key_network=self.key_network,
-            prefetch_keys=self.prefetch_keys,
+            prefetch_keys=8 if overlap else self.prefetch_keys,
             key_burst=self.key_burst,
             key_wave=self.key_wave,
-            kv_pipeline=self.kv_pipeline,
+            kv_pipeline=7 if overlap else self.kv_pipeline,
             batch_digits=self.batch_digits,
             log_key_vc=self.log_key_vc,
             norm=lanes,
