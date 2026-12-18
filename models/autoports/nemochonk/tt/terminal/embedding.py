@@ -43,7 +43,7 @@ class Embedding:
             )
             self.weights.append(ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG))
 
-    def bind(self, tokens, res, batch=1):
+    def bind(self, tokens, res, batch=1, *, boundary=None):
         if (
             not 1 <= batch <= 16
             or list(res.shape)[:3] != [1, 1, 32]
@@ -58,7 +58,10 @@ class Embedding:
             or math.prod(tokens.shape) != 32
         ):
             raise ValueError("Expected one 128-byte UINT32 page of token slots")
-        ct = [batch]
+        if boundary is not None and batch > boundary.capacity:
+            raise ValueError("The residual batch exceeds the boundary capacity")
+        workers = () if boundary is None else boundary.rows[:batch]
+        ct = [batch, int(bool(workers))]
         for t in (tokens, self.weights[0]):
             ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         rt = [tokens.buffer_address(), res.buffer_address()]
@@ -70,7 +73,7 @@ class Embedding:
                 kernel_source=str(HERE / "lookup.cpp"),
                 core_ranges=self.cores,
                 compile_time_args=ct,
-                runtime_args=args(self.core, [*rt, rank, sems[1], *weights]),
+                runtime_args=args(self.core, [*rt, rank, sems[1], *weights, *workers]),
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
                 ),
@@ -81,7 +84,12 @@ class Embedding:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=128)],
             )
             sem = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, self.cores, 0)]
-            return ttnn.ProgramDescriptor(kernels=[read], semaphores=sem, cbs=[cb])
+            cbs = [cb]
+            if workers:
+                # The ring writes each hidden row once into local scratch
+                # before the receiver replicates it on its destination core.
+                cbs.append(ring.DecodeBoundary._cb(self, 8, batch * 6144))
+            return ttnn.ProgramDescriptor(kernels=[read], semaphores=sem, cbs=cbs)
 
         program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
@@ -90,8 +98,8 @@ class Embedding:
             sender = ttnn.KernelDescriptor(
                 kernel_source=str(HERE / "gather.cpp"),
                 core_ranges=self.cores,
-                compile_time_args=[batch],
-                runtime_args=args(self.core, [res.buffer_address() + rank * 1536, *self.xy, *sems]),
+                compile_time_args=[batch, int(bool(workers))],
+                runtime_args=args(self.core, [(0 if workers else res.buffer_address()) + rank * 1536, *self.xy, *sems]),
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
                 ),

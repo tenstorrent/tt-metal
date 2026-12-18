@@ -5,15 +5,22 @@ void kernel_main() {
     constexpr uint32_t workers = get_compile_time_arg_val(0);
     constexpr uint32_t batch = get_compile_time_arg_val(1);
     constexpr uint32_t rows = get_compile_time_arg_val(2);
-    constexpr uint32_t prompt = get_compile_time_arg_val(3);
+    constexpr uint32_t mode = get_compile_time_arg_val(3);
     constexpr auto args = TensorAccessorArgs<4>();
     const auto src = TensorAccessor(args, get_arg_val<uint32_t>(0), 6144);
     const auto packed = get_arg_val<uint32_t>(1);
     cb_reserve_back(3, 9 * batch);
-    if constexpr (prompt) {
+    if constexpr (mode == 3) {
+        const auto res = get_arg_val<uint32_t>(2 + workers);
+        for (uint32_t r = 0; r < batch; ++r) {
+            const auto xy = get_arg_val<uint32_t>(4 + workers + r);
+            noc_async_read(get_noc_addr(xy >> 16, xy & 65535, res), get_write_ptr(3) + 18432 * r, 18432);
+        }
+        noc_async_read_barrier();
+    } else if constexpr (mode != 0) {
         const auto res = TensorAccessor(args, get_arg_val<uint32_t>(2 + workers), 6144);
         uint32_t row = get_arg_val<uint32_t>(3 + workers);
-        if constexpr (prompt == 2) {
+        if constexpr (mode == 2) {
             const auto meta = TensorAccessor(args, row, 128);
             noc_async_read(meta.get_noc_addr(0), get_write_ptr(3), 128);
             noc_async_read_barrier();

@@ -41,6 +41,7 @@ class Model:
             print(f"loading {i:02d} {kind} after {time.monotonic()-start:.2f}s", flush=True)
             if kind == "M":
                 layer = Mixer(mesh, ckpt, i, GDP, 4)
+                layer.stage.compact = True
             elif kind == "*":
                 layer = Mixer(mesh, ckpt, i, Attention, 3)
                 # CQ0 reuses the indexer normalization buffer at every sparse layer.
@@ -56,7 +57,7 @@ class Model:
         self.prefill_trace = None
         self.bucket = 1 << (capacity - 1).bit_length()
         self.boundary = Boundary(mesh, self.bucket) if self.bucket > 1 else None
-        self.head_scratch = flat(mesh, self.bucket * 3)
+        self.head_scratch = self.boundary.projection if self.boundary else flat(mesh, 3)
         sites = self.boundary.sites if self.boundary is not None else None
         self.moe_exchange = MoeExchange(mesh, sites)
         self.exchange = Exchange(mesh, self.moe_exchange.sites)
@@ -145,10 +146,10 @@ class Model:
 
     def bind_batch(self, cache, tokens, positions, page_table, state_ids, batch):
         b = self.boundary
-        ops = [self.embedding.bind(tokens, b.edge, batch)]
+        ops = [self.embedding.bind(tokens, b.residuals[0], batch, boundary=b)]
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
-            src = b.residuals[i % 3] if i else b.edge
-            dst = b.edge if i + 1 == len(self.layers) else b.residuals[(i + 1) % 3]
+            src = b.residuals[i % 3]
+            dst = b.residuals[(i + 1) % 3]
             site = i % 2
             if kind == "E":
                 run, _ = bind_moe(layer, b, site, b.residuals[(i - 1) % 3], src, dst, batch)
@@ -162,7 +163,9 @@ class Model:
                     layer.stage.routing = (state_ids, positions)
                 run, _, _ = bind_mixer(layer, b, site, src, dst, batch)
             ops.append(run)
-        project, logits = self.head.bind(b.edge, batch, scratch=self.head_scratch)
+        project, logits = self.head.bind(
+            b.residuals[len(self.layers) % 3], batch, scratch=self.head_scratch, boundary=b
+        )
         ops.append(project)
 
         def step():

@@ -22,11 +22,8 @@ def bind_mixer(layer, b, site, res, out, batch):
     workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
     peers = coords(mesh, [item[0] for item in workers.assignments])
     involved = workers.cores.merge(b.cores)
-    # b.edge supplies only the first residual of layer 0. The final wide reader
-    # has taken a local copy before the first projection can overwrite it.
-    projected = b.edge
-    assert projected is not out
-    assert stage.in_width * batch <= 9216 * b.capacity
+    projected = b.projection
+    assert stage.in_width * batch <= 5120 * b.capacity
     if not hasattr(b, "mixed"):
         b.mixed = flat(mesh, b.capacity)
     mixed = b.mixed

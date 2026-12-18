@@ -26,3 +26,18 @@ keep static CBs at 520 KiB per projection worker. Separate row helpers
 perform both wide steps. Sync 0 connects entry to up, 1 connects up to
 down and 2 signals the fabric senders. The two projections and both wide
 steps run within one program.
+
+## 02:31 UTC
+
+At c4d004799a the embedding check passed 1, 7, 31, 32, 33, 127 and 128
+rows for every segment, all ranks and both eager and replay inputs. The
+128-row trace took 111.544 µs. The job then stalled before the projection
+check printed its first offset. The test previously uploaded a 9 MiB
+prompt directly using from_torch. Switching to a separate host conversion
+and to_device upload, plus instrumentation, resolved the stall. The
+8dba8a036a head recheck gave 881.336, 879.150, 878.897 and 879.919 µs
+at offsets 0, 17, 127 and 511. Maximum KL against FP32 was 0.0000103.
+All logits matched corresponding decode logits bitwise. The metadata
+version selected those same rows exactly on a single trace, including
+valid count zero mapped to row zero. Elapsed agent time 0.24 h from the
+start of endpoint and dense work, overlapping generator integration.

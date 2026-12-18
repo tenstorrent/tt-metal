@@ -99,3 +99,16 @@ FP32 (19 distinct positions), max KL 0.0000820. Replays and first-row
 checks were exact. Feedback with card sampling and embedding took
 931.096, 989.179, 1074.474, 1249.981 and 1667.856 µs, with position,
 token and embedding exact after 194 steps.
+
+## Distributed decode endpoints 02:30 UTC
+
+Estimated 0.20 agent hours for code and 0.10 for verification. The flat
+B16 endpoint and normalization buffers use 288 + 96 KiB on the lead core.
+Reuse the existing per-row wide residuals and borrow 96 KiB of a 160 KiB
+projection workspace. This saves 224 KiB of persistent lead-core L1. A
+temporary 96 KiB CB holds the ring-gathered embedding before the lead
+core writes all three streams onto the row core. The head reads each
+18 KiB residual to local scratch. At 32 bytes/cycle each B16 transfer
+has a 6.83 µs lower bound at 1350 MHz, versus the 786.432 µs weight-read
+floor. Keep the same program count and arithmetic. Verify the full
+vocabulary and all three embedded streams against contiguous decode.

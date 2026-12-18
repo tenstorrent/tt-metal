@@ -8,7 +8,9 @@
 
 void kernel_main() {
     constexpr uint32_t batch = get_compile_time_arg_val(0);
-    const auto first = get_arg_val<uint32_t>(0);
+    constexpr uint32_t distributed = get_compile_time_arg_val(1);
+    constexpr uint32_t stride = distributed ? 6144 : 18432;
+    const auto first = get_arg_val<uint32_t>(0) + (distributed ? get_write_ptr(8) : 0);
     const auto x = get_arg_val<uint32_t>(1);
     const auto y = get_arg_val<uint32_t>(2);
     const auto barrier_addr = get_arg_val<uint32_t>(3);
@@ -39,7 +41,7 @@ void kernel_main() {
     noc_semaphore_set(arrived, 0);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), 1);
     for (uint32_t r = 0; r < batch; ++r) {
-        const auto src = first + 18432 * r;
+        const auto src = first + stride * r;
         const auto dest = safe_get_noc_addr(x, y, src, 0);
         noc_async_writes_flushed();
         h0->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, 2});

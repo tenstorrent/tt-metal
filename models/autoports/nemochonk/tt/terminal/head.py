@@ -41,10 +41,14 @@ class _Readout:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, res, x, peers, batch, rows, offset, metadata):
+    def program(self, res, x, peers, batch, rows, offset, metadata, boundary):
         cb = self._cb
         mode = 2 if metadata is not None else int(offset is not None)
         source = metadata.buffer_address() if metadata is not None else offset or 0
+        workers = ()
+        if boundary is not None:
+            mode = 3
+            workers = boundary.rows[:batch]
         cbs = [
             cb(3, batch * 9 * 2048, tensor=None if mode else res),
             cb(5, 3 * 2048),
@@ -66,7 +70,8 @@ class _Readout:
                 *ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args(),
             ],
             runtime_args=args(
-                self.core, [self.gamma.buffer_address(), x.buffer_address(), *peers, res.buffer_address(), source]
+                self.core,
+                [self.gamma.buffer_address(), x.buffer_address(), *peers, res.buffer_address(), source, *workers],
             ),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
@@ -100,17 +105,22 @@ class Head(stream._BankStreamOp):
             )
             self.weights.append(ttnn.to_device(host, mesh, memory_config=memory))
 
-    def bind(self, res, batch=1, *, scratch=None, offset=None, metadata=None):
+    def bind(self, res, batch=1, *, scratch=None, offset=None, metadata=None, boundary=None):
         """Return (run, logits) with 64 pages of 1,024 FP32 values per row per rank.
 
         An offset selects one token (three residual rows) from interleaved
         prompt DRAM. Alternatively a metadata page selects the final valid
-        row at replay time. The source defaults to the flat decode L1 buffer.
+        row at replay time. Decode reads from a flat L1 buffer by default.
+        With boundary supplied, each of its row cores holds one residual.
         """
-        run, logits, _ = self.bind_with_readout(res, batch, scratch=scratch, offset=offset, metadata=metadata)
+        run, logits, _ = self.bind_with_readout(
+            res, batch, scratch=scratch, offset=offset, metadata=metadata, boundary=boundary
+        )
         return run, logits
 
-    def bind_with_readout(self, res, batch=1, *, scratch=None, offset=None, metadata=None):
+    def bind_with_readout(self, res, batch=1, *, scratch=None, offset=None, metadata=None, boundary=None):
+        if boundary is not None and (metadata is not None or offset is not None or boundary.capacity < batch):
+            raise ValueError("Expected a sharded decode batch within the boundary capacity")
         if metadata is not None:
             if (
                 offset is not None
@@ -165,7 +175,7 @@ class Head(stream._BankStreamOp):
                 (bank * self.readers + r) * cols,
             ]
 
-        cbs, kernels = self.readout.program(res, x, self.peers, batch, rows, offset, metadata)
+        cbs, kernels = self.readout.program(res, x, self.peers, batch, rows, offset, metadata, boundary)
         # Four 32-tile windows leave room for the persistent batched residuals.
         chunk, depth = 32, 4
         cbs += [

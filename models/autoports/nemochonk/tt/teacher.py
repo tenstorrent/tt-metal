@@ -70,7 +70,11 @@ def teacher(mesh, model, cache, folder, limit, context, compact=False, batch=1):
             assert torch.equal(rows[0], rows[-1]), "identical rows in separate KV pages and state lanes diverged"
             measured[i] = rows[0]
             if i in (0, 1, 2, 17) or (i + 1) % 64 == 0 or i == count - 1:
-                residual = model.residuals[len(model.layers) % 3] if batch == 1 else model.boundary.edge
+                residual = (
+                    model.residuals[len(model.layers) % 3]
+                    if batch == 1
+                    else model.boundary.residuals[len(model.layers) % 3]
+                )
                 actual = (
                     ring.tile_rows_to_flat(
                         ttnn.to_torch(ttnn.get_device_tensors(residual)[0]), 9216 * model.bucket if batch > 1 else 9216

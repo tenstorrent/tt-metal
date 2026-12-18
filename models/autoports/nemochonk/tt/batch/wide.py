@@ -53,6 +53,9 @@ class Boundary:
         self.sites = [(self.alloc(16), ttnn.create_global_semaphore(mesh, all_cores, 0)) for _ in range(2)]
         self._extra = {}
         self._edge = None
+        # 4704 projected GDP values per row, rounded up to five pages.
+        # CQ0 can use these same pages for the vocabulary head's input.
+        self.projection = flat(mesh, 5 * capacity)
 
     @property
     def edge(self):
