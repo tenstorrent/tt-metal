@@ -19,3 +19,23 @@
   tool_choice auto; plugin fix pending. Fetching gated Llama weights was denied to the subagent (not retried).
 - Eval harness built (evals/), validated on a mock server; DeepSWE uses mini-swe-agent 2.4.6 (datacurve-pier did not
   resolve), network none, 5400 s/task. Task images pre-pull in background.
+- 05:28–06:40 fused GDN core stage (16 cores/chip, one v-head each; conv1d+silu, l2norm, gates, exact-fp32 delta-rule
+  state update on SFPU from DEST, gated RMSNorm): PASS vs qwen4_ref on real layer-0 weights at B=1 and B=32:
+  output PCC 0.999998 (maxabs ≤0.008), state PCC 0.9999999 (rel err 5e-4…8e-4 per step), conv state exact.
+- Host accuracy study (bfp8/bfp4 weight emulation in fp32 torch, acc_text 1607 tokens, mixed reasoning/code/chat):
+  bfp8 everywhere is the configuration (bfp4 experts out of bounds). KL ≈0.06 mean comes from routing flips (router
+  is flat: median gap between 8th and 9th logit 0.02). Bounds set: free routing KL mean ≤0.10, p95 ≤0.35, top-1
+  ≥92%; positions ≥512 KL ≤0.03; assistant tokens KL ≤0.015, top-1 ≥96%. Forced fp32 routing (device debug option
+  reading acc_text_router_ids.pt): KL ≤0.005, p95 ≤0.02, top-1 ≥97.5%. (tests/host_acc_study.py, logs/host_acc_study.json)
+- Prefill (subagent, ttnn ops, chunked + sparse attention, exact-state GDN): end to end correct; 4096 tok 2.47 s,
+  32768 tok 22.4 s = 2.5–3 % of FPU floor. HC elementwise ≈1/3 of time, MoE gate-up on 16 cores, host routing readback.
+  To be fused/sped up after decode.
+- 2-chip all-reduce in-kernel over fabric (tests/test_fused_allreduce.py), [B,2048] bf16 partial sums on 64 HC cores:
+  tile path (64 tiles gathered to one core, 64×2 KB packets on 2 links): 13.5k ticks ≈10 µs at B=32 (B-independent).
+  Row-compact path (rows gathered, 4 KB/row as two 2 KB packets): B=1 ≈5.9k ticks ≈4.4 µs; B=32 73k ticks (64 B
+  gathers/pulls to one core serialize) → B=1 compact, B≥8 tile path. Hangs found on the way: program semaphores are
+  re-initialized per launch and the other chip may be one launch ahead (fix: global semaphores + parity receive
+  buffers); a 4 KB payload exceeds the fabric slot (2 KB max); per-core RT args hold [dst_mesh, dst_chip] before the
+  fabric connection args. Gather is the larger part; better split planned (receive directly into HC cores).
+- Tooling: `tt-triage` binary absent → devjob uses tools/tt-triage.py; first device open right after a reset failed
+  once with "Expected 2 eth links" (transient; rerun after a further wait passed).
