@@ -139,6 +139,9 @@ constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (N
 constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
 constexpr uint32_t s_ch1 = NAMED("s_ch1");        // CCL core: round-2 chip histograms staged (NB)
 constexpr uint32_t s_cp = NAMED("s_cp");          // CCL core: partial rows staged (9 NB)
+// opt-in paths not yet checked on device (decode.py: NEMO_MQA_EXP = comma list of lscale, mask)
+constexpr bool EXP_LSCALE = NAMED("EXP_LSCALE") != 0;  // core partials: O scaled by bf16(l) / l
+constexpr bool EXP_MASK = NAMED("EXP_MASK") != 0;      // attention mask by doubling NoC copies
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
@@ -969,6 +972,7 @@ void kernel_main() {
         cb_push_back(cb_amask, 1);
     }
     // attention mask for a partial last chunk: -inf on columns >= lastvalid
+    if constexpr (EXP_MASK) {
     if (nchunk && lastvalid < 32) {
         // row 0 by 32 stores, the other rows by doubling NoC copies (1024 single L1 stores took ~14K ticks, on the
         // critical path: the attention's last chunk waits for the mask)
@@ -986,6 +990,18 @@ void kernel_main() {
         l1copy(mb + 1024, mb, 1024);  // faces 2, 3 = faces 0, 1
         noc_async_read_barrier();
         cb_push_back(cb_amask, 1);
+    }
+    } else {
+    if (nchunk && lastvalid < 32) {
+        cb_reserve_back(cb_amask, 1);
+        const uint32_t mb = get_write_ptr(cb_amask);
+        for (uint32_t r = 0; r < 32; ++r) {
+            for (uint32_t c = 0; c < 32; ++c) {
+                L1H(mb + tofs(r, c, 2))[0] = (c >= lastvalid) ? 0xF149 : 0;  // -1e30: finite, so lo = S - hi stays 0
+            }
+        }
+        cb_push_back(cb_amask, 1);
+    }
     }
     if (dbg_addr) {
         const InterleavedAddrGen<true> dg{.bank_base_address = dbg_addr, .page_size = 4 * (16 + SELCAP)};
@@ -1796,6 +1812,7 @@ void kernel_main() {
         NL_tile_regs_release();
         NL_cb_push_back(cb_mx, 1);
         NL_cb_pop_front(cb_m, 1);
+        if constexpr (EXP_LSCALE) {
         // O_k (8 tiles) and l as bf16 tiles (BRISC sends their head rows as tile faces). l goes out rounded (l~), and
         // O is scaled by l~ / l first, so that the combiners' (sum W O) / (sum W l) uses one consistent l: with O and
         // l rounded independently a core's output was off by l's rounding, up to 2^-8 per head (gain 0.996 when one
@@ -1842,6 +1859,34 @@ void kernel_main() {
                 NL_pack_tile(j, cb_ofin, d0 + j);
             }
             NL_tile_regs_release();
+        }
+        } else {
+        // O_k (8 tiles) and l as bf16 tiles (BRISC sends their head rows as tile faces)
+        NL_reconfig_data_format_srca(cb_o);  // cb_o, cb_l: fp32
+        NL_pack_reconfig_data_format(cb_ofin);
+        NL_copy_init(cb_o);
+        NL_cb_reserve_back(cb_ofin, 9);
+        for (uint32_t d0 = 0; d0 < 9; d0 += 4) {  // 4 tiles per DST round (fp32 DST, half sync)
+            const uint32_t nd = (9 - d0) < 4 ? (9 - d0) : 4;
+            NL_tile_regs_acquire();
+            for (uint32_t j = 0; j < nd; ++j) {
+                const uint32_t d = d0 + j;
+                if (d < 8) {
+                    NL_copy_tile(cb_o, d, j);
+                } else {
+                    NL_reconfig_data_format_srca(cb_l);
+                    NL_copy_init(cb_l);
+                    NL_copy_tile(cb_l, 0, j);
+                }
+                NL_round_bf16_rows16(j);
+            }
+            NL_tile_regs_commit();
+            NL_tile_regs_wait();
+            for (uint32_t j = 0; j < nd; ++j) {
+                NL_pack_tile(j, cb_ofin, d0 + j);
+            }
+            NL_tile_regs_release();
+        }
         }
         NL_cb_push_back(cb_ofin, 9);
         NL_cb_pop_front(cb_o, 8);
