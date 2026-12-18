@@ -1202,6 +1202,7 @@ void kernel_main() {
             if (i < live) {
                 const auto exp = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(rb);
                 const auto data = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb + 16);
+                #pragma GCC unroll 8
                 for (uint32_t k = 0; k < 8; ++k) {
                     const uint32_t tb = tiles + k * 1088;
                     auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tb + dr);
@@ -1708,7 +1709,7 @@ class EngramLookup:
                 assigned = [[d for d in range(n) if dest_sender[d] == k] for k in range(len(dirs))]
                 if self.split_sender:
                     for destinations in assigned:
-                        destinations.sort(key=lambda d: (-min((d // C - r) % R, (r - d // C) % R), (d % C - c) % C))
+                        destinations.sort(key=lambda d: ((d // C - r) % R, (d % C - c) % C))
                 max_peers = max(map(len, assigned))
                 prog = ttnn.ProgramDescriptor()
                 used = [hub] + hash_cores + conv_cores + send_cores[: len(dirs)]
