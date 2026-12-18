@@ -232,7 +232,7 @@ def compare_runs(branch_run: WorkflowRun, main_run: Optional[WorkflowRun]) -> di
 
     Failed branch jobs with no verdict in main_run (absent, skipped, or cancelled) land in
     "unmatched_failures"; call resolve_unmatched_failures() with older main runs to classify them.
-    A failed branch workflow with no failed jobs has no job-level explanation and needs review.
+    A failed branch workflow with no failed jobs needs review, including a workflow that failed to start.
     """
     result = {
         "workflow": branch_run.workflow_name,
@@ -241,7 +241,7 @@ def compare_runs(branch_run: WorkflowRun, main_run: Optional[WorkflowRun]) -> di
         "branch_conclusion": branch_run.conclusion,
         "unexplained_branch_failure": (
             branch_run.status == "completed"
-            and branch_run.conclusion == "failure"
+            and branch_run.conclusion in ("failure", "startup_failure")
             and not any(job_failed(job) for job in branch_run.jobs)
         ),
         "main_url": main_run.url if main_run else None,

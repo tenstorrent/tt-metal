@@ -199,12 +199,12 @@ def test_cli_exit_code_is_the_same_in_text_and_json_mode(monkeypatch, capsys, fl
 
 @pytest.mark.parametrize("flags", [(), ("--json",)], ids=["text", "json"])
 @pytest.mark.parametrize(
-    "branch_jobs",
-    [[], [job(ELTWISE), job(QB2, "skipped")]],
-    ids=["empty", "no-failed-job"],
+    "conclusion, branch_jobs",
+    [("failure", []), ("failure", [job(ELTWISE), job(QB2, "skipped")]), ("startup_failure", [])],
+    ids=["empty", "no-failed-job", "startup-failure"],
 )
-def test_cli_requires_review_when_failed_run_has_no_failed_jobs(monkeypatch, capsys, flags, branch_jobs):
-    branch_run = run(branch_jobs, branch="feature", conclusion="failure")
+def test_cli_requires_review_when_failed_run_has_no_failed_jobs(monkeypatch, capsys, flags, conclusion, branch_jobs):
+    branch_run = run(branch_jobs, branch="feature", conclusion=conclusion)
     code, out = _run_cli(monkeypatch, capsys, branch_run, run([job(ELTWISE)]), *flags)
 
     assert code == 1
