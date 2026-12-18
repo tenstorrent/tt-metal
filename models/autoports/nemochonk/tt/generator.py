@@ -40,7 +40,16 @@ class Generator:
     """One engine with a fixed KV arena and recurrent lanes shared across buckets."""
 
     def __init__(
-        self, *, mesh_device, model_path, max_batch_size, max_seq_len, model=None, runtime=None, cache_dir=None
+        self,
+        *,
+        mesh_device,
+        model_path,
+        max_batch_size,
+        max_seq_len,
+        model=None,
+        runtime=None,
+        cache_dir=None,
+        device_penalties=False,
     ):
         if not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= 1048576:
             raise ValueError("Invalid engine dimensions")
@@ -52,7 +61,9 @@ class Generator:
         if runtime is None:
             from .runtime import Runtime
 
-            runtime = Runtime(mesh_device)
+            runtime = Runtime(
+                mesh_device, penalty_capacity=(1 << (max_batch_size - 1).bit_length()) if device_penalties else 0
+            )
         self.model = model
         self.runtime = runtime
         self.capacity = max_batch_size

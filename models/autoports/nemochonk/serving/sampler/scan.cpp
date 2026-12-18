@@ -4,12 +4,69 @@
 #include "api/dataflow/dataflow_api.h"
 #include "layout.hpp"
 #include "math.hpp"
+#include "penalty.hpp"
+
+// The reducer overwrites tokens only after every scan participant reports
+// the local maximum. Count the current input now, exactly once per step.
+template <uint32_t begin, bool dump, typename Logits>
+void update_history(uint32_t base, uint32_t local, uint32_t first, uint32_t block, const Logits& logits) {
+    using namespace sample;
+    constexpr uint32_t batch = get_compile_time_arg_val(0);
+    constexpr uint32_t page = get_compile_time_arg_val(1);
+    constexpr auto h_args = TensorAccessorArgs<begin>();
+    constexpr auto c_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
+    constexpr auto t_args = TensorAccessorArgs<c_args.next_compile_time_args_offset()>();
+    const auto history = TensorAccessor(h_args, get_arg_val<uint32_t>(7), columns * 4);
+    const auto controls = TensorAccessor(c_args, get_arg_val<uint32_t>(8), rows * 16);
+    const auto token = TensorAccessor(t_args, get_arg_val<uint32_t>(9), 128);
+    const uint32_t params = local + batch * columns * 4;
+    auto policy_rows = reinterpret_cast<volatile tt_l1_ptr float*>(params);
+    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(params + rows * 16);
+    noc_async_read(controls.get_noc_addr(0), params, rows * 16);
+    noc_async_read(token.get_noc_addr(0), params + rows * 16, 128);
+    noc_async_read_barrier();
+    for (uint32_t r = 0; r < batch; ++r) {
+        if (policy_rows[4 * r + 2] != 0.f) {
+            noc_async_read(history.get_noc_addr(r * workers + block), local + r * columns * 4, columns * 4);
+        }
+    }
+    noc_async_read_barrier();
+    for (uint32_t r = 0; r < batch; ++r) {
+        const auto p = policy_rows + 4 * r;
+        const float repetition = p[2];
+        if (repetition == 0.f) {
+            continue;
+        }
+        const uint32_t address = local + r * columns * 4;
+        auto counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
+        auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + r * columns * 4);
+        const uint32_t index = ids[r] - first;
+        if (index < columns) {
+            counts[index] = counts[index] + 1;
+            const uint32_t line_offset = (index & ~7U) * 4;
+            noc_async_write(address + line_offset, history.get_noc_addr(r * workers + block) + line_offset, 32);
+        }
+        const float presence = p[0], frequency = p[1], inverse = p[3];
+        for (uint32_t j = 0; j < columns; ++j) {
+            const uint32_t h = counts[j];
+            if (h) {
+                row[j] = penalize(row[j], h, presence, frequency, repetition, inverse);
+            }
+        }
+        if constexpr (dump) {
+            const uint32_t offset = (r * workers + block) * columns;
+            noc_async_write(
+                base + r * columns * 4, logits.get_noc_addr(offset / page) + (offset % page) * 4, columns * 4);
+        }
+    }
+    noc_async_write_barrier();
+}
 
 void kernel_main() {
     using namespace sample;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
     constexpr uint32_t page = get_compile_time_arg_val(1);
-    constexpr auto args = TensorAccessorArgs<2>();
+    constexpr auto args = TensorAccessorArgs<4>();
     const auto logits = TensorAccessor(args, get_arg_val<uint32_t>(0), page * 4);
     const uint32_t work = get_arg_val<uint32_t>(1);
     auto table = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_arg_val<uint32_t>(2));
@@ -27,6 +84,10 @@ void kernel_main() {
         noc_async_read(logits.get_noc_addr(offset / page) + (offset % page) * 4, base + r * 4 * columns, 4 * columns);
     }
     noc_async_read_barrier();
+    if constexpr (get_compile_time_arg_val(2)) {
+        update_history<args.next_compile_time_args_offset(), get_compile_time_arg_val(3) != 0>(
+            base, out + line + control_size, first, block, logits);
+    }
     for (uint32_t round = 0; round < 2; ++round) {
         if (round) {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(control_sem)), 1);

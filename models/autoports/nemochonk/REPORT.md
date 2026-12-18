@@ -1,4 +1,4 @@
-Current item: Share gate and expert weight space for B16 | Started 2026-12-18T05:29:49Z | Next: Verify corrected batch routing across three layers under reuse | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Check device penalty sampling and time suffix prefill | Started 2026-12-18T05:33:11Z | Next: Use real prefix states for cached prompt floors | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -501,3 +501,7 @@ Estimated 0.15 h. Even the corrected readout's FFN shortcut shows 0.000818 relat
 05:29 UTC. 4f6a9134d5 1797571687 B16 layer 27 exact routing on every row, striped 771.534 vs direct 887.478 µs with correction, pipeline, reuse 64. Layer 5 B4 exact at 308.318 and 316.420 µs. Next B16 launch failed the CB guard, region ends at 996032 and live storage begins at 931712. Unclean job reset at 05:28:28. Estimate 0.13 h to share the 196608 B gate or latent projection tile buffer with the expert cache. Weight readers wait on semaphore 3 from every router after all 40 producers submitted gate and latent outputs. First-phase weights are dead at that point. Round shared allocation up by at most 8704 B per core, saving 187904–196608 B without reducing cache slots. Also release stale test inputs between layers.
 
 Mixed head 1797571576 4f6a9134d5 gave 0.001994 / 0.004832 and 97.93% top1 short and 0.003047 / 0.007582 and 98.55% long. Mean over bound on this configuration. Keep off.
+
+05:33 UTC. 3aa29a50cf 1797571868 B16 133 KiB stripe and reuse 64. All 80640 route IDs matched on all four comparisons to 06fbfb4b66. C4096 forward 33.0586 ms, sampled 36.3791 (43.229%). C32768 forward 34.3368, sampled 37.5471 (43.204%). Sampled improvement 3.178 ms vs 40.7248 and 1.572 ms over unstriped reuse. Q8 / 4-shard indexer at 0cee062935 passed both 524288 and 1048064 in 67.547 and 93.946 µs/token with index readback.
+
+Estimate 0.3 h for on-device penalty sampling. Upstream API parameter run had 9148 penalty-related host steps out of 14817. At B8, 48.47 vs 22.00 ms/step, saving up to 219 s in the suite, no anticipated GPQA/SWE gain. Check all transformed logits and ids on device against the FP32 oracle. Estimate 0.18 h for suffix timing and a bound counting the actual expert union, minimum prefix index traffic, and a range for prior KV rows read.

@@ -21,7 +21,8 @@ class NemoChonkForCausalLM:
         "supports_prefix_caching": int(os.getenv("NEMO_PREFIX_SLOTS", "0")) > 0,
         "prefix_cache_recurrent_state_in_model": True,
         "supports_sample_on_device": True,
-        "supports_device_penalties": False,
+        "supports_device_penalties": os.getenv("NEMO_DEVICE_PENALTIES") == "1",
+        "host_resume_sampling_history": True,
         "device_sampler_full_vocab": True,
     }
 
@@ -55,6 +56,7 @@ class NemoChonkForCausalLM:
             model_path=Path(os.environ["NEMO_MODEL_PATH"]),
             max_batch_size=max_batch_size,
             max_seq_len=max_seq_len,
+            **({"device_penalties": True} if cls.model_capabilities["supports_device_penalties"] else {}),
             **({"cache_dir": Path(cache_dir)} if cache_dir else {}),
         )
         result = cls(generator, max_batch_size, hf_config.vocab_size)
@@ -185,6 +187,8 @@ class NemoChonkForCausalLM:
         reset_sampling_state,
         slot_remap=None,
         sampling_params=None,
+        prompt_tokens=None,
+        output_tokens=None,
     ):
         start = time.time_ns()
         self._check(kv_cache)
@@ -192,6 +196,13 @@ class NemoChonkForCausalLM:
             raise ValueError("Invalid decode reload commands")
         if sampling_params is None and (not reload_inputs or reload_sampling_params or reset_sampling_state):
             raise ValueError("Host sampling requires a full input reload without sampler changes")
+        if self.model_capabilities["supports_device_penalties"] and reload_inputs and sampling_params is not None:
+            # A transition supplies authoritative histories in current decode order,
+            # including the most recently generated token. Steady replay advances
+            # counts and token positions entirely inside the sampler trace.
+            self.generator.runtime.sampler.reload_history(
+                sampling_params, prompt_tokens, output_tokens, tokens, start_pos
+            )
         output = self.generator.decode(
             tokens,
             start_pos,

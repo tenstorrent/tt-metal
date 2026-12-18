@@ -45,6 +45,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     settings(p, users=16, context=4096)
     p.add_argument("home", type=Path, help="Absolute path to eval/_local containing api-venv and tt-inference-server")
+    p.add_argument("--device-penalties", action="store_true")
     p.add_argument("--collect", action="store_true", help="Only collect tests on CPU")
     p.add_argument(
         "--diagnostics",
@@ -59,6 +60,8 @@ def main():
         raise RuntimeError(f"Expected suite {SUITE}, found {rev}")
     args.kv_tokens = args.kv_tokens or args.users * args.context
     options = [*flags(args), "--log-replies"]
+    if args.device_penalties:
+        options.append("--device-penalties")
     env = dict(os.environ, PYTHONPATH=str(suite), OPENAI_API_KEY="EMPTY")
     output = Path.cwd()
     stats = output / "steps.jsonl"

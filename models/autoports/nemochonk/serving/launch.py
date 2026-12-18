@@ -28,6 +28,7 @@ def options(argv=None):
     parser.add_argument("--cache", type=Path, help="existing or new TT packed-weight cache")
     parser.add_argument("--port", type=int, default=8187)
     parser.add_argument("--dev-mode", action="store_true", help="Enable local vLLM development routes for reset tests")
+    parser.add_argument("--device-penalties", action="store_true", help="Experimental resident decode penalty history")
     parser.add_argument("--standin", action="store_true", help="exercise TT scheduler with a CPU random model")
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--users", type=int, default=16)
@@ -56,6 +57,8 @@ def options(argv=None):
         parser.error("KV pool must fit at least one complete sequence")
     if (args.prefix_tail or args.prefix_generated) and not args.prefix_slots:
         parser.error("Select a nonzero --prefix-slots count for prefix features")
+    if args.device_penalties and args.standin:
+        parser.error("Device penalties require the full model")
     if args.prefix_slots and args.standin:
         parser.error("Prefix snapshots require the full model")
     try:
@@ -85,6 +88,7 @@ def command(args, directory):
         "HF_HOME": str(HF.resolve()),
         "NEMO_MODEL_PATH": str(model),
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
+        "NEMO_DEVICE_PENALTIES": str(int(args.device_penalties)),
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),

@@ -8,6 +8,7 @@ import torch
 
 import ttnn
 
+from .penalties import initial_history
 from .reference import pack, quantiles
 
 HERE = Path(__file__).resolve().parent
@@ -33,7 +34,7 @@ def _kernel(name, cores, compile_args, args, sender=False):
 class Sampler:
     """Allocate once before capture. Bind once per bucket, configure only on transitions."""
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, *, penalty_capacity=0):
         if tuple(mesh.shape) != (1, 4):
             raise ValueError("Sampler requires a TP4 1D ring")
         self.mesh = mesh
@@ -53,6 +54,33 @@ class Sampler:
         self.params = self._replicate(torch.zeros((1, 64), dtype=torch.int32))
         self.scratch = self._replicate(torch.zeros((1, 4096), dtype=torch.int32), self.root)
         self.table = self._replicate(torch.from_numpy(quantiles()).repeat(WORKERS, 1), self.workers)
+
+        self.penalty_capacity = penalty_capacity
+        if penalty_capacity:
+            self.controls = self._replicate(torch.zeros((1, 64), dtype=torch.int32))
+            self.history = ttnn.to_device(
+                self._sharded_history(torch.zeros((4, penalty_capacity, 65536), dtype=torch.int32)), mesh
+            )
+
+    def _sharded_history(self, counts):
+        return ttnn.from_torch(
+            counts.reshape(-1, 64, 1024),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+        )
+
+    def reload_history(self, params, prompts, outputs, tokens, positions):
+        controls, counts = initial_history(self.penalty_capacity, params, prompts, outputs, tokens, positions)
+        host = ttnn.from_torch(
+            torch.from_numpy(controls.view("int32")).reshape(1, 64),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        ttnn.copy_host_to_device_tensor(host, self.controls)
+        if counts is not None:
+            ttnn.copy_host_to_device_tensor(self._sharded_history(torch.from_numpy(counts.view("int32"))), self.history)
 
     def _replicate(self, data, grid=None):
         memory = ttnn.DRAM_MEMORY_CONFIG
@@ -82,7 +110,7 @@ class Sampler:
         ttnn.copy_host_to_device_tensor(host, self.params)
         self.host_params = policy
 
-    def bind(self, logits, tokens, positions, batch):
+    def bind(self, logits, tokens, positions, batch, *, dump=False):
         if not 1 <= batch <= 16 or any(x.layout != ttnn.ROW_MAJOR_LAYOUT for x in (logits, tokens, positions)):
             raise ValueError("Expected row-major buffers for 1 to 16 users")
         if (
@@ -97,12 +125,27 @@ class Sampler:
             raise ValueError("Expected one 128-byte row per token/position buffer")
         mesh_program = ttnn.MeshProgramDescriptor()
         sems = [ttnn.get_global_semaphore_address(s) for s in self.sems]
-        scan_ct = [batch, logits.shape[-1], *ttnn.TensorAccessorArgs(logits).get_compile_time_args()]
+        enabled = bool(self.penalty_capacity)
+        if (enabled and batch > self.penalty_capacity) or (dump and not enabled):
+            raise ValueError("Invalid sampler penalty capacity")
+        scan_ct = [
+            batch,
+            logits.shape[-1],
+            int(enabled),
+            int(dump),
+            *ttnn.TensorAccessorArgs(logits).get_compile_time_args(),
+        ]
+        extra_buffers = [self.history, self.controls] if enabled else []
+        extra_addrs = []
+        if enabled:
+            for tensor in [*extra_buffers, tokens]:
+                scan_ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+                extra_addrs.append(tensor.buffer_address())
         merge_ct = [batch]
         for t in (tokens, positions, self.params):
             merge_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         work = self.scratch.buffer_address()
-        size = 4096 * batch + 128 + 320
+        size = 4096 * batch + 128 + 320 + (4096 * batch + 384 if enabled else 0)
         for rank in range(4):
             coord = ttnn.MeshCoordinate(0, rank)
             scan = _kernel(
@@ -110,7 +153,18 @@ class Sampler:
                 self.workers,
                 scan_ct,
                 [
-                    (core, [logits.buffer_address(), work, self.table.buffer_address(), rank, block, *self.xy])
+                    (
+                        core,
+                        [
+                            logits.buffer_address(),
+                            work,
+                            self.table.buffer_address(),
+                            rank,
+                            block,
+                            *self.xy,
+                            *extra_addrs,
+                        ],
+                    )
                     for block, core in enumerate(self.blocks)
                 ],
             )
@@ -164,7 +218,9 @@ class Sampler:
             mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = program
 
         def run():
-            ttnn.generic_op([logits, self.params, self.table, self.scratch, positions, tokens], mesh_program)
+            ttnn.generic_op(
+                [logits, self.params, self.table, self.scratch, positions, tokens, *extra_buffers], mesh_program
+            )
             return tokens
 
         return run
