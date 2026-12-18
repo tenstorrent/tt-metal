@@ -5,9 +5,13 @@ namespace dsa {
 // Up to seven digit rounds per selection, including saturated tails.
 static_assert(N == 64 && SIDE == 8 && BINS == 8);
 #ifdef TP_INDEX
-// A rank sees at most 262144 keys. Two selections use up to 14 tags.
+// A rank sees at most 262144 keys, or 262400 with one additional
+// padded table row of 32 pages. Two selections use up to 14 tags.
 // An older (smaller) tag cannot have every bit of the current tag.
 constexpr uint32_t COUNT_MASK = (1u << 19) - 1;
+#ifdef TP_BITMAP_PAD
+static_assert(boundary(1049600, 1) == 262400 && COUNT_MASK >= 262400);
+#endif
 constexpr uint32_t phase_bit(uint32_t round) { return (round + 1) << 19; }
 #else
 constexpr uint32_t COUNT_MASK = (1u << 18) - 1;

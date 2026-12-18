@@ -99,6 +99,10 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    padded_bitmap = index_mode == "tp_bitmap_pad"
+    if padded_bitmap:
+        assert batch == groups == 1 and block_size == 32 and table.shape[-1] <= 32800
+        index_mode = "tp_bitmap"
     bitmap = index_mode in ("tp_bitmap", "tp_stream_bitmap")
     if bitmap:
         index_mode = "tp_digits" if index_mode == "tp_bitmap" else "tp_stream"
@@ -177,16 +181,22 @@ def bind(
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
-    if bitmap:
+    if padded_bitmap:
+        assert tp_digits and bitmap and not stream
+        cache_options.extend([("TP_BITMAP_PAD", "1"), ("TP_BITMAP", "1")])
+    elif bitmap:
         assert tp_digits and table.shape[-1] * block_size <= 1048576
         cache_options.append(("TP_BITMAP", "1"))
     if digits:
         if cache.TILED_INDEX:
-            assert tp_digits and not (stream or bitmap)
+            assert tp_digits and (padded_bitmap or not (stream or bitmap))
             cache_options.append(("TILED_DIGITS", "1"))
         cache_options.append(("DIGIT_LOOKUP", "1"))
     if tags:
-        assert table.shape[-1] * block_size <= (1048576 if tp_digits else 131072)
+        if padded_bitmap:
+            assert table.shape[-1] * block_size <= 1049600
+        else:
+            assert table.shape[-1] * block_size <= (1048576 if tp_digits else 131072)
         cache_options.append(("PHASE_TAGS", "1"))
     if query_group is not None:
         cache_options.append(("QUERY_GROUP", str(query_group)))

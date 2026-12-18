@@ -412,6 +412,7 @@ def main():
             "tp_digits",
             "tp_stream",
             "tp_bitmap",
+            "tp_bitmap_pad",
             "tp_stream_bitmap",
             "owners",
         ),

@@ -325,10 +325,16 @@ inline void distribute(
         };
 #ifdef TP_BITMAP
         if (wins && n > 48) {
-            // The descriptor bounds the TP4 stripe at 4096 positions.
+            // The extra 1024 padded positions require one more page
+            // on the largest TP4 stripe, with no CB size change.
             // Neither the packed nor the BF16 reader can publish KV_RM
             // until the global merge has produced the selected IDs.
+#ifdef TP_BITMAP_PAD
+            constexpr uint32_t capacity = 4128;
+            static_assert(stripe_tiles(262400, N - 1) * 32 == capacity);
+#else
             constexpr uint32_t capacity = 4096;
+#endif
             static_assert(N == 64 && capacity + capacity / 32 <= 16 * 2048 / 4);
             const auto first = origin + stripe_start(count, id);
             const auto pages = stripe_tiles(count, id);

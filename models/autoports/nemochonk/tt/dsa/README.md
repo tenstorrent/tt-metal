@@ -1854,3 +1854,23 @@ that storage in order, after deriving bounds from the original subset.
 Partial windows continue to read directly. A host model checked 48980
 rank and position schedules, alignment at all legal starts through 1M,
 and 18041344 deferred FP32 score words across both checkpoints.
+
+### TP bitmap with a padded page table
+
+Estimate 0.08 h, implementation and host verification 0.04 h. On the
+layer 30 capture at 811008, job 1797606164 returned identical
+ordered IDs and heads with tp_digits, tp_bitmap and tp_stream_bitmap.
+Trace times were 398.567, 345.176 and 344.715 µs. A benchmark replay at
+1M with feedback tokens can pad a 32-token table to 32800 pages.
+At that bound the BF16 index-key DRAM floor is 131.20 µs per rank.
+
+The separate tp_bitmap_pad probe requires B1, block size 32 and at
+most 32800 table pages. The TP4 scan holds up to 262400 keys per
+rank under the existing 19-bit count mask. A stripe has at most
+4128 keys. The 4128 scores and 129 bitmap words fit in the original
+32 KiB KV input buffer before any gathers. The original selector
+limits and the 14 tag phases remain unchanged. Host checks covered
+every active count through 1049600. Tiled and row-major score streams
+both matched 13768832 simulated scores against stable CPU ranking
+and the previous selector's exact emission order, including all
+ties, mixed signs, a concentrated 129th page and partial pages.
