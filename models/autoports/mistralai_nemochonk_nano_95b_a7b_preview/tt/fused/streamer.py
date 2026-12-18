@@ -103,9 +103,11 @@ class Job:
     split: object = None
     index_sem: int = NO_SEM
     index_addr: int = 0
-    # HiFi2 (two fidelity phases): needed when the weights carry more than the 1+4 mantissa bits LoFi multiplies
-    # (BF16-checkpoint weights in bfp8 / bf16); fp8 (e4m3) and e2m1 weights are exact at LoFi
-    hifi: bool = False
+    # HiFi2 (two fidelity phases, kernels/custom_mm_hifi2.h): exact products for 1+6-rounded activations and any
+    # bf16/bfp8 weight. LoFi truncates the weight to 1+4 bits (BF16-checkpoint weights: gain 0.978-0.987) and still
+    # biases fp8 weights (dense FFN chain 0.997); HiFi2 measured gain 1.00001 at the same time (DRAM-bound), so it is
+    # the default
+    hifi: bool = True
 
 
 def noc_xy(mesh, core):

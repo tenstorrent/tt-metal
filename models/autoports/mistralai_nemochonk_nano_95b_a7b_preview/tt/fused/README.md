@@ -72,10 +72,24 @@ weight is srcA, 1+4 bits: fp8 e4m3 / MXFP4 checkpoint values are exact). A bf16 
 truncate one bit toward zero and every output would shrink (gain 0.953-0.9935 measured); with no norm after w2 / wo
 / up-proj / LM head that bias accumulates in the residual. So every *producer* of a matvec input rounds its fp32
 value to nearest at 1+6 bits before the bf16 pack (`kernels/sfpu_round.h` `round_srcb`, streamer epilogue bit
-`EPI_ROUND`, the hub's norm output, GDP `p`); host model `streamer.round_srcb`. Then LoFi is exact on both operands,
-with no extra FPU passes (HiFi3 would triple FPU cycles, above the DRAM time at B=16). Tests report the
+`EPI_ROUND`, the hub's norm output, GDP `p`); host model `streamer.round_srcb`. srcB keeps 1+6 bits at LoFi and HiFi2 alike (HiFi3/4 add the low srcB bits at 3-4x FPU cycles), so the rounding
+makes the activation side exact; the weight side needs HiFi2 (below). Tests report the
 least-squares gain against an fp64 golden of the device-held inputs and against the fp32 model; both must be within
 `GAIN_TOL` = 1e-3 of 1.
+
+**HiFi2 for BF16-checkpoint weights (`Job.hifi`, `kernels/custom_mm_hifi2.h`).** Measured with
+`tests/probe_fidelity.py`: LoFi multiplies 1+4 mantissa bits of the weight (srcA, truncated) and 1+6 of the activation
+(srcB, truncated). fp8/e2m1 checkpoint weights (dense FFN, shared experts, MQA wq/wk/wv/wo/wq_b, routed experts) are
+exact at LoFi; BF16 checkpoint weights (every GDP layer, MQA indexer wk / weights_proj, MoE gate and routed up/down,
+LM head) are not: random bf16 weights at LoFi give gain 0.978 (bf16) / 0.987 (bfp8). Even LoFi-exact weights keep a bias (dense FFN chain
+with fp8 weights: gain 0.997 at LoFi, 1.00001 at HiFi2; weights cut to 1+4 bits: 0.998-0.999 at LoFi), and HiFi2 costs
+no time (B=1 42.6 vs 42.5 us, B=16 49.5 vs 50.1: DRAM-bound), so `Job.hifi` defaults to True. The
+stock custom_mm is LoFi-only, so `custom_mm_hifi2.h` reprograms its math (address mods with fidelity increments,
+replay buffer, MOP) for two phases per tile, phase-major (all 4 face MVMULs in phase 0, back to the tile start, the 4
+again in phase 1, as the stock HiFi matmul does), on the non-split Default DEST layout, which packs like
+DefaultSplitAcc. Unpack and pack are the stock calls. Phase 1 adds the low srcA bits, so a 1+6-rounded activation
+times a bf16/bfp8 weight is exact. `NCF_HIFI=0/1/2` overrides every job (LoFi / HiFi2 / the experimental phase-pair
+variant, which issues both phases of a face back to back and measured wrong on accumulation).
 
 `Streamers.tile_map(job)` gives (bank, tile index) of every weight tile of a static job, for readers outside the
 streamers (prefill re-layout: one DRAM copy of the weights).
