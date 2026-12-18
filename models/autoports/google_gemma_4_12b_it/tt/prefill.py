@@ -270,11 +270,20 @@ class Gemma4Prefill:
                 for L in self.w.layers
             ]
         self._views = {}
+        self._whole_tabs = {}  # per pass: whole-pass fill tables, keyed by the segments' tables
         # restore of the cached rows below a segment's start in its first tiles: the head-tile patch kernel
         # (kernels/pf_kv_head.cpp; block ids, keep and offsets are runtime data, so it never misses the program cache).
         # GEMMA4_PREFILL_HEAD_PATCH=0 restores the slice/where restore (_restore_fill), whose cache slices at each
         # block id compiled a new program per block: 2121 program-cache misses in tau2, each releasing and
         # recapturing the decode traces.
+        # Program-cache keys of an eager prefill depend only on padded lengths (one program per bucket), so a served
+        # prefill after warmup never compiles (each miss releases and recaptures every decode trace):
+        # - SDPA reads its chunk start from a device tensor (the flexible mode the traced passes use; the scalar start
+        #   is part of the SDPA program key) -- GEMMA4_PREFILL_FLEX_START=0 restores the scalar start;
+        # - K/V fill writes whole padded segments, padding rows into the KV pool's spare block (kv_layout.SPARE_BLOCKS),
+        #   instead of slicing the real rows (a slice per fill length and offset) -- GEMMA4_PREFILL_WHOLE_FILL=0.
+        self.flex_start = os.environ.get("GEMMA4_PREFILL_FLEX_START", "1") == "1"
+        self.whole_fill = os.environ.get("GEMMA4_PREFILL_WHOLE_FILL", "1") == "1"
         self.head_patch = None
         if os.environ.get("GEMMA4_PREFILL_HEAD_PATCH", "1") == "1":
             from .prefill_trace import KVHeadPatch
@@ -392,6 +401,27 @@ class Gemma4Prefill:
             x, epsilon=self.cfg.eps, weight=weight, memory_config=DRAM, compute_kernel_config=self.norm_cfg
         )
 
+    def _whole_fill_table(self, segs, tables, rows):
+        """Device fill table [1, rows/32] covering every padded row of the pass (segments in src order), or None when
+        a segment has no whole-segment table (no spare block, or a traced pass)."""
+        if not all(tb.get("fill_whole") is not None and not tb.get("dev") for tb in tables):
+            return None
+        if self.head_patch is None and any(tb["head"] is not None for tb in tables):
+            return None  # the slice/where restore needs the per-segment fill
+        key = tuple(id(tb) for tb in tables)
+        t = self._whole_tabs.get(key)
+        if t is None:
+            order = sorted(range(len(segs)), key=lambda j: segs[j].off)
+            parts, off = [], 0
+            for j in order:
+                assert segs[j].off == off, "segments are packed back to back"
+                parts.append(tables[j]["fill_whole"])
+                off += segs[j].P
+            assert off == rows, (off, rows)
+            t = self._i32(torch.cat(parts)[None])
+            self._whole_tabs[key] = t
+        return t
+
     def _views_for(self, kv_i, full):
         """(sdpa K, sdpa V, fill K, fill V, block size): fill views use 32-token blocks."""
         key = (id(kv_i[0]), id(kv_i[1]))
@@ -459,7 +489,7 @@ class Gemma4Prefill:
             return page_tables["full" if self.cfg.is_full(layer) else "sliding"][row]
         return page_tables[layout.layer_group[layer]][row]
 
-    def _seg_tables(self, seg, pt, bs, window=None):
+    def _seg_tables(self, seg, pt, bs, window=None, spare=None):
         """Device tables for one segment of one KV group: fill (32-token blocks), restore head, SDPA.
 
         window: sliding layers start the SDPA table at `base` (a multiple of the alignment, at most window + align
@@ -493,12 +523,22 @@ class Gemma4Prefill:
             b0 = base // bs
             need = -(-(seg.c0 + q1) // bs) - b0
             width = _pow2_at_least(need)
+            if self.flex_start:
+                width = max(width, 8)  # the flexible-start kernel reads whole 32-byte table rows
             sd = torch.empty(width, dtype=torch.int64)
             n_own = min(n_alloc, b0 + width) - b0
             sd[:n_own] = pt[b0 : b0 + n_own]
             sd[n_own:] = pt[n_alloc - 1]
-            parts.append((q0, q1, self._i32(sd[None]), seg.c0 + q0 - base))
+            start = seg.c0 + q0 - base
+            if self.flex_start:
+                start = self._i32(torch.tensor([start]))
+            parts.append((q0, q1, self._i32(sd[None]), start))
+        whole = None
+        if spare is not None:  # fill table of the whole padded segment: padding tiles go to the spare block
+            whole = torch.full((seg.P // TILE,), int(spare), dtype=torch.int64)
+            whole[: fill.shape[0]] = fill
         return {
+            "fill_whole": whole,
             "fill": self._i32(fill[None]),
             "fill_len": int(fill.shape[0]) * TILE,
             "head_ids": head,
@@ -602,6 +642,7 @@ class Gemma4Prefill:
         kc, vc, fk, fv, bs = self._views_for(kv_i, full)
         multi = len(segs) > 1
         outs = []
+        whole_tab = self._whole_fill_table(segs, tables, int(k8.shape[2]))
         for seg, tb in zip(segs, tables):
             for src, cache in ((k8, fk), (v8, fv)):
                 if tb.get("dev"):  # traced pass (prefill_trace.py): whole segment, rows below start kept first
@@ -612,6 +653,8 @@ class Gemma4Prefill:
                 if tb["head"] is not None and self.head_patch is not None:
                     # rows below the start in the segment's first tiles take the cache's values, then one fill
                     self.head_patch(src, cache, tb["head"], tb["keep_dev"], tb["head_ids"].shape[0], off=seg.off)
+                if whole_tab is not None:
+                    continue  # filled below, all segments at once
                 if multi or tb["fill_len"] < seg.P:
                     part = ttnn.slice(
                         src, (0, 0, seg.off, 0), (1, nkv, seg.off + tb["fill_len"], hd), memory_config=DRAM
@@ -624,6 +667,9 @@ class Gemma4Prefill:
                     ttnn.experimental.paged_fill_cache(cache, part, tb["fill"], batch_idx=0)
                 if part is not src:
                     ttnn.deallocate(part)
+        if whole_tab is not None:
+            ttnn.experimental.paged_fill_cache(fk, k8, whole_tab, batch_idx=0)
+            ttnn.experimental.paged_fill_cache(fv, v8, whole_tab, batch_idx=0)
         ttnn.deallocate(k8)
         ttnn.deallocate(v8)
         self._t("kv_fill")
@@ -780,7 +826,11 @@ class Gemma4Prefill:
                 full_i = self.cfg.is_full(i)
                 key = (s.row, s.c0, bs, full_i, pt.data_ptr() if hasattr(pt, "data_ptr") else id(pt))
                 if key not in tab_cache:
-                    tb = self._seg_tables(s, pt, bs, None if full_i else self.cfg.window)
+                    spare = None
+                    nb_cache = kv[i][0].shape[0]
+                    if self.whole_fill and layout is not None and nb_cache > layout.num_blocks:
+                        spare = nb_cache * (bs // TILE) - 1  # last 32-token block of the spare block(s)
+                    tb = self._seg_tables(s, pt, bs, None if full_i else self.cfg.window, spare=spare)
                     tb["keep"] = s.start - s.c0
                     if tb["head"] is not None and self.head_patch is not None:
                         tb["keep_dev"] = self._i32(torch.tensor([[tb["keep"]] + [0] * 7]))
@@ -798,6 +848,11 @@ class Gemma4Prefill:
                     ttnn.deallocate(tb[k])
             for part in tb["sdpa_parts"]:
                 ttnn.deallocate(part[2])
+                if isinstance(part[3], ttnn.Tensor):
+                    ttnn.deallocate(part[3])
+        for t in self._whole_tabs.values():
+            ttnn.deallocate(t)
+        self._whole_tabs = {}
         return x
 
     def select_rows(self, x, picks, rows_out, sel_tt=None):

@@ -152,8 +152,14 @@ def check_tables_consistent(layout: KVLayout, per_layer_tables) -> None:
                 )
 
 
+SPARE_BLOCKS = 1  # blocks past layout.num_blocks: prefill writes its padding rows there (never in a page table)
+
+
 def allocate_shared_kv(mesh_device, layout: KVLayout, dtype, layers=None):
     """One K and one V buffer per shared ``tensor_idx`` in the sliding geometry, plus per-layer views.
+
+    Each buffer has ``SPARE_BLOCKS`` blocks past ``layout.num_blocks``: a prefill fills whole padded segments and
+    sends the padding rows to the spare block, so its fill op has one shape per padded length (Gemma4Prefill).
 
     Returns ``list[(K, V)]`` indexed by layer (``None`` for layers outside ``layers``). Full layers get a view
     ``[num_blocks, 1, 4*bs, 512]`` of the shared buffer. Zero-initialized so unwritten (null) blocks are finite.
@@ -161,7 +167,8 @@ def allocate_shared_kv(mesh_device, layout: KVLayout, dtype, layers=None):
     import ttnn
 
     sliding = next(g for g in layout.groups if g.kind == "sliding")
-    shape = (layout.num_blocks, SLIDING_KV[0], sliding.block_size, SLIDING_KV[1])
+    nb = layout.num_blocks + SPARE_BLOCKS
+    shape = (nb, SLIDING_KV[0], sliding.block_size, SLIDING_KV[1])
     want = range(N_LAYERS) if layers is None else layers
     buffers: dict[int, tuple] = {}
     out = [None] * N_LAYERS
@@ -181,7 +188,7 @@ def allocate_shared_kv(mesh_device, layout: KVLayout, dtype, layers=None):
         grp = layout.group_of(i)
         k, v = buffers[t]
         if grp.kind == "full":
-            vshape = (layout.num_blocks, grp.num_kv_heads, grp.block_size, grp.head_dim)
+            vshape = (nb, grp.num_kv_heads, grp.block_size, grp.head_dim)
             k, v = ttnn.experimental.view(k, vshape), ttnn.experimental.view(v, vshape)
         out[i] = (k, v)
     return out, buffers
