@@ -2506,8 +2506,8 @@ def test_wan_encoder(mesh_device, B, C, T, H, W, mean, std, h_axis, w_axis, num_
 
 @pytest.mark.parametrize(
     "mesh_device, h_axis, w_axis, num_links",
-    [((2, 4), 1, 0, 1)],
-    ids=["2x4h1w0nl1"],
+    [((2, 4), 1, 0, 1), ((2, 2), 1, 0, 1)],
+    ids=["2x4h1w0nl1", "2x2h1w0nl1"],
     indirect=["mesh_device"],
 )
 @pytest.mark.parametrize(
@@ -2584,8 +2584,8 @@ def test_wan_decoder_runtime_shape(mesh_device, h_axis, w_axis, num_links):
 
 @pytest.mark.parametrize(
     "mesh_device, h_axis, w_axis, num_links",
-    [((2, 4), 1, 0, 1)],
-    ids=["2x4h1w0nl1"],
+    [((2, 4), 1, 0, 1), ((2, 2), 1, 0, 1)],
+    ids=["2x4h1w0nl1", "2x2h1w0nl1"],
     indirect=["mesh_device"],
 )
 @pytest.mark.parametrize(
