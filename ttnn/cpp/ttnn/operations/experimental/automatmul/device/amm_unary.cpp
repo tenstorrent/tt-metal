@@ -158,9 +158,11 @@ Defines unary_act_defines(const ActKey& key, Dt odt) {
         throw std::invalid_argument(std::string("automatmul: activation: ") + e.what());
     }
     // NAT13 (QB2 293302: 'rdiv_tile' was not declared): get_macro_definition gives RDIV no include switch (the default
-    // SFPU_OP_COMPUTE_KERNEL_API_INCLUDE); tt-metal's unary kernels include rdiv.h unconditionally, ours through its switch
+    // SFPU_OP_COMPUTE_KERNEL_API_INCLUDE); tt-metal's unary kernels include rdiv.h unconditionally, ours through its switch,
+    // after the binop-with-scalar header, which brings the Converter that ckernel_sfpu_rdiv.h uses (QB2 293390)
     if (op == ttnn::operations::unary::UnaryOpType::RDIV) {
         m["SFPU_OP_RDIV_INCLUDE"] = "1";
+        m["SFPU_OP_BINOP_WITH_SCALAR_INCLUDE"] = "1";
     }
     Defines out(m.begin(), m.end());
     out.emplace_back("AMM_MATH_ACT", "1");
