@@ -530,11 +530,21 @@ _RAW_MAX = 1024
 RAW_DEFAULT_FIDELITY = "HiFi2"  # ttnn.linear's default for a bf16 activation without a program config
 
 
+def _mesh_key(dev):
+    """GCL4: a device's identity for the weight caches: the MeshDevice's own id (MeshDevice::id(), never reused by a
+    later mesh). The Python object's id() was the key before, and CPython reuses it: a mesh opened after another was
+    closed hit the closed mesh's wrapped weights (REL2 291754 / 291817: "prepared on mesh 6, the input is on mesh 13")."""
+    try:
+        return ("mesh", int(dev.id()))
+    except Exception:  # noqa: BLE001  (a device object without an id: its Python identity)
+        return ("obj", id(dev))
+
+
 def _raw_key(t, fid, transposed=False, sparse=False):
     """_RAW's key of a raw weight tensor (see above). fid: the fidelity name. sparse: sparse_matmul's wrap (SPM2)."""
     mc = t.memory_config()
     ss = mc.shard_spec
-    return (id(t.device()), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
+    return (_mesh_key(t.device()), tuple(t.padded_shape), tuple(t.shape), t.dtype, mc.memory_layout,
             mc.buffer_type, tuple(ss.shape) if ss is not None else None, fid, bool(transposed), t.layout,
             tuple(t.tile.tile_shape), bool(t.tile.transpose_within_face), str(mc), bool(sparse))
 
@@ -544,11 +554,14 @@ def _raw_weight(t, fidelity, transposed=False, sparse=False):
     dev = t.device()
     key = _raw_key(t, fid, transposed, sparse)
     w = _RAW.get(key)
+    if w is not None and getattr(w, "_mesh_key", None) != key[0]:  # GCL4: an entry of another mesh: wrapped again
+        w = None
     if w is None:
         kind = _wrap_checks(t, transposed, sparse)
         lay = (_op().automatmul_wrap_weight(t, fid, bool(transposed), sparse=True) if sparse else
                _op().automatmul_wrap_weight(t, fid, bool(transposed)))
         w = AutoMatmulWeight(dev, t, lay, fid, t.dtype, kind, transposed=bool(transposed))
+        w._mesh_key = key[0]
         _RAW[key] = w
         if len(_RAW) > _RAW_MAX:
             _RAW.popitem(last=False)
@@ -620,12 +633,7 @@ def _same_act(x, y):
 
 
 def _raw_slot(t):
-    dev = t.device()
-    try:
-        did = dev.id()
-    except Exception:
-        did = id(dev)
-    return (did, t.buffer_address())
+    return (_mesh_key(t.device()), t.buffer_address())
 
 
 def _note_raw(t, info):
@@ -1376,6 +1384,7 @@ def prepare_rs_weight(mesh, weight, *, dtype=ttnn.bfloat8_b, math_fidelity="LoFi
 # preparation): the wrapped layout per (tensor spec, fidelity, kind, axis, kbw, swiglu), as _RAW for matmul. The object
 # keeps no tensor: each call passes it (w_tensor).
 _CCL_RAW = collections.OrderedDict()
+_CCL_RAW_MESH = {}  # GCL4: each _CCL_RAW entry's mesh (_mesh_key), checked on a hit
 
 
 def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swiglu=False):
@@ -1394,14 +1403,17 @@ def _ccl_weight(w, kind, *, math_fidelity=None, cluster_axis=None, kbw=None, swi
     fid = _fid_name(math_fidelity if math_fidelity is not None else RAW_DEFAULT_FIDELITY)
     key = (_raw_key(w, fid), kind, axis, int(kbw or 0), bool(swiglu))
     cw = _CCL_RAW.get(key)
+    if cw is not None and _CCL_RAW_MESH.get(key) != key[0][0]:  # GCL4: an entry of another mesh: wrapped again
+        cw = None
     if cw is None:
         if kind == "ag":
             cw = _op().automatmul_wrap_ag_weight(w, fid, kbw=int(kbw or 0), cluster_axis=axis, swiglu=bool(swiglu))
         else:
             cw = _op().automatmul_wrap_rs_weight(w, fid, cluster_axis=axis)
         _CCL_RAW[key] = cw
+        _CCL_RAW_MESH[key] = key[0][0]
         if len(_CCL_RAW) > _RAW_MAX:
-            _CCL_RAW.popitem(last=False)
+            _CCL_RAW_MESH.pop(_CCL_RAW.popitem(last=False)[0], None)
     else:
         _CCL_RAW.move_to_end(key)
     return cw, w
