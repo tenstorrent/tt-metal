@@ -26,6 +26,7 @@ MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-8192} # chunked-prefill budget per step
 PREFIX_CACHING=${PREFIX_CACHING:-1}            # needs model_capabilities supports_prefix_caching (+ model-owned GDP state snapshots)
 TRACE_REGION=${TRACE_REGION:-268435456}
 L1_SMALL=${L1_SMALL:-24576}
+WORKER_L1=${WORKER_L1:-1394752}                # 1460288 - 64 KB: kernel-config ring +64 KB (tt/common.py default_worker_l1)
 # Sampling recipe. Unset top_k with temperature>0 and NO min_p moves the step's whole batch to the HOST sampler (exact;
 # plugin check_perform_device_sampling). Unset top_k WITH min_p>0 (the card recipe) stays on the device
 # (supports_device_min_p_unset_top_k): exact while <= 32 tokens pass min_p, counted in the stats (minp_bound_may_bite).
@@ -56,7 +57,7 @@ ARGS=(--served-model-name "$SERVED_NAME" --host "$HOST" --port "$PORT"
   --block-size "$BLOCK_SIZE" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$MAX_NUM_SEQS"
   --max-num-batched-tokens "$MAX_BATCHED_TOKENS" --enable-chunked-prefill
   --async-scheduling --enable-prompt-tokens-details
-  --additional-config "{\"tt\":{${TRACE_MODE}\"sample_on_device_mode\":\"all\",\"trace_region_size\":$TRACE_REGION,\"l1_small_size\":$L1_SMALL}}")
+  --additional-config "{\"tt\":{${TRACE_MODE}\"sample_on_device_mode\":\"all\",\"trace_region_size\":$TRACE_REGION,\"l1_small_size\":$L1_SMALL,\"worker_l1_size\":$WORKER_L1}}")
 # Parsers (card setting: both mistral + auto tool choice). With a grammar-capable tekken tokenizer vLLM 0.32.0's mistral
 # parser attaches a llguidance grammar to EVERY chat request, which the plugin routes to host sampling unless the model
 # declares supports_device_grammar (README, "Grammar problem"). Set REASONING_PARSER/TOOL_PARSER empty to compare.

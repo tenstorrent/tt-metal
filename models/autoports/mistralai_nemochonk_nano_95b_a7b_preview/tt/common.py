@@ -17,6 +17,16 @@ def fabric_router_config(payload_bytes=8192):
     return r
 
 
+BH_DEFAULT_WORKER_L1 = 1460288  # Blackhole: 1536 KB L1 minus MEM_MAP_END and the default 69 KB kernel-config ring
+KCFG_EXTRA_KB = 64  # REPORT "Choices": the default ring cannot stage the next fused program's binaries (15.5 us gap)
+
+
+def default_worker_l1():
+    """Worker L1 with the kernel-config ring enlarged by NEMOCHONK_KCFG_EXTRA_KB (default 64 KB; 0 = stock)."""
+    extra = int(os.environ.get("NEMOCHONK_KCFG_EXTRA_KB", KCFG_EXTRA_KB))
+    return None if extra == 0 else BH_DEFAULT_WORKER_L1 - extra * 1024
+
+
 def open_mesh(trace_region_size=400_000_000, l1_small_size=24576, worker_l1_size=None):
     # l1_small_size: CCL semaphores go to L1_SMALL instead of fragmenting L1 (static-CB clash, ttnn-traps)
     """Open the 1x4 mesh with a 1D ring fabric (QB2 supports a ring over its 4 chips)."""
@@ -24,6 +34,8 @@ def open_mesh(trace_region_size=400_000_000, l1_small_size=24576, worker_l1_size
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D,
                            router_config=fabric_router_config())
     kw = dict(trace_region_size=trace_region_size, l1_small_size=l1_small_size)
+    if worker_l1_size is None:
+        worker_l1_size = default_worker_l1()
     if worker_l1_size is not None:
         kw["worker_l1_size"] = worker_l1_size
     shape = tuple(int(v) for v in os.environ.get("NEMOCHONK_MESH", "1x4").split("x"))
