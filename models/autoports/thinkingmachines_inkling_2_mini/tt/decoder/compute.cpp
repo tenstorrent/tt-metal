@@ -21,10 +21,10 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     constexpr bool tile = false;
 #endif
     if (p.worker < 24 * (mlp ? 1 : p.groups())) {
-        stripe::compute(p.worker % 24, n, p.control, p.rows, tile);
+        stripe::compute(p.worker % 24, n, p.control, p.rows, tile, mlp);
     }
     if (!tile) {
-        channel_input(p.worker, p.rows, n, 0);
+        channel_input(p.worker, p.rows, n, 0, mlp);
     }
 #else
     if (p.control && (!mlp || p.worker < 24)) {

@@ -1,4 +1,4 @@
-Current item: allocate comparison logits before capture and repeat dynamic replays | started 2026-12-18 17:09:01 UTC | next: recover low activation bits for the experts | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: compare scaled experts with two-term activations in the fused layer | started 2026-12-18 17:12:47 UTC | next: check full-model KL and batch equality | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -297,3 +297,11 @@ At a3082b363e2 software cast of weights alone caused 4,495 token-visit expert se
 Estimate 0.09 h. QKV costs 1.088 ms at B1 including a useful transfer floor of 0.930 ms. The 72-tile expert down block can hold the entire QKV column. The first controller transfer currently stalls after 12 of 48 tiles until the residual paths produce the activation. Share the 48-tile control buffer with the key stream after the KV publish barrier. Expect to hide 0.4–0.6 ms of the 1.088, leaving the 72-tile FPU time and the end of the weight read on shorter visits. Also probe dual NoC experts (expected 0.46 ms at B1 based on isolated medians) and overlapping attention page lookup (~0.08 ms).
 
 At 965f4e14116 the initial 16 rows agreed after each of the 48 layer applications. All 111 first-chunk logits agreed with narrow. The allocation tracker stopped the second replay because the diagnostic projection retained a device output allocated after capture. Keep the tracker enabled and project into a persistent 32-row workspace allocated before capture. Diagnostic adjustment estimate 0.02 h, first test 0.025 h device.
+
+### Low activation term
+
+Inputs-only rounding on CPU changed 5,087 selected expert sets with KL mean 0.01535, p95 0.03249 and 97.65% top-1. Estimate 0.10 h to recover the MLP input residual by writing BF16(x − BF16(x)) into the lower 16 rows of each input tile in the existing distribution phase. The extra 4608 activation bytes per channel recipient at B1 cost 0.11 µs receiver bandwidth at one 32-byte NoC per cycle. Each of 24 senders adds 13.8 KB, 0.32 µs ideal injection plus command overhead. No extra weight reads. Compare against outer scaling alone and separately reducing SiTU rounding. Expect p95 below 0.03 with both on if the CPU rounding experiments predict TT behavior.
+
+At 0eac198c057 the new residual kernel passed 36 tests and B1/B16 equality. Visit 18 mix with coefficient broadcast fell 47.99→25.58 µs, controlled normalization 16.67→10.33, gate evaluation 67.81→57.62 and final norm 13.29→6.44. At B1 the gate part saved 0.65 µs. The 15% gain in gate time at B16 was smaller than predicted. Implementation ~0.04 h before queueing, device ~0.004 h.
+
+At 92ba17f7f31 all 40 isolated MoE probes passed. Deferring both weight factors and adding input and activation remainders gave median relative error 0.000706 B1 and 0.000848 B16. Deferring factors alone gave 0.002282 and 0.002133. Stage time increased from 88.56 to 92.29 µs B1 and from 507.71 to 628.61 µs B16. The integrated test will check the full accuracy effect before choosing terms. Treat the extra ~5.8 ms at B16 as an optimization target.

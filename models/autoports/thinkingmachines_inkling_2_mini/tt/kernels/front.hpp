@@ -36,7 +36,7 @@ inline void mix_token(uint32_t addr, uint32_t base, uint32_t blocks, uint32_t gr
 
 // Producer cores work on a whole token. Consume the FP32 inputs once across all queries.
 // Broadcast only BF16 normalized activations into the input of the projection.
-inline void channel_input(unsigned worker, unsigned rows, unsigned blocks, unsigned groups) {
+inline void channel_input(unsigned worker, unsigned rows, unsigned blocks, unsigned groups, bool mlp = false) {
     DataflowBuffer in(6), mixed(7), landing(2), x(0);
     if (groups && worker < rows) {
         in.wait_front(11);
@@ -60,6 +60,12 @@ inline void channel_input(unsigned worker, unsigned rows, unsigned blocks, unsig
             auto src = in_row + row * 2304 + col * 32;
             __riscv_vse16_v_u16m2(dst, __riscv_vle16_v_u16m2(src, 16), 16);
             __riscv_vse16_v_u16m2(dst + 256, __riscv_vle16_v_u16m2(src + 16, 16), 16);
+#ifdef INK_MOE_LOW_X
+            if (mlp) {
+                __riscv_vse16_v_u16m2(dst + 512, __riscv_vle16_v_u16m2(src + 2304, 16), 16);
+                __riscv_vse16_v_u16m2(dst + 768, __riscv_vle16_v_u16m2(src + 2320, 16), 16);
+            }
+#endif
         }
     }
 #endif

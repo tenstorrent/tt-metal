@@ -118,7 +118,7 @@ if __name__ == "__main__":
         fabrics = [Fabric(mesh, rows) for rows in args.batches]
         for visit in args.visits:
             print("loading", visit)
-            weights = load(mesh, ckpt, VISITS[visit])
+            weights = load(mesh, ckpt, VISITS[visit], scaled="INK_MOE_OUTER" in args.variant)
             ttnn.synchronize_device(mesh)
             print("loaded", visit)
             samples = [check(fabric, weights, golden, visit, args.variant) for fabric in fabrics]

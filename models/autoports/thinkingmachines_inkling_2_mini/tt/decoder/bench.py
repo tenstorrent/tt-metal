@@ -167,7 +167,7 @@ if __name__ == "__main__":
     )
     try:
         start = perf_counter()
-        net = Backbone(mesh, ckpt)
+        net = Backbone(mesh, ckpt, scaled="INK_MOE_OUTER" in args.variant)
         print("load_seconds", perf_counter() - start)
         cache = [cache_pages(mesh, 1 + max(args.batches)) for _ in VISITS]
         warm(net, cache, ids, args.variant)

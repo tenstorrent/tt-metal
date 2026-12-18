@@ -74,7 +74,7 @@ def main(mesh, ckpt, opts):
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts"
     directory = root / opts.dataset
     count = len(torch.load(directory / "ids.pt", weights_only=True))
-    net = Backbone(mesh, ckpt)
+    net = Backbone(mesh, ckpt, scaled="INK_MOE_OUTER" in opts.variant)
     cache = [cache_pages(mesh, (count + 127) // 128) for _ in VISITS]
     if opts.isolate:
         from ..fabric import Fabric

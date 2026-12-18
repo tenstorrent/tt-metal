@@ -45,7 +45,7 @@ static __attribute__((noinline)) void weighted(
 }
 
 static __attribute__((noinline)) void finish_rows(
-    uint32_t input, uint32_t rows, uint32_t result, bool controlled, unsigned count, bool tile) {
+    uint32_t input, uint32_t rows, uint32_t result, bool controlled, unsigned count, bool tile, bool low = false) {
     auto stride = controlled ? 2u : 1u;
     for (unsigned z = 0; z < stride; ++z) {
         auto inv = rms_inv(combine(rows + 64 * z, stride));
@@ -58,7 +58,7 @@ static __attribute__((noinline)) void finish_rows(
                 if (!controlled) {
                     y = mul(y, read(src + 9 * width + j));
                 }
-                bf16_store(out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y);
+                save_activation(out + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y, low, tile);
             }
         }
     }

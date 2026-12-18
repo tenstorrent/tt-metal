@@ -65,9 +65,19 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         for (unsigned i = begin; i < end; ++i) {
             if (p.rows == 1) {
                 all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
+#ifdef INK_MOE_LOW_X
+                if (mlp) {
+                    all.send(result, 192, peer, landing.get_write_ptr() + 4608 + local * 192, 192);
+                }
+#endif
             } else {
                 for (unsigned t = 0; t < 3; ++t) {
-                    all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, 1024);
+#ifdef INK_MOE_LOW_X
+                    const unsigned bytes = mlp ? 2048 : 1024;
+#else
+                    constexpr unsigned bytes = 1024;
+#endif
+                    all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, bytes);
                 }
             }
             if (++peer == end) {

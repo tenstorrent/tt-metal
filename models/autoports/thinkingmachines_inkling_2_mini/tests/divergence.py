@@ -25,7 +25,7 @@ def run(mesh, opts):
         return torch.load(root / (name + ".pt"), map_location="cpu", weights_only=True)
 
     ids = load("ids")
-    net = Backbone(mesh, Checkpoint(CHECKPOINT))
+    net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in opts.variant)
     n = (len(ids) + 127) // 128
     cache = [cache_pages(mesh, 2 * n) for _ in VISITS]
     one = Plan(net, cache, 1, 65536, variant=opts.variant)

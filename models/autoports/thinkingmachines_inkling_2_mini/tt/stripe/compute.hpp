@@ -39,6 +39,16 @@ static inline Vec combine(uint32_t addr, unsigned count) {
     }
     return add(a, b);
 }
+inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
+    bf16_store(ptr, v);
+#ifdef INK_MOE_LOW_X
+    if (low) {
+        // Row zero is contiguous on the single-user path. Put its
+        // residual after 96 BF16 values for a second 192-byte DMA.
+        bf16_store(ptr + (tile ? 512 : width), sub(v, bf16_load(ptr)));
+    }
+#endif
+}
 #include "rows.hpp"
 static __attribute__((noinline)) void mix(
     uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
@@ -65,7 +75,14 @@ static __attribute__((noinline)) void mix(
     }
 }
 static __attribute__((noinline)) void normalize(
-    uint32_t input, uint32_t rows, uint32_t result, bool controlled, bool first, unsigned count, bool tile = false) {
+    uint32_t input,
+    uint32_t rows,
+    uint32_t result,
+    bool controlled,
+    bool first,
+    unsigned count,
+    bool tile = false,
+    bool low = false) {
     auto src = reinterpret_cast<const float*>(input);
     auto dst = reinterpret_cast<uint16_t*>(result);
     auto inv = rms_inv(combine(rows, count));
@@ -76,7 +93,7 @@ static __attribute__((noinline)) void normalize(
             if (!controlled) {
                 y = mul(y, read(src + 9 * width + j));
             }
-            bf16_store(dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y);
+            save_activation(dst + (tile ? j / 32 * 1024 + (j % 32) / 16 * 256 : z * width + j), y, low, tile);
         }
     }
 }
@@ -120,7 +137,8 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
 }
 #endif
 
-inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned count, bool tile = false) {
+inline void compute(
+    unsigned local, unsigned blocks, bool controlled, unsigned count, bool tile = false, bool low_x = false) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
     in.wait_front(11);
     auto input = in.get_tile_address(0);
@@ -251,7 +269,7 @@ inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned c
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_VECTOR
     if (count > 1 && blocks > 1) {
-        finish_rows(input, rows, result.get_write_ptr() << 4, false, count, tile);
+        finish_rows(input, rows, result.get_write_ptr() << 4, false, count, tile, low_x);
     } else
 #endif
         for (unsigned r = 0; r < count; ++r) {
@@ -262,7 +280,8 @@ inline void compute(unsigned local, unsigned blocks, bool controlled, unsigned c
                 false,
                 blocks == 1,
                 count,
-                tile);
+                tile,
+                low_x);
         }
 #endif
     result.push_back(3);

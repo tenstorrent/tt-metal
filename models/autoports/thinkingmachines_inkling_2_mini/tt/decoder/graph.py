@@ -19,13 +19,13 @@ log = logging.getLogger(__name__)
 
 
 class Backbone:
-    def __init__(self, mesh, checkpoint):
+    def __init__(self, mesh, checkpoint, *, scaled=False):
         self.mesh = mesh
         self.tail = Tail(mesh, checkpoint)
         self.weights = []
         for index in range(24):
             start = perf_counter()
-            self.weights.append(load(mesh, checkpoint, index))
+            self.weights.append(load(mesh, checkpoint, index, scaled=scaled))
             ttnn.synchronize_device(mesh)
             log.info("Physical layer %d loaded in %.2f s", index, perf_counter() - start)
 
@@ -48,6 +48,8 @@ class Plan:
     def __init__(self, backbone, cache, rows, context, *, chunk=False, profile=False, variant=()):
         if rows not in (1, 16) or (chunk and rows != 16) or not 0 < context <= 1048576 or len(cache) != 48:
             raise ValueError((rows, context, chunk, len(cache)))
+        if "INK_MOE_LOW_X" in variant and not {"INK_STRIPE", "INK_DIRECT", "INK_MOE_OUTER"}.issubset(variant):
+            raise ValueError("Two-term inputs require direct stripes and scaled experts")
         self.backbone = backbone
         self.mesh = backbone.mesh
         self.fabric = Fabric(self.mesh, rows)
