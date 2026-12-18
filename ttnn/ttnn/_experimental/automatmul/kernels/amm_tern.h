@@ -22,6 +22,7 @@
 // weight's output column permutation, computed column c is output column (c % Wb) 8 + c / Wb; absent: none).
 #pragma once
 #include <stdint.h>
+#include <type_traits>
 #include "api/dataflow/dataflow_api.h"
 #include "amm_rd1.h"
 
@@ -108,7 +109,7 @@ FORCE_INLINE auto make_reader() {
     constexpr auto args_b = TensorAccessorArgs<decltype(args_a)::next_compile_time_args_offset()>();
     const auto sa = TensorAccessor(args_a, get_arg_val<uint32_t>(AMM_TERN_RT));
     const auto sb = TensorAccessor(args_b, get_arg_val<uint32_t>(AMM_TERN_RT + 1));
-    return Reader<decltype(sa), decltype(sb)>(sa, sb, get_arg_val<uint32_t>(AMM_TERN_RT + 2),
+    return Reader<std::decay_t<decltype(sa)>, std::decay_t<decltype(sb)>>(sa, sb, get_arg_val<uint32_t>(AMM_TERN_RT + 2),
                                               get_arg_val<uint32_t>(AMM_TERN_RT + 3),
                                               get_arg_val<uint32_t>(AMM_TERN_RT + 4),
                                               get_arg_val<uint32_t>(AMM_TERN_RT + 5));
