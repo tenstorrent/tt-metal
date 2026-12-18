@@ -5,7 +5,7 @@
 
 namespace pf {
 constexpr uint32_t POS_BYTES = get_compile_time_arg_val(3), TABLE_BYTES = get_compile_time_arg_val(4);
-constexpr auto xa = TensorAccessorArgs<7>();
+constexpr auto xa = TensorAccessorArgs<8>();
 constexpr auto pa = TensorAccessorArgs<xa.next_compile_time_args_offset()>();
 constexpr auto ta = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
 constexpr auto ka = TensorAccessorArgs<ta.next_compile_time_args_offset()>();

@@ -1,4 +1,4 @@
-Current item: shortcut MoE program | Started 2026-12-18T01:37:05Z | Next: full stack teacher forcing | B1 32768 decode DRAM utilization: unmeasured
+Current item: full stack teacher forcing | Started 2026-12-18T01:52:24Z | Next: batched decode | B1 32768 decode DRAM utilization: unmeasured
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -56,3 +56,7 @@ Estimate 3.5 h first integrated layer. B1 each rank reads BF16 shared 12.583 MB,
 ### Embedding, readout and sampler
 
 The f97f64e97a unsegmented replicated embedding upload stalled. Triage blocked on the driver's power lock. Terminated our stalled device job after watchdog and reset. acbd541fd7 made diagnostic timeout handling independent of the child exiting. Changed to TP4 sharding and split transfers, saving 1.125 GiB per chip. See [endpoint tests](tt/terminal/notes.md) and [sampler](serving/sampler). B1 906 µs head and 5 µs embedding. B16 1126 and 11 µs. Feedback with real logits, device sampling and lookup passed 194 steps at both sizes.
+
+## Full-stack decode
+
+Plan 1.5 agent hours for traced B1 and logits on short trajectories. Expected unoptimized latency about 11 ms at short contexts from the sum of standalone layer times. B1 scratch has to fit below 1.5 MiB on the fabric core. Reuse L1 allocations between serialized layers. Emit all 72 sublayers as 72 distinct fused programs, plus token lookup, vocabulary head, and sampler. The endpoints respectively consume the sampled token, span the full vocabulary after the last residual, and depend on the vocabulary reduction and generation settings. Keep token slots, recurrent state selection, KV mapping and positions device-resident during replay.

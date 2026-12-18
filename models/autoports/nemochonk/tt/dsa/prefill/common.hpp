@@ -3,6 +3,7 @@
 #include <cstdint>
 
 namespace pf {
+constexpr bool KEY_NORM = get_compile_time_arg_val(7) != 0;
 constexpr uint32_t TOKENS = get_compile_time_arg_val(0), WORKERS = get_compile_time_arg_val(1);
 constexpr uint32_t CHUNK = get_compile_time_arg_val(2), TOP = 2048;
 constexpr uint32_t INFO = 0, TEMP = 1, IQ_RM = 2, IQ = 3, WEIGHTS = 4, IK_RM = 5, IK = 6, LOGITS = 7;

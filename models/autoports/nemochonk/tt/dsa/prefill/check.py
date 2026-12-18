@@ -15,7 +15,7 @@ from ..check import compare, extend, projections
 from . import bind
 
 
-def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile):
+def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers):
     q, kv, iq, ik, mix = data
     end = prefix + tokens
     kv = extend(kv, end)
@@ -58,7 +58,7 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile):
     state = [upload(x) for x in (pos, table, cache, keys)]
     selected = upload(torch.full((tokens, 2048), -1, dtype=torch.int32))
     timing = upload(torch.zeros(tokens, 16, dtype=torch.int32)) if profile else None
-    op = bind(mesh, inputs, out, *state, block, selected=selected, timing=timing)
+    op = bind(mesh, inputs, out, *state, block, selected=selected, timing=timing, worker_limit=workers)
     op()
 
     def read():
@@ -134,6 +134,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--block", type=int, default=32)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--workers", type=int, default=110)
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(30)
@@ -148,7 +149,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
         for p in a.prefix:
-            run(mesh, p, a.tokens, a.block, tensors, w, gold, a.repeats, a.profile)
+            run(mesh, p, a.tokens, a.block, tensors, w, gold, a.repeats, a.profile, a.workers)
     finally:
         ttnn.close_mesh_device(mesh)
 

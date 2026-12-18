@@ -8,7 +8,21 @@ import ttnn
 KERNELS = Path(__file__).resolve().parent
 
 
-def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None, selected=None, timing=None):
+def bind(
+    mesh,
+    projected,
+    out,
+    pos,
+    table,
+    kv,
+    ik_cache,
+    block_size,
+    tokens=None,
+    selected=None,
+    timing=None,
+    params=None,
+    worker_limit=110,
+):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     tokens = projected.shape[-2] if tokens is None else tokens
     assert 0 < tokens <= min(projected.shape[-2], out.shape[-2])
@@ -18,7 +32,7 @@ def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None
     assert timing is None or (timing.shape[-1] == 16 and timing.shape[-2] >= tokens)
     assert selected is None or (selected.shape[-1] == 2048 and selected.shape[-2] >= tokens)
     grid = mesh.compute_with_storage_grid_size()
-    n = min(110, grid.x * grid.y, (tokens + 1) // 2)
+    n = min(110, worker_limit, grid.x * grid.y, (tokens + 1) // 2)
     workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
     peers = [(c.x << 16) | c.y for c in physical]
@@ -60,6 +74,8 @@ def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None
         cb(22, 1),
         cb(23, 8),
     ]
+    if params is not None:
+        cbs.extend(cb(i, 1, 28 <= i <= 31) for i in range(24, 33))
     tensors = [projected, pos, table, kv, ik_cache, out]
     rt = ttnn.RuntimeArgs()
     cr = ttnn.RuntimeArgs()
@@ -70,9 +86,10 @@ def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None
             selected.buffer_address() if selected is not None else 0,
             timing.buffer_address() if timing is not None else 0,
             *peers,
+            params.buffer_address() if params is not None else 0,
         ]
         cr[c.x][c.y] = [i]
-    ct = [tokens, n, stripe, pos.shape[-1] * 4, pt_bytes, block_size, int(timing is not None)]
+    ct = [tokens, n, stripe, pos.shape[-1] * 4, pt_bytes, block_size, int(timing is not None), int(params is not None)]
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
 
@@ -104,4 +121,6 @@ def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None
         tensors.insert(-1, selected)
     if timing is not None:
         tensors.insert(-1, timing)
+    if params is not None:
+        tensors.insert(-1, params)
     return lambda: ttnn.generic_op(tensors, program)

@@ -4,6 +4,7 @@ import argparse
 import datetime
 import fcntl
 import os
+import shutil
 import signal
 import subprocess as sp
 import sys
@@ -76,6 +77,9 @@ def main():
                 proc.wait()
             print(now(), name, proc.returncode, file=jobs)
             idle()
+        # Regenerate the exported sources from the logged Git revision.
+        # Retain job logs and generated diagnostics, avoid accumulating copies.
+        shutil.rmtree(snapshot / HERE.relative_to(ROOT))
         data = log.read_text(errors="replace")
         print(data[-2400:])
         if proc.returncode < 0 or any(

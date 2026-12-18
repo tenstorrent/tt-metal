@@ -11,6 +11,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
 #include "common.hpp"
+#include "norm.hpp"
 
 namespace pf {
 ALWI void configure(uint32_t a, uint32_t b, uint32_t out) {
@@ -211,6 +212,13 @@ void kernel_main() {
     PACK(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     const auto id = get_arg_val<uint32_t>(0);
     cb_wait_front(ONES, 1);
+    if constexpr (KEY_NORM) {
+        using Norm = index_norm::LayerNorm<24, 1>;
+        Norm::parameters();
+        for (uint32_t i = id; i < TOKENS; i += WORKERS) {
+            Norm::row();
+        }
+    }
     for (uint32_t i = id * 2; i < TOKENS; i += 2 * WORKERS) {
         const auto nr = rows(i);
         if (start + i + nr > TOP) {

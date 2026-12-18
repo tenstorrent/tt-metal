@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#include "norm_input.hpp"
 
 namespace pf {
 inline void cache_barrier(uint32_t id) {
@@ -54,6 +55,11 @@ void kernel_main() {
     invalidate_l1_cache();
     auto slot = [&](uint32_t i) { return words(pt)[i / block] * block + i % block; };
 
+    if constexpr (KEY_NORM) {
+        const auto params = TensorAccessor(xa, get_arg_val<uint32_t>(9 + WORKERS), 6144);
+        index_norm::load<24, 1>(params, 2);
+    }
+
     // Populate only this chunk's physical slots. Every subsequent read is
     // bounded by the query's absolute position, including the indexer.
     for (uint32_t i = id; i < TOKENS; i += WORKERS) {
@@ -63,8 +69,21 @@ void kernel_main() {
         noc_async_read(src + 4224, tmp + 1024, 256);
         noc_async_read_barrier();
         noc_async_write(tmp, kv.get_noc_addr(dst), 1024);
-        noc_async_write(tmp + 1024, ik.get_noc_addr(dst), 256);
-        noc_async_write_barrier();
+        if constexpr (KEY_NORM) {
+            cb_reserve_back(27, 1);
+            for (uint32_t offset = 0; offset < 2048; offset += 256) {
+                noc_async_read(get_noc_addr(tmp + 1024), get_write_ptr(27) + offset, 256);
+            }
+            noc_async_read_barrier();
+            cb_push_back(27, 1);
+            cb_wait_front(32, 1);
+            noc_async_write(get_read_ptr(32), ik.get_noc_addr(dst), 256);
+            noc_async_write_barrier();
+            cb_pop_front(32, 1);
+        } else {
+            noc_async_write(tmp + 1024, ik.get_noc_addr(dst), 256);
+            noc_async_write_barrier();
+        }
     }
     cache_barrier(id);
     for (uint32_t i = 2 * id; i < TOKENS; i += 2 * WORKERS) {

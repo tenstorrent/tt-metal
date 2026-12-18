@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+"""ProjectionPair adapter for the TP4 indexer and sparse MQA."""
+
+import torch
+
+import ttnn
+
+from ...attention import Attention, upload
+from . import KERNELS, bind
+
+
+def allocate(mesh, rows, width):
+    return ttnn.empty(
+        [rows, width],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+class DSA:
+    weights = Attention.weights
+    normalized_cols = (1536, 2112)
+    norm_cores = tuple((3, y) for y in range(1, 9))
+    excluded = ()
+    in_width = 2304
+    out_k = 32
+
+    def __init__(self, mesh, w):
+        self.mesh = mesh
+        self.cache = None
+        self.params = upload(
+            mesh,
+            torch.stack(
+                [
+                    w(f"indexer.{key}.{part}").repeat(n)
+                    for key, n in (("q_input_norm", 1), ("k_norm", 24))
+                    for part in ("weight", "bias")
+                ]
+            ),
+        )
+        self.normalized_x = None
+
+    def allocate(self, rows):
+        self.normalized_x = allocate(self.mesh, rows, 3072)
+
+    def bind(self, projected, mixed, rows):
+        assert self.cache is not None
+        return bind(self.mesh, projected, mixed, *self.cache, tokens=rows, params=self.params)
+
+    def qnorm(self, x, rows, sync):
+        cores = [ttnn.CoreCoord(*xy) for xy in self.norm_cores]
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        n = len(cores)
+        rt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, c in enumerate(cores):
+            extra = sync(c, "qnorm") if sync is not None else []
+            rt[c.x][c.y] = [
+                i,
+                self.params.buffer_address(),
+                x.buffer_address(),
+                self.normalized_x.buffer_address(),
+                *extra,
+            ]
+            ct[c.x][c.y] = [(rows + n - 1 - i) // n]
+        cbs = []
+        for i, count in enumerate((1, 3, 3, 3, 1, 3, 3, 1, 3), 24):
+            fp = 28 <= i <= 31
+            page = 4096 if fp else 2048
+            fmt = ttnn.CBFormatDescriptor(
+                buffer_index=i, data_format=ttnn.float32 if fp else ttnn.bfloat16, page_size=page
+            )
+            cbs.append(ttnn.CBDescriptor(total_size=count * page, core_ranges=grid, format_descriptors=[fmt]))
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "qnorm_read.cpp"),
+            core_ranges=grid,
+            compile_time_args=[rows, n] + ttnn.TensorAccessorArgs(x).get_compile_time_args(),
+            runtime_args=rt,
+            defines=[("FUSED_SYNC", "1")] if sync is not None else [],
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "qnorm_compute.cpp"),
+            core_ranges=grid,
+            compile_time_args=[],
+            runtime_args=ct,
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            ),
+        )
+        return [reader, compute], cbs, [], [self.params, self.normalized_x]
