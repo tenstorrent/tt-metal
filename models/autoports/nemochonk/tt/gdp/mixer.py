@@ -208,6 +208,7 @@ class ProjectionPair:
         chunk = 6 if tiled is not None else math.gcd(96, k)
         tagged = bool(self.mode & 16) and not self.dsa and tiled is None
         fast_dsa = self.dsa and bool(sync.peers)
+        retain_down = fast_dsa and first == 1 and self.stage.retain_down
         if fast_dsa:
             assert m == 2 and not pair.bfp8 and first + 1 == stop
             tagged = True
@@ -303,7 +304,9 @@ class ProjectionPair:
                 cbs.append(cb(grid, [17], 6, BF16))
         elif fast_dsa:
             kt, cols = (k, down) if first else (96, pair.cols)
-            sizes = [(1, 4 * chunk), (2, kt * m), (16, cols * m)]
+            if retain_down:
+                assert (kt, cols, chunk, m) == (32, 4, 8, 2)
+            sizes = [(1, cols * kt if retain_down else 4 * chunk), (2, kt * m), (16, cols * m)]
             if strips:
                 assert helpers and first == 0 and m == 2 and kt == 96
                 sizes.remove((2, kt * m))
@@ -427,6 +430,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name in ("io", "dsa_io") else [])
                 + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
+                + ([("DSA_RETAIN_DOWN", "1")] if retain_down else [])
                 + ([("DSA_SHARED_STRIPS", "1")] if strips else [])
                 + ([("DSA_NORM24", "1")] if name == "dsa_io" and len(norm_xy) == 24 else [])
                 + ([("DSA_PREFETCH", "1")] if name == "dsa_io" and self.stage.prefetch_panels and not strips else [])

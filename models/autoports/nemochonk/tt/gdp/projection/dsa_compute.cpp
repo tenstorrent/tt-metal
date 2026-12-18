@@ -44,9 +44,18 @@ void kernel_main() {
         for (uint32_t c = 0; c < cols; ++c) {
             tile_regs_acquire();
             for (uint32_t k = 0; k < kt; k += chunk) {
+#ifdef DSA_RETAIN_DOWN
+                static_assert(pass == 1 && kt == 32 && cols == 4);
+                const auto off = c * kt + k;
+                if (!start) {
+                    cb_wait_front(1, off + chunk);
+                }
+                matmul_block_k<true>(2, 1, k, off, 0, 0, 1, m, kt, chunk, 1);
+#else
                 cb_wait_front(1, chunk);
                 matmul_block_k<true>(2, 1, k, 0, 0, 0, 1, m, kt, chunk, 1);
                 cb_pop_front(1, chunk);
+#endif
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -60,4 +69,7 @@ void kernel_main() {
         pack_reconfig_data_format(2);
 #endif
     }
+#ifdef DSA_RETAIN_DOWN
+    cb_pop_front(1, kt * cols);
+#endif
 }

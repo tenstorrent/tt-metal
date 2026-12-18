@@ -67,6 +67,7 @@ def main():
         "shared_strips",
         "down128",
         "prefetch_panels",
+        "retain_down",
         "row_max",
         "screen_bands",
         "early_stream",

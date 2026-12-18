@@ -28,7 +28,15 @@ void kernel_main() {
     for (uint32_t pass = first; pass < stop; ++pass) {
         const uint32_t tiles = pass ? down * k_down : up * 96;
         const uint32_t offset = get_arg_val<uint32_t>(2) + (pass ? up * 96 * 2048 : 0);
-        for (uint32_t start = 0; start < get_arg_val<uint32_t>(3); start += m * 32) {
+#ifdef DSA_RETAIN_DOWN
+        // Every block is read once. The tag FIFO still only holds the
+        // current and previous transaction, independent of CB capacity.
+        static_assert(first == 1 && stop == 2 && down * k_down == 128);
+        constexpr uint32_t rows = m * 32;
+#else
+        const uint32_t rows = get_arg_val<uint32_t>(3);
+#endif
+        for (uint32_t start = 0; start < rows; start += m * 32) {
             for (uint32_t t = 0; t < tiles; t += chunk) {
 #ifdef NEMO_TAGGED
 #ifdef NEMO_DENSE_BLOCK
@@ -44,9 +52,11 @@ void kernel_main() {
                     noc_async_read_one_packet_with_state_with_trid(base, offset + tile * 2048 + b, write + b, next);
                 }
                 write += chunk * 2048;
+#ifndef DSA_RETAIN_DOWN
                 if (write == buf + depth * chunk * 2048) {
                     write = buf;
                 }
+#endif
                 if (previous) {
                     noc_async_read_barrier_with_trid(previous);
                     cb_push_back(1, chunk);

@@ -74,6 +74,7 @@ class DSA:
     shared_strips = False
     down128 = False
     prefetch_panels = False
+    retain_down = False
     row_max = False
     screen_bands = False
     early_stream = False
