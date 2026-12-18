@@ -3639,20 +3639,30 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
         const double per = period1d(span, tm.cores, f);       // FIT-3b
         return std::make_pair(d > per ? d : per, tm);
     };
+    // FIT-3b (DESIGN.md 2.48): the TDP contour's points (clock.hpp: tt-metal matmuls timed in traced loops) count busy
+    // cycles over the measured period, which holds the replay boundary's share; the model-like price does not, so the
+    // activity adds it back (TRC's replay10 of this plan) or the clock solve would read a higher activity and a lower
+    // clock than the contour's own points (QB2 t5120_m128 prep: ibw 8 solved 1.22 GHz against ibw 10's 1.24, both
+    // measured 1.32-1.33, ibw 8 1.9 % faster)
+    auto act_extra = [&](const Terms& tm) { return fit3b_enabled() && tm.disp ? tm.disp->replay10 : 0.0; };
     if (il_applies(cfg) && il_cf_enabled()) {
         // ILCF2: T(f) is a max of a + b / f terms (the door channel's time per read is fixed in us, every other term
         // counts cycles) and the activity does not depend on f: the clock's fixed point in closed form
         const auto& cv = clk::curve_cached(dtype, fid, cfg.dst16);
         if (cv.monotone) {
             const double busy = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, C::F_MAX, dtype, segs, act_cyc).second.busy;
-            const auto fT = clk::fixed_clock([&](double f) { return run(f).first; }, busy, cv);
+            // FIT-3b: the activity over the protocol's period (T + the replay share), the time base of the contour's points
+            const auto fT = clk::fixed_clock([&](double f) { const auto r = run(f); return r.first + act_extra(r.second); },
+                                             busy, cv);
             const double f = std::max(fT.first, f_lo);
             return run(f);
         }
     }
     // otherwise the fixed point f = clock(busy / T(f)) by clk::solve_clock (regula falsi from F_MAX; tolerance 5e-4 =
     // TIE, the solve's resolution; at most 10 runs; DESIGN §2.0 "Clock" / "Ties")
-    auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
+    auto act = [&](double T, const Terms& tm, double) {
+        return clk::clock(dtype, fid, tm.busy / ((T + act_extra(tm)) * 1e3), cfg.dst16);
+    };
     const auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
     return {r.T, r.state};
 }

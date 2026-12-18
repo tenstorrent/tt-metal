@@ -11199,24 +11199,25 @@ cost_bands Detail.replay10, planner terms; reporting only). Measured E agrees wi
 5.26-5.30 us (disp_bin 5.70), QB2 t5120_m128 prep 7.6-9.4 (8.43), Galaxy tra_m32 prep 8.2-8.4 (7.18). Tools
 (FIT3's copies): scratchpad/fit3/h pharn.cpp (REPLAY10 line), acc0/reprice.py / an.py (r10 fields), acc0/stats.py
 (SCORER=1).
-551 set, head 5b552453350 (with BANDS' replay10 reporting) / this branch, stamped / solved:
-- raw (price vs sust): head -0.010 / 0.066, +0.004 / 0.056; branch -0.013 / 0.067, +0.000 / 0.057.
-- scorer (price vs sust - replay10): head +0.005 / 0.068, +0.019 / 0.061; branch +0.002 / 0.066, +0.016 / 0.058.
-  BANDS' bias vanishes as predicted (glx -0.024 -> -0.004, QB2 -0.024 -> -0.005, rms 0.040 / 0.046 -> 0.038 /
-  0.044); 1D-strip QB2 branch +0.008 / 0.038 (head raw -0.005 / 0.044); 2D moves +0.010 (glx +0.001 / 0.057, QB2
-  -0.006 / 0.070): its OVH lump still holds a replay share, priced in 2D's price and now subtracted by the scorer too
-  (open: the same split for 2D, with 2D's launch gap stamped).
-830 runs (5ca3698ac9f vs 5b552453350): 5 picks move, 85 prices move (all 1D, -7.2 % .. 0; the replay share's removal),
-1D_OVH=1 reproduces the head; determinism: two runs identical (332 + 498); krn audit fabric off / on: 857 programs OK,
-0 exposed, the differing files are the moved picks'.
-- QB2 q27_inproj_p128 in place: pcn 4 ibw 10 1 x 2 -> pcn 3 ibw 16 1 x 3 pad (47.33 -> 46.64). Device (291931, die
-  0): both arms already plan the new config: 48.827 / 48.828 against 48.824 / 48.832 us; tt-metal 64.30 / 64.26.
-- QB2 tra_m32 prep: pcn 2 ibw 16 on an 11 x 10 box -> ibw 8 on an 11 x 3 box (13.51 -> 12.92). Device (291412 /
-  291931, die 0): both arms plan the new config: 13.67 / 13.67 us; tt-metal 15.5.
-- QB2 d1 / d2 / d3 t5120_m128 prep: ibw 8 -> ibw 10 (64.00 -> 63.48, 64.15 -> 63.66, 64.03 -> 63.52). NOT covered:
-  on d3 at e68c9be7906 (290056) ibw 10 measured 1.9 % slower than ibw 8 (64.99 / 65.01 against 63.80 / 63.77); the
-  coordinator decides.
-291412 also measured QB2 die 2 t5120_m128 prep at 0d811cd6bca (both arms ibw 8: 63.58 / 63.62 us, tt-metal 80.4).
+Clock: the TDP contour's points (clock.hpp: tt-metal matmuls timed in traced loops) count busy cycles over the measured
+period, which holds the replay boundary's share; the model-like price does not. The 1D clock solve's activity therefore
+adds the plan's replay10 back (estimate: act / fixed_clock over T + replay10), so the solve reads the contour on its own
+time base. Without it the shorter period read a higher activity and a lower clock: QB2 t5120_m128 prep solved ibw 8 at
+~1.22 GHz and ibw 10 at ~1.24 (measured 1.317 / 1.33) and moved ibw 8 -> ibw 10 although ibw 8 is cheaper at every
+pinned clock 1.25-1.35 (by 0.38-0.41 us) and measured 1.9 % faster (290056, d3); with it ibw 8 prices 63.31 against
+63.45 us.
+Offline gates in model mode (the op plans on hw::model_columns on every die; FIT3's harness ran in die mode until
+2026-12-18 (PLN3's finding, §2.58), so the q27_inproj_p128 / tra_m32 / d1-d3 "moves" listed earlier were die-mode:
+on the device both arms planned the same configs), head 5b552453350 + BANDS' replay10 reporting vs this branch:
+- 830 runs: **0 picks move**; 85 prices move (all 1D, -7.3 % .. 0: the replay share and the OVH residual out);
+  1D_OVH=1 reproduces the head; determinism: two runs identical (332 + 498); krn audit fabric off / on (5ca3698ac9f's
+  picks): 857 programs OK, 0 exposed.
+- 551 set, stamped / solved: raw head -0.011 / 0.066, +0.003 / 0.056; branch -0.015 / 0.067, -0.001 / 0.056. Scorer
+  (price vs sust - replay10): head +0.004 / 0.068, +0.018 / 0.060; branch +0.001 / 0.066, +0.015 / 0.058. BANDS' bias
+  vanishes under the scorer as predicted (-0.024 -> -0.005, both platforms); 2D rises (+0.010): its OVH lump still
+  holds a replay share (open: the same split for 2D, with 2D's launch gap stamped); 1D-strip QB2 +0.003 / 0.053.
+Device: 291412 / 291931 (0d811cd6bca / 9b262058407, die 0): q27_inproj_p128 in place 48.83 / 48.83 us (tt-metal
+64.3), tra_m32 prep 13.67 / 13.67 (tt-metal 15.5), t5120_m128 prep d2 63.58 / 63.62 (tt-metal 80.4), new / old.
 
 - **Landed (this branch): FE_READ_CYC = C_ISS_FLOOR** (derived, replacing the stamped 45). FE_ROUND_CYC stays stamped
   (class K) until the lines are counted. Offline (830 runs against 491ebfadc3f): 0 picks, 0 prices move (every
