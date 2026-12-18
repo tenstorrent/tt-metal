@@ -67,6 +67,8 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
                    SEM_G = NCT("sem_g"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"), SEM_GO = NCT("sem_go"),
                    SEM_OG = NCT("sem_og"), SEM_TWP = NCT("sem_twp"), SEM_TWO = NCT("sem_two");
 // per-core DM args: idx, lead x y, sib x y, p0 hw, p0 wp, p0 wo, then the DRAM read chains (wp, wo): wait, succ x y
+// wo_late: HC cores read wo after wp and push wp first (else the projection waits for wo as well)
+constexpr bool WO_LATE = NCT("wo_late") != 0;
 constexpr uint32_t P_CWP = 8, P_CWO = 11, NPA = 14;
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
@@ -628,8 +630,10 @@ void kernel_main() {
         chain_read(SEM_TWP, P_CWP, &mp, [&] {
             read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(6), proj_nw(idx) * 64, mp);
         });
-        cb_reserve_back(cb_wo, 64);
-        chain_read(SEM_TWO, P_CWO, &mp, [&] { read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(7), 64, mp); });
+        if constexpr (!WO_LATE) {
+            cb_reserve_back(cb_wo, 64);
+            chain_read(SEM_TWO, P_CWO, &mp, [&] { read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(7), 64, mp); });
+        }
         while (!mp.done()) {
             mp.poll();
         }
@@ -704,10 +708,9 @@ void kernel_main() {
     bool res_filling = false;
     if constexpr (Role::proj || Role::hc) {
         read_barrier_both();
-        if constexpr (Role::hc) {
-            cb_push_back(cb_wo, 64);
-            // resident blob refill: the successor's blob into this program's wd/wu region (consumed: TRISC popped
-            // it), in the DRAM-idle window after the projection weights; tag written at the end (reads complete)
+        // resident blob refill: the successor's blob into this program's wd/wu region (consumed: TRISC popped
+        // it), in the DRAM-idle window after the projection weights; tag written at the end (reads complete)
+        auto refill = [&] {
             if constexpr (NCT("res")) {
                 if (CA(A_RES + 1) != 0) {
                     cb_reserve_back(cb_wd, 36);
@@ -718,6 +721,10 @@ void kernel_main() {
                     stamp<cb_ts>(41);
                 }
             }
+        };
+        if constexpr (Role::hc && !WO_LATE) {
+            cb_push_back(cb_wo, 64);
+            refill();
         }
         if constexpr (Role::proj) {
             cb_push_back(cb_wp, proj_nw(idx) * 64);
@@ -728,10 +735,40 @@ void kernel_main() {
             cb_push_back(cb_pcw, 4 * nconv);
         }
         stamp<cb_ts>(2);
-        wait_sem(get_semaphore(SEM_XF), 1);
-        cb_reserve_back(cb_xf, 64);
-        cb_push_back(cb_xf, 64);
-        stamp<cb_ts>(3);
+        bool xf = false;
+        auto try_xf = [&] {
+            if (!xf && MixPoll::ge(SEM_XF, 1)) {
+                cb_reserve_back(cb_xf, 64);
+                cb_push_back(cb_xf, 64);
+                stamp<cb_ts>(3);
+                xf = true;
+            }
+        };
+        if constexpr (Role::hc && WO_LATE) {
+            // wo (needed only by the out-proj, ~40 us later) after wp: the projection starts on wp alone; xf is
+            // taken as soon as it lands, between the wo chunks
+            cb_reserve_back(cb_wo, 64);
+            const uint32_t tsz = get_tile_size(cb_wo), p0 = get_arg_val<uint32_t>(7);
+            const InterleavedAddrGenFast<true> g{
+                .bank_base_address = CA(A_WO), .page_size = tsz, .data_format = get_dataformat(cb_wo)};
+            for (uint32_t i = 0, k = 0; i < 64; i += 8, k++) {
+                const uint32_t nc = (k % NCT("rd_den")) < NCT("rd_on") ? 1 - noc_index : noc_index;
+                while (rd_inflight(nc) >= NCT("rd_cap")) {
+                    try_xf();
+                }
+                noc_async_read(g.get_noc_addr(p0 + i * 8, 0, nc), get_write_ptr(cb_wo) + i * tsz, 8 * tsz, nc);
+                try_xf();
+            }
+        }
+        while (!xf) {
+            try_xf();
+        }
+        if constexpr (Role::hc && WO_LATE) {
+            read_barrier_both();
+            cb_push_back(cb_wo, 64);
+            stamp<cb_ts>(6);
+            refill();
+        }
     }
     if constexpr (Role::hc) {
         wait_sem(get_semaphore(SEM_OF), 1);

@@ -255,7 +255,9 @@ def main():
                     f"hub r mcast {r(st[HUB,1,10])}, HC r {r(st[HC,0,11].max())}, HC dp sent {r(st[HC,1,11].max())}, "
                     f"leaders dpr {r(st[LD,0,12].max())}, hub dpr {r(st[HUB,0,12])}, hub h mcast {r(st[HUB,1,1])}, HC h {r(st[HC,0,13].max())}; "
                     f"hub of mcast {r(st[HUB,1,4])}, hub go {r(st[HUB,0,14])}, gdn out ready {r(st[GDN,1,4].max())}, hub xf mcast {r(st[HUB,1,3])}, proj-only w ready {r(st[64:93,0,2].max())}, gdn consts {r(st[GDN,0,1].max())}; "
-                    f"core starts min/max {r(st[:,0,0].min())}/{r(st[:,0,0].max())}"
+                    f"core starts min/max {r(st[:,0,0].min())}/{r(st[:,0,0].max())}, "
+                    f"HC wo in (wo_late) {r(st[HC,0,6].max())}, HC xf in {r(st[HC,0,3].max())}, "
+                    f"proj-only xf in {r(st[64:93,0,3].max())}"
                 )
             g0 = GDN[0]
             tt_ = ts[0, g0, 1, 100:140].astype("int64")

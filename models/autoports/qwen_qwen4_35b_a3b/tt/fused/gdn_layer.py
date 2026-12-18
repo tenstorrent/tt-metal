@@ -317,6 +317,7 @@ def build(md, L, li, t, B, p0, par=0, res=(0, 0, 0)):
     named += [("ba_core", 92 if BA_BF16 else 255)]
     named += [("x_first", int(os.environ.get("GDN_X_FIRST", "0")))]
     named += [("res", int(RES))]
+    named += [("wo_late", int(os.environ.get("GDN_WO_LATE", "0")))]  # HC cores: wo after wp (wp pushed first)
     # NOC of the HC dp partial sends: 1 = the other NOC (NCRISC's: DRAM weight reads run there), 0 = BRISC's own
     named += [
         ("dp_noc", int(os.environ.get("GDN_DP_NOC", "0")))
