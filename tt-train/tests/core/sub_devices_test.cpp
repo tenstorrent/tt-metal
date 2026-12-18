@@ -275,21 +275,53 @@ TEST(SubDeviceScopeTest, ScopesNeedASplitAndSplitsNeedADevice) {
         HasSubstr("load_sub_devices needs an open device"));
 }
 
-class SubDeviceSplitTest : public ::testing::Test {
+// A suite's tests share one device with `CommandQueues` command queues. Unloading the split gives the device back
+// whole, so each test ends by unloading it. A test that leaves the device split fails, and the next test gets a fresh
+// device.
+template <std::size_t CommandQueues>
+class SharedDeviceTest : public ::testing::Test {
 protected:
+    static void SetUpTestSuite() {
+        open();
+    }
+
+    static void TearDownTestSuite() {
+        autograd::ctx().close_device();
+    }
+
     void SetUp() override {
-        autograd::ctx().open_device();
         m_device = &autograd::ctx().get_device();
         m_cores = split_off_last_columns(*m_device);
-        autograd::ctx().load_sub_devices(m_cores);
     }
 
     void TearDown() override {
-        autograd::ctx().close_device();
+        std::string left = thrown_message([] { autograd::ctx().unload_sub_devices(); });
+        // Not m_device: the test may have closed it and opened another.
+        const auto& device = autograd::ctx().get_device();
+        if (left.empty() && device.get_active_sub_device_manager_id() != device.get_default_sub_device_manager_id()) {
+            left = "another sub-device manager is loaded";
+        }
+        if (!left.empty()) {
+            ADD_FAILURE() << "The test left the device split, so the next test gets a fresh device: " << left;
+            autograd::ctx().close_device();
+            open();
+        }
+    }
+
+    static void open() {
+        autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 1), {}, CommandQueues);
     }
 
     ttnn::distributed::MeshDevice* m_device = nullptr;
     std::vector<CoreRangeSet> m_cores;
+};
+
+class SubDeviceSplitTest : public SharedDeviceTest<1> {
+protected:
+    void SetUp() override {
+        SharedDeviceTest::SetUp();
+        autograd::ctx().load_sub_devices(m_cores);
+    }
 };
 
 TEST_F(SubDeviceSplitTest, ScopesChooseThisThreadsSubDevice) {
@@ -1077,21 +1109,8 @@ TEST_F(SubDeviceSplitTest, ABufferCoversItsMemory) {
     EXPECT_FALSE(resources(sharded).intersects(l1(m_cores[1])));
 }
 
-class SubDeviceSplitTwoQueuesTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 1), {}, /* num_command_queues */ 2);
-        m_device = &autograd::ctx().get_device();
-        m_cores = split_off_last_columns(*m_device);
-    }
-
-    void TearDown() override {
-        autograd::ctx().close_device();
-    }
-
-    ttnn::distributed::MeshDevice* m_device = nullptr;
-    std::vector<CoreRangeSet> m_cores;
-};
+// Each test loads its own split, on the queue it tests.
+class SubDeviceSplitTwoQueuesTest : public SharedDeviceTest<2> {};
 
 TEST_F(SubDeviceSplitTwoQueuesTest, ProgramsOnAnotherQueueAreRefused) {
     // Metal hands a sub-device from one queue to another only after an event or a finish. With several sub-devices,
