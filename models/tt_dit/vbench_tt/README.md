@@ -114,7 +114,7 @@ scores only after the test has released its devices. There are three ways to run
 ```bash
 # 1. Wan2.2 perf test, scored on the device once the test's mesh is closed (single host). The device is
 #    the default; VBENCH_SCORER=cpu scores with VBench itself.
-RUN_VBENCH=1 pytest models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "2x2_sp0tp1 and resolution_480p and t2v"
+RUN_VBENCH=1 pytest models/tt_dit/tests/models/wan2_2/test_performance_wan.py -k "2x2 and resolution_480p and t2v"
 
 # 2. Export the bundle, then score it in a separate step. CI does this on QuietBox and on multihost
 #    runs, where the step runs on the first host. The Wan2.2 test's manifest already names the device

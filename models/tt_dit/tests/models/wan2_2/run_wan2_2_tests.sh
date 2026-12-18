@@ -102,16 +102,18 @@ fi
 # require_exact_physical_num_devices, so on a non-galaxy host they self-skip.
 if [[ "$ARCH" == bh ]]; then
     GLX_ID="bh_glx"                             # umt5 / embeddings: 4x8, 2 links
-    PERF_ID="ring_bh_4x8_sp1tp0"                # test_performance_wan.py
-    PIPE_T2V_ID="4x8sp1tp0nl2_ring_is_fsdp0"    # test_pipeline_wan.py, t2v
-    PIPE_I2V_ID="4x8sp1tp0nl2_linear_is_fsdp0"  # test_pipeline_wan.py, i2v (4x8 ring is t2v only)
-    I2V_UNIT_K="i2v"                            # BH has the DRAM for is_fsdp0
+    PERF_ID="4x8_ring"                          # test_performance_wan.py
+    PIPE_T2V_ID="4x8_ring"                      # test_pipeline_wan.py, t2v
+    PIPE_I2V_ID="4x8_line"                      # test_pipeline_wan.py, i2v (4x8 ring is t2v only)
+    T2V_UNIT_K="t2v"
+    I2V_UNIT_K="i2v"
 else
     GLX_ID="wh_glx"                             # umt5 / embeddings: 4x8, 4 links
-    PERF_ID="wh_4x8_sp1tp0"
-    PIPE_T2V_ID="4x8sp1tp0nl4_ring_is_fsdp1"
-    PIPE_I2V_ID="4x8sp1tp0nl4_ring_is_fsdp1"
-    I2V_UNIT_K="i2v and is_fsdp1"               # wh_galaxy OOMs on is_fsdp0 (CI hack)
+    PERF_ID="4x8_ring"
+    PIPE_T2V_ID="4x8_ring"
+    PIPE_I2V_ID="4x8_ring"
+    T2V_UNIT_K="t2v and not 4x8_line"           # the 4x8 line experiment is a Blackhole leg
+    I2V_UNIT_K="i2v and not 4x8_line"
 fi
 
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -225,7 +227,7 @@ if want "$SUITE" unit; then
         # (float32 variants are covered by the bf16 pass and are very slow).
         run t2v-unit-vae         10000  "$WAN_DIR/test_vae_wan2_1.py"     "not f32"  --maxfail 10
         run t2v-unit-transformer 10000  "$WAN_DIR/test_transformer_wan.py" ""        --maxfail 10
-        run t2v-unit-pipeline    10000  "$WAN_DIR/test_pipeline_wan.py"    "t2v"     --maxfail 10
+        run t2v-unit-pipeline    10000  "$WAN_DIR/test_pipeline_wan.py"    "$T2V_UNIT_K" --maxfail 10
         run t2v-unit-umt5         1000  "models/tt_dit/tests/encoders/umt5/test_umt5.py" "$GLX_ID"
         run t2v-unit-embeddings   1000  "models/tt_dit/tests/unit/test_embeddings.py::test_wan_time_text_image_embedding" "$GLX_ID"
     fi

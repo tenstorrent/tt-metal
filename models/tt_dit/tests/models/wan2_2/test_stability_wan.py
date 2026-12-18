@@ -11,23 +11,23 @@ import torch
 import ttnn
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 
-from ....utils.test import line_params, ring_params
+LINE = ttnn.FabricConfig.FABRIC_1D
+LINEAR = ttnn.Topology.Linear
 
 
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params, ttnn.Topology.Linear, True],
-        # WH (ring) on 4x8
-        [(4, 8), (4, 8), 1, 0, 4, False, ring_params, ttnn.Topology.Ring, True],
-        # BH (linear) on 4x8
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params, ttnn.Topology.Linear, False],
+        [(2, 4), WanPipeline.get_device_params((2, 4)), WanPipeline.get_pipeline_config((2, 4))],
+        [(4, 8), WanPipeline.get_device_params((4, 8)), WanPipeline.get_pipeline_config((4, 8))],
+        # Line vs ring (experiment).
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), fabric_config=LINE),
+            WanPipeline.get_pipeline_config((4, 8), topology=LINEAR),
+        ],
     ],
-    ids=[
-        "2x4sp0tp1",
-        "wh_4x8sp1tp0",
-        "bh_4x8sp1tp0",
-    ],
+    ids=["2x4", "4x8_ring", "4x8_line"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -41,11 +41,9 @@ from ....utils.test import line_params, ring_params
         "resolution_720p",
     ],
 )
-def test_stability(
-    mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, topology, is_fsdp, width, height
-):
+def test_stability(mesh_device, pipeline_config, width, height):
     parent_mesh = mesh_device
-    mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
+    mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
     # Test parameters
     prompts = [
         "A massive, muscular sasquatch with long dark fur shreds an electric guitar on a forest stage at night, surrounded by glowing red and blue spotlights, smoke, and flickering firelight. The sasquatch headbangs with wild energy as the camera circles around, capturing sparks flying from the guitar strings. The scene has cinematic lighting, dynamic motion, and a sense of raw power — like a heavy-metal music video filmed in the wilderness. Ultra-detailed, realistic fur and lighting, cinematic camera movement, 4K, high contrast, volumetric fog, dramatic atmosphere.",
@@ -68,18 +66,12 @@ def test_stability(
     iteration = 0
     print(f"Starting stability loop for up to {duration_seconds // 3600} hours with {len(prompts)} prompts")
 
-    # sp_axis/tp_axis come from the per-mesh preset, which the parametrization matches.
     pipeline = WanPipeline.create_pipeline(
         mesh_device=mesh_device,
         height=height,
         width=width,
         num_frames=num_frames,
-        config_overrides={
-            "num_links": num_links,
-            "dynamic_load": dynamic_load,
-            "topology": topology,
-            "is_fsdp": is_fsdp,
-        },
+        pipeline_config=pipeline_config,
     )
 
     while True:

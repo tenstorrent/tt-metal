@@ -83,9 +83,6 @@ targets_setup = {
         "hf_id": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
         "num_inference_steps": 40,
         "pipeline": WanPipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-        },
         "accuracy": {"16": {"clip_valid_range": [28.25276, 30.00036]}},
         "is_video": True,
         "extra_args": {"output_type": "pil"},

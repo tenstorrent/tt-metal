@@ -22,9 +22,15 @@ from models.tt_dit.models.vae.vae_wan2_1 import WanVAEDecoderAdapter
 from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.events import DenoiseStep, PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import (
+    PipelineAPIMixin,
+    base_device_params,
+    finish_device_params,
+    lookup_preset,
+)
 from models.tt_dit.pipelines.wan.dbcache import ExpertCacheRunner, WanDBCacheConfig
 from models.tt_dit.pipelines.wan.policy import served_resolutions
+from models.tt_dit.pipelines.wan.quant_config import QuantConfig, set_quant_config
 from models.tt_dit.pipelines.wan.text_encoder import TextEncoder
 from models.tt_dit.solvers import solver_for_scheduler
 from models.tt_dit.utils import tensor
@@ -119,6 +125,15 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
 }
 
 
+# The pipeline settings a preset may set, which `get_pipeline_config` accepts as overrides. A preset may also carry
+# "device_params", the per-shape values `get_device_params` adds.
+_PRESET_KEYS = frozenset(key for preset in (*_PRESETS_WH.values(), *_PRESETS_BH.values()) for key in preset) - {
+    "device_params"
+}
+# `get_pipeline_config(quant=...)`.
+_QUANT_MODES = {"bf8_lofi": QuantConfig.all_bf8_lofi}
+
+
 @dataclass(frozen=True, kw_only=True)
 class WanPipelineConfig:
     topology: ttnn.Topology
@@ -153,12 +168,15 @@ class WanPipelineConfig:
     # this with `WanDBCacheConfig.default()` (the I2V recipe) for ``model_type="i2v"`` and leaves T2V
     # uncached; pass ``cache_config`` there explicitly to override either way.
     cache_config: WanDBCacheConfig | None = None
+    # Transformer precision (`QuantConfig`); None keeps the checkpoint's bf16 weights and default compute.
+    quant_config: QuantConfig | None = None
 
     @classmethod
     def default(
         cls,
         *,
         mesh_shape: ttnn.MeshShape,
+        pipeline_config: dict | None = None,
         topology: ttnn.Topology | None = None,
         num_links: int | None = None,
         dit_parallel_config: DiTParallelConfig | None = None,
@@ -181,15 +199,18 @@ class WanPipelineConfig:
         max_sequence_length: int = 512,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
         cache_config: WanDBCacheConfig | DBCacheConfig | None = _UNSET,
+        quant_config: QuantConfig | None = None,
     ) -> WanPipelineConfig:
-        """The preset for ``mesh_shape``.
+        """The preset for ``mesh_shape``, or ``pipeline_config`` (`WanPipeline.get_pipeline_config`) in its place.
 
         ``height`` and ``width`` configure that single size, and ``resolutions`` a list of
         (width, height); otherwise the sizes `policy.served_resolutions` gives for the mesh apply.
         The spatial buckets default to the preset's when those sizes apply, and to none otherwise.
         """
-        preset_dict = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
-        preset = preset_dict.get(tuple(mesh_shape), {})
+        if pipeline_config is not None:
+            preset = pipeline_config
+        else:
+            preset = (_PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH).get(tuple(mesh_shape), {})
 
         if (height is None) != (width is None):
             msg = "pass both height and width, or neither"
@@ -265,6 +286,7 @@ class WanPipelineConfig:
             max_sequence_length=max_sequence_length,
             checkpoint_name=ensure_cached(checkpoint_name),
             cache_config=WanDBCacheConfig.coerce(cache_config) if cache_config is not None else None,
+            quant_config=quant_config if quant_config is not None else preset.get("quant_config"),
         )
 
 
@@ -321,6 +343,33 @@ class WanPipeline(PipelineAPIMixin):
     """
 
     @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        preset = lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Wan")
+        params = base_device_params()
+        ring = preset.get("topology") == ttnn.Topology.Ring
+        params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
+        params.update(preset.get("device_params", {}))
+        return finish_device_params(params, overrides)
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], *, quant: str | None = None, **overrides) -> dict:
+        """The shape's preset settings for `create_pipeline`, with `overrides` (preset keys) on top.
+
+        ``quant`` names a precision recipe (`_QUANT_MODES`) applied to the transformer.
+        """
+        unknown = overrides.keys() - _PRESET_KEYS
+        if unknown:
+            raise TypeError(f"unknown Wan preset keys: {', '.join(sorted(unknown))}")
+        preset = lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Wan")
+        config = {key: value for key, value in preset.items() if key != "device_params"}
+        config.update(overrides)
+        if quant is not None:
+            if quant not in _QUANT_MODES:
+                raise ValueError(f"unknown Wan quant mode {quant!r}; known: {', '.join(sorted(_QUANT_MODES))}")
+            config["quant_config"] = _QUANT_MODES[quant]()
+        return config
+
+    @classmethod
     def _config_overrides(cls) -> dict[str, object]:
         """`WanPipelineConfig.default` fields this variant pins, keyed by argument name.
 
@@ -342,11 +391,13 @@ class WanPipeline(PipelineAPIMixin):
         num_frames: int = 81,
         cfg_enabled: bool = True,
         max_sequence_length: int = 512,
+        pipeline_config: dict | None = None,
         config_overrides: dict[str, object] | None = None,
     ) -> WanPipelineConfig:
         """The config this variant runs by default, with `config_overrides` layered on top.
 
-        `config_overrides` takes any `WanPipelineConfig.default` keyword. Pair this with a
+        `pipeline_config` is `get_pipeline_config(mesh_shape)` unless given. `config_overrides` takes any
+        `WanPipelineConfig.default` keyword. Pair this with a
         direct constructor call to build a variant whose `__init__` takes more than the
         arguments `create_pipeline` knows about.
         """
@@ -355,6 +406,9 @@ class WanPipeline(PipelineAPIMixin):
             overrides["checkpoint_name"] = checkpoint_name
         return WanPipelineConfig.default(
             mesh_shape=mesh_device.shape,
+            pipeline_config=pipeline_config
+            if pipeline_config is not None
+            else cls.get_pipeline_config(mesh_device.shape),
             height=height,
             width=width,
             resolutions=resolutions,
@@ -376,6 +430,7 @@ class WanPipeline(PipelineAPIMixin):
         num_frames: int = 81,
         cfg_enabled: bool = True,
         max_sequence_length: int = 512,
+        pipeline_config: dict | None = None,
         config_overrides: dict[str, object] | None = None,
         scheduler: SchedulerMixin | None = None,
         run_warmup: bool = True,
@@ -395,6 +450,7 @@ class WanPipeline(PipelineAPIMixin):
             num_frames=num_frames,
             cfg_enabled=cfg_enabled,
             max_sequence_length=max_sequence_length,
+            pipeline_config=pipeline_config,
             config_overrides=config_overrides,
         )
         return pipeline_class_(
@@ -569,6 +625,8 @@ class WanPipeline(PipelineAPIMixin):
             for n in padded_lengths
         }
 
+        if config.quant_config is not None:
+            set_quant_config(self, config.quant_config)
         if run_warmup:
             self._warmup()
 

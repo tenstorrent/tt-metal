@@ -97,7 +97,7 @@ BH Galaxy 4x8 Ring (sp=8, tp=4), 81 frames @ 16fps (~5s video):
 
 | System | Mesh | SP | TP | Topology | Test ID |
 |---|---|---|---|---|---|
-| BH Galaxy | 4x8 | 8 (axis 1) | 4 (axis 0) | Ring | `bh_4x8sp1tp0_ring` |
+| BH Galaxy | 4x8 | 8 (axis 1) | 4 (axis 0) | Ring | `4x8_ring` |
 
 ## Prerequisites
 - Cloned [tt-metal repository](https://github.com/tenstorrent/tt-metal) for source code
@@ -120,13 +120,13 @@ export NO_PROMPT=1
 
 # Run AniSora inference (480p)
 pytest models/tt_dit/experimental/tests/test_pipeline_anisora.py \
-  -v -k "bh_4x8sp1tp0_ring and resolution_480p and not random_weights" \
+  -v -k "4x8_ring and resolution_480p and not random_weights" \
   --timeout 1800 -s
 # Output: ./wan_anisora_i2v_832x480_0.mp4
 
 # Run AniSora inference (720p)
 pytest models/tt_dit/experimental/tests/test_pipeline_anisora.py \
-  -v -k "bh_4x8sp1tp0_ring and resolution_720p and not random_weights" \
+  -v -k "4x8_ring and resolution_720p and not random_weights" \
   --timeout 1800 -s
 # Output: ./wan_anisora_i2v_1280x720_0.mp4
 

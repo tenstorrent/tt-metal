@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
 import itertools
 import math
 import os
@@ -17,21 +18,14 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.events import log_event_section
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
+from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
-from models.tt_dit.pipelines.wan.quant_config import QuantConfig, set_quant_config
 from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
 from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench import assert_vbench_quality
 
-from ....utils.test import (
-    line_params_req_exact_devices,
-    ring_params_8k_req_exact_devices,
-    ring_params_req_exact_devices,
-    skip_if_unsupported_num_links,
-)
+from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
 from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sanity, demo_image, vbench_scorer
 
 PROMPTS = {
@@ -111,33 +105,35 @@ VBENCH_THRESHOLDS = {
     },
 }
 
+LINE = ttnn.FabricConfig.FABRIC_1D
+LINEAR = ttnn.Topology.Linear
+
 
 @pytest.mark.parametrize(
     "no_prompt",
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, quant_config_name",
+    "mesh_device, device_params, pipeline_config",
     [
-        [(2, 2), (2, 2), 0, 1, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [(4, 8), (4, 8), 1, 0, 4, False, ring_params_req_exact_devices, ttnn.Topology.Ring, True, None],
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [(4, 8), (4, 8), 1, 0, 2, False, ring_params_req_exact_devices, ttnn.Topology.Ring, False, None],
-        [(4, 32), (4, 32), 1, 0, 2, False, ring_params_8k_req_exact_devices, ttnn.Topology.Ring, False, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, "all_bf8_lofi"],
+        [(2, 2), WanPipeline.get_device_params((2, 2), **REQ_EXACT), WanPipeline.get_pipeline_config((2, 2))],
+        [(2, 4), WanPipeline.get_device_params((2, 4), **REQ_EXACT), WanPipeline.get_pipeline_config((2, 4))],
+        # bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA.
+        [
+            (2, 4),
+            WanPipeline.get_device_params((2, 4), **REQ_EXACT),
+            WanPipeline.get_pipeline_config((2, 4), quant="bf8_lofi"),
+        ],
+        [(4, 8), WanPipeline.get_device_params((4, 8), **REQ_EXACT), WanPipeline.get_pipeline_config((4, 8))],
+        # Line vs ring (T2V experiment; I2V's Blackhole 4x8 config).
+        [
+            (4, 8),
+            WanPipeline.get_device_params((4, 8), fabric_config=LINE, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 8), topology=LINEAR),
+        ],
+        [(4, 32), WanPipeline.get_device_params((4, 32), **REQ_EXACT), WanPipeline.get_pipeline_config((4, 32))],
     ],
-    ids=[
-        "2x2sp0tp1nl2_linear_is_fsdp1",
-        "2x4sp0tp1nl1_linear_is_fsdp1",
-        "2x4sp1tp0nl2_linear_is_fsdp0",  # BH on 2x4 with dynamic_load to avoid init-time DRAM OOM
-        "4x8sp1tp0nl4_ring_is_fsdp1",  # WH (ring) on 4x8
-        "4x8sp1tp0nl2_linear_is_fsdp0",  # BH (linear) on 4x8
-        "4x8sp1tp0nl2_ring_is_fsdp0",  # BH (ring) on 4x8
-        "4x32sp1tp0nl2_ring_is_fsdp0",  # BH (ring) on 4x32 quad galaxy
-        "2x4sp0tp1nl1_linear_is_fsdp1_bf8_lofi",  # FSDP on 2x4 with bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA
-    ],
+    ids=["2x2", "2x4", "2x4_bf8", "4x8_ring", "4x8_line", "4x32"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
@@ -155,33 +151,39 @@ VBENCH_THRESHOLDS = {
 def test_pipeline_inference(
     vbench_after_device: list,  # first, so it is torn down after mesh_device
     mesh_device,
-    mesh_shape,
-    sp_axis,
-    tp_axis,
-    num_links,
-    dynamic_load,
-    topology,
+    pipeline_config,
     width,
     height,
-    is_fsdp,
-    quant_config_name,
     model_type,
     no_prompt,
     request,
     tmp_path,
 ):
+    parent_mesh = mesh_device
+    mesh_device = parent_mesh.create_submesh(parent_mesh.shape)
+    pipeline_cls = WanPipelineI2V if model_type == "i2v" else WanPipeline
+    num_frames = 81
+    config = pipeline_cls.default_config(
+        mesh_device=mesh_device,
+        checkpoint_name=(
+            "Wan-AI/Wan2.2-I2V-A14B-Diffusers" if model_type == "i2v" else "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+        ),
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        pipeline_config=pipeline_config,
+    )
+
     # The BH 4x8 ring and the bf8 LoFi rows were only brought up for T2V.
     if model_type == "i2v" and (
-        quant_config_name is not None or (mesh_shape == (4, 8) and topology == ttnn.Topology.Ring and not is_fsdp)
+        config.quant_config is not None
+        or (tuple(mesh_device.shape) == (4, 8) and config.topology == ttnn.Topology.Ring and not config.is_fsdp)
     ):
         pytest.skip("not brought up for I2V")
 
-    parent_mesh = mesh_device
-    mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
+    skip_if_unsupported_num_links(mesh_device, config.num_links)
 
-    skip_if_unsupported_num_links(mesh_device, num_links)
-
-    if (not is_fsdp) and (not ttnn.device.is_blackhole()):
+    if (not config.is_fsdp) and (not ttnn.device.is_blackhole()):
         pytest.skip("FSDP=False unsupported on non-blackhole systems due to memory constraints")
 
     if tuple(mesh_device.shape) == (2, 2) and height > 480:
@@ -191,56 +193,25 @@ def test_pipeline_inference(
     vbench_export_dir = os.environ.get("VBENCH_EXPORT_DIR")
     scorer = vbench_scorer(export_dir=vbench_export_dir) if run_vbench else None
 
-    num_frames = 81
     num_inference_steps = 40
     resolution = height
 
     if model_type == "i2v":
-        pipeline_cls = WanPipelineI2V
         seed_image = demo_image() if no_prompt else PIL.Image.open("./prompt_image.png").convert("RGB")
         width, height = official_size(width * height, seed_image)
         seed_image = seed_image.resize((width, height))
+        config = dataclasses.replace(config, resolutions=((width, height),))
         image_prompt = [ImagePrompt(image=seed_image, frame_pos=0)]
         guidance_scale, guidance_scale_2 = 3.5, 3.5
         sampler_kwargs = {"flow_shift": OFFICIAL_FLOW_SHIFT, "boundary_ratio": OFFICIAL_BOUNDARY_RATIO}
         default_seed = OFFICIAL_SEED
     else:
-        pipeline_cls = WanPipeline
         image_prompt = None
         guidance_scale, guidance_scale_2 = 4.0, 3.0
         sampler_kwargs = {}
         default_seed = 42
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis))
-    vae_parallel_config = VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis))
-    encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
-    pipeline = pipeline_cls(
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            num_links=num_links,
-            dynamic_load=dynamic_load,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            model_type=model_type,
-            checkpoint_name=(
-                "Wan-AI/Wan2.2-I2V-A14B-Diffusers" if model_type == "i2v" else "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
-            ),
-            height=height,
-            width=width,
-            num_frames=num_frames,
-        ),
-    )
-
-    if quant_config_name is not None:
-        qc = getattr(QuantConfig, quant_config_name)()
-        set_quant_config(pipeline, qc)
+    pipeline = pipeline_cls(device=mesh_device, config=config)
 
     prompt = PROMPTS[model_type]
 

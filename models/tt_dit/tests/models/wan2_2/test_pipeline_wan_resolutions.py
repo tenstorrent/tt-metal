@@ -37,19 +37,18 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.events import SectionEnd, SectionStart
 from models.tt_dit.pipelines.wan.dbcache import ExpertCacheRunner
 from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import WanPipelineI2V
 from models.tt_dit.utils.video import export_to_video
 
-from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices, skip_if_unsupported_num_links
+from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
 from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sanity, demo_image
 
 # Per spatial bucket, each expert has one trace without DBCache and three with it. The DBCache test
 # fits both sets of one bucket in 256 MB.
-_TRACE_REGION_SIZE_PER_BUCKET = 256 * 1024 * 1024
+_TRACE_PER_BUCKET = 256 * 1024 * 1024
 
 
 def _parse_size(text: str) -> tuple[int, int]:
@@ -58,30 +57,22 @@ def _parse_size(text: str) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis, num_links, device_params, topology, is_fsdp",
+    "mesh_device, device_params, pipeline_config",
     [
+        # One bucket, 480p.
         [
             (2, 2),
-            0,
-            1,
-            2,
-            # One bucket, 480p.
-            {**line_params_req_exact_devices, "trace_region_size": _TRACE_REGION_SIZE_PER_BUCKET},
-            ttnn.Topology.Linear,
-            True,
+            WanPipeline.get_device_params((2, 2), trace_region_size=_TRACE_PER_BUCKET, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((2, 2)),
         ],
+        # Two buckets, 480p and 720p.
         [
             (4, 8),
-            1,
-            0,
-            2,
-            # Two buckets, 480p and 720p.
-            {**ring_params_req_exact_devices, "trace_region_size": 2 * _TRACE_REGION_SIZE_PER_BUCKET},
-            ttnn.Topology.Ring,
-            False,
+            WanPipeline.get_device_params((4, 8), trace_region_size=2 * _TRACE_PER_BUCKET, **REQ_EXACT),
+            WanPipeline.get_pipeline_config((4, 8)),
         ],
     ],
-    ids=["bh_2x2sp0tp1nl2_linear", "bh_4x8sp1tp0nl2_ring"],
+    ids=["2x2", "4x8_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("model", ["t2v", "i2v"])
@@ -91,13 +82,8 @@ def test_wan_resolutions(
     model: str,
     monkeypatch: pytest.MonkeyPatch,
     mesh_device: ttnn.MeshDevice,
-    sp_axis: int,
-    tp_axis: int,
-    num_links: int,
-    topology: ttnn.Topology,
-    is_fsdp: bool,
+    pipeline_config: dict,
 ) -> None:
-    skip_if_unsupported_num_links(mesh_device, num_links)
     if not ttnn.device.is_blackhole():
         pytest.skip("the resolution presets are for Blackhole meshes")
 
@@ -107,8 +93,6 @@ def test_wan_resolutions(
     save_dir = os.environ.get("WAN_RES_SAVE")
     video_dir = os.environ.get("WAN_RES_VIDEO")
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
     config_kwargs: dict[str, Any] = {}
     if exact:
         width, height = _parse_size(exact)
@@ -123,25 +107,16 @@ def test_wan_resolutions(
 
     i2v = model == "i2v"
     pipeline_class = WanPipelineI2V if i2v else WanPipeline
-    pipeline = pipeline_class(
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=DiTParallelConfig.from_tuples(
-                cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis)
-            ),
-            vae_parallel_config=VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis)),
-            encoder_parallel_config=EncoderParallelConfig.from_tuple((h_factor, tp_axis)),
-            num_links=num_links,
-            dynamic_load=False,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            model_type=model,
-            checkpoint_name=f"Wan-AI/Wan2.2-{model.upper()}-A14B-Diffusers",
-            num_frames=num_frames,
-            **config_kwargs,
-        ),
+    config = WanPipelineConfig.default(
+        mesh_shape=mesh_device.shape,
+        pipeline_config=pipeline_config,
+        model_type=model,
+        checkpoint_name=f"Wan-AI/Wan2.2-{model.upper()}-A14B-Diffusers",
+        num_frames=num_frames,
+        **config_kwargs,
     )
+    skip_if_unsupported_num_links(mesh_device, config.num_links)
+    pipeline = pipeline_class(device=mesh_device, config=config)
 
     sizes_env = os.environ.get("WAN_RES_SIZES")
     sizes = [_parse_size(s) for s in sizes_env.split(",")] if sizes_env else list(pipeline.resolutions)
