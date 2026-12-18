@@ -53,10 +53,11 @@ __attribute__((noinline)) void ink_situ(unsigned, unsigned, unsigned) {
         sfpi::dst_reg[0] = a * (25.f * ink_tanh(u * 0.04f));
         sfpi::dst_reg++;
     }
-    if constexpr (N == 1) {
-        // Advance an entire face even when only its first row is live.
-#pragma GCC unroll 7
-        for (int i = 1; i < 8; ++i) {
+    if constexpr (N == 2) {
+        // The first four rows use one vector for even columns and one
+        // for odd columns. Advance through the rest of this face.
+#pragma GCC unroll 6
+        for (int i = 2; i < 8; ++i) {
             sfpi::dst_reg++;
         }
     }
@@ -69,7 +70,7 @@ inline void ink_situ_tile([[maybe_unused]] bool single = false) {
     MATH((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::ink_situ_init)));
 #ifdef INK_MOE_SINGLE
     if (single) {
-        MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_situ, (1), 0, 1, 0, VectorMode::R)));
+        MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_situ, (2), 0, 1, 0, VectorMode::R)));
         return;
     }
 #endif

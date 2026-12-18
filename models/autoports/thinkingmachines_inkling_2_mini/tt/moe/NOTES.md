@@ -49,6 +49,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 18:53 | Precise SiTU softcap | 0.25 | 0.14 | Native compile and CPU error attribution below. Pending a device window. |
 | 19:02 | Resident W13 and W2 across token blocks | 0.45 | 0.19 | Offline compilation for all five processors and schedule tests passed. Device tests pending. |
 | 19:15 | Full denominator in route weights | 0.10 | 0.06 | Host comparison and native BRISC compilation passed. Device tests pending. |
+| 19:30 | Correct alternating columns on B1 | 0.08 | 0.02 | 88fd6d97c1 matched base and ROUTE at B1 on visit 0. SINGLE failed the first check at 0.932 relative error and 0.498 gain. Process both even and odd columns. |
 
 ### Device results on 8f3296e606b
 
@@ -188,7 +189,7 @@ A timing model for b808f17174 assumes a 1.25 µs schedule improvement, 1.1 µs f
 
 ### Precise SiTU softcap
 
-Enable INK_MOE_SITU in decode and pass precise_situ=True to prefill program or launch. Both default to the existing activation. A second decode-only option INK_MOE_SINGLE visits only the first pair of rows on B1. The sigmoid already uses the FP32 exponential and two reciprocal corrections. Replace the two stock Sollya softcaps with the controller's rational approximation to tanh. The positive denominator allows the native SFPU reciprocal estimate and two Newton corrections. Sign clearing after each product preserves the rounding point. With a low input or activation term only the top two faces carry live rows.
+Enable INK_MOE_SITU in decode and pass precise_situ=True to prefill program or launch. Both default to the existing activation. A second decode-only option INK_MOE_SINGLE visits only the first four rows on B1. The sigmoid already uses the FP32 exponential and two reciprocal corrections. Replace the two stock Sollya softcaps with the controller's rational approximation to tanh. The positive denominator allows the native SFPU reciprocal estimate and two Newton corrections. Sign clearing after each product preserves the rounding point. With a low input or activation term only the top two faces carry live rows.
 
 The CPU probe tt.moe.situ compares tanh on a signed logarithmic sweep from 1e-20 to 0.1, a dense sweep from −40 to 40 and the eight saved positions in each of five visits. It holds the gate, up and route values at their saved FP32 values. It uses the actual W2 weights with two BF16 terms for the routed activation. The reciprocal seed is a BF16-rounded reciprocal, so these CPU values are estimates of the approximation error. Maximum relative error on the sweeps was 2.96e-7 and 3.59e-7. A separate CPU check of the stored W13 values at all 48 visits gave median activation relative error 1.71e-7 with the rational approximation and 7.97e-4 with the stock polynomial.
 
@@ -200,7 +201,7 @@ The CPU probe tt.moe.situ compares tanh on a signed logarithmic sweep from 1e-20
 | 23 | 0.0009052 | 1.81e-7 | 0.0008561 | 2.03e-6 |
 | 47 | 0.0008038 | 1.83e-7 | 0.0006409 | 1.84e-6 |
 
-Offline TRISC1 compilation of the XA decoder, XA grouped prefill and S grouped prefill emitted identical inner function bytes. Each vector iteration uses two SFPU destination loads and one store, with no spills. After expanding the replayed instructions, the loop executes roughly 144 instructions per 32 lanes, versus 97 in stock SiTU. XA needs 16 iterations versus 32 in the original, approximately 2304 versus 3104 instructions excluding setup. The single-token version takes about 310 instructions across both live faces. These counts are static estimates, not cycle measurements. Descriptor comparisons on the CPU checked 200 default cases and 200 enabled cases, with the SiTU flag the sole difference.
+Offline TRISC1 compilation of the XA decoder, XA grouped prefill and S grouped prefill emitted identical inner function bytes. Each vector iteration uses two SFPU destination loads and one store, with no spills. After expanding the replayed instructions, the loop executes roughly 144 instructions per 32 lanes, versus 97 in stock SiTU. XA needs 16 iterations versus 32 in the original, approximately 2304 versus 3104 instructions excluding setup. The initial one-vector version took about 310 instructions across both live faces. Each vector handles four rows and half the columns, so the corrected implementation needs two vectors per face. These counts are static estimates, not cycle measurements. Descriptor comparisons on the CPU checked 200 default cases and 200 enabled cases, with the SiTU flag the sole difference.
 
 
 ### Resident weights for long prefill
