@@ -1,4 +1,4 @@
-Current item: Connect 4096-row compact expert planner and baseline it | Started 2026-12-18T11:43:08Z | Next: Pipeline prompt expansion and explicit ID score validation | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Overlap 32 or 64 row residual processing with expansion | Started 2026-12-18T11:43:41Z | Next: Qualify explicit ID logprobs and KV staging | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -571,3 +571,7 @@ $995.6679 API-equivalent · 1,842,710,485 tokens
 1797593973 last L27 W2 lane at 5544 µs vs earliest 5272, last sum 5617, receive 5773, normalized 5794, expanded 5852, combined 5901, trace 6026. A double buffered weighted sum could hide fetch and write waits but the sum stays mostly below the critical path, 73 µs terminal gap vs ≥8 µs transfer floor. L27 expansion cadence 140 µs, W2 head start consumed by round 13. Bound combining communication with the next expansion first.
 
 11:43 UTC. 1797594026 forced resume at chunk 512 passed both repetitions of greedy, seeded and mixed penalty/logprobs with 1 preemption each, 130 generated tokens replayed and 318 decode steps (0, 0, 223 on host by mode). 1797594145 rejected T4096 before dispatch. The host entered the 16-marker layout which asserts a maximum of 2048. Connect the 32-marker layout directly on large fused prompts with separate mode checks and retain the old assertion. Estimate 0.04 h including unit probe. GDP burst trials in tt/gdp/notes.md.
+
+11:43 UTC. 1797594172 T384 at 8192/16384/32384 median gather 460/467/485→237/239/324 µs, attention 565/576/623→326/342/427. Integrated KV staging probe to include up to 12.6 MB local fetch (24.6 µs floor).
+
+Bound the final residual gap. L27 1797593973 expansion ~65 µs, combine ~51 per panel in series, 128 outputs at 6144 bytes each. Release at 32 or 64 rows within the existing 128, overlapping up to 38 or 25 µs of combining per panel. All 16 expansion workers acknowledge each slice before a helper consumes it. Earlier panes can stall on W2, expect 40–100 µs net at T2048 including the final panel. Estimate 0.12 h.

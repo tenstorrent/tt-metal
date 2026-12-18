@@ -348,7 +348,13 @@ void run() {
                 }
             }
 #endif
-            if (pass == 2 && ((start + blocks * 32) % NEMO_MOE_WINDOW == 0 || start + blocks * 32 >= batch)) {
+#ifdef NEMO_EXPAND_ROWS
+            constexpr uint32_t release = NEMO_EXPAND_ROWS;
+            static_assert(release % (blocks * 32) == 0 && NEMO_MOE_WINDOW % release == 0);
+#else
+            constexpr uint32_t release = NEMO_MOE_WINDOW;
+#endif
+            if (pass == 2 && ((start + blocks * 32) % release == 0 || start + blocks * 32 >= batch)) {
 #ifndef NEMO_GUARD_PROJECTION
                 if constexpr (role == 0) {
                     if (start < 16 * NEMO_MOE_WINDOW) {
@@ -356,7 +362,12 @@ void run() {
                     }
                 }
 #endif
-#ifdef NEMO_PAIR_TAIL
+#ifdef NEMO_EXPAND_ROWS
+                // A helper cannot release the next panel's input before
+                // consuming all of this panel's residuals. Each counter
+                // therefore has exactly one outstanding generation.
+                signal(workers, helpers, 4 + start % NEMO_MOE_WINDOW / release);
+#elif defined(NEMO_PAIR_TAIL)
                 signal(workers, helpers, 7 - start / NEMO_MOE_WINDOW % 2);
 #else
                 signal(workers, helpers, 7);

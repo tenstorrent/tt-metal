@@ -31,6 +31,7 @@ class Prompt:
     stage_mix = 4  # overlap expanded and residual transfers at readout
     profile_stalls = False
     pair_tail = False
+    expand_rows = 0
     pull_rows = 8
     gate_panels = True
     planner = None
@@ -502,6 +503,12 @@ class Prompt:
                 if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp", "pull.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_MOE_LARGE", "1")]
         pair_tail = self.pair_tail and self.rows > 512
+        if self.expand_rows:
+            assert self.expand_rows in (32, 64) and window == 128 and not pair_tail
+            assert self.paired_shared and self.overlap_sum and tail and self.parallel
+            for k in ks:
+                if role(k) in {"shared_io.cpp", "wide_io.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_EXPAND_ROWS", str(self.expand_rows))]
         if pair_tail:
             assert self.overlap_sum and tail
             for k in ks:

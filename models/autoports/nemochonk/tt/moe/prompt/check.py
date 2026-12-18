@@ -265,6 +265,7 @@ def main():
     )
     p.add_argument("--networks", type=int, nargs="+", choices=range(4), default=[Pipeline.networks])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
+    p.add_argument("--expand-rows", type=int, nargs="+", choices=(0, 32, 64), default=[Prompt.expand_rows])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
     p.add_argument("--stalls", action="store_true")
@@ -320,6 +321,7 @@ def main():
                     feed,
                     routing,
                     diagonals,
+                    expand_rows,
                     gate_readers,
                     planner,
                     packet_tiles,
@@ -342,6 +344,7 @@ def main():
                     a.feed,
                     a.routing,
                     a.diagonals,
+                    a.expand_rows,
                     a.gate_readers,
                     a.planner,
                     a.packet_tiles,
@@ -381,6 +384,8 @@ def main():
                     print("routing", routing, flush=True)
                     Prompt.diagonals = diagonals
                     print("diagonals", diagonals, flush=True)
+                    Prompt.expand_rows = expand_rows
+                    print("expand rows", expand_rows, flush=True)
                     Prompt.gate_readers = gate_readers
                     print("gate readers", gate_readers, flush=True)
                     Prompt.planner = planner

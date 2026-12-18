@@ -246,9 +246,16 @@ void kernel_main() {
             events::stamp(last + 3);
         }
     };
+#ifdef NEMO_EXPAND_ROWS
+    constexpr uint32_t release = NEMO_EXPAND_ROWS;
+#else
+    constexpr uint32_t release = panel;
+#endif
     auto combine = [&](uint32_t base) {
-        const uint32_t end = base + panel < rows ? base + panel : rows;
-#ifdef NEMO_PAIR_TAIL
+        const uint32_t end = base + release < rows ? base + release : rows;
+#ifdef NEMO_EXPAND_ROWS
+        wait(4 + base % panel / release, shared_workers * (1 + base / panel));
+#elif defined(NEMO_PAIR_TAIL)
         const uint32_t slot = base % 256 / panel;
         wait(7 - slot, shared_workers * (1 + base / 256));
 #else
@@ -289,7 +296,7 @@ void kernel_main() {
                 events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
-        if (base + 256 < rows) {
+        if (base % panel + release == panel && base + 256 - (base % panel) < rows) {
 #ifdef NEMO_PAIR_TAIL
             notify(senders, links, 5 + 2 * slot);
 #else
@@ -307,7 +314,7 @@ void kernel_main() {
         for (uint32_t w = base; w < base + group && w < rows; w += panel) {
             normalize(w);
         }
-        for (uint32_t w = base; w < base + group && w < rows; w += panel) {
+        for (uint32_t w = base; w < base + group && w < rows; w += release) {
             combine(w);
         }
     }
