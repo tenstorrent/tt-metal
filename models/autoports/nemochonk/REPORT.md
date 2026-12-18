@@ -1,4 +1,4 @@
-Current item: Overlap final expert stores with W2 gathers | Started 2026-12-18T12:08:40Z | Next: Audit T4096 arithmetic and allocation | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Check GDP mixed precision against corrected fp32 path and bound sparse multicast traffic | Started 2026-12-18T12:10:09Z | Next: Verify prompt expert and service schedules | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -638,3 +638,7 @@ Try an independent use of those workers after shortcut readout, estimate 0.24 h.
 12:07 UTC. 1797595536 4096-row attention accepted exact inactive, partial and full rows, updates, residuals and cache contents. Prefix 0/2048/12288/28672 costs 2.622/3.208/4.082/5.372 µs/token vs 2.995/3.773/4.552/5.721 in 1797591447. Applied to parallel 384-row windows with BF16 KV, table span [32768,262144), expected 0.12 s saved over eight layers at 32768. 1797595573 (94733368ff) earlier release of expanded rows exact all. 0/64/32 release T2048 L5 6268/6229/6226 µs, L27 6019/5984/5990. T513 gains 9–27 µs. Choose 64 on 2048 only, expected another 16 ms saved for T32768. Estimate 0.1 h for integration and validation. Larger gains require overlapping shared W2.
 
 12:08 UTC. 1797573532 synthetic T2048 standalone no-scatter bound 548 µs (5318→4770). Delay the W2 store barrier until after next group's CB0 fill. CB17's prior contents remain reserved through the write and CB0 is popped before CB17 reservation even in the single-slot T4096 schedule. Preserve the original per-panel release after the barrier. Expected 0.3–0.6 µs × 280 groups minus queue effects, target 70 µs net. Estimate 0.10 h.
+
+12:10 UTC. 1797595610 HTTP selected logprobs returned precisely IDs 1009 and 37 plus sampled ID each step, overlapping scores identical to the top-k control. 1797595707 P262144 eight captured layers exact, detached attention 20.85 vs 19.28 µs/token. 1797595734 screening bands 23.26/39.00/70.46 µs per token on L48 regional 262144/524288/1048064 with exact selection, marginal vs 23.35/38.93/71.81. Test delayed multicast past 65536 per shard with detached overlap. Expect ~3% faster vs cutoff 32768 at P262144, seeking the same or better at P524288/1048064. Estimate 0.035 h.
+
+Revisit GDP BFP8_B with one protected V stripe on layers 1+, previously tested on split K and mixed head at 1797576269 before the routing normalization fixes. Savings ceiling about 0.59 ms/step on B1 input bandwidth on 31 of the 32 GDP layers. Current BF16 setup already overlaps some output traffic with input and has faster projections, so qualify on speed as well as fp32. Estimate 0.22 h.
