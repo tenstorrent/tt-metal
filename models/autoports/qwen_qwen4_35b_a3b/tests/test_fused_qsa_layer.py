@@ -503,10 +503,8 @@ def main():
         ts = ts_read(t["ts"], md)
         bad = la.check(ts[0, :, 0, 192:256])
         print("CB placement:", "OK" if not bad else f"{len(bad)} mismatches, e.g. {bad[:5]}")
-        for c in range(2):
-            hit = int((ts[c, :64, 0, 40] > ts[c, :64, 0, 0]).sum())
-            fill = int((ts[c, :64, 0, 42] > ts[c, :64, 0, 0]).sum())
-            print(f"chip{c}: resident blob hits {hit}/64, refills {fill}/64")
+        # (no resident-blob hit count here: stamps 40/42 read back stale on the HC cores, 64/64 even with
+        # QWEN4_HC_RES=0 in r66; the RES_SELF timing shows the hit)
 
         hout = back(t["hout"], md).float().view(2, 32, 8192)
         dbgx = back(t["dbgx"], md).float().view(2, 32, 2048)

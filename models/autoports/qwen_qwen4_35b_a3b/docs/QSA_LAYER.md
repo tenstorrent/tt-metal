@@ -406,3 +406,45 @@ wait, off the critical path); QSA_GQZERO=2, the default. B=32 4K went from about
   - It changes the cache layout shared with prefill.
 - **Bigger chunks (64 tokens).** No change in the request count. The loop is read-bound (the "no compute" experiment matched as-is), so the gain is about zero at B=32.
 - **Whole tiles where cheaper.** Bound 1862 → 1677 µs in the read model, about -10%. Not built.
+
+## B=1 work (r55 to r66)
+
+The B=1 4K stage breakdown (r55, µs) was:
+
+| stage | µs |
+|---|---|
+| HC mix | 65.3 |
+| projections | 10.6 |
+| attention rows | 16.6 |
+| scan | 19.1 |
+| select | 43.2 |
+| K/V | 21.7 |
+| M exchange | 12.3 |
+| partials | 4.9 |
+| fold | 28.6 |
+| out-proj / all-reduce | 14.3 |
+| launch | ~16 |
+
+Kept, all bit-identical, with the program time at B1 4K / B1 32K / B32 4K:
+
+- **QSA_LDM.** The selection arrays live in BRISC local memory (lbuf, 1024 words): B1 4K 272.0 to 252.9 µs, B1 32K 301.7 to 282.1 µs.
+- **QSA_FOLD_BATCH.** The leader fold does 4 tiles per DEST batch: about -1.5 µs. QSA_FOLD_FID=0 gains only about 3 µs, so the fold is not FPU-bound.
+- **QSA_TAILLATE.** The tail core scans before its cache rmw. The TRISC order is comp, scores, then the K norm-rope. Result: 242.0 µs / 268.9 µs / 775.2 µs.
+- **Resident HC blob** (the gdn_layer RES protocol):
+  - wd/wu sit at RES_OFF, with A_RES at common args 161..163.
+  - The HC NCRISC checks and clears the tag; TRISC pops wd/wu after the mix.
+  - The successor's blob is refilled at QSA_RES_AT=0, after the xf tiles arrive: about 150 µs of program remain and no HC read barrier follows.
+  - This program uses all 64 CB ids. The pad CB therefore takes the buffer index of "o", an attention-only CB on disjoint cores (res_place_shared_id in qsa_layer.py).
+  - r66, self-linked (RES_SELF=1), bit-identical to QWEN4_HC_RES=0: B1 4K 242.4 to 235.4 µs, B1 32K 268.9 to 262.4 µs, B32 4K 775.5 to 768.8 µs.
+  - Refill point 1 (after the attention output) gains only 3.6 µs / 3.2 µs / 6.5 µs.
+  - QSA joins the chain only once the decoder calls link_resident with the QSA layers.
+
+Not kept:
+
+- **QSA_GSEL_HIST** (ranged histogram in the gather-select leader): 11 µs slower than quickselect.
+- **QSA_LDMSEL** (MSD radix select in local memory, 128 bins in lbuf): default off.
+  - 1024 + 256 words overflowed the BRISC data region (0x12a0 B; r61 build error).
+  - 1024 + 128 words linked, but left 80 B over the linker's 256 B minimum stack. The attention BRISC stack ran into lbuf, and r64/r65 hung: the group members never saw the gather-select result. This also hung time_decoder at HEAD for the GDN/MoE agent.
+  - Without LDMSEL the margin is 592 B, as in r56 to r60.
+  - To come back, the bins must fit inside the 1024 words, or the stack need must be measured first.
+- **QSA_SGSEL** (sampled two-round gather select for G > 8 and nb > 1024, aimed at the B1 32K radix at about 56 µs): built (b8fef112e38) but never run on the device. It requires QSA_LDMSEL, so it is inactive.
