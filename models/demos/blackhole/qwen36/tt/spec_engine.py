@@ -1406,6 +1406,10 @@ class MTPSpecEngine:
             raise ValueError(f"spec_mode {spec_mode!r} not in {SPEC_MODES}")
         if logprobs and spec_mode != "argmax_ids":
             raise ValueError(f"the logprobs payload is an argmax_ids verify's, not a {spec_mode!r} verify's")
+        # Before any slot state changes: a chained verify never reaches verify's own check, and an unchained one
+        # would remap slots first.
+        if getattr(self, "_deferred", None) is not None:
+            raise RuntimeError("a verify was submitted while the previous verify's deferred sampling is still to come")
         if defer_sampling and (spec_mode != "argmax_ids" or (sampling is not None) != (predecessor is not None)):
             raise ValueError(
                 "a verify with deferred sampling is an argmax_ids verify; a chained one takes its sampling parameters "
