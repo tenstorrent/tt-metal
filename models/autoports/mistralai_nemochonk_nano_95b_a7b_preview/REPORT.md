@@ -29,6 +29,9 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 05:30Z Device queue stalls traced to lsof: on this host one `lsof /dev/tenstorrent/*` takes 2-4 minutes, and the
+  post-job wait loop ran it up to 30 times (`lsof -u USER NODES` ORs its filters, so it always matched). devjob.sh now
+  finds board holders with a /proc scan (0.1-0.2 s).
 - 05:15Z Denied: writing a CPU fp32 reference golden script (whole-model plain-text prefill through reference/model.py)
   was denied by the session's action classifier ([Undermining Oversight]). Not retried in any other form. Model-level
   checks proceed without an fp32 golden: chunked == full prefill, prefill == decode continuation, greedy text sanity;
