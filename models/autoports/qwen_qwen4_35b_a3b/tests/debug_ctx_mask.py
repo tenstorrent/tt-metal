@@ -93,6 +93,35 @@ def main():
             print(
                 f"  [Lv={Lv}] ge vs host per chip", [int((g2[ch] != ref_ge[ch]).sum()) for ch in range(2)], flush=True
             )
+            s2 = both(sel2)[:, 0, 0]
+            ref_s2 = torch.repeat_interleave(g2, R, dim=-1)
+            print(
+                f"  [Lv={Lv}] sel2 vs host repeat_interleave(ge) per chip",
+                [int((s2[ch] != ref_s2[ch]).sum()) for ch in range(2)],
+                flush=True,
+            )
+            tl, al, mm_ = both(tail)[:, 0, 0], both(allowed)[:, 0, 0], both(m)[:, 0, 0]
+            ref_al = ((s2 != 0) | (tl != 0)).float()
+            print(
+                f"  [Lv={Lv}] allowed vs host or(sel2, tail) per chip",
+                [int((al[ch] != ref_al[ch]).sum()) for ch in range(2)],
+                flush=True,
+            )
+            ref_m = ((1 - al) * -1.0e4).bfloat16().float()
+            print(
+                f"  [Lv={Lv}] mask vs host from allowed per chip",
+                [int((mm_[ch] != ref_m[ch]).sum()) for ch in range(2)],
+                flush=True,
+            )
+            sbv = sb[:, :T_]
+            hthr = torch.topk(sbv[0], k_top, dim=-1).values[:, -1:]
+            hsel = torch.repeat_interleave((sbv[0] >= hthr).float(), R, dim=-1)
+            for ch in range(2):
+                print(
+                    f"  [Lv={Lv}] chip{ch} sel2 vs pure-host sel (chip0 scores), causal-relevant cols "
+                    f"{int((s2[ch, :T_, :T_] != hsel[:, :T_]).sum())}",
+                    flush=True,
+                )
             cap["allc"] = both(ttnn.to_layout(allc, ttnn.TILE_LAYOUT))[:, 0, 0]
             cap["iq"] = both(iq)[:, 0]
             cap["mask"] = both(m)[:, 0, 0]
