@@ -26,6 +26,10 @@
 #ifdef INK_CTRL_SFPU
 #include "gate_sfpu.hpp"
 #endif
+#if defined(INK_CTRL_APPLY) && defined(INK_PAIR_SFPU) && defined(INK_CTRL_STREAM)
+#define INK_APPLY_SFPU
+#include "apply_sfpu.hpp"
+#endif
 
 #if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
 #include "fragments.hpp"
@@ -361,6 +365,27 @@ static __attribute__((noinline)) void reduce_low(uint32_t input, uint32_t output
 #endif
     }
 }
+#ifdef INK_APPLY_SFPU
+static __attribute__((noinline)) void save_gate_rows(uint32_t input, uint32_t up, uint32_t target, bool reuse) {
+    auto data = reinterpret_cast<const float*>(up) + 3072;
+    auto sums = reinterpret_cast<float*>(target);
+#ifdef INK_TILED_PRODUCTS
+    constexpr unsigned stride = plane::stride;
+#else
+    constexpr unsigned stride = 3840;
+#endif
+    for (unsigned r = 0; r < 16; ++r) {
+        if (!reuse) {
+            auto dst = reinterpret_cast<float*>(input + r * stride) + 7 * width;
+#pragma GCC unroll 6
+            for (unsigned j = 0; j < 6; ++j) {
+                save(dst + j * lanes, read(data + j / 2 * 1024 + j % 2 * 256 + r * lanes));
+            }
+        }
+        store_sum(sums + r, read(data + 512 + r * lanes));
+    }
+}
+#endif
 static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_t target) {
     auto src = reinterpret_cast<float*>(input);
     auto gates = reinterpret_cast<const float*>(up);
@@ -753,6 +778,14 @@ inline void compute(
                     controller_tanh_tile(t);
             }
 #endif
+#ifdef INK_APPLY_SFPU
+            if (staged) {
+                if (half) {
+                    up.wait_front(3);
+                }
+                apply_tiled(half);
+            }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             for (unsigned t = 0; t < 3; ++t) {
@@ -760,6 +793,12 @@ inline void compute(
             }
             tile_regs_release();
             up.push_back(3);
+#ifdef INK_APPLY_SFPU
+            if (staged && !half) {
+                reconfig_data_format<SrcOrder::Reverse>(14, 15);
+                matmul_block_init(14, 15);
+            }
+#endif
             pack_mark(9 + half);
         }
         low.pop_front(2);
@@ -770,17 +809,29 @@ inline void compute(
         scratch.reserve_back(1);
         auto gates = up.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        for (unsigned r = 0; r < count; ++r) {
+#ifdef INK_APPLY_SFPU
+        if (staged) {
+#ifdef INK_ACT_SFPU
+            save_gate_rows(input, gates, scratch.get_write_ptr() << 4, tile && low_x);
+#else
+            save_gate_rows(input, gates, scratch.get_write_ptr() << 4, false);
+#endif
+        } else
+#endif
+            for (unsigned r = 0; r < count; ++r) {
 #ifdef INK_STRIPE_VECTOR
 #ifdef INK_TILED_PRODUCTS
-            apply(input + r * (planar ? plane::stride : 3840), gates + r * 64, (scratch.get_write_ptr() << 4) + r * 4);
+                apply(
+                    input + r * (planar ? plane::stride : 3840),
+                    gates + r * 64,
+                    (scratch.get_write_ptr() << 4) + r * 4);
 #else
-            apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 4);
+                apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 4);
 #endif
 #else
             apply(input + r * 3840, gates + r * 64, (scratch.get_write_ptr() << 4) + r * 64);
 #endif
-        }
+            }
 #endif
         scratch.push_back(1);
         pack_mark(11);
@@ -793,12 +844,19 @@ inline void compute(
 #ifdef INK_ACT_SFPU
     if (count == 16 && tile && low_x && (blocks > 1 || !controlled)) {
         up.reserve_back(6);
+#ifdef INK_APPLY_SFPU
+        // Pages 3..5 still contain the final FP32 mixture after the
+        // output-norm exchange. Put its RMS factors in the first page.
+        bool reuse = staged;
+#else
+        constexpr bool reuse = false;
+#endif
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-        stage_activation(input, rows, up.get_write_ptr() << 4, blocks == 1);
+        stage_activation(input, rows, up.get_write_ptr() << 4, blocks == 1, reuse);
 #endif
         up.push_back(6);
         up.wait_front(6);
-        normalize_tiled<true>(result_offset);
+        normalize_tiled<true>(result_offset, reuse);
         up.pop_front(6);
     } else
 #endif

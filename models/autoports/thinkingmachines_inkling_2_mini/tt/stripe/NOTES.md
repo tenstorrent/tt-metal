@@ -587,3 +587,58 @@ Each contraction lane appears once, and summing the packed masks exactly
 restores the BF16 source. The offline five-RISC builds cover 16-row and
 tiny decode, wide QKV and MLP, and the separate wide WO projection. About
 0.08 agent h through implementation and offline checks. Hardware pending.
+
+## Wide prompt results and next gate experiment
+
+The 18ecf1a5448 profile began at 22:35 UTC, 0.0373 device h, log
+18ecf1a544-1797633305. All 128 wide comparisons and their profiled
+replays were exact on all ranks. About 0.025 agent h for the harness,
+timing and review in addition to the implementation times above.
+The base used INK_WIDE_PIPE, INK_DUAL_COEFF, INK_CTRL_SFPU and
+INK_CTRL_STREAM with corrected terms. The fastest combination added
+INK_STRIPE_PRODUCT_ROWS, INK_STRIPE_WIDE_RNE, INK_CTRL_FACES,
+INK_CTRL_BANDS, INK_CTRL_NORM and INK_STRIPE_ACT. These timings in
+µs are for replicated prompt kernels, before distributed execution.
+
+| Rows | Visit | Base QKV | New QKV | Base MLP | New MLP |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 18 | 895.02 | 800.59 | 264.79 | 215.62 |
+| 128 | 23 | 953.49 | 818.94 | 269.92 | 213.87 |
+| 2048 | 0 | 1748.41 | 1610.06 | 1103.64 | 946.25 |
+| 2048 | 5 | 5965.30 | 5619.70 | 1042.13 | 946.92 |
+| 2048 | 18 | 12184.52 | 10387.84 | 3581.89 | 2779.90 |
+| 2048 | 23 | 12466.96 | 10678.65 | 3577.85 | 2757.76 |
+
+The paired normalization stage dropped from 16.79 to 4.89 µs,
+partial return and gates from 29.24 to 19.16 µs, and QKV output
+normalization from 9.47 to 5.04 µs. These include synchronization.
+The 2048-row front gains 1.79 ms even after other work overlaps,
+or 18.7 µs per controlled mix with 96 per worker.
+
+INK_CTRL_APPLY starts from INK_CTRL_NORM and INK_CTRL_STREAM.
+Estimate 0.11 agent h and 0.015 device h, starting 22:40 UTC.
+With 16 corrected rows the six idle pages in CB11 retain both raw
+FP32 mixtures after the paired normalization. During the first up
+projection, use DST3 for current input tiles and replace the three
+forget tiles with the weighted carries. During the second projection
+unpack the prior input below each corresponding gain and accumulate
+the carry. Save the six face-square subtotals in the same order as
+the RVV reduction, under the first output tile. Only the final
+horizontal sum runs on RVV. Leave the three FP32 outputs in CB11
+for INK_STRIPE_ACT on tiled paths. Untiled paths copy them back.
+
+At 32 bytes per cycle, nine extra FP32 unpacks need at least 0.85 µs.
+Allow 1000 cycles for additional SFPU work. Avoid writing 12 KiB of
+mixtures a second time, saving another 12 KiB copy on tiled paths.
+The 7.60 µs apply stage and redundant copies leave a target gain of
+3–5 µs per 16-row mix, or 2.3–3.8 ms over 24 controlled visits on
+a distributed 2048-row prompt. Host checks matched all 128 layouts
+and reductions from two to five active blocks with each output path.
+Five RISC builds for each of wide QKV, wide MLP, distributed, B16
+and eight-plane B16 passed with no PACK whole-vector spills. About
+0.11 agent h through the offline checks. Hardware pending.
+
+Without dense or gate flags, all thirty offline RISC instruction streams
+matched across c46c2a08f0c and 7a51c055251. The gate changes also retained
+all 35 compiled instruction streams against 23e05c167b3 without
+INK_CTRL_APPLY, including the six-option distributed build.

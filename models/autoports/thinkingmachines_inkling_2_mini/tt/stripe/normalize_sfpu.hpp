@@ -49,7 +49,7 @@ inline void controller_normalize_tile() {
 
 namespace ink::stripe {
 template <bool Final = false>
-static __attribute__((noinline)) void normalize_tiled([[maybe_unused]] unsigned offset = 0) {
+static __attribute__((noinline)) void normalize_tiled([[maybe_unused]] unsigned offset = 0, bool reuse = false) {
     using namespace ckernel;
     using Operand = ckernel::experimental::LLKOperand<DataFormat::Float32, DEFAULT_TENSOR_SHAPE>;
     const auto& cb = get_local_cb_interface(11);
@@ -62,7 +62,8 @@ static __attribute__((noinline)) void normalize_tiled([[maybe_unused]] unsigned 
     for (unsigned z = 0; z < (Final ? 1u : 2u); ++z) {
         tile_regs_acquire();
         for (unsigned t = 0; t < (Final ? 4u : 3u); ++t) {
-            const Operand src(base + (3 * z + t) * cb.fifo_page_size);
+            const unsigned index = Final && reuse ? (t == 3 ? 0 : 3 + t) : 3 * z + t;
+            const Operand src(base + index * cb.fifo_page_size);
             ckernel::experimental::unary_bcast_tile<BroadcastType::NONE>(src, t);
         }
         controller_normalize_tile<0, Final>();

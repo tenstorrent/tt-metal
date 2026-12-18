@@ -52,7 +52,8 @@ static __attribute__((noinline)) void owner(uint32_t partial, uint32_t dst, unsi
 }
 
 #ifdef INK_ACT_SFPU
-static __attribute__((noinline)) void stage_activation(uint32_t input, uint32_t rows, uint32_t stage, bool first) {
+static __attribute__((noinline)) void stage_activation(
+    uint32_t input, uint32_t rows, uint32_t stage, bool first, bool reuse) {
     // Input tiles occupy DST0..2. Put the shared channel multipliers in
     // their lower faces. DST3 supplies the per-row RMS factors.
     auto src = reinterpret_cast<const float*>(input);
@@ -62,20 +63,26 @@ static __attribute__((noinline)) void stage_activation(uint32_t input, uint32_t 
 #else
     constexpr unsigned stride = 10 * width;
 #endif
+    auto factors = dst + (reuse ? 0 : 3072);
+    if (reuse) {
+        dst += 3072;
+    }
     auto inv = rms_inv(combine(rows, 1));
 #pragma GCC unroll 1
     for (unsigned r = 0; r < 16; ++r) {
         auto scale = lane(inv, r);
-        save(dst + 3072 + r * 16, scale);
-        save(dst + 3072 + r * 16 + 256, scale);
+        save(factors + r * 16, scale);
+        save(factors + r * 16 + 256, scale);
     }
     for (unsigned j = 0; j < 6; ++j) {
         auto gamma = read(src + 9 * width + j * lanes);
         auto tile = dst + j / 2 * 1024 + j % 2 * 256;
 #pragma GCC unroll 2
         for (unsigned r = 0; r < 16; ++r) {
-            auto x = read(src + r * stride + (first ? 0 : 7 * width) + j * lanes);
-            save(tile + r * 16, x);
+            if (!reuse) {
+                auto x = read(src + r * stride + (first ? 0 : 7 * width) + j * lanes);
+                save(tile + r * 16, x);
+            }
             save(tile + r * 16 + 512, gamma);
         }
     }
@@ -138,10 +145,15 @@ static __attribute__((noinline)) void weighted(
                     c = madd(read(v + 2 * lanes), f, c);
 #endif
                 }
-                auto out = src + (7 + z) * width + j;
-                save(out, a);
-                save(out + lanes, b);
-                save(out + 2 * lanes, c);
+#ifdef INK_APPLY_SFPU
+                if (!stage)
+#endif
+                {
+                    auto out = src + (7 + z) * width + j;
+                    save(out, a);
+                    save(out + lanes, b);
+                    save(out + 2 * lanes, c);
+                }
 #ifdef INK_PAIR_SFPU
                 if (stage) {
                     // The six idle up-projection pages form two 16x96 tilesets.
