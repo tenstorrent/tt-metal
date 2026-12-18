@@ -25,12 +25,13 @@ struct Role {
     static constexpr bool leader = NCT("is_leader") == 1;
     static constexpr bool hub = NCT("is_hub") == 1;
     static constexpr bool xc = NCT("is_xc") == 1;
+    static constexpr bool bd = NCT("is_bd") == 1;  // bound board (top-32 pruning), NCRISC
 };
 
 // shared CBs (all cores, same address everywhere)
 constexpr uint32_t cb_hs = NCT("cb_hs"), cb_mrg = NCT("cb_mrg"), cb_xg = NCT("cb_xg"), cb_xr = NCT("cb_xr"),
                    cb_tok = NCT("cb_tok"), cb_meta = NCT("cb_meta"), cb_ts = NCT("cb_ts"), cb_r = NCT("cb_r"),
-                   cb_h = NCT("cb_h"), cb_ssr = NCT("cb_ssr");
+                   cb_h = NCT("cb_h"), cb_ssr = NCT("cb_ssr"), cb_bd = NCT("cb_bd"), cb_bnd = NCT("cb_bnd");
 // mixer CBs
 constexpr uint32_t cb_x = NCT("cb_x"), cb_cst = NCT("cb_cst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
                    cb_wu = NCT("cb_wu"), cb_sq = NCT("cb_sq"), cb_ss = NCT("cb_ss"), cb_xn = NCT("cb_xn"),
@@ -38,11 +39,13 @@ constexpr uint32_t cb_x = NCT("cb_x"), cb_cst = NCT("cb_cst"), cb_nw = NCT("cb_n
                    cb_ssl = NCT("cb_ssl"), cb_dl = NCT("cb_dl"), cb_hsc = NCT("cb_hsc"), cb_inj = NCT("cb_inj"),
                    cb_dpr = NCT("cb_dpr");
 // LM CBs
-constexpr uint32_t cb_w = NCT("cb_w"), cb_lg = NCT("cb_lg"), cb_cand = NCT("cb_cand"), cb_scr = NCT("cb_scr");
+constexpr uint32_t cb_w = NCT("cb_w"), cb_lg = NCT("cb_lg"), cb_cand = NCT("cb_cand"), cb_scr = NCT("cb_scr"),
+                   cb_mx = NCT("cb_mx");
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_HS = NCT("sem_hs"), SEM_HS2 = NCT("sem_hs2"), SEM_MRG = NCT("sem_mrg"), SEM_XG = NCT("sem_xg"),
-                   SEM_XR = NCT("sem_xr"), SEM_TOK = NCT("sem_tok"), SEM_LD = NCT("sem_ld"), SEM_GO = NCT("sem_go");
+                   SEM_XR = NCT("sem_xr"), SEM_TOK = NCT("sem_tok"), SEM_LD = NCT("sem_ld"), SEM_GO = NCT("sem_go"),
+                   SEM_BDN = NCT("sem_bdn");
 
 constexpr uint32_t KT = 64;               // K tiles (2048 / 32)
 constexpr uint32_t W = NCT("wblk");       // columns per weight block
@@ -89,6 +92,10 @@ enum CA : uint32_t {
     A_RSEL,
     A_DBGTOPK,
     A_MRG = 31,  // 32 x (x, y) merger coordinates
+    A_BDX = 95,  // bound board core
+    A_BDY,
+    A_BRC,        // bound multicast rect x0 y0 x1 y1, n (covers every LM core)
+    A_BON = 102,  // 1: top-32 pruning with the bound board
 };
 // per-core args
 enum PA : uint32_t { P_CIDX = 0, P_J, P_LX, P_LY, P_BANK, P_C0, P_NCOL, P_LI, P_MROW, P_SND = 9, P_RN = 9, P_FAB = 23 };
@@ -249,6 +256,50 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
     }
+    // ------------------------------------------------------------------ bound board (top-32 pruning)
+    // Every LM core posts, per row, the best key it has inserted (slot li of cb_bd; posts only grow). Any 32 slots
+    // are 32 distinct vocab entries, so the 32nd largest posted key of row r is a lower bound on row r's final
+    // 32nd-best key: multicast to all LM cores (cb_bnd), which then skip values below it. Stale or lost posts only
+    // weaken the bound; the board is cleared here before use and the LM cores clear their cb_bnd before scanning.
+    if constexpr (Role::bd) {
+        if (ca(A_BON)) {
+            const uint32_t B = ca(A_B), L = ca(A_L);
+            volatile tt_l1_ptr int32_t* board = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bd));
+            volatile tt_l1_ptr int32_t* out = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bnd));
+            for (uint32_t i = 0; i < 64 * 32; i++) {
+                board[i] = lm::KEY_MIN;
+            }
+            for (uint32_t r = 0; r < 32; r++) {
+                out[r] = lm::KEY_MIN;
+            }
+            stamp<cb_ts>(20);
+            volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BDN));
+            const uint64_t dst = mc_addr(ca(A_BRC), ca(A_BRC + 1), ca(A_BRC + 2), ca(A_BRC + 3), get_write_ptr(cb_bnd));
+            uint32_t nref = 0;
+            int32_t a[64];
+            while (*done < L) {
+                invalidate_l1_cache();
+                bool ch = false;
+                for (uint32_t r = 0; r < B; r++) {
+                    for (uint32_t c = 0; c < L; c++) {
+                        a[c] = board[c * 32 + r];
+                    }
+                    const int32_t b = lm::kth_largest(a, L, lm::K - 1);
+                    if (b > out[r]) {
+                        out[r] = b;
+                        ch = true;
+                    }
+                }
+                if (ch) {
+                    noc_async_write_multicast(get_write_ptr(cb_bnd), dst, B * 4, ca(A_BRC + 4));
+                    noc_async_write_barrier();
+                    nref++;
+                }
+            }
+            stamp<cb_ts>(21);
+            reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_write_ptr(cb_ts))[22] = nref;
+        }
+    }
     ts_flush<cb_ts>(ca(A_TS), cidx);
 #elif defined(COMPILE_FOR_BRISC)
     const uint32_t B = ca(A_B);
@@ -345,17 +396,35 @@ void kernel_main() {
         const uint32_t bank = pa(P_BANK), c0 = pa(P_C0), ncol = pa(P_NCOL), voff = ca(A_VOFF);
         const InterleavedAddrGenFast<true> glg{
             .bank_base_address = ca(A_LG), .page_size = 4096, .data_format = DataFormat::Float32};
+        // bound board: own bests (posted) and the board's bounds (multicast into cb_bnd)
+        const bool bon = ca(A_BON) != 0;
+        const uint32_t mxa = get_write_ptr(cb_mx);
+        int32_t* mx = reinterpret_cast<int32_t*>(mxa);
+        volatile tt_l1_ptr int32_t* bnd = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(cb_bnd));
+        for (uint32_t r = 0; r < 32; r++) {
+            mx[r] = lm::KEY_MIN;
+            bnd[r] = lm::KEY_MIN;
+        }
+        const uint64_t post = get_noc_addr(ca(A_BDX), ca(A_BDY), get_write_ptr(cb_bd) + pa(P_LI) * 128);
         for (uint32_t t = 0; t < ncol; t++) {
             cb_wait_front(cb_lg, 1);
             invalidate_l1_cache();
             const uint32_t n = (c0 + t) * NBANK + bank;  // local column tile
             const uint32_t tile = get_read_ptr(cb_lg);
-            lm::scan_tile(tile, cand, B, voff + n * 32);
+            noc_async_writes_flushed();  // the previous post has left mx
+            const bool grew = lm::scan_tile(tile, cand, B, voff + n * 32, bnd, mx);
+            if (bon && grew) {
+                noc_async_write(mxa, post, B * 4);
+            }
             if constexpr (DBG_LOGITS) {
                 noc_async_write_tile(n, glg, tile);
                 noc_async_writes_flushed();
             }
             cb_pop_front(cb_lg, 1);
+        }
+        if (bon) {
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(ca(A_BDX), ca(A_BDY), get_semaphore(SEM_BDN)), 1);
         }
         // small batches: sort the lists so the merger can stop early in each list
         const bool sorted = B <= SORT_B;

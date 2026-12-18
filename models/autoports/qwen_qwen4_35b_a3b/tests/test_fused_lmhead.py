@@ -178,6 +178,22 @@ def main():
                     )
                 if not same:
                     fails.append(f"api step {step}: chips differ")
+            # pruning (bound board) vs no pruning: final top-32 lists (dbg) and tokens must be bit-identical
+            from tt.fused.lmhead import Plan as LmPlan
+
+            p0 = LmPlan(md, 8, 4, 2, 0)
+            p0.bound = 0
+            head0 = LmHead(shared, Lw, B, hin, t_p, t_o, dbg_topk=True, plan=p0)
+            write_params(t_p, make_params(B, temperature=0.0), md)
+            res = []
+            for hd in (head, head0, head):
+                hd.run()
+                res.append((read_i32(hd.dbg).copy(), read_i32(t_o)[:, 0, :B].copy()))
+            same_lists = all(np.array_equal(res[0][0][:, :B], r[0][:, :B]) for r in res[1:])
+            same_tok = all(np.array_equal(res[0][1], r[1]) for r in res[1:])
+            print(f"api pruned vs unpruned: top-32 lists identical {same_lists}; greedy tokens identical {same_tok}")
+            if not (same_lists and same_tok):
+                fails.append("pruned != unpruned")
             for alt in (0, 1):
                 ttnn.synchronize_device(md)
                 t0 = time.time()
@@ -389,6 +405,11 @@ def report_ts(st, plan, B):
         print(
             f"  scan done min/med/max {rel(br[lm,5].min()):.1f}/{rel(np.median(br[lm,5])):.1f}/{rel(br[lm,5].max()):.1f}; lists sent max {rel(br[lm,6].max()):.1f}"
         )
+        if getattr(plan, "bound", 0):
+            bd = ci[plan.bd]
+            print(
+                f"  bound board {plan.bd}: cleared {rel(nc[bd,20]):.1f}, last scan in {rel(nc[bd,21]):.1f}, bound multicasts {int(nc[bd,22])}"
+            )
         print(
             f"  merger: lists in {rel(br[mg,10].max()):.1f}, merged {rel(br[mg,11].max()):.1f}, sorted {rel(br[mg,7].max()):.1f}"
         )

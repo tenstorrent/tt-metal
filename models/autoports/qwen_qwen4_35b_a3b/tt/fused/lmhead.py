@@ -239,6 +239,10 @@ class Plan:
             self.hc += rest[7 * g : 7 * g + 7]
         assert len(self.hc) == 64 and len(set(self.hc)) == 64
         self.L = len(self.lm)
+        # bound-board core (NCRISC, after its mixer input reads): a non-leader mixer core outside the LM rows
+        lm_rows = {y for _, y, *_ in self.lm}
+        self.bd = next(c for c in self.hc if c not in self.leaders and c[1] not in lm_rows and c != self.xc)
+        self.bound = int(os.environ.get("BOUND", "1"))
         self.mergers = [self.lm[(r * self.L) // 32][:2] for r in range(32)]
 
 
@@ -268,6 +272,8 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
         ("r", "bf16", 4),
         ("h", "bf16", 8),
         ("ssr", "fp32", 8),
+        ("bd", "fp32", 2),  # bound board: 64 slots x 32 rows int32 keys (used on the board core)
+        ("bnd", "bf16", 1),  # per-row bounds (multicast by the board core; first 128 B)
     ]:
         cb.add(name, fmt, n)
     shared = cb.total
@@ -300,7 +306,8 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
     cb.add("lg", "fp32", 16, lm_crs)
     cb.add("cand", "bf16", 4, lm_crs)
     cb.add("scr", "bf16", 1, lm_crs)
-    lm_own = plan.NBUF * 64 * plan.W * 1088 + 16 * 4096 + 5 * 2048
+    cb.add("mx", "bf16", 1, lm_crs)
+    lm_own = plan.NBUF * 64 * plan.W * 1088 + 16 * 4096 + 6 * 2048
     # 4. leaders + hub
     cb.add("dpr", "fp32", 72, lead_hub)
     print(
@@ -320,6 +327,7 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
         "sem_tok",
         "sem_ld",
         "sem_go",
+        "sem_bdn",
     ]
     named = (
         cb.named_args()
@@ -338,6 +346,11 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
     )
     noc = lambda c: md.worker_core_from_logical_core(cc(c))  # noqa: E731
     hub_n, xc_n = noc(HUB), noc(plan.xc)
+    # bound board multicast: the rows holding LM cores (the board core sits below them)
+    ys = [y for _, y, *_ in plan.lm]
+    assert plan.bd[1] > max(ys) or plan.bd[1] < min(ys)
+    bd_n, r0, r1 = noc(plan.bd), noc((0, min(ys))), noc((GRID_X - 1, max(ys)))
+    r_n = GRID_X * (max(ys) - min(ys) + 1)
     a0, a1 = noc((0, 0)), noc((10, 8))
     b0, b1 = noc((0, 9)), noc((9, 9))
     t_x, t_cst, hcw, t_lm, t_par, t_out, t_dbg, t_lg = tens
@@ -370,6 +383,7 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
         UnifiedCompileTimeCoreDescriptor("is_leader", crs([cc(c) for c in plan.leaders]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_hub", crs([cc(HUB)]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_xc", crs([cc(plan.xc)]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_bd", crs([cc(plan.bd)]), 1, 0),
     ]
     mpds = []
     for par in range(2):
@@ -409,6 +423,8 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
                 1 if dbg_logits else int(dbg_topk if dbg_topk is not None else os.environ.get("DBG_TOPK", "1")),
             ] + mtab
             assert len(common) == 31 + 64
+            common += [bd_n.x, bd_n.y, r0.x, r0.y, r1.x, r1.y, r_n, plan.bound]
+            assert len(common) == 103
             rt = [(cc(c), list(pc[c])) for c in allc]
             ukd = UnifiedKernelDescriptor(
                 kernel_source=KSRC,

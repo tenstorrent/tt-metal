@@ -228,12 +228,22 @@ FORCE_INLINE void merge2(uint32_t out, uint32_t a, uint32_t b) {
 // Scan one fp32 32x32 logits tile (vocab ids gid0 .. gid0+31 in its columns) into the per-row heaps at `cand`
 // (row r at cand + r*256), rows 0..B-1. Tile layout: faces of 16x16, face = 2*(r>=16) + (c>=16). Ids arrive in
 // ascending order, so a candidate equal to the root never enters (the lower id already in wins).
-FORCE_INLINE void scan_tile(uint32_t tile, uint32_t cand, uint32_t B, uint32_t gid0) {
+//
+// bnd[r]: a global lower bound on row r's 32nd-best key (from the bound board, see test_lmhead.cpp): 32 distinct
+// vocab entries on other cores are known to be >= bnd[r], so a value < bnd[r] can never be in the final top-32 and is
+// skipped (values == bnd[r] are kept, so ties resolve exactly as before). mx[r]: the best key this core has inserted
+// for row r (posted to the board). Returns true if any mx[r] grew.
+FORCE_INLINE bool scan_tile(
+    uint32_t tile, uint32_t cand, uint32_t B, uint32_t gid0, const volatile int32_t* bnd, int32_t* mx) {
+    bool grew = false;
     for (uint32_t r = 0; r < B; r++) {
         int32_t* k = reinterpret_cast<int32_t*>(cand + r * LIST_BYTES);
         uint32_t* id = reinterpret_cast<uint32_t*>(cand + r * LIST_BYTES + 128);
         const int32_t* row = reinterpret_cast<const int32_t*>(tile) + (r >> 4) * 512 + (r & 15) * 16;
-        int32_t thr = k[0];
+        const int32_t bd = bnd[r];
+        const int32_t bm1 = bd == KEY_MIN ? KEY_MIN : bd - 1;  // enter iff key > max(root, bnd - 1)
+        int32_t thr = k[0] > bm1 ? k[0] : bm1;
+        int32_t best = mx[r];
         for (uint32_t h = 0; h < 2; h++) {
             const int32_t* v = row + h * 256;
             const uint32_t g = gid0 + h * 16;
@@ -251,7 +261,8 @@ FORCE_INLINE void scan_tile(uint32_t tile, uint32_t cand, uint32_t B, uint32_t g
                     const int32_t x = v[c];
                     if (x > thr) {
                         sift_root(k, id, x, g + c);
-                        thr = k[0];
+                        thr = k[0] > bm1 ? k[0] : bm1;
+                        best = x > best ? x : best;
                     }
                 }
             } else {
@@ -259,12 +270,53 @@ FORCE_INLINE void scan_tile(uint32_t tile, uint32_t cand, uint32_t B, uint32_t g
                     const int32_t x = f2key((uint32_t)v[c]);
                     if (x > thr) {
                         sift_root(k, id, x, g + c);
-                        thr = k[0];
+                        thr = k[0] > bm1 ? k[0] : bm1;
+                        best = x > best ? x : best;
                     }
                 }
             }
         }
+        if (best != mx[r]) {
+            mx[r] = best;
+            grew = true;
+        }
     }
+    return grew;
+}
+
+// 32nd largest of n (>= 32) keys in a[] (partially reorders a). Quickselect, descending.
+FORCE_INLINE int32_t kth_largest(int32_t* a, uint32_t n, uint32_t kth) {
+    uint32_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const int32_t piv = a[(lo + hi) >> 1];
+        uint32_t i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] > piv) {
+                i++;
+            }
+            while (a[j] < piv) {
+                j--;
+            }
+            if (i <= j) {
+                const int32_t t = a[i];
+                a[i] = a[j];
+                a[j] = t;
+                i++;
+                if (j == 0) {
+                    break;
+                }
+                j--;
+            }
+        }
+        if (kth <= j) {
+            hi = j;
+        } else if (kth >= i) {
+            lo = i;
+        } else {
+            return a[kth];
+        }
+    }
+    return a[kth];
 }
 
 // --------------------------------------------------------------------------------------------- sampler
