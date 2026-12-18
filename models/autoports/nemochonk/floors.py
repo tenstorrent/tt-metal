@@ -66,7 +66,7 @@ def decode(routes, context, expert_bytes=17 / 16, cache_bytes=2, *, index_shards
     return parts
 
 
-def prefill(length, cycles=64, cores=110, clock=1350e6):
+def prefill(length, cycles=64, cores=110, clock=1350e6, *, index_shards=1):
     """Useful tile-equivalent work for one cold prompt, excluding expert padding."""
     assert length >= 1
     macs = {name: (length if name != "LM head" else 1) * n for name, n in PROJECTIONS.items()}
@@ -74,7 +74,7 @@ def prefill(length, cycles=64, cores=110, clock=1350e6):
     m = min(length, 2048)
     pairs = m * (m + 1) // 2 + (length - m) * 2048
     macs["attention"] = DSA * 4 * 2 * 256 * pairs
-    macs["indexer scores"] = DSA * 4 * 128 * (length * (length + 1) // 2 - m * (m + 1) // 2)
+    macs["indexer scores"] = DSA * 4 * 128 * (length * (length + 1) // 2 - m * (m + 1) // 2) / index_shards
     return {key: value / (32**3) * cycles / (cores * clock) for key, value in macs.items()}
 
 

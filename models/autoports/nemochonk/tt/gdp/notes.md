@@ -169,3 +169,11 @@ Isolating each projection group against fixed fp32 inputs at all 32 GDP layers f
 The mode 2043 trace at a722c222dd passed the five long-window cases in 3986.266 µs/2048, saving 1994.156 µs versus mode 251. That is below the 4500 µs stretch target. DSA passed a 1024-row dynamic trace at 0a72f689b2 with prefix 2027. BFP8_B prefill modes 251 and 2043 passed the 32, 128 and 256 row checks at layers 0 and 70 after the mixed-format tilize correction, bab05844a4. At layer 70 timings in µs were 248.496/245.102, 440.632/467.807 and 674.864/616.195 respectively. One blocked 128-row panel leaves a gap between input projection and state updates. Two panels overlap these stages and favor 2043.
 
 At a722c222dd the early output schedule passed four positions on layers 0 and 70, at 103.517/103.522 µs BF16, saving 2.64/2.16 µs over 2ac0347ef7. This fell short of the 4–7 µs estimate. Active work was ~0.08 h plus time waiting for the first stripe and precision baselines.
+
+### Recurrent carry diagnosis, estimated 0.18 h starting 03:52
+
+First evaluate the change in the eight-token solve itself over a long recurrence, separated from the input projection. For each layer repeat real 512-row CPU golden activations with a continuous evolving state. At the first window, verify the CPU calculation against original layer outputs and state. Recompute all horizons with the primary fp32 serial recurrence on the actual device-projected vectors for the isolated-state comparison. This is a recurrence stress test. The full-model 1M teacher-forced run remains the end-to-end test on actual long contexts.
+
+For layers 0/2/70 the separate repeated-window helper agreed with fp32.gdp on the first two windows, relative errors below 7e-7. Layer 2 CPU-only projected-input rounding to BF16 gave state rel. 0.00346/0.00522/0.00623 at 1024/4096/32768 rows. The corresponding final-window updates had rel. 0.00196/0.00208/0.00224. Decay alone implies e-fold lengths up to 1.8e14 tokens, based on the short-prompt mean log decay. Across layers the 50th and 99th percentiles are 23.9 and 17708 tokens. Key innovations generally shorten state retention.
+
+The B1 early schedule with BFP8_B up at bd4368d8bc measured 76.030/76.213 µs on layers 0/70, 30.13/29.46 µs below the 2ac0347ef7 BF16 depth-12 case.

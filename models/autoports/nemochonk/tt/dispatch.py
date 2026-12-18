@@ -4,7 +4,7 @@
 # Blackhole get_max_worker_l1_unreserved_size(), before the config ring.
 # Keep this available to the launch process without hardware discovery.
 UNRESERVED = 1_530_976
-DEFAULT_RING_KIB = 101
+DEFAULT_RING_KIB = 133
 
 
 def ring_option(parser):

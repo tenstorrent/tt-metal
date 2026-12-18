@@ -20,6 +20,7 @@ def main():
             "tt.gdp.check_pair",
             "tt.gdp.check_dynamic",
             "tt.gdp.check_windows",
+            "tt.gdp.check_drift",
             "serving.accuracy",
         ),
     )

@@ -54,7 +54,7 @@ def inspect_output(path):
     unclean = False
     with path.open(errors="replace") as stream:
         for line in stream:
-            if any(
+            if line.startswith("Server exit -") or any(
                 term in line
                 for term in ("TT_FATAL", "TT_THROW", "TT_ASSERT", "force killing remaining process EngineCore")
             ):
