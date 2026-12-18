@@ -547,12 +547,17 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
     return y
 
 
-def warm_p0_shapes(w: dict, mesh, chunk_lens, max_len: int, max_rows_per_chip: int = 1024, log=None) -> dict:
+def _flush_print(msg):
+    print(msg, flush=True)
+
+
+def warm_p0_shapes(w: dict, mesh, chunk_lens, max_len: int, max_rows_per_chip: int = 1024, log=_flush_print) -> dict:
     """Compile the shape-stable prefill's start-dependent programs (NEMOCHONK_PREFILL_P0_BUCKETS=1) for every
     chunk length in `chunk_lens` (the model's padded chunk buckets) and every key bucket up to max_len: per (T0, Lb)
     an aligned call, an unaligned call that fits T0 rows and one that needs T0 + 32 rows (the three families). One MQA
     layer on a 2-block scratch cache (programs are shared by all MQA layers; every write lands in block 0, the reads
-    of [0, Lb) are padded entries of the same block). Inputs are zeros. -> {"calls", "seconds"}."""
+    of [0, Lb) are padded entries of the same block). Inputs are zeros. Logs one line per chunk length (a cold JIT
+    build takes ~18 min: the output keeps a stall watchdog fed; log=None: silent). -> {"calls", "seconds"}."""
     import time
 
     from .sparse_prefill import stable
