@@ -280,11 +280,13 @@ FSDP_TP_RUNS = [pytest.param(block, False, id=block) for block in BLOCKS] + [
     pytest.param(block, True, id=f"{block}-inner_wrapped") for block, (_, _, inner) in BLOCKS.items() if inner
 ]
 STAGES = ("weights", "step 1 gradient", "step 2 gradient", "update")
-# Measured with and without FSDP: the linears, the fused SwiGLU and the sequence-parallel Llama block (under either
-# runner) agree bit for bit. LoRA's gradients are bit for bit the same on each device before they are reduced, but its
-# small tensors are summed by the composite all-reduce without FSDP and by a reduce-scatter with it, and the two round
-# some elements of the bf16 sum differently: 0.0024 (relative Frobenius error) at step 2, and 0.0104 in the update, the
-# difference of two bf16 weights. At this rate a stale gather would score 0.14 (SwiGLU) to 0.91 (LoRA) at step 2.
+# Measured with and without FSDP: the linears and the fused SwiGLU agree bit for bit. So does the sequence-parallel
+# Llama block, under either runner and wrapped either way, except its step 2 gradient: 0.0013 (relative Frobenius
+# error), worst on the attention norm's gamma. LoRA's gradients are bit for bit the same on each device before they
+# are reduced, but its small tensors are summed by the composite all-reduce without FSDP and by a reduce-scatter with
+# it, and the two round some elements of the bf16 sum differently: 0.0024 (relative Frobenius error) at step 2, and
+# 0.0104 in the update, the difference of two bf16 weights. At this rate a stale gather would score 0.14 (SwiGLU) to
+# 0.91 (LoRA) at step 2.
 FSDP_TP_LR = 10.0
 FSDP_TP_TOL = {"lora": 0.02}
 FSDP_TP_TOL_BIT_FOR_BIT = 0.005

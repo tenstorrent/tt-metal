@@ -697,11 +697,16 @@ def _managed_count(model: AbstractModuleBase) -> int:
     return sum(len(module._fsdp_state.managed) for module in modules)
 
 
-def _mean_backward(model: AbstractModuleBase, features: int, seed: int) -> None:
-    """One micro-batch: forward on a seeded batch, backward of the output's mean."""
+def _mean_loss(model: AbstractModuleBase, features: int, seed: int):
+    """Forward on a seeded batch; returns the output's mean."""
     input_np = np.random.default_rng(seed).standard_normal((2, 1, 32, features)).astype(np.float32) * 0.1
     x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, _replicated_mapper())
-    ttml.ops.unary.mean(model(x)).backward(False)
+    return ttml.ops.unary.mean(model(x))
+
+
+def _mean_backward(model: AbstractModuleBase, features: int, seed: int) -> None:
+    """One micro-batch: forward on a seeded batch, backward of the output's mean."""
+    _mean_loss(model, features, seed).backward(False)
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
@@ -788,7 +793,8 @@ class _RaisesBetween(AbstractModuleBase):
 
 def test_a_backward_that_raises_leaves_nothing_for_the_next_one(fsdp_mesh, expect_error):
     """The raising backward set the first micro-batch's shards aside and never added them back. The next forward drops
-    them, so after ``zero_grad()`` a micro-batch gets the gradients a fresh model gets, bit for bit."""
+    them and clears the in-backward flag, so after ``zero_grad()`` a micro-batch gets the gradients a fresh model gets,
+    bit for bit."""
     features = 64
 
     def wrapped() -> _RaisesBetween:
@@ -810,7 +816,10 @@ def test_a_backward_that_raises_leaves_nothing_for_the_next_one(fsdp_mesh, expec
     context.reset_graph()
     assert not context.is_backward_in_progress()
     optimizer.zero_grad()
-    _mean_backward(model, features, seed=53)
+    loss = _mean_loss(model, features, seed=53)
+    assert not model._fsdp_state._in_backward and not model._fsdp_state._accumulated
+    loss.backward(False)
+    context.reset_graph()
 
     _assert_same_gradients(_gradients(model, fsdp_mesh), _gradients(fresh, fsdp_mesh))
     assert not model._fsdp_state._in_backward and not model._fsdp_state._accumulated
@@ -904,8 +913,7 @@ def _checkpointed_model(features: int, *, memory_efficient: bool) -> _Checkpoint
 
 def test_memory_efficient_runner_gathers_each_weight_twice_per_micro_batch(fsdp_mesh, count_collectives):
     """Each block runs its forward twice per micro-batch, the second time as the recompute in the backward, which keeps
-    the weights it gathered for the block's backward that follows. That backward gathered them a third time before,
-    and on a later micro-batch also the accumulated gradient. Every backward leaves the weights sharded for the
+    the weights it gathered for the block's backward that follows. Every backward leaves the weights sharded for the
     optimizer and no shard set aside."""
     features = 64
     model = _checkpointed_model(features, memory_efficient=True)
