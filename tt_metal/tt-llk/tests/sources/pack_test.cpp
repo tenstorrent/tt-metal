@@ -190,6 +190,45 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack_common.h"
 #include "params.h"
 
+#if defined(ARCH_BLACKHOLE)
+// One block. pack_block 5: the plain and closed blocks that program the output (the first block of an output); 4 the fast forms of the
+// matmul harness.
+template <DstSync sync, bool fp32>
+inline void pack_block_call(
+    std::uint32_t dst_index,
+    std::uint32_t address,
+    std::uint32_t num_tiles,
+    std::uint32_t tile_stride,
+    bool bfp,
+    [[maybe_unused]] std::uint32_t out_tile = 0)
+{
+    if constexpr (pack_block_plain)
+    {
+        // the blocks llk_pack_block makes when it programs the output: the first block of an output, W offset off
+        if (bfp)
+        {
+            _llk_pack_block_closed_<sync, fp32>(dst_index, address, num_tiles, tile_stride);
+        }
+        else
+        {
+            _llk_pack_block_<sync, fp32>(dst_index, address, num_tiles);
+        }
+    }
+    else if constexpr (pack_block_fast)
+    {
+        if (bfp)
+        {
+            _llk_pack_block_closed_fast_<sync, fp32>(dst_index, address, num_tiles, tile_stride);
+        }
+        else
+        {
+            _llk_pack_block_fast_<sync, fp32>(dst_index, address, num_tiles);
+        }
+    }
+}
+#endif
+
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -231,6 +270,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             RELU_CONFIG /* relu_config */);
         _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
+#if defined(ARCH_BLACKHOLE)
+        if constexpr (pack_block_en)
+        {
+            if constexpr (pack_block_fast)
+            {
+                _llk_pack_block_fast_init_<false>();
+            }
+        }
+#endif
         PROFILER_SYNC();
     }
     {
@@ -248,6 +296,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
                         std::uint32_t res_tile_idx = block * NUM_TILES_IN_BLOCK + tile;
+#if defined(ARCH_BLACKHOLE)
+                        if constexpr (pack_block_en)
+                        {
+                            // Block-float blocks close every tile; one-tile blocks keep the per-tile pack.
+                            if (NUM_TILES_IN_BLOCK > 1 && IS_BFP_FORMAT(formats.pack_dst))
+                            {
+                                pack_block_call<dest_sync, is_fp32_dest_acc_en>(
+                                    DST_INDEX + tile,
+                                    L1_ADDRESS(buffer_Res[res_tile_idx]),
+                                    NUM_TILES_IN_BLOCK,
+                                    (L1_ADDRESS(buffer_Res[res_tile_idx + 1]) - L1_ADDRESS(buffer_Res[res_tile_idx])) << 4,
+                                    true,
+                                    res_tile_idx);
+                                break;
+                            }
+                            if (NUM_TILES_IN_BLOCK > 1)
+                            {
+                                LLK_ASSERT(
+                                    ((DST_INDEX + NUM_TILES_IN_BLOCK) <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                    "Block exceeds maximum destination tiles");
+                                pack_block_call<dest_sync, is_fp32_dest_acc_en>(DST_INDEX + tile, L1_ADDRESS(buffer_Res[res_tile_idx]), NUM_TILES_IN_BLOCK, 0, false, res_tile_idx);
+                                break;
+                            }
+                        }
+#endif
                         LLK_ASSERT(
                             ((DST_INDEX + tile) < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
@@ -273,6 +346,31 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
                         std::uint32_t res_tile_idx = block * NUM_TILES_IN_BLOCK + tile;
+#if defined(ARCH_BLACKHOLE)
+                        if constexpr (pack_block_en)
+                        {
+                            // Block-float blocks close every tile; one-tile blocks keep the per-tile pack.
+                            if (NUM_TILES_IN_BLOCK > 1 && IS_BFP_FORMAT(formats.pack_dst))
+                            {
+                                pack_block_call<dest_sync, is_fp32_dest_acc_en>(
+                                    DST_INDEX + tile,
+                                    L1_ADDRESS(buffer_Res[res_tile_idx]),
+                                    NUM_TILES_IN_BLOCK,
+                                    (L1_ADDRESS(buffer_Res[res_tile_idx + 1]) - L1_ADDRESS(buffer_Res[res_tile_idx])) << 4,
+                                    true,
+                                    res_tile_idx);
+                                break;
+                            }
+                            if (NUM_TILES_IN_BLOCK > 1)
+                            {
+                                LLK_ASSERT(
+                                    ((DST_INDEX + NUM_TILES_IN_BLOCK) <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
+                                    "Block exceeds maximum destination tiles");
+                                pack_block_call<dest_sync, is_fp32_dest_acc_en>(DST_INDEX + tile, L1_ADDRESS(buffer_Res[res_tile_idx]), NUM_TILES_IN_BLOCK, 0, false, res_tile_idx);
+                                break;
+                            }
+                        }
+#endif
                         LLK_ASSERT(
                             ((DST_INDEX + tile) < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
