@@ -32,23 +32,25 @@
 // RUN: not %{diagnose} %t/operation-t0-bad-action.cpp 2>&1 | FileCheck %s --check-prefix=BAD_ACTION
 // RUN: not %{diagnose} %t/operation-t1-outer-override-too-wide.cpp 2>&1 | FileCheck %s --check-prefix=T1_OUTER_OVR
 // RUN: not %{diagnose} %t/operation-t1-inner-override-too-wide.cpp 2>&1 | FileCheck %s --check-prefix=T1_INNER_OVR
+// RUN: not %{diagnose} %t/operation-t0-mask-above-count.cpp 2>&1 | FileCheck %s --check-prefix=T0_MASK_UNUSED
+// RUN: not %{diagnose} %t/run-t0-mask-above-count.cpp 2>&1 | FileCheck %s --check-prefix=T0_MASK_UNUSED
 // RUN: not %{diagnose} %t/cfg-template1-direct-construct.cpp 2>&1 | FileCheck %s --check-prefix=CFG_PRIVATE
 // RUN: not %{diagnose} %t/cfg-template0-direct-construct.cpp 2>&1 | FileCheck %s --check-prefix=CFG_PRIVATE
 // RUN: not %{diagnose} %t/const-run-t0-count-zero.cpp 2>&1 | FileCheck %s --check-prefix=T0_COUNT
 // RUN: not %{diagnose} %t/const-run-t0-count-129.cpp 2>&1 | FileCheck %s --check-prefix=T0_COUNT
 // RUN: not %{diagnose} %t/const-program-bad-bank.cpp 2>&1 | FileCheck %s --check-prefix=BAD_BANK
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-run-t1-outer-1024.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-run-t1-outer-1024.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -c %t/const-run-t1-inner-512.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
-// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -DENABLE_LLK_ASSERT -c %t/const-run-t1-inner-512.cpp -o /dev/null 2>&1 | FileCheck %s --check-prefix=CONST_ERR
+// RUN: not %{diagnose} %t/const-run-t1-outer-1024.cpp 2>&1 | FileCheck %s --check-prefix=T1_OUTER_OVR
+// RUN: not %{diagnose} %t/const-run-t1-inner-512.cpp 2>&1 | FileCheck %s --check-prefix=T1_INNER_OVR
 
 // NONCONSTANT: error: 'outer' is not a constant expression
 // NONCONSTANT: error: 'inner' is not a constant expression
 // NONCONSTANT: error: 'program_bank' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'count' is not a constant expression
+// NONCONSTANT-COUNT-2: error: 'mask' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'high' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'bank' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'action' is not a constant expression
+// NONCONSTANT-COUNT-2: error: 'counts' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'bank' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'action' is not a constant expression
 // RETIRED: error: no matching function for call to {{.*}}inner(
@@ -65,6 +67,9 @@
 // RETIRED: error: too many initializers for 'T0'
 // RETIRED: error: too many initializers for 'T1'
 // RETIRED-COUNT-2: error: no matching function for call to {{.*}}operation(
+// RETIRED: error: no matching function for call to {{.*}}run<4>(
+// RETIRED: error: no matching function for call to {{.*}}operation(
+// RETIRED: error: no matching function for call to {{.*}}run(
 // INVALID-DAG: error: static assertion failed: Template 0 MOP MaskHigh must be Auto or Preset
 // INVALID-DAG: error: static assertion failed: MOP bank must be Bank0 or Bank1
 // INVALID-DAG: error: static assertion failed: MOP bank action must be Keep or Release
@@ -72,7 +77,7 @@
 // HANDLE-DAG: error: static assertion failed: Template 0 MOP inline count must be in [1, 128]
 // HANDLE-DAG: error: static assertion failed: Template 0 MOP operation cannot write the high 24 mask bits
 // HANDLE-DAG: error: static assertion failed: MOP bank action must be Keep or Release
-// HANDLE-DAG: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Template 1 MOP inline inner count override must fit in 9 bits"
+// HANDLE-DAG: error: static assertion failed: Template 1 MOP inner count override must fit in 9 bits
 // MIXED-DAG: error: no matching function for call to {{.*}}run<
 // MIXED-DAG: error: no matching function for call to {{.*}}operation<
 
@@ -101,12 +106,10 @@
 // T0_MASK_HIGH: error: static assertion failed: Template 0 MOP operation cannot write the high 24 mask bits
 // BAD_BANK: error: static assertion failed: MOP bank must be Bank0 or Bank1
 // BAD_ACTION: error: static assertion failed: MOP bank action must be Keep or Release
-// T1_OUTER_OVR: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Template 1 MOP inline outer count override must fit in 10 bits"
-// T1_OUTER_OVR: error: '__builtin_trap()' is not a constant expression
-// T1_INNER_OVR: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Template 1 MOP inline inner count override must fit in 9 bits"
-// T1_INNER_OVR: error: '__builtin_trap()' is not a constant expression
+// T1_OUTER_OVR: error: static assertion failed: Template 1 MOP outer count override must fit in 10 bits ([1, 1023], 0 keeps LOOP0_LEN)
+// T1_INNER_OVR: error: static assertion failed: Template 1 MOP inner count override must fit in 9 bits ([1, 511], 0 keeps LOOP1_LEN)
+// T0_MASK_UNUSED: error: static assertion failed: Template 0 MOP mask sets a bit at or above Count; no iteration reads it
 // CFG_PRIVATE: error: {{.*}} is private within this context
-// CONST_ERR: error: call to 'hal::detail::fail_compile_time' declared with attribute error: HAL requirement violated by a compile-time constant
 // clang-format on
 
 //--- configs.h
@@ -134,14 +137,14 @@ static_assert(!std::is_convertible_v<hal::Operation, std::uint32_t>);
 // Verify absolute bit-level instruction words:
 // MOP opcode = 0x01, [23] mop_type, [22] done, [21:15] loop_count, [14:0] zmask_lo8_or_loop_count.
 static_assert(T0::operation<1>() == 0x01000000u);
-// Runs of at most 8 iterations never read bits [31:8], so unused high mask bits are accepted and masked off.
-static_assert(T0::operation<1>(0x100u) == 0x01000000u);
-static_assert(T0::operation<8>(0xabcdef12u) == 0x01038012u);
-static_assert(T0::operation<8>(0xff) == 0x010380ffu);
-static_assert(T0::operation<8, mop::MaskHigh::Auto, mop::Bank::Bank1>(0xff) == 0x014380ffu);
-static_assert(T0::operation<128, mop::MaskHigh::Preset>(0x123456ab) == 0x013f80abu);
-static_assert(T0::operation_queued<4, mop::MaskHigh::Auto, mop::BankAction::Keep>(0x55) == 0x01018055u);
-static_assert(T0::operation_queued<4>(0x55) == 0x01418055u);
+static_assert(T0::operation<1, 0x1u>() == 0x01000001u);
+static_assert(T0::operation<8, 0x12u>() == 0x01038012u);
+static_assert(T0::operation<8, 0xffu>() == 0x010380ffu);
+static_assert(T0::operation<8, 0xffu, mop::MaskHigh::Auto, mop::Bank::Bank1>() == 0x014380ffu);
+// Runs of 32 or more iterations accept every mask bit.
+static_assert(T0::operation<128, 0x123456abu, mop::MaskHigh::Preset>() == 0x013f80abu);
+static_assert(T0::operation_queued<4, 0x5u, mop::MaskHigh::Auto, mop::BankAction::Keep>() == 0x01018005u);
+static_assert(T0::operation_queued<4, 0x5u>() == 0x01418005u);
 
 // Verify CTAD with `mop::cfg` works for both Template 0 and Template 1 invariant-preserving configs.
 constexpr mop::cfg t0_ctad = mop::foreach_mask_bit(mop::if_clear(OP));
@@ -151,12 +154,12 @@ static_assert(!std::is_same_v<decltype(t1_ctad), const decltype(mop::outer<2>(mo
 
 // Template 1: [23]=1, [22]=done, [18:9]=10-bit outer override, [8:0]=9-bit inner override.
 static_assert(T1::operation() == 0x01800000u);
-static_assert(T1::operation<mop::Bank::Bank1>() == 0x01c00000u);
-static_assert(T1::operation_queued<mop::BankAction::Keep>() == 0x01800000u);
+static_assert(T1::operation<mop::Overrides {}, mop::Bank::Bank1>() == 0x01c00000u);
+static_assert(T1::operation_queued<mop::Overrides {}, mop::BankAction::Keep>() == 0x01800000u);
 static_assert(T1::operation_queued() == 0x01c00000u);
-static_assert(T1::operation(1023u, 511u) == 0x0187ffffu);
-static_assert(T1::operation<mop::Bank::Bank1>(0x2a5u, 0x15au) == 0x01c54b5au);
-static_assert(T1::operation_queued(1u) == 0x01c00200u);
+static_assert(T1::operation<mop::Overrides {.outer = 1023u, .inner = 511u}>() == 0x0187ffffu);
+static_assert(T1::operation<mop::Overrides {.outer = 0x2a5u, .inner = 0x15au}, mop::Bank::Bank1>() == 0x01c54b5au);
+static_assert(T1::operation_queued<mop::Overrides {.outer = 1u}>() == 0x01c00200u);
 
 // Register loop lengths allow full 10-bit [1, 1023], including inner == 1023 (> 9-bit inline inner override).
 constexpr auto full_reg_counts = mop::outer<1023>(mop::inner<1023>(OP));
@@ -193,22 +196,22 @@ void handle_operations()
     static_assert(std::is_same_v<decltype(mask_program.operation<1>()), hal::Operation>);
     static_assert(std::is_same_v<decltype(loop_queued.operation()), hal::Operation>);
     static_assert(!std::is_same_v<decltype(mop::program(t1_ctad)), decltype(mop::program<mop::Bank::Bank1>(t1_ctad))>);
-    static_assert(mask_program.operation<128, mop::MaskHigh::Preset>(0x123456ab) == 0x017f80abu);
-    static_assert(mask_queued.operation<4, mop::MaskHigh::Auto, mop::BankAction::Keep>(0x55) == 0x01018055u);
-    static_assert(mask_queued.operation<4>(0x55) == 0x01418055u);
+    static_assert(mask_program.operation<128, 0x123456abu, mop::MaskHigh::Preset>() == 0x017f80abu);
+    static_assert(mask_queued.operation<4, 0x5u, mop::MaskHigh::Auto, mop::BankAction::Keep>() == 0x01018005u);
+    static_assert(mask_queued.operation<4, 0x5u>() == 0x01418005u);
     static_assert(loop_program.operation() == 0x01800000u);
-    static_assert(loop_program.operation({.outer = 1023, .inner = 511}) == 0x0187ffffu);
-    static_assert(loop_queued.operation<mop::BankAction::Keep>({.inner = 3}) == 0x01800003u);
+    static_assert(loop_program.operation<mop::Overrides {.outer = 1023u, .inner = 511u}>() == 0x0187ffffu);
+    static_assert(loop_queued.operation<mop::Overrides {.inner = 3u}, mop::BankAction::Keep>() == 0x01800003u);
     static_assert(loop_queued.operation() == 0x01c00000u);
 }
 
-void select_instruction(bool use_second, std::uint32_t inner)
+void select_instruction(bool use_second)
 {
     constexpr hal::Operation choices[] = {
         hal::fpu::operation::matmul<hal::fpu::Matmul {.address_modifier = hal::rwc::addr_mod<5>, .clear_dvalid = hal::rwc::ClearDvalid::SrcA}>(),
         hal::fpu::operation::matmul<hal::fpu::Matmul {.address_modifier = hal::rwc::addr_mod<5>, .clear_dvalid = hal::rwc::ClearDvalid::SrcB}>()};
     const auto program = mop::program(t1_ctad.last_outer(choices[use_second]));
-    program.run({.inner = inner});
+    program.run<mop::Overrides {.inner = 3u}>();
 }
 
 //--- runtime-settings.cpp
@@ -221,20 +224,24 @@ void program_settings(std::uint32_t outer, std::uint32_t inner, mop::Bank progra
     mop::program<program_bank>(mop::outer<1>(mop::inner<1>(OP)));
 }
 
-void issue_settings(std::uint32_t count, std::uint32_t mask, mop::MaskHigh high, mop::Bank bank, mop::BankAction action)
+void issue_settings(std::uint32_t count, std::uint32_t mask, mop::MaskHigh high, mop::Bank bank, mop::BankAction action, mop::Overrides counts)
 {
-    T0::run<count>(mask);
-    (void)T0::operation<count>(mask);
-    T0::run_queued<9, high>(mask);
-    (void)T0::operation_queued<9, high>(mask);
-    T0::run<8, mop::MaskHigh::Auto, bank>(mask);
-    (void)T0::operation<8, mop::MaskHigh::Auto, bank>(mask);
-    T0::run_queued<8, mop::MaskHigh::Auto, action>(mask);
-    (void)T0::operation_queued<8, mop::MaskHigh::Auto, action>(mask);
-    T1::run<bank>(count);
-    (void)T1::operation<bank>(count);
-    T1::run_queued<action>(count);
-    (void)T1::operation_queued<action>(count);
+    T0::run<count>();
+    (void)T0::operation<count>();
+    T0::run<8, mask>();
+    (void)T0::operation<8, mask>();
+    T0::run_queued<9, 0u, high>();
+    (void)T0::operation_queued<9, 0u, high>();
+    T0::run<8, 0u, mop::MaskHigh::Auto, bank>();
+    (void)T0::operation<8, 0u, mop::MaskHigh::Auto, bank>();
+    T0::run_queued<8, 0u, mop::MaskHigh::Auto, action>();
+    (void)T0::operation_queued<8, 0u, mop::MaskHigh::Auto, action>();
+    T1::run<counts>();
+    (void)T1::operation<counts>();
+    T1::run<mop::Overrides {}, bank>();
+    (void)T1::operation<mop::Overrides {}, bank>();
+    T1::run_queued<mop::Overrides {}, action>();
+    (void)T1::operation_queued<mop::Overrides {}, action>();
 }
 
 //--- retired.cpp
@@ -256,17 +263,20 @@ void probe(std::uint32_t count, mop::Bank bank, mop::BankAction action)
     (void)T1 {.bank = bank}.operation();
     (void)T0 {}.operation(action);
     (void)T1 {}.operation(action);
+    T0::run<4>(count);
+    (void)T1::operation(count);
+    mop::program(mop::outer<1>(mop::inner<1>(OP))).run({.inner = count});
 }
 
 //--- invalid-settings.cpp
 #include "configs.h"
 
-void probe(std::uint32_t mask)
+void probe()
 {
-    T0::run<9, static_cast<mop::MaskHigh>(2)>(mask);
-    T1::run<static_cast<mop::Bank>(2)>();
-    T1::run_queued<static_cast<mop::BankAction>(2)>();
-    (void)T0::operation_queued<9>(mask);
+    T0::run<9, 0u, static_cast<mop::MaskHigh>(2)>();
+    T1::run<mop::Overrides {}, static_cast<mop::Bank>(2)>();
+    T1::run_queued<mop::Overrides {}, static_cast<mop::BankAction>(2)>();
+    (void)T0::operation_queued<9>();
 }
 
 //--- invalid-handles.cpp
@@ -278,8 +288,8 @@ void probe()
     mask.run<0>();
     (void)mask.operation<9>();
     const auto queued = mop::program_queued(mop::outer<1>(mop::inner<1>(OP)));
-    queued.run<static_cast<mop::BankAction>(2)>();
-    constexpr auto bad = queued.operation({.inner = 512});
+    queued.run<mop::Overrides {}, static_cast<mop::BankAction>(2)>();
+    constexpr auto bad = queued.operation<mop::Overrides {.inner = 512u}>();
 }
 
 //--- mixed-selectors.cpp
@@ -288,7 +298,7 @@ void probe()
 void probe()
 {
     const auto mask = mop::program(mop::foreach_mask_bit(mop::if_clear(OP)));
-    mask.run<1, mop::MaskHigh::Auto, mop::BankAction::Keep>();
+    mask.run<1, 0u, mop::MaskHigh::Auto, mop::BankAction::Keep>();
     const auto queued = mop::program_queued(mop::outer<1>(mop::inner<1>(OP)));
     (void)queued.operation<mop::Bank::Bank1>();
 }
@@ -391,7 +401,7 @@ auto bad = T0::operation<0>();
 //--- operation-t0-count-too-large.cpp
 #include "configs.h"
 
-auto bad = T0::operation<129, mop::MaskHigh::Preset>();
+auto bad = T0::operation<129, 0u, mop::MaskHigh::Preset>();
 
 //--- operation-t0-long-count.cpp
 #include "configs.h"
@@ -412,30 +422,44 @@ constexpr auto bad = decltype(mop::foreach_mask_bit(mop::if_clear(OP))) {mop::if
 //--- operation-t0-bad-bank.cpp
 #include "configs.h"
 
-auto bad = T0::operation<1, mop::MaskHigh::Auto, static_cast<mop::Bank>(2)>();
+auto bad = T0::operation<1, 0u, mop::MaskHigh::Auto, static_cast<mop::Bank>(2)>();
 
 //--- operation-t0-bad-action.cpp
 #include "configs.h"
 
-auto bad = T0::operation_queued<1, mop::MaskHigh::Auto, static_cast<mop::BankAction>(2)>();
+auto bad = T0::operation_queued<1, 0u, mop::MaskHigh::Auto, static_cast<mop::BankAction>(2)>();
 
 //--- operation-t1-outer-override-too-wide.cpp
 #include "configs.h"
 
-constexpr auto bad = T1::operation(1024u);
+constexpr auto bad = T1::operation<mop::Overrides {.outer = 1024u}>();
 
 //--- operation-t1-inner-override-too-wide.cpp
 #include "configs.h"
 
 // Inline inner override is 9 bits ([0, 511]), narrower than the 10-bit LOOP1_LEN register.
-constexpr auto bad = T1::operation(0u, 512u);
+constexpr auto bad = T1::operation<mop::Overrides {.inner = 512u}>();
+
+//--- operation-t0-mask-above-count.cpp
+#include "configs.h"
+
+// A run of 1 reads only bit 0, so bit 8 would be silently ignored.
+auto bad = T0::operation<1, 0x100u>();
+
+//--- run-t0-mask-above-count.cpp
+#include "configs.h"
+
+void probe()
+{
+    T0::run<9, 0x200u>();
+}
 
 //--- const-run-t0-count-zero.cpp
 #include "configs.h"
 
 void probe()
 {
-    T0::run<0>(1);
+    T0::run<0>();
 }
 
 //--- const-run-t0-count-129.cpp
@@ -443,7 +467,7 @@ void probe()
 
 void probe()
 {
-    T0::run_queued<129>(1);
+    T0::run_queued<129>();
 }
 
 //--- const-run-t1-outer-1024.cpp
@@ -451,7 +475,7 @@ void probe()
 
 void probe()
 {
-    T1::run(1024u);
+    T1::run<mop::Overrides {.outer = 1024u}>();
 }
 
 //--- const-run-t1-inner-512.cpp
@@ -459,7 +483,7 @@ void probe()
 
 void probe()
 {
-    T1::run(0u, 512u);
+    T1::run<mop::Overrides {.inner = 512u}>();
 }
 
 //--- const-program-bad-bank.cpp
