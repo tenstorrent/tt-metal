@@ -6058,20 +6058,16 @@ namespace {
 constexpr double SP_SCAN = 8.0;
 constexpr double SP_ZW = 5.0;
 
-// SPM4: the per-(source, door) service law: the cycles one reader waits per DRAM read it sends to one door, given its
-// requests in flight to that door and the page size. Exabox 291501 (agent GDDR's probe A, QB2 p03t06 dies 0 / 1): one
-// reader, one door, ~15 reads in flight: 185.9 cycles a read for 64 B and 1088 B pages and every stride [M]. Agent GDDR
-// owns the law (rate vs requests in flight and page size: scratchpad gddr HANDOFF); this is its one measured point, and
-// the term that uses it (sp_door_core_cyc) is off by default (hook SP_DOOR=1) until the sparse sweeps validate it.
-double sp_src_door_cyc(double /*page_bytes*/, double /*inflight*/) { return 185.9; }
-// SPM4: a door's cycles per read when n_src readers share it, each with `inflight` reads in flight there: the readers'
-// per-(source, door) service in parallel (sp_src_door_cyc / n_src), or the channel's page rate (CH_PG_GBPS, the DRAM
-// term's), whichever is slower. Probe B (291501): 32 readers on one bank each (4 per door) deliver one 1088 B or 576 B
-// read per 47 cycles per door = 185.9 / 4. To be replaced by agent GDDR's law.
-double sp_door_req_cyc(double page_bytes, double n_src, double inflight, double f_ghz) {
-    return std::max(sp_src_door_cyc(page_bytes, inflight) / std::max(1.0, n_src), page_bytes * f_ghz / C::CH_PG_GBPS);
+// SPM4 (hook SP_DOOR=1, off by default until the sparse sweeps validate it): agent GDDR's per-(source core, door) read
+// law (scratchpad gddr HANDOFF, 2026-12-18), the parts plan_sparse does not already price: a reader with n reads in
+// flight to one door gets at most n per round trip (Little's law; RT = a lone DRAM read's pieces in series, noc::lat_read's
+// terms at the worst case over a core's doors, FENCE_RT_HOPS, plus the page's flits), and each door serves its pages at
+// noc::door_read_cycles (the channel bytes behind the column FIFO with k doors of the column busy, the per-request floor,
+// the response flits). The reader's own issue loop stays plan_sparse's in1 term.
+double sp_rt_cyc(double page_bytes) {
+    return noc::C_ISS_FLOOR + 2.0 * (noc::L_INJ + noc::L_EJ) + double(noc::L_HOP * noc::FENCE_RT_HOPS) + noc::T_SVC_L1 +
+           noc::T_SVC_DRAM_X + double(noc::flits(page_bytes));
 }
-
 // SPM4: a sparse core's reads per DRAM bank. A DRAM-interleaved expert's tile (e Kt + k) Nt + n sits in bank
 // ((e Kt + k) Nt + n) mod 8; the expert e only rotates the bank labels, so per column part x (columns [x pcn, (x + 1)
 // pcn)) the multiset of tiles per bank over an item and per K block is the expert's. Returned: the worst column part's
@@ -6288,16 +6284,16 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                                       double((Mt / sh) * (pcn / sw)) * bias_sub_cycles(double(sh * sw)) / fk)
                                                    : 0.0;
                     const double tail = comp_us + act_us + out_us + bias_us;
-                    // SPM4 (SP_DOOR): a core's reads to its busiest bank are served one per sp_src_door_cyc (the
-                    // per-(source, door) law at its requests in flight there: the read-ahead's blocks x the block's
-                    // busiest-bank tiles), pipelined across blocks: per item its busiest bank's tiles x that time
-                    // and each bank's door serves its readers (the column parts on it x the groups) at sp_door_req_cyc
+                    // SPM4 (SP_DOOR, GDDR's law): a core's busiest door gets at most n reads per round trip, n = its
+                    // reads in flight there (the read-ahead's blocks in flight, max(1, s1 - 1), x the block's
+                    // busiest-bank tiles; transaction ids cap the blocks at 15): per item its busiest bank's tiles x
+                    // RT / n; and each bank's door serves its pages at noc::door_read_cycles (4 doors of a column busy)
                     double door_item_us = 0.0, door_req_cyc = 0.0;
                     if (door_term) {
                         const auto pat = sp_door_pattern(int64_t(Kt), int64_t(Nt), pcn, ibw, kw.bpb > 0);
-                        const double inflight = double(std::max<int64_t>(1, s1 - 1)) * pat.blk;
-                        door_item_us = pat.item * sp_src_door_cyc(double(w_tb), inflight) / fk;
-                        door_req_cyc = sp_door_req_cyc(double(w_tb), pat.parts * double(G), inflight, fk / 1e3);
+                        const double inflight = double(std::min<int64_t>(15, std::max<int64_t>(1, s1 - 1))) * pat.blk;
+                        door_item_us = pat.item * sp_rt_cyc(double(w_tb)) / inflight / fk;
+                        door_req_cyc = noc::door_read_cycles(double(w_tb), fk / 1e3, 4);
                     }
                     const double lat0 =
                         mask_us + std::max(io.din ? L_DRAM : L_L1, kw.l1b ? L_L1 : L_IN1);
