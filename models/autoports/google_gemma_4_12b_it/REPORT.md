@@ -177,6 +177,11 @@ Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 
 | vllm-tt-plugin | 284d5dc | src/vllm_tt_plugin/model_runner.py | sliding-window block tables were clamped to the pool size: with the bf16 cache the pool (7339 blocks) is smaller than one 262144-token sliding table (8192), which cut positions past 234848 out of the table |
 | tt-metal | 94114536981 (01:31Z, before this run started) | removes same-family in-tree ports | part of the run's setup, not this run's work |
 
+Build note (SDPA agent, 12-18): a `ninja -n` dry run with python_env's ninja 1.13 dropped build_Release/.ninja_log
+(the tree was built by /usr/bin/ninja 1.11), so the next full ninja build will likely rebuild everything. A full rebuild
+to repair it was denied by the permission system and was not retried. The SDPA unity translation unit was compiled
+alone and `_ttnncpp.so` relinked from the existing objects (original kept in the session scratchpad).
+
 ## Versions
 Claude Code 2.1.352, model claude-opus-5-5 (subagents: opus; one sonnet helper). tt-metal bringup-base 59554af9 +
 the commits above on branch `bringup`; vllm-tt-plugin 9af1a57 (stack base) + 284d5dc; vLLM 0.32.0. Host: Linux
