@@ -579,11 +579,20 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     if (fuse_swiglu) {
         defines["FUSE_SWIGLU"] = "1";
     }
+    // fuse_swiglu with fused_activation GELU_TANH: GeGLU gate (swiglu_sfpu.hpp), not a unary on the output
+    const bool swiglu_gelu_tanh = fuse_swiglu && fused_activation.has_value();
     // Without a bias the compute kernel applies SwiGLU on the pack thread in each output block's last K block
     // (matmul_blocks_swiglu); with one it runs the swiglu_block epilogue. The in-loop path pairs gate / up tiles within
     // one DST subblock, so an odd subblock_w (a pair straddling two subblocks) takes the epilogue too. Quasar always
     // takes the epilogue: the pack-thread path drives the SFPU with WH/BH-only instructions and is compiled out there.
     const bool swiglu_in_k_loop = fuse_swiglu && !use_bias && subblock_w % 2 == 0 && !is_quasar;
+    TT_FATAL(
+        !swiglu_gelu_tanh || swiglu_in_k_loop,
+        "minimal_matmul GeGLU (fuse_swiglu + GELU_TANH) needs the in-K-loop path: no bias, even subblock_w, not "
+        "Quasar");
+    if (swiglu_gelu_tanh) {
+        defines["SWIGLU_GATE_GELU_TANH"] = "1";
+    }
     // A block-float output's 7-bit mantissas hide a cheaper sigmoid's error (swiglu_sfpu.hpp); bf16 / fp32 outputs
     // keep silu_tile's.
     const bool swiglu_block_float_output =
@@ -847,7 +856,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
      */
     auto compute_defines = defines;
     std::map<std::string, std::string> compute_activation_defines;
-    if (fused_activation.has_value()) {
+    if (fused_activation.has_value() && !swiglu_gelu_tanh) {
         compute_activation_defines = ttnn::operations::unary::utils::get_defines(
             fused_activation.value().op_type,
             fused_activation.value().params,

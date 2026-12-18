@@ -262,9 +262,12 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     // its width must be an even number of tiles; the matmul output collapses each pair to
     // one tile (silu(gate)*up).
     if (operation_attributes.fuse_swiglu) {
+        // GELU_TANH as fused_activation selects the GeGLU gate: gelu_tanh(gate) * up (gelu_tanh(x) = x * sigmoid(2u),
+        // u = sqrt(2/pi) (x + 0.044715 x^3), so it shares the SwiGLU pass with only the sigmoid's argument changed)
         TT_FATAL(
-            !operation_attributes.fused_activation.has_value(),
-            "minimal_matmul cannot combine fuse_swiglu with a unary fused_activation");
+            !operation_attributes.fused_activation.has_value() ||
+                operation_attributes.fused_activation->op_type == ttnn::operations::unary::UnaryOpType::GELU_TANH,
+            "minimal_matmul can combine fuse_swiglu only with fused_activation GELU_TANH (GeGLU)");
         TT_FATAL(
             !operation_attributes.fused_ternary_scalar.has_value(),
             "minimal_matmul cannot combine fuse_swiglu with fused ternary (addcmul)");
