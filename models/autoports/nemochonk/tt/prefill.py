@@ -15,7 +15,8 @@ class Prefill:
     buckets = (128, 512, 2048)
     # Ordered K accumulation with 128-row projection reuse. Keep the
     # reduction order fixed through the dynamic 512-row subwindows.
-    gdp_mode = 475131
+    gdp_mode = 2047995
+    dense_pipeline = 1
     later_gdp_mode = None
     ordered_layers = 0
 
@@ -43,7 +44,7 @@ class Prefill:
             if kind == "E":
                 op, _ = bind_prompt(layer, self.exchange, x[(i - 1) % 3], src, dst, rows)
             elif kind == "-":
-                op, _, _ = bind_dense(layer, self.exchange, src, dst, rows)
+                op, _, _ = bind_dense(layer, self.exchange, src, dst, rows, pipeline=self.dense_pipeline)
             else:
                 mode = self.gdp_mode
                 if self.later_gdp_mode is not None and i >= self.ordered_layers:

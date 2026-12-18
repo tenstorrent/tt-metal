@@ -233,10 +233,10 @@ class MoE:
     profile_workers = False
     precise = True
     correction = True
-    pipeline = False
-    parallel_shortcut = False
-    row_activation = False
-    tail_tiles = False
+    pipeline = True
+    parallel_shortcut = True
+    row_activation = True
+    tail_tiles = True
     striped = True
     reuse = 64
 

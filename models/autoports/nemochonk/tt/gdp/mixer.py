@@ -111,7 +111,7 @@ def assembled(parts, sync, tensors):
 class ProjectionPair:
     """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
 
-    dsa_mode = 1
+    dsa_mode = 3
 
     def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):
         self.profile = profile

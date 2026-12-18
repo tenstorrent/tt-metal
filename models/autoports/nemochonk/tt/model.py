@@ -25,7 +25,7 @@ from .terminal import Embedding, Head
 
 
 class Model:
-    overlap_gdp = False
+    overlap_gdp = True
     head_precision = "bf16"
     wide_fp32 = True
 

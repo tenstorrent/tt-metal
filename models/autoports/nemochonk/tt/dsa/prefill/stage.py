@@ -45,8 +45,8 @@ class DSA:
     direct = False
     dense_groups = True
     block_qk = False
-    split_kv = False
-    split_direct = False
+    split_kv = True
+    split_direct = True
     short_direct = False
     long_shards = None
     split_merge = False

@@ -1,4 +1,4 @@
-Current item: Compare projection placements and dense prompt readers | Started 2026-12-18T06:44:20Z | Next: Verify combined prefill and decode schedule | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Integrate exact decoder and prompt schedules | Started 2026-12-18T06:45:17Z | Next: Measure the combined server and isolate MoE tail stalls | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 06:18:56 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 394 completed attempts, including 73 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 06:45:17 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 432 completed attempts, including 74 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$504.1519 API-equivalent · 922,954,739 tokens
+$543.0210 API-equivalent · 996,255,100 tokens
 
-5.1192 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+5.5584 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 918369511 | 910388890 | 0 | 1888889 | 920258400 | 503.5561 | 25.3947 |
+| gpt-6.3-astra | 991540505 | 982977516 | 0 | 2018256 | 993558761 | 542.4252 | 27.5055 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 921047070 | 912992622 | 0 | 1907669 | 922954739 | 504.1519 | 5.1192 |
+| Total (elapsed) | 994218064 | 985581248 | 0 | 2037036 | 996255100 | 543.0210 | 5.5584 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 301098732 | 298668804 | 0 | 480695 | 301579427 | 158.1347 | 5.1192 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 202179430 | 200408893 | 0 | 485023 | 202664453 | 113.7288 | 5.1064 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 214980471 | 212888139 | 0 | 486152 | 215466623 | 121.3400 | 5.1020 |
+| main | 328623091 | 325950643 | 0 | 523342 | 329146433 | 172.6935 | 5.5584 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 217698349 | 215755533 | 0 | 517947 | 218216296 | 122.5626 | 5.5483 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 230317415 | 228115830 | 0 | 515467 | 230832882 | 129.4777 | 5.5195 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 200110878 | 198423054 | 0 | 437019 | 200547897 | 110.3526 | 4.9689 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.0981 |
-| Total (elapsed) | 921047070 | 912992622 | 0 | 1907669 | 922954739 | 504.1519 | 5.1192 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 214901650 | 213155510 | 0 | 461500 | 215363150 | 117.6913 | 5.3706 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.5087 |
+| Total (elapsed) | 994218064 | 985581248 | 0 | 2037036 | 996255100 | 543.0210 | 5.5584 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -451,8 +451,17 @@ $504.1519 API-equivalent · 922,954,739 tokens
 | Qualify high precision defaults and test a second wave of B16 recurrent heads | 17234707 | 17084736 | 0 | 33052 | 17267759 | 9.3557 | 0.0863 |
 | Tile the batched decoder’s post-reduction expert expansion and prefetch all three columns | 9863341 | 9789586 | 0 | 21547 | 9884888 | 5.3678 | 0.0518 |
 | Fuse the exact activation and routing multiplier for a single live decode row | 19878804 | 19728073 | 0 | 31104 | 19909908 | 10.3412 | 0.0852 |
-| Match prompt and decode residual precision across chunk boundaries | 2260290 | 2234600 | 0 | 5268 | 2265558 | 1.3101 | 0.0126 |
-| Total (elapsed) | 921047070 | 912992622 | 0 | 1907669 | 922954739 | 504.1519 | 5.1192 |
+| Match prompt and decode residual precision across chunk boundaries | 6365379 | 6306864 | 0 | 15753 | 6381132 | 3.6210 | 0.0353 |
+| Pipeline grouped prompt projections and scatter across adjacent expert groups | 6156993 | 6101758 | 0 | 9922 | 6166915 | 3.2795 | 0.0510 |
+| Parallelize shortcut normalization and routing over all sixteen up-projection workers | 7920228 | 7856401 | 0 | 13916 | 7934144 | 4.2098 | 0.0653 |
+| Stream prompt gate outputs into routing during the projection | 6181452 | 6105190 | 0 | 8181 | 6189633 | 3.3794 | 0.0422 |
+| Combine faster bit-identical GDP and MoE decode schedules for a full-step comparison | 11523384 | 11427463 | 0 | 20108 | 11543492 | 6.1427 | 0.0561 |
+| Pack W2 prompt outputs as one network packet per routed row and bank | 17177125 | 17055270 | 0 | 33790 | 17210915 | 9.1485 | 0.0825 |
+| Measure the critical path across all sixteen prompt reduction windows | 4383968 | 4361768 | 0 | 7002 | 4390970 | 2.2024 | 0.0181 |
+| Test grouped GDP precision and mixed vocabulary weights with the faster decode schedule | 10295218 | 10237583 | 0 | 15608 | 10310826 | 5.1804 | 0.0515 |
+| Batch the fabric sender reads in each prompt expert layer | 4577707 | 4545551 | 0 | 7140 | 4584847 | 2.3611 | 0.0342 |
+| Compare projection placements and dense prompt readers | 849830 | 825378 | 0 | 3215 | 853045 | 0.6544 | 0.0156 |
+| Total (elapsed) | 994218064 | 985581248 | 0 | 2037036 | 996255100 | 543.0210 | 5.5584 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -643,3 +652,5 @@ Prompt dense pipeline (~0.45 agent h) targets 2650 µs at T2048 from 7740 µs us
 06:42 UTC. 1797576031 paired and unpaired forty-core GDP exact 2993.96/3510.08 µs, behind thirty-two paired. 1797576013 W2 pack cut 503.5 µs of 548 ceiling, ~92%. Probe the separate exposed fabric stalls in 1797575991. The first four 128-row exchanges require 1 MiB each per chip read by two cores, a 12.1 µs NoC read minimum at 43.2 GB/s per core. Each reader currently waits 64 times per panel behind expert traffic. 2048 receive timestamps progress 6094/6642/7141/7545 µs before dropping to ~147 µs each. Even allowing for later sum completions, the receiver is ~940 µs behind the last sum after 5 panels. Issue 4, 8, 16 reads per barrier with 2 batches buffered, targeting 400–700 µs lower latency. Keep all page boundaries and arrival semaphores. Check every output word against one read. Estimated 0.12 h.
 
 At 06:44 UTC, 1797576068-2e438dd497 B16 with pipeline, row activation, exact tail tiles, parallel shortcut and overlapped GDP reached 25.583/26.803 ms forward and 31.451/32.805 ms sampled at 4096/32768 (51.707/50.783% sampled). This saves 5.831 ms at 32K from 38.636 ms. All four 179200-ID comparisons match 1797574407. Integration took about 0.20 h. Next budget 0.12 h concurrent for GDP placements (worker 24 last on 49 of 64 panels) and dual-NoC readers for dense prompt projections (single test, 2.117 ms at T2048, 0.1355 s projected at T32768).
+
+06:45 UTC. 1797576188 without parallel shortcut at B16 C32768 sampled ~34.56 ms vs 32.805 ms with it, E stage 19.13 vs 17.38 ms per step. Candidate defaults include this change, panel routing, GDP 2047995, DSA mode 3 with split KV/direct selection, and dense prompt pipeline 1 (1797576147 L1 T128/512/2048 374/708/2117 µs, exact). Expect to remove ~0.36 s dense, 0.30 s GDP, 0.16 s MoE and ~0.4 s DSA from T32K. Allow 0.25 h including serving checks.
