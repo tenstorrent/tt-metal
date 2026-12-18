@@ -71,6 +71,7 @@ def run(
     multicast_index,
     multicast_quarters,
     align_cutoff,
+    parallel_select,
     row_max,
     multicast_halves,
     multicast_tiles,
@@ -184,6 +185,7 @@ def run(
         multicast_index=multicast_index,
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
+        parallel_select=parallel_select,
         row_max=row_max,
         multicast_halves=multicast_halves,
         multicast_tiles=multicast_tiles,
@@ -328,6 +330,7 @@ def run(
         assert (
             local_refine
             or four_head_refine
+            or parallel_select
             or multicast_index
             or multicast_quarters
             or multicast_halves
@@ -392,6 +395,7 @@ def main():
     parser.add_argument("--multicast-index", action="store_true")
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
+    parser.add_argument("--parallel-select", action="store_true")
     parser.add_argument("--row-max", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
@@ -511,6 +515,7 @@ def main():
                 a.multicast_index,
                 a.multicast_quarters,
                 a.align_cutoff,
+                a.parallel_select,
                 a.row_max,
                 a.multicast_halves,
                 a.multicast_tiles,

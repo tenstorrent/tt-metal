@@ -63,6 +63,7 @@ def check(mesh, ckpt, args):
             pair.stage.multicast_index = False
             pair.stage.multicast_quarters = False
             pair.stage.align_cutoff = False
+            pair.stage.parallel_select = False
             pair.stage.row_max = False
             pair.stage.multicast_halves = False
             pair.stage.multicast_tiles = False

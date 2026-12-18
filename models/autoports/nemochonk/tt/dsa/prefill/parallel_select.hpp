@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "selection.hpp"
+
+namespace pf {
+static_assert(QUERIES == 4 && SHARDS == 4 && LOCAL_ROWS == 1 && TOKENS == EPOCH);
+constexpr uint32_t SELECT_GATE = 6;
+constexpr uint32_t ROW_SIZE = 32768, BINS = 8192;
+
+// Sum only through the crossing digit, retaining both components of the
+// exclusive sums. The left half precedes the right half in both arrays.
+struct Partition {
+    uint32_t digit, wins, ties, left_wins, left_ties;
+    bool exact;
+};
+inline Partition split_bin(uint32_t counts) {
+    auto a = words(counts), b = words(counts + BINS), c = words(counts + 2 * BINS), d = words(counts + 3 * BINS);
+    uint32_t digit = 2047, wins = 0, left = 0;
+    for (;;) {
+        const auto lower = a[digit] + b[digit];
+        const auto size = lower + c[digit] + d[digit];
+        if (wins + size >= TOP) {
+            const bool exact = wins + size == TOP;
+            return {digit, wins, size, left + (exact ? lower : 0), lower, exact};
+        }
+        left += lower;
+        wins += size;
+        --digit;
+    }
+}
+
+template <bool Right>
+inline void scatter(uint32_t scores, uint32_t output, uint32_t scratch, uint32_t first, uint32_t last, Partition p) {
+    uint32_t winner = Right ? p.left_wins : 0;
+    uint32_t tie = Right ? p.left_ties : 0;
+    auto keys = words(scores), selected = words(output);
+    auto ties = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
+    const auto lo = p.digit << 21;
+    if (p.exact) {
+        for (uint32_t k = first; k < last; ++k) {
+            if (keys[k] >= lo) {
+                selected[winner++] = k;
+            }
+        }
+    } else {
+        for (uint32_t k = first; k < last; ++k) {
+            const auto key = keys[k];
+            if (key >= lo) {
+                if (coarse(key) == p.digit) {
+                    ties[tie++] = k;
+                } else {
+                    selected[winner++] = k;
+                }
+            }
+        }
+    }
+}
+
+// After the four-worker barrier all score and histogram rows are
+// immutable. Sem 6 is private to the two local processors. Sem 4 remains
+// free for the all-shard release after both reads have completed.
+template <bool Right>
+inline void parallel_select(uint32_t id, uint32_t first, uint32_t local) {
+    const auto row = id % SHARDS;
+    const auto end = first + QUERIES;
+    const auto n = first + row + 1;
+    const auto mid = boundary(end, 2);
+    const auto gate = words(get_semaphore(SELECT_GATE));
+    const auto hist = get_read_ptr(CUTOFF);
+    const auto scores = hist + ROW_SIZE;
+    const auto counts = scores + 4 * ROW_SIZE;
+    const auto scratch = counts + 4 * BINS;
+    if constexpr (Right) {
+        noc_semaphore_set(gate, 1);
+    } else {
+        noc_semaphore_wait(gate, 1);
+    }
+    for (uint32_t j = Right ? 2 : 0; j < (Right ? 4 : 2); ++j) {
+        const auto xy = get_arg_val<uint32_t>(9 + id - row + j);
+        auto peer = [xy](uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); };
+        const auto lo = boundary(end, j);
+        const auto hi = j == 3 ? n : boundary(end, j + 1);
+        noc_async_read(peer(get_read_ptr(SORT) + row * ROW_SIZE), scores + lo * 4, (hi - lo) * 4);
+        noc_async_read(peer(hist + row * BINS), counts + j * BINS, BINS);
+    }
+    noc_async_read_barrier();
+    auto shared = words(counts);
+    if constexpr (Right) {
+        noc_semaphore_wait(gate, 2);
+        invalidate_l1_cache();
+        const auto p = split_bin(counts);
+        shared[0] = p.digit;
+        shared[1] = p.exact;
+        noc_semaphore_set(gate, 3);
+        scatter<true>(scores, local, scratch, mid, n, p);
+        noc_semaphore_wait(gate, 4);
+        invalidate_l1_cache();
+        if (!p.exact) {
+            select<true, false, uint16_t, true>(scores, local, scratch, p.ties, p.wins, counts, true);
+        }
+    } else {
+        noc_semaphore_set(gate, 2);
+        noc_semaphore_wait(gate, 3);
+        invalidate_l1_cache();
+        const Partition p{shared[0], 0, 0, 0, 0, bool(shared[1])};
+        scatter<false>(scores, local, scratch, 0, mid, p);
+        noc_semaphore_set(gate, 4);
+    }
+}
+}  // namespace pf

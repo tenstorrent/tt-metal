@@ -1,4 +1,4 @@
-Current item: Stream 24- and 48-tile sections of the gate and latent input | Started 2026-12-18T09:47:12Z | Next: Evaluate first-token HTTP timing and audit active B1 schedules | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
+Current item: Split sparse selection over both reader processors and verify exact top-2048 behavior | Started 2026-12-18T09:48:03Z | Next: Qualify aligned long attention and check cached serving | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1223,3 +1223,5 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 Earlier CPU projections on reference hidden states estimated 0.000073 KL for the full BFP8_B head compared to BF16. Recheck the device head alone with corrected routing and precision. Earlier reductions bundled GDP or used a less accurate router. BF16 floor 786 µs, BFP8_B 418. Predicted gain from isolated B1 timings 389 µs, ~4%. Do not enable unless it passes short and long accuracy and serving controls. Estimate 0.12 h with BF16 and compact KV.
 
 09:47 UTC. 1797587093, ca12c2cab1 exact all 18 finite and partial prompt checks. Shortcut finished in 602 µs but planner was 1584 vs 1610. L5/27 at 2048 rows 6793/6516→6809/6534, 128 rows 2005/1390→2009/1396. Retain previous defaults. Probe 24/48-tile releases of the input gather. Per block of 32 prompt rows, the 96-tile gather and matching HiFi4 math both have minima near 4.55 µs per worker. Perfect overlap over 64 blocks saves ≤291 µs per 2048 tokens assuming those rates. Two and four pieces trade reduced overlap against fewer barriers, with and without fetching ahead of the prior score write. Estimate 0.14 h.
+
+09:48 UTC. 1797587147, 1194b7075f aligned four-way multicast 21.63/34.09 µs per token (524288/1048064). Keep the delayed 16-way candidate for full million-token timing pending the fused aligned-cutoff validation. Verify this in integrated windows against prior IDs and values. Estimate 0.05 h. For standard context, current selection consumes 1.08 µs/token at C16384 and 1.55 at C32384. Test two-processor exact final selection after 87647985 CPU keys, including 32768 ties. Target 0.5–0.8 µs or 130–210 ms at 32K. Estimate 0.20 h.

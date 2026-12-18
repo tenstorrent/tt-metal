@@ -3,6 +3,9 @@
 #include "../index_cache.hpp"
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
 #include "selection.hpp"
+#ifdef PARALLEL_SELECT
+#include "parallel_select.hpp"
+#endif
 #ifdef SPLIT_MERGE
 #include "merge.hpp"
 #endif
@@ -489,7 +492,11 @@ void kernel_main() {
                 }
                 const auto gate = words(get_semaphore(4));
                 noc_semaphore_set(gate, 1);
-#ifndef SHORT_DIRECT
+#ifdef PARALLEL_SELECT
+                if (start + i + id % SHARDS >= TOP) {
+                    parallel_select<false>(id, start + i, get_read_ptr(IDS));
+                }
+#elif !defined(SHORT_DIRECT)
                 noc_semaphore_wait(gate, 2);
                 invalidate_l1_cache();
                 select_direct<1>(id, start + i, nr, get_read_ptr(IDS), hist, get_read_ptr(SORT));

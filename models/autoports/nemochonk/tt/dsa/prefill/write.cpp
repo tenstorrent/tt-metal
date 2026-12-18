@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "selection.hpp"
+#ifdef PARALLEL_SELECT
+#include "parallel_select.hpp"
+#endif
 #ifdef SHARED_CUTOFF
 #include "cutoff.hpp"
 #endif
@@ -40,6 +43,13 @@ inline void exchange_short(uint32_t id, uint32_t first, uint32_t nr, uint32_t lo
     noc_async_atomic_barrier();
     noc_semaphore_wait(words(sem), SHARDS);
     if (row < nr && first + row >= TOP) {
+#ifdef PARALLEL_SELECT
+        if (split_direct(first + nr, nr)) {
+            parallel_select<true>(id, first, local);
+            release_winners(id);
+            return;
+        }
+#endif
         const auto hist = get_write_ptr(CUTOFF);
         static_assert((QUERIES + SHARDS) * 8192 + 131072 + 65536 <= 262144);
         const auto scores = hist + QUERIES * 8192;

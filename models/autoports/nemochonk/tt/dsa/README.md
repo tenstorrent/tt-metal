@@ -724,3 +724,43 @@ eight-reader schedules. Only the loader cores reserve two additional
 32 KiB queues. The four-reader variant uses both load processors and
 cannot run the single-source tilizer. The raw-score probe additionally
 checks all 16 lanes of each row against its maximum.
+
+### Short prompt parallel selection
+
+Job 1797586920 took 0.679 and 5.871 s for 4096 and 32768 tokens. Under
+per-stage synchronization the eight DSA layers cost 0.113 and 1.410 s,
+versus 0.0057 and 0.0551 s of useful matrix work. For a 384-row
+window, the 24 four-query groups read 24 copies of the BF16 index
+cache. The DRAM floor is 0.512 µs per token at 16384 and 1.024 at
+32768. Four HiFi4 tile products per shard-page have floors 0.063 and
+0.126 µs. TP4 ownership costs 1.024 µs for the BF16 K/V traffic and
+0.126 µs for 128 eight-tile QK and PV steps. A single 3072×2304
+input and 1024×3072 output projection take at least 0.134 µs at 512
+MACs per cycle across 110 workers, or 0.104 µs just to read the BF16
+weights once at 512 GB/s.
+
+The 384-row profile at 1797581999 measured 0.84/1.61 µs for score
+generation, 1.08/1.55 for selection, 1.58/1.69 for KV and TP return
+at 16384/32384. Combined results at 1797577698 give about 2.0 µs
+per token for projections, residuals and dispatches. These profiles
+are for synthetic prefixes. At 2048, the small score pass took only
+0.14 µs, with selection 0.40 and KV/return 1.50 µs.
+
+Allow 0.35 h for parallelizing the final sparse selector. The current
+row owner reads all four raw score ranges and their histograms and
+sums 2048 bins before ranking. The 160 KiB NoC floor is just 0.010
+µs per token at 32 B/cycle and 384 rows. Give each data mover half
+of the row, find only the first crossing bin and count exactly how
+many higher keys and ties each half contributes. Scatter both results
+into the original winner and tie arrays at their exact offsets. Resume
+the original stable radix selector with the tie array. Target 0.5–0.8
+µs at 32K without changing key order, ties, or scratch allocations.
+
+Implementation and host verification took 0.04 h. Two host threads
+ran the data movers' partition, semaphore handoff and resumed selector
+on 87,647,985 keys. The entire ordered set of 2048 IDs matched the
+existing one-thread selector in all 5000 trials. In 1000 of these the
+selected set was also checked against a stable sort, covering ascending,
+descending, random, heavy ties and identical columns through 32768 keys.
+The opt-in variant uses one additional local semaphore on the Q4/S4
+layout. A partial four-query group keeps the original direct path.

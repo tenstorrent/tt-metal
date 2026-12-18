@@ -179,7 +179,7 @@ inline void add_scores(
 // Only previous winners have an explicit position. New keys are contiguous in
 // absolute token order. Cutoff candidates stay in input order throughout every
 // pass so ties at the final bit resolve by earliest position across stripes.
-template <bool Direct = false, bool Stream = false, class Offset = uint32_t>
+template <bool Direct = false, bool Stream = false, class Offset = uint32_t, bool Resume = false>
 inline void select(
     uint32_t buf,
     uint32_t ids,
@@ -191,7 +191,7 @@ inline void select(
     uint32_t lookup = 0) {
     const auto scores = words(buf);
     auto out = words(ids);
-    if (n <= TOP) {
+    if (!Resume && n <= TOP) {
         // An earlier row can end in the previous stripe while a later row
         // crosses the boundary. Preserve its already selected positions.
         if (base) {
@@ -209,8 +209,11 @@ inline void select(
     // for candidate keys can start directly after the selected IDs.
     constexpr uint32_t temp = Stream ? TOP * 4 : TOP * 8;
     auto candidates = reinterpret_cast<volatile tt_l1_ptr Offset*>(Direct ? scratch : scratch + temp);
-    uint32_t wins = 0;
-    int shift = 32;
+    // A parallel first pass already populated the result prefix
+    // and stable crossing-digit list. Base carries the winner count.
+    static_assert(!Resume || Direct);
+    uint32_t wins = Resume ? base : 0;
+    int shift = Resume ? 13 : 32;
     while (true) {
         if (shift != 32) {
             clear(counts, 256);

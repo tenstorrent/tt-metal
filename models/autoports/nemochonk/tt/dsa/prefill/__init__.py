@@ -100,6 +100,7 @@ def bind(
     multicast_index=False,
     multicast_quarters=False,
     align_cutoff=False,
+    parallel_select=False,
     row_max=False,
     multicast_halves=False,
     multicast_tiles=False,
@@ -209,6 +210,8 @@ def bind(
             if peer_index
             else 8
             if share_cutoff
+            else 7
+            if parallel_select
             else 6
             if shards > 1
             else (5 if fabric else 2)
@@ -335,6 +338,9 @@ def bind(
     if row_max:
         assert screen_rows
         cache_options.append(("ROW_MAX", "1"))
+    if parallel_select:
+        assert short_direct and split_direct and queries == shards == 4
+        cache_options.append(("PARALLEL_SELECT", "1"))
     if align_cutoff:
         assert multicast_index and screen_rows and share_cutoff
         cache_options.append(("ALIGN_CUTOFF", "1"))

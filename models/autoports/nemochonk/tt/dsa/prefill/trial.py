@@ -34,6 +34,7 @@ def main():
         "multicast_index",
         "multicast_quarters",
         "align_cutoff",
+        "parallel_select",
         "row_max",
         "multicast_halves",
         "multicast_tiles",
