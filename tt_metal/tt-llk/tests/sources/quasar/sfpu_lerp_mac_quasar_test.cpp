@@ -113,6 +113,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     LLK_ASSERT(params.TILE_CNT % TERNARY_OPERAND_TILES == 0, "buffer_A holds whole operand triples");
     LLK_ASSERT(params.DST_INDEX == 0, "mac's recorded body reads tiles 0, 1, 2 and writes tile 0");
     const std::uint32_t num_sections = params.TILE_CNT / TERNARY_OPERAND_TILES;
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(params.TEST_FACE_R_DIM, params.num_faces);
 
     const DataFormat src_format = static_cast<DataFormat>(formats.math);
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
@@ -132,7 +133,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     if constexpr (!unpack_to_dest)
     {
-        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(params.num_faces * params.TEST_FACE_R_DIM, 1 /*num_matrices*/);
+        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
     }
 
     for (std::uint32_t section = 0; section < num_sections; ++section)
