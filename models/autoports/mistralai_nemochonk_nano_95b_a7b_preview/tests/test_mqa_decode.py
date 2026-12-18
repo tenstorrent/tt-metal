@@ -20,6 +20,7 @@ import torch
 import ttnn
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import common as CM
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import reserve_decode_l1
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import cache as C
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import decode as D
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
@@ -251,6 +252,7 @@ def main_correct():
     blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
     W = G.load_weights(blk)
     mesh = CM.open_mesh()
+    l1_guard = reserve_decode_l1(mesh)  # noqa: F841 (decode residents' top 320 KB, doc/DESIGN.md L1 contract)
     fails = []
     try:
         cases = [(2, [20, 40], 64), (4, [-1, 3000, -1, 40], 64), (1, [2047], 4), (1, [5000], 64), (1, [5000], 16),
@@ -276,6 +278,7 @@ def main_correct():
 
 def main_time():
     mesh = CM.open_mesh()
+    l1_guard = reserve_decode_l1(mesh)  # noqa: F841 (decode residents' top 320 KB, doc/DESIGN.md L1 contract)
     rows = []
     try:
         nd = int(mesh.shape[1])

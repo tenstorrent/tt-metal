@@ -230,6 +230,22 @@ constexpr uint32_t NEG_INF = 0xFF800000u;
 
 #if defined(COMPILE_FOR_BRISC)
 static uint32_t hist_local[NBINS];  // BRISC local data memory
+// the keys too while they fit (KEYCAP <= 1024: 32K context at G = 8, 128K at G = 32): the round-2 histogram and the
+// compaction rescan them (L1 loads cost 12-20 ticks each, local ones ~2)
+constexpr uint32_t KEYS_LOCAL = 1024;
+static uint16_t keys_local[KEYS_LOCAL];
+#endif
+#if defined(COMPILE_FOR_TRISC)
+// matmul at HiFi2 (the kernel runs HiFi4): exact when in0 (srcB) has <= 7 significant bits, e.g. a 0/1 placement
+// matrix, and in1 (srcA) <= 10 (bf16). Always paired with its own init (the MOP carries the fidelity).
+ALWI void matmul_init_hf2(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
+    MATH((llk_math_matmul_init<MathFidelity::HiFi2, MM_THROTTLE>(in0, in1, transpose)));
+    UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose)));
+}
+ALWI void matmul_tiles_hf2(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t idst) {
+    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
+    MATH((llk_math_matmul<MathFidelity::HiFi2, MM_THROTTLE>(idst)));
+}
 #endif
 
 void kernel_main() {
@@ -659,7 +675,7 @@ void kernel_main() {
         for (uint32_t b = 0; b < NBINS; ++b) {
             H[b] = 0;
         }
-        uint16_t* keys = reinterpret_cast<uint16_t*>(dm(o_keys));
+        uint16_t* keys = (KEYCAP <= KEYS_LOCAL) ? keys_local : reinterpret_cast<uint16_t*>(dm(o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
         for (uint32_t b = 0; b < ntiles; ++b) {
             cb_wait_front(cb_scores, 1);
@@ -690,6 +706,11 @@ void kernel_main() {
         }
         if (carg(A_DBGK)) {
             for (uint32_t n = ngroups * 32; n < KEYCAP; ++n) keys[n] = 0;  // not keys (debug dump only)
+            if (keys != reinterpret_cast<uint16_t*>(dm(o_keys))) {
+                uint16_t* kl1 = reinterpret_cast<uint16_t*>(dm(o_keys));
+                for (uint32_t n = 0; n < KEYCAP; ++n) kl1[n] = keys[n];
+                cbarrier();
+            }
             const InterleavedAddrGen<true> dk{.bank_base_address = carg(A_DBGK), .page_size = KEYCAP * 2};
             noc_async_write(dm(o_keys), dk.get_noc_addr(u * G + g), KEYCAP * 2);
             noc_async_write_barrier();
@@ -722,8 +743,16 @@ void kernel_main() {
             uint32_t* ms = reinterpret_cast<uint32_t*>(xb + 4 * X_MS);
             uint32_t stot = 0;
             for (uint32_t b = 0; b < SS; ++b) {
-                uint32_t acc = 0;
-                for (uint32_t s = 0; s < G; ++s) acc += in[s * SS + b];
+                uint32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;  // independent loads in flight
+                uint32_t s = 0;
+                for (; s + 4 <= G; s += 4) {
+                    acc0 += in[s * SS + b];
+                    acc1 += in[(s + 1) * SS + b];
+                    acc2 += in[(s + 2) * SS + b];
+                    acc3 += in[(s + 3) * SS + b];
+                }
+                for (; s < G; ++s) acc0 += in[s * SS + b];
+                const uint32_t acc = acc0 + acc1 + acc2 + acc3;
                 ms[b] = acc;
                 stot += acc;
             }
@@ -1323,20 +1352,22 @@ void kernel_main() {
     }
 
     if (!dense && npush > 0) {
-        // ---- q placements: qsel[m*4+k] = P_m x Qt_k
+        // ---- q placements: qsel[m*4+k] = P_m x Qt_k (HiFi2 is exact: P_m is 0/1), 4 tiles per DST round
         reconfig_data_format(cb_in, cb_const);
         pack_reconfig_data_format(cb_qsel);
-        matmul_init(cb_const, cb_in, 0);
+        matmul_init_hf2(cb_const, cb_in, 0);
         cb_reserve_back(cb_qsel, 32);
         for (uint32_t m = 0; m < 8; ++m) {
+            tile_regs_acquire();
             for (uint32_t k = 0; k < 4; ++k) {
-                tile_regs_acquire();
-                matmul_tiles(cb_const, cb_in, K_P0 + m, I_QT + k, 0);
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_tile(0, cb_qsel, m * 4 + k);
-                tile_regs_release();
+                matmul_tiles_hf2(cb_const, cb_in, K_P0 + m, I_QT + k, k);
             }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < 4; ++k) {
+                pack_tile(k, cb_qsel, m * 4 + k);
+            }
+            tile_regs_release();
         }
         cb_push_back(cb_qsel, 32);
         // ---- Wrow = Wt x Pall^T (row 0: w at cols 4m+h), Wsel_r = C_r * bcast_rows(Wrow)

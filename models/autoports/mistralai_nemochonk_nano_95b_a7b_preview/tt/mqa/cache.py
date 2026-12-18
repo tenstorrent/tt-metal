@@ -187,3 +187,4 @@ def allocate_mqa_caches(mesh, mqa_blocks, num_kv_blocks: int, block_size: int | 
     """{block.idx: MQACache} for the model's MQA blocks; block ids of vLLM's block tables index every one of them.
     block_size (vLLM's) must be 32 x chips (128 on the 1x4 mesh)."""
     return {b.idx: allocate(mesh, num_kv_blocks, block_size) for b in mqa_blocks}
+
