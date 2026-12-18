@@ -25,6 +25,43 @@ def dev_tensor(mesh, t, dtype, per_chip=False):
     )
 
 
+NAMES = [
+    "start",
+    "in0",
+    "O done",
+    "AR1 rem",
+    "psum1 sent",
+    "rinv1",
+    "x1 ready",
+    "GU in",
+    "rinv2",
+    "GU done",
+    "D in",
+    "D done",
+    "AR2 rem",
+    "rinv3",
+    "end",
+]
+
+
+def show_prof(p, dt):
+    """p: [NW, 64] cycles. writer stamps 0..14, reader start 32, seg ends 33..35, ring-full stall 40..42."""
+    t0 = p[:, 0].min()
+    end = (p[:, 14] - t0).max().item()
+    cyc_per_us = end / (dt * 1e6)  # rough: assumes the program span ~ the loop period
+    print(f"  prof: span {end} cyc; loop period {dt*1e6:.1f} us -> {cyc_per_us:.0f} cyc/us if span==period")
+    for i, n in enumerate(NAMES):
+        col = (p[:, i] - t0).float() / 1350.0
+        print(f"    {n:12s} min {col.min():7.1f} med {col.median():7.1f} max {col.max():7.1f} us@1.35GHz")
+    for j, n in enumerate(["O", "GU", "D"]):
+        col = (p[:, 33 + j] - t0).float() / 1350.0
+        st = p[:, 40 + j].float() / 1350.0
+        print(
+            f"    rd {n:3s} end  min {col.min():7.1f} med {col.median():7.1f} max {col.max():7.1f}  "
+            f"ring-full stall (cum) med {st.median():6.1f} max {st.max():6.1f}"
+        )
+
+
 def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
     t0 = time.time()
     lw = [weights.layer_weights(layer, cfg, c) for c in range(2)]
@@ -40,8 +77,18 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
         xres_d = dev_tensor(mesh, pad(x), ttnn.float32)
         xo_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.float32)
         xob_d = dev_tensor(mesh, torch.zeros(32, 3840), ttnn.bfloat16)
-        prog = pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full)
-        io = [attn_d, xres_d, xo_d, xob_d, W.w["o"], W.w["gu"], W.w["d"], W.gam]
+        prof_d = None
+        if os.environ.get("P4_PROF") == "1" and full:
+            prof_d = ttnn.from_torch(
+                torch.zeros(pa.NW, 64, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+        prog = pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full, prof=prof_d)
+        io = [attn_d, xres_d, xo_d, xob_d, W.w["o"], W.w["gu"], W.w["d"], W.gam] + ([prof_d] if prof_d else [])
         ttnn.generic_op(io, prog)
         ttnn.synchronize_device(mesh)
         outs = [ttnn.to_torch(t).float().reshape(32, 3840)[:B] for t in ttnn.get_device_tensors(xo_d)]
@@ -62,6 +109,8 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
         dt = (time.perf_counter() - t1) / iters
         ttnn.release_trace(mesh, tid)
+        if prof_d is not None:
+            show_prof(ttnn.to_torch(ttnn.get_device_tensors(prof_d)[0]).to(torch.int64) & 0xFFFFFFFF, dt)
         tiles = pa.NC * W.kto + (2 * pa.NP * pa.KTX + pa.NC * pa.KTH if full else 0)
         nbytes = tiles * pa.NW * pa.TILE_BYTES[W.wdtype]
         print(

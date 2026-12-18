@@ -39,7 +39,15 @@ constexpr uint32_t sem_h_id = get_compile_time_arg_val(21);
 constexpr uint32_t sem_fg_id = get_compile_time_arg_val(22);
 constexpr uint32_t sem_rp_id = get_compile_time_arg_val(23);
 constexpr uint32_t FULL = get_compile_time_arg_val(24);
-constexpr uint32_t TA0 = 25;
+constexpr uint32_t cb_prof = get_compile_time_arg_val(25);
+constexpr uint32_t TA0 = 26;
+
+#ifdef P4_PROF
+static volatile tt_l1_ptr uint32_t* prof;
+#define STAMP(i) prof[i] = get_timestamp_32b()
+#else
+#define STAMP(i)
+#endif
 
 constexpr uint32_t NC = 5, NP = 10, KTX = 120, KTH = 240;
 constexpr uint32_t T16 = 2048, T32 = 4096;
@@ -126,6 +134,13 @@ void kernel_main() {
 
     const uint32_t a_base = get_write_ptr(cb_a);
     const uint32_t x_base = get_write_ptr(cb_x);
+#ifdef P4_PROF
+    constexpr auto prof_args = TensorAccessorArgs<xob_args.next_compile_time_args_offset()>();
+    const uint32_t prof_addr = get_arg_val<uint32_t>(wc0 + 2 * NW);
+    const auto prof_t = TensorAccessor(prof_args, prof_addr, 256);
+    prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_prof));
+#endif
+    STAMP(0);
 
     // constants and inputs that do not depend on the attention output
     cb_reserve_back(cb_ones, 1);
@@ -163,6 +178,7 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in0_id));
         cb_reserve_back(cb_a, KTO);
         noc_semaphore_wait_min(sem, 1);
+        STAMP(1);
         cb_push_back(cb_a, KTO);
         cb_reserve_back(cb_a, KTH - KTO);  // filler, see compute
         cb_push_back(cb_a, KTH - KTO);
@@ -170,10 +186,14 @@ void kernel_main() {
 
     // ---- all-reduce 1
     send_partials(fx, fy, x_base, col0);
+    STAMP(2);
     recv_partials(fx, fy, a_base, col0, 1);
+    STAMP(3);
     // cb_out is popped by compute (its only consumer); capacity is exactly NC so both rounds sit at its base
     send_psum(rx, ry, x_base, 0, w);
+    STAMP(4);
     recv_rinv(1);
+    STAMP(5);
 
     if constexpr (!FULL) {
         cb_wait_front(cb_x1s, NC);
@@ -189,6 +209,7 @@ void kernel_main() {
     // ---- x1 all-gather into every worker's cb_x
     {
         cb_wait_front(cb_x1b, NC);
+        STAMP(6);
         const uint32_t off = col0 * T16;
         noc_async_write_multicast_loopback_src(
             get_read_ptr(cb_x1b), mcast_addr(mx0, my0, mx1, my1, x_base + off), NC * T16, n_rect);
@@ -205,13 +226,16 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_x_id));
         cb_reserve_back(cb_x, KTX);
         noc_semaphore_wait_min(sem, NW);
+        STAMP(7);
         cb_push_back(cb_x, KTX);
     }
     recv_rinv(2);
+    STAMP(8);
 
     // ---- h all-to-all into every worker's cb_a (all workers finished O long ago: see post_attn.py)
     {
         cb_wait_front(cb_h, NP);
+        STAMP(9);
         noc_async_write_multicast_loopback_src(
             get_read_ptr(cb_h), mcast_addr(mx0, my0, mx1, my1, a_base + w * NP * T16), NP * T16, n_rect);
         noc_async_write_barrier();
@@ -226,14 +250,18 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_h_id));
         cb_reserve_back(cb_a, KTH);
         noc_semaphore_wait_min(sem, NW);
+        STAMP(10);
         cb_push_back(cb_a, KTH);
     }
 
     // ---- all-reduce 2
     send_partials(fx, fy, x_base + AR_BYTES, col0);
+    STAMP(11);
     recv_partials(fx, fy, a_base + AR_BYTES, col0, 2);
+    STAMP(12);
     send_psum(rx, ry, x_base, 2, w);
     recv_rinv(3);
+    STAMP(13);
 
     // ---- outputs
     cb_wait_front(cb_xo, NC);
@@ -249,4 +277,16 @@ void kernel_main() {
     }
     cb_pop_front(cb_xo, NC);
     cb_pop_front(cb_xob, NC);
+    STAMP(14);
+#ifdef P4_PROF
+    {
+        volatile tt_l1_ptr uint32_t* done = prof + 63;
+        while (*done != 0xabcd1234u) {
+            invalidate_l1_cache();
+        }
+        *done = 0;
+        noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(w), 256);
+        noc_async_write_barrier();
+    }
+#endif
 }

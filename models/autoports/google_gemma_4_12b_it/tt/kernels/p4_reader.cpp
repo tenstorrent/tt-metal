@@ -43,6 +43,13 @@ void kernel_main() {
     uint64_t base = get_noc_addr_from_bank_id<true>(bank_id, seg_addr[0]);
     noc_async_read_one_packet_set_state<true>(base, page_bytes, vc);
 
+#ifdef P4_PROF
+    constexpr uint32_t cb_prof = get_compile_time_arg_val(6);
+    volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_prof));
+    prof[32] = get_timestamp_32b();
+    uint32_t seg_end_block = seg_blocks[0], pseg = 0;
+    uint32_t stall = 0;
+#endif
     while (pushed < total) {
         while (issued < total && issued - pushed < num_bufs - 1) {
             if (seg_issued == seg_blocks[seg]) {
@@ -53,7 +60,13 @@ void kernel_main() {
                 // all in-flight reads use explicit (base, offset): re-arm the state for the new base
                 noc_async_read_one_packet_set_state<true>(base, page_bytes, vc);
             }
+#ifdef P4_PROF
+            const uint32_t ts = get_timestamp_32b();
             cb_reserve_back(cb_w, block_tiles * (issued - pushed + 1));
+            stall += get_timestamp_32b() - ts;
+#else
+            cb_reserve_back(cb_w, block_tiles * (issued - pushed + 1));
+#endif
             const uint32_t trid = (issued % num_bufs) + 1;
             noc_async_read_set_trid(trid);
             for (uint32_t p = 0; p < pages_per_block; ++p) {
@@ -71,5 +84,18 @@ void kernel_main() {
         noc_async_read_barrier_with_trid(trid);
         cb_push_back(cb_w, block_tiles);
         ++pushed;
+#ifdef P4_PROF
+        if (pushed == seg_end_block) {
+            prof[33 + pseg] = get_timestamp_32b();
+            prof[40 + pseg] = stall;
+            ++pseg;
+            if (pseg < nseg) {
+                seg_end_block += seg_blocks[pseg];
+            }
+        }
+#endif
     }
+#ifdef P4_PROF
+    prof[63] = 0xabcd1234u;
+#endif
 }

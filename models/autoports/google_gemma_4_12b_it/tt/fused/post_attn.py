@@ -237,6 +237,7 @@ def build_program(
         cbd(CB_XO, f32, 4096, NC, wcrs),
         cbd(CB_XOB, bf, 2048, NC, wcrs),
         cbd(CB_ONES, bf, 2048, 1, wcrs),
+        cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(9)]
 
@@ -257,23 +258,27 @@ def build_program(
         for addr, nb in segs:
             rd += [addr, nb]
         rd_rt[c[0]][c[1]] = rd
-        wr_rt[c[0]][c[1]] = [
-            i,
-            NC * i,
-            fv.x,
-            fv.y,
-            rv.x,
-            rv.y,
-            m0.x,
-            m0.y,
-            m1.x,
-            m1.y,
-            n_rect,
-            xres.buffer_address(),
-            W.gam.buffer_address(),
-            xo.buffer_address(),
-            xob.buffer_address(),
-        ] + wcoords
+        wr_rt[c[0]][c[1]] = (
+            [
+                i,
+                NC * i,
+                fv.x,
+                fv.y,
+                rv.x,
+                rv.y,
+                m0.x,
+                m0.y,
+                m1.x,
+                m1.y,
+                n_rect,
+                xres.buffer_address(),
+                W.gam.buffer_address(),
+                xo.buffer_address(),
+                xob.buffer_address(),
+            ]
+            + wcoords
+            + ([prof.buffer_address()] if prof is not None else [])
+        )
         cp_rt[c[0]][c[1]] = []
 
     ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
