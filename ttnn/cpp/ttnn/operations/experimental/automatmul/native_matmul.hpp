@@ -88,6 +88,17 @@ public:
     BiasAfterScope(const BiasAfterScope&) = delete;
     BiasAfterScope& operator=(const BiasAfterScope&) = delete;
 };
+// NAT13: inside this scope (matmul_io) a plan priced cheaper with its UNARY activation after the call
+// (cost::CallPlan::act_after) runs without it, and last_act_after() says so: the caller runs ttnn.unary_chain. Outside
+// it the plan runs with the activation fused (no activation is ever dropped).
+class ActAfterScope {
+public:
+    ActAfterScope();
+    ~ActAfterScope();
+    ActAfterScope(const ActAfterScope&) = delete;
+    ActAfterScope& operator=(const ActAfterScope&) = delete;
+};
+bool last_act_after(const ttnn::experimental::prim::automatmul::WeightLayout& w);
 // NAT-4: the last call recorded on a sub-device view, recorded on its weight too (last_info of the weight)
 void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
                 const ttnn::experimental::prim::automatmul::WeightLayout& to);
