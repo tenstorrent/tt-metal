@@ -31,7 +31,7 @@ void bind_global_typecast(nb::module_& mod) {
             output_tensor (Optional[ttnn.Tensor]): Preallocated tensor to store the output.
             sub_core_grids (Optional[ttnn.CoreRangeSet]): Cores to run the operation on.
             output_layout (Optional[ttnn.Layout]): Layout of the output. Defaults to the input layout. A preallocated output_tensor must have this layout.
-            runtime_rows (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved ROW_MAJOR output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, and a cache hit rewrites its per-core runtime args. Has no effect on other tensors. Defaults to `False`.
+            runtime_rows (bool, optional): if True, the op leaves the row count out of its program cache key, so tensors of the same rank and row width that differ only in their number of rows share one compiled program, and a cache hit only rewrites the runtime args. This holds for a non-empty, unpadded ROW_MAJOR input cast to a ROW_MAJOR output, both interleaved, with no sub_core_grids and no preallocated output; with fewer rows than cores, the row count stays in the key. A memory_config change to or from width or block sharding with shards narrower than a row casts through an interleaved DRAM copy. The same holds for that cast unless the other side is height sharded; the copy itself still compiles per row count. For any other call the op ignores the flag. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: The tensor with the given data type, layout and memory configuration.
