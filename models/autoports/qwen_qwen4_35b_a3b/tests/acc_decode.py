@@ -185,6 +185,14 @@ class Harness:
             self.reset_slot(0)
         self.handoff({0: p0})
         ttnn.synchronize_device(self.md)
+        if os.environ.get("ACC_STATE_DUMP"):  # GDN recurrent / conv state of slot 0 after the prefill (both chips)
+            sd = {}
+            for li in sorted(self.st.gdn_rec)[: int(os.environ.get("ACC_STATE_NL", "6"))]:
+                rec = [ttnn.to_torch(t)[0].float() for t in ttnn.get_device_tensors(self.st.gdn_rec[li])]
+                conv = [ttnn.to_torch(t)[:, 0, 0].float() for t in ttnn.get_device_tensors(self.st.gdn_conv[li])]
+                sd[li] = dict(rec=torch.cat(rec, 0), conv=torch.cat(conv, -1))
+            torch.save(sd, os.environ["ACC_STATE_DUMP"])
+            print(f"  GDN state dump ({len(sd)} layers) -> {os.environ['ACC_STATE_DUMP']}", flush=True)
         if os.environ.get("ACC_POISON") == "1":  # read-before-write check: NaN-fill the CB region of L1 on all cores
             from l1_poison import NAN2, run_poison
 
