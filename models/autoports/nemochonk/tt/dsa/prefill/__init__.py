@@ -61,6 +61,7 @@ def bind(
     split_direct=False,
     prefetch_index=False,
     scan_profile=False,
+    multicast_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -94,20 +95,54 @@ def bind(
     if own_queries:
         assert fabric and n // shards * cluster == tokens
         assert tokens <= 512
-    workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
+    if multicast_index:
+        assert tokens == 512 and n == 96 and queries == 8 and shards == 6 and own_queries
+        assert split_index and prefetch_index and lookahead and trim_merge and block_size % 32 == 0
+        assert not (cache.TILED_INDEX or paired or burst or peer_index or tagged_index or probe)
+        assert grid.x >= 11 and grid.y >= 10
+        # Six disjoint 16-way destinations. Group-major order keeps the
+        # original per-query reduction order and rank ownership.
+        rectangles = [[(x, y) for y in (2 * s, 2 * s + 1) for x in range(8)] for s in range(5)] + [
+            [(x, y) for y in range(8) for x in (8, 9)]
+        ]
+        workers = [ttnn.CoreCoord(*rect[g]) for g in range(16) for rect in rectangles]
+        loaders = [ttnn.CoreCoord(10, 2 * s) for s in range(5)] + [ttnn.CoreCoord(8, 8)]
+        loader_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in loaders])
+        loader_xy = [(c.x << 16) | c.y for c in map(mesh.worker_core_from_logical_core, loaders)]
+        sender = ttnn.CoreCoord(10, 9)
+    else:
+        workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
+        sender = ttnn.CoreCoord(n % grid.x, n // grid.x)
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
     peers = [(c.x << 16) | c.y for c in physical]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers])
     exchange = None
-    shared = cores
+    staging = cores
+    if multicast_index:
+        for shard in range(shards):
+            lo, hi = physical[shard], physical[n - shards + shard]
+            rectangle = {(x, y) for x in range(lo.x, hi.x + 1) for y in range(lo.y, hi.y + 1)}
+            assert rectangle == {(c.x, c.y) for c in physical[shard::shards]}
+        staging = cores.merge(loader_cores)
+    shared = staging
     if fabric:
         from .fabric import Exchange
 
-        exchange = Exchange(mesh, ttnn.CoreCoord(n % grid.x, n // grid.x), peers)
-        shared = cores.merge(exchange.cores)
+        exchange = Exchange(mesh, sender, peers)
+        shared = staging.merge(exchange.cores)
     sems = [
         ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0)
-        for i in range(9 if peer_index else 8 if share_cutoff else 6 if shards > 1 else (5 if fabric else 2))
+        for i in range(
+            13
+            if multicast_index
+            else 9
+            if peer_index
+            else 8
+            if share_cutoff
+            else 6
+            if shards > 1
+            else (5 if fabric else 2)
+        )
     ]
 
     # Cache insertion completes on all cores before IQ or QK can start.
@@ -168,9 +203,8 @@ def bind(
                     page_size=4096 if wide else 2048,
                 )
             )
-        return ttnn.CBDescriptor(
-            total_size=tiles * page, core_ranges=shared if index == 9 else cores, format_descriptors=formats
-        )
+        target = shared if index == 9 else staging if index in (0, 1, 20) else cores
+        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=target, format_descriptors=formats)
 
     stripe = {1: 30720, 2: 26624, 4: 14336, 8: 6144}[queries]
     local_rows = (queries + shards - 1) // shards
@@ -178,6 +212,8 @@ def bind(
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
         cb(9, 4 * (slots + local_rows if own_queries else max(ranks, cluster // shards))),
+        # The multicast sources and destinations use identical L1 offsets.
+        *([cb(20, 16, True)] if multicast_index else []),
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),
@@ -190,7 +226,7 @@ def bind(
         cb(17, 1, True),
         cb(18, 64),
         cb(19, 1, True),
-        cb(20, 16, True),
+        *([] if multicast_index else [cb(20, 16, True)]),
         cb(21, 8),
         cb(22, 1),
     ]
@@ -215,6 +251,8 @@ def bind(
     if dense_groups:
         assert own_queries and n * 8 >= tokens
         cache_options.append(("DENSE_GROUPS", "1"))
+    if multicast_index:
+        cache_options.append(("MULTICAST_INDEX", "1"))
     if scan_profile:
         assert timing is not None and own_queries and queries == 8 and pos.shape[-1] <= 256
         assert split_merge and share_cutoff and prefetch_index and not (peer_index or tagged_index or split_direct)
@@ -353,6 +391,7 @@ def bind(
                 rank,
                 exchange.xy if exchange else 0,
                 row_offset,
+                *([loader_xy[i % shards]] if multicast_index else []),
                 *([trace.buffer_address()] if probe is not None else []),
             ]
             cr[c.x][c.y] = [i, rank]
@@ -371,6 +410,19 @@ def bind(
                     kernel("write.cpp", rt[group], dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write), grid),
                 ]
             )
+        if multicast_index:
+            loader_rt = ttnn.RuntimeArgs()
+            for s, c in enumerate(loaders):
+                loader_rt[c.x][c.y] = [
+                    s,
+                    pos.buffer_address(),
+                    table.buffer_address(),
+                    ik_cache.buffer_address(),
+                    row_offset,
+                    peers[s],
+                    peers[n - shards + s],
+                ]
+            kernels.append(kernel("multicast.cpp", loader_rt, ttnn.ReaderConfigDescriptor(), loader_cores))
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     program = exchange.program(ct, build, projected if own_queries else None, dense_groups) if exchange else build(0)

@@ -512,3 +512,38 @@ each, C++ host execution matched both the original and fast refinement
 routines bit for bit, including 127,920 fallback decisions. Cases include
 signed zero, many exponent pairs on each side of the 24-bit shift bound,
 and all eight row addresses.
+
+### Shared index-key reads for million-token prompts
+
+Estimated 0.65 h prototype and 0.20 h host verification. T512/Q8/S6 reads 16 copies
+of a 256 MiB BF16 index cache at 1M, or 16.384 µs per token at 512 GB/s.
+A single 16-way multicast per shard needs 1.024 µs/token DRAM and at least
+~2 µs/token across six source NoCs. At peak the FPU issues four tiles per 32 keys
+per worker, about 2 µs/token at 64 cycles per tile. Prior pairwise sharing
+suggests scalar scoring can hide much of the traffic gain. Test exact selected
+IDs and outputs, and separate data wait from score filtering costs.
+
+Prototype and host verification took 0.06 h. Six source workers each
+read two full 32-key pages per round and multicast to 16 query workers.
+Each worker uses the last 48 KiB of SUMS for three such pairs during
+the scan. Registration follows cache insertion and normalization. IQ
+occupies just the first 8 KiB of the same allocation until the scan
+ends. Direct reads handle both edges, sparse windows with fewer than
+512 active rows, or starts before 32768. A separate credit counter per
+slot prevents any fast consumer from releasing a late reader's bytes.
+
+Host simulation checked every prefix through 1048064 for aligned shared
+ranges and conservative progression of 32,780 rank/offset schedules
+around all cutoff boundaries. In each simulated round, assume the two
+lookahead pages must have arrived before releasing a cutoff, but conservatively
+delay granting their credits until after the cutoff. For device checks
+use `--multicast-index --check-transport` alongside Q8/S6, split index,
+lookahead and prefetch. This requires every rank-local ID and every
+output head to match direct index reads exactly.
+
+Batch profiling. 1797583990 compared schedule 0 and 2 for B4 at
+127, 511, 4096, and 32768 positions. The latter reduced 32768 from
+407.08 to 296.15 µs and 127 from 218.03 to 107.88 µs with identical
+results. 1797584003 showed no benefit from the B16 tagged-read and
+paired-score variants at 32768, costing 332.54 and 332.82 µs against
+329.53 for independent filtered scans.

@@ -164,6 +164,19 @@ void kernel_main() {
             cb_push_back(WEIGHTS, 1);
             const auto lo = s.lo;
             const auto hi = s.hi;
+#ifdef MULTICAST_INDEX
+            const auto begin_shared = shared_begin(start, id % SHARDS);
+            const auto end_shared = shared_end(start, live, id % SHARDS);
+            const auto loader = get_arg_val<uint32_t>(SENDER_ARG + 2);
+            auto credit = [&](uint32_t sem) {
+                noc_semaphore_inc(get_noc_addr(loader >> 16, loader & 65535, get_semaphore(sem)), 1);
+                noc_async_atomic_barrier();
+            };
+            // Cache insertion and its normalization alias are now drained.
+            if (begin_shared < end_shared) {
+                credit(REGISTER);
+            }
+#endif
 #ifdef SPLIT_INDEX
             static_assert(QUERIES == 8 && CHUNK == 6144 && TOKENS <= EPOCH);
             uint32_t sizes[4] = {}, threshold[4] = {};
@@ -377,9 +390,25 @@ void kernel_main() {
                 reserve += reserved - begin;
 #endif
                 const auto dst = get_write_ptr(IK_RM);
-                fetch_page(k, dst);
-                if (second) {
-                    fetch_page(k + 32, dst + 8192);
+#ifdef MULTICAST_INDEX
+                const bool shared = begin_shared <= k && k < end_shared;
+                const auto pair = (k - begin_shared) / 64;
+                const auto slot = pair % PAIRS;
+                const bool odd = ((k - begin_shared) & 32) != 0;
+                if (shared) {
+                    if (!odd) {
+                        noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), pair + 1);
+                    }
+                    // IQ only uses the first 8 KiB until the SUMS phase.
+                    const auto addr = get_read_ptr(SUMS) + (1 + slot) * PAIR_BYTES + (odd ? 8192 : 0);
+                    noc_async_read(get_noc_addr(addr), dst, 8192);
+                } else
+#endif
+                {
+                    fetch_page(k, dst);
+                    if (second) {
+                        fetch_page(k + 32, dst + 8192);
+                    }
                 }
 #ifdef SCAN_PROFILE
                 issue += stamp() - reserved;
@@ -409,6 +438,13 @@ void kernel_main() {
 #endif
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, pages);
+#ifdef MULTICAST_INDEX
+                // The source can only wrap after every reader released
+                // both pages. No acknowledgement for the final send.
+                if (shared && odd && k + 64 * PAIRS < end_shared) {
+                    credit(CREDIT + slot);
+                }
+#endif
 #ifdef SCAN_PROFILE
                 barrier += stamp() - wait_begin;
 #endif

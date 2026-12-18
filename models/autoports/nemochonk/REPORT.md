@@ -1,4 +1,4 @@
-Current item: Tune expert DRAM requests under full-batch routing and check session accuracy | Started 2026-12-18T08:54:19Z | Next: Check prompt-only HTTP sessions and 64-row expert reductions | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Place expert readers on bank rows and test multicast index scans | Started 2026-12-18T08:56:52Z | Next: Check HTTP prefix fixes and evaluate the prefill tail | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -996,3 +996,29 @@ Estimate 0.15 h to reduce the B16 573 µs sampler with signed-word extrema and s
 1797583936 B1 MoE schedule 7 vs 4103/8199 exact. L5 131.91 vs 133.69/134.99, L27 131.61 vs 133.55/135.01, L14 131.87 vs 134.85/134.19 µs. Retain 7. 1797583954 GDP L0 B16 gather 0/1/2/3 160.22/157.08/158.64/157.38 µs. Repeat 0/1 with direct tiled readout. 1797583990 DSA B4 schedule 2 passes, 32768 407.08→296.15 and 4096 271.38→166.16 µs. 1797584003 B16 32768 heads_filter/tag/pair 329.53/332.54/332.82, retain filter.
 
 1797583968 fused B16 weight ablations. L27 87 experts takes 594.30 µs. Suppressing W1/W2/both after first stripe gives 413.66/441.40/352.29. L5 97 experts 627.08 vs 423.38/459.56/352.59. With both weights present, suppressing W1 and W2 matmuls except first K only saves 23/13 µs. 1797583433 feedback at B16 C32768 has 119.80 distinct of 160, reuse 64 simulates 129.38/131.50 loads, expert DRAM 425.76 µs vs perfect 391.02. At 130.44 misses × 6 or 8 transactions per stripe, cutting the number of packets in half at 12 cycles saved per transaction could save 4.06 µs in issues alone. More important, 7 consumers per bank use default VC assignment. Try static virtual channels to reduce contention. Estimate 0.13 h. Aim at 15–30 µs per layer.
+
+08:56 UTC. 1797584020, B4 pool, exact warm vs cold on every logit row after restoring 128, 32768 and 33792 tokens. Independent rescore follows. These controls exercise the adapter directly, with no scheduler sharing generated pages. Agent trajectory resumes from token 33811 after a 19-token suffix.
+
+### 1797584020-03cd66f2e6
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| short | all from 128 | 354 | 0.0013864 | 0.0053872 | 98.59% | pass |
+| short | 128–255 | 105 | 0.0029552 | 0.0146634 | 99.05% |  |
+| short | 256–383 | 121 | 0.0010233 | 0.0048792 | 97.52% |  |
+| short | 384–511 | 128 | 0.0004428 | 0.0024748 | 99.22% |  |
+| long_32768 | all from 32768 | 482 | 0.0019703 | 0.0066734 | 98.76% | pass |
+| long_32768 | 32768–32895 | 128 | 0.0045840 | 0.0148642 | 98.44% |  |
+| long_32768 | 32896–33023 | 98 | 0.0015174 | 0.0048012 | 97.96% |  |
+| long_32768 | 33024–33151 | 128 | 0.0007942 | 0.0035776 | 99.22% |  |
+| long_32768 | 33152–33279 | 128 | 0.0008793 | 0.0026814 | 99.22% |  |
+| agent_33811 | all from 33811 | 512 | 0.0020071 | 0.0083382 | 99.22% | pass |
+| agent_33811 | 33792–33919 | 109 | 0.0024651 | 0.0113095 | 97.25% |  |
+| agent_33811 | 33920–34047 | 128 | 0.0020410 | 0.0064172 | 99.22% |  |
+| agent_33811 | 34048–34175 | 128 | 0.0019844 | 0.0066617 | 100.00% |  |
+| agent_33811 | 34176–34303 | 128 | 0.0018005 | 0.0077015 | 100.00% |  |
+| agent_33811 | 34304–34431 | 19 | 0.0006953 | 0.0035615 | 100.00% |  |
+
+1797584152, B16 control vs one-transaction lookahead on W1/W2/both. L27 613.72 vs 615.34/622.62/615.23 µs, L5 645.20 vs 648.42/653.99/654.01, L61 604.61 vs 616.22/611.50/616.28. Exact outputs. Keep untagged.
+
+Estimate 0.2 h to reserve the fastest NoC0 DRAM reader positions for heavy stripes. Prior placement assigns some east-bank consumers to columns 3–5 despite a common right-bank optimum in column 7. See gpt_oss stream.bank_workers and row_placement. Target 8–15% of the expert weight stalls, 20–40 µs B16 or 0.56–1.12 ms per decode. At prefill L5, 1797578363 lane spread 0.71 ms. Aim at 0.25–0.5 ms per T2048 E. Try one placement preferring east and one preferring the bank row. Multicast index trial estimate 0.85 h including simulation. 16 users of each BF16 page can meet at a single issuer per shard, 16.38→1.02 µs/token DRAM floor and ~2 µs/token source NoC lower bound. Test synthetic full and partial prefixes against unicast first.

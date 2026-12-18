@@ -99,6 +99,19 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 #endif
     return index == SHARDS ? count : ((count + 31) / 32) * index / SHARDS * 32;
 }
+#ifdef MULTICAST_INDEX
+constexpr uint32_t CREDIT = 8, ARRIVED = 11, REGISTER = 12;
+constexpr uint32_t READERS = WORKERS / SHARDS, PAIRS = 3, PAIR_BYTES = 16384;
+static_assert(TOKENS == EPOCH && READERS == 16 && SHARDS == 6 && QUERIES == 8);
+// All 16 query groups on a shard cover this aligned interior. Leave
+// ragged edges, current cache writes and partial windows to direct reads.
+constexpr uint32_t shared_begin(uint32_t start, uint32_t shard) { return boundary(start + TOKENS, shard); }
+constexpr uint32_t shared_end(uint32_t start, uint32_t live, uint32_t shard) {
+    const auto lo = shared_begin(start, shard);
+    const auto hi = boundary(start, shard + 1);
+    return live != TOKENS || start < 32768 || hi <= lo ? lo : lo + (hi - lo) / 64 * 64;
+}
+#endif
 // A six-worker group owns four pairs of output rows, in the same
 // order as two consecutive four-query, two-worker groups.
 struct Scan {

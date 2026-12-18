@@ -67,6 +67,8 @@ def run(
     short_direct,
     prefetch_index,
     scan_profile,
+    multicast_index,
+    check_transport,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -123,14 +125,7 @@ def run(
     if dump_row is not None:
         assert 0 <= dump_row < tokens and prefix + dump_row >= 2048
         probe = (dump_row, upload(torch.zeros((end + 31) // 32, 128, dtype=torch.int32)))
-    op = bind(
-        mesh,
-        inputs,
-        out,
-        *state,
-        block,
-        selected=selected,
-        timing=timing,
+    options = dict(
         worker_limit=workers,
         queries=queries,
         fabric=fabric,
@@ -164,10 +159,21 @@ def run(
         split_direct=split_direct,
         short_direct=short_direct,
         prefetch_index=prefetch_index,
-        scan_profile=scan_profile,
         refine=refine,
         canonical=canonical,
         metadata=state[0] if pad_to else None,
+    )
+    op = bind(
+        mesh,
+        inputs,
+        out,
+        *state,
+        block,
+        selected=selected,
+        timing=timing,
+        scan_profile=scan_profile,
+        multicast_index=multicast_index,
+        **options,
     )
     op()
 
@@ -177,6 +183,18 @@ def run(
         return y[:tokens]
 
     got = read()
+    if check_transport:
+        assert multicast_index
+        control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
+        control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
+        reference = bind(mesh, inputs, control, *state, block, selected=control_ids, **options)
+        reference()
+        assert torch.equal(read(control).view(torch.int32), got.view(torch.int32))
+        for expected, actual in zip(
+            ttnn.get_device_tensors(control_ids), ttnn.get_device_tensors(selected), strict=True
+        ):
+            assert torch.equal(ttnn.to_torch(expected), ttnn.to_torch(actual))
+        print("all output heads and rank-local IDs match direct index reads exactly")
     if profile:
         data = ttnn.to_torch(ttnn.get_device_tensors(timing)[0]).float()
         data = data[data[:, 1] > 0]
@@ -336,6 +354,8 @@ def main():
     parser.add_argument("--block", type=int, default=32)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--scan-profile", action="store_true")
+    parser.add_argument("--multicast-index", action="store_true")
+    parser.add_argument("--check-transport", action="store_true")
     parser.add_argument("--workers", type=int, default=110)
     parser.add_argument("--queries", type=int, default=4)
     parser.add_argument("--fabric", action="store_true")
@@ -444,6 +464,8 @@ def main():
                 a.short_direct,
                 a.prefetch_index,
                 a.scan_profile,
+                a.multicast_index,
+                a.check_transport,
             )
     finally:
         ttnn.close_mesh_device(mesh)
