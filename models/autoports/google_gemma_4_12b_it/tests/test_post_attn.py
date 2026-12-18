@@ -46,7 +46,7 @@ NAMES = [
 
 def show_prof(p, dt):
     """p: [NW, 64] cycles. writer stamps 0..14, reader start 32, seg ends 33..35, ring-full stall 40..42."""
-    pf = p[pa.NW]
+    pf, pg, pr = p[pa.NW], p[pa.NW + 1], p[pa.NW + 2]
     p = p[: pa.NW]
     t0 = p[:, 0].min()
     end = (p[:, 14] - t0).max().item()
@@ -69,6 +69,18 @@ def show_prof(p, dt):
         14: "fab sent2",
     }
     print("    F: " + "  ".join(f"{n} {(int(pf[i]) - int(t0)) / 1350.0:.1f}" for i, n in fn.items()))
+    rel = lambda v: (int(v) - int(t0)) / 1350.0
+    print(
+        "    G: "
+        + "  ".join(
+            f"{n} {rel(pg[i]):.1f}"
+            for i, n in enumerate(["start", "zeroed", "x gathered", "x mcast done", "h gathered", "h mcast done"])
+        )
+    )
+    print(
+        "    R: "
+        + "  ".join(f"r{r} in {rel(pr[3*r-2]):.1f} rinv {rel(pr[3*r-1]):.1f} out {rel(pr[3*r]):.1f}" for r in (1, 2, 3))
+    )
     for j, n in enumerate(["O", "GU", "D"]):
         col = (p[:, 33 + j] - t0).float() / 1350.0
         st = p[:, 40 + j].float() / 1350.0
@@ -110,7 +122,7 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
         prof_d = None
         if os.environ.get("P4_PROF") == "1" and full:
             prof_d = ttnn.from_torch(
-                torch.zeros(pa.NW + 1, 64, dtype=torch.int32),
+                torch.zeros(pa.NW + 3, 64, dtype=torch.int32),
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 device=mesh,

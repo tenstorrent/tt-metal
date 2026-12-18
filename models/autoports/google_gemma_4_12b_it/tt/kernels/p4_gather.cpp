@@ -7,6 +7,7 @@
 // Runtime args: mx0, my0, mx1, my1, n_rect [, prof_addr]
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/tensor/tensor_accessor.h"
 
 constexpr uint32_t cb_a = get_compile_time_arg_val(0);
 constexpr uint32_t cb_x = get_compile_time_arg_val(1);
@@ -15,7 +16,13 @@ constexpr uint32_t sem_hg_id = get_compile_time_arg_val(3);
 constexpr uint32_t sem_x_id = get_compile_time_arg_val(4);
 constexpr uint32_t sem_h_id = get_compile_time_arg_val(5);
 constexpr uint32_t NW = get_compile_time_arg_val(6);
+constexpr uint32_t cb_prof = get_compile_time_arg_val(7);
 constexpr uint32_t T16 = 2048, KTX = 120, KTH = 240;
+#ifdef P4_PROF
+#define STAMP(i) prof[i] = get_timestamp_32b()
+#else
+#define STAMP(i)
+#endif
 
 FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr) {
     if (noc_index == 0) {
@@ -41,6 +48,10 @@ void kernel_main() {
     const uint32_t n_rect = get_arg_val<uint32_t>(a++);
     const uint32_t a_base = get_write_ptr(cb_a);
     const uint32_t x_base = get_write_ptr(cb_x);
+#ifdef P4_PROF
+    volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_prof));
+#endif
+    STAMP(0);
 
     // rows 16..31 are never written by workers: keep them finite
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
@@ -53,9 +64,11 @@ void kernel_main() {
         noc_async_read(zeros, a_base + t * T16 + 1536, MEM_ZEROS_SIZE);
     }
     noc_async_read_barrier();
+    STAMP(1);
 
     volatile tt_l1_ptr uint32_t* xg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xg_id));
     noc_semaphore_wait_min(xg, NW);
+    STAMP(2);
     bcast(
         x_base,
         KTX * T16,
@@ -64,8 +77,10 @@ void kernel_main() {
         mcast_addr(mx0, my0, mx1, my1, get_semaphore(sem_x_id)),
         n_rect);
 
+    STAMP(3);
     volatile tt_l1_ptr uint32_t* hg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_hg_id));
     noc_semaphore_wait_min(hg, NW);
+    STAMP(4);
     bcast(
         a_base,
         KTH * T16,
@@ -73,4 +88,13 @@ void kernel_main() {
         mcast_addr(mx0, my0, mx1, my1, a_base),
         mcast_addr(mx0, my0, mx1, my1, get_semaphore(sem_h_id)),
         n_rect);
+    STAMP(5);
+#ifdef P4_PROF
+    {
+        constexpr auto prof_args = TensorAccessorArgs<8>();
+        const auto prof_t = TensorAccessor(prof_args, get_arg_val<uint32_t>(5), 256);
+        noc_async_write(get_write_ptr(cb_prof), prof_t.get_noc_addr(get_arg_val<uint32_t>(6)), 256);
+        noc_async_write_barrier();
+    }
+#endif
 }

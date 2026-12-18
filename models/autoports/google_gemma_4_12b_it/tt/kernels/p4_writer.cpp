@@ -162,6 +162,18 @@ void kernel_main() {
             p[i] = 0;
         }
     }
+    // ---- O input: multicast by F into cb_a
+    {
+        volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in0_id));
+        cb_reserve_back(cb_a, KTO);
+        noc_semaphore_wait_min(sem, 1);
+        STAMP(1);
+        cb_push_back(cb_a, KTO);
+        cb_reserve_back(cb_a, KTH - KTO);  // filler, see compute
+        cb_push_back(cb_a, KTH - KTO);
+    }
+
+    // residual and gammas are needed only after all-reduce 1: read them after O's input is exposed
     cb_reserve_back(cb_xres, NC);
     cb_reserve_back(cb_gam, 2 * NC);
     {
@@ -176,17 +188,6 @@ void kernel_main() {
     }
     cb_push_back(cb_xres, NC);
     cb_push_back(cb_gam, 2 * NC);
-
-    // ---- O input: multicast by F into cb_a
-    {
-        volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in0_id));
-        cb_reserve_back(cb_a, KTO);
-        noc_semaphore_wait_min(sem, 1);
-        STAMP(1);
-        cb_push_back(cb_a, KTO);
-        cb_reserve_back(cb_a, KTH - KTO);  // filler, see compute
-        cb_push_back(cb_a, KTH - KTO);
-    }
 
     // ---- all-reduce 1
     send_partials(fx, fy, x_base, col0);

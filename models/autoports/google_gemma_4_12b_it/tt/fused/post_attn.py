@@ -240,7 +240,7 @@ def build_program(
         cbd(CB_XO, f32, 4096, NC, wcrs),
         cbd(CB_XOB, bf, 2048, NC, wcrs),
         cbd(CB_ONES, bf, 2048, 1, wcrs),
-        cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs.merge(fcrs)),
+        cbd(CB_PROF, ttnn.uint32, 256, 1, wcrs.merge(fcrs).merge(gcrs).merge(rcrs)),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect_fr, initial_value=0) for i in range(11)]
 
@@ -350,12 +350,16 @@ def build_program(
         [prof.buffer_address(), NW] if prof is not None else []
     )
     fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar, CB_PROF]
-    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW]
+    g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF] + (ta(prof) if prof is not None else [])
     g_rt = ttnn.RuntimeArgs()
-    g_rt[G_CORE[0]][G_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect]
-    red_ct = [CB_X, CB_RINV, SEM_RP, SEM_RINV, NW, nrounds_r]
+    g_rt[G_CORE[0]][G_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect] + (
+        [prof.buffer_address(), NW + 1] if prof is not None else []
+    )
+    red_ct = [CB_X, CB_RINV, SEM_RP, SEM_RINV, NW, nrounds_r, CB_PROF] + (ta(prof) if prof is not None else [])
     red_rt = ttnn.RuntimeArgs()
-    red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect]
+    red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect] + (
+        [prof.buffer_address(), NW + 2] if prof is not None else []
+    )
     redc_ct = [CB_X, CB_RINV, NW, nrounds_r, f32_bits(1.0 / 3840.0), f32_bits(1e-6)]
 
     DM = ttnn.DataMovementConfigDescriptor
@@ -428,6 +432,7 @@ def build_program(
                 core_ranges=gcrs,
                 compile_time_args=g_ct,
                 runtime_args=g_rt,
+                defines=pdef,
                 config=DM(processor=P0, noc=N1),
             ),
             ttnn.KernelDescriptor(
@@ -436,6 +441,7 @@ def build_program(
                 core_ranges=rcrs,
                 compile_time_args=red_ct,
                 runtime_args=red_rt,
+                defines=pdef,
                 config=DM(processor=P0, noc=N1),
             ),
             ttnn.KernelDescriptor(
