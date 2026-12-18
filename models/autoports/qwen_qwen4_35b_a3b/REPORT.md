@@ -182,3 +182,8 @@
   EOS p 0.372 → 0.194 (KL 0.92). So split ≠ unsplit bit-exact is expected; accuracy is judged by aggregate KL on the
   goldens. Precision lever: fp32 g/xn in the prefill HC mix moved logits KL mean 0.131 → 0.073 (being adopted if
   cheap). Permanent test: same-Tp prefix bit-exactness + chunked-vs-oneshot bounds (tests/debug_prefill_causal.py).
+- 13:00 GDN half (agent): B=1 150 → 129 µs (weight reads split 1:1 over NOC0/NOC1: ~293 → ~430 GB/s; constants
+  multicast), B=32 730 → 561 µs (per-user decay applied as an SFPU scalar instead of a broadcast tile: S update
+  11.3k → 5.7k ticks/user). Active-slot mask in GDN (inactive S/conv rows bit-identical, ~0 cost); token clamp
+  verified. Whole model B=1 4K: 11.80 ms (util 0.347), GDN 142 µs in the model. Tried without gain: HiFi2 projection
+  (unpack-bound), DRAM read chains (k streams/bank), per-chip bank maps (chip0 already the late chip).
