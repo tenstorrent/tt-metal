@@ -202,10 +202,21 @@ void kernel_main() {
                 }
             }
         };
+#ifdef AMM_IN0_B0FIRST  // (GCB5 A/B hook PIPE_B0FIRST: block 0 alone on the banks first, then WIN in flight)
+        issue(0);
+        noc_async_read_barrier_with_trid(1);
+        landed[0] = true;
+        push_prefix();
+        for (uint32_t b = 1; b <= WIN && b < NB; ++b) {
+            issue(b);
+        }
+        for (uint32_t b = 1; b < NB; ++b) {
+#else
         for (uint32_t b = 0; b < WIN; ++b) {
             issue(b);
         }
         for (uint32_t b = 0; b < NB; ++b) {
+#endif
             noc_async_read_barrier_with_trid((b % WIN) + 1);
             landed[b] = true;
             if (b + WIN < NB) {

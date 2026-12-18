@@ -271,6 +271,9 @@ ProgramDescriptor build_descriptor(
     if (const auto w = debug::get("PIPE_IN0W"); w.has_value()) {  // GCB5 A/B hook: the activation reads in flight
         k0.defines.emplace_back("IN0_WIN", *w);
     }
+    if (debug::get("PIPE_B0FIRST") == std::optional<std::string>("1")) {  // GCB5 A/B hook: DIRECT's block 0 alone first
+        k0.defines.emplace_back("AMM_IN0_B0FIRST", "1");
+    }
     k0.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1,
                                              .noc = swap ? NOC::NOC_0 : NOC::NOC_1};
 
