@@ -84,7 +84,7 @@ def wave_times(timing, selected, flags):
     )
 
 
-def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_norm=False):
+def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_norm=False, batches=(1, 16)):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
     router, bias = packed[0][:2]
@@ -112,7 +112,7 @@ def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_
         scale = scale / scale.sum(1, keepdim=True) * 8
         expected = cpu_packed(packed, true_x, ids, scale, factors=factors, low_a="A" in mode)
         previous = {}
-        for rows in (1, 16):
+        for rows in batches:
             baseline = None
             for version in variants:
                 flags = () if version == "base" else tuple(version.split("+"))
@@ -155,13 +155,20 @@ def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_
                     assert torch.equal(partials.view(torch.int32), baseline[0].view(torch.int32))
                     assert torch.equal(record.view(torch.int32), baseline[1].view(torch.int32))
                 if version in previous:
-                    torch.testing.assert_close(previous[version], result[:1], rtol=0, atol=0)
-                previous[version] = result[:1]
+                    first, old_partial, old_record = previous[version]
+                    torch.testing.assert_close(first, result[:1], rtol=0, atol=0)
+                    overlap = min(rows, old_partial.shape[1])
+                    assert torch.equal(
+                        old_partial[:, :overlap].view(torch.int32), partials[:, :overlap].view(torch.int32)
+                    )
+                    assert torch.equal(old_record[:, :overlap].view(torch.int32), record[:, :overlap].view(torch.int32))
+                previous[version] = result[:1], partials, record
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
+    ap.add_argument("--batches", nargs="+", type=int, choices=range(1, 17), default=[1, 16])
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--modes", nargs="+", choices=["S", "A", "X", "XA"], default=["S", "A", "X", "XA"])
@@ -210,7 +217,17 @@ def main():
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, golden, ckpt, visit, args.modes, ["base", *args.compare], args.precise_situ, args.precise_norm)
+            check(
+                mesh,
+                golden,
+                ckpt,
+                visit,
+                args.modes,
+                ["base", *args.compare],
+                args.precise_situ,
+                args.precise_norm,
+                args.batches,
+            )
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

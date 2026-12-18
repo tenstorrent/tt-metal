@@ -73,6 +73,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:07 | Interleaved gate and up columns | 0.1 | 0.04 | Both O and OW native builds passed. Verified 54288 gate/up sequences and unchanged TMXACD instructions. |
 | 22:09 | Forward complete activation rows directly into CB47 | 0.14 | 0.04 | Native multicast and unicast builds passed. Simulated 1337 waves at 1–32 active positions. |
 | 22:12 | Batch disjoint W2 projections across expert boundaries | 0.11 | 0.04 | Native compilation and unchanged TMXACD verified. The host schedule test covered 1304 cases and 2248736 token assignments. |
+| 22:15 | B16 activation exchange hardware comparison | 0.08 | 0.016 | 2178331683 passed all 50 comparisons across four ranks at B1 and B16. |
 
 ### Device results on 8f3296e606b
 
@@ -434,3 +435,17 @@ At 32 bytes per cycle and 1350 MHz, one 18 KiB message takes at least 0.43 µs a
 At 2048 tokens the two long inputs require 1158 and 1171 activation blocks across all three output partitions. Pairing only adjacent blocks of the same expert cuts this to 722 and 732 batches. S also permits aligned neighbors from different experts if a sorted merge proves their token sets disjoint. This leaves 588 and 596 batches. At 512 positions, the decline is from 345 and 363 to 232 and 221. Restricting the proof to nonoverlapping token ranges would leave 638 and 652 batches at 2048.
 
 A cross-expert pair holds two independent two-column products in four destination tiles, with a weight change between them. Both use the original K and expert order. No speculative restore crosses such a pair. If half the measured two milliseconds on the down projection scales with batch count, the expected saving is at most 0.19 ms before merge overhead. The host test checked all route orderings, weight loads, prefetch dependencies and ring capacities on every saved visit, both contiguous and strided token ownership and synthetic inputs through 704 tokens per partition.
+
+### Measured B16 exchange
+
+Job 2178331683 used XA with NORM and SITU on visits 0, 5, 18, 23 and 47 of micro_fp32. The base option was the three-row early read path. Main adds ROUTE, SINGLE, BLOCK and PUSH. The median B16 visit had 46 selected experts in six waves. All times are µs. The result column is measured to the last worker, excluding input upload. Trace includes both probe I/O and timing records.
+
+| Option | B1 result | B16 barrier | B16 gather | B16 result | B16 trace |
+|---|---:|---:|---:|---:|---:|
+| Base | 87.85 | 2.10 | 35.07 | 609.03 | 663.52 |
+| Main | 79.38 | 2.18 | 34.02 | 587.85 | 665.98 |
+| Main + RELAY | 79.85 | 1.93 | 14.06 | 480.08 | 541.60 |
+| Main + ROWCAST | 79.75 | 5.09 | 10.13 | 463.62 | 521.89 |
+| Main + ROWSEND | 79.46 | 1.73 | 10.05 | 444.18 | 500.14 |
+
+All raw FP32 rank partials and route records matched the corresponding baseline within each batch. The first position matched across batch sizes. Maximum TP-sum relative errors against FP32 were 0.0004374 at B1 and 0.0004429 at B16. At 199 full waves in 2c8aaec2bc, saving 23.97 µs per full gather would yield 4.77 ms before changes in other timings or shorter final waves. This is a projection. No integrated speed was measured in that probe.
