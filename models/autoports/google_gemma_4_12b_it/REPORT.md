@@ -92,8 +92,17 @@ reproduced the same error on CPU with fp32 activations and emulated bfp8 weights
 recorded here; a bf16-weight TT measurement for the delta is pending (decode kernels take wdtype).
 
 ### 5. Evals (served, against the card, 95% intervals)
-Short checkpoint GPQA-10 running (commit 942454e4fe6). Long evals (GPQA-198, tau2) not started. Setup vs card:
-`evals/README.md`.
+Setup vs card and every known difference: `evals/README.md` (thinking on, t=1.0 top_p 0.95 top_k 64, 0-shot CoT,
+"Answer: X", choices shuffled, max_tokens 32768, 16 concurrent). Served default (fast) build, async decode, device sampling.
+
+| eval | commit | score | 95% CI | card | wall | tokens | notes |
+|---|---|---|---|---|---|---|---|
+| GPQA-10 (short) | 942454e4fe6 | 80.0% (8/10) | [49.0, 94.3] | 78.8 | 620 s | | no cap hits, replies clean |
+| GPQA-198 (Diamond) | 9be19eb4e36 | 69.7% (138/198) | [63.0, 75.7] | 78.8 | 4969 s (1.38 h) | 2.56 M out; median 11.7K, p90 21.7K per reply | 6 replies hit the 32768 cap without an answer (1 degenerate "re-re-re" loop, 5 unfinished reasoning); by domain: physics 89.5% (77/86), chemistry 52.7% (49/93), biology 63.2% (12/19) |
+
+GPQA-198 is below the card outside its interval. Triage (accuracy skill, failures + controls vs fp32): in progress,
+see below. Served speed during the eval: ~590 tok/s total at 16 running requests (server log), i.e. ~37 tok/s per user
+at contexts of ~5-20K.
 
 ## Served checks per commit
 | commit | API parameter tests (tt-inference-server 560d03fc) | determinism probe | notes |
@@ -102,7 +111,7 @@ Short checkpoint GPQA-10 running (commit 942454e4fe6). Long evals (GPQA-198, tau
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark
-(greedy, no min_tokens) 0. The adapter prints `host_sampled_steps` / `total_steps` every 60 s and at exit.
+(greedy, no min_tokens) 0; during GPQA-198 0 of 171857. The adapter prints `host_sampled_steps` / `total_steps` every 60 s and at exit.
 
 ## Choices and why
 - Decode: each layer is two fused programs (P1, P4) plus stock ops for KV update, SDPA decode and concat-heads; the LM

@@ -89,7 +89,8 @@ def main():
     do_long = os.environ.get("SA_LONG", "1") == "1"
     chunk = int(os.environ.get("SA_CHUNK", "2048"))
     out_path = os.environ.get("SA_OUT", "")
-    max_len = 33280 if do_long else 4096
+    replay = [t for t in os.environ.get("SA_REPLAY", "").split(",") if t]  # goldens/replay/<name> (replay_ref.py)
+    max_len = int(os.environ.get("SA_MAXLEN", 33280 if (do_long or replay) else 4096))
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
     report = {"p0": p0, "chunk": chunk}
@@ -120,9 +121,10 @@ def main():
             r = acc.compare_logits(lg, ref[p0 - 1 : S - 1].float(), offset=p0 - 1, role=role)
             report[name] = r
             print(f"{name} [{p0-1},{S-1}) {time.time()-t0:.0f}s:", acc.format_report(r), flush=True)
-        if do_long:
-            f = safe_open(f"{GOLD}/long32k.safetensors", "pt")
-            meta = json.load(open(f"{GOLD}/long32k.json"))
+        longs = (["long32k"] if do_long else []) + [f"replay/{r}" for r in replay]
+        for lname in longs:
+            f = safe_open(f"{GOLD}/{lname}.safetensors", "pt")
+            meta = json.load(open(f"{GOLD}/{lname}.json"))
             ids = f.get_tensor("ids")
             tail = f.get_tensor("tail_logits")
             P = meta["n_prompt"]
@@ -134,10 +136,17 @@ def main():
             lg = torch.cat([first[None], decode(M, cache, ids, P, P + n - 1, tabs)])
             role = torch.tensor(meta["role"])
             r = acc.compare_logits(lg, tail[:n].float(), offset=P - 1, role=role)
-            report["long32k"] = r
+            if lname != "long32k":  # replay: also the reference/TT probability of each forced token
+                tgt = ids[P : P + n].long()
+                pr = torch.softmax(tail[:n].float(), -1).gather(1, tgt[:, None])[:, 0]
+                pt = torch.softmax(lg.float(), -1).gather(1, tgt[:, None])[:, 0]
+                r["p_forced_ref_mean"], r["p_forced_tt_mean"] = pr.mean().item(), pt.mean().item()
+                r["p_forced_ref_tail64"], r["p_forced_tt_tail64"] = pr[-64:].mean().item(), pt[-64:].mean().item()
+            report[lname] = r
             print(
-                f"long32k prefill {P} in {t1-t0:.1f}s, positions [{P-1},{P+n-1}):",
+                f"{lname} prefill {P} in {t1-t0:.1f}s, positions [{P-1},{P+n-1}):",
                 acc.format_report(r),
+                {k: round(v, 4) for k, v in r.items() if k.startswith("p_forced")},
                 flush=True,
             )
         M.release_persistent_capture()
