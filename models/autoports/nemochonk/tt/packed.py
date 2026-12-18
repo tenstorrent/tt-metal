@@ -12,10 +12,10 @@ class Packed:
 
         prompt = model.prompt
         rows = width * self.segment
-        if width not in (4, 16) or rows not in prompt.bindings or width > model.capacity:
-            raise ValueError("Packing needs 4 or 16 lanes with a matching physical prompt bucket")
+        if width not in (4, 8, 16) or rows > prompt.sizes[-1] or width > model.capacity:
+            raise ValueError("Packing needs 4, 8 or 16 lanes within the allocated prompt workspace")
         self.width = width
-        self.fallback = Packed(model, cache, 4) if width == 16 else None
+        self.fallback = Packed(model, cache, 4) if width > 4 else None
         self.rt = rt = prompt.rt
         self.tokens = prompt.tokens
         self.host = prompt.host_tokens
@@ -26,7 +26,12 @@ class Packed:
         self.outputs = []
         x = prompt.residuals
         exchange = prompt.exchange
-        base = prompt.bindings[rows].programs
+        # A 1024-row binding only supplies embedding and feed-forward
+        # programs. Keep it out of the single-prompt bucket/trace list.
+        binding = prompt.bindings.get(rows)
+        if binding is None:
+            binding = prompt.bind(model, cache, rows)
+        base = binding.programs
         ops = [base[0]]
         self.boundaries = []
         for i, (kind, layer) in enumerate(zip(model.pattern, model.layers, strict=True)):
@@ -67,9 +72,9 @@ class Packed:
         rt.sync()
 
     def select(self, count):
-        # Only consume a 2048-row replay when it can replace four
-        # width-four groups (or three groups and two serial calls).
-        if self.width == 16 and count < 14:
+        # A larger trace may substitute for width-four groups and at
+        # most two serial requests. Keep it idle below this occupancy.
+        if self.width > 4 and count < self.width - 2:
             return self.fallback.select(count)
         return self if count >= 3 else None
 

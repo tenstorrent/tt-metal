@@ -31,7 +31,7 @@ class TestDispatch(unittest.TestCase):
 
     def test_large_prompt_trace_sizing(self):
         extra = ["--prefill-4096", "--users", "16"]
-        for width, reserve in ((0, 96000000), (4, 128000000), (16, 192000000)):
+        for width, reserve in ((0, 96000000), (4, 128000000), (8, 160000000), (16, 192000000)):
             flags = [*extra, "--pack-prefill", str(width)]
             for size in (None, reserve, reserve + 4096):
                 args = options(flags + (["--trace-bytes", str(size)] if size else []))
@@ -141,6 +141,7 @@ class TestDispatch(unittest.TestCase):
         for extra, width, trace in (
             ([], 4, 96000000),
             (["--pack-prefill", "0"], 0, 64000000),
+            (["--pack-prefill", "8"], 8, 128000000),
             (["--pack-prefill", "16"], 16, 160000000),
             (["--trace-bytes", "160000000"], 4, 160000000),
             (["--users", "2"], 0, 64000000),
@@ -214,6 +215,21 @@ class TestDispatch(unittest.TestCase):
                     self.assertFalse(resolve(module, *argv, "--no-device-prefill").device_prefill)
                     self.assertEqual(args.prefix_slots, slots)
                     self.assertTrue(args.prefix_prompt_only)
+
+    def test_middle_profile(self):
+        from . import check_packed
+
+        with (
+            patch("sys.argv", ["check_packed", "goldens", "--dry-run", "--pack-prefill", "8"]),
+            patch("builtins.print") as output,
+        ):
+            check_packed.main()
+            record = json.loads(output.call_args.args[0])
+            launch = options(record["flags"])
+            self.assertEqual(
+                (launch.users, launch.pack_prefill, launch.trace_bytes, launch.kv_tokens), (16, 8, 128000000, 526336)
+            )
+            self.assertEqual([pt["users"] for pt in record["points"]], [1, 8, 16])
 
     def test_wide_profile(self):
         from . import check_packed

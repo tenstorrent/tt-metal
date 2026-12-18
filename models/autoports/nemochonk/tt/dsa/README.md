@@ -1340,3 +1340,25 @@ original selector in order. The same IDs matched a stable CPU top-k,
 including the 131072-key limit, tiny scores, saturated
 digits and exact ties. Use `dual_tags` with direct input reads and
 `group_tags` with grouped reads. The established paths are unchanged.
+
+### Captured long-context queries with 32768 historical keys
+
+B1 replay harness estimate 0.08 h, implementation 0.03 h. Use
+`tt.dsa.check` with `--replay-index` and a directory or list of
+individual prompt captures. `--positions` sets the retained history
+length, default 32768. `--replay-row` chooses a row within each
+capture. For BF16 tests, decode the earlier compressed K/V values
+exactly to BF16 and take current K/V from the projection. Use cached
+normalized index keys and the actual query, index queries and head
+weights. Randomize pages identically for each schedule. At 32768
+the index and selected K/V read floors remain 16.38 and 4.10 µs.
+Test all ID positions, every head and cache copies against the same
+checks as other standalone cases. The CPU extraction checks covered
+40 even and odd windows on all eight layers from 1797589892.
+
+A CPU estimate using these projected inputs and FP32 dot products
+against the final 32768 historical keys from each capture gave
+2.98 histogram iterations on average over 4096 queries. The busiest
+worker had 276 winners on average, 424 at p95, and 501 at maximum
+out of 512 locally available keys. The real workload has markedly
+uneven selections, beyond the uniform 32 winners per worker average.

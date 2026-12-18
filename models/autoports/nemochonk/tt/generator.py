@@ -98,8 +98,8 @@ class Generator:
             )
         self.model = model
         if pack_prefill:
-            if pack_prefill not in (4, 16) or max_batch_size < pack_prefill:
-                raise ValueError("Use four or sixteen packed lanes within the configured capacity")
+            if pack_prefill not in (4, 8, 16) or max_batch_size < pack_prefill:
+                raise ValueError("Use four, eight or sixteen packed lanes within the configured capacity")
             self.model.pack_prefill = pack_prefill
         self.packed_groups = 0
         self.packed_rows = 0

@@ -9,6 +9,7 @@ from threading import Barrier
 
 import torch
 
+from ..tt.cache_size import CacheSize
 from ..tt.dispatch import WIDE_TRACE_BYTES, ring_option
 from .check_model import GREEDY, complete
 from .check_server import server
@@ -24,12 +25,13 @@ def groups(stats, offset):
     return dict(
         prompt_groups=[len(r["starts"]) for r in rows],
         packed_groups=sum(r.get("packed_groups", 0) for r in rows),
+        eight_groups=sum(r.get("packed_groups") == 1 and 6 <= r.get("packed_rows", 0) <= 8 for r in rows),
         wide_groups=sum(r.get("packed_groups") == 1 and r.get("packed_rows", 0) >= 14 for r in rows),
     )
 
 
 def compare(base, args, ids, stats, seeded):
-    users = args.users
+    users = 8 if args.pack_prefill == 8 else args.users
     prompts = [make_prompt(ids, args.generate, 1, i) for i in range(users)]
     barrier = Barrier(users, timeout=60)
 
@@ -46,13 +48,14 @@ def compare(base, args, ids, stats, seeded):
     # Arrival order is external. Verify every ID even when fragmentation
     # forces a fallback. Require a real large trace for each policy.
     name = "seeded" if seeded else "greedy"
-    attempts = 3 if args.pack_prefill == 16 else 1
+    metric = {8: "eight_groups", 16: "wide_groups"}.get(args.pack_prefill)
+    attempts = 3 if metric else 1
     for attempt in range(attempts):
         offset = stats.stat().st_size
         with ThreadPoolExecutor(users) as pool:
             concurrent = list(pool.map(ask, range(users)))
         counters = {**groups(stats, offset), **step_counts(stats, offset)}
-        covered = args.pack_prefill != 16 or counters["wide_groups"]
+        covered = metric is None or counters[metric]
         suffix = "" if covered else f"-fallback-{attempt}"
         Path(f"cold-{name}{suffix}.json").write_text(
             json.dumps(dict(prompts=prompts, serial=serial, concurrent=concurrent, **counters)) + "\n"
@@ -72,14 +75,14 @@ def compare(base, args, ids, stats, seeded):
             raise AssertionError((name, "first token differences", changes[:4]))
         if covered:
             return
-    raise RuntimeError("No 14–16 request wave reached the large trace")
+    raise RuntimeError(f"No request wave reached the width-{args.pack_prefill} trace")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("goldens", type=Path)
     p.add_argument("--cache", type=Path)
-    p.add_argument("--pack-prefill", type=int, choices=(0, 4, 16), default=4)
+    p.add_argument("--pack-prefill", type=int, choices=(0, 4, 8, 16), default=4)
     p.add_argument("--trace-bytes", type=int)
     p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--ready-timeout", type=int, default=1800)
@@ -92,6 +95,19 @@ def main():
         args.trace_bytes = WIDE_TRACE_BYTES if args.pack_prefill == 16 else 128000000
     profile = plan("standard")
     profile["points"] = [point for point in profile["points"] if point["length"] == 128]
+    if args.pack_prefill == 8:
+        # Keep the full B16 server, context and KV pool. Add the middle
+        # throughput point with the same launch and three repeats.
+        minimum = CacheSize(8 * (128 + 128), 8)
+        profile["points"].insert(
+            1,
+            dict(
+                profile["points"][-1],
+                users=8,
+                minimum_slots_with_guards=minimum.slots,
+                minimum_kv_bytes_per_chip=minimum.kv_bytes,
+            ),
+        )
     args.users = profile["users"]
     args.context = profile["context"]
     args.kv_tokens = profile["kv_tokens"]

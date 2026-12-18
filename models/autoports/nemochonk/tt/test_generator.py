@@ -436,29 +436,33 @@ class GeneratorTest(unittest.TestCase):
             group.ops = (observe,)
             return group
 
-        group = bind(16)
-        before = runtime.traces.copy()
-        group.capture()
-        group.capture()
-        self.assertEqual(len(runtime.traces), len(before) + 2)
-        for count, expected_calls in [(16, [16]), (15, [16]), (14, [16]), (13, [4] * 3), (8, [4] * 2), (2, [])]:
-            lanes = list(reversed(range(16)))[:count]
-            table = torch.arange(64, 0, -1).view(16, 4)[:count]
-            chunks = [torch.arange(128 - i * 5) + i for i in range(count)]
-            args = chunks, [0] * count, table, lanes, gen.cache, [True] * count
-            backend.packed = None
-            reference = gen.prefill(*args)
-            state = list(backend.state)
-            pages = gen.cache.clone()
-            backend.packed = group
-            calls.clear()
-            self.assertTrue(torch.equal(gen.prefill(*args), reference))
-            self.assertEqual(calls, expected_calls)
-            self.assertEqual(backend.state, state)
-            self.assertTrue(torch.equal(gen.cache, pages))
-        group.release()
-        group.release()
-        self.assertEqual(runtime.traces, before)
+        for width, cases in [
+            (16, [(16, [16]), (15, [16]), (14, [16]), (13, [4] * 3), (8, [4] * 2), (2, [])]),
+            (8, [(16, [8, 8]), (12, [8, 4]), (8, [8]), (7, [8]), (6, [8]), (5, [4]), (2, [])]),
+        ]:
+            group = bind(width)
+            before = runtime.traces.copy()
+            group.capture()
+            group.capture()
+            self.assertEqual(len(runtime.traces), len(before) + 2)
+            for count, expected_calls in cases:
+                lanes = list(reversed(range(16)))[:count]
+                table = torch.arange(64, 0, -1).view(16, 4)[:count]
+                chunks = [torch.arange(128 - i * 5) + i for i in range(count)]
+                args = chunks, [0] * count, table, lanes, gen.cache, [True] * count
+                backend.packed = None
+                reference = gen.prefill(*args)
+                state = list(backend.state)
+                pages = gen.cache.clone()
+                backend.packed = group
+                calls.clear()
+                self.assertTrue(torch.equal(gen.prefill(*args), reference))
+                self.assertEqual(calls, expected_calls)
+                self.assertEqual(backend.state, state)
+                self.assertTrue(torch.equal(gen.cache, pages))
+            group.release()
+            group.release()
+            self.assertEqual(runtime.traces, before)
 
     def test_serial_prefill_preserves_each_final_row(self):
         model, gen, runtime, backend = engine(4)

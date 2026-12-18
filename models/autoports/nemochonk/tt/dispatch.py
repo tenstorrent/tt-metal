@@ -9,7 +9,7 @@ HEAD_PRECISION = "bfp8"
 DEFAULT_TRACE_BYTES = 64_000_000
 PACKED_TRACE_BYTES = 96_000_000
 WIDE_TRACE_BYTES = 160_000_000
-TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 16: 192_000_000}
+TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 8: 160_000_000, 16: 192_000_000}
 
 
 def service_options(parser):
@@ -22,14 +22,16 @@ def service_options(parser):
     parser.add_argument(
         "--pack-prefill",
         type=int,
-        choices=(0, 4, 16),
-        help="Short cold prompt packing. 16 adds an experimental large trace, 0 disables",
+        choices=(0, 4, 8, 16),
+        help="Short cold prompt packing. 8 or 16 adds an experimental large trace, 0 disables",
     )
 
 
 def resolve_service(args):
     reserves = (
-        TRACE_BYTES_4096 if args.prefill_4096 else {0: DEFAULT_TRACE_BYTES, 4: PACKED_TRACE_BYTES, 16: WIDE_TRACE_BYTES}
+        TRACE_BYTES_4096
+        if args.prefill_4096
+        else {0: DEFAULT_TRACE_BYTES, 4: PACKED_TRACE_BYTES, 8: 128_000_000, 16: WIDE_TRACE_BYTES}
     )
     # A caller reserving the smaller historical arena can retain that
     # memory budget without also needing to disable packing explicitly.

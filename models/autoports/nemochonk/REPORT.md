@@ -1,4 +1,4 @@
-Current item: Audit the two SWE short task trajectories and patches | Started 2026-12-18T12:47:04Z | Next: Verify solver results and inspect TTFT accounting | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Check the eight-prompt trace and attention on captured keys | Started 2026-12-18T12:48:11Z | Next: Audit the SWE verifier results and active decode wall | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -753,3 +753,7 @@ SWE replay estimate 0.17 h. CPU measurements from two tasks repeated with indepe
 12:45 UTC. Estimate 0.19 h. Existing teacher recordings use single-request decode after capturing all buckets at 16 slots. Compare the actual 16-row decode trace to its one-row counterpart across all 262144 scores for four teacher windows, with heterogeneous prompt lengths, pages and slots. Every fixed text replays with the same chunk boundaries. Separate opt-in B1 tagged histogram trial 0.15 h. Avoid waiting for all 24 writes and 24 increments per round by publishing a phase in the high count bits. Prior histogram stage 16.9 µs at 32768. Aim to hide 3–6 µs, requiring exact sets even for all ties.
 
 12:47 UTC. Four independent host tests passed on page allocation and permutation coverage. Queue simultaneous teacher comparison to 1797596661 at 2048, 16 slots, 73728 context and 589312 requested KV. Score four eligible windows across physical slot moves at phases 31, 0 and 1 of every page. Diagnostic path samples no tokens. Estimate 0.17 h for the SWE short audit including verifier and served measurements.
+
+12:48 UTC. SWE 1797597639 pydata__xarray-3993 submitted after 15 calls. Reviewed commands with corresponding response IDs. Local git history d089df385 and 492303924 matches the two original 2019 blame entries, no fix retrieved. The patch modifies DataArray.integrate in xarray/core/dataarray.py. The requests task is still generating. Prefix-enabled trace arena leaves 1564293120 B per chip free.
+
+Estimate 0.12 h for 8-way prompt trace. Project 235–250 ms vs 287 ms with four at a time. A physical 1024 FFN bucket is internal to packed requests. For sparse attention, 4096 captured queries across eight layers averaged 2.98 digit passes. The busiest worker had 276 winners on average vs 32 with a perfectly uniform split. Estimate 0.11 h for realistic checks against 32768 actual keys.

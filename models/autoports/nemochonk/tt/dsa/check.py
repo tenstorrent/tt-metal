@@ -108,14 +108,92 @@ def seed_cache(model, cache, ckpt, folder, rt):
     print("seeded KV with short reference projections and noisy continuation")
 
 
+def captured_inputs(data, p, row):
+    """Use the preceding p captured keys with one actual projected query."""
+    first = int(data["prefix"]) + row - p
+    end = first + p
+    assert 0 <= row < data["projected"].shape[1] and p >= 2048 and first >= 0
+    projected = data["projected"][:, row].float()
+    q = projected[:, :1024].reshape(1, 16, 256)
+    iq = data["iq"][row].float().reshape(1, 4, 128)
+    mix = data["mix"][row].float().reshape(1, 4)
+    # Current IK in the captured cache has already undergone K LayerNorm.
+    ik = data["keys"].reshape(-1, 128)[first : end + 1].float()
+    assert torch.equal(projected[0, 1536:2048], iq.flatten())
+    assert torch.equal(projected[0, 2240:2244], mix.flatten())
+    packed = data["kv"][first // 2 : (end + 1) // 2]
+    previous = unpack_rows(cache_rows(packed)[first % 2 : first % 2 + p])
+    kv = torch.cat((previous, projected[:1, 1024:1536]))
+    assert kv.shape == (p + 1, 512) and ik.shape == (p + 1, 128)
+    return q, kv, iq, ik, mix
+
+
+def replay_index(mesh, ckpt, options):
+    assert not options.batch and not options.compare_groups and options.groups == 1
+    files = []
+    for source in options.replay_index:
+        files.extend(sorted(source.glob("capture_*.pt")) if source.is_dir() else [source])
+    assert files
+    modes = list(dict.fromkeys(["dual_prefix", *options.replay_modes]))
+    if options.index_mode:
+        modes = list(dict.fromkeys(["dual_prefix", options.index_mode]))
+    for file in files:
+        data = torch.load(file, map_location="cpu", weights_only=True, mmap=True)
+        layer = int(data["layer"])
+
+        def w(key):
+            return ckpt(f"layers.{layer}.attention." + key)
+
+        for p in options.positions:
+            inputs = captured_inputs(data, p, options.replay_row)
+            seed = torch.get_rng_state()
+            baseline = None
+            for mode in modes:
+                torch.set_rng_state(seed)
+                print("capture", file.name, "row", options.replay_row, "mode", mode)
+                result = run(
+                    mesh,
+                    inputs,
+                    w,
+                    None,
+                    [p],
+                    options.block,
+                    options.timing,
+                    options.ties,
+                    options.dump_scores,
+                    options.compressed,
+                    mode,
+                    1,
+                    options.profile,
+                )
+                if baseline is None:
+                    baseline = result
+                else:
+                    assert torch.equal(result[0].view(torch.int32), baseline[0].view(torch.int32))
+                    assert torch.equal(result[1], baseline[1])
+                    print("recorded query produced identical heads and ordered IDs to", modes[0])
+
+
 def run(
-    mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False, index_mode=None, groups=1
+    mesh,
+    inputs,
+    w,
+    gold,
+    positions,
+    block,
+    timing,
+    ties=False,
+    dump=False,
+    compressed=False,
+    index_mode=None,
+    groups=1,
+    profile=False,
 ):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
     rows = max(positions) + 1
     assert rows > 0
-    if rows > len(q):
+    if rows > len(ik):
         print("Using extended synthetic caches beyond real position", len(q) - 1)
     kv = extend(kv, rows)
     ik = extend(ik, rows)
@@ -181,6 +259,7 @@ def run(
     selected = upload(torch.full((batch, 2048), -1, dtype=torch.int32))
     addrs = [vectors_tt.buffer_address() + offset * 2 for offset in (0, 1024, 1280, 1536, 2048, 2176)]
     trace = [upload(torch.zeros(batch, -(-rows // 32), 32, dtype=torch.int32))] if dump else []
+    profile_marks = [upload(torch.zeros((64, 16), dtype=torch.int32))] if profile else []
     part = bind(
         mesh,
         [],
@@ -193,6 +272,7 @@ def run(
         score_trace=trace[0] if dump else None,
         index_mode=index_mode,
         groups=groups,
+        timing=profile_marks[0] if profile else None,
     )
     core = ttnn.CoreCoord(0, 1)
     send = ttnn.KernelDescriptor(
@@ -209,7 +289,7 @@ def run(
     program = part.exchange.program(build) if part.exchange else build()
 
     def op():
-        ttnn.generic_op([vectors_tt, *state, selected, *trace, out], program)
+        ttnn.generic_op([vectors_tt, *state, selected, *trace, *profile_marks, out], program)
 
     print(f"positions {positions}, block {block}")
     op()
@@ -265,7 +345,7 @@ def run(
         projected = F.linear(got[user].flatten(), w("wo.weight"))
         target = (
             gold["attention_output"][p]
-            if p < len(q) and not ties
+            if gold is not None and p < len(q) and not ties
             else F.linear(expected[user].flatten(), w("wo.weight"))
         )
         ok &= compare(f"row {user} projected", projected, target)
@@ -282,6 +362,12 @@ def run(
         t = traced_us(mesh, op, group=4)
         print(f"trace {t:.3f} us")
         torch.testing.assert_close(result(), got, rtol=0, atol=0)
+    if profile:
+        data = torch.cat([ttnn.to_torch(t) for t in ttnn.get_device_tensors(profile_marks[0])]).float() / 1350
+        print(
+            "us by stage: ready, score, select, TP, merge, attention, total, histogram, filter, distribute, QK, softmax, PV, reduce, score wait"
+        )
+        print("p50", data.median(0).values.tolist(), "max", data.amax(0).tolist())
     assert ok
     return got, rank_ids[0] if reference_ids else None
 
@@ -289,8 +375,12 @@ def run(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("goldens", type=Path)
+    parser.add_argument("--replay-index", nargs="+", type=Path, help="Captured DSA prompt windows or their directory")
+    parser.add_argument("--replay-row", type=int, default=0)
+    parser.add_argument("--replay-modes", nargs="+", default=["dual_prefix", "dual_group", "dual_tags", "group_tags"])
+    parser.add_argument("--profile", action="store_true", help="Record B1 stage timestamps")
     parser.add_argument("--layer", type=int, default=5)
-    parser.add_argument("--positions", type=int, nargs="+", default=[0, 17, 32, 235, 511])
+    parser.add_argument("--positions", type=int, nargs="+")
     parser.add_argument("--block", type=int, default=32)
     parser.add_argument("--batch", action="store_true")
     parser.add_argument("--timing", action="store_true")
@@ -320,6 +410,8 @@ def main():
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--compare-groups", action="store_true")
     a = parser.parse_args()
+    if a.positions is None:
+        a.positions = [32768] if a.replay_index else [0, 17, 32, 235, 511]
     a.positions *= a.repeat
     if a.index_mode == "owners":
         assert a.batch and len(a.positions) == 16
@@ -327,15 +419,20 @@ def main():
     torch.set_num_threads(4)
     torch.manual_seed(27)
     ckpt = Checkpoint(snapshot_path())
-    gold = torch.load(a.goldens / f"layer_{a.layer:02d}.pt", weights_only=True, map_location="cpu")
+    if not a.replay_index:
+        gold = torch.load(a.goldens / f"layer_{a.layer:02d}.pt", weights_only=True, map_location="cpu")
 
     def w(key):
         return ckpt(f"layers.{a.layer}.attention." + key)
 
-    inputs = projections(gold["attention_input"], w)
+    if not a.replay_index:
+        inputs = projections(gold["attention_input"], w)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
+        if a.replay_index:
+            return replay_index(mesh, ckpt, a)
+        assert not a.profile or not a.batch
         cases = [a.positions] if a.batch else [[p] for p in a.positions]
         for case in cases:
             seed = torch.get_rng_state()
@@ -357,6 +454,7 @@ def main():
                         a.compressed,
                         "dual" if a.index_mode == "owners" and groups == 1 else a.index_mode,
                         groups,
+                        a.profile,
                     )
                 )
             if a.compare_groups:

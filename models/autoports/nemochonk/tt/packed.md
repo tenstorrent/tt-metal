@@ -236,3 +236,21 @@ two-trial medians with the same model resident, in ms.
 | 15 × 128 | 925.48 | 572.51 | 459.94 |
 | 14 × 128 | 867.15 | 555.45 | 459.14 |
 | 14 × 5–127 | 735.88 | 525.85 | 460.57 |
+
+### Eight-lane experiment
+
+At 12:46 UTC estimate 0.09 agent h. In job 1797597506, width 16
+removed ~113 ms from four groups of four. Of the 460 ms remaining,
+the latest T2048 input, dense and expert kernels cost about 209 ms.
+Half the independent per-lane work plus the estimated T1024 programs
+gives ~235–250 ms at eight lanes. Two four-lane groups took 286 ms.
+Trial at six to eight rows against width four in the same process.
+Width eight retains the four-lane fallback and adds a projected
+36 MB on top of ~71 MB on B16. Reserve 128 MB, or 160 MB with
+4096-row prompts. Width sixteen remains an independent opt-in.
+No changes to KV budgets, admission delays or serial prompt buckets.
+
+At 12:47 UTC this took 0.03 agent h through 56 CPU checks.
+Use `--pack-prefill 8` with `tt.check_packed`, then
+`serving.check_packed`. The HTTP probe keeps the full sixteen-user
+memory budget and adds B8 between B1 and B16.

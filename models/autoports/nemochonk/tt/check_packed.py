@@ -89,8 +89,10 @@ def trial(model, data, trials):
     width = group.width
     random = torch.Generator().manual_seed(123)
     all_tables = (1 + torch.randperm(4 * width, generator=random, dtype=torch.int32)).reshape(width, 4)
-    slots = [3, 1, 2, 0] if width == 4 else [*torch.randperm(15, generator=random).add(1).tolist(), 0]
+    slots = [3, 1, 2, 0] if width == 4 else [*torch.randperm(width - 1, generator=random).add(1).tolist(), 0]
     cases = ([128] * 4, [127, 5, 33, 83], [128] * 3, [17, 61, 113])
+    if width == 8:
+        cases = ([128] * 8, [128] * 7, [128] * 6, [127, 5, 33, 83, 117, 49])
     if width == 16:
         cases = ([128] * 16, [128] * 15, [128] * 14, [127, 5, 33, 83, 117, 49, 23] * 2)
     expected_groups = expected_rows = 0
@@ -169,7 +171,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
-    p.add_argument("--pack-prefill", type=int, choices=(4, 16), default=4)
+    p.add_argument("--pack-prefill", type=int, choices=(4, 8, 16), default=4)
     p.add_argument("--trace-bytes", type=int)
     p.add_argument("--trials", type=int, default=3)
     ring_option(p)
