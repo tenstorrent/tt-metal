@@ -112,6 +112,12 @@ P4_BLOCK = int(
     os.environ.get("GEMMA4_P4_BLOCK", "20")
 )  # tiles per ring block (measured best at 24 workers; 0: largest that divides every stage)
 ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing ablations (test_decode_model)
+# P4 of layer i fills the first PRELOAD_K blocks of layer i + 1's P1 weight ring after its own weights (DRAM is idle
+# in P4's all-reduce / norm tail); that P1 starts with them in L1 (p4_reader.cpp PRE_OUT / PRE_IN)
+PRELOAD = os.environ.get("GEMMA4_PRELOAD", "1") == "1"
+PRELOAD_K = int(os.environ.get("GEMMA4_PRELOAD_K", "11"))
+P1_NBUF = 12
+PRE_TAG0 = 0x50000
 
 
 KCHUNK = {True: int(os.environ.get("GEMMA4_SDPA_KC_G", "256")), False: int(os.environ.get("GEMMA4_SDPA_KC_S", "128"))}
@@ -160,6 +166,10 @@ class DecodeLayer:
         self.post = p4.PostAttnWeights(mesh, lw, cfg, i, wdtype)
         self.progs = {}
         self.p2 = {}
+        # set by DecodeModel: the layer whose P1 runs right after this layer's P4 (None: something else runs
+        # between), and whether this layer's P1 runs right after another layer's P4
+        self.next_layer = None
+        self.has_prev = False
 
     def build(self, bk: Bucket, ready_sem, parity):
         """Programs for this layer in bucket bk; reads x[parity], writes x[1 - parity]."""
@@ -170,10 +180,16 @@ class DecodeLayer:
         rope = bk.rope[self.kind]
         kv8 = bk.kv8[self.kind] if kv_fused(bk.B) else None
         assert kv8 is None or bk.th == 16, "the fused KV-cache update uses [16, 32] k / v tiles"
-        pr1 = p1.build_program(self.mesh, self.pre, bk.xb[parity], rope, bk.pos, q, k, v, bk.B, bk.th, kv8=kv8)
+        pre_on = PRELOAD and "p1" not in ABLATE and "p4" not in ABLATE
+        want = PRE_TAG0 + self.i if (pre_on and self.has_prev) else 0
+        pr1 = p1.build_program(
+            self.mesh, self.pre, bk.xb[parity], rope, bk.pos, q, k, v, bk.B, bk.th, kv8=kv8, pre_want=want
+        )
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)] + (list(kv8) if kv8 else [])
         attn = bk.attn[self.kind]
         xres, xo, xob = bk.xf[parity], bk.xf[1 - parity], bk.xb[1 - parity]
+        nx = self.next_layer
+        assert not (pre_on and nx) or (P4_BLOCK == 20 and PRELOAD_K < P1_NBUF), "preload: P1's ring geometry"
         # GEMMA4_P4_PROF_LAYER=i: layer i's P4 writes its stage stamps (tests/test_post_attn.py show_prof) to self.p4prof
         prof = None
         if os.environ.get("GEMMA4_P4_PROF_LAYER") == str(self.i):
@@ -198,8 +214,10 @@ class DecodeLayer:
             num_bufs=P4_NBUF,
             block_tiles=P4_BLOCK,
             prof=prof,
+            pre=(nx.pre, PRE_TAG0 + nx.i, PRELOAD_K, P1_NBUF) if (pre_on and nx is not None) else None,
         )
         io4 = [attn, xres, xo, xob, self.post.w["o"], self.post.w["gu"], self.post.w["d"], self.post.gam(bk.th)]
+        io4 += [nx.pre.w] if (pre_on and nx is not None) else []
         io4 += [prof] if prof is not None else []
         self.progs[key] = (pr1, io1, pr4, io4)
         return self.progs[key]
@@ -317,6 +335,8 @@ class DecodeModel:
         self.groups = vllm_layer_groups(cfg)
         t0 = time.time()
         self.layers = [DecodeLayer(mesh, cfg, i, wdtype=wdtype) for i in self.layer_ids]
+        for a, b in zip(self.layers, self.layers[1:]):
+            a.next_layer, b.has_prev = b, True
         t1 = time.time()
         self.table = lm.load_embedding(mesh)
         self.lm = lm.LMHeadWeights(mesh, cfg)

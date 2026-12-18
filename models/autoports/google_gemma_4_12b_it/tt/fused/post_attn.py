@@ -72,7 +72,8 @@ G_CORE = (10, 6)
     CB_XOB,
     CB_ONES,
     CB_PROF,
-) = range(19)
+    CB_PRE,
+) = range(20)
 (
     SEM_IN0,
     SEM_REM,
@@ -220,8 +221,12 @@ def build_program(
     layer_scalar=None,
     prof=None,
     th=32,
+    pre=None,
 ):
-    """th: activation tile height (rows per tile, >= batch): 1, 2, 4, 8, 16 or 32."""
+    """th: activation tile height (rows per tile, >= batch): 1, 2, 4, 8, 16 or 32.
+    pre: (W1, tag, k, p1_nbuf): preload the first k blocks of the next layer's P1 weight stream (pre_attn weights
+    W1, same block geometry) into the L1 of that P1's ring after this program's own weights (p4_reader.cpp
+    PRE_OUT); the next P1 takes them only if it finds tag there."""
     assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
     kto = W.kto
@@ -270,7 +275,9 @@ def build_program(
         return ttnn.CBDescriptor(total_size=page * ntiles, core_ranges=cores, format_descriptors=[fmt])
 
     bf, f32 = ttnn.bfloat16, ttnn.float32
-    cbs = [
+    # CB_PRE first: it lands at the L1 address of the next P1's ring, also its program's first CB
+    cbs = [cbd(CB_PRE, W.wdtype, tb, bt * pre[3], wcrs, tiny=False)] if pre is not None else []
+    cbs += [
         cbd(CB_A, bf, 2048, KTH, rect_f),
         cbd(CB_X, bf, 2048, KTX, rect_fr),
         cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs, tiny=False),
@@ -309,6 +316,10 @@ def build_program(
         rd = [banks[i], (banks[i] + i) & 3, len(segs)]
         for addr, nb in segs:
             rd += [addr, nb]
+        if pre is not None:
+            W1, tag, k, _ = pre
+            addr1, nb1 = W1.stream(i, tb)
+            rd += [addr1, min(k, nb1), tag]
         rd_rt[c[0]][c[1]] = rd
         wr_rt[c[0]][c[1]] = (
             [
@@ -372,6 +383,7 @@ def build_program(
     ]
     wr_ct += ta(xres) + ta(gam) + ta(xo) + ta(xob) + (ta(prof) if prof is not None else [])
     pdef = [("P4_PROF", "1")] if prof is not None else []
+    rdef = pdef + ([("PRE_OUT", "1")] if pre is not None else [])
     cp_ct = [
         CB_A,
         CB_W,
@@ -454,9 +466,10 @@ def build_program(
                 kernel_source=f"{KDIR}/p4_reader.cpp",
                 source_type=FILE,
                 core_ranges=wcrs,
-                compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_PROF],
+                compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_PROF]
+                + ([CB_PRE, pre[3]] if pre is not None else []),
                 runtime_args=rd_rt,
-                defines=pdef,
+                defines=rdef,
                 config=DM(processor=P1, noc=N0),
             ),
             ttnn.KernelDescriptor(

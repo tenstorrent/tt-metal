@@ -6,8 +6,19 @@
 //
 // Compile-time args: cb_w, block_tiles, tile_bytes, page_bytes, pages_per_block, num_bufs
 // Runtime args: bank_id, vc, then nseg, then per segment: addr (byte address inside the bank), num_blocks
+//
+// Ring preload across programs (P4 of layer i -> P1 of layer i + 1, which runs right after it on the same cores):
+//   PRE_OUT (P4): after its own weights, reads the first pre_k blocks of the next P1's weight stream into cb_pre
+//     (which sits at the L1 address of P1's ring: both are their program's first CB) and writes a tag
+//     {PRE_MAGIC, pre_tag, pre_k} into the ring's last block. CT 7 cb_pre, 8 the P1 ring's block count;
+//     RT after the segments: pre_addr, pre_k, pre_tag.
+//   PRE_IN (P1): if the tag in its ring's last block is {PRE_MAGIC, want, k}, the first k blocks are already in
+//     place: it clears the tag, pushes them and streams the rest. Any other tag (P1 of the first layer, a P4 that
+//     did not preload, a different L1 placement) reads everything from DRAM. RT after the segments: want (0 = off).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+
+constexpr uint32_t PRE_MAGIC = 0x9E3779B9u;
 
 void kernel_main() {
     constexpr uint32_t cb_w = get_compile_time_arg_val(0);
@@ -40,6 +51,25 @@ void kernel_main() {
         total += seg_blocks[s];
     }
     uint32_t seg = 0, seg_issued = 0, src_off = 0;
+#ifdef PRE_IN
+    {
+        const uint32_t want = get_arg_val<uint32_t>(a++);
+        volatile tt_l1_ptr uint32_t* tag =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base + (num_bufs - 1) * block_bytes);
+        if (want != 0 && tag[0] == PRE_MAGIC && tag[1] == want) {
+            const uint32_t k = tag[2];
+            tag[0] = 0;
+            tag[1] = 0;
+            if (k > 0 && k < num_bufs && k <= seg_blocks[0]) {
+                cb_reserve_back(cb_w, block_tiles * k);
+                cb_push_back(cb_w, block_tiles * k);
+                issued = pushed = seg_issued = k;
+                src_off = k * block_bytes;
+                wr = cb_base + k * block_bytes;
+            }
+        }
+    }
+#endif
     uint64_t base = get_noc_addr_from_bank_id<true>(bank_id, seg_addr[0]);
     noc_async_read_one_packet_set_state<true>(base, page_bytes, vc);
 
@@ -95,6 +125,30 @@ void kernel_main() {
         }
 #endif
     }
+#ifdef PRE_OUT
+    {
+        constexpr uint32_t cb_pre = get_compile_time_arg_val(7);
+        constexpr uint32_t pre_bufs = get_compile_time_arg_val(8);
+        const uint32_t pre_addr = get_arg_val<uint32_t>(a++);
+        const uint32_t pre_k = get_arg_val<uint32_t>(a++);
+        const uint32_t pre_tag = get_arg_val<uint32_t>(a++);
+        if (pre_k > 0) {
+            auto& pi = get_local_cb_interface(cb_pre);
+            const uint32_t pbase = pi.fifo_limit - pi.fifo_size;
+            const uint64_t src = get_noc_addr_from_bank_id<true>(bank_id, pre_addr);
+            noc_async_read_set_trid(0);
+            for (uint32_t off = 0; off < pre_k * block_bytes; off += page_bytes) {
+                noc_async_read(src + off, pbase + off, page_bytes);
+            }
+            noc_async_read_barrier();
+            volatile tt_l1_ptr uint32_t* tag =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pbase + (pre_bufs - 1) * block_bytes);
+            tag[1] = pre_tag;
+            tag[2] = pre_k;
+            tag[0] = PRE_MAGIC;
+        }
+    }
+#endif
 #ifdef P4_PROF
     prof[63] = 0xabcd1234u;
 #endif

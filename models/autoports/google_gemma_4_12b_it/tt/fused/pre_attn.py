@@ -161,6 +161,12 @@ class PreAttnWeights:
         self._g = torch.cat([lw_per_chip[0]["q_norm"], lw_per_chip[0]["k_norm"]])
         self._gam = {}
 
+    def stream(self, i, tb, bt=20):
+        """Worker i's weight stream: (byte address inside its bank, blocks of bt tiles)."""
+        ntiles = 2 * KTX * len(self.plan[i][0])
+        assert ntiles % bt == 0
+        return self.w.buffer_address() + self.offs[i] * tb, ntiles // bt
+
     def gam(self, th):
         """[th, 2*hd] rows replicated: q_norm | k_norm, [th, 32] tiles."""
         if th not in self._gam:
@@ -328,8 +334,11 @@ def build_program(
     num_bufs=12,
     fidelity=ttnn.MathFidelity.HiFi2,
     kv8=None,
+    pre_want=0,
 ):
-    """kv8: (k8, v8) from kv8_tensors: also write the bfp8 new K/V rows for P2's fused cache update."""
+    """kv8: (k8, v8) from kv8_tensors: also write the bfp8 new K/V rows for P2's fused cache update.
+    pre_want: nonzero = take the ring blocks the previous program (this layer's predecessor's P4, build_program's
+    pre) left in L1 under this tag (p4_reader.cpp PRE_IN); the ring is the program's first CB for that."""
     assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
     ws, banks = workers()
     hd = W.hd
@@ -360,8 +369,8 @@ def build_program(
     bf, f32 = ttnn.bfloat16, ttnn.float32
     nt = 2 * MAXU
     cbs = [
+        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs, tiny=False),  # first: at the L1 address P4's CB_PRE preloads
         cbd(CB_X, bf, t16, KTX, rect.merge(fcrs)),
-        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs, tiny=False),
         cbd(CB_Y, f32, t32, nt, wcrs),
         cbd(CB_SQ, f32, t32, nt, wcrs),
         cbd(CB_ONES, bf, 2048, 1, wcrs, tiny=False),
@@ -389,7 +398,8 @@ def build_program(
         us, touched, sl = W.plan[i]
         ntiles = 2 * KTX * len(us)
         assert ntiles % bt == 0
-        rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, W.w.buffer_address() + W.offs[i] * tb, ntiles // bt]
+        addr, nb = W.stream(i, tb, bt)
+        rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, addr, nb, pre_want]
         nsl, heads = W.peers[i]
         wr = [len(us), gam.buffer_address(), rope.buffer_address(), pos.buffer_address()]
         wr += [q.buffer_address(), k.buffer_address(), v.buffer_address()]
@@ -436,6 +446,7 @@ def build_program(
             core_ranges=wcrs,
             compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS],
             runtime_args=rd_rt,
+            defines=[("PRE_IN", "1")],
             config=DM(processor=P1, noc=N0),
         ),
         ttnn.KernelDescriptor(
