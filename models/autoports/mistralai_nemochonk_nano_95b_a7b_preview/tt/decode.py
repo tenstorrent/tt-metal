@@ -129,7 +129,8 @@ class DecodeStep:
                 from .mqa import golden as mg
 
                 prog = MqaMixer(mesh, st, self.land, self.caches["mqa"][b.idx], mg.load_weights(b),
-                                self.model.mixer_w[i], mqa_io, max_ctx=(self.W + 15) // 16 * 16 * 128,
+                                self.model.mixer_w[i], mqa_io,
+                                max_ctx=(self.W + 15) // 16 * 16 * self.caches["mqa"][b.idx].block_size,
                                 gamma=ckpt.vec(mp + "attention_norm.weight"),
                                 read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
                                 placement=lay["stream"], ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity,

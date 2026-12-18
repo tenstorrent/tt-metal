@@ -18,7 +18,7 @@ import ttnn
 
 from .ccl import LineAllGather
 from .hub import D, Hub, ResidualState, rows_for
-from .program import KERNEL_DIR, FusedProgram, Role, Variant, tile_bytes
+from .program import KERNEL_DIR, NO_SEM, FusedProgram, Role, Variant, crs, tile_bytes
 from .resident import Landings, grid_cores
 from .streamer import EPI_NONE, Dest, Job, Streamers, noc_xy
 
@@ -118,14 +118,17 @@ class GdpMixer:
     def __init__(self, mesh, state: ResidualState, landings: Landings, gdp_resident, consts, slot_tab, weights, *,
                  gamma, read_logits, write_logits, retention_logits, placement, ccl_core, relay_core,
                  users_per_core=1, parity=0, block_tiles=12, ring_blocks=16, max_inflight=2, trace=True,
-                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None):
+                 weight_tensor=None, wdtype=ttnn.bfloat8_b, head=None, cache_name=None, gather=True):
         """weights: tt/gdp/decode.py GdpWeights of the block (host fp32); consts: its GdpDecode (head constants +
         the layer's GdpState); gdp_resident: tt/gdp/role.py GdpResident (placement map, landing, constants);
         slot_tab: the [1, 32] uint32 slot table (row -> state slot).
         head: None = this program writes its own update at its tail (tail_write). Or (prev_write_logits,
         prev_retention_logits, zcount_prev): the hub writes the previous sublayer's update at its head and this
         program's update is left in z[parity] for the next program's head (zcount_out: its entry count per hub core;
-        zcount_prev None = 0, host-written). "first": no write at all (the first program after the embedding)."""
+        zcount_prev None = 0, host-written). "first": no write at all (the first program after the embedding).
+        gather: the projection outputs go to an L1 buffer on the relay core (per (row tile, head): the head's landing
+        slots, the gate tile in each), and the relay multicasts each head's slots to its column once (many small
+        multicasts from the 32 streamers into overlapping columns serialise: 83 us at B=16)."""
         from ..gdp import decode as gd
         from ..gdp import role as gr
 
@@ -167,6 +170,21 @@ class GdpMixer:
         w_proj = [gd.projection_weight(weights, c).T.contiguous() for c in range(TP)]  # [4640, 3072]
         runs = gr.landing_runs()  # (head or None, first tile, first slot, count)
 
+        NS = gr.LAND_SLOTS
+        HB = NS * tb_act  # one head's landing bytes
+        if gather:
+            import torch
+
+            gb = RT * gd.H_LOCAL * HB
+            shard = ttnn.ShardSpec(crs([relay_core]), [1, gb // 2], ttnn.ShardOrientation.ROW_MAJOR)
+            self.gather_buf = ttnn.from_torch(
+                torch.zeros(1, gb // 2), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard),
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            prog.io_tensors.append(self.gather_buf)
+            g_addr = lambda rt, hh, slot: (self.gather_buf.buffer_address()  # noqa: E731
+                                           + (rt * gd.H_LOCAL + hh) * HB + slot * tb_act)
+
         def proj_entries(ci):
             lo, hi = n0p[ci], n0p[ci] + split_p[ci]
             out = []
@@ -176,15 +194,35 @@ class GdpMixer:
                     continue
                 for rt in range(RT):
                     heads = range(gd.H_LOCAL) if h is None else [h]
-                    for hh in heads:  # the gate tile: one multicast per head line
-                        out += dests_to(mesh, role.column(hh, rt), role.land_addr(s0 + (a - t0)), role.land_sem,
-                                        a - lo, b - a, 0, 1 << rt)
+                    for hh in heads:  # the gate tile: once per head
+                        if gather:
+                            out.append((Dest(0, rx, ry, rx, ry, g_addr(rt, hh, s0 + (a - t0)), s_relay, 1, 0, a - lo,
+                                             b - a, 0, 1 << rt), []))
+                        else:
+                            out += dests_to(mesh, role.column(hh, rt), role.land_addr(s0 + (a - t0)), role.land_sem,
+                                            a - lo, b - a, 0, 1 << rt)
             return out
 
+        gathered = 0
         for ci in range(S):
             for _, cores in proj_entries(ci):
+                gathered += 1
                 for c in cores:
                     land_counts[(c.x, c.y)] = land_counts.get((c.x, c.y), 0) + 1
+        gather_stages = []
+        if gather:
+            for rt in range(RT):
+                for hh in range(gd.H_LOCAL):
+                    ds = dests_to(mesh, role.column(hh, rt), role.land_addr(0), role.land_sem, 0, 0)
+                    for _, cores in ds:
+                        for c in cores:
+                            land_counts[(c.x, c.y)] = land_counts.get((c.x, c.y), 0) + 1
+                    first = not gather_stages
+                    gather_stages += ([s_relay, gathered] if first else [NO_SEM, 0]) + [g_addr(rt, hh, 0), 1, HB,
+                                                                                         len(ds)]
+                    for d, _ in ds:
+                        gather_stages += d.words()
+        self.n_gather = RT * gd.H_LOCAL if gather else 0
         st = self.streamers = Streamers(prog, "gdp", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
                                         ring_blocks=ring_blocks, max_inflight=max_inflight, wdtype=wdtype)
         st.add_job(Job("proj", w_proj, act, s_act, 1, out_p, epi=EPI_NONE, ct=1,
@@ -247,8 +285,12 @@ class GdpMixer:
         s_relay_act = prog.sem("relay_act", [relay_core])
         wait1 = hub.act_via_relay(relay_core, lambda off: L_act.buffer_address() + off, s_relay_act)
         act_dest = Dest(1, gx0, gy0, gx1, gy1, L_act.buffer_address(), s_act, len(grid), 1, 0, 0, 0)
-        relay_args = ([2] + wait1 + [L_act.buffer_address(), 1, RT * (D // 32) * tb_act, 1] + act_dest.words()
-                      + [s_relay, gd.H_LOCAL * B, L_wo.buffer_address(), RT, row_bytes, 1] + relay_dest.words())
+        # s_relay is cumulative: the gathered projection entries first (all arrive before any item can finish),
+        # then the 6 B item signals
+        relay_args = ([2 + self.n_gather] + wait1 + [L_act.buffer_address(), 1, RT * (D // 32) * tb_act, 1]
+                      + act_dest.words() + gather_stages
+                      + [s_relay, gd.H_LOCAL * B + (gathered if gather else 0), L_wo.buffer_address(), RT, row_bytes,
+                         1] + relay_dest.words())
         prog.add_role(Role("relay", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([relay_core])],
                            per_core={"brisc": lambda chip, c: relay_args, "ncrisc": lambda chip, c: [0]}))
         self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
