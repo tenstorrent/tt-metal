@@ -47,8 +47,14 @@ inline void send_phase(uint32_t id, uint32_t src, uint32_t dst) {
     const auto offset = vertical ? id / SIDE : id % SIDE;
     const auto base = vertical ? id % SIDE : (id / SIDE) * SIDE;
     const auto step = vertical ? SIDE : 1;
-    for (uint32_t i = 0; i < SIDE; ++i) {
-        noc_async_write(src + (split ? i * BYTES : 0), at(peer(base + i * step), dst + offset * BYTES), BYTES);
+    for (uint32_t j = 0; j < SIDE; ++j) {
+#if HIST_SCHEDULE & 2
+        const uint32_t i = (j + offset) & (SIDE - 1);
+        noc_async_write_one_packet(
+            src + (split ? i * BYTES : 0), at(peer(base + i * step), dst + offset * BYTES), BYTES);
+#else
+        noc_async_write(src + (split ? j * BYTES : 0), at(peer(base + j * step), dst + offset * BYTES), BYTES);
+#endif
     }
     // Ensure the source can be reused. Arrival is checked per word below.
     noc_async_writes_flushed();
@@ -57,6 +63,38 @@ inline void send_phase(uint32_t id, uint32_t src, uint32_t dst) {
 
 template <bool sum>
 inline void receive_phase(uint32_t src, uint32_t dst, uint32_t tag) {
+#if HIST_SCHEDULE & 1
+    // Adjacent counters may become visible in different cycles. Commit both
+    // only when every contributor has published both words with this tag.
+    for (uint32_t i = 0; i < BINS; i += 2) {
+        const auto data = words(src + 4 * i);
+        while (true) {
+            uint32_t ready = tag, even = 0, odd = 0;
+#pragma GCC unroll 8
+            for (uint32_t j = 0; j < SIDE; ++j) {
+                const uint32_t a = data[j * BINS], b = data[j * BINS + 1];
+                ready &= a & b;
+                if constexpr (sum) {
+                    even += a;
+                    odd += b;
+                }
+            }
+            if (ready == tag) {
+                if constexpr (sum) {
+#ifdef TP_INDEX
+                    words(dst)[i] = (even & COUNT_MASK) | tag;
+                    words(dst)[i + 1] = (odd & COUNT_MASK) | tag;
+#else
+                    words(dst)[i] = even;
+                    words(dst)[i + 1] = odd;
+#endif
+                }
+                break;
+            }
+            invalidate_l1_cache();
+        }
+    }
+#else
     for (uint32_t i = 0; i < BINS; ++i) {
         auto data = words(src + 4 * i);
         while (true) {
@@ -82,6 +120,7 @@ inline void receive_phase(uint32_t src, uint32_t dst, uint32_t tag) {
             invalidate_l1_cache();
         }
     }
+#endif
 }
 
 inline void tagged_histogram(uint32_t id, uint32_t buf, Epoch& epoch) {

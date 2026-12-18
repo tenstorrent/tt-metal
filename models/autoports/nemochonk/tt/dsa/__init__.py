@@ -47,6 +47,7 @@ def bind(
     chronological=False,
     timing=None,
     norm=None,
+    histogram=0,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -198,6 +199,9 @@ def bind(
         else:
             assert table.shape[-1] * block_size <= (1048576 if tp_digits else 131072)
         cache_options.append(("PHASE_TAGS", "1"))
+        if histogram:
+            assert 0 < histogram < 4
+            cache_options.append(("HIST_SCHEDULE", str(histogram)))
     if query_group is not None:
         cache_options.append(("QUERY_GROUP", str(query_group)))
     if prefix and not tp_digits:

@@ -32,6 +32,7 @@ class Attention:
     single_projection = None
     single_depth = 4
     single_credits = 0
+    histogram = 0
 
     @property
     def projection_schedule(self):
@@ -121,6 +122,7 @@ class Attention:
             block,
             input_stride=self.in_width,
             index_mode=mode,
+            histogram=self.histogram,
             timing=self.index_timing,
             norm=lanes,
             chronological=self.chronological or long_table,

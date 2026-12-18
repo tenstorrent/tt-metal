@@ -105,9 +105,11 @@ def run(mesh, args):
         if args.check_cache:
             # Use the same synthetic extension across every schedule.
             poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
-        for mode, tiled, schedule, projection, queue in product(
-            args.modes, indices, args.schedules, args.dsa_projection, args.weight_queues
+        for mode, tiled, schedule, projection, queue, histogram in product(
+            args.modes, indices, args.schedules, args.dsa_projection, args.weight_queues, args.histogram
         ):
+            layer.stage.histogram = histogram
+            print("histogram", histogram, flush=True)
             depth, credits = map(int, queue.split(","))
             layer.stage.single_depth, layer.stage.single_credits = depth, credits
             print("weight queue", queue, flush=True)
@@ -264,6 +266,7 @@ def main():
         default=[f"{Attention.single_depth},{Attention.single_credits}"],
         help="Projection depth,credits pairs. Credits 0 uses the original double buffer.",
     )
+    parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--inactive", type=int, default=0)
     parser.add_argument("--check-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")
