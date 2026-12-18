@@ -2,55 +2,191 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "fused_recurrent_gated_delta_rule_nanobind.hpp"
-#include "fused_recurrent_gated_delta_rule.hpp"
 
+#include "fused_recurrent_gated_delta_rule.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 
+#include <fmt/format.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/tuple.h>
+
+#include <tt-metalium/vocabulary/core_coord.hpp>
+
+#include <string>
 
 namespace ttnn::operations::transformer {
 
 void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
-    const auto* doc =
-        R"doc(
-        Fused recurrent Gated Delta Rule forward (flash-linear-attention algorithm).
-
-        Single-token decode (T=1) and K+1-token speculative verify are the same op: one Tensix core
-        per head walks the T token axis sequentially, holding the recurrent state on-core. Matches
-        FLA `naive_recurrent_gated_delta_rule` (fp32/HiFi4). q/k must be L2-normalized over K on host.
-
-        Args:
-            q (ttnn.Tensor):    [B, T, H,  K]  (L2-normalized over K)
-            k (ttnn.Tensor):    [B, T, H,  K]  (L2-normalized over K)
-            v (ttnn.Tensor):    [B, T, HV, V]
-            g (ttnn.Tensor):    [B, T, HV]     log-space decay (exp(g) applied internally)
-            beta (ttnn.Tensor): [B, T, HV]     gate (already sigmoid'd)
+    using ttnn::transformer::FusedRecurrentGdnProgramConfig;
+    auto py_opt = [](const std::optional<uint32_t>& v) { return v ? std::to_string(*v) : std::string("None"); };
+    nb::class_<FusedRecurrentGdnProgramConfig>(
+        mod,
+        "FusedRecurrentGdnProgramConfig",
+        R"doc(Geometry of ttnn.transformer.fused_recurrent_gated_delta_rule: how the (batch, value head) work is cut
+        into units and placed on the grid. A unit is one V-slice of one head; a head split into NV slices runs on
+        NV cores, and its results are bit-identical to the unsplit head's. A field left None is chosen by the op:
+        it splits a head in four while the units take at most 72 cores, in two while they fit the grid, and not at
+        all otherwise. This build runs one unit per core.
 
         Keyword Args:
-            scale (float, optional): query scale, defaults to K**-0.5.
-            initial_state (ttnn.Tensor, optional): [B, HV, K, V]; in "ring" mode the [T*BH, K, V] ring
-                (see initial_state_block_idx).
-            initial_state_block_idx (ttnn.Tensor, optional): enables "ring" mode: head h starts from ring
-                block idx[h] instead of block h, and its per-token states are written back in place.
-                [BH] or [1, BH] uint32/int32, ROW_MAJOR, interleaved on device; BH = B*HV, h = b*HV + hv.
-                Requires output_per_token_state=True and an fp32 TILE interleaved initial_state of exact shape
-                [T*BH, K, V] (block t*BH + h is head h's state after token t). The returned state is that
-                same tensor (same buffer), not a copy.
-                Caller contract: idx[h] % BH == h for every h. Each core then reads only blocks it wrote itself,
-                and reads its whole initial state before its first per-token write, so no cross-core
-                ordering is needed.
-            output_final_state (bool): default False.
-            output_per_token_state (bool): default False. When True, returns the state AFTER every
-                token as [B, T, HV, K, V] (speculative-verify slots); overrides output_final_state.
-            use_qk_l2norm (bool): must be False (L2-norm is done on host).
-            memory_config (ttnn.MemoryConfig, optional).
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
+            num_slices (int, optional): NV, the V-slices per head: 1, 2 or 4, a divisor of V / 32 (V / 32 / NV tile
+                columns per unit).
+            units_per_core (int, optional): the most units (b, hv, V-slice) a core runs. This build accepts 1.)doc")
+        .def(
+            nb::init<std::optional<uint32_t>, std::optional<uint32_t>>(),
+            nb::kw_only(),
+            nb::arg("num_slices") = nb::none(),
+            nb::arg("units_per_core") = nb::none())
+        .def_rw("num_slices", &FusedRecurrentGdnProgramConfig::num_slices)
+        .def_rw("units_per_core", &FusedRecurrentGdnProgramConfig::units_per_core)
+        .def("__repr__", [py_opt](const FusedRecurrentGdnProgramConfig& c) {
+            return fmt::format(
+                "FusedRecurrentGdnProgramConfig(num_slices={}, units_per_core={})",
+                py_opt(c.num_slices),
+                py_opt(c.units_per_core));
+        });
+
+    using ttnn::transformer::FusedRecurrentGdnGeometry;
+    nb::class_<FusedRecurrentGdnGeometry>(
+        mod,
+        "FusedRecurrentGdnGeometry",
+        R"doc(The geometry ttnn.transformer.fused_recurrent_gated_delta_rule resolves for a call: N = B * HV * NV
+        units, unit u = (b * HV + hv) * NV + s, balanced over the cores 0 .. C - 1 in order. Core c is the core at
+        (c // grid_y, c % grid_y).)doc")
+        .def_ro("num_slices", &FusedRecurrentGdnGeometry::num_slices, "NV, the V-slices per head")
+        .def_ro("units_per_core", &FusedRecurrentGdnGeometry::units_per_core, "the most units a core runs")
+        .def_ro("num_cores", &FusedRecurrentGdnGeometry::num_cores, "C, the cores the call uses")
+        .def_ro("num_units", &FusedRecurrentGdnGeometry::num_units, "N = B * HV * NV")
+        .def_ro("grid_y", &FusedRecurrentGdnGeometry::grid_y)
+        .def(
+            "core_units",
+            &FusedRecurrentGdnGeometry::core_units,
+            nb::arg("core"),
+            "(first unit, unit count) of core `core`")
+        .def("unit", &FusedRecurrentGdnGeometry::unit, nb::arg("unit"), "(b, hv, s) of unit `unit`")
+        .def("__repr__", [](const FusedRecurrentGdnGeometry& g) {
+            return fmt::format(
+                "FusedRecurrentGdnGeometry(num_slices={}, units_per_core={}, num_cores={}, num_units={}, grid_y={})",
+                g.num_slices,
+                g.units_per_core,
+                g.num_cores,
+                g.num_units,
+                g.grid_y);
+        });
+
+    mod.def(
+        "fused_recurrent_gated_delta_rule_geometry",
+        [](uint32_t batch_size,
+           uint32_t num_value_heads,
+           uint32_t value_dim,
+           const tt::tt_metal::CoreCoord& grid_size,
+           uint32_t num_tokens,
+           const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
+            return ttnn::transformer::resolve_fused_recurrent_gdn_geometry(
+                batch_size, num_value_heads, value_dim, num_tokens, grid_size.x, grid_size.y, program_config);
+        },
+        nb::kw_only(),
+        nb::arg("batch_size"),
+        nb::arg("num_value_heads"),
+        nb::arg("value_dim"),
+        nb::arg("grid_size"),
+        nb::arg("num_tokens") = 1,
+        nb::arg("program_config") = nb::none(),
+        R"doc(How ttnn.transformer.fused_recurrent_gated_delta_rule places a call of these shapes on a compute grid
+        of `grid_size` (device.compute_with_storage_grid_size()), with the program config's rules checked. Host
+        only: no device is touched.
+
+        This is the placement alone; the op has more limits. It runs a call only when units_per_core is 1 in the
+        result (this build runs one unit per core) and T is at most 32. When output_tensor shares q's or k's buffer
+        it runs whole heads, which is num_slices=1 here.
+
+        Keyword Args:
+            batch_size (int): B.
+            num_value_heads (int): HV.
+            value_dim (int): V, a multiple of 32.
+            grid_size (ttnn.CoreCoord): the compute grid.
+            num_tokens (int): T. Default 1.
+            program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): as the op takes it.
 
         Returns:
-            tuple[ttnn.Tensor, Optional[ttnn.Tensor]]:
-                o [B, T, HV, V],
-                state [B, T, HV, K, V] (per-token) or [B, HV, K, V] (final), if requested.
+            ttnn.transformer.FusedRecurrentGdnGeometry)doc");
+
+    const auto* doc =
+        R"doc(
+        Fused recurrent Gated Delta Rule (flash-linear-attention `fused_recurrent_gated_delta_rule`): the per-token
+        recurrence of gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1), one program per call, the
+        state carried on-core across the T tokens. One Tensix core per unit, a unit being one V-slice of a (batch
+        row, value head); program_config.num_slices sets the slices per head.
+
+        Per token t and value head hv, which reads key head hv // (HV // H), with S the fp32 state [K, V]::
+
+            q̂ = q / sqrt(sum(q²) + ε), k̂ = k / sqrt(sum(k²) + ε)   use_qk_l2norm_in_kernel; ε = 1e-6 INSIDE the root;
+                                                                   otherwise q̂ = q and k̂ = k (the caller normalised)
+            q̃ = q̂ · scale                                          scale AFTER the norm; default K**-0.5
+            S ← exp(g_t) · S                                        decay before the read
+            u = β_t · (v_t − k̂ S);  S ← S + k̂ᵀ u;  o_t = q̃ S       o reads the POST-update state
+
+        Argument order: positional (q, k, v, g, beta), as FLA's fused kernels. FLA's naive reference
+        `naive_recurrent_gated_delta_rule` takes (q, k, v, beta, g): the last two are swapped. The registered golden
+        (ttnn.get_golden_function) takes this op's order.
+
+        Args:
+            q (ttnn.Tensor): [B, T, H, K] bf16 or fp32, TILE, interleaved. Normalised over K by the caller unless
+                use_qk_l2norm_in_kernel.
+            k (ttnn.Tensor): [B, T, H, K], as q.
+            v (ttnn.Tensor): [B, T, HV, V], the dtype of q. HV is a multiple of H.
+            g (ttnn.Tensor): [B, T, HV] log-space decay, g ≤ 0 (exp(g) is applied in the op), bf16 or fp32.
+            beta (ttnn.Tensor): [B, T, HV] post-sigmoid write strength, bf16 or fp32.
+
+        Keyword Args:
+            scale (float, optional): multiplies q after the optional norm. Default K**-0.5.
+            initial_state (ttnn.Tensor, optional): [Bs, HV, K, V] fp32 TILE, Bs >= B: rows [0:B] are the state
+                before token 0 of each batch row, rows [B:Bs] are not read (the leading-row form of a wider decode
+                bucket); zeros when absent. In ring mode the [T*B*HV, K, V] ring (see initial_state_block_idx).
+            inplace_final_state (bool): write the state after the last token back into rows [0:B] of initial_state
+                and return that tensor (the same buffer, not a copy). Requires initial_state; exclusive with
+                output_per_token_state and with ring mode.
+            output_final_state (bool): return the state after the last token, [B, HV, K, V].
+            output_per_token_state (bool): return the state after every token, [B, T, HV, K, V]; overrides
+                output_final_state.
+            use_qk_l2norm_in_kernel (bool): normalise q and k over K inside the op (ε inside the root), before the
+                scale.
+            output_tensor (ttnn.Tensor, optional): preallocated o, [B, T, HV, V] in the input dtype, TILE; o is
+                written into it and it is returned. It may be q or k itself (H = HV, K = V): the op then runs whole
+                heads, and program_config.num_slices must be 1 or left out.
+            initial_state_block_idx (ttnn.Tensor, optional): ring mode, the deferred per-head initial-state select of
+                the Qwen3.6 verify path. Head h starts from ring block idx[h] of the [T*BH, K, V] initial_state
+                instead of block h and writes its per-token states back in place; the returned state is that same
+                tensor. [BH] or [1, BH] uint32/int32, ROW_MAJOR, interleaved on device; BH = B*HV, h = b*HV + hv.
+                Requires output_per_token_state=True and an fp32 TILE initial_state of exact shape [T*BH, K, V].
+                Caller contract: idx[h] % BH == h for every h.
+            memory_config (ttnn.MemoryConfig, optional): placement of the outputs; DRAM interleaved by default.
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): HiFi4, fp32 accumulation and exact
+                mode by default; fp32 accumulation is required.
+            program_config (ttnn.transformer.FusedRecurrentGdnProgramConfig, optional): the geometry; absent, the
+                op chooses. The results do not depend on it bit for bit.
+                ttnn.transformer.fused_recurrent_gated_delta_rule_geometry returns the geometry of a call.
+
+        Returns:
+            tuple[ttnn.Tensor, Optional[ttnn.Tensor]]: o [B, T, HV, V] in the input dtype, row t the read of the
+            state after token t's own write; state None, [B, HV, K, V] (final), [B, T, HV, K, V] (per token), the
+            initial_state tensor (in place), or the ring tensor itself (ring mode).
+
+        What this build serves: the gated-DeltaNet decode (T = 1) and speculative verify (T = K + 1) of the
+        Qwen3.5 / 3.6 / 3.8 layers on one chip or a tensor-parallel slice, straight from the layer's own tensors:
+        the GQA key-head mapping, the norm, the scale, the bf16 widening and rounding, the zero state and the state
+        and output layouts (in place, per token, the ring) are the kernels' work, so one call is one program with
+        common runtime arguments and nothing else is launched. The per-head state pool and the in-kernel gates
+        are later keyword additions.
+
+        Limits of this build: B*HV*num_slices must fit the compute grid (one unit per core); T is at most 32 per call;
+        every tensor but the ring's block index is TILE and interleaved, in plain 32x32 tiles (not transposed) with the
+        default tile padding. Every combination rule is checked in a fixed order, so a wrong call fails on its own
+        message: HV a multiple of H; K and V multiples of 32; q, k and v of one dtype; initial_state [Bs >= B, HV, K,
+        V] fp32; inplace_final_state needs initial_state; output_tensor of o's shape in the input dtype; ring mode
+        needs output_per_token_state. The indexed state pool and the in-kernel gate options are not in this
+        signature; they arrive as keyword additions, so a call written against this signature keeps working.
         )doc";
 
     ttnn::bind_function<"fused_recurrent_gated_delta_rule", "ttnn.transformer.">(
@@ -65,12 +201,15 @@ void bind_fused_recurrent_gated_delta_rule(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("scale") = nb::none(),
         nb::arg("initial_state") = nb::none(),
-        nb::arg("initial_state_block_idx") = nb::none(),
+        nb::arg("inplace_final_state") = false,
         nb::arg("output_final_state") = false,
         nb::arg("output_per_token_state") = false,
-        nb::arg("use_qk_l2norm") = false,
+        nb::arg("use_qk_l2norm_in_kernel") = false,
+        nb::arg("output_tensor") = nb::none(),
+        nb::arg("initial_state_block_idx") = nb::none(),
         nb::arg("memory_config") = nb::none(),
-        nb::arg("compute_kernel_config") = nb::none());
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("program_config") = nb::none());
 }
 
 }  // namespace ttnn::operations::transformer

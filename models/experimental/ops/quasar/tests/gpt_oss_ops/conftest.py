@@ -31,6 +31,8 @@ does not fit the device actually under test.
     pytest models/experimental/ops/quasar/tests/gpt_oss_ops/ -m emulator
 """
 
+from pathlib import Path
+
 import pytest
 
 _EMU_MAX_ROWS = 128
@@ -109,6 +111,11 @@ def _fits_emulator(item) -> bool:
     if not isinstance(case, dict):
         return True
 
+    # The full-width untilize capture (one tile row of 8192 tiles) exceeds the emulator time budget, so the emulator
+    # subset uses its small-grid companion, test_untilize_small_grid.py. The full shape still runs outside the subset.
+    if (case.get("op"), case.get("id")) == ("ttnn.untilize", "00_32x262144_bf8_int-dram"):
+        return False
+
     primary = _primary_input(case)
     if primary is not None and _rows_of(primary["shape"]) > _EMU_MAX_ROWS:
         return False
@@ -130,7 +137,12 @@ def pytest_configure(config):
     )
 
 
+_SUITE_DIR = Path(__file__).resolve().parent
+
+
 def pytest_collection_modifyitems(config, items):
+    # The hook sees the whole session's items, including sibling suites collected in the
+    # same run (e.g. qwen3_vl_ops); classify only this suite's own tests.
     for item in items:
-        if _fits_emulator(item):
+        if _SUITE_DIR in Path(str(item.fspath)).resolve().parents and _fits_emulator(item):
             item.add_marker(pytest.mark.emulator)

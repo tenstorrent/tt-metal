@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <sstream>
+#include <yaml-cpp/yaml.h>
 
 #include "core/distributed/distributed.hpp"
 #include "core/tt_profiler.hpp"
@@ -66,12 +67,14 @@ void AutoContext::reset_graph() {
 }
 
 void AutoContext::open_device(
-    const tt::tt_metal::distributed::MeshShape& mesh_shape, const std::vector<int>& device_ids) {
+    const tt::tt_metal::distributed::MeshShape& mesh_shape,
+    const std::vector<int>& device_ids,
+    std::size_t num_command_queues) {
     if (m_device) {
         throw std::runtime_error("open_device was called after the device was created.");
     }
     m_mesh_shape = mesh_shape;
-    m_device = std::make_unique<core::MeshDevice>(m_mesh_shape, device_ids);
+    m_device = std::make_unique<core::MeshDevice>(m_mesh_shape, device_ids, num_command_queues);
 }
 
 void AutoContext::close_profiler() {
@@ -82,6 +85,10 @@ void AutoContext::close_device() {
     // The CCL semaphores are L1 buffers of the mesh being closed; the next mesh allocates its own, and a set kept
     // from this one would point at addresses the next mesh hands out to other buffers.
     m_ccl_resources.reset();
+    // The intra-mesh sockets hold buffers of the mesh being closed too.
+    if (m_socket_manager) {
+        m_socket_manager->clear_intra_mesh_sockets();
+    }
     m_device_constants.clear();
     // Its axes and sizes were derived from the mesh being closed.
     m_parallelism_context.reset();
@@ -175,9 +182,13 @@ void AutoContext::initialize_socket_manager(ttnn::distributed::SocketType socket
 }
 
 ParallelismContext::ParallelismContext(
-    const ttnn::distributed::MeshDevice& mesh_device, const DistributedConfig& config) {
+    const ttnn::distributed::MeshDevice& mesh_device, const DistributedConfig& config) :
+    m_cp_config(config.cp.value_or(ContextParallelConfig{})) {
+    const bool enable_ddp = config.enable_ddp;
+    const bool enable_tp = config.enable_tp;
+    const bool enable_cp = config.cp.has_value();
     const uint32_t num_enabled_parallelisms =
-        (uint32_t)config.enable_ddp + (uint32_t)config.enable_cp + (uint32_t)config.enable_tp;
+        (uint32_t)enable_ddp + (uint32_t)enable_cp + (uint32_t)enable_tp;
     const auto& mesh_shape = mesh_device.shape();
 
     // Check if this is a line topology (one dimension is 1, e.g., [1, 32] or [32, 1])
@@ -190,9 +201,9 @@ ParallelismContext::ParallelismContext(
             "For line mesh topology (shape {}), exactly one parallelism type must be enabled. "
             "Got: ddp={}, tp={}, cp={}",
             mesh_shape,
-            config.enable_ddp,
-            config.enable_tp,
-            config.enable_cp);
+            enable_ddp,
+            enable_tp,
+            enable_cp);
 
         // Find the non-trivial axis (the one with size > 1)
         uint32_t active_axis = 0;
@@ -204,13 +215,13 @@ ParallelismContext::ParallelismContext(
         }
 
         // Assign the single enabled parallelism to the active axis
-        if (config.enable_ddp) {
+        if (enable_ddp) {
             m_ddp_axis = active_axis;
             m_num_ddp_devices = mesh_shape[active_axis];
-        } else if (config.enable_cp) {
+        } else if (enable_cp) {
             m_cp_axis = active_axis;
             m_num_cp_devices = mesh_shape[active_axis];
-        } else if (config.enable_tp) {
+        } else if (enable_tp) {
             m_tp_axis = active_axis;
             m_num_tp_devices = mesh_shape[active_axis];
         }
@@ -225,15 +236,15 @@ ParallelismContext::ParallelismContext(
 
         // Axis assignment order: DP -> CP -> TP
         uint32_t axis = 0;
-        if (config.enable_ddp && mesh_shape[axis] > 1U) {
+        if (enable_ddp && mesh_shape[axis] > 1U) {
             m_ddp_axis = axis++;
             m_num_ddp_devices = mesh_shape[m_ddp_axis.value()];
         }
-        if (config.enable_cp && mesh_shape[axis] > 1U) {
+        if (enable_cp && mesh_shape[axis] > 1U) {
             m_cp_axis = axis++;
             m_num_cp_devices = mesh_shape[m_cp_axis.value()];
         }
-        if (config.enable_tp && mesh_shape[axis] > 1U) {
+        if (enable_tp && mesh_shape[axis] > 1U) {
             m_tp_axis = axis++;
             m_num_tp_devices = mesh_shape[m_tp_axis.value()];
         }
@@ -249,6 +260,48 @@ ParallelismContext::ParallelismContext(
             m_cp_axis.value(),
             m_num_cp_devices);
     }
+}
+
+namespace {
+
+bool read_bool(const YAML::Node& device_config, const char* key) {
+    const YAML::Node node = device_config[key];
+    bool value = false;
+    TT_FATAL(!node || YAML::convert<bool>::decode(node, value), "device_config.{} must be true or false", key);
+    return value;
+}
+
+}  // namespace
+
+std::optional<ContextParallelConfig> read_cp_config(const YAML::Node& device_config) {
+    const YAML::Node sharding = device_config["cp_sharding"];
+    const bool reuse_forward_kv = read_bool(device_config, "cp_reuse_forward_kv");
+    if (!read_bool(device_config, "enable_cp")) {
+        TT_FATAL(
+            !sharding && !device_config["cp_reuse_forward_kv"],
+            "cp_sharding and cp_reuse_forward_kv need enable_cp: true");
+        return std::nullopt;
+    }
+    return ContextParallelConfig{
+        .reuse_forward_kv = reuse_forward_kv,
+        .sharding = core::distributed::read_cp_sharding(sharding ? sharding.as<std::string>() : "contiguous")};
+}
+
+std::vector<uint32_t> ParallelismContext::cp_token_order(uint32_t seq_len) const {
+    return core::distributed::cp_token_order(m_cp_config.sharding, seq_len, get_cp_size());
+}
+
+std::unique_ptr<ttnn::distributed::TensorToMesh> ParallelismContext::sequence_mapper(
+    ttnn::distributed::MeshDevice& mesh_device, uint32_t seq_dim) const {
+    TT_FATAL(!m_ddp_axis.has_value(), "The CP batch layout does not support data parallelism yet");
+    if (m_cp_axis.has_value()) {
+        return ttnn::distributed::shard_tensor_to_mesh_mapper(
+            mesh_device, static_cast<int>(seq_dim), static_cast<int>(m_cp_axis.value()));
+    }
+    using Config = ttnn::distributed::MeshMapperConfig;
+    return ttnn::distributed::create_mesh_mapper(
+        mesh_device,
+        Config{.placements = ttsl::SmallVector<Config::Placement>(mesh_device.shape().dims(), Config::Replicate{})});
 }
 
 [[nodiscard]] const ParallelismContext& AutoContext::get_parallelism_context() const {
@@ -267,6 +320,15 @@ void AutoContext::initialize_parallelism_context(const DistributedConfig& config
         throw std::runtime_error("ParallelismContext is already initialized.");
     }
     m_parallelism_context = std::make_unique<ParallelismContext>(get_device(), config);
+    if (!config.cp.has_value()) {
+        return;
+    }
+    if (!m_distributed_context) {
+        initialize_distributed_context(0, nullptr);
+    }
+    if (!m_socket_manager) {
+        initialize_socket_manager(ttnn::distributed::SocketType::FABRIC);
+    }
 }
 
 void AutoContext::set_gradient_reduce_dtype(std::optional<ttnn::DataType> dtype) {

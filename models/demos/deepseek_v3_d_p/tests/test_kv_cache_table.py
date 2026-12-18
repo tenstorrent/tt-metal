@@ -6,6 +6,8 @@ Test for instantiating both reference CPU and TT device MLA modules with the sam
 This test verifies that both modules can be created and weights are loaded correctly.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from loguru import logger
@@ -396,16 +398,16 @@ _K3_STAGE_SEQ_LEN = 40_960
             pytest.param((8, 4), torus_xy_device_params(), 0, 5120, model, id=f"torus-xy-8x4-{model}")
             for model in ("kimi_k3", "kimi_k3_1")
         ),
-        # K3.1's manifest layout: one 4x4 stage (a Galaxy tray half, run_4x4_stage_tests.sh), SP on the axis-1
-        # ring, 2560-token chunks, KV TP-deduped over its 16 chips.
+        # K3.1's manifest layout: one 4x4 stage (a Galaxy tray half, run_4x4_stage_tests.sh), SP on the axis-0
+        # line, 2560-token chunks, KV TP-deduped over its 16 chips.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             2560,
             "kimi_k3_1",
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1-kimi_k3_1",
+            id="torus-x-4x4-kimi_k3_1",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -426,8 +428,12 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.common.prefill.runners.migration import setup_kv_chunk_table
     from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk
-    from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_bit_identical
-    from models.demos.deepseek_v3_d_p.tests.kda.utils import kda_state_patterns, native_state_from_global, upload_slab
+    from models.demos.deepseek_v3_d_p.tests.kda.utils import (
+        kda_state_patterns,
+        native_state_from_global,
+        write_slab_layer,
+    )
+    from models.demos.deepseek_v3_d_p.tests.measure import accuracy
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
         assemble_convolution,
         assemble_recurrent,
@@ -513,13 +519,9 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
         key: native_state_from_global(mesh_device, geometry, recurrent, convolution, tp_axis)
         for key, (recurrent, convolution) in patterns.items()
     }
-    mesh_rows, mesh_cols = tuple(mesh_device.shape)
-    for slab, part in ((kda.recurrent, "recurrent"), (kda.convolution, "convolution")):
-        shards = [torch.zeros(tuple(slab.shape)) for _ in range(mesh_rows * mesh_cols)]
-        for (slot, layer), state in natives.items():
-            for shard, piece in zip(shards, ttnn.get_device_tensors(getattr(state, part)), strict=True):
-                shard[kda.batch_index(slot, layer)] = ttnn.to_torch(piece)[0]
-        upload_slab(slab, shards)
+    # The slabs store each head once on the mesh: each chip keeps its heads of the (SP-replicated) native carry.
+    for (slot, layer), state in natives.items():
+        write_slab_layer(mesh_device, kda, state, slot, layer)
     for state in natives.values():
         ttnn.deallocate(state.recurrent)
         ttnn.deallocate(state.convolution)
@@ -587,7 +589,9 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
                 )
                 for segment in range(kda_segments_per_layer(geometry, kind))
             }
-            assert_bit_identical(pattern[part], assemble(segments, geometry), name=f"{kind} slot{slot} L{layer}")
+            accuracy.assert_equal(
+                pattern[part], assemble(segments, geometry), name=f"{kind} slot{slot} L{layer}", bitwise=True
+            )
         logger.info(f"[{model}] config {config_id:02d} ({kind}) readback verified over layers {list(kda.layer_ids)}")
 
 
@@ -1034,23 +1038,29 @@ def test_glm53_tp_sharded_kv_cache_mock(
                 assert_equal(chunk_torch, expected_chunk)
 
 
-# sp x tp -- STANDARD (SP-only, TP-replicated) GLM-5.3 merged KV chunk address table.
-# It runs the real GLM-5.3 DSA MLA (layer 0 = a "full" layer, so
-# the indexer runs and fills the index-key cache), fills both the KVPE and indexer caches, builds the
-# merged 2-config kimi table (config 0 = KVPE, config 1 = index) with tp_axis=None, and reads every
-# 32-token chunk back. test_glm53_tp_sharded_kv_cache_mock above covers the tp_axis=1 layout.
+@pytest.mark.parametrize(
+    "index_dtype, index_chunk_bytes",
+    [pytest.param(ttnn.bfloat8_b, 4352, id="index_bfp8"), pytest.param(ttnn.bfloat4_b, 2304, id="index_bfp4")],
+)
 @pytest.mark.parametrize(
     "mesh_device,device_params,sp_axis",
     [
         pytest.param((2, 4), fabric2d_device_params(), 0, id="fabric2d-2x4"),
         pytest.param((8, 4), torus_xy_device_params(), 0, id="torus-xy-8x4"),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1066,12 +1076,17 @@ def test_glm53_kv_cache_table(
     config_only,
     device_params,
     sp_axis,
+    index_dtype,
+    index_chunk_bytes,
+    tmp_path,
+    monkeypatch,
 ):
-    """Readback test for the standard (SP-only) GLM-5.3 merged KVPE + indexer KV chunk address table.
+    """Export one full GLM layer and compare every serialized chunk with its native SP×TP cache."""
+    from models.demos.common.prefill.runners.migration import setup_kv_chunk_table
+    from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk
+    from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
 
-    One sparse GLM-5.3 MLA layer with random weights, a single full-seq block-cyclic forward filling both
-    caller-owned caches, then a merged 2-config table over both, read back chunk-by-chunk.
-    """
     config = config_only
     topology = per_axis_topology(device_params["fabric_config"])
 
@@ -1099,6 +1114,7 @@ def test_glm53_kv_cache_table(
         active_seq_len=chunk_size_global,
         slot_num=1,
         layer_num=1,
+        first_layer_idx=0,  # One-layer stage, so its index cache owns one full layer.
     )
     rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
     rope_tensors = rope.get_rope_tensors_indexed(cache_seq_len_global=seq_len, chunk_size_global=chunk_size_global)
@@ -1115,21 +1131,15 @@ def test_glm53_kv_cache_table(
         tp_axis=tp_axis,
     )
 
-    # Indexer key cache: caller-owned, block-cyclic bfp8 TILE, index_head_dim wide. GLM-5.3 cross-layer
-    # reuse COMPACTS this cache to the FULL-layer count (num_full_indexer_layers), NOT all layers: only
-    # `full` layers own an indexer and write their compacted rank slot. Size it to the indexer's own
-    # _index_cache_layers (the same stride write_k passes as num_layers) so the write's
-    # `cache_batch % num_layers == 0` check holds. Our single built layer (idx 0) is `full` -> rank 0.
-    num_index_layers = mla_tt._indexer._index_cache_layers
     tt_index_cache = init_kvpe_cache(
         kvpe_cache_head_dim=mla_tt._indexer.index_args.index_head_dim,
         mesh_device=mesh_device,
         seq_len=seq_len,
         mesh_shape=mesh_shape,
         sp_axis=sp_axis,
-        num_kvpe_cache_layers=num_index_layers,
+        num_kvpe_cache_layers=1,
         num_users=1,
-        dtype=ttnn.bfloat8_b,
+        dtype=index_dtype,
         tp_axis=tp_axis,
     )
 
@@ -1160,63 +1170,46 @@ def test_glm53_kv_cache_table(
     index_head_dim = mla_tt._indexer.index_args.index_head_dim  # 128
     kvpe_head_dim = config.kv_lora_rank + config.qk_rope_head_dim  # 576
 
-    INDEX_CHUNK_SIZE_BYTES = 4 * 1088  # [1,1,32,128] bfp8 = 4 tiles * 1088 bytes
-    KVPE_CHUNK_SIZE_BYTES = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK * kvpe_head_dim * 2  # bf16 RM contiguous
-    KVPE_CONFIG_ID, INDEX_CONFIG_ID = 0, 1
-
-    def _table_config(chunk_size_bytes, n_layers):
-        c = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
-        c.num_layers = n_layers
-        c.max_sequence_length = seq_len
-        c.num_slots = 1
-        c.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-        c.chunk_size_bytes = chunk_size_bytes
-        return c
-
-    # KVPE keeps all (here: 1) layers; the index config is sized to the COMPACTED full-layer count so it
-    # matches the index cache's batch stride (GLM-5.3 indexer reuse). Readback below checks rank 0.
-    index_config = _table_config(INDEX_CHUNK_SIZE_BYTES, num_index_layers)
-    kvpe_config = _table_config(KVPE_CHUNK_SIZE_BYTES, 1)
-
-    lookup_table = ttnn.experimental.disaggregation.KvChunkAddressTable([kvpe_config, index_config])
-    assert lookup_table.num_configs() == 2, f"expected 2 configs, got {lookup_table.num_configs()}"
-
-    populate_kv_chunk_address_table_block_cyclic(
-        lookup_table=lookup_table,
-        config=index_config,
-        mesh_device=mesh_device,
-        mesh_shape=mesh_shape,
-        seq_len=seq_len,
-        sp_axis=sp_axis,
-        tt_kvpe_cache=index_kbuf,
-        chunk_size_bytes=INDEX_CHUNK_SIZE_BYTES,
+    # Exercise the runner's real merged table, including serialization and device-map export.
+    runtime_config = TtPrefillRuntimeConfig(
+        num_layers=1,
         num_users=1,
-        config_id=INDEX_CONFIG_ID,
-        tp_axis=tp_axis,  # KV dedup: address each (row,col) device -- the sparse caches are SP*TP-striped
-    )
-    populate_kv_chunk_address_table_block_cyclic(
-        lookup_table=lookup_table,
-        config=kvpe_config,
-        mesh_device=mesh_device,
-        mesh_shape=mesh_shape,
-        seq_len=seq_len,
+        mesh_shape=tuple(mesh_shape),
         sp_axis=sp_axis,
-        tt_kvpe_cache=tt_kvpe_cache.storage,
-        chunk_size_bytes=KVPE_CHUNK_SIZE_BYTES,
-        num_users=1,
-        config_id=KVPE_CONFIG_ID,
         tp_axis=tp_axis,
+        max_seq_len=seq_len,
+        chunk_size=chunk_size_global,
+        model_cfg=variant.model_config,
     )
+    # The MLA forward above already populated the caches, so skip building a second model.
+    with patch.object(TtPrefillRuntime, "_build_model"):
+        runtime = TtPrefillRuntime(mesh_device=mesh_device, hf_config=config, state_dict={}, config=runtime_config)
+    table_path, map_path = tmp_path / "table.pb", tmp_path / "devices.txt"
+    monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "1")
+    monkeypatch.setenv("PREFILL_MIGRATION_TABLE_PATH", str(table_path))
+    monkeypatch.setenv("PREFILL_MIGRATION_DEVICE_MAP_PATH", str(map_path))
+    setup_kv_chunk_table(
+        runtime,
+        MlaKvCaches(tt_kvpe_cache, tt_index_cache),
+        mesh_device,
+        mesh_shape,
+        rank=0,
+        num_ranks=1,
+        first_layer_idx=0,
+        num_my_layers=1,
+    )
+    assert len(map_path.read_text().splitlines()) == mesh_shape[0] * mesh_shape[1]
+    lookup_table = ttnn.experimental.disaggregation.import_from_protobuf_file(str(table_path))
+    KVPE_CONFIG_ID, INDEX_CONFIG_ID = 0, 1
+    assert lookup_table.num_configs() == 2
+    assert lookup_table.config(INDEX_CONFIG_ID).chunk_size_bytes == index_chunk_bytes
 
-    # --- readback the index cache (config 1, bfp8 TILE) ---
     index_kbuf_torch = _shard_major_host(index_kbuf, mesh_device, sp_axis=sp_axis)[:1]
-    chunk_shape = [1, 1, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, index_head_dim]
     for position in range(0, seq_len, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
         pos_end = position + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-        raw_bytes = lookup_table.read_device_chunk(layer=0, position=position, slot=0, config_id=INDEX_CONFIG_ID)
-        chunk_tt = ttnn.experimental.disaggregation.tensor_from_bfp8_bytes(raw_bytes, chunk_shape)
-        chunk_torch = ttnn.to_torch(chunk_tt).to(torch.bfloat16)
-        assert_equal(chunk_torch, index_kbuf_torch[:, :, position:pos_end, :])
+        raw = lookup_table.read_device_chunk(layer=0, position=position, slot=0, config_id=INDEX_CONFIG_ID)
+        assert len(raw) == index_chunk_bytes
+        assert_equal(_decode_kv_chunk(raw, index_head_dim).bfloat16(), index_kbuf_torch[0, 0, position:pos_end])
     logger.info(f"[glm53] index-cache (config {INDEX_CONFIG_ID}) readback verified over {seq_len} tokens")
 
     # --- readback the MLA KVPE cache (config 0, bf16 ROW_MAJOR) ---
@@ -1325,12 +1318,12 @@ def test_glm53_index_cache_pipeline_stage_addresses():
 
 @pytest.mark.parametrize("sp, tp", [(2, 4), (4, 4)], ids=["sp2-tp4", "sp4-tp4"])
 @pytest.mark.parametrize("tp_sharded", [False, True], ids=["tp-replicated", "tp-sharded"])
-def test_kvpe_pipeline_stage_addresses_sp_axis_1(sp, tp, tp_sharded):
-    """SP on mesh axis 1 (a 4x4 tray-half stage) must publish the table SP on axis 0 publishes.
+def test_kvpe_pipeline_stage_addresses_follow_sp_tp_position(sp, tp, tp_sharded):
+    """Each 32-token run is published on the chip(s) of its (sp, tp) position, on the 2x4 and 4x4 stage shapes.
 
-    Each chip is labelled by its LOGICAL (sp, tp) position and placed at its mesh coordinate for the
-    given axis, so a builder that reads mesh row r as SP row r gives SP row r the wrong chips (or, on
-    a non-square mesh, runs off the end). tp_sharded is GLM's KV dedup, where each chip of an SP row
+    Each chip is labelled by its LOGICAL (sp, tp) position and placed at its mesh coordinate (SP on
+    mesh axis 0), so a builder that reads mesh column c as SP row c gives SP row c the wrong chips: on
+    the square 4x4 stage a shape check cannot see that, the labels can. tp_sharded is GLM's KV dedup, where each chip of an SP row
     holds its own 1/tp of the row's tokens. Host-only: the address math needs no device.
     """
     num_users, seq_len, num_banks = 2, 2 * PREFILL_CHUNK_TOKENS, BH_NUM_DRAM_BANKS
@@ -1338,14 +1331,8 @@ def test_kvpe_pipeline_stage_addresses_sp_axis_1(sp, tp, tp_sharded):
     stage_ranges = [(0, 3), (3, 3)]
     base_addrs = [0x1000_0000, 0x2000_0000]
 
-    def stage(rank, first_layer, count, sp_axis):
-        mesh_shape = (sp, tp) if sp_axis == 0 else (tp, sp)
-        fnids = [[None] * mesh_shape[1] for _ in range(mesh_shape[0])]
-        for s in range(sp):
-            for t in range(tp):
-                coord = [0, 0]
-                coord[sp_axis], coord[1 - sp_axis] = s, t
-                fnids[coord[0]][coord[1]] = ttnn.FabricNodeId(ttnn.MeshId(rank), s * tp + t)
+    def stage(rank, first_layer, count):
+        fnids = [[ttnn.FabricNodeId(ttnn.MeshId(rank), s * tp + t) for t in range(tp)] for s in range(sp)]
         return {
             "rank": rank,
             "first_layer": first_layer,
@@ -1356,7 +1343,7 @@ def test_kvpe_pipeline_stage_addresses_sp_axis_1(sp, tp, tp_sharded):
             "fnids": fnids,
         }
 
-    def populate(sp_axis):
+    def populate():
         config = ttnn.experimental.disaggregation.KvChunkAddressTableConfig()
         config.num_layers = sum(count for _, count in stage_ranges)
         table = _RecordingKvChunkAddressTable()
@@ -1364,22 +1351,20 @@ def test_kvpe_pipeline_stage_addresses_sp_axis_1(sp, tp, tp_sharded):
             lookup_table=table,
             config=config,
             mesh_device=None,
-            mesh_shape=(sp, tp) if sp_axis == 0 else (tp, sp),
+            mesh_shape=(sp, tp),
             seq_len=seq_len,
-            sp_axis=sp_axis,
+            sp_axis=0,
             tt_kvpe_cache=None,
             chunk_size_bytes=chunk_size_bytes,
             num_users=num_users,
-            stage_layout=[stage(rank, first, count, sp_axis) for rank, (first, count) in enumerate(stage_ranges)],
-            tp_axis=1 - sp_axis if tp_sharded else None,
+            stage_layout=[stage(rank, first, count) for rank, (first, count) in enumerate(stage_ranges)],
+            tp_axis=1 if tp_sharded else None,
         )
         return table.entries
 
-    sp0, sp1 = populate(0), populate(1)
-    assert sp1.keys() == sp0.keys(), f"sp_axis=1 covers {len(sp1)} entries vs {len(sp0)} at sp_axis=0"
-    mismatched = {k: (sp1[k], sp0[k]) for k in sp0 if sp1[k] != sp0[k]}
-    assert not mismatched, f"{len(mismatched)} entries differ at sp_axis=1, e.g. {list(mismatched.items())[:2]}"
-    for (_, _, position, _), (_, _, group) in sp1.items():
+    entries = populate()
+    assert entries, "the walk published no entries"
+    for (_, _, position, _), (_, _, group) in entries.items():
         offset = position % PREFILL_CHUNK_TOKENS
         expected_sp = offset // (PREFILL_CHUNK_TOKENS // sp)
         if tp_sharded:

@@ -4,10 +4,16 @@
 import pytest
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat
-from helpers.golden_generators import TILE_DIMENSIONS
-from helpers.llk_params import PerfRunType
+from helpers.llk_params import DestAccumulation, PerfRunType
 from helpers.param_config import input_output_formats, parametrize
-from test_unpack_tilize import UNPACK_TILIZE_TILE_DIMENSIONS, unpack_tilize
+from test_unpack_tilize import (
+    UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
+    UNPACK_TILIZE_INT_DEST_ACC,
+    UNPACK_TILIZE_TILE_DIMENSIONS,
+    unpack_tilize,
+    unpack_tilize_float_dest_acc,
+    unpack_tilize_input_dimensions,
+)
 
 _PERF_RUN_TYPES = [
     PerfRunType.L1_TO_L1,
@@ -15,10 +21,6 @@ _PERF_RUN_TYPES = [
     PerfRunType.PACK_ISOLATE,
 ]
 PERF_LOOP_FACTOR = 256
-
-
-def _input_dimensions(rt_dim, ct_dim):
-    return [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
 
 
 @pytest.mark.perf
@@ -31,8 +33,8 @@ def _input_dimensions(rt_dim, ct_dim):
             DataFormat.Fp8_e4m3,
         ]
     ),
-    rt_dim=[1, 2, 3, 4, 5, 6, 7, 8],
-    ct_dim=[1, 2, 3, 4, 5, 6, 7, 8],
+    dest_acc=unpack_tilize_float_dest_acc,
+    input_dimensions=unpack_tilize_input_dimensions(8, 8),
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
     run_types=[_PERF_RUN_TYPES],
     loop_factor=[PERF_LOOP_FACTOR],
@@ -41,8 +43,8 @@ def _input_dimensions(rt_dim, ct_dim):
 def test_perf_unpack_tilize_float(
     perf_report,
     formats,
-    rt_dim,
-    ct_dim,
+    dest_acc,
+    input_dimensions,
     tile_dimensions,
     run_types,
     loop_factor,
@@ -64,8 +66,42 @@ def test_perf_unpack_tilize_float(
 
     unpack_tilize(
         formats,
+        dest_acc=dest_acc,
         tile_dimensions=tile_dimensions,
-        input_dimensions=_input_dimensions(rt_dim, ct_dim),
+        input_dimensions=input_dimensions,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    formats=input_output_formats([DataFormat.Float32], same=True),
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
+    tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
+    run_types=[_PERF_RUN_TYPES],
+    loop_factor=[PERF_LOOP_FACTOR],
+    is_perf=[True],
+)
+def test_perf_unpack_tilize_float32_lossless(
+    perf_report,
+    formats,
+    dest_acc,
+    input_dimensions,
+    tile_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    unpack_tilize(
+        formats,
+        unpack_to_dest=True,
+        dest_acc=dest_acc,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
@@ -76,8 +112,8 @@ def test_perf_unpack_tilize_float(
 @pytest.mark.perf
 @parametrize(
     formats=input_output_formats([DataFormat.Int32]),
-    rt_dim=[1, 2],
-    ct_dim=[1, 2],
+    dest_acc=UNPACK_TILIZE_INT_DEST_ACC,
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
     tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
     run_types=[_PERF_RUN_TYPES],
     loop_factor=[PERF_LOOP_FACTOR],
@@ -86,8 +122,8 @@ def test_perf_unpack_tilize_float(
 def test_perf_unpack_tilize_int(
     perf_report,
     formats,
-    rt_dim,
-    ct_dim,
+    dest_acc,
+    input_dimensions,
     tile_dimensions,
     run_types,
     loop_factor,
@@ -96,8 +132,42 @@ def test_perf_unpack_tilize_int(
     unpack_tilize(
         formats,
         unpack_to_dest=True,
+        dest_acc=dest_acc,
         tile_dimensions=tile_dimensions,
-        input_dimensions=_input_dimensions(rt_dim, ct_dim),
+        input_dimensions=input_dimensions,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
+    )
+
+
+@pytest.mark.perf
+@parametrize(
+    formats=input_output_formats([DataFormat.Int8]),
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS,
+    tile_dimensions=UNPACK_TILIZE_TILE_DIMENSIONS,
+    run_types=[_PERF_RUN_TYPES],
+    loop_factor=[PERF_LOOP_FACTOR],
+    is_perf=[True],
+)
+def test_perf_unpack_tilize_int8(
+    perf_report,
+    formats,
+    dest_acc,
+    input_dimensions,
+    tile_dimensions,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    unpack_tilize(
+        formats,
+        unpack_to_dest=False,
+        dest_acc=dest_acc,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
