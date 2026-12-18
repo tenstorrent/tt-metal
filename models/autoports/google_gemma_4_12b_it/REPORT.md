@@ -100,8 +100,23 @@ Setup vs card and every known difference: `evals/README.md` (thinking on, t=1.0 
 | GPQA-10 (short) | 942454e4fe6 | 80.0% (8/10) | [49.0, 94.3] | 78.8 | 620 s | | no cap hits, replies clean |
 | GPQA-198 (Diamond) | 9be19eb4e36 | 69.7% (138/198) | [63.0, 75.7] | 78.8 | 4969 s (1.38 h) | 2.56 M out; median 11.7K, p90 21.7K per reply | 6 replies hit the 32768 cap without an answer (1 degenerate "re-re-re" loop, 5 unfinished reasoning); by domain: physics 89.5% (77/86), chemistry 52.7% (49/93), biology 63.2% (12/19) |
 
-GPQA-198 is below the card outside its interval. Triage (accuracy skill, failures + controls vs fp32): in progress,
-see below. Served speed during the eval: ~590 tok/s total at 16 running requests (server log), i.e. ~37 tok/s per user
+GPQA-198 is below the card outside its interval. Triage (accuracy skill: failures + controls, TT vs fp32 teacher-forced
+on the served replies; `reference/replay_ref.py` + `SA_REPLAY` in `tests/test_served_accuracy.py`, adapter path,
+256-row windows):
+
+| reply | outcome | window (positions) | KL mean / p95 | top-1 | P(forced token) fp32 / TT |
+|---|---|---|---|---|---|
+| rec5rje (chemistry) | cap, "re-re-re" loop | loop onset 11360-11615 | 0.0008 / 0.0045 | 0.992 | 0.935 / 0.936 (last 64: 0.998 / 0.999) |
+| recihe (chemistry) | wrong | reply end 5042-5297 | 0.0012 / 0.0068 | 0.992 | 0.906 / 0.907 |
+| rechtU (chemistry) | wrong | end 6518-6773 | 0.0026 / 0.0128 | 0.984 | 0.865 / 0.867 |
+| rec1oj (chemistry) | wrong | end 6932-7187 | 0.0007 / 0.0041 | 1.000 | 0.929 / 0.929 |
+| recxsX (chemistry) | correct (control) | end 3065-3320 | 0.0012 / 0.0067 | 0.996 | 0.882 / 0.884 |
+| recWzU (chemistry) | correct (control) | end 3215-3470 | 0.0002 / 0.0009 | 1.000 | 0.976 / 0.976 |
+
+TT follows fp32 on the failures as closely as on the controls, and fp32 continues the degenerate loop with the same
+probability: the failures are the model's own (sampled at T=1), not the serving path. The gap to the card lies in
+the setup (prompt and choice order, 32768-token cap: counting all 6 capped replies as correct would give 72.7%, one
+sample per question; Google's harness is not published). Served speed during the eval: ~590 tok/s total at 16 running requests (server log), i.e. ~37 tok/s per user
 at contexts of ~5-20K.
 
 ## Served checks per commit
