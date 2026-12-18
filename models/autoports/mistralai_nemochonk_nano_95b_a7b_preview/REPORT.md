@@ -65,6 +65,12 @@ and blue (in the traditional RYB color model).") with reasoning_tokens counted (
 host-sampled (125/125, the parsers' grammar; work item for the serving-sampling agent). reasoning_effort "none" is
 rejected with 400 (not a valid value in mistral_common). Interim decode ~0.33 s/token: not a speed number.
 
+## Prefix caching, served (07:55Z, job prefix1; serving/prefix_check.py, interim decode vehicle)
+Second chat turn extending a 1178-token first turn: 1152 of 1212 prompt tokens served from the cache (GDP state
+restored from the snapshot at 1152); the same turn with another cache_salt (cold prefill): greedy tokens identical
+64/64, max |logprob diff| 0.0000. PASS. (Warm wall time 15.7 s vs cold 8.3 s in this first run: one-time program
+compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on the speed runs.)
+
 ## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
 - AICLK 1350 MHz under mesh open and DRAM-streaming decode; ~950 MHz (900-1093) under full-grid compute-bound matmul
   -> prefill FPU floors use 0.95 GHz, decode 1.35 GHz.
@@ -76,7 +82,7 @@ rejected with 400 (not a valid value in mistral_common). Interim decode ~0.33 s/
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
-- 08:25Z: a sed edit of model.py left a syntax error at HEAD for ~30 min (commit 1a24ccdf199, fixed in the next
+- 07:45Z: a sed edit of model.py left a syntax error at HEAD for ~30 min (commit 1a24ccdf199, fixed in the next
   lead commit); the MoE agent caught it. Since then every lead edit is parsed before commit.
 - 07:05Z Ring all-reduce hung on a fresh mesh (jobs model_prefill2/3, dbg_allreduce) and worked again after a
   whole-board tt-smi -r: card-only resets (card lanes) leave the cross-card links unusable for ring collectives.
