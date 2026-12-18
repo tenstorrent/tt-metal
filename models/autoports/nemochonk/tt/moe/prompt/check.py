@@ -2,6 +2,7 @@
 """Validate the complete routed TP4 prompt sublayer against teacher activations."""
 
 import argparse
+from itertools import product
 from pathlib import Path
 
 import torch
@@ -166,6 +167,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
     p.add_argument("--profile", action="store_true")
@@ -198,7 +200,9 @@ def main():
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
                 control = None
-                for burst, pair in ((b, p) for b in a.pull_rows for p in a.pair_tail):
+                for burst, pair, balance in product(a.pull_rows, a.pair_tail, a.balance):
+                    Pipeline.balance = balance
+                    print("balance", balance, flush=True)
                     print("paired tail", pair, flush=True)
                     Prompt.pair_tail = bool(pair)
                     print("pull rows", burst, flush=True)

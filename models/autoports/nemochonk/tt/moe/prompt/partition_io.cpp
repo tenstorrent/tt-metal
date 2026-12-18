@@ -33,6 +33,7 @@ auto count(uint32_t bank) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*
 uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy & 65535, offset); }
 
 #include "partition_probe.hpp"
+#include "assignment.hpp"
 void kernel_main() {
     events::stamp(0);
 #ifdef MOE_PAYLOAD
@@ -93,13 +94,11 @@ void kernel_main() {
     events::stamp(3);
     const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list);
 #if MOE_PAIRS
-    constexpr uint32_t lanes = 24;
     const uint32_t stream = 3 * bank + lane;
 #else
-    constexpr uint32_t lanes = 3;
     const uint32_t stream = lane;
 #endif
-    const uint32_t groups = (records[0] + lanes - 1 - stream) / lanes;
+    const uint32_t groups = assignment::size(stream, records[0]);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
@@ -109,7 +108,7 @@ void kernel_main() {
 #else
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
 #endif
-    auto record = [&](uint32_t g) { return records + stride * (1 + g * lanes + stream); };
+    auto record = [&](uint32_t g) { return records + stride * (1 + assignment::index(stream, g)); };
 #if !MOE_PAIRS
     auto publish = [&]() {
         for (uint32_t c = 0; c < 8; ++c) {
@@ -211,6 +210,20 @@ void kernel_main() {
 #endif
             }
             noc_async_read_barrier();
+#ifndef MOE_PAYLOAD
+            // The standalone check reserves the unused suffix of each
+            // product to verify the routed input and projection handoff.
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto addr = out.get_noc_addr(entry[2 + i]) + 1536;
+#if MOE_PAIRS == 2
+                noc_async_write_one_packet(dst + 1536 * i, addr, 64);
+#else
+                noc_async_write_one_packet(dst + row_offset(i), addr, 32);
+                noc_async_write_one_packet(dst + row_offset(i) + 512, addr + 32, 32);
+#endif
+            }
+            noc_async_write_barrier();
+#endif
             cb_push_back(0, k);
             cb_wait_front(16, 32);
             noc_semaphore_inc(credit, 1);
@@ -223,6 +236,14 @@ void kernel_main() {
                 noc_async_read_one_packet(src + b * 8192, dst + (bank + b) % 8 * 8192, 8192);
             }
             noc_async_read_barrier();
+#ifndef MOE_PAYLOAD
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto addr = out.get_noc_addr(entry[2 + i]) + 1600;
+                noc_async_write_one_packet(dst + row_offset(i), addr, 32);
+                noc_async_write_one_packet(dst + row_offset(i) + 512, addr + 32, 32);
+            }
+            noc_async_write_barrier();
+#endif
             noc_semaphore_inc(credit, 1);
             cb_push_back(0, k);
             for (uint32_t b = 0; b < 8; ++b) {
@@ -236,7 +257,7 @@ void kernel_main() {
                 cb_pop_front(17, 3);
             }
 #ifdef NEMO_STREAM_TAIL
-            ready(lanes * (g + 1) + stream);
+            ready(assignment::index(stream, g + 1));
 #endif
         }
     }
@@ -303,7 +324,7 @@ void kernel_main() {
             cb_pop_front(17, 3);
 #ifdef NEMO_STREAM_TAIL
             // No group this lane will still scatter is below this ID.
-            ready(3 * (g + 1) + lane);
+            ready(assignment::index(stream, g + 1));
 #endif
         }
     }

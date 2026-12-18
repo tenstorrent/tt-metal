@@ -2,6 +2,7 @@
 #include "route_rows.hpp"
 
 #include "partition_probe.hpp"
+#include "assignment.hpp"
 void kernel_main() {
     constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
     const auto bank = get_arg_val<uint32_t>(0);
@@ -19,7 +20,9 @@ void kernel_main() {
     const uint32_t count = records[0];
     constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
     const uint32_t first = MOE_PAIRS ? bank * 3 + lane : lane;
-    for (uint32_t g = first; g < count; g += 3 * banks) {
+    const uint32_t groups = assignment::size(first, count);
+    for (uint32_t i = 0; i < groups; ++i) {
+        const uint32_t g = assignment::index(first, i);
         for (uint32_t b = 0; b < banks; ++b) {
             const uint32_t source = (bank + b) % 8;
             const uint32_t id = records[(g + 1) * stride];

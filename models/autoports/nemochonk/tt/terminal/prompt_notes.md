@@ -113,3 +113,24 @@ same compute and L1 budgets. Modes 3 and 4 split the four projection
 workers per bank equally over both NoCs in the same two schedules.
 The synthetic CPU layout check covered two reader layouts and six
 panel sizes, including the 512-to-1024 switch in synchronization.
+
+In 1797577000 at ecc1925d15, layers 1, 3, 69 and 71 with three
+decode readers matched the ordered control in all 36 configurations.
+All 108 comparisons of normalized inputs, updates and residual outputs
+had zero differences and all 36 traces replayed identically. Means
+over the four layers are below. The projection uses the sum over
+the four measured layers for T2048 multiplied by sixteen chunks.
+
+| Pipeline | T128 µs | T512 µs | T2048 µs | Dense time for 32K, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 373.348 | 718.087 | 2109.234 | 134.991 |
+| 3 | 343.137 | 706.989 | 2719.020 | 174.017 |
+| 4 | 354.888 | 730.954 | 2870.298 | 183.699 |
+
+Keep pipeline 1. The extra NoC cuts the T128 total by 121 µs across
+all four layers, but increases T2048 time in every layer. Streaming
+from T1024 adds concurrent forwarding and helper reads to the same
+interconnect. The burst model above excludes those transfers. The
+T2048 pipeline 1 times span 2086–2136 µs, or 41.4% utilization at
+the mean. Implementation and analysis took about 0.09 agent h. The
+second validation finished at 06:57 UTC, 0.34 h elapsed from design.
