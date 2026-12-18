@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One program per TP4 clamped ReLU² FFN including both wide residual operations."""
+
+import torch
+
+import ttnn
+from models.demos.gpt_oss.tt.fused_decode import boundary as ring
+from models.demos.gpt_oss.tt.fused_decode import stream
+
+from .probe import KERNELS
+
+HIDDEN = 3072
+BF16 = ttnn.bfloat16
+
+
+def flat(mesh, pages, value=None):
+    config = ring.flat_memory_config(mesh, HIDDEN, pages)
+    shape = ring.flat_shape(HIDDEN, pages)
+    if value is None:
+        return ttnn.empty(shape, dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=config)
+    assert value.numel() == 1024 * pages
+    return ttnn.from_torch(
+        ring.flat_to_tile_rows(value.contiguous(), pages).reshape(shape),
+        dtype=BF16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=config,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+def layouts(w1, w2, readers):
+    """Each bank has readers contiguous regions, each reader streams W1 columns then W2 columns."""
+    assert w1.shape == (4 * HIDDEN, HIDDEN) and w1.shape == w2.T.shape
+
+    def columns(w):
+        return w.reshape(8, readers, -1, 32, HIDDEN).transpose(-1, -2)
+
+    for up, down in zip(w1.chunk(4, 0), w2.chunk(4, 1)):
+        wt = torch.cat((columns(up), columns(down)), dim=2)
+        yield wt.reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
+
+
+def coords(mesh, cores):
+    xy = [mesh.worker_core_from_logical_core(c) for c in cores]
+    return [(p.x << 16) | p.y for p in xy]
+
+
+def args(core, values):
+    rt = ttnn.RuntimeArgs()
+    rt[core.x][core.y] = values
+    return rt
+
+
+class Wide:
+    """Mix, normalize and consume a four-way fabric reduction on the flat-buffer core."""
+
+    def __init__(self, mesh, w, branch):
+        base = branch + "_connection."
+        read = w(base + "reader.read_logit").sigmoid()
+        retain = 1 - 0.1 * (-w(base + "writer.discount.retention_logit")).sigmoid()
+        gain = 2 * w(base + "writer.write_logit").sigmoid()
+        self.scalars = [ring._f32_bits(v) for v in torch.cat((read, retain, gain)).tolist()]
+        self.gamma = ttnn.from_torch(
+            w(branch + "_norm.weight").reshape(1, 1, 1, -1),
+            dtype=BF16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    def program(self, b, site, peers, res, x, out, update):
+        recv, sem = b.sites[site]
+        cb = b._cb
+        cbs = [
+            cb(3, 9 * 2048, tensor=res),
+            cb(4, 12 * 2048),
+            cb(5, 3 * 2048),
+            cb(6, 2048),
+            cb(7, 3 * 2048),
+            cb(8, 4096, ttnn.float32),
+            cb(9, 4096, ttnn.float32),
+            cb(10, 3 * 2048, tensor=x),
+            cb(11, 3 * 4096, ttnn.float32),
+            cb(12, 9 * 2048, tensor=out),
+            cb(13, 3 * 2048, tensor=update),
+        ]
+        reader = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "wide_reader.cpp"),
+            core_ranges=b.cores,
+            compile_time_args=[len(peers)] + ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args(),
+            runtime_args=args(
+                b.core,
+                [self.gamma.buffer_address(), recv.buffer_address(), ttnn.get_global_semaphore_address(sem), *peers],
+            ),
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        compute = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "wide_compute.cpp"),
+            core_ranges=b.cores,
+            compile_time_args=[],
+            runtime_args=args(b.core, self.scalars),
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            ),
+        )
+        return cbs, [reader, compute]
+
+
+class Dense(stream._BankStreamOp):
+    def __init__(self, mesh, ckpt, index, readers=3):
+        super().__init__(mesh, readers, exclude=(ring.BOUNDARY_CORE,))
+        assert index in (1, 3, 69, 71) and 12 % readers == 0
+        prefix = f"layers.{index}."
+        self.wide = Wide(mesh, lambda k: ckpt(prefix + k), "ffn")
+        weights = list(layouts(ckpt.raw(prefix + "ffn.ffn.w1.weight"), ckpt.raw(prefix + "ffn.ffn.w2.weight"), readers))
+        self.weights = stream.as_stream_tensor(mesh, weights, len(weights[0]), BF16, None)
+        self.peers = coords(mesh, [a[0] for a in self.assignments])
+
+    def bind(self, b, site, res, out):
+        assert b.links == 1
+        x, update, partial = (flat(self.mesh_device, 3) for _ in range(3))
+        cols = 12 // self.readers
+        rt = ttnn.RuntimeArgs()
+        wt = ttnn.RuntimeArgs()
+        for core, bank, r, vc in self.assignments:
+            rt[core.x][core.y] = [self.weights.buffer_address(), bank, vc, r * cols * 2 * 96 * 2048]
+            wt[core.x][core.y] = [
+                x.buffer_address(),
+                partial.buffer_address(),
+                bank * self.readers + r,
+                *b.noc_xy,
+                *self.peers,
+            ]
+
+        def build():
+            cb = self._cb
+            cbs = [cb(0, BF16, 64, 192, tiny=True), cb(1, BF16, 2048, 96 * 3), cb(16, BF16, 64, 2 * cols, tiny=True)]
+            reader = ttnn.KernelDescriptor(
+                kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
+                core_ranges=self.cores,
+                compile_time_args=[1, 96, 2 * cols, 2048, stream._page_bytes(96, 2048), 3],
+                runtime_args=rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            writer = ttnn.KernelDescriptor(
+                kernel_source=str(KERNELS / "dense_writer.cpp"),
+                core_ranges=self.cores,
+                compile_time_args=[cols],
+                runtime_args=wt,
+                config=ttnn.WriterConfigDescriptor(),
+            )
+            compute = ttnn.KernelDescriptor(
+                kernel_source=str(KERNELS / "dense_compute.cpp"),
+                core_ranges=self.cores,
+                compile_time_args=[cols],
+                runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+            )
+            extra, kernels = self.wide.program(b, site, self.peers, res, x, out, update)
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.cores.merge(b.cores), 0) for i in (1, 2)]
+            return ttnn.ProgramDescriptor(kernels=[reader, writer, compute, *kernels], semaphores=sems, cbs=cbs + extra)
+
+        program = b.sending_program(build, partial, site, self.cores)
+        tensors = [res, self.weights, self.wide.gamma, x, partial, b.sites[site][0], update, out]
+        return lambda: ttnn.generic_op(tensors, program), x, update
