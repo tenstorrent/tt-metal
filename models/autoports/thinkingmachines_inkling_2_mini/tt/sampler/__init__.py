@@ -3,6 +3,7 @@
 """TP4 sampler with separate traceable full and filtered paths."""
 
 import math
+import os
 import secrets
 import struct
 from pathlib import Path
@@ -79,6 +80,7 @@ class Sampler:
         self.rows = rows
         self.mesh = mesh
         self.mode = None
+        self.parallel = os.environ.get("INKLING_FILTER_PARALLEL") == "1"
         self.votes = ttnn.allocate_tensor_on_device(
             ttnn.Shape([288, rows * 32]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -185,8 +187,9 @@ class Sampler:
         if raw:
             for i in range(self.rows):
                 self._exchange(logits, positions, i)
-            self._exchange(self.raw, positions, None, filtered=True)
+            if self.parallel:
+                self._exchange(self.raw, positions, None, filtered=True)
         else:
             self._exchange(logits, positions, None)
-        self._finish(positions, ids, False, advance)
+        self._finish(positions, ids, raw and not self.parallel, advance)
         return ids
