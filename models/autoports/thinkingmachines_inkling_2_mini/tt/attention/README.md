@@ -257,3 +257,5 @@ Three additional wide options are independent experiments.
 | Burst reads and strided PV | 0.15 | 0.05 | Offline compute and DMA variants passed. The CPU schedule test checks all 16 restored K and V tile positions. |
 | Fused exponential and native rounding | 0.15 | 0.04 | Compiled offline. CPU integer rounding agreed on all 234881025 normal-range FP32 bit patterns through 1. Hardware ties still need testing. |
 | Stable PV path | 0.10 | 0.04 | Offline SFPU and RVV checks passed. Bitwise hardware checks pending for all three experiments. |
+
+The first combined probe at 1d8ca2bc80e failed on 4096 local tokens before reaching the long global cases, with relative error .778. The measurement took .006 device h against .02 h estimated. The standalone `tt.attention.stages` diagnostic runs independent shared read, masked SFPU, accumulation and resident score comparisons. It reports each failed assertion and fails the run if any occurred. Estimate .08 h, implementation .04 h.

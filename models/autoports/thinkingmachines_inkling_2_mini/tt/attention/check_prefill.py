@@ -261,6 +261,14 @@ def check(
                     v = decode_history(v)
                 ideal = g[key + "_raw"][pos].flatten()
                 assert (v - ideal).norm() / ideal.norm() < 0.005
+    if not (rel.max() < 0.04 and abs(gain - 1) < 0.015):
+        difference = (result[:valid] - ref).view(valid, 24, 128)
+        print(
+            "per head relative",
+            (difference.norm(dim=(0, 2)) / ref.view(valid, 24, 128).norm(dim=(0, 2))).tolist(),
+            flush=True,
+        )
+        print("first block errors", rel[:32].tolist(), flush=True)
     assert rel.max() < 0.04 and abs(gain - 1) < 0.015
     if start % 128 == 0:
         if wide:
