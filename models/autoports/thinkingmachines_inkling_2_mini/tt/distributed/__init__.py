@@ -69,7 +69,7 @@ class RowExchange:
         self.counters = [ttnn.create_global_semaphore(mesh, self.cores, 0) for _ in range(2)]
         self.addresses = [int(ttnn.get_global_semaphore_address(t)) for t in self.counters]
 
-    def _transport(self, rank, step, link, slots, connection, stream=False):
+    def _transport(self, rank, step, link, slots, connection, stream=False, ack=False):
         coords = self.xy[link * PER_LINK : (link + 1) * PER_LINK]
         args = [3 * slots, self.fabric.sems[step], self.addresses[step], rank, *coords, *connection]
         core = TRANSPORT[link]
@@ -79,7 +79,7 @@ class RowExchange:
             [],
             ttnn.WriterConfigDescriptor() if step == 0 else ttnn.ReaderConfigDescriptor(),
             [(core, args)],
-            [("INK_ROW_STREAM", "1")] if stream else [],
+            ([("INK_ROW_STREAM", "1")] if stream else []) + ([("INK_ROW_ACK", "1")] if ack else []),
         )
 
     def front(self, visit, w, states, prior, out, *, mlp, variant, low_x=None):
@@ -120,6 +120,7 @@ class RowExchange:
         cbs = _banks(self.cores, self.participants)
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.participants, initial_value=0) for i in range(8)]
         addresses = [t.buffer_address() for t in sources]
+        ack = "INK_ROW_ACK" in variant
         for start in range(0, rows, 1024):
             tiles = min(rows - start, 1024) // 32
             slots = (tiles * groups + 15) // 16
@@ -173,7 +174,7 @@ class RowExchange:
                     kernel("../distributed/compute.cpp", self.cores, [], compute, math, active_flags),
                 ]
                 seed = ttnn.ProgramDescriptor(
-                    kernels=local + [self._transport(rank, step, link, slots, [], stream) for step, link in paths],
+                    kernels=local + [self._transport(rank, step, link, slots, [], stream, ack) for step, link in paths],
                     cbs=cbs,
                     semaphores=sems,
                 )
@@ -182,7 +183,7 @@ class RowExchange:
                     conn = ttnn.setup_fabric_connection(
                         f.mesh, f.nodes[rank], f.nodes[peer], link, seed, TRANSPORT[link]
                     )
-                    local.append(self._transport(rank, step, link, slots, conn, stream))
+                    local.append(self._transport(rank, step, link, slots, conn, stream, ack))
                 program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
                     kernels=local, cbs=cbs, semaphores=list(seed.semaphores)
                 )

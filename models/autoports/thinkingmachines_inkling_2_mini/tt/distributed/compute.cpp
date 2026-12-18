@@ -19,7 +19,15 @@ void kernel_main() {
     w.wait_front(216);
     reconfig_data_format<SrcOrder::Reverse>(0, 1);
     pack_reconfig_data_format(18);
+#ifdef INK_ROW_BLOCK
+#ifdef INK_ROW_PULL
+    matmul_block_init<true>(0, 1, 0, 1, 2, 1);
+#else
+    matmul_block_init<true>(0, 1, 0, 1, 2, 72);
+#endif
+#else
     matmul_block_init(0, 1);
+#endif
     for (unsigned slot = 0; p.task(slot) < p.tasks(); ++slot) {
         x.wait_front(144);
         for (unsigned k = 0; k < 3; ++k) {
@@ -28,6 +36,16 @@ void kernel_main() {
             }
             out.reserve_back(1);
             tile_regs_acquire();
+#ifdef INK_ROW_BLOCK
+#ifdef INK_ROW_PULL
+            for (unsigned j = 0; j < 72; ++j) {
+                matmul_block<true>(0, 1, 2 * j, 72 * k + j, 0, 0, 1, 2, 1);
+            }
+#else
+            // Planar high and low activations are 72 tiles apart.
+            matmul_block_k<true>(0, 1, 0, 72 * k, 0, 0, 1, 2, 72, 72, 1);
+#endif
+#else
             for (unsigned j = 0; j < 72; ++j) {
 #ifdef INK_ROW_PULL
                 matmul_block(0, 1, j * 2, k * 72 + j, 0, 0, 1, 1, 1);
@@ -37,6 +55,7 @@ void kernel_main() {
                 matmul_block(0, 1, j + 72, k * 72 + j, 1, 0, 1, 1, 1);
 #endif
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             pair.reserve_back(2);

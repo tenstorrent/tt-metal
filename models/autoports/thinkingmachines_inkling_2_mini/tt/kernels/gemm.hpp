@@ -14,13 +14,24 @@ template <uint32_t X, uint32_t W, uint32_t Y, uint32_t K, uint32_t Block>
 inline void project() {
     static_assert(K % Block == 0);
     DataflowBuffer x(X), w(W), y(Y);
-    matmul_block_init(X, W, 0, 1, 1, 1);
+#ifdef INK_DECODE_BLOCK_K
+    // Both projections have full tiles, even when only one row is live.
+    // The controller has its own potentially compressed tile layout.
+    constexpr bool blocked = (X == 0 && W == 48 && K == 72) || (X == 3 && W == 1 && K == 24);
+#else
+    constexpr bool blocked = false;
+#endif
+    matmul_block_init<blocked>(X, W, 0, 1, 1, 1);
     tile_regs_acquire();
     for (uint32_t k = 0; k < K; k += Block) {
         x.wait_front(k + Block);
         w.wait_front(Block);
-        for (uint32_t j = 0; j < Block; ++j) {
-            matmul_block(X, W, k + j, j, 0, 0, 1, 1, 1);
+        if constexpr (blocked) {
+            matmul_block_k<true>(X, W, k, 0, 0, 0, 1, 1, 1, Block, 1);
+        } else {
+            for (uint32_t j = 0; j < Block; ++j) {
+                matmul_block(X, W, k + j, j, 0, 0, 1, 1, 1);
+            }
         }
         w.pop_front(Block);
     }

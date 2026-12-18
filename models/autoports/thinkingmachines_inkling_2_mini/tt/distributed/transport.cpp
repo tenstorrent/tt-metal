@@ -39,6 +39,35 @@ void kernel_main() {
     for (uint32_t j = 0; j < burst; ++j) {
         headers[j] = PacketHeaderPool::allocate_header();
     }
+    // Every burst has one source fabric sender and one destination
+    // worker. A flushed final packet covers all prior writes in order.
+    auto packet = [&](unsigned j, unsigned count, unsigned src, unsigned dst, unsigned x, unsigned y) {
+#ifdef INK_ROW_ACK
+        if (j + 1 < count) {
+            fabric_multicast_noc_unicast_write(
+                &line.connection,
+                headers[j],
+                src,
+                4096,
+                tt::tt_fabric::NocUnicastCommandHeader{safe_get_noc_addr(x, y, dst, 0)},
+                1,
+                line.range);
+            return;
+        }
+        const unsigned advance = count;
+#else
+        constexpr unsigned advance = 1;
+#endif
+        fabric_multicast_noc_fused_unicast_with_atomic_inc(
+            &line.connection,
+            headers[j],
+            src,
+            4096,
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                safe_get_noc_addr(x, y, dst, 0), safe_get_noc_addr(x, y, counter_addr, 0), advance, true},
+            1,
+            line.range);
+    };
 #ifdef INK_ROW_STREAM
     // The worker address is identical on each rank. Stage zero sends
     // only this rank's quarter. Stage one sends that same quarter over
@@ -65,15 +94,7 @@ void kernel_main() {
             const uint32_t xy = get_arg_val<uint32_t>(4 + s);
             const uint32_t x = xy & 255, y = xy >> 8;
             for (unsigned j = 0; j < 3; ++j) {
-                fabric_multicast_noc_fused_unicast_with_atomic_inc(
-                    &line.connection,
-                    headers[j],
-                    staging.get_write_ptr() + ((s & 1) * burst + j) * 4096,
-                    4096,
-                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                        safe_get_noc_addr(x, y, addr + j * 4096, 0), safe_get_noc_addr(x, y, counter_addr, 0), 1, true},
-                    1,
-                    line.range);
+                packet(j, 3, staging.get_write_ptr() + ((s & 1) * burst + j) * 4096, addr + j * 4096, x, y);
             }
             noc.async_writes_flushed();
         }
@@ -109,15 +130,7 @@ void kernel_main() {
             }
             for (uint32_t j = 0; j < length(i); ++j) {
                 const uint32_t addr = destination + (i + j) * 4096;
-                fabric_multicast_noc_fused_unicast_with_atomic_inc(
-                    &line.connection,
-                    headers[j],
-                    staging.get_write_ptr() + bank(i) + j * 4096,
-                    4096,
-                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                        safe_get_noc_addr(x, y, addr, 0), safe_get_noc_addr(x, y, counter_addr, 0), 1, true},
-                    1,
-                    line.range);
+                packet(j, length(i), staging.get_write_ptr() + bank(i) + j * 4096, addr, x, y);
             }
             noc.async_writes_flushed();
         }

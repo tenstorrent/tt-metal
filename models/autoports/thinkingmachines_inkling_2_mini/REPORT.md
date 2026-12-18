@@ -1,4 +1,4 @@
-Current item: measure the effect of paired attention at every visit | started 2026-12-18 20:37:56 UTC | next: validate prior trajectory replay through vLLM | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
+Current item: accelerate the inner products in decode and distributed QKV | started 2026-12-18 20:40:07 UTC | next: measure activation traffic gains and inspect 32K precision results | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1612,3 +1612,13 @@ At b1cc009daea the endpoint test passed at positions 127 and 4095 (0.035 h devic
 ### Full two-term attention control
 
 The paired KV trial corrected only the first 6 or 12 visits. A storage-intensive diagnostic can evaluate the two-term limit on all 48 visits together with FP32 convolution history. Extra bytes per chip at 32K and B1 are 8 × (32768 + 5 × 1023) × 1024 + 48 × 3 × 1024, adding 0.606 ms to the read minimum. At a 9232-page hybrid pool the extra KV allocation would be 9.016 GiB per chip. Use a 33792-token pool for this experiment. Do not assume it fits 1M. Estimate 0.035 h for extending the layout validation, 0.08 device h for short and long scores.
+
+### HTTP reference and local precision checks
+
+At 04fbf8f5b00 the full attention option and all four CPU checks took 0.016 h through the hook. Device tests are serialized with the wide and short precision probes. The 8a98e57bd17 server diagnostic is queued after them with 22 TTI cases and 139 recorded completions. It requires a matched prompt, the same request state and a committed prefix of the precise length to reattach. Budget estimate 0.20 h for launch and TTI plus ~0.38 h for trajectory capture.
+
+### Projection issue rate
+
+B1 at 17e95aa29d1 spends 538 and 202 µs in QKV and WO. At 1350 MHz, 48 visits × (72+24) tiles × 64 cycles is 218 µs on each critical worker, before read overlap and rounding. Measure one Blackhole math micro-op per complete reuse row and a single inner loop per 24 or 8 K tiles instead of separate destination updates. Estimate 0.05 h implementation and 0.035 device h. Removing 25–50 cycles per iteration saves 85–171 µs.
+
+At 0531c68f956, controlled front and MLP for 2048 rows at visit 18 took 8.204 and 1.706 ms without the transport changes and 6.861 and 1.352 ms after both. The activation gathering strategy especially changes the front timings. Test evaluating high and low rows of each projection together. This halves dispatches from 144 to 72 per result tile, preserving the 72 input-channel tiles in order. With 4480 result tiles on 96 workers and 50 dispatch cycles hidden, expect ~124 µs per projection. Also test one final flushed atomic per three 4096-byte packets at each distribution destination. At 14.16 MB across both launches on the busy link that eliminates 2304 waits, ~171 µs at 100 cycles each. Estimate 0.07 h implementation plus 0.04 device h.
