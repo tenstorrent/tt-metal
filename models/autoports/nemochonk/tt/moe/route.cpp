@@ -52,12 +52,22 @@ void kernel_main() {
     tape.mark(3);
     noc_async_write(buffer + 4096, addr(5), 128);
     noc_async_write_barrier();
+    if constexpr (early_weights) {
+        // Selection is ready. Weights may be read while waiting for the
+        // last projection column to publish its activation.
+        for (uint32_t i = 0; i < 72; ++i) {
+            if (i < 24 || i >= 40) {
+                notify(i, 3);
+            }
+        }
+        noc_async_atomic_barrier();
+    }
     if constexpr (early_gate) {
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 24);
         tape.mark(5);
     }
     for (uint32_t i = 0; i < 72; ++i) {
-        if (i < 24 || i >= 40) {
+        if (!early_weights && (i < 24 || i >= 40)) {
             notify(i, 3);
         }
         if (i >= 40) {

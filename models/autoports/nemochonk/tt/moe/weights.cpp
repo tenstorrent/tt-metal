@@ -74,5 +74,11 @@ void kernel_main() {
         }
     }
     tape.mark(15);
-    tape.finish(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), bank | offset);
+    tape.finish(
+        get_arg_val<uint32_t>(4),
+        get_arg_val<uint32_t>(5),
+        bank * (role == gate     ? 2
+                : role == latent ? 3
+                                 : 4) +
+            offset);
 }

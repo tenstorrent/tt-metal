@@ -77,12 +77,15 @@ def main():
     p.add_argument("--layers", nargs="+", type=int, default=[5])
     p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
     p.add_argument("--profile", action="store_true")
+    p.add_argument("--profile-workers", action="store_true")
     p.add_argument("--schedules", nargs="+", type=int, default=[MoE.schedule])
     p.add_argument("--precise", action="store_true", default=MoE.precise)
     p.add_argument("--wide-fp32", action="store_true")
     a = p.parse_args()
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     MoE.precise = a.precise
+    MoE.profile_workers = a.profile_workers
+    a.profile |= a.profile_workers
     torch.set_num_threads(8)
     ckpt = Checkpoint(snapshot_path())
     if a.cache:
@@ -116,6 +119,28 @@ def main():
                 good &= validate(view, gold, pos, ckpt, index)
                 if a.profile:
                     for rank, t in enumerate(ttnn.get_device_tensors(view["selected"])):
+                        if a.profile_workers:
+                            marks = (
+                                ring.tile_rows_to_flat(ttnn.to_torch(t), 10240)
+                                .view(torch.int32)[32 : 32 + 9 * 32 * 16]
+                                .reshape(9, 32, 16)
+                            )
+                            clock = (marks - marks[8, 0, 0]) / 1350
+                            torch.save(clock, f"workers_{index}_{schedule}_{rank}.pt")
+                            for i, n in enumerate([32, 16, 24, 32] * 2 + [1]):
+                                finish = clock[i, :n, 15]
+                                print(
+                                    "skew",
+                                    rank,
+                                    i,
+                                    [
+                                        round(f, 2)
+                                        for f in (finish.min().item(), finish.median().item(), finish.max().item())
+                                    ],
+                                    "slow",
+                                    int(finish.argmax()),
+                                )
+                            continue
                         marks = (
                             ring.tile_rows_to_flat(ttnn.to_torch(t), 1024)
                             .view(torch.int32)[32 : 32 + 9 * 16]

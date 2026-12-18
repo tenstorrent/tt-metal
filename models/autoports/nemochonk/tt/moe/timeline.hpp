@@ -11,10 +11,16 @@ struct Timeline {
         dst[i] = *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     }
     inline void finish(uint32_t x, uint32_t y, uint32_t worker) {
+#ifdef NEMO_WORKER_TIMES
+        noc_async_write(
+            get_write_ptr(cb), get_noc_addr(x, y, NEMO_MOE_PROFILE + 128 + 64 * (record * 32 + worker)), 64);
+        noc_async_write_barrier();
+#else
         if (worker == 0) {
             noc_async_write(get_write_ptr(cb), get_noc_addr(x, y, NEMO_MOE_PROFILE + 128 + 64 * record), 64);
             noc_async_write_barrier();
         }
+#endif
     }
 #else
     inline void mark(uint32_t) {}

@@ -48,7 +48,19 @@ class Workers:
         self.peers = coords(mesh, workers)
 
     def fragment(
-        self, b, weights, expert_weights, src, partial, shortcut_xy, acts, target, expanded, selected, releases
+        self,
+        b,
+        weights,
+        expert_weights,
+        src,
+        partial,
+        shortcut_xy,
+        acts,
+        target,
+        expanded,
+        selected,
+        releases,
+        reverse=False,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -86,9 +98,14 @@ class Workers:
                 config=config,
             )
 
+        rd = ttnn.ReaderConfigDescriptor()
+        wr = ttnn.WriterConfigDescriptor()
+        if reverse:
+            rd = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)
+            wr = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1)
         kernels = [
-            kernel("weights.cpp", ttnn.ReaderConfigDescriptor(), rt),
-            kernel("traffic.cpp", ttnn.WriterConfigDescriptor(), wt),
+            kernel("weights.cpp", rd, rt),
+            kernel("traffic.cpp", wr, wt),
             kernel("worker.cpp", compute(), []),
         ]
         cb = self._cb
@@ -209,6 +226,7 @@ class MoE:
         self.up, self.down = layout.experts(mesh, index, raw, cache)
 
     schedule = 7
+    profile_workers = False
     precise = False
     striped = False
     reuse = 0
@@ -219,6 +237,8 @@ class MoE:
         x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
             3, 3, 3, 3, 1, 1, 1, 1, 10, -4
         )
+        if profile and self.profile_workers:
+            selected = flat(self.mesh, 10)
         producers = shared.cores.merge(latent.cores)
         all_cores = producers.merge(gate.cores).merge(expert.cores).merge(self.router.cores).merge(b.cores)
 
@@ -256,26 +276,29 @@ class MoE:
                         routed,
                         selected,
                         shared.peers if worker is gate else [],
+                        self.schedule & (64 << worker.role),
                     )
                 )
             defines = [("NEMO_MOE_SCHEDULE", str(self.schedule))]
             if profile:
                 defines.append(("NEMO_MOE_PROFILE", str(selected.buffer_address())))
+                if self.profile_workers:
+                    defines.append(("NEMO_WORKER_TIMES", "1"))
             for kernel in kernels:
                 if Path(kernel.kernel_source).parent == HERE and Path(kernel.kernel_source).name != "worker.cpp":
                     kernel.defines = defines
             if profile:
-                profilers = producers.merge(gate.cores).merge(expert.cores).merge(self.router.cores)
-                for index in (28, 29):
-                    cbs.append(
-                        ttnn.CBDescriptor(
-                            total_size=64,
-                            core_ranges=profilers,
-                            format_descriptors=[
-                                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=64)
-                            ],
+                for group in [*self.workers, self.router]:
+                    for index in (28, 29):
+                        cbs.append(
+                            ttnn.CBDescriptor(
+                                total_size=64,
+                                core_ranges=group.cores,
+                                format_descriptors=[
+                                    ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=64)
+                                ],
+                            )
                         )
-                    )
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in range(1, 8)]
             return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
