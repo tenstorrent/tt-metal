@@ -1,4 +1,4 @@
-Current item: Share one vocabulary weight read across packed prompt completions | Started 2026-12-18T19:23:47Z | Next: Check parallel final-row readout and exact independent logits | B1 32768 decode DRAM utilization: 72.316% forward, 72.066% sampled (1797621427, native W1 and residual retention)
+Current item: Measure protected split-expert decode and bound stripe unpack | Started 2026-12-18T19:27:50Z | Next: Compare grouped cold attention and head against serial | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1890,3 +1890,9 @@ Bound and design 0.05 h estimated, 0.029 h elapsed. B16 HTTP 1797619490 averaged
 1797621682 at 9d8b5b7e4a, all 32 runs exact on L5/27. T4096 3 lanes 9626/9644 µs, fourth after 384 groups 10094/10108. Despite the additional workers the last sum was ready at 8973/9118 vs 8983/9073, and final receive delayed by 481/479. With prefetch and half normalization, fourth still regressed 9568/9652→9690/9722. Keep three lanes. Half normalization alone saved 129/65 µs, below the ~32 µs per 128-row panel bound. Recheck after collective changes.
 
 1797621848 L5 B1 DSA exact VC sweep, map 11 best at both C32768/4096, 130.749/107.176→124.472/99.983 µs. Project ~50–58 µs per step before interactions.
+
+### Split weights at one user
+
+19:28 UTC. Estimate 0.14 h engineering and 0.05 device. 1797621945 12c1e392b8 protected W1, shadow V, retained sums, pull keys C4096/32768 sampled 6.6688/6.8826 ms. C32768 forward 68.224%, feedback 68.190%. MoE 97.0 µs at C4096. Splitting the ten routed records saves 192 bytes per tile × (24 + 32) × 24 or more workers × 10, at least 5.04 µs/layer at peak bandwidth. At two passes, W2 consumes 640 tile pairs per worker in 10 experts. Replacing per-pair software pointer updates by a stripe unpack saves at most the exposed time over the 640 × 16 / 1350 = 7.59 µs math floor, assuming two passes with a single activation face row. At just four saved cycles per pair the projection can gain 1.90 µs, or 53 µs over 28 layers. Test full split generator and kernel independently. Require exact IDs, weights, residual and fp32 gate.
+
+1797621868 T4096 four-row gathers cost 9780/9869 vs 9624/9645 µs on L5/27. Drop. 1797621920 first stripe modes 0/1/3/5 L5 B16 554.0/552.9/553.3/551.9 and L27 558.2/551.7/548.6/548.4. All active and padded exact, test mode 5 with stripe unpack if that wins.

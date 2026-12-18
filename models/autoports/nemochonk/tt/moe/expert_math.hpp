@@ -34,3 +34,15 @@ inline void expert_tile(uint32_t x, uint32_t w, uint32_t row, uint32_t column) {
     matmul_tiles(x, w, row, column, 0);
 #endif
 }
+
+template <uint32_t x, uint32_t w, uint32_t tiles>
+inline void expert_stripe(uint32_t offset) {
+#ifdef NEMO_STRIPE_UNPACK
+    UNPACK((llk_unpack_AB_custom_mm(x, w, 0, offset, tiles)));
+    MATH((llk_math_matmul<dual_math::fidelity<2>, MM_THROTTLE>(0, 1, 1, tiles)));
+#else
+    for (uint32_t k = 0; k < tiles; ++k) {
+        expert_tile(x, w, k, offset + k);
+    }
+#endif
+}

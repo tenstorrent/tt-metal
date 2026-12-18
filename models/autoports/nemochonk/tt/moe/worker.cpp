@@ -21,10 +21,10 @@ constexpr uint32_t role = get_compile_time_arg_val(0);
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
     cb_wait_front(w, kt);
-    for (uint32_t k = 0; k < kt; ++k) {
-        if constexpr (role == expert || (role == latent && x == 2)) {
-            expert_tile(x, w, k, k);
-        } else {
+    if constexpr (role == expert || (role == latent && x == 2)) {
+        expert_stripe<x, w, kt>(0);
+    } else {
+        for (uint32_t k = 0; k < kt; ++k) {
             matmul_tiles(x, w, k, k, 0);
         }
     }

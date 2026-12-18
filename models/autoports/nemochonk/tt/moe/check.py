@@ -137,6 +137,7 @@ def main():
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     p.add_argument("--retain", type=int, nargs="+", choices=(0, 1, 2, 3, 5), default=[None])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
+    p.add_argument("--stripe-unpack", nargs="+", type=int, choices=range(4), default=[MoE.stripe_unpack])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
     a = p.parse_args()
@@ -169,7 +170,7 @@ def main():
             if a.verify_expert_storage:
                 verify_expert_storage(layer, ckpt, index)
             baseline = {}
-            for schedule, activation, readers, retain, fast_dual, phases, weight_vc in product(
+            for schedule, activation, readers, retain, fast_dual, phases, weight_vc, stripe_unpack in product(
                 a.schedules,
                 a.row_activation,
                 a.single_readers,
@@ -177,6 +178,7 @@ def main():
                 a.fast_dual,
                 ([4, 2] if a.compare_input_passes else a.dual_phases),
                 a.weight_vc,
+                a.stripe_unpack,
             ):
                 if retain is not None:
                     layer.wide.moe_retain_mode = retain
@@ -190,6 +192,8 @@ def main():
                     layer.dual_phases = phases
                     print("dual phases", phases, flush=True)
                 layer.fast_dual = bool(fast_dual)
+                layer.stripe_unpack = stripe_unpack
+                print("stripe unpack", stripe_unpack, flush=True)
                 print("fast_dual", fast_dual, flush=True)
                 layer.assign_readers(readers)
                 print("single readers", readers, flush=True)
@@ -200,6 +204,8 @@ def main():
                     suffix += f"_d{fast_dual}"
                 if len(a.dual_phases) > 1 or a.compare_input_passes:
                     suffix += f"_p{phases}"
+                if len(a.stripe_unpack) > 1:
+                    suffix += f"_u{stripe_unpack}"
                 if len(a.retain) > 1:
                     suffix += f"_t{retain}"
                 layer.row_activation = bool(activation)

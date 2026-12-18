@@ -489,6 +489,12 @@ class MoE:
                     kernel.defines = [*kernel.defines, ("NEMO_FAST_DUAL", "1")]
                 if self.expert_phases != 4 and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_EXPERT_PHASES", str(self.expert_phases))]
+                if self.stripe_unpack and Path(kernel.kernel_source).name == "worker.cpp":
+                    role = kernel.compile_time_args[0]
+                    mask = {EXPERT: 1, LATENT: 2}.get(role, 0)
+                    if self.stripe_unpack & mask:
+                        assert self.dual and self.expert_phases == 2 and self.input_groups
+                        kernel.defines = [*kernel.defines, ("NEMO_STRIPE_UNPACK", "1")]
                 if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_INPUT_GROUPS", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":
