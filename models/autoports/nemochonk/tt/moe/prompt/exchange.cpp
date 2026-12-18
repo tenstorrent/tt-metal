@@ -18,7 +18,7 @@ void publish() {
 void kernel_main() {
     uint32_t slot = get_arg_val<uint32_t>(0);
     uint32_t planner = get_arg_val<uint32_t>(1);
-    constexpr auto a = TensorAccessorArgs<2>();
+    constexpr auto a = TensorAccessorArgs<3>();
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
@@ -35,12 +35,18 @@ void kernel_main() {
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
     const uint32_t tiles = get_write_ptr(16);
     if constexpr (k == 32) {
+        constexpr uint32_t rows = get_compile_time_arg_val(2);
+        const uint32_t column = get_write_ptr(23);
+        for (uint32_t i = 0; i < rows; ++i) {
+            noc_async_read_one_packet(latent.get_noc_addr(i) + slot * 64, column + i * 64, 64);
+        }
+        noc_async_read_barrier();
         for (uint32_t g = 0; g < groups; ++g) {
             auto entry = records + 16 * (g + 1);
             uint32_t n = entry[1];
             for (uint32_t i = 0; i < n; ++i) {
                 uint32_t row = entry[2 + i] / 10;
-                auto src = latent.get_noc_addr(row) + slot * 64;
+                auto src = get_noc_addr(column + row * 64);
                 uint32_t dst = tiles + 512 * g + i * 32;
                 noc_async_read_one_packet(src, dst, 32);
                 noc_async_read_one_packet(src + 32, dst + 256, 32);

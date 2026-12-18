@@ -73,6 +73,7 @@ def expert_parts(layer, rows, ids, latent, out):
         cb = common._cb
         cbs.extend([cb(0, BF16, 512, k * 4, tiny=True, rows=8), cb(1, ttnn.bfloat8_b, 1088, k * 4)])
         if k == 32:
+            cbs.append(raw(cores, 23, rows * 64))
             cbs.append(cb(17, BF16, 512, 4, tiny=True, rows=8))
         address = coords(mesh, [plan])[0]
         endpoints = coords(mesh, peers)
@@ -86,7 +87,7 @@ def expert_parts(layer, rows, ids, latent, out):
                     "exchange.cpp",
                     cores,
                     ttnn.WriterConfigDescriptor(),
-                    [k, groups, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
+                    [k, groups, rows, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
                     wr,
                 ),
                 kernel("experts.cpp", cores, compute(), [k], []),
