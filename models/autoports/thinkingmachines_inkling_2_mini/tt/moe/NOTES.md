@@ -77,6 +77,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:20 | Screen BFP8_B coefficient error | 0.04 | 0.02 | Neither orientation was lossless on expert 0 of any checkpoint layer. |
 | 22:21 | Eight masked high terms and one low term for W13 and W2 | 0.3 | 0.07 | Native builds passed at one and eight router planes. Host emulation verified 4096 input tiles. |
 | 22:25 | Extend eight product classes to resident prefill | 0.12 | 0.03 | Native builds passed with one and eight router planes. TMXACD instructions unchanged with the option off. |
+| 22:28 | Representation floor with fixed IDs | 0.14 | 0.07 | Ten CPU cases passed across five visits with two and three BF16 terms. |
+| 22:31 | Short schedule hardware comparison | 0.07 | 0.016 | 0e9229e39b passed all 36 bitwise comparisons. |
 
 ### Device results on 8f3296e606b
 
@@ -462,3 +464,32 @@ INK_MOE_PLANES=8 assigns the high BF16 component of input column k to class k mo
 Per full decoder wave the math bound rises from 10.24 to 81.92 µs at 1350 MHz. Local input staging writes 216 × 8 × 2048 bytes per worker, at least another 81.92 µs of L1 service at 32 bytes per cycle, partly overlappable. The DRAM bound for expert weights is unchanged. The target is about 2e-6 relative error on individual products and below 1e-5 at the rank output when holding device routes fixed. Native instructions for the unmasked path match the previous build.
 
 The prefill launch supports planes=8 on exact XA with precise_situ and precise_norm and the validated 108-worker team mesh. It uses one TMXACD schedule for every shape from one through 2048 rows. Both W2 output stripes use the same eight masked input tiles, each in its original K order. CB60 adds 32 KiB in this diagnostic, for 1268 KiB on the instrumented path. At 2048 tokens the masked matrix floor is about 8.2 ms per layer. With 98 gate/up blocks and 410 W2 blocks per worker, staging writes 291.7 MB per worker, or about 6.75 ms of raw L1 service. This is a precision control.
+
+### Short schedule measurements
+
+The 0e9229e39b job used the one-plane router, scaled XA, NORM, SITU and the two long CPU goldens. Values are µs per trace at visits 0 / 5. Every case matched all raw rank-local FP32 results and route records against B16 and returned zero padding.
+
+| Schedule | 17 | 128 | 256 |
+|---|---:|---:|---:|
+| Original | 683.81 / 648.39 | 1287.57 / 1372.28 | 1666.70 / 1726.05 |
+| F | 678.92 / 649.36 | 1258.94 / 1326.75 | 1609.82 / 1672.48 |
+| FL | 705.47 / 728.98 | 1300.66 / 1362.94 | 1627.28 / 1674.11 |
+| FLZ | 702.76 / 667.29 | 1291.74 / 1360.80 | 1625.50 / 1663.14 |
+| FLZQ | 682.29 / 662.94 | 1286.86 / 1345.05 | 1633.32 / 1684.82 |
+| Q | 670.22 / 630.41 | 1274.38 / 1340.96 | 1673.81 / 1709.69 |
+
+F gives the best 128 and 256 averages. At 128 it cuts planner time from 56 to 29 µs on visit 0. The mean 37 µs improvement fell short of the 100–160 µs goal. Earlier singleton loads under L did not shorten the full waves. Q has the best measured 17-token latency.
+
+### Expert output precision before hardware rounding
+
+Run the CPU module tt.moe.plane_floor to keep expert IDs fixed and vary the number of BF16 terms in the normalized input and weighted activation. The router scores and route weights use the same input approximation. CPU matmuls accumulate in FP32 and use exact inner BF16 coefficients. The softcap uses the rational approximation from tt.moe.situ. The table gives relative L2 errors against the first eight saved positions of each visit.
+
+| Visit | W13, two terms | MoE, two terms | MoE, two terms with torch.tanh | MoE, three terms |
+|---|---:|---:|---:|---:|
+| 0 | 2.14e-6 | 2.43e-6 | 2.43e-6 | 3.70e-7 |
+| 5 | 1.95e-6 | 2.53e-6 | 2.53e-6 | 3.44e-7 |
+| 18 | 1.95e-6 | 2.80e-6 | 2.80e-6 | 3.93e-7 |
+| 23 | 2.10e-6 | 2.98e-6 | 2.77e-6 | 4.00e-7 |
+| 47 | 2.07e-6 | 3.11e-6 | 3.09e-6 | 4.59e-7 |
+
+Two terms approximate the input itself to 2.45–2.49e-6. Three terms reconstruct all sampled FP32 inputs exactly. At three terms the effect of the tanh approximation alone is 1.36–1.82e-7. The device projection control uses two terms.
