@@ -1,4 +1,4 @@
-Current item: check relative queries and SiTU on 32K continuation | started 2026-12-18 19:30:37 UTC | next: time distributed row exchange and isolated controller variants | latest B1 32768 DRAM utilization: 43.21% at 32a3c87bc37 precision probe
+Current item: combine distributed controller and SFPU attention in prefill | started 2026-12-18 19:35:03 UTC | next: compare early two-term KV and measure the 32K suffix | latest B1 32768 DRAM utilization: 43.21% at 32a3c87bc37 precision probe
 
 # Inkling 2 Mini on QB2
 
@@ -1257,3 +1257,34 @@ Wall time 0.4070 h (1465.22 s), 39.69 output tokens/s aggregate including tests,
 4becb24b9b2 took 0.021 h through compilation and hooks for the two exchange options. Both transport RISCs passed offline compilation.
 
 32a3c87bc37, 0.0135 device h. With all six corrections, two-term relative query and rational SiTU, short mean KL 0.010083, p95 0.023677, 97.65% top-1 on 553 scored positions. The initial 128 still have 0.032876 / 0.112314 / 92.19%. Matched short tail on the 436 positions also used for long measurements 0.005212 / 0.016441 / 99.08%. On synthetic shared history, without the B1-only schedule, B1 at 128 / 32768 took 11.9676 / 12.9651 ms, 41.85 / 43.21% DRAM, B16 took 46.6377 / 60.5710 ms, 34.15 / 42.12%. These timings include the precision changes together. Test the additional early KV precision against the same continuation.
+
+### Measured distributed prefill and long-context effects
+
+All 40 row exchange cases at aa4ffc3bc4c matched replicated results exactly on every rank, both planes included. 0.0118 device h. Times below include the rank-local QKV projection. The combined controlled visit saving at 2048 is 9.74–10.17 ms compared with the estimated 7–11 ms.
+
+| Visit | Rows | Front µs replicated → distributed | MLP mix µs replicated → distributed |
+|---:|---:|---:|---:|
+| 0 | 128 | 217.99 → 273.77 | 80.69 → 214.64 |
+| 0 | 512 | 520.92 → 614.88 | 274.0 → 259.57 |
+| 0 | 1024 | 937.11 → 1173.93 | 524.65 → 507.32 |
+| 0 | 2048 | 1738.3 → 2338.41 | 1030.28 → 1029.56 |
+| 5 | 128 | 488.7 → 495.72 | 82.53 → 212.01 |
+| 5 | 512 | 1598.19 → 1601.62 | 274.77 → 256.09 |
+| 5 | 1024 | 3068.15 → 3227.04 | 529.58 → 495.47 |
+| 5 | 2048 | 5996.94 → 6436.82 | 1042.55 → 985.31 |
+| 18 | 128 | 1140.69 → 737.73 | 349.4 → 462.56 |
+| 18 | 512 | 4116.8 → 2331.41 | 1296.16 → 551.78 |
+| 18 | 1024 | 8105.23 → 4614.96 | 2493.04 → 1009.03 |
+| 18 | 2048 | 16032.33 → 9199.34 | 4931.72 → 2022.2 |
+| 23 | 128 | 1198.79 → 746.79 | 365.36 → 461.76 |
+| 23 | 512 | 4284.65 → 2364.15 | 1272.73 → 529.38 |
+| 23 | 1024 | 8365.91 → 4669.35 | 2512.12 → 1016.31 |
+| 23 | 2048 | 16550.83 → 9282.88 | 4935.85 → 2032.88 |
+| 47 | 128 | 587.76 → 565.18 | 202.7 → 252.56 |
+| 47 | 512 | 1897.82 → 1747.68 | 445.21 → 322.59 |
+| 47 | 1024 | 3707.74 → 3447.85 | 851.83 → 613.01 |
+| 47 | 2048 | 7122.85 → 6896.58 | 1647.19 → 1202.01 |
+
+Opt in on the controlled front at 128 and above. Retain replicated projections on plain visits and use distributed MLP from 512 rows with at least three input blocks. Shorter MLP calls underfill the four chips. Estimate 0.04 h integration and 0.08 h device checks. Also select dense SFPU attention casting and shifting for a combined diagnostic. Agent test 10fe7a902e7 reduced the 2048-token global attention at 32K from 87.14 to 30.82 ms, vs 53.85 ms with SFPU exponential alone. All compared outputs were exact. Over eight global visits that promises up to another 184 ms at 32K on top of the exponential change.
+
+At 32a3c87bc37 the real prefix with the new relative query and SiTU, plus SFPU exponential, took 0.1451, 3.1141, 27.5887 s at 128/4096/32768. Useful FPU 1.36%, 2.15%, 2.23%. Device run 0.0287 h. Long KL mean 0.018794, p95 0.092534, top-1 95.64%, n=436. The first full bucket scored 0.045815 / 0.138910 / 89.06%. Full and resumed prefill had identical logits. The instrumented serial continuation matched every row. The matched short interval had 3.44 points higher top-1 and 5.63× lower p95 KL. In the follow-up CPU replay the first residual relative error fell from 0.000559 to 0.000385. The output after visit 47 still diverged by 0.145925 and 30.15% of its expert sets differed. These changes alone fail to close the gap. Test the paired prefix.

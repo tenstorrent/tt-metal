@@ -10,6 +10,7 @@ import ttnn
 
 from ..attention.prefill import run as attention
 from ..decoder.variants import paired_cache
+from ..distributed import RowExchange
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
 from ..roofline import VISITS
@@ -29,6 +30,7 @@ class Workspace:
         self.rows = rows
         self.mesh = mesh
         self.reduce = WideReduce(mesh)
+        self.exchange = RowExchange(mesh) if rows >= 128 and "INK_DISTRIBUTE_ROWS" in variant else None
         self.qkv = self.allocate(2240, tile=True)
         self.gated = self.allocate(768, ttnn.bfloat16, tile=True)
         self.low_wo = self.allocate(768, ttnn.bfloat16, tile=True) if "INKLING_LOW_WO" in variant else None
@@ -87,7 +89,18 @@ class Workspace:
             ttnn.synchronize_device(mesh)
             profile[name] += perf_counter() - t0
 
-        timed("front_qkv", front, mesh, visit, w, states, prior, self.qkv, mlp=False, variant=self.variant)
+        def project_inputs(inputs, out, *, mlp, low_x=None):
+            # On a controlled visit, three distinct QKV inputs are computed.
+            # A single MLP produces fewer independent tasks per tile.
+            share = self.exchange is not None and (
+                (bool(prior) and not mlp) or (mlp and self.rows >= 512 and len(inputs) >= 3)
+            )
+            if share:
+                variant = self.variant if "INK_WIDE_PIPE" in self.variant else (*self.variant, "INK_WIDE_PIPE")
+                return self.exchange.front(visit, w, inputs, prior, out, mlp=mlp, low_x=low_x, variant=variant)
+            return front(mesh, visit, w, inputs, prior, out, mlp=mlp, low_x=low_x, variant=self.variant)
+
+        timed("front_qkv", project_inputs, states, self.qkv, mlp=False)
         timed(
             "attention",
             attention,
@@ -138,16 +151,11 @@ class Workspace:
         blocks = states if save else states[:-1]
         timed(
             "mlp_mix",
-            front,
-            mesh,
-            visit,
-            w,
+            project_inputs,
             (*blocks, self.residual),
-            prior,
             self.router,
             mlp=True,
             low_x=self.low_x,
-            variant=self.variant,
         )
         timed(
             "experts",

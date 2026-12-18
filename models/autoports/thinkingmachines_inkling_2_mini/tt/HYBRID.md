@@ -1,6 +1,6 @@
 # Hybrid KV plan for 1,048,576 tokens
 
-The CPU planner and a device comparison at 4,096 context have passed. Live hybrid serving is unverified. The proposal keeps the pinned plugin and all KV precision, convolution precision, context and attention masks unchanged.
+The default server uses the hybrid adapter. At 4b7a2a12817 the live 1,048,576-token configuration passed the 22 API parameter tests, staggered HTTP generation, cold versus cached suffix comparison and both SWE smoke tasks. Configured capacity and measured lengths are reported separately in [REPORT.md](../REPORT.md). The adapter uses the pinned plugin. It preserves the model’s attention masks and the precision of the uniform implementation.
 
 ## Physical allocation
 
@@ -50,9 +50,9 @@ At B1 and C=P=1,048,576 the admission floor dominates and gives 8,399 blocks. Fo
 
 The standalone investigation and CPU probe took about 0.06 h. Estimate 0.35 h for the first adapter and graph experiment plus 0.20 h for device and serving checks, excluding queue time and true long-prefill runtime.
 
-## Optional adapter
+## Serving adapter
 
-The standalone target is `models.autoports.thinkingmachines_inkling_2_mini.tt.hybrid:Inkling2ForCausalLM`. It inherits the serving adapter and its warmup, counters, sampler and readback contract. It is inactive unless explicitly registered. Keep the existing target for uniform and stand-in runs. The adapter requires the following graph APIs.
+The standalone target is `models.autoports.thinkingmachines_inkling_2_mini.tt.hybrid:Inkling2ForCausalLM`. It inherits the serving adapter and its warmup, counters, sampler and readback contract. The launcher registers it through TT_MODEL_CLASS_OVERRIDES. The stand-in retains the uniform adapter. The adapter requires the following graph APIs.
 
 - Generator.allocate_cache(count, 128, hybrid=True) aliases eight cache sets across logical visits and binds six tables per plan. At runtime all incoming tables at the generator boundary are CPU INT32 [batch,6,columns]. Prompt receives one [6,columns] slice. Select column group visit % 6 in every attention and convolution descriptor.
 - Generator._check_pages delegates rank-three tables to tt.hybrid_layout.check_pages(table, positions, num_blocks, starts=None). Supply the prefill starts and inclusive ends−1 when processing prompt slices. The check ignores inactive decode positions.
