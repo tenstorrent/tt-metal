@@ -22,9 +22,10 @@ import ttnn
 
 
 class Qwen4Decoder:
-    def __init__(self, md, L, state, B=32, qsa_factory=None, n_layers=None, lm_head=True):
+    def __init__(self, md, L, state, B=32, qsa_factory=None, n_layers=None, lm_head=True, forced=False):
         """qsa_factory(shared, L, li, B, hin, hout, state) -> program with .run(par) for QSA layers.
-        n_layers: build only the first n layers (bring-up checks); lm_head=False skips the tail."""
+        n_layers: build only the first n layers (bring-up checks); lm_head=False skips the tail.
+        forced: MoE layers use host-given expert ids (set_forced; debug: teacher-forced routing)."""
         cfg = L.cfg
         self.md, self.L, self.cfg, self.state, self.B = md, L, cfg, state, B
         n_layers = cfg.n_layers if n_layers is None else n_layers
@@ -37,6 +38,7 @@ class Qwen4Decoder:
         self.emb_table = load_embed(L)
         self.ple_emb = emb_tensor(md)
         self.prog_a, self.prog_b = [], []  # (name, callable)
+        self.moe = {}
         cur = 0
         for li in range(n_layers):
             seq = self.prog_a if li == 0 else self.prog_b
@@ -55,7 +57,8 @@ class Qwen4Decoder:
                 p = qsa_factory(sh, L, li, B, self.hx[cur], self.hx[1 - cur], state)
             seq.append((f"L{li}.attn", lambda p=p: p.run(0)))
             cur ^= 1
-            p = MoeLayer(sh, L, li, B, self.hx[cur], self.hx[1 - cur])
+            p = MoeLayer(sh, L, li, B, self.hx[cur], self.hx[1 - cur], forced_ids=torch.zeros(B, 8) if forced else None)
+            self.moe[li] = p
             seq.append((f"L{li}.moe", lambda p=p: p.run(1)))
             cur ^= 1
         self.h_final = self.hx[cur]
@@ -110,6 +113,21 @@ class Qwen4Decoder:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
         )
         ttnn.copy_host_to_device_tensor(host, self.tokens)
+
+    def set_forced(self, li, ids):
+        """ids [B, 8] expert ids for layer li's MoE (decoder built with forced=True)."""
+
+        fid = torch.zeros(256, dtype=torch.int32)
+        fid[: ids.numel()] = ids.flatten().to(torch.int32)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                fid.reshape(1, 256),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.md),
+            ),
+            self.moe[li].t["fid"],
+        )
 
     def read_tokens(self):
         t = ttnn.to_torch(ttnn.get_device_tensors(self.tokens)[0]).reshape(-1)

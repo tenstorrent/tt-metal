@@ -2,24 +2,18 @@
 """Decode chain of the first NL layers (embedding, GDN attention halves, PLE, MoE halves) vs the fp32 reference.
 
 B users, each decoding STEPS tokens from a fresh state; after every step the hyper state after layer NL-1 is
-compared with the reference run of the same layers (reference/qwen4_ref.py components). Env: B, NL, STEPS, TRACE."""
+compared with the reference run of the same layers (reference/qwen4_ref.py components). Env: B, NL, STEPS, TRACE, SAVE, FORCED (MoE routing = fp32 reference ids)."""
 import os
 import sys
 import time
 
 import torch
 
-import ttnn
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 from qwen4_ref import Qwen4Ref  # noqa: E402
-from tt.fused.decoder import Qwen4Decoder  # noqa: E402
-from tt.fused.ple import PleHost, write_emb  # noqa: E402
-from tt.prefill import Qwen4State  # noqa: E402
-from tt.weights import WeightLoader  # noqa: E402
 
 
 def pcc(a, b):
@@ -27,7 +21,9 @@ def pcc(a, b):
     return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
+CACHE = "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/decoder_partial"
 REF_ALL = []
+REF_IDS = []  # REF_IDS[t][li] = [B, 8] fp32-reference expert ids
 
 
 def ref_steps(ref, NL, toks):
@@ -37,6 +33,8 @@ def ref_steps(ref, NL, toks):
     B, T = toks.shape
     outs = [torch.zeros(B, 8192) for _ in range(T)]
     REF_ALL.clear()
+    REF_IDS.clear()
+    REF_IDS.extend([[torch.zeros(B, 8, dtype=torch.long) for _ in range(NL)] for _ in range(T)])
     REF_ALL.extend([[torch.zeros(B, 8192) for _ in range(NL)] for _ in range(T)])
     for b in range(B):
         st = ref.new_state()
@@ -52,7 +50,9 @@ def ref_steps(ref, NL, toks):
                     ya = ref.gdn(li, xa, st.layers[li])
                     h = ref.hc_combine(h, ya, inj)
                     xm, inj = ref.hc_mix(f"layers.{li}.mlp_hyper_connection.", h)
-                    h = ref.hc_combine(h, ref.moe(li, xm), inj)
+                    dm = {}
+                    h = ref.hc_combine(h, ref.moe(li, xm, dump=dm), inj)
+                    REF_IDS[t][li][b] = dm[f"L{li}.router_ids"][0].long()
                     REF_ALL[t][li][b] = h[0]
             outs[t][b] = h[0]
     return outs
@@ -65,16 +65,36 @@ def main():
     torch.manual_seed(0)
     toks = torch.randint(0, 248000, (B, T))
     ref = Qwen4Ref(cache_dense=False)
-    t0 = time.time()
-    gold = ref_steps(ref, NL, toks)
-    print(f"reference {time.time()-t0:.1f} s")
+    # the CPU reference is cached on disk: run once with REF_ONLY=1 outside the device lock (no ttnn device opened)
+    cache = os.path.join(CACHE, f"dec_partial_B{B}_NL{NL}_T{T}.pt")
+    if os.path.exists(cache):
+        z = torch.load(cache)
+        gold = z["gold"]
+        REF_ALL.extend(z["all"])
+        REF_IDS.extend(z["ids"])
+    else:
+        t0 = time.time()
+        gold = ref_steps(ref, NL, toks)
+        print(f"reference {time.time()-t0:.1f} s")
+        os.makedirs(CACHE, exist_ok=True)
+        torch.save(dict(gold=gold, all=list(REF_ALL), ids=list(REF_IDS)), cache)
+    if os.environ.get("REF_ONLY", "0") == "1":
+        return
+    from tt.fused.decoder import Qwen4Decoder
+    from tt.fused.ple import PleHost, write_emb
+    from tt.prefill import Qwen4State
+    from tt.weights import WeightLoader
+
+    import ttnn  # opens the devices: only past the reference
+
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
     try:
         L = WeightLoader(md)
         state = Qwen4State(md, L.cfg, num_blocks=8, max_blocks_per_user=1)
         t0 = time.time()
-        dec = Qwen4Decoder(md, L, state, B=B, n_layers=NL, lm_head=False)
+        forced = os.environ.get("FORCED", "0") == "1"
+        dec = Qwen4Decoder(md, L, state, B=B, n_layers=NL, lm_head=False, forced=forced)
         print(f"build {time.time()-t0:.1f} s, programs: A {len(dec.prog_a)} B {len(dec.prog_b)}")
         ph = PleHost(ref, li=1)
         for s in range(32):
@@ -90,6 +110,9 @@ def main():
             emb = torch.zeros(32, 2048)
             emb[torch.as_tensor(slots)] = rows
             write_emb(dec.ple_emb, emb, md)
+            if forced:
+                for li in range(NL):
+                    dec.set_forced(li, REF_IDS[t][li])
             dec.run_a()
             dec.run_b()
             h = dec.hyper()
