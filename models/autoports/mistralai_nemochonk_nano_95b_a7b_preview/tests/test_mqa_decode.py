@@ -280,6 +280,29 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             g7 = float((r7(o_set).double() * s64).sum() / (s64 * s64).sum())
             print(f"    DIAG gain per head " + " ".join(f"{x:.4f}" for x in hg) + f" | r7(o_set) gain {g7:.5f}"
                   f" | dev vs r7(o_set) maxdiff {float((o_dev - r7(o_set)).abs().max()):.3g}", flush=True)
+        if "dbgo" in os.environ.get("NEMO_MQA_EXP", "") and t < 512 and n_dev:
+            # dbgo dump (core g = 0 of chip c): partial tiles O~_0, l~ and the combiner output o_0 (d tile 0, rows =
+            # the 16 heads); per-head gains of each stage vs the chip's fp32 attention over its own keys
+            full = attend_set(Qb, Kq, Vq, sel_dev.long())[:, :32].double()
+            for c in range(nd):
+                raw = ttnn.to_torch(ttnn.get_device_tensors(dec.dbg)[c]).to(torch.int64) & 0xFFFFFFFF
+                w = raw[u * dec.G, 528:2064]
+                hv = torch.stack([w & 0xFFFF, w >> 16], 1).reshape(-1).to(torch.int32) << 16
+                vals = hv.view(torch.float32).double().reshape(3, 4, 16, 16)
+                tiles = torch.stack([torch.cat([torch.cat([v[0], v[1]], 1), torch.cat([v[2], v[3]], 1)], 0)
+                                     for v in vals])  # faces 0..3 -> [32, 32]
+                Ot, lt, oc = tiles[0][:16], tiles[1][:16], tiles[2][:16]
+                selc = dbgs[c][u][0]
+                if len(selc) == 0:
+                    print(f"    DBGO chip {c}: no keys", flush=True)
+                    continue
+                ref_c = attend_set(Qb, Kq, Vq, selc.long())[:, :32].double()
+                gh = lambda a, b: " ".join(f"{float((a[h] * b[h]).sum() / (b[h] * b[h]).sum()):.4f}"  # noqa: E731
+                                           for h in range(a.shape[0]))
+                print(f"    DBGO chip {c} keys {len(selc)} l~[h] " + " ".join(f"{float(x):.4g}" for x in lt[:, 0]), flush=True)
+                print(f"    DBGO chip {c} core0 O~/l~ gain/head {gh(Ot / lt[:, :1], ref_c)}", flush=True)
+                print(f"    DBGO chip {c} combiner o  gain/head {gh(oc, ref_c)}", flush=True)
+                print(f"    DBGO chip {c} final out (heads of chip, d<32) {gh(o_dev[:, :32].double(), full[:nh])}", flush=True)
     dec.release()  # its L1 (own landings) would lower every core's L1 top for the next cases
     if filler is not None:
         ttnn.deallocate(filler)

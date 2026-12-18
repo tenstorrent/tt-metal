@@ -162,6 +162,15 @@ constexpr bool EXP_FASTH = NAMED("EXP_FASTH") != 0;
 // tiles (k % G == g). The leader no longer combines all 8 tiles and writes all 32 output rows alone. Landing mode: the
 // relay gets one increment per combiner (min(G, 8) per user) instead of one per user.
 constexpr bool EXP_MCOMB = NAMED("EXP_MCOMB") != 0;
+// pass 1 (keys + round-1 histogram) split between BRISC (key columns 0..15 of every group) and NCRISC (16..31):
+// NCRISC reads the score tiles without popping them (BRISC pops a tile once NCRISC's s_nsp count passed it), between
+// its key-tile pushes; its histogram goes through X_SEND, its keys into the L1 key array (copied into BRISC's local
+// keys when they live there)
+constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
+// diagnosis (debug runs, t < 512): core g = 0 also dumps its partial tiles O~_0, l~ and its combiner output o_0 into
+// the debug page, words [528, 2064) (bf16 tiles)
+constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
+constexpr uint32_t s_nsp = NAMED("s_nsp");        // NCRISC -> BRISC: score tiles done (+1 once its histogram is in L1)
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
@@ -253,6 +262,11 @@ FORCE_INLINE uint32_t key_code(uint32_t n, uint32_t g) { return (g + (n >> 5) * 
 FORCE_INLINE uint32_t okey(uint32_t v) { return (v & 0x80000000u) ? ~v : (v | 0x80000000u); }
 FORCE_INLINE uint32_t okey_inv(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k; }
 constexpr uint32_t NEG_INF = 0xFF800000u;
+#endif
+
+#if defined(COMPILE_FOR_NCRISC)
+static uint32_t nhist_local[EXP_NSPLIT ? NBINS : 1];  // NCRISC's pass-1 histogram (its local data memory)
+static uint32_t nhist2_local[(EXP_NSPLIT && EXP_SPEC) ? NBINS : 1];
 #endif
 
 #if defined(COMPILE_FOR_BRISC)
@@ -585,8 +599,75 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_kold, 4);
     }
+    // ---- NSPLIT: NCRISC's half of pass 1 (key columns 16..31 of every owned group), score tiles in arrival order
+    const uint32_t nsp_tiles = (EXP_NSPLIT && !dense) ? (ngroups + 31) / 32 : 0;
+    uint32_t nsp_done = 0;
+    const uint32_t nsp_a0 = nsp_tiles ? (uint16_t)reg_read((uintptr_t)get_cb_tiles_acked_ptr(cb_scores)) : 0;
+    const uint32_t nsp_base = get_read_ptr(cb_scores);  // never popped here: the front at kernel start
+    const uint32_t nsp_page = get_local_cb_interface(cb_scores).fifo_page_size;
+    const uint32_t nsp_npages = get_local_cb_interface(cb_scores).fifo_num_pages;
+    const uint32_t nsp_b1p = (EXP_SPEC && L1W(dm(o_xchg) + 4 * X_META)[M_SPEC]) ? L1W(dm(o_xchg) + 4 * X_META)[M_SPEC] - 1
+                                                                                : 0x1000;
+    if constexpr (EXP_NSPLIT) {
+        for (uint32_t b = 0; b < NBINS; ++b) {
+            nhist_local[b] = 0;
+            if constexpr (EXP_SPEC) {
+                nhist2_local[b] = 0;
+            }
+        }
+    }
+    auto nsp_avail = [&]() {
+        return (uint16_t)((uint16_t)reg_read((uintptr_t)get_cb_tiles_received_ptr(cb_scores)) - (uint16_t)nsp_a0) > nsp_done;
+    };
+    auto nsp_tile = [&]() {
+        const uint32_t b = nsp_done;
+        invalidate_l1_cache();  // the tile page was read before (CB wrap): drop stale cache lines
+        const uint32_t* sp = reinterpret_cast<const uint32_t*>(nsp_base + ((b % nsp_npages) * nsp_page));
+        uint16_t* keys = reinterpret_cast<uint16_t*>(dm(o_keys));
+        for (uint32_t f = 1; f < 4; f += 2) {
+            for (uint32_t r = 0; r < 16; ++r) {
+                const uint32_t i = b * 32 + (f >> 1) * 16 + r;
+                if (i >= ngroups) break;
+                uint16_t* kr = keys + i * 32 + 16;
+                const uint32_t* src = sp + f * 256 + r * 16;
+                const uint32_t lm = (g + i * G == jlast) ? lim : 32;
+                const uint32_t nv = lm <= 16 ? 0 : (lm - 16 < 16 ? lm - 16 : 16);
+                auto put = [&](uint32_t v, uint32_t c) {
+                    uint32_t k16 = okey(v) >> 16;
+                    k16 += (k16 == 0);
+                    nhist_local[k16 >> 8]++;
+                    if constexpr (EXP_SPEC) {
+                        if ((k16 >> 8) == nsp_b1p) nhist2_local[k16 & 0xFF]++;
+                    }
+                    kr[c] = (uint16_t)k16;
+                };
+                uint32_t c = 0;
+                for (; c + 4 <= nv; c += 4) {
+                    const uint32_t v0 = src[c], v1 = src[c + 1], v2 = src[c + 2], v3 = src[c + 3];
+                    put(v0, c);
+                    put(v1, c + 1);
+                    put(v2, c + 2);
+                    put(v3, c + 3);
+                }
+                for (; c < nv; ++c) {
+                    put(src[c], c);
+                }
+                for (uint32_t c = nv; c < 16; ++c) {
+                    kr[c] = 0;
+                }
+            }
+        }
+        cbarrier();
+        ++nsp_done;
+        *L1W(get_semaphore(s_nsp)) = nsp_done;  // BRISC may pop this tile
+    };
     // ---- key tiles of the owned groups, 8 groups (32 tiles) per push, zero tiles past the last group
     for (uint32_t pi = 0; pi < npush; ++pi) {
+        if constexpr (EXP_NSPLIT) {  // never block on the key CB while a score tile waits (TRISC needs both)
+            while (!cb_pages_reservable_at_back(cb_kidx, 32)) {
+                if (nsp_done < nsp_tiles && nsp_avail()) nsp_tile();
+            }
+        }
         cb_reserve_back(cb_kidx, 32);
         const uint32_t kb = get_write_ptr(cb_kidx);
         for (uint32_t m = 0; m < 8; ++m) {
@@ -605,6 +686,26 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(cb_kidx, 32);
+        if constexpr (EXP_NSPLIT) {
+            if (nsp_done < nsp_tiles && nsp_avail()) nsp_tile();
+        }
+    }
+    if constexpr (EXP_NSPLIT) {
+        if (nsp_tiles) {
+            while (nsp_done < nsp_tiles) {
+                while (!nsp_avail()) {
+                }
+                nsp_tile();
+            }
+            volatile tt_l1_ptr uint32_t* hx = L1W(dm(o_xchg) + 4 * X_SEND);
+            for (uint32_t b = 0; b < NBINS; ++b) {
+                hx[b] = nhist_local[b];
+                if constexpr (EXP_SPEC) {
+                    hx[NBINS + b] = nhist2_local[b];
+                }
+            }
+            *L1W(get_semaphore(s_nsp)) = nsp_tiles + 1;  // histogram in L1
+        }
     }
     tr.mark(4);
 
@@ -822,7 +923,7 @@ void kernel_main() {
             cb_wait_front(cb_scores, 1);
             cbarrier();
             const uint32_t* sp = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_scores));
-            for (uint32_t f = 0; f < 4; ++f) {
+            for (uint32_t f = 0; f < 4; f += (EXP_NSPLIT ? 2 : 1)) {  // NSPLIT: NCRISC takes faces 1, 3
                 for (uint32_t r = 0; r < 16; ++r) {
                     const uint32_t i = b * 32 + (f >> 1) * 16 + r;
                     if (i >= ngroups) break;  // rows past the owned groups: no keys
@@ -859,7 +960,41 @@ void kernel_main() {
                 }
             }
             cbarrier();
+            if constexpr (EXP_NSPLIT) {
+                noc_semaphore_wait_min(L1W(get_semaphore(s_nsp)), b + 1);  // NCRISC read its half of this tile
+            }
             cb_pop_front(cb_scores, 1);
+        }
+        if constexpr (EXP_NSPLIT) {  // NCRISC's histogram (X_SEND) and keys (L1 array, columns 16..31)
+            if (ntiles) {
+                noc_semaphore_wait_min(L1W(get_semaphore(s_nsp)), ntiles + 1);
+                invalidate_l1_cache();
+                const uint32_t* hx = reinterpret_cast<const uint32_t*>(xb + 4 * X_SEND);
+                for (uint32_t b = 0; b < NBINS; b += 4) {
+                    const uint32_t a0 = hx[b], a1 = hx[b + 1], a2 = hx[b + 2], a3 = hx[b + 3];
+                    H[b] += a0;
+                    H[b + 1] += a1;
+                    H[b + 2] += a2;
+                    H[b + 3] += a3;
+                }
+                if constexpr (EXP_SPEC) {
+                    for (uint32_t b = 0; b < NBINS; ++b) H2[b] += hx[NBINS + b];
+                }
+                if (keys != reinterpret_cast<uint16_t*>(dm(o_keys))) {
+                    const uint32_t* kl = reinterpret_cast<const uint32_t*>(dm(o_keys));
+                    uint32_t* kd = reinterpret_cast<uint32_t*>(keys);
+                    for (uint32_t i = 0; i < ngroups; ++i) {
+                        for (uint32_t w = 8; w < 16; w += 4) {
+                            const uint32_t a0 = kl[i * 16 + w], a1 = kl[i * 16 + w + 1], a2 = kl[i * 16 + w + 2],
+                                           a3 = kl[i * 16 + w + 3];
+                            kd[i * 16 + w] = a0;
+                            kd[i * 16 + w + 1] = a1;
+                            kd[i * 16 + w + 2] = a2;
+                            kd[i * 16 + w + 3] = a3;
+                        }
+                    }
+                }
+            }
         }
         if (carg(A_DBGK)) {
             for (uint32_t n = ngroups * 32; n < KEYCAP; ++n) keys[n] = 0;  // not keys (debug dump only)
@@ -1233,6 +1368,11 @@ void kernel_main() {
     if (nchunk) {
         cb_wait_front(cb_ofin, 9);
         o0 = get_read_ptr(cb_ofin);
+        if (EXP_DBGO && g == 0 && carg(A_DBG)) {
+            l1copy(dm(o_sel) + 4 * 528, o0, 2048);
+            l1copy(dm(o_sel) + 4 * 1040, o0 + 8 * 2048, 2048);
+            noc_async_read_barrier();
+        }
     } else {
         l1copy(o0, zero_tile, 1024);
         noc_async_read_barrier();
@@ -1279,6 +1419,17 @@ void kernel_main() {
         cb_wait_front(cb_cout, my_ndt);
         const uint32_t cb0 = get_read_ptr(cb_cout);
         const uint32_t land0 = base_of(cb_land);
+        if (EXP_DBGO && g == 0 && carg(A_DBG)) {
+            if (!nchunk) {  // no partial tiles: zeros
+                l1copy(dm(o_sel) + 4 * 528, zero_tile, 2048);
+                l1copy(dm(o_sel) + 4 * 1040, zero_tile, 2048);
+            }
+            l1copy(dm(o_sel) + 4 * 1552, cb0, 2048);
+            noc_async_read_barrier();
+            const InterleavedAddrGen<true> dg{.bank_base_address = carg(A_DBG), .page_size = 4 * (16 + SELCAP)};
+            noc_async_write(dm(o_sel) + 4 * 528, dg.get_noc_addr(u * G + g) + 4 * 528, 4 * 1536);
+            noc_async_write_barrier();
+        }
         if constexpr (EXP_OUTW) {  // this chip's rows to the leader, then the other chips' to the CCL core
             noc_async_write_one_packet_set_state(peer_addr(0, land0), 32);
             for (uint32_t kk = 0; kk < my_ndt; ++kk) {

@@ -325,6 +325,8 @@ class MQADecode:
         sems = {f"s_{n}": P.sem(pfx + n, cores)
                 for n in ("const", "in", "merged", "glob", "comb", "meta", "patch", "sel", "stat", "qln", "kln")}
         sems.update({f"s_{n}": P.sem(pfx + n, [cc]) for n in ("cq", "ch0", "ch1", "cp", "entry", "entok")})
+        # nsplit: NCRISC's pass-1 half -> BRISC (score tiles done); unused (0) otherwise
+        sems["s_nsp"] = P.sem(pfx + "nsp", cores) if "nsplit" in exp else 0
         # ---- landing mode: landings, their semaphores, the output landing
         self.lands = None
         lw = dict(A_LACT=0, A_LIDX=0, A_LQKV=0, A_LOUT=0, out_core=cc)
@@ -356,7 +358,7 @@ class MQADecode:
         # landing mode: increments on the output semaphore per user (mcomb: every combiner writes its own d tiles)
         self.out_incs = min(G, 8) if "mcomb" in exp else 1
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), EXP_OUTW=int("outw" in exp), EXP_FASTH=int("fasth" in exp), EXP_MCOMB=int("mcomb" in exp), EXP_NSPLIT=int("nsplit" in exp), EXP_DBGO=int("dbgo" in exp and debug), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
