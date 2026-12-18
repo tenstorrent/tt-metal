@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul ICACHE (DESIGN.md 2.51): a kernel-scoped instruction-cache prefetcher, for an experiment only. Off by
+// automatmul ICACHE (DESIGN.md 2.58): a kernel-scoped instruction-cache prefetcher, for an experiment only. Off by
 // default: nothing here compiles unless AMM_IC_PREFETCH is defined (the value to write, e.g. 0x9F; it is never set by the
 // host; an A / B arm defines it in its own kernel dir). It is a device configuration change: run it only with the user's
 // approval.
