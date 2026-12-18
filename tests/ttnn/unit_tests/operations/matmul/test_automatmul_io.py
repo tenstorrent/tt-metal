@@ -1039,7 +1039,7 @@ def test_io_refusals(device):
         "block-sharded output without spec": (dict(memory_config=ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG), "shard spec"),
         "output_tile": (dict(output_tile=ttnn.Tile((16, 32))), "output_tile"),
         "bias with swiglu": None,
-        "activation": (dict(activation="not_an_activation"), "not supported"),  # (USE: "exp" runs after the call)
+        "activation": (dict(activation="not_an_activation"), "not supported"),  # (NAT12: "exp" is fused)
         "core_grid": (dict(core_grid=ttnn.CoreGrid(y=4, x=8)), "core_grid"),
         "prefetcher_pipes": (dict(prefetcher_pipes=[object()]), "prefetcher_pipes"),
     }

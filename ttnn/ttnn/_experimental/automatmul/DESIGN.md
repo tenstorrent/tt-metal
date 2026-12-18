@@ -13572,6 +13572,10 @@ ABBA off / on with "2"; `r2d6/vcchg.py` lists the 830 cells each value changes: 
   bf8 P in place) and q27_down_p4k prep 1.20 (500.4 -> 600.3 us, both arms): more reasons for the transposed in-place
   scope. Race (p_race_r2d6.py, 100k producer calls, both consumer NoCs, comparator check 1): clean on Galaxy (the hooked
   transposed R) and on QB2 (the hooked P pick).
+  QB2 race of the transposed in-place program under the default "4" (exabox 295204, p03t06, tree c8806ee04af: dt_dn
+  in place R 3/7/16, AMM_IN1_VCMAP 21760, and its prepared twin): 100k producer calls each, 0 bad words on both consumer
+  NoCs, comparator check 1 (294968 before it failed at ttnn.open_device, the fabric topology mapper on that node: not
+  the op).
 
 
 **A forced gather plan that cannot be built is refused at planning.** `plan="gather:P=2"` keeps the planner's cs, so on
@@ -13943,7 +13947,6 @@ transaction id per read).** Class H for the quantities each part isolates.
   the wait away in the model.
 - Open: hol_waits under-prices deep same-door blocks (q36 pcn 1 ibw 16: core term 158 us against 200-217 measured).
   - Probe 291878 (above) measured the law. Pricing φ into plan_sparse is SPM4's step (§4 GDDR-1).
-
 ### 2.72 The TDP activity per role: the activation format, DRAM and NoC bytes from role-pure probes (CAL2, 2026-12-18)
 
 **Why.** §2.57 item 5 (CAL-1): the clock map is not a function of busy cycles alone. The activity G the solve reads
@@ -14366,6 +14369,16 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   price takes the same floor; GCB ABBA (QB2 294141, 12 Llama cells, one-slice GCB) 0.889-0.937 of tt-metal, as before
   (290141: 0.892-0.937). The merged ranges did not move ring32_stream / ff1_r64_stream (1.0088 / 1.0020): the
   dispatch was hidden behind the previous call (§4 GCB5-R).
+- **DIRECT's reads in flight (round (b), QB2 294530 / Galaxy 294910, ABBA x 3).** wk_mcast_r2 with 8 / 2 in flight,
+  block 0 first + 4, block 0 first + 8: QB2 1.004 / 0.9995 / 0.9974 / 1.0345, Galaxy 1.0205 / 1.0131 / 1.0113 / 1.0497.
+  Every worker's further blocks in flight only queue at the banks (R x n block reads), and block 0 and the prefetcher's
+  own reads wait behind them; reading block 0 alone while the others wait behind it costs more than it saves. The plan
+  sets DIRECT's reads in flight to cover the loaded DRAM page latency at the stream's pace, ceil(L_PAGE_DRAM_US f /
+  period), bounded by 2 (double buffering: the next block lands while the current one is consumed; 1 exposes the
+  latency on every block) and 15 (the NoC's read transaction ids; pipe_in0 waits per block on its own id)
+  (in0_win; wk_mcast_r2: 2). The gather's reads in flight (gcb_in0, 2 / 4 vs 8) moved nothing beyond the
+  spread (QB2 ring32 1.007 / 1.0036 / 1.0042, Galaxy 0.9925 / 0.9938 / 0.9936, Galaxy tg_ff2 1.013 / 1.0157 at 2):
+  kept at 8.
 - **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
   NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
   writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.
@@ -14516,6 +14529,99 @@ PRICES / PLAN2D / PLANMS, cases_dit / cases_tr / cases_race / cases_q4; scripts:
   Fused-price moves vs the base, every one cheaper or equal (0 dearer): the DiT ops (S >= 2048 0.83-0.90), q4_gdn_out
   bf16 (0.88-0.90), Galaxy q_gdn_out bf16 (0.88), l70_ff2 bf16 2048 (0.92), the rest <= 1 %.
 
+### 2.81 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
+
+**The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
+3: ttnn.linear's strings exp, sqrt, rsqrt, recip, log, log1p, log2, log10, sin, cos, sinh, cosh, abs, sign, square,
+xielu, hardmish, mish, mish_approx, and any other ttnn.UnaryOpType / UnaryWithParam) ran after the call as one
+`ttnn.unary_chain` (USE §2.40; py `_matmul` and `_gcb_matmul`): one more op, the output read and written once more.
+tt-metal does the same for `linear(activation=...)` without core_grid (matmul.cpp:399-405 trailing_activation, :499
+unary_chain: for *every* activation, fused list included) and TT_THROWs on any other op in
+`program_config.fused_activation` (matmul_utilities.hpp get_activation_type). Inventory of every op around our
+programs: scratchpad/nat12/inventory.md.
+
+**Change.** Such an op is the key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 the parameters'
+fp32 bits; py `_unary_key`) and runs in the program: tt-metal's own SFPU code for it (unary_op_utils `get_defines`,
+id ACTIVATION, idst i_: the defines its unary program and its bmm / minimal_matmul kernels use) on the math thread over
+each final subblock's Dst tiles, after the fused bias, right before the commit (`amm_epi.h` AMM_MATH_EPI, shared with
+GCB4's pipes, GCB4's section "Native epilogue"). Kernels: compute.cpp (BANDS, GATHER, ROWS, GCB) as GCB4 wrote it, and
+mm2d_compute.cpp (1D, 2D, batched; the collectives' 2D programs, which GCL wires): AMM_MATH_EPI(n) runs the op's init
+then the op (BH LLK: reciprocal's, typecast's, unary max / min's, signbit's and the compare-with-zero ops' SFPU init
+reprograms ADDR_MOD_6, which mm_fast.h's row MOP also uses), and mm2d_compute re-inits the matmul (matmul_block_init +
+row_mop_init) after it for the next subblock, as its bias pass does. math_approx_mode: tt-metal's unary program runs
+every op with math_approx_mode false (unary_program_factory.cpp:545), and so does every automatmul program, so the
+numerics are tt-metal's op on the fp32 Dst value (tt-metal's chain applies it to the rounded output: ours is at least
+as accurate, notably for a bf8 / bf4 output); the op's own fast / approximate parameter (exp's, mish_approx's, ...) is
+passed as given. Host: `hw::act_defines` builds them through a builder amm_unary.cpp registers (the planner and the
+program builders compile without ttnn's unary headers: the offline harnesses link). After an unfused bias (R9a / R9c)
+the op rides in the bias add's post-activations (binary_ng runs the same SFPU code), as before for the fused list.
+
+**Beyond tt.** `program_config.fused_activation` with any unary op now runs (fused) where tt-metal's matmul TT_THROWs;
+`activation=` with any op is one program where ttnn.linear runs two.
+
+**Dedicated-kernel ops (NAT13, 2026-12-18).** tt-metal's unary program runs seven ops with their own compute kernels
+(unary_op_utils `get_compute_kernel_path` / `uses_dedicated_compute_kernel`): HARDSWISH, LOGSIGMOID, LGAMMA, LOGIT and
+IDENTITY get empty defines from `get_defines` (an identity), WHERE_TSS and MAC_TSS defines over Dst tiles 1 and 2 that
+their kernels fill with the scalars first. Fused as they came, the epilogue computed x for the first four and
+overwrote the neighbouring output tiles for the last two (NAT12's tree; ttnn.linear accepts all seven as a
+UnaryWithParam activation and runs them by unary_chain). `hw::unary_act_defines` now builds them on the one Dst tile
+(amm_unary.cpp `dedicated_defines`) from tt-metal's generic SFPU ops, each op's init right before its call, as tt-metal's
+own unary chains do (SFPU_OP_CHAIN_0; SFPU_OP_INIT_ACTIVATION empty, SFPU_OP_FUNC_ACTIVATION the chain):
+- MAC_TSS(b, c) = mul_unary(b), add_unary(c) (two fp32 roundings where tt-metal's mac_tile has one);
+- WHERE_TSS(t, f) = unary_ne(0) (1 / 0), mul_unary(t - f), add_unary(f): t - f is rounded to fp32 once, so the true
+  branch is t to within one fp32 rounding of max(|t|, |f|) (exact when f = 0 or t = f);
+- LOGSIGMOID = neg, softplus(beta 1, threshold 20), neg (-softplus(-x); tt-metal's kernel uses its fast exp);
+- LOGIT(eps) = [clamp_tss(min(eps, 1 - eps), max(eps, 1 - eps)) when eps >= 0, as tt-metal], recip, add_unary(-1),
+  log, neg (-log(1 / x - 1)): one value per lane cannot hold both x and 1 - x, so near x = 1 the absolute error is
+  about u / (1 - x) (u = 2^-24) where tt-metal's x / (1 - x) keeps u; below the bf16 output rounding for 1 - x > 2^-15;
+- IDENTITY = nothing; HARDSWISH = tt-metal's hardsigmoid init (Prgm0 = 1 / 6, Prgm1 = 0.5) and one SFPU pass
+  x * _relu_max_body_(x Prgm0 + Prgm1, 1) written as a lambda in the FUNC define (`_llk_math_eltwise_unary_sfpu_params_`).
+LGAMMA's kernel needs five Dst tiles (Stirling, the reflection's sin and floor, where): no one-tile form, so the package
+runs it after the call by one ttnn.unary_chain (py `_UNARY_AFTER`, recorded in last_info io), as ttnn.linear runs every
+activation; a native form needs scratch Dst tiles beside the subblock (§4 NAT13-1). The probe measures the chains as built
+(test_unary_cycles; job 292986 used a Python mirror of these defines on the older tree,
+test_dedicated_defines_mirror checks the mirror against the C++). Accuracy: test_dedicated_ops compares each against
+torch and against tt-metal's own unary_chain on the same values (identity weight): QB2 293494 and Galaxy 293458 (2026-12-18), max error vs torch, ours / tt-metal's: hardswish bf16 7.8e-3 / 1.2e-7 (one bf16
+ulp; fp32 1.2e-7 both), logsigmoid 1.6e-2 / 1.8e-2 (fp32 5.2e-5 / 1.8e-2), mac_tss 1.6e-2 / 0 (fp32 0 / 0), where_tss 0 / 0,
+logit_eps 1.6e-2 / 1.3e-5 (fp32 1.53e-5 / 1.29e-5: the eps scalars in fp32, NAT13), logit without eps 1.53e-5 in fp32 (tt-metal
+refuses that form), identity 0 / 0, lgamma 3.8e-2 / 3.8e-2 (after the call, as tt); PCC >= 0.999996 everywhere; sin vs
+ttnn.sin at |x| 1-1000: identical errors (fp32 5.96e-8, bf16 1.95e-3).
+
+**Parameter-only ops.** get_defines takes FILL, ROUND, RELU_MAX / MIN, POWER, POWER_ITERATIVE, HEAVISIDE, REMAINDER, FMOD,
+RDIV, RSUB, RPOW, the four *_UNARY_SFPU, the six UNARY_ compares, PRELU_SFPU, MAXIMUM / MINIMUM, CELU, SOFTCAP,
+POLYGAMMA, HARD / SOFTSHRINK, CLAMP_TSS, THRESHOLD only with parameters: the probe measures each at one representative
+parameter set (PARAM_OPS), and another set of the same op takes the dearest measured set. The bitwise and shift ops
+need an integer input (get_defines throws for a float matmul output; tt-metal's unary_chain refuses them there too).
+
+**sin against ttnn.sin (NAT13, QB2 293257, qb2-120-p01t01).** test_sin_vs_ttnn_sin: values uniform in [-r, r] (bf16, r = 1, 10, 30, 100, 1000) through an identity weight (the fp32 Dst holds them exactly), automatmul's fused sin vs ttnn.sin on the same values, against torch (float64). fp32 output: max error 5.96e-8 at every r, the same as ttnn.sin on a float32 tensor (mean 1.9e-9 .. 1.4e-8, equal to tt-metal's at every r); bf16 output: max 1.95e-3, mean 6.4e-4 .. 7.7e-4, the same as ttnn.sin on the bf16 tensor. Parity: the same SFPU code on the same value, so the range reduction does not lose accuracy up to |x| = 1000; the lower PCC GCB4 saw for in-kernel sin at |x| 30-100 is the matmul's own error amplified by sin's slope (a fixed absolute error in x is a large relative one in sin x), not the op.
+
+**Price (first principles, measured per op).** The op holds the math thread: each final subblock's math share grows by
+`tiles x tile + call` (cost2d / cost1d tails: `hw::act_cyc_arg` < 0 marks a math-thread epilogue, `act_math_part` goes
+into per_sub, `act_pack_part` into the pack side's pass; the serial tails (BANDS, ROWS, GCB and the closed forms that sum
+the epilogue) take its magnitude). `tile` and `call` (the op's init + the matmul re-init) are one measured hardware
+constant per op and parameter set (`hw::unary_table`): kernels/act_probe.cpp's AMM_MATH_ACT mode times AMM_MATH_EPI on
+8 and 2 fp32 Dst tiles (R = 8 / 264 passes differenced, the RISC wall clock in AICLK cycles), test_unary_cycles, every
+UnaryOpType tt-metal's get_defines takes. A parameter set not in the table takes the dearest measured set of the same op;
+an op not in the table is refused at planning (no price without a measurement; debug hook UNARY_BOUND=1 prices it at an
+upper bound, for the measuring job only). The per-application `call` is spread over 8 tiles (ACT_MATH_TILES_PER_CALL,
+the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13): QB2 exabox 293302 / 293390 (qb2-120-p01t01) and 292986 (qb2-120-p03t06), 2026-12-18, tree 313d2400ea1 with NAT13's test file (act_probe.cpp, amm_epi.h and mm2d_compute unchanged since): 122 parameter sets of 109 UnaryOpTypes, each term the dearer over the runs (the runs agree within 1 cycle per tile except LEZ, 22); about 0.6 s per op, the whole probe 80 s. Examples (cycles per tile / per application): abs 146 / 93, leaky_relu 218 / 95, exp 1011 / 122 (fast form 126 / 177), sin 879 / 134, erf 1314 / 150, sigmoid 1543 / 130, acosh 3247 / 143, IDENTITY 0 / 120 (the matmul re-init alone). Not in the table, by design: the pack-thread activations (relu and the ten KernelActivations: SOFTPLUS / HARDTANH / SELU never reach the UNARY path), LGAMMA (runs after the call, §4 NAT13-1), the bitwise and shift ops, DROPOUT and ZERO_POINT (get_defines throws for a float input; tt-metal's unary_chain refuses them on a matmul output too). RDIV first failed to build in the epilogue (293302 / 293390: tt-metal's unary kernels include rdiv.h and the Converter it needs unconditionally, get_macro_definition gives RDIV no switch): unary_act_defines adds SFPU_OP_RDIV_INCLUDE and SFPU_OP_BINOP_WITH_SCALAR_INCLUDE (292986: 434 / 77).
+
+**Two routes (NAT13, QB2 293039).** Fused is not always cheaper: the op's SFPU cycles land on the plan's own output cores, serial after the K loop, where ttnn.unary_chain spreads them over the whole grid. mish (2327 cycles per tile) at M 128, K 4096, N 4096 ran fused on 1D in 67.9 us against 51.4 for BANDS + unary_chain (the head's route) and 66.7 for tt-metal. So cost::plan_call prices both for a UNARY op on 32-row tiles with no forced plan: the best plan with it fused, and the best plan without it plus unary_after_us (ttnn.unary_chain: CONV_FIXED_US + the larger of the output's bytes read and written at CONV_GBPS and the op's measured SFPU cycles plus the copy and pack per tile, C_COPY + C_PACK_BF16, on ceil(tiles / cores) tiles per core at F_MAX, plus one application). The cheaper runs (CallPlan::act_after; a tie fuses), matmul_io applies the op in place after the call (ActAfterScope: no other caller of matmul() gets an unfused plan) and last_info io names it. As the row-major route (§2.82), this keeps every call at least as fast as the head's route; the op runs fused wherever that is cheaper (every cheap op: exp, abs, leaky_relu, sin at these shapes). The fused walk prices the op on every candidate (1D / 2D: act_cyc_arg in each configuration's per-subblock math share and out_tail; BANDS / ROWS: act_tail_cycles per member core), so a plan with more output cores (smaller blocks) wins for an expensive op before the after-route is considered (pharn, mish M 128 K 4096 N 4096 QB2: BANDS 28.7 -> 35.1, 1D 36.9 -> 43.8, 2D 33.8 -> 43.3 us with the op). Fused-vs-after is a priced choice bounded by tt-metal's own behaviour: ttnn.linear runs every activation by unary_chain after its matmul, so the after-route is at worst tt's structure on automatmul's matmul.
+
+**Offline (NAT13, nat12 3d67b4f55b3 vs the head a7736148d28).** 0 / 332 and 0 / 498 moves (no UNARY activation in the sets; the pack-thread activations' prices are unchanged), determinism (two runs equal), plan max 0.081 s warm under the gate's 8-way load, accuracy 551 identical (stamped -0.009 / 0.064), krn audit 857 OK with fabric off and on, 0 diff (the UNARY epilogue changes the compute kernel's defines only, no DRAM request). Mock JIT (a P150 mock, every plan family x exp / recip / sin / leaky_relu / mish and every dedicated-kernel op, RDIV, TYPECAST): 0 failures.
+
+**Device.** Tests, races and ABBA on both platforms. QB2 293039 (tree 3d67b4f55b3, before the two routes): nat12 392
+passed, act 127, act_fast 254, epi 118, use 16, io 631; race 5 x 100k bad 0 (bands_exp, d1_exp, d2_exp, d2_bias_sin,
+rows_recip); ABBA new / old_chain, new / best tt: exp_m32 0.92 / 0.69, exp_m256 0.90 / 0.77, exp_m2048 0.89 / 0.80, sin_m512
+0.87 / 0.81, leaky_relu 0.90 / 0.78, abs 0.89 / 0.80, erf_m512 1.000 / 0.90, mish_m128 1.32 / 1.017 (fused on 1D; hence the
+two routes). QB2 293494 (tree nat17 f0739a5bbe1 = this code + row-major, head c6975aa95ee): nat12 477 passed, act 127,
+act_fast 254, epi 118; PAR 324 lines (ours vs torch >= tt-metal's own - 1e-3; worst -1.2e-5); race d2_bias_sin bad 0; ABBA
+mish_m128 1.000 / 0.768 (BANDS + unary_chain, 51.32 vs 51.33 us), erf_m512 0.999 / 0.920, recip_m1024 0.927 / 0.842, sqrt_m32
+0.905 / 0.548, log_m4096 0.933 / 0.836. Galaxy 293458 (tree 3f521e443ff, bh-glx-110-a09u02): nat12 413 passed, dedicated 26
+passed, fabric bit (test_fab_nat12) 217 passed; PAR 324, worst -1.2e-5; race 5 x 100k bad 0 on both consumer NoCs; ABBA
+exp_m256 0.894 / 0.843, erf_m512 1.000 / 0.869, leaky_m256 0.899 / 0.847, abs_m2048 0.860 / 0.684, mish_m128 1.060 / 0.865
+(fused 1D 71.3 us priced below BANDS + unary_chain 67.2: §4 NAT17-1).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -14639,14 +14745,26 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 ## 4. Open questions and known gaps
 - **GCB5-R (2026-12-18, §2.74): three prefetcher_pipes cells still above tt-metal (open release items).** QB2 294141
   (tree 5729bcee1df, traced ABBA of 200 calls, tt / amm / amm / tt x 2): wk_mcast_r2 1.0057 (was 1.061), ring32_stream
-  1.0088, ff1_r64_stream 1.0020 (both stream-bound by the tensor prefetcher's DRAM senders; under the device profiler
+  1.0088, ff1_r64_stream 1.0020; Galaxy 293450 (fa3dcbe104c, a09u14): tg_ff2 1.0139 (292979: 1.015), wk_mcast_r2
+  1.0213, ring32_stream 0.992 (under tt there), tg_ff1 1.000 (ring32 / ff1_r64_stream: both stream-bound by the tensor
+  prefetcher's DRAM senders; under the device profiler
   their kernels span the same cycles as tt-metal's). Every model-shaped pipe cell is under tt-metal (o_proj 0.967, qkv
   0.997, ff1 0.994, mcast_pcn2 0.675, wk_qb 0.93 / 0.925). Ruled out: the pipe window (WIN 1 made ring32 1.016-1.023),
   dispatch (merged ranges: no change), the gather's reads in flight alone (PIPE_IN0W 2: 1.0006-1.0043, within the
   spread). wk_mcast_r2's remaining start latency: activation block 0 lands at 1.7-2.6 k cycles (16 workers read the
   same 2 tiles from 2 banks behind the prefetcher's reads); tt-metal reads it once and multicasts. Next: the gather-in0
   window A/B and DIRECT reading block 0 alone first (one QB2 + Galaxy round), then the owner-multicast of the
-  activation (GCB5-4).
+  activation (GCB5-4). tg_ff2 (Galaxy, worker senders, K-order gather, the weight ring holds the whole layer): our
+  activation gather (every core reads the 24 owners' 10 KB shards directly) runs 15-20 k cycles where tt-metal's ring
+  all-gather takes 8-9 k; tg_ff1 (same entry, 6 KB shards) is at 1.000. Candidate: the gather's NoC1 / L1-port load on
+  the ring cores against the prefetcher's writes into them: refuted by round (b) (tg_ff2 at 2 gather reads in flight
+  1.0157 vs 1.013 at 8). tg_ff2 stays unattributed. wk_mcast_r2 after round (b) (DIRECT, 2 in flight): QB2 0.9995,
+  Galaxy 1.013 (the start latency: GCB5-4).
+- **Pipe static audit (GCB5, item 40)**: every pipe program runs guard::dram::check_program_all_tables on its
+  descriptor at build; the mock sweep (scratchpad/gcb3/mock_gcb3.py, runner scratchpad/gcb5/mock_gcb5.sh) built 34
+  forms on 181f65aed92 with fabric off and with FABRIC_BIT=1 forced: 34 / 34 each, 0 failed (sandbox logs
+  /home/tcheda/bt/gcb5_mock_off.log / _on.log): gather K / ring order, mcast shards / DRAM DIRECT / peer (M 512) /
+  streamed (M 2048) / L1 interleaved, transpose_a, untilize, bias, unary epilogues, PIPE_SWAP, PIPE_PLANT.
 - **GCB5-1: the pipe producer's row links and DRAM reader are not priced** (§2.74 "Window"): several worker senders'
   writes share the senders' row links (wk_mcast_r2: the middle banks run 2-4 k cycles per block while the edge banks
   run 0.65 k); the tensor prefetcher's pusher (DRAM senders) is priced as a per-bank channel floor only.
@@ -16671,9 +16789,25 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   whether a NoC0 crossing-free map can help untransposed readers (dt_up bf16 untransposed measured 1.009 with "3").
 - **R2D6-2 (§2.67): OWL1's in-place writes.** Price the L1-sharded output writes with l1_wormhole over writer groups
   released at their own rows' last-block start (the R2D-1 per-row lag), not from one c_last; then re-run OWL1's moves.
+  R2D6 device (OWL1 + I0RT + GPROG vs the default): QB2 292220 every move <= old (bs_cm_m1024 prep 0.963-0.969,
+  bs_rm_m1024 in place 0.962-0.966 / prep 0.992-0.996 on d0-d3, ws_p512 0.865 / 0.985); Galaxy 292363 ws_p512 in place
+  0.967, bs_cm_m256 prep ibw 8 -> 16 1.001 (a repeat decides tie vs the clock-solve move). Held: without BANDS_GPROG,
+  OWL1 moves bs_cm_m256 prep to GATHER P 2 (11 % slower), and GPROG fails (Galaxy 16, QB2 11 cells: P 2's own miss,
+  R2D5-2). OWL1 lands after P 2 is priced and GPROG passes.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
   compute bound in the model. It holds BANDS_GPROG (which prices P 1 right and so moves picks to P 2) and BANDS_GSND. Next:
   zones of a P 2 plan (2880 x 4096 M 128 bs in place) against its P 1 cs 2 twin.
+  R2D6 (zones, QB2 292220 p03t06, 2880 x 4096 M 128 bs in place, gather:P=2,cs=1 vs P=1,cs=2; `r2d6/zp2.py`, the
+  WDBG print of the weight chains in a debug copy): P 1 cs 2 is activation-bound (compute's C_W0 waits 23.8 k cycles of
+  45.5 k, as priced: act_end 34.6 us); P 2 is weight-bound on every core (C_W1 waits median 15.8 k of a 37.5 k compute
+  span), kernel end 49.1 k vs 43.5 k priced. The model prices P 2's forwarding (resident rings, slots = NB: no credit
+  coupling; 32 readers forwarding to one partner each, rounds of Gw = 3 blocks): the reader classes' last forward ends
+  31.0-36.8 k and the partners' availability 31.1-37.6 k, against measured readers' W_READ end median 39.1 k (max 47.8 k)
+  and partners' W_PART median 40.2 k (max 49.0 k). So the miss is (i) the forward rounds ~7 % light on the median and
+  (ii) one outlier pair: readers (11, 3) / (11, 4) (the column east of the DRAM column; requests to the west doors wrap
+  through column 0 on NoC0) with partners (11, 8) / (11, 9), +12 k. Compute per block is as priced (627 vs 608 cycles);
+  the output writes end with compute. Next: the forward round's per-round RISC / ack terms against measured round
+  times (a per-round zone), and the x 11 readers' request routes (door crossings under the program's door_vcs).
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
@@ -16933,6 +17067,18 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **NAT17-1 (2026-12-18, §2.81 "Two routes"): Galaxy mish_m128 picks fused 1D (71.3 us) over BANDS + unary_chain (67.2 us).**
+  Priced the other way round on the Galaxy 75 W die (QB2 picks the route after, 51.32 vs 51.33). Still <= tt (0.865). Missing
+  mechanism in the fused 1D epilogue's math-thread share or in unary_after_us at the Galaxy clock; to measure (zones of the 1D
+  final subblocks with mish, and the unary_chain op alone, on Galaxy).
+- **NAT17-2 (2026-12-18): row-major planning time.** Both routes planned (tiled walk, then the native walk bounded by it):
+  serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms) is the bar (< 100 ms); 0.101 s on that case under the harness's
+  8-way load is host-load-induced.
+- **NAT13-1 (2026-12-18, §2.81 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
+  kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
+  so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
+  a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
+  tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
 
 ## 5. Contradictions between sources (latest state)
 

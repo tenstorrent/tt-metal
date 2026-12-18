@@ -206,7 +206,7 @@ std::optional<PlanC> Planner::plan_sparse(uint32_t M, const cost2d::SparseShape&
     const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
     const auto b = cost2d::plan_sparse(Mt, w_.Kt, w_.Nt, sp, dtype_name(w_), fid_name(w_.fidelity),
                                        cost2d::Io{!in_l1, !out_l1, 0, 0}, {w_.gx, w_.gy}, budget, w_.tb,
-                                       hw::act_cycles(epi_.act, 0), kw);
+                                       hw::act_cyc_arg(epi_.act), kw);
     if (!b) {
         return std::nullopt;
     }
@@ -261,7 +261,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         }
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
             const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
-                                                {w_.gx, w_.gy}, budget, w_.tb, hw::act_cycles(epi_.act, 0), kw);
+                                                {w_.gx, w_.gy}, budget, w_.tb, hw::act_cyc_arg(epi_.act), kw);
             if (!b) {
                 return std::nullopt;
             }
@@ -280,7 +280,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         // program's act_defines, mm2d_program.cpp); N counted in the weight's tiles (w_.Nt of 32 x tw)
         const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half_t16(epi_.act);
         auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
-                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, ahalf), 1, kw);
+                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cyc_arg(epi_.act, ahalf), 1, kw);
         // R2D (DESIGN 2.49; default on since R2D3, 2.60; 2D_NATW=0: off): an in-place interleaved weight (out_perm)
         // with an L1-sharded output is also planned read in natural column order (the il read: one request per tile
         // over the 8 banks, no permutation, so a writer's columns are consecutive output columns on one or two shard
@@ -291,7 +291,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             kn.out_perm = 0;
             auto rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
                                    cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg}, {w_.gx, w_.gy}, budget, w_.tb,
-                                   bound, hw::act_cycles(epi_.act, 0), 1, kn);
+                                   bound, hw::act_cyc_arg(epi_.act), 1, kn);
             if (rn && (!r || rn->first < r->first * (1.0 - TIE))) {
                 for (auto& ch : rn->second) {
                     ch.cfg.natw = true;

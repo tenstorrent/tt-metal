@@ -71,6 +71,12 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
+// AMM_MATH_ACT (NAT12, DESIGN.md "Native epilogue"): any other ttnn unary op by tt-metal's own SFPU defines on the math
+// thread (amm_epi.h, GCB4's shared code): AMM_MATH_EPI(n) = the op's init, then SFPU_OP_FUNC_ACTIVATION over the final
+// subblock's Dst tiles right before its commit (after the fused bias), as tt-metal's bmm_large_block_zm_fused_bias_
+// activation; then the matmul's own init again for the next subblock (the SFPU init reprograms ADDR_MOD_6 for some ops,
+// which the row MOP uses). Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU (amm_epi.h #error).
+#include "amm_epi.h"
 // AMM_IN0_TR (NAT-4, transpose_a): the activation tensor is [K, M]; the in0 reader swaps its tile strides and each K
 // block's in0 tiles (cb_in0, as read) are transposed into cb_in0_transposed before the block's matmul (tt-metal's
 // transpose_tile_block, 4 tiles per Dst acquire), which then reads them as in0
@@ -157,6 +163,7 @@ void kernel_main() {
     amm_act::init();  // before the hw startup, as tt-metal's bmm
 #endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb, in1_cb, part_cb);
+    AMM_MATH_EPI_INIT();  // (AMM_MATH_ACT only)
 #ifdef AMM_SWIGLU
     amm_act::swiglu_init();  // after the hw startup, as minimal_matmul's fused SwiGLU
     constexpr uint32_t out_sub_tiles = out_subblock_num_tiles / 2;  // one output tile per gate / up pair
@@ -301,6 +308,18 @@ void kernel_main() {
 #endif
                 }
 #endif
+#if defined(AMM_MATH_ACT) && !defined(AMM_BIAS)
+                if (last_out) {  // NAT12: the activation on the final Dst tiles (with a bias: after it, below)
+                    AMM_MATH_EPI(nt_);  // (its init first: amm_epi.h)
+                    // the SFPU init's address modes (ADDR_MOD_7, and 6 for some ops: the row MOP's) -> the matmul's
+                    // configuration back for the next subblock, as the bias pass does
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
+                    }
+                    cur_w = sw_;
+                }
+#endif
                 tile_regs_commit();
                 DeviceZoneScopedN("C_PACK");
 #ifdef AMM_TERN
@@ -428,6 +447,7 @@ void kernel_main() {
                     for (uint32_t i = 0; i < nt_; ++i) {
                         add_tiles_bcast_rows(btmp_cb, bias_cb, i, in1_off + i % sw_, i);
                     }
+                    AMM_MATH_EPI(nt_);  // NAT12 (AMM_MATH_ACT; its init first: amm_epi.h)
                     tile_regs_commit();
                     cb_pop_front(btmp_cb, nt_);
                     cb_reserve_back(out_cb, out_sub_tiles);
