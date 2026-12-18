@@ -78,7 +78,7 @@ SAMPLE_LEV_N = int(__import__("os").environ.get("DFLASH_SAMPLE_LEV_N", "8"))
 # speculative sampling; kernels/argmax_merge.cpp TREE_DRAFT / TREE_VERIFY, row_attn_reader.cpp RA_TREE, ba_reader.cpp
 # BA_SPEC_TREE, stream_linear_writer.cpp QKV_TREE, kv_move.cpp). Greedy rounds never draft a tree (q one-hot).
 TREE = SAMPLE_LEV and __import__("os").environ.get("DFLASH_TREE", "0") == "1"
-LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per stage-1 core
+LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per stage-1 core (argmax.py B1_SAMPLE_PER_DEVICE)
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 LOOK16_HELPERS = [(0, 2), (1, 2), (2, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2)]  # (DFLASH_B1_LOOK16, see FusedVerify)
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)

@@ -28,7 +28,7 @@
 // distribution at every verify row and accept while y_r equals the next draft; y at the first mismatch is the
 // committed token. Each device sends all n_lists candidates [key, global id] of every row (not just its best); after
 // the exchange each row's ARGMAX_RING * n_lists candidates give its top min(top_k, 32) by key (ties to the lower id,
-// as the argmax merge), their weights 2^((v_j - v_0) / T * log2 e) in Q24 (v = key_q8, the BF16 logit in Q8; 2^-x by
+// as the argmax merge), their weights 2^((v_j - v_0) / T * log2 e) in Q24 (v = key_q32, the BF16 logit in Q32; 2^-x by
 // a 257-entry table), the smallest prefix holding top_p of the mass, and the token whose cumulative weight passes
 // u * total, u = hash(row seed, row position) (each position commits once and draws after the first rejection are
 // unused, so a per-position counter-based draw is exact). top_k 1 is the argmax. The draw overwrites best_id[]: the

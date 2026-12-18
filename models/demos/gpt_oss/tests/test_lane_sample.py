@@ -32,15 +32,21 @@ def _bf16_key(x):
     return k ^ 0x7FFF if k < 0 else k
 
 
-def _key_q8(key):
+def _key_q32(key):
+    """sample_row.hpp key_q32: the BF16 value in Q32 (the weights' logit precision)."""
     b = (key ^ 0x7FFF if key < 0 else key) & 0xFFFF
     e = (b >> 7) & 0xFF
     if e == 0:
         return 0
     m = (b & 0x7F) | 0x80
-    sh = e - 126
-    v = m << min(sh, 22) if sh >= 0 else (0 if sh < -8 else m >> -sh)
+    sh = e - 102
+    v = m << min(sh, 54) if sh >= 0 else (0 if sh < -8 else m >> -sh)
     return -v if b & 0x8000 else v
+
+
+def _scaled_q8(a, inv_t):
+    """sample_row.hpp scaled_q8: floor(a inv_t / 2^40), saturated to 32 bits."""
+    return min((a * inv_t) >> 40, 0xFFFFFFFF)
 
 
 def _mix32(x):
@@ -59,11 +65,10 @@ def _draw(keys, ids, seed, inv_t, top_k, top_p, pos):
     tk, ti = [keys[i] for i in order], [ids[i] for i in order]
     if len(ti) == 1:
         return ti[0]
-    v0 = _key_q8(tk[0])
+    v0 = _key_q32(tk[0])
     tw = []
     for k in tk:
-        a = v0 - _key_q8(k)
-        x = min((a * inv_t) >> 16, 0xFFFFFFFF)
+        x = _scaled_q8(v0 - _key_q32(k), inv_t)
         y = (x * 94548 + 32768) >> 16
         n2 = y >> 8
         tw.append(0 if n2 >= 25 else EXP[y & 255] >> n2)
@@ -152,7 +157,7 @@ def test_lane_sample(mesh, U, B):
 
     # 2. sampled == the host reference
     samp = [
-        (1234 + 17 * u, [1.0, 0.7, 1.3, 0.5][u % 4], [32, 20, 5, 32][u % 4], [1.0, 1.0, 1.0, 0.9][u % 4])
+        (1234 + 17 * u, [1.0, 0.7, 1.3, 0.5, 0.03][u % 5], [32, 20, 5, 32, 32][u % 5], [1.0, 1.0, 1.0, 0.9, 1.0][u % 5])
         for u in range(U)
     ]
     got, words = run(samp)

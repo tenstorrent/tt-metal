@@ -24,10 +24,11 @@ from models.demos.gpt_oss.tests.test_lane_sample import (
     _bf16_key,
     _draw,
     _ids,
-    _key_q8,
+    _key_q32,
     _logits,
     _mix32,
     _rep,
+    _scaled_q8,
 )
 from models.demos.gpt_oss.tt.dflash.argmax import lev_qinv
 from models.demos.gpt_oss.tt.dflash.batched import _LaneSample
@@ -45,11 +46,10 @@ def _weights(keys, ids, inv_t, top_k, top_p):
     tk, ti = [keys[i] for i in order], [ids[i] for i in order]
     if len(ti) <= 1:
         return ti, [1 << 24] * len(ti)
-    v0 = _key_q8(tk[0])
+    v0 = _key_q32(tk[0])
     tw = []
     for k in tk:
-        a = v0 - _key_q8(k)
-        x = min((a * inv_t) >> 16, 0xFFFFFFFF)
+        x = _scaled_q8(v0 - _key_q32(k), inv_t)
         y = (x * 94548 + 32768) >> 16
         n2 = y >> 8
         tw.append(0 if n2 >= 25 else EXP[y & 255] >> n2)
