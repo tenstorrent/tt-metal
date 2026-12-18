@@ -1,11 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Isolated G2 allocation and synchronized ABBA trace measurements.
-The model-level gates still require both runner placements and the full suite.
-"""
+"""Check window allocation savings and time single-layer and full-stage updates."""
 
-import json
 import time
 from contextlib import ExitStack
 
@@ -54,14 +51,11 @@ def test_window_allocation(mesh_device):
     banks = get_num_dram_banks(mesh)
     # Both stages own the same communication buffers before choosing a layout.
     get_tt_ccl(mesh)
-    start = _usage(mesh)
     cache = _allocate(mesh, LIMIT + 4 * CHUNK)
     baseline = _usage(mesh)
     stride = cache.buffer_aligned_page_size()
     ttnn.deallocate(cache)
-    released = _usage(mesh)
     cache = _allocate(mesh, LIMIT)
-    bank_a = _usage(mesh)
     state = _state(mesh)
     candidate = _usage(mesh)
     assert (
@@ -70,23 +64,7 @@ def test_window_allocation(mesh_device):
         == state.workspace.buffer_aligned_page_size()
         == state.history.buffer_aligned_page_size()
     )
-    saving = (baseline["DRAM"] - start["DRAM"] - candidate["DRAM"] + released["DRAM"]) * banks
-    print(
-        "G2_ALLOCATION",
-        json.dumps(
-            dict(
-                banks=banks,
-                stride=stride,
-                start=start,
-                baseline=baseline,
-                released=released,
-                bank_a=bank_a,
-                candidate=candidate,
-                saving_bytes=saving,
-                history=list(state.shards(32, 27)),
-            )
-        ),
-    )
+    saving = (baseline["DRAM"] - candidate["DRAM"]) * banks
     assert saving > 0
     assert candidate["L1"] == baseline["L1"] and candidate["L1_SMALL"] == baseline["L1_SMALL"]
 
@@ -94,18 +72,14 @@ def test_window_allocation(mesh_device):
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(600)
-def test_window_update_perf(mesh_device, monkeypatch):
-    """Measure both writes versus restore + writer + save, including device metadata.
-    The same chunk repeats for timing only. Attention never consumes the replayed state.
-    """
-    require_high_power("shared window comparison")
+def test_window_update_perf(mesh_device):
+    """Time the production update sequence including metadata and the final wait."""
+    require_high_power("GLM-5.4 window update")
     mesh = mesh_device
-    monkeypatch.setenv("TT_GLM54_EXPERIMENTAL_SHARED_WINDOW", "1")
-    cache = _allocate(mesh, LIMIT + 4 * CHUNK)
     state = _state(mesh)
     index = TwoBankIndex(
         mesh,
-        ring_base=LIMIT,
+        workspace_base=LIMIT,
         window=128,
         chunk_global=CHUNK,
         query_rows=160,
@@ -125,50 +99,16 @@ def test_window_update_perf(mesh_device, monkeypatch):
         )
         for d in (512, 64)
     )
-    slot, layer = 32, 27
+    slot = 32
     mode = ttnn.experimental.WindowTransfer
     meta = [_scalar(mesh, v) for v in (slot, LIMIT - CHUNK, LIMIT)]
 
-    def ring(layer=layer):
-        for m in index.ring_write_metadata(meta):
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                cache,
-                values[0],
-                m[0],
-                m[1],
-                valid_global=m[2],
-                layer_idx=layer,
-                num_layers=28,
-                cluster_axis=0,
-                tp_axis=1,
-                rope=values[1],
-            )
-
-    def shared(layer=layer):
-        state.transfer(meta, layer, mode.RESTORE)
-        state.write(values, index.workspace_metadata(meta), 1)
-        state.transfer(meta, layer, mode.SAVE)
-
-    def stage(fused, *, reuse_metadata=False):
-        extent = index.workspace_metadata(meta) if reuse_metadata else None
+    def update(layers):
+        extent = index.workspace_metadata(meta)
         state.transfer(meta, 0, mode.RESTORE)
-        for i in range(28):
-            state.write(values, extent if reuse_metadata else index.workspace_metadata(meta), 1)
-            if i == 27:
-                state.transfer(meta, i, mode.SAVE)
-            elif fused:
-                state.transfer(meta, i, mode.SAVE_RESTORE)
-            else:
-                state.transfer(meta, i, mode.SAVE)
-                state.transfer(meta, i + 1, mode.RESTORE)
-
-    def ring_stage():
-        for i in range(28):
-            ring(i)
-
-    def separate():
-        state.transfer(meta, 26, mode.SAVE)
-        state.transfer(meta, 27, mode.RESTORE)
+        for i in range(layers):
+            state.write(values, extent, 1)
+            state.save(meta, i, prepare_next=i + 1 < layers)
 
     def measure(tid, replays):
         t0 = time.perf_counter_ns()
@@ -178,49 +118,20 @@ def test_window_update_perf(mesh_device, monkeypatch):
         return (time.perf_counter_ns() - t0) / (replays * 1000)
 
     def report(label, samples, replays):
-        low, median, p95, high = np.percentile(samples, [0, 50, 95, 100])
-        print(
-            "WINDOW_US",
-            json.dumps(
-                dict(
-                    label=label,
-                    min=low,
-                    median=median,
-                    p95=p95,
-                    max=high,
-                    n=len(samples),
-                    replays=replays,
-                    samples=samples,
-                )
-            ),
-        )
+        median, p95 = np.percentile(samples, [50, 95])
+        print(f"{label} ({replays} replays): median {median:.1f} us, p95 {p95:.1f} us")
 
-    empty = [_scalar(mesh, v) for v in (slot, CHUNK, CHUNK)]
-    programs = dict(
-        ring=ring,
-        shared=shared,
-        restore=lambda: state.transfer(meta, layer, mode.RESTORE),
-        save=lambda: state.transfer(meta, layer, mode.SAVE),
-        separate=separate,
-        paired=lambda: state.transfer(meta, 26, mode.SAVE_RESTORE),
-        ring_stage=ring_stage,
-        serial_stage=lambda: stage(False),
-        pair_only_stage=lambda: stage(True),
-        fused_stage=lambda: stage(True, reuse_metadata=True),
-        empty_save=lambda: state.transfer(empty, layer, mode.SAVE),
-    )
+    programs = dict(single=lambda: update(1), fused_stage=lambda: update(28))
     with ExitStack() as stack:
         traces = {}
         for name, fn in programs.items():
             fn()
             ttnn.synchronize_device(mesh)
-            print(name, "before trace", _usage(mesh))
             tid = ttnn.begin_trace_capture(mesh, cq_id=0)
             fn()
             ttnn.end_trace_capture(mesh, tid, cq_id=0)
             traces[name] = tid
             stack.callback(ttnn.release_trace, mesh, tid)
-            print(name, "after trace", _usage(mesh))
         for label, s, n in [("aligned", LIMIT - CHUNK, CHUNK), ("rotated", 5216, CHUNK), ("short", 5088, 129)]:
             for tensor, v in zip(meta, (slot, s, s + n)):
                 ttnn.copy(_scalar(mesh, v), tensor)

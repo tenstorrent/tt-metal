@@ -5,12 +5,8 @@
 requires the previous chunk's history, including after restoring a prefix.
 No migration consumer may read an entry concurrently with an update.
 
-For gated comparisons, set TT_GLM54_EXPERIMENTAL_SHARED_WINDOW=1 before
-building the model and keep it fixed through trace replay. The default
-four-chunk ring and the fixed histories have different physical slot strides.
 Consecutive pass-2 layers share one SAVE_RESTORE transfer. On a 12x10 grid
 it runs alongside SDPA, before any bank A pre-send.
-TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
 """
 
 from dataclasses import dataclass

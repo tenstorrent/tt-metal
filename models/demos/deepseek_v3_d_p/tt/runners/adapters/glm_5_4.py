@@ -12,8 +12,7 @@
   split is G0 = L1-26, G1 = L27-54 pass 1 + gate 1, G2 = L27-54 pass 2 + gate 2 (its own copy of the loop weights,
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
-* Caches: a stage running loop pass 2 (one rank, or G2) normally keeps the window in a ring past the pass-1
-  positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
+* Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
 * The single-rank shared-window trunk can export MLA, index and window caches in pass order.
   Packed forwards and multi-stage KV migration remain unsupported.
 """
@@ -115,16 +114,8 @@ class GLM54Adapter(GLM53Adapter):
         """SC1 shares one Bank A across both passes. Check its alignment at export.
         A pass-2-only stage never publishes its local Bank A copy.
         """
-        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len, stage_pass2_layers
+        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_pass2_layers
 
-        rows = stage_kv_cache_seq_len(
-            hf_config,
-            params.first_layer_idx,
-            params.num_layers,
-            params.loop_passes,
-            params.max_seq_len,
-            params.chunk_size,
-        )
         if not stage_pass2_layers(hf_config, params.first_layer_idx, params.num_layers, params.loop_passes):
             return super().kv_cache_slot_rows(hf_config, params)
-        return rows, False
+        return params.max_seq_len, False

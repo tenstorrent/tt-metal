@@ -71,8 +71,7 @@ def _attention_outputs(case, presend: bool):
 
         with patch.object(mla, "_finish_sparse_chunked_attn", wrapper):
             free(case.forward(layer, presend=presend))
-            if case.window:
-                case.snapshot_workspace(layer)
+            case.snapshot_workspace(layer)
     ttnn.synchronize_device(case.mesh)
     return recorded, wrong_prefix
 
@@ -87,9 +86,7 @@ def _dense_reference(case, layer, q_copy):
     slot = mla._cache_batch_idx(0, LOOP_LAYERS.index(layer))
     seq_local = mla.indexer_indices_shape()[2] * case.tp
     with patch.object(mla, "_sparse_kv_gather_spec", spec):
-        kv = mla._gather_kvpe_prefix(
-            case.dense or case.cache, slot, capacity, block_cyclic_chunk_local=seq_local, metadata=None
-        )
+        kv = mla._gather_kvpe_prefix(case.dense, slot, capacity, block_cyclic_chunk_local=seq_local, metadata=None)
     joint = mla._two_bank._joint[1]
     out = mla._sparse_mla(q_copy, kv, joint, block_cyclic_chunk_local=seq_local, cache_batch_idx=None, compact=False)
     ttnn.synchronize_device(case.mesh)
@@ -193,7 +190,7 @@ def test_glm54_two_bank_dispatch_perf(make_two_bank_case, mesh_device, device_pa
     plan_kw = dict(
         stripe_chunk=plan.stripe_chunk,
         max_rows=plan.max_rows,
-        chunk_start=mla._pass2_prefix_rows,
+        chunk_start=mla.max_seq_len,
     )
 
     # Prefill the compact buffer so attention can run independently.

@@ -13,14 +13,12 @@ G1 returns fresh handoff buffers per chunk and G2 takes the received segments as
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import dataclass, fields
 from typing import Optional
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
-from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer, stage_kv_cache_seq_len
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
@@ -56,17 +54,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
         return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
-
-    def _kv_cache_seq_len(self) -> int:
-        """Physical cache stride. The shared workspace is outside the handoff slots."""
-        return stage_kv_cache_seq_len(
-            self.hf_config,
-            self.config.first_layer_idx,
-            self.config.num_layers,
-            self.config.loop_passes,
-            self.config.max_seq_len,
-            self.config.chunk_size,
-        )
 
     def _mtp_ack_base(self) -> int:
         return len(pass_schedule(self.hf_config))
@@ -191,40 +178,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
     def compile(self, kv_caches: MlaKvCaches) -> None:
         self._build_loop_handoff(kv_caches)
         super().compile(kv_caches)
-
-    def _window_memory(self, phase, kv_caches):
-        """Allocator snapshots outside timing, per bank on the lockstep mesh."""
-        if os.getenv("TT_GLM54_WINDOW_METRICS") != "1":
-            return
-        storage = kv_caches.kvpe.storage
-        window = self.model.shared_window
-        data = dict(
-            phase=phase,
-            first_layer=self.config.first_layer_idx,
-            shared=window is not None,
-            stride=storage.buffer_aligned_page_size(),
-            cache=list(storage.shape),
-            banks=self.mesh_device.dram_grid_size().x,
-        )
-        if window is not None:
-            data.update(
-                history=list(window.history.shape),
-                workspace=list(window.workspace.shape),
-                persistent_semaphores=1,
-            )
-        for name in ("DRAM", "L1", "L1_SMALL", "TRACE"):
-            view = ttnn.get_memory_view(self.mesh_device, getattr(ttnn.BufferType, name))
-            data[name] = dict(
-                allocated=view.total_bytes_allocated_per_bank,
-                free=view.total_bytes_free_per_bank,
-                largest=view.largest_contiguous_bytes_free_per_bank,
-            )
-        print("GLM54_MEMORY", json.dumps(data), flush=True)
-
-    def capture_trace(self, kv_caches: MlaKvCaches) -> None:
-        self._window_memory("before_capture", kv_caches)
-        super().capture_trace(kv_caches)
-        self._window_memory("after_capture", kv_caches)
 
     def _warm_chunk_kwargs(self) -> dict:
         """The eager warm-up chunk of a receiving stage takes a zero loop handoff."""

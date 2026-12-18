@@ -6,8 +6,8 @@
 A loop layer runs pass 1 as a GLM-5.3 layer (``forward``) and pass 2 with the same weights
 (``forward(..., indexer_indices=<set>, attention=partial(pass2_attention, index_set=<its number>))``):
 attention over the pass-1 KVPE in its cache slot at the injected pass-1 top-k plus this pass's own KVPE in a
-``config.loop_window_size`` window. The physical cache capacity includes the four-chunk ring by default.
-In the opt-in shared layout the planner alone sees a two-chunk suffix beyond the physical cache.
+``config.loop_window_size`` window. The planner addresses the shared workspace immediately
+after the physical pass-1 cache.
 """
 
 from __future__ import annotations
@@ -21,12 +21,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import (
-    TwoBankIndex,
-    experimental_shared_window,
-    ring_rows,
-    window_kv_format,
-)
+from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, window_kv_format
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache
 
 
@@ -48,24 +43,22 @@ class TtGlm54LoopMLA(ttMLA):
     def __init__(self, *args, window_factory=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._two_bank = self._build_two_bank_index()
-        self._window = None
-        if self._two_bank.shared:
-            # A separate history per transformer, even if two stages share a mesh.
-            # Standalone MLA fixtures use the mesh's serial layer group.
-            if window_factory is None:
-                key = (
-                    "glm54_history",
-                    self._two_bank,
-                    self.slot_num,
-                    self.config.loop_first_layer,
-                    self.config.loop_last_layer,
-                    self.sparse_kv_cache_format,
-                )
-                self._window = self.tt_ccl.get_layer_shared(key, lambda: SharedWindow(self))
-            else:
-                self._window = window_factory(self)
-            if self._window.overlap:
-                self._history_manager = self._dispatch.history_prefetch_manager()
+        # A separate history per transformer, even if two stages share a mesh.
+        # Standalone MLA fixtures use the mesh's serial layer group.
+        if window_factory is None:
+            key = (
+                "glm54_history",
+                self._two_bank,
+                self.slot_num,
+                self.config.loop_first_layer,
+                self.config.loop_last_layer,
+                self.sparse_kv_cache_format,
+            )
+            self._window = self.tt_ccl.get_layer_shared(key, lambda: SharedWindow(self))
+        else:
+            self._window = window_factory(self)
+        if self._window.overlap:
+            self._history_manager = self._dispatch.history_prefetch_manager()
 
     def _pass2_distinct_rows(self) -> int:
         """Each pass-2 query can select its window in addition to the pass-1 top-k."""
@@ -80,7 +73,7 @@ class TtGlm54LoopMLA(ttMLA):
         return min(self.max_seq_len, max(super()._sparse_kv_gather_rows(), -(-pass2_rows // slab) * slab))
 
     def _build_two_bank_index(self):
-        """Pass 2's index math (two_bank.py), shared with the mesh's other pass-2 layers, and its ring placement."""
+        """Pass 2's index math (two_bank.py), shared with the mesh's other pass-2 layers, and its workspace placement."""
         if not (self._has_indexer and self.is_chunked and not self.kv_only):
             raise ValueError(f"loop pass-2 layer {self.layer_idx} must be a chunked, non-kv-only sparse layer")
         if self._dispatch is None:
@@ -91,37 +84,27 @@ class TtGlm54LoopMLA(ttMLA):
         window_format = window_kv_format(self.config)
         if window_format != self.sparse_kv_cache_format:
             raise ValueError(
-                f"the window lives in the KVPE cache: window format {window_format} must equal the cache format "
+                f"two-bank dispatch requires window format {window_format} must equal the cache format "
                 f"{self.sparse_kv_cache_format}"
             )
         # Every window format is row-major, so the block's pad-zero after pass 2 (zero_pad_and_ack) writes nothing:
         # pass 2 never touches the slot's pass-1 rows.
         assert self.sparse_kv_cache_format.storage_layout == ttnn.ROW_MAJOR_LAYOUT
-        shared = experimental_shared_window()
-        ring_base = self.max_seq_len if shared else self.max_seq_len - ring_rows(self.active_seq_len)
-        if ring_base < self.active_seq_len:
-            raise ValueError(
-                f"a loop pass-2 layer's cache capacity seq_len={self.max_seq_len} must hold its pass-1 positions plus "
-                f"the window ring ({ring_rows(self.active_seq_len)} positions)"
-            )
         _, _, query_rows, topk = self.indexer_indices_shape()
         window = int(self.config.loop_window_size)
         self._pass2_dispatch_geometry = dict(
             self._dispatch_geometry,
             distinct_rows=self._pass2_distinct_rows(),
-            max_rows=self.max_seq_len + (2 * self.active_seq_len if shared else 0),
+            max_rows=self.max_seq_len + 2 * self.active_seq_len,
         )
         # Pass 2 runs no full layer, so the dense gather buffer is idle while it runs and holds one of its two compact
         # buffers (as GLM-5.3's shared layers do, _dispatch_parity). Safe because the layers use the buffer serially
         # (pass 1 is done before pass 2 writes it) and pass2_attention calls self._dispatch.invalidate() whenever it
         # builds an index list, which the loop's first pass-2 layer always does (start_chunk drops the held one): that
         # drops any pre-send record a pass-1 layer left for a buffer pass 2 is about to overwrite.
-        # Pass 2's dispatch plan splits its rows at the ring: bank A (the slot's pass-1 rows, all written before pass 2
-        # runs: by pass 1 on one rank, by the handoff on G2) is the prefix a pre-send may send one layer early; the
-        # window ring rows, which this chunk's pass-2 layers write themselves, are the rest.
-        self._pass2_prefix_rows = ring_base
+        # Only the pass-1 prefix is ready for the previous layer to pre-send.
         geometry = dict(
-            ring_base=ring_base,
+            workspace_base=self.max_seq_len,
             window=window,
             chunk_global=self.active_seq_len,
             query_rows=query_rows,
@@ -129,7 +112,7 @@ class TtGlm54LoopMLA(ttMLA):
             sp_axis=self.sp_axis,
             tp_sequence_sharded=self._needs_head_to_seq_reshard,
         )
-        key = ("glm54_two_bank", shared, *sorted(geometry.items()))
+        key = ("glm54_two_bank", *sorted(geometry.items()))
         return self.tt_ccl.get_layer_shared(key, lambda: TwoBankIndex(self.mesh_device, **geometry))
 
     def _pass2_plan(self, joint):
@@ -137,13 +120,13 @@ class TtGlm54LoopMLA(ttMLA):
             joint,
             stripe_chunk=self._dispatch_stripe_chunk,
             max_rows=self._pass2_dispatch_geometry["max_rows"],
-            chunk_start=self._pass2_prefix_rows,
+            chunk_start=self.max_seq_len,
             chunk_start_tensor=None,
         )
 
     def _kv_send(self, storage, output, plan, part, slot):
         # Pass 1 on SC1 still uses the physical cache alone.
-        if self._window is not None and plan.max_rows > self.max_seq_len:
+        if plan.max_rows > self.max_seq_len:
             slot = dict(slot, workspace=self._window.workspace)
         return super()._kv_send(storage, output, plan, part, slot)
 
@@ -177,15 +160,15 @@ class TtGlm54LoopMLA(ttMLA):
         **_,
     ):
         """Loop pass-2 attention core (A2-A6, two_bank.py; ttMLA's attention-core signature): this chunk's KV goes to
-        the window (ring or shared scratch), then one sparse KV dispatch of [window ids | injected pass-1 top-k]
+        the shared workspace, then one sparse KV dispatch of [window ids | injected pass-1 top-k]
         and one sparse_sdpa over the sent rows. next_step == PresendStep(layer_offset=1) (the caller's word that the
         next layer runs pass 2 on this chunk with the same top-k set): beside this attention, pre-send that layer's
         bank-A rows into the other compact buffer (_pass2_presend); a layer whose rows were pre-sent receives only its
-        ring rows.
+        workspace rows.
         Any other next_step, the default SAME_CHUNK_NEXT_LAYER included, pre-sends nothing: the layer cannot tell
         whether the next layer shares its set. index_set: the number of the pass-1 top-k set in indices
         (pass1_index_set), which keys the chunk's held index list. The slot's pass-1 rows are read, never written. One
-        path, trace-safe: the ring writes, the index list, the dispatch slot and the plan's chunk start read the chunk's metadata on device
+        path, trace-safe: the workspace write, the index list, the dispatch slot and the plan's chunk start read the chunk's metadata on device
         (an eager call uploads it)."""
         if not injected:
             raise ValueError("loop pass 2 runs no indexer: inject the pass-1 group's top-k (indexer_indices)")
@@ -209,24 +192,12 @@ class TtGlm54LoopMLA(ttMLA):
                 )
                 for value in (cache_user_id, start, end)
             ]
-        if self._window is not None:
-            local_layer = self.layer_idx - self.config.loop_first_layer
-            if not window_prepared:
-                self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.RESTORE)
-            if writer_metadata is None:
-                writer_metadata = index.workspace_metadata(metadata)
-            self._window.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
-        else:
-            for write in index.ring_write_metadata(metadata):
-                self._update_kv_cache(
-                    kvpe_cache,
-                    tt_kvpe,
-                    cache_user_id=cache_user_id,
-                    cache_layer_idx=cache_layer_idx,
-                    kv_actual_isl=None,
-                    metadata=write,
-                    tp_axis=self.tp_shard_kv_axis,
-                )
+        local_layer = self.layer_idx - self.config.loop_first_layer
+        if not window_prepared:
+            self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.RESTORE)
+        if writer_metadata is None:
+            writer_metadata = index.workspace_metadata(metadata)
+        self._window.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
 
@@ -279,7 +250,7 @@ class TtGlm54LoopMLA(ttMLA):
             compact=True,
             prefetch=prefetch,
         )
-        if self._window is not None and not overlap:
+        if not overlap:
             self._window.save(metadata, local_layer, prepare_next)
         if host_metadata:
             for t in metadata:
@@ -291,7 +262,7 @@ class TtGlm54LoopMLA(ttMLA):
         2's compact buffer: _sparse_kv_gather_rows); 0, a compact buffer at pass 2's geometry, which a layer's pre-send
         fills while that layer reads the dense one (consecutive layers of a top-k set alternate the two)."""
         needed = min(self._pass2_dispatch_geometry["distinct_rows"], self._pass2_dispatch_geometry["max_rows"])
-        if self._window is not None and self.max_seq_len < needed:
+        if self.max_seq_len < needed:
             # Short contexts need two virtual-sized buffers. On G2 the
             # physical gather buffer would otherwise be allocated and idle.
             return self._dispatch.compact_buffer(

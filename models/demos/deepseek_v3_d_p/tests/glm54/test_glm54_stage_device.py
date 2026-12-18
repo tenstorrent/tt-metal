@@ -21,7 +21,7 @@ Checks, two chunks (a full one, then a partial one reading the first from cache)
   under the gate bars (``accuracy.BARS``) and not gate 2's weights; G2's output fits gate 2 and not gate 1's weights.
 * Handoff: the KVPE rows G1 sends, written at the chunk's metadata into a fresh copy, equal G1's whole cache after
   every chunk; on chunk 0 the chunk's rows of G2's cache just before its forward equal the rows G1 sent (bank A,
-  written by the runtime into G2's longer cache: pass-1 positions, then the window ring); G2 receives G1's top-k sets.
+  written by the runtime into G2's pass-1 cache); G2 receives G1's top-k sets.
 * Layer acks: G0 0, G1 1 2, G2 3 4, G3 5. The undivided runtime reports 0 through 5.
 * Finite outputs; a second eager chain is bit-identical (caches compared after the last chunk).
 
@@ -184,8 +184,7 @@ class _Rig:
             types = stage_indexer_types(config, loop_passes or ())
             n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers] if t == "full")
             slots = rt_config.cache_num_users
-            # A stage running pass 2 (U, G2) may have a ring suffix. Its copy of bank A is never
-            # migrated, so unaligned (GLM54Adapter.kv_cache_slot_rows).
+            # Pass-2 stages defer the alignment check until migration export.
             cache_seq = rt.model.kv_cache_seq_len
             aligned = not rt.model._pass2_layers
             self.caches[name] = MlaKvCaches(
@@ -308,8 +307,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     rig = _Rig(mesh_device, device_params, num_links, config, weights, use_trace=False, names=["U", *STAGES])
     rt = rig.rt
     _stage("eager runtimes built and compiled", t0, mesh_device)
-    if rt["G2"].model.shared_window is not None:
-        _check_g2_completion(rig)
+    _check_g2_completion(rig)
     g2_forward = rt["G2"].model.forward
     g2_bank_a = {}
 

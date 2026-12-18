@@ -7,9 +7,8 @@
 
 * the block order (``_build_schedule``): prelude, then per loop pass the loop's blocks (the same blocks every pass,
   shared weights) and that pass's damp gate, then coda, restricted to the stage's layers and loop passes;
-* loop pass 2 (A2-A6): the loop layers' MLA is ``TtGlm54LoopMLA`` on a stage that runs pass 2, whose cache slots
-  normally hold the window ring past the pass-1 positions (``stage_kv_cache_seq_len``), and pass 2 runs the pass-1 blocks
-  with two-bank attention at pass 1's top-k sets (``loop_index_sets``), acking under its own layer ids;
+* loop pass 2 reuses the pass-1 blocks with two-bank attention. Each layer keeps its own history
+  and shares one workspace for attention. Completion IDs follow pass order.
 * stage placement (``loop_passes``): a stage running only passes >= 2 (G2) builds its loop layers as shared layers
   and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it.
 """
@@ -36,12 +35,7 @@ from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import (
-    experimental_shared_window,
-    loop_pass2_layers,
-    pass1_index_set,
-    pass2_kv_cache_seq_len,
-)
+from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
@@ -52,18 +46,6 @@ def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passe
     if not runs_later_loop_pass(loop_passes):
         return []
     return [i for i in loop_pass2_layers(config) if first_layer_idx <= i < first_layer_idx + num_layers]
-
-
-def stage_kv_cache_seq_len(
-    config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple], max_seq_len, chunk_size: int
-):
-    """Physical slot stride for the adapter, runtime, handoff and all blocks including MTP.
-    Only the four-chunk path reserves extra rows in the stage cache.
-    """
-    if stage_pass2_layers(config, first_layer_idx, num_layers, loop_passes):
-        assert max_seq_len is not None, "loop pass 2 runs chunked over a max_seq_len cache"
-        return pass2_kv_cache_seq_len(max_seq_len, chunk_size)
-    return max_seq_len
 
 
 class TtGlm54Transformer(TtPrefillTransformer):
@@ -102,9 +84,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
             max_seq_len=max_seq_len,
             is_chunked=is_chunked,
             first_layer_idx=first_layer_idx,
-            kv_cache_seq_len=stage_kv_cache_seq_len(
-                config, first_layer_idx, num_layers, self._loop_passes, max_seq_len, seq_len
-            ),
             **kwargs,
         )
 
@@ -143,9 +122,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
     def _layer_mla_cls(self, layer_idx: int):
         if layer_idx not in self._pass2_layers:
             return super()._layer_mla_cls(layer_idx)
-        if experimental_shared_window():
-            return functools.partial(TtGlm54LoopMLA, window_factory=self._get_window)
-        return TtGlm54LoopMLA
+        return functools.partial(TtGlm54LoopMLA, window_factory=self._get_window)
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.
@@ -295,9 +272,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 # All fused boundaries use the same batch-zero write extent.
                 # Derive it on device once inside this forward, so each replay
                 # reads the current chunk. Host-only eager calls derive it in MLA.
-                if writer_metadata is None and self.shared_window is not None and kw.get("metadata") is not None:
+                if writer_metadata is None and kw.get("metadata") is not None:
                     writer_metadata = layer.mla._two_bank.workspace_metadata(kw["metadata"])
-                prepare_next = self.shared_window is not None and self._consecutive_pass2(k)
+                prepare_next = self._consecutive_pass2(k)
                 h, _ = layer(
                     h,
                     rope_tensors,

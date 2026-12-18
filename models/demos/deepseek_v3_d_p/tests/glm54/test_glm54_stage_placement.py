@@ -211,15 +211,12 @@ def test_transformer_handoff_roles():
 
 
 @pytest.mark.parametrize(
-    "stage, loop_passes, ring",
+    "stage, loop_passes, pass2",
     [(G0, (), False), (G1, (1,), False), (G2, (2,), True), (G3, (), False), ((0, 106), (1, 2), True)],
     ids=["G0", "G1", "G2", "G3", "whole_trunk"],
 )
-@pytest.mark.parametrize("shared", [False, True])
-def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring, shared, monkeypatch):
-    """The KVPE slot the adapter allocates per stage (kv_cache_slot_rows, which derives it from the model's
-    stage_kv_cache_seq_len): max_seq_len, bank-aligned for migration, except on a stage that runs loop pass 2 (G2,
-    the whole trunk), which has an optional ring suffix and never publishes its cache."""
+def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, pass2):
+    """Every stage uses max_seq_len. Pass-2 stages check alignment separately at export."""
     from types import SimpleNamespace
 
     max_seq, chunk = 1064960, 5120
@@ -232,19 +229,20 @@ def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring, share
         max_seq_len=max_seq,
         chunk_size=chunk,
     )
-    monkeypatch.setenv("TT_GLM54_EXPERIMENTAL_SHARED_WINDOW", str(int(shared)))
-    expected = (max_seq + (0 if shared else 4 * chunk), False) if ring else (max_seq, True)
+    expected = (max_seq, not pass2)
     assert GLM54Adapter().kv_cache_slot_rows(glm_5_4_hf_config(), params) == expected
 
 
 def test_glm53_stage_slot_length_is_max_seq_len():
-    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
-    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
+    from types import SimpleNamespace
 
-    config = glm_5_3_hf_config()
-    assert [stage_kv_cache_seq_len(config, first, n, None, 1064960, 5120) for first, n in [(0, 78), (54, 24)]] == [
-        1064960
-    ] * 2
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+
+    for first, n in [(0, 78), (54, 24)]:
+        params = SimpleNamespace(
+            first_layer_idx=first, num_layers=n, loop_passes=None, max_seq_len=1064960, chunk_size=5120
+        )
+        assert GLM54Adapter().kv_cache_slot_rows(glm_5_3_hf_config(), params) == (1064960, True)
 
 
 def test_stage_loop_predicates():

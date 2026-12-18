@@ -5,7 +5,6 @@
 
 import functools
 import gc
-import json
 import time
 from unittest.mock import patch
 
@@ -42,7 +41,7 @@ from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import RING_PERIOD_CHUNKS, WINDOW_FORMATS, pass2_kv_cache_seq_len
+from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
@@ -245,9 +244,7 @@ class TwoBankSparseSdpaPerfCase:
             self.profile = f"real {real_data.layer}" + (f", {second_real_data.layer}" if second_real_data else "")
         assert (second_real_data is None) or len(self.groups) == 2
         self.sp, self.tp = mesh_device.shape[SP_AXIS], mesh_device.shape[TP_AXIS]
-        self.max_positions = prior + CHUNK_TOKENS  # Bank A includes the timed chunk.
-        self.capacity = pass2_kv_cache_seq_len(self.max_positions, CHUNK_TOKENS)
-        self.ring_base = self.max_positions
+        self.capacity = prior + CHUNK_TOKENS  # Bank A includes the timed chunk.
         self.config = two_bank_config(self.capacity, self.groups)
         self.kv_format = WINDOW_FORMATS[KV_FORMAT]
         self.config.loop_window_format = KV_FORMAT
@@ -319,7 +316,7 @@ class TwoBankSparseSdpaPerfCase:
         # exact bank-A bytes as they are seeded, then append each layer's
         # workspace before the next layer reuses it.
         self.dense = None
-        if self.window and distinct_bank_a:
+        if distinct_bank_a:
             self.dense = init_mla_kv_cache(
                 cache_format=self.kv_format,
                 hf_config=self.config,
@@ -331,7 +328,7 @@ class TwoBankSparseSdpaPerfCase:
                 tp_axis=TP_AXIS,
             )
         self._fill_bank_a(distinct_bank_a)
-        self._fill_ring()
+        self._fill_history()
         ttnn.synchronize_device(mesh_device)
         self._pass1_weights = None
         print(f"two-bank case bank A fill: {time.perf_counter() - t0:.1f} s ({self.profile})")
@@ -456,7 +453,7 @@ class TwoBankSparseSdpaPerfCase:
         if not slots:
             return
         variants = [self._packed_rows(seed + v, shard=shard) for v in range(FILL_VARIANTS)]
-        for c in range(self.max_positions // CHUNK_TOKENS):
+        for c in range(self.capacity // CHUNK_TOKENS):
             self._write_chunk(variants[c % FILL_VARIANTS], c * CHUNK_TOKENS, slots)
         free(variants)
 
@@ -511,98 +508,24 @@ class TwoBankSparseSdpaPerfCase:
         gc.collect()
         return natural
 
-    def _fill_ring(self) -> None:
-        """Seed the ring with the previous chunk, if any."""
+    def _fill_history(self) -> None:
+        """Seed the per-layer history with the previous chunk, if any."""
         if not self.prior:
             return
         rows = self._packed_rows(2000)
         meta = [replicated_uint32_scalar(self.mesh, v) for v in (0, self.prior - CHUNK_TOKENS, self.prior)]
-        self._seed_window(rows, meta)
-        free([rows, meta])
-
-    def _seed_window(self, rows, meta):
-        period = RING_PERIOD_CHUNKS * CHUNK_TOKENS
-        if self.window:
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-                self.window.workspace,
-                rows,
-                slot_idx=0,
-                layer_idx=0,
-                num_layers=1,
-                kv_actual_global=0,
-                cluster_axis=None,
-            )
-            for layer in self.ids:
-                self.window.transfer(meta, layer - self.config.loop_first_layer, ttnn.experimental.WindowTransfer.SAVE)
-        else:
-            self._write_chunk(rows, self.ring_base + period + (self.prior - CHUNK_TOKENS) % period)
-
-    def measure_boundary(self, *, transformer_block: bool) -> None:
-        """Time a real producer and consumer in addition to the isolated CI roles.
-        Reseed the prior chunk before every sample, outside the timed trace.
-        """
-        from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-
-        first, second = self.groups[0][:2]
-        if transformer_block and second not in self.transformer_blocks:
-            return  # Only a single block exists in the isolated full-role fixture.
-        rows = self._packed_rows(2000) if self.prior else None
-        meta = (
-            [replicated_uint32_scalar(self.mesh, v) for v in (0, self.prior - CHUNK_TOKENS, self.prior)]
-            if self.prior
-            else None
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            self.window.workspace,
+            rows,
+            slot_idx=0,
+            layer_idx=0,
+            num_layers=1,
+            kv_actual_global=0,
+            cluster_axis=None,
         )
-        scheduled = self.window is not None
-
-        def pair():
-            extent = None
-            if scheduled:
-                extent = self.mla_by_layer[first]._two_bank.workspace_metadata(self.metadata)
-            outputs = []
-            for layer in (first, second):
-                kw = self._step_kwargs(layer, presend and layer == first)
-                kw["attention"] = functools.partial(
-                    kw["attention"],
-                    window_prepared=scheduled and layer == second,
-                    prepare_next=scheduled and layer == first,
-                    writer_metadata=extent,
-                )
-                if transformer_block:
-                    out, _ = self.transformer_blocks[layer].forward(self.hidden_raw, self.rope, self.cache, **kw)
-                else:
-                    out = self.mla_by_layer[layer].forward(self.hidden, self.rope, self.cache, **kw)
-                outputs.append(out)
-            return outputs
-
-        try:
-            for presend in (True, False):
-                if self.prior:
-                    self._seed_window(rows, meta)
-                with TracedStep(self.mesh, pair, attach=self.attach, detach=self.detach) as trace:
-                    trace.capture()
-                    times = []
-                    for _ in range(29):
-                        if self.prior:
-                            self._seed_window(rows, meta)
-                        ttnn.synchronize_device(self.mesh)
-                        start = time.perf_counter_ns()
-                        trace.replay()
-                        times.append((time.perf_counter_ns() - start) / 1e6)
-                    print(
-                        "BOUNDARY_MS",
-                        json.dumps(
-                            dict(
-                                profile=self.profile,
-                                prior=self.prior,
-                                block=transformer_block,
-                                presend=presend,
-                                scheduled=scheduled,
-                                samples=times[5:],
-                            )
-                        ),
-                    )
-        finally:
-            free([rows, meta])
+        for layer in self.ids:
+            self.window.transfer(meta, layer - self.config.loop_first_layer, ttnn.experimental.WindowTransfer.SAVE)
+        free([rows, meta])
 
     def _step_kwargs(self, layer: int, presend: bool):
         """Only pre-send to a consecutive layer reusing this pass-1 top-k set."""

@@ -12,13 +12,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_two_bank import (
-    CHUNK,
-    _config,
-    _mesh_params,
-    _scalar,
-    ring_writes_model,
-)
+from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_two_bank import CHUNK, _config, _mesh_params, _scalar
 from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow, WindowLayout
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS, TwoBankIndex
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
@@ -70,9 +64,7 @@ def test_attention_semaphore_ownership(monkeypatch, history_first):
 
 
 def test_window_addressing():
-    # A query's keys form a contiguous slice of the live span. Compare the
-    # whole span with the four-chunk writer and check every query's endpoints.
-    ring = np.full(4 * CHUNK, -1)
+    # Check the whole live span and the endpoints of each query window.
     scratch = np.full(2 * CHUNK, -1)
     for offset in range(0, CHUNK, 32):
         for start in (offset, LIMIT - 2 * CHUNK + offset if offset else LIMIT - CHUNK):
@@ -80,17 +72,12 @@ def test_window_addressing():
                 end = start + length
                 prev = np.arange(max(0, start - 127), start)
                 new = np.arange(start, end)
-                ring.fill(-1)
-                for lo, hi in ((max(0, start - CHUNK), start), (start, end)):
-                    for a, b in ring_writes_model(lo, hi):
-                        ring[a:b] = lo + np.arange(b - a)
                 scratch.fill(-1)
                 scratch[(offset + prev - start) % (2 * CHUNK)] = prev
                 scratch[offset : offset + length] = new
                 live = np.arange(max(0, start - 127), end)
                 rows = (offset + live - start) % (2 * CHUNK)
                 np.testing.assert_array_equal(rows % CHUNK, live % CHUNK)
-                np.testing.assert_array_equal(scratch[rows], ring[2 * CHUNK + live % (2 * CHUNK)])
                 np.testing.assert_array_equal(scratch[rows], live)
                 left = np.maximum(0, new - 127)
                 np.testing.assert_array_equal(scratch[(offset + left - start) % (2 * CHUNK)], left)
@@ -151,7 +138,6 @@ def test_history_transfer(mesh_device, expect_error):
     state = _state(mesh)
     mode = ttnn.experimental.WindowTransfer
     h = state.history
-    print("History", h.shape, h.buffer_aligned_page_size(), list(state.shards(32, 27)))
     expected = _bytes(h, mesh)
     assert not expected.any()
     gen = torch.Generator().manual_seed(542)
@@ -290,13 +276,12 @@ def test_history_transfer(mesh_device, expect_error):
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(300)
-def test_workspace_writer(mesh_device, monkeypatch):
-    monkeypatch.setenv("TT_GLM54_EXPERIMENTAL_SHARED_WINDOW", "1")
+def test_workspace_writer(mesh_device):
     mesh = mesh_device
     state = _state(mesh)
     index = TwoBankIndex(
         mesh,
-        ring_base=LIMIT,
+        workspace_base=LIMIT,
         window=128,
         chunk_global=CHUNK,
         query_rows=160,

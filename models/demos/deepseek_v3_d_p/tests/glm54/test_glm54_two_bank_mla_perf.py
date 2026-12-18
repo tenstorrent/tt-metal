@@ -81,8 +81,7 @@ MARGIN_OVERRIDES: dict = {}
 
 
 def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5):
-    """Median device times in microseconds for the two ring writes or restore, write and save."""
-    first, second = [], []
+    """Median device times in microseconds for restore, workspace write and save."""
 
     def run():
         for _ in range(iters):
@@ -94,18 +93,13 @@ def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int 
         for e in per_program.values()
         if any("update_padded_kv_cache" in s.replace("\\", "/") for s in e["kernel_sources"])
     ]
-    if case.window:
-        transfers = [
-            e["duration_ns"]
-            for e in per_program.values()
-            if any("window_history_transfer" in s for s in e["kernel_sources"])
-        ]
-        assert len(writes) == iters and len(transfers) == 2 * iters
-        return tuple(statistics.median(x) / 1e3 for x in (transfers[::2], writes, transfers[1::2]))
-    if len(writes) != 2 * iters:
-        return None
-    first, second = writes[0::2], writes[1::2]
-    return statistics.median(first) / 1e3, statistics.median(second) / 1e3
+    transfers = [
+        e["duration_ns"]
+        for e in per_program.values()
+        if any("window_history_transfer" in s for s in e["kernel_sources"])
+    ]
+    assert len(writes) == iters and len(transfers) == 2 * iters
+    return tuple(statistics.median(x) / 1e3 for x in (transfers[::2], writes, transfers[1::2]))
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
@@ -116,7 +110,7 @@ def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int 
 @pytest.mark.parametrize("prior", PRIOR_KV, ids=[f"prior{p}" for p in PRIOR_KV])
 def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, make_two_bank_case, prior):
     require_high_power(f"GLM-5.4 two-bank perf at prior KV {prior}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank perf host: {clock.status}")
@@ -143,22 +137,18 @@ def _measure_and_report(
     weights,
     roles=ROLES,
 ):
-    """Measure each attention role and report ring write times."""
+    """Measure each attention role and report window update times."""
     storage = case.cache.storage
     groups = {role: case.timed_group if role == "full" else 0 for role in roles}
     distinct = {group: case.distinct_rows_chip0(group) for group in set(groups.values())}
     print(
-        f"{scenario}: cache slot {case.capacity} positions ({case.max_positions} + ring "
-        f"{case.capacity - case.max_positions}), {case.cache_layers} layers, storage per chip "
+        f"{scenario}: cache slot {case.capacity} positions, {case.cache_layers} layers, storage per chip "
         f"{int(np.prod(ttnn.get_device_tensors(storage)[0].shape)) / 2**20:.1f} MiB per chip (fp8 bytes, all layers), "
         f"top-k {case.topk_rows}, profile {case.profile}, distinct rows on chip 0 by group: {distinct}"
     )
     measured = measure_roles(case, roles)
-    ring = _window_program_us(mesh_device, case)
-    if case.window:
-        print(f"Window device us, {scenario}, restore {ring[0]:.1f}, writer {ring[1]:.1f}, save {ring[2]:.1f}")
-    elif ring is not None:
-        print(f"ring writes, {scenario}, device us: first {ring[0]:.1f}, second {ring[1]:.1f}")
+    restore, writer, save = _window_program_us(mesh_device, case)
+    print(f"Window device us, {scenario}, restore {restore:.1f}, writer {writer:.1f}, save {save:.1f}")
     report_roles(
         measured,
         names=CASE,
@@ -185,7 +175,7 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank real-data perf, {layer} {data}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank real-data perf host: {clock.status}")
@@ -217,7 +207,7 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, make_
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank full MLA perf, {layer} {data}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank full MLA perf host: {clock.status}")
@@ -251,7 +241,7 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
     The prompt capture ends at 517k, so inputs, weights and cache contents are synthetic.
     """
     require_high_power(f"GLM-5.4 two-bank 1M real top-k perf, L{layer}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank 1M real top-k perf host: {clock.status}")
