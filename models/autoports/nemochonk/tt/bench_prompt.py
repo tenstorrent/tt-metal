@@ -28,7 +28,7 @@ COMPONENTS = {
 }
 
 
-def parts(model, tokens, table, length, progress):
+def parts(model, tokens, table, length, progress, suffix=(), repeats=3):
     """Execute one more prompt, with synchronization between individual sublayer traces.
 
     Synchronizations are charged only in the breakdown. A separate uninterrupted
@@ -46,7 +46,17 @@ def parts(model, tokens, table, length, progress):
             traces.append(rt.capture(op))
         rt.sync()
         rt.put(p.table, g._table(table, 1, 1))
+        extend_here = length
+        if suffix:
+            from .suffix import run as extend
+
+            assert max(suffix) <= rows
+            if length + max(suffix) > min(len(tokens), g.max_seq_len):
+                # At maximum context, time the last legal full bucket.
+                extend_here = length - rows
         for start in range(0, length, rows):
+            if suffix and start == extend_here:
+                extend(model, table, tokens, start, suffix, repeats)
             end = min(length, start + rows)
             p.inputs(tokens[start:end], start, 0)
             rt.sync()
@@ -60,7 +70,10 @@ def parts(model, tokens, table, length, progress):
             if end % progress == 0:
                 print("profiled", end, times, flush=True)
         h, _ = rt.read(p.logits, tokens=False, asynchronous=False)
-        return dict(times), rt.to_host(h, tokens=False, count=1).float().flatten()
+        logits = rt.to_host(h, tokens=False, count=1).float().flatten().clone()
+        if suffix and extend_here == length:
+            extend(model, table, tokens, length, suffix, repeats)
+        return dict(times), logits
     finally:
         for trace in traces:
             rt.release(trace)
@@ -109,7 +122,8 @@ def run(model, args, data):
         if args.parts:
             assert args.chunk >= max(Prefill.buckets) and args.chunk % max(Prefill.buckets) == 0
             assert length in Prefill.buckets or length % max(Prefill.buckets) == 0
-            row["synchronized_s"], profiled = parts(model, data, table, length, args.progress)
+            suffix = args.suffix if length in args.suffix_at else ()
+            row["synchronized_s"], profiled = parts(model, data, table, length, args.progress, suffix, args.trials)
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
         print("result", json.dumps(row), flush=True)
         Path(f"prompt_{length}.json").write_text(json.dumps(row, indent=2) + "\n")
@@ -139,8 +153,14 @@ def main():
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--progress", type=int, default=4096)
     p.add_argument("--parts", action="store_true")
+    p.add_argument("--suffix", type=int, nargs="+", default=[])
+    p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.suffix and (
+        not a.parts or not set(a.suffix).issubset(a.sizes) or not set(a.suffix_at).intersection(a.lengths)
+    ):
+        p.error("Choose --parts and physical suffix sizes at one or more measured lengths")
     Prefill.buckets = tuple(sorted(a.sizes))
     Prefill.gdp_mode = a.mode
     a.context = a.context or max(a.lengths)

@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Time prompt extensions on real warmed KV and recurrent states."""
+
+import json
+import statistics
+import time
+from pathlib import Path
+
+import torch
+
+from ..floors import BANDWIDTH, DSA, decode, prefill
+from ..reference.value_columns import reduced_columns
+from ..serving.routes import selected_ids
+from .cache_size import BF16_SLOTS
+from .prefix.state import StateStore
+
+
+def floors(model, start, routes):
+    # Only count compulsory DRAM reads. The indexer is sharded by query
+    # in these programs. One chip must cover every prefix index row.
+    g = model.generator
+    m = g.model
+    n = len(routes)
+    compressed = g.pages * 32 > BF16_SLOTS
+    cache_bytes = 17 / 16 if compressed else 2
+    parts = decode(
+        routes.transpose(0, 1)[None],
+        start,
+        cache_bytes=cache_bytes,
+        bfp8_gdp_columns=sum(
+            reduced_columns(layer.protect_v) for kind, layer in zip(m.pattern, m.layers) if kind == "M" and layer.bfp8
+        ),
+        bfp8_vocab=8 * 32 * sum(s.columns for s in m.head.stripes if s.bfp8),
+    )
+    parts["GDP state"] /= n
+    parts["indexer keys"] = DSA * start * 128 * 2 if start + n > 2048 else 0
+    # Between perfect overlap of selected prefix rows and disjoint sets.
+    minimum = min(start, 2047)
+    maximum = min(start, n * 2048)
+    parts["DSA KV"] = DSA * minimum * 512 * cache_bytes
+    upper_extra = DSA * (maximum - minimum) * 512 * cache_bytes
+    # Queries are partitioned over ranks in the fabric indexer.
+    shards = 4 if g.width * 32 >= 32768 else 1
+    after = prefill(start + n, index_shards=shards)
+    before = prefill(start, index_shards=shards)
+    fpu = sum(after.values()) - sum(before.values()) + before["LM head"]
+    return dict(
+        read_s=sum(parts.values()) / BANDWIDTH,
+        disjoint_read_s=(sum(parts.values()) + upper_extra) / BANDWIDTH,
+        fpu_s=fpu,
+        bytes_per_chip=parts,
+        compressed=compressed,
+    )
+
+
+def run(model, table, data, start, sizes, repeats):
+    """Snapshot lane zero once. All trials overwrite only fresh KV rows."""
+    g = model.generator
+    rt = g.runtime
+    p = g.model.prompt
+    assert start >= 2048
+    assert max(sizes) <= min(max(p.sizes), len(data) - start, g.max_seq_len - start)
+    store = StateStore(rt.mesh, model.cache, 1)
+    mapped = g._table(table, 1, 1)
+    rt.sync()
+
+    def read():
+        h, _ = rt.read(p.logits, tokens=False, asynchronous=False)
+        return rt.to_host(h, tokens=False, count=1).float().flatten().clone()
+
+    for n in sizes:
+        assert n in p.sizes
+        tokens = data[start : start + n]
+        timing = []
+        baseline = None
+        for trial in range(repeats):
+            store.copy(0, 0, save=False)
+            rt.sync()
+            begin = time.perf_counter()
+            p.run(tokens, start, 0, mapped, True)
+            rt.sync()
+            timing.append(time.perf_counter() - begin)
+            current = read()
+            if baseline is None:
+                baseline = current
+            assert torch.isfinite(current).all()
+            assert torch.equal(current, baseline), (start, n, trial, float((current - baseline).abs().max()))
+        # Read route unions outside timing and require identical final logits.
+        store.copy(0, 0, save=False)
+        p.inputs(tokens, start, 0)
+        selected = p.exchange.scratch("moe/selected", n, 64)
+        ids = []
+        for kind, op in zip("I" + g.model.pattern, p.bindings[n].programs, strict=True):
+            op()
+            if kind == "E":
+                rt.sync()
+                ids.append(selected_ids(selected, n))
+        p.head()
+        actual = read()
+        assert torch.equal(actual, baseline), (start, n, float((actual - baseline).abs().max()))
+        routes = torch.stack(ids, 1)
+        estimates = floors(model, start, routes)
+        result = dict(prefix=start, rows=n, seconds=statistics.median(timing), prompt_trials_s=timing, **estimates)
+        print("suffix", json.dumps(result), flush=True)
+        path = f"suffix_{start}_{n}"
+        Path(path + ".json").write_text(json.dumps(result, indent=2) + "\n")
+        torch.save(routes, path + ".pt")
+    store.copy(0, 0, save=False)
+    rt.sync()

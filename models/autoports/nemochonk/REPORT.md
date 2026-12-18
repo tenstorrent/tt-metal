@@ -1,4 +1,4 @@
-Current item: Check device penalty sampling and time suffix prefill | Started 2026-12-18T05:33:11Z | Next: Use real prefix states for cached prompt floors | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Compare GDP modes and cross-check real suffixes after four thousand tokens | Started 2026-12-18T05:35:48Z | Next: Isolate FP32 drift and measure candidate batches | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -327,27 +327,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 05:06:16 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 298 completed attempts, including 60 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 05:35:48 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 333 completed attempts, including 67 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$387.2238 API-equivalent · 704,869,162 tokens
+$433.0030 API-equivalent · 790,843,053 tokens
 
-3.9081 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+4.4005 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 700694356 | 694482315 | 0 | 1478467 | 702172823 | 386.6279 | 19.3068 |
+| gpt-6.3-astra | 786511187 | 779618866 | 0 | 1635527 | 788146714 | 432.4072 | 21.7653 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 703371915 | 697086047 | 0 | 1497247 | 704869162 | 387.2238 | 3.9081 |
+| Total (elapsed) | 789188746 | 782222598 | 0 | 1654307 | 790843053 | 433.0030 | 4.4005 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 230884988 | 229035973 | 0 | 367554 | 231252542 | 121.1087 | 3.9081 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 154164388 | 152726990 | 0 | 386138 | 154550526 | 88.0355 | 3.8940 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 163303350 | 161639611 | 0 | 388188 | 163691538 | 93.4933 | 3.8835 |
+| main | 260664207 | 258562924 | 0 | 416714 | 261080921 | 136.9040 | 4.4005 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 170698982 | 169195194 | 0 | 419247 | 171118229 | 96.4783 | 4.3572 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 182751512 | 180926507 | 0 | 420907 | 183172419 | 103.8069 | 4.3885 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 152341630 | 151079741 | 0 | 336587 | 152678217 | 83.9905 | 3.7484 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.8728 |
-| Total (elapsed) | 703371915 | 697086047 | 0 | 1497247 | 704869162 | 387.2238 | 3.9081 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 172396486 | 170934241 | 0 | 378659 | 172775145 | 95.2180 | 4.2500 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.3691 |
+| Total (elapsed) | 789188746 | 782222598 | 0 | 1654307 | 790843053 | 433.0030 | 4.4005 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -411,8 +411,20 @@ $387.2238 API-equivalent · 704,869,162 tokens
 | Retain the low part of the shortcut through the gate dot product | 2998900 | 2980639 | 0 | 5814 | 3004714 | 1.5709 | 0.0180 |
 | Trace 32K KL regression after larger scheduler chunks | 12853848 | 12795212 | 0 | 18388 | 12872236 | 6.3227 | 0.0631 |
 | Isolate grouped MoE scatter and reordering costs during hard SWE | 5891305 | 5853463 | 0 | 10868 | 5902173 | 3.0788 | 0.0309 |
-| Overlap expert output writes with next latent reorder | 234129 | 233610 | 0 | 1245 | 235374 | 0.1474 | 0.0022 |
-| Total (elapsed) | 703371915 | 697086047 | 0 | 1497247 | 704869162 | 387.2238 | 3.9081 |
+| Overlap expert output writes with next latent reorder | 5330026 | 5261370 | 0 | 14869 | 5344895 | 3.2486 | 0.0518 |
+| Balance protected GDP readers and trace 32K accuracy | 5125408 | 5050608 | 0 | 11635 | 5137043 | 3.0840 | 0.0286 |
+| Keep the wide mix and TP sum in FP32 through the residual update | 6514272 | 6428845 | 0 | 17638 | 6531910 | 3.9605 | 0.0512 |
+| Bound router delay and diagnose cached prompt replay | 4946908 | 4895101 | 0 | 13278 | 4960186 | 2.9036 | 0.0243 |
+| Extend corrected gate inputs to batched decode | 6151069 | 6107284 | 0 | 10865 | 6161934 | 3.2278 | 0.0348 |
+| Locate first prefill divergence across GDP modes and chunk sizes | 4717173 | 4694492 | 0 | 5500 | 4722673 | 2.2792 | 0.0226 |
+| Correct the batched gate argument list and rerun route capture | 7233027 | 7189882 | 0 | 11485 | 7244512 | 3.6805 | 0.0385 |
+| Partition prompt expert groups across three sets of workers | 9794161 | 9752785 | 0 | 12779 | 9806940 | 4.7433 | 0.0541 |
+| Test direct FP32 unpack on gate and residual paths | 4314510 | 4289893 | 0 | 5723 | 4320233 | 2.1418 | 0.0250 |
+| Isolate 2048-row replay mismatch at the 4096-token checkpoint | 6898578 | 6810763 | 0 | 12982 | 6911560 | 3.9461 | 0.0328 |
+| Protect all L1 projection panels through their last reader | 6405424 | 6366175 | 0 | 8567 | 6413991 | 3.2031 | 0.0310 |
+| Share gate and expert weight space for B16 | 9903158 | 9842495 | 0 | 21570 | 9924728 | 5.2851 | 0.0562 |
+| Check device penalty sampling and time suffix prefill | 8717246 | 8680468 | 0 | 11414 | 8728660 | 4.2230 | 0.0436 |
+| Total (elapsed) | 789188746 | 782222598 | 0 | 1654307 | 790843053 | 433.0030 | 4.4005 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -505,3 +517,7 @@ Mixed head 1797571576 4f6a9134d5 gave 0.001994 / 0.004832 and 97.93% top1 short 
 05:33 UTC. 3aa29a50cf 1797571868 B16 133 KiB stripe and reuse 64. All 80640 route IDs matched on all four comparisons to 06fbfb4b66. C4096 forward 33.0586 ms, sampled 36.3791 (43.229%). C32768 forward 34.3368, sampled 37.5471 (43.204%). Sampled improvement 3.178 ms vs 40.7248 and 1.572 ms over unstriped reuse. Q8 / 4-shard indexer at 0cee062935 passed both 524288 and 1048064 in 67.547 and 93.946 µs/token with index readback.
 
 Estimate 0.3 h for on-device penalty sampling. Upstream API parameter run had 9148 penalty-related host steps out of 14817. At B8, 48.47 vs 22.00 ms/step, saving up to 219 s in the suite, no anticipated GPQA/SWE gain. Check all transformed logits and ids on device against the FP32 oracle. Estimate 0.18 h for suffix timing and a bound counting the actual expert union, minimum prefix index traffic, and a range for prior KV rows read.
+
+05:35 UTC. 3aa29a50cf 1797571979 finished. Eight offset traces (0,1,12,29,30,31,32,63) reproduced all teacher logits in 1797569892 exactly. All 576 pairs of sublayer outputs, normalized inputs, and updates compared exactly when varying admission chunk alone from 128 to 2048. The long regression vs a92665ee36 therefore cannot be attributed to admission chunk at these positions. Compare the earlier kernel mode with the present implementation. 1797571958 exact hybrid attention on the 1M-capacity test and both sides of the transition.
+
+Suffix probe uses the warm GDP state and KV pages from the profiled prompt. Restore the same lane before each suffix and check exact logits against separate route collection on the same data. Floor range counts compulsory index rows once, then the minimum to maximum union of selected earlier KV rows. New suffix rows are generated in this pass. When a suffix would exceed 1048576, use the last legal physical window and report the exact starting position.
