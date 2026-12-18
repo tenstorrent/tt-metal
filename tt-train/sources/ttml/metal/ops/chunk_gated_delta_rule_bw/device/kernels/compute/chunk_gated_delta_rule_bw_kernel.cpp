@@ -25,10 +25,6 @@
 //   * `M = Mraw . L` is used directly (never `Mt = Mraw . tril`): L is already
 //     zero above the diagonal, and the decay-gradient term regroups as
 //     `R = M . (q~ k^T) + W . (k_beta k^T)`, which needs no un-masked Mt.
-//
-// No matmul takes the same CB for both operands (a single operand id would
-// have to configure both unpackers); where the algebra wants that, one side is
-// copied first.
 
 #include "api/compute/bcast.h"
 #include "api/compute/common.h"
@@ -651,22 +647,19 @@ void kernel_main() {
             // d_attn += dv_new @ v_beta^T ; Mraw += do @ v_new^T
             mm_accum(cb_load_vb, cb_vb, cb_cd, L_DVNEW, 0, Ct, Vb, Ct, 1, first, last);
             mm_accum(cb_va, cb_load_vb, cb_cc, 0, L_VNEW, Ct, Vb, Ct, 1, first, last);
-            // S into its own CB so no matmul takes one CB for both operands
-            PCOPY(cb_load_vb, cb_sa, L_S, KtVb, KtVb);
-            mm_accum(cb_va, cb_sa, cb_kc, 0, 0, Ct, Vb, Kt, 1, first, last);             // dQ
-            mm_accum(cb_load_vb, cb_sa, cb_kf, L_DVNEW, 0, Ct, Vb, Kt, 1, first, last);  // ndkcd
+            mm_accum(cb_va, cb_load_vb, cb_kc, 0, L_S, Ct, Vb, Kt, 1, first, last);             // dQ
+            mm_accum(cb_load_vb, cb_load_vb, cb_kf, L_DVNEW, L_S, Ct, Vb, Kt, 1, first, last);  // ndkcd
             // dP += v_new @ dS^T
-            PCOPY(cb_load_vb, cb_vc, L_VNEW, CtVb, 0);
-            mm_accum(cb_vc, cb_load_vb, cb_kd, 0, L_DS, Ct, Vb, Kt, 1, first, last);
+            mm_accum(cb_load_vb, cb_load_vb, cb_kd, L_VNEW, L_DS, Ct, Vb, Kt, 1, first, last);
             // dGamma partial: rowsum_V(dS * S) as a [Kt,1] column
-            PMUL(cb_sa, cb_load_vb, cb_sa, 0, L_DS, KtVb, 0);
+            PMUL(cb_load_vb, cb_load_vb, cb_sa, L_S, L_DS, KtVb, KtVb);
+            cb_pop_front(cb_load_vb, LVB);
             mm_accum(cb_sa, cb_colones, cb_sb, 0, 0, Kt, Vb, 1, 0, first, last);
             cb_pop_front(cb_sa, KtVb);
 
             cb_pop_front(cb_va, CtVb);
             cb_pop_front(cb_vb, CtVb);
             cb_pop_front(cb_vc, CtVb);
-            cb_pop_front(cb_load_vb, LVB);
         }
 
         // ---- dbeta_v out of the rolling accumulator into the column list --
