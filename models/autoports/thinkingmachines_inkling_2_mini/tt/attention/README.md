@@ -439,3 +439,20 @@ For the paired control, `float_options` also accepts `tile`, `bias` and `fold`. 
 The `tt.attention.check_tau` comparison injects identical CPU GEMV results at positions 8191, 8319, 16383, 32767 and 1048575 on the global visit. Each case uses repeated immutable prefix pages and a distinct live page per user. It compares all 16 decoded contexts against solo and wide exactly while retaining the QKV, history, profile and cache checks. Optional `--float-options` also compares the masked fallback with the original wide result. A CPU check compared the aligned tables for five lengths and one to seven unique suffix pages, including equality to the original 8192-entry map. Estimate .04 h, actual .03 h for this probe.
 
 To share a device allocation, pass the same `--tiles` list to `tt.attention.check_tau` as to `control_speed`. Pass `--resumed --float-options ...` to compare two waves of queries at absolute start 32765 with 2039 live rows and 32768 with 2048 live rows. Each run uses a fresh page table, KV and raw history, and checks exact equality against the original paired control at the same position scale. The harness reports independent assertion failures before raising the full set at exit. Estimate .02 h, actual .01 h to combine the checks.
+
+The 895c4e8b9bc run passed all 18 exact timing comparisons. Each row uses 512 queries starting at 32768, Q28 position scaling, 96 workers and a second group of output tiles for profile counters. Device time .039 h vs .05 estimated. The global visit's mean error against CPU FP32 was 3.420 ppm and the local visit's was 3.049 ppm.
+
+| Wide control options | Global ms | Local ms |
+|---|---:|---:|
+| Original | 43.366 | 2.300 |
+| cache | 38.059 | 2.136 |
+| store | 43.273 | 2.262 |
+| aligned | 42.548 | 2.253 |
+| exp8 | 34.760 | 1.962 |
+| cache store aligned | 37.217 | 2.106 |
+| cache store aligned exp8 | 28.711 | 1.789 |
+| cache store aligned exp8 cast | 17.660 | 1.396 |
+| cache store aligned mop double rel ahead | 36.547 | 2.049 |
+| cache store aligned exp8 cast mop double rel ahead | 16.968 | 1.348 |
+
+In the final configuration the global softmax still used 11.57 million wall-clock ticks and PV took 6.87 million. The `control_speed --inner` experiment compares the paired tiled implementation with two ways to widen the plane expansion loop and one way to keep the row's exponentials and sums in SFPU registers. Set `merge32` or `merge64` to process 32 or 64 FP16 words per iteration. Each merge mask selects a pair of adjacent words and the final AND separates the halves. The `row` option requires `tile` and `cast`. The TRISC1 instruction words in the existing degree-five exponent and cast builds were identical before and after extracting the shared polynomial. The first eight-mask RVV implementation spilled one mask and was set aside before hardware tests. Four paired masks cleared the spill checks, including vector mask loads and stores. Estimate .08 h, actual .06 h for these experiments.

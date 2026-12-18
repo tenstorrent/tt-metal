@@ -52,6 +52,7 @@ inline void ink_row_peak() {
         dst_reg[136] = peak;
         dst_reg[137] = peak;
 #ifdef INK_ROW_SOFTMAX
+#ifndef INK_CONTROL_ROW
         // Hoist three constants into LRegs in the native conversion
         // path. Explicit RNE needs one of them for its low bit.
         auto scale = sfpi::abs(vFloat(Fresh ? -1.f : -0.08838834764831845f / (1u << 18)));
@@ -60,6 +61,7 @@ inline void ink_row_peak() {
         auto c3 = sfpi::abs(vFloat(-0.49998869f));
 #else
         constexpr float c3 = 0.49998869f;
+#endif
 #endif
         // One register holds eight even or odd columns for four rows.
         // The two parities fold independently in the same 16-lane order
@@ -72,7 +74,11 @@ inline void ink_row_peak() {
             for (unsigned face = 0; face < 8; ++face) {
                 unsigned delta = face / 2 * 32 + face % 2 * 8 + parity;
                 vFloat qk = dst_reg[delta];
+#ifdef INK_CONTROL_ROW
+                vFloat p = ink_exp_shifted(qk - peak);
+#else
                 vFloat p = ink_exp_probability(qk, peak, scale, c2, c3);
+#endif
                 mass = mass + p;
                 dst_reg[delta] = ink_probability_word(p);
             }

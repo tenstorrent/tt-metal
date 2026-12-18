@@ -8,6 +8,41 @@ namespace ink::attn {
 // contains the selected column and its copy eight columns later in
 // every 16-channel face row. The high word encoding stays opaque here.
 __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
+#ifdef INK_MERGE64
+    constexpr unsigned vl = 32;
+    const auto columns = __riscv_vand_vx_u32m8(__riscv_vid_v_u32m8(vl), 3, vl);
+    auto mask = [&](unsigned p) { return __riscv_vmsne_vx_u32m8_b4(columns, p, vl); };
+    const auto a = mask(0), b = mask(1), c = mask(2), d = mask(3);
+    for (unsigned i = 0; i < 512; i += vl) {
+        auto x = __riscv_vle32_v_u32m8(src + i, vl);
+        auto put = [&](unsigned p, vbool4_t use) {
+            auto two = __riscv_vmerge_vxm_u32m8(x, 0, use, vl);
+            __riscv_vse32_v_u32m8(dst + i + p * 512, __riscv_vand_vx_u32m8(two, 65535, vl), vl);
+            __riscv_vse32_v_u32m8(dst + i + (p + 1) * 512, __riscv_vand_vx_u32m8(two, 0xffff0000, vl), vl);
+        };
+        put(0, a);
+        put(2, b);
+        put(4, c);
+        put(6, d);
+    }
+#elif defined(INK_MERGE32)
+    constexpr unsigned vl = 16;
+    const auto columns = __riscv_vand_vx_u32m4(__riscv_vid_v_u32m4(vl), 3, vl);
+    auto mask = [&](unsigned p) { return __riscv_vmsne_vx_u32m4_b8(columns, p, vl); };
+    const auto a = mask(0), b = mask(1), c = mask(2), d = mask(3);
+    for (unsigned i = 0; i < 512; i += vl) {
+        auto x = __riscv_vle32_v_u32m4(src + i, vl);
+        auto put = [&](unsigned p, vbool8_t use) {
+            auto two = __riscv_vmerge_vxm_u32m4(x, 0, use, vl);
+            __riscv_vse32_v_u32m4(dst + i + p * 512, __riscv_vand_vx_u32m4(two, 65535, vl), vl);
+            __riscv_vse32_v_u32m4(dst + i + (p + 1) * 512, __riscv_vand_vx_u32m4(two, 0xffff0000, vl), vl);
+        };
+        put(0, a);
+        put(2, b);
+        put(4, c);
+        put(6, d);
+    }
+#else
     constexpr unsigned vl = 8;
     const auto columns = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(vl), 3, vl);
     auto mask = [&](unsigned p) {
@@ -30,6 +65,7 @@ __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ sr
         put(6, g);
         put(7, h);
     }
+#endif
 }
 #endif
 

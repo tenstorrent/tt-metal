@@ -99,8 +99,26 @@ def run(
         and ("cache" in float_options or not set(float_options).intersection({"ahead", "rel"}))
         and ("tile" not in float_options or {"store", "exp8", "cache"}.issubset(float_options))
         and ("bias" not in float_options or "tile" in float_options)
+        and ("row" not in float_options or {"tile", "cast"}.issubset(float_options))
+        and not {"merge32", "merge64"}.issubset(float_options)
         and set(float_options).issubset(
-            {"cache", "aligned", "exp8", "store", "cast", "rel", "mop", "ahead", "double", "tile", "bias", "fold"}
+            {
+                "cache",
+                "aligned",
+                "exp8",
+                "store",
+                "cast",
+                "rel",
+                "mop",
+                "ahead",
+                "double",
+                "tile",
+                "bias",
+                "fold",
+                "merge32",
+                "merge64",
+                "row",
+            }
         )
     ):
         raise ValueError(

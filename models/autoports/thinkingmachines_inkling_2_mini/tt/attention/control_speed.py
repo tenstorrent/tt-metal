@@ -56,7 +56,7 @@ def tau_compare(mesh, checkpoint, data):
             assert torch.isfinite(err).all() and err.max() < 0.04 and gain.abs() < 0.015
 
 
-def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles):
+def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles, inner=False):
     # One full wave of 96 workers. Long and local windows see the
     # same queries, with 257–260 pages and 8–9 pages respectively.
     args = mesh, checkpoint, data, visit, start, 512
@@ -64,7 +64,17 @@ def compare(mesh, checkpoint, data, visit, start, failures, pipeline, tiles):
     print("control timing", visit, start, "original", flush=True)
     base = check(*args, **common)
     merged = ("cache", "store", "aligned")
-    if tiles:
+    if inner:
+        prefix = (*merged, "exp8", "cast", "mop", "double", "rel", "ahead", "tile", "bias", "fold")
+        cases = (
+            prefix,
+            (*prefix, "merge32"),
+            (*prefix, "merge64"),
+            (*prefix, "row"),
+            (*prefix, "row", "merge32"),
+            (*prefix, "row", "merge64"),
+        )
+    elif tiles:
         prefix = (*merged, "exp8", *tiles)
         cases = (
             prefix,
@@ -103,6 +113,7 @@ def main():
     parser.add_argument("--short", action="store_true")
     parser.add_argument("--pipeline", nargs="*", choices=("exp8", "cast"))
     parser.add_argument("--tiles", nargs="+", choices=("cast", "double", "mop", "rel", "ahead"))
+    parser.add_argument("--inner", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -116,9 +127,11 @@ def main():
     try:
         for visit in (5, 0):
             data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
-            if visit == 5 and not args.short and args.pipeline is None and not args.tiles:
+            if visit == 5 and not args.short and args.pipeline is None and not args.tiles and not args.inner:
                 tau_compare(mesh, ckpt, data)
-            compare(mesh, ckpt, data, visit, 0 if args.short else 32768, failures, args.pipeline, args.tiles)
+            compare(
+                mesh, ckpt, data, visit, 0 if args.short else 32768, failures, args.pipeline, args.tiles, args.inner
+            )
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

@@ -384,7 +384,23 @@ def main():
     parser.add_argument(
         "--float-options",
         nargs="+",
-        choices=("cache", "aligned", "exp8", "store", "cast", "rel", "mop", "ahead", "double", "tile", "bias", "fold"),
+        choices=(
+            "cache",
+            "aligned",
+            "exp8",
+            "store",
+            "cast",
+            "rel",
+            "mop",
+            "ahead",
+            "double",
+            "tile",
+            "bias",
+            "fold",
+            "merge32",
+            "merge64",
+            "row",
+        ),
         default=(),
     )
     parser.add_argument("--float-attn", action="store_true")

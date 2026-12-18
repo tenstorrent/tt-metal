@@ -146,6 +146,12 @@ def launch(
                 flags.append(("INK_RVV_" + op, "1"))
         if precise_tau:
             flags.append(("INK_PRECISE_TAU", "1"))
+        if "merge32" in float_options:
+            flags.append(("INK_MERGE32", "1"))
+        if "merge64" in float_options:
+            flags.append(("INK_MERGE64", "1"))
+        if "row" in float_options:
+            flags.extend((("INK_CONTROL_ROW", "1"), ("INK_ROW_SOFTMAX", "1")))
         if "tile" in float_options:
             flags.extend((("INK_TILE_FLOAT", "1"), ("INK_TWIN_PV", "1")))
         if "bias" in float_options:

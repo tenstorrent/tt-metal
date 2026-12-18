@@ -60,6 +60,7 @@ inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned addres
     } else {
         ink_row_peak_tile();
     }
+#ifndef INK_CONTROL_ROW
     sub_binary_tile_init();
     for (unsigned j = 0; j < 4; ++j) {
         sub_binary_tile(j, 5, j);
@@ -73,6 +74,7 @@ inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned addres
     ink_accumulate_probability_tile<1>();
     ink_accumulate_probability_tile<2>();
     ink_accumulate_probability_tile<3>();
+#endif
 #endif
     tile_regs_commit();
     pr.reserve_back(vector_tiles);
