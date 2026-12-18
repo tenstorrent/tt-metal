@@ -145,7 +145,7 @@ extern "C" uint32_t _start1() {
         wait_subordinates();
         mailboxes->go_messages[0].slot[0].signal = RUN_MSG_DONE;
 #if WATCHER_ASSERT_ENABLED
-        // Quasar-only: per-VC initiator throttler desynchronises the router state machine for that VC; stays at reset.
+        // AIHWE-6386: per-VC initiator throttler desynchronises the router state machine for that VC; stays at reset.
         ASSERT(noc_throttler_at_reset());
 #endif
 
