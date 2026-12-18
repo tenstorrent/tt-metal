@@ -94,7 +94,7 @@ def _to_device(torch_tensor, device, layout=ttnn.TILE_LAYOUT):
     )
 
 
-SUB_MUL_OPS = [(ttnn.subtract, torch.sub), (ttnn.multiply, torch.mul)]
+ADD_SUB_MUL_OPS = [(ttnn.add, torch.add), (ttnn.subtract, torch.sub), (ttnn.multiply, torch.mul)]
 
 
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
@@ -111,8 +111,8 @@ SUB_MUL_OPS = [(ttnn.subtract, torch.sub), (ttnn.multiply, torch.mul)]
         (torch.Size([5]), torch.Size([1])),
     ],
 )
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8(device, ttnn_op, torch_op, a_shape, b_shape, layout):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_binary_uint8(device, ttnn_op, torch_op, a_shape, b_shape, layout):
     if a_shape == b_shape == torch.Size([256, 256]):
         values = torch.arange(0, 256, dtype=torch.int32)
         torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
@@ -133,8 +133,8 @@ def test_binary_sub_mul_uint8(device, ttnn_op, torch_op, a_shape, b_shape, layou
 
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
 @pytest.mark.parametrize("scalar_pos", ["rhs", "lhs"])
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_scalar(device, ttnn_op, torch_op, scalar_pos, layout):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_scalar(device, ttnn_op, torch_op, scalar_pos, layout):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(8, 32).to(torch.uint8).contiguous()
     a = _to_device(torch_input_tensor_a, device, layout)
@@ -150,16 +150,16 @@ def test_binary_sub_mul_uint8_scalar(device, ttnn_op, torch_op, scalar_pos, layo
 
 
 @pytest.mark.parametrize("scalar", [float(256), -129.0, 2.5, float("inf")])
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_overflow_scalar(device, expect_error, ttnn_op, scalar):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_overflow_scalar(device, expect_error, ttnn_op, scalar):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     with expect_error(RuntimeError, r"cannot represent the scalar"):
         ttnn_op(a, scalar)
 
 
 @pytest.mark.parametrize("output_dtype", [ttnn.int32, ttnn.uint16, ttnn.bfloat16])
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_wider_out_dtype(device, expect_error, ttnn_op, output_dtype):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_wider_out_dtype(device, expect_error, ttnn_op, output_dtype):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     with expect_error(RuntimeError, r"must match the input dtype"):
@@ -174,8 +174,8 @@ def test_binary_sub_mul_uint8_wider_out_dtype(device, expect_error, ttnn_op, out
         pytest.param(ttnn.UnaryOpType.SQUARE, torch.square, id="square"),
     ],
 )
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_post_activation(device, ttnn_op, torch_op, ttnn_activation, torch_activation):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_post_activation(device, ttnn_op, torch_op, ttnn_activation, torch_activation):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
     torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.uint8).contiguous()
@@ -207,8 +207,8 @@ TORCH_ACTIVATIONS = {
 
 
 @pytest.mark.parametrize("chain", POST_ACTIVATION_CHAINS)
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_post_activation_chain(device, ttnn_op, torch_op, chain):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_post_activation_chain(device, ttnn_op, torch_op, chain):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
     torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.uint8).contiguous()
@@ -225,8 +225,8 @@ def test_binary_sub_mul_uint8_post_activation_chain(device, ttnn_op, torch_op, c
     assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor)
 
 
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_post_activation_typecast(device, ttnn_op, torch_op):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_post_activation_typecast(device, ttnn_op, torch_op):
     # The activation validation accepts a cast back to the input dtype.
     # The lane is already wrapped at that point. The cast must keep the result.
     values = torch.arange(0, 256, dtype=torch.int32)
@@ -243,8 +243,8 @@ def test_binary_sub_mul_uint8_post_activation_typecast(device, ttnn_op, torch_op
     assert torch.equal(ttnn.to_torch(output_tensor), torch_op(torch_input_tensor_a, torch_input_tensor_b))
 
 
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_post_activation_float_round_trip(device, ttnn_op, torch_op):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_post_activation_float_round_trip(device, ttnn_op, torch_op):
     # While the lane holds float bits it must not get the integer wrap.
     # A round trip through FLOAT32 is the identity on a wrapped lane.
     # The result must therefore be the plain op.
@@ -268,8 +268,8 @@ def test_binary_sub_mul_uint8_post_activation_float_round_trip(device, ttnn_op, 
 
 
 @pytest.mark.parametrize("float_dtype", [ttnn.DataType.FLOAT32, ttnn.DataType.BFLOAT16])
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_rejects_post_activation_ending_in_float(device, expect_error, ttnn_op, float_dtype):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_rejects_post_activation_ending_in_float(device, expect_error, ttnn_op, float_dtype):
     a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     to_float = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, float_dtype.value)
@@ -278,18 +278,18 @@ def test_binary_sub_mul_uint8_rejects_post_activation_ending_in_float(device, ex
 
 
 @pytest.mark.parametrize("activation", [ttnn.UnaryOpType.SQUARE, ttnn.UnaryOpType.NEG])
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_rejects_post_activation_between_float_casts(device, expect_error, ttnn_op, activation):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_rejects_post_activation_between_float_casts(device, expect_error, ttnn_op, activation):
     a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     to_float = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, ttnn.DataType.FLOAT32.value)
     to_int = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.FLOAT32.value, ttnn.DataType.INT32.value)
-    with expect_error(RuntimeError, r"cannot run on a .* value of 8-bit subtract and multiply"):
+    with expect_error(RuntimeError, r"cannot run on a .* value of 8-bit add, subtract and multiply"):
         ttnn_op(a, b, activations=[to_float, activation, to_int])
 
 
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_post_activation_integer_casts(device, ttnn_op, torch_op):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_post_activation_integer_casts(device, ttnn_op, torch_op):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
     torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.uint8).contiguous()
@@ -354,8 +354,8 @@ CAST_CHAINS = [
 
 
 @pytest.mark.parametrize("chain, torch_chain", CAST_CHAINS)
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_post_activation_cast_chains(device, ttnn_op, torch_op, chain, torch_chain):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_post_activation_cast_chains(device, ttnn_op, torch_op, chain, torch_chain):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(256, 1).expand(256, 256).to(torch.uint8).contiguous()
     torch_input_tensor_b = values.reshape(1, 256).expand(256, 256).to(torch.uint8).contiguous()
@@ -374,10 +374,8 @@ def test_binary_sub_mul_uint8_post_activation_cast_chains(device, ttnn_op, torch
 
 @pytest.mark.parametrize("scalar_first", [False, True])
 @pytest.mark.parametrize("chain", POST_ACTIVATION_CHAINS)
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_integral_float_scalar_post_activation_chain(
-    device, ttnn_op, torch_op, chain, scalar_first
-):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_integral_float_scalar_post_activation_chain(device, ttnn_op, torch_op, chain, scalar_first):
     values = torch.arange(0, 256, dtype=torch.int32)
     torch_input_tensor_a = values.reshape(8, 32).to(torch.uint8).contiguous()
     a = _to_device(torch_input_tensor_a, device)
@@ -414,8 +412,8 @@ MISMATCHED_SOURCE_CHAINS = [
 
 
 @pytest.mark.parametrize("chain", MISMATCHED_SOURCE_CHAINS)
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_rejects_post_activation_cast_from_mismatched_source(device, expect_error, ttnn_op, chain):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_rejects_post_activation_cast_from_mismatched_source(device, expect_error, ttnn_op, chain):
     a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     with expect_error(RuntimeError, r"Post activation cast from .* is not valid here"):
@@ -425,8 +423,8 @@ def test_binary_sub_mul_uint8_rejects_post_activation_cast_from_mismatched_sourc
 @pytest.mark.parametrize(
     "cast_dtype", [ttnn.DataType.UINT16, ttnn.DataType.UINT32, ttnn.DataType.INT8, ttnn.DataType.BFLOAT8_B]
 )
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_rejects_post_activation_cast_to_other_dtype(device, expect_error, ttnn_op, cast_dtype):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_rejects_post_activation_cast_to_other_dtype(device, expect_error, ttnn_op, cast_dtype):
     a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     cast = ttnn.UnaryWithParam(ttnn.UnaryOpType.TYPECAST, ttnn.DataType.INT32.value, cast_dtype.value)
@@ -434,8 +432,8 @@ def test_binary_sub_mul_uint8_rejects_post_activation_cast_to_other_dtype(device
         ttnn_op(a, b, activations=[ttnn.UnaryOpType.NEG, cast, ttnn.UnaryOpType.RELU])
 
 
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_rejects_post_activation_signedness_change_through_float(device, expect_error, ttnn_op):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_rejects_post_activation_signedness_change_through_float(device, expect_error, ttnn_op):
     # The cast to the other 8-bit dtype and then to float read the wrapped lane in the wrong representation.
     a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
@@ -449,8 +447,8 @@ def test_binary_sub_mul_uint8_rejects_post_activation_signedness_change_through_
 
 
 @pytest.mark.parametrize("cast_first", [False, True])
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_rejects_post_activation_without_integer_form(device, expect_error, ttnn_op, cast_first):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_rejects_post_activation_without_integer_form(device, expect_error, ttnn_op, cast_first):
     # Activations are validated for an int32 value, including the ones after a cast.
     a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.uint8), device)
@@ -464,23 +462,26 @@ def test_binary_sub_mul_uint8_rejects_post_activation_without_integer_form(devic
 
 
 @pytest.mark.parametrize("activation_arg", ["input_tensor_a_activations", "input_tensor_b_activations"])
-@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
-def test_binary_sub_mul_uint8_rejects_activations(device, expect_error, ttnn_op, activation_arg):
+@pytest.mark.parametrize("ttnn_op", [ttnn.add, ttnn.subtract, ttnn.multiply])
+def test_uint8_rejects_activations(device, expect_error, ttnn_op, activation_arg):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
-    with expect_error(RuntimeError, r"Input activations are not supported for 8-bit subtract and multiply"):
+    with expect_error(RuntimeError, r"Input activations are not supported for 8-bit add, subtract and multiply"):
         ttnn_op(a, b, **{activation_arg: [ttnn.UnaryOpType.RELU]})
 
 
-def test_binary_subalpha_uint8_rejected(device, expect_error):
+@pytest.mark.parametrize("ttnn_op", [ttnn.addalpha, ttnn.subalpha])
+def test_binary_addalpha_subalpha_uint8_rejected(device, expect_error, ttnn_op):
     a = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
     b = _to_device(torch.zeros((1, 1, 32, 32), dtype=torch.uint8), device)
-    with expect_error(RuntimeError, r"subalpha requires floating-point inputs"):
-        ttnn.subalpha(a, b, 2.0)
+    with expect_error(RuntimeError, r"alpha requires floating-point inputs"):
+        ttnn_op(a, b, 2.0)
 
 
-@pytest.mark.parametrize("ttnn_op, torch_op", [(ttnn.subtract_, torch.sub), (ttnn.multiply_, torch.mul)])
-def test_binary_sub_mul_uint8_inplace(device, ttnn_op, torch_op):
+@pytest.mark.parametrize(
+    "ttnn_op, torch_op", [(ttnn.add_, torch.add), (ttnn.subtract_, torch.sub), (ttnn.multiply_, torch.mul)]
+)
+def test_uint8_inplace(device, ttnn_op, torch_op):
     torch.manual_seed(1)
     torch_input_tensor_a = torch.randint(0, 256, (1, 1, 64, 64), dtype=torch.int32).to(torch.uint8)
     torch_input_tensor_b = torch.randint(0, 256, (1, 1, 64, 64), dtype=torch.int32).to(torch.uint8)
@@ -508,8 +509,8 @@ BCAST_SHAPES = [
 
 @pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
 @pytest.mark.parametrize("a_shape, b_shape", BCAST_SHAPES)
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_subtile_broadcast(device, ttnn_op, torch_op, layout, a_shape, b_shape):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_subtile_broadcast(device, ttnn_op, torch_op, layout, a_shape, b_shape):
     torch.manual_seed(3)
     torch_input_tensor_a = torch.randint(0, 256, a_shape, dtype=torch.int32).to(torch.uint8)
     torch_input_tensor_b = torch.randint(0, 256, b_shape, dtype=torch.int32).to(torch.uint8)
@@ -530,8 +531,8 @@ SHARD_CASES = [
 
 
 @pytest.mark.parametrize("a_shape, b_shape, strategy, core_grid", SHARD_CASES)
-@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
-def test_binary_sub_mul_uint8_sharded(device, ttnn_op, torch_op, a_shape, b_shape, strategy, core_grid):
+@pytest.mark.parametrize("ttnn_op, torch_op", ADD_SUB_MUL_OPS)
+def test_uint8_sharded(device, ttnn_op, torch_op, a_shape, b_shape, strategy, core_grid):
     torch.manual_seed(4)
     torch_input_tensor_a = torch.randint(0, 256, a_shape, dtype=torch.int32).to(torch.uint8)
     torch_input_tensor_b = torch.randint(0, 256, b_shape, dtype=torch.int32).to(torch.uint8)

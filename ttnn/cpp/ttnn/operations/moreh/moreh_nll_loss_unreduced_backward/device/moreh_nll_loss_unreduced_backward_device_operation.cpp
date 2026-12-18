@@ -5,6 +5,7 @@
 #include "moreh_nll_loss_unreduced_backward_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 namespace ttnn::operations::moreh::moreh_nll_loss_unreduced_backward {
 void MorehNllLossUnreducedBackwardDeviceOperation::validate_inputs(
@@ -107,6 +108,7 @@ ttnn::operations::moreh::moreh_nll_loss_unreduced_backward::MorehNllLossUnreduce
         std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config) {
     using OperationType =
         ttnn::operations::moreh::moreh_nll_loss_unreduced_backward::MorehNllLossUnreducedBackwardDeviceOperation;
+    operations::check_tensor_on_device(target_tensor, "moreh_nll_loss_unreduced_backward", "target_tensor");
     auto operation_attributes = OperationType::operation_attributes_t{
         ignore_index < 0 ? std::numeric_limits<uint32_t>::max() : static_cast<uint32_t>(ignore_index),
         memory_config.value_or(target_tensor.memory_config()),

@@ -5,7 +5,8 @@
 #pragma once
 
 #include "concat_device_operation_types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::prim {
 
@@ -14,16 +15,16 @@ namespace ttnn::prim {
 // Each core owns a range of 32-row bands (tile-rows). Per band it: reads every input's tile-row,
 // untilizes it, byte-assembles the logical rows side by side (dropping each input's width padding
 // and zero-filling the output's), retilizes, and writes the output tile-row. Peak memory is
-// inputs + output + a few KB of CBs per core -- no full-size intermediates and no DRAM staging,
+// inputs + output + a few KB of DFBs per core -- no full-size intermediates and no DRAM staging,
 // unlike the untilize/transpose/retilize massaging pipeline this bypasses.
 struct ConcatTiledUnalignedProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const ConcatParams& operation_attributes, const ConcatInputs& tensor_args, Tensor& tensor_return_value);
 };
 
 // True when ConcatTiledUnalignedProgramFactory can run this concat: last-dim concat of TILE
 // interleaved tensors with tile padding on the concat dim, interleaved output, groups == 1,
-// supported dtype, and per-core CBs that fit in the L1 window the allocator reports as free
+// supported dtype, and per-core DFBs that fit in the L1 window the allocator reports as free
 // right now (accounting for every live L1 buffer). Set output_already_allocated to false at
 // routing time (before the output buffer exists) so its worst-case per-bank footprint is
 // reserved on top, and to true inside the device op, where the launch infra has already

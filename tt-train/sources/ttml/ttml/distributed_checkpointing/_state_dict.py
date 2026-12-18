@@ -21,13 +21,15 @@ from __future__ import annotations
 import re
 import warnings
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
+import ml_dtypes
 import numpy as np
 import ttnn
 
 import ttml
-from ttml.fsdp import fsdp_axis_of
+from ttml.fsdp import _ShardedState, fsdp_axis_of
 from ttml.modules.parameter import Parameter
 
 from ._errors import CheckpointError, LayoutError, LazyParameterError, MissingKeyError, TopologyError
@@ -37,6 +39,7 @@ from ._planner import TensorInfo
 from ._topology import Label, Placement, global_shape, tp_split
 
 NATIVE = ttml.autograd.PreferredPrecision.NATIVE
+MODEL_PREFIX = "model/"
 
 DTYPE_NAMES = {
     ttnn.DataType.BFLOAT16: "BF16",
@@ -58,6 +61,8 @@ NUMPY_CARRIERS = {
     "U8": np.uint8,
     "I8": np.int8,
 }
+# Logical numpy dtypes returned to callers (differs from NUMPY_CARRIERS for dtypes without PEP 3118 buffer support).
+LOGICAL_DTYPES = {**NUMPY_CARRIERS, "BF16": ml_dtypes.bfloat16}
 
 # A module name with qkv, kv, gate_up or fused as a whole underscore-separated part (kv_linear, qkv_proj, w_qkv,
 # gate_up_proj), but not DeepSeek's head-major wkv_a/wkv_b, which reshard correctly without a declaration.
@@ -172,6 +177,11 @@ def _module_name(key: str) -> str:
     return key.rsplit("/", 2)[-2] if key.count("/") >= 2 else key
 
 
+def is_fused_name(key: str) -> bool:
+    """Whether ``key``'s module name suggests a fused projection (``kv_linear``, ``qkv_proj``, ``gate_up_proj``)."""
+    return bool(_FUSION_HINT.search(_module_name(key)))
+
+
 def _lint_fusion(key: str, label: Label, declaration: dict, tensor: Any = None) -> None:
     """A TP-sharded weight that looks fused by name but declares no segments loads silently wrong across TP sizes.
 
@@ -184,7 +194,7 @@ def _lint_fusion(key: str, label: Label, declaration: dict, tensor: Any = None) 
     shards = int(np.prod([label.dist_shape[a] for a in axes])) if axes else 1
     if shards <= 1:
         return
-    if _FUSION_HINT.search(_module_name(key)):
+    if is_fused_name(key):
         warnings.warn(
             f"{key} is sharded on dim 2 across {shards} devices and its name suggests a fused projection, but it "
             f"declares no fused_segments; a checkpoint of it reshards correctly only between equal TP sizes",
@@ -208,7 +218,7 @@ def collect_model(model) -> list[LiveTensor]:
     live: list[LiveTensor] = []
     for fqn, tensor in params.items():
         value = tensor.get_value(NATIVE)
-        key = f"model/{fqn}"
+        key = f"{MODEL_PREFIX}{fqn}"
         label = label_of(value)
         local_shape = tuple(int(n) for n in value.shape)
         declaration = declarations.get(id(tensor), {})
@@ -220,7 +230,7 @@ def collect_model(model) -> list[LiveTensor]:
             key=key,
         )
         _lint_fusion(key, label, declaration, tensor)
-        live_keys = tuple(sorted({key, *(f"model/{n}" for n in names.get(id(tensor), []))}))
+        live_keys = tuple(sorted({key, *(f"{MODEL_PREFIX}{n}" for n in names.get(id(tensor), []))}))
         info = TensorInfo(
             key,
             "param",
@@ -232,10 +242,49 @@ def collect_model(model) -> list[LiveTensor]:
             live_keys,
             tp_split=tp_split(label, fsdp_axis_of(tensor), len(local_shape)),
         )
-        fused_name = bool(_FUSION_HINT.search(_module_name(key)))
+        fused_name = is_fused_name(key)
         live.append(LiveTensor(key, tensor, info, fused_name=fused_name))
     live.extend(_collect_buffers(model, _root_name(model, params)))
     return live
+
+
+def frozen_param_names(live: list[LiveTensor]) -> set[str]:
+    """The bare FQNs (without ``MODEL_PREFIX``, including tied aliases) of parameters in ``live`` that do not require
+    a gradient."""
+    names: set[str] = set()
+    for lt in live:
+        if lt.info.role == "param" and not lt.tensor.get_requires_grad():
+            for key in (lt.key, *lt.info.live_keys):
+                if key.startswith(MODEL_PREFIX):
+                    names.add(key[len(MODEL_PREFIX) :])
+    return names
+
+
+def filter_trainable_scalars(scalars: dict[str, Any], excluded: set[str]) -> dict[str, Any]:
+    """Drop ``excluded`` parameter names from structural param-group member lists in ``scalars``."""
+    if not excluded:
+        return scalars
+    filtered: dict[str, Any] = {}
+    for key, value in scalars.items():
+        if is_structural_scalar(key) and isinstance(value, str):
+            filtered[key] = "\n".join(n for n in value.split("\n") if n and n not in excluded)
+        else:
+            filtered[key] = value
+    return filtered
+
+
+def only_trainable(live: list[LiveTensor]) -> list[LiveTensor]:
+    """The parameters in ``live`` that require a gradient, every buffer, and the optimizer state of those parameters:
+    what a run that freezes some parameters (a LoRA run's base) changes, so all that ``save`` and ``load`` need with
+    ``trainable_only``. A buffer is kept because training updates it without the optimizer. Optimizer state whose
+    parameter was excluded (e.g. an optimizer built before freezing) is dropped too."""
+    frozen_keys = {lt.key for lt in live if lt.info.role == "param" and not lt.tensor.get_requires_grad()}
+    return [
+        lt
+        for lt in live
+        if (lt.info.role != "param" or lt.tensor.get_requires_grad())
+        and (lt.info.role != "optimizer_state" or lt.info.param_ref not in frozen_keys)
+    ]
 
 
 def _collect_buffers(model, root: str) -> list[LiveTensor]:
@@ -245,7 +294,7 @@ def _collect_buffers(model, root: str) -> list[LiveTensor]:
     tensors: dict[int, Any] = {}
     for name, tensor in _named_buffers(model):  # the autograd tensors the Buffer wrappers registered
         tensors[id(tensor)] = tensor
-        names.setdefault(id(tensor), []).append(f"model/{root}/{name.replace('.', '/')}")
+        names.setdefault(id(tensor), []).append(f"{MODEL_PREFIX}{root}/{name.replace('.', '/')}")
     live: list[LiveTensor] = []
     for ident, keys in names.items():
         tensor = tensors[ident]
@@ -276,7 +325,7 @@ def collect_optimizer(optimizer, params: list[LiveTensor]) -> tuple[list[LiveTen
     parameter): a per-device mismatch means the optimizer was created before the model was sharded, a global one that
     the state is laid out over the mesh unlike its parameter.
     """
-    by_fqn = {lt.key[len("model/") :]: lt for lt in params if lt.info.role == "param"}
+    by_fqn = {lt.key[len(MODEL_PREFIX) :]: lt for lt in params if lt.info.role == "param"}
     live: list[LiveTensor] = []
     scalars: dict[str, Any] = {}
 
@@ -308,7 +357,7 @@ def collect_optimizer(optimizer, params: list[LiveTensor]) -> tuple[list[LiveTen
                         )
                     transform = param.info.transform
                     prefix = "optimizer/" + "/".join(path) + "/"
-                    live_keys = tuple(sorted(prefix + n[len("model/") :] for n in param.info.live_keys))
+                    live_keys = tuple(sorted(prefix + n[len(MODEL_PREFIX) :] for n in param.info.live_keys))
                     ref = param.key
                     fsdp_axis = fsdp_axis_of(param.tensor)  # the moments are sharded like their parameter
                     fused_name = param.fused_name
@@ -344,6 +393,23 @@ def _undescribed_split(transform: Transform, split: tuple[int, ...]) -> tuple[in
     return (1,) * len(split) if isinstance(transform, Segments) else tuple(split)
 
 
+def check_canonical_fusion(key: str, transform: Transform, split: tuple[int, ...], *, fused_name: bool) -> None:
+    """Refuse to convert an undeclared TP-sharded fused projection to or from canonical order.
+
+    A canonical array has segments in canonical order ([Q; K; V]), whereas a TP-sharded fused weight without
+    ``fused_segments`` has per-shard interleaved rows ([Q_0; K_0; V_0; Q_1; ...]) that ``Identity`` leaves in device
+    order. FSDP-only sharding has ``split`` of all ones and passes; a declared ``Segments`` transform has nothing
+    undescribed and passes."""
+    if not fused_name:
+        return
+    undescribed = _undescribed_split(transform, split)
+    if any(n > 1 for n in undescribed):
+        raise LayoutError(
+            f"{key}: its name suggests a fused projection with an undescribed TP split of {list(undescribed)} per "
+            f"dim; canonical conversion requires fused_segments where the layer is built"
+        )
+
+
 def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
     """Refuse to load a fused projection whose segments would be scrambled.
 
@@ -367,13 +433,14 @@ def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
         )
 
 
-def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool) -> None:
+def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool, *, excluded: set[str] = frozenset()) -> None:
     """The live optimizer's param groups must fit the checkpoint's: the same number of groups, and every live member
-    of a group among the checkpoint's members of that group. The checkpoint records each group's members over every
-    rank of the saving world (a rank of a multi-mesh world holds only its own), so one rank's optimizer may hold fewer
-    (under ``strict``, ``check_member_union`` then requires the ranks to hold every one between them), while a param
-    in another group, or one the checkpoint never saw, is refused. Checked before any tensor is placed, so a mismatch
-    leaves the model and optimizer untouched.
+    of a group (excluding ``excluded``, e.g. frozen parameters under ``trainable_only``) among the checkpoint's members
+    of that group. The checkpoint records each group's members over every rank of the saving world (a rank of a
+    multi-mesh world holds only its own), so one rank's optimizer may hold fewer (under ``strict``,
+    ``check_member_union`` then requires the ranks to hold every one between them), while a param in another group, or
+    one the checkpoint never saw, is refused. Checked before any tensor is placed, so a mismatch leaves the model and
+    optimizer untouched.
 
     A checkpoint without optimizer scalars was saved without an optimizer. A strict load refuses it when the live
     optimizer records param groups: an optimizer whose state is scalars only (SGD without momentum, say) would
@@ -408,7 +475,7 @@ def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool) -> None
             )
             continue
         saved_set = {n for n in saved.split("\n") if n}
-        live_set = {n for n in live_members.split("\n") if n}
+        live_set = {n for n in live_members.split("\n") if n and n not in excluded}
         extra = live_set - saved_set
         if extra:
             raise CheckpointError(
@@ -417,15 +484,15 @@ def check_param_groups(optimizer, scalars: dict[str, Any], strict: bool) -> None
             )
 
 
-def live_group_members(optimizer) -> dict[str, list[str]]:
-    """The live optimizer's members per param group (the group's index as a string), for ``check_member_union``; a
-    group without a member list is left out."""
+def live_group_members(optimizer, *, excluded: set[str] = frozenset()) -> dict[str, list[str]]:
+    """The live optimizer's members per param group (the group's index as a string), excluding ``excluded``, for
+    ``check_member_union``; a group without a member list is left out."""
     state = optimizer.get_state_dict()
     members: dict[str, list[str]] = {}
     for group in range(int(state.get("num_param_groups") or 0)):
         names = state.get(f"param_groups.{group}.params")
         if names is not None:
-            members[str(group)] = sorted(n for n in names.split("\n") if n)
+            members[str(group)] = sorted(n for n in names.split("\n") if n and n not in excluded)
     return members
 
 
@@ -498,6 +565,40 @@ def reshard_fsdp_modules(model) -> list[Any]:
         states.append(state)
         module.reshard()  # installed by fully_shard
     return states
+
+
+def check_fsdp_resharded(model) -> None:
+    """Refuse a model with any FSDP module still gathered (``_ShardedState.UNSHARDED``).
+
+    Pure-read APIs such as ``canonical_parameters`` can be called on a subset of ranks, so they must not silently
+    reshard (freeing device buffers on one rank alone diverges allocations on a shared mesh)."""
+    gathered = []
+    for name, module in _named_modules(model):
+        state = getattr(module, "_fsdp_state", None)
+        if state is None:
+            continue
+        if state.sharded_state != _ShardedState.SHARDED:
+            gathered.append(name or type(module).__name__)
+    if gathered:
+        raise CheckpointError(
+            f"FSDP module(s) {gathered} are still gathered (UNSHARDED); call module.reshard() on every rank "
+            f"before calling canonical_parameters()"
+        )
+
+
+def logical_bytes(view: np.ndarray, sizes: tuple[int, ...], itemsize: int) -> np.ndarray:
+    """The row-major logical bytes of a shard from its host buffer.
+
+    A row-major host tensor holds exactly its logical bytes: converting to row-major on the host strips the tile
+    padding. A buffer of any other size has a padding or sharding this code does not know the layout of, so it is
+    refused rather than sliced by a guessed stride."""
+    expected = prod(sizes) * itemsize
+    if view.nbytes != expected:
+        raise CheckpointError(
+            f"host buffer of {view.nbytes} bytes is not the {expected} bytes of a {list(sizes)} shard of itemsize "
+            f"{itemsize}; its host layout is padded or sharded in a way checkpointing does not handle"
+        )
+    return view
 
 
 def check_threads(threads: int | None) -> None:

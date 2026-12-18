@@ -95,6 +95,30 @@ void push_optional_buffer(KernelDescriptor::RTArgList& args, Buffer* buffer) {
 }
 }  // namespace
 
+bool ring_pair_share_neighbour(
+    uint32_t ring_size, std::optional<MeshCoordinate>& forward_coord, std::optional<MeshCoordinate>& backward_coord) {
+    // get_boundary_mode gives a 2-device axis no wrap-around (ccl_common.cpp), so a pair has exactly one neighbour.
+    if (ring_size != 2 || forward_coord.has_value() == backward_coord.has_value()) {
+        return false;
+    }
+    if (forward_coord.has_value()) {
+        backward_coord = forward_coord;
+    } else {
+        forward_coord = backward_coord;
+    }
+    return true;
+}
+
+uint32_t ring_pair_mux_link(const std::vector<uint32_t>& pair_links, uint32_t link, bool forward, uint32_t num_links) {
+    TT_FATAL(
+        2 * num_links <= pair_links.size(),
+        "A 2-device ring pair runs each direction on its own links: num_links {} needs {} links, the pair has {}",
+        num_links,
+        2 * num_links,
+        pair_links.size());
+    return pair_links[forward ? link : link + num_links];
+}
+
 /**
  * Strided Ring Reduce-Scatter
  *
@@ -228,8 +252,8 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     const Tensor& input_tensor,
     const Tensor& intermediate_tensor,
     const MeshCoordinate& sender_device_coord,
-    const std::optional<MeshCoordinate>& forward_coord,
-    const std::optional<MeshCoordinate>& backward_coord,
+    const std::optional<MeshCoordinate>& forward_neighbour,
+    const std::optional<MeshCoordinate>& backward_neighbour,
     Tensor& output_tensor,
     const uint32_t dim,
     const uint32_t num_links,
@@ -258,6 +282,9 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     const std::optional<const Tensor>& addcmul_input_tensor2,
     const std::optional<const Tensor>& mm_progress_counters) {
     auto* mesh_device = input_tensor.device();
+    std::optional<MeshCoordinate> forward_coord = forward_neighbour;
+    std::optional<MeshCoordinate> backward_coord = backward_neighbour;
+    const bool pair_shared_neighbour = ring_pair_share_neighbour(ring_size, forward_coord, backward_coord);
     [[maybe_unused]] bool is_first_chip = ring_index == 0;
     [[maybe_unused]] bool is_last_chip = ring_index == ring_size - 1;
 
@@ -672,26 +699,25 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
 
     // CT arg indices must match kernel: see minimal_ring_strided_reduce_scatter_async_reader.cpp
     std::vector<uint32_t> sender_reader_compile_args = {
-        ring_index,                         // [0]  my_chip_id
-        ring_size,                          // [1]  ring_size
-        input_cb_index,                     // [2]  cb_input_id
-        intermediate_cb_index,              // [3]  cb_intermediate_id
-        reader_output_cb_index,             // [4]  cb_reader_output_id
-        tile_granularity,                   // [5]  tile_granularity
-        page_size,                          // [6]  page_size
-        input_tensor_B,                     // [7]  input_tensor_B
-        input_tensor_Wt,                    // [8]  input_tensor_Wt
-        slice_C,                            // [9]  slice_C
-        slice_Wt,                           // [10] slice_Wt
-        normalized_dim,                     // [11] dim normalized to 4D
-        mm_block_ht_val,                    // [12] mm_block_ht
-        mm_cores_y_val,                     // [13] mm_cores_y
-        mm_N_full_block_wt_val,             // [14] N_full_block_wt
-        chunk_width_in_tiles_val,           // [15] chunk_width_in_tiles
-        chunks_per_mm_N_full_block_val,     // [16] chunks_per_mm_N_full_block
-        mm_block_wt_val,                    // [17] mm_block_wt (used by FUSE_MM_OP_SIGNALER)
-        static_cast<uint32_t>(fuse_mm_op),  // [18] fuse_mm_op (consumed via FUSE_MM_OP_SIGNALER define)
-        mm_window_blocks.value_or(0),       // [19] mm_window_blocks (0 = whole MM output resident)
+        ring_size,                          // [0]  ring_size
+        input_cb_index,                     // [1]  cb_input_id
+        intermediate_cb_index,              // [2]  cb_intermediate_id
+        reader_output_cb_index,             // [3]  cb_reader_output_id
+        tile_granularity,                   // [4]  tile_granularity
+        page_size,                          // [5]  page_size
+        input_tensor_B,                     // [6]  input_tensor_B
+        input_tensor_Wt,                    // [7]  input_tensor_Wt
+        slice_C,                            // [8]  slice_C
+        slice_Wt,                           // [9]  slice_Wt
+        normalized_dim,                     // [10] dim normalized to 4D
+        mm_block_ht_val,                    // [11] mm_block_ht
+        mm_cores_y_val,                     // [12] mm_cores_y
+        mm_N_full_block_wt_val,             // [13] N_full_block_wt
+        chunk_width_in_tiles_val,           // [14] chunk_width_in_tiles
+        chunks_per_mm_N_full_block_val,     // [15] chunks_per_mm_N_full_block
+        mm_block_wt_val,                    // [16] mm_block_wt (used by FUSE_MM_OP_SIGNALER)
+        static_cast<uint32_t>(fuse_mm_op),  // [17] fuse_mm_op (consumed via FUSE_MM_OP_SIGNALER define)
+        mm_window_blocks.value_or(0),       // [18] mm_window_blocks (0 = whole MM output resident)
     };
 
     // Input (MM output): always TensorAccessorArgs (handles interleaved AND L1-sharded) so the reader's
@@ -728,7 +754,7 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     static_assert(
         ReaderCrta::slice_Ht == 0 && ReaderCrta::input == 1 && ReaderCrta::intermediate == 2 &&
         ReaderCrta::semaphore_0 == 3 && ReaderCrta::semaphore_1 == 4 && ReaderCrta::addcmul_a == 5 &&
-        ReaderCrta::addcmul_b == 6 && ReaderCrta::count == 7);
+        ReaderCrta::addcmul_b == 6 && ReaderCrta::my_chip_id == 7 && ReaderCrta::count == 8);
     KernelDescriptor::RTArgList reader_common_args;
     reader_common_args.reserve(ReaderCrta::count);
     reader_common_args.push_back(slice_Ht);  // smuggled-rta-ok: runtime row count, re-applied on cache hit
@@ -742,30 +768,30 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
                                       // re-applied on cache hit
     push_optional_buffer(reader_common_args, fuse_rs_addcmul ? addcmul_input_tensor1->buffer() : nullptr);
     push_optional_buffer(reader_common_args, fuse_rs_addcmul ? addcmul_input_tensor2->buffer() : nullptr);
+    reader_common_args.push_back(ring_index);
     program.kernels[reader_kernel_id].emplace_common_runtime_args(reader_common_args);
 
     // Writer
     // CT arg indices must match kernel: see minimal_ring_strided_reduce_scatter_async_writer.cpp
     // NOTE: writer does not receive fuse_mm_op; only reader needs to wait on the MM semaphore.
     std::vector<uint32_t> sender_writer_compile_args = {
-        ring_index,                      // [0]  my_chip_id
-        ring_size,                       // [1]  ring_size
-        compute_output_cb_index,         // [2]  cb_compute_output_id
-        reader_output_cb_index,          // [3]  cb_reader_output_id
-        tile_granularity,                // [4]  packet_size_in_pages
-        page_size,                       // [5]  page_size
-        num_tiles_to_write_per_packet,   // [6]  num_tiles_to_write_per_packet
-        input_tensor_B,                  // [7]  input_tensor_B
-        input_tensor_Wt,                 // [8]  input_tensor_Wt
-        slice_C,                         // [9]  slice_C
-        slice_Wt,                        // [10] slice_Wt
-        normalized_dim,                  // [11] dim normalized to 4D
-        mm_block_ht_val,                 // [12] mm_block_ht
-        mm_cores_y_val,                  // [13] mm_cores_y
-        mm_N_full_block_wt_val,          // [14] N_full_block_wt
-        chunk_width_in_tiles_val,        // [15] chunk_width_in_tiles
-        chunks_per_mm_N_full_block_val,  // [16] chunks_per_mm_N_full_block
-        // [17+] fabric_mux CT args appended after (num_ct_args = 22 in writer kernel)
+        ring_size,                       // [0]  ring_size
+        compute_output_cb_index,         // [1]  cb_compute_output_id
+        reader_output_cb_index,          // [2]  cb_reader_output_id
+        tile_granularity,                // [3]  packet_size_in_pages
+        page_size,                       // [4]  page_size
+        num_tiles_to_write_per_packet,   // [5]  num_tiles_to_write_per_packet
+        input_tensor_B,                  // [6]  input_tensor_B
+        input_tensor_Wt,                 // [7]  input_tensor_Wt
+        slice_C,                         // [8]  slice_C
+        slice_Wt,                        // [9]  slice_Wt
+        normalized_dim,                  // [10] dim normalized to 4D
+        mm_block_ht_val,                 // [11] mm_block_ht
+        mm_cores_y_val,                  // [12] mm_cores_y
+        mm_N_full_block_wt_val,          // [13] N_full_block_wt
+        chunk_width_in_tiles_val,        // [14] chunk_width_in_tiles
+        chunks_per_mm_N_full_block_val,  // [15] chunks_per_mm_N_full_block
+        // [16+] fabric_mux CT args appended after (num_ct_args = 21 in writer kernel)
     };
 
     append_fabric_mux_connection_ct_args(
@@ -811,7 +837,7 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     static_assert(
         WriterCrta::slice_Ht == 0 && WriterCrta::intermediate == 1 && WriterCrta::output == 2 &&
         WriterCrta::semaphore_0 == 3 && WriterCrta::semaphore_1 == 4 && WriterCrta::batch_ready == 5 &&
-        WriterCrta::barrier == 6 && WriterCrta::count == 7);
+        WriterCrta::barrier == 6 && WriterCrta::my_chip_id == 7 && WriterCrta::count == 8);
     KernelDescriptor::RTArgList writer_common_args;
     writer_common_args.reserve(WriterCrta::count);
     writer_common_args.push_back(slice_Ht);  // smuggled-rta-ok: runtime row count, re-applied on cache hit
@@ -832,6 +858,7 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
                   barrier_semaphore.value().address())  // smuggled-rta-ok: caller semaphore is outside the
                                                         // program hash and re-applied on cache hit
             : 0);
+    writer_common_args.push_back(ring_index);
     program.kernels[writer_kernel_id].emplace_common_runtime_args(writer_common_args);
 
     // Reduce kernel
@@ -849,13 +876,12 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
         chunks_per_mm_N_full_block_val,  // [9]  chunks_per_mm_N_full_block
         slice_Wt,                        // [10] slice_Wt
         mm_N_full_block_wt_val,          // [11] mm_N_full_block_wt
-        ring_index,                      // [12] my_chip_id
     };
     // Append addcmul CB indices for the compute kernel.
     if (fuse_rs_addcmul) {
-        sender_reduce_kernel_config.compile_args.push_back(addcmul_temp_cb_index);  // [13]
-        sender_reduce_kernel_config.compile_args.push_back(addcmul_a_cb_index);     // [14]
-        sender_reduce_kernel_config.compile_args.push_back(addcmul_b_cb_index);     // [15]
+        sender_reduce_kernel_config.compile_args.push_back(addcmul_temp_cb_index);  // [12]
+        sender_reduce_kernel_config.compile_args.push_back(addcmul_a_cb_index);     // [13]
+        sender_reduce_kernel_config.compile_args.push_back(addcmul_b_cb_index);     // [14]
     }
     sender_reduce_kernel_config.defines = reduce_compute_defines;
 
@@ -873,13 +899,25 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
     });
 
     using ReduceCrta = ttnn::experimental::ccl::strided_reduce_scatter_common_args::Reduce;
-    static_assert(ReduceCrta::slice_Ht == 0 && ReduceCrta::addcmul_scalar == 1 && ReduceCrta::count == 2);
+    static_assert(
+        ReduceCrta::slice_Ht == 0 && ReduceCrta::addcmul_scalar == 1 && ReduceCrta::my_chip_id == 2 &&
+        ReduceCrta::count == 3);
     program.kernels[sender_reduce_kernel_id].emplace_common_runtime_args(
-        {slice_Ht, addcmul_scalar_bits(fused_ternary_scalar)});  // smuggled-rta-ok: row count and scalar, override
+        {slice_Ht,
+         addcmul_scalar_bits(fused_ternary_scalar),
+         ring_index});  // smuggled-rta-ok: row count, scalar (override), ring rank (per device, fixed)
 
     auto worker_core_iter = sender_worker_core_range_set.ranges().cbegin();
     auto mux_core_iter = mux_core_range_set.ranges().cbegin();
     auto termination_master_core_iter = termination_master_core_ranges.cbegin();
+    // A 2-device pair splits the forwarding links between the two directions (ring_pair_mux_link).
+    std::vector<uint32_t> pair_links;
+    if (pair_shared_neighbour) {
+        pair_links = tt::tt_fabric::get_forwarding_link_indices(
+            *mesh_device,
+            mesh_device->get_fabric_node_id(sender_device_coord),
+            mesh_device->get_fabric_node_id(forward_coord.value()));
+    }
     for (uint32_t link = 0; link < num_links; link++) {
         for (uint32_t dir = 0; dir < num_directions_per_link; dir++) {
             CoreCoord mux_virtual_core = {0, 0};
@@ -892,11 +930,21 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
                 if (dir) {  // forward
                     const auto dst_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device,
+                        src_node_id,
+                        dst_node_id,
+                        pair_shared_neighbour ? ring_pair_mux_link(pair_links, link, true, num_links) : link,
+                        program,
+                        {mux_logical_core});
                 } else {
                     const auto dst_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device,
+                        src_node_id,
+                        dst_node_id,
+                        pair_shared_neighbour ? ring_pair_mux_link(pair_links, link, false, num_links) : link,
+                        program,
+                        {mux_logical_core});
                 }
                 KernelDescriptor::RTArgList mux_args;
                 mux_args.append(mux_rt_args);
@@ -1111,12 +1159,12 @@ RingStridedReduceScatterMeshWorkloadFactory::create_at(
         operation_attributes.mm_block_wt,
         operation_attributes.mm_N_full_block_wt,
         operation_attributes.chunk_width_in_mm_blocks,
-        std::nullopt,   // mm_window_blocks: standalone RS reads a full matmul output, never a window
-        std::nullopt,   // mm_logical_Ht
-        std::nullopt,   // mm_credit_counters
-        std::nullopt,   // fused_ternary_scalar
-        std::nullopt,   // addcmul_input_tensor1
-        std::nullopt,   // addcmul_input_tensor2
+        std::nullopt,  // mm_window_blocks: standalone RS reads a full matmul output, never a window
+        std::nullopt,  // mm_logical_Ht
+        std::nullopt,  // mm_credit_counters
+        std::nullopt,  // fused_ternary_scalar
+        std::nullopt,  // addcmul_input_tensor1
+        std::nullopt,  // addcmul_input_tensor2
         std::nullopt);  // mm_progress_counters (fused MM->RS only)
 
     tt::tt_metal::Program program{*input_tensor.device(), program_descriptor};
