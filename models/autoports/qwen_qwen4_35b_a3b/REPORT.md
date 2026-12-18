@@ -2,7 +2,19 @@
 
 **Status:** current: one-program decoder layers (agent), long-context decode defect (harness+QSA), serving on fused decoder (adapter), prefill fast path (agent) | started 2026-12-18T16:26Z | next: served checks, 128/128, short evals | decode DRAM util @ b1/32K: 0.327 (12.62 ms)
 
-(Full report is filled in as the run progresses.)
+(Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
+
+## Versions
+- tt-metal: branch `bringup` on tag bringup-base (4a606397227 = tt_metal 37178622 + 21 agentic-models patches);
+  the run's setup commit 53a3801f0b9 (removes same-family in-tree ports) precedes this work. All our commits are
+  local on `bringup`, never pushed.
+- vllm-tt-plugin: f6fe76b + 11 patches (bad51ec), unchanged by this run; vLLM 0.32.0; transformers 5.16.1.
+- Board firmware bundle 19.15.0.0; target p300 (devices 0,1, mesh 1×2), TT_VISIBLE_DEVICES=0,1.
+- Copy of the run spec: run_spec.json next to this file.
+
+## Changes outside the model folder
+- None so far: no tt-metal file outside models/autoports/qwen_qwen4_35b_a3b and no plugin file was changed
+  (`git diff --stat bringup-base..HEAD -- . ':!models/autoports/qwen_qwen4_35b_a3b'` shows only the setup commit).
 
 ## Running notes (folded into the sections above at the end)
 - 05:05–05:27 fused HC-mix stage (64 HC cores + 8 leaders + hub, 2-level reductions, mcast): correct vs fp32 on real
