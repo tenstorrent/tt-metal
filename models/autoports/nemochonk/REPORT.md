@@ -1,4 +1,4 @@
-Current item: Promote validated long-context attention and batched vocabulary projection | Started 2026-12-18T13:14:39Z | Next: Qualify partial batch shortcut and HTTP parameter tests | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Measure omitted inactive expert products with matched HTTP launches | Started 2026-12-18T13:15:25Z | Next: Re-check the 4096-row teacher and first-token latency | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -876,3 +876,5 @@ Estimate 0.24 h for combined W1 staging and separate W2 release. 1797598798 L5 T
 1797599530 on 035ed8853c, L5 4096 with split-shared 1, reader swaps 0/1/2/3/7/11/15/31/47/63 gave 11211/11392/11132/11038/11093/10910/10920/11070/10933/11374 µs. W2 final scatter improved 10735→10362 µs with 11. Try the three best combined with balance 4 and staging (0.06 h, upper bound 373 µs, about 84 ms per 32K prompt). Uninstrumented B1 group_tags vs all_digits and overlapped projection next (0.05 h, ~8 µs/layer with tags and projection based on the two profiles).
 
 13:14 UTC. 1797599603, mean 20.115 µs/token at 262144 including index readback vs 19.84 with global cutoff alone. All eight captured attention layers identical to unpruned transport including rank-local IDs. At 1048064, 1797596872 measured 42.07 vs 71.81 µs/token. Adopt detaching slow consumers at 3456, adaptive compaction, overlapped loading and screen bands on the six-shard path. 1797599586 batched vocabulary stripes exact, B2/4/8/16 saved 5/18/31/83 µs. Enable for sharded batched readout. Requalify server parameters (estimate 0.12 h to inspect differences) and persist resolved physical trace settings with each evaluation.
+
+13:15 UTC. 1797599653 skip-inactive products at B8/B16. All six layer and batch combinations passed live output, route, replay and L1 guards. All inactive B16 238 vs 345 µs at 1797595853, 9 active 444–466 vs 504–527 µs. The latter comparison also includes caching and eviction changes. Run paired cold HTTP controls from one frozen commit (estimate 0.14 h, up to 1.7 ms per step at 9 active). Neither server shares model or KV state with the other.
