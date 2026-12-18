@@ -5,6 +5,8 @@ python tests/test_moe_prefill.py [--block 3] [--T 128,1024] [--time]
 import argparse
 import time
 
+import os
+
 import torch
 
 import ttnn
@@ -73,6 +75,8 @@ def main():
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--fidelity", default="hifi2")
     ap.add_argument("--impl", default="v2", choices=["v1", "v2"])
+    ap.add_argument("--ug", default="", help="dir of whole-model dumps (prefill.py NEMO_MOE_DUMP): real u, g of the "
+                    "block at T (ug_b{block}_T{T}.pt) instead of random")
     a = ap.parse_args()
     torch.manual_seed(0)
     blk = ckpt.blocks()[a.block]
@@ -88,6 +92,10 @@ def main():
             c = torch.randn(T, ckpt.D)
             u = rmsnorm(c, ckpt.vec(pre + "shortcut_moe_pre_norm.weight")).bfloat16().float()
             g = rmsnorm(torch.randn(T, ckpt.D), 1.0).bfloat16().float()
+            if a.ug:
+                d = torch.load(os.path.join(a.ug, f"ug_b{a.block}_T{T}.pt"))
+                u, g = d["u"].float(), d["g"].float()
+                print(f"RES T={T}: real u, g from the whole-model dump", flush=True)
             u_t = ttnn.from_torch(u.reshape(1, 1, T, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                   mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             g_t = ttnn.from_torch(g.reshape(1, 1, T, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,

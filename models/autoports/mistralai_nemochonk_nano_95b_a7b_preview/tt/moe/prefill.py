@@ -565,6 +565,13 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     assert T % 32 == 0
     hi4 = compute_cfg("hifi4")
     dbg = {} if return_debug else None
+    dump = os.environ.get("NEMO_MOE_DUMP")  # dir: save u (and g) of the blocks in NEMO_MOE_DUMP_BLOCKS once per T
+    if dump and str(w.block.idx) in os.environ.get("NEMO_MOE_DUMP_BLOCKS", "3").split(","):
+        f = os.path.join(dump, f"ug_b{w.block.idx}_T{T}.pt")
+        if not os.path.exists(f):
+            os.makedirs(dump, exist_ok=True)
+            torch.save({"u": ttnn.to_torch(ttnn.get_device_tensors(u)[0]).reshape(T, -1).bfloat16(),
+                        "g": ttnn.to_torch(ttnn.get_device_tensors(g)[0]).reshape(T, -1).bfloat16()}, f)
     global PROF
     if _PROF_MODE in ("sync", "host"):
         PROF = {"_T": T}
