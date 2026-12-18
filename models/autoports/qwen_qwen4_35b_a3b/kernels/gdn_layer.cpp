@@ -17,6 +17,7 @@
 #endif
 #include "hc_mix.hpp"
 #include "gdn.hpp"
+#include "allreduce.hpp"
 #if defined(DM)
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
@@ -215,30 +216,6 @@ FORCE_INLINE void send_rows(
     noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
 }
 
-// Tile j of cb_gg -> HC core j of the other chip (receive buffer rb, global semaphore), tiles [t0, t1).
-FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
-    arg_idx += 2;  // dst_mesh, dst_chip (1D fabric, one hop: unused)
-    auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
-    conn.open();
-    auto rid = PacketHeaderPool::allocate_header_n(1);
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
-    fabric_set_unicast_route<false>(hdr, 1);
-    const uint32_t tsz = get_tile_size(cb_gg);
-    const uint32_t src0 = get_read_ptr(cb_gg);
-    const uint32_t rb = CA(A_RB), gsem = CA(A_GSEM);
-    for (uint32_t j = t0; j < t1; j++) {
-        const uint32_t x = CA(A_HCT + 2 * j), y = CA(A_HCT + 2 * j + 1);
-        hdr->to_noc_fused_unicast_write_atomic_inc(
-            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
-            tsz);
-        conn.wait_for_empty_write_slot();
-        conn.send_payload_without_header_non_blocking_from_address(src0 + j * tsz, tsz);
-        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
-    }
-    conn.close();
-    noc_async_full_barrier();
-}
 #endif
 
 #if defined(COMPILE_FOR_NCRISC)
@@ -285,6 +262,19 @@ struct MixPoll {
         }
     }
 };
+
+// bank-packed blob read in chunks of 8 tiles with a poll between chunks: one big noc_async_read stalls the issuing
+// RISC until all its requests are out, which held the mix semaphores (r, h) back by ~10 us
+FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, uint32_t n, MixPoll& mp) {
+    const uint32_t tsz = get_tile_size(cb);
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
+    for (uint32_t i = 0; i < n; i += 8) {
+        const uint32_t m = n - i < 8 ? n - i : 8;
+        noc_async_read(g.get_noc_addr(p0 + i * 8), get_write_ptr(cb) + i * tsz, m * tsz);
+        mp.poll();
+    }
+}
 
 // read_pages with a poll every 4 tiles
 FORCE_INLINE void read_pages_poll(
@@ -487,9 +477,9 @@ void kernel_main() {
             mp.poll();
         }
         cb_reserve_back(cb_wp, proj_nw(idx) * 64);
-        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), proj_nw(idx) * 64);
+        read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(6), proj_nw(idx) * 64, mp);
         cb_reserve_back(cb_wo, 64);
-        read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(7), 64);
+        read_blob_poll(CA(A_WO), cb_wo, get_arg_val<uint32_t>(7), 64, mp);
         while (!mp.done()) {
             mp.poll();
         }
@@ -572,22 +562,16 @@ void kernel_main() {
         cb_reserve_back(cb_of, 64);
         cb_push_back(cb_of, 64);
         stamp<cb_ts>(4);
-        // all-reduce receive: remote partial tile lands in rb (persistent L1), global semaphore
-        volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CA(A_GSEM));
-        noc_semaphore_wait_min(gs, 1);
-        // decrement (not reset): an increment from the other chip's next all-reduce must not be lost
-        noc_semaphore_inc(get_noc_addr(CA(A_GSEM)), 0xFFFFFFFFu);
-        noc_async_atomic_barrier();
+        // all-reduce receive (allreduce.hpp, packed at B <= 16): remote partial lands in rb (persistent L1)
         cb_reserve_back(cb_rr, 1);
-        noc_async_read(get_noc_addr(CA(A_RB)), get_write_ptr(cb_rr), get_tile_size(cb_rr));
-        noc_async_read_barrier();
+        ar::hc_recv_packed(get_write_ptr(cb_rr), B, idx, A_HCT, CA(A_RB), CA(A_GSEM));
         cb_push_back(cb_rr, 1);
         stamp<cb_ts>(5);
     }
     if constexpr (Role::hub) {
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(1);
-        fabric_send_tiles(0, 32, 8);
+        ar::fabric_send_packed(B, 0, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), 8);
         stamp<cb_ts>(2);
     }
     if constexpr (Role::gdn) {
@@ -658,12 +642,13 @@ void kernel_main() {
         {  // down partial tile n -> reducer n, slot j (rows < B), on the other NOC: the 64 x 9 incast into row 9
            // is 3-4x faster on NOC1 than on NOC0 (docs/HC_MIX.md)
             const uint32_t src = get_read_ptr(cb_dp), dst = raddr(NCT("off_rdp")) + j * 4096;
-            const uint8_t nc = 1 - noc_index;
+            const uint8_t nc = NCT("dp_noc") ? 1 - noc_index : noc_index;
             for (uint32_t k = 0; k < hc::NT_D; k++) {
                 const uint32_t n = (j + k) % hc::NT_D;
                 write_rows_f32(src + n * 4096, CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), dst, 1, B, nc);
             }
             noc_async_write_barrier(nc);
+            noc_async_write_barrier();
             for (uint32_t n = 0; n < hc::NT_D; n++) {
                 noc_semaphore_inc(get_noc_addr(CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), s_dp), 1);
             }
@@ -715,7 +700,7 @@ void kernel_main() {
         }
         stamp<cb_ts>(4);
         wait_sem(s_g, 64);
-        fabric_send_tiles(32, 64, 8);
+        ar::fabric_send_packed(B, 1, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), 8);
         stamp<cb_ts>(2);
     }
     if constexpr (Role::proj) {
@@ -781,7 +766,7 @@ void kernel_main() {
     if constexpr (Role::hc) {
         const uint32_t j = idx;
         cb_wait_front(cb_yp, 1);
-        send_to(get_read_ptr(cb_yp), 2048, hub_x, hub_y, raddr(NCT("off_gg")) + j * 2048, s_g);
+        ar::hc_push_packed(get_read_ptr(cb_yp), B, j, hub_x, hub_y, raddr(NCT("off_gg")), s_g);
         stamp<cb_ts>(3);
         cb_wait_front(cb_hn, 4);
         for (uint32_t s = 0; s < 4; s++) {
