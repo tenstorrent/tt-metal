@@ -77,7 +77,7 @@ def unique_experts(routes, length):
     return sum(layer.unique().numel() for layer in routes.unbind(1))
 
 
-def roofline(length, hits=None, *, context=None, compact=False):
+def roofline(length, hits=None, *, context=None, compact=False, head_precision="bf16"):
     # B1 uses exactly ten experts per layer, independent of their IDs.
     ids = torch.arange(10).view(1, 1, 1, 10).expand(1, floors.MOE, 1, 10)
     # The device page table rounds up to 1024 tokens. Match tt.bench
@@ -85,7 +85,10 @@ def roofline(length, hits=None, *, context=None, compact=False):
     capacity = ((context or length) + 1023) // 1024 * 1024
     prefill_shards = 4 if capacity >= 32768 else 1
     decode_shards = 4 if capacity >= 262144 and length >= 65535 else 1
-    parts = floors.decode(ids, length, cache_bytes=17 / 16 if compact else 2, index_shards=decode_shards)
+    vocab = {"bf16": 0, "bfp8": 65536, "mixed": 216 * 32 * 8}[head_precision]
+    parts = floors.decode(
+        ids, length, bfp8_vocab=vocab, cache_bytes=17 / 16 if compact else 2, index_shards=decode_shards
+    )
     step = sum(parts.values()) / floors.BANDWIDTH
     fpu = sum(floors.prefill(length, index_shards=prefill_shards).values())
     # Account for one read of the projection and norm weights per prompt.
@@ -131,7 +134,9 @@ def report(row, limits, hits=None):
     if row["users"] != 1:
         return result
     compact = bool(row.get("kv_tokens")) and CacheSize(row["kv_tokens"], row.get("capacity", 1)).compact
-    roof = roofline(length, hits, context=row.get("context"), compact=compact)
+    roof = roofline(
+        length, hits, context=row.get("context"), compact=compact, head_precision=row.get("head_precision", "bf16")
+    )
     result.update(floor=roof, decode_share=roof["decode_ms"] / row["mean_step_ms"])
     for key in ("ttft_s", "ttft_lower_s", "ttft_max_union_s"):
         if key in roof:

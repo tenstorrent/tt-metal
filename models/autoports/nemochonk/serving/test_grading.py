@@ -43,6 +43,15 @@ class TestGrading(unittest.TestCase):
         for length in (4096, 8192, 32768):
             self.assertEqual(roofline(length)["ttft_lower_s"], roofline(length)["ttft_max_union_s"])
 
+    def test_vocabulary_read_cost(self):
+        point = dict(users=1, length=128, outputs=128, mean_step_ms=8, mean_ttft_s=0.07)
+        control = report(point, self.limits)["floor"]
+        smaller = report(dict(point, head_precision="bfp8"), self.limits)["floor"]
+        saved_ms = 65536 * 3072 * (2 - 17 / 16) / 512e6
+        self.assertAlmostEqual(control["decode_ms"] - smaller["decode_ms"], saved_ms)
+        self.assertAlmostEqual(control["ttft_lower_s"] - smaller["ttft_lower_s"], 2 * saved_ms / 1000)
+        self.assertEqual(control["fpu_s"], smaller["fpu_s"])
+
     def test_prompt_routes(self):
         ids = torch.arange(10).view(1, 1, 10).expand(128, 28, 10).clone()
         self.assertEqual(unique_experts(ids, 128), 280)

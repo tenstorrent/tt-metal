@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import collect_metrics, counter_delta
-from ..tt.dispatch import ring_option, service_options
+from ..tt.dispatch import HEAD_PRECISION, ring_option, service_options
 from .check_server import server
 from .launch import NAME, sampling_options
 
@@ -205,6 +205,7 @@ def run(base, args, stats, ids):
             info = dict(
                 users=users,
                 context=args.context,
+                head_precision=HEAD_PRECISION,
                 stats_offset=offset,
                 kv_tokens=args.kv_tokens,
                 capacity=args.users,

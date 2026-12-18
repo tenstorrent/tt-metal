@@ -1,4 +1,4 @@
-Current item: Check larger expert reuse buffers on all ranks, including peak L1 | Started 2026-12-18T10:00:37Z | Next: Measure aligned compressed KV through one million tokens | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Qualify the BFP8 vocabulary with compressed KV, greedy HTTP and seeded sampling | Started 2026-12-18T10:02:32Z | Next: Time a full 1M prompt with the long attention schedule | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1253,3 +1253,5 @@ Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per la
 10:00 UTC. B16 CPU replay of the four 1797582989 route tensors. Feedback C32768, default depth 13/17 (W2/W1) with horizon 64 predicts 131.498/129.385 reads per layer, or 11.9213 ms at peak. Depth 16/22 at horizons 64/96/128 gives 11.8207/11.4763/11.4140 ms. C4096 11.8246→11.3096 ms at 128. W1 gate workers also keep 192 activation tiles per eight users so cap those at depth 18. Estimate 0.16 h and 0.25–0.5 ms target. No changes to read order, accumulation or credit count. Keep the readout-mode assertion independently active by setting mode 3 on overlapping Model instances only.
 
 10:01 UTC. Add optional independent state and history comparisons in the teacher test. 1M CPU probe recomputes GDP alone from the layer 21 FP32 checkpoint and tokens for the first layer. Estimate 0.2 h code and ~1.3 h CPU recovery at low priority. Confirm one 32768-token checkpoint first.
+
+10:02 UTC. 1797587945 on 5651ff8f66 BFP8_B vocabulary only, B1 compact KV. Short .002872/.005422/98.55%, after 128 .000950/.004314/99.15%, 32K .002310/.006786/99.17%, agent .001952/.007579/99.22%. All pass against fp32 on this corpus. Select provisionally for HTTP validation. Preserve the whole vocabulary and record the head format in the sweep itself, with earlier records retaining their BF16 cost. First token assertions across 16 lengths, solo/batched and greedy/seeded comparisons, estimate 0.09 h. 1797588042 GDP helper 2397/2394/2475/2402 µs, all exact, no gain worth adopting.

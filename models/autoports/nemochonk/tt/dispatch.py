@@ -5,6 +5,7 @@
 # Keep this available to the launch process without hardware discovery.
 UNRESERVED = 1_530_976
 DEFAULT_RING_KIB = 149
+HEAD_PRECISION = "bfp8"
 DEFAULT_TRACE_BYTES = 64_000_000
 PACKED_TRACE_BYTES = 96_000_000
 

@@ -15,6 +15,7 @@ from .batch.mixer import bind_mixer
 from .batch.wide import Boundary
 from .cache_size import BF16_SLOTS
 from .dense import BF16, Dense, Exchange, flat
+from .dispatch import HEAD_PRECISION
 from .dsa import cache as dsa_cache
 from .mixer import GDP, Mixer
 from .moe import MoE, MoeExchange
@@ -26,7 +27,7 @@ from .terminal import Embedding, Head
 
 class Model:
     overlap_gdp = True
-    head_precision = "bf16"
+    head_precision = HEAD_PRECISION
     wide_fp32 = True
 
     def __init__(self, mesh, ckpt, capacity, max_seq_len, *, cache_dir=None):
