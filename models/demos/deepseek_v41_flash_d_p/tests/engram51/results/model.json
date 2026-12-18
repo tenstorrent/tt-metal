@@ -1,0 +1,60 @@
+{
+  "baseline": {
+    "old": {
+      "lookup_us": 273.3888,
+      "combined_us": 962.2688
+    },
+    "worker_count": [
+      65
+    ],
+    "measured_lookup_us": 984.255925925926,
+    "measured_projection_us": 551.5603703703705,
+    "critical_mean_us": [
+      55.198,
+      104.069,
+      332.73,
+      259.831,
+      251.118
+    ],
+    "calibrated_lookup_us": 1002.9462222222222,
+    "calibration_error_pct": 1.8989264686126717,
+    "useful_lookup_dram_pct": 1.8775604508162018,
+    "return_link_floor_us": 63.70304,
+    "modeled_busiest_return_link_pct": 6.472202840950355,
+    "modeled_mean_directed_link_pct": 3.814448967089634,
+    "mm_compute_floor_us": 182.04444444444445,
+    "mm_dram_floor_us": 344.44,
+    "useful_mm_dram_pct": 62.44828644391365,
+    "useful_mm_fpu_pct": 33.0053524915509,
+    "useful_chip_fpu_pct": 27.50446040962575
+  },
+  "direct": {
+    "old": {
+      "lookup_us": 146.41920000000002,
+      "combined_us": 835.2992
+    },
+    "worker_count": [
+      65
+    ],
+    "measured_lookup_us": 664.4244444444445,
+    "measured_projection_us": 551.9133333333334,
+    "critical_mean_us": [
+      55.867,
+      104.213,
+      260.208,
+      0.04,
+      250.737
+    ],
+    "calibrated_lookup_us": 671.0653333333335,
+    "calibration_error_pct": 0.9994949680759868,
+    "useful_lookup_dram_pct": 2.781354622714396,
+    "return_link_floor_us": 62.9376,
+    "modeled_busiest_return_link_pct": 9.472499172215885,
+    "modeled_mean_directed_link_pct": 5.664663652083172,
+    "mm_compute_floor_us": 182.04444444444445,
+    "mm_dram_floor_us": 344.44,
+    "useful_mm_dram_pct": 62.40834913694179,
+    "useful_mm_fpu_pct": 32.984244708307656,
+    "useful_chip_fpu_pct": 27.486870590256384
+  }
+}

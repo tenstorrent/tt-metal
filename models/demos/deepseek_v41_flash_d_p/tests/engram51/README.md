@@ -35,3 +35,17 @@ The original result at ad236c5f921 predates the double-precision comparator. Its
 For fast iterations on these four cases only, first run `TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python "$T/pages.py"` outside the lock, after the two original fixture steps. `ENGRAM51_PAGES=1` then allocates the same full-size device tables but initializes only the union of addressed 64-row pages at their original owner and address. Regenerate after any change of cases, checkpoint or sharding. Leave this unset for final clean comparisons.
 
 With `--profile` or device profiling enabled, `ENGRAM51_TIMELINE=1` runs 12 synchronized lookups then 12 projections per layer without device-to-host tensor reads. Use for profiler attribution only. No correctness claim can be made from this mode. The independent tests with the flag unset must pass.
+
+## Device timing, model and uncertainty
+
+The successful device profiler command used revision 9838a739cbe (same executed code as integration 76145bfb4a7). Use a fresh directory for each raw run. The first attempt with Tracy crashed in synchronization even without tensor readback. This recipe uses TT-Metal's hardware profiler directly.
+
+```bash
+export P="$PWD/generated/engram-native"
+TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR="$P" ENGRAM51_PAGES=1 ENGRAM51_TIMELINE=1 ENGRAM51_METHOD=baseline,direct scripts/run_safe_pytest.sh --mesh --run-all --no-precompile "$T/test_galaxy.py::test_galaxy[blackhole-device_params0-mesh_device0]" -vv -s --durations=0
+python "$T/timeline.py" "$P/.logs/profile_log_device.csv" --out "$T/results/raw1.json"
+TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python "$T/traffic.py" > "$T/results/traffic.json"
+python "$T/model.py" > "$T/results/model.json"
+```
+
+The CSV supplies the 1,350 MHz clock. On each chip use the interval from first kernel start to final kernel end, take the slowest of 32 per repetition, discard the first two calls, then take the median of ten. No cross-chip absolute timestamps. Allocation reserves room for up to 66 workers on baseline. The profiler actually sees 65. The projection uses 100 of 120 workers. Hardware constants come from RA.1_roofline.py at 554541d6bae in the demo's galaxy_8x4-full ledger and tech_reports/CCLs/CCL_bandwidth.md. Utilization is useful payload divided by peak capacity during measured device time. No bus counters. The model assumes one projection weight read, minimum row traffic, two active links per direction and the programmed routing plane across hops. It excludes headers, contention, retransmissions, intermediate spills and cache effects. The stage model calibrates this specific shape against an independent instrumented run. Do not extrapolate its fitted times beyond this shape.
