@@ -1,0 +1,75 @@
+{
+ "summary": {
+  "mode": "card_k32",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005,
+   "top_k": 32
+  },
+  "seconds": 17.1,
+  "stats_delta": {
+   "decode_steps": 27,
+   "host_sampled": 0,
+   "device_sampled": 27,
+   "device_grammar_steps": 27,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "prefill_device_grammar": 6,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user \"Name three primary colors.\" Should decide context: traditional subtractive red yellow blue or additive",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "think_low": {
+   "content": null,
+   "reasoning": "I should respond to user exact repeat: \"the quick brown fox\". I'll output exactly that, no punctuation extra",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond simple arithmetic 17*23 = 391. Should be brief. Check 17*20=",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user asking Weather in Paris? I have tool get_weather current weather city. Should call.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user Weather in Paris? I called tool got temp_c 18. I'll provide concise current",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond exactly repeat phrase: streaming works fine. Should consider user says Repeat exactly: streaming works fine. Lik"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user \"Summarise:\" followed by enormous repetitive placeholder text word0... word96 repeated many",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  }
+ }
+}

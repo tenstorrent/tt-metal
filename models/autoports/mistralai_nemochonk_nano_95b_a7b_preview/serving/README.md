@@ -225,14 +225,70 @@ measured. Greedy uses the lowest-index tie-break on both sides.
 | 2 min_p: TTSampling, adapter, plugin routing + tests | 2.0 h | 0.25 h |
 | 3 prove: stub emulation, semantics check, stub runs, API tests, probes, device test, real smoke (7 min on the boards, 10 min queue) | 2.5 h | 0.4 h |
 
-**Remaining (estimates)**
+**Remaining (estimates)** (updated 10:45 after the follow-up below)
 * Product (traced) decode: re-run `smoke_real.sh sampling` without `NEMOCHONK_INTERIM_DECODE` once DecodeStep serves. This exercises
-  the grammar-on sample trace and the min_p ops inside the trace on the real model (only the eager sampler + the isolated traced test ran) (0.3 h).
-* Re-run the min_p probe on eval traffic (GPQA / SWE replies, long reasoning) to firm up "0 mass beyond 32" (0.3 h, rides on an eval).
-* Prefix caching + device grammar together (this run had prefix caching off) (0.2 h, part of the prefix check).
-* Decide whether to serve the card recipe with `DEVICE_TOP_K=32` (exact whenever <= 32 tokens pass min_p, which held in every measured row)
-  or keep host sampling for unset top_k. Alternative: a plugin capability that routes "unset top_k + min_p" rows to the device (1 h).
+  the grammar-on sample trace, the min_p ops and the bound watch inside the trace on the real model (so far: the eager sampler on the real
+  model, and the traced sampler in `test_sampler_card.py`) (0.3 h, waits for the lead's ping).
 * Top-k ties at the cut (ttnn.sampling keeps exactly k): measure on real logits; a fix needs a sampling-kernel change (2-4 h).
-* Penalties remain host-only (`supports_device_penalties: False`); logprobs under grammar are host-only by plugin contract.
+* The card recipe with unset top_k differs from vLLM in the rare draws where more than 32 tokens pass min_p (GPQA-style: 0.1-0.3% of draws,
+  below). Exact fix if ever needed: route those rows to the host per step (a host read of the flag before the draw; costs a sync), or
+  raise the candidate bound to 64 (two topk(32) per shard; about 0.5 h plus a sampler measurement).
+* Penalties remain host-only (`supports_device_penalties: False`); logprobs are host-only (plugin contract), so `prefix_check.py` itself
+  (logprobs) is host-sampled; `prefix_grammar_check.py` is its device-sampled counterpart.
 * Incident: at 07:26 a host-side check imported vLLM with the TT plugin enabled, which imported the real `ttnn` (no device opened, nothing
   run). Later host checks used `VLLM_PLUGINS=` and `serving/fake_ttnn`.
+
+### Follow-up (lead decision 08:21): unset top_k + min_p on device, on-device bound watch, prefix + grammar, GPQA-style probe
+`DEVICE_TOP_K=32` is NOT a server default (it would approximate every top_k-unset request). Instead:
+* **Routing** (plugin `dde6333`, capability `supports_device_min_p_unset_top_k`, needs `supports_device_min_p`): a stochastic row whose top_k
+  is unset (normalised to vocab_size) and whose min_p > 0 stays on the device; unset top_k without min_p stays on the host (exact). A step
+  with one such host row sends the whole batch to the host, as before. 3 new routing tests (with/without capability, min_p 0 / 0.005,
+  top_k unset / 32 / 64, mixed batch); host suite: the same 9 pre-existing failures, 2562 pass.
+* **Bound watch** (tt-metal `cde5f67830e`, fixes `b82d5540ee1` and `d6636cdb368`): `TTSampling` keeps a per-row flag (live row, min_p > 0,
+  top_k unset or > 32) and two persistent per-row fp32 counters updated inside the sampler step (eager and in the trace): watched draws,
+  and watched draws where at least 32 of the 128 gathered candidates pass the min_p cut. That condition holds exactly when at least 32
+  tokens of the full vocabulary pass (each shard sends its own top 32, so the global top 32 are always among the candidates). Below it the
+  device result equals vLLM's min_p distribution. "may bite" is conservative: it includes the exact case of exactly 32 survivors. The adapter
+  reads the counters (`min_p_bound_counts()`, a blocking read) every 20 steps and at each request end, and writes
+  `minp_unbounded_draws` / `minp_bound_may_bite` into `NEMOCHONK_STATS_PATH`. The stub mirrors it (the stub's synthetic logits have exactly
+  32 tokens above the cut by construction, so its "may bite" counts are high and mean nothing).
+  Two bugs found on the real model and fixed: padded decode rows were watched (first run `minp_prefix`), and `generator.set_sampling`
+  padded the watch flags of rows past the batch (B=16 of 32 sampler rows) with row 0's value (second run `minp_prefix2`: about 20 watched
+  draws per step with about 4 live rows). Both runs' counter numbers are void; their other results stand.
+* **Checks added**: `card_sampling_check.py` mode `card` (top_k unset + min_p) must be all-device with watched draws; mode `nominp` with
+  `--expect-host` must be all-host. `prefix_grammar_check.py`: prefix_check's conversation without logprobs, plus a tool-call turn, warm vs
+  cold (unique cache salts), host share 0 required. `gpqa_minp_probe.py`: six GPQA-format science questions written for this probe (not GPQA
+  items), reasoning high, 768 tokens: pass 1 card recipe on the device (counters), pass 2 min_p 0 on the host (`NEMOCHONK_MINP_PROBE`).
+  `test_sampler_card.py`: per-row bound-watch counts for 10 / 31 / 32 / 40-in-one-shard / 100 / 40-masked-to-5 survivors, unwatched,
+  greedy and min_p 0 rows (eager and traced), and "a grammar that allows one token with a logit from +20 to -90 always draws it".
+  The test briefly failed on a test bug: `_apply_grammar_bitmask` adds the mask to the logits buffer in place, so sampling the same
+  buffer under a second mask fails. Serving writes fresh logits before every sample, so this is a test-only constraint (noted in the test).
+
+**Evidence (real model, interim decode, both parsers)**
+| check | where | result |
+|---|---|---|
+| device sampler test | `results/sampling/sampler_card4.txt` (job `sampler_card4`), `results/sampling/real_1027/sampler_card.txt` | 46/46 PASS both runs (bound watch eager + traced exact per row; single allowed token always drawn, eager + traced, with and without min_p) |
+| card modes, job `minp_watch3` (commit 56f93fc0147, 10:27-10:45Z) | `results/sampling/real_1027/` | temp0 54 decode / 11 prefill, topk 27/6, card_k32 27/6, **card (top_k unset + min_p) 51/6: all device, all with grammar**, 302 watched draws, 0 may bite; nominp 50/50 decode and 5/5 prefill on the host as required |
+| **GPQA-style, device card recipe** (counters) | `real_1027/gpqa_minp.json` | 482 decode + 3 prefill steps, host 0; **2132 watched draws, 2 with >= 32 tokens past min_p (0.09%)**; 6/6 stop with "Answer: X", all 6 match the intended keys (B A A A A A) |
+| GPQA-style, host probe (same prompts, min_p 0, real logits) | `real_1027/minp_probe.jsonl`, `gpqa_minp.json` | 2635 rows: min_p survivors median 2, p99 22, max 47; >= 32 survivors in 8 rows (0.30%), > 32 in 6. Min_p mass beyond rank 32: mean 2.8e-5, max 2.7e-2. Full-softmax mass beyond 32: mean 4.6e-4, p99 9.1e-3, max 5.2e-2 |
+| earlier run `minp_prefix2` (same prompts; counters void) | `results/sampling/real_0909/` | host probe 1973 rows: > 32 survivors in 3 (max 47, min_p mass beyond 32 max 2.5e-2) |
+| **prefix caching + device grammar**, job `minp_prefix2` (commit b82d5540ee1) | log `runs/nemochonk-claude/joblogs/minp_prefix2.20261218T085524Z.log`, `results/sampling/prefix_0927/prefix_grammar.json` | `prefix_check.py` PASS (warm cached 1152, cold 0, 64/64 tokens identical, max logprob diff 0.0000; host-sampled because of logprobs). `prefix_grammar_check.py` PASS: warm 1152 cached / cold 0, warm == cold text; tool turn warm 1280 cached / cold 0, identical tool call `order_crates {"district": 12, "count": 5}`; **245 decode + 6 prefill steps, host share 0, 241 + 6 with the grammar** |
+| stub (both parsers, card recipe as server default, no DEVICE_TOP_K) | `results/sampling/stub4_*.json`, `stub5_*.json` | card / default / temp0 / card_k32 all device; nominp all host; prefix_grammar PASS |
+
+**What min_p means now.** For the card recipe (top_k unset), the device draws from the min_p survivors among the 32 best tokens. That is
+vLLM's distribution in every draw where fewer than 32 tokens pass min_p: 99.9% of draws on the GPQA-style prompts by the device counter,
+and 99.7% by the host probe. In the rare draw where more pass (the model is unsure, p_max about 0.2-0.3), the device drops survivors
+ranked 33 and below, at most 2.7% of the min_p probability mass in the measured rows. Eval runs report the rate in the stats file
+(`minp_bound_may_bite / minp_unbounded_draws`).
+
+**Hours, follow-up (estimate / actual), 08:21 to 10:45 UTC**: plugin capability + tests 1.0 h / 0.15 h; bound watch (TTSampling,
+adapter, stub, device test) 1.0 h / 0.5 h; prefix + grammar on the real model 0.2 h / 0.3 h (incl. the salt fix); GPQA-style probe 0.3 h / 0.2 h;
+two counter fixes and the test-bug diagnosis (not estimated) 0.5 h; device-lock queueing about 1.3 h of the wall time (four jobs).
+
+### Changes outside the model folder (for the REPORT)
+| repo | commit | what |
+|---|---|---|
+| vllm-tt-plugin (branch bringup, local) | `8b578be` | `TTSamplingParams.min_p`; capability `supports_device_min_p` (an active min_p is device-eligible); deferred structured prefill (`supports_device_grammar_prefill`, `sample_deferred_prefill`); 15 tests; DEVICE_GRAMMAR_CONTRACT.md section 4b, MODEL_CAPABILITIES.md |
+| vllm-tt-plugin | `dde6333` | capability `supports_device_min_p_unset_top_k` (unset top_k + min_p > 0 rows stay on the device); routing tests; MODEL_CAPABILITIES.md |
+| tt-metal `models/common/sampling/tt_sampling.py` | `5a7f4920cf5` | `enable_min_p()`, `reset_params(min_p=)`, `_apply_min_p` (fp32 cut on the gathered candidates, persistent per-row offsets) |
+| tt-metal `models/common/sampling/tt_sampling.py` | `cde5f67830e` | min_p bound watch: per-row watch flag, persistent counters updated in the sampler step, `min_p_bound_counts()`, `reset_params(min_p_watch=)` |

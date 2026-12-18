@@ -1,0 +1,1 @@
+{"decode_steps": 1376, "host_sampled": 546, "device_sampled": 830, "host_share": 0.39680232558139533, "device_grammar_steps": 827, "prefill_sampled_steps": 42, "prefill_host": 9, "prefill_device": 33, "prefill_device_grammar": 33, "prefill_host_share": 0.21428571428571427, "minp_unbounded_draws": 12626, "minp_bound_may_bite": 10053}

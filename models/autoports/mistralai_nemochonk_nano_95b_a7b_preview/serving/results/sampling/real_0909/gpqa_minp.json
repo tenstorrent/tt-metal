@@ -1,0 +1,115 @@
+{
+ "device_card": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 215.7,
+  "stats_delta": {
+   "decode_steps": 575,
+   "host_sampled": 0,
+   "device_sampled": 575,
+   "device_grammar_steps": 574,
+   "prefill_host": 0,
+   "prefill_device": 3,
+   "minp_unbounded_draws": 11477,
+   "minp_bound_may_bite": 9221
+  },
+  "outputs": [
+   {
+    "finish": "stop",
+    "tokens": 575,
+    "content": ",\n   \\]\n   while \\(\\langle S_y\\rangle\\) oscillates with the same frequency.\n3. \\(\\langle S_z\\rangle=0\\) remains constant, \\(S_z^2=\\hbar^2/4\\) is constant, and the total energy is conserved.\n\nAnswer: B"
+   },
+   {
+    "finish": "stop",
+    "tokens": 364,
+    "content": "with cyclohexanone to form **cyclohexanone oxime**.\n2. **H\u2082SO\u2084** catalyzes the **Beckmann rearrangement** of the oxime, producing the ring-expanded, seven-membered lactam **\u03b5-caprolactam**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 420,
+    "content": " = \\frac{1}{3}$$\n\nSo 1/3 of the phenotypically dominant individuals are carriers (about 0.333, not 0.32 \u2014 note 0.32 is the carrier frequency in the *whole* population, not among dominants).\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 267,
+    "content": "hydrogen becomes increasingly ionized, also weakening the lines.\n4. Balmer lines therefore reach maximum strength at effective temperatures of roughly **10,000 K**, typical of A-type stars.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 289,
+    "content": "ct the kinetic product.\n3. At low temperature, product equilibration is limited, so the **endo adduct** remains the major product. The exo adduct is generally more thermodynamically stable.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 340,
+    "content": "\\(\\delta Q_{\\mathrm{rev}}=0\\), we have \\(dS=0\\), so the **entropy remains constant**.\n3. During expansion, the gas does work, so its temperature, internal energy, and enthalpy all decrease.\n\nAnswer: A"
+   }
+  ]
+ },
+ "host_probe": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 221.0,
+  "stats_delta": {
+   "decode_steps": 496,
+   "host_sampled": 496,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_host": 3,
+   "prefill_device": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "outputs": [
+   {
+    "finish": "stop",
+    "tokens": 496,
+    "content": "(\\langle S_z\\rangle\\) and the energy remain constant because they involve \\(S_z\\), which is conserved. Also, \\(\\langle S_z^2\\rangle=\\hbar^2/4\\) is constant for a spin-\\(\\tfrac12\\) particle.\n\nAnswer: B"
+   },
+   {
+    "finish": "stop",
+    "tokens": 297,
+    "content": "ent** of the oxime, inserting nitrogen into the ring and expanding it to form **\u03b5-caprolactam**.\n3. The other sequences do not produce the required ring-expanded nitrogen-containing lactam.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 407,
+    "content": "notype individuals who are carriers.**\n$$\\frac{2pq}{p^2 + 2pq} = \\frac{0.32}{0.96} = \\frac{1}{3}$$\n\nSo one-third of the individuals showing the dominant phenotype are heterozygous carriers.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 251,
+    "content": ".\n3. At very high temperatures, hydrogen becomes highly ionized, also weakening the lines.\n4. Balmer-line strength peaks in A-type stars at an effective temperature of roughly **10,000 K**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 256,
+    "content": "e reaction is under kinetic control. The **endo adduct** forms preferentially due to stabilizing secondary orbital interactions, even though the exo adduct is more thermodynamically stable.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 260,
+    "content": " Therefore,\n\n\\[\n\\Delta S=\\int \\frac{\\delta Q_{\\text{rev}}}{T}=0,\n\\]\n\nso the entropy remains constant. The temperature, internal energy, and enthalpy generally decrease as the gas does work.\n\nAnswer: A"
+   }
+  ],
+  "probe": {
+   "rows": 1973,
+   "survivors_gt32": 3,
+   "survivors_ge32": 3,
+   "survivors_median": 2,
+   "survivors_p99": 18,
+   "survivors_max": 47,
+   "minp_mass_beyond32_mean": 3.0754605148627684e-05,
+   "minp_mass_beyond32_max": 0.02522178739309311,
+   "full_mass_beyond32_mean": 0.0003998192576689094,
+   "full_mass_beyond32_p99": 0.006831636652350426,
+   "full_mass_beyond32_max": 0.05347706004977226
+  }
+ }
+}

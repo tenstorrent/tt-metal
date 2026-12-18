@@ -1,0 +1,74 @@
+{
+ "summary": {
+  "mode": "card",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 30.4,
+  "stats_delta": {
+   "decode_steps": 51,
+   "host_sampled": 0,
+   "device_sampled": 51,
+   "device_grammar_steps": 51,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "prefill_device_grammar": 6,
+   "minp_unbounded_draws": 302,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user simple: \"Name three primary colors.\" Should consider context? None. Should respond likely red, blue, yellow (traditional pigment primary colors) or red green blue (light). User asks three primary colors,",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "think_low": {
+   "content": "the quick brown fox",
+   "reasoning": "I need to repeat exactly the phrase \"the quick brown fox\". Respond only that.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 24
+  },
+  "system": {
+   "content": "391",
+   "reasoning": "I need to respond with arithmetic. Should follow \"Be brief.\" 17*23 = 391 (17*20=340 +51 =391). Respond concise \"391\". Ensure no extra.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 44
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user \"Weather in Paris?\" I have tool get_weather current weather for city. Should call. Straightforward. Should use get_weather city Paris. Then respond based tool output. I'll call.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris. Tool returned {\"temp_c\":18}. I'll respond concise. Could say \"It\u2019s currently 18\u00b0C in Paris.\" No extra info. Ensure no hallucination. Could include only",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user \"Repeat exactly: streaming works fine\". I'll output exactly streaming works fine likely without quotes? Should interpret. User requests repeat exactly: streaming works fine. I should just respond `streaming works fine`. Should"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user \"Summarise:\" followed by huge placeholder word sequence. Should summarize likely say input contains no meaningful content, only repeated placeholder tokens word0-word96 etc, so no",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

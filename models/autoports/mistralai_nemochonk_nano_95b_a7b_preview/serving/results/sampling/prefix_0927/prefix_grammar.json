@@ -1,0 +1,52 @@
+{
+ "checks": {
+  "warm turn hits the cache": true,
+  "cold turn (other salt) does not": true,
+  "warm == cold greedy text": true,
+  "tool turn warm hits the cache": true,
+  "tool turn cold does not": true,
+  "tool turn warm == cold": true,
+  "no host-sampled decode step": true,
+  "no host-sampled prefill step": true,
+  "grammar-masked device steps": true
+ },
+ "stats_delta": {
+  "decode_steps": 245,
+  "host_sampled": 0,
+  "device_sampled": 245,
+  "device_grammar_steps": 241,
+  "prefill_host": 0,
+  "prefill_device": 6,
+  "prefill_device_grammar": 6
+ },
+ "warm": {
+  "reasoning": "I'll respond briefly. District 13 77 N. 14 13 O. 15 50 P. 16 87 Q. Same way. Could bullet list. Ensure no extra.",
+  "content": "- District 13: **77 crates** of item N.\n- District 14: **13",
+  "tool_calls": []
+ },
+ "cold": {
+  "reasoning": "I'll respond briefly. District 13 77 N. 14 13 O. 15 50 P. 16 87 Q. Same way. Could bullet list. Ensure no extra.",
+  "content": "- District 13: **77 crates** of item N.\n- District 14: **13",
+  "tool_calls": []
+ },
+ "tool_warm": {
+  "reasoning": "I need to call the tool.",
+  "content": null,
+  "tool_calls": [
+   [
+    "order_crates",
+    "{\"district\": 12, \"count\": 5}"
+   ]
+  ]
+ },
+ "tool_cold": {
+  "reasoning": "I need to call the tool.",
+  "content": null,
+  "tool_calls": [
+   [
+    "order_crates",
+    "{\"district\": 12, \"count\": 5}"
+   ]
+  ]
+ }
+}

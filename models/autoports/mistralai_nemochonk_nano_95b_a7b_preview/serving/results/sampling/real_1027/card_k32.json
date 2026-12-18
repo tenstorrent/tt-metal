@@ -1,0 +1,75 @@
+{
+ "summary": {
+  "mode": "card_k32",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005,
+   "top_k": 32
+  },
+  "seconds": 17.5,
+  "stats_delta": {
+   "decode_steps": 27,
+   "host_sampled": 0,
+   "device_sampled": 27,
+   "device_grammar_steps": 27,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "prefill_device_grammar": 6,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user simple: Name three primary colors. Should consider context: likely red, blue, yellow traditional",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "think_low": {
+   "content": null,
+   "reasoning": "I should respond to user: \"Repeat exactly: the quick brown fox\". I'll output exactly the quick brown fox",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond to simple arithmetic. Should compute 17*23 = 391 (17*20=340 +",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user Weather in Paris? Should call get_weather city Paris. I have tool. Should probably",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need to respond to user Weather in Paris based tool result temp_c 18. Should be concise. \"It",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user request \"Repeat exactly: streaming works fine\". Should infer User wants exact repetition of the phrase"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user asks summarise giant repetitive placeholder text. Should summarize accurately: sequence repeats word0 through word",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  }
+ }
+}

@@ -1,0 +1,115 @@
+{
+ "device_card": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 203.3,
+  "stats_delta": {
+   "decode_steps": 482,
+   "host_sampled": 0,
+   "device_sampled": 482,
+   "device_grammar_steps": 481,
+   "prefill_host": 0,
+   "prefill_device": 3,
+   "minp_unbounded_draws": 2132,
+   "minp_bound_may_bite": 2
+  },
+  "outputs": [
+   {
+    "finish": "stop",
+    "tokens": 448,
+    "content": "s transverse expectation values rotate:\n\\[\n\\langle S_x\\rangle \\propto \\cos(\\omega_L t).\n\\]\nMeanwhile, \\(\\langle S_z\\rangle\\), \\(\\langle S_z^2\\rangle\\), and the total energy remain constant.\n\nAnswer: B"
+   },
+   {
+    "finish": "stop",
+    "tokens": 411,
+    "content": "to form **cyclohexanone oxime**.\n2. **H\u2082SO\u2084** induces the **Beckmann rearrangement** of the oxime, inserting nitrogen into the ring and producing the seven-membered lactam, **caprolactam**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 481,
+    "content": "{p^2 + 2pq} = \\frac{0.32}{0.96} = \\frac{1}{3}$$\n\n(Note: 0.32 is the proportion of carriers in the *entire* population, not among dominant phenotypes, which is why option B is a distractor.)\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 189,
+    "content": "s, too few atoms are excited to this level; at much higher temperatures, hydrogen becomes ionized. Balmer lines are strongest in A-type stars, with effective temperatures near **10,000 K**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 321,
+    "content": " to secondary orbital interactions.\n3. At low temperature, the reaction is under kinetic control, so the endo adduct predominates; the exo adduct is generally more thermodynamically stable.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 276,
+    "content": " = Q_{\\mathrm{rev}}/T = 0\\), so the process is **isentropic**\u2014entropy stays constant.\n3. During expansion, the gas does work, so its temperature, internal energy, and enthalpy all decrease.\n\nAnswer: A"
+   }
+  ]
+ },
+ "host_probe": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 297.6,
+  "stats_delta": {
+   "decode_steps": 767,
+   "host_sampled": 767,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_host": 3,
+   "prefill_device": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "outputs": [
+   {
+    "finish": "length",
+    "tokens": 768,
+    "content": "1. The spin precesses about the magnetic field (the \\(z\\)-axis) with the Larmor angular frequency \\(\\omega_L"
+   },
+   {
+    "finish": "stop",
+    "tokens": 355,
+    "content": "ne to form **cyclohexanone oxime**.\n2. **H\u2082SO\u2084** catalyzes the **Beckmann rearrangement** of this oxime, causing ring expansion to the seven-membered lactam **\u03b5-caprolactam (caprolactam)**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 472,
+    "content": "{1}{3}$$\n\n(Equivalently: 2pq / (1 \u2212 q\u00b2) = 0.32/0.96 = 1/3.)\n\nNote that 0.32 is the carrier frequency in the whole population, not among dominant-phenotype individuals, so B is a distractor.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 327,
+    "content": ".\n- At very high temperatures (about 30,000 K), hydrogen is mostly ionized, weakening the lines.\n- Balmer lines are strongest in A-type stars, with effective temperatures near **10,000 K**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 354,
+    "content": "roups and the diene \u03c0 system.\n3. At low temperature, the adducts do not readily equilibrate, so the kinetic **endo product** predominates over the more thermodynamically stable exo product.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 354,
+    "content": "ic, so \\(\\delta q_{\\mathrm{rev}}=0\\), meaning \\(dS=0\\). Thus, the entropy remains constant.\n3. As the gas expands and does work, its temperature, internal energy, and enthalpy all decrease.\n\nAnswer: A"
+   }
+  ],
+  "probe": {
+   "rows": 2635,
+   "survivors_gt32": 6,
+   "survivors_ge32": 8,
+   "survivors_median": 2,
+   "survivors_p99": 22,
+   "survivors_max": 47,
+   "minp_mass_beyond32_mean": 2.8361849516870513e-05,
+   "minp_mass_beyond32_max": 0.027372626587748528,
+   "full_mass_beyond32_mean": 0.0004644818003787138,
+   "full_mass_beyond32_p99": 0.00913931429386139,
+   "full_mass_beyond32_max": 0.05232706665992737
+  }
+ }
+}

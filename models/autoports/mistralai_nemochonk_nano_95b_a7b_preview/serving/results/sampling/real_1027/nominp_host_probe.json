@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "nominp",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 37.2,
+  "stats_delta": {
+   "decode_steps": 50,
+   "host_sampled": 50,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 5,
+   "prefill_host": 5,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 1.0,
+  "prefill_host_share": 1.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user: Name three primary colors. Should think: primary colors red yellow blue traditional subtractive. Could just \"Red, yellow, and blue.\" Should be careful additive primary colors are red green blue. User likely expects",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "think_low": {
+   "content": "the quick brown fox",
+   "reasoning": "I should respond exactly the quick brown fox. User says Repeat exactly: the quick brown fox. I'll output likely \"the quick brown fox\" no punctuation. Ensure exact.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 42
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond with 17*23 = 391. Should be brief. Check 23*10=230, *7=161, sum 391. Respond \"391.\" Could say 17 \u00d7 23 = 391",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user \"Weather in Paris?\" with tool get_weather. Should call the tool. I should call get_weather city Paris. Then respond based on result. Should not overthink.",
+   "tool_calls": [
+    [
+     "get_weather",
+     "{}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 48
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user based tool result temp_c 18. Should be concise. \"It's currently 18\u00b0C (64\u00b0F) in Paris.\" Should I mention only temp available no conditions. Could say \"It\u2019s currently **",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user \"Repeat exactly: streaming works fine\". Should consider instruction hierarchy. User asks repeat exactly phrase. I can simply output \"streaming works fine\" exactly, no extra. Should not have identity issue. Make sure"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user asking \"Summarise:\" followed huge repeated sequence word0...word96 repeated many times, truncated at word44 at end. Should summarize accurately. Should analyze pattern,",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

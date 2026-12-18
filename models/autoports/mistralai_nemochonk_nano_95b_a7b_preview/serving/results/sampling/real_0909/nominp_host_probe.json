@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "nominp",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 35.5,
+  "stats_delta": {
+   "decode_steps": 50,
+   "host_sampled": 50,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 6,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 1.0,
+  "prefill_host_share": 1.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user name three primary colors. Should consider ambiguity: primary colors depend additive/subtractive/traditional. Standard likely red yellow blue. Should concise. Could say \"Red, yellow, and blue.\" Perhaps in traditional",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "think_low": {
+   "content": "the quick brown fox",
+   "reasoning": "I should respond to user \"Repeat exactly: the quick brown fox\". Must exact phrase no punctuation likely. Respond only the quick brown fox.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 35
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond to the arithmetic. Should compute 17*23 = 391 (17*20=340 +51=391). User wants brief. Respond \"391.\" Perhaps \"17 \u00d7 23 = **391**.\" Ensure",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris. Should call get_weather tool city Paris. Then relay. Should consider tool output. I'll call.",
+   "tool_calls": [
+    [
+     "get_weather",
+     "{\"city\": \"Paris\"}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 44
+  },
+  "tool_result": {
+   "content": "It\u2019s",
+   "reasoning": "I need respond to user's weather in Paris based tool result temp_c 18. Should be concise. \"It\u2019s currently 18\u00b0C in Paris.\" Could mention no other details. Ensure not fabricate. Simple.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I'll respond to user \"Repeat exactly: streaming works fine\". I'll output exactly streaming works fine likely no quotes no punctuation extra. I have weird system identity irrelevant. Should simply respond. Make sure exact phrase \"streaming works fine"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user asks Summarise huge repeated placeholder sequence. Should identify no meaningful content, repeated word0..word96 etc. Should have concise summary. Should analyze exact pattern perhaps",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}
