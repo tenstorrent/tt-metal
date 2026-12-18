@@ -225,7 +225,8 @@ Tensor io_impl(
     bool arg_tables,
     std::vector<std::string> io,  // the conversions this call ran (last_info()["io"])
     bool allow_tiny,
-    std::optional<uint32_t> coff = std::nullopt) {  // NAT5: in0_column_offset (read in place)
+    std::optional<uint32_t> coff = std::nullopt,  // NAT5: in0_column_offset (read in place)
+    const std::optional<Tern>& tern = std::nullopt) {  // GCL5 (C9): the fused addcmul
     std::vector<Tensor> temps;    // converted copies, freed after the call
     auto keep = [&](const Tensor& t) {
         if (t.buffer() != a_in.buffer()) {  // (an op that returned its input as it was owns nothing new)
@@ -250,6 +251,17 @@ Tensor io_impl(
     }
     if (a_in.logical_shape().rank() < 2) {
         refuse("input must be [..., M, K] (rank >= 2), got rank " + std::to_string(a_in.logical_shape().rank()));
+    }
+    // GCL5 (C9): tt-metal's fused addcmul: no activation with it (as tt-metal's ops), its operands on the device
+    if (tern.has_value()) {
+        if (activation.has_value()) {
+            refuse("a fused activation together with the addcmul ternary is not supported (as tt-metal)");
+        }
+        for (const Tensor* t : {&tern->a, &tern->b}) {
+            if (!t->is_allocated() || t->storage_type() != StorageType::DEVICE || t->device() != a_in.device()) {
+                refuse("addcmul_input_tensor1 / 2 must be tensors allocated on the input's device");
+            }
+        }
     }
     if (!is_float(a_in.dtype())) {
         refuse(std::string("input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32, got ") + dt_name(a_in.dtype()));
@@ -337,7 +349,7 @@ Tensor io_impl(
         }
         // tiny tiles are read by one BANDS band, batches folded: 16-row tiles up to 256 rows (NAT-4), 8-row tiles up to
         // 128 rows (TINY, DESIGN.md 2.71); above those, tiny tiles go to the 1D / 2D programs on th-row tiles (NAT7;
-        // TINY2 R2 / F1 / F2, DESIGN.md 2.77) when the planner has one for the call; a call it has none for is refused
+        // TINY2 R2 / F1 / F2, DESIGN.md 2.78) when the planner has one for the call; a call it has none for is refused
         // (NAT11 hotfix 2: never retiled, T-3)
         uint32_t rows_t = 0;
         if (th == 16 || th == 8) {
@@ -548,12 +560,32 @@ Tensor io_impl(
                    "same way); pass the bias in 32x32 tiles or row-major");
         }
     }
+    // GCL5 (C9): an addcmul the 2D plan applies (else refused: no ttnn.addcmul after the call): 32x32 tiles, no
+    // batched weight, interleaved input, the bias fused too when there is one (tt's order: the bias before the
+    // ternary), operands in 32x32 tiles of a float dtype; a [.., M, N] as the output, b that or one row [1, N] (every
+    // leading dim 1)
+    bool tern_try = false;
+    if (tern.has_value()) {
+        auto ok_op = [&](const Tensor& t, bool row_ok) {
+            const auto& sh = t.logical_shape();
+            const auto tt_ = t.tensor_spec().tile();
+            const uint64_t rows = sh[-1] ? sh.volume() / sh[-1] : 0;
+            return t.layout() == Layout::TILE && tt_.get_height() == 32 && tt_.get_width() == 32 && is_float(t.dtype()) &&
+                   sh[-1] == out_N && (rows == uint64_t(B) * M || (row_ok && rows == 1));
+        };
+        tern_try = th == 32 && !pair && layout->batch == 1 && (!bias.has_value() || bias_try) && !tra_native &&
+                   !sharded(a.memory_config()) && ok_op(tern->a, false) && ok_op(tern->b, true);
+        if (!tern_try) {  // (the native bar: no ttnn.addcmul after the call; none of these is a tt-metal-accepted call)
+            refuse("the fused addcmul is applied by the 2D program only: 32x32-tile interleaved input, no batched "
+                   "weight or transpose_a, a fused bias, operands [..., M, N] (b: or [1, N]) in 32x32 tiles");
+        }
+    }
     // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots. TINY3
-    // (DESIGN.md 2.77 R10): in 8-row tiles it is refused here, before any device work: packed natively it reads back at
+    // (DESIGN.md 2.78 R10): in 8-row tiles it is refused here, before any device work: packed natively it reads back at
     // PCC ~0 on Galaxy 293441 (tt-metal's too), and converted it would need ttnn::typecast of th x 32 tiles, which writes
     // 32x32 pages past its buffer (NAT11 diag10, defect T-1))
     if (bfp_out && th == 8) {
-        refuse("block-float (bf8 / bf4) outputs in 8x32 tiles are wrong on Blackhole (the packer's 8-row block-float tiles: automatmul and tt-metal alike, PCC ~0; DESIGN 2.77); pass dtype bf16 / fp32, or 16x32 / 32x32 input tiles");
+        refuse("block-float (bf8 / bf4) outputs in 8x32 tiles are wrong on Blackhole (the packer's 8-row block-float tiles: automatmul and tt-metal alike, PCC ~0; DESIGN 2.78); pass dtype bf16 / fp32, or 16x32 / 32x32 input tiles");
     }
     const DataType core_dt = (bfp_out && bias.has_value() && !bias_try) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
@@ -627,7 +659,8 @@ Tensor io_impl(
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
-                    bias_try ? bias : std::nullopt, tra_native, coff);
+                    bias_try ? bias : std::nullopt, tra_native, coff, nullptr,
+                    tern_try ? tern : std::nullopt);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
@@ -649,6 +682,8 @@ Tensor io_impl(
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
     // GCL4 (F22): with SwiGLU the bias is fused before the fold or not at all (a bias added after the fold is wrong)
     TT_FATAL(!(pair && bias_after), "automatmul: internal: a bias with SwiGLU was not fused by the 2D plan");
+    // GCL5 (C9): the kernels applied the addcmul (the planners offer only the 2D plans that do; checked)
+    TT_FATAL(!tern.has_value() || last_tern_fused(*layout), "automatmul: internal: the fused addcmul was not applied");
     const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {
@@ -741,14 +776,15 @@ Tensor matmul_io(
     const std::string& kernel_dir,
     bool arg_tables,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
-    std::optional<uint32_t> in0_column_offset) {
+    std::optional<uint32_t> in0_column_offset,
+    const std::optional<Tern>& tern) {
     auto lay = layout;
     if (sub_device_id.has_value()) {  // NAT-4: plan and run on the sub-device's worker rectangle
         const auto cores = a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
         lay = io_detail::sub_view(layout, cores);
     }
     Tensor y = io_detail::io_impl(a, w, lay, activation, dtype, memory_config, output, bias, transpose_a, force,
-                                  kernel_dir, arg_tables, {}, true, in0_column_offset);
+                                  kernel_dir, arg_tables, {}, true, in0_column_offset, tern);
     if (lay != layout) {
         share_last(*lay, *layout);
     }

@@ -134,14 +134,14 @@ std::optional<PlanC> Planner::plan2d_sharded(uint32_t M, bool out_l1, uint32_t i
 }
 
 bool Planner::tiny2d_ok(uint32_t th) const {
-    // TINY2 (DESIGN.md 2.77, NAT7-1): block-float th-row pages sit in 64 B-aligned CB slots (the 2D; plan1d keeps whole
+    // TINY2 (DESIGN.md 2.78, NAT7-1): block-float th-row pages sit in 64 B-aligned CB slots (the 2D; plan1d keeps whole
     // 64 B pages): a bf8 / bf4 16x32 activation (8x32 block-float activations: refused by tt-metal and matmul_io) and a
     // bf8 / bf4 output at 8 / 16 rows
     const auto any = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32 || d == Dt::BF8 || d == Dt::BF4; };
     const bool fdt = (epi_.idt == Dt::BF16 || epi_.idt == Dt::FP32 || (th == 16 && any(epi_.idt))) && any(epi_.odt);
     // (8-row tiles with a block-float weight: tt-metal's 1D / 2D refuse them, its reuse config takes them, PCC 0.99999
     // (F1, QB2 292973); the tiny 2D runs them right (QB2 292973 t2_sweep bfpw arm), so they are offered (TINY2, DESIGN.md
-    // 2.77; debug hook TINY8_BFPW=0: not, A / B)
+    // 2.78; debug hook TINY8_BFPW=0: not, A / B)
     const bool wok = th == 16 || (th == 8 && (w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32 ||
                                               debug::get_or("TINY8_BFPW", "") != "0"));
     // TINY2 (NAT7-3): a bias fused in th x 32 tiles (bf16 / fp32: whole 64 B pages; mm2d_compute's bias pass); before,
@@ -196,6 +196,12 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
     kw.ochunk = epi_.ochunk;  // GCL4 (C8)
+    if (epi_.tern) {       // GCL5 (C9): 2D applies the fused addcmul in its kernels (no activation with it, as tt-metal)
+        kw.tern = epi_.tern;
+        kw.ta_tb = hw::dt_tile_bytes(epi_.tadt, 32);
+        kw.tbb = hw::dt_tile_bytes(epi_.tbdt, 32);
+        kw.tern_s1 = epi_.tern_s1;
+    }
     return kw;
 }
 
@@ -477,6 +483,19 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (tiles_only && tiny && !tiny2d) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul is applied by the 2D program's kernels only, and the native bar
+    // allows no ttnn.addcmul after another family's call: with one, the 2D plan is the only candidate (priced as
+    // usual); no 2D plan (or another family forced) refuses the call
+    if (epi_.tern) {
+        if (!(fnone || (fs && *fs == "2D"))) {
+            throw std::invalid_argument("the fused addcmul runs in the 2D plans only (another plan family was forced)");
+        }
+        auto p = (th && *th != 32) ? std::nullopt : plan2d(M, in_l1, out_l1, std::nullopt);
+        if (!p) {
+            throw std::invalid_argument("no 2D plan fits this call with the fused addcmul (its operands' CBs)");
+        }
+        return {*p, {*p}};
+    }
     if (fs && *fs == "1D") {
         auto p = plan1d(M, in_l1, out_l1, std::nullopt, th.value_or(32));
         if (!p || (th && *th != 32 && !tiny2d_ok(*th))) {
@@ -617,7 +636,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         if (j.lb >= best * (1 + TIE)) {
             break;
         }
-        const auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        auto [t, det] = estimate_plan(w_, epi_, j.pl);
         // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
         TT_ASSERT(j.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", j.lb, t);
         const auto key = std::make_tuple(j.P, j.cs, j.ks);

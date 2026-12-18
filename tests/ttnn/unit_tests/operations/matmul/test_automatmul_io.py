@@ -233,7 +233,7 @@ def test_io_row_major_input(device, M, mc, idt):
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
     """8-row tiles are native up to 128 rows (TINY, DESIGN 2.71), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
-    plans, one band). 16x32 tiles above run natively on the tiny-tile 2D / 1D (TINY2, DESIGN 2.77; NAT11 hotfix 2
+    plans, one band). 16x32 tiles above run natively on the tiny-tile 2D / 1D (TINY2, DESIGN 2.78; NAT11 hotfix 2
     refused their retile to 32x32, which returned wrong data, SUPPORT_MATRIX defect T-3), and so do 8x32 tiles above
     128 rows (TINY2 / TINY3: Galaxy 293441). Tile widths other than 32 are refused: ttnn's device untilize
     returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
@@ -749,7 +749,7 @@ def test_io_bfp_tiny_tiles_refused(device, dt):
 def test_io_tiny_bfp_out_refused_sentinel(device, odt, M):
     """NAT11 / TINY3 R10: a block-float output from 8x32-tile input is refused before the matmul runs. NAT11's route
     (bf16 + ttnn::typecast) writes one 32x32 page per input tile into its ceil(M / 32)-row buffer (T-1); the native pack
-    of 8x32 block-float tiles reads back at PCC ~0 on Blackhole (Galaxy 293441, as tt-metal's: DESIGN.md 2.77). A hole of
+    of 8x32 block-float tiles reads back at PCC ~0 on Blackhole (Galaxy 293441, as tt-metal's: DESIGN.md 2.78). A hole of
     the output's spec is freed with a sentinel right after it: the sentinel is unchanged"""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0), tile=(8, 32))

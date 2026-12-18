@@ -419,7 +419,7 @@ double power_ratio(const std::string& dtype, const std::string& fid, int64_t sh,
 }
 // busy core-cycles of n cores at per_core cycles each with d16 MVMUL cycles per core (c2::mv_pair_cycles per pair: 16 x phases, 8 x phases at th 8 / 16); CAL2
 // (DESIGN §2.72): x clk::in0_k of the activation's format (atb: its bytes per 32-row page)
-// TINY4 (DESIGN.md 2.77 (b)): th < 32: the th-row pair's measured power per busy cycle (clk::duty_k_th, by duty and
+// TINY4 (DESIGN.md 2.78 (b)): th < 32: the th-row pair's measured power per busy cycle (clk::duty_k_th, by duty and
 // subblock class)
 double busy_1d(const std::string& dtype, const std::string& fid, bool il, int64_t sh, int64_t sw, int64_t n, double per_core,
                double d16, double atb, uint32_t th) {

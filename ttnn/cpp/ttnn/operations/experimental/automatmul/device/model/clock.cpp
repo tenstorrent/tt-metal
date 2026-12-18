@@ -504,7 +504,7 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
     return std::max(0.5, a.second + (b.second - a.second) * (d - a.first) / (b.first - a.first));
 }
 
-// TINY4 (DESIGN.md 2.77 (b)): the th-row matmul's power per busy cycle. Measured (class M): calibrate role
+// TINY4 (DESIGN.md 2.78 (b)): the th-row matmul's power per busy cycle. Measured (class M): calibrate role
 // "mm:<th>:<sh>x<sw>" (the contour probe's program on th-row activation tiles, pcm 4 pcn 8 ibw 8 nb 8, the same pairs
 // per pass) against the stock probe's contour on the same die and session (role at n cores and AICLK f: k = G(f) / (n f),
 // G the stock contour; d = 8 x phases / cycles per pair): Galaxy 294411 (bh-glx-110-a09u20 chips 0 / 17, 75 W, 55 / 77

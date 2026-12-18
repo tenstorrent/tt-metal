@@ -147,7 +147,7 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 // cycles / kernel cycles; piecewise linear in d, extrapolated with the end segments, floored at 0.5 (clock.cpp: the
 // tables and their sources). DESIGN §1.8 "Power per busy cycle", §2.10 CLK, §2.28 ACT, §2.30 NTP.
 double duty_k(const std::string& dtype, const std::string& fid, double d, bool il = false);
-// TINY4 (DESIGN.md 2.77 (b)): power per busy cycle of a th-row (8 / 16) activation tile's matmul, by its FPU duty d
+// TINY4 (DESIGN.md 2.78 (b)): power per busy cycle of a th-row (8 / 16) activation tile's matmul, by its FPU duty d
 // (8 x phases MVMUL cycles per pair / the pair's cycles, as duty_k's) and its subblock class (sub_class: 0 a 1 x 1, 1 a
 // wide subblock (sw >= sh), 2 a tall one): measured points only (calibrate role "mm:<th>:<sh>x<sw>", clock.cpp), linear
 // between a class's points, the end point's k beyond them (no extrapolation); a class without points reads its

@@ -130,12 +130,12 @@ ones this package applies (the ops' arguments):
                       2026-12-18 (default: priced beside them; A / B)
   TINY12D=1           C++ (NAT7): fp32 16x32 inputs at any row count passed to the planner as they are (no
                       retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs (bf16: by
-                      default since TINY2, DESIGN.md 2.77)
-  TINY_P=1            C++ (TINY2, DESIGN.md 2.77): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
+                      default since TINY2, DESIGN.md 2.78)
+  TINY_P=1            C++ (TINY2, DESIGN.md 2.78): BANDS shapes of tiny tiles in P > 1 bands (default: one band); the
                       device check of those programs
-  TINY8_BFPW=0        C++ (TINY2, DESIGN.md 2.77): the 1D / 2D tiny-tile programs not offered on 8-row tiles with a
+  TINY8_BFPW=0        C++ (TINY2, DESIGN.md 2.78): the 1D / 2D tiny-tile programs not offered on 8-row tiles with a
                       block-float weight (default: offered; tt-metal takes those only in its reuse config) (A / B)
-  2D_DUTY=0           C++ (TINY3, DESIGN.md 2.77 (c2)): the 2D's power per busy cycle read off DUTY_K (extrapolated below
+  2D_DUTY=0           C++ (TINY3, DESIGN.md 2.78 (c2)): the 2D's power per busy cycle read off DUTY_K (extrapolated below
                       its range) as before, instead of the 1D's table DUTY_K_IL (A / B)
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output
@@ -164,9 +164,9 @@ ones this package applies (the ops' arguments):
                       onerect / aside regrouping), one read per shard-row run, and the single-sender variant at P >= 3
                       (s_force 1; DESIGN.md 2.66 R2D5; held off: it exposes P = 2's own under-price)
   TINY_K=0            C++: the 8 / 16-row matmul's TDP activity at the 32-row duty table (clk::duty_k), not its own
-                      measured points (clk::duty_k_th: TINY4, DESIGN.md 2.77 (b)); A / B only
+                      measured points (clk::duty_k_th: TINY4, DESIGN.md 2.78 (b)); A / B only
   BANDS_SWAP=0|1      C++: only the BANDS variants with the activation on NoC1 (0, no swap) / NoC0 (1, swapped), to time
-                      both on one call (TINY4, DESIGN.md 2.77; A / B only)
+                      both on one call (TINY4, DESIGN.md 2.78; A / B only)
   IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
                       kernel) instead of polling it through block k's read barrier and the receivers' wait (the default
                       since INT4; DESIGN.md 2.37; A / B only)

@@ -68,7 +68,7 @@ bool gather_prog_enabled() {
     return on;
 }
 
-// TINY4 (DESIGN.md 2.77): debug hook BANDS_SWAP (_debug.py): "0" / "1" keeps only the BANDS variants with the
+// TINY4 (DESIGN.md 2.78): debug hook BANDS_SWAP (_debug.py): "0" / "1" keeps only the BANDS variants with the
 // activation on NoC1 (no swap) / on NoC0 (swapped), to time both on one call (A / B only); default "" (both). Read once
 // per debug::set generation, per thread.
 int bands_swap_force() {
@@ -779,7 +779,7 @@ MSet mc_sets(const McRes& r) {
     return out;
 }
 
-// TINY4 (DESIGN.md 2.77 (d)): the swapped variant (pl.noc_w 1) streams its weight from the banks' NoC1 doors
+// TINY4 (DESIGN.md 2.78 (d)): the swapped variant (pl.noc_w 1) streams its weight from the banks' NoC1 doors
 // (noc::EP_NOC1, tt-metal's worker_endpoint subchannel 1) on NoC1's routes (y first, then x): its busiest link loads
 // the same way (was 0: no link term for a NoC1 weight; Galaxy 294411 zones, t8_m1_k5120_n512_bf4: the swapped
 // variant's weight reads ran 5-15 % longer and its span 11 % longer than the unswapped one priced equal)

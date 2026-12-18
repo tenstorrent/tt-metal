@@ -152,7 +152,7 @@ void kernel_main() {
     // single-tile
     const uint32_t output_single_tile_size_bytes = dfb_out.get_tile_size();
 #ifdef AMM_OUT_DSTRIDE
-    // TINY2 (DESIGN.md 2.77, NAT7-1): block-float tiles below 32 rows (e.g. bf8 16 x 32 = 544 B) sit in 64 B-aligned CB
+    // TINY2 (DESIGN.md 2.78, NAT7-1): block-float tiles below 32 rows (e.g. bf8 16 x 32 = 544 B) sit in 64 B-aligned CB
     // slots (the packer's page stride); each is written as its tile size to its page
     constexpr uint32_t out_slot_bytes = AMM_OUT_DSTRIDE;
 #else

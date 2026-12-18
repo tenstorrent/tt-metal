@@ -10540,7 +10540,7 @@ Branch `tcheda/automatmul-gcl2`. [D] = from source, [M] = measured.
   as Planner::plan2d_kw does; for X8's prepared bf16 call every one is the CandKw default, so those prices are unchanged.
   An L1 output prices the 2D writers' L1 pages (Io dout false).
 - **Not served, with the reason**: addcmul and chunks are converted (one ttnn.addcmul / one ttnn.slice per chunk after
-  the matmul); SwiGLU + bias; fp32 x on the fused path; a bf8 x in 4-tile packets (the fused scatter-with-increment
+  the matmul; GCL5 §2.76: the AG's addcmul is native in the 2D programs since); SwiGLU + bias; fp32 x on the fused path; a bf8 x in 4-tile packets (the fused scatter-with-increment
   header carries 2 chunks: NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS); GCL-3 (a fused RS on a line) and GCL-4
   (FusedRSD's bank pairs at the Galaxy block widths): performance paths, not I/O; their calls run the split RS, which
   measured faster than tt-metal at 13 of the 15 Galaxy RS points (§2.23).
@@ -13121,6 +13121,95 @@ and the GATHER plans P 1-4).
   3 (default, GSND, OWL1); on synthetic L1-sharded calls at M 96-512 (the 830's K / N / dtypes, ws / bs / bscm) 188 of
   1512 picks are (251 with GSND), often within a few % of the best 2D (QB2 4096 x 2048 bf8 M 256 ws: 38.89 vs 2D 39.45;
   Galaxy 4096 x 2048 M 192: 45.08 vs 47.49). Device check and sender zones queued (§4 R2D4-2).
+### 2.76 The fused addcmul: the all-gather's in the 2D programs, the reduce-scatter's in its last step (C9; GCL5, 2026-12-18)
+
+(Number: the next free one at the time of writing; renumber at merge.)
+
+**What tt-metal does (its sources, this tree).** `all_gather_minimal_matmul_async(..., scalar, addcmul_input_tensor1,
+addcmul_input_tensor2)`: y = a + s (x W + bias) b in the matmul's compute (`all_gather_minimal_matmul_async/device/
+kernels/compute.cpp` `add_bias_and_addcmul_block`: the bias, then x b (row broadcast or eltwise), x s (SFPU), then + a).
+a holds the output's rows ([.., M, N], folded rows = M); b is one row [.., 1, N] (every upper dim 1: broadcast from
+tile row 0) or the output's rows. TILE; bf16 / bf8_b / bf4_b / fp32; any memory layout (TensorAccessor). The ternary
+excludes `fused_activation` and `fuse_swiglu`; the scalar is required with the tensors (automatmul takes s = 1 when it
+is None: beyond tt). `minimal_matmul_strided_reduce_scatter_async(..., fused_ternary_scalar, addcmul_input_tensor1 / 2)`
+applies it at the reduce-scatter's final write step (strided RS `FUSE_RS_ADDCMUL`) on the RS output [M, N / n], not in
+the matmul; tt's standalone RS ops do not expose it.
+
+**AG: native in the 2D programs.** Before: one `ttnn.addcmul` after the collective (py `_addcmul`). Now the operands
+reach the C++ op (`all_gather_matmul(addcmul_input_tensor1 / 2, scalar)`, `CclOpts::tern_*`) and:
+- Reads: the in0 RISC of every 2D core reads its output block of a and of b (or b's row) into CB 14 / 15
+  (`kernels/amm_tern.h`; `mm2d_in0_sender.cpp` / `xfu_in0_sender.cpp` on the senders, a new `amm_in0_rcv.cpp` on the
+  receivers: tt-metal's receiver handshake plus the reads; tt's copy stays byte-identical). No writer file changes (the
+  in1 RISCs keep the output writes: GCL4's C8 edits them). Each core's tiles are read in nb - 1 pieces, one after each K
+  block's hand-off (after the multicast flag on a sender: no read inside an open linked multicast), the last after
+  block nb - 2, and completed (barrier, push) after the last block, so no in0 handshake waits on them and the compute
+  finds them at its last block. Both CBs are reserved whole at the start (empty: never blocks; no deadlock with the in0
+  handshake). Transaction id 0 (the senders' K blocks use 1..15, their trid barriers do not wait for these).
+- Doors and the lock: addresses from the operands' TensorAccessors built for the issuing NoC (the bank-id door of that
+  NoC); DRAM pages through `amm_dram_read` (<= 1 KiB per command on NoC1 always, whole on NoC0). The DRAM audit has the
+  reads (`amm_dram_audit.hpp` x_tern: the three in0 kernels under AMM_TERN); every audited program: doors OK, RVL SAFE,
+  fabric off and on (scratchpad gcl5/krn cases_tern.txt: 32 runs, 118 programs, 2D and FusedAG, QB2 and Galaxy).
+- Compute (`mm2d_compute.cpp` AMM_TERN): in the last K block, per subblock, the sum is packed to the scratch CB (the
+  bias pass's CB 8; + the bias row and packed again with a bias), then Dst = scratch x b (`mul_tiles_bcast_rows` /
+  `mul_tiles`), x s (SFPU `mul_unary_tile`; none for s = 1), + a (`add_reuse_dest_tiles<DEST_TO_SRCA>`), packed to the
+  output; the matmul's configuration is restored for the next subblock (as the bias pass).
+- Scope: the 2D program with automatmul's in0 sender, one output block per core, no activation (the 2D planner offers
+  only those candidates with it: `CandKw::tern`). FusedAG is the 2D program. The native bar allows no ttnn op after
+  ours, so with an addcmul the split path's planners offer 2D plans only (coordinator, 2026-12-18): `Planner::plan`
+  returns the 2D plan as the only candidate (priced as usual; the fused-vs-split choice prices it against FusedAG), and
+  `l1s_choice` the native 2D plan for an L1-sharded output (the writers' TensorAccessor; launched with the operands
+  too). No ROWS / BANDS / 1D / GATHER / conversion route with one: a forced one, or no 2D plan, is refused
+  (ValueError), and `matmul_io` refuses a call no 2D plan can apply it to (none of those is a tt-accepted AG call: the
+  AG's gathered input is automatmul's DRAM buffer, its weight is not batched, its bias is a fused row). The launch
+  checks it (TT_FATAL: a plan that does not apply it is an internal error, never a ttnn.addcmul after).
+- io: a / b are io 12 / 13 (`kIoTern` = GCL4's `kIoAfterChunks`: after the bias 3, the sparsity 4 and C8's output
+  chunks 5..11), patched per call (arg tables / core slots), so a new a / b address never rebuilds a program; their
+  specs, the form, the dtypes and s are in the program key / the collective's call key.
+
+**Pricing (first principles; cost2d, Planner, ccl plan_2d).** cost2d Cfg::tern: (1) the operands' CBs in every CB fit
+(the nslot0 rule, the candidates' budget, the lower bound's slots: `Cfg::tern_cb`, the same bytes the builder
+allocates); (2) the reads: each row's pieces are more bytes on the row's DRAM stream (the in0 page rate the rows share,
+in in0-page equivalents, every block but the last), and one core's last piece lands before the first pass (tern_rdy in
+the writer's tail, as the bias's b_rdy); (3) the pass: `tern_sub_cycles` per subblock from the bias pass's pieces (pack
+43.3, x b pass 59 + 16, a's unpack 16, s != 1 one SFPU pass 210 [M: HARDTANH's act_ab], 370 per pass [A]); (4) the
+operands' DRAM bytes in the clock activity. The planners offer nothing but 2D with an addcmul (above), so no route is
+priced (the earlier `tern_add_us` / `tern_after_us` are gone). Planning: <= 57 ms cold on the 24 native
+cases (offline, krn PLANTIME).
+
+**RS: in the reduce-scatter's last step (where tt-metal applies it).** `minimal_matmul_strided_reduce_scatter_async`'s
+addcmul acts on the RS output. automatmul's tt-signature RS is its matmul (the returned mm output) then the
+reduce-scatter; with the ternary the reduce-scatter is `device/ccl/rs_tern`: tt-metal's ring strided reduce-scatter
+program (`build_ring_strided_reduce_scatter_async_program_artifacts` with `fused_ternary_scalar` / `addcmul_input_tensor1
+/ 2`: FUSE_RS_ADDCMUL in its reduction kernel, a / b read by its reader), the program tt-metal's fused MMRS runs, as a
+standalone device operation on automatmul's p (tt's standalone `strided_reduce_scatter_async` passes no ternary). Its
+unit block (the strided order; MMRS passes its matmul's blocks) is up to 8 x 8 tiles, N a divisor of the slice. Served
+natively on a closed ring with a / b in p's dtype into an interleaved output (DRAM / L1). A sharded memory_config:
+written interleaved, then one to_memory_config, beyond tt-metal: its strided RS writer does not build with a sharded
+output (`output_addrgen` undeclared under its sharded define; QB2 291966; the same defect as SUPPORT_MATRIX T-8, GCL4). Off a closed ring: the RS as before then one
+ttnn.addcmul (in the RS weight's `last_info()["io"]`), beyond tt-metal (its MMRS refuses every topology but Ring).
+Operands in another dtype than p: tt-metal's MMRS accepts them (its validation checks each dtype alone) but its RS
+step reads them with p's page size into CBs of p's format (`strided_reduce_scatter_async_program.cpp` CBs c_in5 / c_in6
+`df` = the input's; the reader's `page_size`), and measured wrong (QB2 291966, `p_mix_tern.py`, Ring (1, 4), S 512, K
+1536 per die, N 5120, PCC per die vs torch: bf16 / bf16 0.999997 with b a row or full; a bf8_b NaN; b fp32 -0.008 /
+NaN; a, b bf8_b NaN; SUPPORT_MATRIX defect T-9). automatmul keeps the RS + one ttnn.addcmul (correct) for them, as
+beyond tt (coordinator, 2026-12-18: option (a)). The
+RS split path is not priced against anything (the tt signatures always run it), and its programs are tt-metal's
+(outside automatmul's DRAM audit table, as `reduce_scatter_minimal_async` is).
+
+**Evidence.** Offline (INT gates.sh, the base = this branch's parent with the same head merged, vs GCL5 b0b700eb392,
+2026-12-18): 332 + 498 picks unchanged, determinism 0 changed, 551 accuracy identical, krn audit 857 programs OK fabric
+off and on and identical to the base; max warm plan 73 ms. The addcmul's own audit (scratchpad gcl5/krn, cases_tern.txt:
+2D native on QB2 / Galaxy columns, b row / full, a bias, fp32 / bf8 operands, L1 operands, s != 1, the fused AG on QB2
+and Galaxy rings / lines): 32 runs, 118 programs, doors OK, RVL SAFE, fabric off and on; the K5-K7 guard OK; cold
+planning <= 57 ms. Mock JIT (sandbox, mock Blackhole Galaxy / 4 x P150, kernels built, results not checked):
+mm2d_compute with AMM_TERN 1 / 2 and s 1 / 0.5 / 0.75, the in0 readers, the fused AG and the split 2D calls ran; the RS
+addcmul built tt-metal's strided RS kernels with FUSE_RS_ADDCMUL on the 4-chip ring and took the route on the
+Galaxy mock's line axis. Device, first run (QB2 291966, tree c5242e8d697, stopped after phase 2): the mixed-dtype
+measurement above (T-9); every addcmul 2D program refused by the launch guard's K18 (the in0 credit balance: the
+addcmul receivers `amm_in0_rcv.cpp` were missing from its receiver set; their runtime args 0 / 1 name the sender as
+xrs_in0_receiver's; fixed, offline `grd=1` on the 32 addcmul cases: 118 programs GRD OK); the RS addcmul with a sharded
+output hit T-8. Confirmation runs on 6c74077edd8 (head 61db5279539 merged): QB2 293300, Galaxy 291967; results to be
+added.
 
 ### 2.64 The DRAM prefetcher's global circular buffer, served natively (GCB, 2026-12-17)
 
@@ -14300,7 +14389,7 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
-### 2.76 L1-sharded calls in place at every plan class; transpose_a on sharded and batched inputs; the 1D / 2D programs on tiny tiles (NAT7, 2026-12-18)
+### 2.77 L1-sharded calls in place at every plan class; transpose_a on sharded and batched inputs; the 1D / 2D programs on tiny tiles (NAT7, 2026-12-18)
 
 Branch `tcheda/automatmul-nat7` (on acc282bc42b, merged with cf6fb500acf, 5bf55b108ed, 5b552453350 and 513879fecb5). Items R8, R5 and the UNKNOWNs R5-tiny / R11b / F14 of REL's audit
 (`scratchpad/rel/conversion_routes_087797f1427.md`; owners `scratchpad/native_bar.md`). Tools `scratchpad/nat7/`:
@@ -14367,9 +14456,9 @@ until TINY / NAT5 wire matmul_io (fp32 16x32 pages are 2048 B: taken as they are
 **UNKNOWN items on hardware** (tt-metal's own ttnn.matmul / linear, QB2, `job/scripts/nat7_probe.py`): see the
 results paragraph below and SUPPORT_MATRIX ("beyond tt" where tt refuses or is wrong).
 
-### 2.77 Tiny tiles above the BANDS caps natively (fused th-row bias, block-float th-row slots), 8x32 block-float outputs, the tiny-tile pair from a probe (TINY2, 2026-12-18)
+### 2.78 Tiny tiles above the BANDS caps natively (fused th-row bias, block-float th-row slots), 8x32 block-float outputs, the tiny-tile pair from a probe (TINY2, 2026-12-18)
 
-(Take the next free number at merge.) Branch `tcheda/automatmul-tiny2` (TINY 2.71's 74b14253c93 + NAT7 2.76 + NAT11's
+(Take the next free number at merge.) Branch `tcheda/automatmul-tiny2` (TINY 2.71's 74b14253c93 + NAT7 2.77 + NAT11's
 hotfixes; device results: DEVICE_TINY2 below).
 
 - **R2 / F1 / F2 (native-bar TINY row): tiny tiles above the BANDS caps.** matmul_io's tile check passes bf16 tiny tiles
@@ -14541,7 +14630,7 @@ hotfixes; device results: DEVICE_TINY2 below).
   exponent sections of 16 / 32 / 64 B; th 16 / 32 controls) runs in QB2 294927 / 293440 (Galaxy 294411's copy failed to
   build: a missing include). Until then R10 stays refused; no retry before pk8 names the layout.
 
-### 2.78 Tiny tiles' TDP duty: 8 MVMULs per fidelity phase per pair (NAT14, 2026-12-18; lands with TINY2 §2.77)
+### 2.79 Tiny tiles' TDP duty: 8 MVMULs per fidelity phase per pair (NAT14, 2026-12-18; lands with TINY2 §2.78)
 
 **Mechanism.** The clock's fixed point weights a plan's busy cycles by `clk::duty_k` at the FPU duty d = MVMUL cycles /
 kernel cycles (§1.8, §2.10). Every model counted 16 x phases MVMUL cycles per tile pair, the 32-row tile's 4 face pairs
@@ -14697,15 +14786,15 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
-- **TINY2-c: the tiny 2D at M 96-128 8-row and big compute-heavy 8-row BANDS cells over-priced (open, §2.77).** The tiny
-  2D was 14 % over at M 96 3072x4096 (one pick at 1.016 of tt); TINY3 (§2.77 (c2)) found half of it, the 2D's duty
+- **TINY2-c: the tiny 2D at M 96-128 8-row and big compute-heavy 8-row BANDS cells over-priced (open, §2.78).** The tiny
+  2D was 14 % over at M 96 3072x4096 (one pick at 1.016 of tt); TINY3 (§2.78 (c2)) found half of it, the 2D's duty
   table (DUTY_K extrapolated below its range; now the 1D's DUTY_K_IL): 7 % left at the TDP-bound M 96 / 128 cells (the
   in1-bound M 40-64 ones 0-5 %), so M 96 3072x4096 still picks the 1D (1.016 of tt). Next: zones of the forced 2D there
   (fill vs block period vs clock). BANDS spill plans at K 8192 N 16384-28672 priced 0.62-0.76 of measured (Galaxy and
   QB2, the clock solve at 0.85-1.09 GHz: per-member math alone needs >= 0.97 GHz in the measured time), already over
   before TINY2 / NAT14: BANDS' tiny_busy reads DUTY_K below its range too; DUTY_K_IL there moves bf16 / bf8 cells to
   0.81-0.97 (offline, not landed; bf4 LoFi has one table: its 0.62 is another mechanism).
-- **TINY2-a: K split at short K (open, §2.77).** The many-core launch (runtime-argument dispatch to 80 vs 8 cores) is
+- **TINY2-a: K split at short K (open, §2.78).** The many-core launch (runtime-argument dispatch to 80 vs 8 cores) is
   outside BANDS' price; k4 0.3 us over k1 at M 9 K 512 N 256.
 - **TINY2-b: P1c2k1 vs P1c3k1 at M 9, K 3072, N 11008 bf4 8x32 (open, recorded; TINY ABBA 291906 / 291686).** The pick
   c2 measured 46.12 / 46.22 us (QB2 / Galaxy) against c3's 46.00 / 45.43 (+0.3 % / +1.8 %). The prices are 46.53 / 47.84
@@ -14713,12 +14802,12 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   DRAM-bound; c3's bank term alone is 54.9 / 58.7 us against c2's 38.0 (offline, tree 31925541d93), so the miss is the
   cs = 3 reader layout's per-bank channel rate (channel_rates over the c3 strip set), not the tiny-tile pair. The
   right plan is a tie within 2 %; the pricing fix waits for a c3 bank-rate measurement (it did not fall out of the
-  K-split work, TINY2-a, §2.77).
-- **NAT7-1: tiny-tile classes still without a native 1D / 2D plan (2D: CLOSED by TINY2 §2.77, 64 B-aligned slots; the 1D keeps whole 64 B pages).** Block-float 16x32 activations or
+  K-split work, TINY2-a, §2.78).
+- **NAT7-1: tiny-tile classes still without a native 1D / 2D plan (2D: CLOSED by TINY2 §2.78, 64 B-aligned slots; the 1D keeps whole 64 B pages).** Block-float 16x32 activations or
   outputs whose call has no BANDS plan (a weight read tile by tile): the 1D / 2D tiny-tile programs need 64 B-aligned CB
   slots for 544 / 272 B pages (BANDS's AMM_IN_DSTRIDE / AMM_OUT_DSTRIDE pattern); 8x32 activations with a block-float
   weight (tt-metal's 2D / 1D refuse those too). Sweep (1176 sharded calls): 70 such calls, refused as by the head.
-- **NAT7-3: a fused bias in the tiny-tile 1D / 2D programs (CLOSED by TINY2 §2.77).** tt-metal fuses a th x 32-tile bias in its 1D / 2D
+- **NAT7-3: a fused bias in the tiny-tile 1D / 2D programs (CLOSED by TINY2 §2.78).** tt-metal fuses a th x 32-tile bias in its 1D / 2D
   (SM, NAT6 R9b); NAT7's tiny programs take no bias (Planner::tiny2d_ok), so such calls stay on BANDS / GATHER where they
   fit (TINY2's R2 wiring keeps the retile route with a bias). Needs the bias CBs (3 / 8) in th-row tiles and the
   mm2d_compute bias pass validated on partial faces.

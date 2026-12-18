@@ -205,7 +205,7 @@ inline constexpr double C_PACK_ACC = 43.3;
 inline constexpr double C_COPY = 59.0;
 inline constexpr double C_COPY_PASS = 370.0;
 inline constexpr double C_COPY_ACC = 16.0 + C_COPY + C_PACK_ACC;
-// TINY2 (DESIGN.md 2.77): the spill window's accumulating pack of an 8 / 16-row fp32 partial tile. K (stamped): the
+// TINY2 (DESIGN.md 2.78): the spill window's accumulating pack of an 8 / 16-row fp32 partial tile. K (stamped): the
 // one-core probe QB2 292943 (pack vs no-pack ablation, a 1 x 8 subblock of th-row tiles, HiFi2, KB 4): 18.8 (8 rows) /
 // 26.1 (16 rows) cycles per tile, against 43.3 for a 32-row tile (C_PACK_ACC, MEAS_cp s5; the packer moves th / 32 of
 // the bytes)

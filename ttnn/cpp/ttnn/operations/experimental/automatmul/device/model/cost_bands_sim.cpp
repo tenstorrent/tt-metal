@@ -59,11 +59,11 @@ namespace ttnn::experimental::prim::automatmul::cost {
 
 
 namespace {
-// NAT14 (DESIGN.md 2.78): a tiny-tile (th 8 / 16) compute's TDP activity, as cost2d's kernel_busy: its cycles x
+// NAT14 (DESIGN.md 2.79): a tiny-tile (th 8 / 16) compute's TDP activity, as cost2d's kernel_busy: its cycles x
 // clk::duty_k at the FPU duty d = MVMUL cycles (hw::mvmul_pair_cycles: 8 x phases per pair) / those cycles. A tiny pair
 // runs ~24 cycles at HiFi2 (TINY2, QB2 292943) of which 16 are MVMULs: counting every cycle at the contour kernel's
 // duty over-stated the activity and solved the clock low. 32-row tiles: the cycles as before.
-// TINY4 (DESIGN.md 2.77 (b)): at the th-row pair's own measured power per busy cycle (clk::duty_k_th: by its FPU duty
+// TINY4 (DESIGN.md 2.78 (b)): at the th-row pair's own measured power per busy cycle (clk::duty_k_th: by its FPU duty
 // and subblock class), not the 32-row table extrapolated below its lowest duty. sub: clk::sub_class of the compute's
 // subblock (bands_subblock).
 double tiny_busy(const WeightLayout& w, uint32_t th, double cyc, double pairs, int sub) {

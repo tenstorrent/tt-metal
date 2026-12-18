@@ -284,7 +284,7 @@ Mode1DProgram build_1d_program(
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
     // NAT7: tt-metal's tiny tiles (th 8 / 16 rows): Mt counts th-row tiles; the activation, output and partials CBs hold
     // th x 32 tiles; the tt in0 sender reads th-row pages through its TensorAccessor; matmul_block on whole subblocks
-    // (no mm_fast.h row loop); bf16 / fp32 pages; no SwiGLU / transpose_a (Planner::tiny2d_ok). TINY2 (DESIGN.md 2.77,
+    // (no mm_fast.h row loop); bf16 / fp32 pages; no SwiGLU / transpose_a (Planner::tiny2d_ok). TINY2 (DESIGN.md 2.78,
     // NAT7-3): a fused bias in th x 32 tiles (bf16 / fp32), CBs 3 / 8 in th-row tiles, mm2d_compute's bias pass
     const uint32_t th = io.in_tile_h;
     TT_FATAL(th == 32 || ((th == 16 || th == 8) && !cfg.in0_amm && !cfg.ded && !hw::is_pair(epi.act) && !epi.tra &&

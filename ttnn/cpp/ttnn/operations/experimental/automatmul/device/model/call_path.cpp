@@ -79,7 +79,7 @@ CallPlan plan_call(
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
     const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il &&
-                         !epi.tra && !epi.coff && !w.subdev;  // (NAT-4: 1D / 2D only)
+                         !epi.tra && !epi.coff && !w.subdev && !epi.tern;  // (NAT-4: 1D / 2D only; GCL5: 2D's addcmul)
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
@@ -121,6 +121,17 @@ L1sChoice l1s_choice(
         // (TINY2, NAT7-3: a bias on tiny tiles is fused by the 1D / 2D plans, no add after)
         return pn;
     };
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul: the native 2D plan only (no 1D, no GATHER, no conversion route)
+    if (epi.tern) {
+        auto pn = native2d(false);
+        if (!pn || pn->mode != "2D" || in_sharded || (force.has_value() && *force != "2D") || !ov.empty()) {
+            throw std::invalid_argument("the fused addcmul runs in the native 2D plan only (interleaved input, "
+                                        "32-row tiles; no other plan forced)");
+        }
+        out.interleaved = pn;
+        out.native2d = true;
+        return out;
+    }
     // NAT7 (R8): the conversion route, the last resort where no native plan fits (and plan "1D" / "ROWS"): the
     // interleaved plan on an L1 (or DRAM) copy of the input, the output converted back; priced with the copies
     auto route = [&]() -> std::optional<PlanC> {

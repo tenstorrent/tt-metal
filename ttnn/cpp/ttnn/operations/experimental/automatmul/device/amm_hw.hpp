@@ -74,7 +74,7 @@ tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 // the row MOP, per pair. K (stamped): mm_fast.h's one-core probe (HiFi2 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1);
 // CMO's 2 x 1 / 4 x 1 matmul_block subblocks 2.25-2.5 per pair.
 inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
-// TINY2 (DESIGN.md 2.77): matmul_block on 8 / 16-row activation tiles, AICLK cycles per (activation tile x 32x32
+// TINY2 (DESIGN.md 2.78): matmul_block on 8 / 16-row activation tiles, AICLK cycles per (activation tile x 32x32
 // weight tile) pair. K (stamped): one-core probe QB2 292943 (qb2-120-p01t01, scratchpad/tiny2/probe tp_mm.cpp: the BANDS
 // spill loop's matmul_block calls over resident operands, wall-clock stamps per TRISC, the per-call slope from KB 4 and
 // 16 K tiles per Dst acquire, every subblock 1x1..8x1, bf16 / bf8 / bf4 weights, bf16 / fp32 activations):
@@ -85,7 +85,7 @@ inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
 //   21.2 / 20.9); ua + C_TINY_U11: 1x1 (LoFi 27.0, both tile heights). The 32-row tiles are unchanged (the probe's
 //   32-row matmul_block pair, 34.1-35.0 at HiFi2, is the existing form's 34.2).
 inline constexpr double C_TINY_PH8 = 11.05, C_TINY_PH16 = 12.05;
-// TINY4 (DESIGN.md 2.77 (a)): the 1D / 2D programs' matmul_block call on th-row activation tiles (one call per K tile
+// TINY4 (DESIGN.md 2.78 (a)): the 1D / 2D programs' matmul_block call on th-row activation tiles (one call per K tile
 // per subblock; half-sync Dst): cycles per call, spread over the call's sh x sw pairs (cost2d pair_cycles below 32 rows).
 // K (stamped): Galaxy 294411's calibrate role probe (the 2D program, ibw 8, pcm 4 x pcn 8; scratchpad/tiny2/data/j294411):
 // cycles per pair 1x1 against 1x4 / 2x2 / 4x1 differ by 0.75 call: th 8 bf16 HiFi4 54.95 vs 49.57 (7.2), th 8 bf8 HiFi2
@@ -104,7 +104,7 @@ double mm_pair_cycles(
     uint32_t th, uint32_t sh, uint32_t sw, Fidelity fid, uint32_t w_tile_bytes, uint32_t kdepth = 16,
     std::optional<bool> fast = std::nullopt);
 uint32_t mvmul_phases(Fidelity fid);
-// NAT14 (DESIGN.md 2.78): the FPU's MVMUL cycles of one tile pair, the TDP duty's numerator: 16 per fidelity phase on a
+// NAT14 (DESIGN.md 2.79): the FPU's MVMUL cycles of one tile pair, the TDP duty's numerator: 16 per fidelity phase on a
 // 32-row in0 tile (4 face pairs x 4 cycles, 8-row groups); 8 per phase on an in0 tile of <= 16 rows, both th 8 and th 16
 // (Spec: llk_math_matmul.h's 16x32 in0 class; TINY2's one-core probe QB2 292943: 11.05 / 12.05 cycles per pair per phase)
 inline uint32_t mvmul_pair_cycles(uint32_t th, Fidelity fid) { return (th < 32 ? 8u : 16u) * mvmul_phases(fid); }

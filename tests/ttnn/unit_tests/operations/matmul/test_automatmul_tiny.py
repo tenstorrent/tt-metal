@@ -156,7 +156,7 @@ def test_tiny_sparse_long_k(device, th):
              check_tt="if_accepted")
 
 
-# TINY2 (DESIGN.md 2.77, R2 / F1): bf16 tiny tiles above the BANDS caps (8-row: 128 rows, 16-row: 256 rows, batches
+# TINY2 (DESIGN.md 2.78, R2 / F1): bf16 tiny tiles above the BANDS caps (8-row: 128 rows, 16-row: 256 rows, batches
 # folded) run natively on the 1D / 2D tiny-tile programs (NAT7), output in the input's tiles, nothing converted
 @pytest.mark.parametrize("M, th, B", [(512, 16, 1), (1024, 16, 1), (136, 8, 1), (256, 8, 1), (512, 8, 1), (96, 8, 2),
                                       (160, 16, 2)])
@@ -225,7 +225,7 @@ def test_tiny8_above_caps_bfp_weight_native(device):
     assert pcc(ttnn.to_torch(y).float().reshape(M, N), ref) >= 0.998
 
 
-# TINY3 (DESIGN.md 2.77, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is refused before any device work. Packed
+# TINY3 (DESIGN.md 2.78, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is refused before any device work. Packed
 # by our kernels (BANDS, the tiny 2D) it read back at PCC ~0 on Galaxy 293441 for every plan, as tt-metal's own (QB2
 # 292943 / 292973); converting from bf16 would need ttnn.typecast of th x 32 tiles, which writes past its buffer (T-1).
 # The preallocated output tensor and a sentinel after a freed hole stay untouched.
