@@ -42,10 +42,9 @@ _VARIANTS = {
 #   FP32 ULPs. Computing via the sigmoid identity `x * sigmoid(2*scaled)`
 #   avoids cancellation but diverges from torch by a similar magnitude.
 #
-# Tanh tiny negative tail:
-#   For outputs near zero, tiny absolute differences in the tanh residual
-#   (`1 + tanh(scaled)`) can be millions of final-output ULPs. Validate that
-#   region with an absolute-error bound and keep strict ULP checks elsewhere.
+# Tanh negative tail:
+#   Held to the same ULP bound as every other input. Below x = -10.06 the exact
+#   result is subnormal, which the device flushes, so it must be zero there.
 _THRESHOLDS = {
     ("accurate", "bf16"): (128, []),
     ("accurate", "fp32"): (1_000_000_000, []),
@@ -54,9 +53,6 @@ _THRESHOLDS = {
     ("tanh", "bf16"): (0, [-4.625, -4.8125]),
     ("tanh", "fp32"): (400, []),
 }
-
-_TANH_TAIL_OUTPUT_THRESHOLD = 5.0e-3
-_TANH_TAIL_ABS_TOLERANCE = 5.0e-7
 
 # Tile-aligned input grid size. 256x256 = 65536 elements, 8x8 tiles.
 _GRID = (256, 256)
@@ -167,12 +163,10 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     FTZ_INPUT_THRESHOLD = 2.0**-125  # ~2.35e-38
     ftz_safe = input_tensor.abs() >= FTZ_INPUT_THRESHOLD
     assertable = valid & ftz_safe
-    tanh_tiny_tail = (
-        assertable
-        & (variant_name == "tanh")
-        & (input_tensor < 0)
-        & (expected.abs().float() < _TANH_TAIL_OUTPUT_THRESHOLD)
-    )
+    if variant_name == "tanh":
+        subnormal_output = assertable & (expected.abs().float() < 2.0**-126)
+        assert (actual.float()[subnormal_output].abs() <= 2.0**-126).all()
+        assertable = assertable & ~subnormal_output
 
     # Log max/mean ULP and the single worst offender for the assertable set.
     assertable_ulps = ulps[assertable]
@@ -199,26 +193,13 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
             f"  [note] {excluded_count} inputs with |x| < 2^-125 excluded from the strict ULP "
             f"assertion (SFPU FTZ on the 0.5*x intermediate). Their max ULP was {excluded_max}."
         )
-    tail_count = int(tanh_tiny_tail.sum().item())
-    if tail_count > 0:
-        tail_absdiff = (actual.float() - expected.float()).abs()[tanh_tiny_tail]
-        tail_max_absdiff = float(tail_absdiff.max().item())
-        logger.info(
-            f"  [note] {tail_count} tanh tiny-tail outputs with |expected| < "
-            f"{_TANH_TAIL_OUTPUT_THRESHOLD:g} checked by abs tolerance. "
-            f"max absdiff={tail_max_absdiff:.6g}"
-        )
-        assert tail_max_absdiff <= _TANH_TAIL_ABS_TOLERANCE, (
-            f"{variant_name} [{dtype_name}]: tiny-tail max absdiff {tail_max_absdiff} > " f"{_TANH_TAIL_ABS_TOLERANCE}"
-        )
-
     if ulp_threshold is not None:
         # Tolerated inputs get +1 ULP grace.
         is_tolerated = torch.zeros_like(input_tensor, dtype=torch.bool)
         for v in tolerated_inputs:
             is_tolerated = is_tolerated | (input_tensor == torch.tensor(v, dtype=torch_dtype))
 
-        strict_mask = assertable & ~is_tolerated & ~tanh_tiny_tail
+        strict_mask = assertable & ~is_tolerated
         max_strict_ulp = int(ulps[strict_mask].max().item()) if strict_mask.any() else 0
         assert max_strict_ulp <= ulp_threshold, (
             f"{variant_name} [{dtype_name}]: max ULP {max_strict_ulp} > {ulp_threshold} on "
@@ -226,7 +207,7 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
         )
 
         if is_tolerated.any():
-            loose_mask = assertable & is_tolerated & ~tanh_tiny_tail
+            loose_mask = assertable & is_tolerated
             max_loose_ulp = int(ulps[loose_mask].max().item()) if loose_mask.any() else 0
             assert max_loose_ulp <= ulp_threshold + 1, (
                 f"{variant_name} [{dtype_name}]: max ULP {max_loose_ulp} > {ulp_threshold + 1} "
@@ -460,6 +441,10 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     The kernel used to return exactly 0 below x = -6 and up to 200% off in [-6, -4]. The reference is the
     cancellation-free x / (1 + exp(-2u)) in float64 (a float64 1 + tanh(u) cancels too below x = -6.5).
     The float32 bound is the rounding of u, which the exponent amplifies by 2 * |u| (up to ~76 here).
+    Below x = -10.06 the exact result is subnormal, so there is nothing left to compare.
+
+    float32 runs the float32 kernel on both architectures. bfloat16 runs it on Wormhole only: with a 16-bit
+    DEST Blackhole takes calculate_gelu_tanh_bf16, so there this case checks that kernel instead.
 
     | dtype | check                                    |
     |-------|------------------------------------------|
