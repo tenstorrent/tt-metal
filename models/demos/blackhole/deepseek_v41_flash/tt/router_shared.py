@@ -63,6 +63,11 @@ def run(gate, sk, h, T):
     # DSV41_ROUTER_SHARED_SEQ=1 (call time): SkinnyShared's bank readers wait until all router cores' weight reads have landed, so the
     # router streams alone and its serial tail (partial reduce, score, top-k) runs under the SkinnyShared stream
     seq = os.environ.get("DSV41_ROUTER_SHARED_SEQ", "0") == "1"
+    # DSV41_KF_TAIL_RS_PAR_T=<T0> (call time): from T0 rows up the two streams run together (SEQ off): one chip, h in L1, T12 / T16 34.7 vs
+    # 38.9 us [M kf_tail m46a]; at T <= 8 SEQ stays faster. Timing only, bit-identical
+    _pt = int(os.environ.get("DSV41_KF_TAIL_RS_PAR_T", "0") or 0)
+    if _pt and T >= _pt:
+        seq = False
     # DSV41_KF_TAIL_RS_WAIT=<n> (call time, with SEQ): the bank readers start once n of the router cores' reads have landed instead of all of
     # them, so the shared-expert stream overlaps the router's last weight blocks. Timing only: the same reads and arithmetic, bit-identical.
     nwait = int(os.environ.get("DSV41_KF_TAIL_RS_WAIT", "0") or 0)

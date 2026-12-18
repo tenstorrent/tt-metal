@@ -148,6 +148,25 @@ def test_kft_fpf(mesh_device):
         bits = {n: _same(a, b) for n, a, b in zip(names, outs["stock"], outs["fpf"])}
         r = dict(T=T, tar=tar, bits=bits)
         ok &= all(bits.values())
+        if os.environ.get("KFT_PROF") == "1":
+            # device profiler: each arm's pair captured as a trace and replayed 3 times back to back (zones of the last replay are the
+            # digest's); stock first, then fpf (kft_tail drivers/zones_pair.py)
+            ttnn.ReadDeviceProfiler(md)
+            for a in ("stock", "fpf"):
+                pair(a)
+                ttnn.synchronize_device(md)
+                tid = ttnn.begin_trace_capture(md, cq_id=0)
+                pair(a)
+                ttnn.end_trace_capture(md, tid, cq_id=0)
+                for _ in range(3):
+                    ttnn.execute_trace(md, tid, cq_id=0, blocking=True)
+                ttnn.release_trace(md, tid)
+                ttnn.ReadDeviceProfiler(md)
+                print(f"KFTFPF_PROF T={T} arm={a} done", flush=True)
+            res[f"T{T}"] = r
+            print("KFTFPF " + json.dumps(r), flush=True)
+            ttnn.deallocate(part)
+            continue
         walls = {"stock": [], "fpf": []}
         for _ in range(ALT):
             for a in walls:

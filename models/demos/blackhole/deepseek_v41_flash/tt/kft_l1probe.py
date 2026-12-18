@@ -45,7 +45,11 @@ def _alloc_view(md):
     for b in mv.block_table:
         a = int(b.get("address", 0))
         base = a if base is None else min(base, a)
-        if str(b.get("allocated", "")).lower() in ("true", "1"):
+        if str(b.get("allocated", "")).lower() in (
+            "yes",
+            "true",
+            "1",
+        ):  # (FreeListOpt::get_memory_block_table writes yes / no)
             lo = a if lo is None else min(lo, a)
     return dict(
         base=base,
