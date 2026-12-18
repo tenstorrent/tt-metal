@@ -11890,7 +11890,16 @@ Planning time unchanged (the layout memo).
 **FIT2's guard (FIT2 piece 12, 18a047f5c84: no rows on a sub-device in the planner, TT_FATAL in build_1d_program, test
 test_io_sub_device_no_rows).** Removed (coordinator, 2026-12-17): the rows layout on a sub-device is correct by
 construction and K18 checks every program; the guard moved 0 picks and dropping it moves 0. test_io_sub_device_rows /
-test_io_sub_device_rows_refused replace test_io_sub_device_no_rows. Device check: below.
+test_io_sub_device_rows_refused replace test_io_sub_device_no_rows. 
+**Device check (exabox 291486, QB2 qb2-120-p03t06 d0, tree 142e722258b = this section on 9e26fd386bd, reset first and
+last).** test_automatmul_io -k sub_device 17 / 17 (NAT-4's 8, test_io_sub_device_rows 8: [2,2]-[9,7] pcn 8 / 4,
+[0,0]-[7,5] pcn 8, [1,1]-[10,8] pcn 2, M 32 / 128; _rows_refused 1: 290810's pcn 2 refused, the unforced call correct).
+Race (p_race_sdr.py, the producer the forced 1D rows plan on the sub-device, the consumer on the rectangle's cores on
+NoC0 and NoC1 right after it in one trace, planted check 1 / 1 every case): 6 cases x 100 000 producer calls ([2,2]-[9,7]
+M 32 pcn 8 in0 planner's / tt / amm, M 128 pcn 4; [0,0]-[7,5] pcn 8; [1,1]-[10,8] pcn 2 in0 amm), 0 mismatching words on
+either NoC, PCC 0.99996, 20-52 us per producer + consumer pair, no hang. K18 on every launch of the suites, 0 refusals:
+test_automatmul_1d 82, _guard 5, _io 624 (1 skipped, mesh deselected), test_automatmul 177 (2 skipped), _epi 118, _mlp 17,
+_l1s 81 (2 skipped), all passed.
 
 ## 3. Rejected or removed: do not retry
 
