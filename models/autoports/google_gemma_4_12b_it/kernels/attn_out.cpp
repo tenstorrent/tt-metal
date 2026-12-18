@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Attention stage, output core (a free core in an M column): waits until the 16 reducers wrote their output tiles
-// into this core's copy of the M attn buffer, multicasts the whole buffer down the column, then SEM_ATTN += 16 on
-// every other core of the column.
+// Attention stage, output core (a free core in an M column): waits until the reducers of its heads wrote their
+// output tiles into this core's copy of the M attn buffer (SEM_OUT >= arrivals), multicasts that region down the
+// column, then SEM_ATTN += units (its heads) on every other core of the column.
 #include "attn_dm.hpp"
 
 using namespace attn;
@@ -15,8 +15,9 @@ void kernel_main() {
     const uint32_t my_y = get_arg_val<uint32_t>(5);
     const uint32_t units = get_arg_val<uint32_t>(6);
     const uint32_t dbg = get_arg_val<uint32_t>(7);
+    const uint32_t arrivals = get_arg_val<uint32_t>(8);
     volatile uint32_t* sem_out = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_OUT));
-    noc_semaphore_wait_min(sem_out, units);
+    noc_semaphore_wait_min(sem_out, arrivals);
     stamp(dbg, 0);
     // sender inside the range: data is not written to self, num_dests excludes self
     noc_async_write_multicast(attn, mc_addr(x, y0, x, y1, attn), bytes, y1 - y0);

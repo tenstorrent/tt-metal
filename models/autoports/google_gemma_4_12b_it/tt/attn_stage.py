@@ -2,9 +2,9 @@
 """Attention stage of the fused decode layer (gemma-4-12B, one Blackhole chip): runs on the A cores.
 
 H cores normalise and rope the raw q/k/v head tiles the M cores send, chunk cores run flash decode over the paged bfp8
-KV cache (the core holding a segment's newest tile row patches the new K/V row into it and writes it back), 16
-reducers (one per q head) combine the partials and multicast the output tiles [16 users, 32] to the M columns, then
-increment SEM_ATTN there. See kernels/attn_common.hpp for the argument layout and doc/DECODE_DESIGN.md for the contract.
+KV cache (the core holding a segment's newest tile row patches the new K/V row into it and writes it back), RPH
+reducers per q head combine the partials of HDT / RPH output tiles each and write them to the output cores (free cores
+of the M columns), which multicast them down their column and increment SEM_ATTN there. See kernels/attn_common.hpp for the argument layout and doc/DECODE_DESIGN.md for the contract.
 
 Usage:
     st = AttnStage(dev, cfg)                       # once: persistent L1 buffers, RoPE tables
@@ -69,7 +69,8 @@ CB_WSCR = 41
 CB_RSCR = 42
 CB_OSTG = 43
 CB_NEG = 44
-RA_COUNT = 97
+CB_RSTG = 45
+RA_COUNT = 52
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
 SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT = 8, 9, 10, 11, 12
@@ -146,6 +147,9 @@ class AttnStage:
         # chunk cores: all cores of the columns without M cores (column-major)
         self.cores = [ttnn.CoreCoord(x, y) for x in range(g.x) if x not in mcols for y in range(g.y)]
         self.N = len(self.cores)
+        # reducers per q head (sliding, full): each owns HDT / RPH output tiles
+        rph = os.environ.get("ATTN_RPH", "2,4").split(",")
+        self.rph = {False: int(rph[0]), True: int(rph[1])}
         swap = os.environ.get("ATTN_NOC_SWAP") == "1"
         self.rd_noc = ttnn.NOC.NOC_1 if swap else ttnn.NOC.NOC_0
         self.wr_noc = ttnn.NOC.NOC_0 if swap else ttnn.NOC.NOC_1
@@ -179,13 +183,17 @@ class AttnStage:
         self.rope = {}
         for full in (False, True):
             c, s = rope_cos_sin(cfg, full, pos)
-            kw = dict(
-                dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
+            cs = torch.cat([c, s], dim=1).float().contiguous()  # one row per position: cos | sin
+            assert cs.shape[1] * 4 <= 1024
             self.rope[full] = (
-                ttnn.from_torch(c.contiguous(), **kw),
-                ttnn.from_torch(s.contiguous(), **kw),
-                c.shape[1] * 4,
+                ttnn.from_torch(
+                    cs,
+                    dtype=ttnn.float32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=dev,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                ),
+                cs.shape[1] * 4,
             )
 
     # ---------------- geometry ----------------
@@ -203,6 +211,7 @@ class AttnStage:
             BST=4 if full else 1,
             NRT=2 if full else 4,
             NKVH=1 if full else 2 * G,
+            RPH=self.rph[full],  # reducers per q head
         )
 
     def roles(self, full):
@@ -217,8 +226,8 @@ class AttnStage:
             k = [16 + g for g in range(gm["G"])]
             v = [24 + g for g in range(gm["G"])]
             nh = 32
-        red = list(range(nh, nh + N_QH))
-        assert nh + N_QH <= self.N
+        red = list(range(nh, nh + N_QH * gm["RPH"]))  # reducer r = head * RPH + part
+        assert len(red) + nh < self.N  # hub = N - 1
         return q, k, v, red
 
     def qkv_order(self, full):
@@ -262,7 +271,8 @@ class AttnStage:
         KV group. k_cache/v_cache: bfp8 paged caches (sliding [nb, 8, 32, 256], full [nb, 1, 128, 512]).
         """
         gm = self.geom(full)
-        HDT, G, NQ, KB, BST, NRT, NKVH = (gm[k] for k in ("HDT", "G", "NQ", "KB", "BST", "NRT", "NKVH"))
+        HDT, G, NQ, KB, BST, NRT, NKVH, RPH = (gm[k] for k in ("HDT", "G", "NQ", "KB", "BST", "NRT", "NKVH", "RPH"))
+        HDTR = HDT // RPH
         assert 1 <= B <= 16
         assert page_table.memory_config().buffer_type == ttnn.BufferType.DRAM
         assert positions.memory_config().buffer_type == ttnn.BufferType.DRAM
@@ -273,7 +283,7 @@ class AttnStage:
         assert hub not in q + k + v + red
         hkind = [HK_NONE] * self.N
         hhead = [0] * self.N
-        rhead = [NONE] * self.N
+        rid = [NONE] * self.N
         for h, c in enumerate(q):
             hkind[c], hhead[c] = HK_Q, h
         if full:
@@ -282,19 +292,17 @@ class AttnStage:
             for g in range(G):
                 hkind[k[g]], hhead[k[g]] = HK_K, g
                 hkind[v[g]], hhead[v[g]] = HK_V, g
-        for h, c in enumerate(red):
-            rhead[c] = h
-        cos_t, sin_t, rope_page = self.rope[full]
+        for r, c in enumerate(red):
+            rid[c] = r
+        rope_t, rope_page = self.rope[full]
         rect_words = []
         for r in self.rects:
             rect_words += r
         rect_words += [0] * (16 - len(rect_words))
         out_words = [_xy(self.dev, c) for c in self.out_cores]
         out_words += [0] * (8 - len(out_words))
-        qh = [self.xy[c] for c in q]
-        kh = [self.xy[c] for c in k] + [0] * (8 - len(k))
-        vh = [self.xy[c] for c in v] + [0] * (8 - len(v))
-        rh = [self.xy[c] for c in red]
+        assert q == list(range(q[0], q[0] + len(q))) and red == list(range(red[0], red[0] + len(red)))
+        assert k == list(range(k[0], k[0] + len(k))) and v == list(range(v[0], v[0] + len(v)))
         per_core = {}
         for i, c in enumerate(self.cores):
             nwt = 0
@@ -306,7 +314,7 @@ class AttnStage:
                 i,
                 hkind[i],
                 hhead[i],
-                rhead[i],
+                rid[i],
                 B,
                 positions.buffer_address(),
                 page_table.buffer_address(),
@@ -318,8 +326,7 @@ class AttnStage:
                 self.ostk.buffer_address(),
                 attn_addr,
                 self.h_in.buffer_address(),
-                cos_t.buffer_address(),
-                sin_t.buffer_address(),
+                rope_t.buffer_address(),
                 rope_page,
                 nwt,
                 self.xy[i],
@@ -328,14 +335,14 @@ class AttnStage:
             ]
             a += rect_words
             a += [(len(self.mcols) << 8) | self.out_per_col] + out_words
-            a += qh + kh + vh + rh
+            a += [q[0], k[0], v[0], red[0]]
             a += [self.xy[hub], 1 if i == hub else 0]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
-        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH]
+        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH, RPH]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
-        role = ["R" if rhead[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
+        role = ["R" if rid[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
         kernels = []
         for r in ("H", "R", "C"):
             idx = [i for i in range(self.N) if role[i] == r]
@@ -352,6 +359,7 @@ class AttnStage:
                 compile_time_args=ct,
                 defines=defines,
                 runtime_args=args,
+                common_runtime_args=list(self.xy),
             )
             kernels += [
                 ttnn.KernelDescriptor(
@@ -397,6 +405,7 @@ class AttnStage:
                 v.y,
                 heads_per_out,
                 self.out_dbg.buffer_address() if dbg else 0,
+                heads_per_out * RPH,
             ]
         kernels.append(
             ttnn.KernelDescriptor(
@@ -411,7 +420,8 @@ class AttnStage:
         )
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         CT = KB * HDT
-        W = HDT + 2
+        W = HDTR + 2  # reducer stack tiles per 32-slot block
+        WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
         nblk = (PMAX + 31) // 32
         cbs = [
             _cb(CB_PLAN, crs, 1),
@@ -431,8 +441,8 @@ class AttnStage:
             _cb(CB_CORR, crs, 1, f32),
             _cb(CB_OA, crs, HDT),
             _cb(CB_OB, crs, HDT),
-            _cb(CB_FIN, crs, W),
-            _cb(CB_ORM, crs, W),
+            _cb(CB_FIN, crs, WF),
+            _cb(CB_ORM, crs, WF),
             _cb(CB_HX, crs, HDT, tensor=self.h_in),
             _cb(CB_COS, crs, NRT, f32),
             _cb(CB_SIN, crs, NRT, f32),
@@ -454,11 +464,12 @@ class AttnStage:
             _cb(CB_W, crs, nblk),
             _cb(CB_LINV, crs, 1, f32),
             _cb(CB_W2, crs, nblk),
-            _cb(CB_ROUT, crs, HDT),
+            _cb(CB_ROUT, crs, HDTR),
             _cb(CB_WSCR, crs, 1),
             _cb(CB_RSCR, crs, 2),
-            _cb(CB_OSTG, crs, HDT, page=1024),
+            _cb(CB_OSTG, crs, HDTR, page=1024),
             _cb(CB_NEG, crs, 1),
+            _cb(CB_RSTG, crs, 16, page=1024),
         ]
         sems = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)

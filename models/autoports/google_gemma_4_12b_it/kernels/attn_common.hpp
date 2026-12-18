@@ -125,9 +125,12 @@ constexpr uint32_t CB_W2 = 39;
 constexpr uint32_t CB_ROUT = 40;
 constexpr uint32_t CB_WSCR = 41;
 constexpr uint32_t CB_RSCR = 42;
+// reducer output staging (rows 0..15 of each output tile, 1 KB each)
 constexpr uint32_t CB_OSTG = 43;
-constexpr uint32_t CB_NEG =
-    44;  // reader: -max mask tile (rows 0..15)  // reducer output staging: HDT x 1 KB (rows 0..15 of each output tile)
+// reader: -max mask tile (rows 0..15)
+constexpr uint32_t CB_NEG = 44;
+// writer (H cores): RoPE rows (cos | sin) of the 16 users, 1 KB each
+constexpr uint32_t CB_RSTG = 45;
 
 // plan words (reader -> compute, in CB_PLAN)
 constexpr uint32_t PL_NPIECES = 0;

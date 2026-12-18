@@ -353,7 +353,10 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     kw = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     pt_dev = ttnn.from_torch(pt, dtype=ttnn.int32, **kw)
     pos_dev = ttnn.from_torch(torch.tensor(pos + [-1] * 16, dtype=torch.int32), dtype=ttnn.int32, **kw)
-    lat, times, cd, sent = H.run(full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, iters=iters)
+    # ATTN_DELAY_US: the M stand-ins wait this long before sending (emulates the QKV matmul, so the H prep and the
+    # first K/V reads overlap it as in the fused layer)
+    delay = int(float(os.environ.get("ATTN_DELAY_US", "0")) * AICLK_MHZ)
+    lat, times, cd, sent = H.run(full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, delay=delay, iters=iters)
     out, _ = H.attn_tiles(16 * hd // 32)
     if os.environ.get("ATTN_DETAIL"):
         for line in H.phase_detail(cd, sent):
