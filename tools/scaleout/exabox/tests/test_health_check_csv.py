@@ -89,11 +89,11 @@ def _device(tray: int, asic: int, gen: int = 5) -> dict:
 class TestEthLinksUp(unittest.TestCase):
     """eth_links_up judges the link-up half of ETH_LIVE_STATUS on on-host ports only."""
 
-    def check(self, live) -> Check:
+    def check(self, live, phase="snapshot_after_r1_glx_reset") -> Check:
         devs = [_device(t, a) for t in range(1, 5) for a in range(1, 9)]
         for d in devs:
             d["smbus_telem"].update(ENABLED_ETH="0x3edf", ETH_LIVE_STATUS=hex(live(d)))
-        snap = Phase(name="snapshot")
+        snap = Phase(name=phase)
         validate_snapshot({"device_info": devs}, snap)
         return next(c for c in snap.checks if c.name == "eth_links_up")
 
@@ -111,6 +111,11 @@ class TestEthLinksUp(unittest.TestCase):
         c = self.check(live)
         self.assertEqual(c.status, FAIL)
         self.assertEqual([(f["bdf"], f["down_ports"]) for f in c.data["failures"]], [(expected_bdf(2, 1), [4])])
+        before = self.check(
+            live, phase="snapshot"
+        )  # the unit as found, before any reset: not trained yet looks the same
+        self.assertEqual(before.status, WARN)
+        self.assertIn("read before any reset", before.details)
 
 
 class TestCauseAndPart(unittest.TestCase):

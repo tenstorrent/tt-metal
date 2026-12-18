@@ -857,14 +857,18 @@ def validate_snapshot(snap: dict, phase: Phase) -> str | None:
         )
     elif eth_link_failures:
         first = eth_link_failures[0]
+        # The first snapshot reads the unit as found, before any reset of this run: links a cold boot has not trained yet
+        # look the same as dead ones, so a link down there is a WARN. The snapshots after each reset FAIL it.
+        before_reset = phase.name == "snapshot"
         phase.add(
             Check(
                 name="eth_links_up",
-                status=FAIL,
+                status=WARN if before_reset else FAIL,
                 details=(
                     f"{len(devs) - len(eth_link_failures)}/{len(devs)} chips OK; "
                     f"first failure: {format_bdf(first['bdf'])} "
                     f"down_ports={first['down_ports']}"
+                    + ("; read before any reset, judged after one" if before_reset else "")
                 ),
                 data={"failures": eth_link_failures},
                 ip="eth",
