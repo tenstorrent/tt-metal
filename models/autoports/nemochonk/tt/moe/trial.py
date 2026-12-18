@@ -136,8 +136,18 @@ def main():
             p.error("Weight emulation is reserved for accuracy runs")
         MoE.emulate_shared = a.emulate_shared
         print("BFP8_B shared-weight emulation in BF16 buffers", a.emulate_shared, flush=True)
-    if a.dual and a.check not in ("tt.moe.check", "tt.moe.check_multi"):
-        p.error("Split expert operands need matching kernels throughout the pipeline")
+    if a.dual:
+        if a.check not in ("tt.moe.check", "tt.moe.check_multi", "tt.bench", "tt.bench_prompt", "serving.accuracy"):
+            p.error("Split expert operands need matching kernels throughout the pipeline")
+        if a.half_row or a.bank_mode not in (None, 0, 1):
+            p.error("Split experts need full activation rows and conventional bank assignment")
+        if a.check in ("tt.bench_prompt", "serving.accuracy") and not (
+            a.partition
+            and a.small_groups == a.group_rows == 32
+            and a.phases == a.projection_ahead == 4
+            and not (a.pairs or a.block)
+        ):
+            p.error("Split expert prefill needs 32-row partition groups, four phases and four projection panels")
     MoE.dual = a.dual
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline
