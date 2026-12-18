@@ -165,6 +165,9 @@ def logits_tensor(mesh, cfg: Gemma4Config = None):
     )
 
 
+LM_SPLIT = os.environ.get("GEMMA4_LM_SPLIT", "1") == "1"  # top-64 scan split writer / compute pack thread
+
+
 def build_lm_program(
     mesh, LW: LMHeadWeights, x, logits, cand, th, cfg: Gemma4Config = None, block_tiles=20, num_bufs=6
 ):
@@ -187,6 +190,7 @@ def build_lm_program(
     tt = ttnn.TileDescriptor(th, 32, False)
     CB_X, CB_W, CB_SQ, CB_ONES, CB_RINV, CB_LG, CB_PART, CB_HEAP, CB_LGI, CB_MX = range(10)
     B = cand[2]
+    bw = (B + 1) // 2 if LM_SPLIT else B  # users scanned by the writer; the rest on the compute's pack thread
     CH = 8
     cbs = [
         _cbd(CB_X, ttnn.bfloat16, T16, KTX, rect_f, tt),
@@ -195,7 +199,7 @@ def build_lm_program(
         _cbd(CB_ONES, ttnn.bfloat16, 2048, 1, wk),
         _cbd(CB_RINV, ttnn.float32, T32, 1, wk, tt),
         _cbd(CB_LG, ttnn.float32, T32, 8, wk, tt),
-        _cbd(CB_HEAP, ttnn.float32, B * 64 * 8 + 2 * 4096, 1, wk),
+        _cbd(CB_HEAP, ttnn.float32, B * 64 * 8 + 2 * 4096 + 64, 1, wk),  # + done flag
         _cbd(CB_PART, ttnn.float32, T32, KTX // CH, wk, tt),
         _cbd(CB_LGI, ttnn.float32, T32, 1, wk, tt),
         _cbd(CB_MX, ttnn.float32, T32, 8, wk, tt),
@@ -208,7 +212,7 @@ def build_lm_program(
         nblocks = LW.ncols[i] * KTX // block_tiles
         rd_rt[c[0]][c[1]] = [banks[i], w_addr + LW.offs[i] * tb, nblocks, (banks[i] + i) & 3, block_bytes]
         wr_rt[c[0]][c[1]] = [LW.ncols[i], LW.col0[i], lg_addr, cand[0].buffer_address(), cand[1].buffer_address(), i]
-        cp_rt[c[0]][c[1]] = [LW.ncols[i]]
+        cp_rt[c[0]][c[1]] = [LW.ncols[i], LW.col0[i]]
     hub_rt = ttnn.RuntimeArgs()
     hub_rt[F_CORE[0]][F_CORE[1]] = [x.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]
     kernels = [
@@ -226,7 +230,7 @@ def build_lm_program(
             kernel_source=f"{KDIR}/lm_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=wk,
-            compile_time_args=[CB_X, CB_ONES, CB_LG, th, KTX, SEM_IN, B, CB_HEAP, CB_MX]
+            compile_time_args=[CB_X, CB_ONES, CB_LG, th, KTX, SEM_IN, B, CB_HEAP, CB_MX, bw]
             + _ta(logits)
             + _ta(cand[0])
             + _ta(cand[1]),
@@ -255,6 +259,10 @@ def build_lm_program(
                 CB_PART,
                 CB_LGI,
                 CB_MX,
+                CB_HEAP,
+                th,
+                B,
+                bw,
             ],
             runtime_args=cp_rt,
             config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True),

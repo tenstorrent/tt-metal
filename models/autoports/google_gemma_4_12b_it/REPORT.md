@@ -1,4 +1,4 @@
-STATUS: current item: served validation + long evals (tau2 all domains, swe-short, gpqa10) on 0c011a21318 | started at: 2026-12-18T18:25Z | next item: decode b16 gaps (P2 sliding at b16, P4 exchange waits) and prefill 256-row chunk matmuls | latest decode DRAM util @ b1/32K: 0.674
+STATUS: current item: decode speed b16/b1 (LM top-64 on the pack thread, P1 after rope tiles), prefill 256-row matmul outputs in L1 | started at: 2026-12-18T18:45Z | next item: tau2 (all domains) + swe-short on the faster build after ~07:31Z | latest decode DRAM util @ b1/32K: 0.674
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -69,24 +69,24 @@ Served long prompts are slower than the generator by the served chunk size (2048
 paid twice as often).
 
 ### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
-Latest: commit 7ae833eb828 (prefill PN + PQ + GeGLU; `logs/bench_g14.log`). Previous column: traced short-chunk
-prefill + 1D matmuls at 256 rows (bench/g7.json).
-| point | TTFT | ms/token after first | tok/s per user | tok/s total | previous TTFT / tok/s total |
+Latest: commit 0c011a21318 (rope tiles per step, LM row-max filter; `logs/bench_g15.log`). Previous column: 7ae833eb828
+(prefill PN + PQ + GeGLU, bench_g14).
+| point | TTFT | ms/token after first | tok/s per user | tok/s total | previous TTFT / ms per token / tok/s total |
 |---|---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 60.1 ms | 18.28 | 54.7 | 53.7 | 66.3 ms / 52.8 |
-| 4 users, 128/128 cold | 187 ms | 19.76 | 50.7 | 190.5 | 211 ms / 187.6 |
-| 16 users, 128/128 cold | 826 ms | 23.66 | 42.3 | 534.1 | 948 ms / 510.8 |
-| 1 user, 2048 in cold | 298 ms | 18.99 | 52.7 | | 303 ms |
-| 1 user, 8192 in cold | 1233 ms | 19.31 | 51.8 | | 1389 ms |
-| 1 user, 32768 in cold | 5927 ms | 20.59 | 48.7 | | 6547 ms |
+| 1 user, 128 in / 128 out, warm | 61.8 ms | 18.17 | 55.0 | 54.0 | 60.1 ms / 18.28 / 53.7 |
+| 4 users, 128/128 cold | 183 ms | 18.79 | 53.2 | 199.2 | 187 ms / 19.76 / 190.5 |
+| 16 users, 128/128 cold | 826 ms | 20.74 | 48.2 | 591.5 | 826 ms / 23.66 / 534.1 |
+| 1 user, 2048 in cold | 281 ms | 18.91 | 52.9 | | 298 ms |
+| 1 user, 8192 in cold | 1233 ms | 19.50 | 51.3 | | 1233 ms |
+| 1 user, 32768 in cold | 5921 ms | 20.00 | 50.0 | | 5927 ms |
 
 Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
 
-128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.679 of floor (18.28 ms); TTFT floor =
-weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.41 of floor (60.1 ms).
+128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.684 of floor (18.17 ms); TTFT floor =
+weight read for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.40 of floor (61.8 ms).
 **Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2 chips x 560 GB/s)
-= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 54.7 tok/s = 116% of ceiling (COMPLETE bar >= 50%);
-TTFT 60.1 ms = 1.41x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this convention; TTFT is the
+= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 55.0 tok/s = 117% of ceiling (COMPLETE bar >= 50%);
+TTFT 61.8 ms = 1.45x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this convention; TTFT is the
 weaker of the two (0.37 of its floor).
 
 Served decode ms/token at 1 user (18.6-20.0) equals the generator's traced step: async decode leaves no host gap.
@@ -204,6 +204,7 @@ measured -2.73 ms.
 | fcb423e4a87 (P2 fused attention, default build) | 22/22 passed (`serving/api_results/fcb423e4a87_*`) | 10 users, 10000-token outputs, 30K session: concurrent-twice PASS, batched==solo PASS (failed before P2 without GEMMA4_BATCH_INVARIANT=1); long continuation (40060-token prompt) == cold PASS; session reuse == cold FAIL (first diff at generated token 62, 29952 cached tokens) | the session failure is prefill chunking, not decode: the warm request's 172-token extension runs the short-chunk 1D matmul (881559ddbca, never probed until now), the cold one computes those rows in a 1452-row minimal_matmul chunk; the two kernels differ by ~1 bf16 ulp in some elements (fused GELU; 1-5 elements per matmul without it, `tests/probe_mm_gelu.py`). Open decision: GEMMA4_BATCH_INVARIANT=1 turns the 1D path off (all 4 checks passed at 942454e4fe6, before the 1D path) at ~+22 ms TTFT for a 128-token prompt (63.5 -> 85.6 ms adapter prefill). The probe sent min_tokens (with ignore_eos), which vLLM applies as a logits processor, so all its decode steps were host-sampled (~21 tok/s); dropped from the probe afterwards |
 | 21f631817fd (P2 + kernel-config ring +32 KB, worker_l1_size 1427552) | 22/22 passed (`serving/api_results/21f631817fd_*`) | same probe: concurrent-twice PASS, batched==solo PASS, long continuation (40060) == cold PASS, session reuse == cold FAIL at token 62 (29952 cached) | identical outcome to fcb423e4a87 (same cause, same open decision). Teacher-forced decode at this commit equals 0de775d7a00 (KL 0.0206 / 0.0452 / 0.9804) |
 | 7ae833eb828 (prefill PN + PQ + GeGLU; minimal_matmul rebuilt; suite run labelled 1cebef2a322, same model code) | 21/22 (`serving/api_results/1cebef2a322_*`): repetition_penalty=1.5 on natural_repetition failed its mean-of-5-seeds diversity rule (unique-word ratio 0.7527 -> 0.7487); class: the test asks more than the API promises (a mean over 5 fixed-seed draws at T=0.1; the suite's own note: this case passes 13/16 single seeds on this model). Seeded, so 3 reruns repeat it exactly (1234: 0.7568 -> 0.7363, 1: 0.7260 -> 0.7363, 2: 0.7671 -> 0.7792, 3: 0.7568 -> 0.7556, 4: 0.7568 -> 0.7363). Direct probe (`serving/penalty_probe.py`, the suite's metric, `logs/penalty_probe15.log`): 20 other seeds 0.7418 -> 0.7589, raised on 16/20 and in all four 5-seed groups, every reply changed; greedy 0.7123 -> 0.7614: the penalty works (applied by vLLM on the host) | concurrent-twice PASS, batched==solo PASS, session reuse == cold PASS (29952 cached), long continuation (40060) == cold PASS | session reuse now passes, but the <= 256-row 1D-matmul chunk difference still exists offline (test_prefill chunked, tiny chunks): this probe case matches by chance, the open decision stands |
+| 0c011a21318 (rope tiles per step in the embedding program, LM head row-max filter) | 21/22 (`serving/api_results/395accfe1e5_*`): the same repetition_penalty=1.5 natural_repetition failure with the same numbers (0.7527 -> 0.7487; fixed seeds, deterministic), classified as above (test asks more than the API promises; direct probe in the 7ae833eb828 row) | 4/4 PASS (concurrent-twice, batched == solo 10 users, session reuse == cold 29952 cached, 40060-token continuation == cold) | served accuracy identical to 7ae833eb828 on all five texts (`logs/served_acc_0c011a21318.json`); host_sampled_steps 3107/3107 in the SA test (penalties/logprobs path) |
 
 Share of decode steps sampled on the host: device sampling covers temperature/top-k <= 64/top-p/seed. During the API
 test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens requests); during the speed benchmark

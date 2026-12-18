@@ -6,12 +6,13 @@
 // owning columns [64*w, 64*w + 64). The logits tensor has 32x32 fp32 tiles; a [TH, 32] tile (faces 0, 1) is its
 // first TH*128 bytes for TH = 16 or 32.
 // Compile-time args: cb_x, cb_ones, cb_lg, TH, KTX, sem_in, B, cb_heap, cb_mx (per-row max of each logits tile, from
-//                    the compute), then TensorAccessor args of logits,
-//                    candidate values, candidate labels
+//                    the compute), BW (users scanned here; the rest on the compute's pack thread), then TensorAccessor
+//                    args of logits, candidate values, candidate labels
 // Runtime args: NT, tile0 (first vocab column tile), lg_addr, cv_addr, ci_addr, w (candidate slot)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
+#include "lm_topk.hpp"
 
 constexpr uint32_t cb_x = get_compile_time_arg_val(0);
 constexpr uint32_t cb_ones = get_compile_time_arg_val(1);
@@ -22,31 +23,10 @@ constexpr uint32_t sem_in_id = get_compile_time_arg_val(5);
 constexpr uint32_t B = get_compile_time_arg_val(6);
 constexpr uint32_t cb_heap = get_compile_time_arg_val(7);
 constexpr uint32_t cb_mx = get_compile_time_arg_val(8);
+constexpr uint32_t BW = get_compile_time_arg_val(9);  // users [0, BW) here, [BW, B) on the compute's pack thread
 constexpr uint32_t T32 = TH * 128;
-constexpr uint32_t K = 64;
-
-static inline uint32_t key_of(uint32_t f) { return (f & 0x80000000u) ? ~f : (f | 0x80000000u); }
-static inline uint32_t f_of(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k; }
-
-static inline void heap_replace_root(uint32_t* key, uint32_t* id, uint32_t k, uint32_t v) {
-    uint32_t i = 0;
-    while (true) {
-        uint32_t l = 2 * i + 1;
-        if (l >= K) {
-            break;
-        }
-        uint32_t r = l + 1;
-        uint32_t m = (r < K && key[r] < key[l]) ? r : l;
-        if (key[m] >= k) {
-            break;
-        }
-        key[i] = key[m];
-        id[i] = id[m];
-        i = m;
-    }
-    key[i] = k;
-    id[i] = v;
-}
+using lmtopk::f_of;
+using lmtopk::K;
 
 void kernel_main() {
     const uint32_t NT = get_arg_val<uint32_t>(0);
@@ -55,7 +35,7 @@ void kernel_main() {
     const uint32_t cv_addr = get_arg_val<uint32_t>(3);
     const uint32_t ci_addr = get_arg_val<uint32_t>(4);
     const uint32_t wslot = get_arg_val<uint32_t>(5);
-    constexpr auto lg_args = TensorAccessorArgs<9>();
+    constexpr auto lg_args = TensorAccessorArgs<10>();
     constexpr auto cv_args = TensorAccessorArgs<lg_args.next_compile_time_args_offset()>();
     constexpr auto ci_args = TensorAccessorArgs<cv_args.next_compile_time_args_offset()>();
     const auto lg = TensorAccessor(lg_args, lg_addr, 4096);
@@ -76,10 +56,12 @@ void kernel_main() {
     uint32_t* const hkey = reinterpret_cast<uint32_t*>(get_write_ptr(cb_heap));
     uint32_t* const hid = hkey + B * K;
     uint32_t* const otile = hid + B * K;  // 16 B aligned: B*K*8 bytes before it
-    for (uint32_t i = 0; i < B * K; ++i) {
-        hkey[i] = 0;  // below every real key
+    volatile uint32_t* const done = otile + 2048;  // set by the pack thread when its users' heaps are final
+    for (uint32_t i = 0; i < BW * K; ++i) {
+        hkey[i] = 0;  // below every real key (the pack thread clears its own users)
         hid[i] = 0;
     }
+    *done = 0;  // before x is released: the pack thread sets it only after its last tile
 
     cb_reserve_back(cb_x, KTX);
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_in_id)), 1);
@@ -93,32 +75,16 @@ void kernel_main() {
         invalidate_l1_cache();
         const uint32_t* t = reinterpret_cast<const uint32_t*>(src);
         const uint32_t vbase = (tile0 + n) * 32;
-        for (uint32_t b = 0; b < B; ++b) {
-            uint32_t* key = hkey + b * K;
-            uint32_t* id = hid + b * K;
-            uint32_t thr = key[0];
-            {
-                // mx: this row's max from the FPU reduce at bf16 precision (measured; within 1 << 16 of the true
-                // max's bits, so within 1 << 16 in key space): skip the row when its key + 2 bf16 ulps <= thr
-                const uint32_t km = key_of(mx[b * 16]);
-                if (km <= 0xffffffffu - (1u << 17) && km + (1u << 17) <= thr) {
-                    continue;
-                }
-            }
-            for (uint32_t face = 0; face < 2; ++face) {
-                const uint32_t* row = t + face * TH * 16 + b * 16;
-                for (uint32_t c = 0; c < 16; ++c) {
-                    const uint32_t k = key_of(row[c]);
-                    if (k > thr) {
-                        heap_replace_root(key, id, k, vbase + face * 16 + c);
-                        thr = key[0];
-                    }
-                }
-            }
-        }
+        lmtopk::scan_tile<TH>(t, mx, 0, BW, hkey, hid, vbase);
         noc_async_writes_flushed();
         cb_pop_front(cb_lg, 1);
         cb_pop_front(cb_mx, 1);
+    }
+    if constexpr (BW < B) {
+        do {
+            invalidate_l1_cache();
+        } while (*done != 1);
+        invalidate_l1_cache();
     }
     // candidates: two 32x32 tiles per tensor; element (row b, col j) of a tile at face (b/16)*2 + j/16
     for (uint32_t q = 0; q < 2; ++q) {
