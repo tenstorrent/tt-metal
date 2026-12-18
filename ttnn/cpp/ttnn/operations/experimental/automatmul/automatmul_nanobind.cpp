@@ -320,6 +320,7 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("batch", &prim::WeightLayout::batch)
         .def_ro("bpb", &prim::WeightLayout::bpb)
         .def_ro("dsh", &prim::WeightLayout::dsh)  // NAT6
+        .def_ro("tw", &prim::WeightLayout::tw)  // NAT8: the weight's tile width (32, or 16 for 32x16 tiles)
         .def_ro("l1_banks", &prim::WeightLayout::l1_banks)  // NWT R3: an L1 weight's banks (0: DRAM)
         .def_ro("l1_bps", &prim::WeightLayout::l1_bps)  // NWT-3: batches per shard of an in-place batched weight
         .def_ro("l1_shard_cores", &prim::WeightLayout::l1_shard_cores)  // NWT-3: its shard cores (logical)

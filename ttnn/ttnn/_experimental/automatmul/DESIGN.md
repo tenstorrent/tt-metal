@@ -13598,6 +13598,31 @@ the split path's 2D program writes the chunk tensors itself:
 - The fused path (the gather fused with the 2D program) still slices, as does a call without a 2D plan, SwiGLU,
   a sharded memory_config or unequal `chunk_sizes`; each slice is recorded in the weight's `last_info()["io"]`.
 - Test: `test_automatmul_ccl_chunks.py`; race: `p_race_och.py` (the crossing writes, both consumer NoCs).
+- Device (2026-12-18): the first build wrote every chunk into chunk 0 (QB2 291947: mm2d wrote the output's address as
+  each chunk slot's value and the arg-table conversion derives a fixup's offset from the value). Fixed: the program
+  factory (and the collective launches) set each chunk slot's value to its chunk's address first; QB2 293172: the split
+  path's chunks 16 / 16, race 4 x 100k clean. Native chunks stay off by default (CCL_OCHUNK=1 for the split path,
+  CCL_OCHUNK_FUSED=1 for the fused program's, unchecked) until the chunked bench's process kill (291947 / 293572, the
+  first S 2048 arm after native chunk calls) is explained; chunked calls slice.
+
+**F21, (a) / L1 weight, (b) / C3 (GCL4, after the landing; tt-metal acceptance from GCL4's probes, Galaxy 291832).**
+- F21: tt-metal's MMRS signatures' `fused_activation` runs as the split path's matmul activation (bias included),
+  before the reduction, as tt-metal applies it (probe rs_relu, PCC 1.0 against the per-partial activation).
+- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): HELD, still refused. Served by the split
+  path it ran 1.12 / 1.07 x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048); it is served when the fused AG reads
+  it (open).
+- C3: an L1 output with a 2D shard spec is written by the fused AG program's 2D writers through its TensorAccessor
+  (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
+  apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.
+
+**F22: SwiGLU with a bias.** tt-metal's fused AG takes `fuse_swiglu` with a `bias_tensor` and adds the bias before
+the gate / up fold (Galaxy 293045 probe: PCC 1.0 against that order). automatmul refused it. Now the 2D program fuses
+the row bias of the paired width before the fold (mm2d_compute: the bias pass, then `epi_pack<2>`), so matmul_io plans
+a SwiGLU + bias call on the 2D program (forced; any other plan or bias shape is refused before anything runs, and a
+TT_FATAL guards the unfused case, whose bias after the fold would be wrong). all_gather_matmul serves it on the split
+path (the fused AG keeps refusing it: a forced fused path raises). HELD (not on the head): the 100k race returned NaN on the transposed 2D grid (QB2 293572, S 1024, N' 4352,
+tr 1; S 512 tr 0 clean): a bias with SwiGLU stays refused until the transposed program's bias pass is fixed. The
+compute change (the bias pass's `epi_pack<2>`) stays in mm2d_compute; no host path builds it.
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
@@ -13701,85 +13726,6 @@ transaction id per read).** Class H for the quantities each part isolates.
   the wait away in the model.
 - Open: hol_waits under-prices deep same-door blocks (q36 pcn 1 ibw 16: core term 158 us against 200-217 measured).
   - Probe 291878 (above) measured the law. Pricing φ into plan_sparse is SPM4's step (§4 GDDR-1).
-### 2.73 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
-
-**The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
-3: ttnn.linear's strings exp, sqrt, rsqrt, recip, log, log1p, log2, log10, sin, cos, sinh, cosh, abs, sign, square,
-xielu, hardmish, mish, mish_approx, and any other ttnn.UnaryOpType / UnaryWithParam) ran after the call as one
-`ttnn.unary_chain` (USE §2.40; py `_matmul` and `_gcb_matmul`): one more op, the output read and written once more.
-tt-metal does the same for `linear(activation=...)` without core_grid (matmul.cpp:399-405 trailing_activation, :499
-unary_chain: for *every* activation, fused list included) and TT_THROWs on any other op in
-`program_config.fused_activation` (matmul_utilities.hpp get_activation_type). Inventory of every op around our
-programs: scratchpad/nat12/inventory.md.
-
-**Change.** Such an op is the key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 the parameters'
-fp32 bits; py `_unary_key`) and runs in the program: tt-metal's own SFPU code for it (unary_op_utils `get_defines`,
-id ACTIVATION, idst i_: the defines its unary program and its bmm / minimal_matmul kernels use) on the math thread over
-each final subblock's Dst tiles, after the fused bias, right before the commit (`amm_epi.h` AMM_MATH_EPI, shared with
-GCB4's pipes, GCB4's section "Native epilogue"). Kernels: compute.cpp (BANDS, GATHER, ROWS, GCB) as GCB4 wrote it, and
-mm2d_compute.cpp (1D, 2D, batched; the collectives' 2D programs, which GCL wires): AMM_MATH_EPI(n) runs the op's init
-then the op (BH LLK: reciprocal's, typecast's, unary max / min's, signbit's and the compare-with-zero ops' SFPU init
-reprograms ADDR_MOD_6, which mm_fast.h's row MOP also uses), and mm2d_compute re-inits the matmul (matmul_block_init +
-row_mop_init) after it for the next subblock, as its bias pass does. math_approx_mode: tt-metal's unary program runs
-every op with math_approx_mode false (unary_program_factory.cpp:545), and so does every automatmul program, so the
-numerics are tt-metal's op on the fp32 Dst value (tt-metal's chain applies it to the rounded output: ours is at least
-as accurate, notably for a bf8 / bf4 output); the op's own fast / approximate parameter (exp's, mish_approx's, ...) is
-passed as given. Host: `hw::act_defines` builds them through a builder amm_unary.cpp registers (the planner and the
-program builders compile without ttnn's unary headers: the offline harnesses link). After an unfused bias (R9a / R9c)
-the op rides in the bias add's post-activations (binary_ng runs the same SFPU code), as before for the fused list.
-
-**Beyond tt.** `program_config.fused_activation` with any unary op now runs (fused) where tt-metal's matmul TT_THROWs;
-`activation=` with any op is one program where ttnn.linear runs two.
-
-**Dedicated-kernel ops (NAT13, 2026-12-18).** tt-metal's unary program runs seven ops with their own compute kernels
-(unary_op_utils `get_compute_kernel_path` / `uses_dedicated_compute_kernel`): HARDSWISH, LOGSIGMOID, LGAMMA, LOGIT and
-IDENTITY get empty defines from `get_defines` (an identity), WHERE_TSS and MAC_TSS defines over Dst tiles 1 and 2 that
-their kernels fill with the scalars first. Fused as they came, the epilogue computed x for the first four and
-overwrote the neighbouring output tiles for the last two (NAT12's tree; ttnn.linear accepts all seven as a
-UnaryWithParam activation and runs them by unary_chain). `hw::unary_act_defines` now builds them on the one Dst tile
-(amm_unary.cpp `dedicated_defines`) from tt-metal's generic SFPU ops, each op's init right before its call, as tt-metal's
-own unary chains do (SFPU_OP_CHAIN_0; SFPU_OP_INIT_ACTIVATION empty, SFPU_OP_FUNC_ACTIVATION the chain):
-- MAC_TSS(b, c) = mul_unary(b), add_unary(c) (two fp32 roundings where tt-metal's mac_tile has one);
-- WHERE_TSS(t, f) = unary_ne(0) (1 / 0), mul_unary(t - f), add_unary(f): t - f is rounded to fp32 once, so the true
-  branch is t to within one fp32 rounding of max(|t|, |f|) (exact when f = 0 or t = f);
-- LOGSIGMOID = neg, softplus(beta 1, threshold 20), neg (-softplus(-x); tt-metal's kernel uses its fast exp);
-- LOGIT(eps) = [clamp_tss(min(eps, 1 - eps), max(eps, 1 - eps)) when eps >= 0, as tt-metal], recip, add_unary(-1),
-  log, neg (-log(1 / x - 1)): one value per lane cannot hold both x and 1 - x, so near x = 1 the absolute error is
-  about u / (1 - x) (u = 2^-24) where tt-metal's x / (1 - x) keeps u; below the bf16 output rounding for 1 - x > 2^-15;
-- IDENTITY = nothing; HARDSWISH = tt-metal's hardsigmoid init (Prgm0 = 1 / 6, Prgm1 = 0.5) and one SFPU pass
-  x * _relu_max_body_(x Prgm0 + Prgm1, 1) written as a lambda in the FUNC define (`_llk_math_eltwise_unary_sfpu_params_`).
-LGAMMA's kernel needs five Dst tiles (Stirling, the reflection's sin and floor, where): no one-tile form, so the package
-runs it after the call by one ttnn.unary_chain (py `_UNARY_AFTER`, recorded in last_info io), as ttnn.linear runs every
-activation; a native form needs scratch Dst tiles beside the subblock (§4 NAT13-1). The probe measures the chains as built
-(test_unary_cycles; job 292986 used a Python mirror of these defines on the older tree,
-test_dedicated_defines_mirror checks the mirror against the C++). Accuracy: test_dedicated_ops compares each against
-torch and against tt-metal's own unary_chain on the same values (identity weight): NAT13_DED.
-
-**Parameter-only ops.** get_defines takes FILL, ROUND, RELU_MAX / MIN, POWER, POWER_ITERATIVE, HEAVISIDE, REMAINDER, FMOD,
-RDIV, RSUB, RPOW, the four *_UNARY_SFPU, the six UNARY_ compares, PRELU_SFPU, MAXIMUM / MINIMUM, CELU, SOFTCAP,
-POLYGAMMA, HARD / SOFTSHRINK, CLAMP_TSS, THRESHOLD only with parameters: the probe measures each at one representative
-parameter set (PARAM_OPS), and another set of the same op takes the dearest measured set. The bitwise and shift ops
-need an integer input (get_defines throws for a float matmul output; tt-metal's unary_chain refuses them there too).
-
-**sin against ttnn.sin (NAT13, QB2 293257, qb2-120-p01t01).** test_sin_vs_ttnn_sin: values uniform in [-r, r] (bf16, r = 1, 10, 30, 100, 1000) through an identity weight (the fp32 Dst holds them exactly), automatmul's fused sin vs ttnn.sin on the same values, against torch (float64). fp32 output: max error 5.96e-8 at every r, the same as ttnn.sin on a float32 tensor (mean 1.9e-9 .. 1.4e-8, equal to tt-metal's at every r); bf16 output: max 1.95e-3, mean 6.4e-4 .. 7.7e-4, the same as ttnn.sin on the bf16 tensor. Parity: the same SFPU code on the same value, so the range reduction does not lose accuracy up to |x| = 1000; the lower PCC GCB4 saw for in-kernel sin at |x| 30-100 is the matmul's own error amplified by sin's slope (a fixed absolute error in x is a large relative one in sin x), not the op.
-
-**Price (first principles, measured per op).** The op holds the math thread: each final subblock's math share grows by
-`tiles x tile + call` (cost2d / cost1d tails: `hw::act_cyc_arg` < 0 marks a math-thread epilogue, `act_math_part` goes
-into per_sub, `act_pack_part` into the pack side's pass; the serial tails (BANDS, ROWS, GCB and the closed forms that sum
-the epilogue) take its magnitude). `tile` and `call` (the op's init + the matmul re-init) are one measured hardware
-constant per op and parameter set (`hw::unary_table`): kernels/act_probe.cpp's AMM_MATH_ACT mode times AMM_MATH_EPI on
-8 and 2 fp32 Dst tiles (R = 8 / 264 passes differenced, the RISC wall clock in AICLK cycles), test_unary_cycles, every
-UnaryOpType tt-metal's get_defines takes. A parameter set not in the table takes the dearest measured set of the same op;
-an op not in the table is refused at planning (no price without a measurement; debug hook UNARY_BOUND=1 prices it at an
-upper bound, for the measuring job only). The per-application `call` is spread over 8 tiles (ACT_MATH_TILES_PER_CALL,
-the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13): QB2 exabox 293302 / 293390 (qb2-120-p01t01) and 292986 (qb2-120-p03t06), 2026-12-18, tree 313d2400ea1 with NAT13's test file (act_probe.cpp, amm_epi.h and mm2d_compute unchanged since): 122 parameter sets of 109 UnaryOpTypes, each term the dearer over the runs (the runs agree within 1 cycle per tile except LEZ, 22); about 0.6 s per op, the whole probe 80 s. Examples (cycles per tile / per application): abs 146 / 93, leaky_relu 218 / 95, exp 1011 / 122 (fast form 126 / 177), sin 879 / 134, erf 1314 / 150, sigmoid 1543 / 130, acosh 3247 / 143, IDENTITY 0 / 120 (the matmul re-init alone). Not in the table, by design: the pack-thread activations (relu and the ten KernelActivations: SOFTPLUS / HARDTANH / SELU never reach the UNARY path), LGAMMA (runs after the call, §4 NAT13-1), the bitwise and shift ops, DROPOUT and ZERO_POINT (get_defines throws for a float input; tt-metal's unary_chain refuses them on a matmul output too). RDIV first failed to build in the epilogue (293302 / 293390: tt-metal's unary kernels include rdiv.h and the Converter it needs unconditionally, get_macro_definition gives RDIV no switch): unary_act_defines adds SFPU_OP_RDIV_INCLUDE and SFPU_OP_BINOP_WITH_SCALAR_INCLUDE (292986: 434 / 77).
-
-**Two routes (NAT13, QB2 293039).** Fused is not always cheaper: the op's SFPU cycles land on the plan's own output cores, serial after the K loop, where ttnn.unary_chain spreads them over the whole grid. mish (2327 cycles per tile) at M 128, K 4096, N 4096 ran fused on 1D in 67.9 us against 51.4 for BANDS + unary_chain (the head's route) and 66.7 for tt-metal. So cost::plan_call prices both for a UNARY op on 32-row tiles with no forced plan: the best plan with it fused, and the best plan without it plus unary_after_us (ttnn.unary_chain: CONV_FIXED_US + the larger of the output's bytes read and written at CONV_GBPS and the op's measured SFPU cycles plus the copy and pack per tile, C_COPY + C_PACK_BF16, on ceil(tiles / cores) tiles per core at F_MAX, plus one application). The cheaper runs (CallPlan::act_after; a tie fuses), matmul_io applies the op in place after the call (ActAfterScope: no other caller of matmul() gets an unfused plan) and last_info io names it. As the row-major route (§2.74), this keeps every call at least as fast as the head's route; the op runs fused wherever that is cheaper (every cheap op: exp, abs, leaky_relu, sin at these shapes). The fused walk prices the op on every candidate (1D / 2D: act_cyc_arg in each configuration's per-subblock math share and out_tail; BANDS / ROWS: act_tail_cycles per member core), so a plan with more output cores (smaller blocks) wins for an expensive op before the after-route is considered (pharn, mish M 128 K 4096 N 4096 QB2: BANDS 28.7 -> 35.1, 1D 36.9 -> 43.8, 2D 33.8 -> 43.3 us with the op). Fused-vs-after is a priced choice bounded by tt-metal's own behaviour: ttnn.linear runs every activation by unary_chain after its matmul, so the after-route is at worst tt's structure on automatmul's matmul.
-
-**Offline (NAT13, nat12 3d67b4f55b3 vs the head a7736148d28).** 0 / 332 and 0 / 498 moves (no UNARY activation in the sets; the pack-thread activations' prices are unchanged), determinism (two runs equal), plan max 0.081 s warm under the gate's 8-way load, accuracy 551 identical (stamped -0.009 / 0.064), krn audit 857 OK with fabric off and on, 0 diff (the UNARY epilogue changes the compute kernel's defines only, no DRAM request). Mock JIT (a P150 mock, every plan family x exp / recip / sin / leaky_relu / mish and every dedicated-kernel op, RDIV, TYPECAST): 0 failures.
-
-**Device.** NAT12_DEVICE.
-
 ### 2.72 The TDP activity per role: the activation format, DRAM and NoC bytes from role-pure probes (CAL2, 2026-12-18)
 
 **Why.** §2.57 item 5 (CAL-1): the clock map is not a function of busy cycles alone. The activity G the solve reads
@@ -13912,6 +13858,170 @@ arms on one tree: old = `AMM_DEBUG=CAL2=0`, new = default, or forced configs; cm
 - **Decision:** CAL2's terms land behind `CAL2=1` (default off) with the probe API (role=, blk:<ibw>) and DESIGN; the
   joint landing (R2D5 il_starve, FIT4 BLKMAX, OWL1) re-checks them, together with CAL2-6 (padded subblocks) for the
   dt_dn_bf8 loss. Coordinator's call whether to accept the two QB2 losses for the residual gain instead.
+
+### 2.73 Weights in 32x16 tiles, read natively by the 1D and 2D programs (NAT8, NAT6-2, 2026-12-18)
+
+Branch `tcheda/automatmul-nat8` (head 96589ba8594 + NAT6 5275d15b4eb). Closes §4 NAT6-2. Tools:
+`scratchpad/nat8/` (`gates/`: INT's offline harness, + `h/pharn_t16.cpp` / `krn/krn_audit_t16.cpp` with a `w=t16`
+weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts).
+- **What tt-metal does.** ttnn.matmul takes an in1 in 32x16 tiles (ttnn.Tile((32, 16))); validation asks only in0
+  width == in1 height == 32. Nt is counted in in1-tile widths (get_N_dim(b, in1_tile) = N / 16), the CBs take their tile
+  from the tensors (in1: [32, 16], output and interm0: get_output_tile = [in0 h, in1 w] = [32, 16]), the in1 CB pages
+  are DRAM-aligned (in1_aligned_tile_size: bf8 544 -> 576 B, bf4 288 -> 320 B) and the compute is the stock
+  matmul_block, whose LLK runs the in1 32x16 MOP (llk_math_matmul.h matmul_configure_mop is_in1_32x16). Exabox 291640:
+  PCC 0.99997, output in [32, 16] tiles.
+- **What automatmul does now (mirror).** WeightLayout::tw = 16: the weight is Nt = N / 16 pages of 32x16 tiles,
+  tb = their DRAM-aligned bytes (hw::tile_bytes(d, 16)), read tile by tile through its TensorAccessor (il: DRAM
+  interleaved, any DRAM-sharded layout (dsh), L1 interleaved / WIDTH / BLOCK_SHARDED, as the 32x32 il weights). The 1D
+  and 2D programs give the in1 / output / partials CBs TileDescriptor(32, 16) (the kernels take tile sizes from the
+  CBs: get_tile_size, the aligned in1 stride; AMM_OW_TB = the [32, 16] page), run matmul_block (AMM_FAST_MM off:
+  mm_fast.h's row MOP is 32x32-only), whole subblocks (no remainder / padded subblock), and write the output in
+  [th, 16] tiles (bands_output_spec / tra_output_spec / the L1S spec: Tile({th, w.tw})). No kernel source changed.
+  output_tensor / output_tile take [32, 16] (native_matmul, matmul_io, the Python output_tile check).
+- **Pricing, from what the FPU does (cost2d / cost1d, Cfg::tw).** Per tile pair the in1 32x16 MOP issues 8 MVMULs per
+  fidelity phase (4 8-row groups x 1 output face column x 2 K faces; 16 for 32x32): mv = 8 x phases, the hardware's
+  count. The in1 tile's SrcA unpack (one UNPACR of 2 faces, llk_unpack_AB_matmul.h) keeps the measured 16 / 17 cycles
+  of a 4-face tile, a bound: the measurement does not split them into per-tile and per-datum parts. (First priced at
+  half, a datum rate; exabox 292040 QB2 measured the 1D 1 x 1 subblock pick of M 512, K = N = 4096 bf8 HiFi2 at 212.7 us
+  against 157.9 priced and 192.7 for tt-metal's best (1.10): the per-tile part dominates. With the bound the pick moves
+  to 4 x 1 subblocks, which reuse the in1 tile down the column.) The activation's re-unpack (+9; 16 + 9 / sh) is of the 32x32 in0 tile, unchanged; matmul_block's
+  C_MMB_PAIR and the subblock call C_SUB_CALL are per call, unchanged. The FPU duty of the TDP activity (kernel_busy,
+  busy_1d, the grids' busy_lo) counts 8 MVMULs per pair. Output pages are half a 32x32 tile's bytes (oscale x 16 / 32:
+  every output byte, page and door term), the partials CB tile 32 x 16 fp32 (2048 B). Bounds, not fits: the pack
+  thread per [32, 16] tile, the partials reload and c_blk keep their 32x32-tile values (a 2-face tile moves half the
+  datums, at most a 4-face tile's time; the measured section costs are not split into per-face and per-tile parts).
+- **Plan classes.** 1D and 2D (both read tile by tile). 2D at Mt = 1 runs one grid row (11-12 cores; decode M = 32,
+  K = N = 4096 bf8: 133 us priced) where 1D's slices span the grid (58 us priced), so both are offered and priced.
+  Not offered, with the reason: BANDS / ROWS / GATHER (strip / bank-anchored weight reads of 32-wide columns, 32x32 CBs:
+  a weight read tile by tile is 1D / 2D only, as every il weight); the batched and sparse programs (refused at wrap:
+  a batched or expert weight in 32x16 tiles); the fused collectives (refused: their programs and gathers are 32x32).
+- **Refused, with the reason.** (a) transpose_b and Tile((32, 16), transpose_tile=True): Blackhole's LLK has no
+  transposed in1 32x16 MOP (llk_math_matmul.h asserts "Transpose with input 1 dimensions 32x16 not supported");
+  (b) a bias other than a [1, N] bf16 / fp32 row in 32x16 tiles (an add after needs 32x32 tiles: binary_ng's check;
+  a block-float 32x16 bias page, 544 / 288 B, is not DRAM-aligned in the bias CB). A [1, N] bias in the output's
+  [32, 16] tiles is fused by 1D / 2D: its pages line up with the output's 16-wide columns (the in1 sender's FUSE_BIAS
+  read, page = the bias CB's [32, 16] tile), the bias and scratch CBs carry 32x16 tiles and the bias pass
+  (add_tiles_bcast_rows) runs on 2-face tiles; bias_tb and the scratch priced at [32, 16] bytes; (c) an
+  activation in 16x32 / 8x32 tiles (the 1D / 2D programs read 32-row tiles; no retile: ttnn's untilize of tiny tiles
+  is wrong on BH); (d) an L1-sharded input or output (the L1S / GATHER programs are 32x32; no reshard);
+  (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH); (f) transpose_a and (g) a float32
+  activation with a bfloat4_b output: both came out wrong on device with 32x16 weight tiles (exabox 292611 QB2: PCC
+  -0.005 / 0.009; every other activation / output dtype pair right, bf4 outputs at tt-metal's own 0.984), cause not
+  found (§4 NAT8-3). What tt-metal does on each: see the probe below.
+- **Block-float outputs in [32, 16] tiles: refused (§4 NAT8-2).** After the writer fix below they matched tt on QB2
+  (292611), but on Galaxy (292436, tree d2bc9455f65) bf16-in / bf8-out came out wrong (PCC 0.004) and, under the fabric
+  bit on a 1 x 2 submesh, bf8 / bf4 outputs differed from die to die, while other bf8 / bf4-output calls were right:
+  an intermittent fault of the 544 / 288 B pages (their L1 offsets in the output CB are not 64 B-aligned) is the lead.
+  Refused before any device work until the output CB steps by aligned pages.
+- **Block-float outputs in [32, 16] tiles: a writer fix (kept).** exabox 292041 (Galaxy) gave PCC nan / 0.00 for bf8 / bf4
+  outputs on the 1D plan: 1D's DRAM writer (amm_out_r1.h, the in0 RISC on NoC1) addressed page p at bank offset
+  (p / 8) x tile bytes, but a [32, 16] bf8 / bf4 page is 544 / 288 B and the buffer's page stride is DRAM-aligned
+  (576 / 320 B). The writer now steps by the aligned page (PS; every 32x32 tile size is a multiple of 64, so PS == TB
+  and the code is the same as before for them). The 2D writers address pages through the output's TensorAccessor
+  (aligned already).
+- **Device, first run (exabox 292041 Galaxy, tree 98c253d29a4; test_automatmul_nat8.py, plain and under the fabric
+  bit on a 1 x 2 submesh, identical):** 54 passed: every weight dtype (bf16 / bf8 / bf4 / fp32) at M 32-512, K
+  256-2048, N 16-2048 incl. N % 32 == 16, each within 1e-4 PCC of ttnn.matmul on the same tensors; LoFi / HiFi2 /
+  HiFi4; the spill (K 4096 / 8192, fp32 and bf16 Dst) vs ttnn.matmul; DRAM interleaved / DRAM WIDTH_SHARDED / L1
+  interleaved / L1 WIDTH_SHARDED weights; bf16 / bf8 / fp32 activations with bf16 / fp32 outputs; output_tensor in
+  place, output_tile; the prepared-weight comparison; forced 1D and 2D at M 32 / 256 / 1024; planning; the fused
+  32x16 bias (1D / 2D, with silu, bf16 / fp32 bias); the refusals. 15 failed: the bf8 / bf4 outputs on the 1D plan
+  (the writer's page stride, fixed below), the activation cells, where ttnn.linear (the reference) raised: tt-metal
+  runs linear's activation= as a trailing unary_chain, which takes 32x32 tiles only ("Unary supports only 32x32
+  tiles, but the input tensor has a 32x16 tile"), so ttnn.linear refuses every activation with a 32x16 weight
+  (automatmul fuses them: beyond tt), and a test check that counted the batch fold's view as a conversion (fixed).
+- **Epilogue on [32, 16] tiles (the 4-face question).** The in1 32x16 MOP writes the output tile's two faces to Dst
+  rows 0-31 of the tile's slot (DEST rows 0-15 for in0 rows 0-15, 16-31 for 16-31: ADDR_MOD_1/2/4 of the MOP), the
+  region of faces 0-1 of a 32x32 slot. act_half's 16-row form (AMM_ACT_HALF, AMM_ACT_ROWS 16: VectorMode::R, the
+  macro schedule's 16 SFPU rows per tile) covers exactly that, so the bf16-grade forms run there (priced
+  act_cycles(key, 16)); tt-metal's own forms (whole tile, VectorMode::RC: math_approx_mode=False, selu, ...) also run
+  on faces 2-3, which hold no output (the packer packs 2 faces), as tt-metal runs them. The packer's ReLU is per packed
+  datum. Device check: test_automatmul_nat8.py::test_w16_activation (both forms, vs torch and ttnn.linear).
+- **Offline gates (scratchpad/nat8/gates, base = 45ebfb9015c):** 332 + 498 picks: 0 changed (6b07c4a109c), both runs
+  identical (determinism), planning max 0.075 s; 551 accuracy identical (stamped -0.009 / 0.064, solved +0.004 /
+  0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base. 32x16 cases (cases_t16.txt, 9
+  calls, 1D and 2D programs): krn audit 0 / 9 exposed fabric off and on (doors OK: the il reads take the accessor's
+  doors as 32x32 il weights; a bf16 32x16 tile is 1024 B, the fp32 one 2048 B split under the fabric bit), planning
+  <= 23 ms.
+
+### 2.75 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
+
+**The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
+3: ttnn.linear's strings exp, sqrt, rsqrt, recip, log, log1p, log2, log10, sin, cos, sinh, cosh, abs, sign, square,
+xielu, hardmish, mish, mish_approx, and any other ttnn.UnaryOpType / UnaryWithParam) ran after the call as one
+`ttnn.unary_chain` (USE §2.40; py `_matmul` and `_gcb_matmul`): one more op, the output read and written once more.
+tt-metal does the same for `linear(activation=...)` without core_grid (matmul.cpp:399-405 trailing_activation, :499
+unary_chain: for *every* activation, fused list included) and TT_THROWs on any other op in
+`program_config.fused_activation` (matmul_utilities.hpp get_activation_type). Inventory of every op around our
+programs: scratchpad/nat12/inventory.md.
+
+**Change.** Such an op is the key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 the parameters'
+fp32 bits; py `_unary_key`) and runs in the program: tt-metal's own SFPU code for it (unary_op_utils `get_defines`,
+id ACTIVATION, idst i_: the defines its unary program and its bmm / minimal_matmul kernels use) on the math thread over
+each final subblock's Dst tiles, after the fused bias, right before the commit (`amm_epi.h` AMM_MATH_EPI, shared with
+GCB4's pipes, GCB4's section "Native epilogue"). Kernels: compute.cpp (BANDS, GATHER, ROWS, GCB) as GCB4 wrote it, and
+mm2d_compute.cpp (1D, 2D, batched; the collectives' 2D programs, which GCL wires): AMM_MATH_EPI(n) runs the op's init
+then the op (BH LLK: reciprocal's, typecast's, unary max / min's, signbit's and the compare-with-zero ops' SFPU init
+reprograms ADDR_MOD_6, which mm_fast.h's row MOP also uses), and mm2d_compute re-inits the matmul (matmul_block_init +
+row_mop_init) after it for the next subblock, as its bias pass does. math_approx_mode: tt-metal's unary program runs
+every op with math_approx_mode false (unary_program_factory.cpp:545), and so does every automatmul program, so the
+numerics are tt-metal's op on the fp32 Dst value (tt-metal's chain applies it to the rounded output: ours is at least
+as accurate, notably for a bf8 / bf4 output); the op's own fast / approximate parameter (exp's, mish_approx's, ...) is
+passed as given. Host: `hw::act_defines` builds them through a builder amm_unary.cpp registers (the planner and the
+program builders compile without ttnn's unary headers: the offline harnesses link). After an unfused bias (R9a / R9c)
+the op rides in the bias add's post-activations (binary_ng runs the same SFPU code), as before for the fused list.
+
+**Beyond tt.** `program_config.fused_activation` with any unary op now runs (fused) where tt-metal's matmul TT_THROWs;
+`activation=` with any op is one program where ttnn.linear runs two.
+
+**Dedicated-kernel ops (NAT13, 2026-12-18).** tt-metal's unary program runs seven ops with their own compute kernels
+(unary_op_utils `get_compute_kernel_path` / `uses_dedicated_compute_kernel`): HARDSWISH, LOGSIGMOID, LGAMMA, LOGIT and
+IDENTITY get empty defines from `get_defines` (an identity), WHERE_TSS and MAC_TSS defines over Dst tiles 1 and 2 that
+their kernels fill with the scalars first. Fused as they came, the epilogue computed x for the first four and
+overwrote the neighbouring output tiles for the last two (NAT12's tree; ttnn.linear accepts all seven as a
+UnaryWithParam activation and runs them by unary_chain). `hw::unary_act_defines` now builds them on the one Dst tile
+(amm_unary.cpp `dedicated_defines`) from tt-metal's generic SFPU ops, each op's init right before its call, as tt-metal's
+own unary chains do (SFPU_OP_CHAIN_0; SFPU_OP_INIT_ACTIVATION empty, SFPU_OP_FUNC_ACTIVATION the chain):
+- MAC_TSS(b, c) = mul_unary(b), add_unary(c) (two fp32 roundings where tt-metal's mac_tile has one);
+- WHERE_TSS(t, f) = unary_ne(0) (1 / 0), mul_unary(t - f), add_unary(f): t - f is rounded to fp32 once, so the true
+  branch is t to within one fp32 rounding of max(|t|, |f|) (exact when f = 0 or t = f);
+- LOGSIGMOID = neg, softplus(beta 1, threshold 20), neg (-softplus(-x); tt-metal's kernel uses its fast exp);
+- LOGIT(eps) = [clamp_tss(min(eps, 1 - eps), max(eps, 1 - eps)) when eps >= 0, as tt-metal], recip, add_unary(-1),
+  log, neg (-log(1 / x - 1)): one value per lane cannot hold both x and 1 - x, so near x = 1 the absolute error is
+  about u / (1 - x) (u = 2^-24) where tt-metal's x / (1 - x) keeps u; below the bf16 output rounding for 1 - x > 2^-15;
+- IDENTITY = nothing; HARDSWISH = tt-metal's hardsigmoid init (Prgm0 = 1 / 6, Prgm1 = 0.5) and one SFPU pass
+  x * _relu_max_body_(x Prgm0 + Prgm1, 1) written as a lambda in the FUNC define (`_llk_math_eltwise_unary_sfpu_params_`).
+LGAMMA's kernel needs five Dst tiles (Stirling, the reflection's sin and floor, where): no one-tile form, so the package
+runs it after the call by one ttnn.unary_chain (py `_UNARY_AFTER`, recorded in last_info io), as ttnn.linear runs every
+activation; a native form needs scratch Dst tiles beside the subblock (§4 NAT13-1). The probe measures the chains as built
+(test_unary_cycles; job 292986 used a Python mirror of these defines on the older tree,
+test_dedicated_defines_mirror checks the mirror against the C++). Accuracy: test_dedicated_ops compares each against
+torch and against tt-metal's own unary_chain on the same values (identity weight): NAT13_DED.
+
+**Parameter-only ops.** get_defines takes FILL, ROUND, RELU_MAX / MIN, POWER, POWER_ITERATIVE, HEAVISIDE, REMAINDER, FMOD,
+RDIV, RSUB, RPOW, the four *_UNARY_SFPU, the six UNARY_ compares, PRELU_SFPU, MAXIMUM / MINIMUM, CELU, SOFTCAP,
+POLYGAMMA, HARD / SOFTSHRINK, CLAMP_TSS, THRESHOLD only with parameters: the probe measures each at one representative
+parameter set (PARAM_OPS), and another set of the same op takes the dearest measured set. The bitwise and shift ops
+need an integer input (get_defines throws for a float matmul output; tt-metal's unary_chain refuses them there too).
+
+**sin against ttnn.sin (NAT13, QB2 293257, qb2-120-p01t01).** test_sin_vs_ttnn_sin: values uniform in [-r, r] (bf16, r = 1, 10, 30, 100, 1000) through an identity weight (the fp32 Dst holds them exactly), automatmul's fused sin vs ttnn.sin on the same values, against torch (float64). fp32 output: max error 5.96e-8 at every r, the same as ttnn.sin on a float32 tensor (mean 1.9e-9 .. 1.4e-8, equal to tt-metal's at every r); bf16 output: max 1.95e-3, mean 6.4e-4 .. 7.7e-4, the same as ttnn.sin on the bf16 tensor. Parity: the same SFPU code on the same value, so the range reduction does not lose accuracy up to |x| = 1000; the lower PCC GCB4 saw for in-kernel sin at |x| 30-100 is the matmul's own error amplified by sin's slope (a fixed absolute error in x is a large relative one in sin x), not the op.
+
+**Price (first principles, measured per op).** The op holds the math thread: each final subblock's math share grows by
+`tiles x tile + call` (cost2d / cost1d tails: `hw::act_cyc_arg` < 0 marks a math-thread epilogue, `act_math_part` goes
+into per_sub, `act_pack_part` into the pack side's pass; the serial tails (BANDS, ROWS, GCB and the closed forms that sum
+the epilogue) take its magnitude). `tile` and `call` (the op's init + the matmul re-init) are one measured hardware
+constant per op and parameter set (`hw::unary_table`): kernels/act_probe.cpp's AMM_MATH_ACT mode times AMM_MATH_EPI on
+8 and 2 fp32 Dst tiles (R = 8 / 264 passes differenced, the RISC wall clock in AICLK cycles), test_unary_cycles, every
+UnaryOpType tt-metal's get_defines takes. A parameter set not in the table takes the dearest measured set of the same op;
+an op not in the table is refused at planning (no price without a measurement; debug hook UNARY_BOUND=1 prices it at an
+upper bound, for the measuring job only). The per-application `call` is spread over 8 tiles (ACT_MATH_TILES_PER_CALL,
+the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13): QB2 exabox 293302 / 293390 (qb2-120-p01t01) and 292986 (qb2-120-p03t06), 2026-12-18, tree 313d2400ea1 with NAT13's test file (act_probe.cpp, amm_epi.h and mm2d_compute unchanged since): 122 parameter sets of 109 UnaryOpTypes, each term the dearer over the runs (the runs agree within 1 cycle per tile except LEZ, 22); about 0.6 s per op, the whole probe 80 s. Examples (cycles per tile / per application): abs 146 / 93, leaky_relu 218 / 95, exp 1011 / 122 (fast form 126 / 177), sin 879 / 134, erf 1314 / 150, sigmoid 1543 / 130, acosh 3247 / 143, IDENTITY 0 / 120 (the matmul re-init alone). Not in the table, by design: the pack-thread activations (relu and the ten KernelActivations: SOFTPLUS / HARDTANH / SELU never reach the UNARY path), LGAMMA (runs after the call, §4 NAT13-1), the bitwise and shift ops, DROPOUT and ZERO_POINT (get_defines throws for a float input; tt-metal's unary_chain refuses them on a matmul output too). RDIV first failed to build in the epilogue (293302 / 293390: tt-metal's unary kernels include rdiv.h and the Converter it needs unconditionally, get_macro_definition gives RDIV no switch): unary_act_defines adds SFPU_OP_RDIV_INCLUDE and SFPU_OP_BINOP_WITH_SCALAR_INCLUDE (292986: 434 / 77).
+
+**Two routes (NAT13, QB2 293039).** Fused is not always cheaper: the op's SFPU cycles land on the plan's own output cores, serial after the K loop, where ttnn.unary_chain spreads them over the whole grid. mish (2327 cycles per tile) at M 128, K 4096, N 4096 ran fused on 1D in 67.9 us against 51.4 for BANDS + unary_chain (the head's route) and 66.7 for tt-metal. So cost::plan_call prices both for a UNARY op on 32-row tiles with no forced plan: the best plan with it fused, and the best plan without it plus unary_after_us (ttnn.unary_chain: CONV_FIXED_US + the larger of the output's bytes read and written at CONV_GBPS and the op's measured SFPU cycles plus the copy and pack per tile, C_COPY + C_PACK_BF16, on ceil(tiles / cores) tiles per core at F_MAX, plus one application). The cheaper runs (CallPlan::act_after; a tie fuses), matmul_io applies the op in place after the call (ActAfterScope: no other caller of matmul() gets an unfused plan) and last_info io names it. As the row-major route (§2.74), this keeps every call at least as fast as the head's route; the op runs fused wherever that is cheaper (every cheap op: exp, abs, leaky_relu, sin at these shapes). The fused walk prices the op on every candidate (1D / 2D: act_cyc_arg in each configuration's per-subblock math share and out_tail; BANDS / ROWS: act_tail_cycles per member core), so a plan with more output cores (smaller blocks) wins for an expensive op before the after-route is considered (pharn, mish M 128 K 4096 N 4096 QB2: BANDS 28.7 -> 35.1, 1D 36.9 -> 43.8, 2D 33.8 -> 43.3 us with the op). Fused-vs-after is a priced choice bounded by tt-metal's own behaviour: ttnn.linear runs every activation by unary_chain after its matmul, so the after-route is at worst tt's structure on automatmul's matmul.
+
+**Offline (NAT13, nat12 3d67b4f55b3 vs the head a7736148d28).** 0 / 332 and 0 / 498 moves (no UNARY activation in the sets; the pack-thread activations' prices are unchanged), determinism (two runs equal), plan max 0.081 s warm under the gate's 8-way load, accuracy 551 identical (stamped -0.009 / 0.064), krn audit 857 OK with fabric off and on, 0 diff (the UNARY epilogue changes the compute kernel's defines only, no DRAM request). Mock JIT (a P150 mock, every plan family x exp / recip / sin / leaky_relu / mish and every dedicated-kernel op, RDIV, TYPECAST): 0 failures.
+
+**Device.** NAT12_DEVICE.
 
 ## 3. Rejected or removed: do not retry
 
@@ -16253,16 +16363,37 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - GCL3 (§2.55): device checks after this section was written: QB2 290788 50 / 50 bench points at or below tt
     (geomean 0.685); Galaxy 290786 63 / 65 (geomean 0.763), two bf8 q_gdn_out points still above tt (GCL3-2).
 
-- **NAT6-2: weight tiles 32x16 (open, counts against the bar).** tt-metal's matmul takes an in1 in 32x16 tiles (output
-  tiles [th, 16]; exabox 291640 PCC 0.99997). automatmul has no 16-wide tile path (CBs, matmul_block, writers, the
-  pricing's tile bytes) and ttnn cannot retile 32x16 tiles correctly on BH (untilize wrong, measured 2026-12-01).
-  No call site in models/ (grep 2026-12-18).
+- **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.73).** Native in the 1D / 2D programs (output in [32, 16] tiles).
+  Left: the configurations §2.73 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
+  batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+- **NAT8-2: block-float outputs with 32x16 weight tiles (refused, §2.73).** tt-metal serves them (bf8 0.99994, bf4
+  0.98437). Fix: output CB pages DRAM-aligned (576 / 320 B) and every writer's L1 offset by the page size; then the
+  race and a die-to-die check under the fabric bit.
+- **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles (refused, §2.73 (f) / (g)).** Wrong
+  data on device (292611). Suspects: the in0 transpose pass's unpacker / packer reconfiguration back to 2-face tiles
+  (transpose_init / pack_reconfig_data_format on the 4-face in0 CB), and the bf4 pack after a tf32 SrcB. Not probed on
+  tt-metal yet.
+- **NAT8-4: 32x16 prices against the device (QB2 exabox 292611, tree 3d16f62fd0d; ABBA, forced 1D / 2D, us priced /
+  measured).** decode M 32 K = N = 4096 bf8: 1D 58.3 / 65.0, 2D 133.4 / 102.6; M 128 N 1040 bf16: 1D 20.8 / 21.7,
+  2D 27.9 / 24.5; M 512 K = N = 4096 bf8: 1D (4 x 1) 159.5 / 200.0, 2D 186.3 / 188.8; M 1024 K 8192 N 1536 bf8 LoFi:
+  2D 169.1 / 154.6; M 4096 K 4096 N 2048: 2D 454.8 / 627.5; M 256 bf4 LoFi + silu (math_approx_mode=False): 1D 54.0 /
+  54.6, 2D 57.2 / 46.6. The 2D in1 exposure (exp_in1) is over-priced where it binds (decode, M 128, bf4: the tile-by-tile
+  read of 576 / 320 B pages), the 1D compute under-priced at M 512 (matmul_block on 1-column subblocks), the 2D compute
+  at M 4096 under-priced (or its solved clock high). Two picks are over tt-metal's best on the same I/O for it: M 512
+  (1D 200.0 vs tt 2D 192.6, 1.04; our 2D 188.8 would be 0.98) and M 256 bf4 + silu (1D 54.6 vs tt 2D + fused silu
+  45.5, 1.20; our 2D 46.6, 1.025). Galaxy (292436, tree d2bc9455f65), new / tt's best: decode 68.7 / 68.1 (1.009, 1D),
+  M 128 0.935, M 512 284.0 / 255.9 (1.11, 1D; our 2D 250.2 would be 0.98), M 1024 LoFi 0.893, M 4096 0.954, bf4 + silu
+  44.6 / 44.5 (1.002, 2D picked there). Open: per-mechanism stamps (the il reader's small pages, matmul_block's per-call
+  cost on 1-column subblocks) before any price change.
+- **NAT8-1: the pack, reload and c_blk of [32, 16] tiles are priced at their 32x32 values (bounds, §2.73).** A
+  one-core stamp of the pack section and the partials reload with 2-face tiles (act_probe / CMO's AMM_SKIP_MM probe)
+  would replace them; they bind only at small K blocks (pack-bound subblocks) and in the last block's reload.
 - **NAT6-1: the il price of a DRAM-sharded weight (WeightLayout::dsh).** A weight read tile by tile whose pages are
   not interleaved (ND / HEIGHT / other WIDTH_SHARDED, batched non-HS) is priced with the interleaved page map (each K
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
-- **NAT13-1 (2026-12-18, §2.73 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
+- **NAT13-1 (2026-12-18, §2.75 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
   kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
   a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for

@@ -59,7 +59,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, mmb, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg] = c;
+           tra, mmb, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tw] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -105,6 +105,7 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("natw", natw);
     fn("bq", bq);
     fn("bg", bg);
+    fn("tw", tw);  // NAT8: the weight's tile width
 }
 
 template <class F>
@@ -133,7 +134,7 @@ void fields(cost1d::Geo& g, F&& fn) {
 template <class F>
 void fields(cost1d::Cfg& c, F&& fn) {
     auto& [pcn, n, bbox, ibw, sh, sw, pad, in0_amm, corner, nslot0, nslot1, Mt, Nt, place, w_interleaved, il, trb, mmb,
-           kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, l1b, l1shr, l1shc, subdev, fence_early, ded] = c;
+           kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, l1b, l1shr, l1shc, subdev, fence_early, ded, tw] = c;
     fn("pcn", pcn);
     fn("n", n);
     fn("bbox", bbox);
@@ -167,6 +168,7 @@ void fields(cost1d::Cfg& c, F&& fn) {
     fn("subdev", subdev);
     fn("fence_early", fence_early);
     fn("ded", ded);
+    fn("tw", tw);  // NAT8: the weight's tile width
 }
 
 template <class F>
@@ -341,7 +343,8 @@ void dec(const json& j, T& v, const std::string& at) {
         fields(v, [&j, &at](const char* n, auto& x) {
             const auto it = j.find(n);
             if (it == j.end()) {
-                if (std::string_view(n) == "snd") {  // R2D5: a plan exported before BandsVariant::snd (default 0)
+                // R2D5: a plan exported before BandsVariant::snd (default 0); NAT8: before Cfg::tw (32x32 tiles)
+                if (std::string_view(n) == "snd" || std::string_view(n) == "tw") {
                     return;
                 }
                 bad(at + "." + n);

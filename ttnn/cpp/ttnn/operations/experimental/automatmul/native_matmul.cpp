@@ -405,7 +405,7 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 // interleaved family does); that call records whether it did (l1s_route below)
 bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) {
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
-        return false;  // SwiGLU: no fused bias (matmul_io adds it after)
+        return false;  // SwiGLU: no fused bias (matmul_io refuses it; GCL4 F22 held)
     }
     // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
     // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse
@@ -460,7 +460,7 @@ Tensor launch(
                     tt::tt_metal::TensorSpec(shape, tt::tt_metal::TensorLayout(data_type_of(odt),
                                                                                tt::tt_metal::PageConfig(
                                                                                    tt::tt_metal::Layout::TILE,
-                                                                                   tt::tt_metal::Tile({th_, 32})),
+                                                                                   tt::tt_metal::Tile({th_, layout->tw})),
                                                                                mc)),
                     a.device());
             }
@@ -649,6 +649,9 @@ Tensor matmul(
     if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th == 8) {
         refuse("block-float inputs are read in 16x32 / 32x32 tiles only (tt-metal refuses 8x32 too)");
     }
+    if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && layout->tw != 32) {  // NAT8 (DESIGN §2.73, exabox 292436)
+        refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported; use bfloat16 / float32");
+    }
     if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th == 8) {
         refuse("block-float outputs are written in 16x32 / 32x32 tiles only");
     }
@@ -667,6 +670,17 @@ Tensor matmul(
         refuse("sharded outputs must be in L1; for a DRAM-sharded result use an interleaved or L1-sharded output and "
                "ttnn.to_memory_config");
     }
+    // NAT8 (DESIGN §2.73): a weight in 32x16 tiles runs the 1D / 2D programs on interleaved 32x32-tile inputs and outputs
+    // (the L1S / GATHER programs and the tiny-tile plans are 32-wide); a bias in the output's [32, 16] tiles is fused
+    if (layout->tw != 32 && (th != 32 || in_sh || out_sh ||
+                             (bias.has_value() && bias->tensor_spec().tile().get_width() != layout->tw))) {
+        refuse("a weight in 32x16 tiles takes an interleaved input in 32x32 tiles, an interleaved output and a bias in "
+               "32x16 tiles (DESIGN 2.73)");
+    }
+    // GCL4 (F22): SwiGLU folds adjacent computed columns; an in-place weight read as permuted strips (out_perm) would
+    // pair two gates or two ups (wrap_ag_weight reads a SwiGLU weight in natural order; checked here, before planning)
+    TT_FATAL(!(activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)) && layout->out_perm),
+             "automatmul: internal: a SwiGLU weight read with permuted output columns (out_perm {})", layout->out_perm);
     std::string out_sig;
     if (output.has_value()) {  // FIX-5: a preallocated output must be the default output's spec
         const uint32_t out_N = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation)) ? layout->n_half
@@ -679,9 +693,10 @@ Tensor matmul(
         const auto ot = output->tensor_spec().tile();
         const auto want_dt = data_type_of(odt);
         if (!ok || output->dtype() != want_dt || output->layout() != tt::tt_metal::Layout::TILE ||
-            ot.get_height() != th || ot.get_width() != 32) {
+            ot.get_height() != th || ot.get_width() != layout->tw) {  // (NAT8: [th, 16] with a 32x16-tile weight)
             refuse("output_tensor must be [..., " + std::to_string(M) + ", " + std::to_string(out_N) + "] " +
-                   prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", 32] tiles");
+                   prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", " +
+                   std::to_string(layout->tw) + "] tiles");
         }
         for (size_t i = 0; i < os.rank(); ++i) {
             out_sig += std::to_string(os[i]) + ",";

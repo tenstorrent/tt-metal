@@ -42,6 +42,8 @@ uint32_t tile_bytes(WeightDtype d) {
     return 0;
 }
 
+uint32_t tile_bytes(WeightDtype d, uint32_t tw) { return (tile_bytes(d) * tw / 32 + 63) / 64 * 64; }
+
 std::vector<uint32_t> divisors(uint32_t x) {
     std::vector<uint32_t> d;
     for (uint32_t i = 1; i <= x; ++i) {
@@ -495,9 +497,11 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
     return a + b * r;
 }
 
-double act_cyc_arg(const std::optional<ActKey>& key) {
-    const double c = act_cycles(key, 0);
-    return (key.has_value() && key->op == "UNARY") ? -c : c;
+double act_cyc_arg(const std::optional<ActKey>& key, uint32_t half) {
+    if (key.has_value() && key->op == "UNARY") {
+        return -act_cycles(key, 0);
+    }
+    return act_cycles(key, half);
 }
 
 // NAT12 (DESIGN.md "Native epilogue: price"): math-thread AICLK cycles of tt-metal's SFPU op for a UNARY key (the

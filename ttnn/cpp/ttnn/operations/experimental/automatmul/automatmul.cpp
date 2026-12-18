@@ -106,11 +106,12 @@ tt::tt_metal::TensorSpec bands_output_spec(
     shape[shape.rank() - 1] = hw::is_pair(epi.act) ? w.n_half : w.N;
     const uint32_t th = std::max(plan_tile_h, a.tensor_spec().tile().get_height());
     using namespace tt::tt_metal;
+    // NAT8 (DESIGN §2.73): [th, w.tw] tiles: a 32x16-tile weight's output in [th, 16] tiles (tt-metal's get_output_tile)
     return TensorSpec(
         shape,
         TensorLayout(
             data_type_of(epi.odt),
-            PageConfig(Layout::TILE, Tile({th, 32})),
+            PageConfig(Layout::TILE, Tile({th, w.tw})),
             MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
 }
 
@@ -128,7 +129,7 @@ tt::tt_metal::TensorSpec tra_output_spec(
     return TensorSpec(
         shape,
         TensorLayout(
-            data_type_of(epi.odt), PageConfig(Layout::TILE, Tile({32, 32})),
+            data_type_of(epi.odt), PageConfig(Layout::TILE, Tile({32, w.tw})),  // (NAT8: [32, w.tw])
             MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
 }
 
@@ -405,7 +406,7 @@ Tensor automatmul_gather(
             spec = tt::tt_metal::TensorSpec(
                 spec.logical_shape(),
                 tt::tt_metal::TensorLayout(
-                    spec.data_type(), tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tt::tt_metal::Tile({th, 32})),
+                    spec.data_type(), tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tt::tt_metal::Tile({th, layout->tw})),
                     mc));
         }
         return ttnn::create_device_tensor(spec, a.device());

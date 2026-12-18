@@ -37,6 +37,9 @@ inline constexpr uint32_t STRIPS_PER_BANK = 4;  // the prepared weight's strips 
 // TB: bytes of one 32x32 weight tile (bf8 / bf4: mantissas + 64 B of shared exponents). Spec: tile formats; CAT L1-9.
 // DESIGN §1.6.
 uint32_t tile_bytes(WeightDtype d);  // TB
+// NAT8: bytes of one 32 x tw weight tile (tw 16: half the datums and exponents), DRAM-aligned (64 B) as tt-metal's
+// interleaved in1 CB pages (matmul_multicore_reuse_mcast_2d_program_factory.cpp in1_aligned_tile_size)
+uint32_t tile_bytes(WeightDtype d, uint32_t tw);
 std::vector<uint32_t> divisors(uint32_t x);
 // 32 strip widths [bank][j], each q or q+1 tiles, bank sums balanced within one column
 std::vector<std::vector<uint32_t>> strip_widths(uint32_t Nt);
@@ -90,7 +93,8 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half);
 // pack thread's pass before each final subblock's pack, amm_act.h), < 0 (its magnitude) a math-thread one (a UNARY key:
 // tt-metal's SFPU op before each final subblock's commit, amm_epi.h AMM_MATH_EPI): the models add act_math_part to the
 // math thread's share of each final subblock and act_pack_part to the pack side's
-double act_cyc_arg(const std::optional<ActKey>& key);
+// half (NAT8 merge): act_half's rows for a pack-thread form (a UNARY key ignores it: tt-metal's form runs on whole tiles)
+double act_cyc_arg(const std::optional<ActKey>& key, uint32_t half = 0);
 // NAT12: a UNARY key's math-thread cycles per tile and per application, and the op's name as measured (amm_hw.cpp
 // unary_table; throws std::invalid_argument for an op the table does not hold)
 struct UnaryCycles {
@@ -104,6 +108,8 @@ inline double act_math_part(double act_cyc) { return act_cyc < 0.0 ? -act_cyc : 
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);
 uint32_t out_tile_bytes(uint32_t th, Dt odt);
+// NAT8: an output tile th x tw (tw 16: tt-metal's [th, 16] output tile of a 32x16-tile weight)
+inline uint32_t out_tile_bytes(uint32_t th, Dt odt, uint32_t tw) { return out_tile_bytes(th, odt) * tw / 32; }
 // ISR-7: fp32 Dst unless the weight's layout asks for a bf16 one (WeightLayout::dst_fp32 false, the caller's
 // compute_kernel_config) and the output is bf16 (an fp32 output keeps the fp32 accumulator); the partials CBs follow
 inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32_out; }

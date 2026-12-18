@@ -273,6 +273,31 @@ def test_act_after_route(device, name):
         ttnn.deallocate(y)
 
 
+
+@pytest.mark.parametrize("plan", [None, "1D", "2D"])
+@pytest.mark.parametrize("name", ["exp", "erf", "mish", "hardswish", "mac_tss", "leaky_relu"])
+def test_act_w16(device, name, plan):
+    """NAT17 (head merge with NAT8): a UNARY op on a weight in 32x16 tiles (output in [32, 16] tiles: Dst faces 0-1 of
+    each tile slot; tt-metal's whole-tile SFPU op runs on all four faces, faces 2-3 never packed): always fused (ttnn's
+    unary_chain takes 32x32 tiles only, so the route after the call is not offered); vs torch"""
+    act, golden, _ = act_of(name)
+    M, K, N = 128, 1024, 2064
+    torch.manual_seed(13)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((32, 16)))
+    ref = golden(ttnn.to_torch(a).float() @ ttnn.to_torch(w).float())
+    y = amm.linear(a, w, activation=act, plan=plan, compute_kernel_config=CKC(device))
+    info = amm.last_info(w) or {}
+    io = info.get("io") or []
+    assert list(y.tile.tile_shape) == [32, 16], y.tile.tile_shape
+    assert not any("unary_chain" in s for s in io), io
+    p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
+    print(f"ACT_W16 {name} plan={plan} mode {info.get('mode')} pcc {p:.6f}")
+    assert p >= 0.998, (name, plan, p)
+    ttnn.deallocate(y)
+
 def test_act_planned_price(device):
     """a plan with a math-thread op is never priced below the plan without it"""
     _, w = weight(device, 2560, 4160, False)

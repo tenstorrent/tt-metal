@@ -77,8 +77,15 @@ def test_ag_chunks(mesh_device, device_params, axis, path, opt, S, K, Nn, nch, w
     print(f"GCL4 chunks {path}/{opt} S={S} N={Nn} c={nch} w={w}: mode {mode} io {io}")
     assert isinstance(ys, list) and len(ys) == nch
     Nc = Nn // nch
-    # (GCL4 hotfix: the native chunk writes are off (CCL_OCHUNK): every chunked call slices, recorded in io)
-    assert any("ttnn.slice" in e for e in io), io
+    # GCL4 hotfix: the native chunk writes run only under CCL_OCHUNK=1 (AMM_DEBUG); otherwise every chunked call slices
+    from ttnn._experimental.automatmul import _debug
+
+    sliced = any("ttnn.slice" in e for e in io)
+    if _debug.get("CCL_OCHUNK") == "1" and path == "split" and w == "prep":
+        assert not sliced, f"the split path's 2D program writes the chunks itself: {io}"
+    elif _debug.get("CCL_OCHUNK") != "1" and path == "split":
+        # (the fused path runs no matmul() on the weight, so its last_info carries no io record: values checked below)
+        assert sliced, io
     floor = 0.995 if opt == "odt_bf8" else 0.998
     for c, y in enumerate(ys):
         assert list(y.shape) == [1, 1, S, Nc]
