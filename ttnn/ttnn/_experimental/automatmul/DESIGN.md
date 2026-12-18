@@ -12429,6 +12429,14 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   on the same plan (AMM_DEBUG=FP32_TINY=native keeps the native read). The io suite missed the bug: its tiny-tile tests
   use bf16 and its dtype tests 32x32 tiles; test_nat5_fp32_tiny_tiles now covers fp32 16x32 / 8x32, K 1024 / 2048.
   Minimal typecast repro: scratchpad/nat5/tt_typecast_tiny_tiles.md (a possible upstream report).
+- **The lift (NAT5 / NAT9, 2026-12-18): fp32 16x32 tiles up to 256 rows native.** The native read was re-measured
+  on de0028b8b32: nat5_diag4 (QB2 291539) found it correct in all 504 cells (weights bf8 / bf4 / bf16 / fp32, M 16 ..
+  256, K 1024 .. 4096, forced plans P1c1k1 / P1c1k2 / P1c2k1, LoFi / HiFi2 / HiFi4, fp32 Dst on / off); the 290011
+  failures (tree 04d922977c1) did not recur. nat5_diag5 replays 290011's call sequence in both orders (round 6: QB2
+  292062 / Galaxy 292063) to rule out a call-order dependence: DIAG5_RESULT. test_nat5_fp32_tiny_tiles: 162 cells
+  (bf8 / bf4 / bf16 weights x M 16 .. 256 x K 1024 .. 4096 x plans None / P1c1k1 / P1c1k2), each against torch and
+  ttnn.matmul. Still refused: 8x32 (the 8-row K-split bug, TINY) and 16x32 above 256 rows (R3: c242c7cc246 replaced the
+  retile, wrong on BH, diag4 PCC 0.05 at M 288, by a refusal; NAT7's tiny-tile 1D / 2D serve them next).
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
