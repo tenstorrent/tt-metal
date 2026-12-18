@@ -1,0 +1,24 @@
+[devjob] start bench_topk at 2026-12-18T17:13:10Z commit b74f614db21 lane all log /home/ttuser/bringup-nemochonk-claude/runs/nemochonk-claude/joblogs/bench_topk.20261218T155334Z.log
+ok   randn stock: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   randn block16: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   randn block32: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   randn block64: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   randn block128: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   peaked stock: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   peaked block16: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   peaked block32: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   peaked block64: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   peaked block128: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   clustered stock: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   clustered block16: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   clustered block32: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   clustered block64: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+ok   clustered block128: top-32 values, indices point at them, distinct (vals True idx True distinct True)
+TIME stock         333.9 us per traced replay
+TIME block16       363.4 us per traced replay
+TIME block32       501.5 us per traced replay
+TIME block64      1110.8 us per traced replay
+TIME block128     1857.3 us per traced replay
+TIME reshape-only    104.5 us
+RESULT PASS (0 failures)
+[devjob] end bench_topk rc=0
