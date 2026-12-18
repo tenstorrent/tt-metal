@@ -110,9 +110,10 @@ ones this package applies (the ops' arguments):
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
-  2D_I0RT=0           C++: the 2D tt in0 senders' reads of an L1-sharded input priced at the shard core's port alone,
-                      as before R2D3 (default on: the busiest link or port of every sender's shard pages of a K block
-                      bounds the block's read; DESIGN.md 2.56 R2D2, 2.60 R2D3; A / B only)
+  2D_I0RT=1           C++: the 2D tt in0 senders' reads of an L1-sharded input priced on their routes (the busiest
+                      link or port of every sender's shard pages of a K block bounds the block's read; default off:
+                      the shard core's port alone; its QB2 move measured slower prepared; DESIGN.md 2.56 R2D2, 2.60
+                      R2D3, 2.62 R2D4; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of

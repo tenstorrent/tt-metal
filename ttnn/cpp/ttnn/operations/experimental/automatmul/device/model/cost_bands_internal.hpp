@@ -209,7 +209,7 @@ inline constexpr double C_COPY_ACC = 16.0 + C_COPY + C_PACK_ACC;
 inline constexpr double C_BIAS_UNPACK = 16.0;
 inline constexpr uint32_t DEPTH = 8;  // weight blocks in flight per reader; Spec: wstream arg, DESIGN §2.3
 inline constexpr uint32_t ACT_AHEAD = 2;  // chunks read ahead (ACT_RA); Spec: astream_out, DESIGN §2.18 R1
-// R2D4 (DESIGN.md 2.61): GATHER's sender keeps up to 4 of its chunks in flight (l1s_astream.cpp `in_flight < 4`), all
+// R2D4 (DESIGN.md 2.62): GATHER's sender keeps up to 4 of its chunks in flight (l1s_astream.cpp `in_flight < 4`), all
 // issued before its first barrier. Spec: l1s_astream.cpp
 inline constexpr uint32_t GATHER_AHEAD = 4;
 // TDP activity per byte, busy core-cycle equivalents: DRAM byte 0.022, NoC-only byte 0.011, from AICLK falling 1.2 %
