@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/noc_traits.h"
+#include "shape.hpp"
+
+namespace ink::attn {
+
+struct Grid {
+    unsigned worker;
+    unsigned coord_offset;
+    unsigned sem_base;
+    inline uint64_t remote(unsigned peer, uint32_t address) const {
+        const unsigned xy = get_arg_val<uint32_t>(coord_offset + peer);
+        return get_noc_addr(xy & 255, xy >> 8, address);
+    }
+    inline void await(unsigned epoch) const {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_base + 1)), epoch);
+    }
+    // Writer-only arrival. Reader and writer may both observe the monotonic release.
+    inline void barrier(unsigned epoch) const {
+        unsigned count = get_semaphore(sem_base);
+        noc_semaphore_inc(remote(workers - 1, count), 1);
+        if (worker == workers - 1) {
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count), workers * epoch);
+            for (unsigned i = 0; i < workers; ++i) {
+                noc_semaphore_inc(remote(i, get_semaphore(sem_base + 1)), 1);
+            }
+        }
+        await(epoch);
+    }
+};
+
+// 1 + 0.1 log((pos + 1)/8192) in Q15, using log(m)=2 atanh((m-1)/(m+1)).
+// Series argument lies in [0,1/3]. Convert to FP32 via its mantissa for 1 <= tau < 2.
+inline uint32_t tau_bits(uint32_t pos) {
+    if (pos < 8192 || pos == UINT32_MAX) {
+        return 0x3f800000;
+    }
+    unsigned n = pos + 1;
+    unsigned exp = 31 - __builtin_clz(n);
+    unsigned mantissa = exp >= 15 ? n >> (exp - 15) : n << (15 - exp);
+    unsigned z = ((mantissa - 32768) << 15) / (mantissa + 32768);
+    unsigned square = (z * z) >> 15;
+    unsigned p = 32768 / 7;
+    p = 32768 / 5 + ((p * square) >> 15);
+    p = 32768 / 3 + ((p * square) >> 15);
+    p = 32768 + ((p * square) >> 15);
+    unsigned logarithm = (exp - 13) * 22713 + ((p * z) >> 14);
+    return 0x3f800000 + (logarithm * 256 + 5) / 10;
+}
+
+template <typename Coeff, typename Stick, typename Index, typename Pages>
+inline void prologue_read(
+    const Grid& grid,
+    unsigned batch,
+    bool full,
+    const Coeff& coeff,
+    const Stick& raw,
+    const Index& positions,
+    const Pages& pages) {
+    unsigned worker = grid.worker;
+    if (worker >= 22) {
+        return;
+    }
+    DataflowBuffer src(input_cb);
+    src.reserve_back(6);
+    const auto base = src.get_write_ptr();
+    auto a = reinterpret_cast<volatile tt_l1_ptr Inputs*>(base);
+    const bool relative = worker >= 6 && worker < 12;
+    const bool kv = worker >= 12 && worker < 16;
+    const unsigned role = worker - 12;
+    const unsigned column = worker < 6 ? 4 * worker
+                            : relative ? 48 + (worker - 6) / 2
+                            : kv       ? (role < 2 ? 52 : 61) + 4 * (role % 2)
+                                       : 24 + 4 * (worker - 16);
+    noc_async_read(positions.get_noc_addr(0), reinterpret_cast<uint32_t>(&a->positions[0]), batch > 8 ? 64 : 32);
+    if (worker < 16) {
+        for (unsigned j = 0; j < (kv ? 4 : 1); ++j) {
+            noc_async_read(coeff.get_noc_addr(worker * 4 + j), reinterpret_cast<uint32_t>(&a->scale[j][0]), 256);
+        }
+    }
+    noc_async_read_barrier();
+    if (kv) {
+        for (unsigned i = 0; i < batch; ++i) {
+            unsigned pos = a->positions[i];
+            if (pos == UINT32_MAX) {
+                continue;
+            }
+            unsigned group = (pos / 128) & ~7u;
+            noc_async_read(pages.get_noc_addr(i, group * 4), reinterpret_cast<uint32_t>(&a->pages[i][8]), 32);
+            if (group > 0 && (pos / 128) % 8 == 0 && pos % 128 < 3) {
+                noc_async_read(pages.get_noc_addr(i, group * 4 - 32), reinterpret_cast<uint32_t>(&a->pages[i][0]), 32);
+            }
+        }
+        noc_async_read_barrier();
+        for (unsigned i = 0; i < batch; ++i) {
+            unsigned pos = a->positions[i];
+            for (unsigned lag = 1; lag <= 3; ++lag) {
+                unsigned dst = reinterpret_cast<uint32_t>(&a->history[i][lag - 1][0]);
+                if (pos < lag || pos == UINT32_MAX) {
+                    for (unsigned j = 0; j < 64; ++j) {
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst)[j] = 0;
+                    }
+                } else {
+                    unsigned page = a->pages[i][8 + (pos / 128) % 8 - (pos % 128 < lag)];
+                    noc_async_read(raw.get_noc_addr(state_row(page, role, pos - lag)), dst, 256);
+                }
+            }
+        }
+    }
+    grid.await(1);
+    const auto address = DataflowBuffer(16).get_read_ptr();
+    for (unsigned i = 0; i < batch; ++i) {
+        a->tau[i] = tau_bits(a->positions[i]);
+        for (unsigned j = 0; j < (relative ? 1 : 8); ++j) {
+            unsigned half = relative ? worker % 2 : j % 2;
+            auto from = grid.remote(column + j / 2, address + tile_offset(i, half) * 4);
+            noc_async_read(from, reinterpret_cast<uint32_t>(&a->x[i][j * 16]), 64);
+        }
+        if (kv && full) {
+            auto from = grid.remote(role < 2 ? 60 : 69, address + tile_offset(i, 0) * 4);
+            noc_async_read(from, reinterpret_cast<uint32_t>(&a->dynamic[i][0]), 64);
+        }
+    }
+    noc_async_read_barrier();
+    src.push_back(6);
+}
+
+template <typename Stick, typename Cache>
+inline void prologue_write(const Grid& grid, unsigned batch, const Stick& raw, const Cache& kv) {
+    unsigned worker = grid.worker;
+    if (worker < 70) {
+        DataflowBuffer(16).wait_front(1);
+    }
+    grid.barrier(1);
+    if (worker < 22) {
+        DataflowBuffer out(result_cb);
+        out.wait_front(5);
+        const auto* y = reinterpret_cast<volatile tt_l1_ptr Output*>(out.get_read_ptr());
+        if (worker >= 12 && worker < 16) {
+            for (unsigned i = 0; i < batch; ++i) {
+                unsigned pos = y->positions[i];
+                if (pos == UINT32_MAX) {
+                    continue;
+                }
+                unsigned page = y->pages[i];
+                unsigned head = worker - 12;
+                unsigned tile = kv_tile(page, head, pos);
+                noc_async_write(
+                    reinterpret_cast<uint32_t>(&y->raw[i][0]), raw.get_noc_addr(state_row(page, head, pos)), 256);
+                for (unsigned j = 0; j < 8; ++j) {
+                    auto dest = kv.get_noc_addr(tile + j / 2, tile_offset(pos, j % 2) * 2);
+                    noc_async_write(reinterpret_cast<uint32_t>(&y->y[i][16 * j]), dest, 32);
+                }
+            }
+            noc_async_write_barrier();
+        }
+    }
+    grid.barrier(2);
+}
+
+inline void release_prologue(unsigned worker) {
+    if (worker < 22) {
+        DataflowBuffer(result_cb).pop_front(5);
+    }
+    if (worker < 70) {
+        DataflowBuffer(16).pop_front(1);
+    }
+}
+}  // namespace ink::attn

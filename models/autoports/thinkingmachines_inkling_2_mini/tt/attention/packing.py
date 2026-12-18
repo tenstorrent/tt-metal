@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Host packing for one TP4 attention shard. No device imports."""
+
+import torch
+from torch.nn.functional import pad
+
+
+def coefficients(weights, rank):
+    """Rows for 6 Q, 6 relative, K0, K1, V0, V1. Four 128-column sticks per owner."""
+    c = torch.zeros((16, 4, 128))
+    c[:6, 0] = weights["attn.q_l2_clip.scale"].chunk(4)[rank]
+    c[6:12, 0, :16] = weights["attn.rel_l2_clip.scale"].chunk(4)[rank]
+    for start, name in ((12, "k"), (14, "v")):
+        prefix = f"attn.{name}_sconv."
+        if prefix + "weight" in weights:
+            taps = weights[prefix + "weight"][:, 0].flip(-1)
+        else:
+            taps = weights[prefix + "static_w"].T
+        c[start : start + 2] = taps.chunk(4)[rank].reshape(2, 128, 4).transpose(1, 2)
+    # The convolution includes its input before division by sqrt(5) or 3.
+    c[12:, 0] += 1
+    return c.view(-1, 128).bfloat16()
+
+
+def relative_bank(proj):
+    """One transposed 32-key profile per integer offset, indexed by p - tile_start."""
+    if tuple(proj.shape) != (16, 1024):
+        raise ValueError(proj.shape)
+    # Distance 1055 or further uses the all-zero sentinel.
+    distances = torch.arange(1056)[:, None] - torch.arange(32)[None, :]
+    values = proj.T[distances.clamp(0, 1023)]
+    values[(distances < 0) | (distances >= 1024)] = 0
+    return pad(values, (0, 16)).bfloat16()
+
+
+def injected_projections(golden, weights, rank, tokens):
+    """Match projection GEMM layout with 70 FP32 tiles. Pad unused user rows with zero."""
+    cols = torch.zeros(32, 70, 32)
+
+    def matrix(name):
+        return weights["attn." + name].chunk(4)[rank]
+
+    def place(tile, source, name):
+        x = golden[source + "_input"][tokens]
+        y = torch.nn.functional.linear(x, matrix(name))
+        cols[: len(tokens)].view(len(tokens), -1)[:, 32 * tile : 32 * tile + y.shape[-1]] = y
+
+    for offset, name in [
+        (0, "wq_du.weight"),
+        (24, "gate_attn.weight"),
+        (48, "wr_du.weight"),
+        (51, "attn_sink_proj.weight"),
+    ]:
+        place(offset, "q", name)
+    for offset, kind in [(52, "k"), (61, "v")]:
+        place(offset, kind, f"w{kind}_dv.weight")
+        name = f"{kind}_sconv.weight_proj"
+        if "attn." + name in weights:
+            place(offset + 8, kind, name)
+    return cols.transpose(0, 1).contiguous()
+
+
+def history(golden, rank, positions, pages, n_pages):
+    """Populate raw history as if previous tokens had updated the page-local 3-entry ring."""
+    raw = torch.zeros(n_pages, 4, 3, 128)
+    for user, pos in enumerate(positions):
+        for j in range(max(0, pos - 3), pos):
+            p = int(pages[user, j // 128])
+            for pair, kind in ((0, "k"), (2, "v")):
+                raw[p, pair : pair + 2, (j % 128) % 3] = golden[kind + "_raw"][j].chunk(4)[rank].reshape(2, 128)
+    return raw.view(-1, 128).bfloat16()
