@@ -10,7 +10,8 @@ Keep WideReduce alive through the last replay of its captured programs. Each exc
 | 16:18 | 0.13 | 0.40 | cb4872ea63f overlapped worker reads and batched eight independent 4 KiB packet headers. Exact across eight trace replays with changing inputs. 32/128/512/608/1024/2048 rows took 25.76/69.11/259.23/307.41/518.97/1033.18 µs. Includes 20 minutes in device queue. |
 | 16:31 | 0.25 | 0.20 | af1422bd6bf passed rows 128 offset 0 and short offsets 1, 2 and 125. At offset 2047 the 579-row test detected mismatched history slots. |
 | 16:43 | 0.10 | 0.02 | 4af7e29c8d4 found all history unchanged, valid uploads and errors on the first block only. The page table was fetched at a 32-byte offset into a 64-byte aligned destination. |
-| 16:44 | 0.10 | active | Align page-table reads to Blackhole DRAM read granularity and recheck page transitions. |
+| 16:44 | 0.10 | 0.02 | eb14fa03f7f aligned the read. All 10 cases matched every history entry exactly. Output max absolute error against synthetic torch FP32 was 1.91 × 10⁻⁶. With base, 128/512/1024/2048 tokens took 105.98/395.26/789.33/1570.40 µs. |
+| 16:46 | 0.10 | active | Compare the first up-to-16 rows directly with the decoder convolution on each device. |
 
 ### Fused convolution
 

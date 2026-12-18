@@ -13,7 +13,9 @@ import ttnn
 from ....reference.weights import Checkpoint
 from ...platform_probe import traced_us
 from ...roofline import VISITS
-from ..probe import cpu_packed, stats, upload, validate_grid
+from ..probe import cpu_packed
+from ..probe import program as decoder_program
+from ..probe import stats, upload, validate_grid
 from ..program import pack
 from .program import program
 
@@ -39,6 +41,16 @@ def check(mesh, root, visit, sizes, failures):
     expected = cpu_packed(packed, x, ids, scale)
     stable = ids.sort(1).values.eq(g["router_ids"][: len(ids)].sort(1).values).all(1)
     print("visit", visit, "BF16 changed routes", int((~stable).sum()), "of", len(x))
+    decode_count = min(32, len(x))
+    decode_input = torch.zeros(32, 2304, dtype=torch.bfloat16)
+    decode_input[:decode_count] = x[:decode_count]
+    decode_out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    tensors = [upload(mesh, decode_input), *weights, decode_out]
+    ttnn.generic_op(tensors, decoder_program(tensors, decode_count))
+    data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(decode_out)])
+    decoder = data[:, :72].transpose(1, 2).reshape(4, 32, 2304)
     previous = None
     for rows in sizes:
         padded = (rows + 31) // 32 * 32
@@ -63,6 +75,10 @@ def check(mesh, root, visit, sizes, failures):
         print(f"rows {rows} waves {waves} useful weight floor {floor:.2f} us")
         us = traced_us(mesh, lambda: ttnn.generic_op([inputs, *weights, records, out], desc), repeats=8)
         device = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+        n = min(rows, decode_count)
+        delta = device[:, :n] - decoder[:, :n]
+        print("decoder delta", float(delta.abs().max()), "rank rel", stats(device[:, :n], decoder[:, :n])[0])
+        assert stats(device[:, :n], decoder[:, :n])[0] < 1e-4
         routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
         actual = routes.reshape(4, -1, 2, 16, 2, 16).transpose(3, 4).reshape(4, -1, 64, 16)[:, :, :32]
         actual = actual.reshape(4, -1, 16)[:, :rows]

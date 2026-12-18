@@ -7,8 +7,51 @@ import torch
 import ttnn
 
 from ..decoder.weights import put
+from ..layer import buffer, kernel, workers
 from ..platform_probe import traced_us
 from . import WideReduce
+
+
+def check_decode(mesh, start, valid, base, before, raw, aux, wide):
+    """Replay the first up-to-16 tokens through the decoder's convolution kernel."""
+    count = min(16, valid)
+    pos = torch.full((1, 16), -1, dtype=torch.int32)
+    pos[0, :count] = torch.arange(start, start + count)
+    x = put(mesh, raw[:32], tile=True)
+    y = put(mesh, torch.zeros_like(base[:16]))
+    arrays = [put(mesh, base[:16]), y, put(mesh, before), aux["taps"], put(mesh, pos), aux["pages"]]
+    coords, cores = workers(72)
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    cfg.enable_trisc2_rvv = True
+    shared = [count, 1, int(aux["add_base"])]
+    desc = ttnn.ProgramDescriptor(
+        kernels=[
+            kernel(
+                "../conv/probe_reader.cpp",
+                cores,
+                [x],
+                ttnn.ReaderConfigDescriptor(),
+                [(c, [i, x.buffer_address()]) for i, c in enumerate(coords)],
+            ),
+            kernel(
+                "../conv/probe_writer.cpp",
+                cores,
+                [arrays[0], *arrays[3:]],
+                ttnn.WriterConfigDescriptor(),
+                [(c, [i, *shared, *[a.buffer_address() for a in arrays]]) for i, c in enumerate(coords)],
+            ),
+            kernel("../conv/probe_compute.cpp", cores, [], cfg, [(c, shared) for c in coords]),
+        ],
+        cbs=[buffer(cores, cb, ttnn.float32, n) for cb, n in ((17, 1), (32, 3), (33, 1))],
+        semaphores=[],
+    )
+    ttnn.generic_op([x, *arrays], desc)
+    for d, w in zip(ttnn.get_device_tensors(y), ttnn.get_device_tensors(wide)):
+        decoded, grouped = ttnn.to_torch(d)[:count], ttnn.to_torch(w)[:count]
+        print("decode max abs", float((decoded - grouped).abs().max()))
+        torch.testing.assert_close(grouped, decoded, atol=0, rtol=0)
 
 
 def check(mesh, reduction, start, valid, add):
@@ -93,6 +136,7 @@ def check(mesh, reduction, start, valid, add):
     print("conv", start, valid, rows, add, flush=True)
     reduction.run(x, out, **aux)
     verify()
+    check_decode(mesh, start, valid, base, before, raw, aux, out)
     # Timing replays at exact page boundaries do not clobber prefix slots.
     if start % 128 == 0:
         program = reduction.program(x, out, **aux)
