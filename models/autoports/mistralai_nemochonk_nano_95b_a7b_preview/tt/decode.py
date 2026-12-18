@@ -247,7 +247,6 @@ class DecodeStep:
         per-program L1 tensors, global semaphores) lies in the top L1_RESERVE bytes of each core; prefill programs'
         static CBs end below that."""
         from .fused import ccl as fccl
-        from .fused import gdp_block as fgdp
 
         from ttnn._ttnn import reports
 
@@ -280,7 +279,7 @@ class DecodeStep:
                 for v in vars(o).values():
                     visit(v, depth + 1)
 
-        for o in [self.state, self.land, self._keep, fccl._STAGING, fgdp._GATHER, progs]:
+        for o in [self.state, self.land, self._keep, fccl._STAGING, progs]:
             visit(o, 0)
         low = min(lows)
         self.l1_reserved = top - low

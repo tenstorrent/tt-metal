@@ -18,6 +18,31 @@ from .kernels_layout import PACKET_WORDS
 _STAGING = {}
 
 
+def scratch(mesh, nbytes):
+    """The decode step's shared L1 scratch: one grid-wide tensor (same address on every core), at least `nbytes` per
+    core. L1 buffers are allocated in lockstep (a buffer on one core reserves its address range on all cores), so
+    every staging area of a program (the sublayer all-reduce's, the MQA stage's CCL) takes from this one region
+    instead of adding its own; users are programs that run one after another, and within a program stagings whose
+    lifetimes do not overlap. A request larger than the current region allocates a bigger one (earlier programs
+    keep theirs; the L1 contract check in DecodeStep reports the total)."""
+    key = id(mesh)
+    t = _STAGING.get(key)
+    if t is not None and t[1] >= nbytes:
+        return t[0]
+    from .resident import grid_cores
+
+    cores = grid_cores(mesh)
+    rows = -(-nbytes // 1024)
+    shard = ttnn.ShardSpec(crs(cores), [rows, 256], ttnn.ShardOrientation.ROW_MAJOR)
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+    buf = ttnn.allocate_tensor_on_device(ttnn.Shape([rows * len(cores), 256]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT,
+                                         mesh, mc)
+    if t is not None:
+        print(f"[ccl] scratch grown {t[1]} -> {rows * 1024} B per core (the old region stays allocated)", flush=True)
+    _STAGING[key] = (buf, rows * 1024)
+    return buf
+
+
 class LineAllGather:
     """One CCL core per chip sending this chip's partial (an L1 buffer on the CCL core, laid out like the hub slots,
     [h][rt][f] flat fp32 tiles) to the hub cores of the other chips."""
@@ -31,16 +56,7 @@ class LineAllGather:
         p = hub.plan
         self.plan = p
         self.slot_bytes = p.RT * p.F * 4096  # one hub core's share of the partial
-        shard = ttnn.ShardSpec(crs([core]), [p.H * p.RT * p.F, 1024], ttnn.ShardOrientation.ROW_MAJOR)
-        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
-        # one staging buffer per (mesh, core, size), shared by every program: L1 address ranges are reserved on
-        # all cores, so a buffer per program (~0.4 MB at B=1) exhausts L1 over a 80-program decode step; the
-        # programs run one after another and a program's sends complete before it ends
-        key = (id(self.mesh), core.x, core.y, p.H * p.RT * p.F)
-        if key not in _STAGING:
-            _STAGING[key] = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([p.H * p.RT * p.F, 1024]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, mc)
-        self.buf = _STAGING[key]
+        self.buf = scratch(self.mesh, p.H * p.RT * p.F * 4096)  # this chip's partial, on the CCL core
         prog.io_tensors.append(self.buf)
         self.sem = prog.sem("ccl.ready", [core])
         self.ready_count = None  # set by the block builder: producer signals expected
