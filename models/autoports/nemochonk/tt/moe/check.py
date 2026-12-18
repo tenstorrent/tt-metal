@@ -150,7 +150,9 @@ def main():
                     print("layer", index, "position", pos)
                     op()
                     actual = ttnn.to_torch(ttnn.get_device_tensors(view["output"])[0]).clone()
-                    assert torch.equal(baseline.setdefault(pos, actual), actual)
+                    selected = unpack(view["selected"]).view(torch.int32)
+                    for key, value in (("output", actual), ("expert_ids", selected[:10]), ("mixture", selected[16:26])):
+                        assert torch.equal(baseline.setdefault((pos, key), value.clone()), value), (index, pos, key)
                     good &= validate(view, gold, pos, ckpt, index)
                 op2, _ = layer.bind(b, 1, old, res, out)
                 us = traced_us(mesh, lambda: (op(), op2()), group=8) / 2

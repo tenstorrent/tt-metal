@@ -2,6 +2,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "timeline.hpp"
 #include "schedule.hpp"
+#include "topk.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
@@ -80,7 +81,36 @@ void kernel_main() {
         signal((bx << 16) | by, 7);
     }
     if constexpr (role == gate) {
-        put<16, 1, 128>(get_arg_val<uint32_t>(7) + slot * 128);
+        if constexpr (gate_reduce) {
+            cb_reserve_back(7, 1);
+            cb_wait_front(16, 1);
+            auto scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(16));
+            auto local = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(7));
+            noc_async_write(get_read_ptr(16), get_noc_addr(bx, by, get_arg_val<uint32_t>(7) + slot * 128), 128);
+            invalidate_l1_cache();
+            BestTen list;
+            for (uint32_t i = 0; i < 32; ++i) {
+                int32_t adjusted = static_cast<int32_t>(fixed(scores[i]) + get_arg_val<uint32_t>(9 + i));
+                if constexpr (gate_reduce == 1) {
+                    local[i] = adjusted;
+                } else {
+                    list.insert(slot * 32 + i, adjusted);
+                }
+            }
+            if constexpr (gate_reduce == 2) {
+                for (uint32_t i = 0; i < 10; ++i) {
+                    local[i] = list.best[i];
+                    local[16 + i] = list.top[i];
+                }
+            }
+            // W1 cannot overwrite this region until selection has finished.
+            asm volatile("fence" ::: "memory");
+            noc_async_write(get_write_ptr(7), get_noc_addr(bx, by, activations + slot * 128), 128);
+            noc_async_write_barrier();
+            cb_pop_front(16, 1);
+        } else {
+            put<16, 1, 128>(get_arg_val<uint32_t>(7) + slot * 128);
+        }
         tape.mark(2);
         signal(shortcut, 2);
     }

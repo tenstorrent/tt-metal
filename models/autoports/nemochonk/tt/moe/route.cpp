@@ -51,11 +51,11 @@ void kernel_main() {
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), early_gate ? 16 : 40);
     tape.mark(2);
-    noc_async_read(addr(4), buffer + 2048, 2048);
+    noc_async_read(addr(gate_reduce ? 80 : 4), buffer + 2048, 2048);
     noc_async_read_barrier();
     // Expert IDs and mixture weights occupy different cache lines. Let
     // the weight RISCs proceed using only the first line as soon as known.
-    select_experts(buffer, [&]() {
+    select_experts<gate_reduce>(buffer, [&]() {
         if constexpr (split_decision) {
             asm volatile("fence" ::: "memory");
             noc_async_write(buffer + 4096, addr(5), 64);

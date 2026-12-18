@@ -102,6 +102,10 @@ def bind(
     filtered = index_mode in ("tp_filter", "tp_filter_dual")
     if filtered:
         index_mode = "tp_dual" if index_mode == "tp_filter_dual" else "tp_shared"
+    bins = index_mode == "heads_bins"
+    if bins:
+        assert batch == 16 and table.shape[-1] * block_size <= 1 << 30
+        index_mode = "heads_filter"
     tagged = index_mode == "heads_tag"
     pair_heads = index_mode == "heads_pair"
     heads = index_mode in ("heads", "heads_filter") or tagged or pair_heads
@@ -150,6 +154,8 @@ def bind(
     exchange = None
     if filtered or batch_filter:
         cache_options.append(("FILTER_INDEX", "1"))
+    if bins:
+        cache_options.append(("DSA_BIN_RANGES", "1"))
     if tagged:
         cache_options.append(("TAGGED_INDEX", "1"))
     if paired:

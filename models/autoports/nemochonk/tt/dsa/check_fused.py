@@ -210,6 +210,7 @@ def main():
             "heads",
             "heads_filter",
             "heads_tag",
+            "heads_bins",
             "heads_pair",
             "owners_filter",
             "tp_filter",
@@ -227,7 +228,10 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
-    assert not {"owners", "owners_filter", "heads_pair", "heads_tag"}.intersection(args.modes) or args.batch == 16
+    assert (
+        not {"owners", "owners_filter", "heads_pair", "heads_tag", "heads_bins"}.intersection(args.modes)
+        or args.batch == 16
+    )
     assert not {"heads", "heads_filter"}.intersection(args.modes) or args.batch in (4, 8, 16)
     assert args.batch == 1 or not set(args.modes) & {
         "tp",

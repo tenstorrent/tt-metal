@@ -62,6 +62,7 @@ class Workers:
         releases,
         reverse=False,
         correction=False,
+        bias_words=None,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -88,6 +89,7 @@ class Workers:
                 target.buffer_address(),
                 expanded.buffer_address(),
                 *(self.peers if role == SHARED else []),
+                *(bias_words[slot * 32 : slot * 32 + 32] if bias_words is not None else []),
             ]
 
         def kernel(name, config, values):
@@ -132,6 +134,9 @@ class Workers:
             cbs.append(cb(6, BF16, 2048, 1))
         if role == EXPERT:
             cbs.append(cb(7, BF16, 2048, 1))
+        if bias_words is not None:
+            assert role == GATE and len(bias_words) == 512
+            cbs.append(cb(7, ttnn.uint32, 128, 1))
         return cbs, kernels
 
 
@@ -157,6 +162,7 @@ class Router:
         offsets = (w("router_biases") * (2**25)).round()
         assert offsets.abs().max() < 2**30
         self.bias = upload(offsets.int(), ttnn.int32)
+        self.bias_words = [v & 0xFFFFFFFF for v in offsets.int().flatten().tolist()]
 
     def fragment(self, b, old, shortcut, scores, selected, peers, precise, correction):
         cb = self._cb
@@ -271,7 +277,10 @@ class MoE:
                     shortcut,
                     scores,
                     selected,
-                    latent.peers + gate.peers + expert.peers,
+                    latent.peers
+                    + gate.peers
+                    + expert.peers
+                    + ([acts.buffer_address()] if self.schedule & 12288 else []),
                     self.precise,
                     self.correction,
                 )
@@ -298,6 +307,7 @@ class MoE:
                         shared.peers if worker is gate else [],
                         self.schedule & (64 << worker.role),
                         self.correction,
+                        self.router.bias_words if worker is gate and self.schedule & 12288 else None,
                     )
                 )
             defines = [("NEMO_MOE_SCHEDULE", str(self.schedule))]

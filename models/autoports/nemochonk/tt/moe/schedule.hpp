@@ -13,3 +13,5 @@ constexpr bool early_weights = NEMO_MOE_SCHEDULE & 32;
 // Bits 6-9 select workers whose DRAM NoC is reversed, by role.
 constexpr bool rotate_vc = NEMO_MOE_SCHEDULE & 1024;
 constexpr bool split_decision = NEMO_MOE_SCHEDULE & 2048;
+constexpr uint32_t gate_reduce = (NEMO_MOE_SCHEDULE >> 12) & 3;
+static_assert(gate_reduce < 3);

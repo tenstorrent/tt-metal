@@ -466,3 +466,21 @@ head ownership took 353.95 µs and combining both took 328.15 µs. At
 positions 127/511/4096 the combined schedule took 179.32/178.55/220.03 µs.
 Against the original full-model 6.69 ms for all sparse layers, this gives
 an estimated 2.63 ms at C32768 and a new 0.963 ms read floor.
+
+Fast B16 radix test, estimate 0.15 h. The median filtered selection took
+53.95 µs at position 32768 in 1797582950. Avoid extracting the first
+digit again for approximately 128 winners plus 120 surviving ties per
+worker. Preload four consecutive keys to reduce the dependency on each
+L1 load. Tag each position with its logical B1 stripe when scanning the
+page and keep winners in four corresponding 2048-entry lists. Reuse
+the first 32 KiB of PV, which is still empty until after selection.
+This replaces two later owner searches per retained ID by a copy in
+stripe order. Estimated potential saving 8–18 µs per layer, with no
+change to the chosen IDs or reduction order.
+
+A 16-thread C++ host mock of both original and new kernels checked
+6,866,885 scores over 132 cases at 2049 to 262144 positions. The complete
+2048-ID sequences matched exactly, including ties at multiple digits,
+all-zero logits of both signs, signed scores across the saturated first
+bins and final partial tiles. A full sort with a
+position tie-break checked every retained set separately.

@@ -81,6 +81,72 @@ inline void select_experts(uint32_t buffer, F on_selected) {
     asm volatile("fence" ::: "memory");
 }
 
+struct BestTen {
+    int32_t best[10];
+    uint32_t top[10] = {};
+
+    BestTen() {
+        for (uint32_t i = 0; i < 10; ++i) {
+            best[i] = -2147483647;
+        }
+    }
+
+    // Each producer scans in increasing ID order. At the coordinator,
+    // all equal keys from a lower-numbered producer arrive first too.
+    inline bool insert(uint32_t i, int32_t value) {
+        if (value <= best[9]) {
+            return false;
+        }
+        uint32_t j = 9;
+        while (j && best[j - 1] < value) {
+            best[j] = best[j - 1];
+            top[j] = top[j - 1];
+            --j;
+        }
+        best[j] = value;
+        top[j] = i;
+        return true;
+    }
+};
+
+template <uint32_t prepared, typename F>
+inline void select_experts(uint32_t buffer, F on_selected) {
+    invalidate_l1_cache();
+    auto offsets = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buffer);
+    auto scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 2048);
+    auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 4096);
+    if constexpr (!prepared) {
+        select_experts(buffer, on_selected);
+        return;
+    }
+    BestTen list;
+    if constexpr (prepared == 2) {
+        for (uint32_t base = 0; base < 512; base += 32) {
+            for (uint32_t j = 0; j < 10; ++j) {
+                if (!list.insert(scores[base + 16 + j], static_cast<int32_t>(scores[base + j]))) {
+                    break;
+                }
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < 512; ++i) {
+            int32_t value = static_cast<int32_t>(scores[i]);
+            list.insert(i, value);
+        }
+    }
+    auto original = [&](uint32_t i) { return static_cast<uint32_t>(list.best[i] - offsets[list.top[i]]); };
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < 10; ++i) {
+        ids[i] = list.top[i];
+        sum += original(i);
+    }
+    on_selected();
+    for (uint32_t i = 0; i < 10; ++i) {
+        ids[i + 16] = probability(original(i), sum);
+    }
+    asm volatile("fence" ::: "memory");
+}
+
 inline void select_experts(uint32_t buffer) {
     select_experts(buffer, []() {});
 }

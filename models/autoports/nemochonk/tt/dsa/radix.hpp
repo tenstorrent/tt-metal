@@ -19,6 +19,9 @@ inline uint32_t index_clock() {
 }
 
 struct Epoch {
+#ifdef DSA_BIN_RANGES
+    uint32_t sizes[4] = {};
+#endif
 #if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
     uint32_t hist_time = 0;
     uint32_t refine_time = 0;
@@ -185,6 +188,26 @@ inline void distribute(
     const uint32_t n = wins + (tied < left ? tied : left);
     // Keep source and destination aligned even for a partial first packet.
     const auto src = buf + 12288 + (offset % 16) * 4;
+#ifdef DSA_BIN_RANGES
+    // No worker can produce PV until the global selected-ID barrier.
+    // The candidate's leading two bits encode its legacy B1 stripe.
+    const auto lists = words(get_read_ptr(PV));
+    for (uint32_t i = 0; i < n - wins; ++i) {
+        const auto token = words(buf + 24576)[2 * i + 1];
+        const auto lane = token >> 30;
+        lists[lane * TOPK + epoch.sizes[lane]++] = token & 0x3fffffff;
+    }
+    auto cursor = words(src);
+    for (uint32_t lane = 0; lane < 4; ++lane) {
+        const auto size = epoch.sizes[lane];
+#pragma GCC unroll 8
+        for (uint32_t i = 0; i < size; ++i) {
+            cursor[i] = lists[lane * TOPK + i];
+        }
+        cursor += size;
+    }
+    {
+#else
     auto winner = [&](uint32_t i) { return i < wins ? words(buf + 4096)[i] : words(buf + 24576)[2 * (i - wins) + 1]; };
 #ifdef TP_INDEX
     if (share) {
@@ -233,6 +256,7 @@ inline void distribute(
                 words(src)[cursor[owner(token)]++] = token;
             }
         }
+#endif
 #ifdef CHRONOLOGICAL
         if (ordered_output) {
             chronological<1>(src, n);
@@ -262,7 +286,11 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
     const auto buf = get_write_ptr(RADIX);
     auto hist = words(buf);
     auto pairs = words(buf + 24576);
+#ifdef DSA_BIN_RANGES
+    auto out = words(get_read_ptr(PV));
+#else
     auto out = words(buf + 4096);
+#endif
     uint32_t wins = 0;
     uint32_t take = TOPK;
 #ifdef WINDOW_INDEX
@@ -290,16 +318,21 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
         const uint32_t next_shift = shift == 32 ? (bucket == 0 || bucket == 31 ? 26 : 15) : (shift > 6 ? shift - 6 : 0);
         clear_histogram(buf);
         uint32_t keep = 0;
-        auto accept = [&](uint32_t i, uint32_t key) {
+        auto accept = [&](uint32_t i, uint32_t key, uint32_t digit) {
             const auto index = pairs[2 * i + 1];
-            const auto digit = shift == 32 ? first_digit(key) : (key >> shift) & 63;
             if (digit > bin) {
 #ifdef TP_INDEX
                 if (share) {
                     words(get_write_ptr(TP_BUFFER) + 22528)[wins] = key;
                 }
 #endif
+#ifdef DSA_BIN_RANGES
+                const auto lane = index >> 30;
+                out[lane * TOPK + epoch.sizes[lane]++] = index & 0x3fffffff;
+                ++wins;
+#else
                 out[wins++] = index;
+#endif
             } else if (digit == bin) {
                 pairs[2 * keep] = key;
                 pairs[2 * keep + 1] = index;
@@ -313,20 +346,41 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
 #ifdef FILTER_INDEX
         if (shift == 32) {
             const auto lower = lower_key(bin);
+#ifdef DSA_BIN_RANGES
+            const auto high = bin == 63 ? 0xffffffffu : lower_key(bin + 1) - 1;
+            auto filter = [&](uint32_t i, uint32_t key) {
+                if (__builtin_expect(key >= lower, 0)) {
+                    accept(i, key, bin + (key > high));
+                }
+            };
+            uint32_t i = 0;
+            for (; i + 3 < active; i += 4) {
+                const auto a = pairs[2 * i], b = pairs[2 * i + 2], c = pairs[2 * i + 4], d = pairs[2 * i + 6];
+                filter(i, a);
+                filter(i + 1, b);
+                filter(i + 2, c);
+                filter(i + 3, d);
+            }
+            for (; i < active; ++i) {
+                filter(i, pairs[2 * i]);
+            }
+#else
             // Most scores miss the lowest eligible bucket. Do not
             // read positions or extract digits for those scores.
 #pragma GCC unroll 4
             for (uint32_t i = 0; i < active; ++i) {
                 const auto key = pairs[2 * i];
                 if (__builtin_expect(key >= lower, 0)) {
-                    accept(i, key);
+                    accept(i, key, first_digit(key));
                 }
             }
+#endif
         } else
 #endif
         {
             for (uint32_t i = 0; i < active; ++i) {
-                accept(i, pairs[2 * i]);
+                const auto key = pairs[2 * i];
+                accept(i, key, shift == 32 ? first_digit(key) : (key >> shift) & 63);
             }
         }
 #if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
@@ -352,11 +406,22 @@ inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, u
     auto pairs = words(buf + 24576);
     uint32_t active = 0;
     clear_histogram(buf);
+#ifdef DSA_BIN_RANGES
+    static_assert(GROUPS == 4);
+    const auto total = (count + 31) / 32;
+    const auto cut = [&](uint32_t lane) { return (total * (id * 4 + lane) / 64) * 32; };
+    const auto x = cut(1), y = cut(2), z = cut(3);
+#endif
     for (uint32_t i = 0; i < tiles; ++i) {
         cb_wait_front(RANK_SCORE, 1);
         invalidate_l1_cache();
         const auto data = words(get_read_ptr(RANK_SCORE));
         const auto first = start + i * 32;
+#ifdef DSA_BIN_RANGES
+        const auto tag = static_cast<uint32_t>((first >= x) + (first >= y) + (first >= z)) << 30;
+#else
+        constexpr uint32_t tag = 0;
+#endif
         constexpr uint32_t pages = get_compile_time_arg_val(2);
         const uint32_t n = count - first < 32 ? count - first : 32;
         for (uint32_t c = 0; c < n; ++c) {
@@ -370,7 +435,7 @@ inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, u
             const auto digit = first_digit(key);
             hist[digit] = hist[digit] + 1;
             pairs[2 * active] = key;
-            pairs[2 * active + 1] = origin + first + c;
+            pairs[2 * active + 1] = tag | (origin + first + c);
             ++active;
             if constexpr (pages > 0) {
                 words(buf + 3584)[c] = bits;
