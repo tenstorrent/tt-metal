@@ -271,6 +271,108 @@ FORCE_INLINE void topk_tile_send(
     noc_semaphore_inc(get_noc_addr(hx, hy, sem), 1);
     noc_async_atomic_barrier();
 }
+// ---- tk_merge: row b's 8 candidate lists are merged on router b (ridx b < 32) instead of serially on the hub.
+// Sender: row b of logit tile n -> router b's cb_tkr slot n (64 B), then one increment of its sem_tkr per row.
+template <typename XY>
+FORCE_INLINE void topk_tile_send_m(
+    uint32_t a_t,
+    uint32_t n,
+    uint32_t b0,
+    uint32_t B,
+    uint32_t a_scr,
+    uint32_t a_tkr,
+    uint32_t sem_tkr,
+    uint32_t step,
+    uint32_t act,
+    XY xy) {
+    invalidate_l1_cache();
+    const uint32_t* t = reinterpret_cast<const uint32_t*>(a_t);
+    volatile tt_l1_ptr uint32_t* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_scr);
+    for (uint32_t b = b0; b < B; b += step) {
+        if (!((act >> b) & 1)) {
+            continue;
+        }
+        topk_tile_row(t, n, b, scr + b * 16);
+        uint32_t x, y;
+        xy(b, x, y);
+        noc_async_write(a_scr + b * 64, get_noc_addr(x, y, a_tkr + n * 64), 64);
+    }
+    noc_async_write_barrier();
+    for (uint32_t b = b0; b < B; b += step) {
+        if ((act >> b) & 1) {
+            uint32_t x, y;
+            xy(b, x, y);
+            noc_semaphore_inc(get_noc_addr(x, y, sem_tkr), 1);
+        }
+    }
+    noc_async_atomic_barrier();
+}
+// Merger (router b): merge the 8 sorted lists in cb_tkr into one record [8 selected logits (fp32 bits), 8 ids,
+// 8 bitmap words] (96 B) -> the hub's staging area a_dst, then one increment of the hub's sem.
+FORCE_INLINE void topk_merge_send(
+    uint32_t a_tkr, uint32_t a_rec, uint32_t hx, uint32_t hy, uint32_t a_dst, uint32_t sem) {
+    invalidate_l1_cache();
+    const volatile tt_l1_ptr uint32_t* tk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_tkr);
+    volatile tt_l1_ptr uint32_t* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_rec);
+    uint32_t pos[8], head[8], bm[8];
+    for (uint32_t n = 0; n < 8; n++) {
+        pos[n] = 0;
+        head[n] = tk[n * 16];
+        bm[n] = 0;
+    }
+    for (uint32_t i = 0; i < TOPK; i++) {
+        uint32_t best = 0, bk = 0;
+        for (uint32_t n = 0; n < 8; n++) {  // equal keys: the lower n (lower ids) wins (as topk_merge_rows)
+            if (head[n] > bk) {
+                bk = head[n];
+                best = n;
+            }
+        }
+        const uint32_t e = tk[best * 16 + 8 + pos[best]];
+        pos[best]++;
+        head[best] = pos[best] < TOPK ? tk[best * 16 + pos[best]] : 0;
+        rec[i] = unkey(bk);
+        rec[8 + i] = e;
+        bm[e >> 5] |= 1u << (e & 31);
+    }
+    for (uint32_t w = 0; w < 8; w++) {
+        rec[16 + w] = bm[w];
+    }
+    noc_async_write(a_rec, get_noc_addr(hx, hy, a_dst), 96);
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(hx, hy, sem), 1);
+    noc_async_atomic_barrier();
+}
+// Hub: rows' records (staging, 128 B apart) -> ido, sel, bitmap; inactive rows: ids 0..7, logit 0 (as
+// topk_merge_rows)
+FORCE_INLINE void topk_collect(
+    uint32_t B, uint32_t act, uint32_t a_stage, uint32_t a_sel, uint32_t a_ido, volatile tt_l1_ptr uint32_t* bm_out) {
+    invalidate_l1_cache();
+    const volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_stage);
+    volatile tt_l1_ptr uint32_t* sel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_sel);
+    volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido);
+    uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t b = 0; b < B; b++) {
+        if (!((act >> b) & 1)) {
+            for (uint32_t i = 0; i < TOPK; i++) {
+                ido[b * TOPK + i] = i;
+                sel[f32_off(b, i)] = 0;
+            }
+            continue;
+        }
+        const volatile tt_l1_ptr uint32_t* r = st + b * 32;
+        for (uint32_t i = 0; i < TOPK; i++) {
+            ido[b * TOPK + i] = r[8 + i];
+            sel[f32_off(b, i)] = r[i];
+        }
+        for (uint32_t w = 0; w < 8; w++) {
+            bm[w] |= r[16 + w];
+        }
+    }
+    for (uint32_t w = 0; w < 8; w++) {
+        bm_out[w] = bm[w];
+    }
+}
 // hub: merge the 8 candidate lists of rows b = b0, b0 + 2, ... < B -> sel row b (selected logits), ido, bitmap
 FORCE_INLINE void topk_merge_rows(
     uint32_t b0,

@@ -226,6 +226,7 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
             ("rpo", "fp32", 1, RT),
             ("tks", "bf16", 1, RT),
             ("act", "bf16", 1, RT + [RHUB]),  # active mask page: NCRISC at +0, BRISC at +128
+            ("tkr", "bf16", 1, RT),  # tk_merge: row candidates (8 x 64 B) at +0, the merged record at +1024
             # leaders, hubs
             ("ssr", "fp32", 8, LEAD + [MHUB]),
             ("ssl", "fp32", 1, LEAD),
@@ -285,6 +286,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
     # dp_noc (dynamic NOC mode only): NOC of the HC down-partial sends, 0 own, 1 other (default), 2 by direction.
     # B=32: the 64 x 9 dp tiles into the row-9 reducers take 23 us on NOC0, 7 us on NOC1 (docs/HC_MIX.md)
     DP_NOC = int(os.environ.get("MOE_DP_NOC", "1"))
+    TK_MERGE = os.environ.get("MOE_TK_MERGE", "0") == "1" and os.environ.get("MOE_TK_SPLIT", "1") == "1"
     assert DP_NOC == 0 or os.environ.get("MOE_DYN_NOC", "1") == "1"
     named = (
         la.named_args()
@@ -312,6 +314,9 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
             # resident blob refill point: 0 after this program's HC mix, 1 after the expert partials are in
             ("res_at", int(os.environ.get("MOE_RES_AT", "0"))),
             ("dp_raw", int(dp_raw())),
+            # tk_merge: row b's top-8 merge on router b, the hub only collects (needs the distributed top-k rows)
+            ("tk_merge", int(TK_MERGE)),
+            ("sem_tkr", 10),  # router cores (never expert cores, where id 10 is sem_cnt0)
         ]
         # dp_raw CBs only exist with MOE_DP_RAW=1; the kernel names them in every build
         + ([] if dp_raw() else [("cb_xd", 0), ("cb_nwd", 0), ("cb_xt", 0)])
@@ -370,6 +375,9 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
     common += list(rmap) if rmap is not None else [0] * 16  # A_RMAP (rt_static)
     assert len(common) == 215
     common += [active.buffer_address() if active is not None else 0]  # A_ACT
+    for ri in range(32):  # A_RTXY: router ridx -> NOC x, y (tk_merge: the merger of row ridx)
+        q = noc(lin(*router[ri]))
+        common += [q.x, q.y]
     inv_exp = {lin(*v): k for k, v in exp.items()}
     inv_rt = {lin(*v): k for k, v in router.items()}
     rt_args, tr_args = [], []

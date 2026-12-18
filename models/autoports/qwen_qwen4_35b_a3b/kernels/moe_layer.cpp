@@ -77,6 +77,9 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
                    SEM_TK = NCT("sem_tk");       // SEM_CHAIN (experts) and SEM_RT (routers): id 14
 constexpr bool TK_SPLIT = NCT("tk_split") != 0;  // top-k rows over the 4 router cores of a logit tile
 constexpr uint32_t TK_STEP = TK_SPLIT ? 8 : 2;
+// tk_merge: row b's top-8 merge runs on router b (moe.hpp topk_tile_send_m / topk_merge_send) instead of serially on
+// the hub's two RISCs; the hub only collects the 96 B records (topk_collect)
+constexpr bool TK_MERGE = NCT("tk_merge") != 0;
 constexpr uint32_t KB = NCT("gu_kb");
 constexpr uint32_t GU_NBLK = NCT("gu_nblk");
 constexpr uint32_t GU_DEPTH = NCT("gu_depth");
@@ -115,6 +118,7 @@ enum : uint32_t {
     A_RES = 196,   // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
     A_RMAP = 199,  // rt_static: expert -> expert core map, 2 bits per expert (16 words)
     A_ACT = 215,   // active-slot mask [1, 32] int32 RM (tt.fused.common.active_tensor); 0: every slot active
+    A_RTXY = 216,  // tk_merge: NOC x, y of router ridx 0..31 (the merger of row ridx)
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 // per-core args (DM): idx, lead x y, hw blob p0, ridx, b, r, peer[16], hct[16]; fabric args (mix hub) after NPA
@@ -287,6 +291,38 @@ void kernel_main() {
             }
         }
     }
+    // router top-k rows b0, b0 + TK_STEP, ... of logit tile n: to the hub (cb_tk) or, tk_merge, to row b's router
+    auto tk_send = [&](uint32_t a_t, uint32_t n, uint32_t b0, uint32_t a_scr) {
+        if constexpr (TK_MERGE) {
+            moe::topk_tile_send_m(
+                a_t,
+                n,
+                b0,
+                B,
+                a_scr,
+                raddr(NCT("off_tkr")),
+                get_semaphore(NCT("sem_tkr")),
+                TK_STEP,
+                act,
+                [](uint32_t b, uint32_t& x, uint32_t& y) {
+                    x = CA(A_RTXY + 2 * b);
+                    y = CA(A_RTXY + 2 * b + 1);
+                });
+        } else {
+            moe::topk_tile_send(
+                a_t,
+                n,
+                b0,
+                B,
+                a_scr,
+                CA(A_RHUB),
+                CA(A_RHUB + 1),
+                raddr(NCT("off_tk")),
+                get_semaphore(SEM_TK),
+                TK_STEP,
+                act);
+        }
+    };
     const uint32_t mhub_x = CA(A_MHUB), mhub_y = CA(A_MHUB + 1), hub_x = CA(A_RHUB), hub_y = CA(A_RHUB + 1);
     uint32_t peer[16], hct[16];
     for (uint32_t i = 0; i < 16; i++) {
@@ -550,18 +586,7 @@ void kernel_main() {
             cb_push_back(C::cb_rq, 3);
             if (!forced && ridx / 4 < 8) {  // odd rows of the distributed top-k
                 cb_wait_front(C::cb_rpo, 1);
-                moe::topk_tile_send(
-                    get_read_ptr(C::cb_rpo),
-                    ridx / 4,
-                    1,
-                    B,
-                    get_write_ptr(C::cb_tks),
-                    hub_x,
-                    hub_y,
-                    raddr(NCT("off_tk")),
-                    s_tk,
-                    TK_STEP,
-                    act);
+                tk_send(get_read_ptr(C::cb_rpo), ridx / 4, 1, get_write_ptr(C::cb_tks));
             }
         } else if (TK_SPLIT && !forced && ridx / 4 < 8) {
             // tk_split: router q of tile n takes rows 2q + 1 (+ 8k) of the final logit tile q=0 forwards
@@ -569,18 +594,20 @@ void kernel_main() {
             if (2 * q + 1 < B) {
                 wait_sem(get_semaphore(SEM_RT), 1);
             }
-            moe::topk_tile_send(
-                get_write_ptr(C::cb_rpo),
-                ridx / 4,
-                2 * q + 1,
-                B,
-                get_write_ptr(C::cb_tks),
-                hub_x,
-                hub_y,
-                raddr(NCT("off_tk")),
-                s_tk,
-                TK_STEP,
-                act);
+            tk_send(get_write_ptr(C::cb_rpo), ridx / 4, 2 * q + 1, get_write_ptr(C::cb_tks));
+        }
+        if constexpr (TK_MERGE) {  // merger of row ridx: its 8 candidate lists -> one record at the hub
+            if (!forced && ridx < B && ((act >> ridx) & 1)) {
+                wait_sem(get_semaphore(NCT("sem_tkr")), 8);
+                moe::topk_merge_send(
+                    raddr(NCT("off_tkr")),
+                    raddr(NCT("off_tkr")) + 1024,
+                    hub_x,
+                    hub_y,
+                    raddr(NCT("off_tk")) + ridx * 128,
+                    s_tk);
+                stamp<cb_ts>(29);
+            }
         }
     }
     if constexpr (Role::hub) {
@@ -591,12 +618,12 @@ void kernel_main() {
         {
             volatile tt_l1_ptr uint32_t* bm =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_ido) + 264 * 4);
-            if (!forced) {
+            if (!forced && !TK_MERGE) {
                 wait_sem(s_tk, TK_SPLIT ? 64 : 16);
                 cb_wait_front(C::cb_sel, 1);
                 moe::topk_merge_rows(
                     1, B, get_write_ptr(C::cb_tk), get_read_ptr(C::cb_sel), get_write_ptr(C::cb_ido), bm, act);
-            } else {
+            } else {  // forced, or tk_merge (the BRISC collects every row)
                 for (uint32_t w = 0; w < 8; w++) {
                     bm[w] = 0;
                 }
@@ -828,18 +855,7 @@ void kernel_main() {
                         noc_semaphore_inc(get_noc_addr(qx, qy, s_rt), 1);
                     }
                 }
-                moe::topk_tile_send(
-                    get_read_ptr(C::cb_rpo),
-                    ridx / 4,
-                    0,
-                    B,
-                    get_write_ptr(C::cb_tks),
-                    hub_x,
-                    hub_y,
-                    raddr(NCT("off_tk")),
-                    s_tk,
-                    TK_STEP,
-                    act);
+                tk_send(get_read_ptr(C::cb_rpo), ridx / 4, 0, get_write_ptr(C::cb_tks));
             }
         } else {
             send_tiles(C::cb_rpo, 0, 1, peer[0], peer[1], C::cb_rq, ridx % 4 - 1, s_rq);
@@ -849,18 +865,7 @@ void kernel_main() {
                 if (2 * q < B) {
                     wait_sem(get_semaphore(SEM_RT), 1);
                 }
-                moe::topk_tile_send(
-                    get_write_ptr(C::cb_rpo),
-                    ridx / 4,
-                    2 * q,
-                    B,
-                    get_write_ptr(C::cb_tks),
-                    hub_x,
-                    hub_y,
-                    raddr(NCT("off_tk")),
-                    s_tk,
-                    TK_STEP,
-                    act);
+                tk_send(get_write_ptr(C::cb_rpo), ridx / 4, 2 * q, get_write_ptr(C::cb_tks));
             }
         }
         stamp<cb_ts>(20);
@@ -875,15 +880,27 @@ void kernel_main() {
         const uint32_t a_ido = get_write_ptr(C::cb_ido);
         cb_wait_front(C::cb_sel, 1);
         if (!forced) {
-            wait_sem(s_tk, TK_SPLIT ? 64 : 16);
-            moe::topk_merge_rows(
-                0,
-                B,
-                get_write_ptr(C::cb_tk),
-                get_read_ptr(C::cb_sel),
-                a_ido,
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
-                act);
+            if constexpr (TK_MERGE) {
+                const uint32_t mrows = act & (B >= 32 ? 0xFFFFFFFFu : ((1u << B) - 1));
+                wait_sem(s_tk, __builtin_popcount(mrows));
+                moe::topk_collect(
+                    B,
+                    act,
+                    get_write_ptr(C::cb_tk),
+                    get_read_ptr(C::cb_sel),
+                    a_ido,
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4));
+            } else {
+                wait_sem(s_tk, TK_SPLIT ? 64 : 16);
+                moe::topk_merge_rows(
+                    0,
+                    B,
+                    get_write_ptr(C::cb_tk),
+                    get_read_ptr(C::cb_sel),
+                    a_ido,
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
+                    act);
+            }
             cb_wait_front(C::cb_tok2, 1);
             if constexpr (C::rt_static) {
                 moe::union_list_static(
