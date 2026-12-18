@@ -29,6 +29,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #endif
 
+#include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -302,8 +303,13 @@ Tensor io_impl(
             }
             rows16 = Bl * ((M + 15) / 16 * 16);
         }
-        const bool tile_ok = tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && M <= 32 && lead1) ||
-                                                                         (th == 16 && rows16 <= 256))));
+        // NAT7 debug hook TINY12D=1 (device checks of NAT7's 1D / 2D tiny-tile programs until TINY / NAT5 wire R2 / R3 /
+        // R13 onto them; default off): bf16 / fp32 16x32 inputs at any row count go to matmul() as they are
+        const bool tiny12 = th == 16 && tw == 32 && !transpose_a &&
+                            (a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::FLOAT32) &&
+                            prim::debug::get_or("TINY12D", "") == "1";
+        const bool tile_ok = tiny12 || (tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && M <= 32 && lead1) ||
+                                                                                   (th == 16 && rows16 <= 256)))));
         if (!tile_ok) {
             if (!(th == 16 && tw == 32)) {
                 // the device retile goes through untilize, which returns wrong data for 8x32 and 32x16 tiles in this
@@ -335,7 +341,8 @@ Tensor io_impl(
     }
     // NAT-4 (NAT-5): block-float activations in 16x32 tiles are read as they are by the tiny-tile BANDS plans (the
     // pages at the buffer's aligned page size); fp32 tiny tiles are typecast to bf16 (the tiny-tile plans' CB formats)
-    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32) {
+    if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() != 32 &&
+        !(a.tensor_spec().tile().get_height() == 16 && prim::debug::get_or("TINY12D", "") == "1")) {  // (NAT7 hook)
         a = keep(ttnn::typecast(a, DataType::BFLOAT16));
         io.push_back(std::string("in0: ") + dt_name(a_dt0) + " in " + std::to_string(a.tensor_spec().tile().get_height()) +
                      "x32 tiles -> bfloat16 (typecast; the tiny-tile plans read bf16)");

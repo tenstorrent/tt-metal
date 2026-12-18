@@ -218,3 +218,25 @@ def test_nat7_sharded_1d(device, M, inp, out, wk):
     assert wl.last_info["mode"] in ("1D", "2D"), wl.last_info
     no_route(wl)
     assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998
+
+
+@pytest.mark.parametrize("dt", ["bf16", "fp32"])
+@pytest.mark.parametrize("M", [512, 2048])
+def test_nat7_tiny16_above_256_rows(device, dt, M):
+    """16x32 activations above 256 rows (R2 / R3: retiled to 32x32 by the head) on the 1D / 2D tiny-tile programs,
+    behind the debug hook TINY12D=1 until TINY / NAT5 wire them (fp32: tt-metal serves it, PCC 0.99999, NAT5 diag4)"""
+    from ttnn._experimental.automatmul import _debug
+    K, N = 2048, 2048
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.float32 if dt == "fp32" else ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                        device=device, tile=ttnn.Tile((16, 32)))
+    with _debug.force(TINY12D="1"):
+        y = amm.matmul(a, w)
+    io = w.last_info["io"]
+    assert not any("32x32" in s or "typecast" in s for s in io), io
+    assert w.last_info["mode"] in ("2D", "1D") and w.last_info["tile_h"] == 16, w.last_info
+    assert y.tile.tile_shape[0] == 16
+    assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= 0.998

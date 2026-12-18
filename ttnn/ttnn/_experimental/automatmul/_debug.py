@@ -102,6 +102,10 @@ ones this package applies (the ops' arguments):
   2D_RA0=1            C++: the 2D read-ahead in1 sender's block 0 also priced as overtaken by the readers downstream of
                       it on row 0 (their early block 1, less the door column's queue; DESIGN.md 2.46 W32B; held off: alone
                       it over-prices the read-ahead fill against the device)
+  TINY2D=all          C++ (NAT7): the 1D / 2D programs on tiny tiles priced beside BANDS / GATHER (default: only where
+                      those have no plan)
+  TINY12D=1           C++ (NAT7): bf16 / fp32 16x32 inputs at any row count passed to the planner as they are (no
+                      retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs
   2D_NATW=1           C++: an in-place interleaved weight with an L1-sharded output also planned read in natural
                       column order (the il read, no output permutation: a writer's columns on one or two shard cores);
                       the cheaper plan wins (DESIGN.md 2.49 R2D; with 2D_OWL1, held off until its move is measured)
@@ -144,7 +148,8 @@ KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
                    "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_SDDOOR", "1D_FIT3", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
-                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP"})
+                   "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
+                   "TINY2D", "TINY12D"})
 
 
 def _check(names, where):
