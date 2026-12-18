@@ -66,26 +66,28 @@ def main():
     )
     allc = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
     total = 512 << 20  # bytes read per run
-    for noc in (0, 1):
-        for n in (8, 16, 24, 32, 40, 48, 64, 96, len(allc)):
-            # spread readers over the grid: column-major interleave
-            step = max(1, len(allc) // n)
-            cores = allc[::step][:n]
-            per = (total // n) // 16384 * 16384
-            dt, bw = run(dev, cores, per, buf, noc)
-            print(f"noc{noc} readers={n:3d} {dt*1e3:7.3f} ms {bw:6.1f} GB/s", flush=True)
-    for ring in (32768, 65536, 262144):
-        cores = allc[:: max(1, len(allc) // 32)][:32]
-        dt, bw = run(dev, cores, (total // 32) // 16384 * 16384, buf, 0, RING=ring)
-        print(f"ring {ring} readers=32 {bw:6.1f} GB/s")
-    cores = list(opt0)
-    for mult in (1, 2, 3, 4):
-        cs = []
+
+    def adj(mult):
+        cs, seen = [], set()
         for k in range(mult):
             for c in opt0:
-                cs.append(ttnn.CoreCoord(c.x, (c.y + k) % g.y))
-        dt, bw = run(dev, cs, (total // len(cs)) // 16384 * 16384, buf, 0)
-        print(f"bank-adjacent x{mult} readers={len(cs)} {bw:6.1f} GB/s")
+                for dy in range(g.y):
+                    y = (c.y + k + dy) % g.y
+                    if (c.x, y) not in seen:
+                        seen.add((c.x, y))
+                        cs.append(ttnn.CoreCoord(c.x, y))
+                        break
+        return cs
+
+    for mult in (1, 2, 3, 4, 6, 8):
+        cs = adj(mult)
+        for CH, RING in ((16384, 32768), (16384, 65536), (16384, 131072), (8192, 32768), (8192, 65536), (4096, 32768)):
+            dt, bw = run(dev, cs, (total // len(cs)) // 16384 * 16384, buf, 0, CH=CH, RING=RING)
+            print(f"bank-adjacent x{mult} readers={len(cs)} CH={CH} inflight={RING//CH} {bw:6.1f} GB/s", flush=True)
+    for mult in (1, 2, 4):
+        cs = adj(mult)
+        dt, bw = run(dev, cs, (total // len(cs)) // 16384 * 16384, buf, 1, CH=16384, RING=65536)
+        print(f"NOC1 bank-adjacent x{mult} readers={len(cs)} {bw:6.1f} GB/s", flush=True)
     # program gap: tiny programs back to back
     cores = [ttnn.CoreCoord(0, 0)]
     dt, _ = run(dev, cores, 16384, buf, 0, reps=200)
