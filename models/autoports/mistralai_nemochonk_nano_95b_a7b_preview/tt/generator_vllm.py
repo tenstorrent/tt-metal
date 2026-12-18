@@ -4,12 +4,22 @@ Interface: serving/README.md (plugin 67e1fac docs/MODEL_INTERFACE.md, DECODE_REL
 vLLM sees 8 attention layers of (blocks, 1, block_size, 256) (config.json num_hidden_layers = 8); the KV and DSA
 indexer caches of the 8 MQA blocks are allocated by the model with the same block count, so vLLM's block ids index
 them; GDP recurrent/conv state is slot-owned inside the model.
-Host-vs-device sampled decode steps are counted and written every 20 steps to $NEMOCHONK_STATS_PATH (json).
+Host-vs-device sampled decode and prefill steps are counted and written every 20 decode steps to $NEMOCHONK_STATS_PATH
+(json). Sampling under the card setup (serving/README.md "Device sampling under the card setup"):
+  * vLLM grammar (the mistral parsers attach one to every chat request): plugin DEVICE_GRAMMAR_CONTRACT.md for decode
+    (decode_forward(defer_device_sampling=True) + sample_deferred_decode) and its prefill extension
+    (prefill_forward(defer_device_sampling=True) + sample_deferred_prefill, capability supports_device_grammar_prefill);
+    the packed mask is applied to the logits on device before top-k (TTSampling grammar path, persistent buffer).
+  * min_p on device (capability supports_device_min_p): TTSampling min_p on the gathered top-32 candidates.
+$NEMOCHONK_MINP_PROBE (path, jsonl): for host-read logits rows, record how much min_p=0.005 probability mass lies beyond
+rank 32 (the device sampler's candidate bound).
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -26,14 +36,52 @@ def _log(msg):
     print("[nemochonk] " + msg, flush=True)
 
 
+@dataclass
+class _Deferred:
+    """One forward whose sampling waits for vLLM's sample-time grammar mask (opaque to the plugin)."""
+
+    kind: str  # "decode" | "prefill"
+    positions: torch.Tensor  # decode: start_pos per row; prefill: last position per row
+    slots: list = field(default_factory=list)  # prefill: destination slot per row
+    rows: int = 0
+    reload_sampling: bool = False  # decode: reload_sampling_params or reset_sampling_state captured at submission
+    consumed: bool = False
+
+
+def _minp_probe_rows(logits: torch.Tensor, path: str, kind: str, min_p=0.005, bound=32):
+    """Per row (temperature 1): number of min_p survivors, their probability mass beyond rank `bound` (share of the
+    min_p-filtered distribution the device sampler cannot draw), and the full-softmax mass beyond rank `bound`."""
+    recs = []
+    for row in logits.float():
+        if not torch.isfinite(row).any() or float(row.abs().max()) == 0.0:
+            continue
+        p = torch.softmax(row, -1)
+        sp, _ = torch.sort(p, descending=True)
+        keep = sp >= min_p * sp[0]
+        surv = int(keep.sum())
+        kept = sp[keep]
+        recs.append(dict(kind=kind, survivors=surv, minp_mass_beyond=float(kept[bound:].sum() / kept.sum()),
+                         full_mass_beyond=float(sp[bound:].sum()), p_max=float(sp[0])))
+    with open(path, "a") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+
+
+PREFIX = os.environ.get("NEMOCHONK_PREFIX_CACHING", "1") == "1"
+
+
 class NemoChonkForCausalLM:
     model_capabilities = {
-        "supports_prefix_caching": False,
+        "supports_prefix_caching": PREFIX,
+        "prefix_cache_recurrent_state_in_model": PREFIX,  # GDP state snapshots (tt/prefix.py)
         "supports_chunked_prefill": True,
         "supports_async_decode": True,
         "supports_sample_on_device": True,
         "max_device_top_k": 32,
         "supports_device_penalties": False,
+        "supports_device_grammar": True,  # DEVICE_GRAMMAR_CONTRACT.md (decode)
+        "supports_device_grammar_prefill": True,  # plugin extension: deferred grammar sampling of the final prefill chunk
+        "supports_device_min_p": True,  # TTSampling min_p on the top-32 candidates
         "supports_original_prompt_lens": True,
         "supports_prefill_sampling_mask": True,
         "preserve_prefill_state_slots": True,
@@ -84,8 +132,17 @@ class NemoChonkForCausalLM:
         self.model_capabilities = dict(type(self).model_capabilities)
         self.kv_cache = None
         self.stats_path = os.environ.get("NEMOCHONK_STATS_PATH")
+        self.minp_probe = os.environ.get("NEMOCHONK_MINP_PROBE")
         self.n_host = 0
         self.n_dev = 0
+        self.n_grammar = 0
+        self.n_prefill_host = 0
+        self.n_prefill_dev = 0
+        self.n_prefill_grammar = 0
+        self._pending = None  # the one deferred forward awaiting sample_deferred_*
+        self._failed = None  # failure latch (DEVICE_GRAMMAR_CONTRACT.md 2b.5)
+        self.device_grammar_enabled = False
+        self.prefix = None  # PrefixCache, built with the caches
 
     # ------------------------------------------------------------------ KV
     def allocate_kv_cache(self, shape, dtype, num_layers):
@@ -94,7 +151,45 @@ class NemoChonkForCausalLM:
             raise ValueError(f"unexpected KV spec {shape} layers={num_layers}")
         _log(f"allocate caches: {num_blocks} blocks x {block_size} tokens")
         self.kv_cache = self.gen.allocate_caches(num_blocks)
+        if PREFIX:
+            import vllm_tt_plugin
+
+            from .prefix import PrefixCache
+
+            self.prefix = PrefixCache(self.gen, block_size, int(os.environ.get("NEMOCHONK_SNAPSHOTS", "64")))
+            vllm_tt_plugin.prefix_hit_clip = self.prefix.clip
+            _log(f"prefix caching: GDP snapshot pool {self.prefix.snaps.capacity}")
         return self.kv_cache
+
+    # ------------------------------------------------------------------ device grammar (plugin contract)
+    def enable_device_grammar(self):
+        """Persistent mask buffers are allocated with the sampler (before any trace); report whether they exist."""
+        self.device_grammar_enabled = bool(self.gen.grammar_enabled)
+        _log(f"device grammar enabled={self.device_grammar_enabled}")
+
+    def _check_alive(self):
+        if self._failed is not None:
+            raise RuntimeError(f"NemoChonk adapter failed during deferred device sampling: {self._failed}")
+
+    def _take_pending(self, payload, kind):
+        """Validate the payload without consuming it (a stale payload leaves the pending one intact)."""
+        self._check_alive()
+        if not isinstance(payload, _Deferred) or payload.kind != kind:
+            raise TypeError(f"expected a deferred {kind} payload, got {type(payload).__name__}")
+        if payload.consumed or payload is not self._pending:
+            raise RuntimeError(f"stale or already consumed deferred {kind} payload")
+
+    def _validate_sampling(self, sampling_params, grammar_bitmask, rows):
+        lp = getattr(sampling_params, "enable_log_probs", None)
+        if lp is not None and any(bool(x) for x in (lp if isinstance(lp, list) else [lp])):
+            raise ValueError("deferred device sampling does not support logprobs")
+        if grammar_bitmask is not None:
+            # dtype int32, rank 2, width ceil(V/32), at most 32 rows, no empty row (format_grammar_bitmask)
+            self.gen.sampler.validate_grammar_bitmask(grammar_bitmask)
+
+    def _fail(self, exc):
+        self._failed = repr(exc)
+        self._pending = None
 
     # ------------------------------------------------------------------ sampling params
     def _set_sampling(self, sp, slots, positions):
@@ -109,12 +204,17 @@ class NemoChonkForCausalLM:
         seeds = per_slot("seed", None)
         seeds = [int(s) if s is not None else int(torch.randint(0, 2**30, ())) for s in seeds]
         self.gen.set_sampling(top_k=per_slot("top_k", 1), top_p=per_slot("top_p", 1.0),
-                              temperature=per_slot("temperature", 0.0), seed=seeds, seed_positions=positions)
+                              temperature=per_slot("temperature", 0.0), seed=seeds, seed_positions=positions,
+                              min_p=per_slot("min_p", 0.0))
 
     # ------------------------------------------------------------------ prefill
     def prefill_forward(self, tokens, start_pos, prompt_lens, page_table, kv_cache, enable_trace=False,
                         empty_slots=None, sampling_params=None, original_prompt_lens=None,
-                        prefill_sampling_mask=None, page_tables_per_layer=None, **kwargs):
+                        prefill_sampling_mask=None, page_tables_per_layer=None, defer_device_sampling=False,
+                        **kwargs):
+        self._check_alive()
+        if self._pending is not None:
+            raise RuntimeError("a deferred forward is still awaiting its sample call")
         B = tokens.shape[0]
         slots = list(range(B)) if empty_slots is None else [int(s) for s in empty_slots]
         starts = [int(x) for x in torch.as_tensor(start_pos).reshape(-1)[:B]] if start_pos is not None else [0] * B
@@ -122,56 +222,134 @@ class NemoChonkForCausalLM:
         origs = ends if original_prompt_lens is None else [int(x) for x in original_prompt_lens]
         mask = [e >= o for e, o in zip(ends, origs)] if prefill_sampling_mask is None else \
             [bool(x) for x in prefill_sampling_mask]
+        if self.prefix is not None:
+            starts = self.prefix.prepare_rows(tokens, starts, ends, origs, slots, page_table)
         rows = self.gen.prefill(tokens, starts, ends, slots, page_table, mask)
+        if self.prefix is not None:
+            self.prefix.after_rows(tokens, ends, slots)
+        pos = torch.full((self.gen.B,), 0, dtype=torch.int64)
+        for s, e in zip(slots, ends):
+            pos[s] = e - 1
+        if defer_device_sampling:
+            if sampling_params is not None:
+                raise ValueError("defer_device_sampling comes without sampling_params")
+            self._pending = _Deferred("prefill", pos, slots=slots, rows=len(rows))
+            return self._pending
         if sampling_params is not None:
-            pos = torch.full((self.gen.B,), 0, dtype=torch.int64)
-            for s, e in zip(slots, ends):
-                pos[s] = e - 1
+            self.n_prefill_dev += 1
             self._set_sampling(sampling_params, slots, pos)
             ids = self.gen.sample_prefill(slots) if rows else torch.zeros(len(slots), dtype=torch.int64)
             return ids.reshape(-1, 1)
+        self.n_prefill_host += 1
         out = torch.zeros(B, 1, self.gen.vshard * self.gen.tp)
         if rows:
             lg = self.gen.read_logits_rows(slots)
             for i in range(B):
                 out[i, 0] = lg[i]
+            if self.minp_probe:
+                _minp_probe_rows(lg[[i for i in range(B) if mask[i]]], self.minp_probe, "prefill")
         return out
+
+    def sample_deferred_prefill(self, payload, sampling_params=None, *, grammar_bitmask=None):
+        """Sample a deferred final prefill chunk once vLLM's grammar mask is known. Row i of grammar_bitmask is prefill
+        row i (submitted order); it is applied to slot payload.slots[i]. Returns host token ids [B, 1]."""
+        self._take_pending(payload, "prefill")
+        self._validate_sampling(sampling_params, grammar_bitmask, len(payload.slots))
+        payload.consumed = True
+        self._pending = None
+        try:
+            slots = payload.slots
+            if not payload.rows:
+                return torch.zeros(len(slots), 1, dtype=torch.int64)
+            self._set_sampling(sampling_params, slots, payload.positions)
+            grammar = grammar_bitmask is not None
+            if grammar:
+                self.gen.update_grammar(torch.as_tensor(grammar_bitmask)[: len(slots)], slots=slots)
+                self.n_prefill_grammar += 1
+            ids = self.gen.sample_prefill(slots, grammar=grammar)
+            self.n_prefill_dev += 1
+            return ids.reshape(-1, 1)
+        except Exception as e:
+            self._fail(e)
+            raise
 
     # ------------------------------------------------------------------ decode
     def decode_forward(self, tokens, start_pos, page_table, kv_cache, enable_trace=True, read_from_device=True,
                        sampling_params=None, reload_inputs=True, reload_page_table=False,
                        reload_sampling_params=False, reset_sampling_state=False, slot_remap=None,
-                       prompt_tokens=None, output_tokens=None, page_tables_per_layer=None, **kwargs):
+                       prompt_tokens=None, output_tokens=None, page_tables_per_layer=None,
+                       defer_device_sampling=False, **kwargs):
+        self._check_alive()
+        if self._pending is not None:
+            raise RuntimeError("a deferred forward is still awaiting its sample call")
         if "reset_batch" in kwargs:
             raise TypeError("decode_input_update_contract=1 requires reload_inputs, not reset_batch")
         if reset_sampling_state and not reload_inputs:
             raise ValueError("reset_sampling_state requires reload_inputs")
         if slot_remap is not None:
             self.gen.remap_slots(slot_remap)
-        sample = sampling_params is not None
+            if self.prefix is not None:
+                self.prefix.remap(slot_remap)
+        if defer_device_sampling and (sampling_params is not None or read_from_device):
+            raise ValueError("defer_device_sampling: no sampling_params, read_from_device=False")
+        sample = sampling_params is not None or defer_device_sampling
         if reload_inputs or not sample:
             self.gen.refresh_inputs(tokens, start_pos, page_table)
         elif reload_page_table:
             self.gen.refresh_page_table(page_table)
+        if defer_device_sampling:
+            self.gen.forward_decode()
+            self._pending = _Deferred("decode", torch.as_tensor(start_pos).reshape(-1).clone(),
+                                      rows=int(torch.as_tensor(start_pos).numel()),
+                                      reload_sampling=bool(reload_sampling_params or reset_sampling_state))
+            return self._pending
         if sample and (reload_sampling_params or reset_sampling_state):
             pos = torch.as_tensor(start_pos).reshape(-1)
             self._set_sampling(sampling_params, list(range(len(pos))), pos)
         out = self.gen.decode(sample=sample)
-        if sample:
+        self._count(sample)
+        if read_from_device:
+            return self.process_decode_output_host(self.gen.read_output(out), is_tokens=sample)
+        return out
+
+    def sample_deferred_decode(self, payload, sampling_params=None, *, grammar_bitmask=None):
+        """DEVICE_GRAMMAR_CONTRACT.md 2b: sample the pending decode forward with the sample-time grammar mask (row r =
+        decode row r = slot r; None = no structured row left). Returns device tokens, as the immediate path."""
+        self._take_pending(payload, "decode")
+        self._validate_sampling(sampling_params, grammar_bitmask, payload.rows)
+        payload.consumed = True
+        self._pending = None
+        try:
+            if payload.reload_sampling:
+                self._set_sampling(sampling_params, list(range(len(payload.positions))), payload.positions)
+            grammar = grammar_bitmask is not None
+            if grammar:
+                self.gen.update_grammar(torch.as_tensor(grammar_bitmask))
+                self.n_grammar += 1
+            out = self.gen.sample_decode(grammar=grammar)
+            self._count(True)
+            return out
+        except Exception as e:
+            self._fail(e)
+            raise
+
+    def _count(self, device):
+        if device:
             self.n_dev += 1
         else:
             self.n_host += 1
         n = self.n_dev + self.n_host
         if n == 1 or n % 20 == 0:
             self._report()
-        if read_from_device:
-            return self.process_decode_output_host(self.gen.read_output(out), is_tokens=sample)
-        return out
 
     def _report(self):
         n = self.n_dev + self.n_host
+        npf = self.n_prefill_dev + self.n_prefill_host
         rec = dict(decode_steps=n, host_sampled=self.n_host, device_sampled=self.n_dev,
-                   host_share=self.n_host / max(n, 1))
+                   host_share=self.n_host / max(n, 1), device_grammar_steps=self.n_grammar,
+                   prefill_sampled_steps=npf, prefill_host=self.n_prefill_host, prefill_device=self.n_prefill_dev,
+                   prefill_device_grammar=self.n_prefill_grammar,
+                   prefill_host_share=self.n_prefill_host / max(npf, 1))
         _log(f"sampling stats {rec}")
         if self.stats_path:
             Path(self.stats_path).write_text(json.dumps(rec))
@@ -181,6 +359,9 @@ class NemoChonkForCausalLM:
 
     def process_decode_output_host(self, output, is_tokens=True):
         host = self.gen.output_to_host(output, is_tokens=is_tokens)
+        if not is_tokens and self.minp_probe:
+            live = [i for i in range(self.gen.B) if int(self.gen.h_pos[i]) >= 0]
+            _minp_probe_rows(host.reshape(self.gen.B, -1)[live], self.minp_probe, "decode")
         return host.reshape(-1, 1) if is_tokens else host.reshape(self.gen.B, 1, -1)
 
     # ------------------------------------------------------------------ warmup / lifecycle
@@ -192,10 +373,15 @@ class NemoChonkForCausalLM:
         self.gen.prepare_traces()
 
     def release_request(self, slot):
-        pass  # slot state is reinitialised by the next prefill into that slot (start_pos 0)
+        # GDP state is reinitialised by the next prefill into that slot (start_pos 0 ignores old contents)
+        if self.prefix is not None:
+            self.prefix.release(int(slot))
 
     def note_state_slots_moved(self, moves):
-        self.gen.move_slots(moves)
+        # {old: new} after a move decode_forward's slot_remap already gathered on device: bookkeeping only
+        # (MODEL_LIFECYCLE.md "do not repeat a device gather")
+        if self.prefix is not None:
+            self.prefix.moved(moves)
 
     def release_persistent_capture(self):
         self._report()

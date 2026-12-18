@@ -42,6 +42,10 @@ TIEBREAK_DELTA_FLOOR = 1e-30
 # that sentinel + index cannot overflow the int32 the min reduce runs in.
 TIEBREAK_INDEX_SENTINEL = 2**24
 
+# min_p threshold offset for rows without a min_p filter (min_p == 0, or greedy rows): far below any real
+# logit difference, so no finite candidate is ever cut; a -inf candidate (grammar-masked) stays -inf.
+MIN_P_DISABLED_OFFSET = -1.0e30
+
 # Widest input ttnn.topk accepts in one call; vocabs beyond it must be cut into chunks.
 TOPK_MAX_WIDTH = 64 * 1024
 
@@ -473,10 +477,75 @@ class TTSampling(LightweightModule):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
+        # Per-row min_p threshold offsets [1,1,B,1] fp32 (T * ln(min_p)); None until enable_min_p().
+        self.min_p_offset_tensor = None
+
         # Stores changing packed grammar bits.
         self.grammar_bitmask_tensor = None
         # Constant [0...31] shift vector used to unpack every int32 word in parallel.
         self.grammar_bitmask_arange = None
+
+    def enable_min_p(self) -> None:
+        """Allocate the persistent per-row min_p threshold input. Call before any trace is captured.
+
+        Semantics (vLLM's MinPLogitsProcessor, which runs after temperature and before top-k/top-p): a token
+        survives iff p_i >= min_p * p_max with p = softmax(logits / T), i.e. iff
+        logit_i - logit_max >= T * ln(min_p). The test is relative to the maximum, so it needs no normaliser
+        and is exact on the gathered top-k candidates; candidates that fail it become -inf before the draw
+        (top-p then renormalises over the survivors, as on the host). The device sampler only ever sees the
+        max_top_k best candidates, so a row's survivors are the min_p survivors that rank within that bound.
+        """
+        if self.min_p_offset_tensor is not None:
+            return
+        self.min_p_offset_tensor = ttnn.from_torch(
+            torch.full((1, 1, self.max_batch_size * self._sampling_dp, 1), MIN_P_DISABLED_OFFSET, dtype=torch.float32),
+            device=self.mesh_device,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape
+            ),
+        )
+
+    @staticmethod
+    def min_p_offsets(min_p, temp) -> torch.Tensor:
+        """Per-row threshold offsets T * ln(min_p) in logit units; ``temp`` is the device's 1/T (as reset_params
+        receives it). Rows with min_p <= 0 or a greedy temperature get MIN_P_DISABLED_OFFSET."""
+        min_p = torch.as_tensor(min_p, dtype=torch.float64).flatten()
+        inv_t = torch.as_tensor(temp, dtype=torch.float64).flatten()
+        if min_p.numel() == 1 and inv_t.numel() > 1:
+            min_p = min_p.repeat(inv_t.numel())
+        if ((min_p < 0) | (min_p > 1)).any():
+            raise ValueError(f"min_p must lie in [0, 1], got {min_p.tolist()}")
+        active = (min_p > 0) & (inv_t > 0)
+        offsets = torch.full_like(min_p, MIN_P_DISABLED_OFFSET)
+        offsets[active] = torch.log(min_p[active]) / inv_t[active]
+        return offsets.to(torch.float32)
+
+    def _apply_min_p(self, values):
+        """Return a copy of the gathered candidate values with the min_p failures set to -inf (see enable_min_p).
+
+        The comparison runs in fp32 on the SFPU (bf16 inputs are exact in fp32; ADD/SUB always take the SFPU
+        path), so the cut matches the host's fp32 softmax test up to fp32 rounding of max + offset."""
+        scg = self.sub_core_grids
+        maxv = ttnn.max(values, dim=3, keepdim=True, sub_core_grids=scg)  # bf16, exact (see tie-break)
+        maxv32 = ttnn.typecast(maxv, ttnn.float32, sub_core_grids=scg)
+        ttnn.deallocate(maxv)
+        threshold = ttnn.add(maxv32, self.min_p_offset_tensor, sub_core_grids=scg)  # [1,1,B,1] fp32
+        ttnn.deallocate(maxv32)
+        values32 = ttnn.typecast(values, ttnn.float32, sub_core_grids=scg)
+        margin = ttnn.subtract(values32, threshold, sub_core_grids=scg)  # broadcast over the candidates
+        ttnn.deallocate(values32)
+        ttnn.deallocate(threshold)
+        below = ttnn.ltz(margin, sub_core_grids=scg)
+        ttnn.deallocate(margin)
+        below_bf16 = ttnn.typecast(below, ttnn.bfloat16, sub_core_grids=scg)
+        ttnn.deallocate(below)
+        additive = ttnn.where(below_bf16, float("-inf"), 0.0, sub_core_grids=scg)
+        ttnn.deallocate(below_bf16)
+        out = ttnn.add(values, additive, sub_core_grids=scg)
+        ttnn.deallocate(additive)
+        return out
 
     def enable_device_grammar(self) -> None:
         """Allocate persistent packed-mask inputs before any trace is captured."""
@@ -871,9 +940,33 @@ class TTSampling(LightweightModule):
         num_logprobs: int | list[int] = None,
         empty_slots: list[int] | None = None,
         log_probs_enable_temperature: list[bool] | None = None,
+        min_p=None,
     ):
-        """Update sampling parameters (k, p, temperature, logprobs) dynamically."""
+        """Update sampling parameters (k, p, temperature, logprobs, optional min_p) dynamically.
+
+        ``min_p`` (per row, 0 = off) needs enable_min_p() first."""
         k, temp = self._normalize_device_params(k, temp)
+        if min_p is not None or self.min_p_offset_tensor is not None:
+            if self.min_p_offset_tensor is None:
+                if bool((torch.as_tensor(min_p, dtype=torch.float32) != 0).any()):
+                    raise ValueError("min_p requested but enable_min_p() was not called")
+            else:
+                greedy = torch.as_tensor(k).flatten() == 1
+                inv_t = torch.where(greedy, torch.zeros_like(temp.flatten()), temp.flatten())
+                offsets = self.min_p_offsets(0.0 if min_p is None else min_p, inv_t)
+                col_mapper = (
+                    ttnn.ShardTensor2dMesh(self.mesh_device, dims=self._greedy_col_dims(), mesh_shape=self.cluster_shape)
+                    if self._sampling_dp > 1
+                    else None
+                )
+                host = ttnn.from_torch(
+                    offsets.reshape(1, 1, -1, 1),
+                    device=None,
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=col_mapper,
+                )
+                ttnn.copy_host_to_device_tensor(host, self.min_p_offset_tensor)
         if log_probs_enable_temperature is None:
             enable_temperature = torch.zeros_like(temp, dtype=torch.bool)
         else:
@@ -1454,9 +1547,12 @@ class TTSampling(LightweightModule):
         # (not the RM output buffer) is required: no ttnn op writes an interleaved ROW_MAJOR tensor
         # in-place on a restricted sub-device. See _adjust_values_for_tiebreak for the full rationale
         # and its known limitation (>max_top_k maxima tied within one device shard).
-        sampling_values = self._adjust_values_for_tiebreak(
-            topk_values_gathered_bf16_interleaved, topk_global_indices_interleaved
-        )
+        candidate_values = topk_values_gathered_bf16_interleaved
+        if self.min_p_offset_tensor is not None:
+            candidate_values = self._apply_min_p(topk_values_gathered_bf16_interleaved)
+        sampling_values = self._adjust_values_for_tiebreak(candidate_values, topk_global_indices_interleaved)
+        if candidate_values is not topk_values_gathered_bf16_interleaved:
+            ttnn.deallocate(candidate_values)
         # Seed immediately before the draw. The tie-break's int32 ops run on the
         # SFPU (use_sfpu_reduce_path admits INT32 MIN/MAX/SUM) on the same sub-core grid,
         # and rand_tile's PRNG/LREG state is programmed by manual_seed -- so any SFPU work

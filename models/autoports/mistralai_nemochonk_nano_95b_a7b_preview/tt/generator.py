@@ -7,7 +7,10 @@ Device-resident decode state (persistent, trace inputs):
   logits      [1,1,32,V/4] bf16   per chip vocab slice, row = slot (sampler input)
 Request state owned by the model (slot-indexed): GDP conv + recurrent state, sampler seeds/params.
 
-Two traces: the model step (DecodeStep + position advance) and the sampler step (sample + seed advance).
+Three traces: the model step (DecodeStep + position advance) and two sampler steps (sample + seed advance), one
+without and one with the vLLM grammar bitmask (persistent packed mask, applied to the logits before top-k).
+min_p is part of every sampler step (persistent per-row threshold offsets; offset -1e30 = off).
+Sampling may be split from the model step (vLLM device-grammar contract: forward first, sample once the mask is known).
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ from .model import NemoChonk
 VOCAB = ckpt.VOCAB
 INTERIM = os.environ.get("NEMOCHONK_INTERIM_DECODE") == "1"
 SAMPLE_ROWS = 32
+DEVICE_GRAMMAR = os.environ.get("NEMOCHONK_DEVICE_GRAMMAR", "1") == "1"
 
 
 class QB2Sampling(TTSampling):
@@ -87,9 +91,16 @@ class NemoGenerator:
                                                  "topology": ttnn.Topology.Ring}},
         )
         self.sampler = QB2Sampling(mesh, self.ccl, args)
+        # persistent sampler inputs must exist before any trace is captured
+        self.sampler.enable_min_p()
+        self.grammar_enabled = False
+        if DEVICE_GRAMMAR:
+            self.sampler.enable_device_grammar()
+            self.grammar_enabled = True
         self.step = None  # DecodeStep, built in allocate_caches
         self.model_trace = None
         self.sample_trace = None
+        self.sample_trace_grammar = None
         self._caches_sig = None
 
     # ------------------------------------------------------------------ helpers
@@ -152,7 +163,7 @@ class NemoGenerator:
         if page_table is not None:
             self.refresh_page_table(page_table)
 
-    def set_sampling(self, *, top_k, top_p, temperature, seed=None, seed_positions=0):
+    def set_sampling(self, *, top_k, top_p, temperature, seed=None, seed_positions=0, min_p=None):
         def rows(value, dtype, fill):
             t = torch.as_tensor(value if value is not None else fill, dtype=dtype).flatten()
             if t.numel() == 1:
@@ -165,7 +176,8 @@ class NemoGenerator:
         k = torch.where(temp == 0, 1, k).clamp(1, 32)
         p = torch.where(temp == 0, 0.0, p)
         temp = torch.where(temp == 0, 1.0, temp)
-        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal())
+        mp = rows(min_p, torch.float32, 0.0)
+        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=mp)
         if seed is not None:
             modulus = (1 << 31) - self.max_seq_len - 1
             seeds = rows(seed, torch.int64, 0).remainder(modulus)
@@ -189,9 +201,26 @@ class NemoGenerator:
         self.stats["prefill_calls"] += 1
         return sorted(rows)
 
-    def sample_prefill(self, slots):
-        """Device sampling of self.logits (rows = slots) into a separate token buffer (decode tokens untouched)."""
-        self.sampler(self.logits, tt_out_tok=self.prefill_tokens)
+    def update_grammar(self, bitmask, slots=None):
+        """Stage a vLLM packed grammar mask ([rows, ceil(V/32)] int32, -1 = all allowed) for the next grammar-on
+        sample. Row i of `bitmask` goes to sampler row slots[i] (default: row i); every other row is all-allowed.
+        Validates (shape, dtype, no empty row) before touching device state."""
+        if not self.grammar_enabled:
+            raise RuntimeError("device grammar is disabled (NEMOCHONK_DEVICE_GRAMMAR=0)")
+        bitmask = torch.as_tensor(bitmask)
+        if slots is not None:
+            full = torch.full((SAMPLE_ROWS, bitmask.shape[1]), -1, dtype=torch.int32)
+            for i, s in enumerate(slots):
+                full[int(s)] = bitmask[i]
+            bitmask = full
+        self.sampler.validate_grammar_bitmask(bitmask)
+        self.sampler.update_grammar_bitmask(bitmask)
+        self.stats["grammar_mask_uploads"] += 1
+
+    def sample_prefill(self, slots, grammar=False):
+        """Device sampling of self.logits (rows = slots) into a separate token buffer (decode tokens untouched).
+        grammar=True applies the mask staged with update_grammar."""
+        self.sampler(self.logits, tt_out_tok=self.prefill_tokens, apply_grammar=grammar)
         ids = self._read0(self.prefill_tokens).flatten().to(torch.int64)
         return ids[list(slots)]
 
@@ -205,9 +234,12 @@ class NemoGenerator:
         self.step(self.tokens, self.positions, self.page_table, self.logits)
         ttnn.plus_one(self.positions, skip_negative_entries=True)
 
-    def _sample_step(self):
-        self.sampler(self.logits, tt_out_tok=self.tokens)
+    def _sample_step(self, grammar=False):
+        self.sampler(self.logits, tt_out_tok=self.tokens, apply_grammar=grammar)
         ttnn.plus_one(self.sampler.seeds_tt_tensor)
+
+    def _sample_step_grammar(self):
+        self._sample_step(grammar=True)
 
     def _capture(self, fn):
         with self._no_cache_misses():
@@ -229,11 +261,15 @@ class NemoGenerator:
         saved_logits = ttnn.clone(self.logits)
         self._model_step()
         self._sample_step()
+        if self.grammar_enabled:
+            self._sample_step_grammar()  # compile the grammar-on variant (staged mask: all-allowed unless updated)
         ttnn.synchronize_device(self.mesh)
         for host, t in zip(saved, (self.tokens, self.positions, self.sampler.seeds_tt_tensor)):
             self._copy(host, t, "warmup_restore")
         self.model_trace = self._capture(self._model_step)
         self.sample_trace = self._capture(self._sample_step)
+        if self.grammar_enabled:
+            self.sample_trace_grammar = self._capture(self._sample_step_grammar)
         ttnn.copy(saved_logits, self.logits)
         ttnn.deallocate(saved_logits)
         self.stats["trace_captures"] += 1
@@ -243,13 +279,13 @@ class NemoGenerator:
         Traces own no allocations here (all persistent), so they are kept."""
 
     def release_traces(self):
-        for name in ("model_trace", "sample_trace"):
+        for name in ("model_trace", "sample_trace", "sample_trace_grammar"):
             tid = getattr(self, name)
             if tid is not None:
                 ttnn.release_trace(self.mesh, tid)
                 setattr(self, name, None)
 
-    def decode_interim(self, *, sample: bool):
+    def _forward_interim(self):
         """Serving-path test vehicle only (NEMOCHONK_INTERIM_DECODE=1): each active row runs a 1-token prefill at its
         position (ttnn-op path, ~0.13 s per row). Not the product decode; not traced."""
         rows = {}
@@ -266,25 +302,35 @@ class NemoGenerator:
         active = self.h_pos >= 0
         self.h_pos = torch.where(active, self.h_pos + 1, self.h_pos)
         self._copy(self.h_pos, self.positions, "interim_positions")
-        if sample:
-            self.sampler(self.logits, tt_out_tok=self.tokens)
-            ttnn.plus_one(self.sampler.seeds_tt_tensor)
-            self.h_tokens = self._read0(self.tokens).flatten()[: self.B].clone()
-            self.stats["device_sampled_steps"] += 1
-            return self.tokens
-        self.stats["host_sampled_steps"] += 1
-        return self.logits
 
-    def decode(self, *, sample: bool):
+    def forward_decode(self):
+        """Model step only: logits of every slot land in self.logits (device); nothing is sampled."""
         if INTERIM:
-            return self.decode_interim(sample=sample)
+            return self._forward_interim()
         self.prepare_traces()
         ttnn.execute_trace(self.mesh, self.model_trace, cq_id=0, blocking=False)
         self.stats["decode_steps"] += 1
+
+    def sample_decode(self, *, grammar: bool = False):
+        """Sampler step on self.logits -> self.tokens (the next decode input) and seed advance. grammar=True applies
+        the mask staged with update_grammar (separate trace)."""
+        if grammar and not self.grammar_enabled:
+            raise RuntimeError("device grammar is disabled")
+        if INTERIM:
+            self._sample_step(grammar=grammar)
+            self.h_tokens = self._read0(self.tokens).flatten()[: self.B].clone()
+        else:
+            trace = self.sample_trace_grammar if grammar else self.sample_trace
+            ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
+        self.stats["device_sampled_steps"] += 1
+        if grammar:
+            self.stats["device_grammar_steps"] += 1
+        return self.tokens
+
+    def decode(self, *, sample: bool):
+        self.forward_decode()
         if sample:
-            ttnn.execute_trace(self.mesh, self.sample_trace, cq_id=0, blocking=False)
-            self.stats["device_sampled_steps"] += 1
-            return self.tokens
+            return self.sample_decode(grammar=False)
         self.stats["host_sampled_steps"] += 1
         return self.logits
 
