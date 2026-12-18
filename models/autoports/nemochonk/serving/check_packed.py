@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run the standard B1/B16 short sweep and compare concurrent token IDs against serial cold requests."""
+
+import argparse
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import torch
+
+from ..tt.dispatch import ring_option
+from .check_model import GREEDY, complete
+from .check_server import server
+from .spec_sweep import intervals, memory, plan
+from .sweep import flags, make_prompt, run, step_counts
+
+
+def groups(stats, offset):
+    with stats.open() as stream:
+        stream.seek(offset)
+        rows = [r for r in map(json.loads, stream) if r["step"] == "prefill"]
+    return dict(
+        prompt_groups=[len(r["starts"]) for r in rows], packed_groups=sum(r.get("packed_groups", 0) for r in rows)
+    )
+
+
+def compare(base, args, ids, stats, seeded):
+    users = args.users
+    prompts = [make_prompt(ids, args.generate, 1, i) for i in range(users)]
+    barrier = Barrier(users, timeout=60)
+
+    def ask(i, parallel=True):
+        if parallel:
+            barrier.wait()
+        policy = dict(temperature=1.0, top_p=1.0, min_p=0.005, seed=1731 + i) if seeded else GREEDY
+        return complete(base, prompts[i], args.generate, args.timeout, **policy)
+
+    start = stats.stat().st_size
+    serial = [ask(i, False) for i in range(users)]
+    if groups(stats, start)["packed_groups"]:
+        raise AssertionError("A single request used the packed path")
+    offset = stats.stat().st_size
+    with ThreadPoolExecutor(users) as pool:
+        concurrent = list(pool.map(ask, range(users)))
+    name = "seeded" if seeded else "greedy"
+    counters = {**groups(stats, offset), **step_counts(stats, offset)}
+    Path(f"cold-{name}.json").write_text(
+        json.dumps(dict(prompts=prompts, serial=serial, concurrent=concurrent, **counters)) + "\n"
+    )
+    print("comparison", name, counters, flush=True)
+    if bool(counters["packed_groups"]) != bool(args.pack_prefill):
+        raise RuntimeError("Did not exercise the selected prefill mode")
+    if counters["host_steps"] or counters["computed_prompt_tokens"] != users * args.generate:
+        raise RuntimeError("Unexpected sampling or prompt fallback")
+    if serial != concurrent:
+        changes = [
+            (i, k, x, y)
+            for i, (a, b) in enumerate(zip(serial, concurrent))
+            for k, (x, y) in enumerate(zip(a, b))
+            if x != y
+        ]
+        raise AssertionError((name, "first token differences", changes[:4]))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("goldens", type=Path)
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--pack-prefill", type=int, choices=(0, 4), default=4)
+    p.add_argument("--trace-bytes", type=int, default=128000000)
+    p.add_argument("--timeout", type=int, default=1800)
+    p.add_argument("--ready-timeout", type=int, default=1800)
+    p.add_argument("--dry-run", action="store_true")
+    ring_option(p)
+    args = p.parse_args()
+    profile = plan("standard")
+    profile["points"] = [point for point in profile["points"] if point["length"] == 128]
+    args.users = profile["users"]
+    args.context = profile["context"]
+    args.kv_tokens = profile["kv_tokens"]
+    args.chunk = 2048
+    args.generate = 128
+    args.lengths = [128]
+    profile["flags"] = flags(args)
+    print(json.dumps(profile), flush=True)
+    if args.dry_run:
+        return
+    ids = torch.load(args.goldens / "tokens.pt", weights_only=True)["input_ids"].flatten().tolist()
+    stats = Path("steps.jsonl")
+    with server(profile["flags"], ready_timeout=args.ready_timeout, stats=stats) as base:
+        profile["allocator_per_chip"] = memory(Path("output.log"), profile)
+        for point in profile["points"]:
+            args.batches = [point["users"]]
+            args.repeats = point["repeats"]
+            run(base, args, stats, ids)
+            row = json.loads(Path("sweep.jsonl").read_text().splitlines()[-1])
+            offset = row["stats_offset"]
+            point.update(intervals(stats, offset, row["users"]))
+            point.update(groups(stats, offset))
+            print("dispatch", point, flush=True)
+            Path("profile.json").write_text(json.dumps(profile, indent=2) + "\n")
+            if row["preemptions"] or row["recomputed_prompt_tokens"] or row["host_steps"]:
+                raise RuntimeError("Unexpected preemption, prompt replay or host fallback")
+        for seeded in (True, False):
+            compare(base, args, ids, stats, seeded)
+        print("Serial and concurrent IDs agree for both policies", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -87,6 +87,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         err = (pred - expected).norm() / expected.norm()
         print(k, "rel", err.item(), "first", pred[0, :4].tolist(), expected[0, :4].tolist(), flush=True)
         good &= bool(err < 0.02)
+    snapshots = dict(scores=scores, ids=ids, latent=host(view["latent"])[:n])
     old_out = None
     for key in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
         ref = gold[key][:n].reshape(n, -1)
@@ -106,6 +107,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             flush=True,
         )
         good &= bool(error < 0.04 and corr > 0.999)
+        snapshots[key] = pred
         if key == "output":
             old_out = pred
     assert good
@@ -182,7 +184,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 )
     assert torch.equal(host(out).reshape(n, -1), old_out)
     print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)
-    return old_out
+    return snapshots
 
 
 def main():
@@ -191,6 +193,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
     p.add_argument("--stage-mix", type=int, nargs="+", choices=range(8), default=[Prompt.stage_mix])
     p.add_argument(
@@ -232,9 +235,20 @@ def main():
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
                 control = None
-                for burst, pair, balance, small, stage, networks, activation in product(
+                modes = product(
                     a.pull_rows, a.pair_tail, a.balance, a.small_groups, a.stage_mix, a.networks, a.prompt_activation
-                ):
+                )
+                if a.compare_prompt:
+                    assert n in (128, 512, 2048)
+                    modes = [(8, 0, 0, 0, 0, 0, 0)]
+                    if n == 128:
+                        modes += [(8, 0, 0, m, 4, 0, 1) for m in (16, 32)]
+                    elif n == 512:
+                        modes += [(8, 0, 0, 32, 4, 0, 1)]
+                    else:
+                        modes += [(8, 0, 0, 0, 4, 0, 0)]
+                for burst, pair, balance, small, stage, networks, activation in modes:
+                    print("compare", i, n, small, stage, activation, flush=True)
                     Prompt.stage_mix = stage
                     Pipeline.prompt_activation = bool(activation)
                     print("activation", activation, flush=True)
@@ -261,7 +275,9 @@ def main():
                     if control is None:
                         control = output
                     else:
-                        assert torch.equal(control, output), burst
+                        assert control.keys() == output.keys()
+                        for key in control:
+                            assert torch.equal(control[key], output[key]), (i, n, burst, key)
     finally:
         ttnn.close_mesh_device(mesh)
 
