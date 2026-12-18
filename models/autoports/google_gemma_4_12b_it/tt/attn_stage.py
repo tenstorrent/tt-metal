@@ -339,7 +339,7 @@ class AttnStage:
         core_of = {j: i for i, j in plan_of.items()}
         w = [table.get(f"{self.cores[core_of[j]].x},{self.cores[core_of[j]].y}", 1.0) for j in range(nplan)]
         avg = sum(w) / nplan
-        w = [max(v, avg / 3) for v in w]  # every core >= 1 unit when U >= 4N
+        w = [max(v, avg / 4.5) for v in w]  # every core >= 1 unit when U >= 5N (WMIN_UNITS)
         tot = sum(w)
         cw, acc = [0], 0.0
         for v in w:

@@ -18,7 +18,7 @@ namespace attn {
 
 constexpr uint32_t BMAX = 16;
 constexpr uint32_t SMAX = 128;  // BMAX * max groups (8)
-constexpr uint32_t WMIN_UNITS = 4;  // weighted split only when U >= WMIN_UNITS * N
+constexpr uint32_t WMIN_UNITS = 5;  // weighted split only when U >= WMIN_UNITS * N
 
 struct Plan {
     uint32_t B, G, N, KB, U, Neff;
