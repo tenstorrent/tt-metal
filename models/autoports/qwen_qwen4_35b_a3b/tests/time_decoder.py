@@ -21,10 +21,13 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, MODEL)
 
 
-def floor_ms(B, ctx):
-    out = subprocess.run(
-        [sys.executable, os.path.join(MODEL, "tools", "roofline.py"), "--json"], capture_output=True, text=True
-    )
+def floor_ms(B, ctx, experts=None):
+    """DRAM floor from tools/roofline.py. experts: routed-expert union per layer (None: roofline's uniform-routing
+    estimate, ~163 at B=32, which overstates real traffic; REPORT uses the measured served union)."""
+    cmd = [sys.executable, os.path.join(MODEL, "tools", "roofline.py"), "--json"]
+    if experts and B > 1:
+        cmd += ["--experts", f"{experts:.2f}"]
+    out = subprocess.run(cmd, capture_output=True, text=True)
     try:
         import json
 
@@ -66,6 +69,7 @@ def main():
                     ttnn.from_torch(x, dtype=t.dtype, layout=t.layout, mesh_mapper=ttnn.ReplicateTensorToMesh(md)), t
                 )
         t0 = time.time()
+        union = None
         routes = os.environ.get("ROUTES", "")  # "text": MoE routes forced to fp32 routes of B random acc_text positions
         dec = Qwen4Decoder(md, L, state, B=B, forced=bool(routes))
         if routes:
@@ -77,6 +81,7 @@ def main():
             for li in dec.moe:
                 dec.set_forced(li, r[li][sel])
             un = [len(set(r[li][sel].flatten().tolist())) for li in dec.moe]
+            union = sum(un) / len(un)
             print(f"ROUTES text: experts per layer mean {sum(un)/len(un):.1f} (fp32 routes of {B} random positions)")
         print(f"build {time.time()-t0:.1f} s: programs A {len(dec.prog_a)}, B {len(dec.prog_b)}")
         pos = torch.zeros(1, 32, dtype=torch.int32)
@@ -123,8 +128,13 @@ def main():
             dec.exec_b()
         ttnn.synchronize_device(md)
         ms = (time.time() - t0) / N * 1e3
-        fl = floor_ms(B, CTX)
-        util = f", DRAM util {fl / ms:.3f} (floor {fl:.3f} ms)" if fl else ""
+        fl = floor_ms(B, CTX, union)
+        how = (
+            f"real-route union {union:.1f}"
+            if union
+            else ("top-8" if B == 1 else "UNIFORM-routing union; synthetic routes, use ROUTES=text")
+        )
+        util = f", DRAM util {fl / ms:.3f} (floor {fl:.3f} ms, {how})" if fl else ""
         print(f"RESULT B={B} CTX={CTX}: traced decode step {ms:.3f} ms{util}; tokens {dec.read_tokens()[:4].tolist()}")
         nh = int(os.environ.get("HOST", "0"))
         if nh:  # served loop: exec_a, token read (chip 0), PLE row upload, exec_b; no device sync between steps
