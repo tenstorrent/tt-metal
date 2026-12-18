@@ -302,7 +302,7 @@ def main():
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
     p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
-    p.add_argument("--fused-mix", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.fused_mix)])
+    p.add_argument("--fused-mix", type=int, nargs="+", choices=range(5), default=[Prompt.fused_mix])
     p.add_argument("--stage-mix", type=int, nargs="+", choices=range(8), default=[Prompt.stage_mix])
     p.add_argument(
         "--prompt-activation", type=int, nargs="+", choices=(0, 1, 2), default=[int(Pipeline.prompt_activation)]
@@ -447,7 +447,7 @@ def main():
                     a.phases,
                     a.fused_mix,
                 ):
-                    Prompt.fused_mix = bool(fused_mix)
+                    Prompt.fused_mix = fused_mix
                     print("fused mix", fused_mix, flush=True)
                     if a.dual:
                         Pipeline.fast_dual = bool(fast_dual)

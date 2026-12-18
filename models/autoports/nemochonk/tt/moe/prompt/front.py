@@ -26,7 +26,7 @@ class Prompt:
     # Preserve the router and shared wide sums through normalization.
     precise_read = True
     precise_stat = True
-    fused_mix = False
+    fused_mix = 0
     side_shortcut = False
     projection_ahead = 4
     stage_mix = 4  # overlap expanded and residual transfers at readout
@@ -368,7 +368,7 @@ class Prompt:
             ks[1].defines = [*ks[1].defines, ("EXACT_MIX", "1")]
         if self.fused_mix:
             assert read_fp32 and not self.side
-            ks[1].defines = [*ks[1].defines, ("NEMO_FUSED_MIX", "1")]
+            ks[1].defines = [*ks[1].defines, ("NEMO_FUSED_MIX", str(self.fused_mix))]
         if self.precise_stat:
             assert read_fp32
             ks[1].defines = [*ks[1].defines, ("NEMO_DISTINCT_RMS", "1")]

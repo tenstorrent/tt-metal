@@ -55,6 +55,13 @@ inline void shortcut_face(uint32_t a, uint32_t b, uint32_t c) {
         auto l = sfpi::vFloat(sfpi::dst_reg[0]) * x;
         auto m = sfpi::vFloat(sfpi::dst_reg[32]) * y;
         auto r = sfpi::vFloat(sfpi::dst_reg[64]) * z;
+#if NEMO_FUSED_MIX >= 2
+        // The standard path rounds three products independently.
+        // Each copy takes both its sign and magnitude from one product.
+        l = sfpi::copysgn(l, l);
+        m = sfpi::copysgn(m, m);
+        r = sfpi::copysgn(r, r);
+#endif
         auto v = (l + m) + r;
         sfpi::dst_reg[32] = v * sfpi::vFloat(sfpi::dst_reg[96]);
         sfpi::dst_reg[0] = v * v;
@@ -91,37 +98,41 @@ ALWI void normalize_residual() {
                 copy_tile(cb_res, j * tiles + t, j);
             }
 #ifdef NEMO_FUSED_MIX
-            static_assert(reuse && tiles == 3);
-            copy_tile(cb_gamma, t, 3);
-            binop_with_scalar_tile_init();
-            MATH((_llk_math_eltwise_unary_sfpu_params_(
-                shortcut_face,
-                0,
-                VectorMode::RC,
-                get_arg_val<uint32_t>(base),
-                get_arg_val<uint32_t>(base + 1),
-                get_arg_val<uint32_t>(base + 2))));
-#else
-            binop_with_scalar_tile_init();
-            for (uint32_t j = 0; j < 3; ++j) {
-                mul_unary_tile(j, get_arg_val<uint32_t>(base + j));
-            }
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
-            add_binary_tile(0, 2, 0);
+            if constexpr (
+                NEMO_FUSED_MIX <= 2 || (NEMO_FUSED_MIX == 3 && base == 10) || (NEMO_FUSED_MIX == 4 && base == 0)) {
+                static_assert(reuse && tiles == 3);
+                copy_tile(cb_gamma, t, 3);
+                binop_with_scalar_tile_init();
+                MATH((_llk_math_eltwise_unary_sfpu_params_(
+                    shortcut_face,
+                    0,
+                    VectorMode::RC,
+                    get_arg_val<uint32_t>(base),
+                    get_arg_val<uint32_t>(base + 1),
+                    get_arg_val<uint32_t>(base + 2))));
+            } else
+#endif
+            {
+                binop_with_scalar_tile_init();
+                for (uint32_t j = 0; j < 3; ++j) {
+                    mul_unary_tile(j, get_arg_val<uint32_t>(base + j));
+                }
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+                add_binary_tile(0, 2, 0);
 #ifdef EXACT_MIX
-            // Preserve the three-way sum through both products. Repacking it
-            // to BF16 before gamma shifted near-tied top-ten decisions.
+                // Preserve the three-way sum through both products. Repacking it
+                // to BF16 before gamma shifted near-tied top-ten decisions.
 #ifdef NEMO_FP32_IN
-            reconfig_data_format_srca(cb_gamma);
+                reconfig_data_format_srca(cb_gamma);
 #endif
-            copy_init(cb_gamma);
-            copy_tile(cb_gamma, t, 1);
-            mul_binary_tile_init();
-            mul_binary_tile(0, 1, 1);
-            mul_binary_tile(0, 0, 0);
+                copy_init(cb_gamma);
+                copy_tile(cb_gamma, t, 1);
+                mul_binary_tile_init();
+                mul_binary_tile(0, 1, 1);
+                mul_binary_tile(0, 0, 0);
 #endif
-#endif
+            }
             tile_regs_commit();
             tile_regs_wait();
 #ifdef EXACT_MIX
