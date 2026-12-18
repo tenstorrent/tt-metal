@@ -136,7 +136,20 @@ def run(mesh, args, order=None):
                 expected_rows = [cache_rows(poisoned[0]), poisoned[1]]
             else:
                 expected_rows = poisoned
-        for mode, tiled, schedule, projection, queue, histogram, probability, network, prefetch, burst, pv in product(
+        for (
+            mode,
+            tiled,
+            schedule,
+            projection,
+            queue,
+            histogram,
+            probability,
+            network,
+            prefetch,
+            burst,
+            pv,
+            wave,
+        ) in product(
             args.modes,
             indices,
             args.schedules,
@@ -148,7 +161,11 @@ def run(mesh, args, order=None):
             args.ahead_pages if args.batch == 1 else args.prefetch_keys,
             args.key_bursts,
             args.projection_vc,
+            args.key_waves,
         ):
+            layer.stage.key_wave = wave
+            if len(args.key_waves) > 1:
+                print("key wave", wave, flush=True)
             layer.stage.projection_vc = pv
             if any(args.projection_vc):
                 print(
@@ -343,6 +360,7 @@ def main():
     )
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(4), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
+    parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
     parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
     parser.add_argument("--ahead-pages", type=int, nargs="+", choices=range(17), default=[0])
     parser.add_argument("--prefetch-keys", type=int, nargs="+", choices=range(17), default=[0])
@@ -357,6 +375,13 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if any(w != 1 for w in args.key_waves) and (
+        args.batch != 1
+        or args.key_waves[0] != 1
+        or set(args.modes) - {"tp_bitmap_pad", "tp_ordinal"}
+        or not (args.check_cache or args.check_packed_cache)
+    ):
+        parser.error("Use --key-waves 1 2 4 with B1 padded bitmap, normal or ordinal, and KV checks")
     if any(args.projection_vc) and (
         args.batch != 1
         or args.dsa_projection != [2]

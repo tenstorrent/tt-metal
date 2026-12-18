@@ -1,4 +1,4 @@
-Current item: Reduce single-user DSA projection skew across 24 readers | Started 2026-12-18T18:33:33Z | Next: Measure isolated QKV channels and the full sampled trace | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Batch two or four index pages per read barrier at 1M | Started 2026-12-18T18:37:23Z | Next: Cross-check clock skew on both NoCs, XOR pages and tail offsets | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1734,3 +1734,15 @@ Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to
 18:33 UTC. Job 1797610940: at 32768 with four pending reads, W1 last raw projection 45.16 µs vs median 29.33 and last normalized 33.16. The densest bank streams 9 × 96 × 2048 bytes or 27.65 µs at peak. Closing the raw projection gap to the next group could save 12 µs × 8 layers ≈96 µs/step. Earlier release in 1797602518 moved 136.08 to 142.10 µs, so instead test addressing the slow reader itself via DRAM VC and reader placement. Estimate 0.13 h to identify the critical workers and test VC offsets, 0.08 h to compare a second layer and sampled step. Measure transition through attention and TP output too, since dedicated read state persists.
 
 18:34 UTC. Implemented 13 VC choices with 1248 host checks, 0.018 h. Each trial retains a leading unmodified control with mandatory KV checks, identical updates and residuals across schedules. Log per-reader W1 and W2 completion across all four chips. 1797618662 four GDP variants exact at 4021.87/4039.88/4042.38/4002.99 µs T4096, 19 µs at best, within typical variance.
+
+### Million-token decode memory layout
+
+18:35 UTC. 1797618726 f5bfdc0059f XOR page IDs on the compact KV model. Forward and sampled 9.7432/9.7785 ms, 64.868/64.634%, all 22400 router IDs exact vs 1797608784. Feedback scan arrival at 202.01 vs 290.00 µs/layer on 1797616321 (different merge). Index worker spread 155.10→95.94 µs and local selection rank spread 23.30→3.80 µs. 686 µs less total per token vs ~691 µs predicted from L5 for physical page remapping plus other merge/queue differences. Served and long teacher checks pending. Current split weights free 1448452992 bytes per bank before KV in 1797615525, below the 1677721600 bytes needed by two compact 1M users before guards.
+
+1797618868 041ba23d3e measured 6.6998/6.9091 ms per sampled B1 at 4096/32768 (67.995/67.595%). Native W1 plus GDP shadow V moved the sampled goal by 498 µs vs W1 alone but failed the agent p95 limit (.011289, 1797614323). This configuration stays off. 1797616852 protects four W1 layers instead, mean KL .002518/.001396/.002616/.002228 and p95 .007518/.005256/.006464/.009703 on short/128/32768/agent. Require concurrent and served checks before adoption.
+
+18:37 UTC. 1797618726 latest score 202.01 µs vs 131.07 µs DRAM. Per-core NoC0 113–114 µs with 6–7 µs waits, NoC1 194.06 with 87.40 µs waits. Move from 21 vs 43 readers toward even distribution first (expected 30–45 µs per layer). Then issue 2/4 complete pages before an acknowledgement in a double buffer. On the current allocation 64/96 fewer round trips per core per query, removing at most 71 µs and targeting 10–20 µs beyond NoC balance. Preserve byte order, keep the last short page on the existing path, no tagged allocation or table length changes. Estimate 0.18 h plus 0.08 h tests.
+
+1797618928 prefix restore rejected by the standard 5 GiB snapshot limit. No 1M prefix caching. Distinguish from cold 1M served-generator validation. 1797618931 B16 expert credits 3/3 best mean 555.09 µs L5/27 vs 558.18 at 3/6, leave unchanged. 1797618980 combined --profile and --padded failed check_multi.py:273, diagnostics share scratch with padded rows. Run the checks separately.
+
+18:38 UTC. Page issue implementation 0.018 h, host proof 0.012 h. tt.test_key_waves checks page order and point of wraparound for 1–4128 valid rows and enumerates every producer/consumer occupancy through 129 pages with a full or partial final page. 1797618990 on eeae7a4a5d protected W1 + GDP 16 active teacher lanes, comparison against 1797616852 matched all four windows bitwise. 615229440 bytes DRAM and 117137408 bytes of trace left per chip. Top-1 short/after 128/32K/agent 98.55/98.59/98.13/99.22%. Qualify full HTTP interaction.

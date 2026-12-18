@@ -53,6 +53,7 @@ def bind(
     key_network=0,
     prefetch_keys=0,
     key_burst=1,
+    key_wave=1,
     log_key_vc=False,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
@@ -177,7 +178,7 @@ def bind(
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
-        cb(39, max(4 * prefetch_keys, 16 if tagged or stream else 8)),
+        cb(39, max(4 * prefetch_keys, 16 if tagged or stream else 8 * key_wave)),
         cb(40, 4),
         cb(41, 4),
         cb(42, 4, fp),
@@ -185,6 +186,10 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    if key_wave != 1:
+        assert key_wave in (2, 4) and batch == groups == 1 and block_size == 32
+        assert padded_bitmap and not (tagged or stream or cache.TILED_INDEX or prefetch_keys)
+        cache_options.append(("NEMO_KEY_WAVE", str(key_wave)))
     if key_burst != 1:
         assert key_burst in (2, 4, 8) and batch == groups == 1 and block_size == 32 and tp_digits
         assert not (cache.TILED_INDEX or prefetch_keys or key_vc is not None)

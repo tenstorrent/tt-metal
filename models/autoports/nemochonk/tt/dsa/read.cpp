@@ -396,7 +396,24 @@ void kernel_main() {
                 cb_push_back(IK_RM, 4);
             };
 #endif
-            for (uint32_t i = begin; i < end; i += 32) {
+            uint32_t i = begin;
+#ifdef NEMO_KEY_WAVE
+            // The physical order of pages need not be contiguous. Each
+            // wave uses one half of CB39. Keep the final partial page
+            // (including its padded score tile) on the ordinary path.
+            constexpr uint32_t wave = NEMO_KEY_WAVE;
+            static_assert(N == 64 && batch == 1 && block == 32 && (wave == 2 || wave == 4));
+            for (; i + 32 * wave <= end && i + 32 * wave <= count; i += 32 * wave) {
+                cb_reserve_back(IK_RM, 4 * wave);
+                const auto dst = get_write_ptr(IK_RM);
+                for (uint32_t j = 0; j < wave; ++j) {
+                    key_bursts::read(keys, physical(i + j * 32), dst + j * 8192, id);
+                }
+                noc_async_read_barrier();
+                cb_push_back(IK_RM, 4 * wave);
+            }
+#endif
+            for (; i < end; i += 32) {
 #ifdef TAGGED_INDEX
                 cb_reserve_back(IK_RM, previous ? 8 : 4);
                 const auto page = ((i - begin) / 32) % 4;

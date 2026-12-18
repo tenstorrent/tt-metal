@@ -59,6 +59,9 @@ def run(mesh, args):
                 layer.stage.log_key_vc = True
             layer.stage.key_vc = args.key_vc
             layer.stage.key_network = args.key_network
+            if args.key_wave is not None:
+                assert batch == 1
+                layer.stage.key_wave = args.key_wave
             if args.dsa_pull is not None:
                 assert batch == 1
                 layer.stage.pull_exchange = args.dsa_pull
@@ -385,6 +388,7 @@ def main():
     p.add_argument(
         "--key-vc", type=int, choices=range(6), help="Set B1 index read VC 0..3 or vary by worker (4) or group (5)"
     )
+    p.add_argument("--key-wave", type=int, choices=(1, 2, 4))
     p.add_argument("--key-network", type=int, choices=range(8), default=0)
     p.add_argument(
         "--dsa-pull", action=argparse.BooleanOptionalAction, help="B1 probability reads and six projection buffers"
