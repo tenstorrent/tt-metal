@@ -133,9 +133,36 @@ def main():
         else:
             row["jinja"] = j
         if a.url:
-            body = dict(model=a.model, messages=c["messages"], add_generation_prompt=True, chat_template_kwargs=KW)
+            # vLLM reads an assistant message's thinking from "reasoning" only (renderers/chat_utils.py); the
+            # reference encoder accepts both: send it as "reasoning", the field vLLM's own responses carry
+            msgs = []
+            for m in c["messages"]:
+                m = dict(m)
+                if "reasoning_content" in m:
+                    m["reasoning"] = m.pop("reasoning_content")
+                msgs.append(m)
+            body = dict(model=a.model, messages=msgs, add_generation_prompt=True, chat_template_kwargs=KW)
             if c["tools"]:
                 body["tools"] = c["tools"]
+            # the chat-completions path itself: prompt ids as the engine got them
+            cb = dict(
+                model=a.model,
+                messages=msgs,
+                chat_template_kwargs=KW,
+                max_tokens=1,
+                temperature=0,
+                return_token_ids=True,
+            )
+            if c["tools"]:
+                cb["tools"] = c["tools"]
+            cr = requests.post(f"{a.url}/v1/chat/completions", json=cb, timeout=600)
+            if cr.ok and cr.json().get("prompt_token_ids") is not None:
+                cp = cr.json()["prompt_token_ids"]
+                row.update(chat_len=len(cp), chat_eq_ref=cp == r)
+                if cp != r:
+                    bad += 1
+            else:
+                row["chat"] = f"HTTP {cr.status_code}: {cr.text[:200]}" if not cr.ok else "no prompt_token_ids"
             resp = requests.post(f"{a.url}/tokenize", json=body, timeout=60)
             if resp.ok:
                 s = resp.json()["tokens"]

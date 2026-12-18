@@ -669,5 +669,5 @@ Measurements:
   - the cut that came with it: no snapshot below 1024 tokens, −15 ms.
 - Decode in the same runs: 83.5–84.1 tok/s per user, just under COMPLETE's 84.8.
 - Tier at 128/128: **FUNCTIONAL** (TTFT 0.271 s = 4.3× its ceiling; decode 49% of its ceiling).
-- Recommendation for reporting: measure TTFT with the host quiet, or record the load average next to it. The prefill agent owns the 0.27 s itself; floor at 128 tokens = 39.8 ms.
+- **TTFT must be measured on a quiet host** (no CPU reference jobs running; the coordinator keeps them off during speed points). Record the load average next to any TTFT number. The prefill agent owns the 0.27 s itself; floor at 128 tokens = 39.8 ms.
 - Not observed offline: `tests/test_ttft_offline.py` with a busy thread and a short switch interval. The job (logs/ttft_offline2.log) hung in decode warm-up on a snapshot with the newer decoder kernels (48619d0c380 era), and devjob reset the card. Owner: the main agent, if it reproduces.
