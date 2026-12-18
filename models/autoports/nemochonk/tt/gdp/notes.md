@@ -542,3 +542,13 @@ Host enumeration checked all 17,984 worker schedules over 281 lengths and two wa
 ### 09:52 UTC, next activation fetch in the final W1 gap
 
 Mode 287260667 at T2048 has ~9.8 µs remaining after the last activation fetch while compute finishes its final column. Start reading the first 96 KiB cached X block of the next 128 rows now. Each helper will be read 16 times for a total of 96 KiB, bounded by 2.28 µs on one 43.2 GB/s port. Cache reuse requires three conditions. Local compute has popped its first X slot after its final use. The peer has acknowledged its final read of that slot. Entry has published the next panel. Check peer and entry progress without blocking and fall back to gathering on the next panel if either condition is unmet. Use existing CB52 and a fifth arrival per panel on semaphore 1. Preserve peer notification timing by publishing preloaded data only at the next panel. Target 5–10 µs × 15 panels, estimate 0.08 h. Trial bit 39 requires paired reads from the start, ordered K, synchronized W1 publication and normal 64-row entry counters.
+
+### 09:56 UTC, correct the destination capacity for early retention
+
+Job 1797587715 at 9d8d10ddb3 failed the B1 mode 2 control. Layer 0 input matched but update relative error was 0.5605 and residual relative error 6.95. The implementation used seven FP32 destinations while the descriptor allowed only four. Require full sync for mode 2 only, exposing eight FP32 destinations. Mode 1 and the normal branch use up to four and keep overlapping pack with math.
+
+At 64b933eec9 in job 1797587358, B1 with bank-local W2 release and 31 MoE readers delivered identical route IDs over 11,200 decisions. The C32768 feedback step took 8.8193 ms with 65.614% DRAM utilization. The 32 GDP programs averaged 89.89 µs each, with 61.15 to W1, 76.48 to recurrence, 82.05 to TP receipt, 7.192 µs for residual and just 0.644 µs remaining before the next program. The latter was 0.652 for DSA and 0.635 µs for dense.
+
+### 09:57 UTC, independent B16 compact activation trial
+
+Use the same four-row operations that saved 3.24 µs on B1, gated by a separate batch-only flag. Each batch-16 worker processes two rows sequentially. Both readouts return CB37 to its original position after consuming four two-tile pairs. The bit-1 masking delay benefits the second user most because the first waits on its own update. Target up to ~6 µs per layer over B16 in job 1797585098 (153.460 µs, gather mode 5). Keep the control on full rows for any single-user setting and check all physical lanes, including unchanged unused entries. No new buffers. Estimate 0.04 h.

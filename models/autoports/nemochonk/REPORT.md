@@ -1,4 +1,4 @@
-Current item: Diagnose invalid retention mode 2 and exercise tied parallel selection | Started 2026-12-18T09:56:27Z | Next: Enable and time validated long attention at one million | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
+Current item: Trial short GDP readouts for sixteen users and bound more expert reuse | Started 2026-12-18T09:58:36Z | Next: Qualify long-context default and measure 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1243,3 +1243,7 @@ Trial independent sender links for alternating query owners (0.20 h, target 0.10
 09:56 UTC. 1797587615 at 0210587ae0 used the device for first token sampling and B1 reader change, 128 in/out, B1 TTFT 71.3 ms, 119.64 tok/s, 112.97 including prefill. B16 TTFT 641.9 ms, 40.38/user, 550.16 aggregate (540.34 incl. prefill). Both 0/381 host decode steps. Host first token 1797587191 75.3/690.2 ms, 121.81/40.49 per user, 114.48/534.85 including prefill. Favor device for the normal launcher pending API, prefix replay and GPQA tests. Seeded RNG source changes on first sampling. 1797587725 9d8d10ddb3 selection on both processors exact with synthetic keys, 0.61/0.88 vs 1.08/1.55 µs at C16384/32384. Include all ties in follow-up.
 
 1797587715 at 9d8d10ddb3 opt-in residual mode 2 failed layer 0. Normalization PCC 0.999999, update 0.828175, residual 0.107893. 2001 and 19423 changed bytes per rank. DST0..6 require seven FP32 tiles. The default half buffer holds four. Set full destination sync for that mode alone and rerun, estimate 0.07 h. Residual tail now 6.12 µs with mode 1, theoretical savings bounded by that. Leave mode 2 off unless it is bitwise exact and faster.
+
+09:58 UTC. 1797587815 at 20b947917f column release modes 0/3/7 for T2048 6579/6686/6686 µs L5, 6306/6442/6433 L27 in the four-piece layer. Reject despite prior standalone savings. 1797587742 at 9d8d10ddb3 three replayed prompts of each size reached exact logits, T128 unions of 6676/6467/6480 (31.670 ms TTFT floor with BF16 head), T2048 11440/11450/11532. Mean T2048 per-layer tile count 881.7, of which 479.6 complete. A 32-row expert group reads 1.671 MB on one chip, physical floor 2.878 ms per layer. A single full-tile gather stream from each bank must fit within 9.8 µs for three lanes to hit that bandwidth.
+
+Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per layer from B1 single-row result ×2). Also bound gains from extra B16 expert cache entries on 716800 saved route choices, estimate 0.05 h.

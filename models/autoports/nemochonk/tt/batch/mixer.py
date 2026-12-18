@@ -82,6 +82,10 @@ def bind_mixer(layer, b, site, res, out, batch):
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
+        readout_mode = getattr(stage, "batch_readout_mode", 0)
+        if readout_mode:
+            assert overlap
+            fragment[1].defines = [*fragment[1].defines, ("NEMO_READOUT_MODE", str(readout_mode))]
         if waves or overlap or timing or local or tiled:
             recurring = ttnn.CoreRangeSet(
                 [

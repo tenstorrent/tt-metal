@@ -37,6 +37,7 @@ def run(
     rebalance=False,
     gather=0,
     tiled_readout=False,
+    readout_mode=0,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
@@ -100,6 +101,7 @@ def run(
                 layer.stage.batch_rebalance = False
                 layer.stage.batch_gather = 0
                 layer.stage.tiled_readout = False
+                layer.stage.batch_readout_mode = 0
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -118,6 +120,7 @@ def run(
             layer.stage.batch_rebalance = rebalance
             layer.stage.batch_gather = gather
             layer.stage.tiled_readout = tiled_readout
+            layer.stage.batch_readout_mode = readout_mode
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
@@ -174,10 +177,11 @@ def main():
     p.add_argument("--tiled-readout", action="store_true")
     p.add_argument("--rebalance", action="store_true")
     p.add_argument("--gather", type=int, choices=range(8), nargs="+", default=[0])
+    p.add_argument("--gdp-readout", type=int, choices=range(4), nargs="+", default=[0])
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
-    if a.rebalance:
+    if a.rebalance or any(a.gdp_readout):
         assert not a.head_waves
         a.overlap = True
     if a.tiled_readout:
@@ -197,7 +201,9 @@ def main():
     try:
         b = Boundary(mesh)
         for i in a.layers:
-            for depth, gather in itertools.product(a.depth, a.gather):
+            for depth, gather, mode in itertools.product(a.depth, a.gather, a.gdp_readout):
+                if any(a.gdp_readout):
+                    print("batch readout", mode, flush=True)
                 print("depth", depth, "striped", a.striped, flush=True)
                 if any(a.gather):
                     print("gather", gather, flush=True)
@@ -218,6 +224,7 @@ def main():
                     a.rebalance,
                     gather,
                     a.tiled_readout,
+                    mode,
                 )
     finally:
         ttnn.close_mesh_device(mesh)
