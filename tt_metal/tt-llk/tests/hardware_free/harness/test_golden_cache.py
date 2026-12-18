@@ -10,13 +10,10 @@ from helpers.format_config import DataFormat
 from helpers.golden_cache import GeneratorProxy, ProxyMode, through_cache
 from helpers.stimuli_config import StimuliConfig
 
-TEST_ID = "quasar/test_matmul_quasar.py::test_matmul[some-variant] (call)"
-
 
 @pytest.fixture
 def cache(monkeypatch, tmp_path):
     """Cache state as ``setup_mode`` leaves it, for one test, restored afterwards."""
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", TEST_ID)
     monkeypatch.setattr(GeneratorProxy, "STIMULI_CACHE_ROOT", tmp_path, raising=False)
     monkeypatch.setattr(StimuliConfig, "STIMULI_CACHE_ROOT", tmp_path, raising=False)
     monkeypatch.setattr(GeneratorProxy, "TEMP_RESULT", None)
@@ -89,7 +86,7 @@ def test_the_proxy_sends_calls_and_methods_through_the_cache(cache):
 
 
 def test_a_cache_folder_given_as_a_string_still_round_trips(cache, tmp_path):
-    """``--stimuli-only DIR`` passes DIR as a str, which once broke every save."""
+    """``--stimuli-only DIR`` passes DIR as a str."""
     cache(ProxyMode.CACHE_GOLDEN)
     StimuliConfig.initialize_cache(str(tmp_path / "given"))
     through_cache(lambda: torch.ones(1))
