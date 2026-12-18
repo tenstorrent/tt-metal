@@ -53,7 +53,9 @@ struct C {
                               cb_ido = NCT("cb_ido"), cb_tk = NCT("cb_tk"), cb_tks = NCT("cb_tks"),
                               cb_gu = NCT("cb_gu"), cb_dn = NCT("cb_dn"), cb_h = NCT("cb_eh"), cb_hx = NCT("cb_hx"),
                               cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po");
+    static constexpr bool rt_static = NCT("rt_static") != 0;  // batch-invariant expert-to-core map (moe.hpp)
 };
+static_assert(!(C::rt_static && NCT("gu_chain")), "gu_chain assumes the round-robin item list");
 constexpr uint32_t cb_ts = C::cb_ts;
 // HC mix + combine CBs
 constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
@@ -572,7 +574,7 @@ void kernel_main() {
         cb_reserve_back(C::cb_rt, 1);
         cb_push_back(C::cb_rt, 1);
         volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt));
-        const uint32_t n = moe::n_items(rt[0], r, R);
+        const uint32_t n = C::rt_static ? rt[moe::RT_CNT + r] : moe::n_items(rt[0], r, R);
         const uint32_t a_sgu = CA(A_SGU), a_sd = CA(A_SD), a_egu = CA(A_EGU), a_ed = CA(A_ED);
         if (r != 0 && n > 0) {
             const moe::Item it = moe::item_of(r, rt, a_sgu, a_sd, a_egu, a_ed);
@@ -823,10 +825,18 @@ void kernel_main() {
                 a_ido,
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4));
             cb_wait_front(C::cb_tok2, 1);
-            moe::union_list(
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 264 * 4),
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt)));
+            if constexpr (C::rt_static) {
+                moe::union_list_static(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 264 * 4),
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt)),
+                    R);
+            } else {
+                moe::union_list(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 264 * 4),
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt)));
+            }
         } else {
             cb_wait_front(C::cb_fid, 1);
             cb_wait_front(C::cb_tok2, 1);
@@ -874,7 +884,7 @@ void kernel_main() {
         }
         wait_sem(s_rl, 1);
         volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_rt));
-        const uint32_t n = moe::n_items(rt[0], r, R);
+        const uint32_t n = C::rt_static ? rt[moe::RT_CNT + r] : moe::n_items(rt[0], r, R);
         const uint32_t a_sgu = CA(A_SGU), a_sd = CA(A_SD), a_egu = CA(A_EGU), a_ed = CA(A_ED);
         // gu_chain: the items of one bank are issued in item order i = r + t*R, one core at a time (a token to the
         // next core of the bank once this core's item is issued): fewer interleaved streams per DRAM bank

@@ -48,6 +48,10 @@ struct Item {
 };
 
 FORCE_INLINE uint32_t n_items(uint32_t U, uint32_t r, uint32_t R) { return (U + 1 > r) ? (U + 1 - r + R - 1) / R : 0; }
+// rt_static (batch-invariant routing list, union_list_static): expert e always goes to expert core r = e % R, in
+// increasing id order, so a row's sum over its experts has the same association whatever the other rows route to.
+// Core r's item count sits at rt[RT_CNT + r]; item t of core r at rt[r + t * R] as in the round-robin list.
+constexpr uint32_t RT_CNT = 448;
 
 #if defined(DM)
 FORCE_INLINE Item
@@ -308,6 +312,31 @@ FORCE_INLINE void union_list(
         }
     }
     rt[0] = U;
+}
+
+FORCE_INLINE void union_list_static(
+    const volatile tt_l1_ptr uint32_t* bm0,
+    const volatile tt_l1_ptr uint32_t* bm1,
+    volatile tt_l1_ptr uint32_t* rt,
+    uint32_t R) {
+    uint32_t U = 0;
+    for (uint32_t r = 0; r < R; r++) {
+        uint32_t t = r == 0 ? 1 : 0;  // item 0 of core 0: the shared expert
+        for (uint32_t w = 0; w < 8; w++) {
+            uint32_t m = bm0[w] | bm1[w];
+            while (m) {
+                const uint32_t e = w * 32 + __builtin_ctz(m);
+                m &= m - 1;
+                if (e % R == r) {
+                    rt[r + t * R] = e;
+                    t++;
+                }
+            }
+        }
+        rt[RT_CNT + r] = t;
+        U += t;
+    }
+    rt[0] = U - 1;  // experts in the union (as union_list)
 }
 
 // dense W[b, ids[b][i]] = ws[b, i] (W pre-zeroed by TRISC)
@@ -620,7 +649,7 @@ ALWI void expert_compute(uint32_t r, uint32_t R) {
     }
     cb_wait_front(C::cb_rt, 1);
     const uint32_t U = read_tile_value(C::cb_rt, 0, 0);
-    const uint32_t n = n_items(U, r, R);
+    const uint32_t n = C::rt_static ? read_tile_value(C::cb_rt, 0, RT_CNT + r) : n_items(U, r, R);
     if (n == 0) {
         zero_po<C>();
         return;
