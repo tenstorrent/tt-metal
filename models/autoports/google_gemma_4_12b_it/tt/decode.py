@@ -177,6 +177,8 @@ class DecodeModel:
         for kind in ("sliding", "global"):
             cos, sin = weights.rope_tables(cfg, kind, max_pos)
             self.ropes[kind] = p1.rope_table(mesh, cos, sin)
+        from .fused.smm import crs
+
         self.ready = ttnn.create_global_semaphore(mesh, crs([p4.F_CORE]), 0)
         self.sampler = lm.Sampler(mesh, cfg)
         self.buckets = {}
