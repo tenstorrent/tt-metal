@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import importlib
 import math
+import os
+import time
 
 import torch
 
@@ -94,7 +96,15 @@ class NemoChonk:
         X = Streams.from_embedding(self.embed(idt))
         ttnn.deallocate(idt)
         gstate, mcache = self.caches["gdp"], self.caches["mqa"]
+        trace = os.environ.get("NEMO_TRACE") == "1"
+
+        def mark(what, b):
+            if trace:
+                ttnn.synchronize_device(self.mesh)
+                print(f"[prefill] block {b.idx} {what} {time.time():.3f}", flush=True)
+
         for b, gl, mw, fw in zip(self.blocks, self.glue, self.mixer_w, self.ffn_w):
+            mark("start", b)
             h = X.read(gl.mix_read, gl.mix_norm)
             u = X.read(gl.sc_read, gl.sc_norm) if b.ffn == "moe" else None
             if b.mixer == "gdp":
@@ -102,8 +112,10 @@ class NemoChonk:
             else:
                 y = self.mqa.mqa_prefill(mw, h, mcache[b.idx], page_table_row, start, T)
             ttnn.deallocate(h)
+            mark(b.mixer, b)
             y = all_reduce(y)
             X.write(gl.mix_write, y)
+            mark("mixer all-reduce+write", b)
             ttnn.deallocate(y)
             if b.ffn != "none":
                 g = X.read(gl.ffn_read, gl.ffn_norm)
