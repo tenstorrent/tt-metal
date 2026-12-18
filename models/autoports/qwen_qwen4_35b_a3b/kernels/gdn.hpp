@@ -559,16 +559,29 @@ ALWI void user_step2(uint32_t b, bool first) {
     cb_reserve_back(cb_qkv0, 8);
     cfg_mm(cb_cst, cb_qk, cb_qkv0);
     matmul_init(cb_cst, cb_qk);
+    tile_regs_acquire();  // one DST batch per 4 tiles
     for (uint32_t n = 0; n < 4; n++) {
-        tile_regs_acquire();
-        matmul_tiles(cb_cst, cb_qk, C_Q32 + b, n, 0);
-        matmul_tiles(cb_cst, cb_qk, C_R32 + b, 4 + n, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, cb_qkv0, n);
-        tile_regs_release();
+        matmul_tiles(cb_cst, cb_qk, C_Q32 + b, n, n);
+        matmul_tiles(cb_cst, cb_qk, C_R32 + b, 4 + n, n);
     }
-    mm_row(cb_cst, C_R32 + b, cb_y, 8, 4, cb_qkv0, 4);
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t n = 0; n < 4; n++) {
+        pack_to(n, cb_qkv0, n);
+    }
+    tile_regs_release();
+    cfg_mm(cb_cst, cb_y, cb_qkv0);
+    matmul_init(cb_cst, cb_y);
+    tile_regs_acquire();
+    for (uint32_t n = 0; n < 4; n++) {
+        matmul_tiles(cb_cst, cb_y, C_R32 + b, 8 + n, n);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t n = 0; n < 4; n++) {
+        pack_to(n, cb_qkv0, 4 + n);
+    }
+    tile_regs_release();
     cb_push_back(cb_qkv0, 8);
     if (b == 0) {
         Q4_TS(22);
@@ -589,14 +602,16 @@ ALWI void user_step2(uint32_t b, bool first) {
     cb_reserve_back(cb_kc, 4);
     cfg_un(cb_qkv0, cb_kc);
     transpose_init(cb_qkv0);
+    tile_regs_acquire();
     for (uint32_t k = 0; k < 4; k++) {
-        tile_regs_acquire();
-        transpose_tile(cb_qkv0, k, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, cb_kc, k);
-        tile_regs_release();
+        transpose_tile(cb_qkv0, k, k);
     }
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t k = 0; k < 4; k++) {
+        pack_to(k, cb_kc, k);
+    }
+    tile_regs_release();
     cb_push_back(cb_kc, 4);
     cb_wait_front(cb_kc, 4);
     cb_reserve_back(cb_gr, 2);
