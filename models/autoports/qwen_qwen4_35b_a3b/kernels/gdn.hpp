@@ -28,7 +28,7 @@ constexpr uint32_t NC = 12;  // conv channel tiles (q, k, v)
 constexpr uint32_t DST_N = 4;
 
 // const tile indices (see tt/fused/common.py const_tiles)
-constexpr uint32_t C_E0 = 0, C_P32 = 12, C_Q32 = 44;
+constexpr uint32_t C_E0 = 0, C_P32 = 12, C_Q32 = 44, C_R32 = 76;  // R32_b: 1 at [1,b] (row b -> row 1)
 
 #if defined(TRISC)
 // ---- small helpers ----------------------------------------------------------------------------------------
@@ -511,5 +511,244 @@ ALWI void out_norm(uint32_t eps_bits) {
     cb_push_back(cb_out, 4);
 }
 #endif
+
+// Per-user recurrence, v2 (one A.S pass): A = [q_b; k_b] (rows 0, 1), M = dec * A.S (row0 dec q.S, row1 dec k.S = vr),
+// U = (V - M) * beta_col (only row 1 = u nonzero), kc = A^T (col0 q, col1 k), Gram = A.kc ([0,1] = q.k),
+// S' = dec*S + kc.U (= dec S + k u^T), O += P32_b.M + (P32_b.Gram).U (row b = dec q.S + (q.k) u = q.S').
+// CBs: qkv0 8 (A 4, V 4), t1 2, sc 2, S 16 (exact, UnpackToDestFp32), sv 16 (same data, matmul view; NCRISC
+// copies it in L1), vr 4 (M), u 4, kc 4, gr 2 (Gram, Gb), sn 16 (written back by BRISC), O FIFO 8.
+template <
+    uint32_t cb_qk,
+    uint32_t cb_y,
+    uint32_t cb_cst,
+    uint32_t cb_gb,
+    uint32_t cb_qkv0,
+    uint32_t cb_t1,
+    uint32_t cb_sc,
+    uint32_t cb_S,
+    uint32_t cb_sv,
+    uint32_t cb_vr,
+    uint32_t cb_u,
+    uint32_t cb_kc,
+    uint32_t cb_gr,
+    uint32_t cb_sn,
+    uint32_t cb_O>
+ALWI void user_step2(uint32_t b, bool first) {
+    if (b == 0) {
+        Q4_TS(21);
+    }
+    // 1. A_n = Q32_b.q_n + R32_b.k_n ; V_n = R32_b.v_n
+    cb_reserve_back(cb_qkv0, 8);
+    cfg_mm(cb_cst, cb_qk, cb_qkv0);
+    matmul_init(cb_cst, cb_qk);
+    for (uint32_t n = 0; n < 4; n++) {
+        tile_regs_acquire();
+        matmul_tiles(cb_cst, cb_qk, C_Q32 + b, n, 0);
+        matmul_tiles(cb_cst, cb_qk, C_R32 + b, 4 + n, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_qkv0, n);
+        tile_regs_release();
+    }
+    mm_row(cb_cst, C_R32 + b, cb_y, 8, 4, cb_qkv0, 4);
+    cb_push_back(cb_qkv0, 8);
+    if (b == 0) {
+        Q4_TS(22);
+    }
+    // 2. t1[0] = Q32_b.gb0 (g at [0,0]); t1[1] = R32_b.gb1 (beta at [1,0]); dec = exp(E0.t1[0]) all rows
+    cb_reserve_back(cb_t1, 2);
+    mm_row(cb_cst, C_Q32 + b, cb_gb, 0, 1, cb_t1, 0);
+    mm_row(cb_cst, C_R32 + b, cb_gb, 1, 1, cb_t1, 1);
+    cb_push_back(cb_t1, 2);
+    cb_wait_front(cb_t1, 2);
+    cb_reserve_back(cb_sc, 2);
+    cfg_mm(cb_cst, cb_t1, cb_sc);
+    matmul_init(cb_cst, cb_t1);
+    tile_regs_acquire();
+    matmul_tiles(cb_cst, cb_t1, C_E0, 0, 0);
+    exp_tile_init();
+    exp_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_sc, 0);
+    tile_regs_release();
+    cb_push_back(cb_sc, 1);
+    cfg_un(cb_t1, cb_sc);
+    copy_init(cb_t1);
+    tile_regs_acquire();
+    copy_tile(cb_t1, 1, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_sc);
+    tile_regs_release();
+    cb_push_back(cb_sc, 1);
+    cb_pop_front(cb_t1, 2);
+    cb_wait_front(cb_sc, 2);
+    cb_wait_front(cb_qkv0, 8);
+    if (b == 0) {
+        Q4_TS(23);
+    }
+    // 6 (early). kc = A^T ; Gram = A.kc ; Gb = P32_b.Gram
+    cb_reserve_back(cb_kc, 4);
+    cfg_un(cb_qkv0, cb_kc);
+    transpose_init(cb_qkv0);
+    for (uint32_t k = 0; k < 4; k++) {
+        tile_regs_acquire();
+        transpose_tile(cb_qkv0, k, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_kc, k);
+        tile_regs_release();
+    }
+    cb_push_back(cb_kc, 4);
+    cb_wait_front(cb_kc, 4);
+    cb_reserve_back(cb_gr, 2);
+    cfg_mm(cb_qkv0, cb_kc, cb_gr);
+    matmul_init(cb_qkv0, cb_kc);
+    tile_regs_acquire();
+    for (uint32_t k = 0; k < 4; k++) {
+        matmul_tiles(cb_qkv0, cb_kc, k, k, 0);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_gr, 0);
+    tile_regs_release();
+    cb_push_back(cb_gr, 1);
+    cb_wait_front(cb_gr, 1);
+    cfg_mm(cb_cst, cb_gr, cb_gr);
+    matmul_init(cb_cst, cb_gr);
+    tile_regs_acquire();
+    matmul_tiles(cb_cst, cb_gr, C_P32 + b, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_gr, 0);
+    tile_regs_release();
+    cb_push_back(cb_gr, 1);
+    cb_wait_front(cb_gr, 2);
+    if (b == 0) {
+        Q4_TS(24);
+    }
+    // 4. M_n = dec * sum_k A_k . S[k,n]
+    cb_wait_front(cb_sv, 16);
+    cb_reserve_back(cb_vr, 4);
+    for (uint32_t n = 0; n < 4; n++) {
+        tile_regs_acquire();
+        cfg_mm(cb_qkv0, cb_sv, cb_vr);
+        matmul_init(cb_qkv0, cb_sv);
+        for (uint32_t k = 0; k < 4; k++) {
+            matmul_tiles(cb_qkv0, cb_sv, k, k * 4 + n, 0);
+        }
+        cfg_un(cb_sc, cb_vr);
+        copy_init(cb_sc);
+        copy_tile(cb_sc, 0, 1);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(0, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_vr, n);
+        tile_regs_release();
+    }
+    cb_push_back(cb_vr, 4);
+    cb_pop_front(cb_sv, 16);
+    cb_wait_front(cb_vr, 4);
+    if (b == 0) {
+        Q4_TS(25);
+    }
+    // 5. U_n = (V_n - M_n) * beta_col
+    cb_reserve_back(cb_u, 4);
+    for (uint32_t n = 0; n < 4; n++) {
+        tile_regs_acquire();
+        cfg_bin(cb_qkv0, cb_vr, cb_u);
+        sub_init(cb_qkv0, cb_vr);
+        sub_tiles(cb_qkv0, cb_vr, 4 + n, n, 0);
+        cfg_un(cb_sc, cb_u);
+        copy_init(cb_sc);
+        copy_tile(cb_sc, 1, 1);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(0, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_u, n);
+        tile_regs_release();
+    }
+    cb_push_back(cb_u, 4);
+    cb_wait_front(cb_u, 4);
+    if (b == 0) {
+        Q4_TS(26);
+    }
+    // 9. O_n += P32_b.M_n + Gb.U_n
+    if (!first) {
+        cb_wait_front(cb_O, 4);
+    }
+    cb_reserve_back(cb_O, 4);
+    for (uint32_t n = 0; n < 4; n++) {
+        tile_regs_acquire();
+        if (!first) {
+            cfg_un(cb_O, cb_O);
+            copy_init(cb_O);
+            copy_tile(cb_O, n, 0);
+        }
+        cfg_mm(cb_cst, cb_vr, cb_O);
+        matmul_init(cb_cst, cb_vr);
+        matmul_tiles(cb_cst, cb_vr, C_P32 + b, n, 0);
+        cfg_mm(cb_gr, cb_u, cb_O);
+        matmul_init(cb_gr, cb_u);
+        matmul_tiles(cb_gr, cb_u, 1, n, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_O);
+        tile_regs_release();
+    }
+    cb_push_back(cb_O, 4);
+    if (!first) {
+        cb_pop_front(cb_O, 4);
+    }
+    cb_pop_front(cb_vr, 4);
+    cb_pop_front(cb_gr, 2);
+    if (b == 0) {
+        Q4_TS(27);
+    }
+    // 7. S' = dec * S + kc.U   (3 state tiles + dec per DST batch)
+    cb_wait_front(cb_S, 16);
+    cb_reserve_back(cb_sn, 16);
+    for (uint32_t mi = 0; mi < 4; mi++) {
+        for (uint32_t n0 = 0; n0 < 4; n0 += 3) {
+            const uint32_t nn = (4 - n0 < 3) ? (4 - n0) : 3;
+            tile_regs_acquire();
+            cfg_un(cb_S, cb_sn);
+            copy_init(cb_S);
+            for (uint32_t j = 0; j < nn; j++) {
+                copy_tile(cb_S, mi * 4 + n0 + j, j);
+            }
+            cfg_un(cb_sc, cb_sn);
+            copy_init(cb_sc);
+            copy_tile(cb_sc, 0, nn);
+            sfpu_mul_bcast_col_init();
+            for (uint32_t j = 0; j < nn; j++) {
+                sfpu_mul_bcast_col(j, nn);
+            }
+            cfg_mm(cb_kc, cb_u, cb_sn);
+            matmul_init(cb_kc, cb_u);
+            for (uint32_t j = 0; j < nn; j++) {
+                matmul_tiles(cb_kc, cb_u, mi, n0 + j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < nn; j++) {
+                pack_to(j, cb_sn, mi * 4 + n0 + j);
+            }
+            tile_regs_release();
+        }
+    }
+    cb_push_back(cb_sn, 16);
+    cb_pop_front(cb_S, 16);
+    cb_pop_front(cb_kc, 4);
+    cb_pop_front(cb_u, 4);
+    cb_pop_front(cb_sc, 2);
+    cb_pop_front(cb_qkv0, 8);
+    if (b == 0) {
+        Q4_TS(28);
+    }
+}
 
 }  // namespace q4::gdn

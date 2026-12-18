@@ -52,8 +52,8 @@ constexpr uint32_t cb_gx = NCT("cb_gx"), cb_cst = NCT("cb_cst"), cb_adt = NCT("c
                    cb_gsq = NCT("cb_gsq"), cb_rn = NCT("cb_rn"), cb_qk = NCT("cb_qk"), cb_t = NCT("cb_t"),
                    cb_gb = NCT("cb_gb"), cb_qkv0 = NCT("cb_qkv0"), cb_t1 = NCT("cb_t1"), cb_sc = NCT("cb_sc"),
                    cb_S = NCT("cb_S"), cb_sv = NCT("cb_sv"), cb_vr = NCT("cb_vr"), cb_u = NCT("cb_u"),
-                   cb_kc = NCT("cb_kc"), cb_sn = NCT("cb_sn"), cb_snv = NCT("cb_snv"), cb_o0 = NCT("cb_o0"),
-                   cb_O = NCT("cb_O"), cb_gtmp = NCT("cb_gtmp"), cb_out = NCT("cb_out");
+                   cb_kc = NCT("cb_kc"), cb_sn = NCT("cb_sn"), cb_gr = NCT("cb_gr"), cb_O = NCT("cb_O"),
+                   cb_gtmp = NCT("cb_gtmp"), cb_out = NCT("cb_out");
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_GX = NCT("sem_gx"), SEM_CS = NCT("sem_cs"), SEM_OF = NCT("sem_of"),
@@ -482,18 +482,19 @@ void kernel_main() {
         const uint32_t h = idx - GDN0;
         wait_sem(get_semaphore(SEM_GO), 1);
         cb_reserve_back(cb_cst, 76);
-        read_pages(CA(A_CST), cb_cst, 0, 0, 76, 1);
+        read_pages(CA(A_CST), cb_cst, 0, 0, 108, 1);
         cb_reserve_back(cb_adt, 2);
         read_pages(CA(A_ADT), cb_adt, 0, 0, 2, 1);
         cb_reserve_back(cb_gnw, 4);
         read_pages(CA(A_GNW), cb_gnw, 0, 0, 4, 1);
         noc_async_read_barrier();
-        cb_push_back(cb_cst, 76);
+        cb_push_back(cb_cst, 108);
         cb_push_back(cb_adt, 2);
         cb_push_back(cb_gnw, 4);
         stamp<cb_ts>(1);
         for (uint32_t b = 0; b < B; b++) {
             cb_reserve_back(cb_S, 16);
+            const uint32_t s_l1 = get_write_ptr(cb_S);
             read_pages(CA(A_S), cb_S, 0, (b * 16 + h) * 16, 16, 1);
             if (b == 0) {
                 wait_sem(get_semaphore(SEM_GX), gdn::NX);
@@ -505,6 +506,11 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(cb_S, 16);
+            // matmul view of the same state (different unpack mode): local L1 copy
+            cb_reserve_back(cb_sv, 16);
+            noc_async_read(get_noc_addr(my_x[0], my_y[0], s_l1), get_write_ptr(cb_sv), 16 * 4096);
+            noc_async_read_barrier();
+            cb_push_back(cb_sv, 16);
         }
         noc_async_atomic_barrier();
     }
@@ -729,7 +735,7 @@ void kernel_main() {
         cb_wait_front(cb_qk, 8);
         cb_wait_front(cb_gb, 2);
         for (uint32_t b = 0; b < B; b++) {
-            gdn::user_step<
+            gdn::user_step2<
                 cb_qk,
                 cb_gy,
                 cb_cst,
@@ -742,9 +748,8 @@ void kernel_main() {
                 cb_vr,
                 cb_u,
                 cb_kc,
+                cb_gr,
                 cb_sn,
-                cb_snv,
-                cb_o0,
                 cb_O>(b, b == 0);
         }
         Q4_TS(4);

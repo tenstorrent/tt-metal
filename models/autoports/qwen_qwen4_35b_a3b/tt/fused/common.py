@@ -95,10 +95,14 @@ def const_tiles():
         q = torch.zeros(32, 32)
         q[0, s] = 1.0
         tiles.append(q)
-    return torch.cat(tiles, dim=1)  # [32, 32*76]
+    for s in range(32):  # R32_s: 1 at [1,s] (row s -> row 1)
+        r = torch.zeros(32, 32)
+        r[1, s] = 1.0
+        tiles.append(r)
+    return torch.cat(tiles, dim=1)  # [32, 32*108]
 
 
-CONST_E, CONST_P, CONST_Q, CONST_P32, CONST_Q32, N_CONST = 0, 4, 8, 12, 44, 76
+CONST_E, CONST_P, CONST_Q, CONST_P32, CONST_Q32, CONST_R32, N_CONST = 0, 4, 8, 12, 44, 76, 108
 
 
 def f32_bits(x):
