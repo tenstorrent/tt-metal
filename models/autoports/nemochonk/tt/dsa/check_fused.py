@@ -238,6 +238,7 @@ def main():
             "owners_filter",
             "tp_filter",
             "tp_filter_dual",
+            "tp_digits",
             "tp_dual",
             "tp_pair",
             "tp_both",
@@ -279,6 +280,7 @@ def main():
         "tp_both",
         "tp_filter",
         "tp_filter_dual",
+        "tp_digits",
     }
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

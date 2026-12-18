@@ -105,8 +105,8 @@ inline uint32_t first_digit(uint32_t key) {
 #endif
 }
 #ifdef DIGIT_LOOKUP
-// For B1 there are no candidate exchanges across ranks. Until the
-// first radix pass finishes, the local winner array is unused.
+// Until the first radix pass finishes, the local winner array
+// is unused. The TP merge consumes explicit keys and positions.
 inline void prepare_digits(uint32_t buf) {
     auto addresses = words(buf + 4096);
     for (uint32_t sign = 0; sign < 2; ++sign) {
@@ -231,10 +231,19 @@ inline void distribute(
     const uint32_t counts = buf + 1024;
 #ifdef ROW_PREFIX
     static_assert(N == 64 && SIDE == 8 && ROWS == 32 && GROUPS == 1);
-    // Only one user and no TP candidate pass. Semaphores 12–14 are
-    // private to this phase. Both inboxes follow the final histogram.
+#ifdef TP_INDEX
+    // TP owns semaphores 12–14. Tagged histograms use only 8 and 9
+    // for their initial handshake. Count both prefixes cumulatively.
+    constexpr uint32_t prefix = 10, sent = 8;
+    auto& row = epoch.row;
+    auto& column = epoch.column;
+    epoch.next_column += ROWS;
+    const auto goal = SIDE + epoch.next_column;
+#else
+    constexpr uint32_t prefix = 12, sent = 14, goal = ROWS;
     uint32_t row = 0, column = 0;
-    exchange<false, false>(id, 12, row, buf, counts);
+#endif
+    exchange<false, false>(id, prefix, row, buf, counts);
     uint32_t earlier = 0, prior_ties = 0, row_wins = 0, row_ties = 0;
     for (uint32_t i = 0; i < SIDE; ++i) {
         if (i == id % SIDE) {
@@ -247,7 +256,7 @@ inline void distribute(
     words(buf)[0] = row_wins;
     words(buf)[1] = row_ties;
     const auto totals = counts + SIDE * BYTES;
-    exchange<true, false>(id, 13, column, buf, totals);
+    exchange<true, false>(id, prefix + 1, column, buf, totals);
     for (uint32_t i = 0; i < id / SIDE; ++i) {
         earlier += words(totals)[8 * i];
         prior_ties += words(totals)[8 * i + 1];
@@ -364,11 +373,11 @@ inline void distribute(
     for (uint32_t i = 0; i < n;) {
         const auto j = offset + i;
         const uint32_t chunk = n - i < ROWS - j % ROWS ? n - i : ROWS - j % ROWS;
-        noc_semaphore_inc(at(peer(j / ROWS), get_semaphore(14)), chunk);
+        noc_semaphore_inc(at(peer(j / ROWS), get_semaphore(sent)), chunk);
         i += chunk;
     }
     noc_async_atomic_barrier();
-    wait_for(14, ROWS);
+    wait_for(sent, goal);
 #else
     for (uint32_t i = 0; i < N; ++i) {
         signal(peer(i), 9);
@@ -382,7 +391,14 @@ inline void distribute(
     }
 }
 
-inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, bool share, bool ordered_output) {
+inline void refine(
+    uint32_t id,
+    uint32_t count,
+    Epoch& epoch,
+    uint32_t active,
+    bool share,
+    bool ordered_output,
+    [[maybe_unused]] uint32_t origin = 0xffffffffu) {
     const auto buf = get_write_ptr(RADIX);
     auto hist = words(buf);
     auto pairs = words(buf + 24576);
@@ -433,7 +449,8 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
         uint32_t keep = 0;
         auto accept = [&](uint32_t i, uint32_t key, uint32_t digit) {
 #ifdef DIGIT_LOOKUP
-            const auto index = shift == 32 ? stripe_start(count, id) + i : pairs[2 * i + 1];
+            const auto index =
+                shift == 32 && origin != 0xffffffffu ? origin + stripe_start(count, id) + i : pairs[2 * i + 1];
 #else
             const auto index = pairs[2 * i + 1];
 #endif
@@ -588,7 +605,7 @@ inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, u
     }
 
     const auto ready = index_clock();
-    refine(id, count, epoch, active, share, count >= TP_MINIMUM);
+    refine(id, count, epoch, active, share, count >= TP_MINIMUM, origin);
     return ready;
 }
 
@@ -598,7 +615,11 @@ inline void merge_ranks(uint32_t id, Epoch& epoch) {
     auto hist = words(buf);
     auto pairs = words(buf + 24576);
     const auto packet = words(get_write_ptr(TP_BUFFER) + 1024);
+#ifdef PHASE_TAGS
+    clear_histogram(buf, phase_bit(epoch.total));
+#else
     clear_histogram(buf);
+#endif
     for (uint32_t i = 0; i < 128; ++i) {
         const auto key = packet[2 * i];
         const auto digit = first_digit(key);

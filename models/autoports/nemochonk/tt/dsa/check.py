@@ -407,6 +407,8 @@ def main():
             "tp",
             "shared",
             "tp_shared",
+            "tp_filter_dual",
+            "tp_digits",
             "owners",
         ),
     )

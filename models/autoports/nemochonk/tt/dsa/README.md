@@ -1521,3 +1521,39 @@ issue, barrier, odd-row queue wait, odd-row processing, release,
 even-row wait, even-row processing and TP return. Hardware checks
 compare every attention head, ordered position and cache word against
 ordinary BF16 tilization for each prefix.
+
+### Extend B1 digit lookup to million-token allocations
+
+Estimate 0.22 h. A large page table switches B1 to TP4 indexing
+above 65535 positions but still reads every key locally below the
+threshold. Job 1797599942 showed that the short-table optimized
+B1 path could remove 10 µs at C32768. At C1048576 the index DRAM
+floor with TP4 is 131.072 µs per chip. Processing every fourth key
+leaves the per-worker list at most 4096 entries, with no more than
+262144 scores per rank. Keep TP exchange, exact score order and
+the partition boundary, and support two rounds of selection with
+one set of inboxes. Avoiding two rounds of old histogram exchanges
+could save 5–20 µs at long positions. At low positions the tag and
+lookup work is hidden by input projection as before.
+
+The selected packets are ordered by score key then position within
+each worker's tie range, with chronological reordering unchanged.
+The first pass of the rank-local selector derives IDs from the
+absolute rank origin. The final pass over TP candidates must read
+the explicit IDs from the exchange. Each score histogram has at most
+seven rounds. Reserve 19 count bits and put the increasing round
+number above bit 18, masking the tag out of partial sums and
+reapplying it before publishing. An older tag is smaller and cannot
+contain every bit of a newer tag. A later tag cannot overwrite a
+live one because each histogram step requires participation by
+every worker, with the vertical partials alternating slots. Accumulate
+both selection prefixes on semaphores 10 and 11, reserving 12–14
+for TP. Semaphore 8 counts the initial all-pairs handshake and the
+received lengths for each subsequent 32-position scatter.
+
+Implementation and host checks took 0.08 h. The 64-thread C++ NoC
+mock ran 9,668,605 keys over 20 lengths and distributions, including
+a full 1,048,576-way tie, all 14 rounds, interleaved partial word
+delivery, and lengths 65535, 65536 and 65537. Every rank matched
+the original ordered IDs byte for byte and agreed with stable CPU
+top-k. Select tp_digits via --index-mode or --modes for a device A/B.

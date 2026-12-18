@@ -1,4 +1,4 @@
-Current item: Overlap shared W1 input transfers and dual-column projection | Started 2026-12-18T13:36:22Z | Next: Continue cold 1M measurement and isolate per-lane stalls | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Study 1M compact prefill KV and staging costs | Started 2026-12-18T13:38:31Z | Next: Isolate score, gather and output projection floors | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -953,3 +953,5 @@ Estimate 0.12 h for a B1 MoE tail alternative. Instead of a second fabric public
 13:36 UTC. Expert reuse study (0.055 h). report_prompt_reuse.py with fp4096 and 1797599967. Across 28 routed layers, 1534.96 work tiles per layer, 236/405/617/864/1087 reloads avoidable in windows of 256/512/1024/2048/4096. Marginal gains ~36/62/94/132/166 µs, using the later suppression run 1797588221 (4504→4374 µs T2048) and ignoring planner changes and imbalance. Modeled L27 sum delivery stalls for those windows 0/0/86/746/2989 µs. Keep chronological planning for now. The largest window without a stall on either layer promises ~14 ms before overhead at 32K.
 
 Shared W1 (0.19 h estimate). 1797599967 L5 W1 duration 2657 µs. HiFi4 floor at 16 workers 128×2×96×64/1350 = 1165 µs. Each reads 128×196608 B of input over the NoC for ≥583 µs. Currently the input is delivered as one block before either of two columns starts. Split the input into halves of 48 tiles and hold both outputs in DST, preserving each dot order, then one activation setup and a combined 128-byte write. Overlap the second half with the first half matmul for a target of ~290 µs, up to 65 ms/32K before tail effects. Test alongside staged W2 and expansion triplet packing previously measured in isolation. The cold 1M job continues.
+
+13:38 UTC. Two-column staged W1 prototyped in 5b1d2cd742d (0.025 h, device trials queued). For long decode, test the rank-sharded tagged index selection including all-ties at 1M as detailed in tt/dsa/README.md. For cold long prefill the full FPU bound is 27.73 s of which only 7.404 s is index score matmul. Trace individual layer types on a separate pass. Estimate 0.15 h to analyze compact KV traffic and opportunities to amortize prompt expert reads.

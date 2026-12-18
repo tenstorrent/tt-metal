@@ -99,6 +99,9 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    tp_digits = index_mode == "tp_digits"
+    if tp_digits:
+        index_mode = "all_digits"
     digits = index_mode in ("dual_digits", "group_digits", "tag_digits", "all_digits")
     tags = index_mode in ("dual_tags", "group_tags", "tag_digits", "all_digits")
     query_group = {"dual_query": 1, "dual_group": 8, "group_tags": 8, "group_digits": 8, "all_digits": 8}.get(
@@ -108,7 +111,7 @@ def bind(
     local_filter = prefix or index_mode == "dual_filter"
     if local_filter:
         assert batch == groups == 1 and block_size % 32 == 0
-        index_mode = "dual"
+        index_mode = "tp_dual" if tp_digits else "dual"
     filtered = index_mode in ("tp_filter", "tp_filter_dual")
     if filtered:
         index_mode = "tp_dual" if index_mode == "tp_filter_dual" else "tp_shared"
@@ -166,12 +169,13 @@ def bind(
         assert not cache.TILED_INDEX
         cache_options.append(("DIGIT_LOOKUP", "1"))
     if tags:
-        assert table.shape[-1] * block_size <= 131072
+        assert table.shape[-1] * block_size <= (1048576 if tp_digits else 131072)
         cache_options.append(("PHASE_TAGS", "1"))
     if query_group is not None:
         cache_options.append(("QUERY_GROUP", str(query_group)))
-    if prefix:
+    if prefix and not tp_digits:
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (12, 13, 14))
+    if prefix:
         cache_options.append(("ROW_PREFIX", "1"))
     if local_filter:
         cache_options.append(("LOCAL_RANGES", "1"))

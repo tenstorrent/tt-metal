@@ -317,6 +317,8 @@ def main():
             "dual_prefix",
             "group_tags",
             "all_digits",
+            "tp_filter_dual",
+            "tp_digits",
             "owners",
             "owners_filter",
             "heads",

@@ -2,12 +2,17 @@
 #pragma once
 
 namespace dsa {
-// This mode is limited to B1 and at most 131072 keys. There are
-// at most seven digit rounds, including both saturated tails.
+// Up to seven digit rounds per selection, including saturated tails.
 static_assert(N == 64 && SIDE == 8 && BINS == 8);
+#ifdef TP_INDEX
+// A rank sees at most 262144 keys. Two selections use up to 14 tags.
+// An older (smaller) tag cannot have every bit of the current tag.
+constexpr uint32_t COUNT_MASK = (1u << 19) - 1;
+constexpr uint32_t phase_bit(uint32_t round) { return (round + 1) << 19; }
+#else
 constexpr uint32_t COUNT_MASK = (1u << 18) - 1;
 constexpr uint32_t phase_bit(uint32_t round) { return 1u << (18 + round); }
-
+#endif
 inline void initialize_histograms(uint32_t id, uint32_t buf) {
     // Clear any tags from an earlier launch before receivers are eligible
     // for remote writes. Two dimensions give all 64 workers this guarantee.
@@ -60,9 +65,13 @@ inline void receive_phase(uint32_t src, uint32_t dst, uint32_t tag) {
                     total += v;
                 }
             }
-            if (ready) {
+            if (ready == tag) {
                 if constexpr (sum) {
+#ifdef TP_INDEX
+                    words(dst)[i] = (total & COUNT_MASK) | tag;
+#else
                     words(dst)[i] = total;
+#endif
                 }
                 break;
             }
@@ -78,8 +87,13 @@ inline void tagged_histogram(uint32_t id, uint32_t buf, Epoch& epoch) {
     send_phase<false, true>(id, buf, buf + 256);
     receive_phase<true>(buf + 256, buf, tag);
     send_phase<true, false>(id, buf, inbox);
-    receive_phase<true>(inbox, buf, tag << 3);
+#ifdef TP_INDEX
+    constexpr uint32_t shift = 0;
+#else
+    constexpr uint32_t shift = 3;
+#endif
+    receive_phase<true>(inbox, buf, tag << shift);
     send_phase<false, false>(id, buf, buf + 768);
-    receive_phase<false>(buf + 768, buf, tag << 6);
+    receive_phase<false>(buf + 768, buf, tag << (2 * shift));
 }
 }  // namespace dsa
