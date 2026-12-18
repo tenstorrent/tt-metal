@@ -10,7 +10,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.llk_params import MathFidelity, MathOperation
 
-from ..chain import Chain, Reg, Registers
+from ..chain import Chain, Dest, Out, Reg, Registers
 from ..golden import Golden, OpConfig
 
 if TYPE_CHECKING:
@@ -65,21 +65,24 @@ class EltwiseBinaryGolden(Golden):
             self.blocks.fpu_warn_split_unmodelled(self.op_name)
 
     def build_chain(self, cfg: OpConfig) -> Chain:
+        """Output tile ``t`` folds input tiles from ``t * depth`` into ``Dest(t)``."""
+        depth = cfg.tiles_per_output
         chain = Chain()
-        for tile in range(cfg.tiles_per_output):
-            chain.then(
-                self.l1_to_srcA(cfg, source=self.source(0, tile)),
-                self.l1_to_srcB(cfg, source=self.source(1, tile)),
-            )
-            self._math_steps(chain, cfg, accumulate=tile > 0)
-        return chain.then(self.dest_to_l1(cfg, into=Reg.OUT))
+        for out in range(cfg.output_tiles):
+            for tile in range(depth):
+                index = out * depth + tile
+                chain.then(
+                    self.l1_to_srcA(cfg, source=self.source(0, index)),
+                    self.l1_to_srcB(cfg, source=self.source(1, index)),
+                )
+                self._math_steps(chain, cfg, accumulate=tile > 0, dest=Dest(out))
+            chain.then(self.dest_to_l1(cfg, into=Out(out), source=Dest(out)))
+        return chain
 
-    def _math_steps(self, chain: Chain, cfg: OpConfig, *, accumulate: bool) -> Chain:
-        """The maths for one input tile, appended to `chain`.
-
-        Accumulates into Dest when this is not the block's first tile, or when
-        a phase has already written Dest.
-        """
+    def _math_steps(
+        self, chain: Chain, cfg: OpConfig, *, accumulate: bool, dest: Dest
+    ) -> Chain:
+        """Append the maths for one input tile into `dest`."""
         if self.models_fidelity(cfg):
             srcA_format, srcB_format = self.src_formats(cfg)
             for phase in self.blocks.fpu_phases(
@@ -94,6 +97,7 @@ class EltwiseBinaryGolden(Golden):
                             dest_format=cfg.dest_format,
                         ),
                         reads=(Reg.SRC_A, Reg.SRC_B),
+                        into=dest,
                         accumulate=accumulate or phase > 0,
                     )
                 )
@@ -103,6 +107,7 @@ class EltwiseBinaryGolden(Golden):
                     cfg,
                     self.apply,
                     reads=(Reg.SRC_A, Reg.SRC_B),
+                    into=dest,
                     accumulate=accumulate,
                 )
             )
