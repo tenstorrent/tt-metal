@@ -5,7 +5,8 @@
 // W1 worker. Its idle BRISC pulls the tail of one stripe into local L1.
 void kernel_main() {
     constexpr uint32_t stash = get_compile_time_arg_val(0);
-    constexpr uint32_t direct = 3 * 96 - stash, chunk = 12, packet = chunk * 1024;
+    constexpr uint32_t direct = 3 * 96 - stash;
+    [[maybe_unused]] constexpr uint32_t chunk = 12, packet = chunk * 1024;
     static_assert(stash > 0 && stash <= 240 && stash % 24 == 0);
     const auto dram = get_noc_addr_from_bank_id<true>(get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(0));
     const auto offset = get_arg_val<uint32_t>(2);

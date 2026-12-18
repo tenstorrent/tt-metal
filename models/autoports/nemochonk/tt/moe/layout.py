@@ -3,6 +3,7 @@
 
 import subprocess
 from functools import cache
+from pathlib import Path
 
 import torch
 
@@ -82,23 +83,39 @@ def experts(mesh, index, raw, cache, *, input_groups=False):
 
 def split_experts(mesh, index, raw, cache):
     from ...encoding.pack import GROUP as SPLIT_GROUP
-    from ...encoding.pack import cached_group
+    from ...encoding.pack import SHAPE, cached_group
 
     assert GROUP == SPLIT_GROUP
     result = [[], []]
     mapper = ttnn.ShardTensor2dMesh(mesh, mesh.shape, dims=(None, 1))
     for wi in (0, 1):
         for start in range(0, 512, GROUP):
-            pages = cached_group(cache, index, raw, wi, start)
-            result[wi].append(
-                ttnn.from_torch(
-                    pages,
-                    device=mesh,
-                    mesh_mapper=mapper,
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
+            # A cache hit skips all conversion. Preserve the exact row-major
+            # 896-byte pages of the split planes on each of the four chips.
+            key = f"split_v1_{index}_{wi}_{start}"
+            prefix = Path(cache) / f"{key}_tp4" if cache else None
+            pages = None
+            if (
+                prefix is None
+                or not Path(
+                    f"{prefix}_dtype_{ttnn.uint32.name}_layout_{ttnn.ROW_MAJOR_LAYOUT.name}.tensorbin"
+                ).is_file()
+            ):
+                # Reuse a physical CPU dump if present. On first use avoid
+                # persisting a second full set of raw files.
+                source = cache if cache and (Path(cache) / f"{key}.bin").is_file() else None
+                pages = cached_group(source, index, raw, wi, start)
+            tensor = ttnn.as_tensor(
+                pages,
+                cache_file_name=str(prefix) if prefix else None,
+                cache_dump_mode=ttnn.DumpTensorMode.LOCAL,
+                device=mesh,
+                mesh_mapper=mapper,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            assert tuple(tensor.shape)[-2:] == SHAPE[-2:] and tensor.dtype == ttnn.uint32
+            result[wi].append(tensor)
         print("loaded split layer", index, "expert matrix", wi + 1, flush=True)
     return result
