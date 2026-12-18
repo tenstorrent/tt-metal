@@ -39,6 +39,7 @@ def bind(
     probe=None,
     refine=False,
     split_index=False,
+    share_cutoff=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -83,7 +84,7 @@ def bind(
         shared = cores.merge(exchange.cores)
     sems = [
         ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0)
-        for i in range(6 if shards > 1 else (5 if fabric else 2))
+        for i in range(8 if share_cutoff else 6 if shards > 1 else (5 if fabric else 2))
     ]
 
     # Cache insertion completes on all cores before IQ or QK can start.
@@ -150,6 +151,9 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if share_cutoff:
+        assert own_queries and split_index and shards == 4
+        cache_options.append(("SHARED_CUTOFF", "1"))
     if split_index:
         cache_options.append(("SPLIT_INDEX", "1"))
     if refine:

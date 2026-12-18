@@ -2,6 +2,9 @@
 #include "io.hpp"
 #ifdef SPLIT_INDEX
 #include "selection.hpp"
+#ifdef SHARED_CUTOFF
+#include "cutoff.hpp"
+#endif
 #endif
 #include "../cache_io.hpp"
 #include "norm_input.hpp"
@@ -172,6 +175,9 @@ void kernel_main() {
                         counters);
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
+#ifdef SHARED_CUTOFF
+                share_cutoff<1>(id, k - lo + 32, end, nr, sizes, threshold);
+#endif
             };
 #endif
             for (uint32_t k = lo; k < hi; k += 32) {

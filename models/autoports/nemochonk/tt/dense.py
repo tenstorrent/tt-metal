@@ -55,6 +55,18 @@ def args(core, values):
 class Wide:
     """Mix, normalize and consume a four-way fabric reduction on the flat-buffer core."""
 
+    precise = False
+    accum_update = False
+
+    def formats(self, res, out):
+        flags = {
+            "NEMO_FP32_IN": res.dtype == ttnn.float32,
+            "NEMO_FP32_OUT": out.dtype == ttnn.float32,
+            "EXACT_MIX": self.precise,
+            "NEMO_ACCUM_UPDATE": self.accum_update,
+        }
+        return [(key, "1") for key, enabled in flags.items() if enabled]
+
     def __init__(self, mesh, w, branch):
         self.substep = None
         base = branch + "_connection."
@@ -73,17 +85,12 @@ class Wide:
     def program(self, b, site, peers, res, x, out, update, mixer=(), done=0, moe=None):
         recv, sem = b.sites[site]
         cb = b._cb
-        wide_formats = []
-        if res.dtype == ttnn.float32:
-            wide_formats.append(("NEMO_FP32_IN", "1"))
-        if out.dtype == ttnn.float32:
-            wide_formats.append(("NEMO_FP32_OUT", "1"))
         cbs = [
             cb(3, 9 * (4096 if res.dtype == ttnn.float32 else 2048), res.dtype, tensor=res),
             cb(4, 4 * b.payload, tensor=recv),
             cb(5, 3 * 2048),
             cb(6, 2048),
-            cb(7, 3 * 2048),
+            cb(7, 3 * 4096, ttnn.float32) if self.precise else cb(7, 3 * 2048),
             cb(8, 4096, ttnn.float32),
             cb(9, 4096, ttnn.float32),
             cb(10, 3 * 2048, tensor=x),
@@ -124,7 +131,7 @@ class Wide:
             core_ranges=b.cores,
             compile_time_args=[],
             runtime_args=args(b.core, self.scalars),
-            defines=wide_formats + ([("MOE", "1")] if moe else []),
+            defines=self.formats(res, out) + ([("MOE", "1")] if moe else []),
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
             ),

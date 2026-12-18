@@ -191,3 +191,10 @@ The maximum difference in the extension and cold token log probabilities
 was 0.0406294. The logits need separate distribution checks even when
 all generated IDs match. Host sampling accounted for 115 of 161 decode
 steps in this explicit logprob probe. No save was skipped.
+
+The 25-turn xarray job 1797570113-f7decc1889 restored 740,704 of
+801,229 prompt tokens with 16 prompt-only slots. A CPU replay of its
+exact token IDs reproduced that count. Enabling generated pages in
+the replay produced 605 generated saves and restored 759,904 tokens
+with no skipped or dropped saves. That would leave 41,325 prompt rows
+instead of 60,525, a reduction of 31.72% under the same KV availability.

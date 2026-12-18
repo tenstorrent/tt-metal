@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "selection.hpp"
+
+namespace pf {
+// If every shard has at least TOP/SHARDS keys in or above a bucket,
+// the global top-k can only use that bucket and higher ones. An earlier
+// cutoff stays safe as additional keys arrive. Each processor handles
+// four rows independently and uses a private monotone counter.
+template <uint32_t Half>
+inline void share_cutoff(
+    uint32_t id, uint32_t processed, uint32_t total, uint32_t rows, uint32_t* sizes, uint32_t* threshold) {
+    static_assert(QUERIES == 8 && SHARDS == 4 && SPLIT_INDEX_ROWS && ALL_HEADS);
+    if (processed % 2048 || rows != 8 || total <= SHARDS * (processed + 32)) {
+        return;
+    }
+    const uint32_t round = processed == 2048     ? 1
+                           : processed == 8192   ? 2
+                           : processed == 32768  ? 3
+                           : processed == 131072 ? 4
+                                                 : 0;
+    if (!round) {
+        return;
+    }
+    const auto hist = get_read_ptr(CUTOFF) + Half * 65536;
+    const auto base = Half ? get_read_ptr(CUTOFF) + 131072 : get_read_ptr(SORT);
+    // The sender's Q packets use the inbox beyond the final IDs.
+    // Until selection finishes, ID slots are free for the small bounds.
+    const auto inbox_addr = get_read_ptr(IDS) + 256 * (round - 1) + 128 * Half;
+    const auto own = inbox_addr + 32 * (id % SHARDS);
+    for (uint32_t r = 0; r < 4; ++r) {
+        const auto keys = words(base + r * 32768);
+        clear(hist);
+        for (uint32_t i = 0; i < sizes[r]; ++i) {
+            add(hist, keys[i]);
+        }
+        uint32_t bucket = 2047, take = TOP / SHARDS;
+        while (bucket && words(hist)[bucket] < take) {
+            take -= words(hist)[bucket];
+            --bucket;
+        }
+        words(own)[r] = bucket << 21;
+    }
+    auto peer = [&](uint32_t j, uint32_t addr) {
+        const auto xy = get_arg_val<uint32_t>(9 + id - id % SHARDS + j);
+        return get_noc_addr(xy >> 16, xy & 65535, addr);
+    };
+    for (uint32_t j = 0; j < SHARDS; ++j) {
+        if (j != id % SHARDS) {
+            noc_async_write(own, peer(j, own), 16);
+        }
+    }
+    noc_async_write_barrier();
+    // One base-four digit per round, oldest most significant. A fast
+    // peer's next update cannot hide a late update from another peer.
+    const auto increment = 1u << (8 - 2 * round);
+    const auto sem = get_semaphore(6 + Half);
+    for (uint32_t j = 0; j < SHARDS; ++j) {
+        if (j != id % SHARDS) {
+            noc_semaphore_inc(peer(j, sem), increment);
+        }
+    }
+    noc_async_atomic_barrier();
+    noc_semaphore_wait_min(words(sem), 256u - increment);
+    invalidate_l1_cache();
+    for (uint32_t r = 0; r < 4; ++r) {
+        uint32_t bound = 0xffffffffu;
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            const auto b = words(inbox_addr + 32 * j)[r];
+            bound = bound < b ? bound : b;
+        }
+        // Keep a margin for the higher-precision cutoff check.
+        if (!bound || bound - 8193 <= threshold[r]) {
+            continue;
+        }
+        threshold[r] = bound - 8193;
+        auto keys = words(base + r * 32768);
+        auto ids = keys + 4096;
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < sizes[r]; ++i) {
+            const auto v = keys[i];
+            if (v > threshold[r]) {
+                keys[kept] = v;
+                ids[kept++] = ids[i];
+            }
+        }
+        sizes[r] = kept;
+    }
+}
+}  // namespace pf

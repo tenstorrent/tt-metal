@@ -304,6 +304,16 @@ inline void consume(
         }
 #endif
         select<false, true>(keys, out, scratch, size, 0, hist, last && SHARDS == 1, ids);
+#ifdef SHARED_CUTOFF
+        // A shard may now retain fewer than TOP winners. Fill unused
+        // merge entries with ordered key zero, below every finite score.
+        if (last) {
+            for (uint32_t j = size; j < TOP; ++j) {
+                words(keys)[j] = 0;
+                words(out)[j] = 0;
+            }
+        }
+#endif
         if (!last) {
             noc_async_read(get_noc_addr(out), ids, TOP * 4);
             auto cutoff = words(keys)[0];

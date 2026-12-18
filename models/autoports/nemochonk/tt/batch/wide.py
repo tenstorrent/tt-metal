@@ -120,7 +120,7 @@ class Boundary:
             cb(4, 16 if moe else 12, recv),
             cb(5, 3),
             cb(6, 1),
-            cb(7, 3),
+            cb(7, 3, dtype=ttnn.float32 if wide.precise else BF16),
             cb(8, 1, dtype=ttnn.float32),
             cb(9, 1, dtype=ttnn.float32),
             cb(10, 3, self.x),
@@ -168,9 +168,7 @@ class Boundary:
             compile_time_args=[],
             runtime_args=cm,
             config=compute(),
-            defines=([("MOE", "1")] if moe else [])
-            + ([("NEMO_FP32_IN", "1")] if res.dtype == ttnn.float32 else [])
-            + ([("NEMO_FP32_OUT", "1")] if out.dtype == ttnn.float32 else []),
+            defines=([("MOE", "1")] if moe else []) + wide.formats(res, out),
         )
         return cbs, [reader, mix]
 

@@ -1,4 +1,4 @@
-Current item: Balance protected GDP readers and trace 32K accuracy | Started 2026-12-18T05:09:14Z | Next: SWE audit and residual precision | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Keep the wide mix and TP sum in FP32 through the residual update | Started 2026-12-18T05:10:57Z | Next: Check against layer goldens and review the SWE verifier | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -465,3 +465,7 @@ Outlier 32799 alone contributes (0.412091-0.172534)/482 = 0.000497 of the mean d
 05:04 UTC. Estimate 0.12 h for diagnostic controls. In the 5.3 ms M16 residual when the matmul, gather and DRAM loads are suppressed, the serial planner takes ~0.75 ms and the W2 worker makes 40960 local 32-byte reads and 40960 remote 32-byte writes, with 1456 output barriers. The standalone diagnostic additionally writes activations and group metadata from slot zero. Disable that instrumentation for representative timings and bound the two 32-byte streams and their interaction.
 
 05:06 UTC. Estimate 0.15 h. At T2048 M16 standalone, 1456 barriers at even 150 ns each cost 218 µs. Grouping output writes by four and overlapping completion with the next reorder might save ~0.2–0.4 ms. Vary the publication burst while keeping 32 groups ahead. Each burst adds one 24-by-32 and one 32-by-24 semaphore fanout. Estimate 0.1 ms from halving synchronization at 8 groups vs 4, unless backpressure or larger buffers cost more. Test against the exact up and down outputs of the original.
+
+05:10 UTC. Estimated 0.18 h. On 6ef4e255c8 layer 5 row 235, normalized input relative error 0.002866 with gain 0.999719. The scale reduction, first mix, and TP sum presently round before use. In a broad-precision control, preserve the three-way mix and RMS statistic through normalization, and reuse CB11 to avoid rounding TP contributions twice. Expect ~0.0017 relative error with pristine input (one BF16 output), plus upstream accumulation error end to end. A 1 µs regression per sublayer costs 72 µs, 0.75% at B1. Test both buckets and keep the baseline available.
+
+SWE-hard 1797570113 on f7decc1889. 25/25 captures, all tool calls, 19,320 output tokens, 740,704 of 801,229 inputs cached, no preemptions, 0/19,320 host steps. Agent 355.454 s, 54.35 tokens/s wall, 81.46 HTTP, 101.36 weighted decode, TTFT mean 1.7014 s. Inspected all commands. Local git log/status/diff, pathlib edit to xarray/core/dataarray.py and pytest, no external fix.

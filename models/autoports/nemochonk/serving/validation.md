@@ -497,8 +497,16 @@ Weighted decode was 101.03 tokens/s estimated. HTTP calls totaled
 submissions. All prefill calls together occupied 30.09 s, including the
 final synchronization. The CPU tests check ambiguous overlaps, missing
 tasks, capped replies, exact tool joins and unchanged output forwarding.
-Estimated 0.16 agent hours, actual 0.09 through CPU tests. Validate
-the vLLM metrics sidecar against the next server job.
+Estimated 0.16 agent hours, actual 0.09 through CPU tests.
+
+Job 1797570113-f7decc1889, pydata__xarray-3993, exercised the final
+vLLM metrics sidecar with development routes off. All 25 response IDs
+matched across the server, client, trajectory, exact tokens and timing
+files. The mean TTFT of 1.7013586807250975 s equals the server's
+independent Prometheus delta. The p95 was 3.7863 s. Weighted decode was
+101.36 tokens/s. HTTP requests occupied 237.18 s at 81.46 tokens/s. The
+agent used 355.45 s at 54.35 tokens/s. There were no preemptions, caps
+or scan flags. This verifies the accounting separately from the score.
 
 ### Image preparation
 

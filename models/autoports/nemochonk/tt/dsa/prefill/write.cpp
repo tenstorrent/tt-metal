@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "selection.hpp"
+#ifdef SHARED_CUTOFF
+#include "cutoff.hpp"
+#endif
 #ifdef REFINE_INDEX
 #include "refine.hpp"
 #endif
@@ -142,6 +145,9 @@ inline void index(
             probe(origin, k, dump_row);
 #endif
             cb_pop_front(LOGITS, 1);
+#ifdef SHARED_CUTOFF
+            share_cutoff<0>(get_arg_val<uint32_t>(0), k + 32, origin + first + nr, nr, sizes, threshold);
+#endif
         }
         if constexpr (SPLIT_INDEX_ROWS) {
             auto done = words(get_semaphore(4));
