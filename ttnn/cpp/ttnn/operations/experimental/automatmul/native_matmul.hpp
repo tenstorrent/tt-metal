@@ -49,6 +49,15 @@ inline uint32_t plan_rows(uint32_t M, uint32_t th) {
     return (M + th - 1) / th * th;
 }
 
+// GCL4 (C8): tt-metal's chunks: the output as n equal column chunks, each its own tensor, written by one 2D program
+// (every core's output block inside one chunk); outs receives them (the result is outs[0]). Refused (invalid_argument)
+// where that does not apply (no 2D plan, a preallocated / sharded output, tiny tiles, SwiGLU, ...): the caller then
+// slices.
+struct OutChunks {
+    uint32_t n = 1;
+    std::vector<Tensor> outs;
+};
+
 // y = act(a @ W). force: nullopt, "BANDS", "2D", "ROWS", "P<P>c<cs>k<ks>" (experiments)
 Tensor matmul(
     const Tensor& a,
@@ -63,10 +72,22 @@ Tensor matmul(
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,
     bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
-    std::optional<uint32_t> in0_column_offset = std::nullopt);  // NAT5: a's K columns from this one (read in place)
+    std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: a's K columns from this one (read in place)
+    OutChunks* out_chunks = nullptr);  // GCL4 (C8)
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
 bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
+// GCL4: matmul() runs a bias its plan does not fuse (without it and without the activation that follows it) only
+// inside this scope, which a caller that adds both after the call opens (matmul_io, through last_bias_fused). Outside
+// it such a call is a TT_FATAL before anything runs, so a bias / activation is never dropped silently (the collectives'
+// split paths called matmul() directly and did: REL side finding 1). Every other caller goes through matmul_io.
+class BiasAfterScope {
+public:
+    BiasAfterScope();
+    ~BiasAfterScope();
+    BiasAfterScope(const BiasAfterScope&) = delete;
+    BiasAfterScope& operator=(const BiasAfterScope&) = delete;
+};
 // NAT-4: the last call recorded on a sub-device view, recorded on its weight too (last_info of the weight)
 void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
                 const ttnn::experimental::prim::automatmul::WeightLayout& to);

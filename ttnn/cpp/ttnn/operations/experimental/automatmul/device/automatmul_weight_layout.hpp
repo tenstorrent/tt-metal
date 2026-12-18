@@ -156,6 +156,14 @@ struct ActKey {
 // outputs packed by the kernels; DESIGN.md §2.24).
 enum class Dt : uint8_t { BF16, FP32, BF8, BF4 };
 
+// GCL4 (C8): the most output chunks one call writes (Epilogue::ochunk), and the io index of chunk 1 (chunk c >= 1 at
+// kIoChunk1 + c - 1; chunk 0 is the output, io 2). The io indices after the chunks start at kIoAfterChunks (GCL5's
+// fused addcmul a / b go there)
+inline constexpr uint32_t kMaxOutChunks = 8;
+inline constexpr uint32_t kIoChunk1 = 5;
+inline constexpr uint32_t kIoAfterChunks = kIoChunk1 + kMaxOutChunks - 1;
+inline constexpr uint32_t io_of_chunk(uint32_t c) { return c == 0 ? 2u : kIoChunk1 + c - 1; }
+
 struct Epilogue {
     std::optional<ActKey> act;
     Dt odt = Dt::BF16;  // the output's dtype (packed from the fp32 Dst)
@@ -169,6 +177,9 @@ struct Epilogue {
     // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
     // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
     uint32_t koff = 0, ktf = 0;
+    // GCL4 (C8): the output is written as equal column chunks of ochunk tiles, each its own tensor (tt-metal's
+    // chunks): chunk c of a 2D program at io_of_chunk(c); 0: one output
+    uint32_t ochunk = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 

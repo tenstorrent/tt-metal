@@ -187,6 +187,23 @@ Tensor automatmul_all_gather_matmul(
         ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor));
 }
 
+std::vector<Tensor> automatmul_all_gather_matmul_chunks(
+    const Tensor& x, const AutomatmulCollectiveWeight& w, uint32_t chunks, const std::optional<std::string>& activation,
+    const std::optional<std::string>& path, const std::string& kernel_dir,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& bias,
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    std::vector<Tensor> outs;
+    auto o = ccl_opts(dtype, memory_config, bias, std::nullopt, gather_buffer, w_tensor);
+    o.chunks = chunks;
+    o.chunk_outs = &outs;
+    Tensor y = amm::all_gather_matmul(x, *w, activation, path, kernel_dir, o);
+    if (outs.empty()) {  // (chunks 1)
+        outs.push_back(y);
+    }
+    return outs;
+}
+
 Tensor automatmul_matmul_reduce_scatter(
     const Tensor& x, const AutomatmulCollectiveWeight& w, const std::optional<std::string>& path,
     const std::string& kernel_dir, const std::optional<tt::tt_metal::DataType>& dtype,
