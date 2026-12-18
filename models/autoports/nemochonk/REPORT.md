@@ -1,4 +1,4 @@
-Current item: Test reuse of both expert weight planes with even lane assignments | Started 2026-12-18T17:08:01Z | Next: Validate full-model exactness and qualify 811K attention | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
+Current item: Qualify long-context DSA in the full BF16 4096-row layout | Started 2026-12-18T17:09:26Z | Next: Combine verified expert and GDP settings and measure served speed | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1536,3 +1536,5 @@ Also extend direct segmented GDP to 4/8-user width (expected 25–35 ms/55–70 
 Estimate 0.08 h to reuse both physical weight planes on T4096 prefill. CPU simulation on all 28 layers, even assignment, 1534.96 groups. Repeated slots 1.32/365.93/408.68 at lookahead 0/128/256 with protected tail 1.5× lookahead. Each saved read is 2 × 8 × 96 × 896 bytes or 2.688 µs of chip bandwidth, up to 1.095 ms for 256. At the single-plane exposure ratio (175 µs / 1.33 ms) expect 144 µs per E layer, about 32 ms at 32768. Both CBs have two slots with equivalent wraparound. Retain all synchronization including the barrier, skip both planes only on a match.
 
 17:08 UTC. CPU slot and deadline checks 28416/28416, preparation 0.016 h. Verify both normal and 64-row panel releases with bitwise layer comparisons.
+
+17:09 UTC. 1797613687 e89c151e04 T4096 on single-plane experts, 256 slots saved 139.4/228.7/205.1 µs at L5/27/61 vs 94 and 176 and 195 at 128, exact. 1797613656 blocking BF16 QK on the standard path saved ≤0.01 µs/token, exact, left off. Larger T4096 on 1M BF16, estimate 0.10 h integration. The 1M compact T4096 exchange consumed 257204224 bytes more than T2048 including 16 MB trace growth. Applying that difference to 1797613498 leaves ~287 MB spare. Project 20 s less MoE (96.86 s to 78 s if T4096 sustains 2.45 s/32768) plus up to 66 s less DSA from the scan improvements on real data (261.4 s at baseline to ~195 s if the 27.76 µs/token point at 811008 holds). Verify exact 512-vs-4096 windows using shuffled pages and 1M BF16 data at five prefixes. T4096 after split, directed GDP and even balance already queued in the standard model, compare 11 artifacts against 1797613215 when finished.
