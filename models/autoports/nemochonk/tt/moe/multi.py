@@ -6,15 +6,21 @@ import ttnn
 from ..dense import BF16, coords, ring, stream
 from ..terminal.head import compute
 from . import EXPERT, GATE, HERE, LATENT, SHARED, layout, ranges
+from .reader_rows import reserve
 
 
-def placement(b, routers):
+def placement(b, routers, mode=0):
     mesh = b.mesh_device
     size = mesh.compute_with_storage_grid_size()
     free = {(x, y) for y in range(size.y) for x in range(size.x)} - set(b.exclude)
     banks = stream.bank_workers(mesh)
     groups = [[] for _ in range(4)]
-    for role in (LATENT, GATE, EXPERT, SHARED):
+    if mode:
+        for i, lanes in enumerate(reserve(free, banks, 7, mode)):
+            for j, xy in enumerate(lanes):
+                role = LATENT if j in (1, 3, 5) else GATE if j < 4 else EXPERT
+                groups[role].append((ttnn.CoreCoord(*xy), i, j // 2))
+    for role in (SHARED,) if mode else (LATENT, GATE, EXPERT, SHARED):
         for i, bank in enumerate(banks):
             for j in range([4, 2, 3, 2][role]):
                 xy = min(free, key=lambda p: (2 * abs(p[1] - bank.y) + abs(p[0] - bank.x), p))
@@ -275,7 +281,7 @@ class Routes:
 
 def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, profile=False, reuse=0, striped=False):
     parallel = layer.parallel_shortcut and batch >= 8
-    assignments, routers = placement(b, 1 if parallel else min(batch, 4))
+    assignments, routers = placement(b, 1 if parallel else min(batch, 4), layer.reader_mode)
     groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
     shared, gate, down, up = groups
     router = Routes(b, routers)

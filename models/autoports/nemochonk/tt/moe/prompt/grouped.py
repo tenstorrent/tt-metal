@@ -8,6 +8,7 @@ import ttnn
 from ...dense import BF16, args, coords, stream
 from ...terminal.head import compute
 from .. import ranges
+from ..reader_rows import reserve
 
 HERE = Path(__file__).resolve().parent
 
@@ -34,6 +35,7 @@ class Pipeline:
     group_rows = 32
     multicast = False
     shared_network = 0
+    reader_mode = 0
     ahead = 8
     rotate = 0
     issue = 1
@@ -54,7 +56,20 @@ def placement(mesh):
         shared = [ttnn.CoreCoord(*xy) for xy in rect]
         xy = coords(mesh, shared)
         assert xy == [xy[0] + (x << 16) + y for y in range(8) for x in range(4)]
-    for n in [4, 3] if Pipeline.shared_network else [4, 3, 4]:
+    counts = [4, 3] if Pipeline.shared_network else [4, 3, 4]
+    if Pipeline.reader_mode:
+        assert not Pipeline.shared_network and not Pipeline.multicast and Pipeline.partition
+        locations = reserve(free, banks, 6, Pipeline.reader_mode)
+        up, down = [], []
+        for group, bank in zip(locations, banks):
+            up.extend(ttnn.CoreCoord(*xy) for xy in group[::2])
+            down.extend(ttnn.CoreCoord(*xy) for xy in group[1::2])
+            xy = min(free, key=lambda p: (2 * abs(p[1] - bank.y) + abs(p[0] - bank.x), p))
+            free.remove(xy)
+            up.append(ttnn.CoreCoord(*xy))
+        groups.extend((up, down))
+        counts = [4]
+    for n in counts:
         if not groups and Pipeline.multicast:
             # One rectangle for the 32 W1 workers. Order its endpoints as
             # multicast corners. Neither fabric sender is a destination.
