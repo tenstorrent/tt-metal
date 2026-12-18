@@ -10,9 +10,9 @@ import ttnn
 from models.common.sampling.generator import SamplingGenerator
 from models.common.utility_functions import is_blackhole
 from models.demos.multimodal.gemma3.tt.gemma_vision_model import TtGemmaTransformerVision
-from models.tt_transformers.tt.common import sample_top_p
-from models.tt_transformers.tt.generator import Generator
-from models.tt_transformers.tt.model import Transformer
+from models.ttt_compat.tt.common import sample_top_p
+from models.ttt_compat.tt.generator import Generator
+from models.ttt_compat.tt.model import Transformer
 
 
 class TtGemmaModel(Transformer):
@@ -114,11 +114,37 @@ class TtGemmaModel(Transformer):
             )
         raise TypeError(f"vision_embeddings must be Tensor or sequence of Tensors, got {type(vision_embeddings)}")
 
-    def _fuse_vision_into_text_embeddings(self, pt_tokens, tokens_embd, image_features: torch.Tensor):
+    def _fuse_vision_into_text_embeddings(
+        self, pt_tokens, tokens_embd, image_features: torch.Tensor, check_counts: bool = True
+    ):
         special_image_mask = (pt_tokens == self.args.image_token_index).unsqueeze(-1)
+        if check_counts:
+            # Only valid when pt_tokens is the whole prompt: a cached-prefix or later chunk holds a subset
+            # of the placeholders while the vision features cover the whole prompt.
+            n_tokens = int(special_image_mask.sum())
+            n_features = image_features.numel() // image_features.shape[-1]
+            if n_tokens != n_features:
+                raise ValueError(
+                    f"Image features and image tokens do not match: tokens: {n_tokens}, features {n_features}"
+                )
         special_image_mask = special_image_mask.expand_as(tokens_embd)
         image_features = image_features.to(tokens_embd.device, tokens_embd.dtype)
         return tokens_embd.masked_scatter(special_image_mask, image_features)
+
+    def prepare_prefill_vision_embeddings(self, batch_rows, **kwargs):
+        """Resolve packed host vision rows once for a prompt or a vision-only warmup."""
+        vision_embeddings = kwargs.get("vision_embeddings", None)
+        pixel_values = kwargs.get("pixel_values", None)
+
+        if vision_embeddings is None and pixel_values is not None:
+            pvs = pixel_values if isinstance(pixel_values, (list, tuple)) else [pixel_values]
+            vision_embeddings = [
+                self.encode_vision_embeddings_from_pixels(pv) if pv is not None else None for pv in pvs
+            ]
+
+        if vision_embeddings is None:
+            return None
+        return self._vision_embeddings_to_tensor(vision_embeddings, batch_rows)
 
     def prepare_inputs_prefill(self, pt_tokens, start_pos=0, page_table=None, chunk_page_table=None, **kwargs):
         """
@@ -145,21 +171,11 @@ class TtGemmaModel(Transformer):
         tokens_embd = self.embd(tokens)
         tokens_embd = ttnn.to_torch(tokens_embd, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=-1))
 
-        vision_embeddings = kwargs.pop("vision_embeddings", None)
-        pixel_values = kwargs.pop("pixel_values", None)
-        kwargs.pop("image_grid_thw", None)
-        kwargs.pop("image_sizes", None)
-
-        if vision_embeddings is None and pixel_values is not None:
-            pvs = pixel_values if isinstance(pixel_values, (list, tuple)) else [pixel_values]
-            vision_embeddings = [
-                self.encode_vision_embeddings_from_pixels(pv) if pv is not None else None for pv in pvs
-            ]
-
+        vision_embeddings = self.prepare_prefill_vision_embeddings(batch_rows, **kwargs)
         if vision_embeddings is not None:
-            vision_embeddings = self._vision_embeddings_to_tensor(vision_embeddings, batch_rows)
-            if vision_embeddings is not None:
-                tokens_embd = self._fuse_vision_into_text_embeddings(pt_tokens, tokens_embd, vision_embeddings)
+            tokens_embd = self._fuse_vision_into_text_embeddings(
+                pt_tokens, tokens_embd, vision_embeddings, check_counts=(start_pos == 0)
+            )
 
         tokens_embd = self.args.prepare_residual_tensor_prefill(
             tokens_embd,
