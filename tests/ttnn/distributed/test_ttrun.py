@@ -3645,11 +3645,9 @@ class TestRoceTransport:
             logger.remove(sink)
 
     @staticmethod
-    def _rdma(m, nic="mlx5_0:1 (Ethernet)", ucx=True):
-        """What this host looks like (only the log line reads it now: selection checks nothing about the hosts)."""
-        import contextlib
-
-        return patch.object(m.RoceTransport, "detect_nic", return_value=nic), contextlib.nullcontext()
+    def _rdma(m, nic="mlx5_0:1 (Ethernet)"):
+        """What this host's RDMA port looks like (only the log line reads it: selection checks nothing about hosts)."""
+        return patch.object(m.RoceTransport, "detect_nic", return_value=nic)
 
     def test_tcp_is_ob1_over_the_tcp_btl(self):
         from ttnn.distributed import ttrun as m
@@ -3675,8 +3673,7 @@ class TestRoceTransport:
         transports), the UCX PML (which ULFM crashes) only when the job turns fault tolerance off."""
         from ttnn.distributed import ttrun as m
 
-        a, b = self._rdma(m)
-        with a, b:
+        with self._rdma(m):
             for choice in ("roce-relaxed", "roce"):
                 t, warned = self._warned(lambda: m.Transport.resolve(choice, None, mpi_args))
                 assert (t, warned) == (m.RoceTransport(ucx_pml=ucx_pml), ""), (choice, t, warned)
@@ -3710,8 +3707,7 @@ class TestRoceTransport:
         """Explicit modes never silently take what --mpi-args says; only auto leaves a pml/btl to --mpi-args."""
         from ttnn.distributed import ttrun as m
 
-        a, b = self._rdma(m)
-        with a, b:
+        with self._rdma(m):
             if outcome == "error":
                 with expect_error(m.TransportUnavailable, "--mpi-args"):
                     m.Transport.resolve(choice, None, mca)
@@ -3727,8 +3723,7 @@ class TestRoceTransport:
         monkeypatch.setattr(m.RoceTransport, "wrapper_has_pmix", staticmethod(lambda wrapper: False))
         problem = m.RoceTransport.preflight_problem("/test/tt-run-rank", False)
         assert problem and "without PMIx" in problem
-        a, b = self._rdma(m)
-        with a, b:
+        with self._rdma(m):
             t, warned = self._warned(lambda: m.Transport.resolve("roce-relaxed", None, [], preflight_problem=problem))
             assert t == m.TcpTransport() and "RoCE is disabled for this job" in warned and problem in warned, warned
             with expect_error(m.TransportUnavailable, "without PMIx"):
@@ -3738,8 +3733,7 @@ class TestRoceTransport:
     def test_roce_puts_ob1_and_the_uct_btl_on_the_line_and_keeps_ulfm(self, monkeypatch, choice):
         from ttnn.distributed import ttrun as m
 
-        a, b = self._rdma(m)
-        with a, b:
+        with self._rdma(m):
             t = m.Transport.resolve(choice)
         assert t == m.RoceTransport()
         monkeypatch.setattr(transports, "active", t)
@@ -3756,8 +3750,7 @@ class TestRoceTransport:
         from ttnn.distributed import ttrun as m
 
         off = ["--mca", "mpi_ft_enable", "0"]
-        a, b = self._rdma(m)
-        with a, b:
+        with self._rdma(m):
             t = m.Transport.resolve(choice, None, off)
         assert t == m.RoceTransport(ucx_pml=True) and t != m.RoceTransport()
         monkeypatch.setattr(transports, "active", t)
@@ -3775,8 +3768,7 @@ class TestRoceTransport:
         wrapper = "/test/tt-run-rank" if debug else None
         monkeypatch.setattr(launcher_module, "find_tt_run_rank_executable", lambda: wrapper)
         monkeypatch.setattr(ttrun_module, "find_generate_rank_bindings_executable", lambda: Path("/test/discovery"))
-        nic, ucx = self._rdma(ttrun_module)
-        with nic, ucx:
+        with self._rdma(ttrun_module):
             for mode in (
                 ["-m", str(sample_mesh_graph_descriptor), "--hosts", "node-a,node-b", "--force-rediscovery"],
                 ["--rank-binding", str(sample_rank_binding_yaml)],
@@ -3811,8 +3803,7 @@ class TestRoceTransport:
     def test_roce_home_supplies_the_launcher_and_the_rank_libraries(self, tmp_path, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        a, b = self._rdma(m)
-        with a, b:
+        with self._rdma(m):
             t = m.Transport.resolve("roce", tmp_path)
         monkeypatch.setattr(transports, "active", t)
         assert m.get_mpi_launcher() == f"{tmp_path}/ompi-ucx/bin/mpirun"
@@ -3823,14 +3814,17 @@ class TestRoceTransport:
         assert t.rank_env("/lib")["LD_LIBRARY_PATH"] == f"{tmp_path}/ucx/lib:{tmp_path}/ompi-ucx/lib:/lib"
         assert "PATH" not in t.rank_env("/lib") and os.environ.get("OMPI_MCA_pml") != "ucx", "no global env changes"
 
-    def test_ulfm_requested_reads_the_line_over_the_environment(self, monkeypatch):
+    def test_ulfm_disabled_reads_the_line_over_the_environment(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
-        monkeypatch.setenv("OMPI_MCA_mpi_ft_enable", "1")
-        assert m.RoceTransport.ulfm_requested([])
-        assert not m.RoceTransport.ulfm_requested(["--mca", "mpi_ft_enable", "0"]), "the line wins"
+        monkeypatch.setenv("OMPI_MCA_mpi_ft_enable", "0")
+        assert m.RoceTransport.ulfm_disabled([])
+        assert not m.RoceTransport.ulfm_disabled(["--mca", "mpi_ft_enable", "1"]), "the line wins"
         monkeypatch.delenv("OMPI_MCA_mpi_ft_enable")
-        assert not m.RoceTransport.ulfm_requested(["--mca", "btl", "self,tcp"])
+        assert not m.RoceTransport.ulfm_disabled(["--mca", "btl", "self,tcp"]), "unsaid means on"
+        assert m.RoceTransport.ulfm_disabled(["--with-ft=no"]) and not m.RoceTransport.ulfm_disabled(
+            ["--with-ft", "ulfm"]
+        )
 
     def test_roce_home_defaults_to_tt_run_roce_home(self):
         from ttnn.distributed import ttrun as m
@@ -3879,8 +3873,7 @@ class TestRoceTransport:
         """The job chose its own MPI transport: roce-relaxed neither picks RoCE nor reruns it over TCP, and says so."""
         from ttnn.distributed import ttrun as m
 
-        a, b = self._rdma(m)
-        with a, b:
+        with self._rdma(m):
             t, warned = self._warned(lambda: m.Transport.resolve("roce-relaxed", None, mca))
         assert t == m.TcpTransport()
         assert "RoCE is disabled for this job" in warned and f"--mca {mca[1]} {mca[2]}" in warned, warned
@@ -3890,8 +3883,7 @@ class TestRoceTransport:
         a login node), and the ranks' own host checks decide."""
         from ttnn.distributed import ttrun as m
 
-        a, b = self._rdma(m, nic=None)
-        with a, b:
+        with self._rdma(m, nic=None):
             assert self._warned(lambda: m.Transport.resolve("roce-relaxed")) == (m.RoceTransport(), "")
             assert self._warned(lambda: m.Transport.resolve("roce")) == (m.RoceTransport(explicit=True), "")
             assert not m.Transport.resolve("roce-relaxed").explicit and m.Transport.resolve("roce").explicit

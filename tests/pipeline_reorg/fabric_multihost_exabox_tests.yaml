@@ -209,8 +209,8 @@
 #
 # MPI transport: does data arrive between hosts over each transport (tcp, roce)? Layer 1 is raw mpirun
 # (mpi_transport_raw_tests), layer 2 is tt-run --transport (mpi_transport_distributed_context_tests); each case
-# checks the transport it ran on. roce is optional until the SC4 workers get RDMA (tenstorrent/tt-orchestration#670):
-# then drop --roce-optional (the commented line), so a host without RoCE fails the section.
+# checks the transport it ran on. On the plain SC4 pool roce stays optional (--roce-optional: a host without RoCE is
+# reported, not failed); the bh_sc4_roce entry below runs on the RDMA workers and requires every roce case.
 #
 # Teardown (plan tt-metal #56902, lane L1c): a fault on a remote host. Needs more
 # than one host, so it cannot run in the single-host lane. It runs last because

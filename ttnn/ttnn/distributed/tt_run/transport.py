@@ -309,18 +309,6 @@ class RoceTransport(Transport):
         return None
 
     @staticmethod
-    def ulfm_requested(mpi_args: List[str]) -> bool:
-        """Whether the job asks for ULFM: --with-ft, or mpi_ft_enable on the line (which wins), else in the
-        environment (OMPI_MCA_mpi_ft_enable). An explicit 0/false/no/off is no request."""
-        if any(a == "--with-ft" or a.startswith("--with-ft=") for a in mpi_args):
-            return True
-        value = os.environ.get("OMPI_MCA_mpi_ft_enable")
-        for i, a in enumerate(mpi_args):
-            if a in ("--mca", "-mca") and i + 2 < len(mpi_args) and mpi_args[i + 1] == "mpi_ft_enable":
-                value = mpi_args[i + 2]
-        return value is not None and value.strip().lower() not in ("0", "false", "no", "off")
-
-    @staticmethod
     def ulfm_disabled(mpi_args: List[str]) -> bool:
         """Whether the job turns fault tolerance off: mpi_ft_enable 0/false/no/off on the line (which wins) or in the
         environment, or --with-ft no/none/off. Unsaid means on: tt-run enables ULFM for wrapped ob1 ranks."""
