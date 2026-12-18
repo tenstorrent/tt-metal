@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/fmt.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -17,19 +17,19 @@
 
 #include <tt-logger/tt-logger.hpp>
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/physical_grouping_descriptor.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/topology_solver.hpp>
+#include "tt_metal/fabric/topology_solver.hpp"
 #include <fmt/format.h>
 #include <set>
 #include "tt_metal/impl/context/metal_context.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
+#include "tt_metal/fabric/topology_mapper_utils.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
-#include "experimental/fabric/routing_table_generator.hpp"
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <cmath>
 #include <chrono>
 #include <thread>

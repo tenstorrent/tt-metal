@@ -113,9 +113,25 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     // reader-produced IN directly.
     const m2::DFBSpecName& writer_dfb = convert_df ? OUT : IN;
 
+    // The kernels move a whole DFB entry per page unless told the page size. An entry is the page size rounded up
+    // to its buffer's alignment, so it can be longer than a page of the other buffer: an MX tile (e.g. 1056 bytes)
+    // has a 1088-byte entry when it comes from DRAM on Quasar, and writing all of it would overrun the next L1 page.
+    const auto page_defines = [](std::uint32_t page_size, std::uint32_t entry_size) {
+        m2::KernelSpec::CompilerOptions::Defines defines;
+        if (page_size != entry_size) {
+            defines["ENTRIES_PER_PAGE"] = "1";
+            defines["PAGE_BYTES"] = std::to_string(page_size);
+        }
+        return defines;
+    };
+    const std::uint32_t input_page_size = input.mesh_buffer().page_size();
+    const std::uint32_t output_page_size = output.mesh_buffer().page_size();
+    const std::uint32_t writer_entry_size = convert_df ? aligned_output_page_size : aligned_input_page_size;
+
     m2::KernelSpec reader{
         .unique_id = READER,
         .source = KERNEL_READER_INTERLEAVED,
+        .compiler_options = {.defines = page_defines(input_page_size, aligned_input_page_size)},
         .dfb_bindings =
             {
                 m2::DFBBinding{
@@ -138,6 +154,7 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     m2::KernelSpec writer{
         .unique_id = WRITER,
         .source = KERNEL_WRITER_INTERLEAVED,
+        .compiler_options = {.defines = page_defines(output_page_size, writer_entry_size)},
         .dfb_bindings =
             {
                 m2::DFBBinding{

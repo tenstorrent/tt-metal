@@ -6,6 +6,8 @@
 
 #include <cstdint>
 
+#include "helpers.h"
+
 namespace hal
 {
 
@@ -34,14 +36,14 @@ namespace detail
 /** @brief Return whether a value names one of the eight address modifiers. */
 constexpr bool is_valid(const AddressModifier modifier)
 {
-    return static_cast<std::uint32_t>(modifier) < 8u;
+    return hal::to_underlying(modifier) < 8u;
 }
 
 // The field value keeps the 8-bit type the encoders always took, so the instruction words fold as before.
 /** @brief Return the address modifier's instruction field value. */
 constexpr std::uint8_t value(const AddressModifier modifier)
 {
-    return static_cast<std::uint8_t>(modifier);
+    return hal::to_underlying(modifier);
 }
 
 } // namespace detail
