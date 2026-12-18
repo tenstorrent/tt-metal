@@ -17,7 +17,7 @@ import torch
 PHASES = dict(
     start=0, hin=1, hout=2, hmc=7, q=3, qrd=13, c_q=18, c_qk=19, c_exp=20, c_pv=21, c_fin=22, part=4, rin=5,
     c_rtil=23, c_rend=24, rfirst=11, rsent=12, rout=6, rstart=8, kv=9, r_patch=25, r_flush=26, rend=10,
-    wend=27, cend=28,
+    wend=30, cend=28,
 )  # fmt: skip
 
 
