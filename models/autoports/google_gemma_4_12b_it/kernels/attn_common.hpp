@@ -54,8 +54,8 @@ constexpr uint32_t RA_MYXY = 19;
 constexpr uint32_t RA_DBG = 20;
 constexpr uint32_t RA_NRECT = 21;  // chunk-core rectangles (x0,y0,x1,y1 virtual), up to 4
 constexpr uint32_t RA_RECTS = 22;
-constexpr uint32_t RA_NMRECT = 38;  // M-core column rectangles, up to 2
-constexpr uint32_t RA_MRECTS = 39;
+constexpr uint32_t RA_NOUT = 38;  // output cores (one free core per M column, x<<16|y), up to 2
+constexpr uint32_t RA_OUTS = 39;
 constexpr uint32_t RA_QH = 47;   // 16 q H cores (x<<16|y)
 constexpr uint32_t RA_KH = 63;   // 8 k H cores (full: [0] = kv core)
 constexpr uint32_t RA_VH = 71;   // 8 v H cores (full: [0] = kv core)

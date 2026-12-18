@@ -33,6 +33,17 @@ constexpr uint32_t CT = KB * HDT;
 constexpr uint32_t HALF = HDT / 2;
 constexpr uint32_t DG = 4;  // dest tiles per acquire (fp32 dest)
 
+static uint32_t g_dbg = 0;
+// timestamp from the pack thread (after the preceding packs were issued)
+ALWI void cstamp(uint32_t w) {
+#ifdef TRISC_PACK
+    if (g_dbg) {
+        reinterpret_cast<volatile uint32_t*>(g_dbg)[w] =
+            *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    }
+#endif
+}
+
 ALWI void acq() { tile_regs_acquire(); }
 ALWI void rel_pack(uint32_t n, uint32_t cb, uint32_t base = 0, bool ooo = false) {
     tile_regs_commit();
@@ -53,6 +64,7 @@ void h_phase(uint32_t kind) {
     const bool rope = kind != HK_V;
     cb_wait_front(CB_HX, HDT);
     cb_wait_front(CB_HSC, 1);
+    cstamp(16);
     // x^2
     reconfig_data_format(CB_HX, CB_HX);
     pack_reconfig_data_format(CB_SQ);
@@ -179,6 +191,7 @@ void h_phase(uint32_t kind) {
     if (kind == HK_Q) {
         compute_kernel_lib::untilize<HDT, CB_QT, CB_QROWS>(1);
     }
+    cstamp(17);
 }
 
 // ---------------- chunk: flash decode over this core's pieces ----------------
@@ -189,6 +202,9 @@ void chunk_phase(uint32_t np) {
         const uint32_t mlast = read_tile_value(CB_PLAN, 0, PL_PIECES + 3 * pi + 2);
         compute_kernel_lib::tilize<HDT, CB_QRM, CB_Q>(1);
         cb_wait_front(CB_Q, HDT);
+        if (pi == 0) {
+            cstamp(18);
+        }
         uint32_t m_cur = CB_MA, m_prev = CB_MB, l_cur = CB_LA, l_prev = CB_LB, o_cur = CB_OA, o_prev = CB_OB;
         for (uint32_t c = 0; c < nch; ++c) {
             const bool first = c == 0;
@@ -215,6 +231,9 @@ void chunk_phase(uint32_t np) {
             }
             rel_pack(KB, CB_S);
             cb_push_back(CB_S, KB);
+            if (pi == 0 && c == 0) {
+                cstamp(19);
+            }
             cb_pop_front(CB_K, CT);
             if (masked) {
                 cb_pop_front(CB_MASK, KB);
@@ -253,6 +272,9 @@ void chunk_phase(uint32_t np) {
             }
             rel_pack(KB, CB_P);
             cb_push_back(CB_P, KB);
+            if (pi == 0 && c == 0) {
+                cstamp(20);
+            }
             cb_pop_front(CB_S, KB);
             cb_wait_front(CB_P, KB);
             // corr = exp(m_prev - m_cur)
@@ -311,6 +333,9 @@ void chunk_phase(uint32_t np) {
                 rel_pack(DG, o_cur);
             }
             cb_push_back(o_cur, HDT);
+            if (pi == 0 && c == 0) {
+                cstamp(21);
+            }
             cb_pop_front(CB_V, CT);
             cb_pop_front(CB_P, KB);
             if (!first) {
@@ -357,6 +382,7 @@ void chunk_phase(uint32_t np) {
         cb_pop_front(m_prev, 1);
         cb_pop_front(CB_Q, HDT);
         compute_kernel_lib::untilize<HDT + 2, CB_FIN, CB_ORM>(1);
+        cstamp(22);
     }
 }
 
@@ -365,6 +391,7 @@ void red_phase(uint32_t nblk) {
     constexpr uint32_t W = HDT + 2;
     compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(nblk);
     cb_wait_front(CB_STK, nblk * W);
+    cstamp(23);
     cb_wait_front(CB_MREF, nblk);
     cb_wait_front(CB_SEL, nblk);
     cb_reserve_back(CB_W, nblk);
@@ -448,10 +475,12 @@ void red_phase(uint32_t nblk) {
     cb_pop_front(CB_W, nblk);
     cb_pop_front(CB_W2, nblk);
     cb_pop_front(CB_LINV, 1);
+    cstamp(24);
 }
 
 void kernel_main() {
     const uint32_t hkind = get_arg_val<uint32_t>(RA_HKIND);
+    g_dbg = get_arg_val<uint32_t>(RA_DBG);
     compute_kernel_hw_startup(CB_Q, CB_K, CB_S);
     if (ROLE_H && hkind != HK_NONE) {
         h_phase(hkind);

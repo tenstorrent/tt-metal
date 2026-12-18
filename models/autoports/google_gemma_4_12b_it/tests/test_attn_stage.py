@@ -75,7 +75,7 @@ class Harness:
         # M attn buffer: 256 tiles [16,32] bf16, rows = users, logical attn column order
         self.attn = _l1_rm(dev, self.col, (16, 256 * 32))
         self.mscr = _l1_rm(dev, self.col, (17, 512))
-        self.mdbg = _l1_rm(dev, self.col, (1, 16), dtype=ttnn.uint32)
+        self.mdbg = _l1_rm(dev, self.col, (1, 32), dtype=ttnn.uint32)
         self.ck = Checkpoint()
 
     def attn_tiles(self, n_tiles):
@@ -140,7 +140,7 @@ class Harness:
             ttnn.generic_op([src, self.attn], pd)
             ttnn.synchronize_device(self.dev)
             times.append(time.time() - t0)
-        md = ttnn.to_torch(self.mdbg).to(torch.int64).reshape(len(self.col), 16) & 0xFFFFFFFF
+        md = ttnn.to_torch(self.mdbg).to(torch.int64).reshape(len(self.col), 32) & 0xFFFFFFFF
         midx = [i for i, c in enumerate(self.col) if any((c.x, c.y) == (m.x, m.y) for m in self.m)]
         md = md[midx]
         sent, done = md[:, 1].max().item(), md[:, 2].max().item()
@@ -152,17 +152,27 @@ class Harness:
         names = dict(
             start=0,
             hin=1,
+            c_h0=16,
+            c_h1=17,
             hout=2,
             hmc=7,
             q=3,
+            c_q=18,
+            c_qk=19,
+            c_exp=20,
+            c_pv=21,
+            c_fin=22,
             part=4,
             rin=5,
+            c_rtil=23,
+            c_rend=24,
             rfirst=11,
             rsent=12,
             rout=6,
-            attn=13,
             rstart=8,
             kv=9,
+            r_patch=25,
+            r_flush=26,
             rend=10,
         )
         lines = []
@@ -178,6 +188,11 @@ class Harness:
             lines.append(
                 f"{k}: n={len(m)} min={r.min():.1f} med={r.median():.1f} max={r.max():.1f} @({c.x},{c.y})#{int(m[i])}"
             )
+        od = ttnn.to_torch(self.st.out_dbg).reshape(len(self.st.out_cores), -1).to(torch.int64) & 0xFFFFFFFF
+        for k, w in dict(o_in=0, o_mc=1, o_done=2).items():
+            r = ((od[:, w] - sent) & 0xFFFFFFFF).double()
+            r = torch.where(r > 2**31, r - 2**32, r) / AICLK_MHZ
+            lines.append(f"{k}: " + " ".join(f"{x:.1f}" for x in r.tolist()))
         return lines
 
     def phases(self, cd, sent):

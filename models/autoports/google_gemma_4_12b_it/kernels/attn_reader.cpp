@@ -150,6 +150,7 @@ void kernel_main() {
                     }
                 }
                 noc_async_read_barrier();
+                stamp(dbg, 25);
                 const uint32_t jl = t1 - T0, rr = ps & 31;
                 for (uint32_t kv = 0; kv < 2; ++kv) {
                     const uint32_t wbase = kv ? wv : wk;
@@ -173,6 +174,7 @@ void kernel_main() {
                     }
                 }
                 noc_async_writes_flushed();
+                stamp(dbg, 26);
             }
             cb_push_back(CB_K, CT);
             cb_push_back(CB_V, CT);
