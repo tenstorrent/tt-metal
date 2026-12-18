@@ -1378,7 +1378,7 @@ _CHUNKED_SCENARIOS = (
         # a drifted start can overrun. See tight_cache in the driver.
         ("padoverflow-1u", dict(iters_isl=[5120 - 32] * 2 + [32], tight_cache=True)),
         ("deep-50k+5k", dict(iters_isl=[5120], prefill_len=50 * 1024)),
-        # The DIDT weekly soak (tests/didt/runner_configs/weekly.json, mla-soak): a 200k prefix, k2_7 func only.
+        # The DIDT weekly soak (tests/didt/runner_configs/weekly.json, mla-soak): a 200k prefix, k3 func only.
         ("deep-200k+5k", dict(iters_isl=[5120], prefill_len=200 * 1024)),
         ("deep-2u", dict(iters_isl=[5120, 5120], prefill_len=50 * 1024, num_users=2)),
     ]
@@ -1416,25 +1416,20 @@ _CHUNKED_SCENARIOS = (
 @pytest.mark.parametrize("kwargs", [kw for _, kw in _CHUNKED_SCENARIOS], ids=[sid for sid, _ in _CHUNKED_SCENARIOS])
 @pytest.mark.parametrize(
     "variant",
-    ["kimi_k2_7", "kimi_k3", "mistral_small_4"],
+    ["kimi_k3", "mistral_small_4"],
     indirect=True,
-    # Name the Kimi generation explicitly. pytest -k is substring-based, so the ids must stay
-    # disjoint: "k2_7" and "k3" cannot cross-match, whereas a bare "kimi" id would match both
-    # generations and silently widen every `-k` selector (CI yaml, tests/perf/test_mla_perf.py).
-    # "mistral4" matches the transformer/block rows' id, so one `-k mistral4` selects this model
-    # across all three; `-k mistral` still finds it, and no other variant here shares the prefix.
-    ids=["k2_7", "k3", "mistral4"],
+    ids=["k3", "mistral4"],
 )
 @pytest.mark.parametrize("use_metadata_tensor", [False, True], ids=["scalar", "metadata"])
 @pytest.mark.parametrize("determinism_check", [False, True], ids=["no_determinism", "with_determinism"])
 @pytest.mark.parametrize("tp_shard_kv", [False, True], ids=["sp_only", "tp_sharded"])
-# deep-200k+5k is the DIDT soak's case alone: k2_7, func, with_determinism, the 8x4 galaxy. The variant-unqualified CI
+# deep-200k+5k is the DIDT soak's case alone: k3, func, with_determinism, the 8x4 galaxy. The variant-unqualified CI
 # selectors (mistral4, k3) pin no scenario, a CPU reference over a 200k prefix is not worth its time, and a 4x4 stage
 # holds twice the per-chip KV.
 @pytest.mark.uncollect_if(
     pred=lambda **p: p["kwargs"].get("prefill_len") == 200 * 1024
     and not (
-        p["variant"] == "kimi_k2_7"
+        p["variant"] == "kimi_k3"
         and p["reference"] is None
         and p["determinism_check"]
         and tuple(p["mesh_device"]) == (8, 4)
@@ -1459,19 +1454,8 @@ def test_mla_chunked_prefill(
     variant has no registered trace), or run with no reference ('func'). Select with e.g.
     -k 'maxedge-1u and trace and 8x4'. See _run_chunked_prefill.
 
-    Real weights on the CPU-reference path: point the variant's HF env var (KIMI_K2_7_HF_MODEL /
-    KIMI_K3_HF_MODEL) at a checkpoint to validate the chunked path against the CPU torch reference
-    with pretrained weights instead of random. create_mla_reference is config-driven and
-    architecture-agnostic (Kimi's YaRN/theta flow through, absorbed-MLA math matches the variant's own
-    reference), so this works for both variants. It complements the GPU-trace path, which only
-    replays full-chunk iters and so never exercises real weights across the rotation/partial-chunk edge
-    scenarios that the cpu path covers. Without the env var, fall back to random. kimi_k2_7 has no
-    registered golden MLA trace (https://github.com/tenstorrent/tt-metal/issues/54973), so selecting
-    'trace' for it fails rather than silently passing; it runs the cpu and func paths, otherwise the
-    same config-driven driver on any arch/mesh.
-
     kimi_k3 (NoPE + output gate, 96 heads) runs 'scalar' only -- 'metadata' is skipped explicitly
-    below. Unlike kimi_k2_7 it runs 'trace', taking real weights from layer 3 via
+    below. It runs 'trace', taking real weights from layer 3 via
     variant.pretrained_mla_layer. Its rotation scenarios still matter: rotation comes from the
     block-cyclic cache write and the causal offset, not from RoPE."""
     # Per-variant, not module-level: two CI selectors for this test are variant-unqualified, so

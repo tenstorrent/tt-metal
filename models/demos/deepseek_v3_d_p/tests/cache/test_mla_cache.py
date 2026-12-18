@@ -78,9 +78,9 @@ def _ci_unsupported_param_combos(**params):
 # AutoConfig, so it needs no checkpoint here — only the MLA dims the state_dict below is built from.
 @pytest.mark.parametrize(
     "variant",
-    ["deepseek_v3_d_p", "kimi_k3", "mistral_small_4"],
+    ["kimi_k3", "mistral_small_4"],
     indirect=True,
-    ids=["dsv3", "k3", "mistral4"],
+    ids=["k3", "mistral4"],
 )
 def test_mla_weights_cold_warm_cache(mesh_device, device_params, config_only, variant):
     """Test: weights → cold cache → warm cache produce identical outputs.

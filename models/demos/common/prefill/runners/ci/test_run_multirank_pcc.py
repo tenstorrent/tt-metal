@@ -50,7 +50,7 @@ def record(kind):
     prefix = f"{time.monotonic_ns():020d}-"
     with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, suffix=".json", dir=root / "records", delete=False) as f:
         selected_env = {key: value for key, value in os.environ.items()
-                        if key.startswith(("PREFILL_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
+                        if key.startswith(("PREFILL_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
         json.dump({"kind": kind, "args": args, "env": selected_env}, f)
 
 def shell_command():
@@ -264,6 +264,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
                 del verdict["kv_error_bars"]
         filename_rank = num_ranks if rank == last and mode == "wrong_rank" else rank
         (verdict_dir / ("rank%d.json" % filename_rank)).write_text(json.dumps(verdict))
+    if os.environ.get("PREFILL_DFLASH_PCC"):
+        print("[producer] kv_cache_pcc_complete min_dflash_pcc=0.98", flush=True)
     (root / "producer_done").touch()
 elif args and args[0].endswith("summarize_ci_run.py") and ("--ready-ranks" in args or "--output-check" in args):
     # The launcher's readiness check and the perf-only output gate run the real lookup.
@@ -278,6 +280,8 @@ elif args and args[0].endswith("summarize_ci_run.py"):
             "chunk_index": {"@5k": 0, "@55k": 10},
             "throughput_tok_s": {"@5k": 37234.8, "@55k": float(os.environ["TEST_TPS"])},
         }))
+elif args and args[0].endswith("check_table_configs.py"):
+    record("dflash_table_check")
 elif args and args[0].endswith("plot_pipeline_trace.py"):
     pass
 elif args == ["-c", "import matplotlib"]:
@@ -326,10 +330,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # real manifests; only their presence and the sc1 override path are under test here.
         manifest_dir = metal / "models/demos/deepseek_v3_d_p/tt/runners/manifests"
         manifest_dir.mkdir(parents=True)
-        for model_key, max_seq_len, num_users in (
-            ("kimi27", 256000, 86),
-            ("mistral4", 61440, 1),
-        ):
+        for model_key, max_seq_len, num_users in (("mistral4", 61440, 1),):
             (manifest_dir / f"{model_key}.json").write_text(
                 json.dumps({"env": {"PREFILL_MAX_SEQ_LEN": max_seq_len, "PREFILL_NUM_USERS": num_users}})
             )
@@ -339,6 +340,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "kimi_k3_packed.json",
             "kimi_k3_1.json",
             "kimi_k3_1_packed.json",
+            "kimi_k3_1_dflash.json",
             "glm53.json",
             "glm53_4x4.json",
             "glm53_4x4_packed.json",
@@ -491,7 +493,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # Every other leg resolves no bars, so its producer and its gate (whose PASS line is unchanged) gate PCC alone.
         for model, config, hosts in (
             ("mistral4", None, None),
-            ("kimi27", "sc4", None),
             ("glm53", "sc4", None),
             ("glm53", "sc1_4x4", self.SC4_HOSTS[:1]),
             ("kimi_k3", "sc1", self.SC4_HOSTS[:1]),
@@ -547,7 +548,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertIn(reason, output)
 
     def test_existing_models_use_discovery_and_four_hosts(self):
-        for model, config in (("kimi27", "sc4"), ("glm53", "sc4")):
+        for model, config in (("glm53", "sc4"),):
             with self.subTest(model=model):
                 result, records = self.run_harness(model, config=config)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -558,16 +559,15 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertFalse([record for record in records if record["kind"] == "probe"])
                 producer = self.one_record(records, "producer")["env"]
                 self.assertEqual(producer["TEST_MPI_HOST"], "worker0:1,worker1:1,worker2:1,worker3:1")
-                expected_length = 256000 if model == "kimi27" else 1064960
+                expected_length = 1064960
                 self.assertEqual(producer["PREFILL_MAX_SEQ_LEN"], str(expected_length))
                 # The request can be shorter than the window: GLM-5.3 sends 1044480 of its 1064960.
-                request_len = {"kimi27": 256000, "glm53": 1044480}[model]
+                request_len = 1044480
                 self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(request_len // prefill_chunk_tokens()))
 
     def test_sc1_windows_preserve_model_defaults(self):
         for model, config, expected_length in (
             ("mistral4", "sc1", 61440),
-            ("kimi27", "sc1", 256000),
             ("glm53", "sc1", 1064960),
         ):
             with self.subTest(model=model):
@@ -974,6 +974,50 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertIn("--variant packed runs the 4x4 configs", result.stderr)
                 self.assertFalse([r for r in records if r["kind"] in ("runner", "producer")])
 
+    def test_kimi_k3_1_dflash_sc4_rr_and_refusals(self):
+        """Only the calibrated sc4_rr layout may launch the K3.1 DFlash2 CI leg."""
+        result, records = self.run_harness(
+            "kimi_k3_1", config="sc4_rr", hosts=self.SC4_HOSTS, args=["--variant", "dflash"]
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/kimi_k3_1_dflash.json"))
+        self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
+        checkpoint = json.loads((REPO / MANIFESTS / "kimi_k3_1_dflash.json").read_text())["env"]["DFLASH_HF_MODEL"]
+        self.assertEqual(runner["DFLASH_HF_MODEL"], checkpoint)
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["DFLASH_HF_MODEL"], checkpoint)
+        self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
+        self.assertEqual(producer["PREFILL_DFLASH_PCC_TOKENS"], "8192")
+        self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)
+        self.assertIn("PCC GATE PASS", result.stdout)
+        cold, launches = self.run_harness(
+            "kimi_k3_1",
+            config="sc4",
+            hosts=self.SC4_HOSTS,
+            args=["--variant", "dflash"],
+            extra_env={"PREFILL_REQUIRE_BASELINE": None},
+        )
+        self.assertEqual(cold.returncode, 2)
+        self.assertIn("sc4_dflash has no baseline", cold.stderr)
+        self.assertFalse([r for r in launches if r["kind"] in ("runner", "producer")])
+        calibration, _ = self.run_harness(
+            "kimi_k3_1",
+            config="sc4",
+            hosts=self.SC4_HOSTS,
+            args=["--variant", "dflash"],
+            extra_env={"PREFILL_REQUIRE_BASELINE": "0"},
+        )
+        self.assertEqual(calibration.returncode, 0, calibration.stdout + calibration.stderr)
+        for config in ("sc1", "sc1_8x4", "sc4_8x4"):
+            with self.subTest(config=config):
+                bad, bad_records = self.run_harness(
+                    "kimi_k3_1", config=config, hosts=self.SC4_HOSTS, args=["--variant", "dflash"]
+                )
+                self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+                self.assertIn("--variant dflash runs the 4x4 SC4 configs", bad.stderr)
+                self.assertFalse([r for r in bad_records if r["kind"] in ("runner", "producer")])
+
     def test_a_capacity_probe_sends_its_own_request_at_its_own_slot_count(self):
         """PREFILL_REQUEST_LEN replaces the config's request (K3.1 sc1: 1049600) and PREFILL_NUM_USERS the slots."""
         probe = {"PREFILL_REQUEST_LEN": "512000", "PREFILL_NUM_USERS": "90"}
@@ -1299,8 +1343,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
 
     def test_only_kimi_k3s_have_the_8x4_configs_and_only_glm53_the_4x4_configs(self):
         for model, config in (
-            ("kimi27", "sc4_8x4"),
-            ("kimi27", "sc4_4x4"),
             ("kimi_k3", "sc4_4x4"),
             ("kimi_k3_1", "sc4_4x4"),
             ("glm53", "sc4_8x4"),
