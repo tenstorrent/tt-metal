@@ -34,6 +34,8 @@ def _kernel(name, cores, compile_args, args, sender=False):
 class Sampler:
     """Allocate once before capture. Bind once per bucket, configure only on transitions."""
 
+    fast_scan = False
+
     def __init__(self, mesh, *, penalty_capacity=0):
         if tuple(mesh.shape) != (1, 4):
             raise ValueError("Sampler requires a TP4 1D ring")
@@ -133,6 +135,7 @@ class Sampler:
             logits.shape[-1],
             int(enabled),
             int(dump),
+            int(self.fast_scan),
             *ttnn.TensorAccessorArgs(logits).get_compile_time_args(),
         ]
         extra_buffers = [self.history, self.controls] if enabled else []

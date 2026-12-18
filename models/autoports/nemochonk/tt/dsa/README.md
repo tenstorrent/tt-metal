@@ -484,3 +484,18 @@ A 16-thread C++ host mock of both original and new kernels checked
 all-zero logits of both signs, signed scores across the saturated first
 bins and final partial tiles. A full sort with a
 position tie-break checked every retained set separately.
+
+Long prompt analysis, estimate 0.10 h for detailed concurrent timings.
+At T512, Q8/S6 ownership on 96 workers per chip handles 128 local query
+rows in 16 groups. A complete 1M scan reads 4 GiB per chip. At 512 GB/s
+this is 16.384 µs per token at the endpoint, 8.192 averaged over the prompt.
+At 64 cycles per tile, the four 32×32×32 matmuls for each 32 positions
+take about 2.02 µs per token at 1M with no SFPU or tilization costs.
+The measured score stream on 1797578602 is 25.54 µs, or 3230 cycles
+per 32-key tile on each worker. Each data mover handles 128 scores per
+tile with only 25 cycles per score, including waits and compactions.
+Adjacent workers exchanging half their key pages cut traffic in half
+yet 1797578602 and 0adcd30ded reached 39.05 and 37.66 µs respectively.
+Measure actual stalls at the key queue, issue, barrier and score queue,
+plus ingestion, shared cutoffs, both integer refinements and TP return,
+while still checking the complete layer's attention and IDs.

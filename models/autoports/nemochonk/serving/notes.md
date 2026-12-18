@@ -191,3 +191,30 @@ At 08:10 UTC the work took 0.04 agent h. Thirty-three CPU tests
 passed with ttnn and vLLM imports blocked. Startup interception tested
 the exact options received by the launcher for evaluations, API,
 penalty, model, long and prefix checks. No device calls were made.
+
+## Full-vocabulary argmax and min-p scans
+
+At 08:42 UTC, estimate 0.15 agent h for a single-reader exact scan
+trial. The B16 per-chip floor remains 4,194,304 bytes / 512 GB/s or
+8.192 µs, excluding small control transfers and two ring reductions.
+Job 1797582713 measured 571.18 µs with temperature 0.8 and min-p
+0.005 on the final resident trajectory logits. Each of the 64 readers
+inspects 16,384 FP32 words twice. The initial isolated B16 probe
+1797557448 measured 271.76 µs greedy and 500.98 µs with the card policy.
+
+Every 16th row in the 512-row short golden gave a positive threshold,
+6.37–22.57, at temperature 1 and min-p 0.005. The hottest reader
+retained 13 out of 16 rows at most across the two B16 halves. The
+signed-word extrema replace per-value IEEE key conversion on pass one.
+If the threshold is strictly positive then signed integer comparisons
+implement the exact min-p filter. For nonpositive cutoffs use the
+original mapping. Reuse the first-pass local maximum to skip entire
+rows with no candidates. All retained columns use the same Philox and
+Gumbel arithmetic, tie rules, penalty history, and absolute position.
+Expected standalone saving 100–220 µs, no change to CB or L1 sizes.
+
+At 08:44 UTC, 0.04 agent h to implement the optional scan and run
+seven CPU sampler and penalty tests. The CPU header test compared
+1,024 rows of 1,024 raw words, including opposite signed zeros,
+ties and arbitrary bit patterns. For each finite row it checked
+seven thresholds against the original filtered Philox scan.

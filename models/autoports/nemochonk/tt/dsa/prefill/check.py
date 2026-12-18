@@ -65,6 +65,7 @@ def run(
     split_direct,
     short_direct,
     prefetch_index,
+    scan_profile,
 ):
     q, kv, iq, ik, mix = data
     if dump_row is not None and refine is None:
@@ -161,6 +162,7 @@ def run(
         split_direct=split_direct,
         short_direct=short_direct,
         prefetch_index=prefetch_index,
+        scan_profile=scan_profile,
         refine=refine,
         canonical=canonical,
         metadata=state[0] if pad_to else None,
@@ -179,6 +181,13 @@ def run(
         us = data[:, 2:7] / data[:, 1:2] / 1350
         print("microseconds per core per query. score stream / select / ids / attention / total")
         print("p50", us.median(dim=0).values.tolist(), "max", us.amax(dim=0).tolist())
+        if scan_profile:
+            detail = data[:, 7:16] / data[:, 1:2] / 1350
+            print("microseconds per core per query, concurrent counters")
+            print(
+                "key reserve / issue / barrier / score wait / consume / cutoff / refine BRISC / refine NCRISC / return"
+            )
+            print("p50", detail.median(dim=0).values.tolist(), "max", detail.amax(dim=0).tolist())
     ids = [ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(selected)]
     if own_queries:
         # Only the rank that consumed a row publishes its selected IDs.
@@ -324,6 +333,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--block", type=int, default=32)
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--scan-profile", action="store_true")
     parser.add_argument("--workers", type=int, default=110)
     parser.add_argument("--queries", type=int, default=4)
     parser.add_argument("--fabric", action="store_true")
@@ -390,7 +400,7 @@ def main():
                 w,
                 gold,
                 a.repeats,
-                a.profile,
+                a.profile or a.scan_profile,
                 a.workers,
                 a.queries,
                 a.fabric,
@@ -429,6 +439,7 @@ def main():
                 a.split_direct,
                 a.short_direct,
                 a.prefetch_index,
+                a.scan_profile,
             )
     finally:
         ttnn.close_mesh_device(mesh)

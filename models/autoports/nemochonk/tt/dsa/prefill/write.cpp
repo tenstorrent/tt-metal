@@ -564,6 +564,9 @@ void kernel_main() {
             noc_async_write(result + (ALL_HEADS ? rank * 2048 : 0), dst.get_noc_addr(query_row(i, id, r, rank)), 2048);
             noc_async_write_barrier();
         }
+#ifdef SCAN_PROFILE
+        const auto return_start = stamp();
+#endif
 #ifdef OWN_QUERIES
         return_heads(id, rank, live, nr, get_write_ptr(IDS), dst);
 #endif
@@ -581,6 +584,13 @@ void kernel_main() {
             timing[4] = perf.index - perf.entry - perf.gather - perf.selection;
             timing[5] = perf.attention - perf.index;
             timing[6] = perf.attention - perf.entry;
+#ifdef SCAN_PROFILE
+            invalidate_l1_cache();
+            for (uint32_t j = 0; j < 8; ++j) {
+                timing[7 + j] = sparse && !s.early ? words(get_read_ptr(INFO) + 1024)[j] : 0;
+            }
+            timing[15] = perf.attention - return_start;
+#endif
             noc_async_write(flat, debug.get_noc_addr(query_row(i, id, 0, rank)), 64);
             noc_async_write_barrier();
         }

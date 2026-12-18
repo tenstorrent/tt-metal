@@ -30,7 +30,7 @@ class Attention:
     index_mode = None
     index_timing = None
     index_groups = 4
-    batch_mode = 0
+    batch_mode = 2
     chronological = False
 
     def __init__(self, mesh, w):
@@ -90,7 +90,7 @@ class Attention:
             if batch == 1 and long_table:
                 mode = "tp_filter_dual"
             elif batch == 16 and groups == 4 and block % 32 == 0 and capacity >= 4096:
-                mode = "owners"
+                mode = "heads_filter" if kv.shape[-1] == 512 else "owners"
         lanes = None
         if batch > 1 and self.batch_mode >= 2:
             lanes = self.params, rows, x.buffer_address(), normalized.buffer_address(), peers[16:22]

@@ -66,7 +66,13 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         if (first + r >= 262144) {
             // Keep the lists intact while locating the provisional cutoff.
             select<true, false, Offset>(scores, local + page * i, scratch, count, 0, hist, true);
+#ifdef SCAN_PROFILE
+            const auto refine_start = stamp();
+#endif
             refine::cutoff(r, scores, ids, count, local + page * i);
+#ifdef SCAN_PROFILE
+            words(get_read_ptr(INFO) + 1024)[6 + Half] = stamp() - refine_start;
+#endif
             clear(hist);
             for (uint32_t k = 0; k < count; ++k) {
                 add(hist, words(scores)[k]);

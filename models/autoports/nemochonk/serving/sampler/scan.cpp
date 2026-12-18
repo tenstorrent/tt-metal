@@ -3,7 +3,7 @@
 // Logits stay in L1 between the unperturbed and filtered Gumbel maxima.
 #include "api/dataflow/dataflow_api.h"
 #include "layout.hpp"
-#include "math.hpp"
+#include "peak.hpp"
 #include "penalty.hpp"
 
 // The reducer overwrites tokens only after every scan participant reports
@@ -66,7 +66,8 @@ void kernel_main() {
     using namespace sample;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
     constexpr uint32_t page = get_compile_time_arg_val(1);
-    constexpr auto args = TensorAccessorArgs<4>();
+    constexpr bool fast = get_compile_time_arg_val(4);
+    constexpr auto args = TensorAccessorArgs<5>();
     const auto logits = TensorAccessor(args, get_arg_val<uint32_t>(0), page * 4);
     const uint32_t work = get_arg_val<uint32_t>(1);
     auto table = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_arg_val<uint32_t>(2));
@@ -96,13 +97,16 @@ void kernel_main() {
         }
         for (uint32_t r = 0; r < batch; ++r) {
             const auto row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + r * columns * 4);
-            uint32_t best = 0, winner = 0xffffffffU;
+            Peak choice{0, 0xffffffffU};
             if (!round) {
-                for (uint32_t j = 0; j < columns; ++j) {
-                    const uint32_t score = key(row[j]);
-                    if (score > best) {
-                        best = score;
-                        winner = first + j;
+                if constexpr (fast) {
+                    choice = peak<columns>(row, first);
+                } else {
+                    for (uint32_t j = 0; j < columns; ++j) {
+                        const uint32_t score = key(row[j]);
+                        if (score > choice.score) {
+                            choice = {score, first + j};
+                        }
                     }
                 }
             } else {
@@ -112,20 +116,14 @@ void kernel_main() {
                     continue;  // retain the unperturbed local maximum
                 }
                 const float temperature = __builtin_bit_cast(float, t);
-                for (uint32_t j = 0; j < columns; ++j) {
-                    const uint32_t value = row[j];
-                    if (key(value) < threshold) {
-                        continue;
-                    }
-                    const uint32_t score = draw_key(value, first + j, pos, lo, hi, temperature, table);
-                    if (score > best) {
-                        best = score;
-                        winner = first + j;
-                    }
+                if (!fast || result[2 * r] >= threshold) {
+                    choice = fast && threshold > 0x80000000U
+                                 ? filtered<true, columns>(row, first, threshold, pos, lo, hi, temperature, table)
+                                 : filtered<false, columns>(row, first, threshold, pos, lo, hi, temperature, table);
                 }
             }
-            result[2 * r] = best;
-            result[2 * r + 1] = winner;
+            result[2 * r] = choice.score;
+            result[2 * r + 1] = choice.id;
         }
         noc_async_write(out, get_noc_addr(x, y, work + block * line), line);
         noc_async_write_barrier();

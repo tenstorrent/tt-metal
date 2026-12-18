@@ -79,3 +79,67 @@ int main(){
             self.assertIn(got[1].item(), (81000, 260000))
             self.assertFalse(got[2:].any())
             self.assertTrue(torch.equal(got, pick(logits, p, [i, i, -1], exact=True)))
+
+    def test_peak_words(self):
+        runner = r"""
+#include "peak.hpp"
+#include <cstdio>
+using namespace sample;
+int main() {
+    int32_t noise[2 * 32 * 129];
+    if (std::fread(noise, sizeof(noise), 1, stdin) != 1) return 1;
+    constexpr uint32_t n = 1024;
+    uint32_t words[n], seed = 123;
+    volatile uint32_t *row = words;
+    for (uint32_t k = 0; k < 1024; ++k) {
+        const uint32_t first = (k % 256) * n;
+        for (uint32_t j = 0; j < n; ++j) {
+            seed = seed * 1664525U + 1013904223U;
+            const float x = static_cast<int32_t>(seed) * 1.e-8f;
+            words[j] = k < 128 ? seed : __builtin_bit_cast(uint32_t, x);
+            if (k % 2) words[j] |= 0x80000000U;
+            if (k == 0) words[j] = 0xffffffffU;
+            if (k == 2) words[j] = 0x80000000U;
+            if (k == 4) words[j] = 0x7fffffffU;
+        }
+        if (k % 4 == 1) {
+            words[9] = k % 8 == 1 ? 0 : 0x80000000U;
+            words[45] = words[9] ^ 0x80000000U;
+        }
+        Peak expected{0, 0xffffffffU};
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t score = key(words[j]);
+            if (score > expected.score) expected = {score, first + j};
+        }
+        const auto got = peak<n>(row, first);
+        if (got.score != expected.score || got.id != expected.id) return 2;
+        if (k < 128) continue; // Arbitrary NaN payloads exercised the raw-key ordering.
+        uint32_t thresholds[] = {key(0xff800000U), key(0xbf800000U), key(0U), key(1U),
+                                 key(0x41000000U), got.score, got.score + 1};
+        for (auto threshold : thresholds) {
+            Peak control{0, 0xffffffffU};
+            for (uint32_t j = 0; j < n; ++j) {
+                if (key(words[j]) < threshold) continue;
+                const auto score = draw_key(words[j], first+j,k,1U,0xffffffffU,0x1p-22f,noise);
+                if (score > control.score) control = {score, first + j};
+            }
+            Peak chosen{0, 0xffffffffU};
+            if (got.score >= threshold) {
+                chosen = threshold > 0x80000000U
+                    ? filtered<true,n>(row,first,threshold,k,1U,0xffffffffU,0x1p-22f,noise)
+                    : filtered<false,n>(row,first,threshold,k,1U,0xffffffffU,0x1p-22f,noise);
+            }
+            if (chosen.score != control.score || chosen.id != control.id) return 3;
+        }
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(dir=HERE) as workspace:
+            exe = Path(workspace) / "peak"
+            subprocess.run(
+                ["c++", "-std=c++17", "-O2", "-I", str(HERE), "-x", "c++", "-", "-o", str(exe)],
+                input=runner.encode(),
+                env={**os.environ, "TMPDIR": workspace},
+                check=True,
+            )
+            subprocess.run([exe], input=quantiles().tobytes(), check=True)

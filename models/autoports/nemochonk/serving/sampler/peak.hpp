@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "math.hpp"
+
+namespace sample {
+
+struct Peak {
+    uint32_t score;
+    uint32_t id;
+};
+
+// Signed FP32 words have opposite order below zero. At a tie between
+// +0 and -0 the earlier ID wins, just as with the common key mapping.
+template <uint32_t n, typename Row>
+inline Peak peak(Row row, uint32_t first) {
+    static_assert(n % 4 == 0);
+    int32_t low = INT32_MAX, high = INT32_MIN;
+    uint32_t left = 0, right = 0;
+    auto add = [&](int32_t word, uint32_t id) {
+        if (word < low) {
+            low = word;
+            left = id;
+        }
+        if (word > high) {
+            high = word;
+            right = id;
+        }
+    };
+    for (uint32_t i = 0; i < n; i += 4) {
+        const int32_t a = row[i], b = row[i + 1], c = row[i + 2], d = row[i + 3];
+        add(a, i);
+        add(b, i + 1);
+        add(c, i + 2);
+        add(d, i + 3);
+    }
+    const bool use_low = high < 0 || (high == 0 && low == INT32_MIN && left < right);
+    const uint32_t score = key(use_low ? low : high);
+    return {score, score ? first + (use_low ? left : right) : 0xffffffffU};
+}
+
+template <bool positive, uint32_t n, typename Row, typename Table>
+inline Peak filtered(
+    Row row,
+    uint32_t first,
+    uint32_t threshold,
+    uint32_t pos,
+    uint32_t lo,
+    uint32_t hi,
+    float temperature,
+    Table table) {
+    Peak result{0, 0xffffffffU};
+    const int32_t cutoff = threshold ^ 0x80000000U;
+    for (uint32_t j = 0; j < n; ++j) {
+        const uint32_t value = row[j];
+        if (positive ? static_cast<int32_t>(value) < cutoff : key(value) < threshold) {
+            continue;
+        }
+        const uint32_t score = draw_key(value, first + j, pos, lo, hi, temperature, table);
+        if (score > result.score) {
+            result = {score, first + j};
+        }
+    }
+    return result;
+}
+
+}  // namespace sample

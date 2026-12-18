@@ -168,9 +168,23 @@ void kernel_main() {
             static_assert(QUERIES == 8 && CHUNK == 6144 && TOKENS <= EPOCH);
             uint32_t sizes[4] = {}, threshold[4] = {};
             Counters counters;
+#ifdef SCAN_PROFILE
+            // INFO beyond the page/position metadata and shortlist lengths
+            // remains live until the end of the single owned-query epoch.
+            uint32_t reserve = 0, issue = 0, barrier = 0, stall = 0, consume_time = 0, cutoff = 0;
+            auto profile_data = words(get_read_ptr(INFO) + 1024);
+            profile_data[6] = profile_data[7] = 0;
+#endif
             // The upper four rows use the second 64 KiB of selector scratch.
             const auto ingest = [&](uint32_t k) {
+#ifdef SCAN_PROFILE
+                const auto before = stamp();
+#endif
                 cb_wait_front(SECOND_LOGITS, 1);
+#ifdef SCAN_PROFILE
+                const auto ready = stamp();
+                stall += ready - before;
+#endif
                 invalidate_l1_cache();
                 const auto hist = get_read_ptr(CUTOFF) + 65536;
                 for (uint32_t j = 0; j + 4 < nr; ++j) {
@@ -191,8 +205,15 @@ void kernel_main() {
                         counters);
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
+#ifdef SCAN_PROFILE
+                const auto after = stamp();
+                consume_time += after - ready;
+#endif
 #ifdef SHARED_CUTOFF
                 share_cutoff<1>(id, k - lo + 32, end, nr, sizes, threshold);
+#endif
+#ifdef SCAN_PROFILE
+                cutoff += stamp() - after;
 #endif
             };
 #endif
@@ -347,12 +368,22 @@ void kernel_main() {
 #else
                 const bool second = step == 64 && k + 32 < hi;
                 const auto pages = second ? 8u : 4u;
+#ifdef SCAN_PROFILE
+                const auto begin = stamp();
+#endif
                 cb_reserve_back(IK_RM, pages);
+#ifdef SCAN_PROFILE
+                const auto reserved = stamp();
+                reserve += reserved - begin;
+#endif
                 const auto dst = get_write_ptr(IK_RM);
                 fetch_page(k, dst);
                 if (second) {
                     fetch_page(k + 32, dst + 8192);
                 }
+#ifdef SCAN_PROFILE
+                issue += stamp() - reserved;
+#endif
 #endif
 #ifdef SPLIT_DIRECT
                 if (both && k >= lo + delay) {
@@ -373,8 +404,14 @@ void kernel_main() {
                 }
 #endif
 #ifndef TAGGED_INDEX
+#ifdef SCAN_PROFILE
+                const auto wait_begin = stamp();
+#endif
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, pages);
+#ifdef SCAN_PROFILE
+                barrier += stamp() - wait_begin;
+#endif
 #endif
 #if defined(SPLIT_INDEX) && !defined(PREFETCH_INDEX)
                 if (k >= lo + delay) {
@@ -411,6 +448,14 @@ void kernel_main() {
                 for (; next < hi; next += 32) {
                     ingest(next);
                 }
+#ifdef SCAN_PROFILE
+                profile_data[0] = reserve;
+                profile_data[1] = issue;
+                profile_data[2] = barrier;
+                profile_data[3] = stall;
+                profile_data[4] = consume_time;
+                profile_data[5] = cutoff;
+#endif
                 noc_semaphore_set(words(get_semaphore(4)), 1);
 #ifdef SPLIT_MERGE
                 cb_wait_front(MERGE_READY, 1);

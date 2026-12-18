@@ -59,6 +59,7 @@ def bind(
     kv_pairs=False,
     split_direct=False,
     prefetch_index=False,
+    scan_profile=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -213,6 +214,10 @@ def bind(
     if dense_groups:
         assert own_queries and n * 8 >= tokens
         cache_options.append(("DENSE_GROUPS", "1"))
+    if scan_profile:
+        assert timing is not None and own_queries and queries == 8 and pos.shape[-1] <= 256
+        assert split_merge and share_cutoff and prefetch_index and not (peer_index or tagged_index or split_direct)
+        cache_options.append(("SCAN_PROFILE", "1"))
     if prefetch_index:
         assert split_index
         cache_options.append(("PREFETCH_INDEX", "1"))
