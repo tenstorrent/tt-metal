@@ -325,6 +325,22 @@ def _resolve_dtype_knob(value: ttnn.DataType | None, env: str) -> tuple[ttnn.Dat
     return dtype, f"from {env}"
 
 
+_DIT_MATH_FIDELITY_ENV = "MINIMAX_H3_DIT_MATH_FIDELITY"
+
+
+def _resolve_fidelity_knob(value: ttnn.MathFidelity | None) -> tuple[ttnn.MathFidelity | None, str]:
+    """kwarg > MINIMAX_H3_DIT_MATH_FIDELITY (a MathFidelity name, e.g. `LoFi`) > None (HiFi2)."""
+    if value is not None:
+        return value, "kwarg"
+    raw = os.environ.get(_DIT_MATH_FIDELITY_ENV)
+    if not raw:
+        return None, "default"
+    fidelity = getattr(ttnn.MathFidelity, raw, None)
+    if fidelity is None:
+        raise ValueError(f"{_DIT_MATH_FIDELITY_ENV} must be a MathFidelity name such as 'LoFi', got {raw!r}")
+    return fidelity, f"from {_DIT_MATH_FIDELITY_ENV}"
+
+
 def _resolve_encoder_dynamic_length(
     requested: bool | None, preset: Mapping, *, dynamic_length: bool, task: str
 ) -> bool:
@@ -935,6 +951,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         dit_weight_dtype: ttnn.DataType | None = None,
+        dit_math_fidelity: ttnn.MathFidelity | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -945,7 +962,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         (e.g. `ttnn.bfloat8_b`, lossy; kwarg > MINIMAX_H3_FF1_OUTPUT_DTYPE > None) is the DiT feed-forward's
         ff1 -> ff2 intermediate dtype (None: bfloat16). `dit_weight_dtype` (e.g. `ttnn.bfloat8_b`, lossy; kwarg >
         MINIMAX_H3_DIT_WEIGHT_DTYPE > None) is the dtype of the DiT blocks' to_qkv / to_out / ff1 / ff2 weights
-        (None: bfloat16); it caches apart from the bf16 weights.
+        (None: bfloat16); it caches apart from the bf16 weights. `dit_math_fidelity` (e.g.
+        `ttnn.MathFidelity.LoFi`, lossy; kwarg > MINIMAX_H3_DIT_MATH_FIDELITY > None) is those four matmuls'
+        fidelity (None: HiFi2).
 
         `encoder_dynamic_length` does the same for the prompt encoder; None turns it on with `dynamic_length` where
         the mesh preset enables it (the Blackhole 4x8 and 4x32), for t2va/fl2va only.
@@ -998,16 +1017,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self.dit_weight_dtype, weight_source = _resolve_dtype_knob(dit_weight_dtype, _DIT_WEIGHT_DTYPE_ENV)
         if self.dit_weight_dtype not in (None, *_CACHE_DTYPE_KEYS):
             raise ValueError(f"dit_weight_dtype must be one of {list(_CACHE_DTYPE_KEYS)}, got {self.dit_weight_dtype}")
+        self.dit_math_fidelity, fidelity_source = _resolve_fidelity_knob(dit_math_fidelity)
         self.dit_fsdp, fsdp_source = _resolve_dit_fsdp(
             preset, dit_fsdp=dit_fsdp, task=task, dynamic_length=self.dynamic_length
         )
         source = f" (from {_DYNAMIC_LENGTH_ENV})" if path.dynamic_from_env else ""
         fsdp = "on" if self.dit_fsdp else "off"
         self._host_log(f"denoise path: {path.name}{source}; dit_fsdp: {fsdp} ({fsdp_source})")
-        if self.dit_weight_dtype is not None or self.ff1_output_dtype is not None:
+        if any(k is not None for k in (self.dit_weight_dtype, self.ff1_output_dtype, self.dit_math_fidelity)):
             self._host_log(
                 f"low precision: DiT linear weights {self.dit_weight_dtype} ({weight_source}), "
-                f"ff1 output {self.ff1_output_dtype} ({ff1_source})"
+                f"ff1 output {self.ff1_output_dtype} ({ff1_source}), "
+                f"linear fidelity {self.dit_math_fidelity} ({fidelity_source})"
             )
         vae_mode = residency_preset.vae_residency_mode if vae_residency_mode is None else vae_residency_mode
         _check_vae_residency_mode(vae_mode)
@@ -1278,6 +1299,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         precompute_adaln_modulation: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         dit_weight_dtype: ttnn.DataType | None = None,
+        dit_math_fidelity: ttnn.MathFidelity | None = None,
         **subclass_kwargs,
     ) -> "MiniMaxH3Pipeline":
         """`task="t2va"` serves both t2va and fl2va; `task="ref2va"` loads `transformer_ref/`.
@@ -1293,8 +1315,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         (MINIMAX_H3_DIT_FSDP=0|1 > kwarg > preset) is on by default for dynamic-length ref2va, see `_resolve_dit_fsdp`.
         `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks the dynamic-length
         path's all-gather matmul pins. `precompute_adaln_modulation` (default on) projects the adaLN tables once a
-        denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype` and
-        `dit_weight_dtype` (the lossy low-precision knobs, off by default): see `__init__`.
+        denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`,
+        `dit_weight_dtype` and `dit_math_fidelity` (the lossy low-precision knobs, off by default): see `__init__`.
         """
         weights_dir = resolve_weights_dir(*cls._base_partitions(task), weights_dir=weights_dir)
         return cls(
@@ -1328,6 +1350,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             precompute_adaln_modulation=precompute_adaln_modulation,
             ff1_output_dtype=ff1_output_dtype,
             dit_weight_dtype=dit_weight_dtype,
+            dit_math_fidelity=dit_math_fidelity,
             **subclass_kwargs,
         )
 
@@ -1808,6 +1831,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
             linear_weight_dtype=self.dit_weight_dtype,
+            linear_math_fidelity=self.dit_math_fidelity,
         )
 
     @property

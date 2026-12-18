@@ -89,13 +89,15 @@ class MiniMaxH3TransformerBlock(Module):
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         linear_weight_dtype: ttnn.DataType | None = None,
+        linear_math_fidelity: ttnn.MathFidelity | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`). `ff1_output_dtype` is the dtype of the
         feed-forward's ff1 -> ff2 intermediate (None: bfloat16). `linear_weight_dtype` (e.g. `ttnn.bfloat8_b`,
         lossy) is the dtype of the to_qkv / to_out / ff1 / ff2 weights (None: bfloat16); the norms and the adaLN
-        projection keep theirs."""
+        projection keep theirs. `linear_math_fidelity` (e.g. `ttnn.MathFidelity.LoFi`, lossy) is those four
+        matmuls' fidelity (None: HiFi2)."""
         super().__init__()
 
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -149,6 +151,7 @@ class MiniMaxH3TransformerBlock(Module):
             agmm_mode=agmm_mode,
             vsa_config=vsa_config,
             weight_dtype=linear_weight_dtype or ttnn.bfloat16,
+            math_fidelity=linear_math_fidelity or ttnn.MathFidelity.HiFi2,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,
@@ -166,6 +169,17 @@ class MiniMaxH3TransformerBlock(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        # ff1 / ff2's config: the block's, or at `linear_math_fidelity` (lossy below HiFi2). The adaLN projection
+        # and the one-hot modulation gathers keep the block's.
+        self.linear_compute_kernel_config = self.mm_compute_kernel_config
+        if linear_math_fidelity is not None:
+            self.linear_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+                mesh_device.arch(),
+                math_fidelity=linear_math_fidelity,
+                math_approx_mode=True,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
         self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and self.tp_factor > 1
         # ff1 packs gate and up together for the fused SwiGLU, so its per-device N is 2 * ffn_dim / tp.
         self._ff1_kn = (hidden_size, 2 * ffn_dim // self.tp_factor)
@@ -178,13 +192,13 @@ class MiniMaxH3TransformerBlock(Module):
                     *self._ff1_kn,
                     full_grid=grid,
                     num_links=ccl_manager.num_links,
-                    compute_kernel_config=self.mm_compute_kernel_config,
+                    compute_kernel_config=self.linear_compute_kernel_config,
                     mode=agmm_mode,
                 )
             if self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
                 self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
         # ff1 runs its pins' compute config (the same in every length class), ff2 the block's.
-        ff1_compute_kernel_config = self.mm_compute_kernel_config
+        ff1_compute_kernel_config = self.linear_compute_kernel_config
         if self._ff1_pins is not None:
             ff1_compute_kernel_config = next(iter(self._ff1_pins.values())).compute_kernel_config
         # The reference's SwiGLU is `up, gate = proj(x).chunk(2); up * silu(gate)`, which is the
@@ -199,7 +213,7 @@ class MiniMaxH3TransformerBlock(Module):
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
             ff1_compute_kernel_config=ff1_compute_kernel_config,
-            ff2_compute_kernel_config=self.mm_compute_kernel_config,
+            ff2_compute_kernel_config=self.linear_compute_kernel_config,
             ff1_output_dtype=ff1_output_dtype,
             ff1_dtype=linear_weight_dtype or ttnn.bfloat16,
             ff2_dtype=linear_weight_dtype or ttnn.bfloat16,

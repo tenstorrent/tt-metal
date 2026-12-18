@@ -908,6 +908,8 @@ def _lowp_block_kwargs() -> dict:
     for env, key in (("H3_BLOCK_WEIGHT_DTYPE", "linear_weight_dtype"), ("H3_BLOCK_FF1_DTYPE", "ff1_output_dtype")):
         if os.environ.get(env):
             kwargs[key] = getattr(ttnn, os.environ[env])
+    if os.environ.get("H3_BLOCK_MATH_FIDELITY"):  # the four linears' fidelity, e.g. LoFi
+        kwargs["linear_math_fidelity"] = getattr(ttnn.MathFidelity, os.environ["H3_BLOCK_MATH_FIDELITY"])
     if kwargs:
         logger.info(f"low-precision block knobs: {kwargs}")
     return kwargs
@@ -1444,7 +1446,9 @@ def test_minimax_h3_transformer_block_perf(
         times_ms.sort()
         logger.info(
             f"BLOCK_PERF dynamic_length={dynamic_length} legacy_parts={','.join(sorted(legacy_parts)) or '-'} "
-            f"weights={os.environ.get('H3_BLOCK_WEIGHT_DTYPE') or '-'} ff1_out={os.environ.get('H3_BLOCK_FF1_DTYPE') or '-'} "
+            f"weights={tt_block.ff.ff1.weight.data.dtype}/{tt_block.attn.to_qkv.weight.data.dtype} "
+            f"ff1_out={os.environ.get('H3_BLOCK_FF1_DTYPE') or '-'} "
+            f"fidelity={getattr(tt_block.linear_compute_kernel_config, 'math_fidelity', '?')} "
             f"fsdp={int(_block_fsdp(is_fsdp))} "
             f"duration={duration_s:g}s rows/device={padded_len // sp_factor} "
             f"iters={iters} min={times_ms[0]:.2f} ms median={times_ms[len(times_ms) // 2]:.2f} ms"

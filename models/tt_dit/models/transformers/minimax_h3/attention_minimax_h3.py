@@ -137,11 +137,13 @@ class MiniMaxH3Attention(Module):
         agmm_mode: AgmmMode | str | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         weight_dtype: ttnn.DataType = ttnn.bfloat16,
+        math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
         `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`). `weight_dtype` is the dtype of the
-        to_qkv / to_out weights (e.g. `ttnn.bfloat8_b`, lossy)."""
+        to_qkv / to_out weights (e.g. `ttnn.bfloat8_b`, lossy) and `math_fidelity` their matmuls' fidelity (LoFi is
+        lossy)."""
         super().__init__()
 
         self.kv_gather_capacity = kv_gather_capacity
@@ -251,7 +253,7 @@ class MiniMaxH3Attention(Module):
         # Dynamic-length pins per length class, resolved once: no table scan and no orientation flip per call.
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_fidelity=math_fidelity,
             math_approx_mode=True,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
