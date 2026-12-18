@@ -500,7 +500,7 @@ PCC vs torch fp32 of the operands as stored; tt = ttnn.matmul / ttnn.linear with
 | L1 WIDTH_SHARDED output | native, 0.99997 | refused | **gap** (follow-up) |
 | batched weight [B, K, N] | native, 0.99997 | refused | **gap** (follow-up) |
 | sparse_matmul experts in 32x16 tiles | native, 0.99989 | refused | **gap** (follow-up) |
-| fused collectives (4 tt signatures) | accepted, **wrong** (T-9; QB2 exabox 293403, (1, 4) ring, every die: all_gather_minimal_matmul_async NaN, all_gather_matmul_async 0.249, minimal_matmul_strided_reduce_scatter_async NaN, matmul_reduce_scatter_async 0.50 / 0.003; the 32x32 control right, 0.99999, with tt-metal's own test arguments) | refused | beyond tt (tt-metal's result is wrong) |
+| fused collectives (4 tt signatures) | accepted, **wrong** (T-11; QB2 exabox 293403, (1, 4) ring, every die: all_gather_minimal_matmul_async NaN, all_gather_matmul_async 0.249, minimal_matmul_strided_reduce_scatter_async NaN, matmul_reduce_scatter_async 0.50 / 0.003; the 32x32 control right, 0.99999, with tt-metal's own test arguments) | refused | beyond tt (tt-metal's result is wrong) |
 
 ## Still refused, and why
 
@@ -531,7 +531,7 @@ PCC vs torch fp32 of the operands as stored; tt = ttnn.matmul / ttnn.linear with
 | T-6 | ttnn.experimental.all_gather_minimal_matmul_async with x in 16x32 tiles | accepted, wrong result: PCC 0.12 per die against torch | Galaxy 291832 (GCL4 tt probe ag_x_tile16, S 256, K' 256 x 8, N' 1024) | all_gather_matmul refuses x not in 32x32 tiles (F22) |
 | T-7 | ttnn.experimental.minimal_matmul_strided_reduce_scatter_async under FABRIC_2D | hangs (killed by the job's hang guard, the device reset) | Galaxy 291832 (GCL4 probe rs_base, fabric2d; not re-run) | matmul_reduce_scatter on a 2D fabric runs automatmul's matmul + reduce_scatter_minimal_async (GCL-6) |
 | T-8 | minimal_matmul_strided_reduce_scatter_async with an L1 / DRAM width-sharded rs_output_mem_config | its writer kernel fails to build (minimal_ring_strided_reduce_scatter_async_writer) | Galaxy 291832 (GCL4 probes rs_out_l1_width / rs_out_dram_width) | the RS split path writes the sharded output through reduce_scatter_minimal_async (C6, native) |
-| T-9 | ttnn.experimental fused collectives (all_gather_minimal_matmul_async, all_gather_matmul_async, minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async) with a weight in 32x16 tiles | accepted, wrong data (NaN / PCC 0.25 / NaN / 0.50 and 0.003) | NAT15, exabox 293403 QB2 (nat15_ccl_probe.py) | refuses a 32x16 collective weight (DESIGN 2.73) |
+| T-11 | ttnn.experimental fused collectives (all_gather_minimal_matmul_async, all_gather_matmul_async, minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async) with a weight in 32x16 tiles | accepted, wrong data (NaN / PCC 0.25 / NaN / 0.50 and 0.003) | NAT15, exabox 293403 QB2 (nat15_ccl_probe.py) | refuses a 32x16 collective weight (DESIGN 2.73) |
 
 ## ttnn.sparse_matmul defects on BH (automatmul is right in each; SPM2 / SPM4, DESIGN §2.43 R1)
 
