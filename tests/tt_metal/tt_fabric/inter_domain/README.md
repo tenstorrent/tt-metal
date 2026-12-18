@@ -31,16 +31,18 @@ A missed lifecycle deadline stops the job. MPI may still own the receive buffer,
 or unwind safely.
 
 The host tests run without opening devices. With one rank, the payload, idle-count and link protocol checks run
-and the five MPI exchange tests skip. The link tests drive the router's handshake with independent sender and
-credit queues. A surviving router on attempt 2 discards a delayed attempt-1 announcement from its restarted
-peer while it waits for the peer to echo 2 on the sender queue. Both roles require that echo and committed
-writes before ending the receiver drain. Service also requires a committed credit flag naming both attempts.
-If the sender queue switches attempts during the flag wait, the connect fails and the hosts can retry.
+and the five MPI exchange tests skip. The link tests cover delayed announcements and credits, cancellation, and a
+handshake sent before the peer initializes its receive buffer.
 
-An attempt number is local to a running router. `SimultaneousRestartCanReuseBothEchoes` shows why an old
-exchange can match after both routers reopen at attempt 1. Neither queue establishes freshness when numbers
-repeat. There is no assumed bound on delayed traffic across relaunch or retraining. A retransmission can also
-reread an updated handshake from L1. The delayed-frame test models delivery of the original bytes.
+Both hosts pass the same nonzero 32-bit `connection_id` to `connect_inter_domain` for a link. The fixture
+uses the sequence shared by the participating ranks. Allocate a fresh ID on every attempt, including retries
+and router restarts. If the hosts lose that sequence, they must rule out stale traffic before reusing an ID.
+
+The lower-numbered domain advertises the ID and the other replies. Each router waits for the matching
+sender handshake and committed writes before ending the receiver drain. It independently checks the same ID
+and write completion on the credit queue before resetting credits. Both domains must confirm success before
+releasing traffic. A delayed frame with its original ID cannot match a fresh ID. An Ethernet retransmission
+can still reread a changed handshake from L1.
 
 The commands below exercise every split of two, four and five ranks into two
 nonempty domains, including 1+1, 1+3, 2+2 and 3+2.
@@ -99,7 +101,7 @@ knobs below is set.
 | `PeerDropsAChipPastItsMesh` | Each exit sends to a chip one past the end of each peer mesh. Use multiple meshes (`0:1 2:3`) to exercise the per-mesh bound. |
 | `PeerDropsALandingOutsideTheDomain` | Each exit sends to an invalid mesh. |
 | `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
-| `ConnectTimeoutRestoresPeer` | After an idle disconnect, each host tries to connect while its peer waits. The failed request is acknowledged, the old peer ID survives and a fresh round succeeds. |
+| `ConnectTimeoutRestoresPeer` | Zero is rejected without changing the port. After an idle disconnect, each host tries to connect while its peer waits. The failed request is acknowledged, the old peer ID survives and a fresh round succeeds. |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.

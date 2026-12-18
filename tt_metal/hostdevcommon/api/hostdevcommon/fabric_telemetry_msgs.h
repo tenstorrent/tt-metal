@@ -133,8 +133,7 @@ struct InterDomainRouterControl {
     uint32_t marker[4];
     // The peer transmits its entire marker line. Only the second word carries the flag.
     uint32_t peer_flag_reserved;  // Reserved for the peer's marker[0].
-    // Bits 15..0 encode the echoed local attempt and bits 31..16 the peer's attempt. Each half holds
-    // (attempt % 65535) + 1. A zero word means no flag.
+    // Received connection ID. Zero means no flag.
     uint32_t peer_flag;
     uint32_t padding2[2];  // Keep host writes off the peer's flag line.
     // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
@@ -144,5 +143,6 @@ struct InterDomainRouterControl {
     uint32_t refused_packets;  // VC2 slots rejected by this receiver since router initialization.
     // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
     uint32_t oversized_drops;
-    uint32_t padding4[2];
+    uint32_t padding4;
+    uint32_t connection_id;  // Host-owned. Nonzero ID of the current CONNECT attempt.
 };

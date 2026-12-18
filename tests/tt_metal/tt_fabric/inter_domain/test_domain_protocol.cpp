@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -122,30 +123,27 @@ TEST(InterDomainProtocol, ReconnectOnUnchangedMeshes) {
 
 namespace handshake = erisc::datamover::handshake;
 
-TEST(InterDomainProtocol, DrainUntilPeerEchoesCurrentAttempt) {
+TEST(InterDomainProtocol, DrainUntilPeerAdvertisesCurrentConnectionId) {
+    constexpr uint32_t old_id = 1;
+    constexpr uint32_t connection_id = 0x10000;
+    constexpr uint32_t old_packet = 0x1234;
+    constexpr uint32_t new_packet = 0x5678;
     for (bool initiator : {false, true}) {
         for (bool credit_first : {false, true}) {
             SCOPED_TRACE(initiator);
             SCOPED_TRACE(credit_first);
-            constexpr uint32_t old_packet = 0x1234;
-            constexpr uint32_t new_packet = 0x5678;
             struct Frame {
-                uint32_t attempt;
-                uint32_t echo;
+                uint32_t connection_id;
                 uint32_t packet;
             };
-            std::deque<Frame> sender{{1, 1, 0}, {0, 0, old_packet}, {1, 2, 0}};
-            struct CreditFrame {
-                uint32_t flag;
-                uint32_t outstanding_writes;
-            };
-            std::deque<CreditFrame> credits{{handshake::flag_word(1, 1), 0}, {handshake::flag_word(2, 1), 1}};
-            handshake::handshake_info_t info{};
-            std::vector<uint32_t> echoes;
+            std::deque<Frame> sender{{old_id, 0}, {0, old_packet}, {connection_id, 0}};
+            volatile handshake::handshake_info_t info{};
+            volatile uint32_t flag = old_id;
+            unsigned sends = 0;
             std::vector<uint32_t> dropped;
             std::vector<uint32_t> delivered;
-            CreditFrame credit{};
             bool sender_committed = true;
+            bool credits_committed = false;
             const auto receive = [&](auto& packets) {
                 const auto frame = sender.front();
                 sender.pop_front();
@@ -153,16 +151,14 @@ TEST(InterDomainProtocol, DrainUntilPeerEchoesCurrentAttempt) {
                     packets.push_back(frame.packet);
                 } else {
                     info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
-                    info.padding[0] = frame.attempt;
-                    info.padding[1] = frame.echo;
+                    info.padding[0] = frame.connection_id;
                 }
             };
-            const auto receive_flag = [&] {
-                credit = credits.front();
-                credits.pop_front();
+            const auto ready = [&] {
+                return handshake::flag_landed(&info, &flag, connection_id, [&] { return credits_committed; });
             };
-            const auto send = [&](uint32_t echo) {
-                echoes.push_back(echo);
+            const auto send = [&] {
+                ++sends;
                 return true;
             };
             bool first_poll = true;
@@ -178,40 +174,31 @@ TEST(InterDomainProtocol, DrainUntilPeerEchoesCurrentAttempt) {
                     return false;
                 }
                 if (sender.size() == 3) {
-                    EXPECT_EQ(echoes.size(), initiator ? 1u : 0u);
-                    receive_flag();
+                    EXPECT_EQ(sends, initiator ? 1u : 0u);
                 }
-                if (sender.front().echo == 2) {
-                    EXPECT_TRUE(!echoes.empty() && echoes.back() == 1u);
-                    if (credit_first) {
-                        receive_flag();
-                    }
+                if (sender.front().connection_id == connection_id && credit_first) {
+                    flag = connection_id;
+                    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [] { return true; }));
                 }
                 receive(dropped);
                 sender_committed = !sender.empty();
                 return true;
             };
-            const uint32_t peer =
-                handshake::exchange_attempts(&info, 2, initiator, send, [&] { return sender_committed; }, poll);
-            ASSERT_EQ(peer, 1u);
+            EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [] { return true; }));
+            ASSERT_TRUE(handshake::exchange_connection_id(
+                &info, connection_id, initiator, 100, send, [&] { return sender_committed; }, poll));
             EXPECT_TRUE(sender_committed);
-            ASSERT_FALSE(echoes.empty());
-            EXPECT_EQ(echoes.back(), 1u);
+            EXPECT_EQ(sends, 1u);
             EXPECT_EQ(dropped, std::vector{old_packet});
 
-            const auto ready = [&] {
-                return handshake::flag_landed(
-                    &info, &credit.flag, 2, peer, [&] { return credit.outstanding_writes == 0; });
-            };
             if (!credit_first) {
-                EXPECT_FALSE(ready());
-                receive_flag();
+                EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [] { return true; }));
+                flag = connection_id;
             }
             EXPECT_FALSE(ready());
-            credit.outstanding_writes = 0;
+            credits_committed = true;
             ASSERT_TRUE(ready());
-            ASSERT_TRUE(credits.empty());
-            sender.push_back({0, 0, new_packet});
+            sender.push_back({0, new_packet});
             while (!sender.empty()) {
                 receive(delivered);
             }
@@ -220,52 +207,94 @@ TEST(InterDomainProtocol, DrainUntilPeerEchoesCurrentAttempt) {
     }
 }
 
+TEST(InterDomainProtocol, RetryAdvertisementLostBeforeResponderInitialization) {
+    constexpr uint32_t connection_id = std::numeric_limits<uint32_t>::max();
+    handshake::handshake_info_t initiator{};
+    handshake::handshake_info_t responder{};
+    unsigned advertisements = 0;
+    unsigned replies = 0;
+    unsigned polls = 0;
+    const auto committed = [] { return true; };
+    const auto advertise = [&] {
+        ++advertisements;
+        responder.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
+        responder.padding[0] = connection_id;
+        return true;
+    };
+    const auto poll = [&] {
+        ++polls;
+        if (polls == 2) {
+            responder.local_value = 0;
+        } else if (polls == 4) {
+            bool pending = true;
+            const auto reply = [&] {
+                ++replies;
+                initiator.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
+                initiator.padding[0] = connection_id;
+                return true;
+            };
+            const auto poll_responder = [&] { return std::exchange(pending, false); };
+            EXPECT_TRUE(handshake::exchange_connection_id(
+                &responder, connection_id, false, 1, reply, committed, poll_responder));
+        }
+        return polls < 5;
+    };
+    ASSERT_TRUE(handshake::exchange_connection_id(&initiator, connection_id, true, 1, advertise, committed, poll));
+    EXPECT_EQ(advertisements, 2u);
+    EXPECT_EQ(replies, 1u);
+}
+
 TEST(InterDomainProtocol, CancelAndRetrySenderHandshake) {
     for (bool initiator : {false, true}) {
+        SCOPED_TRACE(initiator);
         handshake::handshake_info_t info{};
         info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
         info.padding[0] = 1;
-        info.padding[1] = 1;
         bool pending = true;
-        auto poll = [&] { return std::exchange(pending, false); };
+        const auto poll = [&] { return std::exchange(pending, false); };
         const auto committed = [] { return true; };
-        const auto send = [](uint32_t echo) { return echo == 1; };
-        EXPECT_EQ(handshake::exchange_attempts(&info, 2, initiator, send, committed, poll), 0u);
-        info.padding[1] = 2;
-        pending = true;
-        EXPECT_EQ(
-            handshake::exchange_attempts(&info, 2, initiator, [](uint32_t) { return false; }, committed, poll), 0u);
-        pending = true;
-        EXPECT_EQ(handshake::exchange_attempts(&info, 3, initiator, send, committed, poll), 0u);
-        info.padding[1] = 3;
-        pending = true;
-        EXPECT_EQ(handshake::exchange_attempts(&info, 3, initiator, send, committed, poll), 1u);
+        const auto send = [] { return true; };
+        EXPECT_FALSE(handshake::exchange_connection_id(&info, 2, initiator, 0, send, committed, poll));
 
-        uint32_t flag = handshake::flag_word(3, 1);
-        info.padding[0] = 2;
-        EXPECT_FALSE(handshake::flag_landed(&info, &flag, 3, 1, committed));
+        if (!initiator) {
+            info.padding[0] = 2;
+        }
+        pending = true;
+        EXPECT_FALSE(handshake::exchange_connection_id(
+            &info, 2, initiator, 0, [] { return false; }, committed, poll));
+        pending = true;
+        EXPECT_FALSE(handshake::exchange_connection_id(&info, 3, initiator, 0, send, committed, poll));
+        info.padding[0] = 3;
+        pending = true;
+        EXPECT_TRUE(handshake::exchange_connection_id(&info, 3, initiator, 0, send, committed, poll));
     }
 }
 
-TEST(InterDomainProtocol, SimultaneousRestartCanReuseBothEchoes) {
-    handshake::handshake_info_t delayed{};
-    delayed.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
-    delayed.padding[0] = 1;
-    delayed.padding[1] = 1;
-    uint32_t delayed_flag = handshake::flag_word(1, 1);
-    for (bool initiator : {false, true}) {
-        bool pending = true;
-        const auto committed = [] { return true; };
-        const auto peer = handshake::exchange_attempts(
-            &delayed,
-            1,
-            initiator,
-            [](uint32_t echo) { return echo == 1; },
-            committed,
-            [&] { return std::exchange(pending, false); });
-        ASSERT_EQ(peer, 1u);
-        EXPECT_TRUE(handshake::flag_landed(&delayed, &delayed_flag, 1, peer, committed));
-    }
+TEST(InterDomainProtocol, RecheckMailboxesAfterQueueCommit) {
+    constexpr uint32_t connection_id = 0x10000;
+    constexpr uint32_t stale_id = 1;
+    handshake::handshake_info_t info{};
+    info.padding[0] = connection_id;
+    uint32_t flag = connection_id;
+    const auto committed = [] { return true; };
+    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, committed));
+    info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
+
+    bool pending = true;
+    const auto replace_handshake = [&] {
+        info.padding[0] = stale_id;
+        return true;
+    };
+    const auto send = [] { return true; };
+    EXPECT_FALSE(handshake::exchange_connection_id(
+        &info, connection_id, false, 0, send, replace_handshake, [&] { return std::exchange(pending, false); }));
+    info.padding[0] = connection_id;
+    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, replace_handshake));
+    info.padding[0] = connection_id;
+    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [&] {
+        flag = stale_id;
+        return true;
+    }));
 }
 
 TEST(InterDomainProtocol, RejectReplayedPayload) {

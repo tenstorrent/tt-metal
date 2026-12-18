@@ -1375,7 +1375,7 @@ protected:
             }
             step("ready");
             for (const auto& [port, q] : cables) {
-                connect_inter_domain(port, domain_, q.md);
+                connect_inter_domain(port, domain_, q.md, protocol_.sequence);
                 EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
             }
             step("connected");
@@ -1746,7 +1746,7 @@ private:
                 cable.peer.asic,
                 cable.peer.chan);
             try {
-                connect_inter_domain(*cable.port, domain_, cable.peer.md);
+                connect_inter_domain(*cable.port, domain_, cable.peer.md, protocol_.sequence);
             } catch (const std::runtime_error& error) {
                 log_error(
                     tt::LogTest,
@@ -2257,9 +2257,24 @@ TEST_F(InterDomain, ConnectTimeoutRestoresPeer) {
                 disconnect_inter_domain(port);
                 EXPECT_EQ(get_inter_domain_control(port).command, idle.command) << port.node;
 
+                try {
+                    connect_inter_domain(port, domain_, cable.peer.md, 0, std::chrono::seconds(2));
+                    ADD_FAILURE() << port.node << ": connected with a zero connection ID";
+                } catch (const std::runtime_error& e) {
+                    EXPECT_NE(std::string_view(e.what()).find("connection ID must be nonzero"), std::string_view::npos)
+                        << e.what();
+                }
+                const auto rejected = get_inter_domain_control(port);
+                EXPECT_EQ(rejected.state, idle.state) << port.node;
+                EXPECT_EQ(rejected.peer_domain_id, idle.peer_domain_id) << port.node;
+                EXPECT_EQ(rejected.command, idle.command) << port.node;
+                EXPECT_EQ(rejected.command_ack, idle.command_ack) << port.node;
+
                 auto missing = cable.peer.md;
                 missing.domain_id = 2;  // the two live domains are 0 and 1
-                EXPECT_THROW(connect_inter_domain(port, domain_, missing, std::chrono::seconds(2)), std::runtime_error);
+                EXPECT_THROW(
+                    connect_inter_domain(port, domain_, missing, protocol_.sequence, std::chrono::seconds(2)),
+                    std::runtime_error);
                 const auto after = get_inter_domain_control(port);
                 EXPECT_EQ(after.state, InterDomainState::DRAIN) << port.node;
                 EXPECT_EQ(after.peer_domain_id, peer_domain_) << port.node;

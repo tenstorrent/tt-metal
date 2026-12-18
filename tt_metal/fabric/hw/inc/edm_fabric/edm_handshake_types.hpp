@@ -9,7 +9,7 @@
 namespace erisc::datamover::handshake {
 
 // The value each end of a link writes into its own scratch[0] and sends into the other end's local_value. An
-// inter-domain link also requires the peer to echo its current attempt.
+// inter-domain link also checks the connection ID shared by the two peers.
 static constexpr uint32_t MAGIC_HANDSHAKE_VALUE = 0xAA;
 
 // Data-Structure used for EDM to EDM Handshaking.
@@ -20,41 +20,52 @@ struct handshake_info_t {
     uint16_t neighbor_mesh_id;   // Bytes 4-5: Peer's mesh_id (populated via scratch[1])
     uint8_t neighbor_device_id;  // Byte 6: Peer's device_id (populated via scratch[1])
     uint8_t padding0;            // Byte 7: Explicit padding for alignment
-    uint32_t padding[2];         // Bytes 8-15: Ensures 16B alignment for scratch register
+    uint32_t padding[2];         // Bytes 8-15: Inter-domain connection ID and reserved word
     uint32_t scratch[4];         // Bytes 16-31: Information that is sent to the peer
 };
 static_assert(sizeof(handshake_info_t) == 32, "handshake_info_t size is not 32 bytes");
 
-// On the sender queue, scratch[2:3] carries the attempt and echo to the peer's padding[0:1].
-// One connect per router. The initiator advertises its nonzero attempt until a peer replies. Both roles echo
-// the latest peer attempt and wait for their own echo. Returns the peer attempt, or zero on cancellation.
-// poll() services routing and checks cancellation, including termination. send() can block and return false.
-template <typename Info, typename Send, typename Committed, typename Poll>
-inline uint32_t exchange_attempts(
-    Info* info, uint32_t attempt, bool initiator, Send send, Committed committed, Poll poll) {
-    while (poll()) {
-        const uint32_t peer = info->local_value == MAGIC_HANDSHAKE_VALUE ? info->padding[0] : 0;
-        if (peer != 0 && info->padding[1] == attempt) {
-            // Earlier writes on this queue, including the disconnect marker, may still be outstanding.
-            if (committed() && info->padding[0] == peer && info->padding[1] == attempt) {
-                return send(peer) ? peer : 0;
-            }
-        } else if ((initiator || peer != 0) && !send(peer)) {
-            return 0;
-        }
-    }
-    return 0;
+// Tests the live sender-queue mailbox for the nonzero ID shared by the peers.
+template <typename Info>
+inline bool has_connection_id(const Info* info, uint32_t connection_id) {
+    return connection_id != 0 && info->local_value == MAGIC_HANDSHAKE_VALUE && info->padding[0] == connection_id;
 }
 
-// Zero denotes an absent flag, so each attempt uses a nonzero 16-bit encoding.
-constexpr uint32_t flag_word(uint32_t echo, uint32_t own) { return (echo % 65535 + 1) | ((own % 65535 + 1) << 16); }
+// Both ends put the shared nonzero connection ID in scratch[2], which lands in the peer's padding[0].
+// The initiator retries after retry_polls polls until it sees the reply. The responder sends once after receiving
+// the ID. committed() checks the sender RX queue. poll() services routing and returns false on cancellation
+// or termination. send() can block and returns false on cancellation. One exchange per router.
+template <typename Info, typename Send, typename Committed, typename Poll>
+inline bool exchange_connection_id(
+    Info* info, uint32_t connection_id, bool initiator, uint32_t retry_polls, Send send, Committed committed, Poll poll) {
+    if (connection_id == 0) {
+        return false;
+    }
+    uint32_t polls_before_retry = 0;
+    while (poll()) {
+        if (has_connection_id(info, connection_id)) {
+            // Earlier writes on this queue, including the disconnect marker, may still be outstanding.
+            if (committed() && has_connection_id(info, connection_id)) {
+                return initiator || send();
+            }
+        } else if (initiator && polls_before_retry == 0) {
+            if (!send()) {
+                return false;
+            }
+            polls_before_retry = retry_polls;
+        } else if (polls_before_retry != 0) {
+            --polls_before_retry;
+        }
+    }
+    return false;
+}
 
-// Test the credit queue independently. An echo from a restarted peer can be superseded on the sender queue
-// while the credits are in flight.
+// Checks that the nonzero connection ID arrived on the credit queue and that its earlier writes have committed.
+// The sender mailbox must still match when this independent queue passes its check.
 template <typename Info, typename Flag, typename Committed>
-inline bool flag_landed(Info* info, Flag* flag, uint32_t attempt, uint32_t peer_attempt, Committed committed) {
-    const uint32_t expected = flag_word(attempt, peer_attempt);
-    return *flag == expected && committed() && *flag == expected && info->padding[0] == peer_attempt;
+inline bool flag_landed(Info* info, Flag* flag, uint32_t connection_id, Committed committed) {
+    return connection_id != 0 && *flag == connection_id && committed() && *flag == connection_id &&
+           has_connection_id(info, connection_id);
 }
 
 }  // namespace erisc::datamover::handshake

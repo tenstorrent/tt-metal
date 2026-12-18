@@ -55,7 +55,7 @@ FORCE_INLINE volatile tt_l1_ptr handshake_info_t* init_handshake_info(
     // - my_device_id shifted by 16 maps to byte 6 (neighbor_device_id)
     handshake_info->scratch[1] = static_cast<uint32_t>(my_mesh_id) | (static_cast<uint32_t>(my_device_id) << 16);
     // Note: scratch[2] and scratch[3] are intentionally left uninitialized.
-    // Inter-domain routers fill them with the local attempt and peer echo for the remote's padding (bytes 8-15).
+    // Inter-domain routers fill scratch[2] with the shared connection ID and clear the reserved scratch[3].
     return handshake_info;
 }
 

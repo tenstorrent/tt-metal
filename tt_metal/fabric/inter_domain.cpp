@@ -164,6 +164,7 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
           control_offset(port, ControlBlock::Field::oversized_drops),
           control_offset(port, ControlBlock::Field::peer_flag_reserved),
           control_offset(port, ControlBlock::Field::peer_flag),
+          control_offset(port, ControlBlock::Field::connection_id),
           // the peer's credit frames copy its receiver's counter block over this sender's
           config.to_sender_channel_remote_ack_counters_base_addr,
           config.to_sender_channel_remote_completion_counters_base_addr,
@@ -232,7 +233,13 @@ void connect_inter_domain(
     const InterDomainPort& port,
     uint32_t domain_id,
     const InterDomainMetadata& peer,
+    uint32_t connection_id,
     std::chrono::milliseconds timeout) {
+    TT_FATAL(
+        connection_id != 0,
+        "inter-domain: {} eth channel {}: connection ID must be nonzero",
+        port.node,
+        port.eth_chan);
     TT_FATAL(
         port.has_router,
         "inter-domain: {} eth channel {} has no router ({}), can't connect over it",
@@ -323,6 +330,7 @@ void connect_inter_domain(
     write_word(port, control_offset(port, ControlBlock::Field::peer_vc2_receiver_addr), peer.vc2_receiver_channel_addr);
     write_word(port, control_offset(port, ControlBlock::Field::peer_vc2_receiver_slots), peer.vc2_receiver_channel_slots);
     write_word(port, control_offset(port, ControlBlock::Field::peer_max_packet_size_bytes), peer.max_packet_size_bytes);
+    write_word(port, control_offset(port, ControlBlock::Field::connection_id), connection_id);
     const uint32_t request = send_command(port, InterDomainCommand::CONNECT, before.command);
 
     const bool aborted = !wait_finished(port, request, Clock::now() + timeout, {});

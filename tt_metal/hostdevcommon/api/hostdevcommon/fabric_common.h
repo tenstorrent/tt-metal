@@ -1256,6 +1256,7 @@ constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t
 static_assert(sizeof(InterDomainRouterControl) == 128);
 static_assert(offsetof(InterDomainRouterControl, refused_packets) == 112);
 static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 116);
+static_assert(offsetof(InterDomainRouterControl, connection_id) == 124);
 static_assert(offsetof(InterDomainRouterControl, command) == 0);
 static_assert(offsetof(InterDomainRouterControl, command_ack) == 44);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
