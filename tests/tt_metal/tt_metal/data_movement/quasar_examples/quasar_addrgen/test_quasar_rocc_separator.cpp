@@ -39,7 +39,7 @@
 
 namespace tt::tt_metal::rocc_separator {
 
-// The workaround, from tt-metal #59836, as -mtt-fix-qsrrocc (sfpi 8.3.0 and 8.5.0) applies it to builtins; inline asm
+// The workaround, from tt-metal #59836, as -mtt-fix-qsrrocc applies it to builtins; inline asm
 // gets nothing from the compiler, so these rules are what catches it:
 //   1. A value-returning address generator instruction (peek, pop, pop_x, pop_both, rd_reg, either generator) needs a
 //      RoCC no-op after the most recent of: a function entry, a call return, or an address generator instruction
