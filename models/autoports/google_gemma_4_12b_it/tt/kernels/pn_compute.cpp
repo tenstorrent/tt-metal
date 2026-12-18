@@ -77,13 +77,9 @@ FORCE_INLINE void partial_sumsq(uint32_t cb_in) {
     cb_pop_front(cb_sq, CW);
 }
 
-// rinv = rsqrt(sum of the NG partials / H + eps) -> cb_rinv. cb_parts and cb_rinv unpack straight to dest (fp32):
-// the sum and every later use of rinv stay fp32 (through srcA/srcB they would be truncated to 19 bits).
-FORCE_INLINE void rinv_from_parts() {
-    cb_wait_front(cb_parts, NG);
+// dst0 = rinv = rsqrt(sum of the NG partials / H + eps). cb_parts unpacks straight to dest: the sum stays fp32.
+FORCE_INLINE void rinv_to_dst0() {
     reconfig_data_format_srca(cb_parts);
-    pack_reconfig_data_format(cb_rinv);
-    tile_regs_acquire();
     copy_init(cb_parts);
     copy_tile(cb_parts, 0, 0);
     add_binary_tile_init();
@@ -96,6 +92,29 @@ FORCE_INLINE void rinv_from_parts() {
     add_unary_tile(0, EPS_BITS);
     rsqrt_tile_init();
     rsqrt_tile(0);
+}
+
+// rinv as two bf16 tiles in cb_rinv: hi = bf16(rinv), lo = bf16(rinv - hi) (16 significant bits). The normalize loops
+// then copy only bf16 tiles (one unpacker setup) and compute a * rinv = a * hi + a * lo in fp32 on the SFPU.
+FORCE_INLINE void rinv_from_parts() {
+    cb_wait_front(cb_parts, NG);
+    tile_regs_acquire();
+    rinv_to_dst0();
+    tile_regs_commit();
+    cb_reserve_back(cb_rinv, 1);
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_rinv);
+    pack_tile(0, cb_rinv);
+    tile_regs_release();
+    cb_push_back(cb_rinv, 1);
+    cb_wait_front(cb_rinv, 1);
+    tile_regs_acquire();
+    rinv_to_dst0();
+    reconfig_data_format_srca(cb_rinv);
+    copy_init(cb_rinv);
+    copy_tile(cb_rinv, 0, 1);
+    sub_binary_tile_init();
+    sub_binary_tile(0, 1, 0);
     tile_regs_commit();
     cb_reserve_back(cb_rinv, 1);
     tile_regs_wait();
@@ -105,16 +124,17 @@ FORCE_INLINE void rinv_from_parts() {
     cb_pop_front(cb_parts, NG);
 }
 
-// dst0 = cb_in[i] * rinv (SFPU, fp32)
-FORCE_INLINE void load_scaled(uint32_t cb_in, uint32_t i) {
-    reconfig_data_format_srca(cb_in);
+// dst0 = cb_in[i] * rinv (fp32; uses dst1, dst2). The caller set up the unpacker for bf16 copies.
+FORCE_INLINE void scaled_to_dst0(uint32_t cb_in, uint32_t i) {
     copy_init(cb_in);
     copy_tile(cb_in, i, 0);
-    reconfig_data_format_srca(cb_rinv);
-    copy_init(cb_rinv);
     copy_tile(cb_rinv, 0, 1);
+    copy_tile(cb_rinv, 1, 2);
     mul_binary_tile_init();
+    mul_binary_tile(0, 2, 2);
     mul_binary_tile(0, 1, 0);
+    add_binary_tile_init();
+    add_binary_tile(0, 2, 0);
 }
 
 void kernel_main() {
@@ -134,26 +154,21 @@ void kernel_main() {
             DeviceZoneScopedN("PN-RINV1");
             rinv_from_parts();
         }
-        cb_wait_front(cb_rinv, 1);
+        cb_wait_front(cb_rinv, 2);
         cb_wait_front(cb_x, CW);
         DeviceZoneScopedN("PN-NORM");
-        // y = x + a * rinv * g  (MODE 1: * s), all fp32 on the SFPU
+        reconfig_data_format_srca(cb_a);  // a, g, x, rinv: all bf16
+        // y = x + a * rinv * g  (MODE 1: * s), fp32 on the SFPU
         for (uint32_t i = 0; i < CW; ++i) {
             tile_regs_acquire();
-            // a, g, x share one format (bf16): one unpacker setup for the three copies
-            reconfig_data_format_srca(cb_a);
-            copy_init(cb_a);
-            copy_tile(cb_a, i, 0);
-            copy_tile(cb_g, i, 2);
-            copy_tile(cb_x, i, 3);
-            reconfig_data_format_srca(cb_rinv);
-            copy_init(cb_rinv);
-            copy_tile(cb_rinv, 0, 1);
+            scaled_to_dst0(cb_a, i);
+            copy_init(cb_g);
+            copy_tile(cb_g, i, 1);
+            copy_tile(cb_x, i, 2);
             mul_binary_tile_init();
             mul_binary_tile(0, 1, 0);
-            mul_binary_tile(0, 2, 0);
             add_binary_tile_init();
-            add_binary_tile(0, 3, 0);
+            add_binary_tile(0, 2, 0);
             if constexpr (MODE == 1) {
                 binop_with_scalar_tile_init();
                 mul_unary_tile(0, S_BITS);
@@ -172,17 +187,18 @@ void kernel_main() {
             }
             tile_regs_release();
         }
-        cb_pop_front(cb_rinv, 1);
+        cb_pop_front(cb_rinv, 2);
         cb_pop_front(cb_a, CW);
         cb_pop_front(cb_x, CW);
         if constexpr (MODE == 0) {
             // h = x2 * rinv(x2), on the bf16 x2 that is also the residual output
             partial_sumsq(cb_x2c);
             rinv_from_parts();
-            cb_wait_front(cb_rinv, 1);
+            cb_wait_front(cb_rinv, 2);
+            reconfig_data_format_srca(cb_x2c);
             for (uint32_t i = 0; i < CW; ++i) {
                 tile_regs_acquire();
-                load_scaled(cb_x2c, i);
+                scaled_to_dst0(cb_x2c, i);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format(cb_h);
@@ -191,7 +207,7 @@ void kernel_main() {
                 tile_regs_release();
                 cb_push_back(cb_h, 1);
             }
-            cb_pop_front(cb_rinv, 1);
+            cb_pop_front(cb_rinv, 2);
             cb_pop_front(cb_x2c, CW);
         }
     }

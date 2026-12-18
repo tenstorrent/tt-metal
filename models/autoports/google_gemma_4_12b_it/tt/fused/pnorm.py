@@ -89,7 +89,7 @@ class PNorm:
         cb("sq", CW, f32)
         cb("psum", 1, f32)
         cb("parts", 2 * NG, f32)
-        cb("rinv", 1, f32)
+        cb("rinv", 2, bf)
         cb("x2w", CW, out1.dtype)
         cb("x2c", CW if MODE == 0 else 1, bf)
         cb("h", CW if MODE == 0 else 1, bf)
@@ -120,8 +120,7 @@ class PNorm:
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer id of the runtime
-        for n in ("parts", "rinv"):
-            modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        modes[ids["parts"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cp_cfg.unpack_to_dest_mode = modes
         kernels = [
             ttnn.KernelDescriptor(
