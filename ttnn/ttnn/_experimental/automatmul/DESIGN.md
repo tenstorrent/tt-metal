@@ -12934,6 +12934,18 @@ run natively. Branch `tcheda/automatmul-gcb`; scratch `scratchpad/gcb/`.
   PCC vs torch; arms: as built, GCB_SWAP=1 (consumer on NoC1, gather on NoC0), GCB_PLANT=1 (pages acked before compute
   read them: must fail).
 
+**KCB (GCBFIX, 2026-12-18): one block per partials pass.** The first plan took two K blocks per packer-L1-accumulation
+pass when the output block spilled (MR x W > 8, R even, two GCB pages). compute.cpp reads a pass as one span from the in1
+read pointer (page j at rd_ptr + j x block tiles), with no wrap, and the GCB ring's read pointer is the prefetcher's: it
+persists across programs. A pair starting on the ring's last page read its second page past the ring (wrong data). That
+is reachable (offline, GCB3): (A) an odd page count P (the prefetcher only forces P >= R; with R even pages per call the
+start pointer k R mod P takes odd values, already on call 2 when P <= 2R - 1, e.g. 9 pages on an 8-core ring); (B) an even
+P with the pointer left odd, by a stream mixing page sizes (the resize realigns it) or an earlier consumer popping an odd
+number of pages. Safe only with P even, one page size and even pops (ttt_compat's one-slice GCB; the model cells never
+spill: W <= 5). Fix: kcb = 1 always (the price already counts one accumulating pack per block); hook GCB_KCB2=1 restores
+the pair pick for the A/B. Regression: test_automatmul_gcb.py::test_gcb_wrap_spill (9 pages per 8-page call; a mixed
+stream that leaves the spilling tensor's pointer on page 9 of 16), both consumers.
+
 **Validation** (GCB2, 2026-12-17; device trees 989209906b7 and 30d22efacb3, gated -Werror builds clean; scripts
 scratchpad/gcb/scripts_gcb, jobs scratchpad/gcb/jobs.txt).
 - Static. The krn audit enumerates the GCB programs (fp_model/krn: `gcb=qb|glx` builds them with build_gcb_program on
