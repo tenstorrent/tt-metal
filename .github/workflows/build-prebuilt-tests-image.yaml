@@ -238,7 +238,9 @@ jobs:
         timeout-minutes: 20
         with:
           fetch-depth: 1
-          sparse-checkout: ${{ steps.ref.outputs.dockerfile-dir }}
+          sparse-checkout: |
+            ${{ steps.ref.outputs.dockerfile-dir }}
+            .github/trivy
           sparse-checkout-cone-mode: false
 
       - name: Checkout the source that goes into the image
@@ -354,6 +356,8 @@ jobs:
             ${{ inputs.build-args }}
           image-output-options: compression=zstd,compression-level=9,oci-mediatypes=true
           sbom: "false"
+          # The source tree at /work carries other images' Dockerfiles.
+          trivy-ignorefile: .github/trivy/source-tree-dockerfiles.trivyignore.yaml
           # CPython's test suite (lib/python3.X/test/) and Python packages
           # (future, tornado, ...) ship TLS test fixtures that the crypto scan
           # reports as private keys. The first glob covers both, since * also
