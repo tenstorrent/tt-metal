@@ -37,6 +37,13 @@ def main():
             return m
 
         P._mask_from_keys = hook
+        sd = ttnn.transformer.chunked_scaled_dot_product_attention_ext
+
+        def sdpa_hook(q, k, v, pt, **kw):
+            cap["sdpa"] = (q, k, v, pt, kw)
+            return sd(q, k, v, pt, **kw)
+
+        ttnn.transformer.chunked_scaled_dot_product_attention_ext = sdpa_hook
         res = {}
         for fine in ("1", "0"):
             os.environ["QWEN4_PF_CTX_FINE"] = fine
@@ -69,6 +76,37 @@ def main():
             cols = torch.nonzero(d[r]).flatten()[:8].tolist()
             print(f"  row {r}: cols {cols} fine {f['mask'][r, cols].tolist()} coarse {c['mask'][r, cols].tolist()}")
         print("y max diff", (f["y"] - c["y"]).abs().max().item())
+        ttnn.transformer.chunked_scaled_dot_product_attention_ext = sd
+        q, k, v, ptf, kwf = f["sdpa"]
+        _, _, _, ptc, kwc = c["sdpa"]
+        T = len(toks)
+
+        def run(pt, kw, mask):
+            kw = dict(kw, attn_mask=mask)
+            return tp.host(sd(q, k, v, pt, **kw), mesh)[0, :, :T].float()
+
+        o_f = run(ptf, kwf, kwf["attn_mask"])
+        o_c = run(ptc, kwc, kwc["attn_mask"])
+        mf = f["mask"]
+        mpad = torch.cat([mf, torch.full((mf.shape[0], 4096 - mf.shape[1]), -1.0e4)], 1)
+        o_cp = run(
+            ptc,
+            kwc,
+            ttnn.from_torch(
+                mpad.reshape(1, 1, *mpad.shape).bfloat16(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            ),
+        )
+        o_cn = run(ptc, kwc, None)
+        o_fn = run(ptf, kwf, None)
+        print("sdpa fine vs coarse (own masks)", (o_f - o_c).abs().max().item())
+        print("sdpa fine vs coarse pt + fine mask padded NEG", (o_f - o_cp).abs().max().item())
+        print("sdpa no mask: fine pt vs coarse pt", (o_fn - o_cn).abs().max().item())
+        print("pt fine", tp.host(ptf, mesh).flatten().tolist())
+        print("pt coarse", tp.host(ptc, mesh).flatten().tolist())
     finally:
         ttnn.close_mesh_device(mesh)
 
