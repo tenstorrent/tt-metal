@@ -138,11 +138,9 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
         ("tks", "bf16", 1, RT),
         # leaders, hubs
         ("ssr", "fp32", 8, LEAD + [MHUB]),
-        ("dpr", "fp32", 72, LEAD),
         ("ssl", "fp32", 1, LEAD),
-        ("dl", "fp32", 9, LEAD),
         ("hs", "fp32", 16, [MHUB]),
-        ("rdp", "fp32", 8, RED),
+        ("rdp", "fp32", 64, RED),
         ("rh", "bf16", 4, RED),
         ("rt1", "fp32", 1, RED),
         ("gg", "bf16", 64, [MHUB]),

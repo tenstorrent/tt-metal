@@ -58,10 +58,10 @@ constexpr uint32_t cb_ts = C::cb_ts;
 constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
                    cb_wu = NCT("cb_wu"), cb_sq = NCT("cb_sq"), cb_ss = NCT("cb_ss"), cb_ssr = NCT("cb_ssr"),
                    cb_ssl = NCT("cb_ssl"), cb_r = NCT("cb_r"), cb_xn = NCT("cb_xn"), cb_dp = NCT("cb_dp"),
-                   cb_dpr = NCT("cb_dpr"), cb_dl = NCT("cb_dl"), cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"),
-                   cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp"),
-                   cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_xc = NCT("cb_xc"), cb_hn = NCT("cb_hn"),
-                   cb_gg = NCT("cb_gg"), cb_rdp = NCT("cb_rdp"), cb_rh = NCT("cb_rh"), cb_rt1 = NCT("cb_rt1");
+                   cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"), cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"),
+                   cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"),
+                   cb_xc = NCT("cb_xc"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg"), cb_rdp = NCT("cb_rdp"),
+                   cb_rh = NCT("cb_rh"), cb_rt1 = NCT("cb_rt1");
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_GO = NCT("sem_go"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"),
@@ -172,7 +172,8 @@ FORCE_INLINE void exp_rects(uint32_t* rc) {
 
 #if defined(COMPILE_FOR_NCRISC)
 // (pattern of gdn_layer.cpp) HC NCRISC forwards the HC-mix semaphores to CB pushes. Stages: 0 SS (leaders), 1 R,
-// 2 DP (leaders), 3 H, 4 done.
+// 3 H (h + inj from the mix hub), 4 done (the old stage 2, leader dp partials, is gone: dp goes to the reducers).
+
 struct MixPoll {
     uint32_t st = Role::leader ? 0 : 1;
     static FORCE_INLINE bool ge(uint32_t id, uint32_t n) {
@@ -197,17 +198,9 @@ struct MixPoll {
                 cb_reserve_back(cb_r, 4);
                 cb_push_back(cb_r, 4);
                 stamp<cb_ts>(11);
-                st = Role::leader ? 2 : 3;
-            } else if (st == 2) {
-                if (!ge(SEM_DP, 8)) {
-                    return;
-                }
-                cb_reserve_back(cb_dpr, 72);
-                cb_push_back(cb_dpr, 72);
-                stamp<cb_ts>(12);
-                st = 3;
+                st = 3;  // dp partials go straight to the reducers
             } else {
-                if (!ge(SEM_H, hc::NT_D)) {  // one multicast per reducer
+                if (!ge(SEM_H, 1)) {
                     return;
                 }
                 cb_reserve_back(cb_h, 8);
@@ -336,13 +329,25 @@ void kernel_main() {
             CA(A_HCR + 4),
             get_semaphore(SEM_R));
         stamp<cb_ts>(15);
-        wait_sem(get_semaphore(SEM_WR), 64);
-        noc_semaphore_inc_multicast(
-            mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
-            1,
-            CA(A_ALLR + 4) - 1);
-        noc_async_atomic_barrier();
-        stamp<cb_ts>(14);
+        // GO (all mix weights in) and the leaders' sums of squares, whichever comes first
+        bool go = false, ss = false;
+        while (!go || !ss) {
+            if (!go && MixPoll::ge(SEM_WR, 64)) {
+                noc_semaphore_inc_multicast(
+                    mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
+                    1,
+                    CA(A_ALLR + 4) - 1);
+                noc_async_atomic_barrier();
+                stamp<cb_ts>(14);
+                go = true;
+            }
+            if (!ss && MixPoll::ge(SEM_SS, 8)) {
+                cb_reserve_back(cb_ssr, 8);
+                cb_push_back(cb_ssr, 8);
+                stamp<cb_ts>(10);
+                ss = true;
+            }
+        }
     }
     if constexpr (Role::red) {  // parallel down-proj reducer n = idx - RED0
         if (idx - RED0 == hc::NT_H) {
@@ -351,9 +356,9 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(cb_hcst, 12);
         }
-        wait_sem(get_semaphore(SEM_DP), 8);
-        cb_reserve_back(cb_rdp, 8);
-        cb_push_back(cb_rdp, 8);
+        wait_sem(get_semaphore(SEM_DP), 64);
+        cb_reserve_back(cb_rdp, 64);
+        cb_push_back(cb_rdp, 64);
         stamp<cb_ts>(12);
     }
     // ------------------------------------------------------------------ prefetch (activation independent)
@@ -403,10 +408,6 @@ void kernel_main() {
         }
     }
     if constexpr (Role::mhub) {
-        wait_sem(get_semaphore(SEM_SS), 8);
-        cb_reserve_back(cb_ssr, 8);
-        cb_push_back(cb_ssr, 8);
-        stamp<cb_ts>(10);
         // mixed x: tiles 0..31 multicast here (NOC0), 32..63 by BRISC (NOC1); consumers wait for 2 increments
         wait_sem(get_semaphore(SEM_XG), 64);
         {
@@ -595,11 +596,8 @@ void kernel_main() {
         const uint32_t j = idx;
         const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
         cb_wait_front(cb_dp, 9);
-        send_rows(get_read_ptr(cb_dp), 9, lx, ly, raddr(NCT("off_dpr")) + (j % 8) * 9 * 4096, s_dp, B);
-        stamp<cb_ts>(11);
-        if constexpr (Role::leader) {  // group sum, tile n -> reducer n, slot = group
-            cb_wait_front(cb_dl, 9);
-            const uint32_t src = get_read_ptr(cb_dl), dst = raddr(NCT("off_rdp")) + (j / 8) * 4096;
+        {  // down partial tile n -> reducer n, slot j (rows < B only)
+            const uint32_t src = get_read_ptr(cb_dp), dst = raddr(NCT("off_rdp")) + j * 4096;
             for (uint32_t n = 0; n < hc::NT_D; n++) {
                 write_rows_f32(src + n * 4096, CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), dst, 1, B);
             }
@@ -607,8 +605,8 @@ void kernel_main() {
             for (uint32_t n = 0; n < hc::NT_D; n++) {
                 noc_semaphore_inc(get_noc_addr(CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), s_dp), 1);
             }
-            stamp<cb_ts>(12);
         }
+        stamp<cb_ts>(11);
         cb_wait_front(cb_bin, 1);
         send_to(get_read_ptr(cb_bin), 2048, mhub_x, mhub_y, raddr(NCT("off_xm")) + j * 2048, get_semaphore(SEM_XG));
         write_pages(CA(A_DBGX), cb_bin, 0, j, 1, 1);
@@ -619,6 +617,18 @@ void kernel_main() {
         mcast_tiles(
             cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), get_semaphore(SEM_R));
         stamp<cb_ts>(10);
+        wait_sem(s_dp, hc::NT_D);  // h tiles 0..7 and the inject tiles from the reducers
+        {
+            const uint32_t ah = raddr(NCT("off_h")), ai = raddr(NCT("off_inj"));
+            const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
+                           nn = CA(A_HCR + 4);
+            noc_async_write_multicast(ah, mc_addr(x0, y0, x1, y1, ah), 8 * 2048, nn);
+            noc_async_write_multicast(ai, mc_addr(x0, y0, x1, y1, ai), 4 * 2048, nn);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, get_semaphore(SEM_H)), 1, nn);
+            noc_async_atomic_barrier();
+        }
+        stamp<cb_ts>(1);
         wait_sem(get_semaphore(SEM_XG), 64);
         {
             const uint32_t a = raddr(NCT("off_xm")) + 32 * 2048;
@@ -636,10 +646,7 @@ void kernel_main() {
         cb_wait_front(cb_rh, nt);
         const uint32_t src = get_read_ptr(cb_rh);
         const uint32_t dst = n == hc::NT_H ? raddr(NCT("off_inj")) : raddr(NCT("off_h")) + n * 2048;
-        const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3), nn = CA(A_HCR + 4);
-        noc_async_write_multicast(src, mc_addr(x0, y0, x1, y1, dst), nt * 2048, nn);
-        noc_async_write_barrier();
-        noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, get_semaphore(SEM_H)), 1, nn);
+        send_to(src, nt * 2048, mhub_x, mhub_y, dst, s_dp);  // gathered at the mix hub, one multicast from there
         noc_async_atomic_barrier();
         stamp<cb_ts>(1);
     }
@@ -817,17 +824,8 @@ void kernel_main() {
         hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
         Q4_TS(3);
     }
-    if constexpr (Role::leader) {
-        cb_wait_front(cb_dpr, 72);
-        cb_reserve_back(cb_dl, 9);
-        for (uint32_t n = 0; n < 9; n++) {
-            hc::sum_tiles(cb_dpr, 8, 9, n, cb_dl, n);
-        }
-        cb_push_back(cb_dl, 9);
-        Q4_TS(6);
-    }
     if constexpr (Role::red) {
-        hc::red_down<cb_rdp, cb_hcst, cb_rt1, cb_rh>(idx - RED0, 8);
+        hc::red_down<cb_rdp, cb_hcst, cb_rt1, cb_rh>(idx - RED0, 64);
         Q4_TS(8);
     }
     if constexpr (Role::hc) {
