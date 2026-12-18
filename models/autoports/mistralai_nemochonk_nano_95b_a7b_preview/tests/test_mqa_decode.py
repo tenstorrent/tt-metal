@@ -299,6 +299,10 @@ def main_correct():
                  (4, [100, 3000, 70, 9001], 64), (16, [i * 613 + 5 for i in range(16)], 64),
                  # B = 8 in the fused rows (G = 4, as the b16 grid case whose t = 5 user is 0.3% low)
                  (8, [i * 977 + 5 for i in range(8)], "rows"), (8, [i * 977 + 5 for i in range(8)], "rows", "land")]
+        if os.environ.get("MQA_CASES"):  # explicit cases (a python list literal of the tuples above)
+            import ast
+
+            cases = ast.literal_eval(os.environ["MQA_CASES"])
         if len(sys.argv) > 2:  # quick: the first n cases
             cases = cases[: int(sys.argv[2])]
         if len(sys.argv) > 1 and sys.argv[1] == "land":  # landing-mode cases only
