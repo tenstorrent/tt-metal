@@ -1,4 +1,4 @@
-Current item: test a second BF16 input term for QKV projections | started 2026-12-18 17:33:48 UTC | next: bound 128 and 2048 prefill stages | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
+Current item: verify isolated Harbor and Docker prerequisites for short evals | started 2026-12-18 17:38:25 UTC | next: trace longer causal chunks and hybrid cache | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 17:20:03 UTC
+## Run cost at 2026-12-18 17:36:55 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$203.1035 API-equivalent · 385,302,108 tokens
+$224.9038 API-equivalent · 422,100,160 tokens
 
-1.9590 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+2.2402 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 379936960 | 377109818 | 0 | 717113 | 380654073 | 202.1456 | 9.5624 |
+| gpt-6.3-astra | 416657582 | 413302172 | 0 | 794543 | 417452125 | 223.9459 | 10.9423 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 384557115 | 381615717 | 0 | 744993 | 385302108 | 203.1035 | 1.9590 |
+| Total (elapsed) | 421277737 | 417808071 | 0 | 822423 | 422100160 | 224.9038 | 2.2402 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 128907041 | 127910154 | 0 | 234071 | 129141112 | 68.5020 | 1.9590 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 92162588 | 91513902 | 0 | 201012 | 92363600 | 49.8355 | 1.9514 |
-| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 81480599 | 80847268 | 0 | 148501 | 81629100 | 43.3456 | 1.9492 |
+| main | 142390174 | 140998008 | 0 | 266849 | 142657023 | 78.2105 | 2.2402 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 100331311 | 99640044 | 0 | 215376 | 100546687 | 54.0012 | 2.2288 |
+| 01a289bf-de20-7943-88d3-07c960d5a0b2 | 90877056 | 90198565 | 0 | 158085 | 91035141 | 47.8308 | 2.2175 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 77386732 | 76838494 | 0 | 133529 | 77520261 | 40.4625 | 1.7591 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 1.9438 |
-| Total (elapsed) | 384557115 | 381615717 | 0 | 744993 | 385302108 | 203.1035 | 1.9590 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 83059041 | 82465555 | 0 | 154233 | 83213274 | 43.9034 | 2.0435 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 2.2123 |
+| Total (elapsed) | 421277737 | 417808071 | 0 | 822423 | 422100160 | 224.9038 | 2.2402 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -75,8 +75,18 @@ $203.1035 API-equivalent · 385,302,108 tokens
 | retain the BF16 activation remainder for expert input | 603033 | 600460 | 0 | 330 | 603363 | 0.2740 | 0.0031 |
 | compare scaled experts with two-term activations in the fused layer | 7898091 | 7809590 | 0 | 22032 | 7920123 | 4.7131 | 0.0436 |
 | compare two-term decode and chunked prefill, then run the same weights through timing sweeps | 10228117 | 10177590 | 0 | 19046 | 10247163 | 5.2371 | 0.0483 |
-| profile seven wide stages on traced real activations | 2097315 | 2091018 | 0 | 1836 | 2099151 | 0.9602 | 0.0080 |
-| Total (elapsed) | 384557115 | 381615717 | 0 | 744993 | 385302108 | 203.1035 | 1.9590 |
+| profile seven wide stages on traced real activations | 2097315 | 2091018 | 0 | 1836 | 2099151 | 0.9602 | 0.0082 |
+| compare shared and uniform KV pages with eviction and prefix reuse | 5175917 | 5132381 | 0 | 9487 | 5185404 | 2.7807 | 0.0300 |
+| verify 2, 4 and 8-row fabric payloads | 4605868 | 4366063 | 0 | 7065 | 4612933 | 3.9475 | 0.0256 |
+| measure loading already packed expert tiles from owned memory | 5598529 | 5546778 | 0 | 7794 | 5606323 | 2.9445 | 0.0625 |
+| verify wide activation correction and alignment | 1819093 | 1790876 | 0 | 5443 | 1824536 | 1.1598 | 0.0196 |
+| bound frozen test storage during device sweeps | 900628 | 885992 | 0 | 1940 | 902568 | 0.5491 | 0.0092 |
+| overlap wide residual fetch and controller reads with computation | 2074111 | 2052402 | 0 | 5621 | 2079732 | 1.2195 | 0.0213 |
+| compare full scaled precision and overlapped attention at 32K | 4900510 | 4841024 | 0 | 13574 | 4914084 | 2.9553 | 0.0332 |
+| direct TP sum into convolution and local stripe synchronization | 3651870 | 3629927 | 0 | 8877 | 3660747 | 1.9826 | 0.0278 |
+| test a second BF16 input term for QKV projections | 5086628 | 5057878 | 0 | 9213 | 5095841 | 2.6217 | 0.0341 |
+| bound 128 and 2048 prefill stages and record expert unions | 2907468 | 2889033 | 0 | 8416 | 2915884 | 1.6397 | 0.0179 |
+| Total (elapsed) | 421277737 | 417808071 | 0 | 822423 | 422100160 | 224.9038 | 2.2402 |
 
 <!-- /measured-costs -->
 
@@ -462,3 +472,21 @@ Estimate 0.075 h. B1 has two valid 16-value vectors in each 32×32 tile. Preserv
 ### Correct QKV input rounding
 
 Estimate 0.09 h for a decoder trial. All QKV projection workers currently use at most 16 rows. Put the BF16 remainder of the input in rows 16–31 to project in parallel with no additional weight bytes or FPU tile count. Combine both FP32 outputs before the attention prologue. A B1 producer sends at most another 72 × 192 bytes, ~0.32 μs at 32 B/cycle injection and 1350 MHz. The B16 extra payload is 216 KiB, ~5.12 μs per visit per producer. Expect ~0.12–0.3 ms extra B1 latency. Test whether this improves the first 128 positions, which dominate KL.
+
+### Wide stage bounds
+
+Estimate 0.075 h for attribution and the device route-count pass. For 5af85a4b8eb the measured expert time dominates the short prompt. To determine how closely it approaches compulsory weight traffic, record each real expert union and the histogram of 32-row expert blocks for all 48 visits in a separate profiling run. Check final logits are unchanged.
+
+At 5af85a4b8eb, all doubled-stage traces produced unchanged final logits. 128 rows, 169.581 ms, 755 tokens/s, 1.160% useful FPU. 2048 rows, 1680.704 ms, 1219 tokens/s, 1.960%. Savings relative to 18770b69b54 were 11.8 and 201.6 ms with vectorized mixing, rational gates and scaled expert factors. The first 128 positions scored mean KL 0.04754, p95 0.27069, 94.53% top-1. The 2048 performance input cycles through the short fixture. Device time 0.0377 h.
+
+At 8a0e8569d2f, 0.0293 h device, hybrid and homogeneous caches agreed on prefill and prefix boundaries through 3072, cold and shared page reuse, three resident steps and three moved-row comparisons. At 61146f346af both sampled visits agreed at absolute position 1,048,575 on synthetic tables. These are separate from the pending full-context run.
+
+At 9fe8ad892e8 all 25 layer/batch probes agreed on all shared rows including checks against independent fp32 visit inputs. Median visit times for 1, 2, 4, 8 and 16 rows were 217.21, 412.51, 539.76, 737.51 and 1081.32 μs. A 4-row step projects to 26.0 ms for the 48 visits before head and sampling, saving ~26 ms vs padding to 16. Device time 0.0072 h.
+
+### Short eval preflight
+
+Estimate 0.08 h. Docker daemon 26.1.1, data root /var/lib/docker. Use isolated Harbor 0.29.0 from uv with Python 3.12 to keep the pinned vLLM and TT environment unchanged. GPQA remains unavailable after the dataset host's anonymous HTTP 401.
+
+At b248ff36a1a the sampler-only trial stopped in the two-row filtered path. Watchdog collected triage, exited −9 at 17:37:07 UTC after 0.018 h and triggered a board reset and cooldown. The 2/4/8 serving buckets remain disabled pending investigation.
+
+Isolated launcher returned Harbor 0.29.0. The default Docker bridge gateway is 172.17.0.1. Docker storage has 1,021 GiB available. The two-row sampler problem was a missing shape define on PACK, causing a mismatch between participants expected and present in the vote. A corrected standalone run is pending.
