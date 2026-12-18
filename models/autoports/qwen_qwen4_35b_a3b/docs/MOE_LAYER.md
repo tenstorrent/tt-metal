@@ -108,6 +108,68 @@ bf16 partials before the all-reduce), not the hyper-state path.
 B=1 (was 77.6) and 51.4 us at B=32. The layer half takes 105.7 us at B=1 and 698.9 us at B=32. See docs/HC_MIX.md for the
 stages, the floor and the port instructions. Item 1 below is done in moe_layer.
 
+## Critical path at B=1, xm -> end (chip0; 3 runs of HEAD: end 105.7 / 106.8 / 109.4 us)
+
+The run-to-run noise is about +-1.5 us; most of it is in the fabric send. Stamp names are the test's `chip0 (us)` keys.
+The floors use 512 GB/s (64 GB/s per bank) for DRAM and ~1 us per NOC hop.
+
+| segment | from -> to (us) | measured | floor | what bounds it |
+|---|---|---:|---:|---|
+| HC mix | 0 -> xm_ready 45.1 | 45.1 | ~27 | docs/HC_MIX.md (11.5 us weight load + 6 hops + ~8 us compute) |
+| router logits at the MoE hub | 45.1 -> hub_lg 47.7 | 2.6 | ~1.5 | 16 K tiles HiFi4 per router core + 3 exact partial adds |
+| distributed top-8 + merge | 47.7 -> topk 51.4 | 3.7 | ~1.5 | RISC-V integer compares on 8 router cores, then the hub merge |
+| routing list multicast | 51.4 -> ids_mcast 52.9 | 1.5 | 0.5 | union list + multicast to the expert columns |
+| routed expert stream | 52.9 -> gu_done_max 86.4 | 33.5 | 26.2 (28.6 at 475 GB/s) | 8 routed items x 209 KB = 1.67 MB per bank; reads start only here |
+| last item: h, 8-bank h all-gather, down, partials | 86.4 -> po_sent_max 96.7 | 10.3 | ~3 | the h exchange waits for the slowest bank (3.5 us), down = 64 bfp8 tiles (~4.5 us), 8 fp32 tile sends |
+| HC partial sum | 96.7 -> yp_sent 98.0 | 1.3 | ~1 | |
+| 2-chip all-reduce (fabric) | 98.0 -> fabric_done 105.7 | 7.7-10.5 | ~1.5 | 32 packets of 2 KB per link at ~250-300 ns per packet (link time 41 ns) |
+
+The combine (rr_in -> hn_written) overlaps the fabric send. Its end, 102.5-105.1, is under fabric_done.
+
+**Dependency floor.** ~27 + 3.5 + 26 + 3 + 1 + 1.5 = **~62 us at B=1**, not the 49.1 us bandwidth floor. Only ~2.2 MB of
+the 25 MB per chip (router + shared expert) is independent of the activations. All 13.4 MB of routed weights wait for
+the routing list, so they cannot overlap the HC mix.
+
+**Answers to the questions.**
+- **Are routed weights prefetched speculatively?** No. The stream starts at the routing-list multicast (52.9). Speculation
+  has no good basis: 8 of 256 experts per token. Reusing the previous token's experts would need a hit-rate measurement
+  on real text before it is worth building.
+- **Does the shared expert overlap the routed stream?** Yes. Its gate/up and down weights are prefetched at GO (~21 us),
+  and it is item 0 on the r=0 cores (h at ~59.5 us), computed while the routed reads run.
+- **Imbalance inside a bank.** The r=0 cores carry 2 routed items and finish at ~77 us. The r=1 and r=2 cores carry 3 and
+  finish at ~95. The first routed h is ready only at 72.4 (20 us after the list): all 24 cores start ~1 MB per bank of
+  requests at once, so first items complete late. The aggregate is ~50 GB/s per bank (1.67 MB in 33 us), against ~59
+  achievable.
+
+**Ideas tried in this job (expected vs measured; all reverted unless noted).**
+
+| idea | expected | measured | kept |
+|---|---|---|---|
+| fabric: one header per packet, non-blocking sends (no flushed header write per packet) | fabric 7.7 -> ~3 us | 10.5 us (one run; the baseline repeats at 7.7-10.5): no visible gain | reverted |
+| HC blob read on BRISC from t=0, parallel with x on NCRISC (NOC0) | weights-in 19.8 -> ~15 us | x in 14.8 -> 7.8, but weights in 22.9 and ss sent delayed to 19.1 (BRISC stuck issuing the 74 KB read) | reverted |
+| same, BRISC reading on NOC1 (dynamic NOC) | same | weights in 22.95 | reverted |
+| bank-aware blob banks (`pack.near_banks`, reader -> nearest bank, 8 per bank), BRISC NOC0 / BRISC NOC1 / NCRISC NOC1 | weights in -> ~15 us (~475 GB/s) | 25.7 / 22.1 / chip0 23.2 and chip1 17.7 (baseline 19.6-20.2) | helper kept, `MOE_HC_NEAR=1`, off by default |
+
+Reading of these results: distance from reader to bank is not what limits the HC weight load. The likely limit is 8
+concurrent 74 KB streams per bank (64 readers in total). The expert streams reach ~50 GB/s per bank with 3 streams per
+bank. One bank-aware assignment cannot be right for both chips: chip1 gained 2.5 us where chip0 lost 3 us, which points
+to per-chip harvesting / bank-worker maps. I used chip 0's map for both.
+
+**Next, with bounds (not built).**
+1. **All-reduce packing at B <= 8.** Only rows < 8 of each bf16 tile (512 B) are live, so 8 tiles fit in one packet:
+   8 packets per link instead of 32. Expected -5..7 us at B=1. Two ways to do it:
+   - A persistent landing buffer on the remote mix hub plus a NOC forward to the 64 HC cores (+~1.5 us).
+   - Scatter headers.
+   The remote program may not have started yet, so the landing buffer must be persistent L1 (like rb), and that L1
+   comes off every core.
+2. **HC weight load with fewer streams per bank.** One reader per bank streams its bank's 592 KB contiguously and
+   forwards 74 KB pieces to the 8 HC cores over the NOC. Expected weights-in 19.8 -> ~12-13 us, i.e. -7 us on xm,
+   at B=1 and B=32. A DRAM microbench of streams-per-bank vs GB/s should come first to confirm the cause.
+3. **Expert tail (10.3 us).** Split the last item's down over 2 cores per bank, or start the down of each bank's
+   finished slices before the full 8-bank h exchange. Expected -3..5 us.
+4. **Routed stream efficiency.** 50 -> ~59 GB/s per bank, expected -5 us. Candidates: bigger requests, fewer concurrent
+   streams per bank, a balanced 8-items-over-3-cores split by k.
+
 ## Next steps
 1. HC mix chain (~50 us at B=1): shared with the attention half (hc_mix.hpp, owned elsewhere). Overlapping
    hub_down with the leaders' sums, or putting the down-proj partial sums on more cores, is the biggest win for both
