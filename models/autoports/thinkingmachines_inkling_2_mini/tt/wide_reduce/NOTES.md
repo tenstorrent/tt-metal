@@ -13,6 +13,12 @@ Keep WideReduce alive through the last replay of its captured programs. Each exc
 | 16:44 | 0.10 | 0.02 | eb14fa03f7f aligned the read. All 10 cases matched every history entry exactly. Output max absolute error against synthetic torch FP32 was 1.91 × 10⁻⁶. With base, 128/512/1024/2048 tokens took 105.98/395.26/789.33/1570.40 µs. |
 | 16:46 | 0.10 | 0.07 | 74f0d55414a matched the decoder convolution bit for bit on all 40 combinations of rank and start/length, over each chunk’s first up to 16 positions. |
 
+### Dynamic page metadata
+
+Append 16 entries to the decoder's 16-padded int32 table. With `dynamic=True`, the first row's final two entries hold the absolute start and valid length. The host must provide `padded_rows - 32 < valid_rows <= padded_rows` and page IDs covering the three prior tokens and every new token. The writer reads this metadata on every replay before requesting a page table span.
+
+The dynamic replay trial started at 16:56 UTC with a 0.12 h estimate. Validation pending.
+
 ### Fused convolution
 
 Call `WideReduce.run(x, out, base=base, history=history, taps=taps, pages=pages, start=start, valid_rows=valid, add_base=add)` with a contiguous prompt chunk. Both output and base are row-major FP32 and match the padded input shape. The ring is the decoder's replicated FP32 [3 × physical pages, 2304]. Taps have shape [72, 128] from `conv.pack`. The first row of the int32 page table covers the absolute positions, padded to eight entries. Start and valid length are scalar runtime arguments. Short tails write zeros in the padded output without modifying history beyond the last valid position.

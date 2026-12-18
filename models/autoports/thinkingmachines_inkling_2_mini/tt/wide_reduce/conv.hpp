@@ -11,6 +11,7 @@ struct Window {
     float taps[4][32];
     float prior[3][32];
     uint32_t pages[48];
+    uint32_t control[16];
 };
 struct Result {
     float raw[32][32];
@@ -32,10 +33,9 @@ inline void convolve(uint32_t block) {
     [[maybe_unused]] auto residual = inputs.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     using namespace rv;
-    const uint32_t start = get_arg_val<uint32_t>(2);
-    const uint32_t valid = get_arg_val<uint32_t>(3);
     const bool add_base = get_arg_val<uint32_t>(4);
     auto* a = reinterpret_cast<Window*>(aux);
+    const uint32_t start = a->control[14], valid = a->control[15];
     auto* y = reinterpret_cast<Result*>(result.get_write_ptr() << 4);
     const auto* raw = reinterpret_cast<const float*>(src);
     const auto* base = reinterpret_cast<const float*>(residual);
@@ -91,14 +91,22 @@ inline void write_rows(const Out& out, uint32_t worker, uint32_t blocks) {
     const auto history = TensorAccessor(h, get_arg_val<uint32_t>(4));
     const auto taps = TensorAccessor(t, get_arg_val<uint32_t>(5));
     const auto pages = TensorAccessor(g, get_arg_val<uint32_t>(6));
-    const uint32_t start = get_arg_val<uint32_t>(7);
-    const uint32_t valid = get_arg_val<uint32_t>(8);
+    const uint32_t table_size = get_arg_val<uint32_t>(10);
     const bool add_base = get_arg_val<uint32_t>(9);
     const uint32_t stripe = worker * 128;
     const Noc noc;
     DataflowBuffer inputs(19), meta(20), result(21);
     meta.reserve_back(1);
     auto* window = reinterpret_cast<volatile tt_l1_ptr Window*>(meta.get_write_ptr());
+    if (table_size) {
+        // The trailing aligned group is independent of the active page range.
+        noc.async_read(pages, meta, 64, {.page_id = 0, .offset_bytes = (table_size - 16) * 4}, {.offset_bytes = 1088});
+        noc.async_read_barrier();
+    } else {
+        window->control[14] = get_arg_val<uint32_t>(7);
+        window->control[15] = get_arg_val<uint32_t>(8);
+    }
+    const uint32_t start = window->control[14], valid = window->control[15];
     // For a Blackhole DRAM read the source and L1 destination offsets must
     // agree modulo 64. Start at an aligned group of 16 page IDs. The 2048
     // new tokens and three prior ones can span up to three such groups.

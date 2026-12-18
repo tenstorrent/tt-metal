@@ -78,7 +78,18 @@ class WideReduce:
         ]
 
     def program(
-        self, x, out, *, base=None, history=None, taps=None, pages=None, start=0, valid_rows=None, add_base=False
+        self,
+        x,
+        out,
+        *,
+        base=None,
+        history=None,
+        taps=None,
+        pages=None,
+        start=0,
+        valid_rows=None,
+        add_base=False,
+        dynamic=False,
     ):
         rows, width = x.shape
         if rows < 32 or rows > 2048 or rows % 32 or width != 2304 or tuple(out.shape) != tuple(x.shape):
@@ -87,11 +98,13 @@ class WideReduce:
             raise ValueError("Expected FP32 tiled input and FP32 output")
         aux, conv = [], []
         if history is None:
-            if any(t is not None for t in (base, taps, pages, valid_rows)) or add_base or start:
+            if any(t is not None for t in (base, taps, pages, valid_rows)) or add_base or start or dynamic:
                 raise ValueError("Convolution requires a history ring")
             if out.layout != ttnn.TILE_LAYOUT:
                 raise ValueError("Expected tiled sum")
         else:
+            if dynamic:
+                start, valid_rows = 0, rows
             valid = rows if valid_rows is None else int(valid_rows)
             if not 1 <= valid <= rows or start < 0:
                 raise ValueError((start, valid, rows))
@@ -99,6 +112,8 @@ class WideReduce:
                 raise ValueError("Expected the decoder's int32 page table")
             if len(pages.shape) != 2 or pages.shape[1] % 8 or start + valid > 128 * pages.shape[1]:
                 raise ValueError((pages.shape, start, valid))
+            if dynamic and (pages.shape[1] % 16 or pages.shape[1] < 32):
+                raise ValueError("Dynamic convolution requires 16 spare entries after the padded page table")
             if base is None and not add_base:
                 base = out
             if any(
@@ -111,7 +126,7 @@ class WideReduce:
             if len(history.shape) != 2 or history.shape[0] % 3 or history.shape[1] != 2304:
                 raise ValueError(history.shape)
             aux = [base, history, taps, pages]
-            conv = [int(start), valid, int(add_base)]
+            conv = [int(start), valid, int(add_base), int(pages.shape[1]) if dynamic else 0]
         blocks = rows // 32
         # Transport cores address the same slots on the source and target workers.
         # Give them the same CB map, so every offset is identical.
@@ -139,7 +154,20 @@ class WideReduce:
             )
         return program
 
-    def run(self, x, out, *, base=None, history=None, taps=None, pages=None, start=0, valid_rows=None, add_base=False):
+    def run(
+        self,
+        x,
+        out,
+        *,
+        base=None,
+        history=None,
+        taps=None,
+        pages=None,
+        start=0,
+        valid_rows=None,
+        add_base=False,
+        dynamic=False,
+    ):
         """Reduce to a tiled sum or, with history, a row-major convolved residual."""
         program = self.program(
             x,
@@ -151,6 +179,7 @@ class WideReduce:
             start=start,
             valid_rows=valid_rows,
             add_base=add_base,
+            dynamic=dynamic,
         )
         aux = [] if history is None else [base if base is not None else out, history, taps, pages]
         ttnn.generic_op([x, *aux, out], program)

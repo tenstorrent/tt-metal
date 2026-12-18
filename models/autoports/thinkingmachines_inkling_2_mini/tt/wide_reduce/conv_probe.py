@@ -54,7 +54,7 @@ def check_decode(mesh, start, valid, base, before, raw, aux, wide):
         torch.testing.assert_close(grouped, decoded, atol=0, rtol=0)
 
 
-def check(mesh, reduction, start, valid, add):
+def check(mesh, reduction, start, valid, add, dynamic=False):
     rows = (valid + 31) // 32 * 32
     rng = torch.Generator().manual_seed(5876 + start)
 
@@ -65,7 +65,9 @@ def check(mesh, reduction, start, valid, add):
     base = rand(rows, 2304)
     taps = rand(4, 2304)
     table_size = 16 * ((start + valid + 2047) // 2048)
-    table = torch.full((1, table_size), -1, dtype=torch.int32)
+    table = torch.full((1, table_size + (16 if dynamic else 0)), -1, dtype=torch.int32)
+    if dynamic:
+        table[0, -2:] = torch.tensor([start, valid])
     first = max(start - 3, 0) // 128
     end = (start + valid + 127) // 128
     table[0, first:end] = torch.randperm(end - first, generator=rng).int()
@@ -76,21 +78,26 @@ def check(mesh, reduction, start, valid, add):
         return int(table[0, p // 128]) * 3 + p % 128 % 3
 
     raw = (values[0] + values[1]) + (values[2] + values[3])
-    prefix = torch.zeros(3, 2304)
-    for d in range(1, min(start, 3) + 1):
-        prefix[-d] = history[slot(start - d)]
-    seq = torch.cat((prefix, raw))
-    expected = raw * taps[0]
-    for lag in range(1, 4):
-        # Emulate one FP32 fused multiply-add by widening before the multiply.
-        expected = (expected.double() + taps[lag].double() * seq[3 - lag : 3 - lag + rows].double()).float()
-    expected = (expected + raw) * 0.44721359549995794
-    if add:
-        expected += base
-    expected[valid:] = 0
-    for i in range(valid):
-        history[slot(start + i)] = raw[i]
 
+    def reference():
+        prefix = torch.zeros(3, 2304)
+        for d in range(1, min(start, 3) + 1):
+            prefix[-d] = history[slot(start - d)]
+        seq = torch.cat((prefix, raw))
+        expected = raw * taps[0]
+        for lag in range(1, 4):
+            # Emulate one FP32 fused multiply-add by widening before the multiply.
+            expected = (expected.double() + taps[lag].double() * seq[3 - lag : 3 - lag + rows].double()).float()
+        expected = (expected + raw) * 0.44721359549995794
+        if add:
+            expected += base
+        expected[valid:] = 0
+        for i in range(valid):
+            history[slot(start + i)] = raw[i]
+
+        return expected
+
+    expected = reference()
     x = put(mesh, list(values), tile=True)
     out = put(mesh, torch.full_like(base, float("nan")))
     cache = put(mesh, before)
@@ -100,8 +107,9 @@ def check(mesh, reduction, start, valid, add):
         history=cache,
         taps=put(mesh, coefficients),
         pages=put(mesh, table),
-        start=start,
-        valid_rows=valid,
+        start=0 if dynamic else start,
+        valid_rows=None if dynamic else valid,
+        dynamic=dynamic,
         add_base=add,
     )
 
@@ -133,7 +141,7 @@ def check(mesh, reduction, start, valid, add):
             )
             torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
 
-    print("conv", start, valid, rows, add, flush=True)
+    print("conv", start, valid, rows, add, "dynamic", dynamic, flush=True)
     reduction.run(x, out, **aux)
     verify()
     check_decode(mesh, start, valid, base, before, raw, aux, out)
@@ -143,6 +151,27 @@ def check(mesh, reduction, start, valid, add):
         tensors = [x, aux["base"], cache, aux["taps"], aux["pages"], out]
         print("us", traced_us(mesh, lambda: ttnn.generic_op(tensors, program), repeats=16))
         verify()
+        if dynamic and start == 0:
+            trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+            try:
+                ttnn.generic_op(tensors, program)
+            finally:
+                ttnn.end_trace_capture(mesh, trace, cq_id=0)
+            try:
+                start, valid = 5, rows - 9
+                table[0, -2:] = torch.tensor([start, valid])
+                before = history.clone()
+                expected = reference()
+                host = ttnn.from_torch(
+                    table, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+                )
+                ttnn.copy_host_to_device_tensor(host, aux["pages"])
+                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+                print("changed metadata", start, valid)
+                verify()
+                check_decode(mesh, start, valid, base, before, raw, aux, out)
+            finally:
+                ttnn.release_trace(mesh, trace)
 
 
 def main():
@@ -154,6 +183,9 @@ def main():
     try:
         reduction = WideReduce(mesh)
         for args in (
+            (0, 128, True, True),
+            (2047, 579, True, True),
+            (32768, 2048, True, True),
             (0, 128, False),
             (1, 1, True),
             (2, 31, False),

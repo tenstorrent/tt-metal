@@ -75,7 +75,7 @@ def program(x, weights, out, rows, *, records=None, exact=False):
     )
 
 
-def launch(x, weights, out, rows):
-    desc = program(x, weights, out, rows)
+def launch(x, weights, out, rows, *, exact=False):
+    desc = program(x, weights, out, rows, exact=exact)
     ttnn.generic_op([x, *weights, out], desc)
     return out
