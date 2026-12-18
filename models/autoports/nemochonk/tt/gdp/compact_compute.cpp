@@ -26,7 +26,10 @@ namespace {
 #ifndef NEMO_READOUT_MODE
 #define NEMO_READOUT_MODE 0
 #endif
-#if defined(NEMO_SHORT_ROWS) || (NEMO_READOUT_MODE & 1)
+#ifdef NEMO_PAIRED_SOLVE
+constexpr int active_steps = 4;
+constexpr VectorMode active_mode = VectorMode::R;
+#elif defined(NEMO_SHORT_ROWS) || (NEMO_READOUT_MODE & 1)
 constexpr int active_steps = 2;
 constexpr VectorMode active_mode = VectorMode::R;
 #else
@@ -117,10 +120,25 @@ ALWI void gates(uint32_t base = 0) {
     cb_push_back(factors, 2);
 }
 
-// Only the upper four rows are consumed. The short rounding option
-// remains independent from the length of these arithmetic loops.
+// Four rows per user, two rows per SFPU step.
+#ifdef NEMO_PAIRED_SOLVE
+constexpr int read_steps = active_steps;
+constexpr VectorMode read_mode = active_mode;
+#ifdef TRISC_MATH
+inline void second_user_rows() {
+    // Replace rows 4..7 in DST 0 and 1 with the same rows from DST 2 and 3.
+    // Keep both products in fp32 through the subsequent subtraction.
+    for (uint32_t i = 0; i < 2; ++i) {
+        sfpi::dst_reg[2] = sfpi::vFloat(sfpi::dst_reg[66]);
+        sfpi::dst_reg[34] = sfpi::vFloat(sfpi::dst_reg[98]);
+        sfpi::dst_reg++;
+    }
+}
+#endif
+#else
 constexpr int read_steps = (NEMO_READOUT_MODE & 1) ? 2 : 8;
 constexpr VectorMode read_mode = (NEMO_READOUT_MODE & 1) ? VectorMode::R : VectorMode::RC;
+#endif
 
 template <int op>
 ALWI void row_scalar(uint32_t dst, uint32_t bits) {
@@ -308,6 +326,19 @@ ALWI void system_matrices(uint32_t state) {
             matmul_tiles(unit, state, i, 2 * i + j, j);
         }
     }
+#ifdef NEMO_PAIRED_SOLVE
+    cb_wait_front(58, 8);
+    reconfig_data_format<SrcOrder::Reverse>(unit, 58);
+    matmul_init(unit, 58);
+    for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t j = 0; j < 2; ++j) {
+            matmul_tiles(unit, 58, i, 2 * i + j, 2 + j);
+        }
+    }
+    binop_with_scalar_tile_init();
+    MATH((_llk_math_eltwise_unary_sfpu_params_(second_user_rows, 0, VectorMode::R)));
+    cb_pop_front(58, 8);
+#endif
     reconfig_data_format_srca(vector_exact);
     copy_init(vector_exact);
     copy_tile(vector_exact, 4, 2);
@@ -330,15 +361,20 @@ ALWI void system_matrices(uint32_t state) {
 }
 
 ALWI void mask_innovations() {
-    cb_reserve_back(innovations, 2);
+#ifdef NEMO_PAIRED_SOLVE
+    constexpr uint32_t count = 4;
+#else
+    constexpr uint32_t count = 2;
+#endif
+    cb_reserve_back(innovations, count);
     tile_regs_acquire();
     reconfig_data_format(gated, logits);
     mul_init(gated, logits);
-    for (uint32_t j = 0; j < 2; ++j) {
-        mul_tiles(gated, logits, j, 5, j);
+    for (uint32_t j = 0; j < count; ++j) {
+        mul_tiles(gated, logits, j % 2, 5 + 6 * (j / 2), j);
     }
-    emit(innovations, 2);
-    cb_push_back(innovations, 2);
+    emit(innovations, count);
+    cb_push_back(innovations, count);
 }
 
 // U = R + C(R + C(R + C R)). Rows 0..2 are the three ordered innovations.
@@ -418,7 +454,12 @@ ALWI void update(uint32_t state) {
     cb_pop_front(exact, 8);
     cb_push_back(state, 8);
     cb_push_back(exact, 8);
-    cb_pop_front(column, 4);
+#ifdef NEMO_PAIRED_SOLVE
+    if (state == 58)
+#endif
+    {
+        cb_pop_front(column, 4);
+    }
     cb_pop_front(innovations, 2);
     cb_wait_front(state, 8);
     cb_wait_front(exact, 8);
@@ -478,7 +519,12 @@ void kernel_main() {
     conv();
 #endif
 #endif
-    for (uint32_t u = 0; u < get_arg_val<uint32_t>(2); ++u) {
+#ifdef NEMO_PAIRED_SOLVE
+    constexpr uint32_t systems = 1;
+#else
+    const uint32_t systems = get_arg_val<uint32_t>(2);
+#endif
+    for (uint32_t u = 0; u < systems; ++u) {
 #ifdef NEMO_BOTH_GATES
         const uint32_t state = u ? 58 : 28;
 #ifndef NEMO_PAIRED_CONV
@@ -529,11 +575,18 @@ void kernel_main() {
         cb_pop_front(vector_exact, 10);
         cb_pop_front(vectors, 10);
 #endif
+#ifdef NEMO_PAIRED_SOLVE
+        cb_pop_front(factors, 4);
+        cb_pop_front(logits, 12);
+#else
         cb_pop_front(factors, 2);
         cb_pop_front(logits, 6);
+#endif
     }
 #ifdef NEMO_PAIRED_CONV
+#ifndef NEMO_PAIRED_SOLVE
     cb_wait_front(column, 8);
+#endif
     update(28);
     update(58);
 #endif

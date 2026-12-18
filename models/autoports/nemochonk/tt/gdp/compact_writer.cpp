@@ -47,10 +47,18 @@ void kernel_main() {
     };
     for (uint32_t u = 0; u < rows; ++u) {
         uint32_t item = head_item(get_arg_val<uint32_t>(5), head, u);
-        cb_wait_front(38, 2);
+#ifdef NEMO_PAIRED_SOLVE
+        const uint32_t query = 3 + 4 * u;
+        if (!u)
+#else
+        constexpr uint32_t query = 3;
+#endif
+        {
+            cb_wait_front(38, 2);
+        }
         stamps.mark(1 + u * 2);
         for (uint32_t i = 0; i < 4; ++i) {
-            const uint32_t src = get_read_ptr(38) + 3 * 32 + (i / 2) * 2048 + (i % 2) * 512;
+            const uint32_t src = get_read_ptr(38) + query * 32 + (i / 2) * 2048 + (i % 2) * 512;
 #ifdef NEMO_TILED_READOUT
             // A worker contributes two consecutive users of the same head.
             const uint32_t row = item / 6;
@@ -71,7 +79,12 @@ void kernel_main() {
 #endif
         }
         noc_async_write_barrier();
-        cb_pop_front(38, 2);
+#ifdef NEMO_PAIRED_SOLVE
+        if (u)
+#endif
+        {
+            cb_pop_front(38, 2);
+        }
         // The last state's update is independent of its readout. Overlap the
         // update with the down projection and flush it before kernel exit.
         if (u + 1 == rows) {

@@ -134,6 +134,9 @@ void kernel_main() {
         src += u * 8192;
 #endif
         uint32_t vec = get_write_ptr(24);
+#ifdef NEMO_PAIRED_SOLVE
+        vec += u * 4 * 64;
+#endif
         uint32_t scalar = get_write_ptr(25);
         auto sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scalar);
         if (!u) {
@@ -150,6 +153,10 @@ void kernel_main() {
             for (uint32_t r = 0; r < 4; ++r) {
                 for (uint32_t c = 0; c < r; ++c) {
                     sc[4 * 1024 + r * 16 + c] = 0xbf80;
+#ifdef NEMO_PAIRED_SOLVE
+                    // Strict lower triangle within each user, zero between users.
+                    sc[4 * 1024 + (4 + r) * 16 + 4 + c] = 0xbf80;
+#endif
                 }
             }
             for (uint32_t r = 0; r < 3; ++r) {
@@ -200,7 +207,7 @@ void kernel_main() {
 #else
         cb_push_back(27, 8);
 #endif
-#ifdef NEMO_PIPELINED
+#if defined(NEMO_PIPELINED) && !defined(NEMO_PAIRED_SOLVE)
         if (u) {
             cb_reserve_back(24, 10);
             cb_reserve_back(39, 10);
@@ -219,6 +226,9 @@ void kernel_main() {
             for (uint32_t i = 0; i < 64; ++i) {
                 uint32_t off = (6 + i / 32) * 4096 + 3 * 64 + (i / 16 % 2) * 1024 + (i % 16) * 4;
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vec + off) = uint32_t(w[2816 + i]) << 16;
+#ifdef NEMO_PAIRED_SOLVE
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vec + off + 4 * 64) = uint32_t(w[2816 + i]) << 16;
+#endif
             }
         }
         stamps.mark(1 + u * 3);
@@ -231,8 +241,16 @@ void kernel_main() {
             auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(from);
             // beta[3] = 1 for the query. Fill two BF16 values per store.
             auto pair = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(to);
+#ifdef NEMO_PAIRED_SOLVE
+            // The first sigmoid produces both users' betas. The second call
+            // to gates() is still needed for its independent decay.
+            auto other = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base + 6016);
+            for (uint32_t r = 0; r < (to == scalar ? 8u : 4u); ++r) {
+                const uint32_t value = (r % 4 == 3 ? 0x42a0 : r < 4 ? x[r] : other[r - 4]) * 0x10001u;
+#else
             for (uint32_t r = 0; r < 4; ++r) {
                 const uint32_t value = (r == 3 ? 0x42a0 : x[r]) * 0x10001u;
+#endif
                 for (uint32_t i = 0; i < 8; ++i) {
                     pair[r * 8 + i] = value;
                     pair[128 + r * 8 + i] = value;
@@ -253,6 +271,16 @@ void kernel_main() {
             noc_async_read(get_noc_addr(scalar), scalar + 6 * 2048, 6 * 2048);
 #endif
             noc_async_read_barrier();
+#ifdef NEMO_PAIRED_SOLVE
+            // Only the second user's K rows contribute to its state update.
+            auto mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scalar + 11 * 2048);
+            for (uint32_t face = 0; face < 2; ++face) {
+                for (uint32_t i = 0; i < 24; ++i) {
+                    mask[face * 128 + i] = 0;
+                    mask[face * 128 + 32 + i] = 0x3f803f80;
+                }
+            }
+#endif
             publish_gates(src + 3 * 2048 + 1408, scalar);
 #ifdef NEMO_BOTH_GATES
             publish_gates(base + 6016, scalar + 6 * 2048);
@@ -345,8 +373,13 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_pop_front(23, 1);
-        cb_push_back(24, 10);
-        cb_push_back(39, 10);
+#ifdef NEMO_PAIRED_SOLVE
+        if (u)
+#endif
+        {
+            cb_push_back(24, 10);
+            cb_push_back(39, 10);
+        }
         stamps.mark(3 + u * 3);
 #ifdef NEMO_PAIRED_CONV
         if (u) {

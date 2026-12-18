@@ -109,6 +109,10 @@ def bind_mixer(layer, b, site, res, out, batch):
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
         readout_mode = getattr(stage, "batch_readout_mode", None)
+        if schedule & 64:
+            assert tail_state and both_gates and not stage.round_compact
+            for kernel in fragment:
+                kernel.defines = [*kernel.defines, ("NEMO_PAIRED_SOLVE", "1")]
         if schedule & 12:
             assert both_gates
             fragment[0].defines = [
