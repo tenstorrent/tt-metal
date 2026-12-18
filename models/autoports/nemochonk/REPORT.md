@@ -1,4 +1,4 @@
-Current item: Keep long attention multicast paths within disjoint column pairs | Started 2026-12-18T22:56:40Z | Next: Check repeated timing at 196608 and both pilot transitions | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Check the expert input reorder and work balance across all 28 layers | Started 2026-12-18T22:57:48Z | Next: Promote measured gains to the worker for matched accuracy and speed | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -505,28 +505,29 @@ Current DSA fit after 32768 with x = midpoint / 1048576 gives 12.276 + 12.976x �
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 22:31:24 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1236 completed attempts, including 131 nonzero exits. See entries [1–800](device_jobs.csv), 801–1236 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 22:58:27 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1249 completed attempts, including 134 nonzero exits. See entries [1–800](device_jobs.csv), 801–1249 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,902.4940 API-equivalent · 3,525,948,378 tokens
+$1,940.2421 API-equivalent · 3,593,940,823 tokens
 
-21.3270 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+21.7780 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3516769401 | 3485731918 | 0 | 6482638 | 3523252039 | 1901.8982 | 106.5441 |
+| gpt-6.3-astra | 3584650252 | 3552805922 | 0 | 6594232 | 3591244484 | 1939.6463 | 108.9757 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3519446960 | 3488335650 | 0 | 6501418 | 3525948378 | 1902.4940 | 21.3270 |
+| Total (elapsed) | 3587327811 | 3555409654 | 0 | 6613012 | 3593940823 | 1940.2421 | 21.7780 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1436695556 | 1424726633 | 0 | 2191184 | 1438886740 | 753.2894 | 21.3270 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 512267270 | 507649087 | 0 | 1028993 | 513296263 | 281.1648 | 21.0881 |
+| main | 1478285838 | 1465983465 | 0 | 2243942 | 1480529780 | 774.5701 | 21.7780 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 515381890 | 510757739 | 0 | 1031294 | 516413184 | 282.5481 | 21.6975 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 798274272 | 790927110 | 0 | 1720183 | 799994455 | 443.9555 | 20.8122 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 816928790 | 809240265 | 0 | 1764156 | 818692946 | 455.7705 | 21.6277 |
 | 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 29100840 | 28590954 | 0 | 68365 | 29169205 | 18.2501 | 1.0326 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 21.3033 |
-| Total (elapsed) | 3519446960 | 3488335650 | 0 | 6501418 | 3525948378 | 1902.4940 | 21.3270 |
+| 01a28b59-2bc3-7bf3-a4c8-ce43187e800a | 4521431 | 4395365 | 0 | 12562 | 4533993 | 3.2692 | 0.1036 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 21.7554 |
+| Total (elapsed) | 3587327811 | 3555409654 | 0 | 6613012 | 3593940823 | 1940.2421 | 21.7780 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1128,8 +1129,21 @@ $1,902.4940 API-equivalent · 3,525,948,378 tokens
 | Overlap first expert weight reads with the preceding GDP reduction | 6999670 | 6904191 | 0 | 19352 | 7019022 | 4.2996 | 0.0700 |
 | Compare four-lane T128 expert prefill against inherited HiFi4 | 712517 | 706613 | 0 | 1474 | 713991 | 0.3888 | 0.0075 |
 | Check B16 expert NoC assignments and compact routing using release weights | 6468182 | 6376372 | 0 | 11302 | 6479484 | 3.7371 | 0.0538 |
-| Measure projection delivery into the GDP receive ring and verify exact output | 151006 | 150036 | 0 | 302 | 151308 | 0.0799 | -0.0000 |
-| Total (elapsed) | 3519446960 | 3488335650 | 0 | 6501418 | 3525948378 | 1902.4940 | 21.3270 |
+| Measure projection delivery into the GDP receive ring and verify exact output | 1554267 | 1541967 | 0 | 2097 | 1556364 | 0.7991 | 0.0176 |
+| Use the slowest bank reads to pick virtual channels for T4096 experts | 1681498 | 1670951 | 0 | 2685 | 1684183 | 0.8602 | 0.0179 |
+| Check prefix reuse in the larger conversation pool against cold HTTP turns | 871294 | 866949 | 0 | 860 | 872154 | 0.4159 | 0.0086 |
+| Verify FP32 history and state coverage on the million-token teacher | 2936485 | 2920533 | 0 | 3614 | 2940099 | 1.4404 | 0.0288 |
+| Prove the 64-row GDP projection schedule on a complete 128-token prompt | 9247577 | 9181809 | 0 | 10500 | 9258077 | 4.6189 | 0.0594 |
+| Include the seven recurrent matrix products in prefill floor accounting | 4142715 | 4095937 | 0 | 8257 | 4150972 | 2.3429 | 0.0410 |
+| Prepare versioned speed and precision runs for the release profiles | 2024235 | 1979697 | 0 | 8654 | 2032889 | 1.4943 | 0.0335 |
+| Find the limiting resource in the 4096-row split-expert pipeline | 7322758 | 7247049 | 0 | 13350 | 7336108 | 4.0385 | 0.0462 |
+| Check the release profiles against the completed CPU references | 3092446 | 3082901 | 0 | 4169 | 3096615 | 1.4763 | 0.0167 |
+| Check masked timing counters and compare long attention schedules | 4815402 | 4777578 | 0 | 7360 | 4822762 | 2.5080 | 0.0301 |
+| Reduce the cost of irregular K and V reads in 32K attention | 10165466 | 9851561 | 0 | 23268 | 10188734 | 7.3826 | 0.0658 |
+| Find the source of the repeated long-attention stall at prefix 196608 | 15360049 | 15258368 | 0 | 20656 | 15380705 | 7.7430 | 0.0554 |
+| Keep long attention multicast paths within disjoint column pairs | 3361645 | 3308074 | 0 | 4119 | 3365764 | 1.9166 | 0.0191 |
+| Check the expert input reorder and work balance across all 28 layers | 1456020 | 1440666 | 0 | 2307 | 1458327 | 0.7914 | 0.0108 |
+| Total (elapsed) | 3587327811 | 3555409654 | 0 | 6613012 | 3593940823 | 1940.2421 | 21.7780 |
 <!-- cost-end -->
 
 ## Experiments from 20:28 UTC, 18 December
@@ -1428,3 +1442,7 @@ serving.release combines all prescribed measurements and evaluations with three 
 22:54 UTC. Eight-thread independent 16K replay through L48 matched the million-token prefix exactly on 150994944 residual values. 388.70 s CPU. See reference/notes.md. Attention investigation estimate 0.30 h. 1797634174 passed exact T4096 outputs with prefixes through 196608, including full cache at 196608. Repeated timing stopped after the 512-row control at 22:51:22. At this position handoff is disabled in the running kernel. Isolate the pilot cutoff and shared data paths. One tool inspection request was aborted before dispatch. No changes resulted.
 
 22:56 UTC. 1797634174 tripped the watchdog at 22:54:27. Triage completed and QB2 reset with 60 s cooldown, next job at 22:56:20. Diagnosis and prototype 0.055 h. Chip 3 BRISC multicast at (6,0) waits inside noc_async_write_barrier at ring.hpp:77, missing 16 ACKs. (10,8) waits to post a multicast, missing 32 ACKs. Both have one unsent request on NoC 0. Their readers have all received 116/111 groups respectively and returned enough credits. This rules out a blocked selector on those paths. The two streams crossed wrapping routes. The opt-in placement keeps each multicast in a separate two-column strip. Source shares the first receiver column and injects toward increasing x,y on NoC0 or decreasing x,y on NoC1. No packet wraps an edge. For this grid each of five ordinary streams still has a single destination rectangle, same injection floor as before. Cost of avoiding the hang should be small. 364 simulated 11-column maps verified all 110 worker assignments and direction constraints, 241+7 CPU checks passed. Test repeated exact windows at both pilot thresholds and maximum. The 0.103 h CPU router investigation predicts 357→78 at row 64 with a score difference of 0.00006035 before rounding, diagnostic queued.
+
+22:58 UTC. 1797634580 at 733f63981b T4096 aligned reorder pass, exact L5/27. Control / first half / second half / both 9309.45/9243.74/9209.03/9194.42 and 9330.31/9238.70/9233.57/9180.31 µs. Mean gain 133 µs projects to 29.7 ms at T32768. 1797634617 same commit and two layers passed. L5 lane bias 0/7/9/12/16 9315.12/9288.40/9298.74/9274.24/9306.80. L27 9329.87/9282.40/9312.12/9302.41/9295.10 µs. Bias 7 or 12 alone may save 8 ms at T32768, below the 54 ms predicted because shared expansion remains on the critical path. Board 36 and 44 s. Test the interaction with reordering across all 28 layers. Estimate 0.06 h host and 0.05 h board.
+
+22:58 UTC. Reorder scheduling 0.010 h, 242+7 CPU tests passed. 1797634661 at 89551b4316 T8192 dense local replay identical, 7877.4 µs or .962 µs/token. Verify integrated prompt after DSA and other stage checks.

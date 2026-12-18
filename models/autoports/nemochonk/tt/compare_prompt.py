@@ -21,7 +21,19 @@ def schedules():
     }
 
 
-def compare(rt, trace, build, read, repeats, index):
+def local_schedules():
+    """Vary the two 2048-row latent-column halves and the W2 lane counts."""
+    return {
+        "first_half": dict(dram_reorder=1),
+        "second_half": dict(dram_reorder=2),
+        "all": dict(dram_reorder=3),
+        "all_bias7": dict(dram_reorder=3, lane_bias=7),
+        "all_bias12": dict(dram_reorder=3, lane_bias=12),
+        "bias7": dict(lane_bias=7),
+    }
+
+
+def compare(rt, trace, build, read, repeats, index, plan=None):
     def run(name, target):
         rt.replay(target)
         rt.sync()
@@ -40,7 +52,7 @@ def compare(rt, trace, build, read, repeats, index):
 
     expected = read()
     results = dict(first=run("first", trace))
-    choices = list(schedules().items())
+    choices = list((schedules() if plan is None else plan).items())
     if index % 4 >= 2:
         choices.reverse()
     for name, settings in choices:
@@ -74,6 +86,11 @@ def prepare_experts(p, model):
     # Populate every additional program cache entry before the first
     # trace. Use ordinary one-token warmup data and valid layer inputs.
     p.expert_trials = {}
+    # Slot reuse uses the original global plan and is incompatible
+    # with the lane-local records. Compare against the active control.
+    p.expert_schedules = local_schedules() if Prompt.local_plans else schedules()
+    if Prompt.local_plans:
+        assert Prompt.dram_reorder == 0 and Prompt.lane_bias == 0
     p.inputs([1], 0, 0)
     for index, (kind, op) in enumerate(zip("I" + model.pattern, p.bindings[4096].programs, strict=True), -1):
         op()
@@ -83,7 +100,7 @@ def prepare_experts(p, model):
         if not layer.dual:
             raise ValueError("Comparisons require split weights")
         trials = p.expert_trials[index] = {}
-        for settings in schedules().values():
+        for settings in p.expert_schedules.values():
             trial = bind_schedule(Prompt, p, layer, index, settings)
             trial()
             trials[tuple(settings.items())] = trial
@@ -104,4 +121,4 @@ def check(p, model, index, trace, repeats):
     def read():
         return [ttnn.to_torch(t).contiguous().clone() for t in ttnn.get_device_tensors(dst)]
 
-    return compare(p.rt, trace, build, read, repeats, index)
+    return compare(p.rt, trace, build, read, repeats, index, p.expert_schedules)

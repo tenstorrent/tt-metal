@@ -58,6 +58,26 @@ class ComparePrompt(unittest.TestCase):
         self.assertEqual(len(runtime.traces), 4 * len(times))
         return list(times)
 
+    def test_lane_local(self):
+        from .compare_prompt import local_schedules
+
+        plan = local_schedules()
+        seen = []
+        runtime = Runtime()
+        row = torch.arange(16, dtype=torch.bfloat16)
+
+        def build(settings):
+            seen.append(settings)
+            return lambda: None
+
+        with redirect_stdout(StringIO()):
+            values = compare(runtime, lambda: None, build, lambda: [row.clone() for _ in range(4)], 3, 6, plan)
+        self.assertEqual(seen, list(reversed(plan.values())))
+        self.assertEqual(list(values), ["first", *reversed(plan), "last"])
+        self.assertFalse(runtime.live)
+        self.assertEqual({v.get("dram_reorder", 0) for v in seen}, {0, 1, 2, 3})
+        self.assertEqual({v.get("lane_bias", 0) for v in seen}, {0, 7, 12})
+
     def test_order(self):
         plan = list(schedules())
         self.assertEqual(self.trial(5), ["first", *plan, "last"])
