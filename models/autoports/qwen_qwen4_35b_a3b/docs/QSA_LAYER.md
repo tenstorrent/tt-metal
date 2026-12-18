@@ -448,3 +448,49 @@ Not kept:
   - Without LDMSEL the margin is 592 B, as in r56 to r60.
   - To come back, the bins must fit inside the 1024 words, or the stack need must be measured first.
 - **QSA_SGSEL** (sampled two-round gather select for G > 8 and nb > 1024, aimed at the B1 32K radix at about 56 µs): built (b8fef112e38) but never run on the device. It requires QSA_LDMSEL, so it is inactive.
+
+## Token-contiguous K/V layout (design note, r76): not worth building after PLIST
+
+**Verdict.** The bound now says about 0 gain, so do not build it. The note below is kept for when the chunk loop stops being compute-bound.
+
+- **Bound.** QSA_XREAD2K replaces each block's 32 reads of 128 B with one 2 KB read, which is exactly what this layout would issue. The math is unchanged and the results are wrong (bound only). Measured on frozen efac9108c01, r76, with PLIST on:
+
+| case | as-is | 2 KB reads | delta |
+|---|---|---|---|
+| B32 32K | 1193.0 µs | 1187.7 µs | -5 µs |
+| B32 4K | 777.9 µs | 774.4 µs | -3.5 µs |
+| B1 32K | 261.8 µs | 262.1 µs | 0 |
+| B1 4K | 242.5 µs | 242.6 µs | 0 |
+
+- **Why the earlier bound no longer holds.** Before PLIST (r70) the same bound was 1459 → 1033 µs. That gap came from the chunk plan's 8192-key passes, which held back the request issue. With the compact list (PLIST, B32 32K 1461 → 1193 µs, whole model -2.7 ms per step with ROUTES=text), the K/V phase is about 570 µs at B32 32K.
+  - That is 64 chunks per user on one core, about 8.9 µs per chunk.
+  - It is now paced by the TRISC chunk math (8 S matmuls, softmax, 8 PV matmuls on 32-token chunks), not by the read requests.
+  - The layout would also add a tilize on that same TRISC, so it would most likely be slower.
+- **The levers that remain at B32 32K** are compute ones: more ATT cores per user (G = 2 to 3 using the idle HC/PROJ cores), and 64-token chunks to halve the per-chunk fixed cost.
+
+The design, for when the chunk loop is no longer compute-bound:
+
+- **Layout.**
+  - K and V become ROW_MAJOR [nbs, 1, 16, 1024] bf16. One 2 KB page row holds 4 tokens × 256 dims, so a 4-token block is one contiguous 2 KB row.
+  - The pool keeps the same pages: still paged, the same 64-token block, the same vLLM block table and page ids. Only the bytes inside a 32 KB page are reordered (token-major instead of 16 tiles in faces).
+  - idx_raw and idx_comp stay TILE.
+- **Writers that change.**
+  - `kernels/qsa_layer.cpp: att_ncrisc`. The tail K/V rmw_row calls (A_KC, A_VC) become a plain 512 B write of the new token's row at row (pos % 4) of page row (pos % 64) / 4. No read is needed.
+  - `tt/prefill.py: Qwen4Prefill._qsa_aligned` and `Qwen4Prefill.qsa` → `fill_paged`. ttnn.experimental.paged_fill_cache needs TILE, so this needs a ROW_MAJOR paged fill: either a small DM-only op writing 2 KB rows by page table, or a check whether paged_fill_cache accepts ROW_MAJOR.
+  - `tt/prefill.py: Qwen4State.__init__` allocates the RM tensors.
+- **Readers that change.**
+  - `kernels/qsa_layer.cpp: gather_blk / RunGather / gather_full`. These are called from `att_ncrisc` (K) and `att_brisc` (V); each becomes one 2 KB read per block into a row-major chunk buffer.
+  - TRISC `attn` (kernels/qsa.hpp) needs a tilize of 8 K and 8 V tiles per 32-token chunk before the S and PV matmuls.
+  - Prefill `chunked_scaled_dot_product_attention_ext` in `_qsa_aligned` and `qsa` requires TILE K/V. It needs a tilized gather of the context pages into a transient TILE tensor per layer: 32 MB per chip at 32K, 256 MB at 256K, freed after the layer.
+  - `Qwen4Prefill.prefix_rows` gets simpler, because the data is already RM.
+  - Tooling: tests/test_prefill.py:174, tests/debug_snapshot.py:72, tests/acc_decode.py:684, and the Kp/Vp builder in tests/test_fused_qsa_layer.py.
+  - generator_vllm.py touches only GDN/indexer state, not K/V, so it does not change.
+- **DRAM.** The persistent cost is 0: a [16, 1024] RM page is 32 KB, the same as the 16-tile page. The only addition is prefill's transient TILE gather.
+- **Effect.** B1 4K and B1 32K: 0 (bound above; the B=1 K/V phase is about 20 to 40 µs spread over 43 cores). B32 4K: -3.5 µs; B32 32K: -5 µs per layer, about -0.05 ms per step, before the tilize cost, which would more than cancel it.
+- **Hours.** About 16 to 20: decode reader, writer and TRISC tilize about 6; prefill RM fill and tilized gather on both paths about 6; tooling readers about 2; tests and whole-model checks about 4.
+- **Test plan.**
+  - Keep a QSA_KVRM switch during the work.
+  - test_fused_qsa_layer: RM vs TILE layout on the same inputs, outputs bit-identical. The same bf16 values reach the same tiles, so the matmuls are identical.
+  - test_prefill: K/V pages equal as bytes after a reorder, and prefill logits bit-identical RM vs TILE.
+  - acc_decode / time_decoder: tokens and logits bit-identical over a short greedy run at B=1 and B=32.
+  - Then served-check (batched equals solo, session reuse).

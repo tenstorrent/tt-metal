@@ -1241,6 +1241,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 const uint32_t rk = (TOPK * 3 / 2) / st + 1;
                 T0 = ns > rk ? qsa_kth_largest(lq, ns, rk) : 0;
             }
+            stamp<cb_ts>(28);
             uint32_t n = 0;
             for (uint32_t e = 0; e < nk; e++) {
                 const uint32_t v = ck[e];
@@ -1264,6 +1265,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 }
                 qa = lq;
             }
+            stamp<cb_ts>(30);
             const uint32_t T = qsa_kth_largest(qa, n, TOPK);
             gt = 0;
             for (uint32_t e = 0; e < n; e++) {

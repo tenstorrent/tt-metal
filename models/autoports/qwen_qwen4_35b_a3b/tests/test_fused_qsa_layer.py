@@ -461,6 +461,8 @@ def main():
             dbgm=dev(torch.zeros(32, nbmax, dtype=torch.int32), md, ttnn.int32, layout=RM),
             dbgsw=nbmax * 4,
         )
+        if os.environ.get("NOSELDBG", "0") == "1":  # timing only: no score dump / selection mask (no selection check)
+            del t["dbgs"], t["dbgm"]
         if DBG:
             t["dbga"] = dev(torch.zeros(NATT * DUMP_N, 1024), md, ttnn.float32, shard=False, layout=RM)
         rb_cfg = ttnn.MemoryConfig(
@@ -552,12 +554,13 @@ def main():
                     cerr = max(cerr, (ccb[c, (NPS + u) * 16 + g] - gold["comp"][u]).abs().max().item())
         print(f"cache writes maxabs: K {kerr:.4f} V {verr:.4f} raw {rerr:.4f} comp {cerr:.4f} (bf16 rounding ~1e-2)")
         # selection
-        dbgs = back(t["dbgs"], md).view(2, 32, nbmax).view(torch.int32)
+        seldbg = "dbgs" in t
+        dbgs = back(t["dbgs"], md).view(2, 32, nbmax).view(torch.int32) if seldbg else None
         dbgt = back(t["dbgt"], md).view(2, 32, 16)
-        dbgm = back(t["dbgm"], md).view(2, 32, nbmax)
+        dbgm = back(t["dbgm"], md).view(2, 32, nbmax) if seldbg else None
         nmis = nties = 0
         dsel_all = {}
-        for u in gold["sel"]:
+        for u in gold["sel"] if seldbg else []:
             p = int(pos[u])
             nb = (p + 1) // 4
             for c in range(2):
@@ -774,6 +777,11 @@ def main():
                         f"chip{c} selection per core (max over cores) us: total {sel_us(20, 21)}, sample {sel_us(20, 28)}, "
                         f"collect {sel_us(28, 29)}, quickselect {sel_us(29, 31)}"
                     )
+                    if int(back(t["dbgt"], md).view(2, 32, 16)[c, 0, 2]) == 1:  # QSA_STREAM window select stamps
+                        print(
+                            f"chip{c} stream selection us: sample {sel_us(20, 28)}, collect {sel_us(28, 30)}, "
+                            f"quickselect {sel_us(30, 29)}, take {sel_us(29, 31)}, list+debug {sel_us(31, 21)}"
+                        )
                 if B == 1:  # radix rounds (BRISC stamps 28 + 4 r: sent, leader all in, merged, result back), us
                     ld, k0 = LDR[0], st[A, 1, 20].max()
                     us = lambda v: round(float(v - k0) / 1350, 1)  # noqa: E731
