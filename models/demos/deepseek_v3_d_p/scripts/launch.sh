@@ -13,7 +13,7 @@
 #   │                      │    (CPU / DRAM)      │
 #   └──────────────────────┴──────────────────────┘
 #
-# Usage:  MODEL=KIMI_K2_7 [TRACE_ID=notrace] [TRIAGE=1 [HANG_SECS=120]] \
+# Usage:  MODEL=GLM5_3 [TRACE_ID=notrace] [TRIAGE=1 [HANG_SECS=120]] \
 #         ./launch.sh [loop_count] [log_name]
 #
 # Both args are optional: loop_count defaults to 20, and log_name defaults to
@@ -26,8 +26,8 @@ SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 TT_METAL_HOME="${TT_METAL_HOME:-/data/$USER/tt-metal}"
 
 if [ -z "${MODEL:-}" ]; then
-  echo "ERROR: set MODEL to one of: KIMI_K2_7 | GLM5_3" >&2
-  echo "  e.g.  MODEL=KIMI_K2_7 $0 20" >&2
+  echo "ERROR: set MODEL to one of: GLM5_3" >&2
+  echo "  e.g.  MODEL=GLM5_3 $0 20" >&2
   exit 1
 fi
 
