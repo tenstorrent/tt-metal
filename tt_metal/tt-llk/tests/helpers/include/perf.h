@@ -558,6 +558,23 @@ inline void _perf_math_unpack_to_dest_handshakes(
 }
 #endif
 
+#if defined(LLK_TRISC_UNPACK) && !defined(ARCH_QUASAR)
+#include "cunpack_common.h"
+
+// MATH_ISOLATE unpack stand-in for unpack to dest with 32-bit input: the unpack thread's half of the per-tile handshake, without
+// reading L1 or touching the unpacker config. Takes math's Dest index from the mailbox, waits for the Dest slot, then posts
+// UNPACK_TO_DEST to release the tile; the datacopy's math_unpack_to_dest_math_ready / math_unpack_to_dest_tile_ready pair blocks on it.
+inline void _perf_unpack_to_dest_handshakes(const std::uint32_t tiles = 1)
+{
+    for (std::uint32_t tile = 0; tile < tiles; ++tile)
+    {
+        (void)ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+        ckernel::unpacker::wait_for_dest_available();
+        ckernel::t6_semaphore_post<ckernel::p_stall::UNPACK0>(ckernel::semaphore::UNPACK_TO_DEST);
+    }
+}
+#endif
+
 template <PerfRunType RUN_TYPE>
 inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
 {
