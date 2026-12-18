@@ -19,7 +19,7 @@ from ..tt.decoder.bench import telemetry
 from ..tt.decoder.graph import Backbone, Plan, cache_pages
 from ..tt.decoder.variants import VARIANTS, schedule
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, check_pages
-from ..tt.roofline import VISITS, fpu_s, prefill_macs
+from ..tt.roofline import GBPS, VISITS, fpu_s, prefill_macs, suffix_bytes
 from ..tt.tail import LOCAL
 from ..tt.wide.sequence import Sequence
 from .history import History
@@ -71,6 +71,52 @@ def measure(profile, plan, tokens, pos, table):
     return expected
 
 
+def suffix(plan, start, elapsed, result, paired_visits):
+    """Replay at a page boundary for route recording, outside the timed interval."""
+    mesh = plan.net.mesh
+    n = plan.valid
+    assert n == CHUNK and start == plan.start and start % BLOCK == 0
+    records = [
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([n // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        for _ in VISITS
+    ]
+    logits = plan.run(exact=True, records=records)
+    torch.testing.assert_close(plan.net.tail.to_host(logits), result, rtol=0, atol=0)
+    # One 32-bit tile per 32 tokens. Restore face order for the
+    # 16-word assignment record of each row (first eight are IDs).
+    data = torch.stack([ttnn.to_torch(ttnn.get_device_tensors(t)[0]).view(torch.int32) for t in records])
+    routes = (
+        data.reshape(len(VISITS), -1, 2, 16, 2, 16)
+        .transpose(3, 4)
+        .reshape(len(VISITS), -1, 64, 16)[:, :, :32, :8]
+        .reshape(len(VISITS), n, 8)
+    )
+    counts = suffix_bytes(routes, start, scaled=plan.net.scaled, paired_visits=paired_visits)
+    unions = [layer.unique().numel() for layer in routes]
+    read = counts.total() / GBPS / 1e9
+    fpu = fpu_s(prefill_macs(n, start).total(), 1350, 4)
+    print(
+        "suffix",
+        start,
+        n,
+        "s",
+        elapsed,
+        "FPU_s",
+        fpu,
+        "DRAM_s",
+        read,
+        "experts",
+        sum(unions),
+        "util",
+        max(fpu, read) / elapsed,
+        "bytes",
+        dict(counts),
+        flush=True,
+    )
+
+
 def run(mesh, options):
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts"
     text = torch.load(root / "long" / "ids.pt", weights_only=True, map_location="cpu").int()
@@ -120,6 +166,8 @@ def run(mesh, options):
         elapsed = perf_counter() - t
         assert torch.isfinite(result).all()
         print("prefix", start, start + n, elapsed, flush=True)
+        if start in (4096, 32768, CONTEXT - CHUNK):
+            suffix(seq.prompts[n], start, elapsed, result, plans[1][0].paired_visits)
         return elapsed
 
     def point(n, duration):
@@ -157,6 +205,8 @@ def run(mesh, options):
             elapsed += prompt(start, CHUNK)
             if start + CHUNK in (4096, 32768, CONTEXT):
                 point(start + CHUNK, elapsed)
+        if options.length < CONTEXT:
+            prompt(options.length, CHUNK)
     finally:
         seq.close()
         for pair in plans.values():

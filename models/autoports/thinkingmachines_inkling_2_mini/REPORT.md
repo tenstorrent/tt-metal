@@ -1,4 +1,4 @@
-Current item: implement server-side teacher forcing for recorded SWE turns | started 2026-12-18 19:13:45 UTC | next: verify CPU counters, audit both SWE results, and time the fused variants | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: time cached suffixes with real expert unions | started 2026-12-18 19:19:46 UTC | next: audit SWE-short results and compare precision at 32K | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,30 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 18:59:58 UTC
+## Run cost at 2026-12-18 19:19:46 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$344.3245 API-equivalent · 645,315,383 tokens
+$372.0540 API-equivalent · 695,898,401 tokens
 
-3.6242 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+3.9543 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 639456590 | 634304791 | 0 | 1210758 | 640667348 | 343.3666 | 17.2338 |
-| gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 644076745 | 638810690 | 0 | 1238638 | 645315383 | 344.3245 | 3.6242 |
+| gpt-6.3-astra | 689206292 | 683609708 | 0 | 1318396 | 690524688 | 370.9524 | 18.5158 |
+| gpt-6.2-sol | 5341715 | 5211477 | 0 | 31998 | 5373713 | 1.1016 | 0.3533 |
+| Total (elapsed) | 694548007 | 688821185 | 0 | 1350394 | 695898401 | 372.0540 | 3.9543 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 236583691 | 234466348 | 0 | 438430 | 237022121 | 128.2625 | 3.6242 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 155892417 | 154623777 | 0 | 323403 | 156215820 | 84.9348 | 3.6118 |
+| main | 262024435 | 259738057 | 0 | 476687 | 262501122 | 141.2537 | 3.9543 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 167424927 | 166053890 | 0 | 352662 | 167777589 | 91.4963 | 3.9030 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 133136617 | 132217457 | 0 | 257469 | 133394086 | 70.5390 | 3.4278 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.6011 |
-| Total (elapsed) | 644076745 | 638810690 | 0 | 1238638 | 645315383 | 344.3245 | 3.6242 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 145913065 | 144820552 | 0 | 297591 | 146210656 | 78.5720 | 3.7598 |
+| 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 721560 | 705578 | 0 | 4118 | 725678 | 0.1437 | 0.1729 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.9299 |
+| Total (elapsed) | 694548007 | 688821185 | 0 | 1350394 | 695898401 | 372.0540 | 3.9543 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -126,8 +127,17 @@ $344.3245 API-equivalent · 645,315,383 tokens
 | evaluate SFPU controller gates offline while the parameter suite runs | 3863724 | 3718236 | 0 | 10305 | 3874029 | 3.0634 | 0.0592 |
 | trace early route divergence and recover low relative logits | 6040165 | 5969015 | 0 | 16210 | 6056375 | 3.6052 | 0.0409 |
 | schedule idle attention workers for the first three pages | 5158767 | 5121475 | 0 | 12619 | 5171386 | 2.8517 | 0.0348 |
-| share arithmetic between paired controller softmaxes | 4426984 | 4400076 | 0 | 6710 | 4433694 | 2.2437 | 0.0224 |
-| Total (elapsed) | 644076745 | 638810690 | 0 | 1238638 | 645315383 | 344.3245 | 3.6242 |
+| share arithmetic between paired controller softmaxes | 4426984 | 4400076 | 0 | 6710 | 4433694 | 2.2437 | 0.0225 |
+| measure staggered requests and break down slow wide prefill | 6291640 | 6235620 | 0 | 9606 | 6301246 | 3.3266 | 0.0448 |
+| measure SiTU and relative precision through the full graph | 7134790 | 7067771 | 0 | 17143 | 7151933 | 4.0490 | 0.0455 |
+| run SWE short with frozen 4b7a2a12817 and instrument early precision | 6810299 | 6753542 | 0 | 22155 | 6832454 | 4.0417 | 0.0477 |
+| verify nonstreaming evaluation timing and follow SWE short | 1551883 | 1544663 | 0 | 1773 | 1553656 | 0.7465 | 0.0082 |
+| prepare all-visit precision verification and inspect SWE telemetry | 8467007 | 8420064 | 0 | 12909 | 8479916 | 4.1283 | 0.0279 |
+| reuse attention reduction factors and time decode stages | 5313866 | 5274244 | 0 | 12491 | 5326357 | 2.8645 | 0.0300 |
+| combine the two controller gates and output norm in one pass | 5914900 | 5874420 | 0 | 9891 | 5924791 | 3.0264 | 0.0342 |
+| implement server-side teacher forcing for recorded SWE turns | 8896205 | 8749975 | 0 | 25737 | 8921942 | 5.5046 | 0.0916 |
+| time cached suffixes with real expert unions | 90672 | 90196 | 0 | 51 | 90723 | 0.0419 | 0.0000 |
+| Total (elapsed) | 694548007 | 688821185 | 0 | 1350394 | 695898401 | 372.0540 | 3.9543 |
 
 <!-- /measured-costs -->
 
@@ -1204,3 +1214,9 @@ Estimate 0.035 h and 0.01 device h. On the SFPU controller schedule, both gates 
 ### Replay through the live server
 
 Estimate 0.16 agent h implementation, ~0.25 h per 25,000 generated positions at 40–80 steps/s including prefill, plus API checks. The previous trajectory replay drove the same model adapter offline. Add an independent test using vLLM's custom logits processor on the loopback server. The hook copies the entire vocabulary before selecting the recorded next ID and uses one replay request at a time. Compare the returned IDs with the recording and later builds against the accepted logits at every generated position. The plugin selects host sampling for a custom processor, so these requests measure accuracy only. Do not include this configuration in serving or eval speed. The ordinary async device path retains the concurrent controls above.
+
+### Shared-prefix suffix measurement
+
+At 32K the read bound for a 2048-token suffix is at most about 51 ms if all 128 experts activate on every visit, plus the cost of any paired history. Estimate 0.05 h to instrument, 0.02 device h incremental. Replay the last measured chunk from the same aligned boundary outside the timed interval, record actual routing and require exact last-token logits. Count the prefix once across rows, all touched experts once per visit, and all embeddings. At maximum length use the final chunk ending exactly at 1,048,576. A suffix beyond that length would exceed the declared model limit.
+
+The HTTP replay harness took ~0.04 h through the initial commit. All nine CPU tests covering replay, serving controls and page sizing passed. A deliberately changed distribution with the same forced output was detected. Live replay remains to run.

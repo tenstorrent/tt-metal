@@ -59,6 +59,7 @@ class Workspace:
         out,
         *,
         profile=None,
+        records=None,
         grouped=False,
         exact=False,
         dynamic=False,
@@ -152,6 +153,7 @@ class Workspace:
             self.partial,
             self.rows if dynamic else valid,
             low_x=self.low_x,
+            records=records,
             low_a="INK_MOE_LOW_A" in self.variant,
             precise_situ="INK_MOE_SITU" in self.variant,
             fast=(
@@ -228,7 +230,7 @@ class Prompt:
             )
             ttnn.copy_host_to_device_tensor(host, dest)
 
-    def run(self, *, project_last=True, profile=None, grouped=False, exact=False, observe=None):
+    def run(self, *, project_last=True, profile=None, grouped=False, exact=False, observe=None, records=None):
         if self.dynamic and (not exact or grouped):
             raise ValueError("Dynamic prompts require independent fixed-order attention")
         rows = self.workspace.rows
@@ -262,6 +264,7 @@ class Prompt:
                 self.valid,
                 out,
                 profile=profile,
+                records=None if records is None else records[visit],
                 grouped=grouped,
                 exact=exact,
                 dynamic=self.dynamic,

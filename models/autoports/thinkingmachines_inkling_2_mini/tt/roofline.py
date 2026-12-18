@@ -55,6 +55,25 @@ def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False, paired_
     return counts
 
 
+def suffix_bytes(routes, start, *, scaled=False, paired_visits=0):
+    """One prefix read, one entry per prompt token and one copy per active expert.
+
+    A sequence of rows in the same request shares the preceding KV, unlike
+    independent decode users. New KV is generated in the chunk itself.
+    """
+    if routes.ndim != 3 or routes.shape[0] != len(VISITS) or routes.shape[-1] != 8:
+        raise ValueError("Expected expert ids [48, rows, 8]")
+    rows = routes.shape[1]
+    if rows < 1 or routes.min() < 0 or routes.max() >= 128 or (routes.sort().values.diff(dim=-1) == 0).any():
+        raise ValueError("Invalid suffix routes")
+    count = decode(1, start, scaled=scaled, paired_visits=paired_visits)
+    count["embed"] += (rows - 1) * H * 2
+    extra = sum(layer.unique().numel() - 8 for layer in routes)
+    count["gate_up"] += extra * H * FF * 4
+    count["down"] += extra * H * FF * 2
+    return count
+
+
 def prefill_macs(length, start=0):
     """Useful matmul MACs, causal. Layer K/V read distance includes the current token."""
     if length < 1 or start < 0:

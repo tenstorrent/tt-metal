@@ -199,7 +199,18 @@ def program(
 
 
 def launch(
-    x, weights, out, rows, *, exact=False, low_x=None, low_a=False, fast=False, precise_situ=False, precise_norm=False
+    x,
+    weights,
+    out,
+    rows,
+    *,
+    records=None,
+    exact=False,
+    low_x=None,
+    low_a=False,
+    fast=False,
+    precise_situ=False,
+    precise_norm=False,
 ):
     """All fast modes preserve ordered FP32 sums.
 
@@ -222,6 +233,7 @@ def launch(
         weights,
         out,
         rows,
+        records=records,
         exact=exact or bool(fast),
         low_x=low_x,
         low_a=low_a,
@@ -230,5 +242,7 @@ def launch(
         **options,
     )
     extra = [] if low_x is None else [low_x]
+    if records is not None:
+        extra.append(records)
     ttnn.generic_op([x, *weights, *extra, out], desc)
     return out
