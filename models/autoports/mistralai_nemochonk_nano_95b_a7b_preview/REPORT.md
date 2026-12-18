@@ -238,6 +238,15 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 23:52Z compile_all2 (c42dadcf14f, PREFILL_BUCKETS + P0_BUCKETS + SNAP_RTCOPY on): NOT a pass. Warm-up 1212 s cold
+  (kernel cache filling); after it, start-0 and continuation prompts compile 0-2 programs (continuations 0.25-1.03 s
+  TTFT, were 2.7-6.4 s). Two defects: (1) the served server died in its decode warm-up: the fused MQA decode's static
+  CBs clash with an L1 buffer that the prefill warm-up left live inside the decode reservation (the server runs the
+  prefill warm-up before the decode traces; the offline test had the opposite order - fixed in 17c8c896a95);
+  bisect job l1clash2. (2) padded == unpadded fails: 1100 KL 0 but greedy diverges at token 6; 300+1500 KL 2.6e-3,
+  diverges at token 3 (GDP state depends on padding by ~5e-4 under RT_HIST; GDP agent checking vs fp32).
+  The three compile flags stay opt-in; the RC goes without them unless fixed in time. MQA prefill hifi4 default
+  (3191f49e657, accuracy fix, +11 % per MQA layer).
 - 23:1xZ sampler: fused draw (b22c27c4cd1) and merge v2 (5e686129ef6) default; traced sampler step 433 us (19:00Z)
   -> ~135.6 us grammar on / 114.7 off (topk2). Seeded outputs differ from before (new RNG), still seed-reproducible
   and slot-invariant. MQA prefill hifi4 cost: +11 % per MQA layer (32768 in one call 232.5 -> 258.1 ms).
