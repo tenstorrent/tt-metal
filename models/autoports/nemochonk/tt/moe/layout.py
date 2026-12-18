@@ -78,3 +78,27 @@ def experts(mesh, index, raw, cache, *, input_groups=False):
             results[wi].append(stream.as_stream_tensor(mesh, layouts, GROUP * 96 * 32, BFP, path))
         print("loaded layer", index, "expert matrix", wi + 1, flush=True)
     return results
+
+
+def split_experts(mesh, index, raw, cache):
+    from ...encoding.pack import GROUP as SPLIT_GROUP
+    from ...encoding.pack import cached_group
+
+    assert GROUP == SPLIT_GROUP
+    result = [[], []]
+    mapper = ttnn.ShardTensor2dMesh(mesh, mesh.shape, dims=(None, 1))
+    for wi in (0, 1):
+        for start in range(0, 512, GROUP):
+            pages = cached_group(cache, index, raw, wi, start)
+            result[wi].append(
+                ttnn.from_torch(
+                    pages,
+                    device=mesh,
+                    mesh_mapper=mapper,
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            )
+        print("loaded split layer", index, "expert matrix", wi + 1, flush=True)
+    return result

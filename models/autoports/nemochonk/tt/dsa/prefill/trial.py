@@ -33,6 +33,7 @@ def main():
         "early_direct",
         "third_direct",
         "resident_compact",
+        "expand_compact",
         "fast_refine",
         "four_head_refine",
         "local_refine",

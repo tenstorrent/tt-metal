@@ -74,6 +74,7 @@ def bind(
     early_direct=False,
     third_direct=False,
     resident_compact=False,
+    expand_compact=False,
     fast_refine=False,
     four_head_refine=False,
     local_refine=False,
@@ -281,6 +282,12 @@ def bind(
         assert own_queries
         if kv.shape[-1] == 512:
             aliases[12] = [36]
+    if expand_compact:
+        assert own_queries and split_kv and kv.shape[-1] == 272
+        assert n == 96 and tokens == 512 and queries == 8 and shards == 6
+        assert pt_bytes >= 131072 and block_size % 32 == 0 and not (local_kv or local_index)
+        aliases[1] = [52]
+        aliases[12] = [55]
     if kv_pairs:
         assert split_kv and kv.shape[-1] == 272
         block_qk = True
@@ -555,6 +562,8 @@ def bind(
     if full_stripe:
         assert not (prune or compact)
         cache_options.append(("FULL_STRIPE", "1"))
+    if expand_compact:
+        cache_options.append(("EXPAND_COMPACT", "1"))
     if resident_compact:
         assert own_queries and split_kv and kv.shape[-1] == 272
         assert queries == 8 and shards == 6 and n == 96 and tokens == 512

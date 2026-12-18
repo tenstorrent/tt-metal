@@ -174,10 +174,43 @@ void kernel_main() {
     noc_async_read_barrier();
 #endif
     cache_barrier(id);
+#ifdef EXPAND_COMPACT
+    // An ordinary unpack of each pair preserves the hardware's BFP8_B
+    // conversion. All workers publish an equal number of eight-tile groups.
+    const auto steps = expand_steps(start, live);
+    if (steps) {
+        for (uint32_t group = 0; group < steps; ++group) {
+            cb_reserve_back(47, EXPAND_TILES);
+            const auto target = get_write_ptr(47);
+            for (uint32_t j = 0; j < EXPAND_TILES; ++j) {
+                const auto row = 2 * (id + WORKERS * (group * EXPAND_TILES + j));
+                const auto dest = target + j * packed_kv::bytes;
+                if (row < start + live) {
+                    noc_async_read(kv.get_noc_addr(slot(row) / 2), dest, packed_kv::bytes);
+                } else {
+                    zero(dest, packed_kv::bytes);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(47, EXPAND_TILES);
+        }
+        // The packer publishes an initial gap plus one group per input.
+        // These slots are never written again in this invocation.
+        for (uint32_t group = 0; group <= steps; ++group) {
+            cb_wait_front(EXPANDED, EXPAND_TILES);
+            cb_pop_front(EXPANDED, EXPAND_TILES);
+        }
+        cache_barrier(id, 2);
+    }
+#endif
 #ifdef RESIDENT_COMPACT
     // Staging includes the current K/V pages, so it follows the
     // cache-write barrier even when a page holds a partial pair.
+#ifdef EXPAND_COMPACT
+    if (!steps && live && start + live <= 32768) {
+#else
     if (live && start + live <= 32768) {
+#endif
         const auto pairs = (start + live + 1) / 2;
         const auto skipped = resident::skip(pairs);
         auto target = pt + resident::offset;

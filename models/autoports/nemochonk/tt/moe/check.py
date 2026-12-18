@@ -30,6 +30,11 @@ def verify_expert_storage(layer, ckpt, index):
         for chunk in (0, len(chunks) - 1):
             actual = []
             for rank in ttnn.get_device_tensors(chunks[chunk]):
+                if layer.dual:
+                    from ...encoding.pack import decode_rank
+
+                    actual.append(decode_rank(ttnn.to_torch(rank), matrix - 1, [0, -1]))
+                    continue
                 tiles = ttnn.to_torch(rank).reshape(layout.GROUP, 96, 32, 8, 32)
                 rows = tiles[[0, -1]].permute(0, 3, 1, 2, 4)
                 w = rows.reshape(2, -1, width, 32, 32).transpose(2, 3).reshape(2, -1, width * 32)

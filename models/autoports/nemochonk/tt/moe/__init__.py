@@ -83,6 +83,7 @@ class Workers:
         correction=False,
         bias_words=None,
         delegates=None,
+        dual=False,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -133,9 +134,13 @@ class Workers:
             kernel("worker.cpp", compute(), []),
         ]
         cb = self._cb
+
+        def source(index, count):
+            return cb(index, ttnn.bfloat4_b, 576, count) if dual else cb(index, layout.BFP, 1088, count)
+
         cbs = [
             cb(0, BF16, 64, 24 if role == EXPERT else 192 if role == GATE and correction else 96, tiny=True),
-            cb(1, layout.BFP, 1088, 240) if role == EXPERT else cb(1, BF16, 2048, 96),
+            source(1, 240) if role == EXPERT else cb(1, BF16, 2048, 96),
             cb(16, ttnn.float32, 128, 1, tiny=True) if role == GATE else cb(16, BF16, 64, 1, tiny=True),
         ]
         if role == SHARED:
@@ -150,9 +155,18 @@ class Workers:
                 ]
             )
         if role == LATENT:
-            cbs.extend([cb(2, BF16, 64, 320, tiny=True), cb(3, layout.BFP, 1088, 320), cb(17, BF16, 64, 1, tiny=True)])
+            cbs.extend([cb(2, BF16, 64, 320, tiny=True), source(3, 320), cb(17, BF16, 64, 1, tiny=True)])
         if role in (EXPERT, LATENT):
             cbs.append(cb(6, BF16, 2048, 1))
+            if dual:
+                from ...encoding.descriptor import bridge
+
+                count = 240 if role == EXPERT else 320
+                cbs.append(
+                    ttnn.CBDescriptor(
+                        total_size=320 * count, core_ranges=self.cores, format_descriptors=[bridge().bfp2(10)]
+                    )
+                )
         if role == EXPERT:
             cbs.append(cb(7, BF16, 2048, 1))
         if bias_words is not None:
@@ -229,6 +243,7 @@ class Router:
 
 class MoE:
     input_groups = False
+    dual = False
     emulate_shared = None
 
     def __init__(self, mesh, ckpt, index, cache=None):
@@ -268,8 +283,12 @@ class MoE:
             layout.dense(mesh, 2, [raw("gate.weight")] * 4),
             layout.dense(mesh, 3, [raw("routed_expert_down_proj.weight")] * 4),
         ]
-        self.input_groups = type(self).input_groups
-        self.up, self.down = layout.experts(mesh, index, raw, cache, input_groups=self.input_groups)
+        self.dual = type(self).dual
+        self.input_groups = type(self).input_groups or self.dual
+        if self.dual:
+            self.up, self.down = layout.split_experts(mesh, index, raw, cache)
+        else:
+            self.up, self.down = layout.experts(mesh, index, raw, cache, input_groups=self.input_groups)
 
     def assign_readers(self, mode):
         groups = placement(self.mesh, mode)
@@ -373,6 +392,7 @@ class MoE:
                         self.correction,
                         self.router.bias_words if worker is gate and self.schedule & 12288 else None,
                         relays.get(worker),
+                        self.dual,
                     )
                 )
             defines = [("NEMO_MOE_SCHEDULE", str(self.schedule))]
@@ -383,6 +403,8 @@ class MoE:
             for kernel in kernels:
                 if Path(kernel.kernel_source).parent == HERE and Path(kernel.kernel_source).name != "worker.cpp":
                     kernel.defines = defines
+                if self.dual and Path(kernel.kernel_source).name in {"weights.cpp", "worker.cpp"}:
+                    kernel.defines = [*kernel.defines, ("NEMO_SPLIT_EXPERT", "1")]
                 if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_INPUT_GROUPS", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":

@@ -1722,3 +1722,30 @@ queue states across zero to 128 key pages, including all page ring
 wraps. No read slot could be reused before its consumer released it.
 Compare tp_digits against tp_stream or all_digits against all_stream
 with projection schedule 2. These are opt-in modes.
+
+### Unpack compact K/V once for early windows
+
+Estimate 0.18 h. A 512-token window at P4096 gives each active
+query 2048 selected entries, reading 1024 tiles through the
+dequantizer. At 1.35 GHz, 64 active owners each handling two
+queries and sixteen values per cycle, this costs at least
+0.190 µs/token before setup overhead. Use the inactive upper
+part of the page table to hold 56 BF16 token pairs per worker
+from the normal BFP8_B unpacker. At most 10752 positions fit.
+An extra DRAM read of 5376 pairs costs at least 11.42 µs per
+window at 512 GB/s. After the usual cache barrier unpack a
+maximum of 56 tiles per worker once, then use the two BF16
+data movers. The lower bound on this unpack is 2.65 µs per
+window. Both data movers still read the complete selected K
+and V values. Target 0.3–0.7 µs/token saved through P10752
+(25–60 ms of a 32K prompt). Longer windows take one branch
+and may also use the independent packed residency variant.
+
+Implementation and host checks took 0.04 h. Across all active counts
+through 10752, the CPU mock matched every staged row lookup (57808128)
+on a shuffled page table, and every K/V input and exponent mapping
+(39847936) for dense, sparse and partially occupied gathers. The
+address-only test does not model the packer's arithmetic, which
+still needs the device bitwise window comparison. Enable with
+--expand-compact. When used with --resident-compact, the latter
+takes over after 10752 positions.

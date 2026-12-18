@@ -52,9 +52,19 @@ void kernel_main() {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
         cb_wait_front(0, 24);
         for (uint32_t e = 0; e < 10; ++e) {
+#ifdef NEMO_SPLIT_EXPERT
+            if (e) {
+                reconfig_data_format<SrcOrder::Reverse>(0, 1);
+            }
+#endif
             matmul_init(0, 1, NEMO_INPUT_GROUPS);
             tile_regs_acquire();
             dot<0, 1, 24>();
+#ifdef NEMO_SPLIT_EXPERT
+            reconfig_data_format<SrcOrder::Reverse>(0, 10);
+            matmul_init(0, 10, 1);
+            dot<0, 10, 24>();
+#endif
             activate_expert();
             emit<16>();
         }
@@ -102,7 +112,18 @@ void kernel_main() {
             tile_regs_acquire();
             for (uint32_t e = 0; e < 10; ++e) {
                 cb_wait_front(2, 32);
+#ifdef NEMO_SPLIT_EXPERT
+                if (e) {
+                    reconfig_data_format<SrcOrder::Reverse>(2, 3);
+                    matmul_init(2, 3, 1);
+                }
+#endif
                 dot<2, 3, 32>();
+#ifdef NEMO_SPLIT_EXPERT
+                reconfig_data_format<SrcOrder::Reverse>(2, 10);
+                matmul_init(2, 10, 1);
+                dot<2, 10, 32>();
+#endif
                 cb_pop_front(2, 32);
             }
             emit<17>();

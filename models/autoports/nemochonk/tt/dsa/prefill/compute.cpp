@@ -21,9 +21,13 @@ ALWI void configure(uint32_t a, uint32_t b, uint32_t out) {
 }
 
 template <uint32_t In, uint32_t Out, uint32_t Width, uint32_t Height = 1>
-ALWI void tilize_rows() {
+ALWI void tilize_rows([[maybe_unused]] bool expanded = false) {
 #ifdef BFP8_CACHE
+#ifdef EXPAND_COMPACT
+    if (In == DATA && !expanded) {
+#else
     if constexpr (In == DATA) {
+#endif
         cb_reserve_back(Out, Width * Height);
 #ifdef KV_PAIRS
         constexpr uint32_t rows = Height % 2 ? 1 : 2;
@@ -90,20 +94,25 @@ ALWI void tilize_rows() {
         return;
     }
 #endif
+#ifdef EXPAND_COMPACT
+    constexpr auto secondary = EXPANDED_PEER;
+#else
+    [[maybe_unused]] constexpr auto secondary = SECOND_DATA;
+#endif
     tilize_init(In, Width, Out);
     cb_reserve_back(Out, Width * Height);
     for (uint32_t i = 0; i < Height; ++i) {
         cb_wait_front(In, Width);
 #ifdef SPLIT_KV
         if constexpr (In == DATA) {
-            cb_wait_front(SECOND_DATA, Width);
+            cb_wait_front(secondary, Width);
         }
 #endif
         tilize_block(In, Width, Out, 0, i * Width);
         cb_pop_front(In, Width);
 #ifdef SPLIT_KV
         if constexpr (In == DATA) {
-            cb_pop_front(SECOND_DATA, Width);
+            cb_pop_front(secondary, Width);
         }
 #endif
     }
@@ -304,7 +313,7 @@ ALWI void rank_scores(
 }
 
 template <bool Half = false>
-ALWI void qk(uint32_t n) {
+ALWI void qk(uint32_t n, bool expanded = false) {
     using Left = LeftOperand<Q, Half>;
     tilize_rows<Q_RM, Q, 8>();
     cb_wait_front(MASK, 1);
@@ -315,7 +324,7 @@ ALWI void qk(uint32_t n) {
     // PROBS is still empty. Use its two 32-tile halves alternately.
     constexpr auto block = K_BLOCK;
     for (; i + 4 <= n; i += 4) {
-        tilize_rows<DATA, block, 8, 4>();
+        tilize_rows<DATA, block, 8, 4>(expanded);
         configure(block, Q, SCORES);
         tile_regs_acquire();
         Left::init(block, 1);
@@ -338,7 +347,7 @@ ALWI void qk(uint32_t n) {
     }
 #endif
     for (; i < n; ++i) {
-        tilize_rows<DATA, K_T, 8>();
+        tilize_rows<DATA, K_T, 8>(expanded);
         configure(K_T, Q, SCORES);
         tile_regs_acquire();
         Left::init(K_T, 1);
@@ -423,10 +432,10 @@ ALWI void softmax(uint32_t n) {
 }
 
 template <bool Half = false>
-ALWI void pv(uint32_t n) {
+ALWI void pv(uint32_t n, bool expanded = false) {
     using Left = LeftOperand<PROBS, Half>;
     for (uint32_t base = 0; base < n; base += 8) {
-        tilize_rows<DATA, TILES, 8, 8>();
+        tilize_rows<DATA, TILES, 8, 8>(expanded);
         const auto active = base + 8 <= n ? 8 : n - base;
         if (base) {
             cb_wait_front(SUMS, 8);
@@ -504,6 +513,19 @@ void kernel_main() {
         }
     }
     const auto rank = get_arg_val<uint32_t>(1);
+#ifdef EXPAND_COMPACT
+    const auto steps = expand_steps(start, live);
+    if (steps) {
+        // Advance past the physical page table without writing any bytes.
+        cb_reserve_back(EXPANDED, EXPAND_TILES);
+        cb_push_back(EXPANDED, EXPAND_TILES);
+        for (uint32_t group = 0; group < steps; ++group) {
+            packed_kv::convert<47, EXPANDED, EXPAND_TILES>();
+        }
+    }
+#else
+    [[maybe_unused]] constexpr uint32_t steps = 0;
+#endif
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = group_start(epoch, id);
         const bool dense = grouped_dense(start, live);
@@ -541,9 +563,9 @@ void kernel_main() {
                 pv<true>(n);
             }
 #else
-            qk(n);
+            qk(n, steps != 0);
             softmax(n);
-            pv(n);
+            pv(n, steps != 0);
 #endif
         }
     }

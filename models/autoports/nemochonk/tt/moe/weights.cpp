@@ -90,9 +90,55 @@ void kernel_main() {
         auto address = [&](uint32_t i) {
             const uint32_t id = ids[i];
             auto base = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(7 + id / 64));
+#ifdef NEMO_SPLIT_EXPERT
+            return base + 96 * (id % 64) * 896;
+#else
             return base + (n * (id % 64) + offset) * kt * 1088;
+#endif
         };
         constexpr uint32_t ahead = role == expert ? up_ahead : down_ahead;
+#ifdef NEMO_SPLIT_EXPERT
+        // Split across separate queues so each operand is contiguous.
+        // A single tag protects both components of one selected expert.
+        cb_reserve_back(weights, 10 * kt);
+        cb_reserve_back(10, 10 * kt);
+        const auto high = get_write_ptr(weights);
+        const auto low = get_write_ptr(10);
+        constexpr auto packet = expert_packet / 1088;
+        if constexpr (ahead) {
+            reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+        }
+        auto tag = [](uint32_t i) { return 1 + (i & 3); };
+        for (uint32_t i = 0; i < 10 + ahead; ++i) {
+            if (i < 10) {
+                const auto src = address(i);
+                if constexpr (ahead) {
+                    noc_async_read_set_trid(tag(i));
+                }
+                for (uint32_t j = 0; j < kt; j += packet) {
+                    noc_async_read_one_packet(src + (offset * kt + j) * 576, high + (i * kt + j) * 576, packet * 576);
+                }
+                for (uint32_t j = 0; j < kt; j += packet) {
+                    noc_async_read_one_packet(
+                        src + 96 * 576 + (offset * kt + j) * 320, low + (i * kt + j) * 320, packet * 320);
+                }
+            }
+            if (i >= ahead) {
+                if constexpr (ahead) {
+                    noc_async_read_barrier_with_trid(tag(i - ahead));
+                } else {
+                    noc_async_read_barrier();
+                }
+                cb_push_back(weights, kt);
+                cb_push_back(10, kt);
+                tape.mark(4 + i - ahead);
+            }
+        }
+        if constexpr (ahead) {
+            noc_async_read_set_trid(0);
+            noc_async_read_barrier();
+        }
+#else
         if constexpr (ahead == 0) {
             for (uint32_t i = 0; i < 10; ++i) {
                 pull<weights, kt, 1088>(address(i));
@@ -125,6 +171,7 @@ void kernel_main() {
             noc_async_read_set_trid(0);
             noc_async_read_barrier();
         }
+#endif
     }
     tape.mark(15);
     tape.finish(

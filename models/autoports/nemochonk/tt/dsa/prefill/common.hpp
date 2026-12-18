@@ -60,6 +60,17 @@ constexpr uint32_t sample_keys(uint32_t total, uint32_t nr) {
     return nr == QUERIES && total >= 196608 ? TOP : 0;
 }
 #endif
+#ifdef EXPAND_COMPACT
+// Eight BF16 tiles cover TEMP's address scratch and page table.
+constexpr uint32_t EXPANDED = 52, EXPANDED_PEER = 55;
+constexpr uint32_t EXPAND_TILES = 8, EXPAND_OFFSET = EXPAND_TILES * 2048;
+constexpr uint32_t expand_steps(uint32_t start, uint32_t live) {
+    static_assert(TOKENS == 512 && WORKERS == 96 && QUERIES == 8 && SHARDS == 6);
+    static_assert(get_compile_time_arg_val(4) >= 131072 && get_compile_time_arg_val(5) % 32 == 0);
+    constexpr uint32_t keys = WORKERS * EXPAND_TILES * 2;
+    return live && start + live <= 7 * keys ? (start + live + keys - 1) / keys : 0;
+}
+#endif
 constexpr uint32_t INFO = 0, TEMP = 1, IQ_RM = 2, IQ = 3, WEIGHTS = 4, IK_RM = 5, IK = 6, LOGITS = 7;
 constexpr uint32_t SORT = 8, IDS = 9, Q_RM = 10, Q = 11, DATA = 12, TILES = 13, ONES = 14, MASK = 15;
 constexpr uint32_t SCORES = 16, MAXIMUM = 17, PROBS = 18, INV = 19, SUMS = 20, OUT = 21, FLAT = 22, K_T = 23,

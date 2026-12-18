@@ -96,6 +96,32 @@ inline uint32_t gather_stamp() {
 template <uint32_t Half>
 inline void gather_half(uint32_t count, uint32_t ids, uint32_t tmp) {
     static_assert(ALL_HEADS && EPOCH == TOKENS && Half < 2);
+#ifdef EXPAND_COMPACT
+    const auto metadata = get_read_ptr(INFO);
+    if (expand_steps(words(metadata)[0], valid_rows(metadata))) {
+        constexpr auto queue = Half ? EXPANDED_PEER : DATA;
+        const auto valid = length(count);
+        for (uint32_t pass = 0; pass < 2; ++pass) {
+            const auto bound = pass ? groups(count) * 256 : index_tiles(valid) * 32;
+            for (uint32_t k = 0; k < bound; k += 32) {
+                const auto first = k + Half * 16;
+                const auto n = rows(first, 16, valid);
+                cb_reserve_back(queue, 8);
+                const auto dst = get_write_ptr(queue) + Half * 8192;
+                for (uint32_t j = 0; j < n; ++j) {
+                    const auto row = count > TOP ? words(ids)[first + j] : first + j;
+                    const auto xy = get_arg_val<uint32_t>(9 + (row / 2) % WORKERS);
+                    const auto src = tmp + EXPAND_OFFSET + row / (2 * WORKERS) * 2048 + (row & 1) * 1024;
+                    noc_async_read(get_noc_addr(xy >> 16, xy & 65535, src + pass * 512), dst + j * 512, 512);
+                }
+                zero(dst + n * 512, (16 - n) * 512);
+                noc_async_read_barrier();
+                cb_push_back(queue, 8);
+            }
+        }
+        return;
+    }
+#endif
 #ifdef BFP8_CACHE
     constexpr auto input = Half ? SECOND_DATA : 47;
 #else

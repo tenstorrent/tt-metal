@@ -53,6 +53,7 @@ def main():
         choices=("w1", "shared", "all"),
         help="Round weights before BF16 upload in this accuracy study only",
     )
+    p.add_argument("--dual", action=argparse.BooleanOptionalAction, default=MoE.dual)
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--small-groups", type=int, choices=(0, 16, 32), default=Pipeline.small_groups)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
@@ -135,6 +136,9 @@ def main():
             p.error("Weight emulation is reserved for accuracy runs")
         MoE.emulate_shared = a.emulate_shared
         print("BFP8_B shared-weight emulation in BF16 buffers", a.emulate_shared, flush=True)
+    if a.dual and a.check != "tt.moe.check":
+        p.error("Split expert operands need matching kernels throughout the pipeline")
+    MoE.dual = a.dual
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline
     MoE.parallel_shortcut = a.parallel_shortcut
