@@ -490,3 +490,27 @@ Floors and tier (served-speed skill, provisional because offline):
   only on TTFT (needs ≤ 125 ms).
 - Share of floors: decode 4.09 / 11.51 = 0.36; TTFT floor (prefill 128 = 35.8 ms + one decode step 4.09 ms = 39.8 ms) / 515 = 0.077.
 - Cold TTFT at 2048 / 8192 / 32768 was not measured: the served run died first. Floors are 40.4 / 148.6 / 592.3 ms.
+
+#### 7.1.1 Shape-stable prefill (blocker 2, prefill side; 4652b30d1a4, prefill agent)
+Every prefill program now depends only on the padded chunk length Tp and, for QSA attention, a context bucket.
+Token count, slot, routing, page table and (block-aligned) start position are runtime data.
+- **Tp buckets** (`Qwen4Prefill.BUCKETS`): 128, 256, 512, then multiples of 512 up to `max_chunk` (4096). This is the default now
+  (`QWEN4_PF_BUCKET=1`). Pad rows repeat the last token and never reach a state.
+- **Context buckets** (`CTX_BUCKETS`): powers of two from 128. They set the SDPA page-table width and the sparse-mask width
+  for `p0 + Tp`. The SDPA chunk start is a device tensor (`chunk_start_idx_tensor`), so K work still scales with the real context.
+- **MoE**: the expert-block count is rounded up on a ladder (8 steps per octave, at most 12.5% pad blocks). Pad blocks compute
+  one expert on token 0 and are never read back.
+- **State slot, conv tails, last-token row, compressed indexer keys**: `kernels/prefill_pagecopy.cpp` copies or gathers
+  pages at a runtime offset, or by a page list, in place of `ttnn.slice` at T/slot/page-dependent bounds.
+- **Scratch block**: the QSA chunk writes all Tp rows to the paged caches. Rows past the request's last allocated block go to
+  `Qwen4State.scratch_block` (= num_blocks). The caches now hold num_blocks + 1 blocks, and no page table ever names the extra one.
+- **Start alignment**: the fast path needs `p0 % 64 == 0`. vLLM prefix hits are block-aligned, and the adapter's `_run` splits at block
+  boundaries. Any other start still works through the old path, which compiles per offset. That path prints
+  `[prefill] WARNING ... old path` and counts in `P.stats["unaligned"]`; the adapter should report the count, which must be 0 in a served run.
+  The scaffold decode backend's `prefill([tok], i, pos)` hits this path; the fused backend does not.
+- **Adapter call**: in `warmup_model_prefill(enable_trace=False)`, before any decode capture, call
+  `self.P.warmup_shapes(max_ctx=<max_model_len>, max_chunk=<largest chunk the adapter passes, <= P.max_chunk>)`. It uses
+  slot 0 with every page on the scratch block, restores the page-table row, and leaves slot 0's GDN state as junk, so the next
+  request in slot 0 starts at p0 = 0 (as after server start). The current lengths loop (`QWEN4_WARMUP_LENS`) is then redundant.
+- Check: `tests/debug_prefill_cache.py --warmup --max-ctx N` runs warm-up, then prefill cases at new T, slot, routing and p0. It
+  prints the call sites of any program compiled after warm-up (PASS = none). Warm-up time and program count: see below.
