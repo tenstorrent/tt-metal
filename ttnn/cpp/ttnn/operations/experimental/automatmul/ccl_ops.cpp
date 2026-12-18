@@ -396,6 +396,7 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     // cached launch). fabric: the routers' acked NoC1 DRAM writes count, so every NoC1 DRAM read must be <= 1 KiB
     for (const auto& pd : ln.dies) {
         prim::guard::dram::check_program_all_tables(pd, "collective program", /*fabric=*/true);  // FAB: both door tables
+        ccl::check_no_vc_map(pd);  // no R2D6 in1 VC map in a collective (Mm2dExtra::collective)
     }
     // GCL4 (C8): the output chunks' slots hold their chunk's address before the conversion (it derives each fixup's
     // offset from the arg's value; mm2d wrote the output's address there: native_create does the same)

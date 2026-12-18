@@ -14341,6 +14341,55 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
+### 2.77 The fused all-gather on a transposed 2D plan; the orientation priced fused (GCL6, 2026-12-18)
+
+Branch `tcheda/automatmul-gcl6` (head 8a033cb02d5 + GCL3 f1bedf9d438). Release blocker (coordinator, 2026-12-18): the
+plain fused AG lost to tt_dit's own get_agmm_config at large S on QB2 (GCL5 294245): flux_o bf16 1.035 / 1.063 at S
+4096 / 8192 (bf8 weights 1.036 / 1.061), wan_o bf16 1.176 at S 8192. Tools: `scratchpad/gcl6/` (krn: krn_audit with
+PRICES / PLAN2D / PLANMS, cases_dit / cases_tr / cases_race / cases_q4; scripts: gcl6_inner.sh phases 1 io, 2 ccl,
+3 race, 8 orientation probe, 9 zone stamps (wz.py), 4 ABBA; an6.py).
+- **Mechanism (GCL3, §2.55 tail).** The fused-AG builder took only untransposed 2D plans: the in0 senders in column 0,
+  which are the gather's gate cores (0, y), so plan_2d never offered transposed candidates for a collective. flux_o's
+  N' 768 (24 tiles) then spreads over 8 columns (8 x 9 = 72 cores, pcm 29 at S 8192); tt_dit runs transposed, M over
+  11 columns.
+- **Transposed fused AG.** `build_fused_ag`: on a transposed plan (`Cfg::tr`, mm2d's `P(x, y) = (y, x)`) the in0
+  senders, one per M block, are row 0 (core (y, 0)); the gather's gate semaphores (GATE_BASE..) live there, the gate
+  table (`Spec` gate cores, `xag_wr.cpp` raise: unicast increments by NoC x / y) names them, and the x-address runtime
+  word 7 is patched on them. No kernel changes: xfu_in0_sender reads its block and multicast rectangle from runtime
+  args, the workers raise gates by coordinates, the in0 credit handshake is mm2d's (K18 checks it at launch:
+  `guard::check_program`). `program_2d` passes the plan's orientation (was false) and, transposed, splits the in1
+  sender's weight reads under AMM_RD1 (mm2d runs the transposed in1 sender on NoC1; every NoC1 DRAM read of a
+  collective is split, the response-VC lock rule; cost2d prices it so under plan_2d's FabricScope). The gather
+  workers keep their free cores: a transposed grid is at most 11 x 9 on (fx, fy - 1), row 9 free (choose_workers).
+- **Pricing: each orientation fused.** price_ag prices the untransposed plan, the transposed plan (`Plan2DArgs::tr_only`)
+  and, where either chunks, the one-chunk plan, each through fused_of (gate stalls, gather, the fused clock), and keeps
+  the cheapest fused price (untransposed on a tie). The matmul-cheapest orientation is not always the fused-cheapest:
+  Galaxy q_gdn_out bf8 2048 / 4096's transposed plan is matmul-cheaper and fused-dearer (+0.3 / +1.4 %, more gate stall
+  per row block); it stays untransposed. Not for SwiGLU or output chunks (no device check of a transposed collective
+  with them, GCL4; plan_2d), nor with GCL5's addcmul until its own check (the second to land adds `&& !epi.tern`).
+  Debug hook CCL_TR=0: untransposed only (A / B).
+- **Planning.** ccl_ops priced every AG call twice (choose_ag's price_ag, then plan_fused_ag's own): plan_fused_ag now
+  takes the choice's AgPrice. Per call (krn_audit PLANMS, M1 Mac): S <= 4096 max 102 ms (was 2 x 84), S 8192 180 ms
+  (was 2 x 119); the transposed searches cost ~+20 %. A union search over plan_2d's K blocks (one cost2d::plan) was
+  3.5x faster but not the same plans (cost2d's chunk search is not exhaustive over a union: wan_o S 1024 +0.5 %,
+  q4_mlp_gu bf16 4096 +5 %): not taken.
+- **R2D6 interaction (fixed here).** R2D6's in1 VC map (2D_I1VC default "4": transposed programs with an in-place
+  weight) excluded the collectives by `extra.posted`, but program_2d builds them posted since KRN; a transposed
+  in-place fused-AG plan would have taken the map unchecked against the gather's streams. `Mm2dExtra::collective`
+  keeps every collective 2D program off it.
+- **The gather's sender NoC (not changed; debug hook CCL_PLRD=1).** For 2-tile packets choose_workers ranks placements
+  without the NoC1 reader split that fused_of then charges (GCL3, §2.55), so offline most of the "transposed" gain in
+  the price is the sender NoC: flux_o S 8192 untransposed 685.5, + NoC1 senders 577.8, transposed 567.4. Device (QB2
+  294874, ABBA arms, bf8 weights): the orientation is real (flux_o8 8192: transposed 597.6, untransposed + NoC1 senders
+  642.3, untransposed 645.2; tt_dit 613.0); CCL_PLRD (rank with the split) gains 1-2.5 % on q4_gdn_out / q4_mlp_gu bf16
+  where the price promised 5-13 %, and GCL3 measured NoC1 senders slower on Galaxy at 2-tile bf16 (§2.55, 292054). The
+  unpriced term is the NoC1 senders' shared-link cost (X9 M1, ~0.28 us per packet); CCL_PLRD stays off (§4 GCL6-1).
+- **Offline.** 830 / 332: 0 picks move, determinism, 551 accuracy unchanged; krn audit fabric off / on clean. Collective
+  audit (cases_cclall, cases_gcl2, the transposed / race / DiT / q4 / GCL3-bench cases; grd=1, K18 on; fabric off and
+  on): every program GRD OK, 0 exposed, 0 fence findings, the 11 build refusals of the base (Galaxy FusedRS).
+  Fused-price moves vs the base, every one cheaper or equal (0 dearer): the DiT ops (S >= 2048 0.83-0.90), q4_gdn_out
+  bf16 (0.88-0.90), Galaxy q_gdn_out bf16 (0.88), l70_ff2 bf16 2048 (0.92), the rest <= 1 %.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -16010,6 +16059,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   FABRIC_1D_RING falls back per topology_mapper and the op runs whatever `_ccl.topology` reports (a line runs the line
   schedules, validated here under FABRIC_1D).
 
+- **GCL6-1 (§2.77): the gather's NoC1 senders' shared-link cost is unpriced, so the placement ranks 2-tile readers
+  without their NoC1 split (debug hook CCL_PLRD=1 ranks with it).** QB2 294874: CCL_PLRD 1-2.5 % faster on q4_gdn_out /
+  q4_mlp_gu bf16 (priced 5-13 %); Galaxy 292054 the opposite at q_gdn_out bf16 4096. Pricing the shared NoC1 links
+  (X9 M1, ~0.28 us per packet) would let the placement and the price agree; until then the default stays.
 - **GCL3-1 (§2.55): the in-place RS weight, GCL-3 and GCL-4 stay open; none of them is on the drop-in path.** tt-metal's
   RS signatures (minimal_matmul_strided_reduce_scatter_async, matmul_reduce_scatter_async) return [mm, rs] with a real
   mm, so automatmul runs them split whatever the weight or topology (§2.52); the split measured at or below tt-metal at
