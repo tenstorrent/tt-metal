@@ -197,7 +197,11 @@ class Qwen4Prefill:
         self.devroute = None
         if os.environ.get("QWEN4_PF_DEVROUTE", "1") == "1" and self.moek is not None and self.combk is not None:
             self.devroute = PrefillRoute(mesh, self.cfg.n_experts, self.cfg.topk, MOE_NCORES, MOE_MAXI, MOE_MT)
-        self.null_norm = os.environ.get("QWEN4_PF_NULLNORM", "0") == "1"  # accuracy noise-floor probe only
+        # accuracy noise-floor probes only: 1 = HC norm by norm_alt (fp32 exact, rel err 5e-8 vs fp64, where
+        # ttnn.rms_norm is 1.5e-3), 2 = norm_alt rounded through bf16 (rel err ~1.6e-3: rms_norm's precision,
+        # different values)
+        self.null_norm = os.environ.get("QWEN4_PF_NULLNORM", "0")
+        self.null_norm = None if self.null_norm == "0" else int(self.null_norm)
         # GDN conv + silu as one program (tt/prefill_conv.py) with QWEN4_PF_CONVK=1
         c = self.cfg
         self.convk = (
@@ -339,7 +343,10 @@ class Qwen4Prefill:
         ss = ttnn.add(ttnn.sum(self.cols(x2, C // 2, C), **kw), ttnn.sum(self.cols(x2, 0, C // 2), **kw))
         r = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / C), eps or self.cfg.eps), fast_and_approximate_mode=False)
         g = ttnn.slice(gamma, [0, 0], [1, C])
-        return ttnn.multiply(ttnn.multiply(x, r), g)
+        o = ttnn.multiply(ttnn.multiply(x, r), g)
+        if getattr(self, "null_norm", None) == 2:
+            o = ttnn.typecast(ttnn.typecast(o, BF16), FP32)
+        return o
 
     def allreduce(self, x):
         return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, memory_config=DRAM)

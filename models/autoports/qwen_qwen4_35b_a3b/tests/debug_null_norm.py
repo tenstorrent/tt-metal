@@ -48,7 +48,15 @@ def main():
         x = torch.randn(1, 1, 512, 2048) * torch.rand(1, 1, 512, 1) * 30
         gm = 1 + 0.2 * torch.randn(32, 2048)
         ref = x.double() * torch.rsqrt((x.double() ** 2).mean(-1, keepdim=True) + 1e-6) * gm[0].double()
-        for nm, f in (("rms_norm", P.norm), ("norm_alt", P.norm_alt)):
+
+        def alt2(x_, g_):
+            P.null_norm = 2
+            o_ = P.norm_alt(x_, g_)
+            P.null_norm = 1
+            return o_
+
+        P.null_norm = 1
+        for nm, f in (("rms_norm", P.norm), ("norm_alt", P.norm_alt), ("norm_alt bf16-rounded (NULLNORM=2)", alt2)):
             o = host(f(up(x), up(gm)))
             e = o - ref
             print(
