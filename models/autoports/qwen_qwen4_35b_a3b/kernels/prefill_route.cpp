@@ -29,9 +29,9 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* inv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_inv));
     volatile tt_l1_ptr uint32_t* it = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_it));
     volatile tt_l1_ptr uint32_t* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scr));
-    volatile tt_l1_ptr uint32_t* cnt = scr;                // [E]
-    volatile tt_l1_ptr uint32_t* cur = scr + E;            // [E] next row of each expert
-    volatile tt_l1_ptr uint32_t* load = scr + 2 * E;       // [NC]
+    // per-expert counters and core loads in the RISC's local data memory (not L1): the loops below touch them once
+    // per routed row
+    static uint32_t cnt[E], cur[E], load[NC];
     volatile tt_l1_ptr uint32_t* list = scr + 2 * E + NC;  // items (rt0, e, mt), R/32 at most
 
     {
@@ -63,13 +63,14 @@ void kernel_main() {
     for (uint32_t r = 0; r < R; r++) {
         gi[r] = 0;
     }
-    for (uint32_t i = 0; i < N; i++) {
-        const uint32_t e = ids[i];
-        const uint32_t r = cur[e];
-        cur[e] = r + 1;
-        const uint32_t t = i / K, k = i % K;
-        gi[r] = t;
-        inv[k * TP + t] = r;
+    for (uint32_t t = 0, i = 0; t < TP; t++) {
+        for (uint32_t k = 0; k < K; k++, i++) {
+            const uint32_t e = ids[i];
+            const uint32_t r = cur[e];
+            cur[e] = r + 1;
+            gi[r] = t;
+            inv[k * TP + t] = r;
+        }
     }
     // longest first (stable by mt descending), each to the least-loaded core
     for (uint32_t c = 0; c < NC; c++) {
