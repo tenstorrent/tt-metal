@@ -382,7 +382,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<RelayShapeCase>& info) { return info.param.name; });
 
 TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
-    // B = 2, G = 3 exercises batched multi-head GQA with a middle slot (kHeadSeeded | kHeadCarryIn | kHeadCarryOut).
+    // B = 2, G = 3 exercises batched multi-head GQA with a middle query head (gi = 1: seeded, carry_in, carry_out).
     const RelayShape s{.B = 2, .H = 3, .S = 512, .d = 64, .block_tiles = std::nullopt, .Hk = 1};
     const auto& device = ttml::autograd::ctx().get_device();
     const auto pick = [&](uint32_t seq_len, std::optional<uint32_t> head_dim = std::nullopt) {
@@ -438,34 +438,38 @@ TEST(RelaySdpaBwAssignmentTest, GqaHeadsNeverRaceAndSeedsComeFromTheSameGroup) {
             for (uint32_t G = 1U; G <= 8U; ++G) {
                 for (uint32_t cap = 1U; cap <= 40U; ++cap) {
                     const uint32_t H = Hk * G;
-                    const auto groups = device::relay_assign_heads(cap, B, H, Hk);
-                    ASSERT_LE(groups.size(), cap);
+                    const auto groups = device::relay_assign_groups(cap, B, H, Hk);
+                    ASSERT_EQ(groups.size(), std::min(cap, B * Hk));
                     std::vector<uint32_t> seen(B * H, 0U);
                     std::vector<uint32_t> owner(B * Hk, std::numeric_limits<uint32_t>::max());
-                    std::size_t rounds = 0U;
                     for (uint32_t g = 0U; g < groups.size(); ++g) {
-                        rounds = std::max(rounds, groups[g].size());
-                        for (const auto& slot : groups[g]) {
-                            ASSERT_EQ(slot.query_head / H, slot.key_head / Hk);
-                            ASSERT_EQ(slot.query_head % H / G, slot.key_head % Hk);
-                            ASSERT_EQ(slot.grad_head, slot.key_head);
-                            ++seen[slot.query_head];
-                            const uint32_t prev = owner[slot.grad_head];
-                            ASSERT_EQ(slot.seeded, prev != std::numeric_limits<uint32_t>::max());
-                            ASSERT_TRUE(!slot.seeded || prev == g);
-                            owner[slot.grad_head] = g;
+                        const auto& grp = groups[g];
+                        ASSERT_EQ(grp.first_kv, g);
+                        ASSERT_EQ(grp.kv_stride, groups.size());
+                        ASSERT_EQ(grp.group_size, G);
+                        ASSERT_GT(grp.num_kv, 0U);
+                        for (uint32_t r = 0U, kv = grp.first_kv; r < grp.num_kv; ++r, kv += grp.kv_stride) {
+                            for (uint32_t gi = 0U; gi < grp.group_size; ++gi) {
+                                const uint32_t bh = kv * grp.group_size + gi;
+                                ASSERT_EQ(bh / H, kv / Hk);
+                                ASSERT_EQ((bh % H) / G, kv % Hk);
+                                ++seen[bh];
+                                const uint32_t prev = owner[kv];
+                                const bool seeded = gi > 0U;
+                                ASSERT_EQ(seeded, prev != std::numeric_limits<uint32_t>::max());
+                                ASSERT_TRUE(!seeded || prev == g);
+                                owner[kv] = g;
+                            }
                         }
                     }
-                    ASSERT_EQ(device::relay_max_group_heads(cap, B, H, Hk), static_cast<uint32_t>(rounds));
                     ASSERT_TRUE(std::all_of(seen.begin(), seen.end(), [](uint32_t n) { return n == 1U; }));
                 }
             }
         }
     }
-    EXPECT_THROW((void)device::relay_assign_heads(0U, 1U, 1U, 1U), std::runtime_error);
-    EXPECT_THROW((void)device::relay_assign_heads(4U, 0U, 1U, 1U), std::runtime_error);
-    EXPECT_THROW((void)device::relay_assign_heads(4U, 1U, 3U, 2U), std::runtime_error);
-    EXPECT_THROW((void)device::relay_max_group_heads(4U, 0U, 2U, 2U), std::runtime_error);
+    EXPECT_THROW((void)device::relay_assign_groups(0U, 1U, 1U, 1U), std::runtime_error);
+    EXPECT_THROW((void)device::relay_assign_groups(4U, 0U, 1U, 1U), std::runtime_error);
+    EXPECT_THROW((void)device::relay_assign_groups(4U, 1U, 3U, 2U), std::runtime_error);
 }
 
 TEST_F(RelaySdpaBwCacheTest, GqaCacheHitAcrossMultiKvRounds) {
@@ -638,7 +642,7 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
         [&] { (void)ttnn::prim::ttml_relay_sdpa_bw(big_q, big_q, big_q, big_q, big_stat, big_stat, 4U); },
         "does not fit block_tiles");
 
-    // Empty batch, host tensor, bad key rank, custom tile padding, and runtime-arg head cap.
+    // Empty batch, host tensor, bad key rank, custom tile padding, and unbounded head count per group.
     const auto valid_q = relay_empty(ttnn::Shape({1U, 1U, 128U, 64U}));
     const auto valid_stat = relay_empty(ttnn::Shape({1U, 1U, 128U, 32U}), tt::tt_metal::DataType::FLOAT32);
     const auto host_q = valid_q.cpu();
@@ -669,15 +673,12 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
         },
         "padded shape");
 
+    // Strided O(1) runtime args impose no per-group head cap (e.g. 256 query heads on a single group).
     const auto auto_plan = device::find_relay_plan(ttml::autograd::ctx().get_device(), 4032U, 64U);
     ASSERT_TRUE(auto_plan.has_value());
-    const uint32_t max_h = auto_plan->capacity * device::kMaxHeadsPerGroup;
-    const auto boundary_q = relay_empty(ttnn::Shape({1U, max_h, 4032U, 64U}));
-    EXPECT_EQ(ttml::metal::relay_sdpa_bw_unsupported_reason(boundary_q, boundary_q, boundary_q), std::nullopt);
-    const auto hq = relay_empty(ttnn::Shape({1U, max_h + 1U, 4032U, 64U}));
-    const auto hs = relay_empty(ttnn::Shape({1U, max_h + 1U, 4032U, 32U}), tt::tt_metal::DataType::FLOAT32);
-    EXPECT_THAT(ttml::metal::relay_sdpa_bw_unsupported_reason(hq, hq, hq).value(), ::testing::HasSubstr("runtime-arg"));
-    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(hq, hq, hq, hq, hq, hs, auto_plan->block_tiles); }, "runtime args");
+    const auto large_q = relay_empty(ttnn::Shape({1U, 256U, 4032U, 64U}));
+    const auto large_kv = relay_empty(ttnn::Shape({1U, 1U, 4032U, 64U}));
+    EXPECT_EQ(ttml::metal::relay_sdpa_bw_unsupported_reason(large_q, large_kv, large_kv), std::nullopt);
 }
 
 TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {

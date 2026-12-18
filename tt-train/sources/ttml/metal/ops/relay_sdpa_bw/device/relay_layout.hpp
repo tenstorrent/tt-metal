@@ -9,7 +9,6 @@
 #include <optional>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <vector>
 
 #include "hostdevcommon/kernel_structs.h"
@@ -18,11 +17,6 @@
 
 namespace ttml::metal::ops::relay_sdpa_bw::device {
 
-// Writer takes 6 fixed runtime args (core id, 4 multicast coords, head count) plus 3 per assigned head.
-constexpr uint32_t kWriterFixedRuntimeArgs = 6U;
-constexpr uint32_t kWriterArgsPerHead = 3U;
-constexpr uint32_t kMaxHeadsPerGroup =
-    (tt::tt_metal::max_runtime_args - kWriterFixedRuntimeArgs) / kWriterArgsPerHead;
 constexpr uint32_t kNoAlias = NUM_CIRCULAR_BUFFERS;
 
 struct RelayCbSpec {
@@ -95,18 +89,17 @@ tt::tt_metal::CoreRange relay_group_range(const RelayPlan& plan, uint32_t g);
 tt::tt_metal::CoreCoord relay_core_of(const RelayPlan& plan, uint32_t g, uint32_t c);
 tt::tt_metal::CoreRangeSet relay_plan_region(const RelayPlan& plan, uint32_t groups);
 
-// All query heads sharing a KV head run back to back on one core group and accumulate into its dK, dV slice.
-struct RelayHeadSlot {
-    uint32_t query_head;  // b * H + h
-    uint32_t key_head;    // b * Hk + kv
-    uint32_t grad_head;   // dK, dV head index (= key_head)
-    bool seeded;          // not the KV head's first query head
+// Closed-form strided KV-head assignment for one core group: runs kv = first_kv + r * kv_stride (r = 0..num_kv-1),
+// and for each kv runs all group_size = H / Hk query heads kv * group_size + gi back to back (accumulating into dK, dV
+// without atomics or per-head runtime args).
+struct RelayGroupHeads {
+    uint32_t first_kv;
+    uint32_t num_kv;
+    uint32_t kv_stride;
+    uint32_t group_size;
 };
 
-void check_relay_runtime_args(size_t count);
-void check_relay_head_load(uint32_t max_heads_per_group);
-uint32_t relay_max_group_heads(uint32_t capacity, uint32_t batch, uint32_t heads, uint32_t key_heads);
-std::vector<std::vector<RelayHeadSlot>> relay_assign_heads(
+std::vector<RelayGroupHeads> relay_assign_groups(
     uint32_t capacity, uint32_t batch, uint32_t heads, uint32_t key_heads);
 
 }  // namespace ttml::metal::ops::relay_sdpa_bw::device

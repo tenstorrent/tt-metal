@@ -99,9 +99,9 @@ void validate_relay_plan_inputs(
         "{}: key must be (B, Hk, S, d) with query heads a multiple of Hk, for query {} got {}", kOp, shape, key_shape);
     check_tile_padding(key, kOp, "key");
 
-    const auto [B, H, S, d] = shape.to_array_4D();
-    const auto plan = plan_relay_layout(*query.device(), S, d, block_tiles);
-    check_relay_head_load(relay_max_group_heads(plan.capacity, B, H, key_shape[1]));
+    const auto S = shape[2];
+    const auto d = shape[3];
+    (void)plan_relay_layout(*query.device(), S, d, block_tiles);
 }
 
 void RelaySDPABackwardDeviceOperation::validate_on_program_cache_miss(

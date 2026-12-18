@@ -103,36 +103,21 @@ tt::tt_metal::CoreRangeSet relay_plan_region(const RelayPlan& plan, uint32_t gro
     return tt::tt_metal::CoreRangeSet(std::move(ranges));
 }
 
-void check_relay_runtime_args(size_t count) {
-    TT_FATAL(
-        count <= tt::tt_metal::max_runtime_args,
-        "RelaySDPABackward: core group needs {} runtime args, at most {}",
-        count, tt::tt_metal::max_runtime_args);
-}
-
-void check_relay_head_load(uint32_t max_heads_per_group) {
-    check_relay_runtime_args(kWriterFixedRuntimeArgs + kWriterArgsPerHead * static_cast<size_t>(max_heads_per_group));
-}
-
-uint32_t relay_max_group_heads(uint32_t capacity, uint32_t batch, uint32_t heads, uint32_t key_heads) {
-    check_assignment_inputs(capacity, batch, heads, key_heads);
-    return tt::div_up(batch * key_heads, capacity) * (heads / key_heads);
-}
-
-std::vector<std::vector<RelayHeadSlot>> relay_assign_heads(
+std::vector<RelayGroupHeads> relay_assign_groups(
     uint32_t capacity, uint32_t batch, uint32_t heads, uint32_t key_heads) {
     check_assignment_inputs(capacity, batch, heads, key_heads);
     const uint32_t key_units = batch * key_heads;
     const uint32_t group_size = heads / key_heads;
     const uint32_t groups = std::min(capacity, key_units);
-    std::vector<std::vector<RelayHeadSlot>> result(groups);
-    for (uint32_t kv = 0U; kv < key_units; ++kv) {
-        auto& slots = result[kv % groups];
-        const uint32_t b = kv / key_heads;
-        const uint32_t first_head = (kv % key_heads) * group_size;
-        for (uint32_t gi = 0U; gi < group_size; ++gi) {
-            slots.push_back({b * heads + first_head + gi, kv, kv, gi > 0U});
-        }
+    std::vector<RelayGroupHeads> result;
+    result.reserve(groups);
+    for (uint32_t g = 0U; g < groups; ++g) {
+        result.push_back({
+            .first_kv = g,
+            .num_kv = tt::div_up(key_units - g, groups),
+            .kv_stride = groups,
+            .group_size = group_size,
+        });
     }
     return result;
 }

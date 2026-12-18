@@ -94,7 +94,8 @@ std::optional<std::string> relay_sdpa_bw_unsupported_reason(
             "it needs non-empty (B, H, S, d) query and (B, Hk, S, d) key and value with H a multiple of Hk, got {}, "
             "{}, {}", shape, ks, value.logical_shape());
     }
-    const auto [B, H, S, d] = shape.to_array_4D();
+    const auto S = shape[2];
+    const auto d = shape[3];
     if (S % tt::constants::TILE_HEIGHT != 0U || d % tt::constants::TILE_WIDTH != 0U) {
         return fmt::format("S = {}, d = {} fits no relay core layout", S, d);
     }
@@ -106,12 +107,6 @@ std::optional<std::string> relay_sdpa_bw_unsupported_reason(
     const auto plan = device::find_relay_plan(*query.device(), S, d);
     if (!plan) {
         return fmt::format("S = {}, d = {} fits no relay core layout", S, d);
-    }
-    const uint32_t max_heads = device::relay_max_group_heads(plan->capacity, B, H, ks[1]);
-    if (max_heads > device::kMaxHeadsPerGroup) {
-        return fmt::format(
-            "a core group would run {} query heads, exceeding the {}-head runtime-arg limit",
-            max_heads, device::kMaxHeadsPerGroup);
     }
     return std::nullopt;
 }
