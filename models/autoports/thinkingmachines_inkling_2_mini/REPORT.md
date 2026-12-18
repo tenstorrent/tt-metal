@@ -1,4 +1,4 @@
-Current item: verify wide activation correction and alignment | started 2026-12-18 17:27:08 UTC | next: measure joint precision and stage gaps at 32K | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: bound frozen test storage during device sweeps | started 2026-12-18 17:28:13 UTC | next: measure joint precision and stage gaps at 32K | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -414,3 +414,7 @@ At 128/128 one user, 40.02% of the 207.41 tokens/s ceiling, 17.27× the 23.57 ms
 ### Wide activation correction
 
 Estimate 0.08 h. The narrow 59f72534bd1 probe passed all ten checks in 0.006 h of device time, at visits 0, 5, 18, 23, 47 respectively 204,199,247,247,203 μs single row and 938,932,1222,1156,919 μs for 16. Extend scaled weights and activation residuals to wide prompts for the same precision at both sides of a chunk boundary. An extra 4,608 bytes/token per visit written and reread costs at least 0.11 ms at 128 tokens and 1.77 ms at 2,048. The extra projection work may cost more. Polynomial attention saved 0.59–0.83 ms/visit at 2048 in the isolated probe. Test both together for exact equality to serial inference on irregular chunks.
+
+**0ba1092695b**, 0.021 device h. All 96 first-chunk intermediate comparisons were exact (residual and output, 48 visits). Zero differences in the complete 579-token logits over five chunks of length 111, 128, 97, 121 and 122 at irregular offsets and shuffled physical pages. Warm 128-row trace 176.82, 189.50, 186.72, 199.37, 206.75 ms before final projection. This includes progressively more attention work.
+
+**Frozen job storage**, estimate 0.015 h. 74 earlier source trees already account for 92 MiB, and each commit runs an import check over the whole models directory. Future jobs release their own temporary source archives on completion. Keep the revision ledger, logs and external result directories. No measurement change expected.

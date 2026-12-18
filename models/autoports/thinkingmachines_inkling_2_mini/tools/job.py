@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -34,18 +35,13 @@ def verify():
         raise RuntimeError(f"Cannot establish idle nodes: {holders}")
 
 
-def snapshot(revision):
-    rev = subprocess.check_output(["git", "rev-parse", "--verify", revision + "^{commit}"], cwd=ROOT, text=True).strip()
-    tree = LOCAL / "snapshots" / rev
-    if not tree.exists():
-        tree.mkdir(parents=True)
-        archive = subprocess.check_output(["git", "archive", rev, str(MODEL.relative_to(ROOT))], cwd=ROOT)
-        subprocess.run(["tar", "xf", "-"], input=archive, cwd=tree, check=True)
-        for folder in ("models", "models/autoports"):
-            (tree / folder / "__init__.py").write_text(
-                "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
-            )
-    return rev, tree
+def snapshot(rev, tree):
+    archive = subprocess.check_output(["git", "archive", rev, str(MODEL.relative_to(ROOT))], cwd=ROOT)
+    subprocess.run(["tar", "xf", "-"], input=archive, cwd=tree, check=True)
+    for folder in ("models", "models/autoports"):
+        (tree / folder / "__init__.py").write_text(
+            "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
+        )
 
 
 def main():
@@ -62,7 +58,25 @@ def main():
     lock = (LOCAL / "job.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
     verify()
-    rev, tree = snapshot(revision)
+    # Only temporary source trees are released. Logs and the commit
+    # ledger persist, as do model data, goldens and verification outputs.
+    parent = LOCAL / "snapshots"
+    parent.mkdir(exist_ok=True)
+    directory = tempfile.TemporaryDirectory(prefix=revision + "-", dir=parent)
+    try:
+        tree = Path(directory.name)
+        snapshot(revision, tree)
+        return run(args, revision, tree)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        # The repository import check walks every Python file. Never
+        # remove this temporary tree under a running commit hook.
+        with (LOCAL / "commits.lock").open("a") as commits:
+            fcntl.flock(commits, fcntl.LOCK_EX)
+            directory.cleanup()
+
+
+def run(args, rev, tree):
     start = stamp()
     log = LOCAL / f"{rev[:10]}-{int(time.time())}.log"
     cmd = [w.replace("@model", str(tree / MODEL.relative_to(ROOT))) for w in args.command]
