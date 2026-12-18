@@ -12,6 +12,12 @@
 #if defined(INK_CTRL_NORM) && defined(INK_CORRECT_CTRL) && defined(INK_STRIPE_VECTOR) && defined(INK_STRIPE_REUSE) && \
     !defined(INK_TINY_DOWN)
 #define INK_PAIR_SFPU
+#endif
+#if defined(INK_STRIPE_ACT) && defined(INK_TILED_PAIR) && defined(INK_SHARED_COEFF) && defined(INK_STRIPE_REUSE) && \
+    defined(INK_STRIPE_VECTOR) && !defined(INK_TINY_DOWN)
+#define INK_ACT_SFPU
+#endif
+#if defined(INK_PAIR_SFPU) || defined(INK_ACT_SFPU)
 #include "normalize_sfpu.hpp"
 #endif
 #ifdef INK_CTRL_SFPU
@@ -715,29 +721,43 @@ inline void compute(
     }
     pack_mark(12);
     result.reserve_back(3);
+#ifdef INK_ACT_SFPU
+    if (count == 16 && tile && low_x && (blocks > 1 || !controlled)) {
+        up.reserve_back(6);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        stage_activation(input, rows, up.get_write_ptr() << 4, blocks == 1);
+#endif
+        up.push_back(6);
+        up.wait_front(6);
+        normalize_tiled<true>(result_offset);
+        up.pop_front(6);
+    } else
+#endif
+    {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_VECTOR
 #ifdef INK_STRIPE_REUSE
-    if (blocks == 1 && !controlled) {
-        finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x, true);
-    } else
+        if (blocks == 1 && !controlled) {
+            finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x, true);
+        } else
 #endif
-        if (count > 1 && blocks > 1) {
-        finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x);
-    } else
+            if (count > 1 && blocks > 1) {
+            finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x);
+        } else
 #endif
-        for (unsigned r = 0; r < count; ++r) {
-            normalize(
-                input + r * 3840,
-                rows + r * 64,
-                ((result.get_write_ptr() << 4) + result_offset) + r * (tile ? 32 : stripe_bytes(low_x, 1)),
-                false,
-                blocks == 1,
-                count,
-                tile,
-                low_x);
-        }
+            for (unsigned r = 0; r < count; ++r) {
+                normalize(
+                    input + r * 3840,
+                    rows + r * 64,
+                    ((result.get_write_ptr() << 4) + result_offset) + r * (tile ? 32 : stripe_bytes(low_x, 1)),
+                    false,
+                    blocks == 1,
+                    count,
+                    tile,
+                    low_x);
+            }
 #endif
+    }
     pack_mark(13);
     result.push_back(3);
     if (blocks > 1) {

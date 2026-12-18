@@ -463,3 +463,25 @@ kernels built on all five RISCs with and without the other SFPU stages
 as applicable. MATH disassembly shows ordered SFPMAD pairs and PACK has
 no whole-vector spills. About 0.10 agent h so far. Device timing and
 strict comparisons pending.
+
+## Final tiled activation on the SFPU
+
+Start 21:55 UTC. Estimate 0.10 agent h and 0.007 device h. At e384a88e3e5
+the 16-row controller took 9.53 µs for its final activation, with similar
+cost at 32a3c87bc3 for wide QKV. INK_STRIPE_ACT applies to 16 tiled rows
+with a low input plane. CB11 is free after the gate application. Fill the
+upper faces of the first three tiles with the FP32 state and the lower
+faces with shared channel weights. A fourth tile holds the row factors.
+The SFPU preserves both FP32 multiplies, including the intermediate rounding,
+and writes both ties-to-even BF16 terms to CB7 using an explicit 2048-byte
+tile stride. No change to linear MLP output or narrower groups.
+
+The 6528 bytes of state and parameter loads and
+14336 bytes of stores have a floor near 1 µs at 16 bytes per clock.
+Four tile loads and three packs add 22 KiB or 0.52 µs at 32 bytes per
+clock. Estimate 0.9 µs for 48 SFPU groups before RMS reduction and setup.
+Target a 3–5 µs gain per full front and 1.7–2.9 ms per 2048 distributed
+prompt rows. CPU checks passed both layouts and both source positions.
+All five RISCs built for wide, distributed and narrow kernels including
+both normalization paths. No PACK whole-vector spills. About 0.05 agent h
+through the offline checks. Strict measurements pending.

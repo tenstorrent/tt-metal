@@ -51,6 +51,37 @@ static __attribute__((noinline)) void owner(uint32_t partial, uint32_t dst, unsi
     }
 }
 
+#ifdef INK_ACT_SFPU
+static __attribute__((noinline)) void stage_activation(uint32_t input, uint32_t rows, uint32_t stage, bool first) {
+    // Input tiles occupy DST0..2. Put the shared channel multipliers in
+    // their lower faces. DST3 supplies the per-row RMS factors.
+    auto src = reinterpret_cast<const float*>(input);
+    auto dst = reinterpret_cast<float*>(stage);
+#ifdef INK_TILED_PRODUCTS
+    const unsigned stride = first ? 10 * width : 3 * width;
+#else
+    constexpr unsigned stride = 10 * width;
+#endif
+    auto inv = rms_inv(combine(rows, 1));
+#pragma GCC unroll 1
+    for (unsigned r = 0; r < 16; ++r) {
+        auto scale = lane(inv, r);
+        save(dst + 3072 + r * 16, scale);
+        save(dst + 3072 + r * 16 + 256, scale);
+    }
+    for (unsigned j = 0; j < 6; ++j) {
+        auto gamma = read(src + 9 * width + j * lanes);
+        auto tile = dst + j / 2 * 1024 + j % 2 * 256;
+#pragma GCC unroll 2
+        for (unsigned r = 0; r < 16; ++r) {
+            auto x = read(src + r * stride + (first ? 0 : 7 * width) + j * lanes);
+            save(tile + r * 16, x);
+            save(tile + r * 16 + 512, gamma);
+        }
+    }
+}
+#endif
+
 #ifdef INK_PAIR_SFPU
 // The bottom two faces of each third tile hold one inverse RMS per row.
 // DST can read it in place before replacing it with the third correction.
