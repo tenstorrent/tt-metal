@@ -66,3 +66,13 @@ Not done, with bounds:
 - S DMA overlap: S for user b+1 is already read while user b computes (cb_S holds 2 users); compute-bound.
 - Next lever: the remaining ~12.5k ticks per user are many small matmuls and reconfigs per user (selection-matrix
   matmuls Q32_b/R32_b/P32_b). Batching steps 1-2 over all users would remove most of them.
+
+## Active-slot mask (serving)
+
+`GdnAttnLayer(..., active=tt.fused.common.active_tensor(md))` (A_ACT = common arg 217; 0 = all active). Proj and
+GDN BRISCs read the mask page once (cb_act). GDN cores: an inactive user's cb_sn is popped and not written, so S
+stays as it is. Proj cores: per conv channel tile the new taps are merged in L1 (tap2' = x|T2, tap1' = T2|T1,
+tap0' = T1|T0, active rows from the new value, inactive rows from the old tap), then full-tile writes as before
+(as ple_layer). Hyper-state rows of inactive slots are don't-care.
+Test MASK=1 (random mask, slot 0 active): inactive S and conv rows bit-identical on both chips, active rows match
+the golden as before, at B=1, B=32 and EMB=1 B=32. Cost: none measurable (B=32 end 757.8k vs 758.1k ticks).
