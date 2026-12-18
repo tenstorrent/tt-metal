@@ -1,4 +1,4 @@
-Current item: Test FP32 wide residual storage on the shortcut path | Started 2026-12-18T04:37:23Z | Next: Check full precision, serving and prefill candidates | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Verify all-layer sparse prefill ownership and short SWE hard readiness | Started 2026-12-18T04:39:13Z | Next: Measure full candidate speed, host share and teacher accuracy | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -404,3 +404,7 @@ Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568
 ### Wide residual storage trial
 
 Estimate 0.4 h for a decode-layer experiment, then 0.8 h for integration and cross-batch tests if useful. BF16 inputs alone change 143 router sets out of 14336, including layer 5 position 17. Test FP32 storage between layers, saving only the projection inputs in BF16. Pure L1 storage changes by 54 KiB per worker for three slots with no DRAM floor change. Shortcut transfer of an additional 18 KiB by a single consumer costs at least 0.427 µs, 12 µs over all shortcuts. Inspect exact top-ten decisions at the failures and the whole output. Avoid changing the default until teacher-forced errors and service cost are known.
+
+75907d4f36 / 1797568590 controlled greedy penalty results. Baseline switched to repeat token 29180 at a relative bias between 13.7265625 and 13.78125. At upper endpoint +0.4, applying presence 1.2, frequency 1.2 or repetition 1.5 moved the output to 3794 in each case. Raising bias to upper endpoint +1.6 restored 29180 under both additive penalties. All seven named upstream failures are visible-content assumptions with a reasoning model. See [API request IDs and evidence](serving/validation.md). No parameter disabled. The ten failed verdicts stand.
+
+Estimate 0.15 h to verify the sparse projections and full window output when a query belongs to one rank for all four heads, against four independently computed heads on the same KV. T512 isolated result at 32K 12.629 vs 18.910 µs/token suggests up to 1.65 s saved for eight layers across 32K, likely smaller for a growing cache. Also prepare the hard SWE task with the same prefix policy and recipe as the easy task, allowing 1 h for agent and verification.

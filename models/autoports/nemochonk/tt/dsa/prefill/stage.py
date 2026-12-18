@@ -30,6 +30,10 @@ class DSA:
     own_queries = False
     compact = False
     canonical = False
+    paired = False
+    full_stripe = False
+    direct = False
+    refine = False
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -79,7 +83,17 @@ class DSA:
         if sharing is not None:
             queries, shards = sharing
             owned = self.own_queries and rows in (128, 256, 512)
-            options.update(fabric=True, queries=queries, shards=shards, own_queries=owned, compact=self.compact)
+            options.update(
+                fabric=True,
+                queries=queries,
+                shards=shards,
+                own_queries=owned,
+                compact=self.compact,
+                paired=self.paired and rows in (128, 256, 512),
+                full_stripe=self.full_stripe and not self.compact,
+                direct=self.direct and owned and (queries, shards) == (4, 2) and not self.compact,
+                refine=self.refine and shards > 1,
+            )
         return bind(
             self.mesh,
             projected,

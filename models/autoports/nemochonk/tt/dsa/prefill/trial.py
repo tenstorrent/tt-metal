@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Apply DSA prefill experiments to a full prompt or exact window check."""
+
+import argparse
+import runpy
+import sys
+
+from .stage import DSA
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    options = ("own_queries", "canonical", "paired", "full_stripe", "compact", "direct", "refine")
+    for name in options:
+        p.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=getattr(DSA, name))
+    p.add_argument(
+        "check",
+        choices=(
+            "tt.bench_prompt",
+            "tt.dsa.prefill.check_windows",
+            "tt.moe.trial",
+            "tt.gdp.precision",
+            "tt.teacher",
+            "serving.accuracy",
+        ),
+    )
+    p.add_argument("arguments", nargs=argparse.REMAINDER)
+    a = p.parse_args()
+    for name in options:
+        setattr(DSA, name, getattr(a, name))
+    print(a, flush=True)
+    sys.argv = [a.check, *a.arguments]
+    runpy.run_module("models.autoports.nemochonk." + a.check, run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()
