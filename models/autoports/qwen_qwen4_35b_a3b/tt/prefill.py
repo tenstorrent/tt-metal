@@ -857,42 +857,6 @@ class Qwen4Prefill:
             return torch.cat(out, 0)
         return out[-1][-1]
 
-    def decode_handoff(self, slot, n):
-        """After `slot` was prefilled to length n (n = 0: fresh): the decode-only per-slot state of the fused QSA
-        layers (tt/fused/qsa_layer.py qsa_step_tensors; no-op before a decoder was built):
-          qsa_pos[slot] = n (position of the next token), qsa_pt = page_table (all slots),
-          idx_rawbuf[li][slot] slots 0 .. n%4-1 = raw indexer keys of positions n - n%4 .. n-1 (the incomplete group;
-          from idx_raw, bf16 as stored)."""
-        S = self.S
-        if getattr(S, "qsa_pos", None) is None:
-            return
-        rep = self.rep
-        chip0 = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0])  # noqa: E731
-
-        def put(dev_t, host_t, dtype):
-            h = ttnn.from_torch(host_t.contiguous(), dtype=dtype, layout=RM, mesh_mapper=rep)
-            ttnn.copy_host_to_device_tensor(h, dev_t)
-
-        pos = chip0(S.qsa_pos).reshape(1, -1).to(torch.int32)
-        pos[0, slot] = n
-        put(S.qsa_pos, pos, ttnn.int32)
-        pt = torch.zeros(S.qsa_pt.shape[0], S.qsa_pt.shape[1], dtype=torch.int32)
-        w = min(pt.shape[1], S.page_table.shape[1])
-        pt[:, :w] = torch.from_numpy(np.asarray(S.page_table[:, :w], dtype=np.int32))
-        put(S.qsa_pt, pt, ttnn.int32)
-        r = n % 4
-        for li, buf in getattr(S, "idx_rawbuf", {}).items():
-            b = chip0(buf).reshape(32, -1).bfloat16()
-            b[slot] = 0
-            if r:
-                g0 = n - r
-                page = int(S.page_table[slot][g0 // BLOCK])
-                D = S.idx_raw[li].shape[-1]
-                blk = chip0(ttnn.slice(S.idx_raw[li], [page, 0, 0, 0], [page + 1, 1, BLOCK, D])).reshape(BLOCK, D)
-                o = g0 % BLOCK
-                b[slot, : r * D] = blk[o : o + r].reshape(-1).bfloat16()
-            put(buf, b, ttnn.bfloat16)
-
     def _chunk(self, tokens, slot, p0, want_logits, all_logits, ctx):
         h = self.prepare(tokens, slot, p0, ctx)
         if self.hcp is None:
