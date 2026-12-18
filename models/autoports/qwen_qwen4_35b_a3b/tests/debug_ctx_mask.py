@@ -35,6 +35,32 @@ def main():
 
         def hook(iq, allc, a0, Sq, Lv, ctx):
             m = orig(iq, allc, a0, Sq, Lv, ctx)
+            c_ = P.cfg
+            R = c_.idx_ratio
+            wts = ctx[("idx_w", Sq)]
+            sblk = ttnn.to_layout(
+                ttnn.experimental.indexer_score_dsa(
+                    ttnn.typecast(iq, ttnn.bfloat16),
+                    ttnn.to_layout(allc, ttnn.TILE_LAYOUT),
+                    wts,
+                    chunk_start_idx=a0,
+                    key_compression_ratio=R,
+                ),
+                ttnn.TILE_LAYOUT,
+            )
+            k_top = c_.idx_budget // R
+            vals, _ = ttnn.topk(sblk, k_top, dim=-1, largest=True, sorted=True)
+            sb, vv = both(sblk)[:, 0, 0], both(vals)[:, 0, 0]
+            T_ = len(toks)
+            for ch in range(2):
+                ref = torch.topk(sb[ch, :T_], k_top, dim=-1).values
+                okv = (vv[ch, :T_] == ref) | (torch.isinf(vv[ch, :T_]) & torch.isinf(ref))
+                print(
+                    f"  [Lv={Lv}] chip{ch}: topk vals wrong in {int((~okv).any(1).sum())} rows; "
+                    f"scores chip0 vs chip{ch} max diff {(sb[0, :T_] - sb[ch, :T_]).nan_to_num(0, 0, 0).abs().max().item()}",
+                    flush=True,
+                )
+            cap.setdefault("sb", {})[Lv] = sb
             cap["allc"] = both(ttnn.to_layout(allc, ttnn.TILE_LAYOUT))[:, 0, 0]
             cap["iq"] = both(iq)[:, 0]
             cap["mask"] = both(m)[:, 0, 0]
@@ -103,6 +129,11 @@ def main():
             "in-run sdpa out: nonfinite fine/coarse",
             int((~torch.isfinite(f["o"])).sum()),
             int((~torch.isfinite(c["o"])).sum()),
+        )
+        sf, sc_ = f["sb"][2560], c["sb"][4096]
+        print(
+            "scores fine vs coarse (first 640 groups), per chip",
+            [(sf[ch, :T, :640] - sc_[ch, :T, :640]).nan_to_num(0, 0, 0).abs().max().item() for ch in range(2)],
         )
         for ch in range(2):
             print(f"chip{ch} in-run sdpa fine vs coarse", (f["o"][ch, :, :T] - c["o"][ch, :, :T]).abs().max().item())
