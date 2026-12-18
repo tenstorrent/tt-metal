@@ -101,6 +101,28 @@ def test_a_passing_certificate_keeps_vllms_full_vocabulary_nucleus(kind):
         assert passed > 0
 
 
+def test_a_tie_at_the_cut_keeps_vllms_mass_per_value():
+    """Four equal logits over 248316 logits of -100 at top_p 0.4: the nucleus keeps two of the four. The certificate
+    keeps the lowest ids (its tie order, value descending then id ascending); vLLM's host cut sorts equal values in an
+    unspecified order and can keep other ids. Checked against vLLM itself: the kept logits and their probabilities are
+    the same, which ids of the tie group stay may differ."""
+    pytest.importorskip("vllm")
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+    V, p = 248320, 0.4
+    x = torch.full((V,), -100.0)
+    x[:4] = 0.0
+    order, prob, q, fail, margin = _certificate_distribution(x, 1.0, p)
+    assert not fail and q == 1.0 and margin >= CERT_EPS
+    kept = order[prob > 0]
+    assert kept.tolist() == [0, 1], "the certificate keeps the lowest ids of the tie"
+    upstream = apply_top_k_top_p_pytorch(x.reshape(1, V).clone(), None, torch.tensor([p]))[0]
+    upstream_kept = upstream.isfinite().nonzero().reshape(-1)
+    assert sorted(x[upstream_kept].tolist()) == sorted(x[kept].tolist()), "the same logits stay"
+    want = upstream[upstream_kept].softmax(-1).sort().values.double()
+    assert torch.allclose(prob[prob > 0].sort().values, want, atol=1e-6), "with the same probabilities"
+
+
 def test_a_cut_within_cert_eps_fails_and_its_redo_keeps_vllms_nucleus():
     """A row whose float32 cut keeps one token more than vLLM: 8 logits over 4088 logits of -100, temperature 1, top_p
     on the cut. The certificate's arithmetic keeps ids 0, 3 and 7 with a cut decision 3e-8 from 1 - top_p / q; vLLM

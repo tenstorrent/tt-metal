@@ -16,7 +16,8 @@ when the nucleus lies inside the row's top-32. On a verify with a certificate ro
 3. the nucleus cut inside the top-32, in (value descending, id ascending) order, the verify sampler's tie order:
    candidate i > 0 is dropped when the top-32's mass from i on, over Zc, is at most 1 - top_p / q, which is vLLM's rule
    over the whole vocabulary when q > top_p (``certificate_cut``). Every candidate after the last one kept in that order
-   is masked out of the sampler's input (in a group of equal values at the cut, the later ids); the kept logits go to
+   is masked out of the sampler's input (in a group of equal values at the cut, the later ids; vLLM's host cut orders
+   equal values by an unstable sort, so it can keep other ids of such a group, with the same mass); the kept logits go to
    the sampler shifted by v_0 and scaled by 1 / T in float32, and the row draws with temperature 1, top-k 32 and
    top-p 1 (``ttnn.sampling`` scales by 1 / T in bfloat16 after its top-k, which at logits near 30 moves a token's
    probability by up to about 10%);
