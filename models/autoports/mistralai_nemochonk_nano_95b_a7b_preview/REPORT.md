@@ -1,4 +1,4 @@
-STATUS: current item: fused traced decode served (B=1) + decode speed sweep | started 2026-12-18T11:49Z | next: B=16 decode, served speed 128/128, short evals | decode DRAM util (b1, 32K): 0.506 (7.750 ms/step, generator benchmark; served path not yet)
+STATUS: current item: served B=16 + API-failure evidence + 2K TTFT anomaly | started 2026-12-18T15:20Z | next: short evals (gpqa10, swe-short) on the served setup, then long evals at B=16 | decode DRAM util (b1, 32K): 0.506 (7.750 ms/step, interim MQA; fused MQA 0.642 pending its KL recheck); served 128/128: 116 tok/s, TTFT 101 ms
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
