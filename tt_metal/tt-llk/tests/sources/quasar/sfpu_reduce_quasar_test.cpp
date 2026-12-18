@@ -209,7 +209,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
 
-        // The SrcA route copies each tile into Dest with the A2D datacopy MOP, as copy_init programs it.
+        // copy_init's ALU config, ahead of the datacopy init it precedes in production, then the SFPU init.
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+        // The SrcA route copies each tile into Dest with the A2D datacopy MOP, as copy_init programs it;
+        // the unpack-to-Dest route has no MOP.
         if constexpr (!unpack_to_dest)
         {
             _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
