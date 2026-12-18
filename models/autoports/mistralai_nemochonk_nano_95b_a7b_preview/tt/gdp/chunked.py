@@ -230,6 +230,8 @@ class ChunkedGdr:
             if sync:
                 print(f"[chunked] launch {name}", flush=True)
             ttnn.generic_op(io, desc)
+            if PROF_PHASE:  # drain the device profiler after each phase (its per-core buffers hold about one)
+                ttnn.ReadDeviceProfiler(self.mesh)
             if sync:
                 ttnn.synchronize_device(self.mesh)
                 print(f"[chunked] done {name}", flush=True)
