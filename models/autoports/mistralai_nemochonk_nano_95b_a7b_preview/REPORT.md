@@ -1,10 +1,22 @@
-STATUS: current item: stage kernels (framework, GDP, MQA, MoE agents) + model assembly | started 2026-12-18T02:35Z | next: integrate first fused block vs goldens | decode DRAM util (b1, 32K): not measured yet
+STATUS: current item: whole-model prefill + generator/vLLM adapter integration (stage agents: fused decode stages) | started 2026-12-18T05:30Z | next: decode-step assembly (fused blocks) + traced decode | decode DRAM util (b1, 32K): not measured yet
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
 Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.json).
 
 (sections filled as the run progresses)
+
+## Choices (and why)
+- KV + DSA indexer caches sharded by sequence over the 4 chips (block 128, chip c holds rows [32c,32c+32) of each
+  block): weights take ~28.5 of 34.26 GB per chip; replicated caches would cap the pool at ~0.5M tokens, sharded
+  ones give ~1.3M, so the 1M context fits.
+- MoE router gate and latent down projection split per chip (+ in-program all-gather): -5.9 MB DRAM read per MoE
+  block per step, expected -0.32 ms/step.
+- Routed experts as bfp8, stored [N,K] so bfp8's shared exponent (per 16 elements along K) never spans two MXFP4
+  scale blocks (32 along K): every e2m1 x 2^s value is then exact in bfp8 (7-bit mantissa covers 0.5..6 at one
+  exponent). bfp4 is lossy for e2m1 values; an exact 4-bit format needs an MXFP4 unpack Blackhole lacks. Cost: the
+  experts take 24 GB/chip and 0.91 ms of the 3.9 ms b1 floor.
+- Default sampler: the common TT sampler (top-k <= 32, top-p, temperature, seeds); max_device_top_k = 32.
 
 ## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
 - AICLK 1350 MHz under mesh open and DRAM-streaming decode; ~950 MHz (900-1093) under full-grid compute-bound matmul
