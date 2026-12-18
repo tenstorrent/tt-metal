@@ -1,4 +1,4 @@
-Current item: Test direct FP32 unpack on gate and residual paths | Started 2026-12-18T05:24:29Z | Next: Combine prompt schedules under accuracy checks | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Isolate 2048-row replay mismatch at the 4096-token checkpoint | Started 2026-12-18T05:25:59Z | Next: Compare layerwise and full traces with CB layout audit | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -493,3 +493,5 @@ ecc86174d4 1797571249 B1 short teacher with FP32 residuals and precise shortcut 
 05:24 UTC. 1797571325 ecc86174d4 prompt-only cache reuse exact on all 384/384 teacher logits, restores 1152 and 4096 tokens, cold outputs agree across runs. Both 1797571418 and 1797571429 passed 512-row vs 128-row comparisons at 0/2027/4096/14100 including both caches. Keep generated-page reuse disabled. Generation with sparse attention normalizes before PV, while prefill applies reciprocal after the product. Restoring state that includes decode therefore differs from re-prefilling identical tokens.
 
 Estimated 0.15 h. Even the corrected readout's FFN shortcut shows 0.000818 relative input error at 27/511 vs ~0.000003 expected from two rounded BF16 components. tt_metal/api/tt-metalium/base_types.hpp specifies that default Float32 unpack may narrow in source registers. Compare explicit UnpackToDestFp32 on the four copy-only buffers and the correction buffer where active. Keep scalar broadcast and FPU sources on default unpack. Target less than 0.0004 error at that row and the same top-ten gate decisions.
+
+05:25 UTC. 1797571445 7f42bcda4a combined prompt candidate (GDP 16379, DSA own + canonical + direct, M16 ahead 8, parallel router and projection in L1) matched the old 128 logits exactly at 80.244 ms. 4096 ran once in 1.2774 s, then failed the intra-job replay check comparing synchronized per-layer replays to the original full prefill. Max absolute logit difference 1.14666. These timings cannot qualify. Estimate 0.4 h to audit the 2048 allocation, replicate with five uninterrupted replays, localize and correct.
