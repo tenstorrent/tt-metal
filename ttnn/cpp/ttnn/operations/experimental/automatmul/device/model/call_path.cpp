@@ -104,8 +104,10 @@ CallPlan plan_call(
         tiled->rm_tiled = true;
         return *tiled;
     }
-    if (epi.act && epi.act->op == "UNARY" && !epi.rm && th == 32 && std::holds_alternative<std::monostate>(force)) {  // (ttnn's
-        // unary takes 32x32 tiles)
+    if (epi.act && epi.act->op == "UNARY" && !epi.rm && th == 32 && w.tw == 32 &&
+        std::holds_alternative<std::monostate>(force)) {
+        // (ttnn's unary takes 32x32 tiles: not tiny-tile inputs, nor a weight in 32x16 tiles, whose output is in
+        // [32, 16] tiles (NAT8, exabox 292041): fused only)
         // NAT13: the fused plan against the plan without the op plus ttnn.unary_chain after it (the head's route for
         // these ops); the cheaper runs, a tie keeps the fused one (no op after the call)
         CostEpi eu = epi;
@@ -225,6 +227,9 @@ L1sChoice l1s_choice(
             }
         }
     }
+    // NAT15 (DESIGN.md 2.75): block-float outputs in th < 32 tiles run GATHER again: l1s_astream.cpp reads each tile
+    // from its 64 B CB slot (AMM_OUT_DSTRIDE) since tcheda/automatmul-nat15h (exabox 293725 QB2: right on 4 dies, race
+    // clean); the conversion route the head hotfix sent them to fails in ttnn's copy (16x32 sharded -> interleaved)
     if (!p || p->mode != "BANDS") {
         out.gather = false;
         out.interleaved = p;

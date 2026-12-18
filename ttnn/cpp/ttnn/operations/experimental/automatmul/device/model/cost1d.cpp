@@ -1179,14 +1179,15 @@ double strip_hol_cyc(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 
 std::optional<std::pair<uint32_t, uint32_t>> slots(int64_t nb, bool in0_amm, int64_t ns1, int64_t Mt, int64_t pcn,
                                                    int64_t ibw, int64_t w_tb, int64_t budget, int64_t ocb,
-                                                   int64_t atb) {
+                                                   int64_t atb, int64_t ptb = 4096) {
     // nslot rules (DESIGN §2.5): double-buffered when there are 2+ blocks; the amm in0 sender takes 3 slots (its
     // prefetch) from 3 blocks on, the tt sender 2; the strip CB takes ns1 (2 or 3) slots, 3 only from 3 blocks on
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const int64_t s0 = (in0_amm && nb >= 3) ? 3 : dbuf;
     const int64_t s1 = std::min(ns1, nb >= 3 ? int64_t(3) : dbuf);
     // the CBs in L1: in0 slots + in1 slots + per output tile its CB bytes and a 4 KB fp32 partials tile (cb_intermed0)
-    if (Mt * ibw * s0 * atb + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + 4096) > budget) {
+    // (NAT8: ptb, the partials tile: 32 x tw fp32)
+    if (Mt * ibw * s0 * atb + pcn * ibw * s1 * w_tb + Mt * pcn * (ocb + ptb) > budget) {
         return std::nullopt;
     }
     return std::make_pair(uint32_t(s0), uint32_t(s1));
@@ -1281,7 +1282,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                     if (kw.ns1_only && int64_t(*kw.ns1_only) != ns1) {
                         continue;
                     }
-                    const auto sl = slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, kw.ocb, kw.atb);
+                    const auto sl = slots(nb, in0, ns1, Mt, pcn, ibw, w_tb, budget, kw.ocb, kw.atb, 4096 * int64_t(kw.tw) / 32);
                     if (!sl || (in0 && sl->first < 3)) {
                         continue;  // "amm" with 2 slots is the "tt" sender's schedule
                     }
@@ -1289,13 +1290,14 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                         continue;  // NAT-4: transpose_a swaps the tt sender's strides (automatmul's walks [M, K])
                     }
                     if (kw.tra && Mt * ibw * int64_t(sl->first) * kw.atb + pcn * ibw * int64_t(sl->second) * w_tb +
-                                          Mt * pcn * (int64_t(kw.ocb) + 4096) + Mt * ibw * kw.atb > budget) {
+                                          Mt * pcn * (int64_t(kw.ocb) + 4096 * int64_t(kw.tw) / 32) + Mt * ibw * kw.atb > budget) {
                         continue;  // NAT-4: the transposed in0 block's CB
                     }
                     for (const auto& [sh, sw, pad] : subs) {
                         // NAT: a fused bias's CBs (the bias row, the bias pass's fp32 scratch subblock)
                         if (kw.bias && Mt * ibw * int64_t(sl->first) * kw.atb + pcn * ibw * int64_t(sl->second) * w_tb +
-                                               Mt * pcn * (int64_t(kw.ocb) + 4096) + pcn * int64_t(kw.bias_tb) + sh * sw * 4096 >
+                                               Mt * pcn * (int64_t(kw.ocb) + 4096 * int64_t(kw.tw) / 32) + pcn * int64_t(kw.bias_tb) +
+                                               sh * sw * 4096 * int64_t(kw.tw) / 32 >
                                            budget) {
                             continue;
                         }
@@ -1337,6 +1339,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.subdev = kw.subdev;
                                 c.geo = kw.geo;
                                 c.dst16 = kw.dst16;
+                                c.tw = kw.tw;  // NAT8
                                 if (kw.oscale != 1.0) {
                                     c.oscale = kw.oscale;
                                 }
@@ -2685,9 +2688,9 @@ IlOut simulate_il(int64_t Kt, int64_t Nt, int64_t w_tb, const Cfg& cfg, double f
 // drain and restart) and, with L1 accumulation (nb > 2; 1D runs without AMM_FASTBLK), the partials handshake's pops
 // beyond the drain window
 double blk_fixed_cycles(const std::string& dtype, int64_t Mt, int64_t pcn, int64_t sh, int64_t sw, const std::string& fid,
-                        int64_t w_tb, int64_t ibw, int64_t nb, bool dst16, bool mmb = false) {
+                        int64_t w_tb, int64_t ibw, int64_t nb, bool dst16, bool mmb = false, int64_t tw = 32) {
     const double hs =
-        nb > 2 ? c2::handshake_cycles(dtype, sh, sw, fid, uint32_t(w_tb), ibw, (Mt / sh) * (pcn / sw), dst16, mmb)
+        nb > 2 ? c2::handshake_cycles(dtype, sh, sw, fid, uint32_t(w_tb), ibw, (Mt / sh) * (pcn / sw), dst16, mmb, tw)
                : 0.0;
     return c2::c_blk(sh * sw, 0, false) + hs;
 }
@@ -2787,8 +2790,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // stream's rate, here the lower of the read rate and the compute's consumption rate) (N2, DESIGN §2.18)
     if (NOC1D && C::IN1_CH_SHARE) {
         const double tb_ =
-            (double(Mt * pcn * ibw) * c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb) +
-             blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb)) /
+            (double(Mt * pcn * ibw) * c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.tw) +
+             blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb, cfg.tw)) /
             fk;
         req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0, double(atb));
     }
@@ -2818,12 +2821,12 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
 
     // ---- compute (CMO, DESIGN.md 2.32: per subblock the slower of math and the pack thread; per block c_blk plus the
     // partials handshake's exposed pops)
-    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);
-    const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb);
+    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.tw);
+    const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb, cfg.tw);
     // a block: Mt x pcn x ibw tile pairs at cyc each (cost2d eff_pair_cycles) + c_blk / handshake + C_NOCW (FITTED, C)
     // FIT4 (1D_BLKMAX=1, held): the 2D form's twin (mm2d_compute): the fixed work in the unpack thread's slack
     const double t_blk = (c2::blk_compute_cycles(dtype, Mt * pcn * ibw, cyc, sh, sw, fid, uint32_t(w_tb), ibw, cfg.dst16,
-                                                 cfg.mmb, cblk + C::C_NOCW, debug::get_or("1D_BLKMAX", "") == "1") +
+                                                 cfg.mmb, cblk + C::C_NOCW, debug::get_or("1D_BLKMAX", "") == "1", cfg.tw) +
                           (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     // the last block's partials reload (L1 accumulation, nb >= 2): cost2d reload_cycles, paid once
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
@@ -3580,7 +3583,8 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double busy;
     {  // NTP: power per busy cycle by FPU duty, with ACT's points below the 2D range (_mode1d); FIT2c: every 1D plan
         const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
-        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt), double(atb));
+        busy = busy_1d(dtype, fid, ilq, sh, sw, n, per_core, double(16 * int64_t(cfg.tw) / 32 * c2::phases(fid) * Mt * pcn * Kt),
+                         double(atb));
     }
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * osc;
@@ -3823,9 +3827,9 @@ double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const C
     const int64_t nb = Kt / ibw;
     const bool din = io.din, dout = io.dout;
     const double fk = f * 1e3;
-    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);  // CMO (DESIGN.md 2.32)
+    const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.tw);  // CMO (DESIGN.md 2.32)
     const double blk = (double(Mt * pcn * ibw) * cyc +
-                        blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb) + C::C_NOCW +
+                        blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb, cfg.tw) + C::C_NOCW +
                         (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     const double comp = double(nb) * blk + (nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) / fk : 0.0) +
                         (cfg.bias ? double((Mt / sh) * (pcn / sw)) * cost2d::bias_sub_cycles(double(sh * sw)) / fk
@@ -3882,16 +3886,16 @@ bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, cons
     const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
     const int64_t n = cdiv(Nt, pcn), nb = Kt / ibw;
     const std::string dt = dtype.empty() ? c2::tb_name(w_tb) : dtype;
-    const double cyc = c2::eff_pair_cycles(dt, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);
-    const double cblk = blk_fixed_cycles(dt, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb);
+    const double cyc = c2::eff_pair_cycles(dt, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb, cfg.tw);
+    const double cblk = blk_fixed_cycles(dt, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb, cfg.tw);
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     // the activity exactly as simulate counts it (its il branch weights the busy cycles by the FPU duty, NTP): a larger
     // busy here would give a lower clock and a bound above the estimate (INT4: il candidates pruned below thr)
     const double per_core = double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc;
     double busy;
     const int64_t atb = cfg.atbv();
-    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core, double(16 * c2::phases(fid) * Mt * pcn * Kt),
-                   double(atb));
+    busy = busy_1d(dt, fid, il_applies(cfg), sh, sw, n, per_core,
+                   double(16 * int64_t(cfg.tw) / 32 * c2::phases(fid) * Mt * pcn * Kt), double(atb));
     const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
     const double O_b = double(Mt * Nt * 2048) * cfg.osc();
     const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;
@@ -4146,6 +4150,10 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.il = w.il;
     kw.trb = w.trb;
     kw.mmb = w.ttr && w.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block priced
+    // NAT8 (DESIGN §2.73): 32x16 weight tiles: matmul_block on the LLK's in1 32x16 MOP (whole subblocks), [32, 16] output
+    // tiles (half a 32x32 tile's bytes per page)
+    kw.tw = w.tw;
+    kw.mmb = kw.mmb || w.tw != 32;
     kw.trb8 = trb8_weight(w);  // BLK (DESIGN.md 2.46)
     kw.tra = epi.tra;        // NAT-4
     kw.rm = epi.rm;          // NAT12b
@@ -4155,7 +4163,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     if (kw.tra) {
         kw.in0s = {false};
     }
-    const double osc = hw::out_scale(epi.act, epi.odt);
+    const double osc = hw::out_scale(epi.act, epi.odt) * double(w.tw) / 32.0;  // (NAT8: [32, 16] output tiles)
     if (hw::is_pair(epi.act) || osc != 1.0) {
         kw.pair = hw::is_pair(epi.act);
         kw.oscale = osc;
@@ -4163,13 +4171,14 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     }
     kw.atb = hw::dt_tile_bytes(epi.idt, 32);  // the activation's bytes per page (NAT)
     kw.bias = epi.bias && !hw::is_pair(epi.act);  // NAT: 1D fuses a bias (not with SwiGLU)
-    kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32);
+    kw.bias_tb = hw::dt_tile_bytes(epi.bdt, 32) * w.tw / 32;  // (NAT8: a bias in the output's [32, tw] tiles)
     // FAB (DESIGN.md 2.41 item 4): under the fabric bit, with a DRAM activation, the dedicated in0 sender is offered
     // (debug hook 1D_DED=0: not offered, A / B only)
     kw.ded = fabric_bit() && !in_l1 && debug::get_or("1D_DED", "1") != "0";
     const uint32_t budget = cb_room ? std::min(L1_CB_BUDGET, *cb_room) : L1_CB_BUDGET;  // cb_budget2d
     return choose(Mt, w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity), Io{!in_l1, !out_l1},
-                  {w.gx, w.gy}, budget, w.tb, bound, hw::act_cyc_arg(epi.act), kw);
+                  {w.gx, w.gy}, budget, w.tb, bound,
+                  hw::act_cyc_arg(epi.act, w.tw == 32 ? 0 : hw::act_half(epi.act, 16, 16)), kw);  // (NAT8: faces 0-1)
 }
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

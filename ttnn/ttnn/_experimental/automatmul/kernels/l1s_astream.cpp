@@ -367,6 +367,14 @@ void kernel_main() {
 #endif
         const uint32_t nt = m_r * ow;
         const uint32_t otb = get_tile_size(cb_out);
+#ifdef AMM_OUT_DSTRIDE
+        // NAT15 hotfix (DESIGN.md 2.75): a block-float tile below 32 rows (16x32 bf8 / bf4: 544 / 288 B) sits in a 64 B
+        // slot of the out CB (AMM_OUT_DSTRIDE = the CB's page size, the packer's step); its bytes stay otb. Before: the
+        // slots stepped by otb (every tile after the first read from the wrong place) and the DRAM fence read the last
+        // 64 B of a 544 / 288 B write (32 mod 64 against its landing: BH DRAM reads need L1 == DRAM address mod 64).
+        // Every other GATHER kernel compiles as before (#else branches)
+        constexpr uint32_t ots = AMM_OUT_DSTRIDE;
+#endif
         cb_wait_front(cb_out, nt);
         const uint32_t src0 = get_read_ptr(cb_out);
         if constexpr (OUT_MODE == 1) {
@@ -380,7 +388,11 @@ void kernel_main() {
                     const uint32_t s = (row / OMH) * ONCOL + oc / OKW;
                     const uint32_t xy = kernel_compile_time_args[OUT_TAB + s];
                     const uint32_t off = out_addr + ((row % OMH) * OKW + oc % OKW) * otb;
+#ifdef AMM_OUT_DSTRIDE
+                    out_write(src0 + (m * ow + n - oc0) * ots, xy, off, otb);
+#else
                     out_write(src0 + (m * ow + n - oc0) * otb, xy, off, otb);
+#endif
                 }
 #else
                 for (uint32_t n = oc0; n < cend;) {
@@ -389,7 +401,13 @@ void kernel_main() {
                     const uint32_t s = (row / OMH) * ONCOL + n / OKW;
                     const uint32_t xy = kernel_compile_time_args[OUT_TAB + s];
                     const uint32_t off = out_addr + ((row % OMH) * OKW + n % OKW) * otb;
+#ifdef AMM_OUT_DSTRIDE
+                    for (uint32_t i = 0; i < run; ++i) {  // 64 B slots in the CB, otb-strided pages in the shard
+                        out_write(src0 + (m * ow + n + i - oc0) * ots, xy, off + i * otb, otb);
+                    }
+#else
                     out_write(src0 + (m * ow + n - oc0) * otb, xy, off, run * otb);
+#endif
                     n += run;
                 }
 #endif
@@ -405,10 +423,20 @@ void kernel_main() {
                     if (m < m_valid && oc0 + n < Nt_out) {
 #ifdef AMM_OUT_POSTED
                         const uint32_t opg = (mt0 + m) * Nt_out + AMM_OCOL(oc0 + n);
-                        fence.write(src0 + t * otb, s_out.get_noc_addr(opg), otb, opg % NUM_DRAM_BANKS,
+#ifdef AMM_OUT_DSTRIDE
+                        // the whole 64 B slot into the DRAM page's 64 B-aligned stride, as BANDS (astream_out.cpp)
+                        fence.write(src0 + t * ots, s_out.get_noc_addr(opg), ots, opg % NUM_DRAM_BANKS,
                                     NOC_UNICAST_WRITE_VC);
 #else
+                        fence.write(src0 + t * otb, s_out.get_noc_addr(opg), otb, opg % NUM_DRAM_BANKS,
+                                    NOC_UNICAST_WRITE_VC);
+#endif
+#else
+#ifdef AMM_OUT_DSTRIDE
+                        noc_async_write_page((mt0 + m) * Nt_out + AMM_OCOL(oc0 + n), s_out, src0 + t * ots);
+#else
                         noc_async_write_page((mt0 + m) * Nt_out + AMM_OCOL(oc0 + n), s_out, src0 + t * otb);
+#endif
 #endif
                     }
                     ++t;

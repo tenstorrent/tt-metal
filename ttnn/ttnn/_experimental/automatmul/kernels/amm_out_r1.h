@@ -49,6 +49,10 @@ inline void amm_out_r1(uint32_t rt0) {
 #endif
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t NF = AMM_OW_NF, SW = AMM_OW_SW, SH = AMM_OW_SH, TB = AMM_OW_TB;
+    // NAT8 (DESIGN.md 2.73): the page stride in a bank: the tile bytes DRAM-aligned (a [32, 16] bf8 / bf4 page is 544 /
+    // 288 B, its DRAM page 576 / 320 B, as the buffer's aligned page size); L1 pages are 16 B-aligned already. Every
+    // 32x32 tile size is a multiple of 64 (PS == TB: the same code as before)
+    constexpr uint32_t PS = AMM_OW_DRAM ? ((TB + DRAM_ALIGNMENT - 1) & ~(DRAM_ALIGNMENT - 1)) : TB;
     constexpr uint32_t SUB = SW * SH;
     constexpr uint32_t NB = AMM_OW_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
     const uint32_t addr = get_arg_val<uint32_t>(rt0 + 0);
@@ -119,10 +123,10 @@ inline void amm_out_r1(uint32_t rt0) {
                     const uint32_t p = AMM_OPAGE_R1(t, NF);
 #ifdef AMM_OUT_POSTED
                     static_assert(AMM_OW_DRAM == 1, "AMM_OUT_POSTED: DRAM outputs only");
-                    fence.write(l1, get_noc_addr_from_bank_id<true>(p % NB, addr + (p / NB) * TB), TB, p % NB,
+                    fence.write(l1, get_noc_addr_from_bank_id<true>(p % NB, addr + (p / NB) * PS), TB, p % NB,
                                 (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
 #else
-                    noc_async_write(l1, get_noc_addr_from_bank_id<AMM_OW_DRAM == 1>(p % NB, addr + (p / NB) * TB), TB,
+                    noc_async_write(l1, get_noc_addr_from_bank_id<AMM_OW_DRAM == 1>(p % NB, addr + (p / NB) * PS), TB,
                                     noc_index, AMM_OW_DRAM && (p % NB) >= 4 ? 3 : NOC_UNICAST_WRITE_VC);
 #endif
                     l1 += TB;

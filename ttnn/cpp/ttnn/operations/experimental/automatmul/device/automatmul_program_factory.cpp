@@ -287,6 +287,21 @@ NativeCachedProgram native_create(
     if (L.weight->ox || L.weight->oy) {  // NAT-4: built on a sub-device view (local cores): to the die's cores
         to_sub_device(pd, io_slots, L.weight->ox, L.weight->oy);
     }
+    // GCL4 (C8 fix, QB2 291947): the output chunks' slots (io >= kIoChunk1) hold their chunk's address + offset before
+    // the conversion, which derives each fixup's offset from the arg's value (value - addr[io]). mm2d writes the output's
+    // address there (it knows only the output's): the conversion then kept chunk 0's address in every chunk's slot, so
+    // every core wrote chunk 0 (wrong data, ARGTAB on). Other slots are written with their own address already
+    for (const auto& s : io_slots) {
+        if (s.io < kIoChunk1) {
+            continue;
+        }
+        TT_FATAL(s.io < addr.size() && s.kernel < pd.kernels.size(), "automatmul: io slot {} without an address", s.io);
+        for (auto& [c, v] : pd.kernels[s.kernel].runtime_args) {
+            if (c.x == s.core.first && c.y == s.core.second && s.index < v.size()) {
+                v[s.index] = addr[s.io] + s.offset;
+            }
+        }
+    }
     NativeShared sv;
     if (L.arg_tables) {
         // the weights' address args are found by value (as _dispatch.Launcher does: weights=((1, extent), ...))

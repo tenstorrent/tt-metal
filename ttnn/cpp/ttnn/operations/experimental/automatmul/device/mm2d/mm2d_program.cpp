@@ -63,9 +63,10 @@ MathFidelity fidelity(Fidelity f) {
     return MathFidelity::LoFi;
 }
 
-// (SPM2: tile_h: the CB's tiles are tile_h x 32, tt-metal's tiny tiles, as bands_program.cpp's cb)
+// (SPM2: tile_h: the CB's tiles are tile_h x 32, tt-metal's tiny tiles, as bands_program.cpp's cb; NAT8: tile_w: 32 x
+// tile_w tiles, a 32x16-tile weight's in1 / output / partials CBs)
 CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::DataFormat fmt, uint32_t page,
-                std::optional<uint32_t> tile_h = std::nullopt) {
+                std::optional<uint32_t> tile_h = std::nullopt, std::optional<uint32_t> tile_w = std::nullopt) {
     CBDescriptor d;
     d.total_size = total;
     d.core_ranges = cores;
@@ -73,8 +74,8 @@ CBDescriptor cb(uint32_t total, const CoreRangeSet& cores, uint8_t index, tt::Da
     f.buffer_index = index;
     f.data_format = fmt;
     f.page_size = page;
-    if (tile_h.has_value()) {
-        f.tile = TileDescriptor(*tile_h, 32, false);
+    if (tile_h.has_value() || tile_w.has_value()) {
+        f.tile = TileDescriptor(tile_h.value_or(32), tile_w.value_or(32), false);
     }
     d.format_descriptors.push_back(f);
     return d;
@@ -673,17 +674,26 @@ Mm2dProgram build_mm2d_program(
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
              "accumulation", nob, nobw);
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7
-    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt),
-                   int_tb = hw::part_tile_bytes(32, d32);
+    // NAT8 (DESIGN §2.73): a 32x16-tile weight (w.tw 16): its in1 CB pages are 32x16 tiles (DRAM-aligned, w.tb), the
+    // output and partials CBs [32, 16] tiles (tt-metal's output / interm0 tile [in0 h, in1 w]); the compute runs
+    // matmul_block (the LLK's in1 32x16 MOP; no mm_fast.h row loop), so whole subblocks; tile-by-tile reads only
+    const uint32_t tw = w.tw;
+    TT_FATAL(tw == 32 || (tw == 16 && w.il && !pair && !w.tr_tiles() && !rem && !c.natw && !c.read_ahead),
+             "automatmul 2D: a 32x16-tile weight is read tile by tile, without SwiGLU, transposed tiles, a remainder "
+             "subblock or the read-ahead sender");
+    const std::optional<uint32_t> tile_w = tw == 32 ? std::nullopt : std::optional<uint32_t>(tw);
+    const uint32_t in0_tb = hw::dt_tile_bytes(epi.idt, 32), out_tb = hw::out_tile_bytes(32, epi.odt, tw),
+                   int_tb = hw::part_tile_bytes(32, d32) * tw / 32;
     const uint32_t in1_tb = w.tb;
     TT_FATAL(in1_tb % 64 == 0, "automatmul 2D: tile size not DRAM aligned");
     const uint32_t dbuf = num_blocks > 1 ? 2 : 1;
     const uint32_t nslot1 = c.read_ahead ? in1_slots(num_blocks) : dbuf;
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
-    const uint32_t bias_cb_b = bias ? pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096 : 0;  // (NAT: the bias and the bias pass's CBs)
-    if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096) +
+    // (NAT: the bias and the bias pass's CBs; NAT8: in [32, tw] tiles)
+    const uint32_t bias_cb_b = bias ? (pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096) * tw / 32 : 0;
+    if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096 * tw / 32) +
                               pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
-                          c.cb_budget)) {  // + the output CB's padded slots (VOC)
+                          c.cb_budget)) {  // + the output CB's padded slots (VOC) (NAT8: cost2d out_l1's partials tile)
         nslot0 = dbuf;
     }
     auto noc0 = [&](uint32_t x, uint32_t y) {
@@ -1219,13 +1229,16 @@ Mm2dProgram build_mm2d_program(
         if (w.tr_tiles()) {  // NAT / NWT R2: transposed in1 tiles: matmul_block (no row loop, so no remainder subblock)
             TT_FATAL(!rem, "automatmul 2D: an [N, K] weight needs whole subblocks (no AMM_REM_W)");
             k.defines.emplace_back("AMM_IN1_TR", "1");
-        } else {
+        } else if (tw == 32) {  // NAT8: mm_fast.h's row MOP is 32x32-only (hw::fast_mm_defines); 32x16: matmul_block
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
         if (tra) {
             k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
         }
-        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
+        // NAT8: a [32, 16] output tile is Dst faces 0-1 (rows 0-31 of the tile's slot: the in1 32x16 MOP's DEST rows),
+        // the region act_half's 16-row form covers (VectorMode::R, 16 SFPU rows per tile), so the bf16-grade forms run
+        // on it alone; tt-metal's own forms (whole tile) run on all four faces, as tt-metal does (faces 2-3 unpacked)
+        const auto ad = hw::act_defines(epi.act, tw == 32 ? 0 : hw::act_half(epi.act, 16, 16), epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
         if (rm) {
@@ -1245,20 +1258,22 @@ Mm2dProgram build_mm2d_program(
     }
     const tt::DataFormat out_fmt = hw::dt_format(epi.odt);
     pd.cbs.push_back(cb(pcm * ibw * nslot0 * in0_tb, all_cores, 0, hw::dt_format(epi.idt), in0_tb));
-    pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb));
-    pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb));
+    pd.cbs.push_back(cb(pcn * ibw * nslot1 * in1_tb, all_cores, 1, weight_format(w.wdtype), in1_tb, std::nullopt, tile_w));
+    pd.cbs.push_back(cb(pcm * pcno_cb * out_tb, all_cores, 4, out_fmt, out_tb, std::nullopt, tile_w));
     if (tra) {  // NAT-4: the transposed in0 block (one block: the pass fills it before each block's matmul)
         pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
     }
-    pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+    pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
+                        std::nullopt, tile_w));
     if (rm) {  // NAT12b: two tile rows of the row-major block (the untilize pass fills one while the writer drains one)
         pd.cbs.push_back(cb(2 * pcno_cb * out_tb, all_cores, CB_RM, out_fmt, out_tb));
     }
     if (bias) {
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
-        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb));
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32) * tw / 32;  // NAT: the bias's dtype (NAT8: [32, tw] tiles)
+        pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb, std::nullopt, tile_w));
         // INT: the scratch in the Dst's format (ISR-7's bf16 Dst packs bf16 tiles; int_tb follows d32)
-        pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+        pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
+                            std::nullopt, tile_w));
     }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;

@@ -148,3 +148,29 @@ def test_tiny_sparse_long_k(device, th):
 
     run_case(device, (1, 1, th, 4096), 8, 4096, 1024, mask_shape=(1, 1, 1, 8), k=3, th=th, nnz="exact",
              check_tt="if_accepted")
+
+
+@pytest.mark.parametrize("M", [16, 48])
+@pytest.mark.parametrize("odt", ["bf8", "bf4"])
+@pytest.mark.parametrize("out", ["dram", "l1ws"])
+def test_tiny_gather_bfp_out(device, M, odt, out):
+    """NAT15 hotfix (DESIGN.md 2.75): GATHER (l1s_astream.cpp) with block-float outputs in 16x32 tiles (544 / 288 B in
+    64 B CB slots, AMM_OUT_DSTRIDE): every tile from its slot, the DRAM fence 64 B-aligned; repeated calls identical"""
+    g = device.compute_with_storage_grid_size()
+    K, N, C = 4096, 2048, 16
+    crs = ttnn.num_cores_to_corerangeset(C, g, True)
+    in_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                              ttnn.ShardSpec(crs, (-(-M // 16) * 16, K // C), ttnn.ShardOrientation.ROW_MAJOR))
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=in_mc, tile=ttnn.Tile((16, 32)))
+    ref = ttnn.to_torch(a).float().reshape(M, K) @ w_t
+    omc = ttnn.DRAM_MEMORY_CONFIG if out == "dram" else ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG
+    dt = ttnn.bfloat8_b if odt == "bf8" else ttnn.bfloat4_b
+    ys = [ttnn.to_torch(amm.matmul(a, w, memory_config=omc, dtype=dt)).float().reshape(M, N) for _ in range(4)]
+    for y in ys:
+        p = pcc(y, ref)
+        assert p >= (0.998 if odt == "bf8" else 0.98), (p, w.last_info)
+    assert all(torch.equal(ys[0], y) for y in ys[1:]), "repeated calls differ"
