@@ -1,7 +1,7 @@
 """Paged KV cache for gemma-4-12B-it on p300 (TP=2), laid out for vLLM hybrid KV groups.
 
-vLLM (HMA on) builds 6 KV groups from the 48 layers: 5 sliding groups of 8 layers (block 64 tokens) and 1 global group
-of the 8 global layers (block 256 tokens, so every group's page is the same byte size). Group g's j-th layer gets
+vLLM (HMA on) builds 6 KV groups from the 48 layers: 5 sliding groups of 8 layers (block 64 tokens, sliding layer k
+in group k % 5) and 1 global group of the 8 global layers (block 256 tokens, so every group's page is the same byte size). Group g's j-th layer gets
 vLLM's tensor_idx j; the block ids of different groups are disjoint (one shared pool of N blocks; block 0 is the null
 block). Physical layout per device (both chips hold the same shapes):
 
@@ -27,17 +27,17 @@ GLOBAL_BLOCK = 256
 
 def vllm_layer_groups(cfg: Gemma4Config = None):
     """(group_id, tensor_idx) per layer as vLLM 0.32's _get_kv_cache_groups_uniform_page_size forms them: layers of
-    one spec in model order, cut into groups of 8; groups 0..4 sliding, group 5 global."""
+    one spec in model order, split into groups of 8 by STRIDE (group i = layers[i::num_groups]); groups 0..4
+    sliding, group 5 global; the j-th layer of every group has tensor_idx j (the plugin's shared-buffer index)."""
     cfg = cfg or Gemma4Config()
     out = [None] * cfg.n_layers
-    ks = kg = 0
-    for i in range(cfg.n_layers):
-        if cfg.is_global(i):
-            out[i] = (5, kg)
-            kg += 1
-        else:
-            out[i] = (ks // 8, ks % 8)
-            ks += 1
+    sl = [i for i in range(cfg.n_layers) if not cfg.is_global(i)]
+    gl = [i for i in range(cfg.n_layers) if cfg.is_global(i)]
+    ng = len(sl) // len(gl)
+    for k, i in enumerate(sl):
+        out[i] = (k % ng, k // ng)
+    for j, i in enumerate(gl):
+        out[i] = (ng, j)
     return out
 
 

@@ -28,7 +28,7 @@ Rows are processed one after another, each in chunks of `chunk` (default 4096) t
 ## KV cache layout (exactly as the lead specified; decode must match)
 
 - vLLM HMA groups: 5 sliding groups of 8 layers (block 64) + 1 global group (the 8 global layers, block 256). Sliding
-  layers in model order, cut into groups of 8; layer j of a group has tensor_idx j (`kv_cache.vllm_layer_groups`;
+  layers in model order, split into groups of 8 by stride (group i = layers[i::5], as vLLM does); layer j of a group has tensor_idx j (`kv_cache.vllm_layer_groups`;
   checked against the plugin's `per_layer_specs` tensor_idx when given).
 - Per device: for t in 0..7 one sliding K and one V `[N, 4, 64, 256]` bfloat8_b shared by the 5 sliding layers with
   tensor_idx t (chip c holds kv heads 4c..4c+3); each global layer its own K and V `[N, 1, 256, 512]` bfloat8_b (same
