@@ -1,4 +1,4 @@
-STATUS: current item: whole-model prefill + generator/vLLM adapter integration (stage agents: fused decode stages) | started 2026-12-18T05:30Z | next: decode-step assembly (fused blocks) + traced decode | decode DRAM util (b1, 32K): not measured yet
+STATUS: current item: served path smoke (real adapter, interim decode vehicle) | started 2026-12-18T07:50Z | next: fused decode step (framework + stage agents), then traced decode served | decode DRAM util (b1, 32K): not measured yet
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
