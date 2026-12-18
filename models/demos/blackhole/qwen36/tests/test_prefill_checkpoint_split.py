@@ -32,6 +32,7 @@ from models.common.tests.vllm_stubs import stub_vllm_if_missing
 from models.demos.blackhole.qwen36.tests.gdn_block_helpers import PluginLayout
 from models.demos.blackhole.qwen36.tests.test_factory import _resolve_mesh_shape, model_path
 from models.demos.blackhole.qwen36.tests.test_gdn_block_state import BMAX, CTX, _device_tensors, _prompts
+from models.demos.blackhole.qwen36.tt.kv_cache_spec import GdnLayoutError
 from models.demos.blackhole.qwen36.tt.model import Qwen36Model
 from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 
@@ -101,7 +102,10 @@ class Rows:
             enable_mtp=False,
         )
         self.gen = Qwen36ForCausalLM([self.model], [self.model.args], mesh_device)
-        probe = PluginLayout.for_model(self.model, num_blocks=1, block_size=block_size)
+        try:
+            probe = PluginLayout.for_model(self.model, num_blocks=1, block_size=block_size)
+        except GdnLayoutError as e:
+            pytest.skip(f"{block_size}-token KV cache blocks do not hold the GDN state on this device: {e}")
         self.bs, self.groups = probe.block_size, probe.num_groups
         self.bpu = -(-CTX // self.bs)
         per = self.bpu + 2 * self.groups

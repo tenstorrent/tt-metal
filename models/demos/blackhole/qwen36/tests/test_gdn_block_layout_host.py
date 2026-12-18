@@ -8,6 +8,8 @@ Qwen3.6-27B / Qwen3.8-27B text config: 64 layers, 16 full attention (4 KV heads 
 value heads, 128 x 128, conv kernel 4).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -73,6 +75,8 @@ SUPPORTED_7 = [
 # (checkpoint, TP, bfloat8_b K / V, block size, DRAM banks) of every supported layout.
 LAYOUTS = [(*c, 8) for c in SUPPORTED] + [(*c, 7) for c in SUPPORTED_7]
 LAYOUT_IDS = [f"{i}-8banks" for i in IDS] + [f"{i}-7banks" for i in IDS]
+LAYOUTS_27B = [c for c in LAYOUTS if c[0] is QWEN_27B]
+LAYOUT_IDS_27B = [i for c, i in zip(LAYOUTS, LAYOUT_IDS) if c[0] is QWEN_27B]
 
 
 @pytest.fixture(autouse=True)
@@ -414,6 +418,87 @@ def test_plugin_layout_shares_slots_like_vllm():
     for i, entry in enumerate(lay.per_layer_specs):
         slots.setdefault(entry[2], []).append(i)
     assert sorted(len(v) for v in slots.values()) == [4] * 4
+
+
+def _model_on_banks(tc, tp, banks, n_layers=8):
+    """The fields of a Qwen36Model that PluginLayout.for_model reads, on a mesh device with ``banks`` DRAM banks."""
+    dims = GdnDims.from_text_config(tc, tp)
+    args = SimpleNamespace(
+        gdn_nk_tp=dims.nk,
+        gdn_nv_tp=dims.nv,
+        gdn_dk=dims.dk,
+        gdn_dv=dims.dv,
+        gdn_conv_kernel_size=dims.kconv,
+        n_local_kv_heads=max(1, tc["num_key_value_heads"] // tp),
+        head_dim=tc["head_dim"],
+    )
+    layers = [SimpleNamespace(is_full_attention=i % 4 == 3) for i in range(n_layers)]
+    mesh = SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=banks, y=1))
+    return SimpleNamespace(args=args, layers=layers, mesh_device=mesh)
+
+
+@pytest.mark.parametrize("tc, tp, bf8, block, banks", LAYOUTS_27B, ids=LAYOUT_IDS_27B)
+def test_plugin_layout_for_model_plans_for_the_device_banks(monkeypatch, tc, tp, bf8, block, banks):
+    """The device tests size their blocks for the DRAM banks of the model's mesh device, as GdnBlockState plans the
+    GDN state, also when QWEN36_DRAM_BANKS names another count."""
+    monkeypatch.setenv(DRAM_BANKS_ENV, "7" if banks == 8 else "8")
+    lay = PluginLayout.for_model(_model_on_banks(tc, tp, banks), num_blocks=4, kv_bf8=bf8)
+    assert lay.block_size == block
+    assert lay.per_layer_specs[3][0] == (4, 1, block, tc["head_dim"])
+
+
+def test_plugin_layout_for_model_refuses_a_block_the_device_cannot_use():
+    """1024-token bfloat8_b blocks hold the TP=8 GDN state on 8 DRAM banks, not on 7 (the device tests skip there)."""
+    PluginLayout.for_model(_model_on_banks(QWEN_27B, 8, 8), num_blocks=4, block_size=1024, kv_bf8=True)
+    with pytest.raises(GdnLayoutError, match="block 1024"):  # allow-pytest.raises: host test without the repo conftest
+        PluginLayout.for_model(_model_on_banks(QWEN_27B, 8, 7), num_blocks=4, block_size=1024, kv_bf8=True)
+
+
+@pytest.mark.parametrize("tc, tp, bf8, block, banks", LAYOUTS_27B, ids=LAYOUT_IDS_27B)
+def test_device_test_readback_untiles_the_float32_views(monkeypatch, tc, tp, bf8, block, banks):
+    """read_block_state (whole float32 views) and block_state (GdnBlockState's views of one block) of the device tests
+    return the [Nv, Dk, Dv] state and the packed history that the views hold, in half-head slices [64, 128] on 8 DRAM
+    banks and in one-tile slices [32, 32] on 7."""
+    from models.demos.blackhole.qwen36.tests import test_gdn_block_state as block_tests
+    from models.demos.blackhole.qwen36.tests import test_mtp_gdn_blocks as mtp_tests
+    from models.demos.blackhole.qwen36.tt import gdn_block_state as gbs
+
+    model = _model_on_banks(tc, tp, banks)
+    num_blocks, b = 4, 3
+    _, lay = _layout(tc, tp, bf8, banks, block_size=block)
+    dims = lay.dims
+    g = torch.Generator().manual_seed(banks)
+    state = torch.randn(dims.nv, dims.dk, dims.dv, generator=g)
+    hist = torch.randn(dims.nv, HIST_SLOTS, 32, 32, generator=g).to(torch.bfloat16)
+    # Tile (r, c) of head h at page h * head_pages + r * Dv / 32 + c.
+    tiles = state.reshape(dims.nv, dims.dk // 32, 32, dims.dv // 32, 32).permute(0, 1, 3, 2, 4).reshape(-1, 32, 32)
+    rows, cols = lay.slice_shape
+
+    def view(pages):
+        """The host tensor of a float32 view of ``pages`` in dim-0 slices, as ttnn.to_torch returns it."""
+        return pages.reshape(-1, rows // 32, cols // 32, 32, 32).permute(0, 1, 3, 2, 4).reshape(-1, 1, rows, cols)
+
+    first, split = lay.first_fp32_page(b), lay.heads_k * dims.head_pages
+    k_pages, v_pages = torch.zeros(lay.fp32_pages(num_blocks), 32, 32), torch.zeros(lay.fp32_pages(num_blocks), 32, 32)
+    k_pages[first : first + split] = tiles[:split]
+    v_pages[first : first + len(tiles) - split] = tiles[split:]
+    hist_pages = torch.zeros(lay.hist_view_shape(num_blocks), dtype=torch.bfloat16)
+    hp = lay.hist_page(b, 0)
+    hist_pages[hp : hp + HIST_SLOTS * dims.nv, 0] = hist.reshape(-1, 32, 32)
+    sb = SimpleNamespace(rec_k=view(k_pages), rec_v=view(v_pages) if lay.heads_v else None, hist=hist_pages)
+    model.layers[0].attention = SimpleNamespace(state_blocks=sb)
+    block_views = lambda views, block: gbs.GdnBlockState._block_views(
+        SimpleNamespace(layout=lay, dims=dims), views, block
+    )
+    model.gdn_blocks = SimpleNamespace(layout=lay, _block_views=block_views)
+    monkeypatch.setattr(gbs.ttnn, "narrow", lambda t, dim, start, length: t.narrow(dim, start, length), raising=False)
+    monkeypatch.setattr(block_tests, "_device_tensors", lambda t: [t])
+    monkeypatch.setattr(mtp_tests, "_device_tensors", lambda t: [t])
+
+    for read in (block_tests.read_block_state, mtp_tests.block_state):
+        [(rec, packed)] = read(model, 0, b)
+        assert torch.equal(rec, state), read.__name__
+        assert torch.equal(packed, hist), read.__name__
 
 
 # --------------------------------------------------------------------------------------------- vLLM specs and groups
