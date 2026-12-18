@@ -57,6 +57,7 @@ class DSA:
     local_kv = False
     local_index = 0
     fast_tiles = False
+    fast_compact = False
     half_index = False
     half_attention = False
     pull_rows = 1
@@ -233,6 +234,7 @@ class DSA:
                 local_kv=self.local_kv and parallel,
                 local_index=self.local_index if parallel else 0,
                 fast_tiles=self.fast_tiles and parallel,
+                fast_compact=self.fast_compact and (queries, shards) == (8, 6) and self.cache[2].shape[-1] == 272,
                 half_index=self.half_index and parallel,
                 half_attention=self.half_attention and parallel,
                 short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),

@@ -1,4 +1,4 @@
-Current item: Test clipped histogram cutoff and T1024 suffix | Started 2026-12-18T13:44:13Z | Next: Optimize compact key and value tile conversion | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Compare BF16 tilizers after compact KV expansion | Started 2026-12-18T13:45:08Z | Next: Validate million-token stage profile, then speed and alignment | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -967,3 +967,5 @@ Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free
 13:43 UTC. Code review found the new opt-in FAST_TILES BF16 split-KV path waited on both writers but released only the first input credit. Restore matching SECOND_DATA release before the initial device trial. Production path unaffected. For compact attention each worker must gather 2048 keys and values per query, 2048×2×320 bytes on the current split path. At 128 queries/chip per 512-row window this is 327.68 µs/window for DRAM and the padded 1024 HiFi4 products take 48.55 µs per query per worker. In 1797599603 layer 64, attention through pre-return took about 467 µs per query (difference of medians). Estimate 0.15 h for a conversion/tilize comparison. Also trial T1024 suffix (0.06 h board) for SWE as evaluated in serving/notes.md.
 
 13:44 UTC. Attention clipped histogram CPU comparisons over 28.28M keys passed 8192 cutoffs, estimated upside 0.4–1 µs/token per long attention layer. Compare both against full selection including the high-skew regional L48 input. See tt/dsa/README.md. Test T1024 directly on the B8/131072 profile at 4096, 32768 and 65536, measuring extension from warm state and logit identity against a profiling replay. Mock serving capacity checks include B1 1M in test_dispatch.py.
+
+13:45 UTC. The Q8/S6 --fast-compact variant uses Blackhole fast tilization only on converted BF16 data. The BFP8_B producer pair is retired during conversion. The extra full-selection comparison is automatic. Measured attention phase before return ~467 µs per query per owner at L64, with 128 tilizations of 8 tiles per query. At 0.25 µs per setup saved, the opportunity is 32 µs per owner per query, ~1.05 s at 1M if all exposed. Try with and without --kv-pairs.

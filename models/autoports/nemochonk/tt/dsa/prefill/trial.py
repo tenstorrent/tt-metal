@@ -47,6 +47,7 @@ def main():
         "share_short",
         "local_kv",
         "fast_tiles",
+        "fast_compact",
         "half_index",
         "half_attention",
         "paired_up",

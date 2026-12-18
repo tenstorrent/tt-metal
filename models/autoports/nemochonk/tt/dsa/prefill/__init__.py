@@ -112,6 +112,7 @@ def bind(
     local_kv=False,
     local_index=0,
     fast_tiles=False,
+    fast_compact=False,
     half_index=False,
     half_attention=False,
     row_max=False,
@@ -370,6 +371,10 @@ def bind(
         cache_options.append(("SPLIT_DIRECT", "1"))
     if split_kv:
         cache_options.append(("SPLIT_KV", "1"))
+    if fast_compact:
+        assert queries == 8 and shards == 6 and own_queries and split_kv
+        assert kv.shape[-1] == 272 and not fast_tiles
+        cache_options.append(("FAST_PACKED_TILES", "1"))
     if fast_tiles:
         assert short_direct and queries == shards == 4 and not (paired or cache.TILED_INDEX)
         cache_options.append(("FAST_TILES", "1"))

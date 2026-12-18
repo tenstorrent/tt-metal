@@ -84,6 +84,7 @@ def run(
     local_kv,
     local_index,
     fast_tiles,
+    fast_compact,
     half_index,
     half_attention,
     row_max,
@@ -258,6 +259,7 @@ def run(
         local_kv=local_kv,
         local_index=local_index,
         fast_tiles=fast_tiles,
+        fast_compact=fast_compact,
         half_index=half_index,
         half_attention=half_attention,
         row_max=row_max,
@@ -464,6 +466,7 @@ def run(
             or local_kv
             or local_index
             or fast_tiles
+            or fast_compact
             or half_index
             or half_attention
             or multicast_index
@@ -576,6 +579,8 @@ def check_case(mesh, args, ckpt, path):
         variants = [(False, False, False), (True, a.spaced_cutoff, a.adaptive_compact)]
     else:
         variants = [(a.global_cutoff, a.spaced_cutoff, a.adaptive_compact)]
+    if a.fast_compact:
+        a.check_transport = True
     if a.compare_fast_tiles:
         assert a.short_direct and a.queries == a.shards == 4
         a.check_transport = True
@@ -674,6 +679,7 @@ def check_case(mesh, args, ckpt, path):
                 a.local_kv,
                 a.local_index,
                 fast_tiles,
+                a.fast_compact,
                 a.half_index,
                 a.half_attention,
                 a.row_max,
@@ -739,6 +745,7 @@ def main():
     parser.add_argument("--local-kv", action="store_true")
     parser.add_argument("--local-index", type=int, choices=(0, 1, 2, 4, 8), default=0)
     parser.add_argument("--fast-tiles", action="store_true")
+    parser.add_argument("--fast-compact", action="store_true")
     parser.add_argument("--half-index", action="store_true")
     parser.add_argument("--half-attention", action="store_true")
     parser.add_argument("--row-max", action="store_true")

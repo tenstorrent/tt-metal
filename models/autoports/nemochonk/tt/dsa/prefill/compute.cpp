@@ -37,13 +37,27 @@ ALWI void tilize_rows() {
             packed_kv::convert<47, DATA, 8>();
 #endif
             configure(In, In, Out);
+#ifdef FAST_PACKED_TILES
+            // Conversion has already expanded these tiles to BF16.
+            // The compact split queues are retired by convert().
+            fast_tilize_init<true>(In, Width, Out);
+#else
             tilize_init(In, Width, Out);
+#endif
             for (uint32_t j = 0; j < rows; ++j) {
                 cb_wait_front(In, Width);
+#ifdef FAST_PACKED_TILES
+                fast_tilize_block<true>(In, Width, Out, 0, (i + j) * Width);
+#else
                 tilize_block(In, Width, Out, 0, (i + j) * Width);
+#endif
                 cb_pop_front(In, Width);
             }
+#ifdef FAST_PACKED_TILES
+            fast_tilize_uninit<true>(In, Out, Width);
+#else
             tilize_uninit(In, Out);
+#endif
         }
         cb_push_back(Out, Width * Height);
         cb_wait_front(Out, Width * Height);
