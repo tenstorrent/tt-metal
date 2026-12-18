@@ -41,6 +41,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/scalar.hpp"
 #include "swa_exp_nonpos.hpp"
+#include "ttnn/cpp/ttnn/operations/swa_halo_attention/device/kernels/swa_halo_attention_args.hpp"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_binary.h"
@@ -75,35 +76,38 @@ ALWI void zero_tile_row0(uint32_t tile_index) {
 void kernel_main() {
     DeviceZoneScopedN("SWA-COMPUTE");
     using namespace compute_kernel_lib;
-    constexpr uint32_t cb_q = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_k = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_v = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_mask = get_compile_time_arg_val(3);
-    constexpr uint32_t cb_col0 = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_sink_in = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_scaler = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_meta = get_compile_time_arg_val(7);
-    constexpr uint32_t cb_sinkt = get_compile_time_arg_val(8);
-    [[maybe_unused]] constexpr uint32_t cb_s = get_compile_time_arg_val(9);  // unused: the QK packs into cb_sm
-    constexpr uint32_t cb_sm = get_compile_time_arg_val(10);
-    constexpr uint32_t cb_max = get_compile_time_arg_val(11);
-    constexpr uint32_t cb_p = get_compile_time_arg_val(12);
-    constexpr uint32_t cb_rsum = get_compile_time_arg_val(13);
-    constexpr uint32_t cb_o = get_compile_time_arg_val(14);
-    constexpr uint32_t cb_out = get_compile_time_arg_val(15);
-    constexpr uint32_t heads_per_core = get_compile_time_arg_val(16);
-    constexpr uint32_t d_t = get_compile_time_arg_val(17);
-    constexpr uint32_t v_t = get_compile_time_arg_val(18);
-    constexpr uint32_t scale_bits = get_compile_time_arg_val(19);
-    constexpr uint32_t inv_scale_bits = get_compile_time_arg_val(20);
-    constexpr uint32_t r_max = get_compile_time_arg_val(21);  // K row stride: K tile (row, dt) at dt * r_max + row
-    constexpr uint32_t hb = get_compile_time_arg_val(22);     // heads per block (matmul M)
-    constexpr uint32_t cb_psink = get_compile_time_arg_val(23);
-    constexpr uint32_t win = 5;  // key tiles per query tile
+    using namespace swa_halo_attention;
+    constexpr uint32_t cb_q = get_compile_time_arg_val(compute_ct::CB_Q);
+    constexpr uint32_t cb_k = get_compile_time_arg_val(compute_ct::CB_K);
+    constexpr uint32_t cb_v = get_compile_time_arg_val(compute_ct::CB_V);
+    constexpr uint32_t cb_mask = get_compile_time_arg_val(compute_ct::CB_MASK);
+    constexpr uint32_t cb_col0 = get_compile_time_arg_val(compute_ct::CB_COL0);
+    constexpr uint32_t cb_sink_in = get_compile_time_arg_val(compute_ct::CB_SINK_IN);
+    constexpr uint32_t cb_scaler = get_compile_time_arg_val(compute_ct::CB_SCALER);
+    constexpr uint32_t cb_meta = get_compile_time_arg_val(compute_ct::CB_META);
+    constexpr uint32_t cb_sinkt = get_compile_time_arg_val(compute_ct::CB_SINKT);
+    // unused: the QK packs into cb_sm
+    [[maybe_unused]] constexpr uint32_t cb_s = get_compile_time_arg_val(compute_ct::CB_S);
+    constexpr uint32_t cb_sm = get_compile_time_arg_val(compute_ct::CB_SM);
+    constexpr uint32_t cb_max = get_compile_time_arg_val(compute_ct::CB_MAX);
+    constexpr uint32_t cb_p = get_compile_time_arg_val(compute_ct::CB_P);
+    constexpr uint32_t cb_rsum = get_compile_time_arg_val(compute_ct::CB_RSUM);
+    constexpr uint32_t cb_o = get_compile_time_arg_val(compute_ct::CB_O);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(compute_ct::CB_OUT);
+    constexpr uint32_t heads_per_core = get_compile_time_arg_val(compute_ct::HEADS_PER_CORE);
+    constexpr uint32_t d_t = get_compile_time_arg_val(compute_ct::D_T);
+    constexpr uint32_t v_t = get_compile_time_arg_val(compute_ct::V_T);
+    constexpr uint32_t scale_bits = get_compile_time_arg_val(compute_ct::SCALE_BITS);
+    constexpr uint32_t inv_scale_bits = get_compile_time_arg_val(compute_ct::INV_SCALE_BITS);
+    // K row stride: K tile (row, dt) at dt * r_max + row
+    constexpr uint32_t r_max = get_compile_time_arg_val(compute_ct::R_MAX);
+    constexpr uint32_t hb = get_compile_time_arg_val(compute_ct::HB);  // heads per block (matmul M)
+    constexpr uint32_t cb_psink = get_compile_time_arg_val(compute_ct::CB_PSINK);
+    constexpr uint32_t win = WIN_TILES;  // key tiles per query tile
     constexpr uint32_t num_blocks = heads_per_core / hb;
     static_assert(heads_per_core % hb == 0, "head blocks tile the core's heads");
 
-    const uint32_t band = get_arg_val<uint32_t>(0);
+    const uint32_t band = get_arg_val<uint32_t>(compute_rt::BAND);
 
     // ---- per-query-tile window base rows (device-derived), read before hw startup ----
     uint32_t base[MAX_BAND];

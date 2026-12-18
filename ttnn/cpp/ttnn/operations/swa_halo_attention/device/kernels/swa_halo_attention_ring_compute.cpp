@@ -17,6 +17,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_unary/bitwise.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
+#include "ttnn/cpp/ttnn/operations/swa_halo_attention/device/kernels/swa_halo_attention_args.hpp"
 
 namespace {
 // Keep sign, exponent and the top 6 fraction bits of an fp32 DEST value (bfloat8_b holds 6 fraction bits).
@@ -32,13 +33,14 @@ struct TruncToBf8 : compute_kernel_lib::UnaryOp<TruncToBf8<Slot>, Slot> {
 void kernel_main() {
     DeviceZoneScopedN("SWA-RING_COMPUTE");
     using namespace compute_kernel_lib;
-    constexpr uint32_t cb_rin = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_rout = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_nin = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_nout = get_compile_time_arg_val(3);
-    constexpr uint32_t kv_t = get_compile_time_arg_val(4);
-    constexpr uint32_t old_rows = get_compile_time_arg_val(5);
-    constexpr uint32_t new_rows = get_compile_time_arg_val(6);
+    using namespace swa_halo_attention;
+    constexpr uint32_t cb_rin = get_compile_time_arg_val(ring_compute_ct::CB_RIN);
+    constexpr uint32_t cb_rout = get_compile_time_arg_val(ring_compute_ct::CB_ROUT);
+    constexpr uint32_t cb_nin = get_compile_time_arg_val(ring_compute_ct::CB_NIN);
+    constexpr uint32_t cb_nout = get_compile_time_arg_val(ring_compute_ct::CB_NOUT);
+    constexpr uint32_t kv_t = get_compile_time_arg_val(ring_compute_ct::KV_T);
+    constexpr uint32_t old_rows = get_compile_time_arg_val(ring_compute_ct::OLD_ROWS);
+    constexpr uint32_t new_rows = get_compile_time_arg_val(ring_compute_ct::NEW_ROWS);
 
     DataflowBuffer rin(cb_rin), rout(cb_rout), nin(cb_nin), nout(cb_nout);
     compute_kernel_hw_startup(cb_rin, cb_rout);

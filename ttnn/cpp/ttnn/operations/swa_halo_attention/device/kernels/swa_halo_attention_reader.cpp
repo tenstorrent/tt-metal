@@ -24,6 +24,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "swa_common.hpp"
+#include "ttnn/cpp/ttnn/operations/swa_halo_attention/device/kernels/swa_halo_attention_args.hpp"
 
 // Constant tiles are built in this core's L1 (Perf 1, startup_critical_first): 116 cores reading the same few DRAM
 // pages at t = 0 was a hot spot that delayed every core's first window. No kernel_lib helper builds mask tiles in L1;
@@ -95,34 +96,35 @@ FORCE_INLINE void zero_local(uint32_t addr, uint32_t bytes) {  // local NoC copi
 
 void kernel_main() {
     DeviceZoneScopedN("SWA-READER");
-    [[maybe_unused]] constexpr uint32_t cb_q = get_compile_time_arg_val(0);
-    [[maybe_unused]] constexpr uint32_t cb_k = get_compile_time_arg_val(1);
-    [[maybe_unused]] constexpr uint32_t cb_v = get_compile_time_arg_val(2);
-    [[maybe_unused]] constexpr uint32_t cb_mask = get_compile_time_arg_val(3);
-    [[maybe_unused]] constexpr uint32_t cb_col0 = get_compile_time_arg_val(4);
-    [[maybe_unused]] constexpr uint32_t cb_sink_in = get_compile_time_arg_val(5);
-    [[maybe_unused]] constexpr uint32_t cb_scaler = get_compile_time_arg_val(6);
-    [[maybe_unused]] constexpr uint32_t cb_meta = get_compile_time_arg_val(7);
-    [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(8);
-    [[maybe_unused]] constexpr uint32_t cb_mask_tbl = get_compile_time_arg_val(9);
-    [[maybe_unused]] constexpr uint32_t sem_halo_id = get_compile_time_arg_val(10);
-    [[maybe_unused]] constexpr uint32_t sem_ring_old_id = get_compile_time_arg_val(11);
-    [[maybe_unused]] constexpr uint32_t heads_per_core = get_compile_time_arg_val(12);
-    [[maybe_unused]] constexpr uint32_t rows = get_compile_time_arg_val(13);
-    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(14);
-    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(15);
-    [[maybe_unused]] constexpr uint32_t v_t = get_compile_time_arg_val(16);
-    [[maybe_unused]] constexpr uint32_t kv_t = get_compile_time_arg_val(17);
-    [[maybe_unused]] constexpr uint32_t ring_t = get_compile_time_arg_val(18);
-    [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(19);
-    [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(20);
-    [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(21);
-    [[maybe_unused]] constexpr uint32_t r_max = get_compile_time_arg_val(22);  // K row stride in cb_k
-    [[maybe_unused]] constexpr uint32_t hb = get_compile_time_arg_val(23);     // heads per compute block
-    [[maybe_unused]] constexpr uint32_t sem_rows_id = get_compile_time_arg_val(24);
-    [[maybe_unused]] constexpr uint32_t sem_defer_id = get_compile_time_arg_val(25);
-    [[maybe_unused]] constexpr uint32_t sem_qw_id = get_compile_time_arg_val(26);
-    constexpr auto q_args = TensorAccessorArgs<27>();
+    using namespace swa_halo_attention;
+    [[maybe_unused]] constexpr uint32_t cb_q = get_compile_time_arg_val(reader_ct::CB_Q);
+    [[maybe_unused]] constexpr uint32_t cb_k = get_compile_time_arg_val(reader_ct::CB_K);
+    [[maybe_unused]] constexpr uint32_t cb_v = get_compile_time_arg_val(reader_ct::CB_V);
+    [[maybe_unused]] constexpr uint32_t cb_mask = get_compile_time_arg_val(reader_ct::CB_MASK);
+    [[maybe_unused]] constexpr uint32_t cb_col0 = get_compile_time_arg_val(reader_ct::CB_COL0);
+    [[maybe_unused]] constexpr uint32_t cb_sink_in = get_compile_time_arg_val(reader_ct::CB_SINK_IN);
+    [[maybe_unused]] constexpr uint32_t cb_scaler = get_compile_time_arg_val(reader_ct::CB_SCALER);
+    [[maybe_unused]] constexpr uint32_t cb_meta = get_compile_time_arg_val(reader_ct::CB_META);
+    [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(reader_ct::CB_SCALAR);
+    [[maybe_unused]] constexpr uint32_t cb_mask_tbl = get_compile_time_arg_val(reader_ct::CB_MASK_TBL);
+    [[maybe_unused]] constexpr uint32_t sem_halo_id = get_compile_time_arg_val(reader_ct::SEM_HALO);
+    [[maybe_unused]] constexpr uint32_t sem_ring_old_id = get_compile_time_arg_val(reader_ct::SEM_RING_OLD);
+    [[maybe_unused]] constexpr uint32_t heads_per_core = get_compile_time_arg_val(reader_ct::HEADS_PER_CORE);
+    [[maybe_unused]] constexpr uint32_t rows = get_compile_time_arg_val(reader_ct::ROWS);
+    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(reader_ct::Q_ROWS_T);
+    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(reader_ct::D_T);
+    [[maybe_unused]] constexpr uint32_t v_t = get_compile_time_arg_val(reader_ct::V_T);
+    [[maybe_unused]] constexpr uint32_t kv_t = get_compile_time_arg_val(reader_ct::KV_T);
+    [[maybe_unused]] constexpr uint32_t ring_t = get_compile_time_arg_val(reader_ct::RING_T);
+    [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(reader_ct::NUM_KV_HEADS);
+    [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(reader_ct::NSLOTS);
+    [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(reader_ct::NUM_LINKS);
+    [[maybe_unused]] constexpr uint32_t r_max = get_compile_time_arg_val(reader_ct::R_MAX);  // K row stride in cb_k
+    [[maybe_unused]] constexpr uint32_t hb = get_compile_time_arg_val(reader_ct::HB);        // heads per compute block
+    [[maybe_unused]] constexpr uint32_t sem_rows_id = get_compile_time_arg_val(reader_ct::SEM_ROWS);
+    [[maybe_unused]] constexpr uint32_t sem_defer_id = get_compile_time_arg_val(reader_ct::SEM_DEFER);
+    [[maybe_unused]] constexpr uint32_t sem_qw_id = get_compile_time_arg_val(reader_ct::SEM_QW);
+    constexpr auto q_args = TensorAccessorArgs<reader_ct::COUNT>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto sink_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
@@ -138,24 +140,26 @@ void kernel_main() {
     constexpr uint32_t MASK_ZERO = 0, MASK_DIAG = 1, MASK_FULL = 2;
     constexpr uint32_t COL0_TILES = 4;
 
-    const uint32_t q_addr = get_arg_val<uint32_t>(0);
-    const uint32_t kv_addr = get_arg_val<uint32_t>(1);
-    const uint32_t scr_addr = get_arg_val<uint32_t>(2);
-    const uint32_t sink_addr = get_arg_val<uint32_t>(3);
-    const uint32_t start_addr = get_arg_val<uint32_t>(4);
-    const uint32_t end_addr = get_arg_val<uint32_t>(5);
-    const uint32_t sp_row = get_arg_val<uint32_t>(6);
-    const uint32_t g = get_arg_val<uint32_t>(7);
-    const uint32_t head0 = get_arg_val<uint32_t>(8);
-    const uint32_t qt0 = get_arg_val<uint32_t>(9);
-    const uint32_t band = get_arg_val<uint32_t>(10);
-    const bool is_leader = get_arg_val<uint32_t>(11) != 0;  // reads the band's rows and pushes them to the follower
-    const uint32_t partner_x = get_arg_val<uint32_t>(12);
-    const uint32_t partner_y = get_arg_val<uint32_t>(13);
+    const uint32_t q_addr = get_common_arg_val<uint32_t>(reader_common::Q_ADDR);
+    const uint32_t kv_addr = get_common_arg_val<uint32_t>(reader_common::KV_ADDR);
+    const uint32_t scr_addr = get_common_arg_val<uint32_t>(reader_common::SCR_ADDR);
+    const uint32_t sink_addr = get_common_arg_val<uint32_t>(reader_common::SINK_ADDR);
+    const uint32_t start_addr = get_common_arg_val<uint32_t>(reader_common::START_ADDR);
+    const uint32_t end_addr = get_common_arg_val<uint32_t>(reader_common::END_ADDR);
+    const uint32_t sp_row = get_arg_val<uint32_t>(reader_rt::SP_ROW);
+    const uint32_t g = get_arg_val<uint32_t>(reader_rt::KV_GROUP);
+    const uint32_t head0 = get_arg_val<uint32_t>(reader_rt::HEAD0);
+    const uint32_t qt0 = get_arg_val<uint32_t>(reader_rt::QT0);
+    const uint32_t band = get_arg_val<uint32_t>(reader_rt::BAND);
+    // reads the band's rows and pushes them to the follower
+    const bool is_leader = get_arg_val<uint32_t>(reader_rt::IS_LEADER) != 0;
+    const uint32_t partner_x = get_arg_val<uint32_t>(reader_rt::PARTNER_X);
+    const uint32_t partner_y = get_arg_val<uint32_t>(reader_rt::PARTNER_Y);
     // first-window deferral (Perf 2): a shorter-band core waits for defer_wait long-band leaders' signals before its
-    // first window; a long-band leader signals defer_ntgt cores (packed NoC xy at args 16..) after its first K + q.
-    const uint32_t defer_wait = get_arg_val<uint32_t>(14);
-    const uint32_t defer_ntgt = get_arg_val<uint32_t>(15);
+    // first window; a long-band leader signals defer_ntgt cores (packed NoC xy at args reader_rt::COUNT..) after its
+    // first K + q.
+    const uint32_t defer_wait = get_arg_val<uint32_t>(reader_rt::DEFER_WAIT);
+    const uint32_t defer_ntgt = get_arg_val<uint32_t>(reader_rt::DEFER_NTGT);
 
     const auto q_acc = TensorAccessor(q_args, q_addr, tile_bytes);
     const auto kv_acc = TensorAccessor(kv_args, kv_addr, tile_bytes);
@@ -405,7 +409,7 @@ void kernel_main() {
             if (i == 0) {
                 const uint32_t sem = get_semaphore(sem_defer_id);
                 for (uint32_t t = 0; t < defer_ntgt; ++t) {
-                    const uint32_t xy = get_arg_val<uint32_t>(16 + t);
+                    const uint32_t xy = get_arg_val<uint32_t>(reader_rt::COUNT + t);
                     noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
                 }
             }

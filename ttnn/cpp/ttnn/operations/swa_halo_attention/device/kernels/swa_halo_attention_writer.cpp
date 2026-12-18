@@ -11,30 +11,33 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
+#include "ttnn/cpp/ttnn/operations/swa_halo_attention/device/kernels/swa_halo_attention_args.hpp"
 
 void kernel_main() {
     DeviceZoneScopedN("SWA-WRITER");
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t heads_per_core = get_compile_time_arg_val(1);
-    constexpr uint32_t v_t = get_compile_time_arg_val(2);
-    constexpr uint32_t out_row_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t hb = get_compile_time_arg_val(4);  // heads per compute block
-    constexpr uint32_t cb_q = get_compile_time_arg_val(5);
-    constexpr uint32_t d_t = get_compile_time_arg_val(6);
-    constexpr uint32_t q_rows_t = get_compile_time_arg_val(7);
-    constexpr uint32_t sem_defer_id = get_compile_time_arg_val(8);
-    constexpr uint32_t sem_qw_id = get_compile_time_arg_val(9);
-    constexpr auto out_args = TensorAccessorArgs<10>();
+    using namespace swa_halo_attention;
+    constexpr uint32_t cb_out = get_compile_time_arg_val(writer_ct::CB_OUT);
+    constexpr uint32_t heads_per_core = get_compile_time_arg_val(writer_ct::HEADS_PER_CORE);
+    constexpr uint32_t v_t = get_compile_time_arg_val(writer_ct::V_T);
+    constexpr uint32_t out_row_tiles = get_compile_time_arg_val(writer_ct::OUT_ROW_TILES);
+    constexpr uint32_t hb = get_compile_time_arg_val(writer_ct::HB);  // heads per compute block
+    constexpr uint32_t cb_q = get_compile_time_arg_val(writer_ct::CB_Q);
+    constexpr uint32_t d_t = get_compile_time_arg_val(writer_ct::D_T);
+    constexpr uint32_t q_rows_t = get_compile_time_arg_val(writer_ct::Q_ROWS_T);
+    constexpr uint32_t sem_defer_id = get_compile_time_arg_val(writer_ct::SEM_DEFER);
+    constexpr uint32_t sem_qw_id = get_compile_time_arg_val(writer_ct::SEM_QW);
+    constexpr auto out_args = TensorAccessorArgs<writer_ct::COUNT>();
     constexpr auto q_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr uint32_t tile_bytes = get_tile_size(cb_out);
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t qt0 = get_arg_val<uint32_t>(1);
-    const uint32_t band = get_arg_val<uint32_t>(2);
-    const uint32_t head0 = get_arg_val<uint32_t>(3);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(writer_common::OUT_ADDR);
+    const uint32_t qt0 = get_arg_val<uint32_t>(writer_rt::QT0);
+    const uint32_t band = get_arg_val<uint32_t>(writer_rt::BAND);
+    const uint32_t head0 = get_arg_val<uint32_t>(writer_rt::HEAD0);
     const auto out_acc = TensorAccessor(out_args, out_addr, tile_bytes);
-    const auto q_acc = TensorAccessor(q_args, get_arg_val<uint32_t>(4), tile_bytes);
-    const uint32_t defer_wait = get_arg_val<uint32_t>(5);  // shorter band: the reader's first-window deferral count
+    const auto q_acc = TensorAccessor(q_args, get_common_arg_val<uint32_t>(writer_common::Q_ADDR), tile_bytes);
+    // shorter band: the reader's first-window deferral count
+    const uint32_t defer_wait = get_arg_val<uint32_t>(writer_rt::DEFER_WAIT);
 
     {
         MaybeDeviceZoneScope("W-Q0");

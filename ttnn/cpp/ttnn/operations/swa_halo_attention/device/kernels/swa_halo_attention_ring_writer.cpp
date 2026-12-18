@@ -17,6 +17,7 @@
 #include "api/debug/kernel_profiler.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "swa_common.hpp"
+#include "ttnn/cpp/ttnn/operations/swa_halo_attention/device/kernels/swa_halo_attention_args.hpp"
 
 namespace {
 // Copy rows [a0, a1) of bfp8_b tile src over the same rows of tile dst (both 32-bit aligned L1).
@@ -41,23 +42,25 @@ void merge_rows(uint32_t dst, uint32_t src, uint32_t a0, uint32_t a1) {
 
 void kernel_main() {
     DeviceZoneScopedN("SWA-RING_WRITER");
-    [[maybe_unused]] constexpr uint32_t cb_rout = get_compile_time_arg_val(0);
-    [[maybe_unused]] constexpr uint32_t cb_nout = get_compile_time_arg_val(1);
-    [[maybe_unused]] constexpr uint32_t cb_rmw = get_compile_time_arg_val(2);
-    [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(3);
-    [[maybe_unused]] constexpr uint32_t sem_ring_old_id = get_compile_time_arg_val(4);
-    [[maybe_unused]] constexpr uint32_t slots = get_compile_time_arg_val(5);
-    [[maybe_unused]] constexpr uint32_t bf8_bytes = get_compile_time_arg_val(6);
-    [[maybe_unused]] constexpr uint32_t rows = get_compile_time_arg_val(7);
-    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(8);
-    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(9);
-    [[maybe_unused]] constexpr uint32_t v_t = get_compile_time_arg_val(10);
-    [[maybe_unused]] constexpr uint32_t kv_t = get_compile_time_arg_val(11);
-    [[maybe_unused]] constexpr uint32_t ring_t = get_compile_time_arg_val(12);
-    [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(13);
-    [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(14);
-    [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(15);
-    constexpr auto kr_args = TensorAccessorArgs<16>();
+    using namespace swa_halo_attention;
+    constexpr uint32_t G = ring_writer_ct::GEOM;
+    [[maybe_unused]] constexpr uint32_t cb_rout = get_compile_time_arg_val(ring_writer_ct::CB_ROUT);
+    [[maybe_unused]] constexpr uint32_t cb_nout = get_compile_time_arg_val(ring_writer_ct::CB_NOUT);
+    [[maybe_unused]] constexpr uint32_t cb_rmw = get_compile_time_arg_val(ring_writer_ct::CB_RMW);
+    [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(ring_writer_ct::CB_SCALAR);
+    [[maybe_unused]] constexpr uint32_t sem_ring_old_id = get_compile_time_arg_val(ring_writer_ct::SEM_RING_OLD);
+    [[maybe_unused]] constexpr uint32_t slots = get_compile_time_arg_val(ring_writer_ct::SLOTS);
+    [[maybe_unused]] constexpr uint32_t bf8_bytes = get_compile_time_arg_val(ring_writer_ct::BF8_BYTES);
+    [[maybe_unused]] constexpr uint32_t rows = get_compile_time_arg_val(G + geom_ct::ROWS);
+    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(G + geom_ct::Q_ROWS_T);
+    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(G + geom_ct::D_T);
+    [[maybe_unused]] constexpr uint32_t v_t = get_compile_time_arg_val(G + geom_ct::V_T);
+    [[maybe_unused]] constexpr uint32_t kv_t = get_compile_time_arg_val(G + geom_ct::KV_T);
+    [[maybe_unused]] constexpr uint32_t ring_t = get_compile_time_arg_val(G + geom_ct::RING_T);
+    [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(G + geom_ct::NUM_KV_HEADS);
+    [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(G + geom_ct::NSLOTS);
+    [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(G + geom_ct::NUM_LINKS);
+    constexpr auto kr_args = TensorAccessorArgs<ring_writer_ct::COUNT>();
     constexpr auto vr_args = TensorAccessorArgs<kr_args.next_compile_time_args_offset()>();
     constexpr auto scr_args = TensorAccessorArgs<vr_args.next_compile_time_args_offset()>();
     constexpr auto slot_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
@@ -66,14 +69,14 @@ void kernel_main() {
     constexpr uint32_t bf16_bytes = get_tile_size(cb_rout);
     static_assert(get_tile_size(cb_nout) == bf8_bytes, "cb_nout holds bfp8_b tiles");
 
-    const uint32_t kr_addr = get_arg_val<uint32_t>(0);
-    const uint32_t vr_addr = get_arg_val<uint32_t>(1);
-    const uint32_t scr_addr = get_arg_val<uint32_t>(2);
-    const uint32_t slot_addr = get_arg_val<uint32_t>(3);
-    const uint32_t start_addr = get_arg_val<uint32_t>(4);
-    const uint32_t end_addr = get_arg_val<uint32_t>(5);
-    const uint32_t num_notify = get_arg_val<uint32_t>(6);
-    constexpr uint32_t notify_arg0 = 7;
+    const uint32_t kr_addr = get_common_arg_val<uint32_t>(ring_writer_common::KR_ADDR);
+    const uint32_t vr_addr = get_common_arg_val<uint32_t>(ring_writer_common::VR_ADDR);
+    const uint32_t scr_addr = get_common_arg_val<uint32_t>(ring_writer_common::SCR_ADDR);
+    const uint32_t slot_addr = get_common_arg_val<uint32_t>(ring_writer_common::SLOT_ADDR);
+    const uint32_t start_addr = get_common_arg_val<uint32_t>(ring_writer_common::START_ADDR);
+    const uint32_t end_addr = get_common_arg_val<uint32_t>(ring_writer_common::END_ADDR);
+    const uint32_t num_notify = get_common_arg_val<uint32_t>(ring_writer_common::NUM_NOTIFY);
+    constexpr uint32_t notify_arg0 = ring_writer_common::COUNT;
 
     const auto kr_acc = TensorAccessor(kr_args, kr_addr, bf8_bytes);
     const auto vr_acc = TensorAccessor(vr_args, vr_addr, bf8_bytes);
@@ -102,7 +105,7 @@ void kernel_main() {
     }
     const uint32_t ring_sem_addr = get_semaphore(sem_ring_old_id);
     for (uint32_t n = 0; n < num_notify; ++n) {
-        const uint32_t xy = get_arg_val<uint32_t>(notify_arg0 + n);
+        const uint32_t xy = get_common_arg_val<uint32_t>(notify_arg0 + n);
         noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, ring_sem_addr), 1);
     }
 

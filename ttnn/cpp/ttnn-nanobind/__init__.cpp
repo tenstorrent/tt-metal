@@ -85,6 +85,7 @@
 #include "ttnn/operations/rand/rand_nanobind.hpp"
 #include "ttnn/operations/randn/randn_nanobind.hpp"
 #include "ttnn/operations/experimental/test/hang_device/hang_device_operation_nanobind.hpp"
+#include "ttnn/operations/swa_halo_attention/swa_halo_attention_nanobind.hpp"
 
 namespace nb = nanobind;
 
@@ -228,6 +229,9 @@ void py_module(nb::module_& mod) {
 
     auto m_point_to_point = mod.def_submodule("point_to_point", "point_to_point operations");
     point_to_point::bind_point_to_point(m_point_to_point);
+
+    auto m_swa_halo_attention = mod.def_submodule("swa_halo_attention", "swa_halo_attention operation");
+    swa_halo_attention::bind_swa_halo_attention_operation(m_swa_halo_attention);
 }
 }  // namespace ttnn::operations
 

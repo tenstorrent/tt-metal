@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """swa_halo_attention: MiMo-V2-Flash sliding-window attention (window 128) fused with the SP halo exchange and the
-update of the slot's 128-row KV ring, as one generic_op dispatch over a MeshProgramDescriptor.
+update of the slot's 128-row KV ring, as one dispatch of a mesh workload (one program per chip).
+
+The operation is the native C++ ttnn.swa_halo_attention (ttnn/cpp/ttnn/operations/swa_halo_attention), which
+checks this support contract and refuses inputs outside it with the same exceptions. This file keeps the contract
+tables (INPUT_TAGGERS / SUPPORTED / EXCLUSIONS), validate() for checking the contract without dispatching,
+default_compute_kernel_config() and the public entry point.
 
 Per chip (row i at position p_i, q head h, kv head h // 8, keys k in (p_i - 128, p_i], k >= 0, k < end):
 
@@ -19,8 +24,6 @@ from __future__ import annotations
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from .swa_halo_attention_program_descriptor import build_mesh_program_descriptor, persistent_state
 
 
 def default_compute_kernel_config():
@@ -183,73 +186,8 @@ def validate(
         )
 
 
-def swa_halo_attention(
-    q: ttnn.Tensor,
-    kv: ttnn.Tensor,
-    key_ring: ttnn.Tensor,
-    value_ring: ttnn.Tensor,
-    sink: ttnn.Tensor,
-    slot: ttnn.Tensor,
-    start: ttnn.Tensor,
-    end: ttnn.Tensor,
-    *,
-    num_q_heads: int = 16,
-    num_kv_heads: int = 2,
-    head_dim: int = 192,
-    v_head_dim: int = 128,
-    scale: float = 192**-0.5,
-    window: int = 128,
-    chunk: int = 5120,
-    cluster_axis: int = 0,
-    num_links: int = 2,
-    compute_kernel_config: ttnn.ComputeConfigDescriptor = None,
-) -> ttnn.Tensor:
-    validate(
-        q,
-        kv,
-        key_ring,
-        value_ring,
-        sink,
-        slot,
-        start,
-        end,
-        num_q_heads=num_q_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        v_head_dim=v_head_dim,
-        window=window,
-        chunk=chunk,
-        cluster_axis=cluster_axis,
-        num_links=num_links,
-        compute_kernel_config=compute_kernel_config,
-    )
-    if compute_kernel_config is None:
-        compute_kernel_config = default_compute_kernel_config()
+# ---------------------------------------------------------------------------
+# Public entry point: the registered C++ operation
+# ---------------------------------------------------------------------------
 
-    mesh_device = q.device()
-    rows = q.shape[2]
-    state = persistent_state(mesh_device, num_kv_heads=num_kv_heads, kv_width=head_dim + v_head_dim)
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, rows, num_q_heads * v_head_dim]),
-        ttnn.bfloat16,
-        ttnn.TILE_LAYOUT,
-        mesh_device,
-        ttnn.DRAM_MEMORY_CONFIG,
-    )
-    mesh_program = build_mesh_program_descriptor(
-        q,
-        kv,
-        key_ring,
-        value_ring,
-        sink,
-        slot,
-        start,
-        end,
-        out,
-        state,
-        scale=scale,
-        cluster_axis=cluster_axis,
-        num_links=num_links,
-        compute_kernel_config=compute_kernel_config,
-    )
-    return ttnn.generic_op([q, kv, key_ring, value_ring, sink, slot, start, end, state.scratch, out], mesh_program)
+swa_halo_attention = ttnn.swa_halo_attention

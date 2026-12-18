@@ -21,26 +21,29 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/ccl/ccl_helpers_dataflow.hpp"
 #include "swa_common.hpp"
+#include "ttnn/cpp/ttnn/operations/swa_halo_attention/device/kernels/swa_halo_attention_args.hpp"
 
 using namespace dataflow_kernel_lib::ccl;
 
 void kernel_main() {
     DeviceZoneScopedN("SWA-FABRIC");
-    [[maybe_unused]] constexpr uint32_t cb_stage = get_compile_time_arg_val(0);
-    [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(1);
-    [[maybe_unused]] constexpr uint32_t sem_arrived_id = get_compile_time_arg_val(2);
-    [[maybe_unused]] constexpr uint32_t sem_halo_id = get_compile_time_arg_val(3);
-    [[maybe_unused]] constexpr uint32_t alignment = get_compile_time_arg_val(4);
-    [[maybe_unused]] constexpr uint32_t rows = get_compile_time_arg_val(5);
-    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(6);
-    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(7);
-    [[maybe_unused]] constexpr uint32_t v_t = get_compile_time_arg_val(8);
-    [[maybe_unused]] constexpr uint32_t kv_t = get_compile_time_arg_val(9);
-    [[maybe_unused]] constexpr uint32_t ring_t = get_compile_time_arg_val(10);
-    [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(11);
-    [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(12);
-    [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(13);
-    constexpr auto kv_args = TensorAccessorArgs<14>();
+    using namespace swa_halo_attention;
+    constexpr uint32_t G = fabric_ct::GEOM;
+    [[maybe_unused]] constexpr uint32_t cb_stage = get_compile_time_arg_val(fabric_ct::CB_STAGE);
+    [[maybe_unused]] constexpr uint32_t cb_scalar = get_compile_time_arg_val(fabric_ct::CB_SCALAR);
+    [[maybe_unused]] constexpr uint32_t sem_arrived_id = get_compile_time_arg_val(fabric_ct::SEM_ARRIVED);
+    [[maybe_unused]] constexpr uint32_t sem_halo_id = get_compile_time_arg_val(fabric_ct::SEM_HALO);
+    [[maybe_unused]] constexpr uint32_t alignment = get_compile_time_arg_val(fabric_ct::ALIGNMENT);
+    [[maybe_unused]] constexpr uint32_t rows = get_compile_time_arg_val(G + geom_ct::ROWS);
+    [[maybe_unused]] constexpr uint32_t q_rows_t = get_compile_time_arg_val(G + geom_ct::Q_ROWS_T);
+    [[maybe_unused]] constexpr uint32_t d_t = get_compile_time_arg_val(G + geom_ct::D_T);
+    [[maybe_unused]] constexpr uint32_t v_t = get_compile_time_arg_val(G + geom_ct::V_T);
+    [[maybe_unused]] constexpr uint32_t kv_t = get_compile_time_arg_val(G + geom_ct::KV_T);
+    [[maybe_unused]] constexpr uint32_t ring_t = get_compile_time_arg_val(G + geom_ct::RING_T);
+    [[maybe_unused]] constexpr uint32_t num_kv_heads = get_compile_time_arg_val(G + geom_ct::NUM_KV_HEADS);
+    [[maybe_unused]] constexpr uint32_t nslots = get_compile_time_arg_val(G + geom_ct::NSLOTS);
+    [[maybe_unused]] constexpr uint32_t num_links = get_compile_time_arg_val(G + geom_ct::NUM_LINKS);
+    constexpr auto kv_args = TensorAccessorArgs<fabric_ct::COUNT>();
     constexpr auto scr_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto start_args = TensorAccessorArgs<scr_args.next_compile_time_args_offset()>();
     constexpr auto end_args = TensorAccessorArgs<start_args.next_compile_time_args_offset()>();
@@ -50,20 +53,21 @@ void kernel_main() {
     size_t arg_idx = 0;
     const bool is_forward = get_arg_val<uint32_t>(0) != 0;
     FabricStreamSender<> sender(arg_idx, is_forward, alignment);  // fabric block first
-    const uint32_t ready_sem_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t partner_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t partner_y = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t rt0 = arg_idx;  // fabric_rt slots are offsets from the end of the fabric block
+    const uint32_t ready_sem_addr = get_arg_val<uint32_t>(rt0 + fabric_rt::READY_SEM_ADDR);
+    const uint32_t partner_x = get_arg_val<uint32_t>(rt0 + fabric_rt::PARTNER_X);
+    const uint32_t partner_y = get_arg_val<uint32_t>(rt0 + fabric_rt::PARTNER_Y);
     // route: 2D fabric = (dst mesh id, dst chip id); 1D fabric = (0, hops) — chosen on the host per fabric config
-    const uint32_t route_mesh = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t route_word = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t kv_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t scr_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t start_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t end_addr = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t sp_row = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t link = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_notify = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t notify_arg0 = arg_idx;
+    const uint32_t route_mesh = get_arg_val<uint32_t>(rt0 + fabric_rt::ROUTE_MESH);
+    const uint32_t route_word = get_arg_val<uint32_t>(rt0 + fabric_rt::ROUTE_WORD);
+    const uint32_t kv_addr = get_common_arg_val<uint32_t>(fabric_common::KV_ADDR);
+    const uint32_t scr_addr = get_common_arg_val<uint32_t>(fabric_common::SCR_ADDR);
+    const uint32_t start_addr = get_common_arg_val<uint32_t>(fabric_common::START_ADDR);
+    const uint32_t end_addr = get_common_arg_val<uint32_t>(fabric_common::END_ADDR);
+    const uint32_t sp_row = get_arg_val<uint32_t>(rt0 + fabric_rt::SP_ROW);
+    const uint32_t link = get_arg_val<uint32_t>(rt0 + fabric_rt::LINK);
+    const uint32_t num_notify = get_arg_val<uint32_t>(rt0 + fabric_rt::NUM_NOTIFY);
+    const uint32_t notify_arg0 = rt0 + fabric_rt::COUNT;
 
     const auto kv_acc = TensorAccessor(kv_args, kv_addr, tile_bytes);
     const auto scr_acc = TensorAccessor(scr_args, scr_addr, tile_bytes);
