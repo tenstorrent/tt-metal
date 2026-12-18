@@ -101,6 +101,13 @@ class PNorm:
                 rd_rt[xx][yy] = [n, xx, RG, c0, a.buffer_address(), x.buffer_address(), gam.buffer_address()]
                 wr_rt[xx][yy] = [n, xx, RG, c0, yy, out1.buffer_address(), o2.buffer_address()] + peers
                 cp_rt[xx][yy] = [n]
+        cp_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer id of the runtime
+        for n in ("parts", "rinv"):
+            modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cp_cfg.unpack_to_dest_mode = modes
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=f"{KDIR}/pn_reader.cpp",
@@ -128,9 +135,7 @@ class PNorm:
                 core_ranges=self.full,
                 compile_time_args=cp_ct,
                 runtime_args=cp_rt,
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
-                ),
+                config=cp_cfg,
             ),
         ]
         prog = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)

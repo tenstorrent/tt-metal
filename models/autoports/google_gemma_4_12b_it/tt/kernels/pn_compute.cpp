@@ -17,7 +17,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
-#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 
 constexpr uint32_t cb_a = get_compile_time_arg_val(0);
 constexpr uint32_t cb_x = get_compile_time_arg_val(1);
@@ -73,7 +73,8 @@ FORCE_INLINE void partial_sumsq(uint32_t cb_in) {
     cb_pop_front(cb_sq, CW);
 }
 
-// rinv = rsqrt(sum of the NG partials / H + eps) -> cb_rinv
+// rinv = rsqrt(sum of the NG partials / H + eps) -> cb_rinv. cb_parts and cb_rinv unpack straight to dest (fp32):
+// the sum and every later use of rinv stay fp32 (through srcA/srcB they would be truncated to 19 bits).
 FORCE_INLINE void rinv_from_parts() {
     cb_wait_front(cb_parts, NG);
     reconfig_data_format_srca(cb_parts);
@@ -81,9 +82,10 @@ FORCE_INLINE void rinv_from_parts() {
     tile_regs_acquire();
     copy_init(cb_parts);
     copy_tile(cb_parts, 0, 0);
-    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_parts);
+    add_binary_tile_init();
     for (uint32_t w = 1; w < NG; ++w) {
-        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_parts, w, 0);
+        copy_tile(cb_parts, w, 1);
+        add_binary_tile(0, 1, 0);
     }
     binop_with_scalar_tile_init();
     mul_unary_tile(0, INV_H_BITS);
@@ -99,6 +101,34 @@ FORCE_INLINE void rinv_from_parts() {
     cb_pop_front(cb_parts, NG);
 }
 
+// dst0 = cb_in[i] * rinv (SFPU, fp32)
+FORCE_INLINE void load_scaled(uint32_t cb_in, uint32_t i) {
+    reconfig_data_format_srca(cb_in);
+    copy_init(cb_in);
+    copy_tile(cb_in, i, 0);
+    reconfig_data_format_srca(cb_rinv);
+    copy_init(cb_rinv);
+    copy_tile(cb_rinv, 0, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+}
+
+// dst0 op= cb_in[i] (SFPU, fp32)
+FORCE_INLINE void sfpu_mul_from(uint32_t cb_in, uint32_t i) {
+    reconfig_data_format_srca(cb_in);
+    copy_init(cb_in);
+    copy_tile(cb_in, i, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+}
+FORCE_INLINE void sfpu_add_from(uint32_t cb_in, uint32_t i) {
+    reconfig_data_format_srca(cb_in);
+    copy_init(cb_in);
+    copy_tile(cb_in, i, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+}
+
 void kernel_main() {
     const uint32_t n_rows = get_arg_val<uint32_t>(0);
     if (n_rows == 0) {
@@ -112,18 +142,12 @@ void kernel_main() {
         rinv_from_parts();
         cb_wait_front(cb_rinv, 1);
         cb_wait_front(cb_x, CW);
-        // y = x + a * rinv * g  (MODE 1: * s)
+        // y = x + a * rinv * g  (MODE 1: * s), all fp32 on the SFPU
         for (uint32_t i = 0; i < CW; ++i) {
             tile_regs_acquire();
-            reconfig_data_format(cb_a, cb_rinv);
-            mul_init(cb_a, cb_rinv);
-            mul_tiles(cb_a, cb_rinv, i, 0, 0);
-            reconfig_data_format_srcb(cb_g);
-            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_g);
-            mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_g, i, 0);
-            reconfig_data_format_srcb(cb_x);
-            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x);
-            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_x, i, 0);
+            load_scaled(cb_a, i);
+            sfpu_mul_from(cb_g, i);
+            sfpu_add_from(cb_x, i);
             if constexpr (MODE == 1) {
                 binop_with_scalar_tile_init();
                 mul_unary_tile(0, S_BITS);
@@ -150,15 +174,13 @@ void kernel_main() {
             partial_sumsq(cb_x2c);
             rinv_from_parts();
             cb_wait_front(cb_rinv, 1);
-            reconfig_data_format(cb_x2c, cb_rinv);
-            pack_reconfig_data_format(cb_h);
-            mul_init(cb_x2c, cb_rinv);
             for (uint32_t i = 0; i < CW; ++i) {
                 tile_regs_acquire();
-                mul_tiles(cb_x2c, cb_rinv, i, 0, 0);
+                load_scaled(cb_x2c, i);
                 tile_regs_commit();
-                cb_reserve_back(cb_h, 1);
                 tile_regs_wait();
+                pack_reconfig_data_format(cb_h);
+                cb_reserve_back(cb_h, 1);
                 pack_tile(0, cb_h);
                 tile_regs_release();
                 cb_push_back(cb_h, 1);
