@@ -62,7 +62,7 @@ and decode share it.
   (re)initialized by prefill when a request is assigned to it. Rows ≥ B never mix with active rows: every reduction
   is per row.
 
-**CBs / L1 per worker: 1102 KB.**
+**CBs / L1 per worker: 922 KB.**
 - Weights: 320 bfp8 tiles (348 KB), one-shot.
 - emb: 64 bf16 (128 KB, shared).
 - Partial receive slots: 8 + 8 fp32 (64 KB, shared).
@@ -93,7 +93,8 @@ Splitting Wk by stream pairs across the chips (plus a tiny exchange of d) would 
 
 - Untraced wall time per launch is ~530 µs; that is dispatch overhead and goes away in a trace.
 - `PLE_SE=0` (state read after the weights) gives 132.6 / 129.2 µs.
-- **B=1** costs the same as B=32: the program always processes the full 32-row tile (`logs/ple/b1.log`).
+- **B=1** costs the same as B=32: the program always processes the full 32-row tile. Measured 134.5 / 130.6 µs
+  (`logs/ple/b1.log`).
 
 **Accuracy** (B=32, 3 consecutive steps, slots at golden positions 20 + 4r; B=1 at position 100):
 - Output PCC 0.999998 vs the fp32 golden on the same bf16 inputs and the device's own state. Max abs error 0.002;
@@ -116,7 +117,7 @@ Splitting Wk by stream pairs across the chips (plus a tiny exchange of d) would 
      the 128 per-row values into fewer faces would roughly halve it.
 3. **Host table gather.**
    - The 41 GB layer-1 table is read through mmap. A random row not in the page cache costs a disk read: **~70 ms
-     for a 32-user step** (512 rows).
+     for a 32-user step** (512 rows); it drops to ~2 ms once the rows are in the page cache.
    - `PleHost(ref, preload=True)` copies the table into RAM (41 GB, ~28 s at startup). After that a 32-user
      `emb_step` takes **0.6–0.8 ms** (ids 0.3 ms plus gather), which is within layer 0's time.
    - Serving should preload.
