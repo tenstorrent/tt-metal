@@ -42,10 +42,17 @@ FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
     const uint32_t dst_l1 = get_write_ptr(cb_r);
     const uint32_t sem_l1 = get_semaphore(SEM_R);
     for (uint32_t j = t0; j < t1; j++) {
-        const uint32_t x = get_common_arg_val<uint32_t>(8 + 2 * j), y = get_common_arg_val<uint32_t>(9 + 2 * j);
+        uint32_t x = get_common_arg_val<uint32_t>(8 + 2 * j), y = get_common_arg_val<uint32_t>(9 + 2 * j);
+        uint32_t d = dst_l1, sm = sem_l1;
+        if constexpr (NCT("dstar")) {  // experiment: deliver to the AR core of the other chip instead
+            x = get_common_arg_val<uint32_t>(3);
+            y = get_common_arg_val<uint32_t>(4);
+            d = get_write_ptr(NCT("cb_gr")) + 32 * 4096 + j * tsz;
+            sm = get_semaphore(SEM_RR);
+        }
         hdr->to_noc_fused_unicast_write_atomic_inc(
             tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                get_noc_addr(x, y, dst_l1), get_noc_addr(x, y, sem_l1), 1, false},
+                get_noc_addr(x, y, d), get_noc_addr(x, y, sm), 1, false},
             tsz);
         conn.wait_for_empty_write_slot();
         conn.send_payload_without_header_non_blocking_from_address(src0 + j * tsz, tsz);

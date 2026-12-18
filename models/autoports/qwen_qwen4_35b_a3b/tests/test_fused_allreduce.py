@@ -64,6 +64,7 @@ def main():
             ("compact", compact),
             ("cbbuf", int(os.environ.get("CBBUF", "1"))),
             ("gsem", int(os.environ.get("GSEM", "1"))),
+            ("dstar", int(os.environ.get("DSTAR", "0"))),
         ]
         # gather (rows 0..31) + receive (rows 32..63) buffer: L1 tensor on the AR core, same address on both chips
         l1_cfg = ttnn.MemoryConfig(
