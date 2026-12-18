@@ -252,7 +252,11 @@ def bind_mixer(layer, b, site, res, out, batch):
                 + readout
                 + ([("NEMO_ROTATE_STRIPES", "1")] if batch_gather & 1 else [])
                 + ([("NEMO_GATHER_FACES", "1")] if batch_gather & 2 else [])
-                + ([("NEMO_PAIRED_STRIPES", "1")] if batch == 16 and batch_gather & 4 else [])
+                + (
+                    [("NEMO_PAIRED_STRIPES", str(1 << (batch_gather >> 3) if batch_gather >> 3 else 32))]
+                    if batch == 16 and batch_gather & 4
+                    else []
+                )
                 + ([("NEMO_EARLY_GATE", "1")] if overlap else [])
                 + ([("NEMO_HEAD_WAVES", "1")] if waves else [])
             ),

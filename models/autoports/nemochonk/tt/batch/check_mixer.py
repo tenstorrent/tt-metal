@@ -206,7 +206,14 @@ def main():
     p.add_argument("--tile16", action="store_true")
     p.add_argument("--tiled-readout", action="store_true")
     p.add_argument("--rebalance", action="store_true")
-    p.add_argument("--gather", type=int, choices=range(8), nargs="+", default=[0])
+    p.add_argument(
+        "--gather",
+        type=int,
+        choices=(*range(8), 13, 21, 29),
+        nargs="+",
+        default=[0],
+        help="Use 13/21/29 to finish the B16 pairwise exchange with direct fanout after 2/4/8 stripes.",
+    )
     p.add_argument("--gdp-readout", type=int, choices=range(4), nargs="+", default=[0])
     p.add_argument("--both-gates", action="store_true")
     p.add_argument("--scatter-readout", action="store_true")
@@ -224,6 +231,8 @@ def main():
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
+    if any(g >= 8 for g in a.gather):
+        assert a.batches == [16] and a.control
     if any(a.schedule):
         assert a.batches == [16] and a.control and not a.tile16
         a.rebalance = True

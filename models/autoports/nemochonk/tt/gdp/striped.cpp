@@ -129,7 +129,9 @@ void kernel_main() {
                 static_assert(users == 16 && peers == 32 && down == 3);
                 const uint32_t sem = get_semaphore(2);
                 auto arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
-                for (uint32_t n = 1; n < peers; n *= 2) {
+                constexpr uint32_t cluster = NEMO_PAIRED_STRIPES;
+                static_assert(cluster == 2 || cluster == 4 || cluster == 8 || cluster == peers);
+                for (uint32_t n = 1; n < cluster; n *= 2) {
                     // Each worker owns n adjacent stripes in their final
                     // positions. Exchange the whole interval with its peer.
                     const uint32_t begin = (slot & ~(n - 1)) * down;
@@ -143,6 +145,23 @@ void kernel_main() {
                     // Later rounds arriving early cannot satisfy this wait.
                     noc_semaphore_inc(remote(peer, sem), n == 1 ? 17 : 16 / n);
                     noc_semaphore_wait_min(arrived, 33 - 16 / n);
+                }
+                if constexpr (cluster < peers) {
+                    // Each group now has a complete block of adjacent stripes.
+                    // Send it to the same lane of each remaining group. The
+                    // arrival count plus peers/cluster-1 completes 32 credits.
+                    const uint32_t begin = (slot & ~(cluster - 1)) * down;
+                    for (uint32_t d = cluster; d < peers; d += cluster) {
+                        const uint32_t peer = first + (slot + d) % peers;
+                        for (uint32_t g = 0; g < groups; ++g) {
+                            const uint32_t p = get_write_ptr(x) + (g * 96 + begin) * rows * 64;
+                            noc_async_write(p, remote(peer, p), cluster * down * rows * 64);
+                        }
+                    }
+                    noc_async_write_barrier();
+                    for (uint32_t d = cluster; d < peers; d += cluster) {
+                        noc_semaphore_inc(remote(first + (slot + d) % peers, sem), 1);
+                    }
                 }
                 noc_async_atomic_barrier();
                 stamps.mark(15);
