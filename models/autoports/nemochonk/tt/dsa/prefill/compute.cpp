@@ -64,6 +64,11 @@ ALWI void tilize_rows() {
 #endif
             fast_tilize_block<true>(In, Width, Out, 0, i * Width);
             cb_pop_front(In, Width);
+#ifdef SPLIT_KV
+            if constexpr (In == DATA) {
+                cb_pop_front(SECOND_DATA, Width);
+            }
+#endif
         }
         fast_tilize_uninit<true>(In, Out, Width);
         cb_push_back(Out, Width * Height);

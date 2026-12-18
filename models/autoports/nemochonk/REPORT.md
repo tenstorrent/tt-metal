@@ -1,4 +1,4 @@
-Current item: Compare one and two TP senders on real long attention windows | Started 2026-12-18T13:42:36Z | Next: Analyze compact KV gather and output timings | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Repair fast tilize dual-producer credits and bound compressed conversion savings | Started 2026-12-18T13:43:31Z | Next: Probe T1024 suffix and compact KV conversion | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -963,3 +963,5 @@ Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free
 13:41 UTC. 1797600720 at 262144, synchronized GDP 9.60 s, dense 1.11, DSA 32.89, MoE 24.21, embedding 0.247. Estimate 0.11 h board time for a real eight-layer capture at P811008. The 262144 capture has L64 median 821 µs per query group in attention, 354 µs in return. TP delivery is part of this time. Estimate 0.18 h for per-path measurement and transfer bound at Q8/S6.
 
 13:42 UTC. Extend paired senders to the Q8/S6 worker grid. Four owner cores per six participate. Alternating owners across fabric ports halves the volume from 786432 to 393216 bytes per port per direction of the operation. At two rows per owner and ~354 µs per row in the return phase including waits, a 354 µs/window upper estimate. The 384-row trial saved ~60 µs, suggesting ~80 µs or 1.31 s/1M. Estimate 0.07 h for parity checks and timing. Report mesh-wide max completion differences across attention and return phases with entry skew included.
+
+13:43 UTC. Code review found the new opt-in FAST_TILES BF16 split-KV path waited on both writers but released only the first input credit. Restore matching SECOND_DATA release before the initial device trial. Production path unaffected. For compact attention each worker must gather 2048 keys and values per query, 2048×2×320 bytes on the current split path. At 128 queries/chip per 512-row window this is 327.68 µs/window for DRAM and the padded 1024 HiFi4 products take 48.55 µs per query per worker. In 1797599603 layer 64, attention through pre-return took about 467 µs per query (difference of medians). Estimate 0.15 h for a conversion/tilize comparison. Also trial T1024 suffix (0.06 h board) for SWE as evaluated in serving/notes.md.
