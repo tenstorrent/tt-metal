@@ -106,7 +106,8 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
         ("rt", "bf16", 1, EXPR + [RHUB]),
         # HC mix + partial sum + combine
         ("pin", "fp32", R, HC),
-        ("x", "bf16", 4, HC),
+        ("x", "fp32", 4, HC),
+        ("xc", "fp32", 4, HC),
         ("nw", "bf16", 4, HC),
         ("wd", "bfp8", 36, HC),
         ("wu", "bfp8", 32, HC),
@@ -119,9 +120,7 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
         ("tmp", "bf16", 4, HC),
         ("yp", "bf16", 1, HC),
         ("rr", "bf16", 1, HC),
-        ("ys", "fp32", 1, HC),
-        ("yi", "fp32", 4, HC),
-        ("hn", "bf16", 4, HC),
+        ("hn", "fp32", 4, HC),
         # experts
         ("hx", "bf16", 16, EXP),
         ("gu", "bfp8", NBLK * 2 * KB, EXP),
@@ -255,7 +254,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
     )
     modes = [ttnn.UnpackToDestMode.Default] * 64
-    for n_ in ("rq", "lg", "sel", "acc", "pin"):
+    for n_ in ("rq", "lg", "sel", "acc", "pin", "xc"):
         modes[la.ids[n_]] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     role_d = [
@@ -319,7 +318,7 @@ def u32_ids(v, md):
 
 
 class MoeLayer:
-    """MoE half of layer li. hin/hout: [32, 8192] bf16 per chip (sharded [64, 8192]).
+    """MoE half of layer li. hin/hout: [32, 8192] fp32 TILE per chip (sharded [64, 8192]).
     forced_ids: optional [B, 8] int expert ids replacing the device top-8 (debug)."""
 
     def __init__(self, shared, L, li, B, hin, hout, forced_ids=None, R=3, KB=16, NBLK=8, DEPTH=1):

@@ -46,8 +46,8 @@ constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb
                    cb_ssl = NCT("cb_ssl"), cb_r = NCT("cb_r"), cb_xn = NCT("cb_xn"), cb_dp = NCT("cb_dp"),
                    cb_dpr = NCT("cb_dpr"), cb_dl = NCT("cb_dl"), cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"),
                    cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp"),
-                   cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"), cb_yi = NCT("cb_yi"),
-                   cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
+                   cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_xc = NCT("cb_xc"), cb_hn = NCT("cb_hn"),
+                   cb_gg = NCT("cb_gg");
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_GO = NCT("sem_go"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"),
@@ -186,43 +186,34 @@ struct MixPoll {
 #endif
 
 #if defined(TRISC)
-// (copied from gdn_layer.cpp) ys = yp + rr; yi_s = ys * inj_s[col 0]; hn_s = x_s + yi_s
+// Exact fp32 combine on the SFPU: hn_s = x_s + (yp + rr) * inj_s[col 0]. x_s comes from cb_xc (fp32, unpacked to
+// DEST in fp32); yp, rr, inj are bf16 (exact in DEST); no FPU srcA/srcB (tf32) path.
 ALWI void combine() {
     cb_wait_front(cb_yp, 1);
     cb_wait_front(cb_rr, 1);
-    cb_reserve_back(cb_ys, 1);
-    cfg_bin(cb_yp, cb_rr, cb_ys);
-    add_init(cb_yp, cb_rr);
-    tile_regs_acquire();
-    add_tiles(cb_yp, cb_rr, 0, 0, 0);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_to(0, cb_ys, 0);
-    tile_regs_release();
-    cb_push_back(cb_ys, 1);
-
-    cb_wait_front(cb_ys, 1);
     cb_wait_front(cb_inj, 4);
-    cb_reserve_back(cb_yi, 4);
-    cfg_bin(cb_ys, cb_inj, cb_yi);
-    mul_bcast_cols_init(cb_ys, cb_inj);
-    for (uint32_t s = 0; s < 4; s++) {
-        tile_regs_acquire();
-        mul_tiles_bcast_cols(cb_ys, cb_inj, 0, s, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_to(0, cb_yi, s);
-        tile_regs_release();
-    }
-    cb_push_back(cb_yi, 4);
-
-    cb_wait_front(cb_yi, 4);
+    cb_wait_front(cb_xc, 4);
     cb_reserve_back(cb_hn, 4);
-    cfg_bin(cb_x, cb_yi, cb_hn);
-    add_init(cb_x, cb_yi);
     for (uint32_t s = 0; s < 4; s++) {
         tile_regs_acquire();
-        add_tiles(cb_x, cb_yi, s, s, 0);
+        cfg_un(cb_yp, cb_hn);
+        copy_init(cb_yp);
+        copy_tile(cb_yp, 0, 0);
+        cfg_un(cb_rr, cb_hn);
+        copy_init(cb_rr);
+        copy_tile(cb_rr, 0, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        cfg_un(cb_inj, cb_hn);
+        copy_init(cb_inj);
+        copy_tile(cb_inj, s, 2);
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(0, 2);
+        cfg_un(cb_xc, cb_hn);
+        copy_init(cb_xc);
+        copy_tile(cb_xc, s, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_hn, s);
@@ -268,6 +259,9 @@ void kernel_main() {
         cb_push_back(cb_hcst, 12);
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
+        // fp32 copy of x for the exact combine (separate CB: unpack-to-dest fp32 mode; cb_x feeds the FPU)
+        cb_reserve_back(cb_xc, 4);
+        noc_async_read(get_noc_addr(get_read_ptr(cb_x)), get_write_ptr(cb_xc), 4 * get_tile_size(cb_x));
         // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank
         const uint32_t p0 = get_arg_val<uint32_t>(3);
         const InterleavedAddrGenFast<true> g{
@@ -279,6 +273,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
+        cb_push_back(cb_xc, 4);
         stamp<cb_ts>(1);
         noc_semaphore_inc(get_noc_addr(mhub_x, mhub_y, get_semaphore(SEM_WR)), 1);
     }

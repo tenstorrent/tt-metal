@@ -61,7 +61,7 @@ def main():
     torch.manual_seed(0)
     h = torch.zeros(32, 8192)
     h[:B] = torch.randn(B, 8192) * torch.linspace(0.2, 3.0, 8192)
-    h = h.bfloat16().float()
+    # hyper state is fp32 (hin/hout [64, 8192] fp32 TILE, sharded)
 
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
@@ -71,8 +71,8 @@ def main():
         y_ref, ids_ref, lg_ref, _ = torch_moe(L, li, xa)
         hn_ref = (h[:B].view(B, 4, 2048) + y_ref[:, None, :] * inj[:, :, None]).reshape(B, 8192)
         sh = GdnShared(md)
-        hin = dev(torch.cat([h, h]), md, shard=True)
-        hout = dev(torch.zeros(64, 8192), md, shard=True)
+        hin = dev(torch.cat([h, h]), md, ttnn.float32, shard=True)
+        hout = dev(torch.zeros(64, 8192), md, ttnn.float32, shard=True)
         fids = None
         if forced:
             fids = ids_ref
@@ -111,27 +111,34 @@ def main():
         same_set = torch.tensor([set(ids[0, b].tolist()) == set(ids_fp[b].tolist()) for b in range(B)])
         n_bad = int((~same_set & ~tie).sum())
         ysum = dy[0, :B] + dy[1, :B]
-        # same-routing reference: device mixed x and device routing (rows whose fp32 routing flips on a near-tie
-        # would otherwise dominate the comparison)
-        hn_same = (h[:B].view(B, 4, 2048) + y_same[:, None, :] * inj[:, :, None]).reshape(B, 8192)
+        # fp32 golden (fp32 h -> fp32 mix -> fp32 MoE -> combine). Spec: same routing, i.e. rows where the golden's
+        # own 8th/9th logit gap is a near-tie (< TIE) take the device's ids; any routing difference on a non-tie golden
+        # row fails the test.
+        topg = lg_ref.sort(-1, descending=True).values
+        tie_g = (topg[:, 7] - topg[:, 8]) < TIE
+        same_g = torch.tensor([set(ids[0, b].tolist()) == set(ids_ref[b].tolist()) for b in range(B)])
+        n_bad_g = int((~same_g & ~tie_g).sum())
+        ids_g = torch.where(tie_g[:, None], ids[0], ids_ref)
+        y_g, _, _, _ = torch_moe(L, li, xa, ids=ids_g)
+        hn_g = (h[:B].view(B, 4, 2048) + y_g[:, None, :] * inj[:, :, None]).reshape(B, 8192)
+        print(
+            f"golden routing: {int(same_g.sum())}/{B} rows equal to the device's, near-tie golden rows "
+            f"{int(tie_g.sum())} (forced to device ids), mismatches on non-tie rows {n_bad_g}"
+        )
+        ok &= n_bad_g == 0
         for c in range(2):
             px = pcc(dx[c, :B], xa)
-            # hout is bf16: with |h| up to ~8 its rounding step (~0.03) is as large as the MoE delta, so the delta is
-            # compared with the bf16-rounded reference; pb = what a perfect bf16 hout would score vs the fp32 delta
-            hb = hn_same.bfloat16().float()
-            ph = pcc(ho[c, :B] - h[:B], hn_ref - h[:B])  # vs full fp32 golden (info)
-            pb = pcc(hb - h[:B], hn_same - h[:B])
-            p32 = pcc(ho[c, :B] - h[:B], hn_same - h[:B])
+            ph = pcc(ho[c, :B] - h[:B], hn_g - h[:B])
             print(
-                f"chip{c}: mixed x pcc {px:.6f} | hyper delta pcc vs same-routing fp32 ref {p32:.6f} (bf16 bound {pb:.6f}; vs full golden {ph:.6f}) maxabs "
-                f"{(ho[c, :B] - hn_ref).abs().max():.4f}"
+                f"chip{c}: mixed x pcc {px:.6f} | hyper delta pcc vs fp32 golden {ph:.6f} | maxabs delta err "
+                f"{(ho[c, :B] - hn_g).abs().max():.2e} (delta max {(hn_g - h[:B]).abs().max():.3f})"
             )
-            ok &= px > 0.9999 and p32 > pb - 0.002 and pcc(ho[c, :B], hn_same) > 0.99999
+            ok &= px > 0.9999 and ph > 0.999
         py_same = pcc(ysum, y_same)
         py_ref = pcc(ysum, y_ref)
         print(
             f"moe out (sum of chip partials): pcc vs torch on device x + device routing {py_same:.6f} | "
-            f"vs fp32 golden {py_ref:.6f} | routing: ids equal on both chips {bool((ids[0] == ids[1]).all())}, "
+            f"vs fp32 golden (golden routing) {py_ref:.6f}, (same routing) {pcc(ysum, y_g):.6f} | routing: ids equal on both chips {bool((ids[0] == ids[1]).all())}, "
             f"match fp32 top-8 of device x {int(same_set.sum())}/{B} (near-tie rows {int(tie.sum())}, "
             f"mismatches on non-tie rows {n_bad}) | vs golden x ids {sum(set(ids[0,b].tolist()) == set(ids_ref[b].tolist()) for b in range(B))}/{B}"
         )
@@ -180,7 +187,8 @@ def main():
 
         U = len(torch.unique(ids[0]))
         moe_bytes = 576 * 2048 + (1 + U) * 1536 * 1088
-        hc_bytes = 64 * (68 * 1088 + 8 * 2048) + 12 * 2048 * 64
+        # per HC core: wd+wu blob, fp32 x in, bf16 nw, fp32 hout out; const tiles
+        hc_bytes = 64 * (68 * 1088 + 4 * 4096 + 4 * 2048 + 4 * 4096) + 12 * 2048 * 64
         floor = (moe_bytes + hc_bytes) / 512e3
         print(
             f"B={B} U={U}: bytes/chip MoE {moe_bytes/1e6:.2f} MB + HC mix {hc_bytes/1e6:.2f} MB -> floor "
