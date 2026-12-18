@@ -68,6 +68,9 @@ struct alignas(32) Combination {
     uint16_t gates[16][128];
     float sinks[16][16];
     uint32_t positions[16];
+#if defined(INKLING_FAST_DECODE) && defined(INKLING_FIXED_SPLITS)
+    float levels[32];
+#endif
 };
 static_assert(sizeof(Combination) <= 7 * 4096);
 }  // namespace ink::attn

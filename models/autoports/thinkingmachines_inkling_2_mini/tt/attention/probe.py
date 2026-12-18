@@ -35,6 +35,7 @@ def build(
     timing=False,
     contiguous=False,
     fixed=False,
+    fast=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -60,7 +61,8 @@ def build(
             defines=([("INKLING_SDPA", "1")] if sdpa else [])
             + ([("INKLING_TIMING", "1")] if timing else [])
             + ([("INKLING_CHUNK", "1")] if contiguous else [])
-            + ([("INKLING_FIXED_SPLITS", "1")] if fixed else []),
+            + ([("INKLING_FIXED_SPLITS", "1")] if fixed else [])
+            + ([("INKLING_FAST_DECODE", "1")] if fast else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -98,7 +100,17 @@ def stretch(g, w, p, full):
 
 
 def check(
-    mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contiguous=False, fixed=False, repeated=False
+    mesh,
+    checkpoint,
+    directory,
+    visit,
+    tokens,
+    sdpa,
+    timing=False,
+    contiguous=False,
+    fixed=False,
+    repeated=False,
+    fast=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
@@ -151,7 +163,7 @@ def check(
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch, 128, dtype=torch.bfloat16))
     tensors = [x, coeff, raw, pos, table, kv, out, profiles, gated]
-    desc = build(mesh, batch, full, *tensors, sdpa, contiguous=contiguous, fixed=fixed)
+    desc = build(mesh, batch, full, *tensors, sdpa, contiguous=contiguous, fixed=fixed, fast=fast)
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
 
@@ -208,7 +220,7 @@ def check(
     if timing:
         # The current position is the first on its page. Replays always read the previous page's ring.
         assert tokens[0] % 128 == 0
-        timed = build(mesh, batch, full, *tensors, sdpa, timing=True, fixed=fixed)
+        timed = build(mesh, batch, full, *tensors, sdpa, timing=True, fixed=fixed, fast=fast)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
         print("timing", visit, batch, tokens[0], us, "us", floor, "us useful KV floor", flush=True)
@@ -222,7 +234,7 @@ def check(
         return vectors.clone(), result.clone()
 
 
-def deterministic(mesh, checkpoint, directory):
+def deterministic(mesh, checkpoint, directory, fast):
     differences = 0
     for visit in (0, 5):
         for pos in (127, 128, 255, 256, 257, 384, 578, 1024, 4096, 32768):
@@ -238,6 +250,7 @@ def deterministic(mesh, checkpoint, directory):
                     timing=pos == 32768 and n in (1, 16),
                     fixed=fixed,
                     repeated=True,
+                    fast=fast and fixed,
                 )
 
             base, solo = test(1, False)
@@ -260,6 +273,7 @@ def main():
     p.add_argument("--sdpa", action="store_true")
     p.add_argument("--determinism", action="store_true")
     p.add_argument("--fixed", action="store_true")
+    p.add_argument("--fast", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -275,16 +289,18 @@ def main():
     )
     try:
         if args.determinism:
-            deterministic(mesh, checkpoint, directory)
+            deterministic(mesh, checkpoint, directory, args.fast)
             return
         if args.coverage:
             boundaries = [127, 128, 129, 255, 256, 257, 383, 384, 385, 511, 512, 513, 0, 1, 2, 578]
             for visit in (0, 5):
                 for batch in range(1, 17):
-                    check(mesh, checkpoint, directory, visit, boundaries[:batch], True, fixed=args.fixed)
+                    check(
+                        mesh, checkpoint, directory, visit, boundaries[:batch], True, fixed=args.fixed, fast=args.fast
+                    )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
-                    check(mesh, checkpoint, directory, visit, tokens, True, fixed=args.fixed)
+                    check(mesh, checkpoint, directory, visit, tokens, True, fixed=args.fixed, fast=args.fast)
             return
         if args.chunk:
             for visit in (0, 5, 18, 23, 47):
@@ -298,15 +314,26 @@ def main():
                         True,
                         contiguous=True,
                         fixed=args.fixed,
+                        fast=args.fast,
                     )
             return
         if args.timing:
             for visit in (0, 5):
                 for batch in (1, 16):
-                    check(mesh, checkpoint, directory, visit, [32768] * batch, True, timing=True, fixed=args.fixed)
+                    check(
+                        mesh,
+                        checkpoint,
+                        directory,
+                        visit,
+                        [32768] * batch,
+                        True,
+                        timing=True,
+                        fixed=args.fixed,
+                        fast=args.fast,
+                    )
             return
         for visit in (0, 5, 18, 23, 47):
-            check(mesh, checkpoint, directory, visit, [31], sdpa, fixed=args.fixed)
+            check(mesh, checkpoint, directory, visit, [31], sdpa, fixed=args.fixed, fast=args.fast)
             check(
                 mesh,
                 checkpoint,
@@ -315,6 +342,7 @@ def main():
                 [0, 1, 2, 3, 4, 16, 31, 32, 127, 128, 129, 130, 131, 255, 256, 578],
                 sdpa,
                 fixed=args.fixed,
+                fast=args.fast,
             )
     finally:
         ttnn.close_mesh_device(mesh)

@@ -101,8 +101,13 @@ inline void sdpa_read(
     const Profile& profiles,
     bool contiguous = false) {
     unsigned worker = grid.worker;
+#ifndef INKLING_FAST_DECODE
     grid.await(2);
+#endif
     if (worker >= 64) {
+#ifdef INKLING_FAST_DECODE
+        grid.await(2);
+#endif
         if (worker < 70) {
 #ifdef INKLING_FIXED_SPLITS
             read_slices(grid, batch, full);
@@ -129,6 +134,11 @@ inline void sdpa_read(
             pages.get_noc_addr(contiguous ? 0 : user, start * 4), address + 64 + start * 4, (end - start) * 4);
         noc_async_read_barrier();
     }
+#ifdef INKLING_FAST_DECODE
+    // Positions and page IDs are independent of the K/V update. Defer the
+    // barrier until the first read which actually depends on that update.
+    grid.await(2);
+#endif
     meta.push_back(9);
     if (!plan.count) {
         return;
@@ -203,13 +213,26 @@ inline void sdpa_write(const Grid& grid) {
     if (worker < 64) {
         DataflowBuffer(28).wait_front(partial_pages);
     }
+#ifdef INKLING_FAST_DECODE
+    DataflowBuffer cb(3);
+    cb.reserve_back(24);
+    // Every recipient is ready once the partials are available, so each
+    // reducer can multicast immediately after computing its own head.
+    const bool direct = grid.rectangles && grid.last && !grid.epoch_base;
+#endif
     grid.barrier(3);
     if (worker >= 64 && worker < 70) {
         DataflowBuffer(31).wait_front(4);
     }
+#ifdef INKLING_FAST_DECODE
+    if (!direct) {
+        grid.barrier(4);
+    }
+#else
     DataflowBuffer cb(3);
     cb.reserve_back(24);
     grid.barrier(4);
+#endif
     if (grid.rectangles) {
         if (worker >= 64 && worker < 70) {
             broadcast<false>(
@@ -222,7 +245,17 @@ inline void sdpa_write(const Grid& grid) {
         }
         noc_async_read_barrier();
     }
+#ifdef INKLING_FAST_DECODE
+    if (direct) {
+        auto done = grid;
+        done.final_epoch = 4;
+        done.barrier(4);
+    } else {
+        grid.barrier(5);
+    }
+#else
     grid.barrier(5);
+#endif
     cb.push_back(24);
     if (worker < 64) {
         DataflowBuffer(28).pop_front(partial_pages);

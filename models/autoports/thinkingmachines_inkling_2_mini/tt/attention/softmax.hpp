@@ -101,11 +101,31 @@ inline void combine(
         }
         // The sink has unit mass before exponentiation and a zero value. Count it once.
         auto denominator = exp_negative(sub(sink, m));
+#if defined(INKLING_FAST_DECODE) && defined(INKLING_FIXED_SPLITS)
+        // Vectorize expensive exponentials across stripes but retain each
+        // ordered FMA in the denominator and output reductions.
+        for (unsigned i = 0; i < splits; ++i) {
+            input.levels[i] = rows[i].maximum[0];
+        }
+        for (unsigned i = splits; i % lanes; ++i) {
+            input.levels[i] = 0;
+        }
+        for (unsigned i = 0; i < splits; i += lanes) {
+            save(input.levels + i, exp_negative(sub(read(input.levels + i), m)));
+        }
+        for (unsigned j = 0; j < splits; ++j) {
+            uint32_t bits = __builtin_bit_cast(uint32_t, input.levels[j]);
+            auto factor = __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(bits, lanes));
+            denominator = madd(read(rows[j].denominator), factor, denominator);
+            save(rows[j].maximum, factor);
+        }
+#else
         for (unsigned i = 0; i < splits; ++i) {
             auto factor = exp_negative(sub(read(rows[i].maximum), m));
             denominator = madd(read(rows[i].denominator), factor, denominator);
             save(rows[i].maximum, factor);
         }
+#endif
         auto inv = reciprocal(denominator);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
