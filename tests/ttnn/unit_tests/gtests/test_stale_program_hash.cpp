@@ -12,7 +12,6 @@
 // These stop at the hash on purpose. Most of these ops need Blackhole or a multi-device ring to dispatch, but
 // none of their hashes touches the hardware, so the keys can be checked on any single device.
 
-#include <internal/tensor_layout.hpp>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -75,7 +74,7 @@ Tensor make_tile(
 
 // A row-major tensor's accessor bakes in its aligned page size, which follows the padded width. Over-aligning
 // the width keeps the logical shape, dtype, layout and memory config but changes that page size, as untilize's
-// fromPaddedShape output does.
+// a layout derived from the padded shape does.
 std::pair<Tensor, Tensor> make_row_major_alignment_pair(MeshDevice* device, const ttnn::Shape& shape, DataType dtype) {
     auto plain = make_tensor(device, shape, dtype, Layout::ROW_MAJOR);
     auto over_aligned =
