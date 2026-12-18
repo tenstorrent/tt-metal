@@ -126,9 +126,10 @@ void kernel_main() {
     }
 #else
     constexpr auto wa = TensorAccessorArgs<0>();
-    const auto w = TensorAccessor(wa, get_arg_val<uint32_t>(2));
     for (uint32_t tile = i; tile < columns; tile += workers) {
-        ink::stream<1, 72, 8>(w, tile * 72);
+        constexpr uint32_t section = columns / 3;
+        const auto w = TensorAccessor(wa, get_arg_val<uint32_t>(2 + tile / section));
+        ink::stream<1, 72, 8>(w, (tile % section) * 72);
     }
 #endif
 }

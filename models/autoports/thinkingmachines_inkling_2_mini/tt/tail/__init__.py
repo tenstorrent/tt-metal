@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """TT kernels at the entrance and exit of the 48-layer text backbone."""
 
+import logging
 from pathlib import Path
 
 import torch
@@ -13,6 +14,7 @@ from ..layer import buffer, kernel, workers
 from ..packing import column_tiles
 from ..rectangles import front_routes
 
+_LOG = logging.getLogger(__name__)
 VOCAB = 200058
 LOCAL = 50016
 EMBED = Path(__file__).with_name("embed.cpp")
@@ -44,18 +46,26 @@ class Tail:
     def __init__(self, mesh, checkpoint):
         self.mesh = mesh
         ckpt = checkpoint if isinstance(checkpoint, Checkpoint) else Checkpoint(checkpoint)
-        self.embed_table = self.replicate(ckpt.raw("embed.weight"), ttnn.bfloat16)
+        # Bound individual mesh transfers even when four ranks replicate the table.
+        self.embed_table = []
+        for i, chunk in enumerate(ckpt.raw("embed.weight").split(16384)):
+            self.embed_table.append(self.replicate(chunk.clone(), ttnn.bfloat16))
+            ttnn.synchronize_device(mesh)
+            _LOG.info("Embedding section %s uploaded", i)
         self.embed_gamma = self.replicate(ckpt.tensor("embed_norm.weight").reshape(1, -1))
         self.params = self.replicate(
             torch.stack((ckpt.tensor("attn_res.output_query").flatten(), ckpt.tensor("norm.weight").flatten()))
         )
-        packed = column_tiles(ckpt.raw("unembed.weight")[: 4 * LOCAL]).reshape(-1, 32)
-        self.weight = ttnn.to_device(
-            ttnn.from_torch(
+        self.weight = []
+        matrix = ckpt.raw("unembed.weight")[: 4 * LOCAL].view(4, LOCAL, 2304)
+        for i, part in enumerate(matrix.chunk(3, dim=1)):
+            packed = column_tiles(part.reshape(-1, 2304)).reshape(-1, 32)
+            host = ttnn.from_torch(
                 packed, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)
-            ),
-            mesh,
-        )
+            )
+            self.weight.append(ttnn.to_device(host, mesh))
+            ttnn.synchronize_device(mesh)
+            _LOG.info("Projection section %s uploaded", i)
         self.coords, self.cores = workers(72)
         xy = [mesh.worker_core_from_logical_core(c) for c in self.coords]
         self.routes = front_routes([(c.x, c.y) for c in xy])
@@ -89,10 +99,10 @@ class Tail:
                 kernel(
                     EMBED,
                     cores,
-                    [ids, table, scale],
+                    [ids, table[0], scale],
                     ttnn.ReaderConfigDescriptor(),
                     [
-                        (c, [ids.buffer_address(), i, table.buffer_address(), scale.buffer_address()])
+                        (c, [ids.buffer_address(), i, scale.buffer_address(), *[t.buffer_address() for t in table]])
                         for i, c in enumerate(coords)
                     ],
                 ),
@@ -113,7 +123,7 @@ class Tail:
             ],
             semaphores=[],
         )
-        ttnn.generic_op([ids, table, scale, out], desc)
+        ttnn.generic_op([ids, *table, scale, out], desc)
         return out
 
     def project(self, states, rows, *, out=None, hidden=None):
@@ -142,9 +152,9 @@ class Tail:
                 kernel(
                     PROJECT,
                     cores,
-                    [self.weight],
+                    [self.weight[0]],
                     ttnn.ReaderConfigDescriptor(),
-                    [(c, [i, rows, self.weight.buffer_address()]) for i, c in enumerate(coords)],
+                    [(c, [i, rows, *[w.buffer_address() for w in self.weight]]) for i, c in enumerate(coords)],
                 ),
                 kernel(
                     PROJECT,
@@ -165,7 +175,7 @@ class Tail:
             ],
             semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)],
         )
-        ttnn.generic_op([self.weight, *tensors], desc)
+        ttnn.generic_op([*self.weight, *tensors], desc)
         return out
 
     def to_host(self, logits):

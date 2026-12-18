@@ -45,8 +45,7 @@ void kernel_main() {
 #else
     constexpr auto table_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
     constexpr auto gamma_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
-    const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(2));
-    const auto scale = TensorAccessor(gamma_args, get_arg_val<uint32_t>(3));
+    const auto scale = TensorAccessor(gamma_args, get_arg_val<uint32_t>(2));
     DataflowBuffer ids(2);
     ids.reserve_back(1);
     noc.async_read(tensor, ids, 128, {.page_id = 0}, {});
@@ -56,7 +55,9 @@ void kernel_main() {
     weight.reserve_back(1);
     noc.async_read(scale, gamma, 9216, {.page_id = 0}, {});
     // Keep padded/unused entries inside the embedding table.
-    noc.async_read(table, weight, 4608, {.page_id = id < 201024 ? id : 0u}, {});
+    const uint32_t index = id < 201024 ? id : 0u;
+    const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(3 + index / 16384));
+    noc.async_read(table, weight, 4608, {.page_id = index % 16384}, {});
     noc.async_read_barrier();
     weight.push_back(1);
     gamma.push_back(1);

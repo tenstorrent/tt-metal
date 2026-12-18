@@ -9,3 +9,5 @@
 - Compare the embedding, final hidden rows and logits to the 32-token FP32 reference at batches 1, 16 and 32. Record KL mean/p95 and top-1 agreement, time both launches under trace, and check the results after replay. This isolates the tail by injecting reference layer outputs.
 
 Start 15:49:40 UTC. Estimate 1.0 agent hour for the initial implementation and probe, including shared hardware wait.
+
+The first probe, 4c3c376c20, hit the 45 s watchdog while loading the two large weights before executing any kernels. Elapsed 0.13 h through triage. Estimate 0.12 h to bound each transfer to around 75 MB per chip, time sections and rerun. The projection splits each shard into three groups of 521 tiles. The embedding uses 16,384 rows per section.

@@ -3,6 +3,8 @@
 """Teacher-forced embedding and output projection isolation on all four chips."""
 
 import argparse
+import faulthandler
+import logging
 import os
 from pathlib import Path
 
@@ -80,7 +82,10 @@ if __name__ == "__main__":
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
         print("Loading embedding and output weights", flush=True)
+        logging.basicConfig(level=logging.INFO)
+        faulthandler.dump_traceback_later(20)
         tail = Tail(mesh, CHECKPOINT)
+        faulthandler.cancel_dump_traceback_later()
         previous = None
         for rows in sorted(args.rows):
             current = probe(mesh, tail, args.artifact, rows, args.repeats)
