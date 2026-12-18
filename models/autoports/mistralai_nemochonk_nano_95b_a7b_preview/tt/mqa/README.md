@@ -153,6 +153,8 @@ L1 top - 320 KB; a ttnn stand-in, no device) and the offline kernel compile.
 | outw | stateful one-packet NoC writes (combiner head rows, output rows), leader fm tiles by stores, combiner W rounded once | -3..-4 us | queued |
 | fasth | pass 1 with 4 score loads in flight | -2..-3 us | queued |
 | mcomb | mesh combine distributed over the combiners (each copies the leader's landing, combines and writes its d tiles); landing mode: min(G, 8) output increments per user (`MQADecode.out_incs`, caller's `land['out_incs']`) | -5..-6 us | queued |
+| nsplit | (d): pass-1 keys and the round-1 histogram split between BRISC (key columns 0..15 of every group) and NCRISC (16..31); NCRISC reads the score tiles in place between its key-tile pushes, BRISC pops each after NCRISC's count (semaphore s_nsp, only with the flag) and merges NCRISC's histogram (X_SEND); matters at B=16 (4096 keys per core at 32K) | -3 us b1, more at B=16 | queued |
+| dbgo | diagnosis only (debug runs, t < 512): core 0 dumps its partial tiles O~_0, l~ and its combiner output o_0 into the debug page; the test prints per-head gains per stage | - | queued |
 
 ### Timings (1x4 mesh, standalone program, trace replay of 10 x 5 steps)
 
