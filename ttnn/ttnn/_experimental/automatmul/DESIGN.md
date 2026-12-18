@@ -13398,7 +13398,13 @@ ABBA off / on with "2"; `r2d6/vcchg.py` lists the 830 cells each value changes: 
   11) 1.009 (172.75 / 172.53 vs 174.14 / 174.24 us, outside its spread): the reason "3" (every in-place weight) is
   rejected. Prepared with "2": mostly gains, il_q27_inproj 1.001, trb_m1024 1.007; "4" leaves every prepared program
   bit-identical to the head.
-- QB2 (exabox 292220): see §4 R2D6-1.
+- QB2 (exabox 292220, p03t06 d0, 57 cells): no transposed in-place cell slower: bias_m1024 0.996, dt_up bf8 0.993,
+  dt_up bf16 / g31_up / q27_down / q27_qkvg / sub86o / tra_m1024 in place 1.000 (on's min at or below off's); dt_dn
+  bf16 x bf8 in place (transposed pick) 0.998, forced R 3/7/16 in place 0.991 / 0.995. QB2 picks untransposed P for
+  most m1024 cells ("4" leaves them unchanged); with "2" untransposed / prepared programs measured up to 1.012 (dt_dn
+  bf8 P in place) and q27_down_p4k prep 1.20 (500.4 -> 600.3 us, both arms): more reasons for the transposed in-place
+  scope. Race (p_race_r2d6.py, 100k producer calls, both consumer NoCs, comparator check 1): clean on Galaxy (the hooked
+  transposed R) and on QB2 (the hooked P pick).
 
 
 **A forced gather plan that cannot be built is refused at planning.** `plan="gather:P=2"` keeps the planner's cs, so on
@@ -16101,10 +16107,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **R2D5-3 (§2.66): R2D-2 on Galaxy.** dt_dn M 1024 with a bf8 weight: today's ibw 16 pick measured 3.1-5.5 % slower than
   ibw 8 (in place and prepared), bf16 weights in place 0.4-0.6 % (291750). Port BLK-1b's il_starve (R2D2-2) so the
   depth's starvation is priced; then ABBA the moves on Galaxy and QB2 (QB2 measured ibw 16 <= ibw 8 everywhere).
-- **R2D6-1 (§2.67): 2D_I1VC on the device.** Galaxy (and QB2) ABBA of dt_dn M 1024 picks and forced R ibw 16 / 8 with the
-  hook off / on, a 100k race of the hooked program on both consumer NoCs, the per-request block-0 zones off / on. If the
-  hook removes the slow rows, turn it on (every changed cell ABBA'd <= old and <= tt on both platforms) and re-check
-  whether the 2D il_starve seed (R2D5-3) is still needed.
+- **R2D6-1 (§2.67): 2D_I1VC on the device.** Closed: default "4" (transposed in-place weights) landed on the Galaxy
+  (292363, 293569) and QB2 (292220) evidence. Open: the residual ~2 k block-0 lag of the bank-shared rows (y 5, 8, 9) and
+  whether a NoC0 crossing-free map can help untransposed readers (dt_up bf16 untransposed measured 1.009 with "3").
 - **R2D6-2 (§2.67): OWL1's in-place writes.** Price the L1-sharded output writes with l1_wormhole over writer groups
   released at their own rows' last-block start (the R2D-1 per-row lag), not from one c_last; then re-run OWL1's moves.
 - **R2D5-2 (§2.66): GATHER P = 2 priced 6-14 % light.** On every measured cell (291749 GSND ABBA, 1.35 GHz), weight /
