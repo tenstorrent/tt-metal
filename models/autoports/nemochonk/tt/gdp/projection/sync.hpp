@@ -43,8 +43,14 @@ inline void publish_panel(uint32_t idx, uint32_t panel, uint32_t prior = 0) {
         signal_next(idx, 1u << (8 * ((8 - panel) % 4)), panel > 4 ? 6 : 0);
         return;
     }
+#if defined(NEMO_GDP_STREAM) && defined(NEMO_HELPER_DOWN)
+    // Entry and down run concurrently on the same helpers. Give the
+    // writer a private leader counter and count from panel 1.
+    const uint32_t addr = get_semaphore(7);
+#else
     panel += prior;
     const uint32_t addr = get_semaphore(6);
+#endif
     auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
     if (leader) {
         noc_semaphore_wait_min(flag, panel * (count - 1));

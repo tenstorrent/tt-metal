@@ -69,6 +69,7 @@ def parts(model, tokens, table, length, progress):
 def run(model, args, data):
     g = model.generator
     table = (1 + torch.randperm(g.pages - 1, generator=torch.Generator().manual_seed(173), dtype=torch.int32))[None]
+    changed = []
     for length in args.lengths:
         ref = None
         trials = []
@@ -113,11 +114,19 @@ def run(model, args, data):
         print("result", json.dumps(row), flush=True)
         Path(f"prompt_{length}.json").write_text(json.dumps(row, indent=2) + "\n")
         torch.save(ref, f"last_{length}.pt")
+        if args.exact:
+            expected = torch.load(args.exact / f"last_{length}.pt", map_location="cpu", weights_only=True)
+            delta = (ref - expected).abs()
+            print("logits", length, "differences", int(delta.count_nonzero()), "max", float(delta.max()), flush=True)
+            if not torch.equal(expected, ref):
+                changed.append(length)
+    assert not changed, f"Last logits differ for lengths {changed}"
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", type=Path)
+    p.add_argument("--exact", type=Path, help="Check last logits against a prior job")
     p.add_argument("--cache", type=Path)
     p.add_argument("--capacity", type=int, default=16)
     p.add_argument("--lengths", type=int, nargs="+", default=[128, 4096, 32768])

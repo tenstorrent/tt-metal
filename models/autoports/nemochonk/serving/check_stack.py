@@ -10,6 +10,7 @@ from .launch import ARCH, BASE, TARGET, command, options
 
 def check(scratch):
     env, argv = command(options(["--standin"]), scratch)
+    assert env["VLLM_SERVER_DEV_MODE"] == "0" and env["NEMO_KV_TOKENS"] == "524288"
     # Suppress automatic hardware probing, including in registry subprocesses.
     os.environ.update({**env, "VLLM_PLUGINS": "", "PYTHONDONTWRITEBYTECODE": "1", "VLLM_NO_USAGE_STATS": "1"})
     sys.modules["ttnn"] = None

@@ -125,7 +125,7 @@ def main():
     print("Expected KV", "BFP8_B" if capacity.compact else "BF16", capacity.kv_bytes, "bytes per chip", flush=True)
     notices = Path("steps.jsonl")
     with server(
-        [*flags(args), *feature_flags(args), "--prefix-slots", str(args.prefix_slots)],
+        [*flags(args), *feature_flags(args), "--dev-mode", "--prefix-slots", str(args.prefix_slots)],
         ready_timeout=args.ready_timeout,
         stats=notices,
     ) as base:

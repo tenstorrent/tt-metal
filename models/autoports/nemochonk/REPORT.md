@@ -1,4 +1,4 @@
-Current item: Pipeline expert planning with parallel selection | Started 2026-12-18T04:53:59Z | Next: Compare full prefill speed and check against FP32 | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Verify combined prompt schedules against 2048 baseline | Started 2026-12-18T04:56:16Z | Next: Resolve shortcut routing at layer 27 and check session logits | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -430,3 +430,7 @@ b401c5b0d0 / 1797569439 guard passed all four ranks at T512 with CB28 767936, CB
 b66e9e5e2f 1797569454 completed the audit of static CBs in 51 layouts / 6846 descriptor inspections through 2048-row prefill and B16 decode, without detected overlap. Assumes common CB base, no persistent kernels, identical ordering and 64-byte alignment. Warmup plus capture used 48,996,352 B of trace per chip. Set launcher reserve to 64 MB for further work.
 
 04:53 UTC. Estimate 0.12 h. Overlap first-use expert grouping with parallel selection. Profile 1797568054: 1928.5 µs through selection plus 750.68 µs to construct the group list. 56 workers each signal after four rows (~70 µs selection) so the planner can work on the ordered list with up to nine batches still to come. Expected saving at most ~600 µs on T2048 or 0.27 s on T32768.
+
+04:56 UTC. Estimate 0.25 h. 1797569706 7a7237c3dd complete DSA program owns queries and directly reads striped key data. Update, residual and KV/index caches exact vs 512-row control. Prefix 2027 12.98→7.21 µs/row, 30720 21.53→11.69. Combined upper gain ~2.6s at 32768. Combine with GDP mode 16379 and parallel L1-panel MoE with rolling 16-row tiles, 8 bursts ahead and 128-row fabric windows. Compare last logits at every length with 1797568138.
+
+1797569694 layer 27 multirow precise BF16 still missed one route in 4, relative routed error 0.07258 and output 0.01543. 1797569741 FP32 storage on layers 27, 5, 14 matched 11/12, including layer 5 position 17. Layer 27 position 511 exact on actual BF16 shortcut, differs from teacher and misses output threshold (0.04409). 1797569521 aligned prefix snapshots hit 32736 of 32768, same greedy IDs but maximum returned log probability difference 0.04063. 115/161 host sampled (requested logprobs). Keep generated snapshots experimental pending distribution check. Release launcher selects at most 524288 BF16 pool tokens unless context requires more, guards developer endpoints behind an opt-in flag.

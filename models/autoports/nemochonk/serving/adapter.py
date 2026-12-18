@@ -8,6 +8,8 @@ from pathlib import Path
 
 import torch
 
+from ..tt.cache_size import default_tokens
+
 
 class NemoChonkForCausalLM:
     decode_input_update_contract = 1
@@ -60,8 +62,8 @@ class NemoChonkForCausalLM:
         return result
 
     @classmethod
-    def get_max_tokens_all_users(cls, *, max_model_len, **kwargs):
-        budget = int(os.getenv("NEMO_KV_TOKENS", str(max_model_len)))
+    def get_max_tokens_all_users(cls, *, max_model_len, max_num_seqs=1, **kwargs):
+        budget = int(os.getenv("NEMO_KV_TOKENS", str(default_tokens(max_num_seqs, max_model_len))))
         if budget < max_model_len:
             raise ValueError("KV budget cannot hold one complete request")
         return budget

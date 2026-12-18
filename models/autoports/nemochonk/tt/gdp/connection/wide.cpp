@@ -7,6 +7,13 @@
 
 void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(9);
+#ifdef NEMO_GDP_STREAM
+    // Use the same CB3 for both phases, keeping the mix and combine
+    // invocations in lockstep with the rows issued by io.cpp.
+    uint32_t entered = 0;
+    cb_wait_front(gamma_w, 3);
+    cb_wait_front(scaler, 1);
+#else
     if constexpr (get_compile_time_arg_val(0)) {
         cb_wait_front(gamma_w, 3);
         cb_wait_front(scaler, 1);
@@ -16,6 +23,7 @@ void kernel_main() {
         cb_pop_front(gamma_w, 3);
         cb_pop_front(scaler, 1);
     }
+#endif
     if constexpr (get_compile_time_arg_val(1)) {
 #ifdef NEMO_HELPER_DOWN
         const uint32_t rows = get_arg_val<uint32_t>(10);
@@ -30,6 +38,11 @@ void kernel_main() {
         uint32_t consumed = 0;
         for (uint32_t start = 0; start < rows; start += wave) {
             bool last = start + wave >= rows;
+#ifdef NEMO_GDP_STREAM
+            for (; entered < count && entered < start / 32 + 14; ++entered) {
+                mix();
+            }
+#endif
 #ifdef NEMO_HELPER_DOWN
             compute_kernel_hw_startup<SrcOrder::Reverse>(15, 19, 17);
             project_down<15, 3, 12>(wave, last);
@@ -45,4 +58,8 @@ void kernel_main() {
             }
         }
     }
+#ifdef NEMO_GDP_STREAM
+    cb_pop_front(gamma_w, 3);
+    cb_pop_front(scaler, 1);
+#endif
 }

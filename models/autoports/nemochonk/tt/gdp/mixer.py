@@ -48,7 +48,8 @@ def allocate(mesh, rows, width):
 class Sync:
     """Disjoint phase dependencies within one program."""
 
-    def __init__(self, mesh, counters=0):
+    def __init__(self, mesh, counters=0, streaming=False):
+        self.streaming = streaming
         self.counters = counters
         self.mesh = mesh
         self.needs = {}
@@ -76,7 +77,8 @@ class Sync:
         else:
             self.needs[target][1] = 1
             self.peers[source] = producers[0], coords(self.mesh, producers)
-            self.cores.setdefault(6, {}).update({(c.x, c.y): c for c in producers})
+            slot = 7 if self.streaming and source == "down" else 6
+            self.cores.setdefault(slot, {}).update({(c.x, c.y): c for c in producers})
 
     def __call__(self, core, tag):
         deps = self.needs.get(tag, [0, 0]) + self.signals.get(tag, [0, 0])
@@ -261,6 +263,7 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name == "io" else [])
+                + ([("NEMO_GDP_STREAM", "1")] if sync.streaming and name == "io" else [])
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
@@ -331,6 +334,9 @@ class ProjectionPair:
             )
             return run
 
+        if not self.dsa and self.mode & 65536 and rows > WINDOW:
+            assert self.mode & 16376 == 16376 and not self.mode & 4
+            return piece(0, rows), x, update
         return windows(rows, piece), x, update
 
     def bind(self, x, rows, *, lane=0, start=0, wide=None, metadata=None, cache=None, table=None, row_offset=0):
@@ -346,7 +352,8 @@ class ProjectionPair:
         partial = temp("mixer_partial", 3072)
         args = x, projected, mixed, partial, rows
         counter_words = math.ceil(rows / 256) if self.mode & 256 and rows <= WINDOW else 0
-        sync = Sync(self.mesh, counters=counter_words)
+        streaming = bool(self.mode & 65536) and not self.dsa and rows > WINDOW and wide is not None
+        sync = Sync(self.mesh, counters=counter_words, streaming=streaming)
         grid = self.layout.cores
         if wide is not None:
             exchange, res, update, out = wide
@@ -387,7 +394,9 @@ class ProjectionPair:
             if wide is not None:
                 if self.mode & 4:
                     tiled = exchange.scratch("tiled_norm", math.ceil(max(rows, exchange.capacity) / 128) * 128, 3072)
-                helper_down = panels and rows <= WINDOW and (self.mode & 4096) and (self.mode & 4088 == 4088)
+                helper_down = (
+                    panels and (rows <= WINDOW or streaming) and (self.mode & 4096) and (self.mode & 4088 == 4088)
+                )
                 edge = exchange.plan(
                     weights,
                     res,
@@ -416,7 +425,7 @@ class ProjectionPair:
                     sync.pipeline("down", helper_outputs or self.workers, "publish")
                 if self.mode & 8:
                     assert tiled is None
-                    if rows <= 512:
+                    if rows <= 512 or streaming:
                         edge.local_x = grid
                         helpers = edge.helpers
                 grid = grid.merge(edge.reserved)

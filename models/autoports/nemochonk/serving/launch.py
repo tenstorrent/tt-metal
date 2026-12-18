@@ -9,8 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from ..tt.cache_size import CacheSize, prefix_features
-from ..tt.dispatch import ring_option, worker_l1_size
+from ..tt.cache_size import CacheSize, default_tokens, prefix_features
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
 
 BASE = Path(__file__).resolve().parent
 ROOT = BASE.parents[3]
@@ -27,6 +27,7 @@ def options(argv=None):
     parser.add_argument("--path", type=Path, default=os.environ.get("NEMO_MODEL_PATH", DEFAULT_PATH))
     parser.add_argument("--cache", type=Path, help="existing or new TT packed-weight cache")
     parser.add_argument("--port", type=int, default=8187)
+    parser.add_argument("--dev-mode", action="store_true", help="Enable local vLLM development routes for reset tests")
     parser.add_argument("--standin", action="store_true", help="exercise TT scheduler with a CPU random model")
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--users", type=int, default=16)
@@ -34,7 +35,7 @@ def options(argv=None):
     parser.add_argument("--chunk", type=int, default=2048)
     ring_option(parser)
     prefix_features(parser)
-    parser.add_argument("--trace-bytes", type=int, default=50000000)
+    parser.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
     parser.add_argument(
         "--prefix-slots", type=int, choices=range(33), default=0, help="Enable vLLM APC and this many GDP snapshots"
     )
@@ -50,7 +51,7 @@ def options(argv=None):
     if args.chunk < args.users:
         parser.error("chunk must cover at least one token per user")
     if args.kv_tokens is None:
-        args.kv_tokens = args.context
+        args.kv_tokens = default_tokens(args.users, args.context)
     if args.kv_tokens < args.context:
         parser.error("KV pool must fit at least one complete sequence")
     if (args.prefix_tail or args.prefix_generated) and not args.prefix_slots:
@@ -79,8 +80,9 @@ def command(args, directory):
         "TT_METAL_TRACE_ALLOC_TRACKING": "1",
         "TT_MODEL_CLASS_OVERRIDES": f"{ARCH}={TARGET}",
         "VLLM_PLUGINS": "tt,tt_model_registry",
-        "VLLM_SERVER_DEV_MODE": "1",
+        "VLLM_SERVER_DEV_MODE": str(int(args.dev_mode)),
         "HF_HUB_OFFLINE": "1",
+        "HF_HOME": str(HF.resolve()),
         "NEMO_MODEL_PATH": str(model),
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_STANDIN": str(int(args.standin)),

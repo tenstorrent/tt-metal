@@ -40,6 +40,41 @@ void kernel_main() {
 #ifdef NEMO_TILED_X
     const auto tiled = TensorAccessor(a, get_arg_val<uint32_t>(8 + links), 6144);
 #endif
+    auto reduce_row = [&](uint32_t i) {
+#ifdef NEMO_ROW_READY
+#ifdef NEMO_GDP_STREAM
+        const uint32_t index = i / workers % 16, generation = i / 512;
+#else
+        const uint32_t index = i / workers, generation = 0;
+#endif
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(53) + index * 64);
+        noc_semaphore_wait(ready, (1 + generation) * (1 + 3 * packets));
+        if (i + workers >= rows) {
+            stamps.mark(2);
+        }
+#endif
+        cb_reserve_back(4, 12);
+        cb_push_back(4, 12);
+        read_res(i);
+        cb_wait_front(12, 9);
+        // CB13 is a single three-tile slot. The next combine waits for
+        // this reader to release the next 12-tile rank bundle.
+        noc_async_write(get_write_ptr(13), update.get_noc_addr(i), 6144);
+        for (uint32_t j = 0; j < 3; ++j) {
+            noc_async_write(get_read_ptr(12) + j * 6144, out.get_noc_addr(i * 3 + j), 6144);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(12, 9);
+#ifdef NEMO_GDP_STREAM
+        if (i % 128 >= 96) {
+            for (uint32_t j = 0; j < links; ++j) {
+                const uint32_t xy = get_arg_val<uint32_t>(8 + j);
+                noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(5)), 1);
+            }
+            noc_async_atomic_barrier();
+        }
+#endif
+    };
     if constexpr (entry) {
         cb_reserve_back(5, 3);
         noc_async_read(gamma.get_noc_addr(0), get_write_ptr(5), 6144);
@@ -59,7 +94,7 @@ void kernel_main() {
             // Consecutive groups of three K tiles live on different helpers.
             // Offset by eight helpers along M for balanced slice reads.
             uint32_t page = i / 32;
-            uint32_t dest = get_write_ptr(52) + page * 6144 + (i / 16 % 2) * 1024 + (i % 16) * 32;
+            uint32_t dest = get_write_ptr(52) + (page % 16) * 6144 + (i / 16 % 2) * 1024 + (i % 16) * 32;
             for (uint32_t r = 0; r < 32; ++r) {
                 const uint32_t j = (r + first) % 32;
                 const uint32_t xy = get_arg_val<uint32_t>(8 + links + (j + page * 8) % 32);
@@ -90,7 +125,7 @@ void kernel_main() {
         };
 #ifdef NEMO_GDP_PANELS
         static_assert(workers == 32);
-        for (uint32_t start = 0; start < rows; start += 64) {
+        auto emit_panel = [&](uint32_t start) {
             for (uint32_t i = start + first; i < start + 64 && i < rows; i += workers) {
                 emit(i);
             }
@@ -99,7 +134,29 @@ void kernel_main() {
 #else
             publish_panel(8 + links, 1 + start / 64);
 #endif
+        };
+#ifdef NEMO_GDP_STREAM
+        // At most seven input panels ahead of the output projection.
+        // The compute kernel consumes entry and reduction rows in this order.
+        for (uint32_t start = 0; start < 384; start += 64) {
+            emit_panel(start);
         }
+        stamps.mark(1);
+        uint32_t next = first;
+        for (uint32_t start = 0; start < rows; start += 64) {
+            if (start + 384 < rows) {
+                emit_panel(start + 384);
+            }
+            const uint32_t end = start + 64 >= rows ? rows : start;
+            for (; next < end; next += workers) {
+                reduce_row(next);
+            }
+        }
+#else
+        for (uint32_t start = 0; start < rows; start += 64) {
+            emit_panel(start);
+        }
+#endif
 #else
         for (uint32_t i = first; i < rows; i += workers) {
             emit(i);
@@ -111,6 +168,7 @@ void kernel_main() {
 #endif
 #endif
     }
+#ifndef NEMO_GDP_STREAM
     stamps.mark(1);
     if constexpr (exit) {
 #ifndef NEMO_ROW_READY
@@ -120,27 +178,10 @@ void kernel_main() {
         stamps.mark(2);
 #endif
         for (uint32_t i = first; i < rows; i += workers) {
-#ifdef NEMO_ROW_READY
-            auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(53) + (i / workers) * 64);
-            noc_semaphore_wait(ready, 1 + 3 * packets);
-            if (i + workers >= rows) {
-                stamps.mark(2);
-            }
-#endif
-            cb_reserve_back(4, 12);
-            cb_push_back(4, 12);
-            read_res(i);
-            cb_wait_front(12, 9);
-            // CB13 is a single three-tile slot. The next combine waits for
-            // this reader to release the next 12-tile rank bundle.
-            noc_async_write(get_write_ptr(13), update.get_noc_addr(i), 6144);
-            for (uint32_t j = 0; j < 3; ++j) {
-                noc_async_write(get_read_ptr(12) + j * 6144, out.get_noc_addr(i * 3 + j), 6144);
-            }
-            noc_async_write_barrier();
-            cb_pop_front(12, 9);
+            reduce_row(i);
         }
     }
+#endif
     stamps.mark(3);
     stamps.write(a, 48 + first);
 }

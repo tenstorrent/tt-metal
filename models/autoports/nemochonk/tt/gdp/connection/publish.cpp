@@ -36,7 +36,13 @@ void kernel_main() {
         // bursts to 32 local rows. Reset only after all epochs arrived.
         constexpr uint32_t burst = 32;
         if ((i / links) % burst == 0) {
-#ifdef MOE_PAYLOAD
+#ifdef NEMO_GDP_STREAM
+            // Only enter the heartbeat for the next 128-row stripe after
+            // every local receiver has consumed its previous generation.
+            if (i >= 512 && i % 128 < links) {
+                noc_semaphore_wait_min(registered, workers * (2 + (i - 512) / 128));
+            }
+#elif defined(MOE_PAYLOAD)
             // Pair the existing cross-rank heartbeat with local credits.
             // Every worker has consumed window n before any sender on
             // any rank may overwrite its 16 receive slots in n+1.
@@ -62,7 +68,7 @@ void kernel_main() {
         }
         uint32_t xy = get_arg_val<uint32_t>(5 + i % workers), x = xy >> 16, y = xy & 65535;
         uint32_t index = i / workers;
-#ifdef MOE_PAYLOAD
+#if defined(MOE_PAYLOAD) || defined(NEMO_GDP_STREAM)
         index %= 16;
 #endif
         uint32_t slot = base + index * 4 * payload_bytes;

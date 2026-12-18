@@ -58,7 +58,8 @@ void kernel_main() {
         if ((start + 8) % 32 == 0 || start + 8 >= rows) {
             cb_push_back(43, 2);
             cb_wait_front(52, 2);
-            // This program never wraps the packed-output allocation.
+            // Streaming wraps at 24 pairs. At most seven 64-token
+            // panels are in flight between entry and output projection.
             cb_pop_front(52, 2);
         }
 #else
@@ -73,8 +74,8 @@ void kernel_main() {
 #ifdef NEMO_L1_GATE
                 // One pair of BF16 tiles for each 32 tokens on the scan worker.
                 uint32_t token = start + t;
-                uint32_t dest = get_write_ptr(52) + (token / 32) * 4096 + (j / 2) * 2048 + (token / 16 % 2) * 1024 +
-                                (j % 2) * 512 + (token % 16) * 32;
+                uint32_t dest = get_write_ptr(52) + (token / 32 % 24) * 4096 + (j / 2) * 2048 +
+                                (token / 16 % 2) * 1024 + (j % 2) * 512 + (token % 16) * 32;
                 noc_async_write(src, get_noc_addr(dest), 32);
 #else
                 noc_async_write(src, out.get_noc_addr((start + t) * 6 + head) + 32 * j, 32);

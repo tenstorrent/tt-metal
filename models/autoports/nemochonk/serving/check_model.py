@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 import torch
 
-from ..tt.dispatch import ring_option
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option
 from .check_server import server
 from .launch import NAME
 
@@ -139,7 +139,7 @@ def options(argv=None):
     p.add_argument("--kv-tokens", type=int)
     p.add_argument("--cache", type=Path)
     ring_option(p)
-    p.add_argument("--trace-bytes", type=int, default=128000000)
+    p.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
     p.add_argument("--lengths", type=int, nargs="+", default=[31, 32, 33, 65, 129])
     p.add_argument("--generate", type=int, default=12)
     p.add_argument("--request-timeout", type=float, default=240)

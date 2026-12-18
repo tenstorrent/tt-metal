@@ -89,7 +89,7 @@ void kernel_main() {
                     for (uint32_t j = 0; j < 6; ++j) {
                         uint32_t h = (j + index) % 6;
                         uint32_t xy = get_arg_val<uint32_t>(scan_xy + h);
-                        uint32_t off = get_write_ptr(52) + (start / 32 + i) * 4096;
+                        uint32_t off = get_write_ptr(52) + ((start / 32 + i) % 24) * 4096;
                         auto addr = get_noc_addr(xy >> 16, xy & 65535, off);
                         noc_async_read(addr, get_write_ptr(input) + (i * 6 + h) * 4096, 4096);
                     }
@@ -111,7 +111,7 @@ void kernel_main() {
                         }
                         uint32_t helper = (block * 4 + i % 4 + page * 8) % 32;
                         uint32_t xy = get_arg_val<uint32_t>(7 + helper);
-                        auto addr = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(52) + page * 6144);
+                        auto addr = get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(52) + (page % 16) * 6144);
                         noc_async_read(addr, get_write_ptr(2) + i * 6144, 6144);
                     }
                     noc_async_read_barrier();

@@ -15,7 +15,7 @@ import ttnn
 from ..reference.fp32 import snapshot_path
 from ..reference.score import score
 from ..tt.cache_size import CacheSize, prefix_features
-from ..tt.dispatch import ring_option, worker_l1_size
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
 from .adapter import NemoChonkForCausalLM
 from .session import fixed, session, trajectory
 from .trajectory import load_turns, options
@@ -124,7 +124,7 @@ def main():
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--chunk", type=int, default=128)
     ring_option(p)
-    p.add_argument("--trace-bytes", type=int, default=256000000)
+    p.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
     prefix_features(p)
     a = p.parse_args()
     if not a.directories and not a.load_log:

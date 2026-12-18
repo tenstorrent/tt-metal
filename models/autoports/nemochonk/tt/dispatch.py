@@ -5,6 +5,7 @@
 # Keep this available to the launch process without hardware discovery.
 UNRESERVED = 1_530_976
 DEFAULT_RING_KIB = 133
+DEFAULT_TRACE_BYTES = 64_000_000
 
 
 def ring_option(parser):

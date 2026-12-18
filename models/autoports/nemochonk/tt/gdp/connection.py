@@ -94,7 +94,10 @@ class Boundary:
         self.helper_down = False
         self.lagged_output = False
         assert self.entry or self.exit
-        assert 0 < rows <= 1024
+        self.streaming = sync.streaming
+        assert 0 < rows and (self.streaming or rows <= 1024)
+        if self.streaming:
+            assert self.entry and self.exit and n == 32
         self.senders = b.senders[:rows]
         self.sender_grid = core_set(self.senders)
         if excluded is not None and self.exit:
@@ -106,11 +109,11 @@ class Boundary:
             for c in free
             if (not self.exit or not self.sender_grid.contains(c)) and (excluded is None or not excluded.contains(c))
         ]
-        if self.exit and n == 32:
+        if self.exit and n == 32 and not self.streaming:
             n = max(n, (rows + 30) // 31)
         self.helpers = free[: min(n, rows)]
         assert self.helpers
-        self.depth = (rows + len(self.helpers) - 1) // len(self.helpers)
+        self.depth = 16 if self.streaming else (rows + len(self.helpers) - 1) // len(self.helpers)
         assert not self.exit or self.depth <= 40, "Reserve more workers for receiving TP partials"
         self.grid = core_set(self.helpers)
         self.reserved = self.grid.merge(self.sender_grid) if self.exit else self.grid
@@ -145,6 +148,7 @@ class Boundary:
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
+        stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
         panel_flags = [("NEMO_GDP_PANELS", "1")] if self.panels else []
         kernels = [
             ttnn.KernelDescriptor(
@@ -154,6 +158,7 @@ class Boundary:
                 runtime_args=rt,
                 defines=([("NEMO_TILED_X", "1")] if self.tiled is not None else [])
                 + panel_flags
+                + stream_flags
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
@@ -166,6 +171,7 @@ class Boundary:
                 compile_time_args=ct,
                 runtime_args=wts,
                 defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
+                + stream_flags
                 + ([("NEMO_LAGGED_OUTPUT", "1")] if self.lagged_output else []),
                 config=config,
             ),
@@ -230,6 +236,7 @@ class Boundary:
             return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
         if self.exit:
+            stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
             program = ttnn.MeshProgramDescriptor()
             destinations = coords(self.mesh, self.helpers)
             for rank in range(4):
@@ -251,7 +258,7 @@ class Boundary:
                         core_ranges=core_set([core]),
                         compile_time_args=[len(destinations), b.chunk, link, len(self.senders)],
                         runtime_args=args,
-                        defines=[("NEMO_ROW_READY", "1")] if self.rowwise else [],
+                        defines=stream_flags + ([("NEMO_ROW_READY", "1")] if self.rowwise else []),
                         config=ttnn.WriterConfigDescriptor(),
                     )
                     Port(self.mesh, core)._add_sender(pos, descriptor, kernel, link)

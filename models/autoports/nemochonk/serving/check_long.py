@@ -232,7 +232,7 @@ def main():
         schedule(source, a.users, a.long_prompt, a.long_output)
     path = Path("steps.jsonl")
     with server(
-        [*flags(a), *feature_flags(a), "--prefix-slots", "16"], ready_timeout=a.ready_timeout, stats=path
+        [*flags(a), *feature_flags(a), "--dev-mode", "--prefix-slots", "16"], ready_timeout=a.ready_timeout, stats=path
     ) as base:
         cached = probe(base, a, source, turns)
     summary = step_counts(path)

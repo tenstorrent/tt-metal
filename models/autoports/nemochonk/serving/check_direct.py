@@ -11,7 +11,7 @@ import torch
 import ttnn
 
 from ..reference.fp32 import snapshot_path
-from ..tt.dispatch import ring_option, worker_l1_size
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
 from ..tt.generator import Generator
 from .check_model import fixtures
 from .sampler.reference import VOCAB
@@ -49,7 +49,7 @@ def main():
     p.add_argument("--context", type=int, default=4096)
     p.add_argument("--generate", type=int, default=12)
     ring_option(p)
-    p.add_argument("--trace-bytes", type=int, default=128000000)
+    p.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
     p.add_argument("--cache", type=Path)
     p.add_argument("--out", type=Path, default=Path("direct.json"))
     args = p.parse_args()

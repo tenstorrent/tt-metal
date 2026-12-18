@@ -10,6 +10,11 @@ PREFIX_LIMIT = 5 * 1024**3
 SNAPSHOT_BYTES = 32 * 6 * (3 * 704 * 2 + 128 * 64 * 4)
 
 
+def default_tokens(users, context):
+    """Use the 5 GiB BF16 pool for concurrent requests, allowing a longer single sequence."""
+    return max(context, min(users * context, PREFIX_LIMIT // 10240))
+
+
 @dataclass(frozen=True)
 class CacheSize:
     requested: int
