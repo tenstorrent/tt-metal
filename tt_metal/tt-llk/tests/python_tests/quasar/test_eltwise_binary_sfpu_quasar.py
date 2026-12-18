@@ -42,6 +42,7 @@ from helpers.param_config import (
 )
 from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
+from helpers.sfpu_op_types import op_types, op_types_templates, op_types_twin
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
     StimuliSpec,
@@ -272,6 +273,7 @@ def _run_sfpu_binary_llk_golden(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
     if compute_api_kernels or is_perf:
         # Appended, not listed above: compile-only, so it adds no perf column, and the perf column gate
         # (test_perf_header_gate.py) cannot read a conditional entry in that list. Perf ids time the
@@ -1325,6 +1327,7 @@ def _run_max_min(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
 
     if is_perf:
         # Compile-only. Max/min call the same SFPU kernel with or without it; it is set only so every perf
@@ -1468,7 +1471,6 @@ def _run_quant(
     mathop,
     tile_indices,
     sign_magnitude=False,
-    compute_api_kernels=False,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
@@ -1593,9 +1595,10 @@ def _run_quant(
         "unpack_to_dest": True,
         "dest_acc": dest_acc,
     }
-    if compute_api_kernels or is_perf:
-        # Compile-only: a functional switch that adds no perf column. Every perf build runs the kernels the
-        # quantization.h tile calls use.
+    test_config_kwargs["templates"] += op_types_templates()
+    if is_perf:
+        # Compile-only. Quant calls the same SFPU kernel with or without it; it is set only so every perf
+        # build has the same define set, not to change the kernel.
         test_config_kwargs["templates"].append(
             compile_only(SFPU_COMPUTE_API_KERNELS(True))
         )
@@ -1626,22 +1629,17 @@ def _run_quant(
         golden_tensor[:_PROCESSED_ELEMS],
         res_tensor[:_PROCESSED_ELEMS],
         output_format,
-    ), (
-        f"{mathop.name} (sign_magnitude={sign_magnitude}, compute_api_kernels={compute_api_kernels}) "
-        f"mismatch (tile_indices={tile_indices})"
-    )
+    ), f"{mathop.name} (sign_magnitude={sign_magnitude}) mismatch (tile_indices={tile_indices})"
 
 
 @pytest.mark.quasar
 @parametrize(
     **QUANT_SWEEP,
-    compute_api_kernels=[False, True],
     tile_indices=runtime(_TILE_INDEX_VARIANTS),
 )
 def test_eltwise_binary_sfpu_quant_quasar(
     mathop,
     sign_magnitude,
-    compute_api_kernels,
     tile_indices,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
@@ -1652,14 +1650,11 @@ def test_eltwise_binary_sfpu_quant_quasar(
     """Binary SFPU quant family (quant / requant / dequant), Int32-staged operands
     with a runtime fp32 zero-point; output Int32 (quant/requant) or Float32
     (dequant). Exercised on both the 2's-complement and SIGN_MAGNITUDE_FORMAT
-    (SMAG32) datapaths, through the op types (op::Quant / Requant / Dequant) and, with
-    ``compute_api_kernels``, through ``quant_family``, the kernel the quantization.h tile calls use.
-    """
+    (SMAG32) datapaths."""
     _run_quant(
         mathop,
         tile_indices,
         sign_magnitude,
-        compute_api_kernels,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
@@ -1740,15 +1735,13 @@ def _run_quant_api_words(
     tile_indices=DEFAULT_SFPU_BINARY_TILE_INDICES,
     sign_magnitude=False,
     pack_format=None,
-    compute_api_kernels=False,
 ):
     """Run *binary_op* on (in0, in1) tile pairs of raw 32-bit words; return the result words.
 
     Each pair is one Dest block laid out by *tile_indices*; the result tile of every block is
     packed as *pack_format* (default: *output_format*, the Dest result encoding). An int8-input
     op gets operand A as real UInt8 bytes (the low byte of each word) in buffer_A and the fp32
-    scales in buffer_B, each unpacked to Dest in its own format. QUANT / REQUANT / DEQUANT run
-    through their op types unless *compute_api_kernels*; the 8-bit ops have the named kernels only.
+    scales in buffer_B, each unpacked to Dest in its own format.
     """
     pack_format = output_format if pack_format is None else pack_format
     pairs = in0_words.size // MAX_TILE_ELEMENTS
@@ -1819,8 +1812,7 @@ def _run_quant_api_words(
         "unpack_to_dest": True,
         "dest_acc": DestAccumulation.Yes,  # all quant endpoints are 32-bit
     }
-    if compute_api_kernels:
-        test_config_kwargs["templates"].append(SFPU_COMPUTE_API_KERNELS(True))
+    test_config_kwargs["templates"] += op_types_templates()
     configuration = create_test_or_perf_config(
         is_perf=False,
         run_types=(PerfRunType.L1_TO_L1,),
@@ -2047,9 +2039,9 @@ def _qapi_assert_lanes(
 # A lone axis goes through plain pytest.mark.parametrize: the harness @parametrize hands it over
 # as a 1-tuple.
 @pytest.mark.quasar
-@pytest.mark.parametrize("binary_op", _QAPI_ALL_OPS)
+@pytest.mark.parametrize("binary_op", _QAPI_BYTE_OPS)
 def test_eltwise_binary_sfpu_quant_api_sweep_quasar(binary_op):
-    """Sweep against a non-zero zero-point: eight pairs of exact, tie-free stimuli that reach the saturation sides."""
+    """Sweep: eight pairs of exact, tie-free stimuli that reach the saturation sides."""
     generator = np.random.default_rng(0)
     in0, sc, zp = _qapi_sweep_stimuli(
         binary_op, _QAPI_SWEEP_PAIRS * MAX_TILE_ELEMENTS, generator
@@ -2100,10 +2092,7 @@ def _qapi_special_stimuli(binary_op):
     elif binary_op in _QAPI_INT8_IN:
         words, scales = _QAPI_INT8_SPECIALS, [1.0]
     else:
-        words = _QAPI_INT32_SPECIALS
-        # REQUANT and DEQUANT also run at scale 0.5: it puts requant's small odd inputs on exact .5 ties,
-        # -255 on the -127.5 tie at the lower bound.
-        scales = [1.0, 0.5] if binary_op in ("REQUANT", "DEQUANT") else [1.0]
+        words, scales = _QAPI_INT32_SPECIALS, [1.0]
     words = np.array(words, dtype=np.int32)
     in0 = np.concatenate([words for _ in scales])
     sc = np.concatenate([np.full(words.size, s, dtype=np.float32) for s in scales])
@@ -2113,31 +2102,14 @@ def _qapi_special_stimuli(binary_op):
     return in0, _qapi_f32_bits(sc), in0.size - pad
 
 
-# Every entry point, plus the Int32 ones a second time through the named kernels: without
-# compute_api_kernels QUANT / REQUANT / DEQUANT run through their op types.
-_QAPI_SPECIAL_CASES = [
-    pytest.param(binary_op, False, id=binary_op) for binary_op in _QAPI_ALL_OPS
-] + [
-    pytest.param(binary_op, True, id=f"{binary_op}-compute_api_kernels")
-    for binary_op in _QAPI_INT32_OPS
-]
-
-
 @pytest.mark.quasar
-@pytest.mark.parametrize("binary_op, compute_api_kernels", _QAPI_SPECIAL_CASES)
-def test_eltwise_binary_sfpu_quant_api_special_quasar(binary_op, compute_api_kernels):
+@pytest.mark.parametrize("binary_op", _QAPI_ALL_OPS)
+def test_eltwise_binary_sfpu_quant_api_special_quasar(binary_op):
     """Special lanes against zero-point 0: +-0, +-inf, NaN payloads, denormals, FLT_MIN/MAX,
     the -128 / 127 / 255 edges and exact .5 ties."""
     in0, sc, n_real = _qapi_special_stimuli(binary_op)
     expected, defined, tie = _qapi_golden(binary_op, in0, sc, zero_point_bits=0)
-    result = _run_quant_api_words(
-        binary_op,
-        in0,
-        sc,
-        0,
-        _qapi_output_format(binary_op),
-        compute_api_kernels=compute_api_kernels,
-    )
+    result = _run_quant_api_words(binary_op, in0, sc, 0, _qapi_output_format(binary_op))
     _qapi_assert_lanes(
         binary_op, in0, sc, result, expected, defined, tie, "special lanes", n_real
     )
@@ -2287,6 +2259,7 @@ def _run_mul_int_sm_shift23(
         "unpack_to_dest": True,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
         run_types=run_types,
@@ -2335,4 +2308,84 @@ def test_eltwise_binary_sfpu_mul_int_sm_shift23_quasar(
         loop_factor=loop_factor,
         is_perf=is_perf,
         perf_report=perf_report,
+    )
+
+
+# The tests above run the named kernels (calculate_*), float ADD excepted. These are the same tests, with the same
+# cases, built with SFPU_OP_TYPES: every op that has an op type runs through it. The tests with no twin run ops or
+# routes that have no op type (a broadcast, Int32 MAX / MIN, SUB / RSUB with NearestEven, ADD_TOP_ROW, the 8-bit
+# quant ops), or are SFPU_COMPUTE_API_KERNELS tests.
+test_eltwise_binary_sfpu_int_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_int_quasar
+)
+test_eltwise_binary_sfpu_float_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_float_quasar
+)
+test_eltwise_binary_sfpu_logsigmoid_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_logsigmoid_quasar
+)
+test_eltwise_binary_sfpu_dest_depth_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_dest_depth_quasar
+)
+test_eltwise_binary_sfpu_fmod_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_fmod_quasar
+)
+test_eltwise_binary_sfpu_max_min_float_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_max_min_float_quasar
+)
+test_eltwise_binary_sfpu_quant_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_quant_quasar
+)
+test_eltwise_binary_sfpu_mul_int_sm_shift23_op_types_quasar = op_types_twin(
+    test_eltwise_binary_sfpu_mul_int_sm_shift23_quasar
+)
+
+
+# QUANT / REQUANT / DEQUANT through their op types, on the quant API stimuli. The 8-bit ops have no op type.
+@pytest.mark.quasar
+@pytest.mark.parametrize("binary_op", _QAPI_INT32_OPS)
+def test_eltwise_binary_sfpu_quant_api_sweep_op_types_quasar(binary_op):
+    """The sweep of test_eltwise_binary_sfpu_quant_api_sweep_quasar."""
+    with op_types():
+        test_eltwise_binary_sfpu_quant_api_sweep_quasar(binary_op)
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("binary_op", _QAPI_INT32_OPS)
+def test_eltwise_binary_sfpu_quant_api_special_op_types_quasar(binary_op):
+    """The special lanes of test_eltwise_binary_sfpu_quant_api_special_quasar."""
+    with op_types():
+        test_eltwise_binary_sfpu_quant_api_special_quasar(binary_op)
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("binary_op", ["REQUANT", "DEQUANT"])
+def test_eltwise_binary_sfpu_quant_api_half_scale_op_types_quasar(binary_op):
+    """The Int32 special lanes at scale 0.5, against zero-point 0: requant's small odd inputs are on exact .5
+    ties, -255 on the -127.5 tie at the lower bound."""
+    words = np.array(_QAPI_INT32_SPECIALS, dtype=np.int32)
+    pad = (-words.size) % MAX_TILE_ELEMENTS
+    in0 = np.concatenate([words, np.zeros(pad, dtype=np.int32)])
+    sc = _qapi_f32_bits(
+        np.concatenate(
+            [np.full(words.size, 0.5, dtype=np.float32), np.ones(pad, dtype=np.float32)]
+        )
+    )
+    expected, defined, tie = _qapi_golden(binary_op, in0, sc, zero_point_bits=0)
+    if binary_op == "REQUANT":
+        assert tie[: words.size].any(), "the scale 0.5 lanes must hold exact .5 ties"
+    with op_types():
+        result = _run_quant_api_words(
+            binary_op, in0, sc, 0, _qapi_output_format(binary_op)
+        )
+    _qapi_assert_lanes(
+        binary_op,
+        in0,
+        sc,
+        result,
+        expected,
+        defined,
+        tie,
+        "half-scale lanes",
+        words.size,
     )

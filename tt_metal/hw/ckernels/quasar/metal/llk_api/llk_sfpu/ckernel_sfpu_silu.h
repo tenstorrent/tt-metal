@@ -150,7 +150,6 @@ struct SfpuDestOp<SiluMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     }
 };
 
-// SiLU of a Dest span in place.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_silu_() {
     constexpr int GROUP = 2;
@@ -163,7 +162,6 @@ inline void _calculate_silu_() {
     }
 }
 
-// The compute-API entry of _calculate_silu_.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_silu() {
     _calculate_silu_<ITERATIONS>();

@@ -45,25 +45,32 @@ struct math_for<op::BitwiseNot, LAYOUT> {
         NoMath>;
 };
 
-// Int32 bitwise NOT of a Dest span in place: out = ~x. Not unrolled, unlike the shared Dest loop.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_bitwise_not() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<BitwiseNotMath<>, 1 /*ITERATIONS*/>(math_setup<BitwiseNotMath<>>(), Operand{}, Operand{});
+        sfpi::vInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = ~v;
         dst_reg++;
     }
 }
 
-/** @brief Dest two's-complement bitwise NOT op type: the loop of calculate_bitwise_not, which is not unrolled. */
+/** @brief Dest two's-complement bitwise NOT op type: a row loop that is not unrolled, unlike the shared Dest loop. */
 template <int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<BitwiseNotMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<
           SfpuDestOp<BitwiseNotMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>,
           1 /*ARITY*/> {
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
-    static void calculate() { calculate_bitwise_not<false /*APPROXIMATION_MODE*/, ITERATIONS>(); }
+    static void calculate() {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+#pragma GCC unroll 0
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<BitwiseNotMath<>, 1 /*ITERATIONS*/>(
+                math_setup<BitwiseNotMath<>>(), Operand{}, Operand{});
+            dst_reg++;
+        }
+    }
 };
 
 }  // namespace sfpu

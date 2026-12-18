@@ -22,8 +22,8 @@ namespace ckernel::sfpu {
 //
 // Two-region implementation, exploiting that i1 is odd: i1(-x) = -i1(x).
 //   |x| ≤ 10:  rational p(t)/q(t) on t = x², result = x · p(t)/q(t)
-//              BF16: 4 numerator + 4 denom coeffs in t (= n7/d6 in x) → 0.02 BF16 ULP analytical
-//              FP32: 7 numerator + 8 denom coeffs in t (= n13/d14 in x) → <0.001 FP32 ULP analytical
+//              BF16: 4 numer + 4 denom coeffs in t (= n7/d6 in x) → 0.02 BF16 ULP analytical
+//              FP32: 7 numer + 8 denom coeffs in t (= n13/d14 in x) → <0.001 FP32 ULP analytical
 //   |x| > 10:  asymptotic expansion
 //                i1(x) = sign(x) · exp(|x|) / sqrt(|x|) · P(1/|x|)
 //              degree-5 minimax fit (6 coeffs), max rel err ~1e-9 over [10, 88.5].
@@ -158,23 +158,68 @@ struct math_for<op::I1<APPROXIMATION_MODE>, LAYOUT> {
     using type = I1Math<APPROXIMATION_MODE>;
 };
 
-// I1 of a Dest span in place; call i1_init with the same APPROXIMATION_MODE first. Own loop: not unrolled.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS = 8,
-    bool is_fp32_dest_acc_en = true,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_i1() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    constexpr float I1_MAX_INPUT = 88.5f;
+    constexpr float I1_THRESHOLD = 10.0f;
+
 #pragma GCC unroll 1
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<I1Math<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(
-            math_setup<I1Math<APPROXIMATION_MODE>>(), Operand{}, Operand{});
+        sfpi::vFloat x = sfpi::dst_reg[0];
+
+        // Clamp to [-88.5, 88.5] — exp() saturates near ±88.7 in FP32.
+        x = sfpi::symmetric_clamp(x, I1_MAX_INPUT);
+
+        const sfpi::vFloat abs_x = sfpi::abs(x);
+
+        // ─── Polynomial path (always; valid for |x| ≤ 10) ────────────────
+        // Computed unconditionally and stored — its LRegs are then free
+        // for the asymptotic block to use.
+        sfpi::vFloat val;
+        {
+            const sfpi::vFloat t = x * x;
+#ifdef INP_FLOAT32
+            sfpi::vFloat numer = PolynomialEvaluator::eval(
+                t,
+                5.0000000000e-01f,
+                5.6819390506e-02f,
+                1.9247245509e-03f,
+                2.8397364076e-05f,
+                2.0916867527e-07f,
+                7.7937084564e-10f,
+                1.2293555930e-12f);
+            sfpi::vFloat denom = PolynomialEvaluator::eval(
+                t,
+                1.0f,
+                -1.1361218989e-02f,
+                6.1268139689e-05f,
+                -1.9771712800e-07f,
+                3.8127551116e-10f,
+                -3.1218170410e-13f,
+                -3.0635529988e-16f,
+                7.4301498523e-19f);
+#else
+            sfpi::vFloat numer = PolynomialEvaluator::eval(
+                t, 4.9992737740e-01f, 5.4503594600e-02f, 1.6126291630e-03f, 2.0223499130e-05f);
+            sfpi::vFloat denom =
+                PolynomialEvaluator::eval(t, 1.0f, -1.6242591070e-02f, 1.0333660750e-04f, -2.5076132990e-07f);
+#endif
+            val = numer * x * _sfpu_reciprocal_<(APPROXIMATION_MODE) ? 0 : 2>(denom);
+        }
+
+        // ─── Asymptotic overwrite for OOD lanes (|x| > 10) ───────────────
+        v_if(abs_x > I1_THRESHOLD) { val = calculate_i1_asymptotic_(abs_x, x); }
+        v_endif;
+#ifndef INP_FLOAT32
+        val = sfpi::convert<sfpi::vFloat16b>(val, sfpi::RoundMode::Nearest);
+#endif
+        sfpi::dst_reg[0] = val;
+
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest I1 op type: the loop of @ref calculate_i1, which is not unrolled. */
+/** @brief Dest I1 op type: its own row loop, which is not unrolled. */
 template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<I1Math<APPROXIMATION_MODE>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<I1Math<APPROXIMATION_MODE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -184,14 +229,25 @@ struct SfpuDestOp<I1Math<APPROXIMATION_MODE>, LAYOUT, ITERATIONS, TILE_SHAPE>
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
     static void init_op() { I1Math<APPROXIMATION_MODE>::init_op(); }
-    static void calculate() { calculate_i1<APPROXIMATION_MODE, ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+#pragma GCC unroll 1
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<I1Math<APPROXIMATION_MODE>, 1 /*ITERATIONS*/>(
+                math_setup<I1Math<APPROXIMATION_MODE>>(), Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
 };
 
-// Reset the counters and program the reciprocal constant.
 template <bool APPROXIMATION_MODE>
 void i1_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    I1Math<APPROXIMATION_MODE>::init_op();
+    _init_reciprocal_<APPROXIMATION_MODE>();
 }
 
 }  // namespace ckernel::sfpu

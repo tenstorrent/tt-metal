@@ -19,7 +19,8 @@
 namespace ckernel {
 namespace sfpu {
 
-// ADDR_MOD_6 advances Dest by one SFPU pass; the store in calculate_sfpu_binary_bitwise walks Dest through it.
+// ADDR_MOD_6 advances Dest by one SFPU pass; the store in calculate_sfpu_binary_bitwise walks Dest
+// through it. Run by binary_bitwise_tile_init.
 inline void binary_bitwise_init() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -65,7 +66,6 @@ struct math_for<op::BinaryBitwise<BITWISE_OP>, LAYOUT> {
         std::conditional_t<LAYOUT == sfpi::DataLayout::U16, BinaryBitwiseMath<BITWISE_OP, sfpi::vUInt>, NoMath>>;
 };
 
-// in0 BITWISE_OP in1 over two Dest tiles into a third, Int32 or UInt16; call binary_bitwise_init first.
 template <
     bool APPROXIMATION_MODE,
     BinaryBitwiseOp BITWISE_OP,
@@ -73,6 +73,9 @@ template <
     int ITERATIONS = 8>
 inline void calculate_sfpu_binary_bitwise(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    // Bitwise AND/OR/XOR of two integer operands. `a & b` / `a | b` / `a ^ b` lower to the same
+    // single SFPAND/SFPOR/SFPXOR the raw path used (no constant materialization), while the loads,
+    // store and dst walk are left to the compiler.
     constexpr sfpi::DataLayout layout =
         (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
     using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
@@ -80,22 +83,26 @@ inline void calculate_sfpu_binary_bitwise(
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
 
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
-    // The store advances Dest to the next pass through ADDR_MOD_6 (binary_bitwise_init).
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType, ADDR_MOD_6>>;
-    const Input in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
-    using Math = BinaryBitwiseMath<BITWISE_OP, vType>;
-    const auto setup = math_setup<Math>();
-
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
+        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
+        vType b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
+
+        vType result;
+        if constexpr (BITWISE_OP == BinaryBitwiseOp::AND) {
+            result = a & b;
+        } else if constexpr (BITWISE_OP == BinaryBitwiseOp::OR) {
+            result = a | b;
+        } else {
+            result = a ^ b;
+        }
+
+        // The store advances Dest to the next pass through ADDR_MOD_6 (binary_bitwise_init).
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>(ADDR_MOD_6) = result;
     }
 }
 
-/** @brief Dest bitwise op type for two's-complement Int32 and UInt16: the ADDR_MOD_6 loop above. */
+/** @brief Dest bitwise op type for two's-complement Int32 and UInt16: an ADDR_MOD_6 loop, its store advances Dest. */
 template <BinaryBitwiseOp BITWISE_OP, typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS>
 struct SfpuDestOp<
     BinaryBitwiseMath<BITWISE_OP, VALUE, false /*SIGN_MAGNITUDE_FORMAT*/>,
@@ -115,11 +122,27 @@ struct SfpuDestOp<
     static void init_op() { binary_bitwise_init(); }
     static void calculate(
         const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-        calculate_sfpu_binary_bitwise<
-            false /*APPROXIMATION_MODE*/,
-            BITWISE_OP,
-            LAYOUT == sfpi::DataLayout::U16 ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32,
-            ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+        // UInt16 loads U16, every other layout loads raw I32.
+        constexpr sfpi::DataLayout layout =
+            LAYOUT == sfpi::DataLayout::U16 ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
+        using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
+
+        // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+        constexpr std::uint32_t dst_tile_size_sfpi = 32;
+
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
+        // The store advances Dest to the next pass through ADDR_MOD_6 (binary_bitwise_init).
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType, ADDR_MOD_6>>;
+        const Input in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+        const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+        const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+        using Math = BinaryBitwiseMath<BITWISE_OP, vType>;
+        const auto setup = math_setup<Math>();
+
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
+        }
     }
 };
 

@@ -160,22 +160,22 @@ struct math_for<op::Exp2, LAYOUT> {
     using type = Exp2Math<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Exp2 of a Dest span in place; call exp2_init with the same is_fp32_dest_acc_en first. Own loop: it is not unrolled.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_exp2() {
-    using Math = Exp2Math<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
+        sfpi::vFloat v = sfpi::dst_reg[0];
+
+        if constexpr (is_fp32_dest_acc_en) {
+            sfpi::dst_reg[0] = _sfpu_exp2_fp32_accurate_(v);
+        } else {
+            sfpi::dst_reg[0] = _sfpu_exp2_bf16_(v);
+        }
+
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest exp2 op type: the loop of @ref calculate_exp2, which is not unrolled. */
+/** @brief Dest exp2 op type: its own row loop, which is not unrolled. */
 template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -185,14 +185,29 @@ struct SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
     static void init_op() { Exp2Math<IS_FP32>::init_op(); }
-    static void calculate() { calculate_exp2<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Math = Exp2Math<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
 };
 
-// Reset the counters and program the constants of the selected variant.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void exp2_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    Exp2Math<is_fp32_dest_acc_en>::init_op();
+    if constexpr (is_fp32_dest_acc_en) {
+        // Coefficients for minimax polynomial.
+        sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
+        sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
+        sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
+    }
 }
 
 }  // namespace ckernel::sfpu

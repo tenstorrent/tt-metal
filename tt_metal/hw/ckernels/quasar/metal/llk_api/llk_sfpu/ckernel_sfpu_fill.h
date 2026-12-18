@@ -31,10 +31,15 @@ struct FillMath {
     sfpi_inline static sfpi::vFloat apply(const Setup& setup) { return setup.fill_val; }
 };
 
-// Float fill of a Dest span with value.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_(const float value) {
-    SfpuDestOp<FillMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+    // SFPU microcode
+    sfpi::vFloat fill_val = value;
+
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::dst_reg[0] = fill_val;
+        sfpi::dst_reg++;
+    }
 }
 
 // Integer fill math policy, out = value. UINT16 keeps the low 16 bits; SIGN_MAGNITUDE_FORMAT (INT32) casts it once.
@@ -70,11 +75,26 @@ struct FillIntMath {
     sfpi_inline static value_type apply(const Setup& setup) { return setup.fill_val; }
 };
 
-// Integer fill of a Dest span: Int32 through the I32 layout, UInt16 (the low 16 bits of value) through U16.
 template <bool APPROXIMATION_MODE, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
 inline void _calculate_fill_int_(const std::uint32_t value) {
-    using Math = FillIntMath<INSTRUCTION_MODE>;
-    SfpuDestOp<Math, Math::is_uint16 ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32, ITERATIONS>::calculate(value);
+    // SFPU microcode
+    if constexpr (INSTRUCTION_MODE == InstrModLoadStore::INT32) {
+        // Materialize the 32-bit immediate once, outside the loop
+        sfpi::vInt fill_val = value;
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = fill_val;
+            sfpi::dst_reg++;
+        }
+    } else if constexpr (INSTRUCTION_MODE == InstrModLoadStore::UINT16) {
+        // Materialize the 16-bit immediate once, outside the loop
+        sfpi::vUInt fill_val = static_cast<std::uint16_t>(value & 0xFFFF);
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>() = fill_val;
+            sfpi::dst_reg++;
+        }
+    } else {
+        static_assert(false, "INSTRUCTION_MODE must be one of: INT32, UINT16.");
+    }
 }
 
 /** @brief Bit-pattern fill math policy, out = the float with the given fp32 bits. */
@@ -92,10 +112,15 @@ struct FillBitcastMath {
     sfpi_inline static sfpi::vFloat apply(const Setup& setup) { return setup.fill_val; }
 };
 
-// Float fill of a Dest span with the fp32 bit pattern value_bit_mask.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
-    SfpuDestOp<FillBitcastMath, sfpi::DataLayout::Default, ITERATIONS>::calculate(value_bit_mask);
+    // SFPU microcode
+    sfpi::vFloat fill_val = Converter::as_float(value_bit_mask);
+
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::dst_reg[0] = fill_val;
+        sfpi::dst_reg++;
+    }
 }
 
 // Math of op::Fill: a float on a float layout, an integer on I32, SM32 (stored sign-magnitude) and U16 (low 16 bits).

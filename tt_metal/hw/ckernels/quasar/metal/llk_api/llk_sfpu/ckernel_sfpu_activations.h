@@ -35,24 +35,42 @@ struct math_for<op::Hardsigmoid, LAYOUT> {
     using type = HardsigmoidMath;
 };
 
-// Math policy of an ActivationType.
-template <ActivationType ACTIVATION_TYPE>
-struct activation_math;
-template <>
-struct activation_math<ActivationType::Hardsigmoid> {
-    using type = HardsigmoidMath;
+// General template structure to implement activations
+template <bool APPROXIMATION_MODE, ActivationType ACTIVATION_TYPE>
+struct ActivationImpl;
+
+// Specialization for HARDSIGMOID activation
+template <bool APPROXIMATION_MODE>
+struct ActivationImpl<APPROXIMATION_MODE, ActivationType::Hardsigmoid> {
+    static inline void apply(sfpi::vFloat& v) {
+        sfpi::vFloat tmp = (v * sfpi::vConstFloatPrgm0) + sfpi::vConstFloatPrgm1;
+        v = _relu_max_body_(tmp, 1.0f);
+    }
 };
 
-// Activation of a Dest span in place; call the activation's init (hardsigmoid_init) first.
+// Dispatch wrapper function
+template <bool APPROXIMATION_MODE, ActivationType ACTIVATION_TYPE>
+inline void apply_activation(sfpi::vFloat& v) {
+    ActivationImpl<APPROXIMATION_MODE, ACTIVATION_TYPE>::apply(v);
+}
+
 template <bool APPROXIMATION_MODE, ActivationType ACTIVATION_TYPE, int ITERATIONS>
 inline void calculate_activation() {
-    SfpuDestOp<typename activation_math<ACTIVATION_TYPE>::type, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat v = sfpi::dst_reg[0];
+        apply_activation<APPROXIMATION_MODE, ACTIVATION_TYPE>(v);
+        sfpi::dst_reg[0] = v;
+        sfpi::dst_reg++;
+    }
 }
 
 template <bool APPROXIMATION_MODE>
 void hardsigmoid_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    HardsigmoidMath::init_op();
+    // For hardsigmoid slope is 1/6, FP32 IEEE 754 representation.
+    sfpi::vConstFloatPrgm0 = 0.1666666716337204f;
+    sfpi::vConstFloatPrgm1 = 0.5f;
 }
 
 }  // namespace ckernel::sfpu

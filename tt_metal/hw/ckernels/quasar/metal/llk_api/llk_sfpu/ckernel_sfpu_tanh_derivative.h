@@ -187,23 +187,53 @@ struct math_for<op::TanhDerivative, LAYOUT> {
     using type = TanhDerivativeMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Tanh derivative of a Dest span in place. Own loop: the row is long and the shared Dest loop would unroll it.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_tanh_derivative_sech2() {
-    using Math = TanhDerivativeMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        sfpi::vFloat val = sfpi::dst_reg[0];
+        sfpi::vFloat result = 0.0f;
+
+        // sech²(x) is an even function: sech²(-x) = sech²(x)
+        sfpi::vFloat a = sfpi::abs(val);
+
+        v_if(a < CORE_REGION_LIMIT) {
+            // Core region: degree-10 polynomial in t = (2/9)·u - 1, u = a²
+            // Scaling u ∈ [0, 9) → t ∈ [-1, 1) keeps powers bounded.
+            sfpi::vFloat u = a * a;
+            sfpi::vFloat t = u * (2.0f / 9.0f) + (-1.0f);
+            result = PolynomialEvaluator::eval(
+                t,
+                SECH2_POLY_C0,
+                SECH2_POLY_C1,
+                SECH2_POLY_C2,
+                SECH2_POLY_C3,
+                SECH2_POLY_C4,
+                SECH2_POLY_C5,
+                SECH2_POLY_C6,
+                SECH2_POLY_C7,
+                SECH2_POLY_C8,
+                SECH2_POLY_C9,
+                SECH2_POLY_C10);
+        }
+        v_elseif(a < TAIL_REGION_LIMIT) {
+            // Tail region: inline exp(-2|x| + ln4) = 4·exp(-2|x|)
+            // Asymptotic formula exact to 1 BF16 ULP for |x| >= CORE_REGION_LIMIT.
+            // Beyond TAIL_REGION_LIMIT, result stays 0 (sech²(45) ≈ 5.5e-39 < BF16 min normal).
+            result = inline_exp_sech2_tail(a);
+        }
+        v_endif;
+
+        // Explicit RNE rounding for BF16 output — SFPSTORE truncates toward zero by default.
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+
+        sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest tanh derivative op type: the loop of @ref calculate_tanh_derivative_sech2, not unrolled. */
+/** @brief Dest tanh derivative op type: the row loop is not unrolled. */
 template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<TanhDerivativeMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<TanhDerivativeMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -212,8 +242,19 @@ struct SfpuDestOp<TanhDerivativeMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void calculate() {
-        calculate_tanh_derivative_sech2<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>();
+    // Tanh derivative of a Dest span in place. Own loop: the row is long and the shared Dest loop would unroll it.
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Math = TanhDerivativeMath<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<Math>();
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
     }
 };
 

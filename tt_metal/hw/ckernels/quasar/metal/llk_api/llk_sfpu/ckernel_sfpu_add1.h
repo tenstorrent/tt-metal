@@ -26,10 +26,13 @@ struct math_for<op::Add1, LAYOUT> {
     using type = Add1Math;
 };
 
-// Add 1.0 to a Dest span in place.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_add1() {
-    SfpuDestOp<Add1Math, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+    for (int d = 0; d < ITERATIONS; d++) {
+        vFloat val = dst_reg[0];
+        dst_reg[0] = 1.0f + val;
+        dst_reg++;
+    }
 }
 
 }  // namespace sfpu

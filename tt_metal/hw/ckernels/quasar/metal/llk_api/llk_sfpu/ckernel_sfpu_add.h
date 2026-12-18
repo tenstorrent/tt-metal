@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "ckernel_sfpu_conversions.h"
 #include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -16,11 +18,16 @@
 namespace ckernel {
 namespace sfpu {
 
-/** @brief Float ADD math policy; ROUND_TO_BF16 rounds to nearest even with SFPSTOCHRND, a 16-bit SFPSTORE truncates. */
+/**
+ * @brief Float ADD math policy, shared by Dest and SrcS.
+ *
+ * @tparam ROUND_TO_BF16: Round the sum to bf16 (nearest even) with SFPSTOCHRND; SFPSTORE to a 16-bit register
+ * truncates.
+ */
 template <bool ROUND_TO_BF16 = false>
 struct AddFloatMath {
     using value_type = sfpi::vFloat;
-    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD; the bf16 rounding adds an SFPSTOCHRND
+    static constexpr bool single_instruction = !ROUND_TO_BF16;  // one SFPADD
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
         if constexpr (ROUND_TO_BF16) {
             return sfpi::convert<sfpi::vFloat16b>(a + b, sfpi::RoundMode::Nearest);

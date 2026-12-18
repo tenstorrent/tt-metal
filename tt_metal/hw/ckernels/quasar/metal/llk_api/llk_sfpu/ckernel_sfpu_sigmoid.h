@@ -141,7 +141,6 @@ struct SfpuDestOp<SigmoidMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     }
 };
 
-// Sigmoid of a Dest span in place.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sigmoid_() {
     constexpr int GROUP = 4;
@@ -192,7 +191,6 @@ inline void sigmoid_init() {
     }
 }
 
-// The compute-API entry of _calculate_sigmoid_.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_sigmoid() {
     _calculate_sigmoid_<ITERATIONS>();

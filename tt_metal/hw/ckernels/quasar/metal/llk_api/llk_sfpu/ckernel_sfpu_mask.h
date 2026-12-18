@@ -62,30 +62,28 @@ struct MaskIntMath {
     }
 };
 
-// Zeroes the Dest data tile, in place, where the mask tile, the tile after it, is zero.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_mask() {
     const int mask_val_idx = 32;
-    using Math = MaskFloatMath<false /*POSINF*/, true /*IN_PLACE*/>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_val_idx});
+        vFloat mask = dst_reg[mask_val_idx];
+        v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0] = 0.0f; }
+        v_endif;
         dst_reg++;
     }
 }
 
-// Zeroes the Int32 Dest data tile, in place, where the Int32 mask tile, the tile after it, is zero.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_int_mask() {
     const int mask_idx = 32;
-    using Math = MaskIntMath<true /*IN_PLACE*/>;
-    // Quasar: store as INT32. SFPSTORE's default format follows ALU_FORMAT_SPEC_REG rather than the 32-bit
-    // Dest mode; on the Int32 unpack-to-dest path `dst_reg[0] = 0.0f` cleared only the top 16 bits.
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_idx});
+        vInt mask = dst_reg[mask_idx];
+        // Quasar: store as INT32. SFPSTORE's default format follows ALU_FORMAT_SPEC_REG rather than the 32-bit
+        // Dest mode; on the Int32 unpack-to-dest path `dst_reg[0] = 0.0f` cleared only the top 16 bits.
+        v_if(mask == 0) { dst_reg[0].mode<sfpi::DataLayout::I32>() = vInt(0); }
+        v_endif;
         dst_reg++;
     }
 }
@@ -102,15 +100,14 @@ struct math_for<op::Mask, LAYOUT> {
             NoMath>>;
 };
 
-// Sets the Dest data tile, in place, to +inf where the mask tile, the tile after it, is zero.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_mask_posinf() {
     const int mask_val_idx = 32;
-    using Math = MaskFloatMath<true /*POSINF*/, true /*IN_PLACE*/>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{}, Operand{mask_val_idx});
+        vFloat mask = dst_reg[mask_val_idx];
+        v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0] = std::numeric_limits<float>::infinity(); }
+        v_endif;
         dst_reg++;
     }
 }

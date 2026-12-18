@@ -42,10 +42,15 @@ struct math_for<op::Rpow, LAYOUT> {
     using type = RpowMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// pow(scalar base, x) of a Dest span in place; base_val is an fp32 bit pattern. Call sfpu_binary_pow_init first.
+// ttnn.rpow(exponent, scalar_base) = pow(scalar_base, exponent)
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
-inline void calculate_rpow(const std::uint32_t base_val) {
-    SfpuDestOp<RpowMath<is_fp32_dest_acc_en>, sfpi::DataLayout::Default, ITERATIONS>::calculate(base_val);
+inline void calculate_rpow(const uint32_t base_val) {
+    sfpi::vFloat base_val_v = Converter::as_float(base_val);
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::dst_reg[0] = _sfpu_binary_power_<is_fp32_dest_acc_en>(base_val_v, sfpi::dst_reg[0]);
+        sfpi::dst_reg++;
+    }
 }
 
 }  // namespace ckernel::sfpu

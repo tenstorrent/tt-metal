@@ -28,10 +28,15 @@ struct math_for<op::CastFp32ToFp16a, LAYOUT> {
     using type = CastFp32ToFp16aMath;
 };
 
-// Round a Dest span to Float16a precision in place.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void cast_fp32_to_fp16a() {
-    SfpuDestOp<CastFp32ToFp16aMath, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        x = sfpi::convert<sfpi::vFloat16a>(x, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = x;
+        sfpi::dst_reg++;
+    }
 }
 
 }  // namespace sfpu

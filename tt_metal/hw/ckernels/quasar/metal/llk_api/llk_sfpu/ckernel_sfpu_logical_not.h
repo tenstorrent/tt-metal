@@ -65,7 +65,6 @@ struct math_for<op::LogicalNot, LAYOUT> {
                 NoMath>>>;
 };
 
-// Logical NOT of a Dest span in place: float, Int32 or UInt16 by INSTRUCTION_MODE. Own loop: it is not unrolled.
 template <bool APPROXIMATION_MODE, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
 inline void calculate_logical_not() {
     static_assert(
@@ -81,14 +80,19 @@ inline void calculate_logical_not() {
         sfpi::vUInt,
         std::conditional_t<INSTRUCTION_MODE == InstrModLoadStore::INT32, sfpi::vInt, sfpi::vFloat>>;
 
-    using Math = LogicalNotMath<vType>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
-    const auto setup = math_setup<Math>();
+    const vType zero = 0;
+    const vType one = 1;
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        vType v = sfpi::dst_reg[0].mode<layout>();
+        if constexpr (std::is_same_v<vType, sfpi::vFloat>) {
+            // v == 0 tests all 32 bits, so -0.0 (0x80000000) needs its sign cleared to count as zero.
+            v = sfpi::setsgn(v, 0 /* sgn */);
+        }
+        sfpi::dst_reg[0].mode<layout>() = zero;
+        v_if(v == 0) { sfpi::dst_reg[0].mode<layout>() = one; }
+        v_endif;
         sfpi::dst_reg++;
     }
 }
-
 }  // namespace ckernel::sfpu

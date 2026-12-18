@@ -72,17 +72,33 @@ struct math_for<op::Erfc, LAYOUT> {
     using type = ErfcMath;
 };
 
-// Erfc of a Dest span in place; call erfc_init first. Own loop: it is not unrolled, the shared Dest loop is.
-template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_erfc() {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<ErfcMath, 1 /*ITERATIONS*/>(math_setup<ErfcMath>(), Operand{}, Operand{});
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        // Clamp |x| to 5.0 before evaluation (avoids extrapolation)
+        sfpi::vFloat ax = sfpi::min(sfpi::abs(x), ERFC_CLAMP);
+        sfpi::vFloat x2 = ax * ax;
+        sfpi::vFloat p = ERFC_C4;
+        p = p * x2 + ERFC_C3;
+        p = p * x2 + ERFC_C2;
+        p = p * x2 + ERFC_C1;
+        p = p * x2 + ERFC_C0;
+        sfpi::vFloat r = ax * p + 1.0f;
+        sfpi::vFloat t = (ERFC_T2 * ax + ERFC_T1) * ax + ERFC_T0;
+        // Strict > (a float >= is unreliable at the boundary on Quasar, issue #50208); the polynomial
+        // is accurate at the split point itself.
+        v_if(ax > ERFC_SPLIT) { r = sfpi::approx_exp(t); }
+        v_endif;
+        // erfc(-x) = 2 - erfc(x)
+        v_if(x < 0.0f) { r = 2.0f - r; }
+        v_endif;
+        sfpi::dst_reg[0] = r;
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest erfc op type: the loop of @ref calculate_erfc, which is not unrolled. */
+/** @brief Dest erfc op type: its own row loop, which is not unrolled. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -91,10 +107,19 @@ struct SfpuDestOp<ErfcMath, LAYOUT, ITERATIONS, TILE_SHAPE>
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void calculate() { calculate_erfc<ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<ErfcMath, 1 /*ITERATIONS*/>(math_setup<ErfcMath>(), Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
 };
 
-// Reset the counters; erfc has no constant to program.
 template <bool APPROXIMATION_MODE>
 void erfc_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
