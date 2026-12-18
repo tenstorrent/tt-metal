@@ -49,13 +49,77 @@ def stream(url, model, prompt, n, **kw):
     return text, len(times), ttft, tpot
 
 
+def stream_ids(url, model, ids, n):
+    """Streamed greedy completion from token ids, ignore_eos; per-chunk arrival times and token counts (usage)."""
+    body = {
+        "model": model,
+        "prompt": ids,
+        "max_tokens": n,
+        "temperature": 0,
+        "stream": True,
+        "ignore_eos": True,
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    }
+    t0 = time.time()
+    pts, usage = [], None
+    with requests.post(f"{url}/v1/completions", json=body, stream=True, timeout=3600) as r:
+        for line in r.iter_lines():
+            if not line or not line.startswith(b"data: ") or line == b"data: [DONE]":
+                continue
+            j = json.loads(line[6:])
+            if j.get("usage"):
+                usage = j["usage"]
+            if j.get("choices"):
+                pts.append((time.time() - t0, (j.get("usage") or {}).get("completion_tokens")))
+    ttft = pts[0][0]
+    ntok = usage["completion_tokens"] if usage else len(pts)
+    tpot = (pts[-1][0] - ttft) / (ntok - 1) if ntok > 1 else None
+    return dict(
+        ttft_s=round(ttft, 4),
+        ms_per_token=round(1e3 * tpot, 3) if tpot else None,
+        tokens=ntok,
+        chunks=len(pts),
+        prompt_tokens=usage.get("prompt_tokens") if usage else None,
+        cached=((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens"),
+    )
+
+
+def speed(U, M, lens):
+    """128 in / 128 out, 1 user, warm (random prompt ids each run: no prefix hit), then cold TTFT at long prompts."""
+    import random
+
+    rng = random.Random(1)
+    ids = lambda n: [rng.randrange(1000, 150000) for _ in range(n)]  # noqa: E731
+    stream_ids(U, M, ids(128), 16)  # warm-up
+    runs = [stream_ids(U, M, ids(128), 128) for _ in range(3)]
+    ttft = sum(r["ttft_s"] for r in runs) / len(runs)
+    tpot = sum(r["ms_per_token"] for r in runs) / len(runs)
+    out(
+        {
+            "check": "speed_128_128",
+            "runs": runs,
+            "mean_ttft_s": round(ttft, 4),
+            "mean_ms_per_token": round(tpot, 3),
+            "tok_s_per_user": round(1e3 / tpot, 2),
+        }
+    )
+    for n in lens:
+        out({"check": f"ttft_cold_{n}", **stream_ids(U, M, ids(n), 2)})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--speed", default=None, help="comma list of cold TTFT lengths: run the speed checks first")
+    ap.add_argument("--speed-only", action="store_true")
     a = ap.parse_args()
     U, M = a.url, a.model
+    if a.speed is not None:
+        speed(U, M, [int(x) for x in a.speed.split(",") if x])
+        if a.speed_only:
+            return
 
     out({"check": "models", "data": requests.get(f"{U}/v1/models", timeout=30).json()})
 

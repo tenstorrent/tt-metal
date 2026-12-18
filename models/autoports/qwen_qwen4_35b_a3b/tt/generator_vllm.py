@@ -431,7 +431,10 @@ class FusedDecodeBackend(DecodeBackend):
         self.t = dict(inputs=0.0, read=0.0, ple=0.0, emb_up=0.0, call=0.0, gap=0.0)
         self.n_gap = 0
         self._t_end = None
-        self.sync_each = os.environ.get("QWEN4_FUSED_SYNC", "0") == "1"
+        # Host waits for each step's end before the next is enqueued: without it, back-to-back exec_b -> exec_a hangs
+        # within a few steps (GDN / all-reduce wait, logs/vllm_fused_test*.log.triage). Costs ~0: read_tokens after
+        # exec_a already blocks every step. QWEN4_FUSED_SYNC=0 restores the plain enqueue (diagnosis).
+        self.sync_each = os.environ.get("QWEN4_FUSED_SYNC", "1") == "1"
 
     def warmup(self, enable_trace):
         for B, d in self.dec.items():
@@ -546,7 +549,7 @@ class FusedDecodeBackend(DecodeBackend):
         write_emb(d.ple_emb, emb, ad.mesh)
         tc4 = time.perf_counter()
         d.exec_b(logits=host_sampled)
-        if self.sync_each:  # diagnosis only (QWEN4_FUSED_SYNC=1): host waits for every step
+        if self.sync_each:
             ttnn.synchronize_device(ad.mesh)
         self.step_id += 1
         out = _FusedOut(self.step_id, B, Bk, not host_sampled)

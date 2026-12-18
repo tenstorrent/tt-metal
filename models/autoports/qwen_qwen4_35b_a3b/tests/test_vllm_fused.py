@@ -108,6 +108,13 @@ def main():
         div = next((i for i in range(len(gen)) if ref_ids[i] != gen[i]), None)
         top2 = torch.topk(ref.float(), 2, dim=-1).values
         margin_at_div = None if div is None else float(top2[div, 0] - top2[div, 1])
+        if div is not None:
+            pr = torch.softmax(ref[div].float(), -1)
+            print(
+                f"[check] at divergence: ref p(top1)={float(pr.max()):.3f}, ref p(device token {gen[div]})="
+                f"{float(pr[gen[div]]):.3f}, device token rank {int((pr > pr[gen[div]]).sum())}",
+                flush=True,
+            )
         print(
             f"[check] greedy device decode vs teacher-forced prefill: agree {div if div is not None else len(gen)}"
             f"/{len(gen)} tokens; first divergence {div} (ref top1-top2 logit margin there {margin_at_div})",
