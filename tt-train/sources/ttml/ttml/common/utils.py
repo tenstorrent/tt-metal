@@ -20,6 +20,7 @@ import ttml
 
 BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
 FINITE_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
+NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
 
 
 def native_dtype(dt: np.dtype) -> np.dtype:
@@ -27,12 +28,7 @@ def native_dtype(dt: np.dtype) -> np.dtype:
     return dt if dt.byteorder in ("=", "|") else dt.newbyteorder("=")
 
 
-def iter_bounded_chunks(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarray]:
-    """Yield C-order slices of *arr* each bounded to ~*block_elems* elements.
-
-    Slices along the first axis with extent > 1 (recursing inward if one slice still exceeds *block_elems*) so
-    non-contiguous 4-D ``(1, 1, R, C)`` tensors and strided views stay within the block memory budget.
-    """
+def _iter_bounded_chunks_validated(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarray]:
     if arr.size <= block_elems:
         yield arr
         return
@@ -47,8 +43,20 @@ def iter_bounded_chunks(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarra
                 yield arr[prefix + (slice(s, s + step),)]
             return
         for idx in range(dim):
-            yield from iter_bounded_chunks(arr[prefix + (slice(idx, idx + 1),)], block_elems)
+            yield from _iter_bounded_chunks_validated(arr[prefix + (slice(idx, idx + 1),)], block_elems)
         return
+
+
+def iter_bounded_chunks(arr: np.ndarray, block_elems: int) -> Iterator[np.ndarray]:
+    """Yield C-order slices of *arr* each bounded to ~*block_elems* elements.
+
+    Slices along the first axis with extent > 1 (recursing inward if one slice still exceeds *block_elems*) so
+    non-contiguous 4-D ``(1, 1, R, C)`` tensors and strided views stay within the block memory budget.
+    """
+    validated = validate_int_arg(block_elems, "block_elems")
+    if validated <= 0:
+        raise ValueError(f"block_elems must be positive, got {validated}")
+    return _iter_bounded_chunks_validated(arr, validated)
 
 
 def finite_range(
@@ -64,13 +72,15 @@ def finite_range(
     reductions on ``ml_dtypes.bfloat16``). When *stop_on_nonfinite* is True, returns ``(blo, bhi)`` immediately on the
     first block containing NaN/Inf; otherwise skips non-finite elements and returns ``(None, None)`` if none are finite.
     """
-    step = FINITE_RANGE_BLOCK if block_elems is None else block_elems
+    step = FINITE_RANGE_BLOCK if block_elems is None else validate_int_arg(block_elems, "block_elems")
+    if step <= 0:
+        raise ValueError(f"block_elems must be positive, got {step}")
     lo = hi = None
     if arr.flags.c_contiguous or arr.flags.f_contiguous:
         flat = arr.ravel(order="K")
         blocks: Iterator[np.ndarray] = (flat[s : s + step] for s in range(0, arr.size, step))
     else:
-        blocks = (np.ascontiguousarray(chunk) for chunk in iter_bounded_chunks(arr, step))
+        blocks = (np.ascontiguousarray(chunk) for chunk in _iter_bounded_chunks_validated(arr, step))
     for raw_blk in blocks:
         blk = raw_blk.astype(np.float32) if widen_f32 else raw_blk
         blo, bhi = blk.min(), blk.max()
@@ -90,7 +100,8 @@ def finite_range(
 
 def range_fits_dtype(lo: Any, hi: Any, target: np.dtype) -> bool:
     """True when finite bounds *lo* and *hi* remain finite after casting to *target*."""
-    return bool(np.isfinite(np.asarray(lo).astype(target)) and np.isfinite(np.asarray(hi).astype(target)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        return bool(np.isfinite(np.asarray(lo).astype(target)) and np.isfinite(np.asarray(hi).astype(target)))
 
 
 def has_rope_scaling(rs: Any) -> bool:
@@ -275,8 +286,12 @@ def validate_rope_shape(
 ) -> tuple[int, int, int | None]:
     """Validate RoPE tensor *shape* against *num_heads* and optional *rotary_dim*, returning ``(heads, per_head, rdim)``."""
     if len(shape) < 1 or (max_ndim is not None and len(shape) > max_ndim):
+        if max_ndim == 1:
+            raise error_cls(f"{prefix}applies to 1-D tensors, got shape {shape}")
         if max_ndim == 2:
             raise error_cls(f"{prefix}applies to 1-D or 2-D tensors, got shape {shape}")
+        if max_ndim is not None:
+            raise error_cls(f"{prefix}applies to 1-D..{max_ndim}-D tensors, got shape {shape}")
         raise error_cls(f"{prefix}expected at least a 1-D array, got shape {shape}")
     heads = validate_int_arg(num_heads, heads_name)
     if heads <= 0:

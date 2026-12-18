@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import BF16_DTYPE as _BF16, has_rope_scaling
+from ttml.common.utils import BF16_DTYPE as _BF16, NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES, has_rope_scaling
 from ttml.formats import (
     AddOffset,
     FormatSpec,
@@ -55,9 +55,6 @@ def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
             raise ValueError(f"{source} keys and values must be non-empty strings")
         validated[key] = value
     return validated
-
-
-_NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
 
 
 def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
@@ -395,7 +392,7 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
         raise TypeError(f"rule must be a WeightRule, got {type(rule).__name__}")
     if not isinstance(transform, (dcp.Identity, dcp.Pad, dcp.Segments)):
         raise TypeError(f"transform must be a DCP Transform, got {type(transform).__name__}")
-    if isinstance(tp_split, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(tp_split, Sequence):
+    if isinstance(tp_split, _NON_SEQ_ITERABLES) or not isinstance(tp_split, Sequence):
         raise TypeError(f"tp_split must be a sequence of positive ints, got {type(tp_split).__name__}")
     if len(rule.ttml.tensors) != 1 or len(rule.target.tensors) < 2:
         return

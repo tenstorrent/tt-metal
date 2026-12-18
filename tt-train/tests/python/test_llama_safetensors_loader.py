@@ -1064,6 +1064,19 @@ class TestWeightRulesAndTransforms:
             RopePermute(2, rotary_dim=3)
         with expect_error(ValueError, "exceeds rows per head"):
             WeightRule.one_to_one("p", "w", (8, 2), transforms=(RopePermute(2, rotary_dim=6),))
+        with expect_error(ValueError, "1-D or 2-D tensors"):
+            WeightRule.one_to_one("p", "w", (2, 4, 2), transforms=(RopePermute(2),))
+        from types import SimpleNamespace
+        from ttml.common.utils import has_rope_scaling, validate_rope_shape
+
+        with expect_error(ValueError, "1-D tensors"):
+            validate_rope_shape((4, 2), 2, max_ndim=1)
+        with expect_error(ValueError, "1-D..3-D tensors"):
+            validate_rope_shape((1, 2, 4, 2), 2, max_ndim=3)
+        assert has_rope_scaling(None) is False
+        assert has_rope_scaling(SimpleNamespace(scaling_factor=8.0, original_context_length=0)) is False
+        assert has_rope_scaling(SimpleNamespace(scaling_factor=0.0, original_context_length=8192)) is False
+        assert has_rope_scaling(SimpleNamespace(scaling_factor=8.0, original_context_length=8192)) is True
         with expect_error(ValueError, "finite"):
             AddOffset(float("nan"))
         with expect_error(TypeError, "must be a finite float"):
@@ -2023,6 +2036,12 @@ class TestLoad:
                 hf_format.load(model, ckpt, spec=fused_i8_spec)
         assert reshard_calls[0] == 0 and cached_shards and not placed
 
+        # Spec mapping a parameter absent from the model fails before FSDP reshard.
+        unknown_param_spec = HfSpec(rules=(WeightRule.one_to_one("no_such_param", "a", (4, 2)),))
+        with expect_error(RuntimeError, "the spec maps parameters the model does not have"):
+            hf_format.load(model, tmp_path, spec=unknown_param_spec)
+        assert reshard_calls[0] == 0 and cached_shards and not placed
+
         # Direct checkpoint hit wins over aliases, and tied aliases work in allow_row_padding / slice_rows.
         d_alias_prio = tmp_path / "alias_prio"
         d_alias_prio.mkdir()
@@ -2252,6 +2271,22 @@ class TestLoad:
         ), dc_dis_err
         assert reshards == [0, 0], "divergent callable dataclass must fail BEFORE FSDP reshard"
 
+        # SimpleNamespace containing callables, sets, and self-cycles hashes process-stably without ASLR addresses.
+        from types import SimpleNamespace
+        from ttml.formats.hf import _reader as reader_mod
+
+        def _ns_helper(x):
+            return x
+
+        ns_a = SimpleNamespace(cb=_ns_helper, keys={"alpha", "beta", "gamma"})
+        ns_b = SimpleNamespace(keys={"gamma", "alpha", "beta"}, cb=_ns_helper)
+        sig_a = reader_mod._arg_sig(ns_a)
+        sig_b = reader_mod._arg_sig(ns_b)
+        assert sig_a == sig_b and "0x" not in str(sig_a)
+        ns_cyc = SimpleNamespace()
+        ns_cyc.self_ref = ns_cyc
+        assert "cycle" in str(reader_mod._arg_sig(ns_cyc))
+
         def run_two_custom(group, _fake):
             tls.rank = group.rank
             tls.group = group
@@ -2302,6 +2337,35 @@ class TestLoad:
 
         grpo_res, grpo_err = run_ranks(2, grpo_remote_rollout)
         assert not grpo_err and grpo_res == {0: ("p1", "p2"), 1: b"ready"}, (grpo_res, grpo_err)
+
+        # Verify grpo_ttml_model._build_llama passes ranks=[TTML_RANK] to load_from_safetensors.
+        from types import SimpleNamespace
+        import ttml.trainers.grpo_trainer.grpo_ttml_model as grpo_model_mod
+        from ttml.trainers.grpo_trainer.remote_rollout.weight_bridge import TTML_RANK
+
+        seen_ranks: list[object] = []
+        fake_src = tmp_path / "grpo_hf"
+        fake_src.mkdir()
+        monkeypatch.setattr(
+            grpo_model_mod, "LlamaConfig", SimpleNamespace(from_hf=lambda *a, **kw: SimpleNamespace(vocab_size=128))
+        )
+        monkeypatch.setattr(grpo_model_mod, "Llama", lambda cfg: SimpleNamespace(parameters=lambda: {}))
+        monkeypatch.setattr(grpo_model_mod, "apply_precision", lambda m, p: None)
+        monkeypatch.setattr(
+            grpo_model_mod,
+            "load_from_safetensors",
+            lambda m, p, *, ranks=None: seen_ranks.append(ranks) or "ok",
+        )
+        import transformers
+
+        monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, src: [0] * 16))
+        grpo_model_mod._build_llama(
+            SimpleNamespace(max_sequence_length=64, dropout_prob=0.0, runner_type="default"),
+            SimpleNamespace(enable_ddp=False),
+            str(fake_src),
+            None,
+        )
+        assert seen_ranks == [[TTML_RANK]]
 
 
 class TestWrite:
@@ -3721,6 +3785,8 @@ class TestExportFromCheckpointValidation:
             hf_format.export_from_checkpoint(ckpt, (ModelWithSpec, object()), tmp_path / "out")
         assert seen == ["a"]
 
+        with expect_error(TypeError, "spec is required when no live model is provided"):
+            hf_format.export_from_checkpoint(ckpt, None, tmp_path / "out")
         with expect_error(TypeError, "spec must be an HfSpec"):
             hf_format.export_from_checkpoint(ckpt, "not-a-spec", tmp_path / "out")
         with expect_error(TypeError, "must return an HfSpec"):

@@ -328,6 +328,15 @@ def _arg_sig(value: Any, _seen: frozenset[int] = frozenset()) -> Any:
         return ("ndarray", list(value.shape), str(value.dtype), crc)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _dataclass_sig(value, _seen)
+    if isinstance(value, types.SimpleNamespace):
+        obj_id = id(value)
+        if obj_id in _seen:
+            return ("cycle", "SimpleNamespace")
+        next_seen = _seen | {obj_id}
+        return (
+            "SimpleNamespace",
+            sorted((k, _arg_sig(v, next_seen)) for k, v in vars(value).items()),
+        )
     if callable(value):
         return _callable_sig(value, _seen)
     if isinstance(value, (list, tuple, set, frozenset, Mapping)):
@@ -426,7 +435,7 @@ def load(
     * *canonical_name*: override ``spec.canonical_name`` when opening a path *directory*.
     * *aliases*: fallback ``{expected_hf_name: checkpoint_key}`` entries merged over ``spec.aliases`` and
       ``HfLoadPlan.aliases`` (caller wins per key).
-    * *allow_row_padding*: parameter names permitted to zero-pad leading rows up to their canonical shape. When
+    * *allow_row_padding*: parameter names permitted to zero-pad trailing rows up to their canonical shape. When
       ``None`` (default), inherits ``HfLoadPlan.allow_row_padding``; pass an explicit iterable (including ``()``) to
       override the plan.
     * *slice_rows*: 1-to-1 untransformed 2-D parameter names whose checkpoint tensor may have more rows than the spec
