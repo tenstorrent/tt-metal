@@ -30,74 +30,127 @@ FORCE_INLINE void list_init(uint32_t addr) {
     }
 }
 
-// insert during the scan: ids arrive in ascending order, so a strict key compare keeps ties lowest-id first
-FORCE_INLINE void insert_scan(int32_t* k, uint32_t* id, int32_t key, uint32_t v) {
-    int32_t p = K - 1;
-    while (p > 0 && key > k[p - 1]) {
-        k[p] = k[p - 1];
-        id[p] = id[p - 1];
-        p--;
-    }
-    k[p] = key;
-    id[p] = v;
-}
-
+// Order: better = larger key, then smaller id. Per-row lists are kept as min-heaps (worst at the root) while
+// scanning / merging, and heap-sorted (best first) when a sorted list is needed.
 FORCE_INLINE bool better(int32_t ka, uint32_t ia, int32_t kb, uint32_t ib) { return ka > kb || (ka == kb && ia < ib); }
 
-FORCE_INLINE void insert_tie(int32_t* k, uint32_t* id, int32_t key, uint32_t v) {
-    int32_t p = K - 1;
-    while (p > 0 && better(key, v, k[p - 1], id[p - 1])) {
-        k[p] = k[p - 1];
-        id[p] = id[p - 1];
-        p--;
+// put (kk, ii) at the root (replacing the worst) and restore the heap of n entries
+FORCE_INLINE void sift_root(int32_t* k, uint32_t* id, int32_t kk, uint32_t ii, uint32_t n = K) {
+    uint32_t pos = 0;
+    while (true) {
+        uint32_t c = 2 * pos + 1;
+        if (c >= n) {
+            break;
+        }
+        if (c + 1 < n && better(k[c], id[c], k[c + 1], id[c + 1])) {
+            c++;  // the worse child
+        }
+        if (!better(kk, ii, k[c], id[c])) {
+            break;
+        }
+        k[pos] = k[c];
+        id[pos] = id[c];
+        pos = c;
     }
-    k[p] = key;
-    id[p] = v;
+    k[pos] = kk;
+    id[pos] = ii;
 }
 
-// merge sorted list `in` into sorted list `out` (both 256 B lists), keeping the best K
-FORCE_INLINE void merge_into(uint32_t out, uint32_t in) {
-    int32_t* ok = reinterpret_cast<int32_t*>(out);
-    uint32_t* oi = reinterpret_cast<uint32_t*>(out + 128);
+// heap (worst at root) -> sorted best first, in place
+FORCE_INLINE void heap_sort(uint32_t addr) {
+    int32_t* k = reinterpret_cast<int32_t*>(addr);
+    uint32_t* id = reinterpret_cast<uint32_t*>(addr + 128);
+    for (uint32_t end = K - 1; end > 0; end--) {
+        const int32_t kk = k[end];
+        const uint32_t ii = id[end];
+        k[end] = k[0];
+        id[end] = id[0];
+        sift_root(k, id, kk, ii, end);
+    }
+}
+
+// heap at `heap` += candidates of list `in` (sorted: stop at the first one that does not enter)
+FORCE_INLINE void heap_merge(uint32_t heap, uint32_t in, bool sorted) {
+    int32_t* k = reinterpret_cast<int32_t*>(heap);
+    uint32_t* id = reinterpret_cast<uint32_t*>(heap + 128);
     const int32_t* ik = reinterpret_cast<const int32_t*>(in);
     const uint32_t* ii = reinterpret_cast<const uint32_t*>(in + 128);
     for (uint32_t i = 0; i < K; i++) {
         const int32_t kk = ik[i];
-        const uint32_t v = ii[i];
-        if (!better(kk, v, ok[K - 1], oi[K - 1])) {
-            break;
+        if (kk < k[0]) {
+            if (sorted) {
+                break;
+            }
+            continue;
         }
-        insert_tie(ok, oi, kk, v);
+        const uint32_t v = ii[i];
+        if (!better(kk, v, k[0], id[0])) {
+            if (sorted) {
+                break;
+            }
+            continue;
+        }
+        sift_root(k, id, kk, v);
     }
 }
 
-// Scan one fp32 32x32 logits tile (vocab ids gid0 .. gid0+31 in its columns) into the per-row lists at `cand`
-// (row r at cand + r*256), rows 0..B-1. Tile layout: faces of 16x16, face = 2*(r>=16) + (c>=16).
+// two sorted lists -> sorted best K into out (out must not alias a or b)
+FORCE_INLINE void merge2(uint32_t out, uint32_t a, uint32_t b) {
+    const int32_t* ak = reinterpret_cast<const int32_t*>(a);
+    const uint32_t* ai = reinterpret_cast<const uint32_t*>(a + 128);
+    const int32_t* bk = reinterpret_cast<const int32_t*>(b);
+    const uint32_t* bi = reinterpret_cast<const uint32_t*>(b + 128);
+    int32_t* ok = reinterpret_cast<int32_t*>(out);
+    uint32_t* oi = reinterpret_cast<uint32_t*>(out + 128);
+    uint32_t p = 0, q = 0;
+    for (uint32_t i = 0; i < K; i++) {
+        if (better(ak[p], ai[p], bk[q], bi[q])) {
+            ok[i] = ak[p];
+            oi[i] = ai[p];
+            p++;
+        } else {
+            ok[i] = bk[q];
+            oi[i] = bi[q];
+            q++;
+        }
+    }
+}
+
+// Scan one fp32 32x32 logits tile (vocab ids gid0 .. gid0+31 in its columns) into the per-row heaps at `cand`
+// (row r at cand + r*256), rows 0..B-1. Tile layout: faces of 16x16, face = 2*(r>=16) + (c>=16). Ids arrive in
+// ascending order, so a candidate equal to the root never enters (the lower id already in wins).
 FORCE_INLINE void scan_tile(uint32_t tile, uint32_t cand, uint32_t B, uint32_t gid0) {
     for (uint32_t r = 0; r < B; r++) {
         int32_t* k = reinterpret_cast<int32_t*>(cand + r * LIST_BYTES);
         uint32_t* id = reinterpret_cast<uint32_t*>(cand + r * LIST_BYTES + 128);
         const int32_t* row = reinterpret_cast<const int32_t*>(tile) + (r >> 4) * 512 + (r & 15) * 16;
-        int32_t thr = k[K - 1];
+        int32_t thr = k[0];
         for (uint32_t h = 0; h < 2; h++) {
             const int32_t* v = row + h * 256;
             const uint32_t g = gid0 + h * 16;
             if (thr >= 0) {
                 // threshold is a positive float: raw bits compare as int32 (negative floats are negative ints)
-#pragma GCC unroll 16
+                int32_t m = v[0];
+#pragma GCC unroll 15
+                for (uint32_t c = 1; c < 16; c++) {
+                    m = v[c] > m ? v[c] : m;
+                }
+                if (m <= thr) {
+                    continue;
+                }
                 for (uint32_t c = 0; c < 16; c++) {
                     const int32_t x = v[c];
                     if (x > thr) {
-                        insert_scan(k, id, x, g + c);
-                        thr = k[K - 1];
+                        sift_root(k, id, x, g + c);
+                        thr = k[0];
                     }
                 }
             } else {
                 for (uint32_t c = 0; c < 16; c++) {
                     const int32_t x = f2key((uint32_t)v[c]);
                     if (x > thr) {
-                        insert_scan(k, id, x, g + c);
-                        thr = k[K - 1];
+                        sift_root(k, id, x, g + c);
+                        thr = k[0];
                     }
                 }
             }

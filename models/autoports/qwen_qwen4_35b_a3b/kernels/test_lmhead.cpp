@@ -51,7 +51,9 @@ constexpr uint32_t NBANK = NCT("nbank");  // DRAM banks
 constexpr uint32_t CPB = NCT("cpb");      // column tiles per bank (3880 / 8)
 constexpr uint32_t RNOC = NCT("rnoc");    // NOC for weight reads
 constexpr uint32_t DBG_LOGITS = NCT("dbg_logits");
-constexpr uint32_t GATE = NCT("gate");  // LM stream waits until every mixer core has its inputs
+constexpr uint32_t GATE = NCT("gate");
+constexpr uint32_t SORT_B =
+    8;  // B <= SORT_B: cores send sorted lists  // LM stream waits until every mixer core has its inputs
 constexpr uint32_t WT_BYTES = 1088;  // bfp8 tile
 
 // common args
@@ -346,6 +348,13 @@ void kernel_main() {
             }
             cb_pop_front(cb_lg, 1);
         }
+        // small batches: sort the lists so the merger can stop early in each list
+        const bool sorted = B <= SORT_B;
+        if (sorted) {
+            for (uint32_t r = 0; r < B; r++) {
+                lm::heap_sort(cand + r * lm::LIST_BYTES);
+            }
+        }
         stamp<cb_ts>(5);
         asm volatile("" ::: "memory");
         // send row r's list to its merger, slot li
@@ -365,13 +374,14 @@ void kernel_main() {
         // ---------------------------------------------------------------- merger of row mrow
         if (merger) {
             const uint32_t L = ca(A_L);
-            const uint32_t out = scr, rem = scr + 256, par = scr + 512;
+            const uint32_t out = scr, rem = scr + 256, par = scr + 512, fin = scr + 768;
             lm::list_init(out);
             wait_sem(s_mrg, L);
             invalidate_l1_cache();
             for (uint32_t l = 0; l < L; l++) {
-                lm::merge_into(out, mrg + l * lm::LIST_BYTES);
+                lm::heap_merge(out, mrg + l * lm::LIST_BYTES, sorted);
             }
+            lm::heap_sort(out);
             stamp<cb_ts>(7);
             asm volatile("" ::: "memory");
             const uint32_t xx = ca(A_XCX), xy = ca(A_XCY);
@@ -381,10 +391,10 @@ void kernel_main() {
             noc_async_read(
                 get_noc_addr(xx, xy, get_write_ptr(cb_xr) + ca(A_RSEL) + mrow * lm::LIST_BYTES), rem, lm::LIST_BYTES);
             noc_async_read_barrier();
-            lm::merge_into(out, rem);
+            lm::merge2(fin, out, rem);
             volatile tt_l1_ptr int32_t* p = reinterpret_cast<volatile tt_l1_ptr int32_t*>(par);
-            const uint32_t i = lm::sample(out, p);
-            const uint32_t tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out + 128)[i];
+            const uint32_t i = lm::sample(fin, p);
+            const uint32_t tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fin + 128)[i];
             noc_inline_dw_write(get_noc_addr(xx, xy, get_write_ptr(cb_tok) + 4 * mrow), tok);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(xx, xy, get_semaphore(SEM_TOK)), 1);
@@ -394,13 +404,13 @@ void kernel_main() {
             const InterleavedAddrGen<true> gp{.bank_base_address = ca(A_PAR), .page_size = 64};
             noc_async_write(par, gp.get_noc_addr(mrow), 64);
             if (ca(A_DBGTOPK)) {
-                int32_t* k = reinterpret_cast<int32_t*>(out);
+                int32_t* k = reinterpret_cast<int32_t*>(fin);
                 for (uint32_t q = 0; q < lm::K; q++) {
                     k[q] = (int32_t)lm::key2f(k[q]);
                 }
                 asm volatile("" ::: "memory");
                 const InterleavedAddrGen<true> gd{.bank_base_address = ca(A_DBG), .page_size = 256};
-                noc_async_write(out, gd.get_noc_addr(mrow), 256);
+                noc_async_write(fin, gd.get_noc_addr(mrow), 256);
             }
             noc_async_write_barrier();
             noc_async_atomic_barrier();

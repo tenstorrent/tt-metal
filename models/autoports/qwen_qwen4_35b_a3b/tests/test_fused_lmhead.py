@@ -190,13 +190,46 @@ def bank_readers(md, R, noc):
     return out
 
 
+def bank_rows(md, R, noc):
+    """Each DRAM bank gets its own worker row (its optimal worker's row; of two banks sharing a row the right one moves
+    to a free neighbouring row), R readers nearest the optimal worker's column."""
+    best = None
+    for c in range(md.get_num_devices()):
+        a = md.get_optimal_dram_bank_to_logical_worker_assignment(noc, ttnn.MeshCoordinate(0, c))
+        ws = [a[b] for b in sorted(a)] if isinstance(a, dict) else list(a)
+        east = sum(w.x for w in ws)
+        if best is None or east > best[0]:
+            best = (east, ws)
+    opt = best[1]
+    rows = {}
+    taken = set()
+    for b in sorted(range(len(opt)), key=lambda b: opt[b].x):
+        y = opt[b].y
+        if y in taken:
+            for dy in (-1, 1, -2, 2):
+                if 0 <= y + dy < GRID_Y and y + dy not in taken and y + dy not in {w.y for w in opt}:
+                    y = y + dy
+                    break
+        assert y not in taken
+        taken.add(y)
+        rows[b] = y
+    out = {}
+    for b, w in enumerate(opt):
+        xs = [x for x in range(GRID_X) if (x, rows[b]) != HUB]
+        xs.sort(key=lambda x: (abs(x - w.x), x))
+        assert len(xs) >= R
+        out[b] = [(x, rows[b]) for x in xs[:R]]
+    return out
+
+
 class Plan:
     def __init__(self, md, R, W, NBUF, rnoc):
         self.R, self.W, self.NBUF, self.rnoc = R, W, NBUF, rnoc
         nbank = md.dram_grid_size().x
         assert NT % nbank == 0
         self.nbank, self.cpb = nbank, NT // nbank
-        readers = bank_readers(md, R, ttnn.NOC.NOC_0 if rnoc == 0 else ttnn.NOC.NOC_1)
+        place = bank_rows if os.environ.get("PLACE", "rows") == "rows" else bank_readers
+        readers = place(md, R, ttnn.NOC.NOC_0 if rnoc == 0 else ttnn.NOC.NOC_1)
         self.lm = []  # (x, y, bank, c0, ncol)
         for b in range(nbank):
             for i, (x, y) in enumerate(readers[b]):
