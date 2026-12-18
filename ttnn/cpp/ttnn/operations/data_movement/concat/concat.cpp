@@ -428,6 +428,12 @@ PreparedConcat prepare_concat(
     const std::optional<MemoryConfig>& memory_config,
     unsigned int groups) {
     TT_FATAL(!input_tensors.empty(), "ttnn.concat: expected a non-empty list of Tensors!");
+    for (std::size_t i = 0; i < input_tensors.size(); ++i) {
+        TT_FATAL(
+            input_tensors[i].storage_type() == ttnn::StorageType::DEVICE,
+            "ttnn.concat: input tensor {} must be on device",
+            i);
+    }
     TT_FATAL(groups > 0, "ttnn.concat: groups must be greater than 0");
     const auto mem_config =
         memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);  // should match input tensor memory config when unpopulated
