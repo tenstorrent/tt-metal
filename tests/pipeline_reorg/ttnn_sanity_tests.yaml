@@ -31,6 +31,7 @@
     "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_rm_ragged_nd_shards_prim_path[h_ragged_full_width-dims=(1, 0, 3, 2)-default-dtype=DataType.BFLOAT16]"
     "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_transpose_rm_padded_width_height_sharded[b2_h64-output_shard-op=transpose-dtype=DataType.BFLOAT16]"
     tests/ttnn/unit_tests/operations/data_movement/test_slice.py::test_slice_usecase1
+    tests/ttnn/unit_tests/operations/data_movement/test_slice_write.py::test_slice_write_tiled_interleaved_cache_hit_across_offsets
     tests/ttnn/unit_tests/operations/data_movement/test_repeat.py::test_pc_with_different_shapes_in_sequence
     tests/ttnn/unit_tests/operations/data_movement/test_embedding.py::test_base_case
     tests/ttnn/unit_tests/operations/data_movement/test_backward_embedding.py::test_embedding_bw_with_program_cache

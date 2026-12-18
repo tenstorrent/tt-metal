@@ -29,6 +29,7 @@
 namespace ttnn::experimental::prim {
 
 using namespace tt::tt_metal;
+using namespace tt::tt_metal::experimental;
 
 namespace {
 

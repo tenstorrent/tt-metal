@@ -27,6 +27,7 @@
 namespace ttnn::experimental::prim {
 
 using namespace tt::tt_metal;
+using namespace tt::tt_metal::experimental;
 
 namespace {
 
@@ -121,13 +122,15 @@ ttnn::device_operation::ProgramArtifacts RebankRmFactory::create_program_artifac
     KernelSpec reader{
         .unique_id = RB_READER,
         .source = "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/dataflow/rebank_rm_reader.cpp",
-        .dfb_bindings = {DFBBinding{
-            .dfb_spec_name = RB_BLOCK,
-            .accessor_name = "block",
-            .endpoint_type = DFBEndpointType::PRODUCER,
-        }},
+        .dfb_bindings =
+            {DFBBinding{
+                .dfb_spec_name = RB_BLOCK,
+                .accessor_name = "block",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+            }},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = RB_INPUT, .accessor_name = "src"}},
-        .compile_time_args = {{"chunk", chunk}, {"chunks_per_row", chunks_per_row}, {"is_bf16", is_bf16_flag}},
+        .compile_time_args =
+            {{"chunk", chunk}, {"chunks_per_row", chunks_per_row}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -135,11 +138,12 @@ ttnn::device_operation::ProgramArtifacts RebankRmFactory::create_program_artifac
     KernelSpec writer{
         .unique_id = RB_WRITER,
         .source = "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/dataflow/rebank_rm_writer.cpp",
-        .dfb_bindings = {DFBBinding{
-            .dfb_spec_name = RB_BLOCK,
-            .accessor_name = "block",
-            .endpoint_type = DFBEndpointType::CONSUMER,
-        }},
+        .dfb_bindings =
+            {DFBBinding{
+                .dfb_spec_name = RB_BLOCK,
+                .accessor_name = "block",
+                .endpoint_type = DFBEndpointType::CONSUMER,
+            }},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = RB_OUTPUT, .accessor_name = "dst"}},
         .compile_time_args = {{"chunk", chunk}, {"is_bf16", is_bf16_flag}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_unit", "num_units"}},
