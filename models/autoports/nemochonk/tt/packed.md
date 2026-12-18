@@ -303,3 +303,37 @@ All generated IDs matched solo. Mean cold TTFT was 286.8 ms with
 eight users and 567.2 ms with sixteen users. This was a T2048 run.
 The independent width-sixteen HTTP check 1797600512 used T4096.
 Width eight stays opt-in.
+
+## Segmented GDP probe
+
+Estimate 0.25–0.35 agent h, actual 0.09 to CPU tests, pending device
+validation. In 1797609147 five T128 × B16 packed generator calls took
+440.21, 441.47, 440.17, 440.00 and 463.24 ms. They already share dense
+and expert work. Each GDP sublayer still ran sixteen separate times.
+In 1797607711 and 1797608622 the T128 synchronized GDP totals were
+16.43 and 16.17 ms per user. Subtracting the mean synchronized excess
+of 76–96 µs per program gives a rough 209–224 ms on this part of the
+packed path. Reading 986 MB of GDP weights per user at 400 GB/s takes
+39.4 ms for all users, and useful FPU work takes 13.3 ms. T4096 GDP
+costs 128–137 ms. Allowing for smaller streams suggests 68–76 ms
+at T2048, a potential 135 ms gain at full occupancy.
+
+`tt.check_packed --pack-prefill 16 --pack-gdp --trials 2` enables one
+2048-row GDP program per layer. Compare `--mode 2899390185467` and
+`--mode 5658840892669947` on the same packed and serial checks. It
+adds one replicated 128-byte table containing (state lane, valid rows)
+per user. It retains all physical credit, ring and projection indices,
+including the direct W1 path and three-slot scan. At each 128-row
+boundary convolution starts with zero history and the scan consumes
+the retained zero state. The final recurrent state and last three
+valid history rows go to the selected slot. Empty segments consume
+the whole fixed schedule without writing state. DSA retains the
+independent T128 path, as does GDP on the four-user fallback.
+
+Twelve generator tests passed. They include every length 1..128 with
+zero, one and two empty segments, five or six preparer groups and
+permuted slots. A temporary CPU mock compiled the scan writer with
+both gate formats and checked state/history addresses, panel count,
+and CB26 release across 74,304 segments including empty ones. The
+device trial must still match serial logits, all cache bytes and
+expert probes at shuffled slots, including the new ragged case.

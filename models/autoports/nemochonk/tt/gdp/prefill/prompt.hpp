@@ -14,6 +14,18 @@ struct Prompt {
     bool fresh;
 };
 
+#ifdef NEMO_PACK_ROWS
+// A cold packed trace has independent 128-row segments. Keep the page
+// resident on the reader or writer while their physical rings advance.
+static_assert(NEMO_PACK_ROWS == 128);
+template <uint32_t cb>
+inline Prompt segment_prompt(uint32_t head, uint32_t start) {
+    const auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb));
+    const uint32_t i = 2 * (start / NEMO_PACK_ROWS);
+    return {6 * words[i] + head, words[i + 1], true};
+}
+#endif
+
 // The trace's row capacity determines all producer/consumer counts. Only
 // valid rows contribute keys, values, decay and persistent history.
 template <uint32_t cb, uint32_t argument>
@@ -24,6 +36,9 @@ inline Prompt read_prompt(uint32_t head, uint32_t capacity) {
     noc_async_read(get_noc_addr_from_bank_id<true>(0, get_arg_val<uint32_t>(argument)), ptr, 128);
     noc_async_read_barrier();
     invalidate_l1_cache();
+#ifdef NEMO_PACK_ROWS
+    return segment_prompt<cb>(head, 0);
+#else
     auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr);
     // The second argument is an offset into the physical trace when
     // metadata supplies the absolute start of the whole prefill.
@@ -33,6 +48,7 @@ inline Prompt read_prompt(uint32_t head, uint32_t capacity) {
     }
     const uint32_t left = words[2] - offset;
     return {6 * words[1] + head, left < capacity ? left : capacity, words[0] == 0 && offset == 0};
+#endif
 #else
     return {6 * get_arg_val<uint32_t>(argument) + head, capacity, get_arg_val<uint32_t>(argument + 1) == 0};
 #endif

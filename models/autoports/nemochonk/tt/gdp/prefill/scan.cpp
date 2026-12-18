@@ -33,7 +33,12 @@ ALWI void read_state(uint32_t prev) {
     }
     emit(corrections, 2);
     cb_push_back(corrections, 2);
-    cb_pop_front(prev, 8);
+#ifdef NEMO_PACK_ROWS
+    if (prev != initial)
+#endif
+    {
+        cb_pop_front(prev, 8);
+    }
     cb_wait_front(corrections, 2);
 }
 
@@ -71,7 +76,12 @@ ALWI void update_state(uint32_t prev, bool last) {
         }
         emit(dest, count);
     }
-    cb_pop_front(prev, 8);
+#ifdef NEMO_PACK_ROWS
+    if (prev != original)
+#endif
+    {
+        cb_pop_front(prev, 8);
+    }
     cb_push_back(dest, 8);
     if (!last) {
         cb_push_back(exact, 8);
@@ -143,10 +153,23 @@ void kernel_main() {
     for (uint32_t i = 0; i < chunks; ++i) {
         cb_wait_front(input, 13);
         cb_wait_front(payload, 13);
+#ifdef NEMO_PACK_ROWS
+        constexpr uint32_t segment = NEMO_PACK_ROWS / 8;
+        const uint32_t local = i % segment;
+        // The two initial descriptors alias a single read-only zero
+        // state. The intermediate and final descriptors are disjoint.
+        read_state(local ? state : initial);
+        update_state(local ? exact : original, local + 1 == segment);
+#else
         read_state(i ? state : initial);
         update_state(i ? exact : original, i + 1 == chunks);
+#endif
         gate_output(i == 0 && get_arg_val<uint32_t>(1), (i + 1) % 4 == 0 || i + 1 == chunks);
     }
+#ifdef NEMO_PACK_ROWS
+    cb_pop_front(initial, 8);
+    cb_pop_front(original, 8);
+#endif
     cb_pop_front(scaler, 1);
     cb_pop_front(gamma_w, 2);
 }

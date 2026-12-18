@@ -6,6 +6,7 @@ import torch
 
 class Packed:
     segment = 128
+    pack_gdp = False
 
     def __init__(self, model, cache, width):
         from .gdp.mixer import ProjectionPair
@@ -20,6 +21,9 @@ class Packed:
         self.tokens = prompt.tokens
         self.host = prompt.host_tokens
         self.trace = None
+        # One (state slot, valid rows) pair per 128-token segment. The
+        # four-user fallback stays on the original serial mixer schedule.
+        self.gdp = rt.zeros(1, 32) if self.pack_gdp and width == 16 else None
         self.metadata = [rt.zeros(1, 32) for _ in range(width)]
         self.tables = [rt.zeros(*prompt.table.shape) for _ in range(width)]
         self.final = [rt.zeros(1, 32) for _ in range(width)]
@@ -46,14 +50,16 @@ class Packed:
                 src, dst = x[i % 3], x[(i + 1) % 3]
                 activation = exchange.scratch("mixer_input", rows, 3072)
                 update = exchange.scratch("mixer_update", rows, 3072)
-                for lane in range(width):
+                segmented = self.gdp is not None and kind == "M"
+                for lane in range(1 if segmented else width):
                     # Physical token rows are disjoint. Recurrent state and
                     # attention position both start from zero for this user.
                     op, _, _, _ = pair.bind(
                         activation,
-                        self.segment,
+                        rows if segmented else self.segment,
                         wide=(exchange, src, update, dst),
-                        metadata=self.metadata[lane],
+                        metadata=self.gdp if segmented else self.metadata[lane],
+                        packed_gdp=segmented,
                         cache=cache[i],
                         table=self.tables[lane],
                         row_offset=lane * self.segment,
@@ -100,7 +106,21 @@ class Packed:
             page.zero_()
             page[0, 2] = i * self.segment + 1
             self.rt.put(self.final[i], page.clone())
+        if self.gdp is not None:
+            self.rt.put(self.gdp, self.segment_table(chunks, lanes))
         self.rt.put(self.tokens, self.host)
+
+    @staticmethod
+    def segment_table(chunks, lanes):
+        # All active slot indices are supplied by the scheduler and the
+        # empty suffix must never write slot zero or any other cache line.
+        assert len(chunks) == len(lanes) <= 16 and len(set(lanes)) == len(lanes)
+        table = torch.zeros(1, 32, dtype=torch.int32)
+        for i, (tokens, lane) in enumerate(zip(chunks, lanes, strict=True)):
+            assert 0 <= lane < 16 and 0 < len(tokens) <= Packed.segment
+            table[0, 2 * i] = int(lane)
+            table[0, 2 * i + 1] = len(tokens)
+        return table
 
     def forward(self):
         for op in self.ops:

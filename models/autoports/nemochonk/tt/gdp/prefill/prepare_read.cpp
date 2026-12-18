@@ -83,7 +83,16 @@ void kernel_main() {
         // completion time in slot 7 and publishes after its final block.
         const uint32_t base = start == first * 8 ? 0 : start == (first + groups) * 8 ? 8 : 16;
         stamps.mark(base);
+#ifdef NEMO_PACK_ROWS
+        // Preserve global chunk numbering for peer selection, credit
+        // slots, W1 placement and writeback of the final history rows.
+        const auto local = segment_prompt<41>(head, start);
+        const uint32_t row = start % NEMO_PACK_ROWS;
+        const uint32_t left = local.count > row ? local.count - row : 0;
+#else
+        const uint32_t row = start;
         const uint32_t left = meta.count > start ? meta.count - start : 0;
+#endif
         const uint32_t valid = left < 8 ? left : 8;
         cb_reserve_back(25, 11);
 #ifndef NEMO_OVERLAP_PREPARE
@@ -99,8 +108,15 @@ void kernel_main() {
 #endif
             noc_async_read_barrier();
         }
+#ifdef NEMO_PACK_ROWS
+        // The first three history rows may still contain another user's
+        // data when CB25 wraps, including on a completely full chunk.
+        if (!row && start && valid == 8) {
+            zeros(raw, 3 * 2048);
+        }
+#endif
         for (uint32_t i = 0; i < 3; ++i) {
-            if (fresh && start == 0) {
+            if (fresh && row == 0) {
                 continue;
             }
 #ifdef NEMO_DIRECT_W1

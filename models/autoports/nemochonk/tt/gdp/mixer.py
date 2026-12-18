@@ -584,8 +584,12 @@ class ProjectionPair:
         table=None,
         row_offset=0,
         attention_offset=None,
+        packed_gdp=False,
     ):
         stage = self.stage
+        if packed_gdp:
+            assert not self.dsa and rows == 2048 and not (start or row_offset or lane)
+            assert self.mode & 65536 and wide is not None and cache is not None and metadata is not None
 
         def temp(tag, width, pages=1):
             if wide is not None:
@@ -804,6 +808,7 @@ class ProjectionPair:
                 grouped_state=bool(self.mode & (1 << 40)),
                 column_norm=bool(self.mode & (1 << 41)),
                 pipeline_scan=streaming and bool(self.mode & (1 << 44)),
+                packed_gdp=packed_gdp,
                 lane=lane,
                 start=start,
                 metadata=metadata,

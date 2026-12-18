@@ -82,6 +82,7 @@ def stage(
     grouped_state=False,
     column_norm=False,
     pipeline_scan=False,
+    packed_gdp=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -90,6 +91,9 @@ def stage(
     the single-row decode layout. Use one invocation per contiguous sequence.
     """
     assert rows > 0 and groups >= 1 and lane >= 0 and start >= 0
+    if packed_gdp:
+        assert rows == 2048 and panels and metadata is not None and start == 0
+        assert diagnostic is None and profile is None and sync is not None
     if batch_masks:
         assert direct and cache_weights and reuse_tail
     blocks = (rows + 7) // 8
@@ -228,6 +232,8 @@ def stage(
         flags = [("FUSED_PROJ", "1")] if sync is not None else []
         if metadata is not None and name in ("prepare_read", "scan_read", "scan_write"):
             flags.append(("DYNAMIC_PROMPT", "1"))
+        if packed_gdp and name in ("prepare_read", "scan_read", "scan_write", "scan"):
+            flags.append(("NEMO_PACK_ROWS", "128"))
         if panels and name in ("prepare_read", "scan_write"):
             flags.append(("NEMO_GDP_PANELS", "1"))
         if direct and name == "prepare_read":

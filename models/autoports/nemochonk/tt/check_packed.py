@@ -95,6 +95,9 @@ def trial(model, data, trials):
         cases = ([128] * 8, [128] * 7, [128] * 6, [127, 5, 33, 83, 117, 49])
     if width == 16:
         cases = ([128] * 16, [128] * 15, [128] * 14, [127, 5, 33, 83, 117, 49, 23] * 2)
+    if group.gdp is not None:
+        assert width == 16 and group.fallback.gdp is None
+        cases += ([5, 128, 7, 8, 9, 10, 15, 16, 17, 119, 120, 121, 122, 123, 126, 127],)
     expected_groups = expected_rows = 0
     for lengths in cases:
         count = len(lengths)
@@ -172,11 +175,22 @@ def main():
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
     p.add_argument("--pack-prefill", type=int, choices=(4, 8, 16), default=4)
+    p.add_argument("--pack-gdp", action="store_true", help="Run one segmented GDP program at width 16")
+    p.add_argument("--mode", type=int, help="GDP mode for both serial and packed checks")
     p.add_argument("--trace-bytes", type=int)
     p.add_argument("--trials", type=int, default=3)
     ring_option(p)
     args = p.parse_args()
+    from .packed import Packed
+    from .prefill import Prefill
+
     width = args.pack_prefill
+    if args.pack_gdp and width != 16:
+        p.error("--pack-gdp requires --pack-prefill 16")
+    Packed.pack_gdp = args.pack_gdp
+    if args.mode is not None:
+        Prefill.gdp_mode = args.mode
+    print("pack GDP", Packed.pack_gdp, "mode", Prefill.gdp_mode, flush=True)
     if args.trace_bytes is None:
         args.trace_bytes = WIDE_TRACE_BYTES if width == 16 else 128000000
     os.environ["NEMO_PACK_PREFILL"] = str(width)

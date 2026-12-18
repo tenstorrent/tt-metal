@@ -399,6 +399,45 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(gen.packed_rows, 7)
         self.assertEqual(len(backend.prefills), 14)
 
+    def test_gdp_segments(self):
+        # Check every live length and every possible pad count. Direct W1
+        # copies just the last three live rows, possibly across two chunks
+        # owned by different workers. Their global addresses must agree
+        # with the scan writer, including unaligned tails.
+        seen = set()
+        for active in (14, 15, 16):
+            for start in range(0, 128, 14):
+                chunks = [range((start + i) % 128 + 1) for i in range(active)]
+                lanes = [(i * 7 + start) % 16 for i in range(active)]
+                pairs = Packed.segment_table(chunks, lanes).reshape(16, 2).tolist()
+                seen.update(map(len, chunks))
+                for groups in (5, 6):
+                    writes = set()
+                    credits = []
+                    for owner in range(groups):
+                        for chunk in range(owner, 256, groups):
+                            credits.append(chunk)
+                            base = 8 * chunk
+                            segment, offset = divmod(base, 128)
+                            left = max(0, pairs[segment][1] - offset)
+                            if left < 11:
+                                writes.update(range(base + max(0, left - 3), base + min(left, 8)))
+                    self.assertEqual(sorted(credits), list(range(256)))
+                    state = {}
+                    for segment, (lane, count) in enumerate(pairs):
+                        if count:
+                            end = 128 * segment + count
+                            history = list(range(max(128 * segment, end - 3), end))
+                            state[lane] = history
+                            for row in history:
+                                writes.remove(row)
+                    self.assertFalse(writes)
+                    expected = {}
+                    for i, (lane, chunk) in enumerate(zip(lanes, chunks, strict=True)):
+                        expected[lane] = [128 * i + row for row in chunk[-3:]]
+                    self.assertEqual(state, expected)
+        self.assertEqual(seen, set(range(1, 129)))
+
     def test_wide_groups_and_idle_segments(self):
         model, gen, runtime, backend = engine(16, 128)
         calls = []
@@ -410,6 +449,7 @@ class GeneratorTest(unittest.TestCase):
             group.rt = runtime
             group.host = runtime.zeros(64, 32)
             group.tokens = group.host.clone()
+            group.gdp = runtime.zeros(1, 32) if width == 16 else None
             group.metadata = [runtime.zeros(1, 32) for _ in range(width)]
             group.tables = [runtime.zeros(1, 32) for _ in range(width)]
             group.final = [runtime.zeros(1, 32) for _ in range(width)]
@@ -420,6 +460,8 @@ class GeneratorTest(unittest.TestCase):
                 calls.append(width)
                 for i in range(width):
                     pos, lane, count = group.metadata[i][0, :3].tolist()
+                    if group.gdp is not None:
+                        self.assertEqual(group.gdp[0, 2 * i : 2 * i + 2].tolist(), [lane, count])
                     self.assertEqual(pos, 0)
                     offset = i * group.segment
                     self.assertEqual(group.final[i][0, 2].item(), offset + max(1, count))

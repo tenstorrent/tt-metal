@@ -325,3 +325,19 @@ Identical ranks share one string. The first and final isolated replay
 are logged separately. Use an uninstrumented run for timing. CPU
 mocks passed W1/W2 with BFP8 and split payloads and checked inherited
 and explicit maps plus missing-write, assignment and restoration errors.
+
+Readback 1797611446 matched all four predicted combinations of GDP
+mode and preceding mixer on every rank, all 48 workers and both first
+and repeated E replays. All four register checkpoints agreed without
+an override. The eight E layers after DSA took 11549 and 12275 µs for
+the four- and five-reader modes. The twenty after GDP took 11586 and
+12308 µs. Paired and historical logits were identical. Uninstrumented
+1797610963 measured a 749 µs E difference after reversing mode order,
+748 µs on isolated repeats. Standalone 1797611085 reproduced the
+difference with explicit channels on layers 5 and 27 (746 and 753 µs).
+Mean E times in µs were 10241 inherit (all VC1), 11295 gdp4, 12044
+gdp5, 10244 one, 10621 bank, 12463 split and 10776 rotate. Layer 5
+latest W2 arrivals per lane were 11297/9596/9941 µs on gdp5 versus
+9600/9557/9668 µs with VC1. This predicts a 50 ms saving per 4096 rows
+relative to the five-reader mode, before accounting for any effects
+on other programs in the same trace.
