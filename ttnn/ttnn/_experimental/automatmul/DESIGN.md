@@ -8107,6 +8107,21 @@ ttnn.sparse_matmul (PCC), every inactive slot exactly zero.
   DRAM-interleaved weight, page t in bank t % 8) on static VC bank & 3 as the strips (mode1d strip_vcmap), instead of
   the one default read VC every door shares (agent GDDR's request-side head-of-line lead). A plan field forced by
   SP_FORCE's 7th field only, until measured; DRAM rules unchanged (static VCs, the same doors; reads only).
+- **The per-(core, door) read term (hook SP_DOOR=1; off by default, an A / B arm until the sparse sweeps validate it).**
+  Agent GDDR's exabox 291501 refuted request-VC head-of-line as the loss in its synthetic case (VC 1 and bank & 3
+  deliver the same) and its 186-cycle lone-reader point is the probe's own issue loop, not hardware; its law for the
+  sparse reader (scratchpad gddr HANDOFF) composes, per candidate: the reader's own loop, measured on this kernel (SPM2
+  zones: 73 cycles a tile, 361 a block) plus the request head-of-line wait per K block from noc::hol_waits (N9 / N10, as
+  cost1d's strip_hol_cyc) over the program's (core, bank) flows at the builder's placement (hw::model_columns), VC 1
+  (bank & 3 under vc), each flow's outstanding reads ((s1 - 1) x its tiles of the bank per block) and the doors'
+  door_read_cycles(B, f, 4); Little's law per door (busiest-bank tiles x a lone read's round trip / reads in flight); and
+  the busiest bank's pages at door_read_cycles. Ties within TIE (the bank plateau) go, as the 1D il tie rule, to the
+  smaller per-(core, door) depth ((s1 - 1) x busiest-bank tiles per block), then more readers: a decision rule pending
+  GDDR's loaded-door factor (291878), not a priced mechanism. Offline, against SPM2's sweeps (290514 / 290861), the
+  best-priced of the swept configs is within 0-9 % of the measured best on the four decode cells; over the whole
+  candidate space q36_gu_b8 still picks 1:3:16 (the bank term's plateau is ~25 % under the measured loaded-door rate).
+  Planning with the hook: 0.07-0.66 s per shape (hol_waits per (pcn, G, ibw, s1, mc, vc)), over the 100 ms bar: it does
+  not ship as is. The default path is unchanged (830 picks identical, max warm plan 72 ms).
 
 #### R3 (first part): the raw-weight cache keyed on the spec, not the address
 
