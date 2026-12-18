@@ -265,3 +265,7 @@
 - B=32 32K (aliased pages, realistic routes): traced step 97.99 ms vs floor 25.69 ms (124.5 experts) → DRAM util
   0.26. The step grows 47 ms from 4K to 32K while the floor grows 1.1 ms: QSA's B=32 selected-chunk loop (small
   DRAM reads) — the QSA agent's read-coalescing item is the lever.
+- B=32 32K per program (PROG=1, ALIAS=1, ROUTES=text): QSA attention 5.43 ms in each of the 10 layers vs 1.71 ms in
+  the QSA layer test with realistic caches; GDN ~0.50 ms, MoE ~0.57 ms, LM head 0.75 ms. The 98 ms step at 32K is
+  therefore a test-setup artifact candidate (aliased pages and/or all-tied indexer scores on zero caches) — being
+  checked; with the layer-test QSA time the step would be ~55 ms (floor 25.7 ms → util ~0.47).
