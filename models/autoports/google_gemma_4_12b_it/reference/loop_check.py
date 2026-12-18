@@ -31,7 +31,17 @@ def main():
 
     tok = AutoTokenizer.from_pretrained(HF)
     rec = next(json.loads(l) for l in open(a.replies) if json.loads(l).get("task_id") == a.task)
-    msgs = rec["request"]["messages"]
+    if "messages" in rec["request"]:
+        msgs = rec["request"]["messages"]
+    else:  # GPQA records keep the row, not the prompt: rebuild it exactly as evals/gpqa.py does
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
+        import gpqa
+
+        rows = gpqa.load_rows(gpqa.find_csv(None))
+        r = next(x for x in rows if x["id"] == a.task)
+        q = gpqa.make_question(r, 20261202)
+        assert q["order"] == rec["order"], (q["order"], rec["order"])
+        msgs = [{"role": "user", "content": q["prompt"]}]
     prompt = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=True)
     rs = rec["reasoning"]
     onset = rs.find(a.marker)
