@@ -29,67 +29,28 @@ constexpr uint32_t gate_tile = 32 * 32 * GATE_ESZ;
 constexpr uint32_t state_tile = 32 * 32 * STATE_ESZ;
 constexpr uint32_t dqk_tile = DQK_F32 ? f32_tile : in_tile;
 
-// The bfloat16 nearest to an fp32 value (ties to even), as its 16 bits.
-FORCE_INLINE uint16_t f32_bits_to_bf16(uint32_t bits) {
-    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<uint16_t>((bits >> 16) | 0x40u);  // NaN stays a NaN
-    }
-    return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
-}
-
-// Rewrite `ntiles` fp32 tiles, `f32_tile` bytes apart from `src`, as bfloat16 tiles at the start of their
-// slots (the face layout is the same in both formats).  Element i is read before the write at or beyond it.
+// Rewrite `ntiles` fp32 tiles packed at `src` as bfloat16 tiles packed at `src` (the face layout is the same in both
+// formats).  The bfloat16 copy of each element lands below every fp32 element not read yet.
 static __attribute__((noipa)) void f32_tiles_to_bf16(uint32_t src, uint32_t ntiles) {
-    for (uint32_t t = 0; t < ntiles; ++t) {
-        volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + t * f32_tile);
-        volatile tt_l1_ptr uint16_t* d = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + t * f32_tile);
-        for (uint32_t i = 0; i < 32 * 32; ++i) {
-            d[i] = f32_bits_to_bf16(s[i]);
-        }
+    volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+    volatile tt_l1_ptr uint16_t* d = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src);
+    for (uint32_t i = 0; i < ntiles * 32 * 32; ++i) {
+        d[i] = fp32_bits_to_bfloat16_rne(s[i]);
     }
 }
 
-template <typename ACC>
-static __attribute__((noipa)) void write_sub(
-    const ACC& acc,
-    uint32_t src,
-    uint32_t base_tile,
-    uint32_t rows,
-    uint32_t row_stride,
-    uint32_t col0,
-    uint32_t cols,
-    uint32_t tb) {
-    for (uint32_t r = 0; r < rows; ++r) {
-        for (uint32_t c = 0; c < cols; ++c) {
-            noc_async_write(src + (r * cols + c) * tb, acc.get_noc_addr(base_tile + r * row_stride + col0 + c), tb);
-        }
-    }
-}
-
-// Pop one MAXBLK-sized egress block and write it to a contiguous scratch range.
-template <typename ACC>
-static __attribute__((noipa)) void drain_flat(const ACC& acc, uint32_t base_tile, uint32_t ntiles) {
-    cb_wait_front(cb_egr, MAXBLK);
-    const uint32_t src = get_read_ptr(cb_egr);
-    for (uint32_t i = 0; i < ntiles; ++i) {
-        noc_async_write(src + i * f32_tile, acc.get_noc_addr(base_tile + i), f32_tile);
-    }
-    noc_async_write_barrier();
-    cb_pop_front(cb_egr, MAXBLK);
-}
-
+// Pop one MAXBLK-sized egress block, its rows x cols tiles going to rows `row_stride` tiles apart from tile `first`.
 template <typename ACC>
 static __attribute__((noipa)) void drain_strided(
-    const ACC& acc, uint32_t base_tile, uint32_t rows, uint32_t row_stride, uint32_t col0, uint32_t cols) {
+    const ACC& acc, uint32_t first, uint32_t rows, uint32_t row_stride, uint32_t cols) {
     cb_wait_front(cb_egr, MAXBLK);
-    write_sub(acc, get_read_ptr(cb_egr), base_tile, rows, row_stride, col0, cols, f32_tile);
-    noc_async_write_barrier();
+    write_batched_rows(acc, get_read_ptr(cb_egr), first, row_stride, rows, cols, f32_tile);
     cb_pop_front(cb_egr, MAXBLK);
 }
 
 // A [Ct, dn] gradient block of head h into a token-major [N,1,T,Hx*D] output, as Ct*dn whole pages of `tb` bytes.
 template <typename ACC>
-static __attribute__((noipa)) void write_flat_block(
+static void write_flat_block(
     const ACC& acc,
     uint32_t src,
     uint32_t n,
@@ -100,11 +61,7 @@ static __attribute__((noipa)) void write_flat_block(
     uint32_t d0,
     uint32_t dn,
     uint32_t tb) {
-    for (uint32_t r = 0; r < Ct; ++r) {
-        for (uint32_t j = 0; j < dn; ++j) {
-            noc_async_write(src + (r * dn + j) * tb, acc.get_noc_addr(flat_page(n, tt0 + r, hx_dt, h, dt, d0 + j)), tb);
-        }
-    }
+    write_batched_rows(acc, src, flat_page(n, tt0, hx_dt, h, dt, d0), hx_dt, Ct, dn, tb);
 }
 
 // Scalar scatter of a [C, 1] gradient column (fp32 tiles, `f32_tile` apart) into column h of a [B,1,T,HV]
@@ -127,7 +84,7 @@ static __attribute__((noipa)) void scatter_scalars(
                 d[0] = s[get_tilized_idx(r, 0)];
             } else {
                 volatile tt_l1_ptr uint16_t* d = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(slot);
-                d[0] = f32_bits_to_bf16(s[get_tilized_idx(r, 0)]);
+                d[0] = fp32_bits_to_bfloat16_rne(s[get_tilized_idx(r, 0)]);
             }
             noc_async_write(slot, acc.get_noc_addr(b * Tt + tt, doff), GATE_ESZ);
             ++issued;
@@ -196,8 +153,8 @@ void kernel_main() {
     const auto db_acc = TensorAccessor(dba, dbeta_addr, gate_tile);
     [[maybe_unused]] const auto dh0_acc = TensorAccessor(dh0a, dh0_addr, state_tile);
 
-    const uint32_t sem_prep_addr = get_semaphore(SEM_PREP);
-    const uint32_t sem_scan_addr = get_semaphore(SEM_SCAN);
+    const uint32_t sem_prep_addr = get_semaphore(kSemPrep);
+    const uint32_t sem_scan_addr = get_semaphore(kSemScan);
 
     // ------------------------------------------------------------------
     // Stage P: drain the prep blocks, then signal each item's scan owner.
@@ -205,13 +162,13 @@ void kernel_main() {
     for (uint32_t p = 0; p < num_items; ++p) {
         const uint32_t wi = item_start + p;
 
-        drain_flat(sc_acc, SC_KCDT + wi * ST_KCDT, CtKt);
-        drain_flat(sc_acc, SC_P + wi * ST_P, CtKt);
-        drain_flat(sc_acc, SC_VEC + wi * ST_VEC, 4 * Ct);
+        write_tiles_by_row(cb_egr, sc_acc, SC_KCDT + wi * ST_KCDT, ST_KCDT, f32_tile, MAXBLK);
+        write_tiles_by_row(cb_egr, sc_acc, SC_P + wi * ST_P, ST_P, f32_tile, MAXBLK);
+        write_tiles_by_row(cb_egr, sc_acc, SC_VEC + wi * ST_VEC, ST_VEC, f32_tile, MAXBLK);
 
         for (uint32_t vb = 0; vb < NVB; ++vb) {
-            drain_strided(sc_acc, SC_U + wi * ST_U, Ct, Vt, vb * Vb, Vb);
-            drain_strided(sc_acc, SC_C + wi * ST_C, Kt, Vt, vb * Vb, Vb);
+            drain_strided(sc_acc, SC_U + wi * ST_U + vb * Vb, Ct, Vt, Vb);
+            drain_strided(sc_acc, SC_C + wi * ST_C + vb * Vb, Kt, Vt, Vb);
         }
 
         // Barrier-1 fan-in: +1 on every scan owner of this item's group.
@@ -247,8 +204,8 @@ void kernel_main() {
             {
                 for (int32_t i = (int32_t)NC - 1; i >= 0; --i) {
                     const uint32_t wi = bh * NC + (uint32_t)i;
-                    drain_strided(sc_acc, SC_DS + wi * ST_DS, Kt, Vt, vb * Vb, Vb);
-                    drain_strided(sc_acc, SC_DVNEW + wi * ST_DVNEW, Ct, Vt, vb * Vb, Vb);
+                    drain_strided(sc_acc, SC_DS + wi * ST_DS + vb * Vb, Kt, Vt, Vb);
+                    drain_strided(sc_acc, SC_DVNEW + wi * ST_DVNEW + vb * Vb, Ct, Vt, Vb);
                 }
                 if constexpr (HAS_H0) {
                     cb_wait_front(cb_egr, MAXBLK);
@@ -256,15 +213,7 @@ void kernel_main() {
                     if constexpr (STATE_ESZ == 2) {
                         f32_tiles_to_bf16(src, KtVb);
                     }
-                    for (uint32_t kt = 0; kt < Kt; ++kt) {
-                        for (uint32_t j = 0; j < Vb; ++j) {
-                            noc_async_write(
-                                src + (kt * Vb + j) * f32_tile,
-                                dh0_acc.get_noc_addr(((b * gH + h) * Kt + kt) * Vt + vb * Vb + j),
-                                state_tile);
-                        }
-                    }
-                    noc_async_write_barrier();
+                    write_batched_rows(dh0_acc, src, (b * gH + h) * Kt * Vt + vb * Vb, Vt, Kt, Vb, state_tile);
                     cb_pop_front(cb_egr, MAXBLK);
                 }
             }
@@ -311,14 +260,12 @@ void kernel_main() {
         for (uint32_t vb = 0; vb < NVB; ++vb) {
             cb_wait_front(cb_gegr, MAXBLK_G);
             write_flat_block(dv_acc, get_read_ptr(cb_gegr), b, tt0, gH * Vt, h, Vt, vb * Vb, Vb, in_tile);
-            noc_async_write_barrier();
             cb_pop_front(cb_gegr, MAXBLK_G);
         }
 
         // Drain order mirrors the compute kernel's push order: dv (per V block), dq, dbeta, dk, dg.
         cb_wait_front(cb_dqk, DQK_BLK);
         write_flat_block(dq_acc, get_read_ptr(cb_dqk), plane, tt0, gHK * Kt, hk, Kt, 0, Kt, dqk_tile);
-        noc_async_write_barrier();
         cb_pop_front(cb_dqk, DQK_BLK);
 
         cb_wait_front(cb_egr, MAXBLK);
@@ -327,7 +274,6 @@ void kernel_main() {
 
         cb_wait_front(cb_dqk, DQK_BLK);
         write_flat_block(dk_acc, get_read_ptr(cb_dqk), plane, tt0, gHK * Kt, hk, Kt, 0, Kt, dqk_tile);
-        noc_async_write_barrier();
         cb_pop_front(cb_dqk, DQK_BLK);
 
         cb_wait_front(cb_egr, MAXBLK);

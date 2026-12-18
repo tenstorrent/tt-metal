@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "metal/ttnn_all_includes.hpp"
-#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 namespace ttml::metal {
 
@@ -16,26 +15,28 @@ namespace ttml::metal {
 // value heads.
 inline constexpr uint32_t kChunkGatedDeltaRuleBwMaxValueHeads = tt::constants::TILE_WIDTH;
 
-// Which gradients the caller will read.  The fused kernel computes and writes every one of them (they
-// share the dh recurrence); an entry that is false only skips the host work that follows it: the
-// reduction of dq / dk over each key head's value heads (G > 1 costs a `ttnn::sum` and a `ttnn::typecast`
-// dispatch each), and the returned optional is left empty.
+// Which of dq and dk the caller will read.  The fused kernel computes and writes every gradient (they share the dh
+// recurrence); with G > 1 a cleared entry skips the sum of its G planes (a `ttnn::sum` and a `ttnn::typecast`
+// dispatch) and comes back empty.
 struct ChunkGatedDeltaRuleBwNeeds {
     bool dq = true;
     bool dk = true;
-    bool dv = true;
-    bool dg = true;
-    bool dbeta = true;
-    bool dh0 = true;
 };
+
+// Throws unless chunk_gated_delta_rule_bw can run on these inputs: at most kChunkGatedDeltaRuleBwMaxValueHeads value
+// heads, and a V block that fits L1 (chunk 64 with K = 256 does not).  q gives the device and the input dtype, g the
+// value-head count and the gate dtype.  ops::chunk_gated_delta_rule calls it before the forward, so a step whose
+// backward cannot run fails before it saves the forward's state.
+void check_chunk_gated_delta_rule_bw_limits(
+    const ttnn::Tensor& q, const ttnn::Tensor& g, uint32_t key_head_dim, uint32_t chunk_size);
 
 // Vector-Jacobian product of the chunked gated delta rule (Gated DeltaNet), in one dispatch.
 //
-// Token-major layout with the heads folded into the last dim, rank 3 or as [B, 1, T, X]:
-//   q, k   [B, T, HK*K]   L2-normalized along K (the forward diverges otherwise)
-//   v      [B, T, HV*V]
-//   g, beta [B, T, HV]    log-space decay gate and write strength
-//   d_out  [B, T, HV*V], or head-major [B*HV, 1, T, V]
+// Token-major layout with the heads folded into the last dim, as the forward takes it:
+//   q, k    [B, 1, T, HK*K]  L2-normalized along K (the forward diverges otherwise)
+//   v       [B, 1, T, HV*V]
+//   g, beta [B, 1, T, HV]    log-space decay gate and write strength
+//   d_out   [B, 1, T, HV*V], or head-major [B*HV, 1, T, V]
 //   initial_state [B, HV, K, V], optional, BFLOAT16 or FLOAT32 (the forward takes it in FLOAT32)
 //   d_final_state [B, HV, K, V], optional, in q's dtype
 // HK must divide HV; value head h reads key head h / (HV / HK).  K cannot be read off the flat q
@@ -53,11 +54,11 @@ struct ChunkGatedDeltaRuleBwNeeds {
 // Ct, Kt, Vt the chunk, K and V extents in tiles, an item is 2*Ct*Kt + 2*Ct*Vt + 2*Kt*Vt + 4*Ct tiles:
 // at chunk_size 64, K = V = 128, 288 KB per item, i.e. 576 MiB for B*HV = 32 at T = 4096.
 //
-// Returns {dq, dk, dv, dg, dbeta, dh0} with the shapes of {q, k, v, g, beta, initial_state}: dq, dk and dv in
-// q's dtype, dg and dbeta in the gates' dtype and dh0 in initial_state's.  The kernel accumulates all of them
-// in fp32 and rounds once, on the way out.  With G > 1, dq and dk leave the kernel as one FLOAT32 plane per
-// value head, which are summed in fp32 and then rounded once (the planes take G times dq's DRAM, in FLOAT32).
-// dh0 is nullopt when initial_state is, and every entry that `needs` clears is nullopt.
+// Returns {dq, dk, dv, dg, dbeta, dh0} in DRAM with the shapes of {q, k, v, g, beta, initial_state}: dq, dk and dv
+// in q's dtype, dg and dbeta in the gates' dtype and dh0 in initial_state's.  The kernel accumulates all of them
+// in fp32 (HiFi4, fp32 DEST) and rounds once, on the way out.  With G > 1, dq and dk leave the kernel as one
+// FLOAT32 plane per value head, which are summed in fp32 and then rounded once (the planes take G times dq's DRAM,
+// in FLOAT32).  dh0 is nullopt when initial_state is, and dq / dk when `needs` clears them.
 std::vector<std::optional<ttnn::Tensor>> chunk_gated_delta_rule_bw(
     const ttnn::Tensor& q,
     const ttnn::Tensor& k,
@@ -73,8 +74,6 @@ std::vector<std::optional<ttnn::Tensor>> chunk_gated_delta_rule_bw(
     const std::optional<ttnn::Tensor>& d_final_state = std::nullopt,
     uint32_t chunk_size = 64U,
     std::optional<float> scale = std::nullopt,
-    std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const ChunkGatedDeltaRuleBwNeeds& needs = {});
 
 }  // namespace ttml::metal

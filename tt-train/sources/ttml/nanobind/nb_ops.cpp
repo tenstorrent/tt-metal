@@ -898,8 +898,8 @@ void py_module(nb::module_& m) {
             nb::arg("chunk_size") = 64U,
             nb::arg("scale") = nb::none(),
             "Chunked gated delta rule backward on flat layouts.\n"
-            "q, k [B,T,HK*K]; v [B,T,HV*V]; g, beta [B,T,HV] (each also accepted as [B,1,T,X]);\n"
-            "d_out [B,T,HV*V] or head-major [B*HV,1,T,V];\n"
+            "q, k [B,1,T,HK*K]; v [B,1,T,HV*V]; g, beta [B,1,T,HV];\n"
+            "d_out [B,1,T,HV*V] or head-major [B*HV,1,T,V];\n"
             "h, v_new, a: the saved intermediates of chunk_gated_delta_rule_fw_composite (required);\n"
             "a is the forward's UT inverse, which the backward reads instead of recomputing;\n"
             "initial_state, d_final_state [B,HV,K,V] (optional; initial_state only enables dh0).\n"

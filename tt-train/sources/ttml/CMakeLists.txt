@@ -198,6 +198,7 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_kv_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_kv_program_factory.cpp
     # Chunked gated delta rule backward (Gated DeltaNet)
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_common/chunk_gated_delta_rule_shapes.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/device/chunk_gated_delta_rule_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/device/chunk_gated_delta_rule_bw_program_factory.cpp

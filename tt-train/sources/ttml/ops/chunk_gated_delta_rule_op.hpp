@@ -19,7 +19,8 @@ namespace ttml::ops {
 // q, k, v are BFLOAT16; g and beta are BFLOAT16 or FLOAT32 (and share a dtype), and their gradients come
 // back in that dtype.  HK must divide HV; value head h reads key head h / (HV / HK),
 // so the key heads are never repeated.  T must be a multiple of chunk_size (32 or 64).  With gradients
-// enabled HV must be at most 32 (the backward's limit), checked before the forward runs.
+// enabled the backward's limits are checked before the forward runs: HV at most 32, and its circular
+// buffers must fit L1 at one V tile (on Blackhole chunk 64 rules out K = 256).
 //
 // Returns the output head-major as [B*HV, 1, T, V] BFLOAT16, row b*HV + h.  The forward keeps its
 // recurrent states, corrected values and UT inverses for the backward instead of recomputing them;

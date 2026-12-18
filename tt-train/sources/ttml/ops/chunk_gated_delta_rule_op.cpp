@@ -11,17 +11,10 @@
 #include "autograd/graph_utils.hpp"
 #include "autograd/tensor.hpp"
 #include "chunk_gated_delta_rule_composite.hpp"
+#include "core/tt_tensor_utils.hpp"
 #include "metal/operations.hpp"
 
 namespace ttml::ops {
-
-namespace {
-
-ttnn::Tensor as_dtype(const ttnn::Tensor& tensor, tt::tt_metal::DataType dtype) {
-    return tensor.dtype() == dtype ? tensor : ttnn::typecast(tensor, dtype);
-}
-
-}  // namespace
 
 autograd::TensorPtr chunk_gated_delta_rule(
     const autograd::TensorPtr& q,
@@ -41,21 +34,16 @@ autograd::TensorPtr chunk_gated_delta_rule(
     std::optional<ttnn::Tensor> h0_bw;
     if (initial_state != nullptr) {
         h0_bw = initial_state->get_value(autograd::PreferredPrecision::NATIVE);
-        h0_fw = as_dtype(*h0_bw, tt::tt_metal::DataType::FLOAT32);
+        h0_fw = core::as_fp32(*h0_bw);
     }
 
     // The saved state only feeds the backward; skip writing it when no backward node will exist.
     const bool save_for_backward = autograd::ctx().get_gradient_mode() != autograd::GradMode::DISABLED &&
                                    autograd::any_requires_grad(q, k, v, g, beta, initial_state);
-    // Reject a head count the backward cannot take before the forward runs and saves its state.
+    // Reject shapes the backward cannot take before the forward runs and saves its state.
     if (save_for_backward) {
-        const uint32_t HV = g->get_value().logical_shape()[-1];
-        TT_FATAL(
-            HV <= metal::kChunkGatedDeltaRuleBwMaxValueHeads,
-            "chunk_gated_delta_rule: the backward takes at most {} value heads, got HV={}; run without gradients "
-            "or shard the heads",
-            metal::kChunkGatedDeltaRuleBwMaxValueHeads,
-            HV);
+        metal::check_chunk_gated_delta_rule_bw_limits(
+            q->get_value(), g->get_value(autograd::PreferredPrecision::NATIVE), key_head_dim, chunk_size);
     }
     auto fw = chunk_gated_delta_rule_fw_composite(
         q->get_value(),
@@ -88,22 +76,15 @@ autograd::TensorPtr chunk_gated_delta_rule(
                                    dtype]() {
         TT_FATAL(
             h.has_value() && v_new.has_value() && a.has_value(), "chunk_gated_delta_rule: the forward saved no state");
-        // Leaves that do not require a gradient get none: skip the reduction and the casts that follow.
-        const ttml::metal::ChunkGatedDeltaRuleBwNeeds needs{
-            .dq = q->get_requires_grad(),
-            .dk = k->get_requires_grad(),
-            .dv = v->get_requires_grad(),
-            .dg = g->get_requires_grad(),
-            .dbeta = beta->get_requires_grad(),
-            .dh0 = initial_state != nullptr && initial_state->get_requires_grad(),
-        };
+        // A frozen q or k skips its G-plane sum; add_grad drops the other gradients of frozen leaves.
+        const ttml::metal::ChunkGatedDeltaRuleBwNeeds needs{.dq = q->get_requires_grad(), .dk = k->get_requires_grad()};
         auto grads = ttml::metal::chunk_gated_delta_rule_bw(
             q->get_value(),
             k->get_value(),
             v->get_value(),
             g->get_value(autograd::PreferredPrecision::NATIVE),
             beta->get_value(autograd::PreferredPrecision::NATIVE),
-            as_dtype(out->get_grad(), dtype),
+            core::as_dtype(out->get_grad(), dtype),
             *h,
             *v_new,
             *a,
@@ -112,8 +93,6 @@ autograd::TensorPtr chunk_gated_delta_rule(
             /*d_final_state=*/std::nullopt,
             chunk_size,
             scale,
-            /*compute_kernel_config=*/std::nullopt,
-            /*memory_config=*/std::nullopt,
             needs);
 
         if (grads[0]) {
@@ -122,17 +101,11 @@ autograd::TensorPtr chunk_gated_delta_rule(
         if (grads[1]) {
             k->add_grad(*grads[1]);
         }
-        if (grads[2]) {
-            v->add_grad(*grads[2]);
-        }
         // dg / dbeta come back in the gates' dtype and dh0 in the state's: no casts.
-        if (grads[3]) {
-            g->add_grad(*grads[3]);
-        }
-        if (grads[4]) {
-            beta->add_grad(*grads[4]);
-        }
-        if (grads[5]) {
+        v->add_grad(*grads[2]);
+        g->add_grad(*grads[3]);
+        beta->add_grad(*grads[4]);
+        if (initial_state != nullptr) {
             initial_state->add_grad(*grads[5]);
         }
     };
