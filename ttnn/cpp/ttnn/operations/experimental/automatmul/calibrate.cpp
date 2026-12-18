@@ -121,12 +121,16 @@ Role parse_role(const std::string& r) {
         }
         throw std::invalid_argument("automatmul.calibrate: role " + r + " needs a positive count");
     };
-    const std::map<std::string, uint32_t> kinds{{"dram_tile", 1}, {"dram_strip", 2}, {"noc_near", 3}, {"noc_far", 4}};
+    // CAL2-6: "mc_row" / "mc_col" (6 / 7): the first core of each row / column multicasts XB bytes per K block (NoC0, the
+    // feed RISC's NoC) to the rest of its row / column: the 2D plans' two multicast orientations at the same bytes per sender
+    const std::map<std::string, uint32_t> kinds{{"dram_tile", 1}, {"dram_strip", 2}, {"noc_near", 3}, {"noc_far", 4},
+                                                {"mc_row", 6}, {"mc_col", 7}};
     if (auto it = kinds.find(k); it != kinds.end()) {
         o.kind = it->second;
         o.xb = num();
         // reads <= 16 KB per command (K17): tile pages 2 KB, strips a bank's 16 KB, NoC 8 KB
-        o.rb = o.kind == 1 ? 2048u : (o.kind == 2 ? std::min<uint32_t>(16384, o.xb) : std::min<uint32_t>(8192, o.xb));
+        o.rb = o.kind == 1 ? 2048u
+                           : ((o.kind == 2 || o.kind >= 6) ? std::min<uint32_t>(16384, o.xb) : std::min<uint32_t>(8192, o.xb));
         if (o.xb % o.rb != 0) {
             throw std::invalid_argument("automatmul.calibrate: role " + r + ": bytes must be a multiple of " +
                                         std::to_string(o.rb));
@@ -284,8 +288,16 @@ struct Probe {
         for (uint32_t y = 0; y < gy; ++y) {
             for (uint32_t x = 0; x < gx; ++x, ++i) {
                 const CoreCoord c{x, y};
-                feed.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, nbk, ab, wb, NS, NS, a_addr, w_addr,
-                                                                        ap, tb, NS * ab, NS * wb});
+                std::vector<uint32_t> fa{1, npass, nbk, ab, wb, NS, NS, a_addr, w_addr, ap, tb, NS * ab, NS * wb};
+                if (role.kind == 6 || role.kind == 7) {  // CAL2-6: sender flag, the destination rectangle (translated), count
+                    const bool row = role.kind == 6;
+                    const bool sender = row ? (x == 0 && gx > 1) : (y == 0 && gy > 1);
+                    const auto s0 = dev->worker_core_from_logical_core(row ? CoreCoord{1, y} : CoreCoord{x, 1});
+                    const auto s1 = dev->worker_core_from_logical_core(row ? CoreCoord{gx - 1, y} : CoreCoord{x, gy - 1});
+                    fa.insert(fa.end(), {uint32_t(sender), uint32_t(s0.x), uint32_t(s0.y), uint32_t(s1.x), uint32_t(s1.y),
+                                         row ? gx - 1 : gy - 1});
+                }
+                feed.runtime_args.emplace_back(c, fa);
                 drain.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, NOUT, res_addr, i, stride, 0});
                 comp.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass});
             }

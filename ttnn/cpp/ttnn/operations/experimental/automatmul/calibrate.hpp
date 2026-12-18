@@ -33,6 +33,8 @@ struct CalibrateOptions {
     // epilogue on the last / every K block; "in0:<fp32|bf8|bf4>": the activation CB in that format (bf16: the probe);
     // "blk:<2|4|8|16>" (CAL2): the K block that wide, nb = 64 / ibw (the same K and tile pairs per pass; the probe: 8).
     // "wzero:<1|2|3>" (CAL2-6): that many of every 4 weight tile columns all zero (the padded columns of a subblock).
+    // "mc_row:<bytes>" / "mc_col:<bytes>" (CAL2-6): the first core of each row / column multicasts that many bytes per K
+    // block (NoC0) to the rest of its row / column (the 2D plans' two multicast orientations).
     std::string role;
 };
 // the default precision list (_clockcal.PRECISIONS)

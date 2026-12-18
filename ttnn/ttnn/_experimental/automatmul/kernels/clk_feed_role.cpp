@@ -8,10 +8,14 @@
 //   ROLE 3: NoC, near: XB bytes per block from the L1 of the core one row up in this column (NoC0: the data travel 1 hop)
 //   ROLE 4: NoC, far: the same from the core one row down (NoC0: the data travel around the y ring, ~11 hops)
 //   ROLE 5: duty: each block is pushed no earlier than DCYC wall cycles after the previous one (the FPU starved)
+//   ROLE 6 / 7 (CAL2-6): the first core of each row / column (rt 13 = 1) multicasts XB bytes per block from its activation
+//           CB to the scratch area of the rest of its row / column (rt 14..17: the destination rectangle, translated
+//           start / end; rt 18: the count), RB-byte commands on NoC0, acked (L1 only), barrier before the next block's
 // Reads are NoC0 (this RISC's NoC), <= 16 KB per command, bank-id addressing (tt-metal's NoC0 door table, as the
 // fills), landing in a scratch area at SCR (1 MiB: above the probe's CBs; the probe process allocates no L1 buffer).
 // They are issued after a block is pushed and completed (barrier) before the next block's reads: the compute is not
-// stalled while the reads take less than a block. No writes. Fabric off, single die: no response-VC exposure.
+// stalled while the reads take less than a block. No DRAM writes (ROLE 6 / 7 write L1 scratch only). Fabric off, single
+// die: no response-VC exposure. One RISC per NoC (this one NoC0, the drain NoC1); no linked multicast.
 // rt: 0 active 1 npass 2 nb 3 ablk 4 wblk 5 nslot0 6 nslot1 7 a_addr 8 w_addr 9 a_ps 10 w_ps 11 a_ntiles 12 w_ntiles
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -60,6 +64,14 @@ void kernel_main() {
     const uint32_t py = ROLE == 3 ? (my == 2 ? 11 : my - 1) : (my == 11 ? 2 : my + 1);
     const uint64_t src = get_noc_addr(mx, py, get_read_ptr(cb_in0));
 #endif
+#if ROLE == 6 || ROLE == 7
+    const bool mc_send = get_arg_val<uint32_t>(13) != 0;
+    const uint32_t mx0 = get_arg_val<uint32_t>(14), my0 = get_arg_val<uint32_t>(15);
+    const uint32_t mx1 = get_arg_val<uint32_t>(16), my1 = get_arg_val<uint32_t>(17), mcn = get_arg_val<uint32_t>(18);
+    const uint64_t mc_base = noc_index == 0 ? get_noc_multicast_addr(mx0, my0, mx1, my1, 0)
+                                            : get_noc_multicast_addr(mx1, my1, mx0, my0, 0);
+    const uint32_t mc_src = get_read_ptr(cb_in0);
+#endif
     uint32_t f0 = 0, f1 = 0;
     [[maybe_unused]] uint32_t blk = 0;
     [[maybe_unused]] uint64_t t_last = get_timestamp();
@@ -102,7 +114,18 @@ void kernel_main() {
             }
             ++blk;
 #endif
+#if ROLE == 6 || ROLE == 7
+            if (mc_send) {
+                noc_async_write_barrier();  // the previous block's multicast
+                for (uint32_t off = 0; off < uint32_t(XB); off += uint32_t(RB)) {
+                    noc_async_write_multicast(mc_src + (off % 0x8000u), mc_base | (SCR + (off % 0x10000u)), RB, mcn);
+                }
+            }
+#endif
         }
     }
     noc_async_read_barrier();
+#if ROLE == 6 || ROLE == 7
+    noc_async_write_barrier();
+#endif
 }
