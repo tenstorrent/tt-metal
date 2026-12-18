@@ -233,12 +233,16 @@ bool trb8_weight(const WeightLayout& w);
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb);
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg = nullptr);
+// strad (PLN3, DESIGN.md 2.61): the busiest straddled bank's door time (us; 0: none), see straddled_banks
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
-                  double act_b, bool lb);
-// (core us, channel us, requests of the busiest core)
+                  double act_b, bool lb, double* strad = nullptr);
+// PLN3 (DESIGN.md 2.61): the banks whose every reader also reads another bank's segment in the same K block (a slice
+// that straddles two strips of different banks): from the slices (pcn) and the strip segments only (no die geometry)
+std::array<bool, 8> straddled_banks(int64_t Nt, int64_t pcn, const Segs& segs);
+// (core us, channel us, requests of the busiest core); strad: as ch_time_us
 std::tuple<double, double, int64_t> in1_block_us(
     const Cfg& cfg, int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, double f,
-    double act_b, std::optional<double> req_us, bool lb);
+    double act_b, std::optional<double> req_us, bool lb, double* strad = nullptr);
 std::pair<int64_t, int64_t> write_link_pages(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner, int64_t Mt,
     int noc);
