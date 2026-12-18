@@ -174,16 +174,25 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
             flush=True,
         )
         # timing
-        # P4_ALT=1: alternate two program objects built alike (as consecutive layers are distinct programs)
-        progs = [prog]
-        if os.environ.get("P4_ALT") == "1":
-            progs.append(
-                pa.build_program(mesh, W, attn_d, xres_d, xo_d, xob_d, B, ready, full=full, prof=prof_d, th=th)
+        # P4_ALT=1: alternate two program objects built alike (as consecutive layers are distinct programs);
+        # P4_ALT=2: the second program uses layer + 1's weights; P4_PAR=1: and swaps x in / out (as the model does)
+        progs, ios = [prog], [io]
+        if os.environ.get("P4_ALT") in ("1", "2"):
+            W2 = W
+            if os.environ.get("P4_ALT") == "2":
+                lw2 = [weights.layer_weights(layer + 1, cfg, c) for c in range(2)]
+                W2 = pa.PostAttnWeights(mesh, lw2, cfg, layer + 1)
+            xi, xo2, xob2 = xres_d, xo_d, xob_d
+            if os.environ.get("P4_PAR") == "1":
+                xi, xo2 = xo_d, xres_d
+            progs.append(pa.build_program(mesh, W2, attn_d, xi, xo2, xob2, B, ready, full=full, prof=prof_d, th=th))
+            ios.append(
+                [attn_d, xi, xo2, xob2, W2.w["o"], W2.w["gu"], W2.w["d"], W2.gam(th)] + ([prof_d] if prof_d else [])
             )
-            ttnn.generic_op(io, progs[1])
+            ttnn.generic_op(ios[1], progs[1])
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
         for i in range(iters):
-            ttnn.generic_op(io, progs[i % len(progs)])
+            ttnn.generic_op(ios[i % len(progs)], progs[i % len(progs)])
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
         reps = []
