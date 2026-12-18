@@ -187,7 +187,9 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
         memory_config=input_mem_config,
     )
 
-    # Apply TTNN model
+    # The device perf test profiles this forward. Reading the profiler empties its device buffers, which
+    # the weight and input uploads above would otherwise fill.
+    ttnn.ReadDeviceProfiler(device)
     output_tensor = ttnn_model(input_tensor)
 
     # Convert output tensor back to Torch format
