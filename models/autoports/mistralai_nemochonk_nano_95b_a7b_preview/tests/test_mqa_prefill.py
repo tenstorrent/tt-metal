@@ -39,9 +39,9 @@ def main():
         t0 = time.time()
         w = P.prepare_mqa_weights(mesh, blk)
         print(f"weights ready {time.time()-t0:.1f}s", flush=True)
-        B = 64
         nb = 128
-        caches = C.allocate(mesh, nb, B)
+        caches = C.allocate(mesh, nb)  # sequence-sharded, block size 32 x chips
+        B = caches.block_size
         g = torch.Generator().manual_seed(1)
         perm = torch.randperm(nb, generator=g)
         cases = [("fresh256", [(0, 256)]), ("fresh2560", [(0, 2560)]), ("chunked1536+1024", [(0, 1536), (1536, 1024)]),
