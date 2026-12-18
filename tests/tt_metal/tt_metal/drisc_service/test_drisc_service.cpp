@@ -21,6 +21,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -48,6 +49,7 @@ namespace {
 namespace abi = internal::drisc_service::abi;
 using internal::drisc_service::Client;
 using internal::drisc_service::Copy;
+using internal::drisc_service::DeviceControlPage;
 using internal::drisc_service::DriscCore;
 using internal::drisc_service::IssuePath;
 using internal::drisc_service::max_mpfe_weight;
@@ -1516,6 +1518,28 @@ TEST_F(DriscService, StreamAckZeroedOnLaunchAndJoin) {
         for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
             EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(s2, r)), 0u) << "reattach noc=" << noc << " r=" << r;
         }
+    }
+}
+
+// A seat attached with a device control page refuses host issues: the device owns its queue and doorbell.
+TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
+    const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
+    constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
+    Client client(
+        device().umd,
+        chip_id,
+        std::vector<uint32_t>{0},
+        IssuePath::Shared,
+        MpfeWeights{},
+        [&](uint32_t /*bank*/, uint32_t noc) -> std::optional<DeviceControlPage> {
+            return DeviceControlPage{page_addr + noc * abi::CONTROL_PAGE_SIZE, abi::noc_xy(tensix.x, tensix.y)};
+        });
+    for (uint32_t noc = 0; noc < 2; ++noc) {
+        SeatClient& seat = client.seat(0, noc);
+        const Copy copy{.src = client.dram(0, 0), .dst = client.dram(0, 4096), .size = 64};
+        EXPECT_ANY_THROW(std::ignore = seat.issue(copy)) << "noc=" << noc;
+        EXPECT_ANY_THROW(std::ignore = seat.issue_batch(std::span<const Copy>(&copy, 1))) << "noc=" << noc;
+        EXPECT_EQ(seat.in_flight(), 0u) << "noc=" << noc;
     }
 }
 

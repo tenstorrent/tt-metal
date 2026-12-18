@@ -601,6 +601,12 @@ abi::KernelCommand SeatClientImpl::prepare(const Copy& copy) const {
 std::optional<uint64_t> SeatClientImpl::issue(const Copy& copy) { return post(prepare(copy)); }
 
 std::optional<uint64_t> SeatClientImpl::post(const abi::KernelCommand& command) {
+    TT_FATAL(
+        !device_page_.has_value(),
+        "drisc_service: chip {} DRISC {} slot {} was attached with a device control page; the device issues on it",
+        seat_.chip,
+        seat_.translated.str(),
+        slot_);
     if (in_flight() >= abi::CLIENT_QUEUE_CAPACITY) {
         return std::nullopt;
     }
@@ -632,6 +638,12 @@ std::optional<uint64_t> SeatClientImpl::post(const abi::KernelCommand& command) 
 }
 
 std::optional<uint64_t> SeatClientImpl::issue_batch(std::span<const Copy> copies) {
+    TT_FATAL(
+        !device_page_.has_value(),
+        "drisc_service: chip {} DRISC {} slot {} was attached with a device control page; the device issues on it",
+        seat_.chip,
+        seat_.translated.str(),
+        slot_);
     TT_FATAL(
         !copies.empty() && copies.size() <= abi::BATCH_MAX_COMMANDS,
         "drisc_service: a batch carries 1 to {} copies, got {}",

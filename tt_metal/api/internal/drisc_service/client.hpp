@@ -138,7 +138,8 @@ public:
     // Issues `copy` as one command, and returns its ticket for done(). Returns nothing and does nothing when
     // queue_capacity commands are in flight. A copy whose source and destination both lie in this seat's bank, in 16 B
     // units, runs on the bank's DMA engine instead of the NoC. Throws, issuing nothing, when its size is 0, src or dst
-    // is not 64 B aligned, or src and dst overlap on one tile. Endpoints and sizes are otherwise not checked.
+    // is not 64 B aligned, src and dst overlap on one tile, or the seat was attached with a device control page.
+    // Endpoints and sizes are otherwise not checked.
     // Commands run concurrently and complete in issue order, with no ordering between their data: drain() between a
     // command and one that reads what it wrote.
     [[nodiscard]] std::optional<uint64_t> issue(const Copy& copy);
