@@ -1,4 +1,4 @@
-STATUS: current item: short evals (gpqa10 done 10/10; swe-short running at 2460bb7d6cd, B=1) + served B=16 (served_b16 at 9edcbb3) | started 2026-12-18T19:23Z | next: verify 336feac (new defaults), then long evals (gpqa198, swe100) at B=16 on it; B=16 step regression bisect | decode DRAM util (b1, 32K): 0.674 (5.826 ms/step, decode_combo at 9edcbb3)
+STATUS: current item: served B=16 (served_b16 at 9edcbb3) and a verified serving snapshot with the new defaults (decode_v336, then a whole step after 7545a6f) | started 2026-12-18T20:30Z | next: long evals gpqa198 + swe100 at B=16 on that snapshot; API tests on it | short evals done: gpqa10 10/10, swe-short 1/2 | decode DRAM util (b1, 32K): 0.674 (5.826 ms/step, decode_combo at 9edcbb3)
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -215,6 +215,8 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 20:3xZ test integrity: test_gdp_block and other fused tests exited 0 after printing FAIL until the fused-block
+  agent's latest commit; results from earlier snapshots were read from their PASS/FAIL lines, not rc.
 - 20:28Z short eval swe-short (served, 2460bb7d6cd, batch 1 server, effort max, mini-swe-agent, 4 workers): 1/2
   (psf__requests-1142 resolved; pydata__xarray-3993, the "1-4 hours" hard task, not), audited same, 0 flagged;
   both Submitted, 25 model calls each; 30,471 output tokens; agent wall 732 s, total 793 s; prefix-cache hit rate
