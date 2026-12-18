@@ -2146,6 +2146,9 @@ void kernel_main() {
                 sub_tiles_bcast_rows(cb_M, cb_tmp, i, 0, 0);
                 NL_exp_tile_init();
                 NL_exp_tile(0);
+                if constexpr (EXP_OUTW) {  // W to the nearest bf16 once: the selection tiles are exact copies of it
+                    NL_round_bf16(0);
+                }
                 NL_tile_regs_commit();
                 NL_tile_regs_wait();
                 NL_pack_tile(0, cb_relu, i);
@@ -2169,8 +2172,10 @@ void kernel_main() {
                     const uint32_t rt = r0 + j;
                     mul_tiles_bcast_rows(cb_const, cb_relu, K_SEL16, (2 * rt) >> 5, j, (2 * rt) & 31);
                 }
-                for (uint32_t j = 0; j < nr; ++j) {
-                    NL_round_bf16(j);
+                if constexpr (!EXP_OUTW) {
+                    for (uint32_t j = 0; j < nr; ++j) {
+                        NL_round_bf16(j);
+                    }
                 }
                 NL_tile_regs_commit();
                 NL_tile_regs_wait();
