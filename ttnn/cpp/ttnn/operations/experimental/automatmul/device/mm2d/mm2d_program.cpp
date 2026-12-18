@@ -497,6 +497,10 @@ static Mm2dProgram build_sparse_program(
         if (out_tb != out_raw) {  // SPM2: block-float tiny output tiles: whole 64 B-aligned pages
             k.defines.emplace_back("AMM_OUT_TB", std::to_string(out_tb));
         }
+        if (sp.frd && w.l1_banks == 0 && w.bpb == 0 && in1_tb % 64 == 0) {
+            // SPM4: grouped stateful weight reads (amm_sp_in1rw read_blk): the interleaved pages' bank stride
+            k.defines.emplace_back("AMM_SP_FASTRD", std::to_string(in1_tb));
+        }
         if (sp.vc && w.l1_banks == 0 && w.bpb == 0) {
             // SPM4: a DRAM-interleaved weight's reads (page t in bank t % 8) on static request VC bank & 3, as the strips
             // (mode1d strip_vcmap): requests queued for one door no longer hold the other doors' requests on one VC

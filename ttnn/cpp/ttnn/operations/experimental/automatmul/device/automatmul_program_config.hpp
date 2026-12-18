@@ -64,11 +64,12 @@ struct AutomatmulSparse {
     uint32_t in1_slots = 0;   // SPM2: the weight's read-ahead slots (plan_sparse; 0: sparse_in1_slots' default)
     bool mc = false;          // SPM2: the activation multicast along each group's row segment (one reader per group)
     bool vc = false;          // SPM4: a DRAM-interleaved weight's reads on static VC bank & 3 (else every bank on VC 1)
+    bool frd = false;         // SPM4: a DRAM-interleaved weight's reads grouped by bank, stateful (AMM_SP_FASTRD)
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots", "mc", "vc");
+        "T", "E", "D0", "pages", "page_bytes", "k", "a_sparse", "zero_fill", "cap", "res", "in1_slots", "mc", "vc", "frd");
     auto attribute_values() const {
-        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots, mc, vc);
+        return std::forward_as_tuple(T, E, D0, pages, page_bytes, k, a_sparse, zero_fill, cap, res, in1_slots, mc, vc, frd);
     }
 };
 // the scratch layout of kernels/amm_sparse.h build_list (build_sparse_program's CBs 6 / 7, cost2d::plan_sparse's L1):

@@ -6210,6 +6210,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     const int64_t KtNt = int64_t(Kt) * Nt;
     // SPM4: the per-(source, door) term (hook SP_DOOR=1; off by default until validated, DESIGN 2.43 R1 SPM4)
     const bool door_term = debug::get_or("SP_DOOR", "0") == "1" && !kw.l1b;
+    const bool frd_on = debug::get_or("SP_FASTRD", "0") == "1";
     std::map<std::array<int64_t, 6>, double> hol_memo;
     std::optional<std::pair<double, Chunk>> best;
     // SPM: the resident activation (amm_sparse AMM_SP_RES): items that share an in0 batch (b-sparse: the experts of one
@@ -6440,6 +6441,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.sp_s1 = uint32_t(s1);
                         ch.cfg.sp_mc = mc != 0;
                         ch.cfg.sp_vc = spf.vc > 0 && !kw.l1b && !kw.bpb;  // SPM4: forced only (a DRAM-interleaved weight)
+                        ch.cfg.sp_frd = frd_on && !kw.l1b && !kw.bpb;    // SPM4: hook SP_FASTRD=1 (A / B until measured)
                         ch.Mt = Mt;
                         ch.Nt = Nt;
                         ch.t_us = t;
