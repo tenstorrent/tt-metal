@@ -164,13 +164,15 @@ def main():
                     cs = cb.cores if not cb.landing else [c for r in P.roles for c in r.cores]
                     for c in cs:
                         per[(c.x, c.y)] = per.get((c.x, c.y), 0) + -(-cb.page * cb.pages // 64) * 64
+                for _n, (core, nb) in P._local.items():  # one-core landings (stglocal: the CCL staging)
+                    per[(core.x, core.y)] = per.get((core.x, core.y), 0) + nb
                 end = CB_BASE + max(per.values())
                 big = sorted(P.cbs.values(), key=lambda c: -c.page * c.pages)[:3]
                 big = " ".join(f"{c.name}={c.page * c.pages // 1024}K" for c in big)
                 ok = end <= MAX_CB_END
                 print(f"{'ok  ' if ok else 'FAIL'} {tag}: G={dec.G} cbs={len(P.cbs)} "
                       f"max_cb_id={max(cb.id for cb in P.cbs.values())} sem_ids<={max(s for s, _, _ in P.sems.values())}"
-                      f" CB {max(per.values()) / 1024:.0f} KB/core, end {end / 1024:.0f} KB "
+                      f" CB {max(per.values()) / 1024:.0f} KB/core (group cores {max(v for k, v in per.items() if k != tuple(kw.get('ccl_core', (-1, -1)))) / 1024:.0f}), end {end / 1024:.0f} KB "
                       f"(limit {MAX_CB_END / 1024:.0f}; {big})", flush=True)
                 fails += not ok
                 dec.release = None

@@ -373,7 +373,13 @@ class MQADecode:
         # go into the peers' leaders' program CBs (cb_dm, cb_land) under the entry handshake. The global semaphores
         # are shared by every instance with the same group cores (the MQA blocks run one after another; each waiter
         # resets its semaphore after use)
-        _, stg = P.landing(pfx + "stg", ttnn.uint32, 1, page=stg_bytes)
+        # stglocal (opt-in): a one-core landing on the CCL core instead (every access is the CCL core's: the group
+        # cores write it through ccl_addr, the CCL kernel sends from it): saves stg_bytes (180 KB at B=16, nd=4) on
+        # every other core of the program. Resolving its address freezes the program-wide landings (a later one raises)
+        if "stglocal" in exp:
+            stg = P.landing_addr(P.local_landing(pfx + "stg", cc, stg_bytes))
+        else:
+            _, stg = P.landing(pfx + "stg", ttnn.uint32, 1, page=stg_bytes)
         self.stg = None
         self._gkey = (id(mesh), tuple(sorted((c.x, c.y) for c in cores)))
         self.gsem_handles = _shared(self._gkey, lambda: [ttnn.create_global_semaphore(mesh, crs(cores), 0)
