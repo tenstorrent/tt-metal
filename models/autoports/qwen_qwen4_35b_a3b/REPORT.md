@@ -326,3 +326,11 @@
   an estimated 25–29 h. Taken instead: HC-mix weight blob (74 KB per HC core) kept resident in L1 across programs
   and refilled in the previous program's idle DRAM window, x read before the weights (bound −1.3 ms at B=1, ~6 h).
   The 8 µs chip start skew looks like mesh trace dispatch, outside the model (open question for tt-metal).
+- 18:10 long-context "defect" resolved as text behaviour, not a port error. On the 32K tech-report text (tables, one
+  open user turn) the fp32 reference predicts <|endoftext|> mid-document at ~26 % of sampled positions and hits the
+  actual next token only ~39 %; the device matches that per 4K bucket (hit 41 % vs 39 %, EOS-argmax rate the same).
+  Independent check: transformers' qwen4_exp (from_pretrained, bf16) agrees with qwen4_ref in the dense (<2048) and
+  sparse (to 8832) regimes (top-1 agree 60/69; KL(ref‖hf) in the bad bucket 2.3 — as large as device vs ref).
+  Device-side checks on the same text: caches within ~2 % of fp32 at all 32K positions, QSA reader correct on them,
+  GDN state matches fp32, prefill/decode chunking-invariant. Long-context accuracy is being re-measured on a clean,
+  eval-like long agentic transcript.
