@@ -403,7 +403,7 @@ extern "C" __attribute__((noinline, used)) void mop_fpu_program()
     constexpr auto phase_op  = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<4>}>();
     constexpr auto done_op   = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcA}>();
     constexpr auto config    = mop::outer<1u>(mop::inner<4u>(replay_op, phase_op)).last_outer(done_op);
-    mop::program(config);
+    mop::Slot<mop::MopTemplate::Template1>::program(config);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mop_fpu_program()

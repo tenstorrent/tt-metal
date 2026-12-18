@@ -186,7 +186,7 @@ extern "C" __attribute__((noinline, used)) void reference_strided_dest()
 
 extern "C" __attribute__((noinline, used)) void program_mop_with_rwc()
 {
-    hal::mop::program(hal::mop::outer<1u>(
+    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::outer<1u>(
         rwc::operation::set<rwc::reset_all_math()>(),
         hal::mop::inner<4u>(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(8u), .dest = rwc::Step(8u)}>()),
         rwc::operation::set<rwc::Counters {
