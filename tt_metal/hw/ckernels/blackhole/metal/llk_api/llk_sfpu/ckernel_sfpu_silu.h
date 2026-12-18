@@ -58,7 +58,10 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f)
     sfpi::vFloat y = sfpi::approx_recip(d);
     sfpi::vFloat nr = sfpi::vConstFloatPrgm0 - d * y;  // 2 - d * y: one Newton step
     // the numerator: x for x >= 0 and x * t for x < 0 (in place)
-    v_if(x < 0.0f) { x = (x * tk) * inv; }
+    v_if(x < 0.0f) {
+        x = x * tk;
+        x = x * inv;
+    }
     v_endif;
     return (x * y) * nr;
 }

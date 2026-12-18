@@ -23,7 +23,7 @@ constexpr float SILU_GLU_INV_SCALE = __builtin_ldexpf(1.0f, -SILU_GLU_SHIFT);
 sfpi_inline sfpi::vFloat _silu_glu_reciprocal_(const sfpi::vFloat a) {
     sfpi::vFloat y = sfpi::approx_recip(a);
     sfpi::vFloat t = a * y - 2.0f;
-    return y * -t - 0.0f;
+    return y * -t;
 }
 
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
@@ -31,11 +31,12 @@ inline void calculate_silu_glu(
     const std::uint32_t gate_tile_idx, const std::uint32_t up_tile_idx, const std::uint32_t out_tile_idx) {
     using namespace sfpi;
     constexpr std::uint32_t dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
-    // sfpi builds a literal again in every row, with one or two SFPLOADIs. Loading w_bias and w_quad once here
-    // avoids that. The cubic coefficient and 2^-32 avoid it too: they are read from vConstFloatPrgm1 and
-    // vConstFloatPrgm2, which silu_glu_init has.
+    // sfpi builds a literal again in every row, with one or two SFPLOADIs. Loading w_bias, w_quad and w_lin
+    // once here avoids that. The cubic coefficient and 2^-32 avoid it too: they are read from vConstFloatPrgm1
+    // and vConstFloatPrgm2, which silu_glu_init has.
     vFloat w_bias = 127.0f + SILU_GLU_SHIFT;
     vFloat w_quad = 3.235038207097512e-15f;
+    vFloat w_lin = 8.286510677635306e-08f;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat gate_x = dst_reg[gate_tile_idx * dst_tile_size];
@@ -52,12 +53,14 @@ inline void calculate_silu_glu(
         vMag w_q = sfpi::exman(w_y);
         vFloat w_f = sfpi::convert<vFloat>(w_q, RoundMode::Nearest);
         vFloat w = vConstFloatPrgm1 * w_f + w_quad;
-        w = w * w_f + 8.286510677635306e-08f;
+        vFloat up_x = dst_reg[up_tile_idx * dst_tile_size];
+        w = w * w_f + w_lin;
+        vInt w_e = sfpi::exexp(w_y, ExponentMode::Biased);
         w = w * w_f + 1.0f;
-        w = sfpi::setexp(w, sfpi::exexp(w_y, ExponentMode::Biased));
+        w = sfpi::setexp(w, w_e);
         vFloat gate_n = gate_x;
         // The reciprocal below needs w1 and each of its steps needs the one before it. The v_if needs neither.
-        // It sits between w1 and the reciprocal. up_x is read last.
+        // It sits between w1 and the reciprocal.
         vFloat w1 = w * vConstFloatPrgm2 + 1.0f;
         v_if(gate_x < 0.0f) {
             gate_n = gate_n * w;
@@ -67,7 +70,6 @@ inline void calculate_silu_glu(
         vFloat num = gate_n;
         vFloat den = w1;
         vFloat rcp = _silu_glu_reciprocal_(den);
-        vFloat up_x = dst_reg[up_tile_idx * dst_tile_size];
         // Every input's NaN reaches the product through a multiply-add.
         vFloat nan_z = 0.0f;
         vFloat out = num * rcp;
