@@ -44,7 +44,7 @@ constexpr uint32_t kReaderMaskBufferIdx = 1U;
 // writer runtime arg slots
 constexpr uint32_t kWriterOutputBufferIdx = 0U;
 // compute runtime arg slots. Slots 1 and 2 hold the rand from/scale bits (process constants) and
-// slot 4 the RNG stream id (hashed inputs plus the device coordinate): set at build and never
+// slot 4 the global index of the core's first tile (rand_tile_index): set at build and never
 // re-patched on cache hits, so no index names them.
 constexpr uint32_t kComputeSeedIdx = 0U;
 constexpr uint32_t kComputeInvTemperatureIdx = 3U;
@@ -196,9 +196,9 @@ std::vector<CoreWork> core_layout(const GumbelSampleLayout& layout) {
     return work;
 }
 
-// Domain-separates the RNG per (device, core); replicas on non-seeded axes intentionally share a
-// stream.
-uint32_t rand_stream_id(const GumbelSampleLayout& layout, uint32_t device_index, uint32_t start_tile) {
+// Key index of a core's first tile: tiles are numbered across the seeded devices, so every tile draws its own noise
+// whatever the work split, and replicas on non-seeded axes intentionally draw the same.
+uint32_t rand_tile_index(const GumbelSampleLayout& layout, uint32_t device_index, uint32_t start_tile) {
     return device_index * layout.total_tiles + start_tile;
 }
 
@@ -407,8 +407,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     // Runtime args. Buffers go in as Buffer* (an absent mask or positions tensor as nullptr, which
     // emits 0). On a cache hit override_runtime_arguments() rewrites every address slot and every
     // derive_runtime_args value; the per-core tile runs, the merge routing, the rand bounds and the
-    // stream ids follow from hashed inputs (the stream id also from the device coordinate) and keep
-    // the values written here.
+    // first-tile key indices follow from hashed inputs (the key index also from the device coordinate)
+    // and keep the values written here.
     const auto derived = derive_runtime_args(args, tensor_args);
 
     auto& reader = desc.kernels[kReaderKernelIdx];
@@ -437,9 +437,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
              expected_shards[core_index],
              derived.logical_tokens});
 
-        const uint32_t stream_id = rand_stream_id(layout, device_index, start_tile);
+        const uint32_t first_tile = rand_tile_index(layout, device_index, start_tile);
         desc.kernels[in_group_1 ? kComputeGroup1KernelIdx : kComputeGroup2KernelIdx].emplace_runtime_args(
-            core, {args.seed, kRandFromBits, kRandScaleBits, derived.inv_temperature_bits, stream_id});
+            core, {args.seed, kRandFromBits, kRandScaleBits, derived.inv_temperature_bits, first_tile});
     }
 
     return desc;
@@ -448,7 +448,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
 }  // namespace
 
 // Builds the program of the device at `mesh_coordinate`. The framework calls it once per device;
-// the programs differ only in the compute kernels' RNG stream ids.
+// the programs differ only in the compute kernels' first-tile key indices.
 tt::tt_metal::ProgramDescriptor GumbelSampleProgramFactory::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
@@ -478,7 +478,7 @@ void GumbelSampleProgramFactory::override_runtime_arguments(
     // Deliberately NO compute_layout / core_layout here: this op dispatches once per generated
     // token, so a hit only recomputes the core walk, as arithmetic over the same tile count. The
     // work split is a function of hashed quantities only, and so are the per-core tile runs, the
-    // merge routing and the RNG stream ids (plus this program's device coordinate): they keep the
+    // merge routing and the first-tile key indices (plus this program's device coordinate): they keep the
     // values create_descriptor() wrote.
     const WorkSplit split = compute_work_split(
         logits.device()->compute_with_storage_grid_size(), count_split_tiles(logits.padded_shape(), position_aware));
