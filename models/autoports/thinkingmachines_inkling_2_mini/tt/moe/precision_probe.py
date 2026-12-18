@@ -166,15 +166,17 @@ def main():
     args = ap.parse_args()
     for version in args.compare:
         flags = set(version.split("+"))
-        modifiers = flags & {"SIX", "SPLIT"}
+        modifiers = flags & {"SIX", "SPLIT", "SEVEN"}
+        if "PACKET" in flags and "PUSH" not in flags:
+            ap.error("PACKET requires PUSH")
         if modifiers and ("PUSH" not in flags or len(modifiers) > 1):
-            ap.error("SIX and SPLIT each require PUSH and are mutually exclusive")
+            ap.error("SIX, SPLIT and SEVEN each require PUSH and are mutually exclusive")
         if "SINGLE" in flags and not args.precise_situ:
             ap.error("SINGLE requires --precise-situ")
         exchanges = {"RELAY", "ROWCAST", "ROWSEND"}
         if len(flags & exchanges) > 1:
             ap.error("Select only one of RELAY, ROWCAST and ROWSEND")
-        if flags - exchanges - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}:
+        if flags - exchanges - {"PUSH", "SIX", "SPLIT", "SEVEN", "PACKET", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}:
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"

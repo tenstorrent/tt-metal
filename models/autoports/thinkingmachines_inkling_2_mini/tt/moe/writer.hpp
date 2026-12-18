@@ -372,6 +372,14 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 const uint32_t dst = gathered.get_write_ptr() + stripe * 2048;
                 for (uint32_t j = 0; j < 72; ++j) {
                     const uint32_t peer = (j + worker) % 72;
+#ifdef INK_MOE_PACKET
+                    const uint32_t src = source.get_read_ptr();
+                    noc_async_write_one_packet_set_state(get_noc_addr(x0 + column(peer), y0 + peer / 9, dst), 32);
+#pragma GCC unroll 4
+                    for (uint32_t face = 0; face < faces; ++face) {
+                        noc_async_write_one_packet_with_state(src + face * 512, dst + face * 512);
+                    }
+#else
 #pragma GCC unroll 4
                     for (uint32_t face = 0; face < faces; ++face) {
                         noc.async_write<NocOptions::DEFAULT, 32>(
@@ -381,6 +389,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                             {.offset_bytes = face * 512},
                             {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = dst + face * 512});
                     }
+#endif
                 }
                 noc.async_write_barrier();
                 mark(56);
@@ -405,6 +414,15 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 for (uint32_t j = 0; j < n; ++j) {
                     const uint32_t tail_index = (j + worker) % n;
                     const uint32_t peer = exchange_rows(first + tail_index);
+#ifdef INK_MOE_PACKET
+                    const uint32_t src = source.get_read_ptr();
+                    const uint32_t dst = gathered.get_write_ptr() + tail_index * 2048;
+                    noc_async_read_one_packet_set_state(get_noc_addr(x0 + column(peer), y0 + peer / 9, src), 32);
+#pragma GCC unroll 4
+                    for (uint32_t face = 0; face < faces; ++face) {
+                        noc_async_read_one_packet_with_state(src + face * 512, dst + face * 512);
+                    }
+#else
 #pragma GCC unroll 4
                     for (uint32_t face = 0; face < faces; ++face) {
                         noc.async_read<NocOptions::DEFAULT, 32>(
@@ -416,6 +434,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                              .addr = source.get_read_ptr() + face * 512},
                             {.offset_bytes = tail_index * 2048 + face * 512});
                     }
+#endif
                 }
                 noc.async_read_barrier();
                 gathered.push_back(n);
