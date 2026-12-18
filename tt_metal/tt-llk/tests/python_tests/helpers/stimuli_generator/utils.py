@@ -607,7 +607,24 @@ def generate_face_matmul_data(
     rt, ct = rows // DEFAULT_TILE_R_DIM, cols // DEFAULT_TILE_C_DIM
     dtype = format_dict[stimuli_format]
 
-    out = torch.rand(rt, ct, DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM, dtype=dtype)
+    if dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+        # small integers keep every K-sum inside the format (unsigned formats stay non-negative)
+        low = (
+            0
+            if stimuli_format
+            in (
+                DataFormat.UInt4,
+                DataFormat.UInt8,
+                DataFormat.UInt16,
+                DataFormat.UInt32,
+            )
+            else -3
+        )
+        out = torch.randint(
+            low, 4, (rt, ct, DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM)
+        ).to(dtype)
+    else:
+        out = torch.rand(rt, ct, DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM, dtype=dtype)
     mask = _mask_tile(
         torch.ones(DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM, dtype=dtype),
         num_faces,
