@@ -7,6 +7,7 @@ import sys
 
 from ..dense import Wide
 from ..gdp.connection import Exchange
+from ..mixer import GDP
 from ..model import Model
 from ..prefill import Prefill
 from . import MoE
@@ -22,6 +23,7 @@ def main():
         choices=range(73),
         help="Use the selected ordered GDP mode up to this layer, then split accumulation",
     )
+    p.add_argument("--shadow-v", action="store_true", help="Protect GDP value stripes with ordered mixed prompt inputs")
     p.add_argument("--direct-unpack", action=argparse.BooleanOptionalAction, default=Wide.direct_unpack)
     p.add_argument("--prompt-precise", action=argparse.BooleanOptionalAction, default=Exchange.precise)
     p.add_argument("--precise-mix", action=argparse.BooleanOptionalAction, default=Wide.precise)
@@ -123,6 +125,15 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    if a.shadow_v:
+        if (
+            a.check not in ("tt.bench", "tt.bench_prompt", "tt.check_packed", "serving.accuracy")
+            or a.ordered_layers is not None
+        ):
+            p.error("The combined GDP trial requires ordered full-model runs")
+        GDP.bfp8_from = 1
+        GDP.protect_v = GDP.shadow_v = GDP.pace_output = True
+        print("Ordered GDP shadow with paced output from layer 1", flush=True)
     if a.ordered_layers is not None:
         Prefill.later_gdp_mode = 81915
         Prefill.ordered_layers = a.ordered_layers

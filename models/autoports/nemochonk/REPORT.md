@@ -1,4 +1,4 @@
-Current item: Audit compressed KV and sparse projection traffic with bytewise cache checks | Started 2026-12-18T16:48:08Z | Next: Evaluate GDP projection and expert accuracy | B1 32768 decode DRAM utilization: 70.941% forward, 70.965% with sampling (BFP8_B W1, VC mode 2, seeded KV)
+Current item: Qualify combined mixed GDP, native shared W1 and split expert precision | Started 2026-12-18T16:49:24Z | Next: Measure expert issue and projection bottlenecks | B1 32768 decode DRAM utilization: 70.941% forward, 70.965% with sampling (BFP8_B W1, VC mode 2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1494,3 +1494,5 @@ B16 direct receive estimate 0.10 h. For L70 schedule 97, readout/W2 complete at 
 GDP T4096 bit 58 convolution and bit 59 residuals queued separately and together. Projected savings from SFPU arithmetic merging 131 and 244 µs per layer before overlap. 16.8M convolution and 37.7M residual values checked on CPU. Estimate 0.12 h. Extend HTTP testing to fragmented short prompts across longer neighbors while retaining homogeneous checks.
 
 16:48 UTC. Separate --check-packed-cache with fresh packed buffers checks finiteness and nonzero active output, every untouched exponent and payload byte (including the paired slot), active bytes across schedules and unchanged index writes. CPU harness covered 24 slot, parity and format combinations, caught 144 neighboring, unrelated and missing updates. Preparation 0.03 h. Hook for test imports saw concurrent edits despite no test imports. Staged complete files together for the usual checks.
+
+16:49 UTC. 1797612408 169b3b11fd ordered GDP with BF16 V protection passed short, after-128, 32768 and agent 33811. Mean KL 0.002219/0.001025/0.002250/0.002065, p95 0.005081/0.005201/0.005837/0.008678, top-1 98.55/98.31/97.51/98.83%. Test the combination with native shared W1, with and without split experts. Estimate 0.14 h. Budget B1 32768 7.4076 − 0.37 GDP − 0.063 residual − 0.040 sparse = 6.935 ms, 144 tokens/s before HTTP. Precision interactions may prevent combining the independent savings.
