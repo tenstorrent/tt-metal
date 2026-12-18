@@ -12,6 +12,11 @@ and whether the batch is unchanged (same rows, same users, no slot remap, no pre
 Every ``DSV41_HOSTLOOP_TL_EVERY`` gaps (default 1024) it logs, over the gaps with no prefill: gap mean / p50 / p90 and each method's mean /
 p50, the share of unchanged batches over all gaps, and the adapter's verify "pre" (entry -> first enqueue). ``DSV41_HOSTLOOP_TL_DUMP=<path>``
 appends one JSON line per gap.
+
+The device idles from the end of the drafter (trace B2) until the next verify's first trace part is enqueued. When the host reached B2's event
+before B2 ended ("waited"), B2 ends where that wait returns, so the exposed idle is that return -> part 0 enqueued. ``mark`` records the steps of
+that chain (finish_tail's wait, _resolve_tail's end, _spec_verify's entry, _round's entry, after _ensure / _use, around part 0's enqueue); the
+same report adds, over the chains closed since the last one: the waited share, the exposed idle mean / p50 / p90 and each step's mean / p50.
 """
 
 import functools
@@ -26,6 +31,34 @@ DUMP = os.environ.get("DSV41_HOSTLOOP_TL_DUMP", "")
 pc = time.perf_counter
 
 _S = dict(open=None, cur={}, depth={}, frames={}, pf=0, sig=None, recs=[], n=0, unch=0, all=0, tid=None, log=print)
+_T = {}  # marks of the chain after the drafter's event (cleared when part 0 is enqueued or a prefill runs)
+_TR = []  # closed chains: dict of step -> s, plus "waited"
+# (from, to, name): B2 read-back parse + k choice, adapter entry up to _spec_verify, verify pre, round pre (GC / hooks / ensure / use),
+# force / cap / ctrl upload, the execute_trace call of part 0
+TSEG = (
+    ("ev", "rt", "tail"),
+    ("rt", "sv", "entry"),
+    ("sv", "r0", "v_pre"),
+    ("r0", "eu", "ens_use"),
+    ("eu", "p0", "ctrl"),
+    ("p0", "p0x", "enq0"),
+)
+WAIT_S = 3e-4  # (same threshold as _resolve_tail's "waited")
+
+
+def mark(k):
+    """One step of the post-drafter chain (callers check ``ON`` first). "p0x" closes the chain when it holds the drafter's event."""
+    t = pc()
+    if k == "tw":
+        _T.clear()
+    _T[k] = t
+    if k == "p0x":
+        if "ev" in _T and "tw" in _T and all(a in _T and b in _T for a, b, _ in TSEG):
+            rec = {nm: _T[b] - _T[a] for a, b, nm in TSEG}
+            rec["waited"] = _T["ev"] - _T["tw"] > WAIT_S
+            rec["exposed"] = _T["p0x"] - _T["ev"]
+            _TR.append(rec)
+        _T.clear()
 
 
 def _wrap(cls, attr, name):
@@ -76,6 +109,8 @@ def _close(gen, sig):
     _S["unch"] += int(unch)
     if _S["pf"] == 0:
         _S["recs"].append(rec)
+    else:
+        _S.setdefault("pfrecs", []).append(rec)
     if DUMP:
         with open(DUMP, "a") as f:
             f.write(json.dumps({k: (round(v * 1e3, 4) if isinstance(v, float) else v) for k, v in rec.items()}) + "\n")
@@ -99,7 +134,40 @@ def _report():
             f"p90 {_pct(gaps, 0.9):.3f} ms; host work (gap - drafter wait) mean {sum(host) / len(host):.3f} p50 {_pct(host, 0.5):.3f} ms; batch unchanged {100.0 * _S['unch'] / max(1, _S['all']):.1f} %; inclusive mean/p50 ms: "
             + ", ".join(parts)
         )
-    _S.update(recs=[], unch=0, all=0)
+    pf = _S.get("pfrecs") or []
+    if pf:
+        # gaps with a prefill: the prefill step, then the decode step that adds back every row the prefill step did not schedule
+        g = [1e3 * r["gap"] for r in pf]
+        u = [1e3 * r.get("TTMode._update_states", 0.0) for r in pf]
+        _S["log"](
+            f"HOSTLOOP_TL prefill gaps {len(pf)}: gap mean {sum(g) / len(g):.3f} p50 {_pct(g, 0.5):.3f} ms; TTMode._update_states mean "
+            f"{sum(u) / len(u):.3f} p50 {_pct(u, 0.5):.3f} p90 {_pct(u, 0.9):.3f} max {max(u):.3f} ms"
+        )
+    _S.update(recs=[], unch=0, all=0, pfrecs=[])
+    _report_tail()
+
+
+def _report_tail():
+    trs = list(_TR)
+    _TR.clear()
+    if not trs:
+        return
+    w = [r for r in trs if r["waited"]]
+    msg = f"HOSTLOOP_TL tail over {len(trs)} drafter waits: host waited for B2 in {100.0 * len(w) / len(trs):.1f} %"
+    if w:
+        ex = [1e3 * r["exposed"] for r in w]
+        msg += (
+            f"; waited rounds: device idle after B2 (B2 event -> part 0 enqueued) mean {sum(ex) / len(ex):.3f} p50 {_pct(ex, 0.5):.3f} "
+            f"p90 {_pct(ex, 0.9):.3f} ms; steps mean/p50 ms: "
+            + ", ".join(
+                f"{nm} {sum(1e3 * r[nm] for r in w) / len(w):.3f}/{_pct([1e3 * r[nm] for r in w], 0.5):.3f}"
+                for _, _, nm in TSEG
+            )
+        )
+    nw = [1e3 * r["exposed"] for r in trs if not r["waited"]]
+    if nw:
+        msg += f"; not waited ({len(nw)}): event -> part 0 mean {sum(nw) / len(nw):.3f} ms (+ the unknown time B2 was already done)"
+    _S["log"](msg)
 
 
 def install(gen, log=None):
@@ -146,6 +214,7 @@ def install(gen, log=None):
     @functools.wraps(pf)
     def prefill_forward(self, *a, **k):
         _S["pf"] += 1
+        _T.clear()
         return pf(self, *a, **k)
 
     prefill_forward._hltl = True

@@ -52,6 +52,7 @@ import time
 import torch
 from loguru import logger
 
+import models.demos.blackhole.deepseek_v41_flash.tt.hostloop_tl as HTL
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 from models.demos.blackhole.deepseek_v41_flash.tt import host1, hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
@@ -2434,6 +2435,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
 
         self._resolve_tail()  # (DSV41_SPLIT_TAIL: drafts of the previous lazy round, normally collected by propose_draft_tokens already)
         t_enter = time.perf_counter()
+        if HTL.ON:
+            HTL.mark("sv")
         if spec_mode != "argmax_ids":
             raise ValueError(f"DSV4.1 verifies in argmax_ids mode only, got {spec_mode!r}")
         if slot_remap is not None:
@@ -2770,6 +2773,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         self.spec_stats["tail_resolved"] = self.spec_stats.get("tail_resolved", 0) + 1
         if waited:
             self.spec_stats["tail_waited_ms"] = self.spec_stats.get("tail_waited_ms", 0.0) + 1e3 * (tr1 - tr0)
+        if HTL.ON:
+            HTL.mark("rt")
 
     def _spec_addrs(self, r):
         """DEBUG: {name: (device-0 buffer address, shape)} of every device tensor the verify views / decoder of runner ``r`` and the model's own attention objects / pool / indexers hold."""

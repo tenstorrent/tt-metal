@@ -25,6 +25,7 @@ import time
 import torch
 from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 
+import models.demos.blackhole.deepseek_v41_flash.tt.hostloop_tl as HTL
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 from models.demos.blackhole.deepseek_v41_flash.tt import engram_native, host1, hostopt
@@ -452,7 +453,11 @@ class SpecRunner:
         (CQ 0 is in order: an upload enqueued after part i runs after it on the device, while the host already computes the next layer's rows).
         """
         t0 = time.perf_counter()
+        if HTL.ON:
+            HTL.mark("p0")
         ttnn.execute_trace(self.md, tids[0], cq_id=0, blocking=False)
+        if HTL.ON:
+            HTL.mark("p0x")
         t1 = time.perf_counter()
         t2 = None
         for lid, tid in zip(self.cut_ids, tids[1:]):
@@ -610,7 +615,11 @@ class SpecRunner:
         """Collect the drafts of the split tail (trace B2) of the last lazy round: -> drafts [B, BLOCK] (and sets ``self.conf``). Waits only for B2's read-backs."""
         hs2, ev2 = self._tail
         self._tail = None
+        if HTL.ON:
+            HTL.mark("tw")
         ttnn.event_synchronize(ev2)
+        if HTL.ON:
+            HTL.mark("ev")
         U, rows = self.U, self.rows
         v = torch.cat([h.to_torch().reshape(1, -1) for h in hs2]).long()
         d = v[:, : BLOCK * U].reshape(rows, BLOCK, U).permute(0, 2, 1).reshape(self.B, BLOCK)
@@ -683,6 +692,8 @@ class SpecRunner:
     def _round(self, X, base, force=None, lazy_tail=False):
         if self._tail is not None:  # (a lazy round whose drafts nobody collected: drop them, the queue is in order)
             self.finish_tail()
+        if HTL.ON:
+            HTL.mark("r0")
         if host1.GC.active:
             host1.GC.round_begin()
         hostopt.round_hook(self)
@@ -690,6 +701,8 @@ class SpecRunner:
             hostopt.warm_start()  # (first call: pins the calling thread, starts the idle-priority spinner; the server's round thread gets it too)
         self._ensure(base)
         self._use(base)
+        if HTL.ON:
+            HTL.mark("eu")
         # DSV41_SPLIT_LATE_PARAMS=1 (default off, same bits): a split sampled round sets the inputs that only trace S (sampler params, grammar
         # mask) and trace B1 (force, cap) read AFTER enqueuing trace A, so their host work runs under A instead of with the device idle; the
         # uploads queue on CQ 0 behind A and ahead of S / B1.
@@ -732,7 +745,11 @@ class SpecRunner:
             if self._parts:
                 self._replay_parts(self.tid_a)
             else:
+                if HTL.ON:
+                    HTL.mark("p0")
                 ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
+                if HTL.ON:
+                    HTL.mark("p0x")
             if late:
                 if not s2v:
                     self._set_sample_params()
@@ -795,7 +812,11 @@ class SpecRunner:
         if self._parts:
             self._replay_parts(self.tid)
         else:
+            if HTL.ON:
+                HTL.mark("p0")
             ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
+            if HTL.ON:
+                HTL.mark("p0x")
         if self.s2 is not None:  # (argmax drafts for every user of this runner: no drafter law in the store)
             self.s2.qok[self._s2_users()] = False
         if hostopt.on("READBACK"):

@@ -75,6 +75,7 @@ def test_gaps_methods_and_batch_signature(monkeypatch):
     prop = float(line.split("a.propose_draft_tokens ")[1].split("/")[0])
     assert 2.9 < dec < 6.0 and 0.9 < prop < 3.0
     assert "v_pre" in line
+    assert any(l.startswith("HOSTLOOP_TL prefill gaps 1:") for l in logs)
 
 
 def test_call_spanning_the_verify(monkeypatch):
@@ -96,3 +97,40 @@ def test_call_spanning_the_verify(monkeypatch):
     assert 2.7 < st < 4.5, line
     gap = float(line.split("gap mean ")[1].split()[0])
     assert 2.7 < gap < 5.0, line
+
+
+def test_post_drafter_chain(monkeypatch):
+    """The chain B2 event -> part 0 enqueued: closed only when every step was marked after a drafter wait; a prefill drops an open chain;
+    a short wait counts as "not waited"; the report gives the exposed idle and each step."""
+    logs = []
+    monkeypatch.setattr(HL, "ON", True)
+    monkeypatch.setattr(HL, "_S", dict(HL._S, log=logs.append))
+    HL._TR.clear()
+    HL._T.clear()
+
+    def chain(wait_s, step_s=0.0002, skip=None):
+        HL.mark("tw")
+        time.sleep(wait_s)
+        for k in ("ev", "rt", "sv", "r0", "eu", "p0", "p0x"):
+            if k != skip:
+                if k != "ev":
+                    time.sleep(step_s)
+                HL.mark(k)
+
+    chain(0.002)
+    chain(0.002)
+    chain(0.0)  # B2 was done before the host got there
+    chain(0.002, skip="sv")  # incomplete: not recorded
+    HL.mark("tw")
+    HL.mark("ev")
+    HL._T.clear()  # (what prefill_forward does)
+    HL.mark("p0x")
+    assert len(HL._TR) == 3
+    assert [r["waited"] for r in HL._TR] == [True, True, False]
+    for r in HL._TR:
+        assert 0.0011 < r["exposed"] < 0.01
+    HL._report_tail()
+    line = logs[-1]
+    assert line.startswith("HOSTLOOP_TL tail over 3 drafter waits: host waited for B2 in 66.7 %"), line
+    assert "device idle after B2" in line and "ens_use" in line and "not waited (1)" in line
+    assert HL._TR == []
