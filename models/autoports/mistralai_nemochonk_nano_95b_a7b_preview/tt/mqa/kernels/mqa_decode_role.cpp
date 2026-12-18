@@ -832,7 +832,7 @@ void kernel_main() {
         if (first) {
             reconfig_data_format_srca(cb_cm);
             pack_reconfig_data_format(cb_m);
-            copy_tile_to_dst_init_short(cb_cm);
+            copy_init(cb_cm);
             tile_regs_acquire();
             copy_tile(cb_cm, 0, 0);
             tile_regs_commit();
@@ -844,10 +844,10 @@ void kernel_main() {
             // cb_m holds the old max at the front
             reconfig_data_format_srca(cb_m);
             pack_reconfig_data_format(cb_m);
-            copy_tile_to_dst_init_short(cb_m);
+            copy_init(cb_m);
             tile_regs_acquire();
             copy_tile(cb_m, 0, 0);
-            copy_tile_to_dst_init_short(cb_cm);
+            copy_init(cb_cm);
             copy_tile(cb_cm, 0, 1);
             binary_max_tile_init();
             binary_max_tile(0, 1, 1);  // dst1 = new max
@@ -910,7 +910,7 @@ void kernel_main() {
         if (first) {
             reconfig_data_format_srca(cb_rs);
             pack_reconfig_data_format(cb_l);
-            copy_tile_to_dst_init_short(cb_rs);
+            copy_init(cb_rs);
             tile_regs_acquire();
             copy_tile(cb_rs, 0, 0);
         } else {
@@ -967,7 +967,7 @@ void kernel_main() {
         cb_reserve_back(cb_mx, 1);
         reconfig_data_format_srca(cb_m);
         pack_reconfig_data_format(cb_mx);
-        copy_tile_to_dst_init_short(cb_m);
+        copy_init(cb_m);
         tile_regs_acquire();
         copy_tile(cb_m, 0, 0);
         tile_regs_commit();
