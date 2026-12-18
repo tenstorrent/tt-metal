@@ -1,4 +1,4 @@
-Current item: residual convolutions | started 2026-12-18 15:55:41 UTC | next: fused layer integration | latest B1 32768 DRAM utilization: unmeasured
+Current item: integrated 72-worker decoder | started 2026-12-18 15:58:55 UTC | next: fused layer goldens | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -100,3 +100,7 @@ bda7d6fb1c7 passed QKV and MLP controller checks against FP32 on visits 18, 23, 
 ### Post-reduction causal convolutions
 
 Estimate 0.3 h. Each of 72 workers owns 32 channels of the reduced FP32 output. Read three previous raw rows per request and one residual stripe. Use a three-slot ring per page. At B1 32K the ideal memory time for reads is ≤0.144 µs per convolution. Avoid a dispatch and a separate DRAM round trip of the TP sum by using pack RISC vector math directly on the reduced CB.
+
+### Fused decoder integration
+
+Estimate 0.8 h to first fused layer golden. On the 72 workers reuse the BF16 distribution buffer in the expert phase. This saves 144 KiB per worker. Transfer FP32 state handles between visits and avoid copies at block boundaries. A fabric send and receive pair runs concurrently on each transport worker. First measurements include two inter-rank reductions per layer. Estimate 0.6–1.2 ms at short B1 from current isolated probes. The convolution probe is queued behind reset after the embedding load timed out. Update the watchdog to stop a timed-out device job before reaping a blocked diagnostic subprocess.

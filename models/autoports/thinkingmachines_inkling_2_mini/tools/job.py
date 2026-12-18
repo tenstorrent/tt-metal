@@ -75,25 +75,32 @@ def main():
     with log.open("wb") as out:
         proc = subprocess.Popen(cmd, cwd=tree, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         begin = time.time()
+        triage = None
         try:
             while proc.poll() is None:
                 now = time.time()
                 if now - begin > args.timeout or now - log.stat().st_mtime > args.idle:
                     print("Timeout, collecting triage", flush=True)
-                    subprocess.run(
+                    triage = subprocess.Popen(
                         [sys.executable, "tools/tt-triage.py", "--disable-progress", "--skip-version-check"],
                         cwd=ROOT,
                         env=env,
-                        timeout=40,
                         stdout=out,
                         stderr=subprocess.STDOUT,
                     )
+                    try:
+                        triage.wait(timeout=40)
+                    except subprocess.TimeoutExpired:
+                        # A driver wait may be uninterruptible until the target closes.
+                        triage.kill()
                     break
                 time.sleep(0.25)
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+            if triage is not None:
+                triage.wait(timeout=40)
             end = stamp()
             with (LOCAL / "jobs.jsonl").open("a") as ledger:
                 ledger.write(
