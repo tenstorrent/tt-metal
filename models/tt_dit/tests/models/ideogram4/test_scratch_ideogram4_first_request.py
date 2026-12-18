@@ -27,7 +27,7 @@ if os.environ.get("SCRATCH_MISS_SIGNAL"):
 from ....pipelines.ideogram4 import pipeline_ideogram4
 from ....pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
 from ....utils import tensor
-from ....utils.test import line_params
+from ....utils.test import line_params, ring_params
 
 PROMPT = "A red apple on a wooden table, with the word 'FRESH' painted on a small sign."
 CASES = [(1024, 1024), (1152, 864), (720, 1280), (1344, 768), (896, 1152)]
@@ -43,13 +43,21 @@ def _dram_mb(device: ttnn.MeshDevice) -> float:
     return view.total_bytes_allocated_per_bank * view.num_banks / 1e6
 
 
+_MESH = tuple(int(n) for n in os.environ.get("IDEOGRAM_SCRATCH_MESH", "2x4").split("x"))
+
+
 @pytest.mark.timeout(7000)
 @pytest.mark.parametrize(
     ("mesh_device", "device_params"),
     [
         (
-            tuple(int(n) for n in os.environ.get("IDEOGRAM_SCRATCH_MESH", "2x4").split("x")),
-            {**line_params, "l1_small_size": 32768, "trace_region_size": 20000000},
+            _MESH,
+            # The BH Galaxy preset runs a Ring, as test_pipeline_class_ideogram4 opens it.
+            {
+                **(ring_params if _MESH == (4, 8) else line_params),
+                "l1_small_size": 32768,
+                "trace_region_size": 60000000,
+            },
         )
     ],
     indirect=True,
@@ -85,7 +93,10 @@ def test_ideogram4_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: p
 
     monkeypatch.setattr(pipeline_ideogram4, "_dq", load_first_layers)
     t0 = time.perf_counter()
-    pipe = Ideogram4Pipeline.create_pipeline(mesh_device=mesh_device, height=1024, width=1024, run_warmup=False)
+    links = {"num_links": int(os.environ["IDEOGRAM_SCRATCH_LINKS"])} if os.environ.get("IDEOGRAM_SCRATCH_LINKS") else {}
+    pipe = Ideogram4Pipeline.create_pipeline(
+        mesh_device=mesh_device, height=1024, width=1024, run_warmup=False, **links
+    )
     if os.environ.get("IDEOGRAM_SCRATCH_STUB_ENCODER"):
         # The text encoder hangs on a Wormhole 2x4 at the stack tip. It runs at a fixed length
         # whatever the image size, so for counting the programs per size it is replaced by random
