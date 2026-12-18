@@ -33,6 +33,11 @@ constexpr uint32_t RPH = get_compile_time_arg_val(CT_RPH);
 constexpr uint32_t HDTR = HDT / RPH;
 constexpr uint32_t CT = KB * HDT;
 constexpr uint32_t HALF = HDT / 2;
+#ifdef ATTN_EXP_APPROX
+constexpr bool EXP_APPROX = true;  // P = exp(S - m) only; the reducer and corr keep the accurate exp
+#else
+constexpr bool EXP_APPROX = false;
+#endif
 constexpr uint32_t DG = 4;  // dest tiles per acquire (fp32 dest)
 
 static uint32_t g_dbg = 0;
@@ -64,6 +69,16 @@ ALWI void rel_pack(uint32_t n, uint32_t cb, uint32_t base = 0, bool ooo = false)
 void h_phase(uint32_t kind) {
     const bool weighted = kind != HK_V;
     const bool rope = kind != HK_V;
+    if (rope) {  // RoPE rows -> tiles (cos 0..NRT-1, sin NRT..2NRT-1), before the head tiles arrive
+        compute_kernel_lib::tilize<
+            2 * NRT,
+            CB_RSTG,
+            CB_COS,
+            compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+            compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
+            compute_kernel_lib::tilize_config::Fp32Mode::Lossless>(1);
+    }
     cb_wait_front(CB_HX, HDT);
     cb_wait_front(CB_HSC, 1);
     cstamp(16);
@@ -147,8 +162,7 @@ void h_phase(uint32_t kind) {
     // RoPE: out[t] = a*cos - b*sin ; out[t+HALF] = b*cos + a*sin  (a = xn[t], b = xn[t+HALF]), t < NRT
     const uint32_t out = kind == HK_Q ? CB_QT : CB_KOUT;
     cb_wait_front(CB_XN, HDT);
-    cb_wait_front(CB_COS, NRT);
-    cb_wait_front(CB_SIN, NRT);
+    cb_wait_front(CB_COS, 2 * NRT);
     cb_reserve_back(out, HDT);
     pack_reconfig_data_format(out);
     for (uint32_t t = 0; t < NRT; ++t) {
@@ -157,10 +171,8 @@ void h_phase(uint32_t kind) {
         mul_init(CB_XN, CB_COS, false);
         mul_tiles(CB_XN, CB_COS, t, t, 0);
         mul_tiles(CB_XN, CB_COS, t + HALF, t, 2);
-        reconfig_data_format(CB_XN, CB_SIN);
-        mul_init(CB_XN, CB_SIN, false);
-        mul_tiles(CB_XN, CB_SIN, t + HALF, t, 1);
-        mul_tiles(CB_XN, CB_SIN, t, t, 3);
+        mul_tiles(CB_XN, CB_COS, t + HALF, NRT + t, 1);
+        mul_tiles(CB_XN, CB_COS, t, NRT + t, 3);
         sub_binary_tile_init();
         sub_binary_tile(0, 1, 0);
         add_binary_tile_init();
@@ -188,8 +200,7 @@ void h_phase(uint32_t kind) {
     }
     cb_push_back(out, HDT);
     cb_pop_front(CB_XN, HDT);
-    cb_pop_front(CB_COS, NRT);
-    cb_pop_front(CB_SIN, NRT);
+    cb_pop_front(CB_COS, 2 * NRT);
     if (kind == HK_Q) {
         compute_kernel_lib::untilize<HDT, CB_QT, CB_QROWS>(1);
     }
@@ -266,11 +277,11 @@ void chunk_phase(uint32_t np) {
             reconfig_data_format(CB_S, m_cur);
             pack_reconfig_data_format(CB_P);
             sub_bcast_cols_init(CB_S, m_cur);
-            exp_tile_init();
+            exp_tile_init<EXP_APPROX>();
             acq();
             for (uint32_t j = 0; j < KB; ++j) {
                 sub_tiles_bcast_cols(CB_S, m_cur, j, 0, j);
-                exp_tile(j, VectorMode::R);
+                exp_tile<EXP_APPROX>(j, VectorMode::R);
             }
             rel_pack(KB, CB_P);
             cb_push_back(CB_P, KB);

@@ -50,47 +50,24 @@ void kernel_main() {
         volatile uint32_t* sem_qkv = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_QKV));
         // static inputs first (independent of the M cores)
         if (hkind != HK_V) {
-            // RoPE rows (cos | sin, fp32) of the 16 users -> staging, then into fp32 tiles (face f, row b)
+            // RoPE rows (cos | sin, fp32) of the 16 users -> row-major [32, 2*n_rot] (compute tilizes them)
             const uint32_t rp = get_arg_val<uint32_t>(RA_ROPE_PAGE);
-            const uint32_t sin_off = rp / 2;
             InterleavedAddrGen<true> gr{.bank_base_address = get_arg_val<uint32_t>(RA_ROPE), .page_size = rp};
-            cb_reserve_back(CB_RSTG, 16);
+            cb_reserve_back(CB_RSTG, 2 * NRT);
             const uint32_t stg = get_write_ptr(CB_RSTG);
             for (uint32_t b = 0; b < 16; ++b) {
                 const uint32_t row = (b < B && pos[b] >= 0) ? (uint32_t)pos[b] : 0;  // inactive: any finite row
-                noc_async_read(gr.get_noc_addr(row), stg + b * 1024, rp);
+                noc_async_read(gr.get_noc_addr(row), stg + b * rp, rp);
             }
+            zero_l1(stg + 16 * rp, 16 * rp);
             InterleavedAddrGen<true> gw{.bank_base_address = get_arg_val<uint32_t>(RA_NW), .page_size = BF_TILE};
             cb_reserve_back(CB_NW, HDT);
             const uint32_t wn = get_write_ptr(CB_NW);
             for (uint32_t dt = 0; dt < HDT; ++dt) {
                 noc_async_read(gw.get_noc_addr(dt), wn + dt * BF_TILE, BF_TILE);
             }
-            cb_reserve_back(CB_COS, NRT);
-            cb_reserve_back(CB_SIN, NRT);
-            const uint32_t wc = get_write_ptr(CB_COS), ws = get_write_ptr(CB_SIN);
-            for (uint32_t t = 0; t < NRT; ++t) {  // rows 16..31 (faces 2, 3)
-                zero_l1(wc + t * 4096 + 2048, 2048);
-                zero_l1(ws + t * 4096 + 2048, 2048);
-            }
-            for (uint32_t b = 0; b < 16; ++b) {
-                for (uint32_t t = 0; t < NRT; ++t) {
-                    for (uint32_t f = 0; f < 2; ++f) {
-                        const uint32_t off = t * 4096 + f * 1024 + b * 64;
-                        const uint32_t src = stg + b * 1024 + (t * 32 + f * 16) * 4;
-                        volatile uint32_t* dc = reinterpret_cast<volatile uint32_t*>(wc + off);
-                        volatile uint32_t* ds = reinterpret_cast<volatile uint32_t*>(ws + off);
-                        volatile uint32_t* sc = reinterpret_cast<volatile uint32_t*>(src);
-                        volatile uint32_t* ss = reinterpret_cast<volatile uint32_t*>(src + sin_off);
-                        for (uint32_t w = 0; w < 16; ++w) {
-                            dc[w] = sc[w];
-                            ds[w] = ss[w];
-                        }
-                    }
-                }
-            }
-            cb_push_back(CB_COS, NRT);
-            cb_push_back(CB_SIN, NRT);
+            noc_async_read_barrier();
+            cb_push_back(CB_RSTG, 2 * NRT);
             cb_push_back(CB_NW, HDT);
         }
         // raw head tiles land in CB_HX (2 KB slots, second KB zero) from the M cores

@@ -102,8 +102,8 @@ constexpr uint32_t CB_OB = 16;
 constexpr uint32_t CB_FIN = 17;
 constexpr uint32_t CB_ORM = 18;
 constexpr uint32_t CB_HX = 19;
-constexpr uint32_t CB_COS = 20;
-constexpr uint32_t CB_SIN = 21;
+constexpr uint32_t CB_COS = 20;   // RoPE tiles (fp32): NRT cos tiles, then NRT sin tiles
+constexpr uint32_t CB_RSTG = 21;  // RoPE rows (fp32, row-major [32 users, 2*n_rot]: cos | sin), tilized into CB_COS
 constexpr uint32_t CB_NW = 22;
 constexpr uint32_t CB_SQ = 23;
 constexpr uint32_t CB_HSC = 24;
@@ -129,8 +129,6 @@ constexpr uint32_t CB_RSCR = 42;
 constexpr uint32_t CB_OSTG = 43;
 // reader: -max mask tile (rows 0..15)
 constexpr uint32_t CB_NEG = 44;
-// writer (H cores): RoPE rows (cos | sin) of the 16 users, 1 KB each
-constexpr uint32_t CB_RSTG = 45;
 
 // plan words (reader -> compute, in CB_PLAN)
 constexpr uint32_t PL_NPIECES = 0;

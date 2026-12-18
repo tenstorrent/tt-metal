@@ -45,7 +45,7 @@ CB_FIN = 17
 CB_ORM = 18
 CB_HX = 19
 CB_COS = 20
-CB_SIN = 21
+CB_RSTG = 21
 CB_NW = 22
 CB_SQ = 23
 CB_HSC = 24
@@ -69,7 +69,6 @@ CB_WSCR = 41
 CB_RSCR = 42
 CB_OSTG = 43
 CB_NEG = 44
-CB_RSTG = 45
 RA_COUNT = 52
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
@@ -343,6 +342,9 @@ class AttnStage:
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
         role = ["R" if rid[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
+        # chunk / reducer compute: ATTN_FIDELITY (HiFi4 default), ATTN_APPROX=1 for approximate exp
+        fid = fidelity or getattr(ttnn.MathFidelity, os.environ.get("ATTN_FIDELITY", "HiFi4"))
+        approx = os.environ.get("ATTN_APPROX") == "1"
         kernels = []
         for r in ("H", "R", "C"):
             idx = [i for i in range(self.N) if role[i] == r]
@@ -353,6 +355,8 @@ class AttnStage:
             for i in idx:
                 args[self.cores[i].x][self.cores[i].y] = per_core[i]
             defines = [("ATTN_ROLE_" + r, "1")] if r != "C" else []
+            if approx and r != "H":
+                defines.append(("ATTN_EXP_APPROX", "1"))
             common = dict(
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=rcrs,
@@ -379,7 +383,7 @@ class AttnStage:
                 ttnn.KernelDescriptor(
                     kernel_source=src("attn_compute.cpp"),
                     config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=fidelity or ttnn.MathFidelity.HiFi4,
+                        math_fidelity=(ttnn.MathFidelity.HiFi4 if r == "H" else fid),
                         fp32_dest_acc_en=True,
                         dst_full_sync_en=False,
                         math_approx_mode=False,
@@ -444,8 +448,8 @@ class AttnStage:
             _cb(CB_FIN, crs, WF),
             _cb(CB_ORM, crs, WF),
             _cb(CB_HX, crs, HDT, tensor=self.h_in),
-            _cb(CB_COS, crs, NRT, f32),
-            _cb(CB_SIN, crs, NRT, f32),
+            _cb(CB_COS, crs, 2 * NRT, f32),
+            _cb(CB_RSTG, crs, 2 * NRT, f32),
             _cb(CB_NW, crs, HDT),
             _cb(CB_SQ, crs, HDT, f32),
             _cb(CB_HSC, crs, 1),
@@ -469,7 +473,6 @@ class AttnStage:
             _cb(CB_RSCR, crs, 2),
             _cb(CB_OSTG, crs, HDTR, page=1024),
             _cb(CB_NEG, crs, 1),
-            _cb(CB_RSTG, crs, 16, page=1024),
         ]
         sems = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)
