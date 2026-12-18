@@ -308,12 +308,21 @@ CB_BYTES = {}  # program name -> static CB bytes per core of the last build (tes
 _BUDGET = {}
 
 
-def check_cbs(mesh, name, cbs):
+def cb_budget(mesh):
     from ..gdp.chunked import l1_cb_budget
 
     if "b" not in _BUDGET:  # one mesh per process
         _BUDGET["b"] = l1_cb_budget(mesh)
-    used = sum((c.total_size + 31) // 32 * 32 for c in cbs)
+    return _BUDGET["b"]
+
+
+def cbs_bytes(cbs):
+    return sum((c.total_size + 31) // 32 * 32 for c in cbs)
+
+
+def check_cbs(mesh, name, cbs):
+    cb_budget(mesh)
+    used = cbs_bytes(cbs)
     assert used <= _BUDGET["b"], f"{name}: static CBs {used} B > L1 contract budget {_BUDGET['b']} B"
     CB_BYTES[name] = (used, _BUDGET["b"])
 PLAN_A = int(os.environ.get("NEMO_MOE_PLAN_A", "6"))  # item cost = max(A, row tiles) + 1: the weight read in row tiles
@@ -409,17 +418,19 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
     cbs = [
         _cbd(crs, CB_LIST, ttnn.uint32, 64 + MT2 * 32 * 8, 2),  # one page per chunk
         _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
-        _cbd(crs, CB_XRM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32]),
+        _cbd(crs, CB_XRM, ttnn.bfloat16, 32 * 768 * 2, 1, [32, 32]),  # 2 pages when the budget allows (below)
         _cbd(crs, CB_WT, ttnn.float32, 4096, MT2, [32, 32]),
         _cbd(crs, CB_W1, wdt, tb, 3 * L.K_TILES, [32, 32]),  # 3 units: 2 reads in flight + 1 in compute
         _cbd(crs, CB_W2, wdt, tb, 2 * 32 * W2W, [32, 32]),  # 2 n-blocks: reads overlap the compute
-        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + 16 * capr * 8 + list_cap * 8, 1),  # counts, 16 landing slots, window
+        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + 8 * capr * 8 + list_cap * 8, 1),  # counts, 8 landing slots, window
         _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
         _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 32 * W2W * 2, 2, [32, 32]),
         _cbd(crs, CB_PLAN, ttnn.uint32, (plan_bytes + 31) // 32 * 32, 1),
         _cbd(crs, CB_TK, ttnn.uint32, 64, 1),  # compute end-of-work page -> writer
     ]
+    if cbs_bytes(cbs) + 32 * 768 * 2 <= cb_budget(w.mesh):  # second x-rows page: the gather runs a page ahead
+        cbs[2] = _cbd(crs, CB_XRM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32])
     check_cbs(w.mesh, "experts", cbs)
     SEM_IN, SEM_PLAN = 0, 1
     xy = [w.mesh.worker_core_from_logical_core(c) for c in cores]

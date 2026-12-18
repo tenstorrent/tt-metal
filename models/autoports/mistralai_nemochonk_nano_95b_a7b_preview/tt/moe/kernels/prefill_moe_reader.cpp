@@ -55,7 +55,7 @@ void kernel_main() {
     constexpr uint32_t unit_bytes = 48 * tb;
     constexpr uint32_t XROW = 768 * 2;
     constexpr uint32_t E = 512;
-    constexpr uint32_t LB = 16;         // bucket reads per barrier (prefill.py: cb_cnt landing of LB x CAPR entries)
+    constexpr uint32_t LB = 8;          // bucket reads per barrier (prefill.py: cb_cnt landing of LB x CAPR entries)
     constexpr uint32_t W1_SLOTS = 3;    // cb_w1 = 3 units; 2 unit reads in flight (trids 1, 2)
     constexpr uint32_t PKT = 12 * tb;   // NoC packet: half a 24-tile unit
     const auto bcnt = TensorAccessor(ca, get_arg_val<uint32_t>(0));
