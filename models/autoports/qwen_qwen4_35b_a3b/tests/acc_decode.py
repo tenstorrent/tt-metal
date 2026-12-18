@@ -381,6 +381,9 @@ def main():
         "teacher-forced decode steps vs the fp32 decode logits <dir>/<name>_decode_logits_fp32.pt (free routing)",
     )
     ap.add_argument("--long-p", type=int, default=32768)
+    ap.add_argument(
+        "--long-dd", default="", help="extra decode starts for the decode-vs-prefill check, e.g. 2048,16384"
+    )
     ap.add_argument("--diag", action="store_true", help="B slots, identical inputs: rows != row 0 after each program")
     a = ap.parse_args()
     from host_acc_study import all_stats
@@ -558,6 +561,23 @@ def long_main(a, open_q4_mesh):
             prefill_last=pf,
         )
         print(f"[long {name} P={P}] {json.dumps(res)}", flush=True)
+        # device vs device: the decode logits vs the prefill's own logits of the same positions (prefill [0, P) again,
+        # then [P, P + steps) as one chunk with all logits), at P and at --long-dd shorter starts; and at P the
+        # prefill continuation vs the fp32 reference (is prefill past P as good as at P - 1?)
+        for Pd in [P] + [int(x) for x in a.long_dd.split(",") if x]:
+            if Pd != P:
+                lg = H.run(toks[: Pd + steps + 1], "free", Pd, steps)
+            H.P.prefill(toks[:Pd], 0, 0)
+            pl = H.P.prefill(toks[Pd : Pd + steps], 0, Pd, all_logits=True).float().reshape(steps, -1)
+            dd = torch.tensor([kl_agree(pl[i], lg[Pd + i])[0] for i in range(steps)])
+            dda = torch.tensor([kl_agree(pl[i], lg[Pd + i])[1] for i in range(steps)]).float()
+            e = dict(P=Pd, dec_vs_prefill_kl=float(dd.mean()), p95=float(dd.quantile(0.95)), top1=float(dda.mean()))
+            e["kl_per_50"] = [float(x.mean()) for x in dd.split(50)]
+            if Pd == P:
+                pr = torch.tensor([kl_agree(ref["logits"][i].float(), pl[i])[0] for i in range(steps)])
+                e["prefill_cont_vs_ref_kl"] = float(pr.mean())
+            res.setdefault("dd", []).append(e)
+            print(f"[long dd] {json.dumps(e)}", flush=True)
         torch.save(dict(kl=kls, agree=ags), os.path.join(OUT, f"long_{name}_{P}{a.tag}.pt"))
     finally:
         ttnn.close_mesh_device(md)
