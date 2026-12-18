@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run a cold adapter measurement or seeded decode with the launcher's resolved model settings.
 
-Use job.py serving.offline {prompt,accuracy,routes,decode,session} SERVER_FLAGS -- INPUTS MEASUREMENT_FLAGS.
+Use job.py serving.offline {prompt,accuracy,routes,decode,session,gdp} SERVER_FLAGS -- INPUTS MEASUREMENT_FLAGS.
 A dry run is CPU-only. The model and physical traces are configured before
 importing any worker code, just as they are on the HTTP path.
 """
@@ -17,6 +17,7 @@ from . import launch
 MODULES = {
     "decode": "tt.bench",
     "prompt": "tt.bench_prompt",
+    "gdp": "tt.bench_prompt",
     "session": "serving.accuracy",
     "accuracy": "serving.accuracy",
     "routes": "serving.routes",
@@ -74,6 +75,12 @@ def resolve(argv):
         trace_bytes=opt.trace_bytes,
         ring_kib=opt.ring_kib,
     )
+    if kind == "gdp":
+        from .shadow import MODE
+
+        if not (opt.shadow_v and opt.dual and opt.prefill_4096 and opt.chunk == 4096 and "--parts" in rest):
+            raise ValueError("Rolling projection comparison requires mixed GDP, split experts and T4096 profiling")
+        rest.extend(["--paired-mode", str(MODE | (1 << 36) | (1 << 62))])
     if kind == "decode":
         if striped or opt.users not in (1, 2, 4, 8, 16):
             raise ValueError("Seeded decode uses one physical batch and no long prompt options")

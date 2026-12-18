@@ -1,4 +1,4 @@
-Current item: Overlap the W2 latent column with prompt route planning | Started 2026-12-18T21:02:31Z | Next: Validate exact split schedules and HTTP interleaving | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Check rolling GDP projection and half-width decay on all layers | Started 2026-12-18T21:04:37Z | Next: Compare paired B16 accuracy and batched prompt speed | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1134,3 +1134,9 @@ Concurrent flow-control and paired matmul changes for million-token prompt atten
 21:02 UTC. 1797617535 L27 T4096 W2 projection finishes at 1700 µs, plan release at 1941, plan copy at 1991 and first activations at 2180 with slot reuse 256. Splitting the planner cannot gain more than ~241 µs given that the release waits for the slowest projection. Instead cover the 4096 × 64 B read of each worker's own latent column under the existing barrier. Bound 189 µs per layer (~42 ms at T32768) less startup for eight groups. Aggregate bandwidth minimum 12.288 µs/chip. Estimate 0.11 h engineering and 0.06 h device. The same worker writes and rereads its column in DRAM. No worker can read the others until after the existing three-way handshake.
 
 21:02 UTC. Prototype and host proof 0.012 h. The 24 projections × 4096 row addresses matched the post-plan source, and all 98304 destinations fit beyond the W2 ring in CB16 or in CB23. The planner and route builder have disjoint buffers. Both waited for the same data before, so the three-way barrier remains necessary even with all stores drained locally.
+
+21:04 UTC. 1797627553 at 7bbb4fc4e7 interleaving 1 prefill and 8 decode steps, 0/3366 timed decode steps on host, no preemptions or recompute. Route audit saved and report_served checked the 1797625205 prompt unions. B1 128/128 149.444 tok/s 68.704 ms, COMPLETE. B16 T128/4096/32768 44.84/20.38/14.55 tok/s per user, mean TTFT 0.417/5.178/42.004 s. T32768 vs original 1:1 means 3.58→14.55 tok/s/user but 29.46→26.55 total decode/s and 37.45→42.00 s TTFT. 0.079 h device including load. Compare 1:16 and account for simultaneous active requests before selecting an interval.
+
+21:04 UTC. Whole-stack GDP comparison, estimate 0.06 h implementation and 0.07 h device. Layer 2 on 1797627439 saved 105.23 µs from a 3997 µs baseline, which projects to 3.37 ms per 4096, about 0.69% of cold prefill. Require identical final logits, recurrent history and memory through every GDP layer. No application to shorter buckets without separate evidence.
+
+21:05 UTC. Added an exact comparison of all 256 GDP shard buffers on the live lane alongside the paired final-logit assertion. CPU 212+7 checks including rejection of incomplete options. Setup took 0.013 h. The dry run retains 192000000 trace bytes as at B16 C73728.

@@ -92,6 +92,14 @@ class Offline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "physical batch"):
             offline.resolve("decode --users 3 -- data".split())
 
+    def test_rolling(self):
+        opts = "gdp --users 16 --prefill-4096 --chunk 4096 --shadow-v --dual -- data --parts --lengths 4096".split()
+        _, args = offline.resolve(opts)
+        self.assertEqual(args[args.index("--paired-mode") + 1], "4617344928039534587")
+        for flag in ["--parts", "--shadow-v", "--dual"]:
+            with self.assertRaisesRegex(ValueError, "Rolling projection"):
+                offline.resolve([f for f in opts if f != flag])
+
     def test_session(self):
         flags = "--users 8 --context 131072 --kv-tokens 524288 --chunk 4096 --prefill-4096 --prefill-1024".split()
         request = [*flags, "--prefix-slots", "32", "--prefix-consumed", "--prefix-tail", "--", "data"]

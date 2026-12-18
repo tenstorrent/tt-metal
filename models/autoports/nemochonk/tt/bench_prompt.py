@@ -173,6 +173,23 @@ def parts(
             rt.release(trace)
 
 
+def recurrent_snapshot(model):
+    """Read all convolution history and FP32 recurrent state at the live slot."""
+    snapshot = {}
+    for idx, kind in enumerate(model.generator.model.pattern):
+        if kind != "M":
+            continue
+        for buf, width in zip(model.cache[idx], (2112, 8192), strict=True):
+            local = ttnn.get_device_tensors(buf)
+            assert len(local) == 4
+            for rank, t in enumerate(local):
+                values = ttnn.to_torch(t).reshape(-1, 6, width)[0]
+                assert torch.isfinite(values).all(), (idx, rank, width)
+                snapshot[idx, rank, width] = values.contiguous().view(torch.uint8).clone()
+    assert len(snapshot) == 32 * 4 * 2
+    return snapshot
+
+
 def run(model, args, data):
     g = model.generator
     table = cold_table(g.pages, linear=args.linear_pages)
@@ -232,10 +249,15 @@ def run(model, args, data):
             )
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
         if args.paired_mode is not None:
+            expected = recurrent_snapshot(model)
             row["alternate_s"], other = parts(
                 model, data, table, length, args.progress, repeats=args.trials, alternate=True
             )
             assert torch.equal(other, ref), (length, (other - ref).abs().max().item())
+            candidate = recurrent_snapshot(model)
+            for key, values in expected.items():
+                assert torch.equal(candidate[key], values), ("recurrent state differs", key)
+            print("paired GDP exact history and state bytes", sum(x.numel() for x in expected.values()), flush=True)
             print("paired GDP modes identical logits", args.mode, args.paired_mode, flush=True)
         print("result", json.dumps(row), flush=True)
         Path(f"prompt_{length}.json").write_text(json.dumps(row, indent=2) + "\n")
