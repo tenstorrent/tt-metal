@@ -973,3 +973,5 @@ Descending-context control 1797582989 on c41417fb52, C32768 B16 sampled 32.7466 
 Investigate a possible warm-cache defect in multi-turn chat. After a generated page gets recomputed as prompt, an older page at the same hash may precede the matching prompt KV block in vLLM. Test a guarded model-local prompt publication limit and compare warm and cold final-logit hashes with exact greedy histories. Estimate 0.30 h plus 0.10 h board. 36 CPU tests passed. No plugin changes in this experiment.
 
 08:42 UTC. Compare filtered radix selection with a smaller bin pass on the B16 owner path. Prior 54 µs selection vs 87 scan. Expect 8–18 µs per layer, estimate 0.12 h. The CPU mock verified 132 full top-2048 sequences over 6.87M keys.
+
+08:42 UTC. Probe B16 recurrent projection input distribution through tilization and broadcast before the first matrix multiply, estimate 0.11 h. W1 starts 25 µs after launch. With 8 µs entry, at most 17 µs per layer or 0.54 ms per B16 step recoverable at this point. Test peer rotation and direct writes of half-faces, with exact comparisons.

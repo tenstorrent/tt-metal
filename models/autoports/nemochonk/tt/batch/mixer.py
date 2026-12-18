@@ -28,6 +28,7 @@ def bind_mixer(layer, b, site, res, out, batch):
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
     rebalance = overlap and layer.rebalance and not layer.bfp8 and getattr(stage, "batch_rebalance", False)
     divide = [("NEMO_REBALANCE", "1")] if rebalance else []
+    batch_gather = getattr(stage, "batch_gather", 0) if striped else 0
     local = striped and batch == 16 and getattr(stage, "local_input", False)
     direct = [("NEMO_LOCAL_INPUT", "1")] if local else []
     flush = (
@@ -180,6 +181,8 @@ def bind_mixer(layer, b, site, res, out, batch):
                 + timing
                 + direct
                 + divide
+                + ([("NEMO_ROTATE_STRIPES", "1")] if batch_gather & 1 else [])
+                + ([("NEMO_GATHER_FACES", "1")] if batch_gather & 2 else [])
                 + ([("NEMO_EARLY_GATE", "1")] if overlap else [])
                 + ([("NEMO_HEAD_WAVES", "1")] if waves else [])
             ),

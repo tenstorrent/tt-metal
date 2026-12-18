@@ -44,7 +44,24 @@ void kernel_main() {
         cb_reserve_back(x, kt * groups);
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
         noc_semaphore_wait(ready, 1 + pass);
+        if (!pass) {
+            stamps.mark(12);
+        }
         if (!pass || slot < dk) {
+#ifdef NEMO_GATHER_FACES
+            // Read each 16-channel face directly into the tiled destination.
+            // Offset the users to spread concurrent requests over all rows.
+            for (uint32_t j = 0; j < users; ++j) {
+                const uint32_t u = (j + slot) % users;
+                const auto addr = pass ? remote(7, src + (u * dk + slot) * 64) : remote(7 + u, src + slot * part);
+                const uint32_t off = (u / rows * kt + slot * count) * rows * 64;
+                const uint32_t p = get_write_ptr(x) + off + (u % rows) * 32;
+                for (uint32_t f = 0; f < count * 2; ++f) {
+                    noc_async_read_one_packet(addr + f * 32, p + f * rows * 32, 32);
+                }
+            }
+            noc_async_read_barrier();
+#else
             const uint32_t local = get_write_ptr(18);
             for (uint32_t u = 0; u < users; ++u) {
                 const auto addr = pass ? remote(7, src + (u * dk + slot) * 64) : remote(7 + u, src + slot * part);
@@ -59,17 +76,32 @@ void kernel_main() {
                 }
             }
             noc_async_write_barrier();
+#endif
+            if (!pass) {
+                stamps.mark(13);
+            }
+            auto destination = [=](uint32_t i) {
+#ifdef NEMO_ROTATE_STRIPES
+                return (slot + i) % peers;
+#else
+                return i;
+#endif
+            };
             for (uint32_t g = 0; g < groups; ++g) {
                 uint32_t p = get_write_ptr(x) + (g * kt + slot * count) * rows * 64;
                 for (uint32_t i = 0; i < peers; ++i) {
-                    if (i != slot) {
-                        noc_async_write(p, remote(first + i, p), part * rows);
+                    const uint32_t dest = destination(i);
+                    if (dest != slot) {
+                        noc_async_write(p, remote(first + dest, p), part * rows);
                     }
                 }
             }
             noc_async_write_barrier();
+            if (!pass) {
+                stamps.mark(15);
+            }
             for (uint32_t i = 0; i < peers; ++i) {
-                noc_semaphore_inc(remote(first + i, get_semaphore(2)), 1);
+                noc_semaphore_inc(remote(first + destination(i), get_semaphore(2)), 1);
             }
             noc_async_atomic_barrier();
         }

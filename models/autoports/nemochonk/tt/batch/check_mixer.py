@@ -2,6 +2,7 @@
 """Independent positions, permuted recurrent lanes and distinct KV pages in one trace."""
 
 import argparse
+import itertools
 from pathlib import Path
 
 import torch
@@ -34,6 +35,7 @@ def run(
     local_input,
     tile16=False,
     rebalance=False,
+    gather=0,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
@@ -95,6 +97,7 @@ def run(
                 layer.stage.local_input = False
                 layer.stage.tile16 = False
                 layer.stage.batch_rebalance = False
+                layer.stage.batch_gather = 0
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -111,6 +114,7 @@ def run(
             layer.stage.local_input = local_input
             layer.stage.tile16 = tile16
             layer.stage.batch_rebalance = rebalance
+            layer.stage.batch_gather = gather
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
@@ -142,6 +146,7 @@ def run(
                 events -= events[:, 0].amin()
                 for phase, data in [
                     ("projection", events[:32, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]]),
+                    ("input/gather/fanout/sync", events[:32, [12, 13, 15, 1]]),
                     ("reader", events[32:80, 1:7]),
                     ("read/history/conv", events[32:80, 7:13]),
                     ("writer", events[80:128, 1:5]),
@@ -164,12 +169,15 @@ def main():
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--tile16", action="store_true")
     p.add_argument("--rebalance", action="store_true")
+    p.add_argument("--gather", type=int, choices=range(4), nargs="+", default=[0])
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
     if a.rebalance:
         assert not a.head_waves
         a.overlap = True
+    if any(a.gather):
+        a.striped = True
     if a.profile:
         a.striped = a.flush_cols = True
     if a.head_waves:
@@ -183,8 +191,10 @@ def main():
     try:
         b = Boundary(mesh)
         for i in a.layers:
-            for depth in a.depth:
+            for depth, gather in itertools.product(a.depth, a.gather):
                 print("depth", depth, "striped", a.striped, flush=True)
+                if any(a.gather):
+                    print("gather", gather, flush=True)
                 run(
                     b,
                     ckpt,
@@ -200,6 +210,7 @@ def main():
                     a.local_input,
                     a.tile16,
                     a.rebalance,
+                    gather,
                 )
     finally:
         ttnn.close_mesh_device(mesh)
