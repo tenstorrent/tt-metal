@@ -173,11 +173,14 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
         get_semaphore(arg(token, LOCAL_BUFFER_INDEX_SEMAPHORE_ID)),
         get_semaphore(arg(token, LOCAL_SCRATCH_SEMAPHORE_ID)),
         fabric_mux_l1_base);
+#if defined(WATCHER_ENABLED)
     sender.binding_client_state = &client_state(token);
+#endif
     return sender;
 }
 
-// Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux early.
+// Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux. Each kernel instance must end each of its V1 mux
+// clients before it returns, after it disconnects them.
 //
 // This is a synchronization call for the termination master: on the termination master, this call waits until every
 // other client of the mux has ended.

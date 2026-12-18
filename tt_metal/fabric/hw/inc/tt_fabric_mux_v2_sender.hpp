@@ -25,11 +25,6 @@ enum class FabricMuxV2SenderState : uint8_t {
 
 static constexpr uint8_t kInvalidStatusReadTrid = 0xFF;
 
-namespace runtime_interface {
-// Defined in tt_metal/fabric/impl/kernels/fabric_post_kernel_main_cleanup.hpp.
-inline void cleanup_binding(FabricMuxV2BindingToken token);
-}  // namespace runtime_interface
-
 /*
  * Worker client for transient Mux V2.
  *
@@ -61,8 +56,6 @@ inline void cleanup_binding(FabricMuxV2BindingToken token);
  */
 template <bool EAGER_STAGING = false, uint8_t NUM_BUFFERS = 0>
 class FabricMuxV2Sender {
-    friend void runtime_interface::cleanup_binding(FabricMuxV2BindingToken token);
-
 public:
     static constexpr bool USER_DEFINED_NUM_BUFFERS = NUM_BUFFERS != 0;
 
@@ -72,7 +65,9 @@ public:
     static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
         std::size_t arg_idx = token.rta_word();
         FabricMuxV2Sender sender = build_from_args(arg_idx);
+#if defined(WATCHER_ENABLED)
         sender.binding_client_state = token.client_state();
+#endif
         return sender;
     }
 
@@ -165,7 +160,7 @@ public:
         WAYPOINT("MV2D");
         noc_async_write_barrier(noc_index);
         *teardown_ptr = 0;
-        set_binding_client_state(FabricMuxClientState::ENDED);
+        record_binding_client_closed();
     }
 
     // --- Non-stateful send lane (generic fabric helpers) ---
@@ -381,21 +376,15 @@ private:
         publish_worker_location_info();
         request_connection_open();
         state = FabricMuxV2SenderState::Connected;
-        set_binding_client_state(FabricMuxClientState::STARTED);
     }
 
-    // Records the state of the binding's mux client, for a sender built from a binding.
-    void set_binding_client_state(FabricMuxClientState client_state) {
+    // With the watcher, for a sender built from a binding: records that the binding's mux client is closed.
+    FORCE_INLINE void record_binding_client_closed() {
+#if defined(WATCHER_ENABLED)
         if (binding_client_state != nullptr) {
-            binding_client_state->state = client_state;
+            binding_client_state->ended = true;
         }
-    }
-
-    // Records the number of staged packets, for a sender built from a binding.
-    FORCE_INLINE void record_binding_staged_packets() {
-        if (binding_client_state != nullptr) {
-            binding_client_state->num_staged_packets = deferred_count;
-        }
+#endif
     }
 
     void open_staging(uint8_t status_trid) {
@@ -407,7 +396,6 @@ private:
             issue_status_read();
         }
         state = FabricMuxV2SenderState::Staging;
-        set_binding_client_state(FabricMuxClientState::STAGING);
     }
 
     void init_local_state() {
@@ -435,7 +423,6 @@ private:
             }
         }
         state = FabricMuxV2SenderState::Connected;
-        set_binding_client_state(FabricMuxClientState::STARTED);
     }
 
     FORCE_INLINE void commit_or_stage_non_stateful() {
@@ -446,7 +433,6 @@ private:
             if (state == FabricMuxV2SenderState::Staging) {
                 advance_local_cursor();
                 deferred_count++;
-                record_binding_staged_packets();
                 ready_check_opportunistic();
                 return;
             }
@@ -462,7 +448,6 @@ private:
             if (state == FabricMuxV2SenderState::Staging) {
                 advance_local_cursor();
                 deferred_count++;
-                record_binding_staged_packets();
                 ready_check_opportunistic();
                 return;
             }
@@ -557,8 +542,10 @@ private:
     bool status_read_in_flight = false;
     bool stateful_setup_done = false;
 
-    // The state of the binding's mux client, for a sender built from a binding; nullptr otherwise.
+#if defined(WATCHER_ENABLED)
+    // With the watcher: the state of the binding's mux client, for a sender built from a binding; nullptr otherwise.
     FabricMuxV2ClientState* binding_client_state = nullptr;
+#endif
 };
 
 }  // namespace tt::tt_fabric

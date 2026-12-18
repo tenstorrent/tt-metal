@@ -610,7 +610,7 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     content << "}  // namespace fabric\n";
 
     // fabric_mux_internal is for the runtime and the fabric library only; the kernel uses the tokens in fabric_mux.
-    // The state of each binding's mux client:
+    // The state of each binding's mux client, which the watcher checks after kernel_main():
     content << "namespace fabric_mux_internal {\n";
     content << "namespace client_state {\n";
     for (const auto& entry : fabric_mux_v1_entries) {
@@ -636,9 +636,9 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     emit_fabric_mux_version("v1", fabric_mux_v1_entries, "FabricMuxV1BindingToken");
     emit_fabric_mux_version("v2", fabric_mux_v2_entries, "FabricMuxV2BindingToken");
     content << "}  // namespace fabric_mux\n";
-    // All tokens of each version, for the fabric library's post-kernel-main cleanup
-    // (tt::tt_fabric::runtime_interface::post_kernel_main_cleanup), which the firmware runs for a kernel with fabric
-    // mux bindings.
+    // All tokens of each version, for the fabric library's post-kernel-main check
+    // (tt::tt_fabric::runtime_interface::post_kernel_main_check), which the firmware runs with the watcher for a kernel
+    // with fabric mux bindings.
     if (!fabric_mux_v1_entries.empty() || !fabric_mux_v2_entries.empty()) {
         content << "namespace fabric_mux_internal {\n";
         const auto emit_bindings =

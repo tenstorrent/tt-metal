@@ -456,7 +456,8 @@ LoweredKernel LowerKernel(
             MetalContext::instance(context_id).get_control_plane().get_fabric_context().is_2D_routing_enabled()) {
             defines.emplace("FABRIC_2D", "1");
         }
-        // A kernel that binds a fabric mux runs the fabric cleanup after kernel_main() (internal/fabric_cleanup.hpp).
+        // With the watcher, a kernel that binds a fabric mux runs the fabric check after kernel_main()
+        // (internal/fabric_cleanup.hpp).
         if (!kernel_spec.advanced_options.fabric_mux_bindings.empty()) {
             defines.emplace("FABRIC_MUX_BINDINGS", "1");
         }

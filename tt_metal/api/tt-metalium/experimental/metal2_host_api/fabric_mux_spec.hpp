@@ -74,8 +74,9 @@ namespace tt::tt_metal::experimental {
 //
 // PLACEMENT: The node of its kernel instance.
 //
-// LIFETIME: Ends when its kernel instance returns, or earlier through an explicit call. A kernel instance must
-//   not interact with a mux client after its lifetime ends.
+// LIFETIME: Ends through an explicit call. Each kernel instance must end each of its mux clients before it
+//   returns, also a client that it does not use; otherwise the behavior is undefined. A kernel instance must not
+//   interact with a mux client after its lifetime ends.
 //
 // KERNEL BINDING: A data-movement kernel binds the mux via KernelAdvancedOptions::fabric_mux_bindings.
 //   More than one KernelSpec may bind the same FabricMuxSpec.
@@ -125,7 +126,7 @@ struct FabricMuxSpec {
     //   ... send through mux ...
     //   tt::tt_fabric::fabric_client_disconnect(mux);
     //
-    // A kernel instance can end the lifetime of its mux client using:
+    // A kernel instance must end the lifetime of its mux client, after it disconnects the client, using:
     //   tt::tt_fabric::fabric_endpoint_terminate(token);
     //
     // (V1 only) One mux client must be chosen as the termination master (see termination_master).
@@ -154,7 +155,7 @@ struct FabricMuxSpec {
     //   auto mux = tt::tt_fabric::FabricMuxV2Sender<false, N>::build_from_binding(token);
     //   mux.open();
     //
-    // A kernel instance can end the lifetime of its mux client using:
+    // A kernel instance must end the lifetime of its mux client using:
     //   mux.close();
     struct V2Config {
         // The NOC on which the mux server sends packets to the fabric router.

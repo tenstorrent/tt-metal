@@ -24,32 +24,23 @@
 // A kernel source that is used with and without the binding gets a pointer to the token, or nullptr:
 //   if (const auto* token = fabric_mux::v1::get_token_if_present<"to_receiver">()) { ... }
 //
-// When a kernel instance returns, the runtime ends each of its mux clients that it did not end.
+// Each kernel instance must end each of its mux clients before it returns, also a client that it does not use. V1:
+// disconnect the client if it is connected, then fabric_endpoint_terminate(token). V2: open() and close() the sender.
+// Otherwise the behavior is undefined. With the watcher, the firmware checks this after kernel_main() returns.
 
-// How far a kernel instance has taken the mux client of one of its bindings.
-// Invariant: it only moves forward, from NOT_STARTED to STAGING (V2 only) to STARTED to ENDED.
-enum class FabricMuxClientState : uint8_t {
-    NOT_STARTED = 0,  // the kernel has not connected the client (V2 only: not opened)
-    STAGING = 1,      // V2 with EAGER_STAGING only: the kernel opened the client and it is not connected yet
-    STARTED = 2,      // the kernel has connected the client and has not ended it
-    ENDED = 3,        // the client has ended its lifetime
-};
-
-// The state of the mux client of a binding to a V1 mux, in one kernel instance.
+// The state of the mux client of a binding to a V1 mux, in one kernel instance. Only the watcher uses it.
 struct FabricMuxV1ClientState {
-    FabricMuxClientState state = FabricMuxClientState::NOT_STARTED;  // V1: NOT_STARTED or ENDED
-    // Whether the kernel has connected the client and has not disconnected it.
-    bool connected = false;
+    bool ended = false;      // the kernel has ended the client
+    bool connected = false;  // the kernel has connected the client and has not disconnected it
 };
 
-// The state of the mux client of a binding to a V2 mux, in one kernel instance.
+// The state of the mux client of a binding to a V2 mux, in one kernel instance. Only the watcher uses it.
 struct FabricMuxV2ClientState {
-    FabricMuxClientState state = FabricMuxClientState::NOT_STARTED;
-    // In STAGING: the number of packets in the mux's buffers that the client has not told the mux about.
-    uint8_t num_staged_packets = 0;
+    bool ended = false;  // the kernel has closed the client
 };
 
 class FabricMuxV1BindingToken;
+class FabricMuxV2BindingToken;
 
 namespace tt::tt_fabric {
 template <bool EAGER_STAGING, uint8_t NUM_BUFFERS>
@@ -59,6 +50,9 @@ enum Word : uint32_t;
 uint32_t arg(FabricMuxV1BindingToken token, Word word);
 FabricMuxV1ClientState& client_state(FabricMuxV1BindingToken token);
 }  // namespace runtime_interface::fabric_mux_v1_binding
+namespace runtime_interface::fabric_mux_v2_binding {
+FabricMuxV2ClientState& client_state(FabricMuxV2BindingToken token);
+}  // namespace runtime_interface::fabric_mux_v2_binding
 }  // namespace tt::tt_fabric
 
 // The binding of a kernel to a V1 fabric mux.
@@ -107,6 +101,8 @@ private:
 
     template <bool EAGER_STAGING, uint8_t NUM_BUFFERS>
     friend class tt::tt_fabric::FabricMuxV2Sender;
+    friend FabricMuxV2ClientState& tt::tt_fabric::runtime_interface::fabric_mux_v2_binding::client_state(
+        FabricMuxV2BindingToken token);
 
     uint32_t rta_word_;
     uint8_t num_buffers_per_client_;
