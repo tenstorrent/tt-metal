@@ -7,6 +7,11 @@ VARIANTS = (
     "INK_CONTEXT_RNE",
     "INK_PAIR_FIRST",
     "INK_PAIR_TWO",
+    "INK_PAIR_THREE",
+    "INK_PAIR_FOUR",
+    "INK_PAIR_FIVE",
+    "INK_PAIR_SIX",
+    "INK_LIGHT_LATE",
     "INK_PAIR_ALL",
     "INK_FLOAT_ATTN",
     "INK_PRECISE_TAU",
@@ -213,14 +218,52 @@ def float_history(variant):
 
 def paired_visits(variant):
     """Choose whole groups of six visits, matching the hybrid buffer mapping."""
-    first = "INK_PAIR_FIRST" in variant
-    two = "INK_PAIR_TWO" in variant
-    full = "INK_PAIR_ALL" in variant
-    if sum((first, two, full)) > 1:
+    lengths = {
+        "INK_PAIR_FIRST": 6,
+        "INK_PAIR_TWO": 12,
+        "INK_PAIR_THREE": 18,
+        "INK_PAIR_FOUR": 24,
+        "INK_PAIR_FIVE": 30,
+        "INK_PAIR_SIX": 36,
+        "INK_PAIR_ALL": 48,
+    }
+    selected = [count for key, count in lengths.items() if key in variant]
+    if len(selected) > 1:
         raise ValueError("Select just one paired-cache extent")
-    if (first or two or full) and not {"INKLING_FIXED_SPLITS", "INKLING_FP16_KV"}.issubset(variant):
+    if selected and not {"INKLING_FIXED_SPLITS", "INKLING_FP16_KV"}.issubset(variant):
         raise ValueError("The paired schedule extends the fixed FP16 KV path")
-    return 48 if full else 12 if two else 6 if first else 0
+    return selected[0] if selected else 0
+
+
+def visit_schedule(variant, visit):
+    """Use smaller products after a fixed number of complete hybrid banks.
+
+    The two segments share ordinary weights, the masked router, the raw
+    history format and the same FP32 residual blocks. Keep the extent flag
+    on both so descriptor generation still validates every cache stride.
+    """
+    if "INK_LIGHT_LATE" not in variant:
+        return variant
+    n = paired_visits(variant)
+    if not 0 < n < 48 or "INK_HALF_QKV" in variant:
+        raise ValueError("A split needs an interior boundary and shared BF16 weight storage")
+    if visit < n:
+        return variant
+    drop = {
+        "INK_LOCAL_CTRL",
+        "INK_LOCAL_WO",
+        "INK_LOCAL_QKV",
+        "INK_FLOAT_ATTN",
+        "INK_WIDE_FLOAT_PIPE",
+        "INK_MOE_PLANES",
+        "INK_MOE_CACHE",
+        "INK_MOE_AHEAD",
+        "INK_MOE_SUM",
+        "INK_MOE_FINE_A",
+        "INK_WIDE_GATE_PAIR",
+        "INK_ROW_LOCAL",
+    }
+    return tuple(k for k in variant if k not in drop)
 
 
 def paired_cache(variant, visit, raw, kv):

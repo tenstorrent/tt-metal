@@ -14,7 +14,7 @@ from ..hybrid_layout import GROUPS
 from ..roofline import VISITS
 from ..tail import LOCAL, Tail
 from .program import descriptor
-from .variants import float_history, paired_visits
+from .variants import float_history, paired_visits, visit_schedule
 from .weights import load
 
 log = logging.getLogger(__name__)
@@ -110,7 +110,7 @@ class Plan:
                     residual,
                     out,
                     chunk=chunk,
-                    variant=variant,
+                    variant=visit_schedule(variant, visit),
                     stats=self.stats[-1] if profile else None,
                 )
             )

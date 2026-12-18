@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Contiguous variable-length prefill. Every stage takes a physical page table or rank-local activation."""
 
+from copy import copy
 from time import perf_counter
 
 import torch
@@ -9,7 +10,7 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
-from ..decoder.variants import paired_cache
+from ..decoder.variants import paired_cache, paired_visits, visit_schedule
 from ..distributed import RowExchange
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
@@ -291,6 +292,13 @@ class Prompt:
         self.cache = cache
         self.context = context
         self.workspace = Workspace(backbone.mesh, rows, variant)
+        self.boundary = len(VISITS)
+        if "INK_LIGHT_LATE" in variant:
+            self.boundary = paired_visits(variant)
+            # Identical activation buffers, fabric and page tables.
+            # Only the per-kernel descriptors change across this visit.
+            self.late = copy(self.workspace)
+            self.late.variant = visit_schedule(self.workspace.variant, self.boundary)
         self.states = [self.workspace.allocate() for _ in range(10)]
         self.tokens = backbone.tail.replicate(torch.zeros(1, rows, dtype=torch.int32), ttnn.int32)
         self.hybrid = hybrid
@@ -371,7 +379,8 @@ class Prompt:
             if entry is not None:
                 live.add(id(entry[0]))
             out = next(t for t in self.states if id(t) not in live)
-            self.workspace.layer(
+            plan = self.workspace if visit < self.boundary else self.late
+            plan.layer(
                 visit,
                 self.net.weights[index],
                 (*blocks, x),
