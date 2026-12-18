@@ -288,7 +288,8 @@ def packed_forward_refusals(
     reasons = []
     if mtp_levels and not (supports_packed_forward and forward_mtp):
         reasons.append("PREFILL_MTP_LEVELS > 0 (MTP lookahead is per chunk)")
-    if dflash and not (supports_packed_forward and forward_dflash and use_trace and not mtp_levels):
+    can_pack_dflash = supports_packed_forward and forward_dflash and use_trace and mtp_levels == 0
+    if dflash and not can_pack_dflash:
         reasons.append("PREFILL_DFLASH=1")
     if use_trace and not (supports_packed_forward and traced_forward):
         reasons.append("PREFILL_USE_TRACE=1 (per-chunk arguments are not trace inputs)")

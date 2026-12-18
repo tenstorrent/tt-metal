@@ -405,7 +405,10 @@ def test_glm_adapter_packs_on_a_pipeline():
 
 
 def test_packed_dflash_needs_traced_adapter_and_excludes_mtp():
-    caps = dict(supports_packed_forward=True, traced_forward=True, forward_dflash=True, forward_d2h_acks=True)
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
+
+    caps = packed_forward_capabilities(KimiK31Adapter)
     assert not packed_forward_refusals(2, dflash=True, use_trace=True, d2h_acks=True, **caps)
     assert packed_forward_refusals(2, dflash=True, **caps)
-    assert packed_forward_refusals(2, dflash=True, use_trace=True, mtp_levels=1, forward_mtp=True, **caps)
+    assert packed_forward_refusals(2, dflash=True, use_trace=True, mtp_levels=1, **{**caps, "forward_mtp": True})
+    assert packed_forward_refusals(2, dflash=True, use_trace=True, **{**caps, "forward_dflash": False})
