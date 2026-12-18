@@ -186,8 +186,8 @@ inline void calculate_sfpu_binary(
             result = log_in1 * in0;
             // NaN for a negative in1 and for a NaN in1, as on Blackhole. The log body already returns NaN
             // there, but it flushes a negative denormal to +0 (-inf); this guard reads in1's own sign. The
-            // NaN test is on the bit pattern: sfpi's vFloat equality compares integer patterns, so
-            // `in1 == nan` would match one NaN encoding only. Flat v_ifs, not one `||` condition.
+            // NaN test is on the bit pattern rather than `in1 == nan`, which sfpi lowers to an fp32 compare.
+            // Flat v_ifs, not one `||` condition.
             v_if(in1 < 0.0f) { result = nan; }
             v_endif;
             v_if((sfpi::as<sfpi::vInt>(in1) & kAbsMask) > kInfBits) { result = nan; }

@@ -10,7 +10,7 @@
 //
 // Element [0, 0] of a DEST tile is spread to every SFPU lane and parked in programmable constant LREG14 (sfpi's
 // vConstFloatPrgm2); DEST tiles are then multiplied by it in place, as many as the caller likes. The parked value
-// lives until something programs LREG12..14 (exp_tile_init, log_init, sfpu_normalize_bcast_scalar and the like).
+// lives until something programs LREG12..14 (exp_tile_init, log_init and the like).
 //
 // Quasar has no lane-id register, so the load keeps SFPU column 0 with the column broadcast's bit mask (the other
 // columns become bit zero) and spreads it over the 8 columns by rotate-and-OR, as the column broadcast does: -0.0
