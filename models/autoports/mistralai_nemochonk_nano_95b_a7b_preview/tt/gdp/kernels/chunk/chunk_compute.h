@@ -162,6 +162,9 @@ ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
 }
 // matmul at a fixed fidelity (the kernel's MATH_FIDELITY is HiFi4): the lo parts of hi + lo operands are 2^-11 of the
 // hi parts, so their products need far fewer multiplier passes (GC_LO_FID, chunked.py LO_FIDELITY)
+#ifndef GC_EXPT
+#define GC_EXPT 0
+#endif
 #ifndef GC_LO_FID
 #define GC_LO_FID 4
 #endif
@@ -228,6 +231,33 @@ ALWI void trunc_tf32(uint32_t d) {
 ALWI void decay_tile_fused(uint32_t cb_gx, uint32_t gc, uint32_t gr, uint32_t cb_c, uint32_t mask, uint32_t cb_b,
                            uint32_t bi, uint32_t cb_out, uint32_t cb_col, uint32_t ci) {
     acq();
+#if GC_EXPT == 1  // timing experiment: the copies only
+    cp_init(cb_gx);
+    copy_tile(cb_gx, gc, 0);
+    copy_tile(cb_gx, gr, 1);
+    cp_init(cb_b);
+    copy_tile(cb_b, bi, 2);
+    cp_init(cb_col);
+    copy_tile(cb_col, ci, 3);
+    if (mask != 0xFF) {
+        cp_init(cb_c);
+        copy_tile(cb_c, mask, 2);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    packn(cb_out, 0, 1);
+    rel();
+    return;
+#elif GC_EXPT == 2  // timing experiment: one copy, the SFPU pass
+    cp_init(cb_gx);
+    copy_tile(cb_gx, gc, 0);
+    GC_SFPU((ckernel::sfpu::gc_gexp<1, false, true, 2, 2, false, true>), 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    packn(cb_out, 0, 1);
+    rel();
+    return;
+#endif
     cp_init(cb_gx);
     copy_tile(cb_gx, gc, 0);
     copy_tile(cb_gx, gr, 1);

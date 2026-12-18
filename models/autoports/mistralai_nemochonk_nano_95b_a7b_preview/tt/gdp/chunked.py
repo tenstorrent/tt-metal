@@ -112,6 +112,8 @@ PROF_PHASE = int(os.environ.get("NEMO_GDP_PROF_PHASE", "0"))
 
 def _kd(name, cores, rt, config, defines=()):
     extra = [("GC_LO_FID", str(LO_FIDELITY))]
+    if os.environ.get("NEMO_GDP_EXPT"):  # timing experiments (wrong results): chunk_compute.h GC_EXPT
+        extra.append(("GC_EXPT", os.environ["NEMO_GDP_EXPT"]))
     if PROF_PHASE and not name.startswith(f"p{PROF_PHASE}_"):
         extra.append(("GC_ZONES_OFF", "1"))
     return ttnn.KernelDescriptor(kernel_source=str(KDIR / name), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
