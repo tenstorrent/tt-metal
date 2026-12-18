@@ -41,7 +41,7 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 2),
-        trace_region_size=int(os.environ.get("AD_TRACE_MB", "256")) << 20,
+        trace_region_size=int(os.environ.get("AD_TRACE_MB", "512")) << 20,  # as serve.sh (P2 traces need > 256 MB)
         worker_l1_size=WORKER_L1_SIZE,
     )
     try:

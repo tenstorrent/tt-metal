@@ -16,7 +16,9 @@ for p in $(lsof -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null); do
   fi
 done
 for i in $(seq 1 60); do
-  lsof /dev/tenstorrent/0 /dev/tenstorrent/1 >/dev/null 2>&1 || break
+  ls -l /proc/[0-9]*/fd 2>/dev/null | grep -q -E "/dev/tenstorrent/(0|1)$" || break
   sleep 2
 done
-echo "lsof on chips:"; lsof /dev/tenstorrent/0 /dev/tenstorrent/1 2>/dev/null | head
+# (a /proc scan: lsof took minutes on this shared host)
+echo "processes on chips 0,1:"
+for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q -E "/dev/tenstorrent/(0|1)$" && echo "  ${p#/proc/} $(tr '\0' ' ' < $p/cmdline | cut -c1-100)"; done

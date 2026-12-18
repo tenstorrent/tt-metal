@@ -5,6 +5,8 @@
   python tests/test_prefill.py chunked                                                continuation == one-shot
   python tests/test_prefill.py timing  [--lens 128,4096,32768]                        seconds, FPU utilization
   python tests/test_prefill.py build   [--layers ...]                                  build the weight cache only
+  python tests/test_prefill.py prof    [--len 256]   one short chunk (served path: traced) timed, and with
+                                       PF_PROF=1 run once eager + once traced for the device profiler (python -m tracy)
 """
 import argparse
 import json
@@ -414,6 +416,45 @@ def run_timing(args):
         ttnn.close_mesh_device(mesh)
 
 
+def run_prof(args):
+    """A short chunk as served (warmup, captured trace, replay): wall time per replay; under the device profiler one
+    eager chunk (op names, device durations) then one replay (timeline)."""
+    S = args.len or 256
+    mesh = open_mesh()
+    try:
+        pm = P.PrefillModel(mesh, **pm_kwargs(args))
+        cache = allocate(mesh, 64)
+        tables = {g: torch.zeros(pm.max_pos // P.SLIDING_BLOCK, dtype=torch.int32) for g in range(6)}
+        pm.warmup(cache, max_chunk=S)
+        prof = os.environ.get("PF_PROF") == "1"
+        ids = torch.randint(100, 200000, (S,))
+        if prof:  # layer by layer, reading the profiler after each (cores keep ~125 zones per RISC)
+            x = pm._res(pm.embed(ids))
+            for i in pm.layers:
+                xn = pm.forward_chunk(ids, cache, tables, 0, 0, x=x, layers=[i], e=S)
+                ttnn.deallocate(x)
+                x = xn
+                ttnn.synchronize_device(mesh)
+                ttnn.ReadDeviceProfiler(mesh)
+            ttnn.deallocate(x)
+            print("PROF eager chunk done", flush=True)
+        n = pm.capture_traces(cache, sizes=(S,), offsets=(0,))
+        tid = pm.traces[pm.trace_key(S, 0, 0)]
+        print(f"captured {n}", flush=True)
+        reps = 1 if prof else 10
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+        t = time.perf_counter()
+        for _ in range(reps):
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh)
+        dt = (time.perf_counter() - t) / reps
+        print(f"S={S} traced chunk: {dt*1e3:.2f} ms/replay ({reps} replays)", flush=True)
+        if prof:
+            ttnn.ReadDeviceProfiler(mesh)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
 def run_build(args):
     layers = None if args.layers == "all" else [int(x) for x in args.layers.split(",")]
     mesh = open_mesh()
@@ -456,4 +497,5 @@ if __name__ == "__main__":
         "timing": run_timing,
         "chain": run_chain,
         "build": run_build,
+        "prof": run_prof,
     }[a.what](a)
