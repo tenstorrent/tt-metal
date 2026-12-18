@@ -297,7 +297,7 @@ inline void _llk_unpack_A_init_(
     // transpose_init transposes within faces on the math thread instead.
     LLK_ASSERT(
         within_face_16x16_transpose == 0 || !should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format),
-        "Within-face transpose is not supported with unpack to dest; use transpose_dest on the math thread");
+        "Within-face transpose is not supported with unpack to dest; use transpose_init");
     // Within-face transpose swaps rows and columns of a 16x16 face; a face with fewer rows gives wrong
     // output. Broadcast MOPs read L1 through SrcB, which the within-face transpose does not touch.
     LLK_ASSERT(BType != BroadcastType::NONE || within_face_16x16_transpose == 0 || face_r_dim == MAX_FACE_R_DIM, "Within-face transpose requires 16-row faces");
