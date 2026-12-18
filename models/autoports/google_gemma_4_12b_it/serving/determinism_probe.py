@@ -34,7 +34,7 @@ def gen(a, ids, n):
             "model": a.model,
             "prompt": ids,
             "max_tokens": n,
-            "min_tokens": n,
+            # no min_tokens: ignore_eos already fixes the length, and min_tokens makes vLLM sample on the host
             "temperature": 0,
             "ignore_eos": True,
             "return_token_ids": True,
