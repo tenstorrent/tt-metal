@@ -147,8 +147,8 @@ def one(args, q, attempt, log):
     )
     try:
         resp, info = C.post_chat(args.base_url, body, args.api_key, timeout=args.timeout)
-    except C.ChatError as e:
-        rec.update(error=str(e), pred=None, correct=False, finish_reason="error")
+    except Exception as e:  # ChatError or anything unexpected: recorded, run goes on, --retry-errors reruns it
+        rec.update(error=f"{type(e).__name__}: {e}", pred=None, correct=False, finish_reason="error")
         log.write(rec)
         return rec
     ch = resp["choices"][0]

@@ -1,0 +1,6 @@
+DeepSWE deepswe-short | model Qwen/Qwen4-35B-A3B | mode tools
+resolved (infra failures counted as fail): 0.0% (0/1), 95% Wilson interval 0.0-79.3%  [finished 1/1]
+by language: go: 0/1
+exit statuses: {'Submitted': 1}
+task wall seconds: median 14.0, max 14.0; model calls per task: [3]
+wall (this invocation): 14s

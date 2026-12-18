@@ -1,0 +1,6 @@
+DeepSWE deepswe-short | model - | mode -
+resolved (infra failures counted as fail): 0.0% (0/1), 95% Wilson interval 0.0-79.3%  [finished 1/1]
+by language: go: 0/1
+exit statuses: {'oracle-none': 1}
+task wall seconds: median 12.3, max 12.3; model calls per task: [0]
+wall (this invocation): 12s

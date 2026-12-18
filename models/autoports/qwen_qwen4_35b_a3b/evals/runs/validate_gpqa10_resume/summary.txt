@@ -1,0 +1,7 @@
+GPQA gpqa10 | model Qwen/Qwen4-35B-A3B | http://127.0.0.1:18101/v1
+score (all attempts pooled): 50.0% (5/10), 95% Wilson interval 23.7-76.3%
+by level: Easy undergraduate level: 0.0% (0/3), 95% Wilson interval 0.0-56.1%; Hard graduate level: 75.0% (3/4), 95% Wilson interval 30.1-95.4%; Hard undergraduate level: 66.7% (2/3), 95% Wilson interval 20.8-93.9%
+by domain: Biology: 100.0% (1/1), 95% Wilson interval 20.7-100.0%; Chemistry: 80.0% (4/5), 95% Wilson interval 37.6-96.4%; Physics: 0.0% (0/4), 95% Wilson interval 0.0-49.0%
+finish reasons: {'stop': 5, 'length': 5}; no parsable answer: 5; request errors: 0
+completion tokens: median 76, p90 97, max 97, total 746
+questions in list: 10; attempts done: 10/10; wall (this invocation): 0s

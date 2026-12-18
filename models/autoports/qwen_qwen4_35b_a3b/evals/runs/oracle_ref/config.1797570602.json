@@ -1,0 +1,18 @@
+{
+ "cmd": "oracle",
+ "eval": "deepswe-short",
+ "tasks": "anko-default-function-arguments",
+ "out": "runs/oracle_ref",
+ "which": "reference",
+ "concurrency": 2,
+ "keep_containers": false,
+ "retry_infra": false,
+ "oracle": "reference",
+ "agent_timeout": 0,
+ "model": "-",
+ "mode": "-",
+ "started_utc": "2026-12-18T05:10:02.321814+00:00",
+ "task_ids": [
+  "anko-default-function-arguments"
+ ]
+}

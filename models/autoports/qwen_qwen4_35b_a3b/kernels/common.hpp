@@ -31,6 +31,14 @@
 namespace q4 {
 
 #if defined(DM)
+// Multicast rectangle address; on NOC1 the start/end corners are swapped (coordinates are mirrored).
+FORCE_INLINE uint64_t mc_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t a) {
+    if (noc_index == 1) {
+        return get_noc_multicast_addr(x1, y1, x0, y0, a);
+    }
+    return get_noc_multicast_addr(x0, y0, x1, y1, a);
+}
+
 // Read `n` tiles from an interleaved DRAM tensor, pages p0 + i*stride, into consecutive tile slots of cb at
 // slot offset `slot0` (bytes = tile size of cb). Caller pushes.
 template <bool dram = true>
@@ -82,9 +90,9 @@ FORCE_INLINE void mcast_tiles(
     uint32_t sem_addr) {
     const uint32_t tsz = get_tile_size(cb);
     const uint32_t a = get_read_ptr(cb) + slot0 * tsz;
-    noc_async_write_multicast(a, get_noc_multicast_addr(x0, y0, x1, y1, a), n * tsz, ndest);
+    noc_async_write_multicast(a, mc_addr(x0, y0, x1, y1, a), n * tsz, ndest);
     noc_async_write_barrier();
-    noc_semaphore_inc_multicast(get_noc_multicast_addr(x0, y0, x1, y1, sem_addr), 1, ndest);
+    noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, sem_addr), 1, ndest);
     noc_async_atomic_barrier();
 }
 

@@ -1,0 +1,1 @@
+{"task_id": "anko-default-function-arguments", "language": "go", "started": "2026-12-18T05:10:18.988049+00:00", "status": "fail", "exit_status": "oracle-none", "container": "qwen4p300-anko-default-function-arguments-035b62", "agent_seconds": 0.1, "reward": 0, "exit_code": 0, "timed_out": false, "verifier_seconds": 12.0, "wall_seconds": 12.3}

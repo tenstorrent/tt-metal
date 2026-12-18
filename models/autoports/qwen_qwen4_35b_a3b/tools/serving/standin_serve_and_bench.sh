@@ -9,6 +9,8 @@ MODEL=${1:-Qwen/Qwen3-0.6B}
 PORT=${2:-8712}
 USERS=${3:-1,4,8,32}
 EXTRA_ARGS=${EXTRA_ARGS:-}
+# Qwen3 on a 1x2 mesh has no device sampler (vocab/2 > 64K topk width): default is host sampling.
+TT_ADDITIONAL_CONFIG=${TT_ADDITIONAL_CONFIG:-'{"tt": {}}'}
 ROOT=/home/vkovacevic/bringup-qwen4-p300/tt-metal
 HERE=$ROOT/models/autoports/qwen_qwen4_35b_a3b/tools/serving
 cd "$ROOT"
@@ -27,7 +29,7 @@ python -m vllm.entrypoints.openai.api_server \
   --model "$MODEL" --host 127.0.0.1 --port "$PORT" \
   --max-model-len 8192 --max-num-seqs 32 --block-size 64 \
   --async-scheduling --enable-prefix-caching \
-  --additional-config '{"tt": {"sample_on_device_mode": "all"}}' \
+  --additional-config "$TT_ADDITIONAL_CONFIG" \
   $EXTRA_ARGS &
 SPID=$!
 

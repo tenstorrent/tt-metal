@@ -132,12 +132,12 @@ def build_body(
     return body
 
 
-_CTX_RE = re.compile(
-    r"maximum (?:context )?length is (\d+).*?(?:request has|prompt contains|contains) (\d+)", re.S | re.I
-)
+# vLLM: "This model's maximum context length is N tokens. However, you requested M output tokens and your prompt
+# contains at least K input tokens ..." (older: "your request has K input tokens")
+_CTX_RE2 = re.compile(r"maximum (?:context )?length is (\d+).*?(\d+) input tokens", re.S | re.I)
 
 
-def post_chat(base_url, body, api_key=None, timeout=4 * 3600, retries=6):
+def post_chat(base_url, body, api_key=None, timeout=4 * 3600, retries=30):
     """POST /chat/completions with retries on connection errors / 5xx / 429. If the server rejects max_tokens for
     exceeding the context, retries once with max_tokens = what fits. Returns (response_dict, info_dict)."""
     url = base_url.rstrip("/") + "/chat/completions"
@@ -156,7 +156,7 @@ def post_chat(base_url, body, api_key=None, timeout=4 * 3600, retries=6):
             txt = e.read().decode(errors="replace")[:2000]
             attempts.append(f"HTTP {e.code}: {txt[:300]}")
             if e.code == 400:
-                m = _CTX_RE.search(txt)
+                m = _CTX_RE2.search(txt)
                 if m and not clamped:
                     fit = int(m.group(1)) - int(m.group(2)) - 1
                     if fit > 256:

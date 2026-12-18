@@ -246,7 +246,7 @@ ALWI void hub_down() {
         if (n < NT_H) {
             pack_to(0, cb_h, n);
         } else {
-            pack_to(0, cb_hs, 1);
+            pack_to(0, cb_hs, 0);
         }
         tile_regs_release();
     }

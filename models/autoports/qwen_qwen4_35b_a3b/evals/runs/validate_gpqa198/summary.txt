@@ -1,0 +1,8 @@
+GPQA gpqa198 | model Qwen/Qwen4-35B-A3B | http://127.0.0.1:18101/v1
+score (all attempts pooled): 59.1% (117/198), 95% Wilson interval 52.1-65.7%
+by level: Easy undergraduate level: 65.4% (34/52), 95% Wilson interval 51.8-76.8%; Hard graduate level: 51.2% (42/82), 95% Wilson interval 40.6-61.7%; Hard undergraduate level: 64.5% (40/62), 95% Wilson interval 52.1-75.3%; Post-graduate level: 100.0% (1/1), 95% Wilson interval 20.7-100.0%; unrated: 0.0% (0/1), 95% Wilson interval 0.0-79.3%
+by domain: Biology: 63.2% (12/19), 95% Wilson interval 41.0-80.9%; Chemistry: 54.8% (51/93), 95% Wilson interval 44.7-64.6%; Physics: 62.8% (54/86), 95% Wilson interval 52.2-72.3%
+finish reasons: {'stop': 151, 'length': 47}; no parsable answer: 47; request errors: 0
+completion tokens: median 81, p90 118, max 127, total 16229
+per-request seconds: median 0.3, max 1.0
+questions in list: 198; attempts done: 198/198; wall (this invocation): 0s
