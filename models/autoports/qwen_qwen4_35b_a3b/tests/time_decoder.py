@@ -4,7 +4,8 @@
 The caches are zero (timing only; accuracy lives in tests/acc_decode.py). Every user sits at position CTX-1, so QSA
 layers read their full KV / indexer span (sparse top-512 path above 2048 tokens). Two traces per step as served
 (trace A = layer 0, then the PLE upload, then trace B); the PLE upload itself is left out here.
-Env: B (users, default 1), CTX (default 4096), N (timed steps, default 20), PROG=1 (per-program traced time).
+Env: B (users, default 1), CTX (default 4096), N (timed steps, default 20), PROG=1 (per-program traced time),
+HOST=n (n steps of the served loop: token read + PLE upload between the two traces, no sync).
 Prints ms/step and the DRAM utilization against tools/roofline.py's floor."""
 import os
 import subprocess
@@ -101,6 +102,22 @@ def main():
         fl = floor_ms(B, CTX)
         util = f", DRAM util {fl / ms:.3f} (floor {fl:.3f} ms)" if fl else ""
         print(f"RESULT B={B} CTX={CTX}: traced decode step {ms:.3f} ms{util}; tokens {dec.read_tokens()[:4].tolist()}")
+        nh = int(os.environ.get("HOST", "0"))
+        if nh:  # served loop: exec_a, token read (chip 0), PLE row upload, exec_b; no device sync between steps
+            from tt.fused.ple import write_emb
+
+            set_pos()
+            t0 = time.time()
+            for i in range(nh):
+                dec.exec_a()
+                tk = dec.read_tokens()
+                write_emb(dec.ple_emb, torch.randn(32, 2048) * 0.02, md)
+                dec.exec_b()
+                if i % 25 == 0:
+                    print(f"HOST step {i} tok {int(tk[0])} {(time.time()-t0)/(i+1)*1e3:.2f} ms/step", flush=True)
+                    set_pos() if (i and i % 50 == 0) else None
+            ttnn.synchronize_device(md)
+            print(f"HOST loop {nh} steps OK, {(time.time()-t0)/nh*1e3:.3f} ms/step", flush=True)
         dec.release()
         h = dec.hyper()
         nan = bool(torch.isnan(h[:B]).any() or torch.isinf(h[:B]).any())
