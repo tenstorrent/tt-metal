@@ -19,9 +19,9 @@ export QWEN4_DECODE_BACKEND=${QWEN4_DECODE_BACKEND:-scaffold}
 export TT_MODEL_CLASS_OVERRIDES="TTQwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}
 if [ "$QWEN4_DECODE_BACKEND" == "fused" ]; then
-  DEF_TT='{"tt": {"sample_on_device_mode": "decode_only", "trace_mode": "decode_only", "trace_region_size": 268435456}}'
+  DEF_TT='{"tt": {"sample_on_device_mode": "decode_only", "trace_mode": "decode_only", "trace_region_size": 268435456, "worker_l1_size": 1386560}}'
 else
-  DEF_TT='{"tt": {"trace_mode": "none"}}'   # scaffold: untraced, host-sampled
+  DEF_TT='{"tt": {"trace_mode": "none", "worker_l1_size": 1386560}}'   # scaffold: untraced, host-sampled
 fi
 TT_ADDITIONAL_CONFIG=${TT_ADDITIONAL_CONFIG:-$DEF_TT}
 [ -f "$CFG/config.json" ] || python "$M/tools/serving/make_served_config.py" "$SNAP" "$CFG"

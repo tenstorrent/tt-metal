@@ -40,8 +40,9 @@ def kl(a, b):
 
 def main():
     base = torch.load(GOLD)["tokens"].tolist()
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    from tt.fused.common import open_q4_mesh
+
+    mesh = open_q4_mesh(50000000)  # same device params as the served launch
     ok = True
 
     def check(name, a, b, kl_max=0.02):

@@ -25,8 +25,9 @@ def h(t):
 
 def main():
     base = torch.load("/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/long2304.pt")["tokens"].tolist()
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    from tt.fused.common import open_q4_mesh
+
+    mesh = open_q4_mesh(50000000)  # same device params as the served launch
     try:
         ad = G.Qwen4ForCausalLM.initialize_vllm_model(Cfg(), mesh, 32, max_seq_len=8192)
         ad.allocate_kv_cache((1000, 1, 64, 256), None, 40)
@@ -70,10 +71,10 @@ def main():
             line = []
             for name, cache in (("k", S.k[li]), ("v", S.v[li]), ("raw", S.idx_raw[li]), ("comp", S.idx_comp[li])):
                 c = h(cache)
-                x, y = c[260:264], c[400:404]
+                x, y = c[140:144], c[400:404]  # one-shot 200 (slot 16) vs one-shot 256 (slot 15)
                 rel = [(x[b] - y[b]).abs().max().item() / (y[b].abs().max().item() + 1e-6) for b in range(4)]
                 line.append(name + " " + " ".join(f"{r:.3f}" for r in rel))
-            print(f"CACHE L{li}: " + " | ".join(line))
+            print(f"CACHE200 L{li}: " + " | ".join(line))
 
         def kl(a, b):
             pa, pb = torch.log_softmax(a.double(), -1), torch.log_softmax(b.double(), -1)
