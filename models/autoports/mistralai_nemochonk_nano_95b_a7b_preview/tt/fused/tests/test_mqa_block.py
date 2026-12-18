@@ -150,6 +150,26 @@ def main():
         q8 = lambda t: bfp8_roundtrip(t.contiguous()).double()  # noqa: E731
         Wq, Wk, Wv, Wo = q8(W["wq"]), q8(W["wk"]), q8(W["wv"]), q8(W["wo"])
         ok_all = changed == sum(active)
+        # the appended rows: K|V (kv cache) and the indexer key kI = LN(h W_k^T) (indexer cache, bfp8) at row t
+        for u in range(B):
+            if not active[u]:
+                continue
+            t = ts[u]
+            P_new = G.projections({k: v.double() for k, v in W.items()}, h[u][None])
+            pt_dev = C.page_table_tensor(mesh, pts[u])
+            kv_row = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, cache, pt_dev, 1, t))[0]).double()
+            kv_row = kv_row.reshape(-1)[:512]
+            kv_ref = torch.cat([P_new["K"][0], P_new["V"][0]])
+            s0 = t // 32 * 32
+            ki = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, cache, pt_dev, 32, s0))[0]).double()
+            ki_row = ki.reshape(32, -1)[t - s0]
+            ki_ref = P_new["kI"][0]
+            e_kv = float((kv_row - kv_ref).norm() / kv_ref.norm())
+            e_ki = float((ki_row - ki_ref).norm() / ki_ref.norm())
+            ok_rows = e_kv < 1e-2 and e_ki < 3e-2
+            ok_all &= ok_rows
+            print(f"RES u{u} appended row t={t}: K|V rel err {e_kv:.2e}, indexer key rel err {e_ki:.2e} "
+                  f"{'PASS' if ok_rows else 'FAIL'}", flush=True)
         def dev_rows(t):  # [B, n] per chip -> list
             return [ttnn.to_torch(x).double() for x in ttnn.get_device_tensors(t)]
         if not a.fused:
