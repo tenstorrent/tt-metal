@@ -20,6 +20,7 @@ namespace {
 constexpr uint32_t R = get_named_compile_time_arg_val("moe_R");
 constexpr uint32_t RT = get_named_compile_time_arg_val("moe_RT");
 constexpr uint32_t NW = get_named_compile_time_arg_val("moe_NW");
+constexpr uint32_t CT = get_named_compile_time_arg_val("moe_CT");  // latent tiles per combine core
 constexpr uint32_t cb_part = get_named_compile_time_arg_val("moe_cb_part");
 constexpr uint32_t cb_out = get_named_compile_time_arg_val("moe_cb_out");
 constexpr uint32_t TB32 = R * 32 * 4;
@@ -33,14 +34,14 @@ void kernel_main() {
     const uint32_t s_part = a.next();
     noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_part)), NW);
     tr.mark(0x101);
-    cb_reserve_back(cb_part, NW * RT * 3);
-    cb_push_back(cb_part, NW * RT * 3);
+    cb_reserve_back(cb_part, NW * RT * CT);
+    cb_push_back(cb_part, NW * RT * CT);
 #elif defined(COMPILE_FOR_TRISC)
     compute_kernel_hw_startup(cb_part, cb_part, cb_out);
-    cb_wait_front(cb_part, NW * RT * 3);
-    cb_reserve_back(cb_out, RT * 3);
+    cb_wait_front(cb_part, NW * RT * CT);
+    cb_reserve_back(cb_out, RT * CT);
     // full-sync DEST (8 fp32 tiles): partials copied into 0..7 (0 = running sum), one SFPU sum pass per round
-    for (uint32_t i = 0; i < RT * 3; ++i) {  // i = rt * 3 + j
+    for (uint32_t i = 0; i < RT * CT; ++i) {  // i = rt * CT + j
         tile_regs_acquire();
         uint32_t w = 0;
         while (w < NW) {
@@ -48,7 +49,7 @@ void kernel_main() {
             const uint32_t nw = NW - w < 8 - first ? NW - w : 8 - first;
             copy_init(cb_part);
             for (uint32_t q = 0; q < nw; ++q) {
-                copy_tile(cb_part, (w + q) * RT * 3 + i, first + q);
+                copy_tile(cb_part, (w + q) * RT * CT + i, first + q);
             }
             MATH(moe_sfpu::init());
             MATH(moe_sfpu::sum(0, first + nw));
@@ -59,7 +60,7 @@ void kernel_main() {
         pack_tile<true>(0, cb_out, i);
         tile_regs_release();
     }
-    cb_push_back(cb_out, RT * 3);
+    cb_push_back(cb_out, RT * CT);
     tr.mark(0x301);
 #elif defined(COMPILE_FOR_BRISC)
     ncf::ArgCursor a{0, false};
@@ -81,10 +82,10 @@ void kernel_main() {
     const uint32_t red_x = a.next();
     const uint32_t red_y = a.next();
     const uint32_t sem = a.next();
-    cb_wait_front(cb_out, RT * 3);
+    cb_wait_front(cb_out, RT * CT);
     const uint32_t src = get_read_ptr(cb_out);
     for (uint32_t rt = 0; rt < RT; ++rt) {
-        noc_async_write(src + rt * 3 * TB32, get_noc_addr(red_x, red_y, dst + rt * rstride), 3 * TB32);
+        noc_async_write(src + rt * CT * TB32, get_noc_addr(red_x, red_y, dst + rt * rstride), CT * TB32);
     }
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(red_x, red_y, ncf::resolve_sem(sem)), 1);

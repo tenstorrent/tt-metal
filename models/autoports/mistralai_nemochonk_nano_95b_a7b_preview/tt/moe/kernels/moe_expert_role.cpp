@@ -27,7 +27,8 @@ namespace {
 constexpr uint32_t R = get_named_compile_time_arg_val("moe_R");
 constexpr uint32_t RT = get_named_compile_time_arg_val("moe_RT");
 constexpr uint32_t B = get_named_compile_time_arg_val("moe_B");
-constexpr uint32_t NC = get_named_compile_time_arg_val("moe_NC");  // combine cores (3 latent tiles each)
+constexpr uint32_t NC = get_named_compile_time_arg_val("moe_NC");  // combine cores (CT latent tiles each)
+constexpr uint32_t CT = get_named_compile_time_arg_val("moe_CT");
 constexpr uint32_t cb_x = get_named_compile_time_arg_val("moe_cb_x");
 constexpr uint32_t cb_w = get_named_compile_time_arg_val("moe_cb_w");
 constexpr uint32_t cb_wt = get_named_compile_time_arg_val("moe_cb_wt");
@@ -221,8 +222,8 @@ void kernel_main() {
         const uint32_t cx = a.next();
         const uint32_t cy = a.next();
         for (uint32_t rt = 0; rt < RT; ++rt) {
-            noc_async_write(y + (rt * K + 3 * k) * TB32, get_noc_addr(cx, cy, part + ((widx * RT + rt) * 3) * TB32),
-                            3 * TB32);
+            noc_async_write(y + (rt * K + CT * k) * TB32, get_noc_addr(cx, cy, part + ((widx * RT + rt) * CT) * TB32),
+                            CT * TB32);
         }
     }
     noc_async_write_barrier();

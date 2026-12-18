@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--block", type=int, default=3)
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--inactive", type=int, default=5, help="token made inactive (pos -1) when B > it; -1 = none")
+    ap.add_argument("--nc", type=int, default=24, help="combine cores (a divisor of 24)")
     a = ap.parse_args()
     blk = ckpt.blocks()[a.block]
     pre = ckpt.sub(blk, "ffn")
@@ -116,7 +117,7 @@ def main():
                     break
             used = taken | {(c.x, c.y) for c in rcores}
             rest = [c for c in free if (c.x, c.y) not in used]
-            ccores, red = rest[:MR.NC], rest[MR.NC]
+            ccores, red = rest[:a.nc], rest[a.nc]
             res = MR.MoEResident(mesh, B, red)
             R, RT, S, EPC = res.R, res.RT, res.S, res.EPC
             u = u_all[:B].float()
