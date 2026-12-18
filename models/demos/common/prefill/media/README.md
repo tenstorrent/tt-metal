@@ -2,6 +2,7 @@
 
 This is what a model team builds in tt-metal to serve multimedia input (images today, video later) for a new model,
 and which existing code to copy. Two models serve multimedia today, both images only: MiniMax-M3 and Kimi K3 / K3.1.
+Kimi's media module also has a video path, which the encoder service does not call yet ([Video](#video)).
 The serving side (frontend, adapter, engine, encoder service) lives outside tt-metal; this page describes only what
 it expects from tt-metal.
 
@@ -26,7 +27,7 @@ The tt-metal pieces are the media module (steps 1 and 2) and the splice (step 3)
 | Path | What it is |
 |---|---|
 | `models/common/multimedia_store/` | `EmbeddingReader` (`reader.py`), the Mooncake reader (`mooncake_store.py`) and its `PREFILL_MEDIA_STORE_*` config (`config.py`) |
-| `models/demos/common/prefill/media/` (this folder) | `fetch_media`, `image_rows` and `report_failed` (`fetch.py`); `plan_media_splice` (`plan.py`); `MediaSpliceBuffers` and `splice_media` (`splice.py`); `StubEmbeddingReader` (`stub_reader.py`) and `stub_media_key` (`stub_keys.py`) |
+| `models/demos/common/prefill/media/` (this folder) | `fetch_media`, `image_rows`, `media_rows` and `report_failed` (`fetch.py`); `plan_media_splice` (`plan.py`); `MediaSpliceBuffers` and `splice_media` (`splice.py`); `StubEmbeddingReader` (`stub_reader.py`) and `stub_media_key` (`stub_keys.py`) |
 | `models/demos/common/prefill/prefill_chunk.py` | `MediaRef`, its H2D metadata layout and `validate_media_refs` |
 | `models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md` | The prefill adapter and runtime interfaces the splice plugs into |
 
@@ -48,7 +49,6 @@ class MyModelMedia:
     def prepare_image(self, image: PIL.Image.Image) -> Item: ...        # the decoded image, alpha included
     def expansion(self, item: Item) -> list[tuple[int, int]]: ...       # (token_id, count) runs for the placeholder
     def stored_nbytes(self, item: Item) -> int: ...                     # size of the value encode writes
-    def stored_row_layout(self, item: Item) -> tuple[int, int]: ...     # optional: (header_bytes, row_bytes)
 
     # Not thread-safe: the service calls these from one thread per worker process.
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None: ...
@@ -63,17 +63,14 @@ class MyModelMedia:
   must pickle, since the front process sends it to an encode worker over a Unix socket. A `ValueError` is a 400 for
   that request.
 - `expansion` returns the runs that replace the item's placeholder in the prompt. The general rule is: embedding rows
-  sit on the placeholder token, one row per position. Each maximal block of the placeholder token
-  (`placeholder_token_ids["image"]` for an image) in the runs carries rows; every other token (begin and end markers,
-  a size string) carries none and is embedded from its token id. An image has one block, for example MiniMax-M3's
-  `[(start, 1), (placeholder, N), (end, 1)]`. End the runs with a token that carries no row (an end marker): the
-  engine refuses a media span on the last prompt position, so a multimedia item at the end of a prompt would
-  otherwise be rejected.
+  sit on the placeholder token, one row per position (a video's rows sit on a separate token; see [Video](#video)). Each
+  maximal block of the placeholder token (`placeholder_token_ids["image"]` for an image) in the runs carries rows; every
+  other token (begin and end markers, a size string) carries none and is embedded from its token id. An image has one
+  block, for example MiniMax-M3's `[(start, 1), (placeholder, N), (end, 1)]`. End the runs with a token that carries no
+  row (an end marker): the engine refuses a media span on the last prompt position, so a multimedia item at the end of a
+  prompt would otherwise be rejected.
 - `stored_nbytes(item)` is the size in bytes of the item's stored value. The service allocates an output buffer of
   exactly that size for `encode` to write into, and later stores it as one value.
-- `stored_row_layout(item)` is needed only when the runs hold several placeholder blocks (video-style). The value is
-  then a prefix valid for every block followed by fixed-size rows in prompt order, and the service stores one object
-  per block, each its own key. No tt-metal module implements it on `main` yet.
 - `load` builds the encoder on a mesh the service opened with `device_params`, and should compile or capture
   everything it can, since the service serves only after `load` returns. With `options["stub_embeddings"]`, `load`
   touches no device and `encode` writes seeded stand-in rows: the encoder service's tests run that way, and so does a
@@ -106,8 +103,8 @@ def stored_nbytes(n_tokens: int, hidden: int) -> int: ...   # 16 + n_tokens * hi
 def embeddings(buf: memoryview, hidden: int) -> np.ndarray: ...  # [n_tokens, hidden] uint16 view after the header
 ```
 
-The prefill side (`image_rows` in `fetch.py`) and `StubEmbeddingReader` use exactly these three names, so a new
-model's `format.py` must provide them with the same meaning, even if its header differs.
+The prefill side (`image_rows` and `media_rows` in `fetch.py`) and `StubEmbeddingReader` use exactly these three
+names, so a new model's `format.py` must provide them with the same meaning, even if its header differs.
 
 ## Media refs in prefill
 
@@ -125,8 +122,8 @@ D2H and indices records keep their sizes.
 - **Positions.** `start_pos` and `end_pos` are absolute prompt positions of the chunk's request (its KV-cache
   positions). A ref names the whole item even when only part of it falls in the chunk, so an item that spans several
   chunks has a ref in each, and the runtime replaces only the positions inside its own chunk.
-- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with
-  `PREFILL_MTP_LEVELS > 0`, above what one H2D socket page holds, and with a first stage on more than one host
+- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_MTP_LEVELS > 0`
+  or `PREFILL_DFLASH=1`, above what one H2D socket page holds, and with a first stage on more than one host
   (`PREFILL_STAGE_HOSTS`): each host of that stage would decide on its own which chunks' media failed (#68209). With
   `PREFILL_USE_TRACE=1` it also needs `supports_traced_media` (step 6 below).
 
@@ -167,16 +164,21 @@ D2H and indices records keep their sizes.
    runtime, take `media_refs` in `prefill_forward` / `prefill_chunk` on the first rank and, right after the token
    embedding:
    - **Fetch.** `fetch_media(reader, refs, image_rows(media_format, hidden), sink, failures)`: one batched fetch per
-     forward. A chunk whose value cannot be served (missing, refused by `image_rows`, or the wrong size) is dropped
+     forward. A chunk whose value cannot be served (missing, refused by the decoder, or the wrong size) is dropped
      from the splice and returned as failed; a store outage that fails the whole batch fails every chunk with media.
+     `image_rows` takes only image values; `media_rows` takes any kind the model's `Header.read` accepts (Kimi uses it
+     for images and video segments).
    - **Plan.** `plan_media_splice(refs, chunks, rows_of, sp, chunk_size // sp, by_position)`. Pick `by_position`
      from the embedding's sharding: `False` when the vocabulary is sharded over SP and a reduce-scatter sums the
      lookup (MiniMax-M3's default 2D embedding), `True` when every SP rank holds the full vocabulary and looks up
      only its own positions (Kimi, on `models/demos/deepseek_v3_d_p/tt/tt_parallel_embedding.py`).
    - **Splice.** Allocate `MediaSpliceBuffers` once, `refill(plan)` per forward, then `splice_media(emb, buffers)`.
    - **Report.** `report_failed(chunks, failed, sink, failures)` after the refill, so a bad multimedia item fails
-     its own request (`chunk_failed`) and the rest of the forward runs. Implement `set_chunk_failure_sink` for
-     `PREFILL_LAYER_ACK_D2H=1`.
+     its own request (`chunk_failed`) and the rest of the forward runs. The `chunk_failed` rule (on a rank that
+     reports the chunk's layers, no later than that rank's last layer of it, and every layer still reported) is in
+     `ADDING_A_PREFILL_MODEL.md`, after the sink interface. With host layer acks the runtime passes its layer sink as
+     the failure sink (MiniMax-M3's `tt_prefill_runtime.py` does); only with `PREFILL_LAYER_ACK_D2H=1`, where there is
+     no layer sink, does it need `set_chunk_failure_sink`.
    - **Warm.** In `compile`, run the splice once on zero rows under a stub key. The buffers' shapes depend only on the
      forward's size, so serving never compiles it again.
 
@@ -187,12 +189,19 @@ D2H and indices records keep their sizes.
 6. **Traced splice** (only if prefill serves traced). The fetch, plan and refill run on the host before the replay
    and stay out of the trace. The model's traced forward captures `splice_media` after its token embedding, over
    buffers allocated before capture at the forward's full size, and a forward without multimedia clears `is_img`
-   instead of using a second trace. The runner allows media with
-   `PREFILL_USE_TRACE=1` only for an adapter with `supports_traced_media = True`, packed forwards
-   (`PREFILL_FORWARD_TOKENS_BUDGET` above `PREFILL_CHUNK_SIZE`) and `PREFILL_LAYER_ACK_D2H=1`. Copy
-   `TtKimiK3Runtime._enable_traced_media` and `prefill_forward` (`models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py`),
-   `KimiMediaSplice.stage`, and `supports_traced_media` on `KimiK31Adapter`
-   (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
+   instead of using a second trace. The runner allows media with `PREFILL_USE_TRACE=1` only for an adapter with
+   `supports_traced_media = True` and `PREFILL_LAYER_ACK_D2H=1`, packed or at one chunk per forward.
+   - **Packed.** The runner passes the forward's chunk metadata without the refs as `metadata_msg`, in its
+     pre-allocated record (`_ack_metadata`).
+   - **One chunk per forward.** The first rank receives the chunk record followed by the refs; the runtime copies the
+     leading record on device (`_leading_record` in `models/demos/deepseek_v3_d_p/tt/tt_prefill_runtime.py`). A
+     `prefill_chunk` call with refs also needs the host `slot_id`, `actual_start` and `actual_end` of that record:
+     the bounds place the rows, and a failed fetch is reported against that slot. A text-only replay reads all three
+     from the device metadata.
+
+   Copy `TtKimiK3Runtime._enable_traced_media`, `prefill_forward`, `prefill_chunk` and `_stage_traced_media`
+   (`models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py`), `KimiMediaSplice.stage`, and `supports_traced_media` on
+   `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
 7. **Configs.** Set `PREFILL_MEDIA_MAX_REFS` (below) in the model's media manifest, and the `PREFILL_MEDIA_STORE_*`
    variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
    the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
@@ -214,15 +223,18 @@ choice; K = 0 turns media off.
   a later forward, which delays its first token.
 - **Cap.** The metadata must fit one H2D socket page: 4 bytes plus 44 bytes per ref after the chunk records. The
   runner refuses a K above `media_refs_capacity(forward_chunks, page_bytes)` at start.
-- **Example.** Kimi K3.1 runs four 2,560-token chunks per forward, and the encoder's default limit is 10 images per
-  request, so K = 4 x 10 = 40: 1,820 B of the 10,240 B page.
+- **Example.** Kimi K3.1 runs four 2,560-token chunks per forward. For images alone, the encoder's default limit of
+  10 images per request gives K = 4 x 10 = 40. Its manifest sets K = 160 for video: the fullest chunk of the
+  smallest segments the service takes (64 rows each, plus their timestamps) overlaps 37 of them, 148 for four chunks
+  (`test_media_manifest_serves_the_longest_video_of_the_smallest_served_segments`). 160 refs take 7,100 B of the
+  10,240 B page, which holds up to 231.
 
 ## Model nuances
 
 | Model | How it differs | Notes |
 |---|---|---|
 | MiniMax-M3 | Encoder on one chip (`1x1`), no fabric, no trace; a new token count compiles on first use, so `load` warms `warmup_sizes` (default 672x672 and 560x756). Resize is `smart_resize` (bicubic, antialiased). It predates `prepare_image` and implements the older `prepare(kind, rgb)`, which takes the image already converted to RGB; a new model should not. Expansion: image start, N x `image_token_index`, image end. Prefill embedding is 2D (vocab sharded over SP, `by_position=False`); `M3_EMBED_SHARD_VOCAB=0` switches to 1D. | `hidden` 6144; at most 576 tokens (6.75 MiB stored) per image. No traced splice (`supports_traced_media` unset), so media runs need `PREFILL_USE_TRACE=0`. |
-| Kimi K3 / K3.1 | MoonViT-V2 on a `1x4` Blackhole ring with ring attention; every image is padded to 67,584 patch rows so one trace serves every size. Resize is the processor's own (not `smart_resize`), black padding to a multiple of 28, alpha composited onto a chessboard in `prepare_image`. Expansion tokenizes the processor's image prompt, which states the image's width and height before the resize, with N `<\|media_pad\|>` in place of its one pad; the placeholder is `media_placeholder_token_id`. The constructor needs the tokenizer files from `weights_path` or `$KIMI_K3_HF_MODEL`. Prefill embedding is 1D (`by_position=True`). | `hidden` 7168; up to 16,830 tokens (230 MiB stored) per image. K3 and K3.1 share the media module and the splice; only K3.1 splices under trace. |
+| Kimi K3 / K3.1 | MoonViT-V2 on a `1x4` Blackhole ring with ring attention; every item is padded to 73,728 patch rows so one encoder trace serves every size, followed by one small merge-and-project trace per frame count (1 for an image, up to 4 for a video segment). Resize is the processor's own (not `smart_resize`), black padding to a multiple of 28, alpha composited onto a chessboard in `prepare_image`. Expansion tokenizes the processor's image prompt, which states the image's width and height before the resize, with N `<\|media_pad\|>` in place of its one pad; the placeholder is `media_placeholder_token_id`. The constructor needs the tokenizer files from `weights_path` or `$KIMI_K3_HF_MODEL`. Prefill embedding is 1D (`by_position=True`). | `hidden` 7168; up to 16,830 tokens (230 MiB stored) per image. K3 and K3.1 share the media module and the splice; only K3.1 splices under trace. |
 
 ## Testing
 
@@ -254,6 +266,25 @@ files.
 
 ## Video
 
-Video is not on `main`. The protocol already allows a source with several placeholder blocks (`stored_row_layout`),
-and [#68533](https://github.com/tenstorrent/tt-metal/pull/68533) adds video to MoonViT. The video interface (frame
-sampling and per-segment items) is still being designed; this page will cover it once it lands.
+Kimi's media module on `main` implements video
+([#68533](https://github.com/tenstorrent/tt-metal/pull/68533)); the encoder service does not call these members yet,
+so no deployment serves video today. The shape it takes, from `KimiK3Media`
+(`models/experimental/kimi_k3_moonvit_v2/service/media.py`):
+
+- **Plan.** `plan_video(info)` gets the `VideoInfo` the service measured (`models/common/video_info.py`: frame
+  count, average frame rate, displayed size) and returns the segments: which source frames are sampled and how they
+  group, up to 4 frames each for Kimi. It decodes nothing.
+- **Prepare.** `prepare_video_segment(frames, segment)` gets one segment's decoded frames and returns a picklable
+  item, the video counterpart of `prepare_image`.
+- **Expand.** `expansion(segment)` takes the segment itself, not its item. The frontend renders one slot token per
+  video (`placeholder_token_ids["video"]`, `<|media_content|>` for Kimi), and the rows sit on
+  `embedding_token_ids["video"]` (`<|media_pad|>`, the image's token too), so the slot and the row token differ.
+- **Store.** Each segment is its own item and its own stored value, under its own key, with a `Header("video")`.
+  Prefill reads it with `media_rows`, and one video becomes one ref per segment in the chunks it spans.
+
+This replaces the earlier plan of one value holding several blocks (`stored_row_layout`), which no tt-metal module
+implements. The video tests are in `models/experimental/kimi_k3_moonvit_v2/tests/` (`test_video_prep.py`,
+`test_media.py`, `test_media_encoder.py`) and
+`models/demos/deepseek_v3_d_p/tests/kimi_k3/test_k31_prefill_packed.py`
+(`test_k31_single_chunk_traced_video_matches_eager`). This page will cover the protocol for video once the service
+calls it.
