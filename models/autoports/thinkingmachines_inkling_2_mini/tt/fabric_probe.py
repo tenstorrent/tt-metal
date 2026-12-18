@@ -13,8 +13,8 @@ from .layer import kernel, workers
 from .platform_probe import traced_us
 
 
-def probe(mesh, rows, phases, repeats, stress):
-    print(f"Building transport {rows=} {phases=}", flush=True)
+def probe(mesh, rows, phases, repeats, stress, variant=()):
+    print(f"Building transport {rows=} {phases=} {variant=}", flush=True)
     fabric = Fabric(mesh, rows, phases)
     coords, cores = workers(72)
     rng = torch.Generator().manual_seed(314)
@@ -25,7 +25,7 @@ def probe(mesh, rows, phases, repeats, stress):
         tiles.reshape(-1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=mapper
     )
     y = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
-    flags = [("PHASES", str(phases))]
+    flags = [("PHASES", str(phases)), *((v, "1") for v in variant)]
     compute = fp32_compute_config(
         unpack_to_dest_fp32=(0,), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
     )
@@ -45,6 +45,7 @@ def probe(mesh, rows, phases, repeats, stress):
         kernels,
         [fp32_cb(i) for i in (0, 16, 17)],
         [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)],
+        variant=variant,
     )
 
     def launch():
@@ -93,12 +94,18 @@ if __name__ == "__main__":
     p.add_argument("--phases", type=int, default=2)
     p.add_argument("--repeats", type=int, default=64)
     p.add_argument("--stress", type=int, default=4)
+    p.add_argument("--compare", action="store_true")
     args = p.parse_args()
+    torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
         for rows in args.rows:
-            probe(mesh, rows, args.phases, args.repeats, args.stress)
+            variants = [()]
+            if args.compare:
+                variants += [("INK_TP_PHASES",), ("INK_TP_BURST",), ("INK_TP_PHASES", "INK_TP_BURST")]
+            for flags in variants:
+                probe(mesh, rows, args.phases, args.repeats, args.stress, flags)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

@@ -47,7 +47,14 @@ inline void fabric_reduce() {
 #else
 // The six words starting at arg are Fabric.worker_args(rank, tile_index).
 // Only valid tile rows travel. The sampler uses contiguous records for 2, 4 and 8.
-inline void fabric_writer(uint32_t arg) {
+inline uint32_t phase_offset(uint32_t phase, uint32_t bytes) {
+#ifdef INK_TP_PHASES
+    return phase * 4 * 36 * bytes;
+#else
+    return 0;
+#endif
+}
+inline void fabric_writer(uint32_t arg, uint32_t phase = 0) {
     const Noc noc;
     const auto x = get_arg_val<uint32_t>(arg), y = get_arg_val<uint32_t>(arg + 1);
     const auto slot = get_arg_val<uint32_t>(arg + 2), rank = get_arg_val<uint32_t>(arg + 3);
@@ -56,7 +63,7 @@ inline void fabric_writer(uint32_t arg) {
     DataflowBuffer src(16);
     src.wait_front(1);
     submit.wait_min(1);
-    const uint32_t addr = submit.value() + (rank * 36 + slot) * bytes;
+    const uint32_t addr = submit.value() + phase_offset(phase, bytes) + (rank * 36 + slot) * bytes;
 #ifdef INK_HALF_FACES
     const uint32_t half = bytes / 2;
     noc.async_write(src, UnicastEndpoint{}, half, {}, {.noc_x = x, .noc_y = y, .addr = addr});
@@ -87,7 +94,7 @@ inline void fabric_reader(uint32_t arg, uint32_t phase) {
     dst.reserve_back(4);
     ready.wait(1);
     ready.set(0);
-    const auto scratch = submit.value();
+    const auto scratch = submit.value() + phase_offset(phase, bytes);
     for (uint32_t rank = 0; rank < 4; ++rank) {
         const uint32_t addr = scratch + (rank * 36 + slot) * bytes;
         const uint32_t offset = rank * 4096;

@@ -317,7 +317,7 @@ void kernel_main() {
         DataflowBuffer(16).wait_front(1);
     }
     mark(12);
-    fabric_writer(link);
+    fabric_writer(link, 1);
     conv::convolve(
         p.worker,
         p.rows,

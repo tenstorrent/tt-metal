@@ -38,7 +38,7 @@ void kernel_main() {
     const Noc noc;
     for (uint32_t p = 0; p < PHASES; ++p) {
 #if defined(COMPILE_FOR_BRISC)
-        ink::fabric_writer(2);
+        ink::fabric_writer(2, p);
         DataflowBuffer result(17);
         result.wait_front(1);
         noc.async_write(result, tensor, 4096, {}, {.page_id = p * 72 + tile});

@@ -218,5 +218,6 @@ def descriptor(
         ),
         sem,
         extra_semaphores=semaphores(cores),
+        variant=variant,
     )
     return [*r, *wr, output], program

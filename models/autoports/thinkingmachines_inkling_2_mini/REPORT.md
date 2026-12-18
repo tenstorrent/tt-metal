@@ -1,4 +1,4 @@
-Current item: shard prefill residual and controller rows across four chips | started 2026-12-18 19:23:21 UTC | next: measure exact row exchange and 32K accuracy | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: reduce decode TP exchange latency with independent phase storage | started 2026-12-18 19:28:24 UTC | next: test distribution exactness and 32K precision | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1230,3 +1230,7 @@ Estimate 0.70 agent h to first working distributed layer, 0.12 h additional devi
 Use local memory for gathered rows and alias the temporary stripe input banks with the stationary projection weights after the last reader fence. Limit an exchange to 1024 rows, 288 KiB gathered per worker. Exchange only identical normalized activations. Every column projection remains on the chip owning the rank-local weights. Test against the existing fused program before integrating. Unchanged serving defaults.
 
 The initial exchange and probe took 0.07 h through offline compilation, including precommit. The BRISC and NCRISC kernels compiled natively, as did PACK without vector register spills. Each chip produces disjoint intervals of 32-row tasks per branch. All four chips receive those same intervals, then project their own columns. The test changes every tile after the first to distinguish misrouted rows, poisons the outputs, compares all four ranks with replicated computation bit for bit, and separately checks the first tile against FP32.
+
+### Independent decode exchange buffers
+
+aa4ffc3bc4c is the first distributed prefill candidate. The next independent item has a 0.10 h implementation estimate plus 0.04 device h. At e30da49c7d, the two-phase exchange took 21.056 / 64.447 µs at B1 / B16 including read, copy and write. Full decode at 6b2e9b058a used ~21 and ~96 µs per pair of reductions including convolution. Separate the two transport buffers so a late peer cannot overwrite live data and the second cross-chip rendezvous can be removed. This costs another 18 KiB per transport worker at B1, 288 KiB at B16. Try 4 KiB packets with eight independent packet headers. Per link and direction the second change reduces direct and relay packets per phase from 5 to 3 at B1 and 54 to 27 at B16. Saving a microsecond per phase is 96 µs per step. Check changed inputs on trace replay and the complete layer independently.

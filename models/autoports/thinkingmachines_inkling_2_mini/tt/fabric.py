@@ -81,7 +81,7 @@ class Fabric:
         coord = self.ports[link]
         return [coord.x, coord.y, slot, rank, self.valid_rows * 128, self.phases]
 
-    def _transport(self, rank, link, reader, connection):
+    def _transport(self, rank, link, reader, connection, flags):
         core = TRANSPORT[link]
         workers = self.workers[link * PER_LINK : (link + 1) * PER_LINK]
         args = [rank, *self.sems, *(v for c in workers for v in (c.x, c.y)), *connection]
@@ -89,12 +89,13 @@ class Fabric:
             kernel_source=str(KERNELS / "fabric_transport.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+            defines=flags,
             compile_time_args=[PER_LINK, self.valid_rows * 128, self.phases],
             runtime_args=[(core, args)],
             config=ttnn.ReaderConfigDescriptor() if reader else ttnn.WriterConfigDescriptor(),
         )
 
-    def program(self, kernels_for_rank, cbs, semaphores, *, extra_semaphores=()):
+    def program(self, kernels_for_rank, cbs, semaphores, *, extra_semaphores=(), variant=()):
         """Return a mesh program with the caller's CB16/17 and semaphores 0..2."""
         if len(semaphores) != 3:
             raise ValueError("Pass program semaphore descriptors 0..2, fabric adds 3 and 4")
@@ -102,14 +103,16 @@ class Fabric:
             ttnn.SemaphoreDescriptor(id=i, core_ranges=PARTICIPANTS, initial_value=0) for i in (3, 4)
         ]
         semaphores.extend(extra_semaphores)
-        pages = (4 * PER_LINK * self.valid_rows * 128 + 4095) // 4096
+        flags = [(k, "1") for k in ("INK_TP_PHASES", "INK_TP_BURST") if k in variant]
+        copies = self.phases if "INK_TP_PHASES" in variant else 1
+        pages = (copies * 4 * PER_LINK * self.valid_rows * 128 + 4095) // 4096
         cbs = [*cbs, fp32_cb(4, 4), fp32_cb(5, pages, TRANSPORT_SET)]
         program = ttnn.MeshProgramDescriptor()
         for rank, (coord, node) in enumerate(zip(self.coords, self.nodes)):
             workers = list(kernels_for_rank(rank))
             paths = [(reader, link) for reader in (True, False) for link in range(LINKS)]
             seed = ttnn.ProgramDescriptor(
-                kernels=workers + [self._transport(rank, link, reader, []) for reader, link in paths],
+                kernels=workers + [self._transport(rank, link, reader, [], flags) for reader, link in paths],
                 cbs=cbs,
                 semaphores=semaphores,
             )
@@ -119,7 +122,7 @@ class Fabric:
             for reader, link in paths:
                 neighbour = rank ^ (3 if reader else 1)
                 args = ttnn.setup_fabric_connection(self.mesh, node, self.nodes[neighbour], link, seed, TRANSPORT[link])
-                kernels.append(self._transport(rank, link, reader, args))
+                kernels.append(self._transport(rank, link, reader, args, flags))
             program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
                 kernels=kernels, cbs=cbs, semaphores=list(seed.semaphores)
             )
