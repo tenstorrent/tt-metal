@@ -76,7 +76,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   fused on every plan, the L1S conversion route included, also with tiny-tile input (in the input's tiles) and into
   an `output_tensor` in place (NAT6); an
   activation outside the pack-thread list (`exp`, `sqrt`, `mish`, any UnaryOpType / UnaryWithParam: fused too, NAT12,
-  DESIGN.md 2.76: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
+  DESIGN.md 2.80: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
   ttnn.unary_chain and tt-metal's matmul throws on it in program_config.fused_activation).
 
 Every conversion left is one of: a configuration tt-metal's matmul refuses (served here with one op, beyond tt-metal),
@@ -502,7 +502,14 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
   persistent output (written in place), the gather buffer (`persistent_output_buffer` in tt-metal's signatures,
   `gather_buffer` in `all_gather_matmul`), `fused_activation` (the all-gathers only; the reduce-scatters refuse it
-  with ValueError, see Refused), `fuse_swiglu`, `chunks` / `chunk_sizes` and the addcmul ternary (the last two converted: one ttnn op after).
+  with ValueError, see Refused), `fuse_swiglu`, `chunks` / `chunk_sizes` (converted: one ttnn.slice per chunk after) and
+  the addcmul ternary (`scalar`, `addcmul_input_tensor1` / `2`: y = a + s (x W + bias) b; a [.., S, N'], b that or one
+  row [.., 1, N']; no activation with it, as tt-metal). The all-gather applies the addcmul in its 2D programs (the fused
+  path, the split path's 2D plan, interleaved or L1-sharded output; DESIGN 2.76): with an addcmul the split path's
+  planner offers 2D plans only, never a ttnn.addcmul after. The reduce-scatter's addcmul (on the RS output) runs in the
+  RS's last step on a closed ring (tt-metal's ring strided RS program, where its MMRS applies it), the output placed as
+  asked; off a closed ring (beyond tt-metal: its MMRS is Ring only), one ttnn.addcmul after the RS.
+  `all_gather_matmul` takes the same three keywords.
 * **Ignored** (automatmul places its own workers on the fabric the mesh has): semaphores, links, workers, buffers per
   channel, core offsets, configs, topology, force_transpose. **Refused** (ValueError): FSDP weight gathers,
   transpose_a / b, sub-devices and core grids, SwiGLU with a bias, a two-tensor reduce-scatter input, a fused
@@ -712,7 +719,7 @@ y = amm.matmul(x, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0))
 Accepted: `None`, `"relu"`, `"silu"`, `"gelu"` (accurate, erf; what `ttnn.linear(activation="gelu")` means),
 `"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`,
 `"selu"`, `"softplus"`, or the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's
-`get_activation_params`). NAT12 (DESIGN.md 2.76): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
+`get_activation_params`). NAT12 (DESIGN.md 2.80): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
 and a UnaryOpType / UnaryWithParam of any other op are fused as well: tt-metal's own SFPU op (its `get_defines`) on the
 math thread over the final Dst tiles, after the bias, priced per op; no op runs after the call. An unknown string raises
 `ValueError`. Every fused path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded

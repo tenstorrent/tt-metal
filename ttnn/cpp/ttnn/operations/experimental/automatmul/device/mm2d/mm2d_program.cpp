@@ -9,6 +9,7 @@
 #include "mm2d_program.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
 
 #include <tt_stl/assert.hpp>
@@ -669,6 +670,14 @@ Mm2dProgram build_mm2d_program(
              nbx, nby);
     const uint32_t num_blocks = Kt / ibw;
     TT_FATAL(!bias || (nobt == 1 && !pair), "automatmul 2D: a fused bias needs one output block per core and no SwiGLU");
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul (amm_tern.h): automatmul's in0 sender (its in0 RISC reads the
+    // operands), one output block per core, no activation (tt-metal refuses one with the ternary), DRAM / L1 operands
+    // through their accessors
+    const bool tern = epi.tern;
+    TT_FATAL(!tern || (nobt == 1 && !epi.act.has_value() && c.in0_amm && !epi.tra),
+             "automatmul 2D: a fused addcmul needs one output block per core, no activation and automatmul's in0 "
+             "sender");
+    constexpr uint32_t CB_TA = 14, CB_TB = 15;
     const bool l1acc_en = c.l1acc && num_blocks > 2;
     TT_FATAL(nobt == 1 || (c.in0_amm && num_blocks >= 3 && (nby >= 2 || nob == 1) && l1acc_en),
              "automatmul 2D: nob {} / nobw {} need the amm in0 sender, >= 3 K blocks, >= 2 grid rows and L1 "
@@ -691,8 +700,12 @@ Mm2dProgram build_mm2d_program(
     uint32_t nslot0 = c.in0_amm ? in1_slots(num_blocks) : dbuf;
     // (NAT: the bias and the bias pass's CBs; NAT8: in [32, tw] tiles)
     const uint32_t bias_cb_b = bias ? (pcn * hw::dt_tile_bytes(epi.bdt, 32) + sh * sw * 4096) * tw / 32 : 0;
+    // GCL5 (C9): the operands' CBs (the whole block of a; b's block or row) and the scratch (shared with the bias pass)
+    const uint32_t ta_tb = hw::dt_tile_bytes(epi.tadt, 32), tb_tb = hw::dt_tile_bytes(epi.tbdt, 32);
+    const uint32_t tb_tiles = epi.tern_brow ? pcn : pcm * pcn;
+    const uint32_t tern_cb_b = tern ? pcm * pcn * ta_tb + tb_tiles * tb_tb + (bias ? 0 : sh * sw * 4096) : 0;
     if (nslot0 > dbuf && (pcm * ibw * nslot0 * in0_tb + pcn * ibw * nslot1 * in1_tb + pcm * pcn * (out_tb / q + 4096 * tw / 32) +
-                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b >
+                              pcm * (nsw * sw - pcn) * (out_tb / q) + bias_cb_b + tern_cb_b >
                           c.cb_budget)) {  // + the output CB's padded slots (VOC) (NAT8: cost2d out_l1's partials tile)
         nslot0 = dbuf;
     }
@@ -916,7 +929,8 @@ Mm2dProgram build_mm2d_program(
     // weight (untransposed in place measured up to 0.9 % slower: dt_up bf16 x bf16, NoC0's crossings differ), "4" the
     // default. Not for the collectives' programs (extra.posted false: their other streams' VCs are unchecked against the
     // map, §2.18 L1), nor with a segment over one NoC packet (the VC path issues one_packet reads: K17)
-    if (!il && extra.posted) {
+    // (the collectives' programs are built posted since KRN; Mm2dExtra::collective keeps them off the map)
+    if (!il && extra.posted && !extra.collective) {
         const std::string vk = debug::get_or("2D_I1VC", "4");
         const bool inplace = w.out_perm != 0;
         if (vk == "2" || (vk == "1" && tr) || (vk == "3" && inplace) || (vk == "4" && tr && inplace)) {
@@ -985,6 +999,17 @@ Mm2dProgram build_mm2d_program(
         uint32_t index, io, offset;
     };
     std::vector<Slot> slots;
+    // GCL5 (C9): the fused addcmul's runtime args of block (x, y) at index i0 of r (amm_tern.h: a, b addresses, first
+    // row / column tile of the output block, valid rows / columns), and their io slots
+    constexpr uint32_t TERN_RT_S = 16, TERN_RT_R = 2;
+    auto add_tern = [&](std::vector<uint32_t>& r, uint32_t i0, const std::string& role, const Core& pc, uint32_t x,
+                        uint32_t y) {
+        r.resize(std::max<size_t>(r.size(), i0), 0);
+        r.insert(r.end(), {io.ta_addr, io.tb_addr, mt0 + y * pcm, ont0 + x * pcn, y == ye ? rows_last : pcm,
+                           x == xe ? cols_last : pcn});
+        slots.push_back({role, pc, i0, io.ta_io, 0});
+        slots.push_back({role, pc, i0 + 1, io.ta_io + 1, 0});
+    };
     std::map<std::string, uint32_t> och_ix;  // GCL4 (C8): each writer kernel's next-chunk address arg
     for (uint32_t y = 0; y < nby; ++y) {
         for (uint32_t x = 0; x < nbx; ++x) {
@@ -997,10 +1022,17 @@ Mm2dProgram build_mm2d_program(
                 slots.push_back({"in0_s", pc, 0, 0, 0});
                 rt_in0_s[pc] = {io.a_addr, (mt0 + nob * pcm * y) * (tra ? 1 : ktf) + koff, st[0], st[1], en[0], en[1],
                                 y == ye ? rows_last : nob * pcm, 0};
+                if (tern) {  // GCL5 (C9): the operands' args at TERN_RT_S
+                    add_tern(rt_in0_s[pc], TERN_RT_S, "in0_s", pc, x, y);
+                }
             } else {
                 const Core sp = P(sx, y);
                 const auto snd = noc0(sp.first, sp.second);
-                ((w0(x) || y == 0) ? rt_in0_r : rt_in0_ro)[pc] = {snd[0], snd[1]};
+                auto& r = ((w0(x) || y == 0) ? rt_in0_r : rt_in0_ro)[pc];
+                r = {snd[0], snd[1]};
+                if (tern) {
+                    add_tern(r, TERN_RT_R, (w0(x) || y == 0) ? "in0_r" : "in0_ro", pc, x, y);
+                }
             }
             uint32_t out_start = (ont0 + x * nobw * pcn) / q + (mt0 + y * nob * pcm) * NFo;
             uint32_t out_io = 2, out_io2 = 2;
@@ -1100,6 +1132,25 @@ Mm2dProgram build_mm2d_program(
     };
     const KernelDescriptor::NamedCompileTimeArgs in1_names{{"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4}};
     std::vector<std::string> roles{"in0_s", "in1_s"};
+    // GCL5 (C9): an in0 kernel that reads the fused addcmul's operands (amm_tern.h): its defines and the operands'
+    // accessor args after its own compile-time args
+    auto tern_kernel = [&](KernelDescriptor& k, uint32_t rt0) {
+        std::vector<uint32_t> ct(k.compile_time_args.begin(), k.compile_time_args.end());
+        const uint32_t ct0 = ct.size();
+        ct.insert(ct.end(), io.ta_accessor_ct.begin(), io.ta_accessor_ct.end());
+        ct.insert(ct.end(), io.tb_accessor_ct.begin(), io.tb_accessor_ct.end());
+        k.compile_time_args = ct;
+        k.defines.insert(k.defines.end(), {{"AMM_TERN", epi.tern_brow ? "2" : "1"},
+                                           {"AMM_TERN_CT", std::to_string(ct0)},
+                                           {"AMM_TERN_RT", std::to_string(rt0)},
+                                           {"AMM_TERN_PCM", std::to_string(pcm)},
+                                           {"AMM_TERN_PCN", std::to_string(pcn)},
+                                           {"AMM_TERN_NF", std::to_string(NFo)},
+                                           {"AMM_TERN_NB", std::to_string(num_blocks)}});
+        if (w.out_perm && !natw) {  // the writers' AMM_OUT_PERM_WB column map
+            k.defines.emplace_back("AMM_TERN_PERM", std::to_string(w.out_perm));
+        }
+    };
     auto& pd = out.program;
     {
         KernelDescriptor k;
@@ -1127,6 +1178,9 @@ Mm2dProgram build_mm2d_program(
         k.defines.insert(k.defines.end(), nob_def2.begin(), nob_def2.end());
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};
         k.config = dm(R1, n_in0s);
+        if (tern) {
+            tern_kernel(k, TERN_RT_S);
+        }
         pd.kernels.push_back(std::move(k));
     }
     {
@@ -1166,12 +1220,16 @@ Mm2dProgram build_mm2d_program(
     }
     if (in0_recv.num_cores()) {
         KernelDescriptor k;
-        k.kernel_source = kdir + "/tt_mm2d_in0_receiver.cpp";
+        // GCL5 (C9): automatmul's receiver with the operand reads (tt-metal's otherwise)
+        k.kernel_source = kdir + (tern ? "/amm_in0_rcv.cpp" : "/tt_mm2d_in0_receiver.cpp");
         k.core_ranges = in0_recv;
         k.compile_time_args = in0_r_ct;
         k.runtime_args = to_rt(rt_in0_r);
         k.named_compile_time_args = {{"cb_in0", 0}};
         k.config = dm(R1, n_in0r);
+        if (tern) {
+            tern_kernel(k, TERN_RT_R);
+        }
         pd.kernels.push_back(std::move(k));
         roles.push_back("in0_r");
     }
@@ -1194,12 +1252,15 @@ Mm2dProgram build_mm2d_program(
         pd.kernels.push_back(std::move(k));
         roles.push_back("in1_ro");
         KernelDescriptor k2;
-        k2.kernel_source = kdir + "/tt_mm2d_in0_receiver.cpp";
+        k2.kernel_source = kdir + (tern ? "/amm_in0_rcv.cpp" : "/tt_mm2d_in0_receiver.cpp");  // (GCL5 C9)
         k2.core_ranges = *other;
         k2.compile_time_args = in0_r_ct;
         k2.runtime_args = to_rt(rt_in0_ro);
         k2.named_compile_time_args = {{"cb_in0", 0}};
         k2.config = dm(R1, rd);
+        if (tern) {
+            tern_kernel(k2, TERN_RT_R);
+        }
         pd.kernels.push_back(std::move(k2));
         roles.push_back("in0_ro");
     }
@@ -1243,8 +1304,21 @@ Mm2dProgram build_mm2d_program(
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }
+        if (tern) {  // GCL5 (C9): the addcmul pass (its scratch: the bias pass's CB)
+            char sc[16];
+            std::snprintf(sc, sizeof(sc), "0x%08xu", epi.tern_sc);
+            k.defines.insert(k.defines.end(), {{"AMM_TERN", epi.tern_brow ? "2" : "1"},
+                                               {"AMM_TERN_SC", sc},
+                                               {"AMM_TERN_PCM", std::to_string(pcm)},
+                                               {"AMM_TERN_PCN", std::to_string(pcn)},
+                                               {"AMM_TERN_TMP", std::to_string(CB_BTMP)}});
+        }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
+        if (tern) {
+            k.named_compile_time_args.emplace_back("cb_ta", CB_TA);
+            k.named_compile_time_args.emplace_back("cb_tb", CB_TB);
+        }
         k.config = cc;
         pd.kernels.push_back(std::move(k));
     }
@@ -1263,6 +1337,13 @@ Mm2dProgram build_mm2d_program(
         // INT: the scratch in the Dst's format (ISR-7's bf16 Dst packs bf16 tiles; int_tb follows d32)
         pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb,
                             std::nullopt, tile_w));
+    }
+    if (tern) {  // GCL5 (C9): a's block, b's block or row, and the scratch (the bias pass's when there is one)
+        pd.cbs.push_back(cb(pcm * pcn * ta_tb, all_cores, CB_TA, hw::dt_format(epi.tadt), ta_tb));
+        pd.cbs.push_back(cb(tb_tiles * tb_tb, all_cores, CB_TB, hw::dt_format(epi.tbdt), tb_tb));
+        if (!bias) {
+            pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+        }
     }
     for (uint32_t i = 0; i < 4; ++i) {
         SemaphoreDescriptor s;

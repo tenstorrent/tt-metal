@@ -181,10 +181,13 @@ Tensor automatmul_all_gather_matmul(
     const std::optional<tt::tt_metal::DataType>& dtype,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& bias, const std::optional<Tensor>& output_tensor,
-    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
-    return amm::all_gather_matmul(
-        x, *w, activation, path, kernel_dir,
-        ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor));
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor,
+    const std::optional<Tensor>& addcmul_a, const std::optional<Tensor>& addcmul_b, std::optional<float> scalar) {
+    auto o = ccl_opts(dtype, memory_config, bias, output_tensor, gather_buffer, w_tensor);
+    o.tern_a = addcmul_a;  // GCL5 (C9)
+    o.tern_b = addcmul_b;
+    o.tern_s = scalar.value_or(1.0f);
+    return amm::all_gather_matmul(x, *w, activation, path, kernel_dir, o);
 }
 
 std::vector<Tensor> automatmul_all_gather_matmul_chunks(
@@ -192,9 +195,13 @@ std::vector<Tensor> automatmul_all_gather_matmul_chunks(
     const std::optional<std::string>& path, const std::string& kernel_dir,
     const std::optional<tt::tt_metal::DataType>& dtype,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& bias,
-    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+    const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor,
+    const std::optional<Tensor>& addcmul_a, const std::optional<Tensor>& addcmul_b, std::optional<float> scalar) {
     std::vector<Tensor> outs;
     auto o = ccl_opts(dtype, memory_config, bias, std::nullopt, gather_buffer, w_tensor);
+    o.tern_a = addcmul_a;  // GCL5 (C9)
+    o.tern_b = addcmul_b;
+    o.tern_s = scalar.value_or(1.0f);
     o.chunks = chunks;
     o.chunk_outs = &outs;
     Tensor y = amm::all_gather_matmul(x, *w, activation, path, kernel_dir, o);

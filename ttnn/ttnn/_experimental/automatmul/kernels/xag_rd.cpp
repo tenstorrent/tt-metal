@@ -158,6 +158,37 @@ void kernel_main() {
             {
                 static_assert(TPP == 4, "XAG_TPP is the 4-tile packet");
                 volatile tt_l1_ptr uint32_t* lc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot);
+#ifdef XAG_ROW4
+                static_assert(W % TPP == 0 && !RS, "XAG_ROW4: whole packets per K-block row");
+                // GCL3 (DESIGN.md 2.55): W % 4 == 0 (host), so a packet's 4 tiles are columns c..c+3 of one row of one K
+                // block: consecutive pages in X and in G (every Cur page form is linear in c). The first page's bank and
+                // row offset are computed once; tile t is bank b0 + t (mod 8), the next bank row past bank 7
+                {
+#ifdef XAG_NAT
+                    const uint32_t pg0 = fromx ? cur.xp() : cur.gn(nat_slice(sk));
+                    const uint32_t dg0 = cur.gn(nat_slice(sk));
+                    const uint32_t lg0 = cur.gn(NAT_RANK);
+                    (void)phoff;
+#else
+                    const uint32_t pg0 = (fromx ? cur.xp() : cur.gp(g.src)) + phoff;
+                    const uint32_t dg0 = cur.gp(g.dst) + phoff;
+                    const uint32_t lg0 = cur.gp(0);
+#endif
+                    const uint32_t b0 = pg0 & 7u;
+                    const uint32_t a0 = base + (pg0 >> 3) * TB;
+                    noc_async_read_set_trid(itrid);
+                    for (uint32_t t = 0; t < TPP; ++t) {
+                        lc[LC_DST + t] = dg0 + t;
+                        if constexpr (LOCAL_COPY) {
+                            lc[t] = (t == 0 && !lcopy) ? 0xffffffffu : lg0 + t;
+                        }
+                        const uint32_t bt = b0 + t;
+                        const bool wrap = bt >= 8u;
+                        amm_dram_read(get_noc_addr_from_bank_id<true>(wrap ? bt - 8u : bt, wrap ? a0 + TB : a0, noc_index),
+                                      slot + POFF + t * TB, TB);
+                    }
+                }
+#else
                 Cur ct = cur;
                 noc_async_read_set_trid(itrid);
                 for (uint32_t t = 0; t < TPP; ++t) {
@@ -180,6 +211,7 @@ void kernel_main() {
 #endif
                     amm_dram_read(page_noc(base, pg, noc_index), slot + POFF + t * TB, TB);
                 }
+#endif  // XAG_ROW4
                 noc_async_read_set_trid(0);
                 itrid = itrid == 15 ? 1 : itrid + 1;
                 // (the slot's header was built before the loop)

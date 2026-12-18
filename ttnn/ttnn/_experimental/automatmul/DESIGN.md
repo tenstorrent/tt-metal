@@ -10540,7 +10540,7 @@ Branch `tcheda/automatmul-gcl2`. [D] = from source, [M] = measured.
   as Planner::plan2d_kw does; for X8's prepared bf16 call every one is the CandKw default, so those prices are unchanged.
   An L1 output prices the 2D writers' L1 pages (Io dout false).
 - **Not served, with the reason**: addcmul and chunks are converted (one ttnn.addcmul / one ttnn.slice per chunk after
-  the matmul); SwiGLU + bias; fp32 x on the fused path; a bf8 x in 4-tile packets (the fused scatter-with-increment
+  the matmul; GCL5 §2.76: the AG's addcmul is native in the 2D programs since); SwiGLU + bias; fp32 x on the fused path; a bf8 x in 4-tile packets (the fused scatter-with-increment
   header carries 2 chunks: NOC_SCATTER_WRITE_ATOMIC_INC_FUSED_WRITE_CHUNKS); GCL-3 (a fused RS on a line) and GCL-4
   (FusedRSD's bank pairs at the Galaxy block widths): performance paths, not I/O; their calls run the split RS, which
   measured faster than tt-metal at 13 of the 15 Galaxy RS points (§2.23).
@@ -10894,6 +10894,59 @@ gather) + t1, 963 us priced, and choose_ag picked the split (1000 us measured vs
   at a bf8 / bf4 x (XAG_TPP: 18 cases) and the two one-chunk plans (q_gdn_out / l70_ff2 S 4096 bf16).
 - 830-run pick diff against e9fe1031221 (pharn): 0 of 830 picks change, every price identical (2D 380, BANDS 315,
   native 50, 1D 85: new / old 1.0000).
+
+
+**Device results on 77026f3e72f (the landed GCL3, 2026-12-17).** QB2 290788 (qb2-120-p03t06): io 77 / 2 skip (Galaxy-only)
+/ 0 fail, fp32 x included; test_automatmul_ccl 49 / 49; 100 k consumer race on 8 new paths (bf8 / bf4 x fused, odt8,
+bf8 split, a q_gdn_out-shaped bf8 call, the one-chunk bf16 S 4096 plan, fp32 fused / split): 0 bad words on both
+NoCs; bench 50 / 50 <= tt, geomean 0.685 (tt-metal's MMRS now places on QB2 with offset (0, 8) and 2 or 4 workers
+per link, 5 pushes 2 cores off the grid, row 9 fails; it is tt's best on q4_down / q4_wo 512-4096 and automatmul's
+split RS beats it at 0.78-0.85). Galaxy 290787 (a09u08): io 133 / 3 skip / 0 fail; race 32 records (8 paths x both
+axes x ring / line) clean. Galaxy 290786 (a09u02, 75 W): 65 points, geomean 0.763, 2 over tt: bf8 q_gdn_out 2048 /
+4096 (346 vs 308.5, 684 vs 563). 4-tile vs 2-tile (CCL_TPP=2 arm): bf8 q_gdn_out 512-4096 -10 to -22 %, gdn_in / qkv
+4096 -24 %.
+
+**The last two cells (GCL3, 2026-12-18).**
+- Probe 291815 / 292054 (a09u14; 2 rounds per arm): on device both cells ran the SPLIT (the bench's path column is
+  the Python bf16 price). Gather hooks on the split's standalone gather did nothing (CCL_DEPTH 15, CCL_SEGK 0 / 1).
+  The fused path measured 274.2 / 557.7 us at S 2048 / 4096 (tt 289.1 / 547.6; split 336.9 / 670.1); with the
+  sender on NoC1 (reader on NoC0) 263.3 / 521.9; per chunk forwarding (CCL_SEGK=1) 302.8 / 614.0.
+- **Mechanism of the wrong pick.** The fused gather's loops were scaled to the matmul plan's own contour clock (~1.0
+  GHz at 75 W) while a gather-bound call runs at ~1.32 GHz, and the 2-tile reader's price (XAG_RD_US 0.21, stamped
+  before KRN split NoC1 reads) left out the NoC1 split's commands; for bf16 the two errors cancelled. **Fix:** the
+  fused AG is priced at its own clock: the contour clock at the matmul's busy core-cycles (chunk_at at f) over the
+  whole fused span (max(t0 + stall, gather) + later chunks), a deterministic fixed point (call_clock); the chosen
+  placement's reader at its counted cost on its NoC (gather_rd_us: counted instructions x the stamped loop's cycles
+  per instruction, 283 / 163; the NoC1 split's further commands included), the placement choice unchanged. Against
+  Galaxy gdn_out bf16 fused 512-4096: priced 102.6 / 199.9 / 394.1 / 783.3 vs measured 101.8 / 197.5 / 387.6 / 749;
+  bf8 gdn_in / qkv fused 1024-4096 priced 258 / 410 / 805 vs 250-254 / 390-395 / 762-775. The split's standalone gather
+  keeps its price (T_PKT_US; with the counted NoC1 reader it priced the measured splits 8-11 % high).
+- **The 4-tile reader's row form (XAG_ROW4, default where kbw % 4 == 0; CCL_ROW4=0 off).** W % 4 == 0 makes a packet's
+  4 tiles columns c..c+3 of one K-block row: consecutive pages in X and G. The first page's bank and row offset are
+  computed once per packet (no per-tile cursor step or multiply): 301 -> 258 counted instructions on NoC1 (bf8), 235 ->
+  199 on NoC0 (XAG_RD_INS4R / XAG_RD_CMD_INS4R). Same reads (the NoC1 <= 1 KiB split unchanged). Priced: bf8 q_gdn_out
+  fused 264.7 / 524.4 at 2048 / 4096. (Moving each bf8 tile's 64 B NoC1 tail to the NoC0 sender was counted first and
+  rejected: the sender would bind at ~312 instructions against the reader's 301.)
+- Debug hooks (A / B only): CCL_DEPTH (reads in flight), CCL_SEGK (forwarding per K block / chunk), CCL_ROW4.
+- Offline (5e93171228b): audit with FABRIC_BIT=1, 134 cases / 1583 programs (24 with XAG_ROW4): doors clean, 0 lock
+  exposures with the EDM writes, fence clean; 830 diff 0 changes. QB2 292069: io 77 / 2 / 0, ccl 49 / 49, 100 k race
+  (row-form fused / split, bf8 fused, fp32 fused) clean, bench 50 / 50 <= tt (geomean 0.682).
+- **Galaxy 292068 (a09u14, tree f1bedf9d438):** 100 k consumer race on the row-form reader (bf8 K 6144 fused and split),
+  ring and line, both axes: 8 records clean; word-compare smoke clean. Bench: 65 points, geomean 0.763, both bf8
+  q_gdn_out cells under tt (2048 265.7 vs 297.8 = 0.892, 4096 543.7 vs 555.3 = 0.979), one over: bf8 q_attn_qkv S 1024
+  ran the split (293.6 vs tt 260.6). Forced arms on the cells the price moved (fused / split, us): qkv bf8 1024 250.2 /
+  288.0, gdn_in bf8 1024 250.0 / 273.3, l70_ff2 bf8 512 / 1024 / 2048 / 4096 71.0 / 121.1 / 230.7 / 407.8 vs 70.2 /
+  127.1 / 250.5 / 500.6, l70_ff2 bf16 512 / 1024 84.5 / 157.8 vs 84.0 / 154.1, gdn_out bf8 2048 / 4096 262.1 / 542.0 vs
+  334.7 / 668.2. **Fix (the split's 1- / 4-tile gather):** its packet time is the counted reader at the stamp's cycles
+  per instruction (gather_rd_us, NoC1 readers, the row form where it applies), as the fused path's; the 2-tile loop
+  keeps XAG_RD_US, which was stamped on that very standalone gather (X7). Priced split vs measured: gdn_out bf8 2048 /
+  4096 336.7 / 646.7 vs 334.7 / 668.2; qkv bf8 1024 268 vs 288 (was 243). Picks moved (all to the faster measured
+  path): qkv / gdn_in bf8 1024 -> fused (250.2 / 250.0 vs tt 260.6 / 259.8), l70_ff2 bf8 2048 -> fused (230.7 vs 256.9).
+  With them every one of the 65 Galaxy points is at or below tt on the measured programs.
+- **REL2's 291630 hang (a08u20) is the node's.** The exact sequence replayed on a09u14 (292054: amm bf16 gdn_in / qkv
+  S 128-4096 under a 15 min kill timeout) completed, and the 100 k consumer race of the call that hung (qkv bf16 S 1024
+  fused, ring, both axes) was clean; a pure tt-metal arm hung on a08u20 too, which also has /scratch I/O errors. The
+  program's offline audit is clean and identical to one that ran clean in 290786 / 289179.
 
 ### 2.48 Every price constant classified; what counts as a first-principles input (FIT, 2026-12-17)
 
@@ -13121,6 +13174,95 @@ and the GATHER plans P 1-4).
   3 (default, GSND, OWL1); on synthetic L1-sharded calls at M 96-512 (the 830's K / N / dtypes, ws / bs / bscm) 188 of
   1512 picks are (251 with GSND), often within a few % of the best 2D (QB2 4096 x 2048 bf8 M 256 ws: 38.89 vs 2D 39.45;
   Galaxy 4096 x 2048 M 192: 45.08 vs 47.49). Device check and sender zones queued (§4 R2D4-2).
+### 2.76 The fused addcmul: the all-gather's in the 2D programs, the reduce-scatter's in its last step (C9; GCL5, 2026-12-18)
+
+(Number: the next free one at the time of writing; renumber at merge.)
+
+**What tt-metal does (its sources, this tree).** `all_gather_minimal_matmul_async(..., scalar, addcmul_input_tensor1,
+addcmul_input_tensor2)`: y = a + s (x W + bias) b in the matmul's compute (`all_gather_minimal_matmul_async/device/
+kernels/compute.cpp` `add_bias_and_addcmul_block`: the bias, then x b (row broadcast or eltwise), x s (SFPU), then + a).
+a holds the output's rows ([.., M, N], folded rows = M); b is one row [.., 1, N] (every upper dim 1: broadcast from
+tile row 0) or the output's rows. TILE; bf16 / bf8_b / bf4_b / fp32; any memory layout (TensorAccessor). The ternary
+excludes `fused_activation` and `fuse_swiglu`; the scalar is required with the tensors (automatmul takes s = 1 when it
+is None: beyond tt). `minimal_matmul_strided_reduce_scatter_async(..., fused_ternary_scalar, addcmul_input_tensor1 / 2)`
+applies it at the reduce-scatter's final write step (strided RS `FUSE_RS_ADDCMUL`) on the RS output [M, N / n], not in
+the matmul; tt's standalone RS ops do not expose it.
+
+**AG: native in the 2D programs.** Before: one `ttnn.addcmul` after the collective (py `_addcmul`). Now the operands
+reach the C++ op (`all_gather_matmul(addcmul_input_tensor1 / 2, scalar)`, `CclOpts::tern_*`) and:
+- Reads: the in0 RISC of every 2D core reads its output block of a and of b (or b's row) into CB 14 / 15
+  (`kernels/amm_tern.h`; `mm2d_in0_sender.cpp` / `xfu_in0_sender.cpp` on the senders, a new `amm_in0_rcv.cpp` on the
+  receivers: tt-metal's receiver handshake plus the reads; tt's copy stays byte-identical). No writer file changes (the
+  in1 RISCs keep the output writes: GCL4's C8 edits them). Each core's tiles are read in nb - 1 pieces, one after each K
+  block's hand-off (after the multicast flag on a sender: no read inside an open linked multicast), the last after
+  block nb - 2, and completed (barrier, push) after the last block, so no in0 handshake waits on them and the compute
+  finds them at its last block. Both CBs are reserved whole at the start (empty: never blocks; no deadlock with the in0
+  handshake). Transaction id 0 (the senders' K blocks use 1..15, their trid barriers do not wait for these).
+- Doors and the lock: addresses from the operands' TensorAccessors built for the issuing NoC (the bank-id door of that
+  NoC); DRAM pages through `amm_dram_read` (<= 1 KiB per command on NoC1 always, whole on NoC0). The DRAM audit has the
+  reads (`amm_dram_audit.hpp` x_tern: the three in0 kernels under AMM_TERN); every audited program: doors OK, RVL SAFE,
+  fabric off and on (scratchpad gcl5/krn cases_tern.txt: 32 runs, 118 programs, 2D and FusedAG, QB2 and Galaxy).
+- Compute (`mm2d_compute.cpp` AMM_TERN): in the last K block, per subblock, the sum is packed to the scratch CB (the
+  bias pass's CB 8; + the bias row and packed again with a bias), then Dst = scratch x b (`mul_tiles_bcast_rows` /
+  `mul_tiles`), x s (SFPU `mul_unary_tile`; none for s = 1), + a (`add_reuse_dest_tiles<DEST_TO_SRCA>`), packed to the
+  output; the matmul's configuration is restored for the next subblock (as the bias pass).
+- Scope: the 2D program with automatmul's in0 sender, one output block per core, no activation (the 2D planner offers
+  only those candidates with it: `CandKw::tern`). FusedAG is the 2D program. The native bar allows no ttnn op after
+  ours, so with an addcmul the split path's planners offer 2D plans only (coordinator, 2026-12-18): `Planner::plan`
+  returns the 2D plan as the only candidate (priced as usual; the fused-vs-split choice prices it against FusedAG), and
+  `l1s_choice` the native 2D plan for an L1-sharded output (the writers' TensorAccessor; launched with the operands
+  too). No ROWS / BANDS / 1D / GATHER / conversion route with one: a forced one, or no 2D plan, is refused
+  (ValueError), and `matmul_io` refuses a call no 2D plan can apply it to (none of those is a tt-accepted AG call: the
+  AG's gathered input is automatmul's DRAM buffer, its weight is not batched, its bias is a fused row). The launch
+  checks it (TT_FATAL: a plan that does not apply it is an internal error, never a ttnn.addcmul after).
+- io: a / b are io 12 / 13 (`kIoTern` = GCL4's `kIoAfterChunks`: after the bias 3, the sparsity 4 and C8's output
+  chunks 5..11), patched per call (arg tables / core slots), so a new a / b address never rebuilds a program; their
+  specs, the form, the dtypes and s are in the program key / the collective's call key.
+
+**Pricing (first principles; cost2d, Planner, ccl plan_2d).** cost2d Cfg::tern: (1) the operands' CBs in every CB fit
+(the nslot0 rule, the candidates' budget, the lower bound's slots: `Cfg::tern_cb`, the same bytes the builder
+allocates); (2) the reads: each row's pieces are more bytes on the row's DRAM stream (the in0 page rate the rows share,
+in in0-page equivalents, every block but the last), and one core's last piece lands before the first pass (tern_rdy in
+the writer's tail, as the bias's b_rdy); (3) the pass: `tern_sub_cycles` per subblock from the bias pass's pieces (pack
+43.3, x b pass 59 + 16, a's unpack 16, s != 1 one SFPU pass 210 [M: HARDTANH's act_ab], 370 per pass [A]); (4) the
+operands' DRAM bytes in the clock activity. The planners offer nothing but 2D with an addcmul (above), so no route is
+priced (the earlier `tern_add_us` / `tern_after_us` are gone). Planning: <= 57 ms cold on the 24 native
+cases (offline, krn PLANTIME).
+
+**RS: in the reduce-scatter's last step (where tt-metal applies it).** `minimal_matmul_strided_reduce_scatter_async`'s
+addcmul acts on the RS output. automatmul's tt-signature RS is its matmul (the returned mm output) then the
+reduce-scatter; with the ternary the reduce-scatter is `device/ccl/rs_tern`: tt-metal's ring strided reduce-scatter
+program (`build_ring_strided_reduce_scatter_async_program_artifacts` with `fused_ternary_scalar` / `addcmul_input_tensor1
+/ 2`: FUSE_RS_ADDCMUL in its reduction kernel, a / b read by its reader), the program tt-metal's fused MMRS runs, as a
+standalone device operation on automatmul's p (tt's standalone `strided_reduce_scatter_async` passes no ternary). Its
+unit block (the strided order; MMRS passes its matmul's blocks) is up to 8 x 8 tiles, N a divisor of the slice. Served
+natively on a closed ring with a / b in p's dtype into an interleaved output (DRAM / L1). A sharded memory_config:
+written interleaved, then one to_memory_config, beyond tt-metal: its strided RS writer does not build with a sharded
+output (`output_addrgen` undeclared under its sharded define; QB2 291966; the same defect as SUPPORT_MATRIX T-8, GCL4). Off a closed ring: the RS as before then one
+ttnn.addcmul (in the RS weight's `last_info()["io"]`), beyond tt-metal (its MMRS refuses every topology but Ring).
+Operands in another dtype than p: tt-metal's MMRS accepts them (its validation checks each dtype alone) but its RS
+step reads them with p's page size into CBs of p's format (`strided_reduce_scatter_async_program.cpp` CBs c_in5 / c_in6
+`df` = the input's; the reader's `page_size`), and measured wrong (QB2 291966, `p_mix_tern.py`, Ring (1, 4), S 512, K
+1536 per die, N 5120, PCC per die vs torch: bf16 / bf16 0.999997 with b a row or full; a bf8_b NaN; b fp32 -0.008 /
+NaN; a, b bf8_b NaN; SUPPORT_MATRIX defect T-9). automatmul keeps the RS + one ttnn.addcmul (correct) for them, as
+beyond tt (coordinator, 2026-12-18: option (a)). The
+RS split path is not priced against anything (the tt signatures always run it), and its programs are tt-metal's
+(outside automatmul's DRAM audit table, as `reduce_scatter_minimal_async` is).
+
+**Evidence.** Offline (INT gates.sh, the base = this branch's parent with the same head merged, vs GCL5 b0b700eb392,
+2026-12-18): 332 + 498 picks unchanged, determinism 0 changed, 551 accuracy identical, krn audit 857 programs OK fabric
+off and on and identical to the base; max warm plan 73 ms. The addcmul's own audit (scratchpad gcl5/krn, cases_tern.txt:
+2D native on QB2 / Galaxy columns, b row / full, a bias, fp32 / bf8 operands, L1 operands, s != 1, the fused AG on QB2
+and Galaxy rings / lines): 32 runs, 118 programs, doors OK, RVL SAFE, fabric off and on; the K5-K7 guard OK; cold
+planning <= 57 ms. Mock JIT (sandbox, mock Blackhole Galaxy / 4 x P150, kernels built, results not checked):
+mm2d_compute with AMM_TERN 1 / 2 and s 1 / 0.5 / 0.75, the in0 readers, the fused AG and the split 2D calls ran; the RS
+addcmul built tt-metal's strided RS kernels with FUSE_RS_ADDCMUL on the 4-chip ring and took the route on the
+Galaxy mock's line axis. Device, first run (QB2 291966, tree c5242e8d697, stopped after phase 2): the mixed-dtype
+measurement above (T-9); every addcmul 2D program refused by the launch guard's K18 (the in0 credit balance: the
+addcmul receivers `amm_in0_rcv.cpp` were missing from its receiver set; their runtime args 0 / 1 name the sender as
+xrs_in0_receiver's; fixed, offline `grd=1` on the 32 addcmul cases: 118 programs GRD OK); the RS addcmul with a sharded
+output hit T-8. Confirmation runs on 6c74077edd8 (head 61db5279539 merged): QB2 293300, Galaxy 291967; results to be
+added.
 
 ### 2.64 The DRAM prefetcher's global circular buffer, served natively (GCB, 2026-12-17)
 
@@ -14299,7 +14441,7 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (tcheda/automatmul-nat15h): l1s_astream under AMM_OUT_DSTRIDE (tiles read from their 64 B slots, DRAM pages written
   as whole slots, as BANDS).
 - A / B hooks (wrong data, measurement only): AMM_DEBUG OW_A64=0, TR_TDIM=0.
-### 2.76 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
+### 2.80 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
 
 **The gap.** An activation outside the pack-thread epilogue's list (relu + the ten KernelActivations of §2.13 / round
 3: ttnn.linear's strings exp, sqrt, rsqrt, recip, log, log1p, log2, log10, sin, cos, sinh, cosh, abs, sign, square,
@@ -14372,7 +14514,7 @@ an op not in the table is refused at planning (no price without a measurement; d
 upper bound, for the measuring job only). The per-application `call` is spread over 8 tiles (ACT_MATH_TILES_PER_CALL,
 the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13): QB2 exabox 293302 / 293390 (qb2-120-p01t01) and 292986 (qb2-120-p03t06), 2026-12-18, tree 313d2400ea1 with NAT13's test file (act_probe.cpp, amm_epi.h and mm2d_compute unchanged since): 122 parameter sets of 109 UnaryOpTypes, each term the dearer over the runs (the runs agree within 1 cycle per tile except LEZ, 22); about 0.6 s per op, the whole probe 80 s. Examples (cycles per tile / per application): abs 146 / 93, leaky_relu 218 / 95, exp 1011 / 122 (fast form 126 / 177), sin 879 / 134, erf 1314 / 150, sigmoid 1543 / 130, acosh 3247 / 143, IDENTITY 0 / 120 (the matmul re-init alone). Not in the table, by design: the pack-thread activations (relu and the ten KernelActivations: SOFTPLUS / HARDTANH / SELU never reach the UNARY path), LGAMMA (runs after the call, §4 NAT13-1), the bitwise and shift ops, DROPOUT and ZERO_POINT (get_defines throws for a float input; tt-metal's unary_chain refuses them on a matmul output too). RDIV first failed to build in the epilogue (293302 / 293390: tt-metal's unary kernels include rdiv.h and the Converter it needs unconditionally, get_macro_definition gives RDIV no switch): unary_act_defines adds SFPU_OP_RDIV_INCLUDE and SFPU_OP_BINOP_WITH_SCALAR_INCLUDE (292986: 434 / 77).
 
-**Two routes (NAT13, QB2 293039).** Fused is not always cheaper: the op's SFPU cycles land on the plan's own output cores, serial after the K loop, where ttnn.unary_chain spreads them over the whole grid. mish (2327 cycles per tile) at M 128, K 4096, N 4096 ran fused on 1D in 67.9 us against 51.4 for BANDS + unary_chain (the head's route) and 66.7 for tt-metal. So cost::plan_call prices both for a UNARY op on 32-row tiles with no forced plan: the best plan with it fused, and the best plan without it plus unary_after_us (ttnn.unary_chain: CONV_FIXED_US + the larger of the output's bytes read and written at CONV_GBPS and the op's measured SFPU cycles plus the copy and pack per tile, C_COPY + C_PACK_BF16, on ceil(tiles / cores) tiles per core at F_MAX, plus one application). The cheaper runs (CallPlan::act_after; a tie fuses), matmul_io applies the op in place after the call (ActAfterScope: no other caller of matmul() gets an unfused plan) and last_info io names it. As the row-major route (§2.77), this keeps every call at least as fast as the head's route; the op runs fused wherever that is cheaper (every cheap op: exp, abs, leaky_relu, sin at these shapes). The fused walk prices the op on every candidate (1D / 2D: act_cyc_arg in each configuration's per-subblock math share and out_tail; BANDS / ROWS: act_tail_cycles per member core), so a plan with more output cores (smaller blocks) wins for an expensive op before the after-route is considered (pharn, mish M 128 K 4096 N 4096 QB2: BANDS 28.7 -> 35.1, 1D 36.9 -> 43.8, 2D 33.8 -> 43.3 us with the op). Fused-vs-after is a priced choice bounded by tt-metal's own behaviour: ttnn.linear runs every activation by unary_chain after its matmul, so the after-route is at worst tt's structure on automatmul's matmul.
+**Two routes (NAT13, QB2 293039).** Fused is not always cheaper: the op's SFPU cycles land on the plan's own output cores, serial after the K loop, where ttnn.unary_chain spreads them over the whole grid. mish (2327 cycles per tile) at M 128, K 4096, N 4096 ran fused on 1D in 67.9 us against 51.4 for BANDS + unary_chain (the head's route) and 66.7 for tt-metal. So cost::plan_call prices both for a UNARY op on 32-row tiles with no forced plan: the best plan with it fused, and the best plan without it plus unary_after_us (ttnn.unary_chain: CONV_FIXED_US + the larger of the output's bytes read and written at CONV_GBPS and the op's measured SFPU cycles plus the copy and pack per tile, C_COPY + C_PACK_BF16, on ceil(tiles / cores) tiles per core at F_MAX, plus one application). The cheaper runs (CallPlan::act_after; a tie fuses), matmul_io applies the op in place after the call (ActAfterScope: no other caller of matmul() gets an unfused plan) and last_info io names it. As the row-major route (§2.81), this keeps every call at least as fast as the head's route; the op runs fused wherever that is cheaper (every cheap op: exp, abs, leaky_relu, sin at these shapes). The fused walk prices the op on every candidate (1D / 2D: act_cyc_arg in each configuration's per-subblock math share and out_tail; BANDS / ROWS: act_tail_cycles per member core), so a plan with more output cores (smaller blocks) wins for an expensive op before the after-route is considered (pharn, mish M 128 K 4096 N 4096 QB2: BANDS 28.7 -> 35.1, 1D 36.9 -> 43.8, 2D 33.8 -> 43.3 us with the op). Fused-vs-after is a priced choice bounded by tt-metal's own behaviour: ttnn.linear runs every activation by unary_chain after its matmul, so the after-route is at worst tt's structure on automatmul's matmul.
 
 **Offline (NAT13, nat12 3d67b4f55b3 vs the head a7736148d28).** 0 / 332 and 0 / 498 moves (no UNARY activation in the sets; the pack-thread activations' prices are unchanged), determinism (two runs equal), plan max 0.081 s warm under the gate's 8-way load, accuracy 551 identical (stamped -0.009 / 0.064), krn audit 857 OK with fabric off and on, 0 diff (the UNARY epilogue changes the compute kernel's defines only, no DRAM request). Mock JIT (a P150 mock, every plan family x exp / recip / sin / leaky_relu / mish and every dedicated-kernel op, RDIV, TYPECAST): 0 failures.
 
@@ -16767,7 +16909,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
-- **NAT13-1 (2026-12-18, §2.76 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
+- **NAT13-1 (2026-12-18, §2.80 "Dedicated-kernel ops"): LGAMMA runs after the call (ttnn.unary_chain).** Its tt-metal
   kernel (lgamma_kernel / lgamma_fast_kernel) needs five Dst tiles (Stirling, the reflection's sin and floor, a where),
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
   a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for

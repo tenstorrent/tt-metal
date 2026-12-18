@@ -34,6 +34,11 @@
 #ifdef XRS
 #include "xrs_resid.h"
 #endif
+// GCL5 (C9, DESIGN.md 2.76): AMM_TERN (FusedAG): the fused addcmul's a / b block of this core (amm_tern.h), read in
+// pieces after each K block's flag (outside the linked multicast), completed after the last block
+#ifdef AMM_TERN
+#include "amm_tern.h"
+#endif
 // X3: XRS_PZ (host AMM_XRS_PZ=1, profiling only) drops the per-K-block zones (4 per block: the device profiler's L1
 // buffer overflows after ~40 us of a multi-phase program) and marks each phase instead (PH_START, PH_RD0: block 0 of the
 // phase read, PH_END: last block multicast), so a whole FusedRS1 call fits in the buffer
@@ -262,6 +267,9 @@ void kernel_main() {
     const uint32_t cb_base = get_write_ptr(cb_in0);  // the CB's first slot (fresh program: write pointer at base)
     uint32_t slot = 0;
     bool prefetched = false;
+#ifdef AMM_TERN
+    auto tern = amm_tern::make_reader();
+#endif
 #ifndef XRS_NPH
 #define XRS_NPH 1  // X2 multi-phase reduce-scatter: the K loop runs once per phase over the same rows
 #endif
@@ -341,6 +349,10 @@ void kernel_main() {
         }
         cb_push_back(cb_in0, block_tiles);
         slot = (slot + 1) % IN0_NSLOT;
+#ifdef AMM_TERN
+        noc_async_writes_flushed();  // the flag has left: the link is closed before these reads
+        tern.after_block(blk);
+#endif
 #ifdef XRS_PZ
         if (blk + 1 == nblocks) {
             DeviceTimestampedData("PH_END", ph);
@@ -355,6 +367,9 @@ void kernel_main() {
 #endif
     }
     }  // phases
+#ifdef AMM_TERN
+    tern.finish();
+#endif
     noc_async_write_barrier();
 #ifdef XAG
     for (uint32_t i = 0; i < NG; ++i) {
