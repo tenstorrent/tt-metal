@@ -65,9 +65,9 @@ def roll(tensor, shifts, dims, memory_config=ttnn.L1_MEMORY_CONFIG):
     return result
 
 
-# Window counts whose qkv and proj matmuls take a height-sharded input, mapped to the padded window count
-# the shard plan was laid out for (stage 1: 361 windows, stage 2: 100 windows).
-HEIGHT_SHARDED_WINDOWS = {361: 384, 100: 128}
+# The qkv and proj inputs are height-sharded as if the window count were rounded up to a multiple of this, so
+# their tile rows split evenly over many cores (stage 1 at 512x512: 361 -> 384 windows, stage 2: 100 -> 128).
+WINDOW_PADDING = 32
 
 
 class TtShiftedWindowAttention(nn.Module):
@@ -121,9 +121,8 @@ class TtShiftedWindowAttention(nn.Module):
 
     def _windows_sharded_config(self, windows, channels):
         """Height-sharded config for the qkv or proj input ``windows``, or None to leave it interleaved."""
-        if windows.shape[0] not in HEIGHT_SHARDED_WINDOWS:
-            return None
-        return self._height_sharded_config(HEIGHT_SHARDED_WINDOWS[windows.shape[0]], channels)
+        padded_windows = -(-windows.shape[0] // WINDOW_PADDING) * WINDOW_PADDING
+        return self._height_sharded_config(padded_windows, channels)
 
     def forward(self, input_tensor):
         relative_position_bias = self.parameters[
