@@ -39,7 +39,7 @@ def replace(dst, indices, data, skip):
     dst.index_copy_(1, indices, view)
 
 
-def check(plan, store, table, ids, length, logits, args):
+def check(plan, store, table, ids, length, logits, args, study=None):
     import ttnn
 
     assert args.corpus == "long" and length == 32768 and len(ids) - length < WINDOW
@@ -102,6 +102,7 @@ def check(plan, store, table, ids, length, logits, args):
         saved.append(base)
         substitute.append(corrected)
         print("prepared", i, flush=True)
+    both = None
     for local, global_ in [(True, False), (False, True), (True, True), (False, False)]:
         for i, (_, kv, _, _) in enumerate(store):
             storage = saved[i].clone()
@@ -113,9 +114,13 @@ def check(plan, store, table, ids, length, logits, args):
                     storage.index_copy_(1, index, substitute[i].index_select(1, index))
             upload(kv, storage)
         out = run(f"local={local},global={global_}")
+        if local and global_:
+            both = out
         if not local and not global_:
             torch.testing.assert_close(out, logits, rtol=0, atol=0)
     print("restored all logits exactly", flush=True)
+    if study is not None:
+        study(saved, substitute, pages, lambda i, data: upload(store[i][1], data), run, logits, both)
 
 
 if __name__ == "__main__":

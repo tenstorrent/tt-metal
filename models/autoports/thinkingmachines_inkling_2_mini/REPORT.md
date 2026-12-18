@@ -1,4 +1,4 @@
-Current item: share stationary QKV weight reads among four prompt groups and overlap setup | started 2026-12-18 21:18:15 UTC | next: verify projections on injected states across visit types | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: locate which visits propagate FP32 prefix errors into the 32K continuation | started 2026-12-18 21:23:05 UTC | next: quantify the residual effect by history distance and loop pass | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1762,3 +1762,7 @@ Each rank currently sends one quarter of the prompt work across one edge and a p
 At 128 rows the replicated front end reads 96 × 216 BF16 tiles (42.47 MB including padding) per rank per visit. The 82.94 µs bandwidth floor falls to 20.74 µs if four workers each read one quarter of the same columns and directly write three copies. That costs 331,776 bytes sent per worker (at least 6.64 µs at 50 GB/s). Across 20 visits the ideal read saving is 1.24 ms. Independently test starting the controller before projection weight loads, with input generation overlapping the reads. Expect roughly 20 µs per visit available for overlap. In the row-partitioned program all four recipients must first retire their overlapping inputs. Distinct ready and completion semaphores protect those banks. Both reader builds passed. Estimate 0.05 h plus 0.03 device h.
 
 Interim 8a98e57bd17 SWE teacher-forced HTTP check against aebe212c809 CPU generation (1063 s for the second sample). On 512 model-written positions after 10,371 prompt tokens KL mean/p95 0.001117/0.006091 and 509/512 top-1 matches. Aligned 128-position buckets starting at 10,368 have counts 126, 128, 128, 128, 2, mean KL 0.00277/0.00096/0.00065/0.00013/0.00013, p95 0.01159/0.00539/0.00171/0.00056/0.00020, top-1 misses 2/1/0/0/0. Await full manifest validation.
+
+### When errors in the prefix reach decode
+
+The first hidden-state replacement experiment is queued. Also measure errors which enter through attention to older positions, keeping every suffix score and rolling convolution path intact. After the original local/global comparisons, substitute all visible historical KV at visits [0,6), [0,12), ... through [0,48) and separately from the last six back through all 48. In each sweep the full replacement must reproduce the prior all-corrected logits. A separate sweep varies temporal extent from the last 128 to 16,384 tokens. Each reset must reproduce all original TT logits exactly. Estimate 0.035 h development and 0.08 device h. These comparisons are diagnostic only. The model must still run independently. 291e6041a6e took 0.073 h through hooks, including snapshot recovery.
