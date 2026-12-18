@@ -20,7 +20,7 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment):
             *ttnn.TensorAccessorArgs(profile).get_compile_time_args(),
         ]
         cbs.append(layer._cb(51, ttnn.bfloat16, 2048, 1))
-    schedule = stage.single_projection
+    schedule = stage.projection_schedule
     if not schedule:
         return
     assert layer.readers == 3 and layer.cols == 3 and stage.out_k == 32

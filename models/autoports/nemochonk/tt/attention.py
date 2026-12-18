@@ -29,7 +29,14 @@ class Attention:
     done = 8
     index_mode = None
     index_timing = None
-    single_projection = 0
+    single_projection = None
+
+    @property
+    def projection_schedule(self):
+        if self.single_projection is not None:
+            return self.single_projection
+        return 2 if self.active_index_mode == "all_digits" else 0
+
     index_groups = 4
     batch_mode = 2
     chronological = False
@@ -91,7 +98,7 @@ class Attention:
             if batch == 1 and long_table:
                 mode = "tp_filter_dual"
             elif batch == 1 and block % 32 == 0 and 2048 <= capacity <= 131072:
-                mode = "dual_prefix"
+                mode = "all_digits" if kv.shape[-1] == 512 and not dsa.cache.TILED_INDEX else "dual_prefix"
             elif groups == 4 and block % 32 == 0 and capacity >= 4096:
                 if batch == 16:
                     mode = "heads_bins" if kv.shape[-1] == 512 else "owners"

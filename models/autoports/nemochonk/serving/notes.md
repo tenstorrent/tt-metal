@@ -984,3 +984,30 @@ probe offset reproduced every server counter for 1797597639 and
 1024672 restored and 39169 generated. GPQA logged 10 replies, 1916
 prompt and 118873 generated. Both matched client counts, with zero
 excess prompt computation, host-sampled rows or preemptions.
+
+### Reading a running evaluation
+
+Estimate 0.08 agent h, implementation and CPU checks 0.05 h. For a
+read-only snapshot run `python -m models.autoports.nemochonk.serving.progress
+"$job" --steps 4096 --stale 120`. This command needs only local job
+files. It does not open the reply bodies or contact the server. It
+omits probe steps and ignores a final unfinished JSONL record. A
+prediction index being rewritten may briefly show zero logged tasks.
+
+The client counts cover completed GPQA records or successful SWE
+responses, including agent turns missing from the trajectory. SWE
+tasks logged counts entries in the agent prediction index. The server
+section covers flushed request metric records. Missing TTFT or
+preemption evidence remains unknown. The recent window shows submitted
+decode rows per second of elapsed time, including intervening prefill
+and tool delays. This can include in-flight work and must not be used
+as completed client throughput. An open capture and no adapter return
+for the stale interval warrants investigation. A long prompt can
+legitimately keep an adapter call active. No warning initiates a reset,
+sends a request, changes a score or modifies any job file.
+
+79 CPU tests passed, including a torn client record, a long step
+line crossing a read boundary, ongoing and completed tool requests,
+absent legacy active counts and a missing timing record. Full-window
+summaries reproduced the available adapter prefill and host counts
+in 1797563443, 1797567445, 1797592235 and 1797597639.
