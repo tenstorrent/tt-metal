@@ -238,7 +238,8 @@ def run(
         t = traced_us(mesh, op, group=4)
         print(f"trace {t:.3f} us")
         torch.testing.assert_close(result(), got, rtol=0, atol=0)
-    return ok
+    assert ok
+    return got, rank_ids[0] if reference_ids else None
 
 
 def main():
@@ -255,6 +256,7 @@ def main():
     parser.add_argument("--index-mode", choices=("base", "packed", "window", "dual"))
     parser.add_argument("--groups", type=int, choices=(1, 4), default=1)
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--compare-groups", action="store_true")
     a = parser.parse_args()
     a.positions *= a.repeat
     torch.set_num_threads(4)
@@ -271,20 +273,30 @@ def main():
     try:
         cases = [a.positions] if a.batch else [[p] for p in a.positions]
         for case in cases:
-            assert run(
-                mesh,
-                inputs,
-                w,
-                gold,
-                case,
-                a.block,
-                a.timing,
-                a.ties,
-                a.dump_scores,
-                a.compressed,
-                a.index_mode,
-                a.groups,
-            )
+            seed = torch.get_rng_state()
+            results = []
+            for groups in (1, 4) if a.compare_groups else (a.groups,):
+                torch.set_rng_state(seed)
+                print("groups", groups)
+                results.append(
+                    run(
+                        mesh,
+                        inputs,
+                        w,
+                        gold,
+                        case,
+                        a.block,
+                        a.timing,
+                        a.ties,
+                        a.dump_scores,
+                        a.compressed,
+                        a.index_mode,
+                        groups,
+                    )
+                )
+            if a.compare_groups:
+                torch.testing.assert_close(results[1], results[0], rtol=0, atol=0)
+                print("parallel group outputs and selected IDs match exactly")
     finally:
         ttnn.close_mesh_device(mesh)
 

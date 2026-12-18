@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for the served-speed grading convention and per-prompt floors."""
+
+import unittest
+
+import torch
+
+from .grading import grade, report, roofline, unique_experts
+
+
+class TestGrading(unittest.TestCase):
+    limits = dict(tokens_per_s=200.0, ttft_s=0.1)
+
+    def test_both_thresholds(self):
+        self.assertEqual(grade(self.limits, 100, 0.2)["tier"], "COMPLETE")
+        self.assertEqual(grade(self.limits, 100, 0.201)["tier"], "FUNCTIONAL")
+        self.assertEqual(grade(self.limits, 20, 1)["tier"], "FUNCTIONAL")
+        self.assertEqual(grade(self.limits, 19.9, 0.1)["tier"], "BELOW FUNCTIONAL")
+        miss = grade(self.limits, 20.1, 1.01)["next_tier"]["FUNCTIONAL"]
+        self.assertNotIn("minimum_tokens_per_s", miss)
+        self.assertAlmostEqual(miss["reduce_ttft_s_by"], 0.01)
+
+    def test_point(self):
+        point = dict(users=1, length=128, outputs=128, mean_step_ms=10, mean_ttft_s=0.2)
+        stats = report(point, self.limits)
+        self.assertEqual(stats["grade"]["tier"], "COMPLETE")
+        self.assertIn("ttft_max_union_share", stats)
+        self.assertNotIn("ttft_share", stats)
+        self.assertNotIn("grade", report(dict(point, users=2), self.limits))
+        self.assertNotIn("grade", report(dict(point, outputs=64), self.limits))
+        longer = report(dict(point, length=8192), self.limits)
+        self.assertNotIn("grade", longer)
+        self.assertIn("ttft_share", longer)
+
+    def test_prompt_routes(self):
+        ids = torch.arange(10).view(1, 1, 10).expand(128, 28, 10).clone()
+        self.assertEqual(unique_experts(ids, 128), 280)
+        ids[124:126, 2, -1] = 511
+        self.assertEqual(unique_experts(ids, 128), 281)
+        ids[127, 2, -1] = 8
+        with self.assertRaises(ValueError):
+            unique_experts(ids, 128)
+        # 2048 rows span the transition from compute to memory bound.
+        extremes = roofline(2048, [280, 28 * 512])
+        self.assertAlmostEqual(extremes["ttft_s"], (extremes["ttft_lower_s"] + extremes["ttft_max_union_s"]) / 2)

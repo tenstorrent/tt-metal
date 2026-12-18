@@ -41,3 +41,24 @@ All logits matched corresponding decode logits bitwise. The metadata
 version selected those same rows exactly on a single trace, including
 valid count zero mapped to row zero. Elapsed agent time 0.24 h from the
 start of endpoint and dense work, overlapping generator integration.
+
+## 02:36 UTC
+
+The dense prefill check at 315204842d passed all 20 cases. Each rank's
+eager and replay values agreed. At 128 rows the four layers took 551.092,
+553.356, 550.874 and 555.462 µs, median 552.224 µs. Minimum PCC across
+the cases was 0.9999747 and maximum relative L2 was 0.003775.
+
+Started decode endpoint sharding at 02:30 UTC, estimated 0.2 h plus 0.1 h
+of verification. At 91b9472012, check_sharded matched the original
+contiguous endpoints exactly and released 224 KiB of persistent L1 on
+the leader. Sharded embedding writes to one core per row, and the head
+reads from those same cores. The head scratch aliases projection storage.
+Elapsed through verification 0.10 h, including queue time.
+
+| Batch | Embedding µs | Head µs |
+| ---: | ---: | ---: |
+| 2 | 6.108 | 892.963 |
+| 4 | 7.131 | 911.130 |
+| 8 | 9.016 | 949.896 |
+| 16 | 12.941 | 1100.475 |
