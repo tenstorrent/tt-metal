@@ -167,6 +167,8 @@ ones this package applies (the ops' arguments):
                       measured points (clk::duty_k_th: TINY4, DESIGN.md 2.78 (b)); A / B only
   BANDS_SWAP=0|1      C++: only the BANDS variants with the activation on NoC1 (0, no swap) / NoC0 (1, swapped), to time
                       both on one call (TINY4, DESIGN.md 2.78; A / B only)
+  BANDS_LCORE=0       C++: BANDS / GATHER priced without the launch's per-core work on the critical path (the empty
+                      program's growth with cores and CBs; TINY6, DESIGN.md 2.78 (c)); A / B only
   IN0_PFWAIT=0        C++: the 2D in0 sender checks its own slot for the next block's prefetch at one instant (the earlier
                       kernel) instead of polling it through block k's read barrier and the receivers' wait (the default
                       since INT4; DESIGN.md 2.37; A / B only)
@@ -219,7 +221,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "SP_FASTRD", "ARGTAB", "FP32_TINY", "A
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "OW_A64", "TR_TDIM", "TINY2D", "TINY12D", "TINY_P", "TINY8_BFPW", "2D_DUTY",
-                   "BANDS_SWAP", "TINY_K"})
+                   "BANDS_SWAP", "TINY_K", "BANDS_LCORE"})
 
 
 def _check(names, where):

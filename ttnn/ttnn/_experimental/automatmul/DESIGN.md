@@ -14616,6 +14616,45 @@ hotfixes; device results: DEVICE_TINY2 below).
     per-call time vs calls per trace (L 10 / 100: replay share vs in-replay) and with the 74 idle box cores removed.
   - (d1) The same job's traced times (m1 bf4 swap 0 / 1: 7.47 / 8.69 us) and profiled go-to-go (10.6 k / 12.2 k cycles,
     +15 %) agree: the swap 1 loss is in-kernel (the NoC1 weight readers, round 1 above), priced as round 1 says.
+- **TINY6 (2026-12-18, tree e9cd7692179 = this branch + head 9f59aa13f42; Galaxy 295372 on bh-glx-110-a09u14, data
+  scratchpad/tiny2/data/j295372).**
+  - (i8) not a pricing miss: a node mix. TINY5's "+13 %" at M 128 K 2048 ibw 8 combined a09u20's traced times (294411)
+    with a09u02's zone cycles (294995). On one node (a09u14) ibw 4 / 8 run 163.2 / 162.5 us sustained (10 calls per
+    trace; 164.3 / 163.0 at 50), cold bursts 136.5 / 137.2 (130.1 / 131.5), kernel cycles 167.8 k / 170.0 k (zones),
+    so the sustained clock is 1.028 / 1.046 GHz: ibw 8 runs slightly faster, as priced (f 0.933 / 0.946, 179.6 /
+    175.8 us; this node's contour sits ~9 % above the Galaxy default, a node effect). The pick (ibw 8) measures 162.5
+    vs tt's best 171.5. Rule: never combine traced times and zone cycles from different nodes (or jobs) into a clock.
+    The il fill is in the price already: block 0's in1 lands at DBK (a)'s il_T1 = IL_ISS0 + IL_RT + Rb / nb (Rb: ILCF2's
+    read bound of the whole weight), so TINY5's 1D_ILFILL (the same Rb / nb on the il chain) moves no price (+0.02 us);
+    the zones' fill cycles (6.9-7.2 k / 12.7-13.0 k) are single profiled calls at their own clock. K 1024 keeps the
+    doubled fill's loss (M 96: 123.3 / 128.9 us, +4.6 %; priced +0.2 %): the picks there are ibw 4 except M 128 K 1024
+    (priced 176.7 / 176.6, a tie; measured on a09u20 156.8 / 162.3): open, in the next ABBA.
+  - (c) The K split's launch: a per-core cost on the critical path, now priced (cost::launch_cores_us). Traced,
+    unprofiled, per call at 1 / 10 / 100 calls per trace: M 33 K 256 N 256 bf16 k1 (8 cores) 7.79 / 5.25 / 4.98 us, k2
+    (90 cores: the bounding box, 74 idle) 8.37 / 5.47 / 5.18; M 9 K 512 N 256 bf8 k1 3.95 / 3.72 (10 / 100), k4 (80
+    cores) 4.25 / 3.97. The +0.20-0.25 us per call stays inside the replay (the replay's own share is the L 1 excess),
+    while the profiled kernels are not slower (per-core timelines, prof_p_m33_k1 / k2: first kernel start to last end
+    ~6.9 k vs ~6.4 k cycles; the dispatcher's SET_WRITE_OFFSET period 2289 vs 2524 cycles, ahead of the workers). The
+    empty program's traced period grows with its cores and CBs (BSM's measured points DISP_E / DISP_CB at 1 / 32 / 110
+    cores): that growth is the launch's per-core work (CB / semaphore / launch configuration, the per-core completion),
+    and it is serial with a working program as with the empty one, as the 1D / 2D periods' OVH_B per core already
+    prices. BANDS priced only the floor (max(span, empty period)). Now T = max(span + launch_cores_us, launch_floor),
+    launch_cores_us = the plan's empty period (bbox cores, its CBs) less the same CBs' on one core (>= 0), at f: no new
+    constant. Prices: M 33 k1 5.22 / k2 5.41 (measured 5.25 / 5.47), M 9 bf8 k1 3.99 / k4 4.07 (3.95 / 4.25): both pick
+    k1 again (the head's picks). Offline (gates_tiny6b vs e9cd): 1 / 332 and 0 / 498 picks move
+    (glx dt_up_bf16_bf4_m32 BANDS c2 -> c1), on the tiny cover t8_m33_k256 (k2 -> k1, QB2 and Galaxy), t8_m8_k2048_bf8
+    (Galaxy k8 -> k4: the head's pick), xo_m64_fp32 (QB2 BANDS c2 -> 2D); 551 accuracy stamped -0.009 -> -0.002 (rms
+    0.064 unchanged), solved +0.004 -> +0.012 (rms 0.055). Scope: every plan priced by cost::estimate_plan (BANDS and
+    GATHER, and any BANDS form priced through it, e.g. a row-major BANDS on that path); ROWS keeps its own fixed term
+    (cost_rows ROWS_FIXED_US: no ROWS program stamped) and is unchanged; 1D / 2D already carry OVH_B. Debug hook
+    BANDS_LCORE=0: without it (A / B).
+  - (d1) The m1 bf4 swaps (294411 zones): the swap 1 loss is its slowest NoC1 weight reader (W_READ max 8487 vs 7401
+    cycles, median 7218 vs 6892; last weight landing 9966 vs 8792, compute end 11445 vs 10181: +1.26 k = the traced +1.2
+    us); the partial exchange also runs longer (P_SEND / P_RECV median 3.5 k vs 2.8 k). The price has swap 0's read at
+    3.19 us (REQ_A_RD 0.5 per 576 B request on NoC0) and swap 1's at 4.94 us (the door floor on NoC1, busiest link 4.27
+    us), both under the compute end 5.49-5.54 us, so the two price within 0.04 us. The NoC0 door floor (18.04 cycles per
+    576 B read, as NoC1 pays) would put swap 0's read at ~4.6 us, still masked: it moves no pick here. Open: the NoC1
+    readers' spread (+1.1 k on the slowest).
 - **QB2 294927 (TINY4 probe on p03t06):** the role points (88 / 110 cores, dies 0 / 2) give k within 1-5 % of Galaxy's
   (QB2 slightly higher; 8-row bf16 0.50-0.56, 16-row 0.79-0.85); merged into clk tiny_tab per class as the platforms'
   mean (1a7c89bd0d7), with the 16-row classes Galaxy lacked. No moved pick on the 294411 cells. pk8 failed again to
