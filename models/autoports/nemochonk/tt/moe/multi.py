@@ -172,6 +172,11 @@ class Group:
                 + ([("NEMO_SHARED_W1_BFP", "1")] if native else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
                 + (
+                    [("NEMO_PLANE_READS", str(layer.plane_reads))]
+                    if dual and name == "weight" and layer.plane_reads
+                    else []
+                )
+                + (
                     [("NEMO_EXPERT_PHASES", str(layer.dual_phases))]
                     if dual and name == "compute" and layer.dual_phases != 4
                     else []

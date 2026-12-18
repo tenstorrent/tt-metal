@@ -41,6 +41,7 @@ def main():
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--batch-routing", type=int, default=MoE.batch_routing, choices=range(16))
     p.add_argument("--prompt-routing", type=int, default=Prompt.routing, choices=range(16))
+    p.add_argument("--decode-vc", type=int, choices=range(10), default=MoE.weight_vc)
     p.add_argument("--schedule", type=int, default=MoE.schedule)
     p.add_argument("--single-readers", type=int, choices=range(32), default=MoE.single_readers)
     p.add_argument("--reader-mode", type=int, choices=range(8), default=MoE.reader_mode)
@@ -123,6 +124,7 @@ def main():
     Wide.direct_unpack = a.direct_unpack
     Wide.precise, Wide.accum_update = a.precise_mix, a.accum_update
     Model.wide_fp32 = a.wide_fp32
+    MoE.weight_vc = a.decode_vc
     MoE.schedule = a.schedule
     MoE.batch_routing = a.batch_routing
     Prompt.routing = a.prompt_routing

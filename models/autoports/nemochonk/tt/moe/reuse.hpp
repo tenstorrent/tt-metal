@@ -19,8 +19,20 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
 #ifdef NEMO_SPLIT_EXPERT
     static_assert(NEMO_BANK_MODE < 2);
     const uint32_t low = get_write_ptr(14);
-    constexpr uint32_t step = 4 * (1 + NEMO_BANK_MODE);
-    static_assert(kt % step == 0);
+    // Odd modes send each plane in the largest packets that divide
+    // a stripe. Even/odd pairs rotate W2 against W1 by the same amount.
+    constexpr uint32_t normal = 4 * (1 + NEMO_BANK_MODE);
+#if NEMO_PLANE_READS >= 2
+    const uint32_t vc = (bank + r + (routed ? 0 : NEMO_PLANE_READS / 2 - 1)) & 3;
+    noc_async_read_one_packet_set_state<true>(get_noc_addr_from_bank_id<true>(bank, 0), 576 * normal, vc);
+#endif
+#if NEMO_PLANE_READS & 1
+    constexpr uint32_t step = kt == 24 ? 24 : 16, residual = kt;
+#else
+    constexpr uint32_t step = normal, residual = normal;
+#endif
+    static_assert(kt % step == 0 && kt % residual == 0);
+    static_assert(step * 576 <= 16384 && residual * 320 <= 16384);
 #else
     constexpr uint32_t bytes = kt * 1088;
     // Modes 0/1 use dynamic VCs. Higher pairs set the relative W2 VC.
@@ -156,9 +168,9 @@ void cache_columns(uint32_t bank, uint32_t r, volatile tt_l1_ptr uint32_t* ids, 
                     for (uint32_t j = 0; j < kt; j += step) {
                         noc_async_read_one_packet(src + (r * kt + j) * 576, base + (index * kt + j) * 576, step * 576);
                     }
-                    for (uint32_t j = 0; j < kt; j += step) {
+                    for (uint32_t j = 0; j < kt; j += residual) {
                         noc_async_read_one_packet(
-                            src + 96 * 576 + (r * kt + j) * 320, low + (index * kt + j) * 320, step * 320);
+                            src + 96 * 576 + (r * kt + j) * 320, low + (index * kt + j) * 320, residual * 320);
                     }
 #else
                 uint32_t dst = base + index * bytes;
