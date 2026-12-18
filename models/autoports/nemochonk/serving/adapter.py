@@ -94,6 +94,9 @@ def configure_weights():
             from ..tt.dense import Wide
 
             shadow.overlap(GDP, Wide, Attention)
+            if os.getenv("NEMO_ROW_DECODE") == "1":
+                GDP.single_row = True
+                GDP.single_state_vc = 5
 
     if os.getenv("NEMO_DUAL") == "1":
         from ..tt.model import Model
@@ -111,6 +114,8 @@ def configure_weights():
 
             Prompt.local_reads = available()[read]
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
+        if os.getenv("NEMO_DEEP_EXPERTS") == "1":
+            MoE.cache_level = 6
         if route := os.getenv("NEMO_BATCH_ROUTE"):
             from ..tt.attention import Attention
 

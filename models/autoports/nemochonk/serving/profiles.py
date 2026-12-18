@@ -44,9 +44,14 @@ class Profile:
             "--chunk",
             "4096",
             "--local-plans",
+            "--expert-read",
+            "all_late2",
+            "--rolling-gdp",
+            "--short-projection",
+            "--row-decode",
         ]
         if self.name == "million":
-            args += ["--bf16-million", "--page-order", "xor", "--million-scan", "ring"]
+            args += ["--bf16-million", "--page-order", "xor", "--million-scan", "ring", "--protect-gdp", "half"]
         elif self.snapshots:
             args += ["--conversation-pool", "--prefill-1024"]
         elif self.users == 16:
@@ -58,7 +63,7 @@ class Profile:
                 "--pack-gdp",
                 "--pack-mixed",
                 "--interleave",
-                "2",
+                "1",
                 "16",
                 "--coalesce-ms",
                 "12",

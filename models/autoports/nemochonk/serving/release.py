@@ -114,6 +114,8 @@ def command(a):
             "16",
             "--trials",
             "7",
+            "--compare-schedules",
+            "instrumentation",
         ]
     elif action == "routes":
         # Reproduce only the B1 points whose TTFT floor depends on the

@@ -85,6 +85,18 @@ class TestDispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             shadow.overlap(gdp, wide, attention)
 
+    def test_recurrent_placement(self):
+        base = "--dual --batch-unpack --shadow-v --overlap-decode --row-decode --deep-experts --users 16".split()
+        config = options(flags(options(base)))
+        self.assertTrue(config.row_decode and config.deep_experts)
+        with TemporaryDirectory() as tmp:
+            env, _ = command(config, tmp)
+        for key in ("NEMO_DEEP_EXPERTS", "NEMO_ROW_DECODE"):
+            self.assertEqual(env[key], "1")
+        for extra in ("--no-overlap-decode", "--no-batch-unpack", "--users 1"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, *extra.split()])
+
     def test_prefetch(self):
         base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts".split()
         for users in (1, 16):
