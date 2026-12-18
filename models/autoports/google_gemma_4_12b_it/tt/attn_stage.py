@@ -395,7 +395,9 @@ class AttnStage:
         Per-core read rates differ with the core's place on the NoC (measured: on NOC0 the rows nearest below the
         DRAM endpoints read up to ~2.5x faster than the top rows), so cores get work in proportion to their rate.
         ATTN_WEIGHTS: off | path of a json {"x,y": weight}; default READ_WEIGHTS."""
-        src = os.environ.get("ATTN_WEIGHTS", "default")
+        src = os.environ.get(
+            "ATTN_WEIGHTS", "off"
+        )  # off: measured faster with the fixed-size pieces (b16 full 32K 1628 vs 2046 us)
         if src == "off":
             return [0] * (nplan + 1)
         table = READ_WEIGHTS if src == "default" else {k: float(v) for k, v in json.load(open(src)).items()}
