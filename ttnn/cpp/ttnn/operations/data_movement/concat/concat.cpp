@@ -428,6 +428,12 @@ PreparedConcat prepare_concat(
     const std::optional<MemoryConfig>& memory_config,
     unsigned int groups) {
     TT_FATAL(!input_tensors.empty(), "ttnn.concat: expected a non-empty list of Tensors!");
+    for (std::size_t i = 0; i < input_tensors.size(); ++i) {
+        TT_FATAL(
+            input_tensors[i].storage_type() == ttnn::StorageType::DEVICE,
+            "ttnn.concat: input tensor {} must be on device",
+            i);
+    }
     TT_FATAL(groups > 0, "ttnn.concat: groups must be greater than 0");
     const auto mem_config =
         memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);  // should match input tensor memory config when unpopulated
@@ -556,9 +562,6 @@ ttnn::Tensor concat(
     namespace dm = operations::data_movement;
     namespace cc = dm::concat_codegen;
     TT_FATAL(!optional_output_tensor.has_value(), "optional output tensor currently unsupported!");
-    for (const auto& input_tensor : input_tensors) {
-        TT_FATAL(input_tensor.storage_type() == ttnn::StorageType::DEVICE, "Input tensor must be on device");
-    }
     auto prepared = dm::detail::prepare_concat(input_tensors, dim, memory_config, groups);
     if (prepared.passthrough) {
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
